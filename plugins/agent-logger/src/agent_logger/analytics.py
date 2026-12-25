@@ -1,9 +1,9 @@
-"""Programmatic per-session token, cost, guidance, tool, and subagent analytics.
+"""Programmatic per-session token, cost, guidance, tool, subagent, and behavioral analytics.
 
 Streams a Copilot CLI session (live directory or compressed archive via
 :mod:`agent_logger.sessions`) one JSONL event at a time with bounded in-memory
 accumulators. Produces a content-free, schema-versioned JSON document
-(``agent-logger.session-analytics``, v1).
+(``agent-logger.session-analytics``, v3).
 """
 
 from __future__ import annotations
@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from agent_logger import sessions
+from agent_logger.analytics_behavior import BehaviorAccumulator
 from agent_logger.analytics_pricing import (
     RATE_CARD_SCHEMA as RATE_CARD_SCHEMA,
 )
@@ -62,7 +63,7 @@ from agent_logger.analytics_pricing import (
 from agent_logger.secret_patterns import redact
 
 SESSION_ANALYTICS_SCHEMA = "agent-logger.session-analytics"
-SESSION_ANALYTICS_VERSION = 2
+SESSION_ANALYTICS_VERSION = 3
 
 _MAX_SINGLE_TURN_MS = 30 * 60 * 1000  # 30 minutes
 _MAX_DEDUP_IDS = 100_000
@@ -75,11 +76,19 @@ _TRACKED_EVENT_TYPES = frozenset({
     "session.start",
     "session.title_changed",
     "session.mode_changed",
+    "session.model_change",
     "session.task_complete",
     "session.tool_baseline",
+    "session.usage_checkpoint",
+    "session.warning",
+    "session.error",
+    "session.schedule_created",
+    "session.schedule_cancelled",
     "user.message",
+    "human_response.recorded",
     "assistant.turn_start",
     "assistant.turn_end",
+    "assistant.message",
     "session.usage_record",
     "assistant.usage",
     "session.compaction_complete",
@@ -91,6 +100,7 @@ _TRACKED_EVENT_TYPES = frozenset({
     "tool.execution_complete",
     "subagent.started",
     "subagent.completed",
+    "subagent.failed",
     "session.shutdown",
 })
 _TRACKED_EVENT_FAST_RE = re.compile(
@@ -203,6 +213,7 @@ def _analyze_prepared_session(
     subagent_by_type: dict[str, dict[str, Any]] = {}
     subagents_started = 0
     subagents_completed = 0
+    subagents_failed = 0
     subagent_total_tokens = 0
     subagent_total_tool_calls = 0
     subagent_total_duration_ms = 0.0
@@ -213,6 +224,7 @@ def _analyze_prepared_session(
     task_complete_count = 0
     entered_autopilot = False
     event_count = 0
+    behavior = BehaviorAccumulator()
 
     def _add_to_store(
         m_store: dict[str, UsageBucket],
@@ -328,11 +340,41 @@ def _analyze_prepared_session(
                 raw_summary = title.strip()
 
         elif etype == "session.mode_changed":
+            behavior.on_mode_changed(data)
             if "autopilot" in str(data.get("newMode") or "").lower():
                 entered_autopilot = True
 
+        elif etype == "session.model_change":
+            behavior.on_model_change(data)
+            if data.get("newModel"):
+                selected_model = str(data["newModel"])
+            if data.get("reasoningEffort"):
+                reasoning_effort = str(data["reasoningEffort"])
+
         elif etype == "session.task_complete":
             task_complete_count += 1
+            behavior.on_task_complete(data)
+
+        elif etype == "session.usage_checkpoint":
+            behavior.on_usage_checkpoint(data)
+
+        elif etype == "session.warning":
+            behavior.on_warning(data)
+
+        elif etype == "session.error":
+            behavior.on_error(data)
+
+        elif etype == "session.schedule_created":
+            behavior.on_schedule_created(data)
+
+        elif etype == "session.schedule_cancelled":
+            behavior.on_schedule_cancelled(data)
+
+        elif etype == "human_response.recorded":
+            behavior.on_human_response(data)
+
+        elif etype == "assistant.message":
+            behavior.on_assistant_message(data)
 
         elif etype == "session.tool_baseline":
             tools_list = data.get("tools")
@@ -343,8 +385,10 @@ def _analyze_prepared_session(
             user_message_count += 1
             last_failed_tool_fp = ""
             current_failed_fp_streak = 0
+            behavior.on_user_message(data, ts)
 
         elif etype == "assistant.turn_start":
+            behavior.on_turn_start(data)
             if not data.get("parentToolCallId"):
                 turn_start_count += 1
                 day_turn_counts[day] += 1
@@ -388,11 +432,21 @@ def _analyze_prepared_session(
             if primary_first_input is None and not is_sub and in_tot > 0:
                 primary_first_input = in_tot
             ttft = usage.get("timeToFirstTokenMs")
+            usage_model = str(usage.get("model") or selected_model or "unknown")
+            behavior.on_usage_call(
+                stream="primary",
+                model=usage_model,
+                cache_read=cr,
+                cache_write=cw,
+                ts=ts,
+                is_subagent=is_sub,
+                raw_usage=usage,
+            )
             _add_to_store(
                 primary_models,
                 primary_day_models,
                 ts=ts,
-                model=str(usage.get("model") or selected_model or "unknown"),
+                model=usage_model,
                 uncached_input=u_in,
                 input_total=in_tot,
                 cache_read=cr,
@@ -432,11 +486,21 @@ def _analyze_prepared_session(
             is_sub = bool(data.get("parentToolCallId") or data.get("agentId"))
             if fallback_first_input is None and not is_sub and in_tot > 0:
                 fallback_first_input = in_tot
+            fb_model = str(data.get("model") or selected_model or "unknown")
+            behavior.on_usage_call(
+                stream="fallback",
+                model=fb_model,
+                cache_read=cr,
+                cache_write=cw,
+                ts=ts,
+                is_subagent=is_sub,
+                raw_usage=data,
+            )
             _add_to_store(
                 fallback_models,
                 fallback_day_models,
                 ts=ts,
-                model=str(data.get("model") or selected_model or "unknown"),
+                model=fb_model,
                 uncached_input=u_in,
                 input_total=in_tot,
                 cache_read=cr,
@@ -453,6 +517,7 @@ def _analyze_prepared_session(
             if data.get("success") is not False:
                 compactions += 1
                 compaction_tokens_removed += safe_int(data.get("tokensRemoved"))
+                behavior.on_compaction_or_rollover()
             sys_tok = data.get("systemTokens")
             if isinstance(sys_tok, int) and sys_tok > 0:
                 if len(system_token_snapshots) < _MAX_FOOTPRINT_SAMPLES:
@@ -468,8 +533,10 @@ def _analyze_prepared_session(
 
         elif etype == "session.context_cleared":
             context_rollovers += 1
+            behavior.on_compaction_or_rollover()
 
         elif etype == "instruction.update":
+            behavior.on_prompt_rewrite()
             name = str(data.get("name") or "unnamed")
             content = data.get("content")
             chars = len(content) if isinstance(content, str) else 0
@@ -491,6 +558,7 @@ def _analyze_prepared_session(
                 entry["total_chars"] += chars
 
         elif etype in ("skill.invoked", "skill.invoked_ref"):
+            behavior.on_prompt_rewrite()
             sname = str(data.get("name") or data.get("skillName") or "unnamed")
             plugin = str(data.get("pluginName") or "")
             key = f"{plugin}:{sname}" if plugin else sname
@@ -518,6 +586,7 @@ def _analyze_prepared_session(
             call_id = str(data.get("toolCallId") or "")
             tname = str(data.get("toolName") or "unknown")
             targs = data.get("arguments")
+            behavior.on_tool_start(tname, targs)
             gpath: str | None = None
             if tname in _READ_TOOL_NAMES and isinstance(targs, dict):
                 raw_p = targs.get("path") or targs.get("file_path") or targs.get("file")
@@ -567,6 +636,7 @@ def _analyze_prepared_session(
                 rtok = max(1, len(result_text) // 4)
             entry["result_tokens"] += rtok
 
+            err_msg = ""
             if not success:
                 entry["failures"] += 1
                 day_tool_failures[tool_day] += 1
@@ -594,6 +664,10 @@ def _analyze_prepared_session(
                 last_failed_tool_fp = ""
                 current_failed_fp_streak = 0
 
+            behavior.on_tool_complete(
+                tname, data, success=success, error_text=str(err_msg) if not success else ""
+            )
+
             if gpath is not None and success:
                 for target_map in (
                     guidance_files_read,
@@ -617,6 +691,7 @@ def _analyze_prepared_session(
                     "agent_type": atype,
                     "started": 0,
                     "completed": 0,
+                    "failed": 0,
                     "total_tokens": 0,
                     "total_tool_calls": 0,
                     "total_duration_ms": 0.0,
@@ -641,6 +716,7 @@ def _analyze_prepared_session(
                     "agent_type": atype,
                     "started": 0,
                     "completed": 0,
+                    "failed": 0,
                     "total_tokens": 0,
                     "total_tool_calls": 0,
                     "total_duration_ms": 0.0,
@@ -651,7 +727,29 @@ def _analyze_prepared_session(
             bucket["total_tool_calls"] += stools
             bucket["total_duration_ms"] += sdur
 
+        elif etype == "subagent.failed":
+            subagents_failed += 1
+            cid = str(data.get("toolCallId") or "")
+            info = pending_subagents.pop(cid, None)
+            atype = info["agent_type"] if info else str(
+                data.get("agentType") or data.get("agentName") or "unknown"
+            )
+            bucket = subagent_by_type.setdefault(
+                atype,
+                {
+                    "agent_type": atype,
+                    "started": 0,
+                    "completed": 0,
+                    "failed": 0,
+                    "total_tokens": 0,
+                    "total_tool_calls": 0,
+                    "total_duration_ms": 0.0,
+                },
+            )
+            bucket["failed"] += 1
+
         elif etype == "session.shutdown":
+            behavior.on_shutdown(data)
             snap = data.get("accountingSnapshot")
             if isinstance(snap, dict):
                 shutdown_snapshot = snap
@@ -879,6 +977,7 @@ def _analyze_prepared_session(
     effective_machine = machine or origin.get("machine") or origin.get("host") or "unknown"
 
     uncompleted_subagents = max(0, subagents_started - subagents_completed)
+    orphaned_subagents = max(0, subagents_started - subagents_completed - subagents_failed)
     unclosed_turns = max(0, turn_start_count - turn_end_count)
     ended_mid_turn = last_event_type in (
         "assistant.turn_start",
@@ -886,6 +985,18 @@ def _analyze_prepared_session(
         "user.message",
     )
     unfinished_autopilot = entered_autopilot and task_complete_count == 0
+    behavior_out = behavior.finalize(
+        accounting_source=accounting_source,
+        assistant_turns=turn_start_count,
+        total_tokens=int(totals_dict.get("total_tokens") or 0),
+        cost_usd=totals_dict.get("cost_usd"),
+        failed_subagent_count=subagents_failed,
+        orphaned_subagent_count=orphaned_subagents,
+        unclosed_tool_calls=len(pending_tools),
+        unclosed_turns=unclosed_turns,
+        ended_mid_turn=ended_mid_turn,
+        unfinished_autopilot=unfinished_autopilot,
+    )
     exported_summary = redact(raw_summary) if (include_summaries and raw_summary) else None
     chain_status = prepared.chain_status_sink[-1] if prepared.chain_status_sink else None
     provenance = build_session_provenance(
@@ -968,6 +1079,8 @@ def _analyze_prepared_session(
         "subagents": {
             "started": subagents_started,
             "completed": subagents_completed,
+            "failed": subagents_failed,
+            "orphaned": orphaned_subagents,
             "uncompleted": uncompleted_subagents,
             "total_tokens": subagent_total_tokens,
             "total_tool_calls": subagent_total_tool_calls,
@@ -984,6 +1097,8 @@ def _analyze_prepared_session(
             "max_identical_tool_retry_streak": max_identical_tool_retry_streak,
             "retry_streak_tools": dict(retry_streak_tools),
             "uncompleted_subagents": uncompleted_subagents,
+            "failed_subagents": subagents_failed,
+            "orphaned_subagents": orphaned_subagents,
             "unclosed_turns": unclosed_turns,
             "ended_mid_turn": ended_mid_turn,
             "entered_autopilot": entered_autopilot,
@@ -995,4 +1110,5 @@ def _analyze_prepared_session(
                 or unfinished_autopilot
             ),
         },
+        "behavior": behavior_out,
     }

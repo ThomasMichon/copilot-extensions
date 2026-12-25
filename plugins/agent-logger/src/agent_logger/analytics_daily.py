@@ -443,6 +443,7 @@ def _price_session_for_index(
         "tools": doc.get("tools"),
         "subagents": doc.get("subagents"),
         "health": doc.get("health"),
+        "behavior": doc.get("behavior"),
     }
 
 
