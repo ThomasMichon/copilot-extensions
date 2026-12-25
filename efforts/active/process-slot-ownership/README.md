@@ -87,7 +87,8 @@ HTTP protocol generation.
       Focused regression closure remains separately tracked below.
 - [ ] Resolve the remaining [cache regression validation](cache-validation.md)
       and its eighth amendment clause; do not treat partial green as completion.
-- [ ] Define wider role keys, expected wall/CPU costs, fanout and provenance.
+- [ ] Define wider role keys, expected wall/CPU costs, fanout and provenance;
+      the [first source inventory](reader-role-inventory.md) records current scope and costs not yet measured.
 - [ ] Extend bounded admission/circuit recovery without reclaiming live
       progressing holders or inventing numeric CPU limits.
 - [ ] Define cooperative cancellation and exact identity/no-progress proof
