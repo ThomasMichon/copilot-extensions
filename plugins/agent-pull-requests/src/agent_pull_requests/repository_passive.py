@@ -86,9 +86,9 @@ class PassiveRepositoryView:
         pending: set[int] = set()
         if row is not None:
             pending.update(
-                pull["number"] for pull in row["pulls"] if pull.get("reconcile_pending")
-                or pull["member"] and (
-                    pull["facts"] is None or pull["error"] or not self._fresh(pull["observed_at"], now)
+                pull["number"] for pull in row["pulls"] if (
+                    (pull["facts"] is None or pull["error"] or not self._fresh(pull["observed_at"], now))
+                    if pull["member"] else self.projection.unresolved_departure(identity.key, pull)
                 )
             )
             pending.update(row.get("pending_reconciliations", ()))

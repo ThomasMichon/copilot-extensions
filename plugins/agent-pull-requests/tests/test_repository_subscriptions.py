@@ -100,6 +100,21 @@ def test_display_freshness_paging_and_distinct_inventory_watermarks(selected: Se
     assert retained["facts"][0]["facts"] == current["facts"][0]["facts"]
 
 
+def test_display_does_not_infer_empty_from_departure_without_snapshot(selected: Selection) -> None:
+    now, _store, identity, projection, _registry = selected
+    view = PassiveRepositoryView(projection, interval=5, batch_keys=frozenset())
+    authority: Authority = {"expires_at": 10000, "checkpoint": None}
+    for members in ([7], []):
+        projection.apply({
+            identity.key: {"outcome": "complete", "numbers": members, "pages": 1, "error": ""},
+        }, {}, **authority)
+        now[0] += 1
+    coverage, = view.coverage(**authority)
+    assert coverage["backlog"] == 1 and not coverage["complete"]
+    display = view.query(identity.key, {}, **authority)
+    assert (display["facts"], display["freshness"], display["complete"]) == (None, "unknown", False)
+
+
 def recover(
     selected: Selection, consumer: str, operation: str, payload: dict[str, Any], **authority: Any,
 ) -> dict[str, Any]:

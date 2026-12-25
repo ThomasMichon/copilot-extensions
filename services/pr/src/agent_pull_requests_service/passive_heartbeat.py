@@ -43,10 +43,10 @@ class PassiveHeartbeat:
         if self._query is not None and self._query.done():
             try:
                 self._sampled_at, self._coverage = self._query.result()
-            except OperationLockedError:
+            except (OperationLockedError, ReplayCallerExpired):
                 # Ordinary contention can use the previous sample until it expires.
                 self._next_sample = monotonic
-            except (RequestDisconnected, ReplayCallerExpired, ReplayStoreInvalid, OSError, ValueError):
+            except (RequestDisconnected, ReplayStoreInvalid, OSError, ValueError):
                 self._coverage, self._sampled_at = None, None
             self._query = None
         live = self.service.passive_live()
