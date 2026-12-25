@@ -2,36 +2,45 @@
 
 from __future__ import annotations
 
-import base64
 import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import time
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 from agent_procutil.owned_process import OwnedCleanupError, run_caller_owned
 
 from .attribution_recovery_proof import RecoveryRefusal
+from .attribution_checker_checkout import checker_checkout, valid_checker_path
 
 _INPUT_LIMIT = 4 * 1024 * 1024
 _PENDING_CLEANUP: list[tuple[OwnedCleanupError, str]] = []
 _OWNER_LABEL = "org.copilot-extensions.attribution-checker"
 _BOOTSTRAP = """\
-import base64, json, os, signal, subprocess, sys
+import json, os, signal, subprocess, sys, tarfile
 from pathlib import Path
 signal.signal(signal.SIGALRM, lambda *_: sys.exit(124))
-signal.alarm(25)
-packet = json.load(sys.stdin)
-Path('checker.py').write_bytes(base64.b64decode(packet['code'], validate=True))
-Path('event.json').write_text(json.dumps(packet['event']), encoding='utf-8')
-os.environ['GITHUB_EVENT_PATH'] = str(Path('event.json').resolve())
+signal.alarm(65)
+packet = json.loads(sys.stdin.buffer.readline())
+workspace = Path('/tmp/workspace')
+workspace.mkdir()
+with tarfile.open(fileobj=sys.stdin.buffer, mode='r|') as checkout:
+    checkout.extractall(workspace, filter='data')
+event_path = Path('/tmp/event.json')
+event_path.write_text(json.dumps(packet['event']), encoding='utf-8')
+os.environ.update(GITHUB_ACTIONS='true', GITHUB_EVENT_NAME='pull_request', CI='true',
+                  GITHUB_EVENT_PATH=str(event_path), GITHUB_WORKSPACE=str(workspace),
+                  GITHUB_SHA=packet['head'], GITHUB_REPOSITORY=packet['repo'],
+                  GITEA_ACTIONS='true', GITEA_EVENT_NAME='pull_request',
+                  GITEA_EVENT_PATH=str(event_path), GITEA_WORKSPACE=str(workspace))
 try:
-    result = subprocess.run([sys.executable, '-I', 'checker.py'], timeout=20)
+    result = subprocess.run([sys.executable, '-I', packet['checker']], cwd=workspace, timeout=20)
 except subprocess.TimeoutExpired:
     sys.exit(124)
 sys.exit(result.returncode)
@@ -59,13 +68,20 @@ def docker_command(source_root: Path) -> str:
     raise RecoveryRefusal("Recovery requires a local Docker executable from outside the source checkout")
 
 
-def check_isolated(image: str, code: bytes, event: dict[str, Any], *, source_root: Path) -> str:
+def check_isolated(
+    image: str, code: bytes, event: dict[str, Any], *, source_root: Path, head: str, checker_path: Path,
+) -> str:
     if not re.fullmatch(r"sha256:[0-9a-f]{64}", image):
         raise RecoveryRefusal("Select an approved local Python image by its immutable sha256 image ID")
     if _PENDING_CLEANUP:
         raise CheckerCleanupPending("A previous checker process has unconfirmed cleanup; no Docker call attempted")
     docker = docker_command(source_root)
-    packet = json.dumps({"code": base64.b64encode(code).decode("ascii"), "event": event})
+    if not valid_checker_path(checker_path):
+        raise RecoveryRefusal("Invalid repository-relative checker path")
+    packet = json.dumps({
+        "event": event, "head": head, "checker": checker_path.as_posix(),
+        "repo": event.get("repository", {}).get("full_name", ""),
+    }).encode() + b"\n"
     if len(packet) > _INPUT_LIMIT:
         raise RecoveryRefusal("Proposed CI event exceeds the checker sandbox input limit")
     endpoint = "npipe:////./pipe/docker_engine" if os.name == "nt" else "unix:///var/run/docker.sock"
@@ -77,10 +93,19 @@ def check_isolated(image: str, code: bytes, event: dict[str, Any], *, source_roo
         owner = uuid.uuid4().hex
         name, container = f"pr-checker-{owner}", ""
 
-        def docker_call(*args: str, input_text: str | None = None, timeout: int = 15) -> subprocess.CompletedProcess[Any]:
+        scratch = Path(directory)
+        archive, packet_path = scratch / "source.tar", scratch / "checker-input"
+        checker_checkout(source_root, head, checker_path, code, archive)
+        with packet_path.open("wb") as payload, archive.open("rb") as source:
+            payload.write(packet)
+            shutil.copyfileobj(source, payload, length=1024 * 1024)
+
+        def docker_call(
+            *args: str, stdin_stream: BinaryIO | None = None, timeout: int = 15,
+        ) -> subprocess.CompletedProcess[Any]:
             try:
                 return run_caller_owned(
-                    [docker, "--host", endpoint, *args], input_text=input_text, cwd=Path(directory),
+                    [docker, "--host", endpoint, *args], stdin_stream=stdin_stream, cwd=scratch,
                     env=env, timeout=timeout, max_stdout_bytes=8192, max_stderr_bytes=8192,
                 )
             except OwnedCleanupError as error:
@@ -129,8 +154,8 @@ def check_isolated(image: str, code: bytes, event: dict[str, Any], *, source_roo
                 "--label", f"{_OWNER_LABEL}={owner}",
                 "--network=none", "--read-only", "--cap-drop=ALL", "--log-driver=none", "--no-healthcheck",
                 "--security-opt=no-new-privileges", "--user", "65534:65534",
-                "--pids-limit", "32", "--memory", "128m", "--cpus", "1",
-                "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=8m,mode=1777",
+                "--pids-limit", "32", "--memory", "512m", "--cpus", "1",
+                "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=320m,mode=1777",
                 "--workdir", "/tmp", "--env", "HOME=/tmp", "--entrypoint", "python3",
                 "--interactive", image, "-I", "-c", _BOOTSTRAP,
             )
@@ -138,7 +163,8 @@ def check_isolated(image: str, code: bytes, event: dict[str, Any], *, source_roo
             if created.returncode or not re.fullmatch(r"[a-f0-9]{64}", candidate):
                 raise OSError
             container = candidate
-            run = docker_call("start", "--attach", "--interactive", container, input_text=packet, timeout=30)
+            with packet_path.open("rb", buffering=0) as input_stream:
+                run = docker_call("start", "--attach", "--interactive", container, stdin_stream=input_stream, timeout=75)
         except CheckerCleanupPending:
             raise
         except KeyboardInterrupt:

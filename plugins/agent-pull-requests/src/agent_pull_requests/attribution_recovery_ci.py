@@ -173,7 +173,7 @@ def checker_code(
                 raise RecoveryRefusal("Required attribution workflow has a working-directory override")
             if any(_shell_override(layer) for layer in (document, job, step)):
                 raise RecoveryRefusal("Required attribution workflow must use the supported Bash checkout step")
-            if any(key in layer for layer in (job, step) for key in ("if", "continue-on-error")):
+            if "needs" in job or any(key in layer for layer in (job, step) for key in ("if", "continue-on-error")):
                 raise RecoveryRefusal("Required attribution workflow has a conditional or non-blocking checker")
             endpoint = urlsplit(config.api_base)
             trusted_env = {**_STATUS_ENV, "GIT_HOST": endpoint.netloc + endpoint.path.rstrip("/")}

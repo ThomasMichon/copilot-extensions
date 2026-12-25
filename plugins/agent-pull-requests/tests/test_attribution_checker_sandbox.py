@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import base64
 import json
 import os
 import subprocess
@@ -17,6 +16,16 @@ from agent_pull_requests.attribution_recovery_proof import RecoveryRefusal
 
 _IMAGE = "sha256:" + "d" * 64
 _CONTAINER = "e" * 64
+_HEAD = "a" * 40
+
+
+@pytest.fixture(autouse=True)
+def fake_pinned_checkout(monkeypatch: pytest.MonkeyPatch) -> None:
+    def export(root: Path, head: str, checker: Path, expected: bytes, archive: Path) -> None:
+        assert head == _HEAD and checker == Path("checks/checker.py") and expected == b"pass"
+        archive.write_bytes(b"synthetic-checkout")
+
+    monkeypatch.setattr(sandbox, "checker_checkout", export)
 
 
 @pytest.mark.parametrize(
@@ -26,6 +35,7 @@ def test_checker_never_mounts_host_state_or_uses_network(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, behavior: str,
 ) -> None:
     calls: list[tuple[list[str], dict[str, Any]]] = []
+    packet: dict[str, Any] = {}
 
     def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         calls.append((argv, kwargs))
@@ -42,6 +52,9 @@ def test_checker_never_mounts_host_state_or_uses_network(
             return subprocess.CompletedProcess(argv, 0, f"{_CONTAINER} {owner if behavior != 'wrong_owner' else 'f' * 32}", "")
         if argv[3] == "rm":
             return subprocess.CompletedProcess(argv, 0, "", "")
+        stream = kwargs["stdin_stream"]
+        packet.update(json.loads(stream.readline()))
+        assert stream.read() == b"synthetic-checkout"
         if behavior == "timeout":
             raise subprocess.TimeoutExpired(argv, 30)
         if behavior == "failed_start":
@@ -54,10 +67,12 @@ def test_checker_never_mounts_host_state_or_uses_network(
     monkeypatch.setattr(sandbox, "run_caller_owned", run)
     monkeypatch.setenv("FIXTURE_SECRET", "synthetic")
     if behavior == "pass":
-        assert sandbox.check_isolated(_IMAGE, b"pass", {"action": "edited"}, source_root=tmp_path)
+        assert sandbox.check_isolated(_IMAGE, b"pass", {"action": "edited"}, source_root=tmp_path,
+                                      head=_HEAD, checker_path=Path("checks/checker.py"))
     elif behavior == "interrupted":
         with pytest.raises(KeyboardInterrupt):
-            sandbox.check_isolated(_IMAGE, b"pass", {"action": "edited"}, source_root=tmp_path)
+            sandbox.check_isolated(_IMAGE, b"pass", {"action": "edited"}, source_root=tmp_path,
+                                   head=_HEAD, checker_path=Path("checks/checker.py"))
     else:
         detail = {
             "volumes": "declared volumes", "timeout": "did not finish",
@@ -65,7 +80,8 @@ def test_checker_never_mounts_host_state_or_uses_network(
             "wrong_owner": "cleanup is unconfirmed",
         }[behavior]
         with pytest.raises(RecoveryRefusal, match=detail):
-            sandbox.check_isolated(_IMAGE, b"pass", {"action": "edited"}, source_root=tmp_path)
+            sandbox.check_isolated(_IMAGE, b"pass", {"action": "edited"}, source_root=tmp_path,
+                                   head=_HEAD, checker_path=Path("checks/checker.py"))
     if behavior == "volumes":
         assert len(calls) == 1
         return
@@ -83,8 +99,7 @@ def test_checker_never_mounts_host_state_or_uses_network(
     start, options = calls[2]
     assert start[3:] == ["start", "--attach", "--interactive", _CONTAINER]
     assert "FIXTURE_SECRET" not in options["env"]
-    packet = json.loads(options["input_text"])
-    assert base64.b64decode(packet["code"]) == b"pass"
+    assert packet["head"] == _HEAD and packet["checker"] == "checks/checker.py"
     if behavior in ("timeout", "failed_start", "interrupted"):
         assert calls[3][0][3:5] == ["container", "inspect"]
         assert calls[3][0][-1] == _CONTAINER
@@ -122,7 +137,8 @@ def test_owned_cleanup_settles_before_another_docker_call(
     monkeypatch.setattr(sandbox, "docker_command", lambda root: "/fixture/docker")
     monkeypatch.setattr(sandbox, "run_caller_owned", run)
     with pytest.raises(RecoveryRefusal):
-        sandbox.check_isolated(_IMAGE, b"pass", {}, source_root=tmp_path)
+        sandbox.check_isolated(_IMAGE, b"pass", {}, source_root=tmp_path, head=_HEAD,
+                               checker_path=Path("checks/checker.py"))
     assert flow == {
         "inspect": ["image", "settled"],
         "create": ["image", "create", "settled", "container", "rm"],
@@ -151,7 +167,8 @@ def test_unretryable_native_cleanup_blocks_removal_without_relaunch(
     monkeypatch.setattr(sandbox, "docker_command", lambda root: "/fixture/docker")
     monkeypatch.setattr(sandbox, "run_caller_owned", run)
     with pytest.raises(sandbox.CheckerCleanupPending, match="cleanup remains unconfirmed"):
-        sandbox.check_isolated(_IMAGE, b"pass", {}, source_root=tmp_path)
+        sandbox.check_isolated(_IMAGE, b"pass", {}, source_root=tmp_path, head=_HEAD,
+                               checker_path=Path("checks/checker.py"))
     assert pending == [(error, _CONTAINER)] and calls == ["image", "create", "start"]
 
 

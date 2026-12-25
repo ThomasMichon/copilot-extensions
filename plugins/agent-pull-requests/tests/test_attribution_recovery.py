@@ -75,7 +75,7 @@ event = json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_bytes())
 assert event['action'] == 'edited' and event['number'] == 7
 assert event['repository']['id'] == 11 and event['sender']['id'] == 29
 assert event['repository']['permissions'] == {{'admin': False, 'push': False, 'pull': False}}
-assert 'email' not in event['sender']
+assert event['sender']['email'] == '' and event['sender']['is_admin'] is False
 pr = event['pull_request']
 assert pr['title'] == 'Original title' and pr['content_version'] == 3
 assert pr['head']['sha'] == {_HEAD!r}
@@ -108,6 +108,10 @@ class Forge:
     modified_checker_on_head: bool = False
     object_type: str = "file"
     edit_title_during_preflight: bool = False
+    change_head_on_final_marker: bool = False
+    marker_reads: int = 0
+    actions_enabled: bool = True
+    workflow_state: str = "active"
 
     def http(
         self, method: str, url: str, *, headers: dict[str, str], json_body: dict[str, Any] | None = None,
@@ -134,7 +138,10 @@ class Forge:
         if path == "/user":
             return 200, _ACTOR, {}
         if path == f"/repos/{_REPO}":
-            return 200, {"id": 11, "full_name": _REPO, "private": self.private, "permissions": {"push": True}}, {}
+            return 200, {"id": 11, "full_name": _REPO, "private": self.private,
+                         "has_actions": self.actions_enabled, "permissions": {"push": True}}, {}
+        if path == f"/repos/{_REPO}/actions/workflows/metadata.yml":
+            return 200, {"state": self.workflow_state, "path": _WORKFLOW}, {}
         if path == f"/repos/{_REPO}/branches/main":
             return 200, {"name": "main", "commit": {"id": _BASE}, "protected": True,
                          "user_can_push": False,
@@ -227,15 +234,20 @@ def forge(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Forge:
             assert argv[1:11] == ["--project", "app", "attribution-prepare", "--json",
                                 "--recovery-opening-head", _OPENING, "--recovery-number", "7",
                                 "--recovery-repo", _REPO]
+            instance.marker_reads += 1
+            if instance.change_head_on_final_marker and instance.marker_reads == 2:
+                instance.pull["head"]["sha"] = "d" * 40
             return subprocess.CompletedProcess(argv, 0, json.dumps({
                 "version": 1, "attributed": True, "marker": _MARKER,
                 "opening_plaintext": instance.plaintext_at_open,
             }))
         return run_observation_command(argv, **kwargs)
 
-    def fake_sandbox(image: str, code: bytes, event: dict[str, Any], *, source_root: Path) -> str:
+    def fake_sandbox(
+        image: str, code: bytes, event: dict[str, Any], *, source_root: Path, head: str, checker_path: Path,
+    ) -> str:
         assert image == "sha256:" + "d" * 64
-        assert source_root == Path.cwd()
+        assert source_root == Path.cwd() and head == _HEAD and checker_path == Path("check.py")
         checker_path, event_path = tmp_path / "checker.py", tmp_path / "checker-event.json"
         checker_path.write_bytes(code)
         event_path.write_text(json.dumps(event), encoding="utf-8")
@@ -316,6 +328,9 @@ def test_write_does_not_retry_or_echo_provider_content(
     ("wrong_status_sha", "not bound to the configured repository"),
     ("skipped_job", "conditional or non-blocking checker"),
     ("skipped_step", "conditional or non-blocking checker"),
+    ("dependent_job", "conditional or non-blocking checker"),
+    ("actions_disabled", "Actions is not enabled"),
+    ("workflow_disabled", "workflow is not enabled"),
     ("missing_checkout", "unique isolated Python failure gate"),
     ("wrong_checkout_ref", "unique isolated Python failure gate"),
     ("path_filtered", "cannot filter description edits"),
@@ -378,6 +393,12 @@ def test_refusals_do_not_write(
         forge.workflow_bytes = _WORKFLOW_CONTENT.replace("steps:", "if: false\n    steps:")
     elif reason == "skipped_step":
         forge.workflow_bytes = _WORKFLOW_CONTENT.replace("- run: |", "- if: false\n        run: |")
+    elif reason == "dependent_job":
+        forge.workflow_bytes = _WORKFLOW_CONTENT.replace("steps:", "needs: other\n    steps:")
+    elif reason == "actions_disabled":
+        forge.actions_enabled = False
+    elif reason == "workflow_disabled":
+        forge.workflow_state = "disabled_manually"
     elif reason == "missing_checkout":
         forge.workflow_bytes = _WORKFLOW_CONTENT.replace('          git checkout --detach "$HEAD_SHA"\n', "")
     elif reason == "wrong_checkout_ref":
@@ -441,6 +462,19 @@ def test_title_only_edit_after_preflight_refuses_without_a_write(
     forge.edit_title_during_preflight = True
     assert cli.main([*args, "--confirm", "--confirmation", preview["confirmation"]]) == 2
     assert "changed during verification" in capsys.readouterr().err
+    assert not forge.writes
+
+
+def test_head_change_during_final_worktrees_lookup_refuses_without_a_write(
+    forge: Forge, capsys: pytest.CaptureFixture[str],
+) -> None:
+    args = [*_ARGS, "--opening-event", str(forge.event_path), "--expected-revision", "2"]
+    assert cli.main(args) == 0
+    preview = json.loads(capsys.readouterr().out)
+    forge.marker_reads = 0
+    forge.change_head_on_final_marker = True
+    assert cli.main([*args, "--confirm", "--confirmation", preview["confirmation"]]) == 2
+    assert "PR changed during verification" in capsys.readouterr().err
     assert not forge.writes
 
 

@@ -35,9 +35,10 @@ _MARKER = re.compile(
     rf"<!-- agent-worktrees:source worktree=({FIELD.pattern}) machine={FIELD.pattern}"
     r" head=([0-9a-f]{40}) -->"
 )
-_ACTIONS_PRIVATE_USER_FIELDS = frozenset({
-    "email", "login_name", "source_id", "last_login", "language", "is_admin", "active", "prohibit_login",
-})
+_ACTIONS_PRIVATE_USER_FIELDS: dict[str, object] = {
+    "email": "", "login_name": "", "source_id": 0, "last_login": "0001-01-01T00:00:00Z",
+    "language": "", "is_admin": False, "active": False, "prohibit_login": False,
+}
 
 
 def _read(
@@ -134,7 +135,19 @@ def _required_branch(
 
 
 def _actions_actor(value: object) -> dict[str, Any]:
-    return {key: field for key, field in mapping(value).items() if key not in _ACTIONS_PRIVATE_USER_FIELDS}
+    fields = mapping(value)
+    return {**fields, **_ACTIONS_PRIVATE_USER_FIELDS} if fields else {}
+
+
+def _require_enabled_workflow(
+    driver: GiteaProtocolDriver, path: str, config: ResolvedRepoConfig, token: ResolvedToken,
+    repository: dict[str, Any], workflow: Path,
+) -> None:
+    if repository.get("has_actions") is not True:
+        raise RecoveryRefusal("Gitea Actions is not enabled for the selected repository")
+    info = _read(driver, f"{path}/actions/workflows/{quote(workflow.name, safe='')}", config, token)
+    if info.get("state") != "active" or info.get("path") != workflow.as_posix():
+        raise RecoveryRefusal("The exact required attribution workflow is not enabled")
 
 
 def _recover(args: argparse.Namespace) -> dict[str, object]:
@@ -188,6 +201,7 @@ def _recover(args: argparse.Namespace) -> dict[str, object]:
         raise RecoveryRefusal("Description cannot expose a standalone recovery marker")
     base_ref = mapping(live.get("base")).get("ref")
     _required_branch(driver, path, config, token, base_ref=base_ref, base=base, context=args.required_check)
+    _require_enabled_workflow(driver, path, config, token, repository, args.checker_workflow)
     checker_bytes, workflow_digest = checker_code(
         driver, config, token, head=head, base=base, workflow=args.checker_workflow,
         checker=args.checker, context=args.required_check,
@@ -204,7 +218,7 @@ def _recover(args: argparse.Namespace) -> dict[str, object]:
             "permissions": {"admin": False, "push": False, "pull": False},
         },
         "sender": _actions_actor(actor),
-    }, source_root=root)
+    }, source_root=root, head=head, checker_path=args.checker)
     confirmation = hashlib.sha256(json.dumps([
         _RECEIPT_SCHEMA, url, repo_id, live["id"], args.worktree, actor["id"], login,
         revision, hashlib.sha256(body.encode()).hexdigest(), title, head, base, evidence, marker,
@@ -222,22 +236,26 @@ def _recover(args: argparse.Namespace) -> dict[str, object]:
         raise RecoveryRefusal("Recovery evidence or verified checker differs from preview; run a fresh dry run")
 
     fresh_repo = _read(driver, path, config, token)
-    fresh = _read(driver, pull_path, config, token)
     root_after, path_after, record_after = source_record(cwd, args.worktree, config)
     if (
         fresh_repo.get("private") is not True or fresh_repo.get("id") != repo_id
-        or fresh.get("id") != live["id"] or fresh.get("created_at") != live["created_at"]
-        or _live_pr(fresh, number=number, url=url, repo_id=repo_id, author=actor) != snapshot
-        or mapping(fresh.get("head")).get("ref") != mapping(live.get("head")).get("ref")
-        or mapping(fresh.get("base")).get("ref") != base_ref
         or (root_after, path_after) != (root, record_path)
-        or prove(record_after, fresh, repo=repo, number=number, repo_id=repo_id,
+        or prove(record_after, live, repo=repo, number=number, repo_id=repo_id,
                  url=url, event_path=args.opening_event, creation_path=args.creation_receipt) != evidence
     ):
         raise RecoveryRefusal("PR or ownership evidence changed during verification; no recovery applied")
     _required_branch(driver, path, config, token, base_ref=base_ref, base=base, context=args.required_check)
+    _require_enabled_workflow(driver, path, config, token, fresh_repo, args.checker_workflow)
     if _marker(args, root, config.project, repo, number, opening_head) != marker:
         raise RecoveryRefusal("Opening marker or policy changed during verification; no recovery applied")
+    fresh = _read(driver, pull_path, config, token)
+    if (
+        fresh.get("id") != live["id"] or fresh.get("created_at") != live["created_at"]
+        or _live_pr(fresh, number=number, url=url, repo_id=repo_id, author=actor) != snapshot
+        or mapping(fresh.get("head")).get("ref") != mapping(live.get("head")).get("ref")
+        or mapping(fresh.get("base")).get("ref") != base_ref
+    ):
+        raise RecoveryRefusal("PR changed during verification; no recovery applied")
     try:
         result = driver.update_pull(
             repo, number, body=composed, expected_content_version=revision, config=config, token=token,
