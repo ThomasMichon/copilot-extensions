@@ -26,8 +26,8 @@ from agent_logger.analytics_outcomes import (
     resolve_session_outcome,
 )
 from agent_logger.analytics_pricing import RateCard, parse_iso_timestamp
-from agent_logger.secret_patterns import redact
 from agent_logger.segmenter.digest import build_session_digest
+from agent_logger.segmenter.turn_stream import _redact_analysis_text, _redact_value
 
 EVAL_COHORT_SCHEMA = "agent-logger.eval-cohort"
 EVAL_COHORT_VERSION = 1
@@ -457,7 +457,7 @@ def _assemble_bounded_digest_markdown(
         fpath = digest_dir / fname
         if not fpath.is_file():
             continue
-        text = redact(fpath.read_text(encoding="utf-8", errors="replace"))
+        text = _redact_analysis_text(fpath.read_text(encoding="utf-8", errors="replace"))
         if len(text) <= remaining:
             chunks.append(text)
             remaining -= len(text) + 2
@@ -575,9 +575,10 @@ def build_eval_packets(
         if "/" in sid or "\\" in sid or ".." in sid or sid in {".", ".."}:
             skipped.append({"session_id": sid, "machine": machine, "reason": "invalid_session_id"})
             continue
-        sdoc = by_machine_sid.get((machine or "unknown", sid))
-        if sdoc is None and len(sids_by_id.get(sid) or []) == 1:
-            sdoc = sids_by_id[sid][0]
+        if machine:
+            sdoc = by_machine_sid.get((machine, sid))
+        else:
+            sdoc = sids_by_id[sid][0] if len(sids_by_id.get(sid) or []) == 1 else None
         if sdoc is None:
             skipped.append({
                 "session_id": sid,
@@ -586,8 +587,11 @@ def build_eval_packets(
             })
             continue
 
-        ref = source_map.get((machine, sid)) if machine else None
-        if ref is None:
+        if machine:
+            ref = source_map.get((machine, sid))
+            if ref is None and state_root is not None and corpus_root is None:
+                ref = source_map.get((None, sid))
+        else:
             ref = source_map.get((None, sid))
         if ref is None:
             skipped.append({
@@ -641,6 +645,7 @@ def build_eval_packets(
             "transcript_chars": len(transcript_md),
             "transcript_markdown": transcript_md,
         }
+        packet = _redact_value(packet)
         packet_sha = compute_packet_sha256(packet)
         packet["packet_sha256"] = packet_sha
 

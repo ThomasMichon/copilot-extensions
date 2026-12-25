@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from agent_logger.analytics_daily import _slugify_machine
+from agent_logger.analytics_eval_cohort import compute_packet_sha256
 from agent_logger.analytics_eval_rubric import (
     DEFAULT_STAGE1_COMMAND,
     extract_json_object,
@@ -186,6 +187,50 @@ def _select_exemplars(
     return out
 
 
+def _load_bound_packet_telemetry(
+    packets_dir: Path,
+    *,
+    session_id: str,
+    machine: str | None,
+    expected_sha256: str | None,
+) -> dict[str, Any] | None:
+    """Load the evaluated packet for ``(machine, session_id)`` and verify its hash."""
+    root = packets_dir.expanduser().resolve()
+    candidates: list[Path] = []
+    if machine:
+        mslug = _slugify_machine(machine)
+        candidates.extend([
+            root / "packets" / f"{mslug}__{session_id}.json",
+            root / f"{mslug}__{session_id}.json",
+        ])
+    candidates.extend([root / "packets" / f"{session_id}.json", root / f"{session_id}.json"])
+    pkt_path = next((p for p in candidates if p.is_file()), None)
+    if pkt_path is None:
+        return None
+    pkt = json.loads(pkt_path.read_text(encoding="utf-8"))
+    if not isinstance(pkt, dict):
+        return None
+    if machine and pkt.get("machine") and str(pkt["machine"]) != machine:
+        raise ValueError(
+            f"packet {pkt_path.name} belongs to machine {pkt['machine']!r}, expected {machine!r}"
+        )
+    recomputed = compute_packet_sha256(pkt)
+    if expected_sha256 and recomputed != expected_sha256:
+        raise ValueError(
+            f"packet hash mismatch for {session_id!r}: rubric bound to "
+            f"{expected_sha256[:12]}, current packet is {recomputed[:12]}"
+        )
+    asum = pkt.get("analytics_summary") or {}
+    utot = asum.get("usage_totals") or {}
+    cost = None if utot.get("unpriced_models") else utot.get("cost_usd")
+    return {
+        "primary_model": pkt.get("primary_model"),
+        "time_bucket": pkt.get("time_bucket"),
+        "total_tokens": int(utot.get("total_tokens") or 0),
+        "cost_usd": cost,
+    }
+
+
 def build_stage2_bundle(
     cohort: dict[str, Any],
     stage1_results: list[dict[str, Any]],
@@ -213,8 +258,13 @@ def build_stage2_bundle(
         mach_r = str(rubric.get("machine") or "").strip()
         citem: dict[str, Any] | None = None
         if mach_r:
+            # Explicit machine must match exactly — never substitute another host's telemetry.
             citem = cohort_by_machine_sid.get((mach_r, sid))
-        if citem is None:
+            if citem is None:
+                raise ValueError(
+                    f"stage1 result ({mach_r!r}, {sid!r}) is not present in the supplied cohort"
+                )
+        else:
             matches = cohort_by_sid_list.get(sid) or []
             if len(matches) == 1:
                 citem = matches[0]
@@ -227,7 +277,22 @@ def build_stage2_bundle(
             raise ValueError(
                 f"stage1 result session_id {sid!r} is not present in the supplied cohort"
             )
-        joined.append((citem, rubric))
+        effective_item = dict(citem)
+        if packets_dir is not None:
+            bound = _load_bound_packet_telemetry(
+                packets_dir,
+                session_id=sid,
+                machine=mach_r or str(citem.get("machine") or "") or None,
+                expected_sha256=str(rubric.get("packet_sha256") or "") or None,
+            )
+            if bound is not None:
+                effective_item["total_tokens"] = bound["total_tokens"]
+                effective_item["cost_usd"] = bound["cost_usd"]
+                if bound.get("primary_model"):
+                    effective_item["primary_model"] = bound["primary_model"]
+                if bound.get("time_bucket"):
+                    effective_item["time_bucket"] = bound["time_bucket"]
+        joined.append((effective_item, rubric))
 
     # 1. Complexity-controlled per-model efficiency
     by_model_groups: dict[str, list[tuple[dict[str, Any], dict[str, Any]]]] = defaultdict(list)

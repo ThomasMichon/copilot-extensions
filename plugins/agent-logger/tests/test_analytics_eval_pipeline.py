@@ -776,4 +776,68 @@ def test_review_regressions_redaction_balance_identity_cache_validation_dedup(
     with pytest.raises(FileNotFoundError, match="manifest-listed packet file not found"):
         run_stage1_eval(bad_manifest_dir, out_dir=eval_dir, judge_model="fast-j")
 
+    # 10. Branch-based outcomes join & order-independent worktree reconciliation
+    branch_outcomes = tmp_path / "branch_outcomes.json"
+    branch_outcomes.write_text(
+        json.dumps({
+            "schema": SESSION_OUTCOMES_SCHEMA,
+            "version": 1,
+            "records": [
+                {
+                    "branch": "feat/only-branch",
+                    "repository": "org/app",
+                    "pull_requests": [{"ref": "org/app#77", "state": "merged"}],
+                },
+                {
+                    "session_id": "s-early",
+                    "worktree_id": "wt-rec",
+                    "worktree": {"finalized": False, "unsettled_claims": 3, "abandoned": False},
+                },
+                {
+                    "session_id": "s-late",
+                    "worktree_id": "wt-rec",
+                    "worktree": {"finalized": True, "unsettled_claims": 0, "abandoned": False},
+                },
+            ],
+        }),
+        encoding="utf-8",
+    )
+    b_idx = load_session_outcomes(branch_outcomes)
+    resolved_branch = resolve_session_outcome(
+        {"session_id": "unseen", "branch": "feat/only-branch", "repository": "org/app"},
+        b_idx,
+    )
+    assert resolved_branch["outcome_status"] == "linked"
+    assert resolved_branch["pull_requests"][0]["ref"] == "org/app#77"
+
+    s_early = {
+        "session_id": "s-early",
+        "worktree_id": "wt-rec",
+        "usage": {"by_model": {"m1": {"calls": 1}}},
+    }
+    s_late = {
+        "session_id": "s-late",
+        "worktree_id": "wt-rec",
+        "usage": {"by_model": {"m1": {"calls": 1}}},
+    }
+    agg_fwd = aggregate_outcomes([s_early, s_late], b_idx)
+    agg_rev = aggregate_outcomes([s_late, s_early], b_idx)
+    assert agg_fwd == agg_rev
+    assert agg_fwd["worktrees_finalized"] == 1
+    assert agg_fwd["total_unsettled_claims"] == 0
+
+    # 11. Explicit machine mismatch rejected in Stage 2 + packet-bound hash verification
+    with pytest.raises(ValueError, match="not present in the supplied cohort"):
+        build_stage2_bundle(
+            all_cohort,
+            [{"session_id": "m-a-post", "machine": "host-wrong"}],
+        )
+    # Tampering packet after Stage-1 triggers packet hash mismatch in Stage 2
+    tampered = json.loads(pkt_a_path.read_text(encoding="utf-8"))
+    tampered["transcript_markdown"] += "\nTampered post-stage1"
+    pkt_a_path.write_text(json.dumps(tampered), encoding="utf-8")
+    with pytest.raises(ValueError, match="packet hash mismatch"):
+        build_stage2_bundle(all_cohort, res_after_edit["results"], packets_dir=eval_dir)
+
+
 

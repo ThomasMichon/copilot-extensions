@@ -32,6 +32,8 @@ class OutcomeIndex:
 
     by_session_id: dict[str, dict[str, Any]]
     by_worktree_id: dict[str, dict[str, Any]]
+    by_repo_branch: dict[tuple[str, str], dict[str, Any]] | None = None
+    by_branch: dict[str, dict[str, Any]] | None = None
     source_label: str | None = None
     record_count: int = 0
 
@@ -117,9 +119,10 @@ def _normalize_record(raw: Any) -> dict[str, Any] | None:
         return None
     sid = str(raw.get("session_id") or "").strip() or None
     wt_id = str(raw.get("worktree_id") or "").strip() or None
-    if sid is None and wt_id is None:
-        return None
     branch = str(raw.get("branch") or "").strip() or None
+    repo = str(raw.get("repository") or raw.get("repo") or "").strip() or None
+    if sid is None and wt_id is None and branch is None:
+        return None
     era = str(raw.get("era") or "").strip() or None
 
     raw_prs = raw.get("pull_requests")
@@ -141,6 +144,7 @@ def _normalize_record(raw: Any) -> dict[str, Any] | None:
         "session_id": sid,
         "worktree_id": wt_id,
         "branch": branch,
+        "repository": repo,
         "outcome_status": status,
         "pull_requests": prs,
         "worktree": wt,
@@ -221,6 +225,8 @@ def load_session_outcomes(path: Path) -> OutcomeIndex:
 
     by_sid: dict[str, dict[str, Any]] = {}
     wt_candidates: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    repo_branch_candidates: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+    branch_candidates: dict[str, list[dict[str, Any]]] = defaultdict(list)
     count = 0
     for item in raw_records:
         rec = _normalize_record(item)
@@ -233,18 +239,33 @@ def load_session_outcomes(path: Path) -> OutcomeIndex:
         wt_id = rec.get("worktree_id")
         if isinstance(wt_id, str) and wt_id:
             wt_candidates[wt_id].append(rec)
+        branch = rec.get("branch")
+        if isinstance(branch, str) and branch and not sid and not wt_id:
+            repo = rec.get("repository")
+            if isinstance(repo, str) and repo:
+                repo_branch_candidates[(repo.lower(), branch)].append(rec)
+            else:
+                branch_candidates[branch].append(rec)
 
-    # Only index session-less records into worktree_id fallback so a
-    # session-specific record is never misattributed to a sibling session.
+    # Only index session-less records into worktree_id / branch fallbacks when unambiguous.
     by_wt: dict[str, dict[str, Any]] = {}
     for wt_id, items in wt_candidates.items():
         sessionless = [x for x in items if not x.get("session_id")]
         if len(sessionless) == 1:
             by_wt[wt_id] = sessionless[0]
 
+    by_repo_branch: dict[tuple[str, str], dict[str, Any]] = {
+        key: items[0] for key, items in repo_branch_candidates.items() if len(items) == 1
+    }
+    by_branch: dict[str, dict[str, Any]] = {
+        key: items[0] for key, items in branch_candidates.items() if len(items) == 1
+    }
+
     return OutcomeIndex(
         by_session_id=by_sid,
         by_worktree_id=by_wt,
+        by_repo_branch=by_repo_branch,
+        by_branch=by_branch,
         source_label=resolved.name,
         record_count=count,
     )
@@ -262,7 +283,43 @@ def resolve_session_outcome(
     wt_id = str(session_doc.get("worktree_id") or "").strip()
     if wt_id and wt_id in index.by_worktree_id:
         return index.by_worktree_id[wt_id]
+    branch = str(session_doc.get("branch") or "").strip()
+    if branch:
+        repo = str(session_doc.get("repository") or "").strip().lower()
+        if repo and index.by_repo_branch and (repo, branch) in index.by_repo_branch:
+            return index.by_repo_branch[(repo, branch)]
+        if index.by_branch and branch in index.by_branch:
+            return index.by_branch[branch]
     return _unlinked_record(session_doc)
+
+
+def _reconcile_worktree(prev: dict[str, Any], nxt: dict[str, Any]) -> dict[str, Any]:
+    """Deterministically reconcile two worktree snapshots independent of visit order.
+
+    Precedence: ``finalized`` > ``abandoned`` > active/open. On equal lifecycle
+    rank, keep ``min(unsettled_claims)`` when finalized and ``max`` otherwise.
+    """
+
+    def _rank(w: dict[str, Any]) -> int:
+        if w.get("finalized"):
+            return 2
+        if w.get("abandoned"):
+            return 1
+        return 0
+
+    r_prev, r_nxt = _rank(prev), _rank(nxt)
+    if r_nxt > r_prev:
+        return dict(nxt)
+    if r_prev > r_nxt:
+        return dict(prev)
+    c_prev = int(prev.get("unsettled_claims") or 0)
+    c_nxt = int(nxt.get("unsettled_claims") or 0)
+    merged_claims = min(c_prev, c_nxt) if r_prev == 2 else max(c_prev, c_nxt)
+    return {
+        "finalized": bool(prev.get("finalized") or nxt.get("finalized")),
+        "abandoned": bool(prev.get("abandoned") or nxt.get("abandoned")),
+        "unsettled_claims": merged_claims,
+    }
 
 
 def primary_model_for_session(session_doc: dict[str, Any]) -> str:
@@ -348,7 +405,9 @@ def aggregate_outcomes(
                 or f"session:{doc.get('session_id') or ''}"
             )
             if wt_key not in seen_wt_global:
-                seen_wt_global[wt_key] = wt
+                seen_wt_global[wt_key] = dict(wt)
+            else:
+                seen_wt_global[wt_key] = _reconcile_worktree(seen_wt_global[wt_key], wt)
 
         disp = out.get("dispatch_task")
         if isinstance(disp, dict):
@@ -400,7 +459,9 @@ def aggregate_outcomes(
                     or f"session:{d.get('session_id') or ''}"
                 )
                 if wt_key not in m_seen_wt:
-                    m_seen_wt[wt_key] = wt
+                    m_seen_wt[wt_key] = seen_wt_global.get(wt_key, dict(wt))
+                else:
+                    m_seen_wt[wt_key] = _reconcile_worktree(m_seen_wt[wt_key], wt)
         m_wt_cnt = len(m_seen_wt)
         m_wt_fin = sum(1 for w in m_seen_wt.values() if w.get("finalized"))
         m_wt_abn = sum(1 for w in m_seen_wt.values() if w.get("abandoned"))

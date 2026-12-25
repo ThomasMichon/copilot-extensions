@@ -600,7 +600,7 @@ def run_stage1_eval(
                 return validated, None
             except Exception as exc:
                 last_err = f"{type(exc).__name__}: {exc}"
-        return None, {"session_id": sid, "error": last_err}
+        return None, {"session_id": sid, "machine": mach, "error": last_err}
 
     new_results: list[dict[str, Any]] = []
     errors: list[dict[str, Any]] = []
@@ -616,8 +616,17 @@ def run_stage1_eval(
                 if err is not None:
                     errors.append(err)
 
-    all_results = sorted(cached_results + new_results, key=lambda r: r["session_id"])
-    errors.sort(key=lambda e: e["session_id"])
+    all_results = sorted(
+        cached_results + new_results,
+        key=lambda r: (
+            str(r.get("session_id") or ""),
+            str(r.get("machine") or ""),
+            str(r.get("packet_sha256") or ""),
+        ),
+    )
+    errors.sort(
+        key=lambda e: (str(e.get("session_id") or ""), str(e.get("machine") or ""))
+    )
 
     summary = {
         "schema": "agent-logger.stage1-run",
