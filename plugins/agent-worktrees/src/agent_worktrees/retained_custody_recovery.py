@@ -6,6 +6,7 @@ import argparse
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
+import json
 from pathlib import Path
 import re
 import stat
@@ -178,6 +179,45 @@ def _prove_parent(owner: ClaimRef, path: Path, child: _Subject, parent_ref: str)
     return parent, edge
 
 
+def _intent_path(child_path: Path, worktree_id: str) -> Path:
+    return child_path.with_name(f"{worktree_id}.custody-recovery.json")
+
+
+def _check_pending_intent(
+    child_path: Path, child: tracking.WorktreeRecord, *,
+    canonical_child: str, parent_ref: str, recipient_ref: str,
+) -> Path:
+    path = _intent_path(child_path, child.worktree_id)
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return path
+    if (
+        not stat.S_ISREG(info.st_mode)
+        or getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+        or path.resolve().parent != path.parent.resolve()
+    ):
+        raise CustodyRecoveryError("pending custody recovery intent is invalid or redirected")
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        raise CustodyRecoveryError("pending custody recovery intent cannot be read") from exc
+    if (
+        not isinstance(data, dict) or data.get("version") != 1
+        or data.get("child_ref") != canonical_child
+        or data.get("child_creation_nonce") != child.creation_nonce
+        or data.get("original_parent_ref") != parent_ref
+        or not isinstance(data.get("recipient_ref"), str) or not data["recipient_ref"]
+    ):
+        raise CustodyRecoveryError("pending custody recovery intent conflicts with current records")
+    if data["recipient_ref"] != recipient_ref:
+        raise CustodyRecoveryError(
+            f"an interrupted custody recovery for this child is pending for {data['recipient_ref']}; "
+            "resume that recipient instead of selecting another"
+        )
+    return path
+
+
 def _reject_ownership_cycle(
     recipient_record: tracking.WorktreeRecord, recipient_config: cfg.Config, child_path: Path,
 ) -> None:
@@ -193,6 +233,10 @@ def _reject_ownership_cycle(
             raise CustodyRecoveryError("recipient owner cannot be proven locally")
         owner_path = retained_checkout.resolve_owner(owner, current_config, child=current)
         if owner_path is None:
+            if current.receiving_allocation_present:
+                receiving_allocation.require_record(current, current_config, local_record=True)
+                if owner.machine != current.execution_machine:
+                    return
             raise CustodyRecoveryError("recipient owner cannot be proven locally")
         resolved = owner_path.resolve()
         if resolved == target:
@@ -268,6 +312,10 @@ def _prove_records(child_ref: str, recipient_ref: str) -> _Proof:
         raise CustodyRecoveryError("child has a retained receiving allocation")
     canonical_child = format_claim_ref(
         subject.record.execution_machine, subject.record.repo, subject.record.worktree_id,
+    )
+    _check_pending_intent(
+        child_path, subject.record,
+        canonical_child=canonical_child, parent_ref=parent_ref, recipient_ref=recipient_ref,
     )
     receiver, resumed_claim = _prove_recipient(
         recipient, recipient_path, subject, parent_ref=parent_ref, child_canonical=canonical_child,
@@ -363,6 +411,7 @@ def _require_ready(config: cfg.Config) -> None:
 
 def _transfer(proof: _Proof) -> ResourceClaim:
     child, recipient = proof.child.record, proof.recipient.record
+    intent_path = _intent_path(proof.child.path, child.worktree_id)
     child.owner_ref = proof.recipient_ref
     for relation in child.controllers:
         # Proof has already ruled out any other active controller.
@@ -373,7 +422,15 @@ def _transfer(proof: _Proof) -> ResourceClaim:
     if proof.resumed_claim is not None:
         # Complete an interrupted transfer whose recipient claim was already saved.
         tracking.save_record(child, proof.child.path)
+        intent_path.unlink(missing_ok=True)
         return proof.resumed_claim
+    tracking._atomic_write(intent_path, json.dumps({
+        "version": 1,
+        "child_ref": proof.child_ref,
+        "child_creation_nonce": child.creation_nonce,
+        "original_parent_ref": proof.parent_ref,
+        "recipient_ref": proof.recipient_ref,
+    }, sort_keys=True))
     claim = tracking_claims.add_resource_claim(recipient, ResourceClaim(
         kind="worktree",
         ref=proof.child_ref,
@@ -382,13 +439,19 @@ def _transfer(proof: _Proof) -> ResourceClaim:
         note=_recovery_claim_note(proof.parent_ref),
     ), save=False)
     # Publish the obligation before redirecting the child; roll back recipient if child save fails.
-    tracking.save_record(recipient, proof.recipient.path)
+    try:
+        tracking.save_record(recipient, proof.recipient.path)
+    except Exception:
+        intent_path.unlink(missing_ok=True)
+        raise
     try:
         tracking.save_record(child, proof.child.path)
     except Exception:
         tracking._atomic_write(proof.recipient.path, proof.recipient.observed.decode("utf-8"))
         record_cache.clear()
+        intent_path.unlink(missing_ok=True)
         raise
+    intent_path.unlink(missing_ok=True)
     return claim
 
 

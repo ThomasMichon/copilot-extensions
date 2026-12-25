@@ -593,3 +593,68 @@ def test_refuses_recipient_owned_by_retained_child(
     _assert_refused(ledgers, "cannot be owned by the retained child")
 
 
+def test_interrupted_transfer_refuses_second_recipient_until_first_resumes(
+    ledgers: _Ledgers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    alt_checkout = tmp_path / _PROJECT / "checkouts" / "alt-owner"
+    _git("worktree", "add", "-b", "worktree/alt-owner", str(alt_checkout), cwd=ledgers.anchor)
+    alt_path = ledgers.child.parent / "alt-owner.yaml"
+    alt_ref = f"{_HOST}/{_PROJECT}/alt-owner"
+    _write(alt_path, {
+        "worktree_id": "alt-owner", "branch": "worktree/alt-owner",
+        "worktree_path": str(alt_checkout), "repo": _PROJECT,
+        "machine": _HOST, "platform": cfg.detect_platform(),
+        "machine_identity_version": 1, "environment": cfg.detect_platform(),
+        "execution_machine": _HOST, "creation_nonce": "example-alt-owner",
+        "created_at": _STAMP, "status": "active", "sessions": [], "resources": [],
+    })
+    # Simulate a hard process crash after saving recipient A and its pending intent,
+    # before saving child (bypassing the in-process rollback handler).
+    original_save = tracking.save_record
+
+    class _SimulatedCrash(BaseException):
+        pass
+
+    def crash_on_child(record: tracking.WorktreeRecord, path: Path | None = None, **kwargs: Any) -> None:
+        if path is not None and path.resolve() == ledgers.child.resolve():
+            raise _SimulatedCrash("hard process exit")
+        original_save(record, path, **kwargs)
+
+    monkeypatch.setattr(tracking, "save_record", crash_on_child)
+    with pytest.raises(_SimulatedCrash):
+        recovery.apply(_CHILD, recipient_ref=ledgers.recipient_ref)
+    monkeypatch.setattr(tracking, "save_record", original_save)
+
+    intent = ledgers.child.with_name("retained-child.custody-recovery.json")
+    assert intent.is_file()
+    alt_before = alt_path.read_bytes()
+    for op in (recovery.preview, recovery.apply):
+        with pytest.raises(recovery.CustodyRecoveryError, match="interrupted custody recovery"):
+            op(_CHILD, recipient_ref=alt_ref)
+    assert alt_path.read_bytes() == alt_before
+    assert tracking.load_record(alt_path).resources == []
+
+    # Resuming the original recipient completes the transfer and clears the intent file.
+    resumed = recovery.apply(_CHILD, recipient_ref=ledgers.recipient_ref)
+    assert resumed["applied"] and not intent.exists()
+    assert len(tracking.load_record(ledgers.recipient).resources) == 1
+    assert tracking.load_record(ledgers.child).owner_ref == ledgers.recipient_ref
+    assert tracking.load_record(alt_path).resources == []
+
+
+def test_admits_receipt_backed_recipient_with_remote_creator(
+    ledgers: _Ledgers, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _edit(
+        ledgers.recipient,
+        owner_ref="remote-host/remote-proj/remote-parent",
+        receiving_allocation={"version": 1, "phase": "linked"},
+    )
+    monkeypatch.setattr(receiving_allocation, "require_record", lambda *_a, **_kw: None)
+    preview = recovery.preview(_CHILD, recipient_ref=ledgers.recipient_ref)
+    assert preview["eligible"]
+    result = recovery.apply(_CHILD, recipient_ref=ledgers.recipient_ref)
+    assert result["applied"] and tracking.load_record(ledgers.child).owner_ref == ledgers.recipient_ref
+
+
+
