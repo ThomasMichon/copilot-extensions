@@ -250,4 +250,23 @@ def test_create_pr_uses_actual_destination_repo_shadow_only_policy(
     assert SHADOW_ONLY_ERROR_CODE not in res5.get("error", "")
     assert "Worktree path not found" in res5["error"]
 
+    # 6) Two live PRs (older shadow-only on feat/older-shadow, newer live active on feat/newer-live):
+    #    explicit --branch feat/older-shadow must resolve and refuse the branch-matched shadow destination.
+    older_shadow_pr = tracking.PRRecord(
+        number=3, repo="octo/shadow-auto-off", state="open", provider="github", branch="feat/older-shadow",
+    )
+    newer_live_pr = tracking.PRRecord(
+        number=4, repo="octo/live-dest", state="open", provider="github", branch="feat/newer-live",
+    )
+
+    class _FakeTwoPrRec:
+        prs = [older_shadow_pr, newer_live_pr]
+
+        def active_pr(self) -> tracking.PRRecord:
+            return newer_live_pr
+
+    monkeypatch.setattr(pr_ops, "_load_record_or_none", lambda _wid: _FakeTwoPrRec())
+    res6 = pr_ops.create_pr("wt-hist", live_caller_cfg, title="ReuseOlder", branch="feat/older-shadow", open_pr=True)
+    assert SHADOW_ONLY_ERROR_CODE in res6["error"]
+
 

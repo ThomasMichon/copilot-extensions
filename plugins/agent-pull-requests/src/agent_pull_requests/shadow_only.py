@@ -280,9 +280,9 @@ _PR_NON_TERMINAL_STATES = frozenset({"creating", "open", "active", ""})
 
 
 def _read_local_active_pr_info(
-    args: Any, *, checkout_resolved: Any = None,
+    args: Any, *, checkout_resolved: Any = None, branch: str = "",
 ) -> tuple[str, str, bool] | None:
-    """Read tracked active PR ``(repo, branch, is_terminal)`` from local worktree YAML (zero subprocesses)."""
+    """Read tracked PR ``(repo, branch, is_terminal)`` from local worktree YAML (zero subprocesses)."""
     from pathlib import Path
     import yaml
     from . import repo_config, worktree_author
@@ -336,9 +336,19 @@ def _read_local_active_pr_info(
         (i, p) for i, p in valid
         if str(p.get("state") or "").strip().lower() in _PR_NON_TERMINAL_STATES
     ]
+    record_repo = str(data.get("repo") or "").strip()
+    if branch:
+        matched = next(
+            (p for _, p in non_terminal if str(p.get("branch") or "").strip() == branch),
+            None,
+        )
+        if matched is None:
+            return None
+        matched_repo = str(matched.get("repo") or "").strip() or record_repo
+        return matched_repo, branch, False
     pool = non_terminal or valid
     _, active = max(pool, key=lambda item: (str(item[1].get("opened_at") or ""), item[0]))
-    active_repo = str(active.get("repo") or "").strip()
+    active_repo = str(active.get("repo") or "").strip() or record_repo
     active_branch = str(active.get("branch") or "").strip()
     is_terminal = str(active.get("state") or "").strip().lower() not in _PR_NON_TERMINAL_STATES
     return active_repo, active_branch, is_terminal
@@ -468,12 +478,15 @@ def preflight_native_mutation(
                     try:
                         info = worktree_author.resolve_active_pr_info(
                             args, launch, worktree_author._peer_run_kwargs(args),
+                            branch=explicit_branch,
                         )
                     except Exception:
                         info = None
                 else:
                     info = _read_local_active_pr_info(
-                        args, checkout_resolved=_get_checkout_resolved(),
+                        args,
+                        checkout_resolved=_get_checkout_resolved(),
+                        branch=explicit_branch,
                     )
                 if info is not None:
                     active_repo, active_branch, is_terminal = info
@@ -483,7 +496,7 @@ def preflight_native_mutation(
                         and (not explicit_branch or explicit_branch == active_branch)
                     ):
                         eff_repo = active_repo
-        else:
+        elif not (cmd == "merge" and getattr(args, "all", False)):
             if has_cfg_shadow and launch:
                 try:
                     active_repo, _ = worktree_author.resolve_active_pr(

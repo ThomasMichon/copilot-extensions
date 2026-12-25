@@ -127,12 +127,16 @@ def resolve_active_pr_info(
     args: argparse.Namespace,
     prefix: list[str],
     run_kwargs: dict[str, Any],
+    *,
+    branch: str = "",
 ) -> tuple[str, str, bool] | None:
-    """Read the current worktree's active tracked PR ``(repo, branch, is_terminal)`` without live I/O."""
+    """Read the current worktree's tracked PR ``(repo, branch, is_terminal)`` without live I/O."""
     argv: list[str] = [*prefix, "pr-status"]
     worktree_id = getattr(args, "worktree_id", None)
     if worktree_id:
         argv.append(str(worktree_id))
+    if branch:
+        argv.append("--all")
     argv.extend(["--no-live", "--json"])
     proc = run_command(argv, timeout=30.0, **run_kwargs)
     if proc.returncode != 0:
@@ -143,11 +147,25 @@ def resolve_active_pr_info(
         return None
     if not isinstance(payload, dict) or not payload.get("has_pr"):
         return None
+    non_terminal = {"creating", "open", "active", ""}
+    if branch and isinstance(payload.get("prs"), list):
+        matched = next(
+            (
+                p for p in payload["prs"]
+                if isinstance(p, dict)
+                and str(p.get("branch") or "").strip() == branch
+                and str(p.get("state") or "").strip().lower() in non_terminal
+            ),
+            None,
+        )
+        if matched is None:
+            return None
+        return str(matched.get("repo") or "").strip(), branch, False
     repo = str(payload.get("repo") or "").strip()
-    branch = str(payload.get("branch") or "").strip()
+    pr_branch = str(payload.get("branch") or "").strip()
     state = str(payload.get("state") or "").strip().lower()
-    is_terminal = state not in {"creating", "open", "active", ""}
-    return repo, branch, is_terminal
+    is_terminal = state not in non_terminal
+    return repo, pr_branch, is_terminal
 
 
 def resolve_active_pr(

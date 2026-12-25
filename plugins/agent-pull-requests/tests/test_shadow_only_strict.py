@@ -587,5 +587,51 @@ def test_worktree_writes_without_repo_or_config_use_local_tracking_yaml_zero_sub
     )
     preflight_native_mutation(ns_abandon_creation)
 
+    # 6) Legacy single-pr record with no per-PR repo inherits record-level repo;
+    #    two live PRs match explicit --branch; unqualified merge --all uses project policy.
+    monkeypatch.delenv(SHADOW_ONLY_ENV, raising=False)
+    monkeypatch.setattr(repo_config, "resolve_repo_config", lambda repo, **_k: configs[repo])
+    configs[""] = ResolvedRepoConfig(repo="octo/checkout-live", protocol="github", perspective="author", auto_open=True, shadow_only=False, project="myproj", source="inrepo")
+    rec_file.write_text(
+        "repo: octo/foreign-shadow\npr:\n  branch: pr/legacy-top\n  state: open\n  number: 15\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ShadowOnlyMutationBlockedError):
+        preflight_native_mutation(ns_rev, launch=["/fake/agent-worktrees"])
+
+    rec_file.write_text(
+        "prs:\n"
+        "  - repo: octo/foreign-shadow\n    branch: pr/older-shadow\n    state: open\n    number: 16\n"
+        "  - repo: octo/foreign-live\n    branch: pr/newer-live\n    state: open\n    number: 17\n",
+        encoding="utf-8",
+    )
+    ns_create_older = argparse.Namespace(
+        command="create", repo=None, config=None, dry_run=False, no_open=False,
+        new=False, branch="pr/older-shadow", claimant_dir=str(wt_dir), worktree_id=None, project=None,
+    )
+    with pytest.raises(ShadowOnlyMutationBlockedError):
+        preflight_native_mutation(ns_create_older, launch=["/fake/agent-worktrees"], worktree_create=True)
+
+    # Unqualified merge --all uses project policy, not active PR's foreign repo:
+    # - live project + active foreign shadow PR -> allowed
+    rec_file.write_text(
+        "prs:\n  - repo: octo/foreign-shadow\n    branch: pr/a\n    state: open\n    number: 18\n",
+        encoding="utf-8",
+    )
+    ns_merge_all = argparse.Namespace(
+        command="merge", repo=None, all=True, config=None, dry_run=False,
+        claimant_dir=str(wt_dir), worktree_id=None, project=None,
+    )
+    preflight_native_mutation(ns_merge_all, launch=["/fake/agent-worktrees"])
+
+    # - shadow project + active foreign live PR -> blocked
+    configs[""] = ResolvedRepoConfig(repo="octo/checkout-shadow", protocol="github", perspective="author", shadow_only=True, project="myproj", source="inrepo")
+    rec_file.write_text(
+        "prs:\n  - repo: octo/foreign-live\n    branch: pr/b\n    state: open\n    number: 19\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ShadowOnlyMutationBlockedError):
+        preflight_native_mutation(ns_merge_all, launch=["/fake/agent-worktrees"])
+
 
 

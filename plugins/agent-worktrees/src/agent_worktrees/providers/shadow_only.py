@@ -357,14 +357,32 @@ def pr_create_shadow_preflight(
             from .. import pr_ops, tracking
 
             rec = pr_ops._load_record_or_none(worktree_id)
-            active = rec.active_pr() if rec is not None else None
-            if (
-                active is not None
-                and not tracking._pr_is_terminal(active)
-                and active.repo
-                and (not branch or branch == active.branch)
-            ):
-                dest_repo = active.repo.strip()
+            if rec is not None:
+                prs = getattr(rec, "prs", None)
+                if branch:
+                    if isinstance(prs, list):
+                        matched = next(
+                            (
+                                p for p in prs
+                                if p.branch == branch and not tracking._pr_is_terminal(p)
+                            ),
+                            None,
+                        )
+                    else:
+                        active = rec.active_pr()
+                        matched = (
+                            active
+                            if active is not None
+                            and not tracking._pr_is_terminal(active)
+                            and active.branch == branch
+                            else None
+                        )
+                    if matched is not None and matched.repo:
+                        dest_repo = matched.repo.strip()
+                else:
+                    active = rec.active_pr()
+                    if active is not None and not tracking._pr_is_terminal(active) and active.repo:
+                        dest_repo = active.repo.strip()
         except Exception:
             dest_repo = ""
     try:
