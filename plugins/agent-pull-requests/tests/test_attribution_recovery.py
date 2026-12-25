@@ -51,7 +51,7 @@ jobs:
           set -euo pipefail
           WORK="$(mktemp -d)"
           git clone --filter=tree:0 --no-checkout --single-branch --no-tags --branch main \\
-            "https://${{GIT_HOST}}/${{REPO}}.git" "$WORK"
+            "https://x-access-token:${{GH_TOKEN}}@${{GIT_HOST}}/${{REPO}}.git" "$WORK"
           cd "$WORK"
           git fetch --filter=tree:0 --no-tags origin "$BASE_SHA" "$HEAD_SHA"
           git checkout --detach "$HEAD_SHA"
@@ -355,6 +355,9 @@ def test_write_does_not_retry_or_echo_provider_content(
     ("symlink_checker", "regular file"), ("unknown_file_type", "regular file"),
     ("skipped_gate", "unique isolated Python failure gate"),
     ("unauthenticated_status", "unique isolated Python failure gate"),
+    ("anonymous_checkout", "unique isolated Python failure gate"),
+    ("bare_checker_newline", "unique isolated Python failure gate"),
+    ("bare_status_newline", "unique isolated Python failure gate"),
     ("excluding_branch_filter", "must explicitly validate pull request description edits"),
     ("ignored_checkout_failure", "unique isolated Python failure gate"),
     ("shell_override", "supported Bash checkout step"),
@@ -446,6 +449,12 @@ def test_refusals_do_not_write(
         forge.workflow_bytes = _WORKFLOW_CONTENT.replace('          if ! "$PYTHON"', '          exit 0\n          if ! "$PYTHON"')
     elif reason == "unauthenticated_status":
         forge.workflow_bytes = _WORKFLOW_CONTENT.replace('-H "Authorization: token ${GH_TOKEN}"', '-H "Accept: text/plain"')
+    elif reason == "anonymous_checkout":
+        forge.workflow_bytes = _WORKFLOW_CONTENT.replace("x-access-token:${GH_TOKEN}@", "")
+    elif reason == "bare_checker_newline":
+        forge.workflow_bytes = _WORKFLOW_CONTENT.replace("-I check.py", "-I\n          check.py")
+    elif reason == "bare_status_newline":
+        forge.workflow_bytes = _WORKFLOW_CONTENT.replace("' \"$state\"", "'\n              \"$state\"")
     elif reason == "excluding_branch_filter":
         forge.workflow_bytes = _WORKFLOW_CONTENT.replace("types:", "branches: [main, '!main']\n    types:")
     elif reason == "ignored_checkout_failure":

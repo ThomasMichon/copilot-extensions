@@ -135,7 +135,7 @@ def check_isolated(
                 remove_owned()
             except CheckerCleanupPending:
                 raise
-            except (OSError, RuntimeError, subprocess.SubprocessError, ValueError):
+            except (KeyboardInterrupt, OSError, RuntimeError, subprocess.SubprocessError, ValueError):
                 raise CheckerCleanupPending("Checker container cleanup is unconfirmed; no PR write attempted") from None
 
         try:

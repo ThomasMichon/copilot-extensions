@@ -16,8 +16,8 @@ from .repo_config import ResolvedRepoConfig
 
 _FILE_LIMIT = 65_536
 _GATE = re.compile(
-    r'^if\s+!\s+(python3?|"\$PYTHON")\s+-I\s+([A-Za-z0-9_./-]+)\s*;\s*then\n'
-    r'[ \t]+([A-Za-z_][A-Za-z0-9_]*)\s+"failure"\s+"[^"\n]+"\n[ \t]+exit 1\nfi$',
+    r'^if[ \t]+![ \t]+(python3?|"\$PYTHON")[ \t]+-I[ \t]+([A-Za-z0-9_./-]+)[ \t]*;[ \t]*then\n'
+    r'[ \t]+([A-Za-z_][A-Za-z0-9_]*)[ \t]+"failure"[ \t]+"[^"\n]+"\n[ \t]+exit 1\nfi$',
     re.MULTILINE,
 )
 _STATUS_ENDPOINT = '"https://${GIT_HOST}/api/v1/repos/${REPO}/statuses/${HEAD_SHA}"'
@@ -37,7 +37,7 @@ _SETUP = re.compile(
     r'''WORK="\$\(mktemp -d\)"(?:; trap 'rm -rf "\$WORK"' EXIT)?\n'''
     r"(?:git config --global --add safe.directory '\*'\n)?"
     r"git clone --filter=tree:0 --no-checkout --single-branch --no-tags --branch [a-zA-Z0-9._/-]+ [ \t]*\\\n"
-    r'''[ \t]+"https://(?:x-access-token:\$\{GH_TOKEN\}@)?\$\{GIT_HOST\}/\$\{REPO\}\.git" "\$WORK"\n'''
+    r'''[ \t]+"https://x-access-token:\$\{GH_TOKEN\}@\$\{GIT_HOST\}/\$\{REPO\}\.git" "\$WORK"\n'''
     + re.escape(_CHECKOUT)
     + r'''(?:test "\$\(git rev-parse --is-shallow-repository\)" = false\n)?'''
     r'''(?:git merge-base "\$BASE_SHA" "\$HEAD_SHA" >/dev/null\n)?'''
@@ -122,7 +122,7 @@ def _checker_for_status(run: str, context: str) -> str | None:
         r'''[ \t]+curl -fsS -X POST[ \t]*\\\n[ \t]+''' + re.escape(_STATUS_ENDPOINT)
         + r'''[ \t]*\\\n(?:[ \t]+-H "[A-Za-z0-9 ${}:_/-]+"[ \t]*\\\n)*'''
         r'''[ \t]+-d "\$\(printf '\{"state":"%s","context":"''' + re.escape(context)
-        + r'''","description":"%s"(?:,"target_url":"%s")?}'(?:[ \t]*\\\n)?\s+'''
+        + r'''","description":"%s"(?:,"target_url":"%s")?}'(?:[ \t]+|[ \t]*\\\n[ \t]*)'''
         r'''"\$state" "\$(?P=desc)"(?: "\$RUN_URL")?\)"(?:[ \t]*\\\n[ \t]+>/dev/null)?\n''',
         status_body,
     ):

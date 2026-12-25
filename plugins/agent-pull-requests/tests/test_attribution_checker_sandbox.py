@@ -32,7 +32,7 @@ def fake_pinned_checkout(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.parametrize(
-    "behavior", ["pass", "volumes", "timeout", "lost_create", "failed_start", "wrong_owner", "interrupted"],
+    "behavior", ["pass", "volumes", "timeout", "lost_create", "failed_start", "wrong_owner", "interrupted", "interrupt_rm"],
 )
 def test_checker_never_mounts_host_state_or_uses_network(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, behavior: str,
@@ -54,13 +54,15 @@ def test_checker_never_mounts_host_state_or_uses_network(
             owner = created[created.index("--label") + 1].split("=")[1]
             return subprocess.CompletedProcess(argv, 0, f"{_CONTAINER} {owner if behavior != 'wrong_owner' else 'f' * 32}", "")
         if argv[3] == "rm":
+            if behavior == "interrupt_rm":
+                raise KeyboardInterrupt
             return subprocess.CompletedProcess(argv, 0, "", "")
         stream = kwargs["stdin_stream"]
         packet.update(json.loads(stream.readline()))
         assert stream.read() == b"synthetic-checkout"
         if behavior == "timeout":
             raise subprocess.TimeoutExpired(argv, 30)
-        if behavior == "failed_start":
+        if behavior in ("failed_start", "interrupt_rm"):
             return subprocess.CompletedProcess(argv, 125, "", "")
         if behavior == "interrupted":
             raise KeyboardInterrupt
@@ -82,13 +84,13 @@ def test_checker_never_mounts_host_state_or_uses_network(
         detail = {
             "volumes": "declared volumes", "timeout": "did not finish",
             "lost_create": "creation was not confirmed", "failed_start": "rejected",
-            "wrong_owner": "cleanup is unconfirmed",
+            "wrong_owner": "cleanup is unconfirmed", "interrupt_rm": "cleanup is unconfirmed",
         }[behavior]
         with pytest.raises(RecoveryRefusal, match=detail):
             sandbox.check_isolated(_IMAGE, b"pass", {"action": "edited"}, source_root=tmp_path,
                                    head=_HEAD, base=_BASE, host="forge.test", checker_path=Path("checks/checker.py"),
                                    state_root=tmp_path)
-    assert (tmp_path / "attribution-checker-inflight").exists() is (behavior == "wrong_owner")
+    assert (tmp_path / "attribution-checker-inflight").exists() is (behavior in ("wrong_owner", "interrupt_rm"))
     if behavior == "volumes":
         assert len(calls) == 1
         return
@@ -107,7 +109,7 @@ def test_checker_never_mounts_host_state_or_uses_network(
     assert start[3:] == ["start", "--attach", "--interactive", _CONTAINER]
     assert "FIXTURE_SECRET" not in options["env"]
     assert packet["head"] == _HEAD and packet["checker"] == "checks/checker.py"
-    if behavior in ("timeout", "failed_start", "interrupted"):
+    if behavior in ("timeout", "failed_start", "interrupted", "interrupt_rm"):
         assert calls[3][0][3:5] == ["container", "inspect"]
         assert calls[3][0][-1] == _CONTAINER
         assert calls[4][0][3:] == ["rm", "--force", _CONTAINER]
