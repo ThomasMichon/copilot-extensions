@@ -276,8 +276,8 @@ def fetch_snapshot(
             read_admission and result.returncode == 3 and not result.stderr
             and len(result.stdout) <= 2048
         ):
-            from .read_allowance import NativeAdmissionDeferred, decode_decision
-            refusal = decode_decision(json.loads(result.stdout))
+            from .read_allowance import NativeAdmissionDeferred, parse_decision_reply
+            refusal = parse_decision_reply(result.stdout)
             if refusal is not None:
                 raise NativeAdmissionDeferred(refusal)
         if result.returncode or len(result.stdout.encode("utf-8")) > _MAX_SNAPSHOT_BYTES:

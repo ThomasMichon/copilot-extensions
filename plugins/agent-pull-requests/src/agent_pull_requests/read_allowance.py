@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Literal
 from .filtered_state import Document
 from .native_command import run_observation_command
 from .repository_contract import RepositoryIdentity
+from .watch_replay_types import json_object
 from .watch_storage import _atomic_write_json
 
 if TYPE_CHECKING:
@@ -73,6 +74,10 @@ def decode_decision(raw: object) -> Deferral | None:
     ):
         raise ValueError("invalid read admission decision")
     return Deferral(reason, None if at is None else float(at))
+
+
+def parse_decision_reply(stdout: str) -> Deferral | None:
+    return decode_decision(json_object(stdout.encode("utf-8")))
 
 
 def matching_config(bindings: Iterable[NativeObservationBinding]) -> ReadAllowanceConfig | None:
@@ -229,7 +234,7 @@ class ReadAllowance:
             )
             if result.returncode:
                 raise ValueError("admission preview failed")
-            denial = decode_decision(json.loads(result.stdout))
+            denial = parse_decision_reply(result.stdout)
         except (OSError, ValueError, RecursionError, subprocess.SubprocessError):
             denial = Deferral("accounting_unavailable")
         if denial is not None:
@@ -325,8 +330,11 @@ class ReadAllowance:
         try:
             if not stat.S_ISREG(self.path.lstat().st_mode):
                 raise RebuildCursorUnavailable("rebuild cursor requires a regular storage path")
-            with self.path.open(encoding="utf-8") as stream:
-                cursor = json.loads(stream.read(4096))
+            with self.path.open("rb") as stream:
+                encoded = stream.read(4097)
+            if len(encoded) > 4096:
+                raise RebuildCursorUnavailable("rebuild cursor exceeds its byte budget")
+            cursor = json_object(encoded)
         except FileNotFoundError:
             return None
         except RebuildCursorUnavailable:

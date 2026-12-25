@@ -21,6 +21,7 @@ from agent_pull_requests import (
     read_allowance,
     repository_native,
     watch_observer,
+    watch_provider,
 )
 from agent_pull_requests.repository_contract import RepositoryIdentity
 from agent_pull_requests.repository_passive import PassiveRepositoryView
@@ -266,6 +267,35 @@ def test_slow_preview_cannot_spend_the_cycle_deadline(
     monkeypatch.setattr(read_allowance, "run_observation_command", preview)
     bound, denial = owner.authorize(selected, "inventory", checkpoint=lambda: None, expires_at=102)
     assert bound is None and denial == read_allowance.Deferral("accounting_unavailable")
+
+
+def test_ambiguous_decision_cannot_allow_preview_or_install_scalar_refusal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    selected = replace(binding(tmp_path), read_allowance=read_allowance.ReadAllowanceConfig(1))
+    owner = read_allowance.ReadAllowance(tmp_path, (selected,), clock=lambda: 100.0)
+    protocol = json.dumps(read_allowance.PROTOCOL)
+    allow = (
+        f'{{"protocol": {protocol}, "allowed": false, "allowed": true, '
+        '"reason": "", "retry_at": null}'
+    )
+    refuse = (
+        f'{{"protocol": {protocol}, "allowed": true, "allowed": false, '
+        '"reason": "allowance_burst", "retry_at": 200}'
+    )
+
+    def preview(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(argv, 0, allow, "")
+
+    monkeypatch.setattr(read_allowance, "run_observation_command", preview)
+    bound, denial = owner.authorize(selected, "inventory", checkpoint=lambda: None)
+    assert bound is None and denial == read_allowance.Deferral("accounting_unavailable")
+    with pytest.raises(ValueError, match="duplicate JSON member") as error:
+        watch_provider.fetch_snapshot(
+            selected.repo, 1, sys.executable, read_admission=True,
+            runner=lambda argv: subprocess.CompletedProcess(argv, 3, refuse, ""),
+        )
+    assert not isinstance(error.value, read_allowance.NativeAdmissionDeferred)
 
 
 @pytest.mark.parametrize(("recovery", "waiters"), [(0, 2), (3, 1), (4, 0)])
