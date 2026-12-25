@@ -622,8 +622,6 @@ def prepare_applications(
     uv: Path | None = None,
 ) -> dict[str, Path]:
     """Run the packaged canonical portfolio provider under existing process custody."""
-    from .engine_environment import _engine_environment
-
     if (
         isinstance(deadline, bool) or not isinstance(deadline, (int, float))
         or not math.isfinite(deadline) or deadline <= time.monotonic()
@@ -661,6 +659,19 @@ def prepare_applications(
         command.extend(["--project", name])
     if extras is not None:
         command.extend(["--application-extras", json.dumps(extras, sort_keys=True)])
+    return _run_application_preparer(
+        installer, provider, command, names, output, deadline=deadline, environment=environment,
+    )
+
+
+def _run_application_preparer(
+    installer: Any, provider: Path, command: list[str], names: tuple[str, ...], output: Path, *,
+    deadline: float, environment: dict[str, str] | None,
+) -> dict[str, Path]:
+    """Run a portfolio provider in a fresh private output and validate its sibling snapshots."""
+    from .engine_environment import _engine_environment
+
+    native: Callable[[Path], str] = installer.engine._native_retained_path
     _require_fresh_output(output, native=native)
     _ensure_private_parent(output.parent, native=native)
     child_env = _engine_environment(environment)
@@ -706,6 +717,121 @@ def prepare_applications(
         if len(preparation_roots) != 1:
             raise ValueError("Application preparer returned snapshots from different preparations")
         return snapshots
+    except BaseException:
+        _discard_failed_output(output, native=native)
+        raise
+
+
+_FULL_COMMIT = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+
+
+def prepare_adopter_applications(
+    tool: Path, checkout: Path, commit: str, ref: str, projects: tuple[str, ...], output: Path, *,
+    deadline: float, environment: dict[str, str] | None = None, uv: Path | None = None,
+) -> dict[str, Path]:
+    """Prepare an adopter repository's projects at an exact commit of its fetched default branch.
+
+    Separate from suite promotion: no Main seed or branch convention; the producer
+    admits ``commit`` only when it is merged into ``ref``.
+    """
+    if (
+        isinstance(deadline, bool) or not isinstance(deadline, (int, float))
+        or not math.isfinite(deadline) or deadline <= time.monotonic()
+    ):
+        raise ValueError("Adopter application preparation requires a live finite deadline")
+    if (
+        not projects or len(projects) > 64 or len(set(projects)) != len(projects)
+        or any(re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", name) is None for name in projects)
+        or not output.is_absolute() or not checkout.is_absolute()
+        or _FULL_COMMIT.fullmatch(commit) is None
+        or re.fullmatch(r"refs/remotes/[A-Za-z0-9._/-]+", ref) is None or ".." in ref
+    ):
+        raise ValueError(
+            "Adopter application preparation requires bounded projects, an absolute checkout and output, "
+            "a full commit and a fetched default-branch ref"
+        )
+    provider = tool.parent / "local_install_source.py"
+    if not provider.is_file():
+        raise ValueError("Manager adopter-application preparation assets are unavailable; update Manager")
+    installer = _runtime_installer()
+    selected_uv = str(uv) if uv is not None else shutil.which("uv")
+    if selected_uv is None:
+        raise ValueError("uv is required for adopter-application preparation")
+    selected_uv = installer.engine._select_uv_executable(selected_uv)
+    native: Callable[[Path], str] = installer.engine._native_retained_path
+    command = [
+        native(Path(sys.executable)), "-I", "-B", "-X", "utf8", native(provider),
+        "--prepare-applications", "--source-checkout", str(checkout), "--source-commit", commit,
+        "--adopter-ref", ref, "--uv", selected_uv, "--deadline", str(deadline),
+        "--output", native(output),
+    ]
+    for name in projects:
+        command.extend(["--project", name])
+    return _run_application_preparer(
+        installer, provider, command, projects, output, deadline=deadline, environment=environment,
+    )
+
+
+def export_prepared_footprint(
+    tool: Path, snapshots: Mapping[str, Path], dependencies: Mapping[str, tuple[str, ...]], output: Path, *,
+    deadline: float, environment: dict[str, str] | None = None, projects: Mapping[str, str] | None = None,
+) -> Path:
+    """Export already-prepared snapshots, in the given order, with the packaged exporter.
+
+    ``projects`` maps a snapshot key to its project key when they differ.
+    """
+    from .engine_environment import _engine_environment
+
+    remaining = deadline - time.monotonic()
+    if not math.isfinite(remaining) or not 0 < remaining <= 7200:
+        raise ValueError("Application footprint export requires a live finite deadline")
+    if (
+        not snapshots or not output.is_absolute()
+        or any(not path.is_absolute() for path in snapshots.values())
+        or any(edge not in snapshots for edges in dependencies.values() for edge in edges)
+        or any(key not in snapshots for key in projects or {})
+    ):
+        raise ValueError("Application footprint export requires absolute snapshots and closed edges")
+    provider = tool.parent / "application_footprint.py"
+    if not provider.is_file():
+        raise ValueError("Manager application footprint export assets are unavailable; update Manager")
+    engine = _runtime_installer().engine
+    native: Callable[[Path], str] = engine._native_retained_path
+    command = [
+        native(Path(sys.executable)), "-I", "-B", "-X", "utf8", native(provider),
+        "--export-snapshots", json.dumps({name: native(path) for name, path in snapshots.items()}),
+        "--dependencies", json.dumps({name: list(edges) for name, edges in dependencies.items()}, sort_keys=True),
+        *(["--projects", json.dumps(dict(projects), sort_keys=True)] if projects else []),
+        "--output", native(output), "--timeout", str(remaining),
+    ]
+    _require_fresh_output(output, native=native)
+    _ensure_private_parent(output.parent, native=native)
+    child_env = _engine_environment(environment)
+    try:
+        try:
+            result = engine.run_owned(
+                command, cwd=_windows_safe_cwd(provider), env=child_env,
+                timeout=remaining, deadline=deadline, procutil=agent_procutil, construction_fd=None,
+            )
+        except subprocess.CalledProcessError as error:
+            raise ValueError(
+                _format_preparer_failure("Application footprint export", error, environment=child_env)
+            ) from error
+        except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+            raise ValueError(f"Application footprint export failed: {error}") from error
+        if (
+            not isinstance(result.stdout, str) or len(result.stdout.encode("utf-8")) > 65536
+            or time.monotonic() >= deadline
+        ):
+            raise ValueError("Application footprint export returned an over-budget receipt")
+        record = json.loads(result.stdout)
+        if (
+            not isinstance(record, dict) or set(record) != {"footprint"}
+            or not isinstance(record["footprint"], str)
+            or Path(native(Path(record["footprint"]))) != Path(native(output))
+        ):
+            raise ValueError("Application footprint exporter returned a different output")
+        return output
     except BaseException:
         _discard_failed_output(output, native=native)
         raise

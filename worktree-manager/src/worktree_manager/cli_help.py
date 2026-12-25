@@ -32,6 +32,8 @@ def print_help() -> None:
     print("  automatic-updates capabilities|ownership|enable|enroll|disable|external|ensure|run [--json]")
     print("                         Windows enrollment requires --apply; startup uses existing consent")
     print("  footprint migrate --plan|--apply|--rollback  move state between install footprints (JSON)")
+    print("  supplementary plan|install|status|which  adopter-registered applications (--harness PATH)")
+    print("                         install [ID...] [--dry-run|-n] [--stage]; exit 3 = blocked plan")
     print("  plugins                list the plugins the installer knows about")
     print("  plugins <name>         show one plugin's prereqs / config / steps")
     print("  plugins --prereqs      the de-duplicated union of all prerequisites")

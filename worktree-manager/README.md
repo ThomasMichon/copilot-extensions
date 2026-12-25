@@ -145,6 +145,30 @@ enable flag to keep in sync. A valid config with no match reports `false`;
 a missing or invalid config exits nonzero without an install decision.
 The command reports desired installation, not whether a service is running.
 
+## Supplementary installables
+
+Adopter repositories can register Python applications for the Manager to
+install. `worktree-manager supplementary plan --harness <worktree> [--repository <checkout>]...`
+reports, read-only, whether each required registration is `reused`, `recover`
+(installed generation matches but its receipt is missing or stale), `install`
+or `blocked` (with reasons, including the roster's malformed-registration
+error). Canonical first-party application names and commands are reserved
+even when not installed; project keys are scoped to their source repository.
+`install [ID...] [--dry-run] [--stage]` produces, exports and
+constructs the dependency closure through the same application-footprint
+driver. It only installs into the new footprint and refuses while the
+`install-footprint` selector says `legacy`; it never changes the selector.
+Receipts are written only after activation and a fresh qualification of the
+activated generation (otherwise the result is `incomplete`, exit 1), and are
+merged under a lock into
+`~/.copilot-extensions/apps/worktree-manager/state/supplementary/receipts.json`.
+Already-qualified dependencies are inputs, not rebuilt, and keep their root
+bindings for setup; `--stage` never writes receipts.
+`status` checks each receipt against its selected installed generation.
+`which <command>` prints the installed launcher, or names the
+`supplementary install <id>` action; it never falls back to source. Exit codes:
+0 success, 1 failure, 2 usage error, 3 blocked or incomplete plan.
+
 ## Semantic model slots
 
 The New Worktree dialog and `resolve_launch_plan()` expose semantic model
@@ -257,6 +281,9 @@ root-environment binding, declared commands, `pyproject.toml`, `uv.lock`, and
 is copied from the footprint. Every setup receives the explicit roots of the
 complete selected set, so neutral dependency commands cannot follow ambient
 legacy-root overrides. Conflicting root-environment declarations refuse.
+Repeatable `--root-binding VARIABLE=<apps-root>/<app>` adds an
+already-installed dependency's root to every setup without rebuilding or
+activating it; it may not overlap a footprint application.
 Setup receives
 `--stage` for preparation; it supplies the PATH-uv/declared-Python behavior.
 Missing or cyclic IPC dependencies, duplicate commands, changed declarations
