@@ -121,8 +121,7 @@ def run_targeted_update(
 
 def _operations(*, engine_source: str | None = None) -> dict[str, dict[str, Any]]:
     import update_driver
-    from .agent_plugin_runtime import resolve_installed_plugin_invocation
-    from .application_footprints import install_footprint
+    from .agent_plugin_runtime import read_install_footprint, resolve_installed_plugin_invocation
     from .update_driver_cli import _source_key
 
     operations: dict[str, dict[str, Any]] = {}
@@ -159,7 +158,7 @@ def _operations(*, engine_source: str | None = None) -> dict[str, dict[str, Any]
                         profile = queue_root.parent.parent
                         if (
                             profile_key not in context and not context.get("COPILOT_EXTENSIONS_CONTEXT")
-                            and install_footprint(profile) == "new"
+                            and read_install_footprint(profile) == "new"
                         ):
                             # Plain requests borrow their home from the queue's account, not its execution context.
                             context[profile_key] = str(profile)
