@@ -189,15 +189,21 @@ declares them. Discover each repository's active PR policy dynamically from:
 3. **Cross-repo narratives:** `<worktrees-argv> related resolve <repo>` and
    `related doc <repo>` when a worker operates across repositories.
 
-**Never treat an empty GitHub `reviewDecision` alone as a missing approval.**
+**Never treat an empty GitHub `reviewDecision` or advisory overview prose alone
+as a missing human review.**
 When a target branch's protection requires status checks (such as a PR gate or
 `maintainer-approval` check) without requiring GitHub pull-request reviews,
 GitHub's `reviewDecision` field remains permanently `""`, and non-required
-cancelled checks can leave `mergeStateStatus == "UNSTABLE"` even while the PR
-is immediately mergeable. Inspect `statusCheckRollup`, branch protection, or
+cancelled or failing checks can leave `mergeStateStatus == "UNSTABLE"` even
+while the PR is immediately mergeable. Likewise, on agent-reviewed repos, an
+automated reviewer's advisory `Needs a closer look` / *"human review is
+needed"* overview banner with zero open Medium/High findings is **not** a
+human-review gate. Inspect `statusCheckRollup`, branch protection, or
 `pr-status --json` (`merge.ready_for_direct_merge`) before classifying a PR as
-waiting on review, and actively check open PRs for `REQUEST_CHANGES` /
-`changes_requested` verdicts whose author is sitting idle at prompt.
+waiting on review, track unsettled PR obligations via **unsettled PR claims**
+(`claims` / `open_prs`) rather than parsing a display `STATUS` label, and
+actively check open PRs for `REQUEST_CHANGES` / `changes_requested` verdicts
+whose author is sitting idle at prompt.
 
 Optionally cache a concise, dated summary of a repo's discovered policy in a
 ledger thread/note for quick reference, and re-verify against the live config or

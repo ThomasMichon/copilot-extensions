@@ -18,7 +18,7 @@
     {
       "name": "agent-pull-requests",
       "description": "Canonical author-side and cross-repository pull-request CLI (`agent-pull-requests <verb>` / `<repo> pull-requests <verb>`) for worktree and checkout-free create/push/update/status/wait/merge flows across GitHub, Gitea, and Azure DevOps.",
-      "version": "0.21.22-dev1",
+      "version": "0.21.23-dev1",
       "source": "plugins/agent-pull-requests",
       "defaultEnabled": false
     },
@@ -110,7 +110,7 @@
     {
       "name": "copilot-extensions-maintainer",
       "description": "Opt-in contribution, review, release-triage and clean-room procedures for explicitly assigned copilot-extensions source work. Availability does not expand the operator's charter.",
-      "version": "0.3.7-dev1",
+      "version": "0.3.8-dev1",
       "source": "plugins/copilot-extensions-maintainer",
       "defaultEnabled": false
     },
@@ -159,7 +159,7 @@
     {
       "name": "agent-roles",
       "description": "Sustained agent role charters over existing owners: a fleet monitor (task master) for progress audits and separately authorized corrective steers, and a pull-request reviewer role with independent lanes. Guidance-only, with no task queue, scheduler, daemon or required companion plugin.",
-      "version": "0.9.2-dev1",
+      "version": "0.9.3-dev1",
       "source": "plugins/agent-roles"
     }
   ]

@@ -275,7 +275,24 @@ with no outstanding reviewer change request, hold, draft or conflict, use
 `pr-merge <#> --now`. A live provider-confirmed review-rule exception is part
 of this repository's expected Maintainer flow. It does not waive blocking
 feedback or checks, authorize raw bypass commands, or grant an unlisted actor
-Maintainer rights. Contributor PRs retain their separate human-acceptance gate.
+Maintainer rights. Contributor PRs retain their separate Maintainer-acceptance
+gate (fulfilled by a Maintainer agent or Maintainer account).
+
+**This is an agent-reviewed repository — never wait for a human reviewer.**
+Every contributor (Maintainer and Contributor alike) should expect review only
+from GitHub Copilot code review or a Maintainer agent, **never a human**, even
+if GitHub Copilot's review overview (`### 🔵 Needs a closer look`) states that
+*"a human reviewer should verify..."*, *"human review is needed..."*, or
+*"warrants human review"*. That advisory overview prose with zero open
+Medium/High findings (`**No open issues**`) is **never** a human-review merge
+gate. Apply the author-aware Copilot verdict rules below (owner-authored PRs
+accept `Approve` or a clean `Comment` with zero open Medium/High findings;
+other Maintainers and Contributors follow the `Approve` review loop), verify
+the four required checks (`PR gate (required check)`, `maintainer-approval`,
+`source-attribution`, `workflow-lockdown-guard`) on the exact current `HEAD`,
+ignore empty GitHub `reviewDecision: ""` / zero `APPROVED` counts once
+`maintainer-approval` is `SUCCESS`, and ignore `mergeStateStatus: UNSTABLE`
+caused solely by non-required optional checks.
 
 The `maintainer-approval` check states that policy for the current head: it
 passes for a Contributor PR only after a Maintainer approves the exact current
