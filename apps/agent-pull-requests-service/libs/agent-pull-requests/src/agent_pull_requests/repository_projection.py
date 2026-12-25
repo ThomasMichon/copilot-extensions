@@ -561,9 +561,7 @@ class RepositoryProjection:
                         reconcile_numbers -= scan_numbers
                     else:
                         scan_numbers.update(pull["number"] for pull in previous["pulls"] if (
-                            pull["member"] or pull["facts"] is None
-                            or pull.get("error") == "selection_reentry_unconfirmed"
-                            or pull["facts"]["pr_state"] == "open" and not pull["facts"]["merged"]
+                            pull["member"] or self.unresolved_departure(key, pull)
                         ))
                 planned_numbers = sorted(scan_numbers)[:MAX_PULLS * 2] + sorted(reconcile_numbers)
                 for number in sorted(planned_numbers):
@@ -572,6 +570,15 @@ class RepositoryProjection:
                     )
             return targets
         return self.store._review_transaction(plan, persist=False, **authority)
+
+    def unresolved_departure(self, key: str, pull: dict[str, Any]) -> bool:
+        if key in self._filtered_inventory_keys:
+            return pull.get("reconcile_pending") is True
+        facts = pull["facts"]
+        return (
+            facts is None or pull.get("error") == "selection_reentry_unconfirmed"
+            or facts["pr_state"] == "open" and not facts["merged"]
+        )
 
     def members(self, **authority: Any) -> frozenset[ObservationKey]:
         """Read effective membership, retaining members across incomplete scans."""

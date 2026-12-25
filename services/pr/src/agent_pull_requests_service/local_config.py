@@ -232,6 +232,7 @@ class _CoreSelection(TypedDict, total=False):
     github_snapshot_batches: bool
     stale_pending_cooldown_seconds: int
     stale_reminders_storage: bool
+    passive_status: bool
 
 
 def core(
@@ -242,6 +243,7 @@ def core(
     github_snapshot_batches: bool = False,
     stale_pending_cooldown_seconds: int | None = None,
     stale_reminders_storage: bool = False,
+    passive_status: bool = False,
 ) -> None:
     """Qualify executing source APIs, without native/provider/credential calls."""
     if native_read_concurrency is not None and (
@@ -290,11 +292,16 @@ def core(
             expected_storage = "repository_cache_version:2"
         from agent_pull_requests.watch_service import WatchService
         from fleet_manager.local_service_handler import LocalServiceRequest
+        signature = inspect.signature(WatchService)
         if declared_storage != expected_storage or (
-            "local_socket" not in inspect.signature(WatchService).parameters
+            "local_socket" not in signature.parameters
             or "response_limit" not in inspect.signature(LocalServiceRequest).parameters
         ):
             raise ValueError
+        if passive_status:
+            parameter = signature.parameters.get("passive_status")
+            if parameter is None or parameter.kind is not inspect.Parameter.KEYWORD_ONLY:
+                raise ValueError
         if filtered_groups:
             from agent_pull_requests.watch_replay_store import ReplayStore
             if "repository_filtered_groups" not in inspect.signature(ReplayStore).parameters:
@@ -376,6 +383,7 @@ class LocalHostConfig:
     github_snapshot_batches: bool = False
     stale_pending_cooldown_seconds: int | None = None
     http_master: HttpMasterHostConfig | None = None
+    passive_status: bool = False
 
     @property
     def bindings(self) -> tuple[WatchScopeBinding, ...]:
@@ -392,6 +400,8 @@ class LocalHostConfig:
     def store(self) -> ReplayStore:
         from agent_pull_requests.watch_replay_store import ReplayStore
         options: _CoreSelection = {}
+        if self.passive_status:
+            options["passive_status"] = True
         if self.native_read_concurrency is not None:
             options["native_read_concurrency"] = self.native_read_concurrency
         if self.native_read_burst_limit is not None:
@@ -459,7 +469,7 @@ class LocalHostConfig:
             "stale_reminders_storage",
             "native_read_concurrency", "native_read_burst_limit", "native_read_pacing_seconds",
             "github_snapshot_batches",
-            "stale_pending_cooldown_seconds", "http_master"})
+            "stale_pending_cooldown_seconds", "http_master", "passive_status"})
         filtered_v1 = (value["version"], value["profile"]) == (3, "repository-filtered/v1")
         filtered_v2 = (value["version"], value["profile"]) == (4, "repository-filtered/v2")
         filtered = filtered_v1 or filtered_v2
@@ -467,6 +477,9 @@ class LocalHostConfig:
             not filtered and (value["version"], value["profile"]) != (2, "repository-local/v1")
         ):
             raise ValueError("unsupported local host profile")
+        passive_status = value.get("passive_status", False)
+        if type(passive_status) is not bool or passive_status and filtered:
+            raise ValueError("passive_status requires an explicit unfiltered repository-local/v1 selection")
         reviewer_actions = value.get("reviewer_actions", False)
         stale_storage = value.get("stale_reminders_storage", False)
         batches = value.get("github_snapshot_batches", False)
@@ -510,6 +523,8 @@ class LocalHostConfig:
                 "with github_snapshot_batches enabled"
             )
         options: _CoreSelection = {}
+        if passive_status:
+            options["passive_status"] = True
         if concurrency is not None:
             options["native_read_concurrency"] = concurrency
         if burst_limit is not None:
@@ -555,6 +570,7 @@ class LocalHostConfig:
             github_snapshot_batches=batches,
             stale_pending_cooldown_seconds=stale_cooldown,
             http_master=http_master,
+            passive_status=passive_status,
         )
         if config.repositories.stale_reminders and not stale_storage:
             raise ValueError("per-repository stale_reminders requires top-level stale_reminders_storage: true")
@@ -565,9 +581,11 @@ class LocalHostConfig:
             raise ValueError("query profile selection requires its durable owner")
         store = config.store()
         from single_instance_lease import SingleInstance
+        from .readiness import PASSIVE_STATUS_NAME
         writer = SingleInstance(config.root, service="agent-pull-requests-watch")
         if config.repositories.socket_path in {
             config.status_path, store.path, store._lock().path,
+            config.root / PASSIVE_STATUS_NAME,
             config.root / "watch-subscriptions.json",
             config.root / "stale-reminders.json",
             config.root / "snapshot-query-recoveries.json",

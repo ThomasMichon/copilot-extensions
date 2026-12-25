@@ -188,6 +188,35 @@ def test_cpu_query_requires_engine_owned_inference_dependencies(bundle: Path) ->
         build_descriptor(bundle, source_commit=COMMIT, profile="cpu-query")
 
 
+def test_cpu_query_binds_configuration_layer_when_required_by_core(bundle: Path) -> None:
+    _make_wheel(
+        bundle, "agent-index-engine", "0.1.0.dev1",
+        ["agent-index", "torch", "sentence-transformers"],
+    )
+    configuration = "agent-configuration-layers"
+    _make_wheel(bundle, configuration, "0.2.0.dev1")
+    with pytest.raises(ReleaseError, match="required first-party distributions"):
+        build_descriptor(bundle, source_commit=COMMIT, profile="cpu-query")
+
+    required = f"{configuration}>=0.2.0.dev1"
+    _make_wheel(bundle, "agent-index", VERSIONS["agent-index"], [
+        *REQUIREMENTS["agent-index"], required,
+    ])
+    descriptor = build_descriptor(bundle, source_commit=COMMIT, profile="cpu-query")
+    assert configuration in {artifact["distribution"] for artifact in descriptor["artifacts"]}
+    assert verify_descriptor(
+        _save(bundle, descriptor), expected_source_commit=COMMIT, profile="cpu-query",
+    ) == descriptor
+
+    descriptor["artifacts"] = [
+        artifact for artifact in descriptor["artifacts"] if artifact["distribution"] != configuration
+    ]
+    with pytest.raises(ReleaseError, match=configuration):
+        verify_descriptor(
+            _save(bundle, descriptor), expected_source_commit=COMMIT, profile="cpu-query",
+        )
+
+
 @pytest.mark.parametrize("commit", ["a" * 39, "a" * 41, "A" * 40, "g" * 40, "", None, 1])
 def test_commit_is_strict(bundle: Path, descriptor: dict[str, Any], commit: object) -> None:
     with pytest.raises(ReleaseError):

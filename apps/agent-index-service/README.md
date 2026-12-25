@@ -277,7 +277,9 @@ agent-index-service candidates --config /absolute/host.yaml --install-root /abso
 For a native CPU query candidate, use `--profile cpu-query` consistently with
 `release describe`, `release verify`, and `stage`. The descriptor adds the
 release's exact `agent-index-engine` wheel to the ordinary five-distribution
-bundle. The platform lock must pin the CPU-only torch and sentence-transformers
+bundle. If the selected core wheel declares `agent-configuration-layers`,
+include the matching first-party wheel in the descriptor; do not resolve it
+from the third-party lock. The platform lock must pin the CPU-only torch and sentence-transformers
 closure. The isolated candidate verifies those imports without loading models
 or starting a server. A CPU query candidate must not replace a completed
 candidate of the same version under the same install root. This profile

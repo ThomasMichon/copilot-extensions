@@ -7,7 +7,7 @@ from collections.abc import Callable, Mapping
 import json
 import re
 import time
-from typing import Protocol, TypeVar, cast
+from typing import TYPE_CHECKING, Protocol, TypeVar, cast
 
 from fleet_manager.gateway_service_channel import BODY_BYTES
 from fleet_manager.gateway_service_handler import BoundedServiceResponse, RequestDisconnected
@@ -35,6 +35,9 @@ from .refresh_hints import (
 )
 from .repository_stream import LocalStreamResponse
 
+if TYPE_CHECKING:
+    from .repository_passive import PassiveRepositoryView
+
 PATH = re.compile(r"/v1/(repositories|populations)/([a-z0-9][a-z0-9-]{0,63})/([a-z]+(?:-[a-z]+)*)")
 _Projection = RepositoryProjection | FilteredProjection
 _Response = ServiceResponse | BoundedServiceResponse | LocalStreamResponse
@@ -56,6 +59,7 @@ class RepositoryGatewayOwner(Protocol):
     store: ReplayStore
     repositories: _Projection | None
     bindings: Mapping[tuple[str, str], ConsumerScope]
+    passive_view: PassiveRepositoryView | None
     _closing: bool
     _tasks: set[asyncio.Task[_Response]]
 
@@ -114,16 +118,20 @@ async def handle(owner: RepositoryGatewayOwner, request: LocalServiceRequest) ->
         return response(503, {"error": "repository_service_draining"})
     binding = {"protocol": declaration()["protocol"], "namespace": owner.store.namespace,
                "repository_key": identity.key, "target": target}
+    passive_view = getattr(owner, "passive_view", None)
     if operation == "capabilities":
         if request.method != "GET" or request.body:
             return response(400, {"error": "invalid_repository_capabilities"})
-        extra = {"driver": cast(FilteredProjection, owner.repositories).capabilities[identity.key]} if (
+        extra: Document = {"driver": cast(FilteredProjection, owner.repositories).capabilities[identity.key]} if (
             owner.store.repository_filtered
         ) else {}
         if owner.store.repository_activity and not owner.store.repository_filtered:
             from .repository_stream import capability
             extra["stream"] = capability()
         if route == "repositories":
+            if passive_view is not None:
+                from .repository_passive import PROTOCOL as DISPLAY_PROTOCOL
+                extra["display_query"] = DISPLAY_PROTOCOL
             extra["consumer_binding"] = {
                 "protocol": CONSUMER_BINDING_PROTOCOL, "consumer": scope.consumer,
             }
@@ -141,7 +149,16 @@ async def handle(owner: RepositoryGatewayOwner, request: LocalServiceRequest) ->
     streaming = operation == "stream" and owner.store.repository_activity and not owner.store.repository_filtered
     webhook_ping = operation == "webhook-ping" and route == "repositories"
     refresh_hint = operation == "refresh-hint" and route == "repositories"
-    if (operation not in operations and not streaming and not webhook_ping and not refresh_hint) or request.method != "POST":
+    display = operation == "display-query" and route == "repositories"
+    if display:
+        if passive_view is None:
+            return response(404, {"error": "display_query_unsupported"})
+        from .repository_passive import PROTOCOL as DISPLAY_PROTOCOL
+        binding["protocol"] = DISPLAY_PROTOCOL
+    if (
+        operation not in operations and not (streaming or webhook_ping or refresh_hint or display)
+        or request.method != "POST"
+    ):
         return response(405, {"error": "repository_operation_refused"})
     if len(request.body) > BODY_BYTES:
         return response(413, {"error": "repository_request_limit"})
@@ -237,6 +254,10 @@ async def handle(owner: RepositoryGatewayOwner, request: LocalServiceRequest) ->
         if stream is not None:
             return admitted_operation(owner, request, lambda: stream.sample(
                 expires_at=request.context.expires_at, checkpoint=checkpoint,
+            ))
+        if display and passive_view is not None:
+            return admitted_operation(owner, request, lambda: passive_view.query(
+                identity.key, value["request"], expires_at=request.context.expires_at, checkpoint=checkpoint,
             ))
         return admitted_operation(owner, request, lambda: (
             subscriptions(cast(_Projection, owner.repositories)).execute(
