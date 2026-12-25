@@ -72,12 +72,20 @@ class NamespaceListIncomplete(RuntimeError):
     """
 
 
+def _escape_non_printable(text: str) -> str:
+    return "".join(
+        ch if ch.isprintable()
+        else (f"\\x{ord(ch):02x}" if ord(ch) < 0x100 else f"\\u{ord(ch):04x}")
+        for ch in text
+    )
+
+
 def _stderr_tail(stderr: str, *, max_lines: int = 3, max_chars: int = 240) -> str:
     """Return a bounded, single-line tail of provider stderr for daemon logs."""
     if not stderr:
         return ""
     lines = [
-        " ".join(line.split())
+        _escape_non_printable(" ".join(line.split()))
         for line in stderr.splitlines()
         if line.strip()
     ]

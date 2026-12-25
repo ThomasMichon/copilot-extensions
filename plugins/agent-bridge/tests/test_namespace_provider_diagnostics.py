@@ -39,6 +39,21 @@ def test_stderr_tail_extracts_bounded_final_lines() -> None:
     assert bounded.endswith("Python 3.10+ is required on PATH")
 
 
+def test_stderr_tail_escapes_terminal_control_sequences_before_truncation() -> None:
+    raw = "\x1b[2K\x1b[1G\x08\x1b]0;title\x07\x9b31mRuntimeError: Python 3.10+"
+    escaped = _stderr_tail(raw)
+    assert all(ch.isprintable() for ch in escaped)
+    assert "\x1b" not in escaped
+    assert "\x08" not in escaped
+    assert "\x07" not in escaped
+    assert "\x9b" not in escaped
+    assert "\\x1b[2K\\x1b[1G\\x08\\x1b]0;title\\x07\\x9b31mRuntimeError: Python 3.10+" == escaped
+    bounded = _stderr_tail(("\x1b[2K" * 30) + "Python 3.10+ required", max_chars=40)
+    assert len(bounded) == 40
+    assert all(ch.isprintable() for ch in bounded)
+    assert bounded.endswith("Python 3.10+ required")
+
+
 @pytest.mark.asyncio
 async def test_resolve_logs_provider_stderr_tail_while_keeping_sanitized_error(
     caplog: pytest.LogCaptureFixture,
