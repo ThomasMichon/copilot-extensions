@@ -207,3 +207,18 @@ def test_executable_selection_excludes_checkout_and_relative_path_entries(
     monkeypatch.chdir(root)
     monkeypatch.setenv("PATH", os.pathsep.join((".", str(root), str(trusted))))
     assert Path(trusted_command(command, root)) == trusted / filename
+
+
+def test_failed_initial_receipt_releases_unstarted_checker_lease(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    def fail(*args: object, **kwargs: object) -> None:
+        raise OSError("fixture disk error")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(custody.CheckerLease, "record", fail)
+        with pytest.raises(OSError, match="fixture disk error"), custody.checker_lease(tmp_path):
+            pytest.fail("checker launched with no receipt")
+    assert not (tmp_path / "attribution-checker-inflight").exists()
+    with custody.checker_lease(tmp_path) as lease:
+        assert lease.scratch.is_dir()

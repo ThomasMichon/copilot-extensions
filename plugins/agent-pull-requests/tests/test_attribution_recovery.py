@@ -344,6 +344,7 @@ def test_write_does_not_retry_or_echo_provider_content(
     ("skipped_step", "conditional or non-blocking checker"),
     ("preceding_step", "conditional or non-blocking checker"),
     ("unknown_checker_env", "unsupported checker inputs"),
+    ("missing_run_url", "lacks the supported RUN_URL binding"),
     ("dependent_job", "conditional or non-blocking checker"),
     ("actions_disabled", "Actions is not enabled"),
     ("workflow_disabled", "workflow is not enabled"),
@@ -416,6 +417,10 @@ def test_refusals_do_not_write(
         forge.workflow_bytes = _WORKFLOW_CONTENT.replace("- shell: bash", "- run: exit 1\n      - shell: bash")
     elif reason == "unknown_checker_env":
         forge.workflow_bytes = _WORKFLOW_CONTENT.replace("GIT_HOST:", "POLICY_MODE: development\n      GIT_HOST:")
+    elif reason == "missing_run_url":
+        forge.workflow_bytes = _WORKFLOW_CONTENT.replace(
+            '"$state" "$description"', '"$state" "$description" "$RUN_URL"',
+        )
     elif reason == "dependent_job":
         forge.workflow_bytes = _WORKFLOW_CONTENT.replace("steps:", "needs: other\n    steps:")
     elif reason == "actions_disabled":

@@ -69,9 +69,9 @@ def checker_lease(state_root: Path) -> Iterator[CheckerLease]:
             "An attribution checker still owns its state receipt; no checker or PR write attempted",
         ) from None
     lease = CheckerLease(directory, uuid.uuid4().hex)
-    lease.record(phase="preparing")
-    lease.scratch.mkdir(mode=0o700)
     try:
+        lease.record(phase="preparing")
+        lease.scratch.mkdir(mode=0o700)
         yield lease
     except CheckerCleanupPending:
         # Leave both the exact receipt and the private spool for its cleanup owner.

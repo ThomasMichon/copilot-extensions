@@ -189,6 +189,8 @@ def checker_code(
                 "GH_TOKEN": "${{ github.token }}",
                 "RUN_URL": "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}",
             }
+            if "$RUN_URL" in run and bindings.get("RUN_URL") != opaque["RUN_URL"]:
+                raise RecoveryRefusal("Required attribution status publisher lacks the supported RUN_URL binding")
             if bindings.get("GH_TOKEN") != opaque["GH_TOKEN"] or any(
                 key not in trusted_env and opaque.get(key) != value for key, value in bindings.items()
             ):
