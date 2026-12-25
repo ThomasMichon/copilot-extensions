@@ -1,0 +1,9 @@
+{
+  "comment": "Split Picker Profiles Apply coverage and stabilize the worktree Open test",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}
