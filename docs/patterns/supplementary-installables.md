@@ -30,16 +30,24 @@ through the same owners as first-party applications.
    directory must be inside that plugin:
 
    ```yaml
-   name: example-tool            # installed application name
+   name: example-tool            # the project's primary command (see below)
    type: tool
    extensions:
      installable:
        version: 1
        project: example-tool     # key in [tool.copilot-extensions.python-projects]
-       commands: [example-tool]  # must equal the project's [project.scripts]
+       commands: [example-tool]  # must equal the project's [project.scripts] keys
        dependencies: []          # qualified installable or first-party:<app> ids
        platforms: [windows, linux, darwin]  # optional; omitted means all
    ```
+
+   `name` must be the project's **primary command**: the `[project] name`
+   (distribution name) when it is one of the declared scripts, otherwise the
+   first script declared in `[project.scripts]`. The installed application is
+   named by that command, so naming a registration after a secondary command is
+   `malformed` even when `commands` lists every script. A multi-command project
+   either names its distribution after its main command or declares that
+   command first.
 
    Parsing is strict. Unknown keys, bad names or versions make that one
    registration `malformed`; they never hide its peers or read as a removal.
@@ -69,6 +77,11 @@ through the same owners as first-party applications.
    settings (committed, local and knowledge overlays) contribute. Registrations,
    project declarations and manifests are read from the commit of the
    adopter's fetched default branch, never from dirty checkout files.
+   A supplementary plugin's marketplace must currently be a **local directory
+   marketplace inside a Git checkout** whose default branch has been fetched.
+   An enabled plugin from a remote marketplace (for example a GitHub
+   marketplace registration) is reported `source-unavailable`, which makes the
+   plan incomplete, so it cannot be installed through this path yet.
 
 6. **Application callbacks.** An application that needs setup or startup work
    declares literal argument lists for its primary entry point:
@@ -88,10 +101,19 @@ through the same owners as first-party applications.
    for staging, readiness and the activation commit point.
 
 7. **Installation.** An authorized operator or agent runs
-   `worktree-manager supplementary plan`, then `install` with the qualified
-   id. Update convergence and retirement of recorded installations are
-   separate Manager verbs that use the same receipts and the app-owned removal
-   entry point; discovery or session start never installs anything.
+   `worktree-manager supplementary plan --harness <worktree> [--repository <checkout>]...`,
+   then `install <id> --harness <worktree> [--repository <checkout>]...` with
+   the qualified id. Update convergence is opt-in: `enroll --harness <checkout>
+   [--repository <checkout>]...` records the source selection so a full
+   `worktree-manager update` (or `converge [--dry-run]` on demand) installs
+   required installables and retires gone receipts; `unenroll` stops that
+   without touching installations. `retire [ID...] --harness <worktree>
+   [--repository <checkout>]... [--dry-run]` removes an installation only when
+   its registration is authoritatively absent or disabled, through the
+   app-owned `remove` callback; an application without one is retained.
+   Discovery or session start never installs anything. See the
+   [Worktree Manager README](../../worktree-manager/README.md#supplementary-installables)
+   for the full verb semantics.
 
 ## Packaging-neutral adapter for non-Python applications
 
@@ -100,7 +122,7 @@ Python and not rebuilt at install time:
 
 | Requirement | How the adapter meets it |
 |-------------|--------------------------|
-| Prebuilt, content-addressed artifacts | The application's built outputs ship as package data in the adapter wheel, with a manifest that records each artifact's `sha256` per platform. |
+| Prebuilt, content-addressed artifacts | The application's built outputs ship as package data in the adapter wheel, with a manifest that records each artifact's `sha256` per platform. The manifest is a build output: the step that builds the artifacts or the wheel computes the digests from the bytes it packages. Never commit digests of files in the same tree beside them (see *No same-PR hash pins* in `CONTRIBUTING.md`); commit only the declaration (file and runner per platform). |
 | No rebuild from mutable source | Producing the wheel copies the already-built artifacts. Setup verifies them; it never compiles, downloads or reads a checkout. |
 | Lifecycle stays with the application | `[tool.copilot-extensions.application]` setup/start callbacks invoke the adapter entry point, which verifies the artifact and delegates to the application's own setup, start or run behavior. |
 | Declared native prerequisites | The artifact manifest names the native runtime each platform needs (for example an interpreter or shared runtime). Setup reports a missing prerequisite as a distinct failure instead of partially installing. |
@@ -128,13 +150,14 @@ start = []
 Its entry point resolves the platform artifact from the manifest, refuses a
 hash mismatch or missing prerequisite with a nonzero exit, creates default
 configuration under `$EXAMPLE_NATIVE_HOME/state/` only when absent, and
-otherwise executes the artifact with the caller's arguments. Mark artifact
-files `-text` in `.gitattributes` so line-ending normalization cannot change
-their recorded hashes.
+otherwise executes the artifact with the caller's arguments.
 
 The runnable reference is the test fixture
 [`worktree-manager/tests/fixtures/supplementary-adapter`](../../worktree-manager/tests/fixtures/supplementary-adapter/pyproject.toml),
-exercised by `worktree-manager/tests/test_supplementary_adapter.py`. Those
+exercised by `worktree-manager/tests/test_supplementary_adapter.py`. The
+fixture commits only `artifacts/declaration.json`; the tests derive
+`manifest.json` digests from the pristine artifact bytes when preparing the
+adapter, as a wheel build would, before any tampering. Those
 tests register the adapter as an adopter plugin and install it through
 `supplementary install` and real application-footprint construction into an
 isolated root; the producer/exporter and the generated `bin/setup` front doors
@@ -156,16 +179,23 @@ the installed state only:
 worktree-manager supplementary which <command> [--harness <worktree> [--repository <checkout>]...]
 ```
 
+Source context for the install action: the `--harness`/`--repository` values
+given to `which`; when `--harness` is omitted, the **enrolled** source
+selection (from `enroll`) if one is recorded; otherwise none. An invalid
+enrollment record is an unreadable-state failure.
+
 | Outcome | Exit | stdout | stderr |
 |---------|------|--------|--------|
 | Installed: a receipt owns the command and its launcher exists | `0` | the launcher path, one line | empty |
-| Owned by a receipt but the launcher is missing | `1` | empty | names the owner and the complete install action in backticks: `worktree-manager supplementary install <id> --harness <path> [--repository <path>]...`, echoing the `--harness`/`--repository` values given to `which` (the literal placeholder `<harness-checkout>` when `--harness` was omitted) |
-| Not installed but registered (only with `--harness`) | `1` | empty | the same complete install action for the qualified id, with the supplied `--harness` and `--repository` paths |
+| Owned by a receipt but the launcher is missing | `1` | empty | names the owner and the complete install action in backticks: `worktree-manager supplementary install <id> --harness <path> [--repository <path>]...`, using the source context (the literal placeholder `<harness-checkout>` only when there is none: no `--harness` and no enrollment) |
+| Not installed but registered in the source context (explicit `--harness`, or the enrollment when it is omitted) | `1` | empty | the same complete install action for the qualified id, with the source context's harness and repository paths |
 | Unknown | `1` | empty | `<command> is not provided by any installed supplementary installable` |
 | Unreadable state or roster failure | `1` | empty | `supplementary: <error>` |
 | Usage error | `2` | empty | argparse usage |
 
-`which` is plain text; it has no `--json` form. Consumers rely on the exit code
+`which` is plain text; it has no `--json` form. Paths in the install action are
+quoted for the platform shell: PowerShell single-quoted literals on Windows,
+POSIX `sh` quoting elsewhere. Consumers rely on the exit code
 and stdout path, and relay the stderr message verbatim. Do not parse the exact
 wording of the install action.
 

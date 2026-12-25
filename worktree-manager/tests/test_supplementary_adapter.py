@@ -1,6 +1,7 @@
 """Packaging-neutral adapter (V7) and the skill-facing ``which`` resolution contract."""
 from __future__ import annotations
 
+import hashlib
 import importlib
 import importlib.util
 import json
@@ -46,7 +47,17 @@ ROOT_ENVIRONMENT: str = PRODUCER.root_binding("hello-native")[0]
 
 
 def copy_project(destination: Path) -> Path:
+    """Copy the adapter and record its artifact digests, as building the adapter wheel would.
+
+    The digests are derived from the pristine checked-in bytes at preparation
+    time, never committed beside them; tampering happens after this step.
+    """
     shutil.copytree(ADAPTER, destination, ignore=shutil.ignore_patterns("__pycache__"))
+    artifacts = destination / "src" / "hello_native_adapter" / "artifacts"
+    manifest = json.loads((artifacts / "declaration.json").read_text(encoding="utf-8"))
+    for entry in manifest["artifacts"].values():
+        entry["sha256"] = hashlib.sha256((artifacts / entry["file"]).read_bytes()).hexdigest()
+    (artifacts / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     return destination
 
 
@@ -54,6 +65,14 @@ def test_adapter_reads_the_root_binding_the_producer_supplies() -> None:
     adapter = load_module("supplementary_adapter_fixture", ADAPTER / "src" / "hello_native_adapter" / "__init__.py")
     assert ROOT_ENVIRONMENT == "HELLO_NATIVE_HOME"
     assert adapter.ROOT_ENVIRONMENT == ROOT_ENVIRONMENT
+
+
+def test_fixture_commits_no_digest_of_its_own_artifacts() -> None:
+    """Digests of in-tree files are derived when the adapter is built, never pinned in the PR."""
+    artifacts = ADAPTER / "src" / "hello_native_adapter" / "artifacts"
+    assert not (artifacts / "manifest.json").exists()
+    declared = json.loads((artifacts / "declaration.json").read_text(encoding="utf-8"))
+    assert all("sha256" not in entry for entry in declared["artifacts"].values())
 
 
 def run_adapter(project: Path, *args: str, root: Path | None = None) -> subprocess.CompletedProcess[str]:
@@ -254,6 +273,15 @@ def test_which_cli_contract_for_skills(tmp_path: Path, capsys: pytest.CaptureFix
     out, err = capsys.readouterr()
     assert out == "" and "not provided by any installed supplementary installable" in err
     assert tree(fx.home) == before  # never installs, stamps or records anything
+
+    # Without --harness, an enrolled source selection supplies the install action's context.
+    assert supplementary.main(["enroll", "--harness", str(fx.harness)], context=fx.ctx) == 0
+    capsys.readouterr()
+    assert supplementary.main(["which", "alpha"], context=fx.ctx) == 1
+    out, err = capsys.readouterr()
+    assert out == "" and suggested_install(err) == ["install", ALPHA, "--harness", str(fx.harness.absolute())]
+    assert supplementary.main(["unenroll"], context=fx.ctx) == 0
+    capsys.readouterr()
 
     assert fx.install(ALPHA)[0] == supplementary.EXIT_OK
     assert supplementary.main(["which", "alpha"], context=fx.ctx) == 0

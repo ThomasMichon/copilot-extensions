@@ -1,5 +1,5 @@
 {
-  "comment": "Document the supplementary installables adapter and which contracts, with an adapter fixture and contract tests; 'which' now suggests the complete install action including --harness and --repository",
+  "comment": "Document the supplementary installables adapter and which contracts, with an adapter fixture whose artifact digests are derived at build time and contract tests covering the 'which' resolution and install action",
   "changes": [
     {
       "plugin": "worktree-manager",

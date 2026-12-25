@@ -1,10 +1,11 @@
 """Thin Python adapter carrying a prebuilt non-Python application.
 
 ``--adapter-setup`` is the application's declared setup callback: it verifies
-the packaged artifact against its recorded sha256, checks the declared native
-prerequisite and creates configuration outside the slot only when absent. Any
-other invocation runs the verified artifact from the installed slot. Nothing is
-built or fetched at install time.
+the packaged artifact against the sha256 recorded in ``artifacts/manifest.json``
+(written when the adapter wheel is built from ``declaration.json``, never
+committed), checks the declared native prerequisite and creates configuration
+outside the slot only when absent. Any other invocation runs the verified
+artifact from the installed slot. Nothing is built or fetched at install time.
 """
 from __future__ import annotations
 
