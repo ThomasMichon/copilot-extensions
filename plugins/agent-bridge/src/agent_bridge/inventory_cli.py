@@ -78,6 +78,17 @@ def _in_listing_project(agent: dict[str, Any], project: str) -> bool:
     return agent.get("project") is None or str(agent.get("project")).casefold() == project
 
 
+def _report_incomplete_namespaces(namespaces: list[str]) -> None:
+    if not namespaces:
+        return
+    formatted = ", ".join(f"{ns}:" for ns in namespaces)
+    print(
+        f"[WARN] namespace provider(s) failed to enumerate: {formatted} "
+        "(inspect daemon logs or run `agent-bridge doctor`)",
+        file=sys.stderr,
+    )
+
+
 def _report_topology_errors(errors: list[str]) -> None:
     if not errors:
         return
@@ -105,9 +116,13 @@ def _cmd_agents(args: argparse.Namespace) -> None:
     core = _core()
     client = core._get_client()
     project = _listing_project(args)
-    agents, topology_errors = client.list_agents_with_diagnostics(
-        **({"project": project} if project is not None else {}),
-    )
+    query_kwargs: dict[str, Any] = {"project": project} if project is not None else {}
+    list_with_incomplete = getattr(client, "list_agents_with_incomplete", None)
+    if callable(list_with_incomplete):
+        agents, topology_errors, incomplete_namespaces, _ = list_with_incomplete(**query_kwargs)
+    else:
+        agents, topology_errors = client.list_agents_with_diagnostics(**query_kwargs)
+        incomplete_namespaces = []
     total = len(agents)
     if project:
         project_key = project.casefold()
@@ -148,6 +163,7 @@ def _cmd_agents(args: argparse.Namespace) -> None:
                 print()
     if project and total > len(agents) and not args.json and agents:
         print(f"\n({total - len(agents)} other-project agent(s) hidden; use --all-projects)")
+    _report_incomplete_namespaces(incomplete_namespaces)
     _report_topology_errors(topology_errors)
 
 
