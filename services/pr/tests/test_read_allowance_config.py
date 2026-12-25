@@ -21,6 +21,8 @@ pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="local repositor
         ((2, 3), "local.sock", "agree on read allowance", ()),
         ((2, 2), REBUILD_CURSOR, "collides with the rebuild cursor", ()),
         ((2, 2), "local.sock", "scheduler supplies", ("--read-class", "watch")),
+        ((2, 2), "local.sock", "scheduler supplies", ("--preview",)),
+        ((2, 2), "local.sock", "scheduler supplies", ("--preview=true",)),
         ((2, 2), "local.sock", None, ()),
     ],
 )
