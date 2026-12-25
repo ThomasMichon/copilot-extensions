@@ -1,0 +1,8 @@
+{
+  "schema": "hello-native.artifacts",
+  "version": 1,
+  "artifacts": {
+    "windows": {"file": "hello.cmd", "runner": ["cmd", "/d", "/c"]},
+    "posix": {"file": "hello.sh", "runner": ["sh"]}
+  }
+}

@@ -237,6 +237,12 @@ the roster is complete, no row is blocked, failed or skipped, and retirement
 succeeded. `converge [--dry-run]` runs the same step on demand. Exit codes:
 0 success, 1 failure, 2 usage error, 3 blocked or incomplete plan.
 
+[Supplementary installables](../docs/patterns/supplementary-installables.md)
+documents the adopter registration contract end to end, the thin Python adapter
+that carries prebuilt non-Python applications, and the `which` contract that
+skills use to resolve installed tools without installing or falling back to
+source.
+
 ## Semantic model slots
 
 The New Worktree dialog and `resolve_launch_plan()` expose semantic model
