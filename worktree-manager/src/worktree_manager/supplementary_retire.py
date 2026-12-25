@@ -302,6 +302,40 @@ def _holders(
     return holders
 
 
+def _claimed_retire(
+    ctx: si.Context, key: str, receipt: Mapping[str, Any], step: _Step, outcome: Outcome,
+    rows: Mapping[str, Mapping[str, object]], *, remove: Remove, timeout: float,
+) -> None:
+    """Retire under an ownership claim re-checked against the latest receipts and leases.
+
+    The receipt snapshot is only a plan: an overlapping installation may have published a
+    dependent or leased this provider since. The claim is held, without the receipt lock, until
+    removal ends, so no installation can begin to depend on it meanwhile.
+    """
+    from . import supplementary_ownership as ownership
+
+    try:
+        retained = ownership.claim(
+            ctx, key, receipt.get("generation"),
+            lambda fresh: _holders(key, set(fresh), fresh, rows), timeout,
+        )
+    except (OSError, ValueError, TimeoutError) as error:
+        outcome.action = "failed"
+        outcome.reasons.append(f"retirement could not be claimed; retained: {error}")
+        return
+    if retained is not None:
+        outcome.action = "retain"
+        outcome.reasons.append(retained)
+        return
+    try:
+        _retire_one(ctx, key, receipt, step, outcome, remove=remove, timeout=timeout)
+    finally:
+        try:
+            ownership.unclaim(ctx, key)
+        except (OSError, ValueError, TimeoutError) as error:
+            outcome.reasons.append(f"retirement claim expires on its own: {error}")
+
+
 def retire(
     ctx: si.Context, harness: Path, repositories: Sequence[Path] = (), ids: Iterable[str] = (), *,
     dry_run: bool = False, timeout: float = 600.0, remove: Remove = default_remove,
@@ -363,7 +397,7 @@ def retire(
                 continue
             outcome.action = "retire"
             if not dry_run:
-                _retire_one(ctx, key, receipts[key], step, outcome, remove=remove, timeout=timeout)
+                _claimed_retire(ctx, key, receipts[key], step, outcome, by_id, remove=remove, timeout=timeout)
             if outcome.action in {"retire", "retired"}:
                 installed.discard(key)
     for key in waiting:

@@ -347,6 +347,12 @@ def _contract(stdout: str | None, action: str) -> dict[str, Any] | None:
     return payload if isinstance(payload, dict) and payload.get("action") == action else None
 
 
+def _is_legacy_intro(stdout: str) -> bool:
+    """The startup intro an older Manager prints for an unknown command: its header comes first."""
+    lines = [line.strip() for line in stdout.splitlines() if line.strip()]
+    return bool(lines) and "Worktree Manager" in lines[0]
+
+
 def _is_unsupported_reconcile_exit(
     completed: subprocess.CompletedProcess[str], action: str = _POST_UPDATE_RECONCILE_ACTION,
 ) -> bool:
@@ -354,8 +360,9 @@ def _is_unsupported_reconcile_exit(
     raw_out = (completed.stdout or "").strip()
     raw_err = (completed.stderr or "").strip().lower()
     if completed.returncode == 0:
-        # Older Manager versions fall through unknown subcommands to intro text and exit 0.
-        return bool(raw_out) and _contract(raw_out, action) is None
+        # Older Manager versions fall through unknown subcommands to their startup intro and exit
+        # 0. Only that recognizable intro proves nothing ran; any other output may follow work.
+        return _contract(raw_out, action) is None and _is_legacy_intro(raw_out)
     if completed.returncode == 2 and not raw_out:
         return any(
             token in raw_err
@@ -385,7 +392,8 @@ def run_updated_manager_step(
       the subcommand (or could not be launched before execution), making
       outgoing-generation fallback safe;
     - ``"incomplete"`` after potentially partial execution (timeout, runtime
-      failure, or unexpected output) so the outgoing Manager never replays it.
+      failure, or any exit-0 output that is neither the contract nor the legacy
+      intro) so the outgoing Manager never replays it.
     """
     try:
         argv = _slot_command(root, version, subcommand)

@@ -5,12 +5,17 @@ import json
 from pathlib import Path
 import shutil
 import subprocess
-from typing import cast
+from typing import Any, cast
 
 import pytest
 from test_supplementary_install import ALPHA, BETA, Fixture, commit, tree, write
 
-from worktree_manager import supplementary_install as supplementary, supplementary_retire as retirement
+from worktree_manager import (
+    supplementary_install as supplementary,
+    supplementary_ownership as ownership,
+    supplementary_retire as retirement,
+    supplementary_roster as roster,
+)
 from worktree_manager.footprint_migration_services import launcher_files
 from worktree_manager.supplementary_install import Context
 
@@ -366,3 +371,54 @@ def test_a_concurrently_changed_receipt_fails_only_that_installable(
     assert row(report)["action"] == "failed" and row(report, BETA)["action"] == "retired"
     assert "changed concurrently" in cast("list[str]", row(report)["reasons"])[-1]
     assert set(supplementary.load_receipts(fx.ctx)) == {ALPHA}
+
+
+def test_a_dependent_published_after_planning_keeps_its_provider(fx: Fixture) -> None:
+    # An overlapping installation from another selection publishes a dependent of alpha after
+    # this retirement read its receipts; the claim re-checks the latest receipts.
+    with_beta(fx)
+    dependent = supplementary.load_receipts(fx.ctx)[BETA]
+    document = json.loads(fx.ctx.receipts_path.read_text(encoding="utf-8"))
+    del document["receipts"][BETA]
+    write(fx.ctx.receipts_path, document)
+    enable(fx, alpha=False, beta=False)
+
+    def overlapping(*args: Any, **kwargs: Any) -> dict[str, object]:
+        result = roster.plan(*args, **kwargs)
+        supplementary._merge_receipts(fx.ctx, {BETA: dependent})
+        return result
+
+    remover = Remover()
+    code, report = retirement.retire(fx.ctx, fx.harness, (), [ALPHA], remove=remover, derive=overlapping)
+    assert code == supplementary.EXIT_OK and remover.calls == [] and row(report)["action"] == "retain"
+    assert f"still installed: {BETA}; retained" in cast("list[str]", row(report)["reasons"])
+    assert supplementary.selected_declaration(fx.ctx, "alpha") is not None
+    assert set(supplementary.load_receipts(fx.ctx)) == {ALPHA, BETA}
+
+
+def test_a_provider_leased_by_an_installation_in_progress_is_retained(fx: Fixture) -> None:
+    enable(fx, alpha=False, beta=False)
+    held, busy = ownership.lease(fx.ctx, [ALPHA], 60.0)
+    assert held is not None and busy == ""
+    remover = Remover()
+    code, report = retire(fx, remover)
+    assert code == supplementary.EXIT_OK and remover.calls == [] and row(report)["action"] == "retain"
+    assert "an installation in progress depends on it; retained" in cast("list[str]", row(report)["reasons"])
+    assert supplementary.selected_declaration(fx.ctx, "alpha") is not None
+
+    ownership.release(fx.ctx, held)
+    code, report = retire(fx, remover)
+    assert code == supplementary.EXIT_OK and row(report)["action"] == "retired"
+    assert json.loads((fx.ctx.state_dir / "ownership.json").read_text(encoding="utf-8"))["retiring"] == {}
+
+
+def test_an_installation_does_not_build_on_a_provider_being_retired(fx: Fixture) -> None:
+    assert ownership.claim(fx.ctx, ALPHA, supplementary.load_receipts(fx.ctx)[ALPHA]["generation"], lambda _r: [], 60.0) is None
+    code, report = fx.install(BETA, timeout=1.0)
+    assert code == supplementary.EXIT_FAILED and "being retired" in str(report["error"])
+    assert BETA not in supplementary.load_receipts(fx.ctx)
+
+    ownership.unclaim(fx.ctx, ALPHA)
+    code, _report = fx.install(BETA)
+    assert code == supplementary.EXIT_OK and supplementary.load_receipts(fx.ctx)[BETA]["dependencies"] == [ALPHA]
+    assert json.loads((fx.ctx.state_dir / "ownership.json").read_text(encoding="utf-8"))["leases"] == {}

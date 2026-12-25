@@ -182,7 +182,14 @@ are retained, as is a receipt whose recorded name is not its identity's.
 Dependents retire before their providers: a provider stays while any installed
 receipt depends on it (from the receipt's recorded dependencies or its
 readable registration) or has dependencies that cannot be determined. A receipt
-that changed concurrently fails only that installable. Removal is application-owned: the selected generation's
+that changed concurrently fails only that installable. Before removing, retire
+claims the provider under the receipt lock and re-checks the latest receipts and
+any installation in progress: a dependent published by an overlapping install
+from another selection, or an install that is building on the provider, retains
+it. An install leases the installed dependencies it builds on until its receipts
+are published and waits (bounded by its deadline) while one of them is being
+retired. Claims and leases expire on their own if their owner crashes; neither
+holds the lock across removal or construction. Removal is application-owned: the selected generation's
 `install.py uninstall` runs the declared `[tool.copilot-extensions.application]
 remove` callback, which withdraws launchers and selection and reclaims the
 slot; configuration and data outside the slot are untouched. The receipt is
@@ -199,8 +206,10 @@ touching installations. While enrolled, `worktree-manager update`, after its
 anchor sync and post-update reconcile, installs each required installable
 independently and then retires gone receipts, deriving the roster once for the
 pass. After a self-update the newly selected Manager runs this step; only a
-slot that confirms it lacks the step falls back to the outgoing Manager, and a
-step that may have partly run is never replayed. Each outcome is reported and
+slot that confirms it lacks the step (an unknown-command usage error, or an
+older Manager's startup intro) falls back to the outgoing Manager; a step that
+may have partly run, including an exit 0 without the completion contract, is
+never replayed. Each outcome is reported and
 none of them changes the update's exit code. The step reports `ok` only when
 the roster is complete, no row is blocked, failed or skipped, and retirement
 succeeded. `converge [--dry-run]` runs the same step on demand. Exit codes:

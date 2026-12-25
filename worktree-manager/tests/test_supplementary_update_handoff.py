@@ -65,14 +65,18 @@ def test_a_selected_manager_without_the_step_falls_back_to_this_one(
         "invalid-choice": subprocess.CompletedProcess(
             _STEP, 2, "", "error: argument command: invalid choice: '_update-step'",
         ),
-        "intro-exit-0": subprocess.CompletedProcess(_STEP, 0, "worktree-manager: usage ...\n", ""),
+        "intro-exit-0": subprocess.CompletedProcess(
+            _STEP, 0, "\n  copilot-extensions Worktree Manager\n  Running version: 0.20.30\n", "",
+        ),
         "oserror": OSError("cannot launch"),
     }
     _run, _launched, local = _enrolled_self_update(monkeypatch, tmp_path, steps[unsupported])
     assert local == ["local"]
 
 
-@pytest.mark.parametrize("failure", ["exit-1", "timeout", "no-contract-on-failure"])
+@pytest.mark.parametrize(
+    "failure", ["exit-1", "timeout", "no-contract-on-failure", "exit-0-without-contract", "exit-0-wrong-action"],
+)
 def test_partial_child_execution_is_never_replayed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str,
 ) -> None:
@@ -80,6 +84,9 @@ def test_partial_child_execution_is_never_replayed(
         "exit-1": subprocess.CompletedProcess(_STEP, 1, "", "supplementary: boom"),
         "timeout": subprocess.TimeoutExpired(_STEP, 7200),
         "no-contract-on-failure": subprocess.CompletedProcess(_STEP, 3, "partial output\n", ""),
+        # Output that is neither the contract nor the legacy intro may follow installation work.
+        "exit-0-without-contract": subprocess.CompletedProcess(_STEP, 0, "partial installer output\n", ""),
+        "exit-0-wrong-action": subprocess.CompletedProcess(_STEP, 0, '{"action": "other", "ok": true}\n', ""),
     }
     run, _launched, local = _enrolled_self_update(monkeypatch, tmp_path, steps[failure])
     assert local == []

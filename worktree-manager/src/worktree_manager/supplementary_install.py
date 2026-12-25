@@ -625,25 +625,28 @@ def install(
         if dry_run:
             return EXIT_OK, report
         ordered = _topological(closure, plan.items)
-        recover = [plan.items[key] for key in ordered if plan.items[key].action == "recover"]
-        if recover and not stage:
-            entries = {}
-            for item in recover:
-                found = selected_declaration(ctx, item.name)
-                if found is None:
-                    raise ValueError(f"selected generation of {item.name} disappeared; re-plan")
-                entries[item.id] = _receipt(item, str(found[1]["construction"]["runtime_version"]), found[0], found[1])
-            _merge_receipts(ctx, entries)
-        # Reused and recovered dependencies are installed inputs: never produced or activated again.
-        build = [plan.items[key] for key in ordered if plan.items[key].action == "install"]
-        if not build:
-            report["result"] = "complete"
-            return EXIT_OK, report
-        code = _install_once(
-            ctx, harness, repositories, plan, build,
-            stage=stage, deadline=deadline, produce=produce, export=export, construct=construct,
-            qualify=qualify, clock=clock, report=report,
-        )
+        from . import supplementary_ownership as ownership
+
+        # Installed dependencies stay leased until this attempt's receipts are published, so a
+        # concurrent retirement cannot remove them underneath it.
+        publishes = any(plan.items[key].action in {"install", "recover"} for key in ordered)
+        reused = [key for key in ordered if publishes and plan.items[key].action == "reused"]
+        held, busy = ownership.lease(ctx, reused, deadline - clock()) if reused else (None, "")
+        if busy:
+            if clock() + _RETRY_DELAY >= deadline:
+                report["result"] = "failed"
+                report["error"] = f"{busy} until the deadline; nothing was installed"
+                return EXIT_FAILED, report
+            sleep(_RETRY_DELAY)
+            continue
+        try:
+            code = _attempt(
+                ctx, harness, repositories, plan, ordered, report, stage=stage, deadline=deadline,
+                produce=produce, export=export, construct=construct, qualify=qualify, clock=clock,
+            )
+        finally:
+            if held is not None:
+                ownership.release(ctx, held)
         if code is not None:
             return code, report
         if clock() + _RETRY_DELAY >= deadline:
@@ -651,6 +654,33 @@ def install(
             report["error"] = "construction stayed busy until the deadline; no request was admitted"
             return EXIT_FAILED, report
         sleep(_RETRY_DELAY)
+
+
+def _attempt(
+    ctx: Context, harness: Path, repositories: Sequence[Path], plan: Plan, ordered: list[str],
+    report: dict[str, object], *, stage: bool, deadline: float, produce: Produce, export: Export,
+    construct: Construct, qualify: Qualify, clock: Callable[[], float],
+) -> int | None:
+    """Recover and build one planned closure; ``None`` means construction was busy."""
+    recover = [plan.items[key] for key in ordered if plan.items[key].action == "recover"]
+    if recover and not stage:
+        entries = {}
+        for item in recover:
+            found = selected_declaration(ctx, item.name)
+            if found is None:
+                raise ValueError(f"selected generation of {item.name} disappeared; re-plan")
+            entries[item.id] = _receipt(item, str(found[1]["construction"]["runtime_version"]), found[0], found[1])
+        _merge_receipts(ctx, entries)
+    # Reused and recovered dependencies are installed inputs: never produced or activated again.
+    build = [plan.items[key] for key in ordered if plan.items[key].action == "install"]
+    if not build:
+        report["result"] = "complete"
+        return EXIT_OK
+    return _install_once(
+        ctx, harness, repositories, plan, build,
+        stage=stage, deadline=deadline, produce=produce, export=export, construct=construct,
+        qualify=qualify, clock=clock, report=report,
+    )
 
 
 def _install_once(
