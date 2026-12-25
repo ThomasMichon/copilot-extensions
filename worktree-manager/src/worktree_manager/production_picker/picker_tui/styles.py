@@ -112,7 +112,7 @@ KEY_ALIASES = {
 }
 
 
-def canonical_key(key):
+def canonical_key(key: str) -> str:
     """Fold a Textual key name to the picker's canonical token (identity for a
     key with no alias)."""
     return KEY_ALIASES.get(key, key)

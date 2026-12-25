@@ -22,8 +22,10 @@ on ``sys.path`` for tests to import both sides.
 from __future__ import annotations
 
 import argparse
+import asyncio
 import dataclasses
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -290,6 +292,72 @@ def test_truncated_finalized_display_never_overrides_live_picker() -> None:
     del row["closure"]["display"]["settled_sessions"]
     assert not prune.interpret_descriptor_payload(row["closure"])["supported"]
     assert derive.norm({**row, "session_lock_live": True}, "host", "wsl")["state"] == "ACTIVE"
+
+
+def test_unknown_finalized_checkout_does_not_render_as_merged(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    rec = _rec()
+    state = git_ops.WorktreeState.UNKNOWN
+    row = m._worktree_to_dict(rec, state_info=git_ops.WorktreeStateInfo(state=state))
+    assert row["closure"]["display"]["label"] == "UNKNOWN"
+    assert derive.norm(row, "host", "wsl")["state"] == "?"
+    assert m.cmd_status_segment(_wire_mux(monkeypatch, rec, state=state, fetch_requested=False)) == 0
+    assert capsys.readouterr().out.startswith("[UNKNOWN ")
+
+
+def test_native_picker_rebuilds_when_own_pr_session_moves_sections() -> None:
+    from worktree_manager.production_picker.picker_tui.engine import PickerApp, PickerScreen
+
+    raw: dict[str, Any] = {
+        "id": "wt-parity", "title": "Open PR", "status": "active", "state": "wip",
+        "started_at": "2026-06-01T10:00:00", "turn_count": 1, "last_session_id": "session",
+        "closure": m._worktree_to_dict(
+            _rec(status="active", prs=[tracking.PRRecord(state="open", number=17)]),
+            state_info=git_ops.WorktreeStateInfo(git_ops.WorktreeState.WIP),
+        )["closure"],
+    }
+
+    async def run() -> None:
+        local = ("host", "wsl")
+        src = SimpleNamespace(
+            LOCAL=local, LOCAL_LABEL="host",
+            machines=lambda: [("host wsl", *local, True)],
+            bucket=derive.bucket, for_machine=derive.for_machine,
+            load=lambda: [derive.norm(raw, *local)],
+        )
+        app: Any = PickerApp(src, live=False)
+        async with app.run_test(size=(118, 40)) as pilot:
+            scr: Any = app.query_one(PickerScreen)
+            scr.machine_idx = scr.local_index()
+            await pilot.pause()
+            native = scr.query_one("#nf-body-data")
+            rid = scr._row_key(scr.data[0])
+            original_rebuild = native._rebuild
+            rebuilds = []
+
+            def rebuild() -> None:
+                rebuilds.append(1)
+                original_rebuild()
+
+            object.__setattr__(native, "_rebuild", rebuild)
+            try:
+                for live in (True, False):
+                    start = len(rebuilds)
+                    raw["session_lock_live"] = live
+                    scr.data[0] = derive.norm(raw, *local)
+                    assert scr.data[0]["state"] == "PR"
+                    native.refresh_data()
+                    assert len(rebuilds) == start + 1
+                    _cols, sections = scr.current_list_visible()
+                    assert next(label for label, rows in sections
+                                if any(scr._row_key(row) == rid for row in rows)) == (
+                                    "Active" if live else "Recent"
+                                )
+            finally:
+                object.__setattr__(native, "_rebuild", original_rebuild)
+
+    asyncio.run(run())
 
 
 def test_descriptor_interpreters_share_acceptance_contract() -> None:

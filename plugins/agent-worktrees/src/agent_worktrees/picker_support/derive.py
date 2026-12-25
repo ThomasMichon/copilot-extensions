@@ -170,7 +170,7 @@ def _state(w: dict[str, Any]) -> str:
         if st == "active" and lock_observed:
             return "UNKNOWN"
         if st in ("unused", "convo") and interpreted["label"] in ("FINAL", "MERGED"):
-            return interpreted["label"]
+            return str(interpreted["label"])
         # Conversation-only refinement: an UNUSED worktree whose session held
         # turns is not idle -- it's CONVO.
         if st == "unused" and w.get("turn_count", 0) > 0:

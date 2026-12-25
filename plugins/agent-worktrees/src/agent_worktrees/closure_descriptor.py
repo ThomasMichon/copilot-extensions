@@ -297,12 +297,12 @@ def assemble_closure_descriptor(
     )
     # The managed publication branch can land while the local branch has no
     # unique commits of its own.
-    upstream_complete = (
-        disposition.bucket == "clean" or info.state == S.COMPLETED
-        or (
-            info.state in (S.UNUSED, S.CONVO) and info.dirty == 0
-            and not info.branch_drift and not rec.has_live_pr()
-            and any(pr.state == "merged" for pr in rec.prs)
+    upstream_complete = info.state == S.COMPLETED or (
+        info.state in (S.UNUSED, S.CONVO) and info.dirty == 0
+        and not info.branch_drift and (
+            disposition.bucket == "clean" or (
+                not rec.has_live_pr() and any(pr.state == "merged" for pr in rec.prs)
+            )
         )
     )
 
