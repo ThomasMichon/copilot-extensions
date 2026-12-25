@@ -9,6 +9,7 @@ from typing import Any
 import pytest
 
 from agent_remote_driver.mux_observation_types import Observation, Pane
+from agent_worktrees import loop_governance
 from agent_worktrees import git_ops, mux_link, mux_status_link, push_timeout, status_bar_cli, status_segment_cache
 from agent_worktrees import status_monitor_discovery as discovery
 from agent_worktrees import status_monitor_native as native
@@ -143,7 +144,7 @@ def test_original_sweep_publishes_completed_content_before_attribution_rotates(
     monkeypatch.setattr(monitor, "_monitor_registry_dir", lambda: tmp_path / "registry")
     live = {"wt-" + record.worktree_id: (1, "$7:100") for _, record in records}
     monkeypatch.setattr(monitor, "_monitor_list_sessions", capture_inventory(lambda *a: live))
-    monkeypatch.setattr(monitor, "_status_monitor_recheck", lambda *a: None)
+    monkeypatch.setattr(loop_governance, "recheck_status_monitor", lambda *a: None)
     monkeypatch.setattr(monitor, "_monitor_mux_set", lambda *a: pytest.fail("native CLI"))
     monkeypatch.setattr(mux_status_link, "push_discovery_via_daemon", lambda *a, **k: pytest.fail("Manager"))
     monkeypatch.setattr(mux_status_link, "push_status_via_daemon", lambda *a, **k: pytest.fail("Manager"))
@@ -196,7 +197,7 @@ def test_fresh_mapped_completions_batch_project_reads_and_path_resolution(
     live = {f"wt-{index}": (1, "$7:100") for index in range(count)}
     monkeypatch.setattr(monitor, "_monitor_registry_dir", lambda: tmp_path / "registry")
     monkeypatch.setattr(monitor, "_monitor_list_sessions", capture_inventory(lambda *a: live))
-    monkeypatch.setattr(monitor, "_status_monitor_recheck", lambda *a: None)
+    monkeypatch.setattr(loop_governance, "recheck_status_monitor", lambda *a: None)
     monkeypatch.setattr(monitor, "_monitor_mux_set", lambda *a: pytest.fail("native CLI"))
     monkeypatch.setattr(discovery, "_tracked_worktrees", lambda: pytest.fail("mapped record scan"))
     monkeypatch.setattr(status_bar_cli, "_render_status_context", lambda *a, **k: "context")
@@ -308,7 +309,7 @@ def test_original_sweep_publishes_registered_worktree_with_manager_absent(
         monitor, "_monitor_list_sessions",
         capture_inventory(lambda *a: {"wt-one": (1, "$7:100")}),
     )
-    monkeypatch.setattr(monitor, "_status_monitor_recheck", lambda *a: None)
+    monkeypatch.setattr(loop_governance, "recheck_status_monitor", lambda *a: None)
     monkeypatch.setattr(monitor, "_monitor_mux_set", lambda *a: pytest.fail("native CLI"))
     monkeypatch.setattr(
         mux_status_link, "push_discovery_via_daemon",
@@ -368,7 +369,7 @@ def test_original_sweep_publishes_registered_worktree_with_manager_absent(
     assert content_paths == {str(tmp_path): "project"}
     refresh_monitor_content(
         content_paths, owner, recheck=lambda *a: None,
-        governance_deferred=monitor._StatusMonitorGovernanceDeferred,
+        governance_deferred=loop_governance.StatusMonitorGovernanceDeferred,
     )
     assert presentation.run_monitor_sweep(
         monitor._monitor_sweep, "psmux.exe", "monitor", "fixture", ctx_done, **options,

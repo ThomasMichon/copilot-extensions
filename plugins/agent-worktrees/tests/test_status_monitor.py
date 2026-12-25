@@ -29,6 +29,7 @@ import agent_procutil
 import pytest
 import single_instance_lease
 
+from agent_worktrees import loop_governance
 from agent_worktrees import config as cfg, status_monitor_recovery_contract as guarded_recovery
 from agent_worktrees.config_cache import ConfigCacheSession
 from work_coalescing_singleton import CoalescingServer
@@ -6191,7 +6192,7 @@ def test_sweep_rechecks_before_publish_and_retains_registered_session_on_generat
             governance_calls.append(checkpoint)
             return {"status": "revalidation-required", "reason": "generation-changed"}
 
-    with pytest.raises(m._StatusMonitorGovernanceDeferred):
+    with pytest.raises(loop_governance.StatusMonitorGovernanceDeferred):
         m._monitor_sweep(
             "tmux",
             "T",
@@ -6228,7 +6229,7 @@ def test_sweep_rechecks_before_render_status_and_retains_registered_session(
             governance_calls.append(checkpoint)
             return {"status": "revalidation-required", "reason": "generation-changed"}
 
-    with pytest.raises(m._StatusMonitorGovernanceDeferred):
+    with pytest.raises(loop_governance.StatusMonitorGovernanceDeferred):
         m._monitor_sweep(
             "tmux",
             "T",

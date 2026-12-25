@@ -117,7 +117,7 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
     status_segment_cache_type = core._StatusSegmentCache
     resident_hook_policy_type = core._ResidentHookPolicy
     resident_lifecycle_runway = core._RESIDENT_LIFECYCLE_RUNWAY_S
-    status_monitor_governance_deferred = core._StatusMonitorGovernanceDeferred
+    status_monitor_governance_deferred = loop_governance.StatusMonitorGovernanceDeferred
     claim_resident_lifecycle = core._claim_resident_lifecycle
     resident_hook_lock_timeout = core._resident_hook_lock_timeout
     resident_hook_should_yield = core._resident_hook_should_yield
@@ -256,7 +256,7 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
     governance = loop_governance.LoopGovernance()
 
     def _allocation_owner_elected() -> bool:
-        core._status_monitor_recheck(governance, "pre-mutation:allocation-link")
+        loop_governance.recheck_status_monitor(governance, "pre-mutation:allocation-link")
         return status_monitor_cutover.active_generation_for_pid(os.getpid()) is not None
 
     allocation_linker = AllocationLinkRuntime(
@@ -309,7 +309,7 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
         try:
             handled, stateless = try_stateless_native_pre(
                 kind, payload, deadline, lifecycle_priority, should_yield=resident_hook_should_yield,
-                recheck=lambda: core._status_monitor_recheck(governance, "pre-mutation:hook-response"),
+                recheck=lambda: loop_governance.recheck_status_monitor(governance, "pre-mutation:hook-response"),
                 decide=lambda: core._resident_hook_decision(
                     kind, payload, segment_cache=segment_cache, policy=hook_policy, deadline=deadline,
                 ),
@@ -321,7 +321,7 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
                 timeout=resident_hook_lock_timeout, should_yield=resident_hook_should_yield,
             )
             try:
-                core._status_monitor_recheck(governance, "pre-mutation:hook-response")
+                loop_governance.recheck_status_monitor(governance, "pre-mutation:hook-response")
                 targets = hook_policy.native_batch_targets(payload, include_shell=kind == "mixedToolBatchMutation") if kind in {"nativeToolBatchMutation", "mixedToolBatchMutation"} else hook_policy.mutation_targets(payload) if kind in {"postToolUse", "nativeToolMutation", "shellToolMutation"} else None
                 if kind in ROSTER_MUTATIONS and targets != []:
                     worktrees_runtime.invalidate_targets(targets, fallback_cwd=core._hook_payload_cwd(payload))
@@ -840,13 +840,13 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
                 _wake_interruptible_wait(wake_event, interval)
                 continue
             try:
-                core._status_monitor_recheck(governance, "iteration-boundary")
+                loop_governance.recheck_status_monitor(governance, "iteration-boundary")
                 from . import status_monitor_log_rotation
 
                 status_monitor_log_rotation.rotate_live_log(
                     status_monitor_cutover.monitor_log_path(status_monitor_runtime._daemon_cwd()),
                 )
-                core._status_monitor_recheck(governance, "pre-mutation:lock-renewal")
+                loop_governance.recheck_status_monitor(governance, "pre-mutation:lock-renewal")
                 _publish_lock()
                 pane_args_sweeper.maybe_sweep(sweep_mux_pane_args)
                 fast_project_resolver.refresh()
@@ -868,7 +868,7 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
                     progress=presentation_progress,
                     content_paths=registered_content,
                     refresh_content=monitor_content_refresher(
-                        registered_content, segment_cache, core._status_monitor_recheck,
+                        registered_content, segment_cache, loop_governance.recheck_status_monitor,
                         status_monitor_governance_deferred, project_lock=state_lock,
                         lifecycle_priority=lifecycle_priority, governance=governance,
                         config_cache_for_project=_config_cache_for_project,
@@ -891,7 +891,7 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
                         worktrees_runtime, observe_records=allocation_linker.observe,
                         managed_mux_cache=managed_mux_runtime.cache, on_progress=presentation_progress,
                         content_cache=segment_cache, content_admitted=lambda: not lifecycle_priority.is_set(),
-                        content_recheck=lambda: core._status_monitor_recheck(governance, "pre-mutation:render-status"),
+                        content_recheck=lambda: loop_governance.recheck_status_monitor(governance, "pre-mutation:render-status"),
                         publication_lock=state_lock,
                         publication_recheck=lambda: recheck_publication(governance, lifecycle_priority),
                         allow_incremental=roster_cadence.incremental_allowed(core.cfg.project_name()), sweep_mode=roster_cadence.sweep_mode(core.cfg.project_name()),
@@ -903,14 +903,14 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
                 wait_for_lifecycle_priority(lifecycle_priority)
                 with state_lock:
                     try:
-                        core._status_monitor_recheck(governance, "pre-mutation:reconcile-sessions")
+                        loop_governance.recheck_status_monitor(governance, "pre-mutation:reconcile-sessions")
                         reconciler.step()
                     except status_monitor_governance_deferred:
                         raise
                     except Exception:
                         pass
                     try:
-                        core._status_monitor_recheck(governance, "pre-mutation:reap-panes")
+                        loop_governance.recheck_status_monitor(governance, "pre-mutation:reap-panes")
                         pane_reconciler.step(mux_bin)
                     except status_monitor_governance_deferred:
                         raise

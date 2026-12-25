@@ -441,7 +441,7 @@ def test_replaced_candidate_does_not_inherit_the_previous_attempt_result(
 def test_current_loop_governance_is_rechecked_after_network_before_commit(
     owner: OwnerFixture, runtime: RuntimeFixture, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from agent_worktrees import __main__ as core, loop_governance
+    from agent_worktrees import loop_governance
 
     path, _ = owner
     reserve(path)
@@ -457,7 +457,7 @@ def test_current_loop_governance_is_rechecked_after_network_before_commit(
     governance = loop_governance.LoopGovernance(helper=decision)
 
     def authority() -> bool:
-        core._status_monitor_recheck(governance, "pre-mutation:allocation-link")
+        loop_governance.recheck_status_monitor(governance, "pre-mutation:allocation-link")
         return True
 
     def receive(operation: str, metadata: WirePayload, **kwargs: object) -> WirePayload:

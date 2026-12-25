@@ -6,6 +6,7 @@ from typing import Any
 
 import pytest
 
+from agent_worktrees import loop_governance
 from agent_worktrees import __main__ as core
 from agent_worktrees import config as cfg
 from agent_worktrees import git_ops, push_timeout, status_bar_cli, status_monitor_discovery
@@ -58,7 +59,7 @@ def test_cold_standalone_updater_handoff_gets_scheduled_content_without_tracking
     monkeypatch.setattr(core, "_manager_owned_mapping_for_session", lambda *a, **k: None, raising=False)
     monkeypatch.setattr(status_monitor_runtime, "_manager_owned_mapping_for_session", lambda *a, **k: None)
     monkeypatch.setattr(status_monitor_discovery, "discover_connected_worktrees", lambda *a, **k: {})
-    monkeypatch.setattr(core, "_status_monitor_recheck", lambda *a: None)
+    monkeypatch.setattr(loop_governance, "recheck_status_monitor", lambda *a: None)
     monkeypatch.setattr(core, "_wait_for_lifecycle_priority", lambda *a: None)
     monkeypatch.setattr(core, "_monitor_maybe_trigger_handoff_cutover", lambda *a, **k: None)
     monkeypatch.setattr(core, "_warm_list_cache_for_active_project", lambda *a, **k: None, raising=False)
