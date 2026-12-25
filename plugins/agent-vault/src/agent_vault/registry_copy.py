@@ -13,6 +13,8 @@ import tempfile
 import uuid
 from pathlib import Path
 
+from agent_procutil import no_window_kwargs
+
 from .registry_bindings import Binding, RegistryError, select_binding, tagged_reference
 from .registry_credential import BROKER_ENV, BROKER_PREFIX, HELPER, KEY_LIMIT, credential_json
 
@@ -138,7 +140,7 @@ def copy(source: str, destination: str, *, cache_only: bool = False) -> None:
         # Child output can include registry-controlled text; never forward it.
         with subprocess.Popen(  # noqa: S603 - fixed system executable and admitted operands
             argv, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, **no_window_kwargs(),
         ) as copier:
             try:
                 _serve(listener, copier, binding, cache_only=cache_only)
