@@ -1509,7 +1509,8 @@ followed by a colored state block:
 | `MERGED` | orange | Landed on upstream but **not (yet) proven** safe to clean -- see below |
 | `UNUSED` | grey | Clean; no commits **and no conversation** since the fork point |
 | `CONVO` | teal | Clean; no commits, but the session held conversation turns (annotated with the turn count, e.g. `CONVO 12💬`) |
-| `WIP` | amber | Clean; ahead with content not yet on upstream |
+| `WIP` | amber | Clean; ahead with content not yet on upstream and no open PR |
+| `PR` | blue-violet | This worktree's own published pull request is still open; local edits do not unset it |
 | `ORPHAN` | magenta | No merge base with upstream |
 
 A trailing `↑ahead`/`↓behind` tag mirrors the picker's inline sync status.
@@ -1521,14 +1522,21 @@ markers); see
 [worktree-lifecycle.md § FINAL vs MERGED](worktree-lifecycle.md#final-vs-merged----the-closure-descriptor-split)
 for the full closure-descriptor rules that decide `FINAL` vs `MERGED`.
 
-The status bar and Picker qualify `MERGED` when the worktree still owns unfinished
-work: `DIRTY*` for uncommitted changes, `WIP*` for unfinished source, `PR*`
-for an open pull request, and `MERGED*` when some owned state is unknown.
+The status bar and Picker qualify `MERGED` for downstream source work:
+`DIRTY*` for uncommitted changes, `WIP*` for unfinished source, and `MERGED*`
+when some owned state is unknown. An unsettled outbound or child-worktree PR
+is a claim, not a status qualifier. Inspect those obligations using `claims
+show` or the Picker's claims column and markers.
 `DS?` marks unknown state alongside a known obligation in the compact
 display. The check follows up to 128 unsettled worktree and PR claims, using
 the current list classification when available and otherwise using tracked
 Git and PR state. It does not fetch or change cleanup eligibility.
-In JSON, `closure.display.aggregate` holds the qualified text, and
+In classified list JSON, use `closure.display.label` (or its qualified
+`closure.display.aggregate.label`, when present) for status; `state` remains
+the raw Git/session classification, not the PR lifecycle. Older readers may
+show the underlying Git state for `PR`, and newer readers ignore the retired
+PR qualifier in older aggregate displays.
+`closure.display.aggregate` holds the qualified text, and
 `closure.downstream_obligations` holds the evidence. The status bundle carries
 the same evidence in its optional `facts.downstream_obligations` field,
 separate from the checkout's `facts.git_state`.

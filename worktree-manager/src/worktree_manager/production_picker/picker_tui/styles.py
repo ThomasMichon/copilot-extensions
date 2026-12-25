@@ -60,6 +60,7 @@ C_STATE = {
     # status bar use one vocabulary + palette (test-chamber #1290).
     "DIRTY": "#d70000",    # red (colour160)
     "WIP": "#d7af00",      # amber (colour178)
+    "PR": "#5f87ff",       # blue-violet (colour069) -- own open PR
     "FINAL": "#00af00",    # green (colour034) -- COMPLETED, refreshed + settled
     "MERGED": "#ff8700",   # orange (colour208) -- COMPLETED but not yet
                            # provably settled (Phase 5 closure descriptor);
@@ -111,7 +112,7 @@ KEY_ALIASES = {
 }
 
 
-def canonical_key(key):
+def canonical_key(key: str) -> str:
     """Fold a Textual key name to the picker's canonical token (identity for a
     key with no alias)."""
     return KEY_ALIASES.get(key, key)

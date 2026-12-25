@@ -1,0 +1,9 @@
+{
+  "comment": "Display own-branch PR status in the Picker without projecting downstream PR claims into status.",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}

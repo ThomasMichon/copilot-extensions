@@ -12,7 +12,7 @@ fixture-loading half is replaced by real data sources (``data_local`` / SSH).
 from __future__ import annotations
 
 import datetime as _dt
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any, cast
 
 from rich.cells import cell_len
@@ -21,6 +21,7 @@ from ...worktree_reporting_contract import row_identity
 from .. import prune
 from . import reciprocal
 from .controller_workspaces import managed_child, sessionless as _sessionless
+from .publication_display import cached_landed_label, publication_state
 from . import source_identity
 from .worktree_assets import asset_hints as _asset_hints
 from .worktree_assets import needs_descendant_details
@@ -153,6 +154,15 @@ def _pr(w: dict[str, Any]) -> str:
     return f"#{n}{tag}"
 
 
+def _session_live(w: dict[str, Any]) -> bool:
+    # A current lock observation supersedes legacy hints that did not qualify the CWD.
+    return bool(w.get("session_lock_live") or "session_lock_live" not in w and (
+        w.get("session_bound_live") or w.get("session_bridge_live")
+        or w.get("session_ahp_live") or w.get("execution_leg_live")
+        or w.get("session_bare_orphan")
+    ))
+
+
 def _state(w: dict[str, Any], relation_label: str = "") -> str:
     """Display label aligned with the canonical git WorktreeState vocabulary.
 
@@ -169,40 +179,35 @@ def _state(w: dict[str, Any], relation_label: str = "") -> str:
     agree with whatever ``_state()`` actually returned -- share one
     computation."""
     interpreted = prune.interpret_descriptor_payload(w.get("closure"))
+    st = (w.get("state") or "").lower()
+    # Actions can replace associations without reclassifying the checkout.
+    publication = publication_state(w)
+    if st not in ("gone", "dehydrated", "unknown") and not w.get("branch_drift") and (
+        publication == "PR" or publication is None and interpreted["label"] == "PR"
+    ):
+        return "PR"
     if interpreted.get("finalized_display") and relation_label != "HANDOFF":
         return "FINAL"
-    # Mux occupancy is independent of Copilot activity. A current lock
-    # observation supersedes legacy hints that did not qualify the CWD.
     lock_observed = "session_lock_live" in w
-    if (w.get("session_lock_live") or not lock_observed and (w.get("session_bound_live")
-            or w.get("session_bridge_live") or w.get("session_ahp_live")
-            or w.get("execution_leg_live")
-            or w.get("session_bare_orphan"))):
+    if _session_live(w):
         return "ACTIVE"
     if w.get("session_lock_observation_unavailable"):
         return "UNKNOWN"
     if relation_label == "HANDOFF":
         return "HANDOFF"
-    st = (w.get("state") or "").lower()
     if st:
         if st == "active" and lock_observed:
             return "UNKNOWN"
+        if st in ("completed", "unused", "convo"):
+            if interpreted["label"] in prune.LANDED_CHECKOUT_DISPLAY_LABELS:
+                return interpreted["label"]
+            if publication == "MERGED" and not w.get("dirty") and not w.get("branch_drift"):
+                return cached_landed_label(w) if interpreted["supported"] else "MERGED"
         # Conversation-only refinement: an UNUSED worktree whose session held
         # turns is not idle -- it's CONVO.
         if st == "unused" and w.get("turn_count", 0) > 0:
             return "CONVO"
         if st == "completed":
-            # worktree-finality-and-obligations Phase 5: mirror the PSMux/TMux
-            # status segment's FINAL vs MERGED split via the same canonical
-            # closure descriptor (`list --json --classify`'s additive
-            # ``closure`` field), instead of always collapsing COMPLETED to
-            # FINAL. Routed through ``prune.interpret_descriptor_payload`` for
-            # mixed-version fleet safety (a remote on an older/newer
-            # ``agent-worktrees`` never gets its raw ``closure.label`` trusted
-            # directly) -- degrades to MERGED (never FINAL) when the
-            # descriptor is absent or unsupported.
-            if interpreted["supported"] and interpreted["label"] in prune.LANDED_CHECKOUT_DISPLAY_LABELS:
-                return interpreted["label"]
             return "MERGED"
         return _STATE_LABEL.get(st, st.upper()[:6])
     pr = w.get("pr") or {}
@@ -223,7 +228,7 @@ def _state(w: dict[str, Any], relation_label: str = "") -> str:
 
 def _state_style(w: dict[str, Any], relation_label: str = "") -> str | None:
     """The closure descriptor's validated ``style`` (e.g. ``merged-blocked``),
-    surfaced only when ``_state()`` itself resolved to a landed checkout label
+    surfaced only when ``_state()`` itself resolved to a publication label
     through the descriptor. Reuses ``_state()``'s own resolution (rather than
     re-deriving the same precedence) so a live mux/lock session -- which
     ``_state()`` reports as ACTIVE regardless of a stale ``completed``/
@@ -239,10 +244,13 @@ def _state_style(w: dict[str, Any], relation_label: str = "") -> str | None:
     styling off of; the engine does not yet consume this field to recolor a
     row -- it still colors by the plain ``state`` label alone.
     """
-    if _state(w, relation_label) not in prune.LANDED_CHECKOUT_DISPLAY_LABELS:
-        return None
+    state = _state(w, relation_label)
+    if state == "PR":
+        return "pr"
+    if state in prune.QUALIFIED_STYLES:
+        return prune.QUALIFIED_STYLES[state]
     interpreted = prune.interpret_descriptor_payload(w.get("closure"))
-    if interpreted["supported"] and interpreted["label"] in prune.LANDED_CHECKOUT_DISPLAY_LABELS:
+    if interpreted["supported"] and state == interpreted["label"] and state in prune.PUBLICATION_DISPLAY_LABELS:
         return interpreted["style"]
     return None
 
@@ -629,6 +637,10 @@ WT_SORT_KEYS: list[tuple[str, Callable[[dict[str, Any]], Any]]] = [
 ]
 
 
+def in_active_section(w: Mapping[str, object]) -> bool:
+    return w.get("state") == "ACTIVE" or bool(w.get("pr_session_active"))
+
+
 def wt_row_always_visible(w: dict[str, Any]) -> bool:
     """True for a worktree row the "/" command-bar filter must never hide
     (#2228 Phase 4) -- the cross-effort record-shape-contract: a live or
@@ -643,7 +655,7 @@ def wt_row_always_visible(w: dict[str, Any]) -> bool:
     ``state: "active"``) with none of those live-signal booleans set
     (review finding -- the Active section's trustworthiness is this
     contract's whole point, not just its literal live-signal subset)."""
-    return bool(w.get("state") == "ACTIVE" or w.get("mux_live")
+    return bool(in_active_section(w) or w.get("mux_live")
                 or w.get("session_lock_live") or w.get("session_bound_live")
                 or w.get("session_bridge_live") or w.get("session_ahp_live")
                 or w.get("execution_leg_live") or w.get("session_bare_orphan"))
@@ -742,6 +754,7 @@ def norm(
     # ``_state_style()`` (which must agree on whether HANDOFF actually won)
     # and reused below rather than recomputed for the ``relation`` field.
     relation_label = reciprocal.short_label(reciprocal_relation)
+    state = _state(w, relation_label)
     record: dict[str, Any] = {
         "id": w["id"],
         "id4": id4,
@@ -776,7 +789,10 @@ def norm(
         "awaiting_operator": awaiting_operator,
         "kind": kind,
         "tracking": w.get("status", ""),
-        "state": _state(w, relation_label),
+        "state": state,
+        "pr_session_active": state == "PR" and (
+            _session_live(w) or w.get("state") == "active" and "session_lock_live" not in w
+        ),
         "state_style": _state_style(w, relation_label),
         "status_markers": _status_markers(w),
         "asset_hints": _asset_hints(w),
@@ -812,7 +828,7 @@ def norm(
         "ff_eligible": _ff_from_raw(w),
         "sync_eligible": _ff_from_raw(w) or (
             bool(pair_id) and w.get("state") in {"unused", "convo", "completed"}
-            and _state(w, relation_label) != "ACTIVE"
+            and state not in ("ACTIVE", "PR")
             and w.get("dirty") == 0 and w.get("ahead") == 0
         ),
         "attached": bool(w.get("mux_attached")) and not _mux_observation_unknown(w),
@@ -897,7 +913,7 @@ def for_source(
 # so a renderer can present them as a unit (sibling summary + an aggregate
 # attention flag). Kept pure + additive; the visual indented sub-row nesting is a
 # separate engine change.
-_PAIR_ATTENTION_STATES = frozenset({"WIP", "DIRTY", "ORPHAN"})
+_PAIR_ATTENTION_STATES = frozenset({"PR", "WIP", "DIRTY", "ORPHAN"})
 
 
 def _pair_wants_attention(row: dict[str, Any]) -> bool:
@@ -950,8 +966,8 @@ def bucket(wts: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[s
 
     Sections key off the canonical *state*, not the tracking status:
 
-    * **active**    -- in session (state ``ACTIVE``: a live Copilot/mux session
-      owns the worktree). NOT merely "status active / not finalized". Sorted
+    * **active**    -- a live session owns the worktree (including rows with
+      ``PR`` status and a live session). NOT merely "status active / not finalized". Sorted
       newest-started-first (``age_secs``).
     * **completed** -- finalized or merged (state ``FINAL`` or ``MERGED`` --
       see ``_state``'s Phase 5 closure-descriptor split), regardless of age.
@@ -962,11 +978,11 @@ def bucket(wts: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[s
       age, so a long-running worktree the operator just resumed doesn't sink
       below one that is merely newer but untouched since it was created.
     """
-    active = sorted((w for w in wts if w["state"] == "ACTIVE"),
+    active = sorted((w for w in wts if in_active_section(w)),
                     key=lambda w: w["age_secs"])
     completed = sorted((w for w in wts if w["state"] in ("FINAL", "MERGED")),
                        key=lambda w: w["age_secs"])
     recent = sorted(
-        (w for w in wts if w["state"] not in ("ACTIVE", "FINAL", "MERGED")),
+        (w for w in wts if not in_active_section(w) and w["state"] not in ("FINAL", "MERGED")),
         key=_last_active_secs)
     return active, recent, completed
