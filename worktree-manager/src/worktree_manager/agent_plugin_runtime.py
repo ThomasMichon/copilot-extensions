@@ -557,6 +557,12 @@ def _resolve_shared_application_slot(
             return True, None
         if install_footprint(home) != "new":
             return False, None
+        if plugin_id == "agent-worktrees":
+            # The Worktrees entrypoint also requires opt-in in its launch profile.
+            env = os.environ if environment is None else environment
+            profile = Path(env.get("USERPROFILE" if os.name == "nt" else "HOME", ""))
+            if not profile.is_absolute() or (profile != home and install_footprint(profile) != "new"):
+                return True, None
         suite = home / ".copilot-extensions"
         if os.path.lexists(suite / "marketplaces"):
             return True, None

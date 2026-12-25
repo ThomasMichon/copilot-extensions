@@ -12,9 +12,11 @@ import json
 import os
 from collections.abc import Callable
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 from typing import Any, NoReturn
+import venv
 
 import pytest
 from machine_transport import MachineEntry, SSHEnvironment
@@ -919,6 +921,78 @@ def test_implicit_legacy_engine_survives_unactivated_context(
 
     assert ec.installed_engine_command() == [str(python), "-B", "-m", "agent_worktrees"]
     assert ec.installed_engine_command(dict(os.environ)) is None
+
+
+def test_shared_application_authentication_obeys_the_engine_launch_profile(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from _installation_context_fixtures import write_json, write_slot
+    from worktree_manager import repository_authentication
+
+    state, profile = tmp_path / "state", tmp_path / "profile"
+    monkeypatch.setenv("AGENT_HOME", str(state))
+    monkeypatch.setenv("HOME", str(profile))
+    monkeypatch.setenv("USERPROFILE", str(profile))
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    suite = state / ".copilot-extensions"
+    app = suite / "apps" / "agent-worktrees"
+    slot = app / "versions" / "1.2.3"
+    environment = slot / ".venv"
+    venv.EnvBuilder(with_pip=False).create(environment)
+    (slot / ".install-complete.json").write_text("{}", encoding="utf-8")
+    (app / "current-version").write_text(slot.name, encoding="utf-8")
+    write_json(slot / "application.json", {"name": "agent-worktrees"})
+    (suite / "install-footprint").write_text("new\n", encoding="utf-8")
+
+    legacy = state / ".agent-worktrees"
+    write_slot(legacy / "versions" / slot.name, windows=os.name == "nt")
+    (legacy / "current-version").write_text(slot.name, encoding="utf-8")
+    write_json(legacy / "deploy-manifest.json", {
+        "service": "agent-worktrees", "source": {"plugin": "agent-worktrees"},
+    })
+
+    package = environment / (
+        "Lib/site-packages/agent_worktrees" if os.name == "nt"
+        else f"lib/python{sys.version_info.major}.{sys.version_info.minor}/site-packages/agent_worktrees"
+    )
+    package.mkdir(parents=True)
+    (package / "__init__.py").write_text("", encoding="utf-8")
+    source = Path(__file__).resolve().parents[2] / "plugins" / "agent-worktrees" / "src" / "agent_worktrees"
+    shutil.copyfile(source / "app_footprint.py", package / "app_footprint.py")
+    contract = repository_authentication.CONTRACT
+    write_json(package / "repository-authentication-v1.json", {
+        "contract": contract, "version": 1, "operations": ["inspect"],
+        "read_only": True, "configuration": 1,
+    })
+    (package / "__main__.py").write_text(
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        "from agent_worktrees.app_footprint import current\n"
+        "app = current()\n"
+        "assert app is not None\n"
+        "assert sys.argv[1:] == ['repos', 'authentication', 'inspect', '--context-project', "
+        "'sample', '--repository', 'sample', '--json']\n"
+        f"assert app.root == Path({str(app)!r})\n"
+        f"assert Path.home() == Path({str(profile)!r})\n"
+        "print(json.dumps({\n"
+        f"    'contract': {contract!r}, 'version': 1, 'status': 'observed',\n"
+        "    'target': {'resource': 'sample/sample', 'installation': 'agent-worktrees:' + 'a' * 64, "
+        "'machine': 'fixture'},\n"
+        "    'registry_revision': 'b' * 64, 'observed_at': '2026-01-01T00:00:00Z',\n"
+        "    'configuration': {'entries': [{'id': 'selected', 'title': 'Fixture application', "
+        "'status': 'observed', 'card': {'title': 'Fixture', 'body': 'Application launched'}}],\n"
+        "    'summary': {'status': 'observed', 'observed_at': '2026-01-01T00:00:00Z'}}\n"
+        "}))\n",
+        encoding="utf-8",
+    )
+    profile_selector = profile / ".copilot-extensions" / "install-footprint"
+    profile_selector.parent.mkdir(parents=True)
+    profile_selector.write_text("legacy\n", encoding="utf-8")
+    assert ec.installed_engine_command() is None
+    assert ec.installed_engine_command(dict(os.environ)) is None
+
+    profile_selector.write_text("new\n", encoding="utf-8")
+    assert repository_authentication.inventory("sample")["entries"][0]["id"] == "selected"
 
 
 def test_installed_engine_command_allows_manifest_version_skew(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

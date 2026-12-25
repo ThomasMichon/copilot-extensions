@@ -494,7 +494,8 @@ def test_targeted_history_uses_the_selected_application_engine(
     (suite / "install-footprint").write_text("new\n", encoding="utf-8")
     patch_profile(monkeypatch, agent_plugin_runtime, home)
     monkeypatch.setattr(agent_plugin_runtime, "resolve_installed_plugin_invocation", RESOLVE_ENGINE_INVOCATION)
-    request.spec = replace(calls[0], context=(("AGENT_HOME", str(home)),))
+    profile_key = "USERPROFILE" if os.name == "nt" else "HOME"
+    request.spec = replace(calls[0], context=(("AGENT_HOME", str(home)), (profile_key, str(home))))
     request.state, request.exit_code = "completed", 0
     assert READ_OPERATIONS(engine_source=str(app.resolve()))["guide"]["state"] == "succeeded"
     assert "guide" not in READ_OPERATIONS(engine_source=str(legacy.resolve()))
