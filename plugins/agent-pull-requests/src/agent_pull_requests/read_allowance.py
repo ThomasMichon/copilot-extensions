@@ -235,7 +235,7 @@ class ReadAllowance:
             if result.returncode:
                 raise ValueError("admission preview failed")
             denial = parse_decision_reply(result.stdout)
-        except (OSError, ValueError, RecursionError, subprocess.SubprocessError):
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
             denial = Deferral("accounting_unavailable")
         if denial is not None:
             self.record_deferral(binding, lane, denial)

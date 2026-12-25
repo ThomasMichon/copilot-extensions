@@ -254,14 +254,17 @@ def test_stalled_rebuild_attempt_rotates_without_committing_the_cursor(tmp_path:
     assert owner.select_rebuild(keys, limit=1) == keys[:1]
 
 
-def test_slow_preview_cannot_spend_the_cycle_deadline(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("invalid_frame", [False, True])
+def test_preview_failure_cannot_stop_inventory_or_spend_the_cycle_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, invalid_frame: bool,
 ) -> None:
     selected = replace(binding(tmp_path), read_allowance=read_allowance.ReadAllowanceConfig(1))
     owner = read_allowance.ReadAllowance(tmp_path, (selected,), clock=lambda: 100.0)
 
     def preview(argv: list[str], *, timeout: float, **_kwargs: object) -> None:
         assert 0 < timeout < 2
+        if invalid_frame:
+            raise RuntimeError("invalid native completion frame")
         raise subprocess.TimeoutExpired(argv, timeout)
 
     monkeypatch.setattr(read_allowance, "run_observation_command", preview)
