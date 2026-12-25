@@ -80,7 +80,7 @@ def test_skill_and_record_are_discoverable_without_a_runtime() -> None:
     "keep review, planning, explanation, and service-only requests within their asked scope",
     "Clear in-control workspace blockers directly",
     "including terse go-aheads",
-    "resolve ambiguity via exploration with the simplest reversible default",
+    "resolve implementation ambiguity via exploration with the simplest reversible default",
     "commit to the simplest sound action over deliberation",
     "personal data mutation",
     "system/elevation changes",
