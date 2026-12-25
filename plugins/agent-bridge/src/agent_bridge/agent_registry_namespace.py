@@ -72,6 +72,31 @@ class NamespaceListIncomplete(RuntimeError):
     """
 
 
+def _escape_non_printable(text: str) -> str:
+    return "".join(
+        ch if ch.isprintable()
+        else (f"\\x{ord(ch):02x}" if ord(ch) < 0x100 else f"\\u{ord(ch):04x}")
+        for ch in text
+    )
+
+
+def _stderr_tail(stderr: str, *, max_lines: int = 3, max_chars: int = 240) -> str:
+    """Return a bounded, single-line tail of provider stderr for daemon logs."""
+    if not stderr:
+        return ""
+    lines = [
+        _escape_non_printable(" ".join(line.split()))
+        for line in stderr.splitlines()
+        if line.strip()
+    ]
+    if not lines:
+        return ""
+    tail = " | ".join(lines[-max_lines:])
+    if len(tail) > max_chars:
+        return "..." + tail[-(max_chars - 3):]
+    return tail
+
+
 class NamespaceResolver(ABC):
     """Pluggable resolver for a namespace of agents."""
 
@@ -369,6 +394,22 @@ class CliNamespaceResolver(NamespaceResolver):
                 return []
             return await self._fallback_or_raise("list")
 
+        if res is not None and res[0] != 0:
+            tail = _stderr_tail(res[2])
+            if tail:
+                log.warning(
+                    "CLI namespace '%s:' enumeration failed (exit %d): %s",
+                    self._prefix,
+                    res[0],
+                    tail,
+                )
+            else:
+                log.warning(
+                    "CLI namespace '%s:' enumeration failed (exit %d)",
+                    self._prefix,
+                    res[0],
+                )
+
         reason = "failed to execute" if res is None else f"exited {res[0]}"
         if self._fallback is None:
             raise NamespaceListIncomplete(f"{self._binstub} namespace-list {reason}")
@@ -633,10 +674,25 @@ class CliNamespaceResolver(NamespaceResolver):
                         container=spec.get("container"),
                         venue=venue or None,
                     )
-            elif self._fallback is None:
-                raise RuntimeError(
-                    f"CLI namespace provider exited with status {rc} during resolution"
-                )
+            else:
+                tail = _stderr_tail(err)
+                if tail:
+                    log.warning(
+                        "CLI namespace '%s:' resolution failed (exit %d): %s",
+                        self._prefix,
+                        rc,
+                        tail,
+                    )
+                else:
+                    log.warning(
+                        "CLI namespace '%s:' resolution failed (exit %d)",
+                        self._prefix,
+                        rc,
+                    )
+                if self._fallback is None:
+                    raise RuntimeError(
+                        f"CLI namespace provider exited with status {rc} during resolution"
+                    )
         return await self._fallback_or_raise(
             "resolve",
             name,
