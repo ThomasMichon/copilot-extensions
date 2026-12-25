@@ -7,8 +7,9 @@ import json
 import re
 import subprocess
 from pathlib import Path
+from typing import Any
 
-from . import codename, config as cfg, git_ops, output, root_chain, tracking
+from . import codename, config as cfg, config_acquisition, git_ops, output, root_chain, tracking
 from .providers import attribution
 
 COMMENT_ORIGIN_PROTOCOL = "agent-worktrees.comment-origin/v1"
@@ -51,7 +52,7 @@ def resolve_comment_origin(
     return prepare_comment_origin(record, config, visibility=visibility)
 
 
-def add_parsers(sub) -> None:
+def add_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     parser = sub.add_parser(
         "attribution-prepare", allow_abbrev=False,
         help="Prepare source metadata without provider access",
@@ -65,6 +66,7 @@ def add_parsers(sub) -> None:
     parser.add_argument("--visibility", choices=("public", "internal"), help="Comment destination visibility (default: public)")
     parser.add_argument("--source-root", type=Path, help="Exact managed producer root; requires comment-origin mode and absolute --config")
     parser.add_argument("--capabilities", action="store_true", help="Discover comment-origin support without resolving source or configuration")
+    parser.add_argument("--recovery-opening-head", help=argparse.SUPPRESS)
 
 
 def prepare_comment_origin(
@@ -103,7 +105,10 @@ def prepare_comment_origin(
     return result
 
 
-def prepare(body: str, record, config, *, head: str, omit: bool = False, tag: str | None = None) -> dict:
+def prepare(
+    body: str, record: tracking.WorktreeRecord, config: cfg.Config,
+    *, head: str, omit: bool = False, tag: str | None = None,
+) -> dict[str, Any]:
     mode = config.default_repo.pr.source_attribution
     marker = ""
     if tag is not None:
@@ -114,7 +119,7 @@ def prepare(body: str, record, config, *, head: str, omit: bool = False, tag: st
         )):
             raise ValueError("fallback tag contains a private source identifier")
     if not omit and mode is True:
-        sessions = record.sessions
+        sessions = record.sessions or []
         live = [item for item in sessions if not item.ended_at]
         session = (live[-1] if live else sessions[-1]).session_id if sessions else ""
         marker = attribution.build_marker(
@@ -147,6 +152,12 @@ def cmd_attribution_prepare(args: argparse.Namespace) -> int:
         visibility = getattr(args, "visibility", None)
         source_root = getattr(args, "source_root", None)
         capabilities = getattr(args, "capabilities", False)
+        recovery_head = getattr(args, "recovery_opening_head", None)
+        if recovery_head is not None and (
+            comment_origin or args.body_file or args.tag or args.omit_source or not args.json
+            or re.fullmatch(r"[0-9a-f]{40}", recovery_head) is None or recovery_head == "0" * 40
+        ):
+            raise ValueError("invalid attribution recovery marker request")
         if comment_origin and (args.body_file or args.tag or args.omit_source):
             raise ValueError("comment origin cannot compose a PR body, tag or omission override")
         if not comment_origin and visibility is not None:
@@ -178,7 +189,7 @@ def cmd_attribution_prepare(args: argparse.Namespace) -> int:
                 project = next(iter(repositories))
             if not isinstance(project, str) or not project.strip():
                 raise ValueError("explicit comment origin requires a configured project name")
-            with cfg.config_acquisition.capture_config_observations() as observations:
+            with config_acquisition.capture_config_observations() as observations:
                 config = cfg.load_config(config_path, project=project)
             if any(
                 finding.reason in {"unreadable-source", "invalid-shape", "invalid-yaml", "invalid-entry"}
@@ -193,6 +204,8 @@ def cmd_attribution_prepare(args: argparse.Namespace) -> int:
         config = cfg.load_config(Path(args.config) if args.config else None)
         cwd = Path.cwd()
         worktree_id = tracking.find_worktree_id_by_cwd(str(cwd), project=config.repo_name)
+        if worktree_id is None:
+            raise ValueError("run attribution-prepare inside a managed source worktree")
         record = tracking.load_record_by_id(worktree_id, tracking_path=cfg.tracking_dir(config.repo_name))
         if record is None:
             raise ValueError("run attribution-prepare inside a managed source worktree")
@@ -203,6 +216,17 @@ def cmd_attribution_prepare(args: argparse.Namespace) -> int:
             print(json.dumps(result))
             return 0
         root = Path(record.worktree_path).resolve()
+        if recovery_head is not None:
+            if cwd.resolve() != root or config.default_repo.pr.source_attribution is not True:
+                raise ValueError("recovery marker requires the exact source root and plaintext policy")
+            if not record.execution_machine:
+                raise ValueError("recovery marker requires recorded execution machine identity")
+            # The opening session is not inferred from the session doing the repair.
+            marker = attribution.build_marker(
+                record.worktree_id, machine=record.execution_machine, head=recovery_head,
+            )
+            print(json.dumps({"version": 1, "marker": marker, "attributed": True}))
+            return 0
         body = args.body_file.read_text(encoding="utf-8") if args.body_file else ""
         head = git_ops.git(
             "rev-parse", "HEAD", cwd=str(root), check=True, isolated_repository=True, timeout=10,

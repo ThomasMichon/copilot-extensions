@@ -140,19 +140,7 @@ def create_foreign_pr_from_branch(
     rec_path = cfg.tracking_dir() / f"{worktree_id}.yaml"
     pre_record = tracking.load_record(rec_path) if rec_path.exists() else None
 
-    # Same caller-identity selection `create_pr`'s own local path uses for
-    # the raw (non-codename) marker: `machine` from the tracking record
-    # itself (never `config.machine`, which is this PROCESS's own machine
-    # and can differ from the record's if, e.g., config was resolved
-    # cross-machine), and `session` as the latest LIVE session (or, absent
-    # one, the latest recorded) from `record.sessions` -- never
-    # `parent_session`, which identifies whatever session originally
-    # SPAWNED the worktree and may not be the one driving this PR at all.
     machine = pre_record.execution_machine if pre_record else ""
-    session = ""
-    if pre_record and pre_record.sessions:
-        live = [s for s in pre_record.sessions if not s.ended_at]
-        session = (live[-1] if live else pre_record.sessions[-1]).session_id
     codename = getattr(pre_record, "codename", "") if pre_record else ""
 
     # Same tri-state resolution `create_pr`'s own local path uses:
@@ -188,14 +176,6 @@ def create_foreign_pr_from_branch(
             full_body = attr.append_marker(body or "", marker)
         else:
             full_body = attr.strip_marker(body or "")
-    elif effective_attribution is True:
-        # `build_marker`'s own `head=` parameter is documented as a commit
-        # SHA (the local path passes its own just-pushed squash commit's
-        # SHA) -- this no-checkout path never has one verified before the
-        # provider call, so it's omitted rather than passing the branch
-        # NAME as if it were authoritative SHA metadata.
-        marker = attr.build_marker(worktree_id, machine=machine, session=session)
-        full_body = attr.append_marker(body or "", marker)
     else:
         full_body = attr.strip_marker(body or "")
 
@@ -239,6 +219,11 @@ def create_foreign_pr_from_branch(
                     pull = existing
                     reused = True
         if pull is None:
+            if effective_attribution is True:
+                return {"error": (
+                    "Native foreign creation cannot bind plaintext attribution to an opening head. "
+                    "Open from the destination's managed source worktree instead."
+                ), "repo": target_repo}
             # Deferred until we actually need to open a PR (not just
             # reuse one) -- matching the local path, which only validates
             # the body when it's genuinely about to publish one. Checking

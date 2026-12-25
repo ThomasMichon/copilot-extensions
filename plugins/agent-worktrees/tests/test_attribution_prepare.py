@@ -11,8 +11,9 @@ from typing import Any
 import pytest
 
 from agent_worktrees import attribution_prepare_cli as cli
-from agent_worktrees import config as cfg, git_ops, root_chain, tracking
+from agent_worktrees import config as cfg, git_ops, pr_publication_state, root_chain, tracking
 from agent_worktrees.providers import attribution
+from agent_worktrees.providers.base import PullResult
 from agent_worktrees.worktree_machine_identity import WorktreeMachineIdentity
 
 pytestmark = [
@@ -30,6 +31,8 @@ def fixture(
         "codename": "bolted-circuit", "codename_source": source,
         "worktree_path": "fixture-root", "sessions": [],
     }, path=Path("fixture-root.yaml"))
+    record.machine, record.platform = "private-machine", "linux"
+    record.machine_identity = WorktreeMachineIdentity("private-machine", "linux", "private-machine")
     repository = SimpleNamespace(pr=SimpleNamespace(
         source_attribution=mode, source_attribution_configured=explicit,
     ))
@@ -145,6 +148,61 @@ def test_explicit_raw_mode_preserves_existing_contract() -> None:
     record.sessions[0].ended_at = "past"
     marker = attribution.parse_marker(cli.prepare("", record, config, head="abc")["marker"])
     assert marker is not None and marker["session"] == "fixture-ended"
+
+
+@pytest.mark.parametrize("head,returncode", [("a" * 40, 0), ("a" * 8, 1), ("0" * 40, 1)])
+def test_recovery_marker_uses_only_the_proven_opening_head(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capfd: pytest.CaptureFixture[str],
+    head: str, returncode: int,
+) -> None:
+    record, config = fixture(True)
+    record.worktree_path = str(tmp_path)
+    config.repo_name = "fixture"
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cfg, "load_config", lambda *a: config)
+    monkeypatch.setattr(cfg, "tracking_dir", lambda *a: tmp_path)
+    monkeypatch.setattr(tracking, "find_worktree_id_by_cwd", lambda *a, **k: record.worktree_id)
+    monkeypatch.setattr(tracking, "load_record_by_id", lambda *a, **k: record)
+    monkeypatch.setattr(git_ops, "git", lambda *a, **k: pytest.fail("current checkout is not opening evidence"))
+    args = argparse.Namespace(config=None, body_file=None, tag=None, omit_source=False,
+                              json=True, recovery_opening_head=head)
+    assert cli.cmd_attribution_prepare(args) == returncode
+    result = json.loads(capfd.readouterr().out)
+    if returncode == 0:
+        assert attribution.parse_marker(result["marker"]) == {
+            "worktree": "private-tree", "machine": "private-machine", "head": head,
+        }
+    else:
+        assert "marker" not in result
+
+
+@pytest.mark.parametrize("observed_head", ["a" * 40, "b" * 40])
+def test_unattributed_create_receipt_is_retained_only_for_the_acknowledged_opening_head(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, observed_head: str,
+) -> None:
+    record, config = fixture(True)
+    record.worktree_path = str(tmp_path)
+    config.repo_name = record.repo
+    target = tracking.PRRecord(state="creating", branch="topic", repo="example/app", provider="gitea")
+    record.prs.append(target)
+    monkeypatch.setattr(cfg, "tracking_dir", lambda *a: tmp_path)
+    tracking.save_record(record, tmp_path / "private-tree.yaml")
+    url = "https://forge.example.test/example/app/pulls/7"
+    pr_publication_state.persist_pull(
+        config, record, target, PullResult(url=url, number=7, head_sha=observed_head),
+        head_sha="a" * 40, marker_published=False, session="",
+    )
+    saved = tracking.load_record(record.yaml_path)
+    assert saved is not None
+    receipt = saved.prs[0].creation
+    if observed_head == "a" * 40:
+        assert receipt == {
+            "unattributed_opening_head": observed_head,
+            "unattributed_opening_number": "7",
+            "unattributed_opening_url": url,
+        }
+    else:
+        assert not receipt
 
 
 def test_empty_tagged_body_has_no_leading_blank_lines(monkeypatch: pytest.MonkeyPatch) -> None:

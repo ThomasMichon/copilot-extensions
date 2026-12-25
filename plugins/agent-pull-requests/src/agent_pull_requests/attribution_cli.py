@@ -518,3 +518,7 @@ def add_parser(
     decode_p.add_argument("--worktrees-command", required=True, help="Absolute attributable agent-worktrees command")
     decode_p.add_argument("--json", action="store_true")
     decode_p.set_defaults(handler=_cmd_decode, prefix_factory=prefix_factory)
+
+    from .attribution_recovery import add_parser as add_recovery_parser
+
+    add_recovery_parser(sub)

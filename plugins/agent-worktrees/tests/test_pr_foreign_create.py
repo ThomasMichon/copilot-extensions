@@ -5,15 +5,25 @@ worktree (``pull-request-capability`` effort, Phase 2d)."""
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
 import pytest
 
 from agent_worktrees import config as cfg
 from agent_worktrees import pr_config, pr_foreign_create, tracking
 from agent_worktrees.providers import base as providers
 
+_TrackingSetup = tuple[Path, str]
+
 
 class _FakePull:
-    def __init__(self, *, url, number, state="open", label_error="", draft=None):
+    metadata: dict[str, Any]
+
+    def __init__(
+        self, *, url: str, number: int, state: str = "open", label_error: str = "", draft: bool | None = None,
+    ) -> None:
         self.url = url
         self.number = number
         self.state = state
@@ -24,19 +34,26 @@ class _FakePull:
 
 class _FakeProvider:
     name = "gitea"
+    get_publication_labels: Callable[..., tuple[str, ...]]
+    add_publication_labels: Callable[..., None]
 
-    def __init__(self, result=None, error=None, existing=None):
+    def __init__(
+        self, result: _FakePull | None = None, error: Exception | None = None,
+        existing: _FakePull | None = None,
+    ) -> None:
         self._result = result
         self._error = error
         self._existing = existing
-        self.calls: list = []
-        self.find_calls: list = []
+        self.calls: list[tuple[providers.PRScope, object]] = []
+        self.find_calls: list[tuple[str, str, str, object]] = []
 
-    def find_pull_by_head(self, repo, head, *, api_base="", token=None):
+    def find_pull_by_head(
+        self, repo: str, head: str, *, api_base: str = "", token: object = None,
+    ) -> _FakePull | None:
         self.find_calls.append((repo, head, api_base, token))
         return self._existing
 
-    def create_pull(self, scope, *, token=None):
+    def create_pull(self, scope: providers.PRScope, *, token: object = None) -> _FakePull | None:
         self.calls.append((scope, token))
         if self._error:
             raise self._error
@@ -44,7 +61,7 @@ class _FakeProvider:
 
 
 @pytest.fixture
-def _tracking_setup(tmp_path, monkeypatch):
+def _tracking_setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _TrackingSetup:
     tracking_d = tmp_path / "tracking"
     tracking_d.mkdir()
     monkeypatch.setattr(cfg, "tracking_dir", lambda name=None: tracking_d)
@@ -56,7 +73,7 @@ def _tracking_setup(tmp_path, monkeypatch):
     return tracking_d, worktree_id
 
 
-def _config(worktree_repo="caller-repo"):
+def _config(worktree_repo: str = "caller-repo") -> cfg.Config:
     return cfg.Config(
         srcroot="/tmp", machine="test", platform="linux",
         repo_name=worktree_repo,
@@ -69,10 +86,10 @@ def _config(worktree_repo="caller-repo"):
 
 
 def _foreign_resolution(
-    *, same_as_active=False, provider="gitea", labels=(),
-    required_body_sections=(), source_attribution="codename",
-    enabled=True, source_attribution_configured=True,
-):
+    *, same_as_active: bool = False, provider: str = "gitea", labels: tuple[str, ...] = (),
+    required_body_sections: tuple[str, ...] = (), source_attribution: cfg.SourceAttribution = "codename",
+    enabled: bool = True, source_attribution_configured: bool = True,
+) -> pr_config.ForeignRepoResolution:
     repo_cfg = cfg.RepoConfig(
         anchor="/tmp/other-anchor", worktree_root="/tmp/other-wt",
         default_branch="dev", remote="origin",
@@ -94,8 +111,9 @@ def _foreign_resolution(
     ("codename", True, "custom", True),
 ])
 def test_author_export_roundtrip_preserves_attribution_consent(
-    monkeypatch, tmp_path, _tracking_setup, attribution, configured, codename_source, marker,
-):
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, _tracking_setup: _TrackingSetup,
+    attribution: cfg.SourceAttribution, configured: bool, codename_source: str, marker: bool,
+) -> None:
     from dataclasses import replace
     from agent_worktrees import pr_author_cli, pr_worker_config
 
@@ -107,6 +125,7 @@ def test_author_export_roundtrip_preserves_attribution_consent(
     target = _foreign_resolution(
         source_attribution=attribution, source_attribution_configured=configured,
     ).repo_config
+    assert target is not None
     target = replace(target, pr=replace(target.pr, api_base="https://forge.invalid"))
     policy = tmp_path / "worker-author.json"
     pr_worker_config.export_config(
@@ -128,16 +147,16 @@ def test_author_export_roundtrip_preserves_attribution_consent(
     )
     assert result["pr_opened"] and result["claimed"], result
     assert ("agent-worktrees:source" in backend.calls[0][0].body) is marker
-    assert pr_config.resolve_repo_config_for_slug(
-        loaded, "owner/other-repo",
-    ).repo_config.pr.source_attribution_configured is configured
+    resolved = pr_config.resolve_repo_config_for_slug(loaded, "owner/other-repo").repo_config
+    assert resolved is not None and resolved.pr.source_attribution_configured is configured
 
 
 @pytest.mark.parametrize("body", ["Incomplete description", "## Intent\n\nComplete description"])
 @pytest.mark.parametrize("caller_origin", [None, "conflicting"])
 def test_author_export_roundtrip_enforces_required_body_and_labels(
-    monkeypatch, tmp_path, _tracking_setup, body, caller_origin,
-):
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, _tracking_setup: _TrackingSetup,
+    body: str, caller_origin: str | None,
+) -> None:
     from dataclasses import replace
     from agent_worktrees import pr_author_cli, pr_publication_labels, pr_worker_config
 
@@ -154,6 +173,7 @@ def test_author_export_roundtrip_enforces_required_body_and_labels(
     target = _foreign_resolution(
         required_body_sections=("Intent",), labels=("policy-required",), source_attribution=False,
     ).repo_config
+    assert target is not None
     target = replace(target, pr=replace(
         target.pr, api_base="https://forge.invalid", push_timeout_seconds=37.5,
         publication_origin=pr_publication_labels.PublicationOrigin("author", ("source:target",)),
@@ -188,21 +208,21 @@ def test_author_export_roundtrip_enforces_required_body_and_labels(
     else:
         assert "missing required non-empty section" in result["error"]
         assert not backend.calls
-    assert pr_config.resolve_repo_config_for_slug(
-        loaded, "owner/other-repo",
-    ).repo_config.pr.push_timeout_seconds == 37.5
+    resolved = pr_config.resolve_repo_config_for_slug(loaded, "owner/other-repo").repo_config
+    assert resolved is not None and resolved.pr.push_timeout_seconds == 37.5
 
 
 @pytest.mark.parametrize("qualified", [True, False])
 def test_qualified_foreign_creation_retains_claim_and_postcreate_uncertainty(
-    monkeypatch, _tracking_setup, qualified,
-):
+    monkeypatch: pytest.MonkeyPatch, _tracking_setup: _TrackingSetup, qualified: bool,
+) -> None:
     from dataclasses import replace
     from agent_worktrees import pr_foreign_checks
     from agent_worktrees.pr_publication_config import PublicationChecksConfig
 
     _, wid = _tracking_setup
     resolution = _foreign_resolution(provider="azure-devops")
+    assert resolution.repo_config is not None
     resolution = replace(
         resolution, repo_config=replace(
             resolution.repo_config, pr=replace(
@@ -217,7 +237,7 @@ def test_qualified_foreign_creation_retains_claim_and_postcreate_uncertainty(
     monkeypatch.setattr(providers, "get_provider", lambda *_: backend)
     monkeypatch.setattr(providers, "account_token_for_slug", lambda *_: None)
 
-    def qualify(*args, **kwargs):
+    def qualify(*args: object, **kwargs: object) -> dict[str, object]:
         if not qualified:
             raise ValueError("reviewed source changed")
         return {"ok": True, "head": "a" * 40}
@@ -242,7 +262,9 @@ def test_qualified_foreign_creation_retains_claim_and_postcreate_uncertainty(
 
 
 @pytest.mark.parametrize("base", ["dev", "release", ""])
-def test_ado_retry_requires_the_authoritative_configured_base(monkeypatch, _tracking_setup, base):
+def test_ado_retry_requires_the_authoritative_configured_base(
+    monkeypatch: pytest.MonkeyPatch, _tracking_setup: _TrackingSetup, base: str,
+) -> None:
     _, wid = _tracking_setup
     monkeypatch.setattr(pr_config, "resolve_repo_config_for_slug",
                         lambda *_: _foreign_resolution(provider="azure-devops"))
@@ -264,8 +286,8 @@ def test_ado_retry_requires_the_authoritative_configured_base(monkeypatch, _trac
 class TestCreateForeignPrFromBranch:
     @pytest.mark.parametrize("observed", [False, None, "true"])
     def test_ado_reuse_retains_failed_or_unknown_requested_draft(
-        self, monkeypatch, _tracking_setup, observed,
-    ):
+        self, monkeypatch: pytest.MonkeyPatch, _tracking_setup: _TrackingSetup, observed: bool | None,
+    ) -> None:
         _, wid = _tracking_setup
         monkeypatch.setattr(pr_config, "resolve_repo_config_for_slug",
                             lambda *_: _foreign_resolution(provider="azure-devops"))
@@ -287,8 +309,8 @@ class TestCreateForeignPrFromBranch:
     @pytest.mark.parametrize("reuse", [False, True])
     @pytest.mark.parametrize("observed", [False, True])
     def test_reports_observed_draft_for_new_and_reused_ado_pr(
-        self, monkeypatch, _tracking_setup, reuse, observed,
-    ):
+        self, monkeypatch: pytest.MonkeyPatch, _tracking_setup: _TrackingSetup, reuse: bool, observed: bool | None,
+    ) -> None:
         _, wid = _tracking_setup
         monkeypatch.setattr(pr_config, "resolve_repo_config_for_slug",
                             lambda *_: _foreign_resolution(provider="azure-devops"))
@@ -306,8 +328,8 @@ class TestCreateForeignPrFromBranch:
 
     @pytest.mark.parametrize("reuse", [False, True])
     def test_explicit_origin_uses_target_binding_and_preserves_create_labels(
-        self, monkeypatch, _tracking_setup, reuse,
-    ):
+        self, monkeypatch: pytest.MonkeyPatch, _tracking_setup: _TrackingSetup, reuse: bool,
+    ) -> None:
         _, wid = _tracking_setup
         monkeypatch.setattr(pr_config, "resolve_repo_config_for_slug",
                             lambda *_: _foreign_resolution(labels=("create-only",)))
@@ -329,7 +351,7 @@ class TestCreateForeignPrFromBranch:
         if not reuse:
             assert backend.calls[0][0].labels == ("create-only",)
 
-    def test_unregistered_target_fails_honestly(self, monkeypatch, _tracking_setup):
+    def test_unregistered_target_fails_honestly(self, monkeypatch: pytest.MonkeyPatch, _tracking_setup: _TrackingSetup) -> None:
         _tracking_d, wid = _tracking_setup
         monkeypatch.setattr(
             pr_config, "resolve_repo_config_for_slug",
@@ -342,7 +364,7 @@ class TestCreateForeignPrFromBranch:
         assert "error" in result
         assert "not a registered repo" in result["error"]
 
-    def test_same_as_active_is_refused(self, monkeypatch, _tracking_setup):
+    def test_same_as_active_is_refused(self, monkeypatch: pytest.MonkeyPatch, _tracking_setup: _TrackingSetup) -> None:
         _tracking_d, wid = _tracking_setup
         monkeypatch.setattr(
             pr_config, "resolve_repo_config_for_slug",
@@ -356,8 +378,8 @@ class TestCreateForeignPrFromBranch:
         assert "own active repo" in result["error"]
 
     def test_opens_pr_and_claims_it_onto_the_calling_worktree(
-        self, monkeypatch, _tracking_setup,
-    ):
+        self, monkeypatch: pytest.MonkeyPatch, _tracking_setup: _TrackingSetup,
+    ) -> None:
         tracking_d, wid = _tracking_setup
         monkeypatch.setattr(
             pr_config, "resolve_repo_config_for_slug",
@@ -394,8 +416,8 @@ class TestCreateForeignPrFromBranch:
         assert fake_pull.url in refs
 
     def test_provider_failure_degrades_to_an_error_result(
-        self, monkeypatch, _tracking_setup,
-    ):
+        self, monkeypatch: pytest.MonkeyPatch, _tracking_setup: _TrackingSetup,
+    ) -> None:
         _tracking_d, wid = _tracking_setup
         monkeypatch.setattr(
             pr_config, "resolve_repo_config_for_slug",
@@ -413,8 +435,8 @@ class TestCreateForeignPrFromBranch:
         assert "pr_opened" not in result
 
     def test_missing_tracking_record_warns_instead_of_crashing(
-        self, monkeypatch, tmp_path,
-    ):
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    ) -> None:
         tracking_d = tmp_path / "tracking"
         tracking_d.mkdir()
         import agent_worktrees.config as cfg_mod
@@ -438,7 +460,9 @@ class TestCreateForeignPrFromBranch:
         assert result["claimed"] is False
         assert "claim_warning" in result
 
-    def test_attribution_disabled_strips_any_marker(self, monkeypatch, _tracking_setup):
+    def test_attribution_disabled_strips_any_marker(
+        self, monkeypatch: pytest.MonkeyPatch, _tracking_setup: _TrackingSetup,
+    ) -> None:
         _tracking_d, wid = _tracking_setup
         monkeypatch.setattr(
             pr_config, "resolve_repo_config_for_slug",
@@ -459,8 +483,8 @@ class TestCreateForeignPrFromBranch:
         assert "hello" in scope.body
 
     def test_respects_the_target_repos_required_body_sections(
-        self, monkeypatch, _tracking_setup,
-    ):
+        self, monkeypatch: pytest.MonkeyPatch, _tracking_setup: _TrackingSetup,
+    ) -> None:
         _tracking_d, wid = _tracking_setup
         monkeypatch.setattr(
             pr_config, "resolve_repo_config_for_slug",
@@ -483,8 +507,8 @@ class TestCreateForeignPrFromBranch:
         assert fake_provider.calls == []  # never reached the provider
 
     def test_defaults_attribution_from_the_target_repos_own_config(
-        self, monkeypatch, _tracking_setup,
-    ):
+        self, monkeypatch: pytest.MonkeyPatch, _tracking_setup: _TrackingSetup,
+    ) -> None:
         """``attribution=None`` (the default, no ``--no-attribution``) must
         resolve from the TARGET repo's own ``pr.source_attribution``, not an
         unconditional True -- a target configured ``source_attribution:
@@ -509,8 +533,8 @@ class TestCreateForeignPrFromBranch:
         assert "agent-worktrees:source" not in scope.body
 
     def test_a_claim_persistence_exception_degrades_to_a_warning(
-        self, monkeypatch, _tracking_setup,
-    ):
+        self, monkeypatch: pytest.MonkeyPatch, _tracking_setup: _TrackingSetup,
+    ) -> None:
         """The PR already exists on the provider once ``_ensure_pr_claim``/
         ``save_record``/``record_pr_event`` run -- any exception there must
         never escape and read as the whole create failing."""
@@ -540,8 +564,8 @@ class TestCreateForeignPrFromBranch:
         assert fake_pull.url in result["claim_warning"]
 
     def test_refuses_when_the_target_repo_has_pr_mode_disabled(
-        self, monkeypatch, _tracking_setup,
-    ):
+        self, monkeypatch: pytest.MonkeyPatch, _tracking_setup: _TrackingSetup,
+    ) -> None:
         _tracking_d, wid = _tracking_setup
         monkeypatch.setattr(
             pr_config, "resolve_repo_config_for_slug",
@@ -561,8 +585,8 @@ class TestCreateForeignPrFromBranch:
         assert fake_provider.calls == []
 
     def test_normalizes_azure_devops_active_state_to_open_for_the_claim(
-        self, monkeypatch, _tracking_setup,
-    ):
+        self, monkeypatch: pytest.MonkeyPatch, _tracking_setup: _TrackingSetup,
+    ) -> None:
         """ADO's own create_pull() returns its native status ("active"),
         never the cross-provider "open" literal _ensure_pr_claim requires --
         an unnormalized ADO PR would otherwise silently open unclaimed."""
@@ -590,8 +614,8 @@ class TestCreateForeignPrFromBranch:
         assert fake_pull.url in refs
 
     def test_codename_from_a_custom_wordlist_never_publishes_unconfigured(
-        self, monkeypatch, _tracking_setup,
-    ):
+        self, monkeypatch: pytest.MonkeyPatch, _tracking_setup: _TrackingSetup,
+    ) -> None:
         """Mirrors the local path's provenance gate: an implicit (never
         explicitly reviewed) custom-wordlist codename must never publish,
         even though it's a syntactically valid handle."""
@@ -622,8 +646,8 @@ class TestCreateForeignPrFromBranch:
         assert "shimmering-quartz" not in scope.body
 
     def test_codename_from_a_custom_wordlist_publishes_once_configured(
-        self, monkeypatch, _tracking_setup,
-    ):
+        self, monkeypatch: pytest.MonkeyPatch, _tracking_setup: _TrackingSetup,
+    ) -> None:
         _tracking_d, wid = _tracking_setup
         record = tracking.load_record(_tracking_d / f"{wid}.yaml")
         record.codename = "shimmering-quartz"
@@ -650,8 +674,8 @@ class TestCreateForeignPrFromBranch:
         assert "shimmering-quartz" in scope.body
 
     def test_codename_marker_is_folded_with_the_root_chain_owner(
-        self, monkeypatch, _tracking_setup,
-    ):
+        self, monkeypatch: pytest.MonkeyPatch, _tracking_setup: _TrackingSetup,
+    ) -> None:
         """The foreign-PR path must apply the SAME root-aware codename
         composition as the local `create_pr` path: a calling worktree with
         an `owner_ref` chain must publish `root=<root-codename>` alongside
@@ -702,55 +726,31 @@ class TestCreateForeignPrFromBranch:
         assert "codename=shimmering-quartz" in scope.body
         assert "root=amber-thicket" in scope.body
 
-    def test_raw_marker_uses_the_records_own_machine_and_latest_live_session(
-        self, monkeypatch, _tracking_setup,
-    ):
-        """The raw (non-codename) marker must identify the CALLING worktree's
-        own record (machine + latest live session), matching the local
-        path's selection -- never this process's own config.machine, and
-        never parent_session (the session that originally spawned the
-        worktree, which may not be the one driving this PR)."""
-        tracking_d, wid = _tracking_setup
-        record = tracking.load_record(tracking_d / f"{wid}.yaml")
-        record.machine = "record-own-machine"
-        record.parent_session = "spawning-session-should-be-ignored"
-        record.sessions = [
-            tracking.SessionEntry(
-                session_id="old-ended-session", started_at="2026-01-01T00:00:00",
-                ended_at="2026-01-01T01:00:00",
-            ),
-            tracking.SessionEntry(
-                session_id="latest-live-session", started_at="2026-01-02T00:00:00",
-                ended_at=None,
-            ),
-        ]
-        tracking.save_record(record)
-
+    def test_plaintext_policy_still_permits_reuse_of_existing_pull(
+        self, monkeypatch: pytest.MonkeyPatch, _tracking_setup: _TrackingSetup,
+    ) -> None:
+        _tracking_d, wid = _tracking_setup
         monkeypatch.setattr(
             pr_config, "resolve_repo_config_for_slug",
             lambda config, slug: _foreign_resolution(source_attribution=True),
         )
         fake_provider = _FakeProvider(
-            result=_FakePull(url="https://example/pr/10", number=10),
+            existing=_FakePull(url="https://example/pr/10", number=10),
         )
         monkeypatch.setattr(providers, "get_provider", lambda name: fake_provider)
         monkeypatch.setattr(providers, "account_token_for_slug", lambda slug, prcfg: None)
 
-        import dataclasses as _dc
-        config = _dc.replace(_config(), machine="process-own-machine-should-be-ignored")
-        pr_foreign_create.create_foreign_pr_from_branch(
-            wid, config, target_repo="owner/other-repo", from_branch="topic",
+        result = pr_foreign_create.create_foreign_pr_from_branch(
+            wid, _config(), target_repo="owner/other-repo", from_branch="topic",
             title="x", body="hello",
         )
-        scope, _token = fake_provider.calls[0]
-        assert "machine=record-own-machine" in scope.body
-        assert "session=latest-live-session" in scope.body
-        assert "spawning-session-should-be-ignored" not in scope.body
-        assert "process-own-machine-should-be-ignored" not in scope.body
+        assert result["reused"] is True
+        assert result["number"] == 10
+        assert fake_provider.calls == []
 
     def test_reuses_an_existing_open_pr_on_the_same_head_instead_of_duplicating(
-        self, monkeypatch, _tracking_setup,
-    ):
+        self, monkeypatch: pytest.MonkeyPatch, _tracking_setup: _TrackingSetup,
+    ) -> None:
         """Matches create_pr's own idempotent "safe to re-run" contract: a
         retried --repo/--from-branch call for the SAME head must not ask
         the forge to open a duplicate PR."""
@@ -775,8 +775,8 @@ class TestCreateForeignPrFromBranch:
         assert len(fake_provider.find_calls) == 1
 
     def test_ignores_a_terminal_existing_pr_and_opens_a_fresh_one(
-        self, monkeypatch, _tracking_setup,
-    ):
+        self, monkeypatch: pytest.MonkeyPatch, _tracking_setup: _TrackingSetup,
+    ) -> None:
         _tracking_d, wid = _tracking_setup
         monkeypatch.setattr(
             pr_config, "resolve_repo_config_for_slug",
@@ -796,7 +796,9 @@ class TestCreateForeignPrFromBranch:
         assert result["number"] == 13
         assert len(fake_provider.calls) == 1
 
-    def test_new_flag_skips_the_reuse_lookup_entirely(self, monkeypatch, _tracking_setup):
+    def test_new_flag_skips_the_reuse_lookup_entirely(
+        self, monkeypatch: pytest.MonkeyPatch, _tracking_setup: _TrackingSetup,
+    ) -> None:
         _tracking_d, wid = _tracking_setup
         monkeypatch.setattr(
             pr_config, "resolve_repo_config_for_slug",
@@ -816,12 +818,9 @@ class TestCreateForeignPrFromBranch:
         assert fake_provider.find_calls == []
         assert len(fake_provider.calls) == 1
 
-    def test_raw_marker_never_passes_the_branch_name_as_a_sha(
-        self, monkeypatch, _tracking_setup,
-    ):
-        """build_marker's `head=` is documented as a commit SHA; this
-        no-checkout path has no verified SHA before creation and must omit
-        the field rather than passing the branch name as if it were one."""
+    def test_native_fallback_refuses_plaintext_creation_without_an_opening_head(
+        self, monkeypatch: pytest.MonkeyPatch, _tracking_setup: _TrackingSetup,
+    ) -> None:
         _tracking_d, wid = _tracking_setup
         monkeypatch.setattr(
             pr_config, "resolve_repo_config_for_slug",
@@ -833,17 +832,16 @@ class TestCreateForeignPrFromBranch:
         monkeypatch.setattr(providers, "get_provider", lambda name: fake_provider)
         monkeypatch.setattr(providers, "account_token_for_slug", lambda slug, prcfg: None)
 
-        pr_foreign_create.create_foreign_pr_from_branch(
+        result = pr_foreign_create.create_foreign_pr_from_branch(
             wid, _config(), target_repo="owner/other-repo",
             from_branch="my-unverified-branch-name", title="x", body="hello",
         )
-        scope, _token = fake_provider.calls[0]
-        assert "head=my-unverified-branch-name" not in scope.body
-        assert "worktree=" in scope.body
+        assert "plaintext attribution to an opening head" in result["error"]
+        assert fake_provider.calls == []
 
     def test_required_body_sections_check_is_skipped_on_an_idempotent_reuse(
-        self, monkeypatch, _tracking_setup,
-    ):
+        self, monkeypatch: pytest.MonkeyPatch, _tracking_setup: _TrackingSetup,
+    ) -> None:
         """An idempotent retry (an existing open PR found) must not fail
         the required_body_sections check just because the caller didn't
         resupply the original body -- no NEW PR is being opened at all."""
@@ -868,8 +866,8 @@ class TestCreateForeignPrFromBranch:
         assert result["number"] == 17
 
     def test_reused_pr_reports_draft_false_regardless_of_the_callers_request(
-        self, monkeypatch, _tracking_setup,
-    ):
+        self, monkeypatch: pytest.MonkeyPatch, _tracking_setup: _TrackingSetup,
+    ) -> None:
         _tracking_d, wid = _tracking_setup
         monkeypatch.setattr(
             pr_config, "resolve_repo_config_for_slug",
@@ -888,8 +886,8 @@ class TestCreateForeignPrFromBranch:
         assert result["draft"] is False
 
     def test_an_idempotent_retry_reports_claimed_true_not_a_bogus_warning(
-        self, monkeypatch, _tracking_setup,
-    ):
+        self, monkeypatch: pytest.MonkeyPatch, _tracking_setup: _TrackingSetup,
+    ) -> None:
         """_ensure_pr_claim returns None both when a claim genuinely fails
         AND when it's already active (nothing new to journal) -- a retry
         whose ledger is already correct must report claimed: true, not a

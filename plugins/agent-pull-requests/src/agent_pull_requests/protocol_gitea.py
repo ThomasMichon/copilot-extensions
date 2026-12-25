@@ -689,6 +689,7 @@ class GiteaProtocolDriver:
         title: str | None = None,
         body: str | None = None,
         base: str | None = None,
+        expected_content_version: int | None = None,
         config: ResolvedRepoConfig,
         token: ResolvedToken | None = None,
     ) -> dict[str, Any]:
@@ -701,6 +702,13 @@ class GiteaProtocolDriver:
             patch["body"] = body
         if base is not None:
             patch["base"] = base
+        if expected_content_version is not None:
+            if (
+                type(expected_content_version) is not int or expected_content_version < 0
+                or body is None or title is not None or base is not None
+            ):
+                raise ProtocolError("Revision-checked updates require a description-only patch")
+            patch["content_version"] = expected_content_version
         if not patch:
             raise ProtocolError("update_pull requires at least one of title, body, or base")
         tok = self._token(config, token)
@@ -711,6 +719,20 @@ class GiteaProtocolDriver:
             token=tok,
             json_body=patch,
         )
+        if expected_content_version is not None:
+            if status == 409:
+                raise ProtocolError("PR description revision changed; no recovery applied", http_status=status)
+            if (
+                status not in (200, 201) or not isinstance(data, dict)
+                or data.get("number") != number or data.get("body") != body
+                or type(data.get("content_version")) is not int
+                or data["content_version"] != expected_content_version + 1
+            ):
+                raise ProtocolError(
+                    "Recovery write not confirmed; inspect the PR before retrying",
+                    http_status=status,
+                )
+            return {"content_version": expected_content_version + 1}
         if status not in (200, 201) or not isinstance(data, dict):
             raise ProtocolError(
                 f"Gitea PR #{number} update failed (HTTP {status}): {_error_detail(data)}",

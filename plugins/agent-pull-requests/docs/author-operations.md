@@ -83,10 +83,9 @@ including its original root/encrypted fields, rather than taking the updating
 caller's identity or current attribution configuration. Literal Markdown
 examples remain authored content. A conflicting, ambiguous, malformed or missing
 original marker refuses before description mutation. This includes anonymous
-PRs: this finite implementation does not infer opt-out or recover a missing
-marker from local tracking. Reconcile through the original source owner when
-needed. Title-only edits leave the description untouched, even when its marker
-needs separate repair.
+PRs: ordinary edits do not infer opt-out or recover a missing marker from local
+tracking. Title-only edits leave the description untouched. For eligible private
+repositories, use the separate source-owner recovery operation below.
 
 The selected provider reads the exact target before writing, updates requested
 fields only, then verifies authoritative readback. Terminal or malformed targets
@@ -124,6 +123,52 @@ delivered `--config` therefore refuse this optional Gitea composition before
 update dispatch. Existing GitHub/Azure DevOps worker-policy support is unchanged.
 Gitea body JSON travels through the existing HTTP owner's stdin path, not a
 large process argument.
+
+### Recover missing plaintext opening attribution
+
+Run from the original managed checkout with its exact Worktrees ID and the
+normal non-admin Gitea author identity. Select the repository-relative Python
+entry point of the required attribution CI check. It must be byte-identical
+in the local checkout and at the observed PR head and trusted base. Recovery
+requires an open same-repository PR, explicit plaintext attribution policy,
+affirmative private visibility, and unique local ownership of that PR.
+
+```text
+<PR command> attribution recover --repo project/repository --number 42 --worktree <exact-id> --checker tools/check-pr-attribution.py --worktrees-command <Worktrees command> --dry-run
+<PR command> attribution recover --repo project/repository --number 42 --worktree <exact-id> --checker tools/check-pr-attribution.py --worktrees-command <Worktrees command> --confirm --expected-revision <preview-revision>
+```
+
+The opening head comes from a bound Worktrees creation receipt, not the
+worktree or PR's current tip. For a legacy PR, include `--opening-event
+<absolute-path>` on both calls to supply a trusted, previously retained
+native `pull_request` **opened** event from the repository's event archive.
+Recovery matches its repository, PR, creation time, author and source branch
+to the native PR and requires the original description to lack a marker.
+Alternatively pass `--creation-receipt <absolute-path>` with the original
+Worktrees `create-pr --json` result retained from the source worktree's open.
+A reuse, dry run, later push, or failed opening-head observation is not an
+opening receipt. Supply only authentic records from trusted local archives,
+never reconstruct a receipt from current PR fields or a known SHA. All supplied
+evidence must agree with the bound local opening receipt if one exists. If
+primary opening evidence was not retained, recovery refuses.
+
+Dry run verifies the exact proposed description with the selected checker and
+returns a JSON preview with `expected_revision`. Confirm repeats the checks and
+uses Gitea's native `content_version` precondition to append the marker and
+audit line without rewriting any existing text or other PR field. The line
+records the authenticated author, UTC time and evidence fingerprint in the
+description's native history; the `agent-pull-requests.attribution-recovery.v1`
+receipt also identifies the validated opening head and checker digest.
+Conflicts leave the concurrent edit intact. An unconfirmed write is never
+replayed automatically; inspect the PR before retrying.
+
+Confirmed recovery is supported on Gitea 28.3 and later in the 28 series.
+GitHub and other providers without a supported description compare-and-swap
+refuse before writing. The Worktrees recovery-marker request is additive to
+the existing version-1 `attribution-prepare` response. A peer that rejects
+the new request or cannot prove the exact plaintext marker is not a fallback
+publisher. Native foreign-branch creation likewise refuses rather than emit
+an incomplete plaintext marker.
 
 ## Explicit worker policy
 
