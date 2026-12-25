@@ -89,6 +89,8 @@ def read(
     field: str,
     group: str | None,
     refresh: bool,
+    *,
+    persist: bool = True,
 ) -> str | None:
     with service._credential_lock:
         entry = config.normalize_entry(entry, group)
@@ -110,8 +112,9 @@ def read(
             except (OSError, RuntimeError, ValueError, ImportError) as exc:
                 raise ServiceCacheUnavailable(UNAVAILABLE) from exc
             if not refresh and record is not None:
-                service.cache[key] = record["value"]
-                service._credential_generations[key] = record["generation"]
+                if persist:
+                    service.cache[key] = record["value"]
+                    service._credential_generations[key] = record["generation"]
                 return cast(str, record["value"])
         elif not refresh:
             if key in service.cache:
@@ -132,17 +135,19 @@ def read(
                 except (OSError, RuntimeError, ValueError, ImportError) as exc:
                     raise ServiceCacheUnavailable(UNAVAILABLE) from exc
                 if not refresh and record is not None:
-                    service.cache[key] = record["value"]
-                    service._credential_generations[key] = record["generation"]
+                    if persist:
+                        service.cache[key] = record["value"]
+                        service._credential_generations[key] = record["generation"]
                     return cast(str, record["value"])
             service._check_password_ttl()
-            if not service.ensure_unlocked(kpdb):
+            unlocked = service.ensure_unlocked(kpdb) if persist else service.cli.has_password(kpdb)
+            if not unlocked:
                 return None
             deadline = getattr(service._request_ctx, "cache_warm_deadline", None)
             if deadline is not None and time.monotonic() >= deadline:
                 raise ReadAdmissionExpired(UNAVAILABLE)
             value = service.cli.get_entry(kpdb, entry, field)
-            if value is not None:
+            if value is not None and persist:
                 generation = max(time.time_ns(), service._credential_generations.get(key, 0) + 1)
                 if selected is not None:
                     try:

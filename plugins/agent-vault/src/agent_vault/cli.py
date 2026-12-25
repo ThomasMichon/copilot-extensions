@@ -1224,9 +1224,10 @@ def _main(argv: list[str] | None = None) -> int | None:
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=ssh_key_install_command)
 
-    from . import authenticated_curl, batch_reads
+    from . import authenticated_curl, batch_reads, registry_copy
     batch_reads.add_commands(sub, cmd_get)
     authenticated_curl.add_commands(sub)
+    registry_copy.add_commands(sub)
 
     p = sub.add_parser("has", help="Check if an entry exists")
     p.add_argument("entry", help="Entry path")

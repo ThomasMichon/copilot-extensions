@@ -733,13 +733,18 @@ class VaultService:
         if action == "cache-maintenance":
             return cache_maintenance.handle(self, get_cache(), kpdb, group, request)
 
-        if action == "get":
+        if action in ("get", "get-readonly"):
             entry = request.get("entry", "")
             field = request.get("field", "password")
             try:
-                value, generation = self.get_with_generation(
-                    kpdb, entry, field, group, refresh=bool(request.get("refresh", False)),
-                )
+                if action == "get-readonly":
+                    value = service_cache.read(self, get_cache(), kpdb, entry, field, group,
+                                               False, persist=False)
+                    generation = 0
+                else:
+                    value, generation = self.get_with_generation(
+                        kpdb, entry, field, group, refresh=bool(request.get("refresh", False)),
+                    )
             except service_cache.ServiceCacheUnavailable:
                 return {"ok": False, "error": service_cache.UNAVAILABLE}
             if value is not None:
