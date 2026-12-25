@@ -231,20 +231,31 @@ def test_protected_or_checked_out_historical_branch_refreshes_stale_head_without
     assert msg_after is not None and "origin/main" not in msg_after
 
 
-@pytest.mark.parametrize("case", ["detached-at-historical-merge", "detached-unpublished", "untracked-branch"])
+@pytest.mark.parametrize("case", [
+    "detached-at-historical-merge",
+    "detached-unpublished",
+    "detached-missing-record-path",
+    "detached-stale-record-path",
+    "untracked-branch",
+])
 def test_detached_or_untracked_live_head_divergence_refuses(
     split_target: SplitTarget, case: str,
 ) -> None:
     """When live HEAD is detached at a historical merge (with or without extra
-    unpublished commits) or on an untracked branch while resolve_precondition_ref
-    selects the active worktree branch, explain and finalize must still validate
-    live HEAD against active/default boundaries and refuse."""
+    unpublished commits, including when record.worktree_path is empty or stale
+    while a resolved checkout exists) or on an untracked branch while
+    resolve_precondition_ref selects the active worktree branch, explain and
+    finalize must still validate live HEAD against active/default boundaries."""
     s = split_target
     if case == "detached-at-historical-merge":
         _git("checkout", "-q", "--detach", s.old_target, cwd=s.clone)
-    elif case == "detached-unpublished":
+    elif case in ("detached-unpublished", "detached-missing-record-path", "detached-stale-record-path"):
         _git("checkout", "-q", "--detach", s.old_target, cwd=s.clone)
         _commit(s.clone, "detached-wip.txt", "unpublished detached commit\n")
+        if case == "detached-missing-record-path":
+            s.record.worktree_path = ""
+        elif case == "detached-stale-record-path":
+            s.record.worktree_path = str(s.clone / "nonexistent-stale-checkout")
     else:
         _git("checkout", "-qb", "side-wip", s.old_target, cwd=s.clone)
         _commit(s.clone, "side-wip.txt", "unpublished branch commit\n")
@@ -256,4 +267,21 @@ def test_detached_or_untracked_live_head_divergence_refuses(
     assert "origin/main" not in report["message"]
     assert finalize._pr_finalize_precondition(s.record, s.repo, s.cwd, s.cwd) == (
         False, report["message"],
+    )
+
+
+def test_absent_checkout_anchor_only_ignores_anchor_head(split_target: SplitTarget) -> None:
+    """When the worktree checkout is absent and finalize/explain fall back to
+    the anchor repository, the anchor's own detached HEAD must not block a
+    fully landed split-target worktree."""
+    s = split_target
+    _git("checkout", "-q", "--detach", s.old_target, cwd=s.clone)
+    _commit(s.clone, "anchor-only.txt", "unrelated anchor commit\n")
+    missing_checkout = str(s.clone / "already-deleted-worktree")
+    s.record.worktree_path = missing_checkout
+
+    report = finalize_landing.explain(s.record, s.repo, missing_checkout, s.cwd)
+    assert report["landed"] is True, report["message"]
+    assert finalize._pr_finalize_precondition(s.record, s.repo, missing_checkout, s.cwd) == (
+        True, None,
     )

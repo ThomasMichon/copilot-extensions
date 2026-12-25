@@ -532,11 +532,13 @@ def refresh_merged_head(pr: Any, repo: Any) -> bool:
 def merged_content_exceeds(
     record: tracking.WorktreeRecord, content_ref: str | None, upstream: str | tuple[str, ...],
     *, cwd: str, repo: Any, upstream_overrides: dict[str, str] | None = None,
+    live_checkout: bool | None = None,
 ) -> bool:
     """Check the boundary, retrying with refreshed merged PR heads on refusal."""
     def exceeds() -> bool:
         return content_exceeds_merged_head_any(
-            record, content_ref, upstream, cwd=cwd, repo=repo, upstream_overrides=upstream_overrides,
+            record, content_ref, upstream, cwd=cwd, repo=repo,
+            upstream_overrides=upstream_overrides, live_checkout=live_checkout,
         )
 
     with one_read_per_pr():
@@ -589,6 +591,7 @@ def repair_other_tracked_pr_heads(record: tracking.WorktreeRecord, repo: Any) ->
 def upstream_match_is_trustworthy(
     record: tracking.WorktreeRecord, content_ref: str | None, upstream: str, *,
     cwd: str, repo: Any, upstream_overrides: dict[str, str] | None = None,
+    live_checkout: bool | None = None,
 ) -> bool:
     """Verify a tree-level match did not hide unpublished commits (e.g. reverts).
 
@@ -608,7 +611,8 @@ def upstream_match_is_trustworthy(
                 record, upstream, cwd=cwd,
             )
     return not content_exceeds_merged_head_any(
-        record, content_ref, upstream, cwd=cwd, repo=repo, upstream_overrides=upstream_overrides,
+        record, content_ref, upstream, cwd=cwd, repo=repo,
+        upstream_overrides=upstream_overrides, live_checkout=live_checkout,
     )
 
 
@@ -643,6 +647,7 @@ def other_pr_branches_unreachable_from_upstream(
 def merged_pr_block_message(
     record: tracking.WorktreeRecord, content_ref: str | None, upstream: str | tuple[str, ...], *,
     cwd: str, repo: Any = None, upstream_overrides: dict[str, str] | None = None,
+    live_checkout: bool | None = None,
 ) -> str:
     """Report the first blocking boundary using the same bases as validation."""
     bases = (upstream,) if isinstance(upstream, str) else upstream
@@ -654,7 +659,7 @@ def merged_pr_block_message(
             with one_read_per_pr():
                 block = next(_cleanup_boundary_blocks(
                     record, content_ref, bases, cwd=cwd, repo=repo,
-                    upstream_overrides=upstream_overrides,
+                    upstream_overrides=upstream_overrides, live_checkout=live_checkout,
                 ), None)
             if block is not None:
                 ref, head_sha, bases, count = block
@@ -785,6 +790,7 @@ def content_exceeds_merged_head(
 def content_exceeds_merged_head_any(
     record: tracking.WorktreeRecord, content_ref: str | None, upstream: str | tuple[str, ...], *,
     cwd: str, repo: Any = None, upstream_overrides: dict[str, str] | None = None,
+    live_checkout: bool | None = None,
 ) -> bool:
     """Check the live content and each branch cleanup can delete."""
     if content_ref is None:
@@ -796,15 +802,31 @@ def content_exceeds_merged_head_any(
             return True
         bases = (upstream,) if isinstance(upstream, str) else upstream
         return next(_cleanup_boundary_blocks(
-            record, content_ref, bases, cwd=cwd, repo=repo, upstream_overrides=upstream_overrides,
+            record, content_ref, bases, cwd=cwd, repo=repo,
+            upstream_overrides=upstream_overrides, live_checkout=live_checkout,
         ), None) is not None
+
+
+def _is_live_checkout(
+    record: tracking.WorktreeRecord, cwd: str, repo: Any, live_checkout: bool | None,
+) -> bool:
+    if live_checkout is not None:
+        return live_checkout
+    from pathlib import Path
+    resolved = Path(cwd).resolve()
+    wt_path = (getattr(record, "worktree_path", "") or "").strip()
+    if wt_path and Path(wt_path).exists():
+        return resolved == Path(wt_path).resolve()
+    wt_root = (getattr(repo, "worktree_root", "") or "").strip() if repo is not None else ""
+    fallback = Path(wt_root) / record.worktree_id if wt_root else None
+    return bool(fallback and fallback.exists() and resolved == fallback.resolve())
 
 
 def _cleanup_boundary_blocks(
     record: tracking.WorktreeRecord, content_ref: str, bases: tuple[str, ...], *,
     cwd: str, repo: Any, upstream_overrides: dict[str, str] | None,
+    live_checkout: bool | None = None,
 ) -> Iterator[tuple[str, str, tuple[str, ...], int | None]]:
-    from pathlib import Path
     from . import git_ops
 
     active = record.pr
@@ -812,21 +834,12 @@ def _cleanup_boundary_blocks(
     active_feature = (getattr(active, "branch", "") or "").strip()
     protected = {tracked, f"worktree/{record.worktree_id}", active_feature}
     branches = _cleanup_branches(record)
-    checkout: str | None = None
-    wt_path = (getattr(record, "worktree_path", "") or "").strip()
-    if (
-        content_ref != "HEAD"
-        and wt_path
-        and Path(wt_path).exists()
-        and Path(cwd).resolve() == Path(wt_path).resolve()
-    ):
-        checkout = git_ops.git(
-            "symbolic-ref", "--quiet", "HEAD", cwd=cwd, check=False,
-        ).stdout.strip()
-        covered = {
-            r if r.startswith("refs/") else f"refs/heads/{r}"
-            for r in (content_ref, *branches)
-        }
+    is_live = _is_live_checkout(record, cwd, repo, live_checkout)
+    checkout = git_ops.git(
+        "symbolic-ref", "--quiet", "HEAD", cwd=cwd, check=False,
+    ).stdout.strip() if is_live else ""
+    if is_live and content_ref != "HEAD":
+        covered = {r if r.startswith("refs/") else f"refs/heads/{r}" for r in (content_ref, *branches)}
         if (not checkout or checkout not in covered) and git_ops.ref_exists("HEAD", cwd=cwd):
             active_head = (getattr(active, "head_sha", "") or "").strip()
             head_count = _extra_commit_count("HEAD", active_head, bases, cwd=cwd) if active_head else None
@@ -841,11 +854,6 @@ def _cleanup_boundary_blocks(
         count = _extra_commit_count(ref, head, bases, cwd=cwd) if head else None
         checked_bases = bases
         if count != 0 and head and repo is not None and pr is not active and ref not in protected:
-            # The resolver can prefer a tracked branch over the actual HEAD.
-            if checkout is None:
-                checkout = git_ops.git(
-                    "symbolic-ref", "--quiet", "HEAD", cwd=cwd, check=False,
-                ).stdout.strip()
             full_ref = ref if ref.startswith("refs/") else f"refs/heads/{ref}"
             if checkout != full_ref:
                 head, checked_bases, count = _historical_boundary(

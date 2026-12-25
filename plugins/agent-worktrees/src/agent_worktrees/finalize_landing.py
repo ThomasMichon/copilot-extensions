@@ -208,7 +208,7 @@ def describe(evidence: list[Landing]) -> str:
 
 def pr_content_landed(
     record: Any, repo: Any, content_ref: str | None, *, cwd: str,
-    upstream_overrides: dict[str, str] | None = None,
+    upstream_overrides: dict[str, str] | None = None, live_checkout: bool | None = None,
 ) -> tuple[bool | None, str | None, list[Landing]]:
     """Steps (1) and (2) of ``finalize._pr_finalize_precondition`` on every base
     the PR's work may have landed on.
@@ -227,7 +227,8 @@ def pr_content_landed(
     from . import finalize_open_pr_gate as fopg
     with fopg.one_read_per_pr():
         return _pr_content_landed(
-            record, repo, content_ref, cwd=cwd, upstream_overrides=upstream_overrides,
+            record, repo, content_ref, cwd=cwd,
+            upstream_overrides=upstream_overrides, live_checkout=live_checkout,
         )
 
 
@@ -236,6 +237,7 @@ def _pr_content_landed(
     checked: dict[str, Landing] | None = None,
     existing_bases: set[str] | None = None,
     upstream_overrides: dict[str, str] | None = None,
+    live_checkout: bool | None = None,
 ) -> tuple[bool | None, str | None, list[Landing]]:
     """Use base availability from this read-only report, or probe it fresh."""
     from . import finalize_open_pr_gate as fopg
@@ -271,7 +273,8 @@ def _pr_content_landed(
                 return False
         evidence.append(result)
         return result.landed and fopg.upstream_match_is_trustworthy(
-            record, content_ref, upstream, cwd=cwd, repo=repo, upstream_overrides=upstream_overrides,
+            record, content_ref, upstream, cwd=cwd, repo=repo,
+            upstream_overrides=upstream_overrides, live_checkout=live_checkout,
         )
 
     default_ref = remote_ref(repo, repo.default_branch)
@@ -298,11 +301,13 @@ def _pr_content_landed(
         # The shared bases cover the live checkout. An additional historical
         # target can only cover its own cleanup branch.
         if bases and not fopg.merged_content_exceeds(
-            record, content_ref, tuple(bases), cwd=cwd, repo=repo, upstream_overrides=upstream_overrides,
+            record, content_ref, tuple(bases), cwd=cwd, repo=repo,
+            upstream_overrides=upstream_overrides, live_checkout=live_checkout,
         ):
             return True, None, evidence
         message = fopg.merged_pr_block_message(
-            record, content_ref, tuple(bases), cwd=cwd, repo=repo, upstream_overrides=upstream_overrides,
+            record, content_ref, tuple(bases), cwd=cwd, repo=repo,
+            upstream_overrides=upstream_overrides, live_checkout=live_checkout,
         )
         detail = describe(evidence)
         return False, f"{message}\n{detail}" if detail else message, evidence
@@ -321,7 +326,8 @@ def _explain(record: Any, repo: Any, worktree_path: str, anchor: str) -> dict[st
     from pathlib import Path
 
     from . import finalize_open_pr_gate as fopg
-    cwd = worktree_path if worktree_path and Path(worktree_path).exists() else anchor
+    live_checkout = bool(worktree_path and Path(worktree_path).exists())
+    cwd = worktree_path if live_checkout else anchor
     pr = getattr(record, "pr", None)
     content_ref = fopg.resolve_precondition_ref(
         getattr(pr, "branch", "") or "", record.worktree_id, worktree_path, cwd=cwd)
@@ -332,7 +338,8 @@ def _explain(record: Any, repo: Any, worktree_path: str, anchor: str) -> dict[st
     # A read-only report already has complete checks; pruning still uses fresh reads.
     if tracks_pr(record, repo):
         ok, message, _ = _pr_content_landed(
-            record, repo, content_ref, cwd=cwd, checked=checks, existing_bases=existing_bases,
+            record, repo, content_ref, cwd=cwd, checked=checks,
+            existing_bases=existing_bases, live_checkout=live_checkout,
         )
     else:
         ok, message = None, None
