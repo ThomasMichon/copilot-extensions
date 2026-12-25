@@ -1,16 +1,113 @@
 """Thin fleet planning, explicit client lifecycle and opt-in NEW Gateway serving."""
 
+from __future__ import annotations
+
 import argparse
+from collections.abc import Callable, Mapping, Sequence
 import sys
 import time
 from pathlib import Path
+from typing import TYPE_CHECKING, Protocol, TypedDict, cast
 
 from . import __version__
 from .planning import MAX_BYTES, PlanError, canonical, decode, plan
 from .release import ROLES, inspect_release
 
+if TYPE_CHECKING:
+    from .artifact_staging import StagedArtifacts
 
-def read(path, label):
+
+class _ClientIdentity(TypedDict):
+    schema: str
+    version: int
+    authority: str
+    installation: str
+    role: str
+    initialized_by: str
+    receipt: str
+    selection_owner: str
+
+
+_Snapshot = dict[str, object]
+_ReadSnapshot = Callable[[], object]
+
+
+# The legacy lifecycle owners validate decoded input themselves. Keep their
+# CLI-facing signatures narrow without typing their internal state here.
+class _InitializeLineage(Protocol):
+    def __call__(self, root: Path, identity: _ClientIdentity, /, *,
+                 legacy_root: Path | None = None) -> _Snapshot: ...
+
+
+class _InspectGenerations(Protocol):
+    def __call__(self, root: Path, identity: _ClientIdentity, /, *,
+                 generation: str | None = None, after: str | None = None) -> _Snapshot: ...
+
+
+class _CommandTargets(Protocol):
+    def __call__(self, root: Path, identity: _ClientIdentity, reservation: _Snapshot, /, *,
+                 command_directory: Path) -> _Snapshot: ...
+
+
+class _RemovePublication(Protocol):
+    def __call__(self, root: Path, identity: _ClientIdentity, reservation: _Snapshot, /, *,
+                 publication: str, command_directory: Path) -> _Snapshot: ...
+
+
+class _ConstructGeneration(Protocol):
+    def __call__(self, root: Path, identity: _ClientIdentity, selection: object,
+                 staged: StagedArtifacts, /, *, generation: str, request: str,
+                 current_policy: _ReadSnapshot, current_target: _ReadSnapshot) -> _Snapshot: ...
+
+
+class _InstallGeneration(Protocol):
+    def __call__(self, root: Path, identity: _ClientIdentity, selection: object,
+                 staged: StagedArtifacts, /, *, generation: str, request: str,
+                 command_directory: Path, replace_commands: bool, legacy_root: Path | None,
+                 current_policy: _ReadSnapshot, current_target: _ReadSnapshot) -> _Snapshot: ...
+
+
+class _PublishGeneration(Protocol):
+    def __call__(self, root: Path, identity: _ClientIdentity, reservation: _Snapshot,
+                 staged: StagedArtifacts, /, *, command_directory: Path,
+                 replacement_targets: object, current_policy: _ReadSnapshot,
+                 current_target: _ReadSnapshot) -> _Snapshot: ...
+
+
+class _UnregisterFrontdoor(Protocol):
+    def __call__(self, root: Path, identity: object, /, *, command_directory: Path) -> _Snapshot: ...
+
+
+class _RemoveRuntime(Protocol):
+    def __call__(self, root: Path, identity: object, /, *, candidate: str) -> _Snapshot: ...
+
+
+class _SelectRuntime(Protocol):
+    def __call__(self, root: Path, identity: object, selection: object,
+                 staged: StagedArtifacts, /, *, current_policy: _ReadSnapshot,
+                 current_target: _ReadSnapshot) -> _Snapshot: ...
+
+
+class _RegisterFrontdoor(Protocol):
+    def __call__(self, root: Path, identity: object, selection: object,
+                 staged: StagedArtifacts, /, *, command_directory: Path,
+                 current_policy: _ReadSnapshot, current_target: _ReadSnapshot,
+                 current_recovery: _ReadSnapshot | None = None) -> _Snapshot: ...
+
+
+class _RecoverRelease(Protocol):
+    def __call__(self, root: Path, identity: object, selection: object,
+                 staged: StagedArtifacts, /, *, command_directory: Path,
+                 current_policy: _ReadSnapshot, current_target: _ReadSnapshot,
+                 current_recovery: _ReadSnapshot) -> _Snapshot: ...
+
+
+class _InspectRelease(Protocol):
+    def __call__(self, release: object, observation: object, /, *, role: str,
+                 authority: str, installation: str, now: float) -> _Snapshot: ...
+
+
+def read(path: Path, label: str) -> object:
     try:
         with path.open("rb") as stream:
             return decode(stream.read(MAX_BYTES + 1))
@@ -18,7 +115,7 @@ def read(path, label):
         raise PlanError(f"{label} file could not be read") from None
 
 
-def main(argv=None):
+def main(argv: Sequence[str] | None = None) -> int:
     arguments = list(sys.argv[1:] if argv is None else argv)
     if arguments and arguments[0] in ("__source-setup", "__source-start"):
         if len(arguments) != 1:
@@ -34,6 +131,9 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--version", action="version", version=f"fleet-manager {__version__}")
     commands = parser.add_subparsers(dest="command", required=True)
+    location = commands.add_parser("continuity-state-path", help="Print the legacy enrollment path; never inspect or create it")
+    location.add_argument("--repository", required=True)
+    location.add_argument("--harness", required=True)
     planning = commands.add_parser("plan", help="Compare explicit non-secret snapshots; never provision")
     planning.add_argument("--template", type=Path, required=True)
     planning.add_argument("--config", type=Path, help="Existing adopter config; omitted means no config")
@@ -44,12 +144,154 @@ def main(argv=None):
     designer.add_argument("--config", type=Path, required=True)
     designer.add_argument("--inventory", type=Path, required=True)
     designer.add_argument("--catalog", type=Path, help="Explicit additional non-secret contributed templates")
+    compile_cmd = commands.add_parser(
+        "compile-manifest",
+        help="Validate and compile a multi-document fleet manifest to canonical JSON; never mutate hosts",
+    )
+    compile_cmd.add_argument("--manifest", type=Path, required=True)
+    admit_cmd = commands.add_parser(
+        "admit-manifest",
+        help="Evaluate standing-policy admission diff for a fleet manifest; never mutate hosts",
+    )
+    admit_cmd.add_argument("--candidate", type=Path, required=True)
+    admit_cmd.add_argument("--previous", type=Path, help="Previous compiled or raw fleet manifest")
+    admit_cmd.add_argument("--source-revision", required=True)
+    admit_cmd.add_argument("--dirty", action="store_true")
+    reconcile_cmd = commands.add_parser(
+        "reconcile",
+        help="Verify signed suite-release + lock, admit manifest diff, and plan/drive fleet reconciliation",
+    )
+    reconcile_cmd.add_argument("--manifest", type=Path, help="Compiled or raw fleet manifest file")
+    reconcile_cmd.add_argument(
+        "--manifest-repo",
+        type=Path,
+        help="Reviewed knowledge-repo path for git-anchored manifest loading",
+    )
+    reconcile_cmd.add_argument(
+        "--manifest-path",
+        help="Repository-relative manifest path inside --manifest-repo",
+    )
+    reconcile_cmd.add_argument("--release", type=Path, required=True)
+    reconcile_cmd.add_argument("--lock", type=Path, required=True)
+    reconcile_cmd.add_argument("--pubkey", type=Path, required=True)
+    reconcile_cmd.add_argument(
+        "--approver-pubkey",
+        type=Path,
+        help="Optional Ed25519 approver keyset for signed admission/rollback approvals (defaults to --pubkey)",
+    )
+    reconcile_cmd.add_argument("--previous", type=Path, help="Previous compiled or raw fleet manifest")
+    reconcile_cmd.add_argument(
+        "--approvals",
+        type=Path,
+        help="Ed25519-signed explicit approval JSON for elevated deltas",
+    )
+    reconcile_cmd.add_argument(
+        "--rollback-approval",
+        type=Path,
+        help="Ed25519-signed release rollback approval JSON bound to (from_release_sha256, to_release_sha256)",
+    )
+    reconcile_cmd.add_argument(
+        "--override-compat",
+        type=Path,
+        help="Digest-bound override state compatibility evidence JSON",
+    )
+    reconcile_cmd.add_argument("--journal", type=Path, help="NodeJournal state directory")
+    reconcile_cmd.add_argument("--state-file", type=Path, help="Controller durable state JSON path")
+    reconcile_cmd.add_argument(
+        "--manifest-revision",
+        help="Reviewed knowledge-repo hex commit SHA (required; never substituted from release git_commit)",
+    )
+    reconcile_cmd.add_argument(
+        "--source-revision",
+        help="Alias for --manifest-revision (reviewed knowledge-repo hex commit SHA)",
+    )
+    reconcile_cmd.add_argument("--dirty", action="store_true")
+    reconcile_cmd.add_argument("--dry-run", action="store_true")
+    reconcile_cmd.add_argument("--json", action="store_true")
+    init_gw = commands.add_parser(
+        "init-gateway",
+        help="Generate unified Fleet Gateway CA, server TLS cert, P-256 principal keys, listener.json, and policy.json v4",
+    )
+    init_gw.add_argument("--output-dir", type=Path, required=True)
+    init_gw.add_argument("--fleet", required=True)
+    init_gw.add_argument("--gateway", required=True)
+    init_gw.add_argument("--host", default=None)
+    init_gw.add_argument("--port", type=int, default=8443)
+    init_gw.add_argument("--origin", default="https://fleet-gateway:8443")
+    init_gw.add_argument("--container-tls-dir", default="/run/tls")
+    init_gw.add_argument("--local-only", action="store_true", help="Bind loopback-only (remote=false)")
+    init_gw.add_argument("--san-dns", action="append", default=[])
+    init_gw.add_argument("--san-ip", action="append", default=[])
+    init_gw.add_argument(
+        "--extra-caller",
+        action="append",
+        help="Repeatable principal=slot1,slot2[:METHOD1,METHOD2] caller binding",
+    )
+    init_gw.add_argument("--cert-days", type=int, default=365)
+    init_gw.add_argument("--trust-days", type=int, default=365)
+    init_gw.add_argument("--revision", type=int, default=None)
+    init_gw.add_argument("--force", action="store_true")
+    init_gw.add_argument("--dry-run", action="store_true")
+    wp_cmd = commands.add_parser(
+        "render-worker-periphery",
+        help="Render worker komodo-core-tunnel.service, komodo-periphery.container Quadlet, and restricted authorized_keys line",
+    )
+    wp_cmd.add_argument("--server-name", required=True)
+    wp_cmd.add_argument("--controller-host", required=True)
+    wp_cmd.add_argument("--controller-ssh-user", required=True)
+    wp_cmd.add_argument("--service-user", required=True)
+    wp_cmd.add_argument("--service-uid", type=int, required=True)
+    wp_cmd.add_argument("--service-gid", type=int, required=True)
+    wp_cmd.add_argument("--linger-enabled", action="store_true")
+    wp_cmd.add_argument("--state-root", required=True)
+    wp_cmd.add_argument("--periphery-image", required=True)
+    wp_cmd.add_argument("--periphery-env-file", required=True)
+    wp_cmd.add_argument("--ssh-identity-file", required=True)
+    wp_cmd.add_argument("--ssh-known-hosts-file", required=True)
+    wp_cmd.add_argument("--ssh-public-key")
+    wp_cmd.add_argument("--ssh-public-key-file", type=Path)
+    wp_cmd.add_argument("--podman-socket")
+    wp_cmd.add_argument("--local-core-port", type=int, default=9120)
+    wp_cmd.add_argument("--remote-core-port", type=int, default=9120)
+    wp_cmd.add_argument("--selinux-label", default="none")
+    wp_cmd.add_argument("--ssh-binary", default="/usr/bin/ssh")
+    wp_cmd.add_argument("--systemd-user-dir", type=Path)
+    wp_cmd.add_argument("--quadlet-dir", type=Path)
+    wp_cmd.add_argument("--dry-run", action="store_true")
+    enroll_cmd = commands.add_parser(
+        "enroll-komodo-server",
+        help="Idempotently register a Komodo Core server, bind its Periphery public key, and verify Ok state",
+    )
+    enroll_cmd.add_argument("--komodo-url", default="http://127.0.0.1:9120")
+    enroll_cmd.add_argument("--server-name", required=True)
+    enroll_key = enroll_cmd.add_mutually_exclusive_group(required=True)
+    enroll_key.add_argument("--periphery-public-key")
+    enroll_key.add_argument("--periphery-public-key-file", type=Path)
+    enroll_cmd.add_argument("--region")
+    enroll_cmd.add_argument("--admin-username-secret", default="fleet-komodo-admin-username")
+    enroll_cmd.add_argument("--admin-password-secret", default="fleet-komodo-admin-password")
+    enroll_cmd.add_argument("--no-wait", action="store_true")
+    enroll_cmd.add_argument("--max-polls", type=int, default=30)
+    enroll_cmd.add_argument("--dry-run", action="store_true")
+    from .komodo_reconcile_cli import register_komodo_reconcile_cli
+    from .vault_token_fetch import register_vault_token_fetch_cli
+    from .workstation_opt_in_cli import register_workstation_opt_in_cli
+
+    register_komodo_reconcile_cli(commands)
+    register_vault_token_fetch_cli(commands)
+    register_workstation_opt_in_cli(commands)
     inspection = commands.add_parser("inspect", help="Inspect explicit release snapshots; never probe or install")
     inspection.add_argument("--release", type=Path, required=True)
     inspection.add_argument("--observation", type=Path, help="Explicit installation observation; absent means unknown")
     inspection.add_argument("--role", choices=ROLES, required=True)
     inspection.add_argument("--authority", required=True)
     inspection.add_argument("--installation", required=True)
+    try:
+        from .gateway_ssh import role_cli as gateway_role_cli
+
+        gateway_role_cli.register(commands)
+    except ImportError:
+        pass
     diagnostic = commands.add_parser("doctor", help="Check this installed thin client; never install or probe a controller")
     diagnostic.add_argument("--role", choices=("client",), default="client")
     gateway_host = commands.add_parser("gateway-host", help="Control an explicitly selected installed Gateway")
@@ -70,6 +312,11 @@ def main(argv=None):
     bootstrap_parser.add_argument("--harness", required=True)
     bootstrap_parser.add_argument("--state-root", type=Path, required=True)
     bootstrap_parser.add_argument("--apply", action="store_true")
+    reconnect = commands.add_parser(
+        "continuity-reconnect", help="Authenticate with an existing repository enrollment; never enroll")
+    reconnect.add_argument("--source", type=Path, required=True)
+    reconnect.add_argument("--repository", required=True)
+    reconnect.add_argument("--harness", required=True)
     ssh_setup = commands.add_parser(
         "ssh-setup", help="Prepare explicitly selected SSH host inputs; never construct or install")
     ssh_setup.add_argument("--request", type=Path, required=True)
@@ -131,9 +378,9 @@ def main(argv=None):
         if operation in ("initialize", "install"):
             forward.add_argument("--legacy-root", type=Path)
         if operation == "inspect":
-            inspection = forward.add_mutually_exclusive_group()
-            inspection.add_argument("--generation")
-            inspection.add_argument("--after")
+            generation_filter = forward.add_mutually_exclusive_group()
+            generation_filter.add_argument("--generation")
+            generation_filter.add_argument("--after")
         if operation in ("construct", "install"):
             forward.add_argument("--generation", required=True)
             forward.add_argument("--request", required=True)
@@ -157,6 +404,15 @@ def main(argv=None):
         args = parser.parse_args(arguments)
     except SystemExit as exc:
         return 0 if exc.code == 0 else 1
+    if args.command == "continuity-state-path":
+        from .continuity_location import continuity_state_path
+
+        try:
+            print(continuity_state_path(args.repository, args.harness))
+        except ValueError as error:
+            print(f"fleet-manager: {error}", file=sys.stderr)
+            return 1
+        return 0
     if args.command == "gateway-host":
         try:
             from .gateway_host import main as hosting_main
@@ -165,7 +421,8 @@ def main(argv=None):
         except Exception:
             print("fleet-manager: selected Gateway hosting control failed", file=sys.stderr)
             return 1
-    if args.command in ("capabilities", "bootstrap", "ssh-setup"):
+    if args.command in ("capabilities", "bootstrap", "ssh-setup", "continuity-reconnect"):
+        continuity_result: Mapping[str, object]
         try:
             import asyncio
             from .continuity_bootstrap import (
@@ -183,27 +440,36 @@ def main(argv=None):
             return 1
         try:
             if args.command == "capabilities":
-                result = {"schema": "fleet-manager.capabilities", "version": 1,
+                continuity_result = {"schema": "fleet-manager.capabilities", "version": 1,
                           "capabilities": [
                               CAPABILITY, PROVIDER, MACHINE_CALLER_CAPABILITY, MACHINE_REFERENCE_CAPABILITY,
                               SSH_SETUP_CAPABILITY, SSH_SETUP_PIN_CAPABILITY, SSH_KEY_REFERENCE_CAPABILITY,
-                              SSH_KEY_PIN_CAPABILITY,
+                              SSH_KEY_PIN_CAPABILITY, "repository-continuity-reconnect-v1",
                           ]}
             elif args.command == "ssh-setup":
                 from .ssh_setup import run as setup_ssh
 
-                result = setup_ssh(
+                continuity_result = setup_ssh(
                     args.request.expanduser().absolute(), source=args.source.expanduser().absolute(),
                     harness=args.harness, state_root=args.state_root.expanduser().absolute(),
                     apply=args.apply, expected_request_digest=args.expected_request_digest,
                     key_references_only=args.key_references_only,
                     expected_key_fingerprint=args.expected_key_fingerprint,
                 )
+            elif args.command == "continuity-reconnect":
+                from .continuity_location import continuity_state_path
+
+                continuity_result = asyncio.run(bootstrap(
+                    args.source.expanduser().absolute(), harness=args.harness,
+                    state_root=continuity_state_path(args.repository, args.harness), apply=False))
+                if continuity_result != {"status": "ready", "stage": "connected"}:
+                    print("fleet-manager: existing enrollment did not reconnect", file=sys.stderr)
+                    return 1
             else:
-                result = asyncio.run(bootstrap(
+                continuity_result = asyncio.run(bootstrap(
                     args.source.expanduser().absolute(), harness=args.harness,
                     state_root=args.state_root.expanduser().absolute(), apply=args.apply))
-            print(canonical(result).decode("utf-8"))
+            print(canonical(continuity_result).decode("utf-8"))
             return 0
         except ImportError:
             print("fleet-manager: selected continuity runtime closure is unavailable", file=sys.stderr)
@@ -214,6 +480,14 @@ def main(argv=None):
             )
             print("fleet-manager: " + code, file=sys.stderr)
             return 1
+    if args.command == "gateway-ssh-role":
+        from .gateway_ssh import role_cli as gateway_role_cli
+
+        return gateway_role_cli.run_cli(args)
+    if args.command == "vault-token-fetch":
+        from .vault_token_fetch import run_vault_token_fetch_cli
+
+        return run_vault_token_fetch_cli(args)
     if args.command == "credential":
         from .gateway_contract import ForgeScope, GatewayError, encode, parse, require
 
@@ -281,8 +555,9 @@ def main(argv=None):
         except ImportError:
             print("fleet-manager: serve requires the server/auth extras", file=sys.stderr)
             return 1
-        return serve(args.config)
+        return cast(Callable[[Path], int], serve)(args.config)
     try:
+        result: _Snapshot
         if args.command == "client-generation":
             from .artifact_staging import _bytes, stage_authenticated_artifacts
             from .client_admission import _identity
@@ -291,35 +566,45 @@ def main(argv=None):
                 inspect_client_generations, remove_client_generation,
             )
 
-            def local(path):
+            def local(path: Path) -> object:
                 return decode(_bytes(path.absolute(), MAX_BYTES))
 
-            identity = _identity(local(args.identity))
+            identity = cast(Callable[[object], _ClientIdentity], _identity)(local(args.identity))
             operation = args.generation_command
             if operation == "initialize":
-                result = _initialize_lineage(args.root, identity, legacy_root=args.legacy_root)
+                result = cast(_InitializeLineage, _initialize_lineage)(
+                    args.root, identity, legacy_root=args.legacy_root,
+                )
             elif operation == "inspect":
-                result = inspect_client_generations(
+                result = cast(_InspectGenerations, inspect_client_generations)(
                     args.root, identity, generation=args.generation, after=args.after,
                 )
             else:
                 reservation = (
-                    None if operation in ("construct", "install") else _reservation(local(args.reservation), identity)
+                    None if operation in ("construct", "install") else
+                    cast(Callable[[object, _ClientIdentity], _Snapshot], _reservation)(
+                        local(args.reservation), identity,
+                    )
                 )
                 if operation == "inspect-command-targets":
+                    assert reservation is not None
                     from .client_generation_frontdoor import inspect_command_targets
 
-                    result = inspect_command_targets(
+                    result = cast(_CommandTargets, inspect_command_targets)(
                         args.root, identity, reservation, command_directory=args.command_directory,
                     )
                 elif operation == "remove-runtime":
-                    result = remove_client_generation(args.root, identity, reservation)
+                    assert reservation is not None
+                    result = cast(
+                        Callable[[Path, _ClientIdentity, _Snapshot], _Snapshot], remove_client_generation,
+                    )(args.root, identity, reservation)
                 elif operation in ("unregister-commands", "uninstall"):
+                    assert reservation is not None
                     from .client_generation_frontdoor import unregister_client_generation
                     from .client_installation import uninstall_client_generation
 
-                    execute = uninstall_client_generation if operation == "uninstall" else unregister_client_generation
-                    result = execute(
+                    remove_publication = uninstall_client_generation if operation == "uninstall" else unregister_client_generation
+                    result = cast(_RemovePublication, remove_publication)(
                         args.root, identity, reservation, publication=args.publication,
                         command_directory=args.command_directory,
                     )
@@ -335,34 +620,39 @@ def main(argv=None):
                         installation=identity["installation"], role="client",
                         staging_parent=args.staging_parent,
                     ) as staged:
-                        options = {
-                            "current_policy": lambda: local(args.policy),
-                            "current_target": lambda: local(args.target),
-                        }
+                        def current_policy() -> object:
+                            return local(args.policy)
+
+                        def current_target() -> object:
+                            return local(args.target)
+
                         if operation == "construct":
-                            result = construct_client_generation(
+                            result = cast(_ConstructGeneration, construct_client_generation)(
                                 args.root, identity, local(args.selection), staged,
-                                generation=args.generation, request=args.request, **options,
+                                generation=args.generation, request=args.request,
+                                current_policy=current_policy, current_target=current_target,
                             )
                         elif operation == "install":
                             from .client_installation import install_client_generation
 
-                            result = install_client_generation(
+                            result = cast(_InstallGeneration, install_client_generation)(
                                 args.root, identity, local(args.selection), staged,
                                 generation=args.generation, request=args.request,
                                 command_directory=args.command_directory,
                                 replace_commands=args.replace_commands,
-                                legacy_root=args.legacy_root, **options,
+                                legacy_root=args.legacy_root,
+                                current_policy=current_policy, current_target=current_target,
                             )
                         else:
+                            assert reservation is not None
                             from .client_generation_frontdoor import publish_client_generation
 
-                            result = publish_client_generation(
+                            result = cast(_PublishGeneration, publish_client_generation)(
                                 args.root, identity, reservation, staged,
                                 command_directory=args.command_directory,
                                 replacement_targets=(
                                     None if args.replacement_targets is None else local(args.replacement_targets)
-                                ), **options,
+                                ), current_policy=current_policy, current_target=current_target,
                             )
         elif args.command == "client-state":
             from .artifact_staging import _bytes, stage_authenticated_artifacts
@@ -371,41 +661,51 @@ def main(argv=None):
                 recover_client_admission,
             )
 
-            def local(path):
+            def state_input(path: Path) -> object:
                 return decode(_bytes(path.absolute(), MAX_BYTES))
 
-            identity = local(args.identity)
+            state_identity = state_input(args.identity)
             if args.state_command == "initialize":
-                result = initialize_client_admission(args.root, identity)
+                result = cast(Callable[[Path, object], _Snapshot], initialize_client_admission)(
+                    args.root, state_identity,
+                )
             elif args.state_command == "inspect":
-                result = inspect_client_admission(args.root, identity)
+                result = cast(Callable[[Path, object], _Snapshot], inspect_client_admission)(
+                    args.root, state_identity,
+                )
             elif args.state_command == "unregister-commands":
                 from .client_command_removal import unregister_client_frontdoor
 
-                result = unregister_client_frontdoor(
-                    args.root, identity, command_directory=args.command_directory,
+                result = cast(_UnregisterFrontdoor, unregister_client_frontdoor)(
+                    args.root, state_identity, command_directory=args.command_directory,
                 )
             elif args.state_command == "deactivate-runtime":
                 from .client_deactivation import deactivate_client_runtime
 
-                result = deactivate_client_runtime(args.root, identity)
+                result = cast(Callable[[Path, object], _Snapshot], deactivate_client_runtime)(
+                    args.root, state_identity,
+                )
             elif args.state_command == "remove-runtime":
                 from .client_runtime_removal import remove_client_runtime
 
-                result = remove_client_runtime(args.root, identity, candidate=args.candidate)
+                result = cast(_RemoveRuntime, remove_client_runtime)(
+                    args.root, state_identity, candidate=args.candidate,
+                )
             else:
-                recover_client_admission(args.root, identity)
+                cast(Callable[[Path, object], None], recover_client_admission)(args.root, state_identity)
+                # Recovery validates the decoded installation record before use.
+                validated_identity = cast(_ClientIdentity, state_identity)
                 if (
                     args.staging_parent.absolute().is_relative_to(args.root.absolute())
                     or args.root.absolute().is_relative_to(args.staging_parent.absolute())
                 ):
                     raise PlanError("client admission requires a separate explicit staging parent")
-                policy = local(args.policy)
-                selection = local(args.selection)
+                policy = state_input(args.policy)
+                selection = state_input(args.selection)
                 with stage_authenticated_artifacts(
-                    _bytes(args.release.absolute(), MAX_BYTES), local(args.proof), policy,
-                    local(args.sources), authority=identity["authority"],
-                    installation=identity["installation"], role="client",
+                    _bytes(args.release.absolute(), MAX_BYTES), state_input(args.proof), policy,
+                    state_input(args.sources), authority=validated_identity["authority"],
+                    installation=validated_identity["installation"], role="client",
                     staging_parent=args.staging_parent,
                 ) as staged:
                     if args.state_command in (
@@ -416,26 +716,187 @@ def main(argv=None):
                         from .client_frontdoor import register_client_frontdoor
                         from .client_recovery import recover_client_release
 
-                        execute = {
-                            "construct": construct_client_release,
-                            "activate-runtime": activate_client_runtime,
-                            "register-commands": register_client_frontdoor,
-                            "recover-retained": recover_client_release,
-                        }[args.state_command]
-                        options = ({"command_directory": args.command_directory}
-                                   if args.state_command in ("register-commands", "recover-retained") else {})
-                        if args.state_command in ("register-commands", "recover-retained") and (
-                            args.recovery_decision is not None
-                        ):
-                            options["current_recovery"] = lambda: local(args.recovery_decision)
-                        result = execute(
-                            args.root, identity, selection, staged,
-                            current_policy=lambda: local(args.policy),
-                            current_target=lambda: local(args.target),
-                            **options,
-                        )
+                        def state_policy() -> object:
+                            return state_input(args.policy)
+
+                        def state_target() -> object:
+                            return state_input(args.target)
+
+                        def current_recovery() -> object:
+                            return state_input(args.recovery_decision)
+
+                        if args.state_command == "recover-retained":
+                            result = cast(_RecoverRelease, recover_client_release)(
+                                args.root, state_identity, selection, staged,
+                                command_directory=args.command_directory, current_recovery=current_recovery,
+                                current_policy=state_policy, current_target=state_target,
+                            )
+                        elif args.state_command == "register-commands":
+                            result = cast(_RegisterFrontdoor, register_client_frontdoor)(
+                                args.root, state_identity, selection, staged,
+                                command_directory=args.command_directory,
+                                current_recovery=None if args.recovery_decision is None else current_recovery,
+                                current_policy=state_policy, current_target=state_target,
+                            )
+                        else:
+                            select_runtime = (construct_client_release if args.state_command == "construct"
+                                              else activate_client_runtime)
+                            result = cast(_SelectRuntime, select_runtime)(
+                                args.root, state_identity, selection, staged,
+                                current_policy=state_policy, current_target=state_target,
+                            )
                     else:
-                        result = admit_client_release(args.root, identity, selection, staged, policy)
+                        result = cast(
+                            Callable[[Path, object, object, "StagedArtifacts", object], _Snapshot],
+                            admit_client_release,
+                        )(args.root, state_identity, selection, staged, policy)
+        elif args.command == "compile-manifest":
+            from .manifest_compiler import compile_manifest_file
+
+            result = compile_manifest_file(args.manifest)
+        elif args.command == "admit-manifest":
+            from .admission_policy import evaluate_admission, load_or_compile_manifest
+
+            def _read_raw(path: Path, label: str) -> bytes:
+                try:
+                    with path.open("rb") as stream:
+                        return stream.read(MAX_BYTES + 1)
+                except OSError:
+                    raise PlanError(f"{label} file could not be read") from None
+
+            candidate_doc = load_or_compile_manifest(_read_raw(args.candidate, "candidate"))
+            previous_doc = (
+                load_or_compile_manifest(_read_raw(args.previous, "previous"))
+                if args.previous is not None
+                else None
+            )
+            result = evaluate_admission(
+                previous_doc,
+                candidate_doc,
+                source_revision=args.source_revision,
+                source_dirty=args.dirty,
+            ).as_dict()
+        elif args.command == "reconcile":
+            from .reconciler_adapters import run_cli_reconcile
+
+            result = run_cli_reconcile(args, read_json=read)
+        elif args.command == "init-gateway":
+            try:
+                from .gateway_bootstrap import (
+                    DEFAULT_CALLERS,
+                    DEFAULT_DISJOINT_SLOTS,
+                    init_gateway_bundle,
+                    parse_extra_callers,
+                )
+            except ImportError as exc:
+                raise PlanError("init-gateway requires the auth/service-gateway extra") from exc
+
+            extra = parse_extra_callers(
+                args.extra_caller,
+                valid_slots=[slot.name for slot in DEFAULT_DISJOINT_SLOTS],
+            )
+            result = init_gateway_bundle(
+                output_dir=args.output_dir,
+                fleet=args.fleet,
+                gateway=args.gateway,
+                host=args.host,
+                port=args.port,
+                origin=args.origin,
+                remote=not args.local_only,
+                container_tls_dir=args.container_tls_dir,
+                slots=DEFAULT_DISJOINT_SLOTS,
+                callers=(*DEFAULT_CALLERS, *extra),
+                san_dns=args.san_dns,
+                san_ips=args.san_ip,
+                cert_days=args.cert_days,
+                trust_days=args.trust_days,
+                revision=args.revision,
+                force=args.force,
+                dry_run=args.dry_run,
+            )
+        elif args.command == "render-worker-periphery":
+            from .worker_periphery import (
+                WORKER_PERIPHERY_SCHEMA,
+                WorkerPeripherySpec,
+                render_worker_periphery_units,
+                write_worker_periphery_units,
+            )
+
+            ssh_pubkey = args.ssh_public_key
+            if args.ssh_public_key_file is not None:
+                try:
+                    ssh_pubkey = args.ssh_public_key_file.read_text(encoding="utf-8").strip()
+                except OSError:
+                    raise PlanError("ssh_public_key_file could not be read") from None
+            wp_spec = WorkerPeripherySpec(
+                server_name=args.server_name,
+                controller_host=args.controller_host,
+                controller_ssh_user=args.controller_ssh_user,
+                service_user=args.service_user,
+                service_uid=args.service_uid,
+                service_gid=args.service_gid,
+                linger_enabled=args.linger_enabled,
+                state_root=args.state_root,
+                periphery_image=args.periphery_image,
+                periphery_env_file=args.periphery_env_file,
+                ssh_identity_file=args.ssh_identity_file,
+                ssh_known_hosts_file=args.ssh_known_hosts_file,
+                ssh_public_key=ssh_pubkey,
+                podman_socket=args.podman_socket,
+                local_core_port=args.local_core_port,
+                remote_core_port=args.remote_core_port,
+                selinux_label=args.selinux_label,
+                ssh_binary=args.ssh_binary,
+            )
+            if not args.dry_run and (
+                args.systemd_user_dir is not None or args.quadlet_dir is not None
+            ):
+                if args.systemd_user_dir is None or args.quadlet_dir is None:
+                    raise PlanError(
+                        "writing worker units requires both --systemd-user-dir and --quadlet-dir"
+                    )
+                result = write_worker_periphery_units(
+                    wp_spec,
+                    systemd_user_dir=args.systemd_user_dir,
+                    quadlet_dir=args.quadlet_dir,
+                )
+            else:
+                result = {
+                    "schema": WORKER_PERIPHERY_SCHEMA,
+                    "version": 1,
+                    "server_name": wp_spec.server_name,
+                    "dry_run": bool(args.dry_run),
+                    "units": render_worker_periphery_units(wp_spec),
+                }
+        elif args.command == "enroll-komodo-server":
+            from .worker_periphery import enroll_komodo_server
+
+            if args.periphery_public_key_file is not None:
+                try:
+                    pubkey_val = args.periphery_public_key_file.read_text(encoding="utf-8").strip()
+                except OSError:
+                    raise PlanError("periphery_public_key_file could not be read") from None
+            else:
+                pubkey_val = args.periphery_public_key
+            result = enroll_komodo_server(
+                komodo_url=args.komodo_url,
+                server_name=args.server_name,
+                periphery_public_key=pubkey_val,
+                region=args.region,
+                admin_username_secret=args.admin_username_secret,
+                admin_password_secret=args.admin_password_secret,
+                wait_ok=not args.no_wait,
+                max_polls=args.max_polls,
+                dry_run=args.dry_run,
+            )
+        elif args.command in ("komodo-reconcile", "render-reconcile-timer"):
+            from .komodo_reconcile_cli import run_komodo_reconcile_cli
+
+            result = run_komodo_reconcile_cli(args)
+        elif args.command in ("workstation-opt-in", "gateway-tunnel-conduit"):
+            from .workstation_opt_in_cli import run_workstation_opt_in_cli
+
+            result = run_workstation_opt_in_cli(args, read_json=read)
         elif args.command == "design":
             from .loadouts import design_loadout
 
@@ -448,7 +909,7 @@ def main(argv=None):
 
             result = diagnose_client()
         elif args.command == "inspect":
-            result = inspect_release(
+            result = cast(_InspectRelease, inspect_release)(
                 read(args.release, "release"),
                 read(args.observation, "observation") if args.observation else None,
                 role=args.role, authority=args.authority, installation=args.installation,
@@ -463,8 +924,24 @@ def main(argv=None):
         print(f"fleet-manager: {exc}", file=sys.stderr)
         return 1
     print(serialized)
-    if args.command in ("doctor", "client-state", "client-generation"):
+    if args.command in (
+        "doctor",
+        "client-state",
+        "client-generation",
+        "compile-manifest",
+        "init-gateway",
+        "render-worker-periphery",
+        "enroll-komodo-server",
+        "komodo-reconcile",
+        "render-reconcile-timer",
+        "workstation-opt-in",
+        "gateway-tunnel-conduit",
+    ):
         return 0
+    if args.command == "admit-manifest":
+        return 0 if result["status"] == "admitted_standing" else 2
+    if args.command == "reconcile":
+        return 0 if result["status"] in ("dry_run_ok", "converged", "converged_with_unknown_hosts") else 2
     if args.command == "inspect":
         return 0 if result["status"] in ("installed", "ready") else 2
     return 2 if result["blockers"] else 0

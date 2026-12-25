@@ -193,6 +193,37 @@ their later transactions. Coverage derived from this observation is valid only
 for the same native head revision. Later handoff, conclusion or drift invalidates
 coverage without proving the retained relationship vacant or retired.
 
+### Compare-and-bind at a native head
+
+Negotiate `compare_and_bind: 1` and the distinct `compare-and-bind` operation
+on the executing `resource-relationship capabilities` response. The CLI uses
+the registered direct writer (`resource_relationship` handler v7); do not use
+`--resident-only`, retry as ordinary `bind`, or emulate it with two calls.
+
+On the existing explicit owner, provide exactly `request_id`, `token`,
+`identity`, `expected_creation_nonce`, `expected_writer_identity`, and
+`expected_head: {session_id, revision}`. The request ID and token must select
+the same active pending claim. Under its existing sidecar lock the owner checks
+the current executing build, workspace nonce, mutable record, tracked active
+session and exact head-transition revision, with no pending handoff or claim
+transfer. It writes the bound identity and the accepted head, nonce and writer
+(`producer.head_bind`) in the **same record save**. The first receipt says
+`acceptance: bound-at-head`. It describes that instant, not a lease.
+
+After a lost reply, retry only the same request and pins. If no save occurred,
+all fresh checks still apply. If the matching bound record survived, the result
+is `acceptance: previously-bound`, without a new write, even if the native head
+has since changed. Neither result returns a current `head` observation. A
+different guard or identity, an ordinary earlier bind without this marker, a
+closed claim, or a replaced owner/build cannot upgrade or renew acceptance.
+The authoritative receipt is the owner record, not the activity log or the
+callback reference (whose encoding is unchanged).
+
+This qualifies neither a historical serializer nor the entire present writer
+cohort. Older validators can refuse a claim with the new protected metadata;
+qualify participating writers before opting in. It grants no Dispatch adoption,
+task execution, workspace finalization, or physical release.
+
 ### Qualified executing-session writes
 
 The executing CLI advertises `retained_session_writes: 1` alongside its existing
@@ -230,6 +261,51 @@ A missing declaration, changed identity/incarnation or rollback refuses the
 required operation without dropping its scope or retrying through a resident.
 This capability does not qualify unrelated participating writers or authorize
 installer inhibition.
+
+### Hosted ACP activation
+
+The executing writer separately advertises `retained_hosted_activation: 1`
+on Linux/WSL, or `0` on platforms whose physical source is not qualified.
+Only after negotiating it, an existing qualified ACP owner may add
+`--retained-hosted-activation '<JSON>'` to `register-session`, together with
+its unchanged `--retained-record-writer`, explicit workspace/native IDs and
+`--pid` identifying the original Host's direct child. This is provider-first
+support; it does not migrate Bridge callers or reconcile an unknown load.
+
+The strict document is at most 8 KiB and contains:
+
+| Field | Meaning |
+|-------|---------|
+| `version` | Integer `1` |
+| `operation_id` | Original accepted-load operation, nonempty and at most 1,024 characters |
+| `session_id` | Original native conversation UUID |
+| `head_revision` | Positive original authoritative head revision |
+| `epoch` | Actual `platform`, `environment_id` and `boot_id` from the existing native source observer |
+| `host`, `child` | Distinct `{pid, start_time}` physical identities of the local Host and its direct child |
+
+The trusted transport owner supplies the accepted ACP conversation association;
+these fields alone are not a credential, load receipt or authority grant.
+Worktrees cannot infer ACP semantics from a process. It corroborates physical
+epoch, live process births and parentage twice inside the canonical record
+lock, after checking the qualified executing writer and original workspace
+incarnation. The replayed transition ledger, never its repairable revision
+cache, must retain the same active native head/revision, without a pending
+handoff or saturated or ambiguous activation history. Fresh sources refuse
+pruned history.
+An exited/zombie process cannot supply a new source.
+
+The hosted source identity binds the physical activation, native UUID and
+workspace incarnation, not an arbitrary operation ID. A new accepted source
+appends an identified `retained-hosted-acp` interval after the original ended
+interval. Repeating that same open source is byte-idempotent; a closed source
+cannot be reopened by changing only the operation ID. Another open source
+refuses. A strictly verified same-open-source retry remains valid if the first
+save pruned older intervals; it cannot reopen a pruned source or append a new
+one through that fence. This explicit route does not run hook/profile-assignment side effects,
+start infrastructure, accept handoff/hook inputs or create a CLI hold file.
+Omitting it retains the existing CLI-native hold and ordinary registration
+semantics. Old receivers must not receive the new flag; a caller must negotiate
+before native effects rather than load first and fall back after refusal.
 
 ### Retained native process creation
 

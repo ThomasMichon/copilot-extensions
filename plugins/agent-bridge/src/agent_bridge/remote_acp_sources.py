@@ -100,7 +100,10 @@ def discover_remote_contributions(
     activation: ActivationReport | None = None,
 ) -> RemoteContributionReport:
     """Read metadata only; never execute a provider or retrieve credentials."""
-    activation = activation if activation is not None else resolve_active_plugins()
+    if activation is None:
+        from ._plugin_provider_discovery import resolve_selected_active_plugins
+
+        activation = resolve_selected_active_plugins(resolve_active_plugins)
     report = RemoteContributionReport()
     if activation.authority is ScanAuthority.INDETERMINATE:
         report.unavailable_owners.update(activation.decisions)
@@ -123,7 +126,7 @@ def discover_remote_contributions(
                     and manifest.get("name") != active.name
                 ):
                     raise ValueError("plugin-owner-mismatch")
-                targets: dict = {}
+                targets: dict[object, object] = {}
                 declared = manifest.get("bridgeConfig")
                 if declared is not None:
                     if not isinstance(declared, str):

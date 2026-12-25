@@ -14,6 +14,7 @@ STATE_VERSION = TASKS_VERSION = 1
 
 WATCHDOG_TIER = "watchdog"
 SWEEP_TIER = "sweep"
+SSH_TIER = "ssh"
 WATCHDOG_STALE_SECONDS = 10 * 60
 SWEEP_STALE_SECONDS = 3 * 60 * 60
 
@@ -32,6 +33,13 @@ TIER_SPECS: dict[str, TierSpec] = {
         tier=WATCHDOG_TIER,
         stale_seconds=WATCHDOG_STALE_SECONDS,
         task_name="agent-machines-self-update-watchdog",
+        schedule_kind="hourly",
+        schedule_value=1,
+    ),
+    SSH_TIER: TierSpec(
+        tier=SSH_TIER,
+        stale_seconds=WATCHDOG_STALE_SECONDS,
+        task_name="agent-machines-self-update-ssh",
         schedule_kind="hourly",
         schedule_value=1,
     ),
@@ -137,12 +145,16 @@ class _WindowsMutex:
     WAIT_ABANDONED = 0x00000080
 
     def __init__(self, name: str):
-        self.handle = ctypes.windll.kernel32.CreateMutexW(None, False, name)
+        if sys.platform != "win32":
+            raise RuntimeError("Windows mutex is only available on win32")
+        self.handle: Any = ctypes.windll.kernel32.CreateMutexW(None, False, name)
         if not self.handle:
             raise OSError(f"CreateMutexW failed for {name}")
         self.acquired = False
 
     def try_acquire(self) -> str:
+        if sys.platform != "win32":
+            raise RuntimeError("Windows mutex is only available on win32")
         result = ctypes.windll.kernel32.WaitForSingleObject(self.handle, 0)
         if result == self.WAIT_OBJECT_0:
             self.acquired = True
@@ -153,6 +165,8 @@ class _WindowsMutex:
         raise RuntimeError("could not acquire self-update state mutex")
 
     def close(self) -> None:
+        if sys.platform != "win32":
+            return
         if self.acquired:
             ctypes.windll.kernel32.ReleaseMutex(self.handle)
             self.acquired = False
@@ -161,7 +175,7 @@ class _WindowsMutex:
             self.handle = None
 
 
-def _with_mutex(name: str):
+def _with_mutex(name: str) -> _WindowsMutex | None:
     if sys.platform != "win32":
         return None
     mutex = _WindowsMutex(name)

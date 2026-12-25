@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, cast
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+
+class NativeSendBusy(ValueError):
+    """The native holder is busy; this request did not enter prompt submission."""
 
 
 class NativeSendPrompt(BaseModel):
@@ -40,6 +44,10 @@ async def read_receipt(
     """Observe historical admission without resuming or submitting on a miss."""
     from .native_keyed_admission import stored_receipt, validate_holder
 
+    resolves_v2 = getattr(manager, "resolves_core_v2_session", None)
+    if callable(resolves_v2) and resolves_v2(session_id):
+        return cast("dict[str, Any] | None", manager.read_native_bound_receipt_v2(session_id, request))
+
     session = manager.get_session(session_id)
     if session is None:
         raise KeyError("native_session_unavailable")
@@ -51,11 +59,16 @@ async def read_receipt(
 async def submit(
     manager: Any, session_id: str, request: NativeSendPrompt,
 ) -> dict[str, Any]:
+    from .managed_stop_state import prompt_fenced
     from .native_keyed_admission import stored_receipt
     from .native_send_settlement import require_unsettled
     from .session_manager import DaemonDrainingError
     from .session_prompts import SessionNotRunningError
     from .session_status import SessionStatus
+
+    resolves_v2 = getattr(manager, "resolves_core_v2_session", None)
+    if callable(resolves_v2) and resolves_v2(session_id):
+        return cast("dict[str, Any]", await manager.submit_native_bound_prompt_v2(session_id, request))
 
     session = manager.get_session(session_id)
     if session is None:
@@ -74,11 +87,15 @@ async def submit(
             saved = stored_receipt(manager.db, session_id, request)
             if saved is not None:
                 return saved
+            if prompt_fenced(manager, session_id):
+                raise ValueError("exact_stop_requires_resume: Exact stop requires explicit resume")
             require_unsettled(manager.db, request)
             if manager.is_draining:
                 raise DaemonDrainingError("turn")
             if request.no_resume and session.status == SessionStatus.STOPPED:
                 raise ValueError("native_session_stopped")
+            if request.no_resume and session.status != SessionStatus.IDLE:
+                raise NativeSendBusy(f"Session {session_id} is {session.status.value}, not idle")
             if may_resume and session.status == SessionStatus.STOPPED:
                 return None
             try:

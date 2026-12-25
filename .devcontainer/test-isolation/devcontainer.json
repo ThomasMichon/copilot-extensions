@@ -1,6 +1,6 @@
 {
   // Test-execution isolation devcontainer -- see
-  // efforts/active/devcontainer-test-isolation/README.md for the design
+  // efforts/2026/12/13 devcontainer-test-isolation/README.md for the design
   // rationale behind every non-default setting below. This spec is NOT a
   // general interactive development environment (that remains
   // `agent-containers`' own trusted-development-venue posture, a separate

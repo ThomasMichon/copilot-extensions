@@ -54,6 +54,30 @@ These are coordination dependencies, not new assignments or ownership transfers.
 
 ## Coordination
 
+The reviewed [retained legacy supervisor case](legacy-supervisor-upgrade.md)
+records #13723's complete planned receiving of #13617's ordinary
+full-update/post-install gap while preserving its
+distinct coordinator-only result, optional capture and actual Dispatch,
+installer, completed-cycle, worker and native-process owners. It appoints
+no implementer and authorizes no transition. Old capability is not an
+incoming-replacement veto; a healthy coordinator is not complete master
+adoption. A separate complete current receiving/source/custody judgment
+preceded #13617's acknowledged NOT_PLANNED tracking retirement; all seven
+technical rows remain unchecked. #13614's already-running client/policy-consumer continuity remains
+with its existing #5035/#3303/#7935 owners, outside this case and not an
+incoming-replacement prerequisite. The existing #10486 full-client boundary
+is unchanged; this intake does not appoint it to #13614.
+
+The proposed finite #13667 retained-capture spelling case joins Phase 2's
+existing U6 source/platform and retained-restoration coordination as a
+source-only subcase, not a selected whole-update recovery case. Preserve the
+current Dispatch capture/restoration, installer,
+source, fixture, native and resource owners; no implementer is appointed.
+This optional old-assembly qualification is not an incoming-replacement veto,
+master completed-cycle readiness or permission to stop an incumbent.
+Normal reviewed complete receiving/intake and current applicable
+source/receiver/custody readback precede a separate tracking judgment.
+
 The conditional #4122 intake below first resolves whether the reported
 Linux/WSL input belongs to this ROOT's existing supported incoming
 install/update path. Preserve the actual installer/source owner and #4123's
@@ -193,11 +217,40 @@ authorize production updates, recovery mutations or new access.
   Prove unique alias/exposure resolution, genuinely fresh unclaimed defaults,
   ambiguity/collision/read-failure refusal and no mutations through the native
   CLI boundary. Source release is not caller adoption or installed recovery.
-- [ ] Qualify the incoming inspection bootstrap under #11083/U18. Run the
+- [x] Qualify the incoming inspection bootstrap under #11083/U18. Run the
   existing reader from canonically constructed incoming code without consulting
   or changing the selected runtime, registrations, selectors or service state.
   Keep preparation/read failures distinct from absence, installation and caller
-  adoption; U17's delivered source/release remains complete.
+  adoption; U17's delivered source/release remains complete. Source #11136,
+  native run `42297364665` and containing release #11182 fulfill this bounded
+  source request; #11083 is closed as completed.
+- [ ] Qualify the optional complete prepared-Source/application input through
+  the incoming inspection entry. Windows first/repeat consumer evidence now
+  passes after #13155 at source `4687fa4dbea21256711ef3363adfe23386a4a2e3`,
+  with original per-call limits and product-state/input preservation. Keep
+  unperformed prepared-consumer platforms, failed cold preparation,
+  historical-seed performance, caller adoption and installed recovery explicit;
+  this item is not whole-parent completion. #10570 retains its separate
+  contributor-owned consumer work and is not superseded by this qualification.
+
+#### Finite retained-assembly Windows path identity - #13667
+
+Agent-recommended finite source-only U6 subcase; existing recovery and capture
+owners remain. Its acceptance is capture/validation, not the general Phase 2
+ordinary-entry or installed/whole-update outcomes above.
+
+- [ ] **P13667-1:** Accept [equivalent native Windows manifest/slot spellings](retained-capture-path-identity.md#p13667-1-native-path-identity) without weakening retained-assembly admission.
+- [ ] **P13667-2:** Preserve [reported evidence limits and independent incoming readiness](retained-capture-path-identity.md#p13667-2-evidence-and-ownership-boundaries), existing owners and no live-manifest repair.
+- [ ] **V13667:** Qualify [the exact immutable Windows capture/validation fixture and negatives](retained-capture-path-identity.md#v13667-capture-and-validation-controls) under the original boundaries.
+
+#### Retained legacy supervisor transition - #13617
+
+- [ ] **P13617-1:** Preserve [the attributed coordinator/master/capture outcomes](legacy-supervisor-upgrade.md#p13617-1---attribute-the-actual-incomplete-boundary), original failure and actual legacy/current ownership evidence.
+- [ ] **P13617-2:** Qualify [a supported transition OR actionable prerequisite](legacy-supervisor-upgrade.md#p13617-2---supported-transition-or-actionable-prerequisite), preserving authoritative incoming replacement, native checks and protected workers without a new old-state veto.
+- [ ] **P13617-3:** Retain [post-install and immediate-repeat truth](legacy-supervisor-upgrade.md#p13617-3---preserve-repeat-and-post-install-truth); a version-current skip cannot erase the uncompleted supervisor gate or replay unknown effects.
+- [ ] **V13617-1:** Verify [the actual Windows legacy/current transition evidence](legacy-supervisor-upgrade.md#v13617-1---actual-legacycurrent-transition) at the original native boundary, with supported positive, capability/preparation and unknown/failure controls.
+- [ ] **V13617-2:** Preserve [the separate coordinator-only physical-runtime and original-master checks](legacy-supervisor-upgrade.md#v13617-2---explicit-preservation-mode), without claiming ordinary full-update acceptance.
+- [ ] **V13617-3:** Verify [failed full-update and current-version repeat reporting](legacy-supervisor-upgrade.md#v13617-3---failure-and-immediate-repeat-reporting), independent capture and unchanged genuine incoming failure semantics.
 
 ### Whole installer and resident-companion lifecycle - #5820
 
@@ -349,6 +402,18 @@ a new recovery/provenance veto on explicit incoming replacement.
 
 ## Validation Plan
 
+- [ ] **G13617:** Resolve every [P13617-1..3/V13617-1..3 clause](legacy-supervisor-upgrade.md#receiving-and-completion) and current Coordination by applicable-tier fulfillment OR an explicit accepted transfer to a named tracked objective preserving the clause and actual custody. Retain the literal transition OR prerequisite, coordinator-only credit, native/cycle/worker ownership, optional capture and authoritative incoming completion. Unavailable proof is not a pass; planned receipt, source disposition and resource release are separate.
+
+- [ ] **G13667:** Resolve P13667-1/P13667-2/V13667 and continuing Coordination:
+  equivalent Windows spelling must preserve the same admitted completed slot,
+  all plain-directory/completion/source/immutable/editable/selected-version
+  checks, positive capture/validation and different/indirect/incomplete
+  negatives. Optional retained restoration remains separate from incoming
+  completion and master completed-cycle readiness; preserve actual custody
+  and original execution limits without a live manifest rewrite or host action.
+  The parent's general latest-entry, installed-consumer and whole-update
+  controls remain separate duties, not prerequisites to this finite source exit.
+
 - [ ] **IR4122-G:** Resolve P0 before claiming this ROOT receives #4122,
   then qualify P1 and its local controls at the original finite source-input
   recovery tier. Keep #4123 fixture cleanup, tracked-link removal, ignore
@@ -432,6 +497,99 @@ is proposed. Select each concrete unit only after current owner and source
 reconciliation; the matrix is not a blanket reservation of those components.
 
 ## Journal
+
+### [2026-11-20 UTC - Legacy supervisor planned receiving accepted; technical gap retained](../backlog-reconciliation/journal/2026/11.20-vault-copy-and-existing-keepers.md#previous-reviewed-receiving-and-distinct-tracking-retirements)
+
+### [2026-11-20 UTC - Retained legacy supervisor case proposed](../backlog-reconciliation/journal/2026/11.20-retained-supervisor-and-existing-canonicals.md)
+
+### [2026-11-20 UTC - Finite retained-capture path identity proposed](../backlog-reconciliation/journal/2026/11.20-path-attribution-and-retained-transitions.md)
+
+### 2026-11-19 - Corrected prepared inspection passes on Windows
+
+The separate shared-verifier correction #13155 is merged as
+`ac1a6347203d810e9c668c9fc530309a82927853`; the earlier #10570 reproduction
+no longer constitutes a wait for that contributor's implementation. Its
+independently authored work remains untouched.
+
+The canonical application preparer at Dev
+`4687fa4dbea21256711ef3363adfe23386a4a2e3` and Main seed
+`c9e2c3e68b45431c345128f15b695b2e7087831c` produces a complete Worktrees
+Source/profile/application in a targeted-timer warm control within the unchanged
+600-second budget. Composition takes 263.344 seconds, artifact construction
+88.594 seconds and profile preparation 102.094 seconds. The earlier uninstrumented
+cold attempt exhausts 600 seconds and remains failed. Its last metadata query
+has only 0.516 seconds remaining; a separate retained-toolchain query succeeds
+in 1.203 seconds. A global-profiler diagnostic also fails and is not treated as
+an uninstrumented timing result. Its exact failed composition worktree is
+settled through the existing cleanup owner, without discarding retained evidence.
+
+The actual prepared snapshot's inspection entry then passes first and repeat
+on Windows/Python 3.11 in 149.407 and 137.718 seconds, each within its unchanged
+180-second bound. Both return contract version 1, the registered alias and its
+canonical disabled exposure despite a contradictory legacy setting. The broken
+predecessor, malformed old manifest, registration/binding files and complete
+prepared Source/profile/application retain their bytes, file identities and
+modification times; temporary inspection controls are removed.
+
+Desktop PowerShell's `StartupProfileData-NonInteractive` is reported separately
+as an OS host cache, matching the existing
+[`test_selected_context_resolution._snapshot`](../../../plugins/agent-worktrees/tests/test_selected_context_resolution.py)
+boundary. No product file or prepared input is excluded. An earlier strict
+whole-profile fixture reports that added cache even though both reader calls
+succeed; that failed fixture remains recorded, not relabeled.
+
+This is actual prepared-consumer Windows evidence, not Linux qualification,
+cold-preparation performance, live installation, serving readiness or rollout.
+No new runtime implementation or contributor-branch edit is made. Remaining
+Plan/Validation items and original resource/effect limits stay open.
+
+### 2026-11-17 - Prepared incoming inspection exposes wheel-data verification failure
+
+The existing canonical preparer successfully produces a complete Worktrees
+Source/profile/application from Dev
+`565e41e5a89a9f12250f0866bb1bab2a01660460` and Main seed
+`3d925e38178b01d23a3c38074c2306c254e631ee`. The actual prepared inspection entry
+then completes source selection, retention and staging of all 25 distributions
+on Windows/Python 3.11, but fails before the reader runs. Installed-content
+verification searches a wheel's `.data/data/share/...` member beneath
+`site-packages` instead of its spread installation location. This is a failed
+consumer qualification, not an incoming readiness or repeat pass.
+
+The [reproduction and bounded correction request](https://github.com/ThomasMichon/copilot-extensions/pull/10570#issuecomment-6961180893)
+are on the existing contributor-owned PR changing this exact verifier; the
+overlapping source-project extension request remains there too. No shared helper,
+synchronized consumer or contributor branch is patched or superseded here.
+Retain complete installed-set, origin, content and containment checks.
+
+Post-failure checks verify the six known prior installation/binding files byte
+for byte, canonical Source/profile integrity and removal of the temporary
+inspection control directory. PowerShell creates its own module-analysis cache
+inside the isolated profile; no exact whole-profile or inode/mtime preservation
+result is claimed. The first attempt's metadata preimage was not persisted.
+The 600-second preparation and 180-second consumer bounds remain unchanged.
+Local-clone provenance and checkout-path fixture failures remain distinct from
+the later real verifier failure. There is no installed-host runtime change,
+service operation or rollout. Resume this consumer after its existing shared-source owner
+provides a qualified correction.
+
+### 2026-11-17 - Incoming inspection source disposition reconciled
+
+The bounded #11083 source request is closed as completed in
+[its disposition](https://github.com/ThomasMichon/copilot-extensions/issues/11083#issuecomment-6851278348).
+The implementation was already merged in #11136 and its containing release was
+verified in #11182. The previously recorded exact-source native run
+`42297364665` covers all 53 controls per platform, including repeated
+broken-predecessor, fresh, alias/exposure, refusal and no-mutation scenarios.
+This reconciles the stale source checkbox; it is not a new native execution,
+whole-tree correspondence claim or installed-host result.
+
+The separate optional complete prepared-Source/application consumer remains an
+explicit open Plan item. Its focused composition/custody control does not
+qualify real application preparation and invocation. Cold construction and
+historical-seed performance, caller adoption, installed recovery and the
+broader parent retain their original acceptance and effect boundaries. The
+effort remains Active; no issue closure, custody transfer or deployment is
+performed by this reconciliation.
 
 ### Proposed finite #7117 interrupted-installer receiving
 
@@ -3141,6 +3299,69 @@ check the exact selected payload's advertised capability before migration.
 Caller fresh/prior-state policy preservation and whole-flow recovery remain
 under #11178, #5852 and the active #10377 acceptance matrix. No shared runtime,
 service, credentials, registration or installation is changed.
+
+### 2026-11-07 - Runtime-only provider source merged
+
+#11193 receives current-head Copilot approval `5809222672` with no open
+findings on `7d089d63f4f610f061fb6f185b9edbd3a1c83a9a`. Required CI
+`42324374393` passes, and the later same-head `42324563417` also passes,
+reusing its exact admitted unit evidence rather than inventing another result.
+The first managed merge is refused while GitHub reports the required PR check
+as expected. Its exact publisher and branch requirement agree; the later
+run's real gate completes successfully before a bounded managed retry.
+No status, branch rule or safety boundary is changed.
+
+The PR merges at 01:43:28 UTC as
+`4f3c7aca546355c7341fff35b3d69d261b9df6b8`. Empty closing references and
+the still-open #10377 preserve the parent gate. The Plan and Validation Plan
+are reread and remain Active. All owned implementation, contract, workflow,
+tests, changefile and journal bodies match the squash merge; TESTING also
+contains independent upstream additions. Ordinary pull-forward aborts safely
+on the already-squashed commits, then native squash-aware completion preserves
+its backup and reconciles the continuing worktree without finalizing it.
+
+The containing source release remains pending, beginning with Dev CI
+`42325587171`. Only after qualified release observation may separately deployed
+callers consume the capability and qualify the real fresh/prior-state path.
+The fixed native participant is not an installer success, no shared host is
+updated, and #11178, #5852 and the parent acceptance remain open.
+
+Dev CI `42325587171` subsequently passes. Containing attempt `42325551793`
+fails only its Promote job, after successful source admission, candidate freeze,
+units, native Resume, Python artifact build and attestation generation. The
+literal failure is `gh attestation verify` reporting that no valid Sigstore
+verifiers could be initialized after the existing single bounded retry.
+The watchdog deduplicates this occurrence under #10651. Internal initialization
+cause and same-source transient classification remain unconfirmed; prior
+successful releases do not classify this result. Normal successor
+`42326592274` is already running, with no extra forced run or verification-policy
+change. Containing release and caller adoption remain open.
+
+### 2026-11-07 - Runtime-only containing release verified
+
+The already-running normal successor `42326592274` passes every release stage,
+including the previously failing hosted signer verification, immutable candidate
+unit reuse, complete source publication/readback and non-administrative merge.
+Its immutable admission selects Dev
+`9a511795d8c138493bf71b1e29df9c1a448074ce`, which contains #11193, and
+Main base `51cbb3ea7abb4b4cc6723140f5efe2c67b821895`. Release #11205
+merges at 02:12:23 UTC as Main
+`7e4f306d32c4ae2ed53d4ee846dc0e32ec9c0c5d`, with Worktrees
+`1.24.514-dev1`.
+
+Nine defining installer, driver, declaration, generated installer output,
+native-test and qualification-workflow bodies are identical in the source
+merge, admitted Dev and actual published Main. This is the containing release,
+not a local installation. No forced release retry or verification-policy change
+occurred. The earlier verifier initialization failure remains tracked under
+#10651; success on a different admitted source is not same-source transient
+proof and does not close its diagnosis.
+
+Separately deployed callers can now select the released capability before
+effects and qualify their actual fresh/prior-state, rollback and preservation
+contracts. #11178 retains those native qualification limits; #5852 and the
+parent acceptance remain open. No rollout, shared-host or service effect is
+performed.
 
 ### 2026-11-14 UTC - Proposed complete #7743 existing-entry receiving
 

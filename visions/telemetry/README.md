@@ -4,7 +4,7 @@
   Extensions tools and services, with sinks owned by the adopting harness
 - **Scope:** branch (cross-cutting capability)
 - **Status:** Active
-- **Last revised:** 2026-11-05
+- **Last revised:** 2026-11-21
 - **Reality docs:** [Suite architecture](../../docs/architecture.md) ·
   [Dispatch telemetry seam](../../plugins/agent-dispatch/src/agent_dispatch/telemetry.py) ·
   [Bridge telemetry seam](../../plugins/agent-bridge/src/agent_bridge/telemetry.py)
@@ -17,10 +17,12 @@ logging** without choosing an observability backend for their adopters.
 Lifecycle, operation, failure and performance signals should be understandable
 together rather than as unrelated plugin-specific streams.
 
-**Implementing harnesses bring their own sink.** A harness selects its consumer
-through per-harness configuration or a user-local override, in the same adoption
-shape as configurable logger and index capabilities. The generic suite supplies
-portable producer seams, not an organization-specific sink or destination.
+**Implementing harnesses bring their own sinks and defaults.** One shared policy
+reaches participating applications, services and tools. Bound knowledge and
+machine preferences specialize usage, scopes and exclusions through the same
+configuration ownership used by related capabilities, not separate sink wiring
+inside every application. The generic suite supplies portable producer seams,
+not an organization-specific sink or destination.
 Selected capabilities can offer bounded history profiles without imposing them
 on unrelated telemetry. Adoption is optional: an unconfigured installation exports
 nothing and remains fully useful.
@@ -35,12 +37,16 @@ nothing and remains fully useful.
   signal policy for an operation. Execution location is not configuration
   authority: changing directory, invoking a child or reaching a shared service
   does not select a different harness implicitly.
+- **Scoped adoption.** The [child vision](scoped-adoption/README.md) defines
+  configure-once sink policy, knowledge and machine usage preferences, and
+  driving-origin admission across participating producers.
 - **Isolated sink runtime.** The consumer runs outside the producer's runtime
   and dependency environment. A producer need not import an adopter's packages
   or bootstrap its observability stack to do useful work.
 - **Transport-neutral delivery.** A continuously fed executable and a discovered
   local HTTP daemon are alternative ways to consume the same event model and
   context. The transport does not change attribution, privacy or trace meaning.
+  HTTP is optional; command-only adoption does not require a standing service.
 - **Independent local diagnostics.** Owner-local logs, status and diagnostic
   tools remain usable without export and without access to a configured sink.
 - **Machine health heartbeats.** An optional
@@ -64,10 +70,15 @@ requiring every producer to depend on an observability SDK.
 
 ### harness-owned-sink-selection
 
-Per-harness configuration selects the sink; a user-local override can specialize
-the selection within the adopter's policy. The effective choice is explainable
+Per-harness configuration declares available sinks and defaults. Applicable
+knowledge and machine preferences specialize their use within the adopter's
+scope policy. Selection, exclusion and unavailable capabilities are explainable
 without revealing credentials or sensitive configuration. The suite imposes no
-particular organization's selection or override policy.
+particular organization's destination or collection policy.
+
+The selection can name an adopter-owned receiver script or executable. A
+producer uses that declared consumer without importing its packages or
+requiring separate consumer wiring inside every plugin.
 
 ### continuous-executable-sink
 
@@ -77,12 +88,25 @@ input**. That consumer has an explicit owner and lifetime; it is not a new
 process for each event, and short-lived callbacks or hooks do not bootstrap a
 reporter. Consumer failure or restart remains separate from producer success.
 
+### daemon-free-command-adoption
+
+Command-only collection is a complete adoption mode for short-lived tools and
+long-running producers. An adopter can supply a receiver script or executable
+without installing or starting an HTTP daemon or a service-management layer.
+Ordinary command dependencies remain explicit; telemetry does not bootstrap
+them during an observed callback.
+
 ### discovered-local-http-sink
 
-A harness can instead select a local HTTP daemon reached through the owning
-service's endpoint or port-discovery mechanism. Clients discover the current
-owned endpoint; they neither assume a fixed port nor scan for a listener.
-Selecting this transport does not implicitly install or start a daemon.
+A harness can optionally select a local HTTP daemon reached through the owning
+service's discovery mechanism. The harness can provide a command that resolves
+the current owned endpoint, keeping port and runtime-discovery details out of
+producers. Clients neither assume a fixed port nor scan for a listener.
+
+An adopter offering this service owns its explicit installation, readiness,
+start, update and removal lifecycle. Command-only consumers do not acquire
+that lifecycle dependency. Selecting HTTP or emitting an event does not
+implicitly install or start a daemon.
 
 ### locally-inspectable-capture
 
@@ -129,12 +153,16 @@ disclosure linking a person to their telemetry is that user's voluntary act.
 
 ### initiating-harness-follows-the-operation
 
-Binding follows the initiating harness across working-directory changes,
+Binding follows the admitted initiating harness across working-directory changes,
 process boundaries, requests and remote admission. Receivers preserve the
 admitted operation's binding within their own policy and trust boundaries;
 remote execution does not grant permission to install a sink or redirect
 exports. Missing or inadmissible context disables optional export rather than
 guessing another harness's destination.
+
+A harness-scoped sink observes eligible driving operations and their causally
+delegated work, not every session on a machine that happens to have the suite
+installed. Session observers and service producers obey the same scope policy.
 
 ### shared-daemons-route-per-operation
 
@@ -194,19 +222,30 @@ correlation also require explicit privacy assessment. Keyed identifiers alone
 are not an anonymity guarantee; shared deployment requires a reviewed
 identity-separation boundary without weakening authentication or access control.
 
-### preserve-existing-integrations
+### layered-observability-and-process-provenance
 
-Common hooks extend or compose the existing fail-open telemetry seams and
-legacy integrations. Configured consumers retain their meaning and behavior
-through explicit compatibility paths; this vision does not order their removal
-or silently reroute their data. Process-provenance signals remain the narrower
-subject of [Process Telemetry](../process-telemetry/README.md).
+Observability composes four distinct layers rather than separate competing
+telemetry and process-broker systems:
+- **Layer 0 (Local Diagnostics):** Bounded component ring-buffer logs usable
+  offline without a sink.
+- **Layer 1 (Process & Operation Provenance):** Cheap, fail-open process-spawn
+  and IPC provenance events (`plugin`, `command`, parent lineage, duration)
+  replacing the superseded standalone Process Telemetry spool vision, while
+  authoritative live service exclusivity stays with component daemon leases
+  rather than a separate local Process Registry broker.
+- **Layer 2 (Session & Outcome Archival):** Durable session, worktree, and
+  usage/token archival owned by [Agent Logger](../plugins/agent-logger/README.md).
+- **Layer 3 (Optional Shared Export & Heartbeats):** Opt-in OTel/command/HTTP
+  sink export and [machine health heartbeats](machine-heartbeats/README.md).
+Configured legacy consumers retain compatibility paths recorded in
+[`docs/COMPATIBILITY.md`](../../docs/COMPATIBILITY.md).
 
 ## Non-Goals / Boundaries
 
 - No bundled organization sink, implicit off-site destination, automatic export
   when unconfigured, or mandatory observability stack for generic adopters.
 - No implicit sink, SDK, exporter or daemon installation or rollout.
+- No mandatory HTTP receiver or service installer for command-only collection.
 - No telemetry-owned process registry, discovery authority, liveness ledger or
   control plane. Observations do not authorize execution, recovery or cleanup;
   authoritative operational state remains with its existing owner.
@@ -223,12 +262,12 @@ subject of [Process Telemetry](../process-telemetry/README.md).
 
 - [Vision index](../README.md)
 - Child: [machine health heartbeats](machine-heartbeats/README.md)
+- Child: [scoped telemetry adoption](scoped-adoption/README.md)
 - [User-state carriers](../user-state-carriers/README.md) — separate health,
   encrypted Vault and portable-preference responsibilities
 - [Agent fabric — externally observable](../agent-fabric/README.md#externally-observable)
-- [Process telemetry](../process-telemetry/README.md) — narrower spawn provenance
-  and resource attribution
-- [Process registry](../process-registry/README.md) — independent operational state
+- Superseded leaves: [Process telemetry](../process-telemetry/README.md) and
+  [Process registry](../process-registry/README.md)
 - [Agent logger](../plugins/agent-logger/README.md) and
   [Agent index](../plugins/agent-index/README.md) — related configurable capabilities
 - [Local endpoint discovery](../../docs/patterns/local-endpoint-discovery.md) and

@@ -61,9 +61,11 @@ def protocol_floored_request(
 def _request_with_floor(
     method: str, path: str, *args: Any,
     client: Any, floor: int, request: _Request, capabilities: dict[str, int],
+    _on_request: Callable[[], None] | None = None,
     **kwargs: Any,
 ) -> dict[str, Any] | None:
     from .client import BridgeClientError, BridgeConnectionError
+    from .client_read_budget import pause, remaining
     from .protocol import HTTP_PROTOCOL_MIN_SUPPORTED, HTTP_PROTOCOL_VERSION
 
     resolve = getattr(client, "_reresolve", None)
@@ -79,9 +81,10 @@ def _request_with_floor(
     retrying = False
     last_error: Exception | None = None
     while True:
+        remaining()
         client._daemon_proto = None
         if retrying:
-            time.sleep(0.5)
+            pause(0.5)
             base = resolve() if resolve else None
             if base:
                 client._base = base.rstrip("/")
@@ -96,7 +99,7 @@ def _request_with_floor(
                 f"the bridge daemon at {endpoint} didn't answer a protocol check in time; "
                 "the request was not sent",
             )
-            if time.monotonic() >= deadline:
+            if not allow_retry or time.monotonic() >= deadline:
                 raise unanswered from None
             retrying, last_error = True, last_error or unanswered
             continue
@@ -123,7 +126,10 @@ def _request_with_floor(
                 )
         if last_error is not None and time.monotonic() >= deadline:
             raise last_error
+        remaining()
         try:
+            if _on_request is not None:
+                _on_request()
             return attempt(method, path, *args, **kwargs)
         except BridgeConnectionError as exc:
             if not allow_retry or time.monotonic() >= deadline or (

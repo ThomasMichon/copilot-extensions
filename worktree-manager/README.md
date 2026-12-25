@@ -19,7 +19,52 @@ plugins. It is the one piece that must work *before* the plugins do.
 > [#1165](https://github.com/ThomasMichon/copilot-extensions/issues/1165) and
 > [#1174](https://github.com/ThomasMichon/copilot-extensions/issues/1174).
 
+## Footprint and bootstrap paths
+
+- **New application footprint (primary, `~/.copilot-extensions/apps/worktree-manager/`):**
+  fresh machines onboard via `install/new-footprint/bootstrap.{sh,ps1}`
+  ([New-footprint machine onboarding](../docs/new-footprint-bootstrap.md); requires
+  Git and `uv` on `PATH`), installing from a **promoted footprint** (promoted
+  `main` release or opted-in constant-target local promoted footprint via
+  `tools/local_promoted_footprint.py`). Manager configuration lives in
+  `~/.copilot-extensions/apps/worktree-manager/config.toml` and the suite
+  registry lives in `~/.copilot-extensions/registry/`.
+- **Migrating an existing legacy machine:** run
+  `worktree-manager footprint migrate` ([Footprint migration runbook](../docs/footprint-migration.md))
+  to switch from `~/.<app>/` to `~/.copilot-extensions/apps/<app>/` without
+  stopping SSH or active Copilot sessions (supports `--rollback`).
+- **Legacy footprint compatibility (`~/.worktree-manager/`):**
+  `worktree-manager/bootstrap.{sh,ps1}` remains intact and functional for
+  machines where `~/.copilot-extensions/install-footprint` is unset or `legacy`.
+- **Zero-install verification:** from a local `copilot-extensions` checkout
+  root, run `python3 tools/runtime_smoke_test.py` (locally or with
+  `--ssh <alias>`) to verify CLI aliases, services, Picker TUI, and launch plans.
+
+Terminal snapshots, the title-cache watcher, and `worktree-manager doctor`
+core-install checks use the selected `agent-worktrees` runtime. A direct
+application install does not need legacy runtime files or a migration map. If
+its selected slot is missing, damaged, or unowned, terminal reads report
+unavailable and `doctor` fails closed rather than consulting the old footprint.
+
 ## Bare entry and first-run diagnostics
+
+The [automatic-update provider primitives](docs/automatic-update-provider.md)
+remain default-off. The existing update receiver carries explicit automatic
+intent through its durable request and execution boundaries, but setup-caller enrollment
+and scheduler migration remain separate integration.
+`worktree-manager automatic-updates capabilities|ownership --json` observes
+the executing receiver and local policy without enrolling or starting anything.
+On Windows, the additive worker-receiver capability exposes `ensure` and `run`
+for an already-consented standard account root. Separate Windows enrollment
+controls require explicit apply intent and actual installed support; neither
+capability qualifies native worker lifetime or implicitly enrolls setup callers.
+Separate Windows `status` support observes policy, residual worker liveness and
+native registration without startup, enrollment or lifecycle locks. A successful
+status read is not a readiness verdict.
+
+For organization-neutral package-index and acquisition-mirror defaults before
+Python/uv exists, see [adopter toolchain configuration](docs/toolchain-configuration.md).
+The standard bootstrap owns its application; adopters supply only data.
 
 Run `worktree-manager` without arguments in an interactive terminal to open
 Worktrees when exactly one launchable project and an engine command are available.
@@ -52,6 +97,462 @@ creation and plugin enablement have no in-app writer here. Browsing a guide
 does not execute its displayed commands, open links or change readiness.
 Redirected/noninteractive bare invocation still prints installation status;
 explicit verbs, project launch and launcher JSON output keep their contracts.
+
+Foreground project launch opens the app directly, without first acquiring a
+warm UI session from the Manager service daemon. The app can paint its pending
+state while its data and optional services become available. Version and
+terminal-capability checks retain selected-runtime validation and actual error
+reporting, but do not impose an execution timeout: CPU contention alone is not
+evidence of an unusable installation. Cancellation and owned-child cleanup
+remain active. Installer readiness and background service deadlines are unchanged.
+
+An in-place remote launch exits the Picker before connecting over SSH. On POSIX,
+the Manager replaces its process with the interactive SSH client rather than
+retaining a Python parent for the session's lifetime. Windows retains its
+foreground child/wait behavior. Target-side launch admission remains unchanged.
+
+## Worktree steering cards
+
+When the configured Agent Dispatch coordinator supports worktree steering,
+the Picker marks pending cards with `[STEER]`. Press **Shift+S** on a marked
+row (or select **Steer card** in its Actions menu), and use **Shift+F** to
+filter the list to pending cards. **Ctrl+S** submits the answer; **Save
+Draft** shares a draft with the coordinator, and **Esc** defers with a
+draft kept in the current Picker session. If a card changes or its status
+can't be verified, reopen it before sending. A recorded reply does not by
+itself confirm that the agent woke or consumed it.
+
+After a card is replaced or closes, use **Review retained steer drafts** in
+that worktree's Actions menu to inspect the original response. The Picker
+never copies retained values into a different card.
+
+## Prepared application installation
+
+To see why a target does or does not need Fleet Manager, run this with
+the Manager installation's Python:
+
+```powershell
+python -m worktree_manager.fleet_demand --knowledge-root C:\path\to\knowledge --target machine-a
+```
+
+The source is `.copilot-extensions/fleet-manager/config.json` under that
+knowledge root. `extensions.role_bindings.bindings.<role>.target` assigns
+the role to a machine; `roles.<role>.kind` identifies a service role. One or
+more matching service roles mean `install_required: true`. The JSON report
+names the config, target and matching roles. The provider host, current
+machine and Worktrees plugin list do not select Fleet. There is no second
+enable flag to keep in sync. A valid config with no match reports `false`;
+a missing or invalid config exits nonzero without an install decision.
+The command reports desired installation, not whether a service is running.
+
+## Supplementary installables
+
+Adopter repositories can register Python applications for the Manager to
+install. `worktree-manager supplementary plan --harness <worktree> [--repository <checkout>]...`
+reports, read-only, whether each required registration is `reused`, `recover`
+(installed generation matches but its receipt is missing or stale), `install`
+or `blocked` (with reasons, including the roster's malformed-registration
+error). Canonical first-party application names and commands are reserved
+even when not installed; project keys are scoped to their source repository.
+`install [ID...] [--dry-run] [--stage]` produces, exports and
+constructs the dependency closure through the same application-footprint
+driver. It only installs into the new footprint and refuses while the
+`install-footprint` selector says `legacy`; it never changes the selector.
+Receipts are written only after activation and a fresh qualification of the
+activated generation (otherwise the result is `incomplete`, exit 1), and are
+merged under a lock into
+`~/.copilot-extensions/apps/worktree-manager/state/supplementary/receipts.json`.
+Already-qualified dependencies are inputs, not rebuilt, and keep their root
+bindings for setup; `--stage` never writes receipts.
+`status` checks each receipt against its selected installed generation.
+`which <command>` prints the installed launcher, or names the
+`supplementary install <id>` action; it never falls back to source. Exit codes:
+0 success, 1 failure, 2 usage error, 3 blocked or incomplete plan.
+
+## Semantic model slots
+
+The New Worktree dialog and `resolve_launch_plan()` expose semantic model
+slots mapped to explicit Copilot CLI launch flags (`--model`,
+`--reasoning-effort`, `--fusion-tier`, `--context`). Out of the box, Worktree
+Manager ships **no hardcoded vendor model list** and ignores user-local
+settings: only **Default** (inheriting target machine defaults) is available
+unless the active consumer harness repository commits a catalog at
+`.copilot-extensions/worktree-manager/model-slots.toml`:
+
+```toml
+[[model_slots]]
+id = "gpt-sol-high"
+label = "GPT 6.2 Sol (High)"
+model = "gpt-6.2-sol"
+reasoning_effort = "high"
+context_tier = "long_context"
+
+[[model_slots]]
+id = "claude-sonnet-high"
+label = "Claude Sonnet 5.5 (High)"
+model = "claude-sonnet-5.5"
+reasoning_effort = "high"
+context_tier = "long_context"
+
+[role_models]
+fleet-monitor = "claude-sonnet-high"
+```
+
+When the consumer harness omits `model-slots.toml` (or declares
+`model_slots = []`), only **Default** is used and the slot selector is hidden
+in the New Worktree dialog. Optional `[role_models]` entries map role names to
+a declared slot ID (or `"default"`). Selected slot flags are forwarded to
+`agent-worktrees resolve --new` (both local and remote SSH handoffs) and seed
+the new worktree's initial model state.
+
+To inspect what a particular worktree needs, invoke
+`python -m worktree_manager.repository_suite_roster` with the staged Manager's
+Python. `--worktree` selects the checkout with the composed plugin settings;
+`--source` selects the promoted suite folder. Both paths must be absolute.
+Supply the repository owner's ordered `--gate-path` candidates, or `--no-gate`
+when the owner established there is no gate. `--machine` accepts the qualified
+execution and physical machine names. `--index-role` and `--vault-state` carry
+the app owners' observations, not requests to enable them. The JSON result
+distinguishes required runtimes, payload-only plugins, exclusions and missing
+policy observations. An incomplete result exits 2 and is not an install list.
+This operation reads metadata only; it does not fetch, install or activate.
+
+`worktree-manager-install FOOTPRINT` is Manager's finite, noninteractive
+frontdoor for an already prepared application footprint. It is separate from
+the interactive/operational command entry and does not discover, repair, import
+or invoke a Worktrees installer. It neither builds packages nor resolves source,
+release approval or feed policy: the caller supplies the promotion-produced
+input, and each application's setup owns construction, readiness and activation.
+This first consumer does not qualify Manager's own complete new-flow update or
+replace the legacy suite update/bootstrap callers; #12905 retains those gates.
+
+The default is a read-only plan. Add `--apply` to use the existing request-local
+Update Driver, or `--apply --stage` to stop after candidate preparation.
+`--app NAME` includes that app's explicit IPC dependency closure; omitting it
+selects the complete footprint. All selected apps are copied and staged before
+any activates; dependencies activate before consumers. Stage failure prevents
+all activation. Failure after activation starts remains partial, not automatic
+rollback or permission to replay unrelated work. Existing busy/unsettled driver
+outcomes remain explicit.
+
+Within each phase, up to four independent callbacks run at once. Manager
+records a JSON outcome in the request output for each selected app, including
+the phase, callback exit code on failure, or the failed prerequisites for a
+blocked app. An ordinary nonzero callback does not cancel unrelated callbacks.
+After they settle, the phase reports `partial-failure` and returns the first
+failed callback's exit code in plan order. This does not undo selections or
+prove that a failed startup had no effects. Lost custody, an expired deadline,
+or an unconfirmed child exit stops new admissions; Manager waits for work
+already admitted and preserves the driver's interruption handling.
+
+Apply performs no-effect source, existing-slot and prerequisite validation
+before request admission and again before execution scope. A rejected footprint
+therefore does not fence a later corrected request; mutation-time rechecks and
+unknown cleanup retain their execution scope.
+Installation executes inside the Driver's registered execution scope. Confirmed
+nonzero setup exits retain their native status after normal cleanup settlement;
+timeouts and unknown cleanup retain the Driver's interruption/recovery boundary.
+
+The default destination is `~/.copilot-extensions/apps/<app>/versions/<version>`;
+`--apps-root ABSOLUTE_PATH` selects an isolated installation root. Legacy roots
+and their command selection are not touched by copying/staging. Full slot setup
+alone owns global command cutover and service readiness. Durable state remains
+outside slots; exclusively version-owned disposable state may use their
+`state/` directories. This consumer does not delete old footprints or slots.
+`--timeout SECONDS` bounds the complete finite request (default 1800, maximum
+7200); cancellation, child cleanup and native startup retain their existing
+Driver/process/application owners.
+
+The prepared folder contains `footprint.json` and `apps/<app>/` directories:
+
+```json
+{
+  "schema": "copilot-extensions.application-footprint",
+  "version": 1,
+  "apps": [
+    {"name": "example", "version": "1.0", "dependencies": []}
+  ]
+}
+```
+
+Each app carries its matching `application.json` construction/version and
+root-environment binding, declared commands, `pyproject.toml`, `uv.lock`, and
+`bin/setup.ps1` / `bin/setup.sh`. No preexisting `.venv` or runtime `state/`
+is copied from the footprint. Every setup receives the explicit roots of the
+complete selected set, so neutral dependency commands cannot follow ambient
+legacy-root overrides. Conflicting root-environment declarations refuse.
+Repeatable `--root-binding VARIABLE=<apps-root>/<app>` adds an
+already-installed dependency's root to every setup without rebuilding or
+activating it; it may not overlap a footprint application.
+Setup receives
+`--stage` for preparation; it supplies the PATH-uv/declared-Python behavior.
+Missing or cyclic IPC dependencies, duplicate commands, changed declarations
+and invalid layouts refuse before setup rather than falling back to an old
+installer. This manifest's edges order already selected apps, not Python
+packages or a second version-resolution service.
+
+For a prepared Manager application, full setup publishes every declared command
+in both the app's version-neutral `bin/` and the global command directory.
+The app also exposes `bin/setup.ps1`, `bin/setup.cmd` and `bin/setup.sh`, which
+follow the current selection to that version's own `bin/setup` frontdoor.
+These outputs share the existing publication leases and recovery tracking;
+staging publishes none of them. Missing or edited neutral/secondary commands
+are installation gaps, not an already-current result.
+An older selected launcher helper without neutral-setup rendering is likewise
+a replacement gap, not a status exception that blocks the incoming version.
+An application-root self-update repairs missing or invalid installed application
+metadata or an unusable slot-local launcher renderer in a distinct
+`.repair.<id>` generation, leaving the damaged slot untouched. An unchanged
+repeat reuses the selected repair generation; missing/edited global or neutral
+commands alone do not allocate another generation. Incoming
+declarations remain strict, and a valid but conflicting installed declaration
+is not treated as corruption. Conflict classification uses the constructor's
+Source/profile metadata checks without reading old construction artifacts or
+requiring the installed source/profile to match the incoming selection.
+Incomplete or inconsistent construction metadata is a repair gap, not a conflict.
+Matching metadata also requires every incoming copied path to remain present
+with its file/directory kind before reusing a snapshot. Missing setup, project,
+lock, Source-sidecar or payload inputs require a distinct repair; the existing
+tree walks supply this presence check without hashing or rewriting old inputs.
+Ordinary renderer exceptions require selected replacement or a structured
+incoming error; process-control exceptions such as user interrupts propagate.
+Missing metadata alone does not redirect an
+application installation or its configuration to the legacy installer/root.
+
+## Footprint migration
+
+`worktree-manager footprint migrate --plan|--apply|--rollback|--status|--settle-launch` moves a user's
+durable state between the legacy per-app roots (`~/.<app>`) and the app
+footprint (`~/.copilot-extensions/apps/<app>`). It prints JSON. Exit codes:
+0 = planned, applied, rolled back, detached, status read or launch settled;
+2 = refused; 3 = stopped before copying; 1 = failed.
+
+- `--plan` is read-only. It assesses the next move (apply from the legacy
+  selector, rollback otherwise) and reports the state map, the current
+  selector, running processes that hold migrated state, and any refusals.
+  `ready` is false when that move would refuse.
+- `--apply` and `--rollback` work under the canonical user maintenance marker.
+  They add the standby fields (`status`, `ownerSessionId`, `summary`,
+  `startedAt`) to `~/.copilot-extensions/maintenance.json`, and on release
+  they leave a `complete` notice there, unless another owner has entered
+  maintenance in the meantime. Both records are private (`0600`) files.
+- Before copying, the drain waits up to `--drain-timeout` seconds (default
+  120) for every process running from a root being migrated to exit. A Bridge
+  or Index daemon running from a shared interpreter counts through the PIDs
+  its root records (Index: `active.json` and `run/endpoint.json`). If any
+  remain, it stops with those processes listed and changes nothing. Hosted
+  Copilot sessions and their launch chain (multiplexer server, pane and
+  launch-command shells, session host, the Copilot CLI) are not holders: they
+  keep running and follow the move (below). They are recognized by the program
+  each process runs, not by a launcher path one of its arguments mentions. A state-writing process that
+  hosts the migration itself, such as `agent-worktrees run`, refuses the plan
+  (`hosted-by-state-writer`): run migrate outside it.
+- Copying never modifies the source files. SQLite databases are copied with
+  the online backup API; other files are copied and verified by SHA-256.
+  Copies keep the source's permission bits. A replaced database's own
+  `-wal`/`-shm` files are moved into the journal directory first.
+- Each run writes a journal under
+  `~/.copilot-extensions/footprint-migration/<migration-id>/`. Rollback uses
+  it to copy back only files that changed or were created on the new side. A
+  re-apply quarantines new-side files that legacy deleted since the rollback.
+- Runtime scaffolding (`snapshots/`, launch scripts and other installer-owned
+  files) is left out of application roots only; registered project roots are
+  copied, journaled and verified whole.
+- Destination roots reached through a symlink or junction, linked legacy
+  roots and unreadable state directories refuse rather than being skipped.
+- The copy is verified before the selector changes. Once the incoming
+  services start, a failure never resumes the outgoing ones unless the
+  compensating switch back succeeded.
+- The SSH carriers `agent-ssh` and `agent-ssh-service` are never stopped,
+  copied or switched.
+
+The steps around the copy run through the Manager's own entry points:
+
+- **Stage** (apply only) installs every legacy-installed application into
+  `apps/` as a staged version. By default it acquires the Manager's configured
+  source and ref (`--source`/`--ref` override them) and prepares the footprint
+  under the migration journal. `--footprint <dir>` stages from an already
+  prepared footprint instead. The plan refuses when the footprint does not
+  publish an installed application (`stage-apps-missing`) or would stage an
+  SSH carrier.
+- **Quiesce** stops each running service through its global launcher's
+  lifecycle verb (`agent-vault stop`, `agent-index stop`,
+  `agent-dispatch _stop-coordinator`), in reverse start order. The Worktrees
+  status monitor has no stop verb: quiesce asks a monitor whose routing record
+  names its exact process identity to shut down through its authenticated
+  control surface. One that does not exit within the grace (150 seconds), or
+  that no record names, is terminated through a handle bound to that process
+  identity, never by PID alone; without an identity (macOS), or when the PID
+  now names a process started after the one the census saw
+  (`identity-mismatch`), nothing is signalled and the drain waits. Only the
+  monitor program itself counts, never a wrapper such as
+  `agent-worktrees run -- ... status-monitor` that names it as an argument. The switch starts the selected footprint's
+  monitor (`status-monitor-restart`). Nothing else is
+  force-killed. Every other holder is an operator step that the drain waits
+  for; the plan and the receipt name each one (`picker`, `picker-streamer`,
+  `bridge-daemon`, `bridge-carrier`, `dispatch-supervisor`) with what ends it.
+- **Switch** snapshots the global launchers into the journal, activates the
+  staged applications (their setup rewrites the launchers, and Manager
+  activation retires the outgoing Manager daemon), then starts the stopped
+  services through the new launchers. Activation does not start the
+  agent-dispatch supervisor or the Bridge daemon, which undoing a failed
+  switch could not stop: the supervisor is started again after the migration,
+  and `agent-bridge` is restored on migration completion or resume. Stage and the plan refuse a
+  footprint whose dispatch or Bridge would not defer them
+  (`activation-deferral-unsupported`). Rollback restores the launchers the
+  applied migration recorded (on POSIX their mode too, and verification
+  reports a mode-only drift), ensures the legacy Manager daemon through
+  `worktree-manager mux-daemon ensure`, retires the app-footprint one and
+  starts the services. Lifecycle verbs and setup run without the roots and
+  runtime locations (routing, run, socket, pipe, PID and log paths) the
+  hosting session pinned; operator data-directory overrides are kept. Their
+  output goes to the journal's `services.log`.
+- A failure before the switch commits restarts what quiesce stopped through
+  the outgoing launchers. A failed activation first stops the incoming
+  services and waits (up to `--drain-timeout`) for every process running from
+  the incoming roots to exit, since a stop acknowledgement does not prove the
+  writer has exited; a writer still running keeps the incoming footprint
+  selected. It then restores the outgoing launchers while the incoming footprint
+  is still selected; only then does the selector switch back, after which the
+  Manager daemon is handed back under the outgoing selection (a failed
+  hand-back is journaled as `handoffError` and named in the receipt). If that
+  restore, the comparison of the incoming state or the switch back fails, the
+  selector is read back: if it still names the incoming footprint, that
+  footprint stays selected with its own launchers and its services are
+  started again; services it leaves stopped are recorded in its journal
+  (`restart`) and the rollback starts
+  them. If the rollback itself has to keep the legacy footprint, that roster
+  stays in what it restarts and in its own journal, and the advised re-apply
+  starts what it still owes. If the selector cannot be read back or names
+  neither side, the run fails closed (`uncertain`): services stay stopped,
+  maintenance stays held, and the result and receipt give the exact recovery
+  steps. Each start is
+  attempted for every service, and the failures are
+  reported together rather than stopping at the first. A stop that fails
+  still reports the stops it confirmed.
+
+### Live sessions follow the move
+
+Migrate does not stop hosted sessions. A session keeps the environment it was
+launched with (roots, engine argv, hook commands that call
+`~/.agent-worktrees/bin/resolve-runtime.{ps1,sh}` by path), so the migration
+makes those legacy entry points follow it instead:
+
+- **Forwarding.** Before the fence goes up, apply replaces the legacy
+  agent-worktrees resolvers with the staged footprint's follow-aware copies,
+  keeping the originals and their hashes in the journal (`forwarding.json`).
+  Forwarding stays after the apply. Rollback, and an apply that ends before
+  its switch, put the originals back, but never over a file changed since it
+  was forwarded (an installer update, say).
+- **Selected record.** Before the switch commits the selector, the migration
+  publishes `<suite>/footprint-migration/selected.json` (its state-root
+  pairs), so no interruption leaves a committed selector without its record.
+  The `install-footprint` selector alone decides the direction: the
+  follow-aware resolvers, hooks, the Python nudge fallback and the Manager map
+  a path under a root of the unselected footprint to its selected root: an
+  inherited `AGENT_RT_ROOT`, `WORKTREE_MANAGER_ROOT` or engine argv
+  (`WORKTREE_MANAGER_ENGINE_ARGV`, which then runs the selected root's engine,
+  or refuses with "restart this session" when that root has no complete
+  runtime). Version slots and other runtime code never map. A switch that is
+  reverted, and a rollback, need no rewrite: the selector names the other
+  side, so the same pairs map back to it. A kept switch republishes the
+  record only when it is missing or names another migration. An unreadable or
+  unknown selector maps nothing. `AGENT_RT_FOLLOW=0` opts a caller out (the
+  installer's own slot probe does).
+- **Launcher root pins.** The generic `~/.local/bin` app launchers bake the
+  selected root but read the app's root variable (`WORKTREE_MANAGER_ROOT`,
+  `AGENT_WORKTREES_ROOT`, `AGENT_DISPATCH_INSTALL_DIR`, ...) first. They
+  ignore an inherited value naming the app's legacy default root or any
+  root under `~/.copilot-extensions/apps/`, so a session launched before the
+  switch runs the selected slot; any other explicit root is honored. Windows
+  matches ignore case and separator spelling; POSIX matches are exact. The
+  retained legacy Manager launchers ignore an inherited
+  `~/.copilot-extensions/apps/` root the same way after a rollback. Rollback
+  restores the launcher bytes taken before the apply, so after rolling back
+  a migration made with an older Manager, restart sessions started while the
+  new footprint was selected, or clear their `WORKTREE_MANAGER_ROOT` and
+  `WORKTREE_MANAGER_ENGINE_ARGV`.
+- **Write fence.** From just before the drain until the migration ends
+  (through the switch, its verification and any compensating switch back),
+  `<suite>/footprint-migration/fence` holds hook and CLI writers: a resolver
+  waits up to 60 seconds and a hook up to 5. Each waiter registers under
+  `fence-waiters/` with the fence's migration id and its own process start
+  time, so the drain excuses only that process incarnation while that
+  migration's fence is up, never a later process reusing its PID or a stale
+  registration. Hooks wait less because they run inline in the session's
+  tool calls; a fenced hook skips its bookkeeping for that call rather than
+  stall the session. When the fence lifts they use the selected footprint; a
+  caller still fenced after its wait resolves nothing for that call (the
+  resolver reports "copying state; retry shortly", a hook writes nothing)
+  rather than write a side the copy already read or a selection still being
+  verified. A fenced resolver returns a distinct result, so the CLI front
+  doors and the payload launcher exit 75 instead of provisioning or falling
+  back to a `PATH` interpreter, and a managed session finds no interpreter
+  for that call. A hook process takes a writer lease
+  (`<suite>/footprint-writers/<pid>.<start>`, removed when it exits) for each
+  suite it writes, creating the suite when absent, before its first
+  resolution reads the fence (and before a project lookup looks for a
+  migration at all), so the drain counts a hook that
+  resolved a root just before the fence rose until it exits, whatever
+  interpreter runs it; a hook that cannot take its lease writes nothing.
+  Only that first resolution waits at the fence; a
+  later one in the same process that finds it up writes nothing at once.
+  Manager commands, engine operations and `source set`/`reset`
+  wait at the fence the same way (up to 60 seconds) and then follow the
+  move; a command still fenced exits 75 and an engine operation fails, both
+  with "copying state; retry once it finishes". Only a fresh CLI process
+  registers as a fence waiter: a long-lived process (a Picker or engine whose
+  other threads may still be writing) waits unregistered and so remains a
+  drain holder. The migration renews the
+  fence at least every 30 seconds while it copies, and refuses to switch
+  (failing the apply and resuming the outgoing footprint) if the fence
+  lapsed. From just before the switch until the migration ends, a
+  background heartbeat keeps renewing it every 30 seconds, so the fence
+  holds through activation, verification and any compensating switch back
+  however long they take (renewal failures are reported as
+  `fenceRenewalErrors`). The fence also ends with the migration process,
+  and the migration's own lifecycle verbs are exempt. A migration that ends
+  with the selector unreadable (a failed compensating switch) leaves
+  `<suite>/footprint-migration/recovery`: resolvers, hooks and Manager
+  commands then write nothing until the selector is repaired, so callers
+  pinned to either footprint cannot diverge after the fence is gone. The hold
+  is published before the fence lowers and checked again after a fence wait,
+  so a caller already waiting is refused too.
+- **Front doors.** Plan, apply and rollback refuse
+  (`front-door-not-fence-aware`) while an installed `~/.local/bin`
+  agent-worktrees front door predates the fence, since it would take a held
+  resolver for a missing install; update agent-worktrees first. Forward, every
+  installed variant counts: an `agent-worktrees.sh` (which only an app-footprint
+  activation writes) must carry the fence marker, and the `.cmd` must hand off
+  to the `.ps1` beside it; remove a stray `.sh`. A rollback checks the apply's
+  recorded legacy doors instead.
+
+Because quiesce restarts services the invoking session may be using, run
+`--apply` and `--rollback` with `--detach`: the plan's checks run in the
+invoking process, then a durable detached runner (a resident `spawn_daemon`
+launch: the Windows WMI launch, `setsid` on POSIX, outside the invoker's Job)
+waits for the invoker to exit and migrates. The runner
+writes `progress.log`, `state.json` and a `receipt.json` under
+`~/.copilot-extensions/footprint-migration/runner/`. The receipt records the
+selector read after the run and names what was stopped and started, the
+operator steps the drain waited for, and how to go back; its advice follows
+the recorded steps and selector, including a maintenance record that could not
+be released or services a timed-out drain could not restart. A progress-log
+write failure is reported (`progressError`) and never blocks recovery.
+`--status` reads these files (read-only). The runner's PID is recorded with
+its start time at spawn, so a reused PID is never taken for it. A second
+`--detach` refuses while a
+runner is active, including after a `launch-uncertain` launch whose child may
+have survived a failed spawn cleanup. When that launch never learned the
+child's PID, the reservation outlives the invoker until the child records its
+own identity (under the launch lock) or the operator runs
+`footprint migrate --settle-launch`, which refuses while any process carrying
+the run ID, or the recorded runner, is still running; a child that starts
+after settlement finds its run superseded and migrates nothing.
+
+The procedure (plan, detached apply, verify, rollback drill, re-apply, soak,
+then the fleet one machine at a time) and the remaining gaps are in the
+`source-managed-runtime-installs` effort's *Real-machine migration* section.
 
 ## Explicit Sync progress
 
@@ -639,7 +1140,7 @@ Managed authoring launch honors the target repository's
 [`expose_agent` hosting veto](../plugins/agent-worktrees/docs/repository-agent-policy.md).
 The Manager uses the engine's read-only policy API, never imports the plugin,
 and refuses engines without hosting admission instead of dropping the guard.
-Shell-delegated launch resolution defers instruction projection publication
+Shell-delegated launch resolution defers launch preparation
 using a call-scoped flag while retaining the selected engine provider and
 the caller's profile, PATH and installation-selection environment. Parent Python
 runtime overrides remain stripped; the flag does not alter later launches.
@@ -690,16 +1191,12 @@ machine with `--apply`. Apply rechecks prerequisites after provisioning and
 continues in the same invocation when they are available. Failed provisioning
 or unresolved prerequisites stop before the core installer; a PATH-changing
 install that still leaves a gap requests a shell restart. Re-running is
-idempotent and can heal a partial install. Required Python must return a
-successful, supported version from the exact discovered executable. Detection
-continues through the existing `python3`/`python` aliases and their PATH entries
-when an earlier Python is unusable or too old, without executing WindowsApps
-Store aliases. If none qualifies, the first candidate remains the diagnostic
-path and Python remains a prerequisite gap. Fallback lookup stays within each
-PATH directory, tries remaining Windows PATHEXT matches, and retains the
-current-directory meaning of empty entries.
-Detection does not change PATH,
-acquire Python, search private runtimes or add launcher/install-root discovery.
+idempotent and can heal a partial install. Baseline Python readiness qualifies
+the running Manager's prepared **base interpreter** against the Python 3.11
+helper floor, without requiring `python`, `python3` or `py` on PATH. An unusable
+prepared interpreter remains a prerequisite gap, not permission to fall back
+to another Python. Detection does not change PATH, acquire Python, search private
+runtimes or guess a uv storage location.
 Windows also requires a working PowerShell 7 (`pwsh`) host for the native core
 installer. A missing, older or unqualified host stops setup before core or
 repository work. As with Git, setup reports a manual system-package command;
@@ -708,7 +1205,13 @@ reported package, open a fresh terminal, and retry. POSIX setup does not require
 PowerShell.
 The core install is never
 reimplemented — the Worktree Manager locates and calls agent-worktrees' own
-`install.{ps1,sh}`. Core detection uses the same read-only, installation-context-
+`install.{ps1,sh}`, carrying that prepared base interpreter explicitly through
+the finite installer handoff. This CLI does not need the Manager daemon.
+The headless child forwards the CLI's stdout and stderr, preserving native
+progress and failure diagnostics.
+The handoff selects the setup evaluator without waiving application/project,
+lock or ABI compatibility checks or selecting an installed generation.
+Core detection uses the same read-only, installation-context-
 qualified runtime selection as the engine client. Empty runtime/versions
 directories and a leftover global stub cannot satisfy it; a selected complete
 runtime does not require a legacy global stub. This is installed-runtime
@@ -832,6 +1335,11 @@ automatic downloads; when preparation is needed, the explicit bootstrap uses
 `uv python install --no-bin --no-registry 3.11`, then repeats the same lookup.
 It does not publish Python command aliases or register Python with the Windows
 launcher. These controls are supported by uv 0.8.0 and newer.
+Both native bootstraps exclude inherited Python selection/preference and
+managed-disable switches during their uv Python requests, while preserving
+custom managed-interpreter storage and download policy. Windows restores the
+caller's selector values on return or refusal; POSIX confines the cleanup to
+the uv child's subshell.
 Bootstrap checks external uv commands in PATH order and retains the first
 supported executable; an older, malformed or failing earlier copy does not
 hide a supported later copy. Windows selection excludes PowerShell-only
@@ -869,6 +1377,13 @@ Git staging checkout also enables long-path handling only for that invocation,
 without changing user or repository Git configuration. Before constructing the
 runtime, bootstrap verifies the tracked checkout is complete and unchanged;
 a zero checkout exit code alone is insufficient.
+
+Both bootstraps accept `--describe-install` alone to acquire the configured
+source and report that source's installer capability without constructing,
+selecting or launching a Manager runtime. This still performs ordinary source
+and bootstrap-tool preparation; it is not an installed-runtime readiness probe.
+Application and installation arguments cannot be combined with this option.
+An unsupported selected installer fails without falling through to installation.
 
 Only a candidate passing isolated installed-origin and real CLI-import health
 receives canonical completion and becomes `current-version`. Construction failure
@@ -1182,6 +1697,10 @@ Without that registration, only exact published launcher bytes, including the
 current generated CMD, PowerShell and POSIX launchers, are recognized. Edited or
 unrelated commands remain protected rather than adopted by filename. Package,
 ordinary-path and selected-provider checks remain.
+Without a project controller, the native Worktrees update entries route to the
+profile's selected layout or an explicit Manager root, not the card's root.
+Legacy publications distinguish roots in their launcher bytes even if a stale
+advisory card cannot be refreshed.
 Repair-child launches explicitly forward standard input, output and error to
 the existing caller handles while retaining hidden native children and their
 completion custody. Redirected diagnostics must reach the durable request log,
@@ -1190,6 +1709,17 @@ Engine repair reasserts and explicitly exports the current driver's scoped
 participant witness before entering either publication boundary. Consuming the
 incoming environment witness does not authorize an unadmitted replacement
 driver; a lost owner refuses before publication or child execution.
+
+After admitting refreshed source, explicit engine repair runs that payload's
+declared managed-Python selector in Prepare mode before lifecycle admission.
+A separately prepared installer artifact prepares its own declaration too.
+Both use the existing native wait, caller streams and execution custody;
+preparation failure stops before the lifecycle child. Legacy payloads without
+the opt-in declaration retain their existing path. Ordinary command/status
+launch remains Inspect-only and does not acquire Python. This closes the
+handoff where a new payload required a helper version the admitting Manager
+had not prepared; it is not complete adoption of the application-footprint
+replacement model.
 
 Engine repair tolerates transient Windows payload-directory sharing contention
 without stopping live sessions or disabling their hooks. A completed native
@@ -1336,8 +1866,10 @@ through the existing revision/incarnation-guarded tombstone path. Failed or
 malformed probes and same-name replacements do not authorize retirement.
 The existing attachment observer also reconciles discovered session identity
 without waiting for a new render, replacing rather than adding an attachment
-probe within its two-probe/two-second cycle and completion-based 20-second
-cadence. Exact tmux missing-server/missing-socket diagnostics with exit 1 and
+probe within its two-probe/two-second cycle and completion-based 60-second
+cadence. PSMux probes in one cycle share a single native process/registration
+inventory instead of each settling its own; an unavailable inventory is unknown
+for every probe in that cycle. Exact tmux missing-server/missing-socket diagnostics with exit 1 and
 empty output qualify terminal absence; other failures, including unqualified
 PSMux diagnostics, remain unknown.
 When Manager is absent,
@@ -1487,7 +2019,32 @@ longer invokes them.
 The native maintenance sinks share one physical-line envelope with the
 Python updater: `[HH:mm:ss.fffZ] scope state message [elapsed Ns]` or a
 completed action's `[duration Ns]`. Canonical nested envelopes are retained,
-not wrapped in another timestamp. The Bash renderer reads a private temporary
+not wrapped in another timestamp.
+
+For admitted PowerShell launches, the selected engine's optional
+`command_trace_support` plan field locates the native evidence provider.
+The launcher buffers fixed start/resolution observations in memory before
+admission, then retains them with their original times, the existing launch
+ID and available attempt/resolution/worktree metadata. Setup submission
+start/results have separate diagnostic child scopes. Persistence runs outside
+streaming callbacks, in-process, through the existing private command-evidence
+store; contention does not wait. Missing/older providers or storage failures
+report unavailable coverage in the setup log, not protocol stdout or optional
+stderr. No raw setup log, label, arguments, prompt or exception is copied.
+Admitted scopes include ordered mux creation attempts, attachment boundaries,
+pane argument-consumption receipts, direct handoffs and observed launcher
+terminal outcomes. A failed published creation or lost reply remains incomplete;
+tracing never retries it. These metadata-only scopes do not establish full cause
+diagnostics, pre-admission/pre-runtime coverage or recovery-fast-path support.
+Missing terminal records remain unknown. Setup completion, a consumed pane
+manifest and a successful attach are not backend acceptance or session completion.
+Use the existing command-evidence
+`traces --launch-id` inspection from another session for retained records.
+The recovery fast path does not run the planner and explicitly logs unavailable
+selected-provider coverage. No extra interpreter probe or process is added to
+that path.
+
+The Bash renderer reads a private temporary
 spool using shell-built-in record writes; it has no update, service or process
 retirement authority. Normal completion drains and waits for it, then removes
 the spool before Copilot starts. Startup and shutdown waits are bounded;
@@ -1519,24 +2076,22 @@ New waits for initial source and plugin preparation; Resume retains existing
 source and plugin setup while resolving trust, session and prompt handoff.
 Neither imposes a fixed aggregate plan timeout. Preparation stages and elapsed-time heartbeats stream
 to the launch terminal; the final plan remains JSON on stdout. Individual
-engine operations keep their own failure bounds, and automation can explicitly
-request a bounded plan call.
-An explicitly bounded SSH prompt plan allows at least 300 seconds for the
-target's 60-second read-only owner-policy check, 180-second admission call and
-host overhead; an unbounded preparation
-call remains unbounded.
+background operations keep their own failure bounds, and automation can
+explicitly request a bounded local plan call. Remote confirmation only packages
+the normal target command: after the Picker exits, TTY-enabled SSH takes the
+terminal and that command performs preparation. SSH connection establishment
+is bounded; accepted foreground creation has no aggregate completion deadline.
 Captured preparation owns a kill-on-close Job on Windows and a dedicated
 process group on POSIX. A POSIX group owner stays unreaped until the engine's
 completion receipt has been read and the entire group has been cleaned up,
 including when an inner render failure degrades and the engine exits normally.
-Foreground projection inherits the latter rather than
+Foreground preparation inherits the latter rather than
 detaching from its launch owner, so an explicit timeout or cancellation also
 terminates renderer and Git descendants. The bounded asynchronous backup
 worker keeps its independent lifetime and containment.
 
-Instruction projection is shipped inside agent-worktrees itself. It does not
-require customizing-copilot to be installed or globally enabled: promotion
-vendors the shared canonical engine into the owning worktree payload.
+Static plugin guidance loads as plugin rules; launch preparation only removes
+copies left by the retired instruction publisher and needs no separate engine.
 
 ## Resume prompt
 
@@ -1951,23 +2506,39 @@ A later explicitly supplied prompt replaces the pending intent; a stale
 handoff acknowledgement cannot discard that replacement.
 
 Local and remote New/cold Resume use the same host-rendered prompt composer.
-For SSH targets the Manager requires the engine's negotiated native-seed
-launch-request boundary. A caller sends a bounded structured
-request to the target engine before opening its interactive SSH launch.
-The target daemon admits the request, allocates at most one New
-worktree, and stages the prompt in that target's worktree state. The launch then
-carries only the target worktree and seed identity plus the native capability
-fence. Version-2 admission binds the saved Manager attempt ID to the target's
-durable receipt; the host verifies that echo before launching. Missing capability
-or mismatched identity fails visibly, never by retrying a weaker request.
-The attempt ID is audit correlation, not authority to replay an uncertain New.
+For SSH targets Manager packages the complete project,
+destination and options without contacting the target. The Picker exits before
+the terminal runs `ssh -t`; the ordinary target-side command then owns policy,
+creation, seed staging and native backend handoff. Arbitrary prompt text remains
+literal through POSIX quoting or PowerShell encoding. There is no preliminary
+remote admission, allocation or receipt round-trip. Packaging reads the selected
+project's machine registry locally and does not invoke the local engine, so an
+older selected engine needs no new launch flag or compatibility RPC. The target
+receives existing New/anchor/Resume, mux and staged-seed syntax, not the
+originating machine/environment selector or a new required capability flag.
+Registered machine keys and SSH profile aliases remain opaque. Environment
+context selects the registered SSH profile and is not forwarded to the target.
+Recovery fast-path arguments are refused for this packaged flow because the
+legacy shell preprocessors bypass ordinary resolution; invoke recovery
+explicitly on the target instead.
+Windows SSH execution rejects argument vectors exceeding its actual UTF-16
+process command-line limit before contacting the target. It does not shorten
+prompt text or retry another launch; confirmed attempts retain their original
+options in protected history.
+
+Foreground writer completion waits are capability-qualified against the running
+target service. A deadline-only resident uses the existing locked pre-send
+same-code fallback, never an ambiguous post-send retry. Real transport loss
+still preserves unknown outcomes. Legacy launch requests remain inspectable;
+neither this change nor an attempt ID authorizes replaying an uncertain New.
 Journaled local and seedless actions also require durable engine resolution
 receipts through `--require-launch-attempt`. The confirmed ID survives the
-relocated local launcher and the SSH target hop. Each resolution has its own
-operation receipt; a returned plan is not evidence that Copilot started.
-Seedless remote planning records forwarding only, while target resolution
-records its own machine-local preparation. Missing or mismatched receipts stop
-execution without automatically repeating allocation. Full prompts remain in
+relocated local launcher. Each local resolution has its own operation receipt;
+a returned plan is not evidence that Copilot started. Remote packaging retains
+the originating Manager's observations without fabricating a target receipt or
+requiring the target to accept its attempt identity. Target resolution owns its
+machine-local preparation. Missing or mismatched local receipts stop execution
+without automatically repeating allocation. Full prompts remain in
 the protected Manager journal, not in these engine metadata receipts.
 
 #### Read saved launch attempts
@@ -2251,9 +2822,16 @@ curl -fsSL https://raw.githubusercontent.com/ThomasMichon/copilot-extensions/mai
 
 Ordinary Windows and POSIX bootstrap use uv-managed Python 3.11, independently
 of an older first PATH Python or active virtual environment. Prepared toolchains
-are reused without acquisition. Windows RedirectionGuard error 448 remains an
-explicit OS-policy refusal rather than falling back to an ambient interpreter
-or attempting another download. The separately requested Windows system-Python
+are reused without acquisition. On Windows, bootstrap hands off the physical
+patch-level installation (`cpython-3.11.<patch>-...`), never uv's mutable
+minor-version junction. When RedirectionGuard error 448 refuses uv's lookup
+through that junction (for example, in an SSH or other network-logon session),
+bootstrap selects the newest physical `cpython-3.11.<patch>` directory under
+`uv python dir` that the host architecture can execute, without traversing a
+junction. If none exists, error 448
+remains an explicit OS-policy refusal that names the remediation, rather than
+falling back to an ambient interpreter or attempting another download. The
+separately requested Windows system-Python
 mode and recovery-only interface retain their documented legacy behavior.
 Installed helper migration and removal of the legacy manual-update user-PATH
 publication above remain separate work under the
@@ -2552,8 +3130,12 @@ deleted. Added ordinary CPython bytecode caches are removable only beside an
 unchanged inventory-owned Python source, with canonical cache names and matching
 timestamp/size or source-hash headers. Their observed identities join the
 in-memory removal plan; the sealed inventory is never rewritten. Unknown cache
-contents, links and changes to sealed entries still refuse. Generic frontdoor bytes alone do not establish ownership: removing
-shared commands requires the matching current Manager registration.
+contents, links and changes to sealed entries still refuse. Removing shared
+commands requires the root-local publication proof for the selected generation
+and exact files, even when launcher bytes are identical. A discovery card is
+not proof and may be absent, stale, or foreign. For a sealed legacy install
+that still has shared commands, republish them through the updated installer
+before retrying removal. Older uninstallers do not enforce this proof.
 An interpreter or installer inside the target refuses apply before effects,
 including on Windows; use the external invocation above instead of delayed
 self-deletion. Missing capability metadata is unsupported uninstall, not
@@ -2599,13 +3181,72 @@ ref  = "canary"
 
 Git-backed acquisition uses per-command Windows long-path support for cloning,
 fetching and checkout, including Main and custom refs. It does not change
-user-level or machine-level Git configuration. Routine Main and custom-ref
+user-level or machine-level Git configuration. Source-fallback and custom-ref
 self-update checkouts materialize only `worktree-manager`, its shared `libs`,
 and `.gitattributes`,
 including when reusing an existing staging checkout; unrelated plugin paths
 are not needed for Manager self-update.
 The standalone bootstrap expands retained sparse staging before construction:
 fresh engine repair also needs the owning `agent-worktrees` installer and SDK.
+
+<a id="current-footprint-main-self-update"></a>
+
+### Current-footprint Main bootstrap and self-update
+
+For an existing Manager root without an application project, Main self-update
+first tries the published first-party wheels for its independently acquired
+Main commit. The running Manager supplies the release reader and source/profile
+tools. Repository-scoped GitHub access requires the selected engine runtime's
+version-1 `agent-worktrees.repos-gh` support declaration. The native owner
+requires a configured account and verifies that account before the requested
+operation. It does not switch the active GitHub account or execute tools from the fetched checkout.
+The same scoped client reads release assets and verifies their attestations.
+An older engine without that declaration keeps source installation; Manager
+does not guess support from a newer marketplace payload or retry without the
+credential requirement.
+
+The admitted native dependency profile supplies the wheels to the existing
+versioned installer. The update does not pass an application project or move the
+installation into the new application hierarchy. Configuration, persistent state,
+command publication and mux activation retain their existing roots and owners.
+Preparation can stage release and dependency inputs during a dry run, but does
+not construct or publish an application environment.
+Its deadline covers acquisition and snapshot preparation. The independent
+prepared source/profile snapshot stays held through construction and activation;
+those phases retain the native installer's existing budgets rather than the
+expired preparation deadline.
+Reusing Main refreshes the branch history acquired by the original full clone,
+including the recorded Dev source outside Main's ancestry, without moving the
+checked-out files. Pause/resume commits retain their verified promotion
+association only when they change pipeline control fields and no other content.
+
+Sources without the published wheel channel, an attributable release client,
+or Git retain the source-install path with an explicit diagnostic when release
+selection is attempted. A missing published release/component also permits that
+fallback. Invalid promotion metadata, authentication or attestation failures,
+changed artifacts, and failed admitted-wheel construction are errors, not
+permission to retry with source. Unsupported custom refs retain their source
+path.
+
+Ordinary Main bootstrap uses the same released-wheel input owner before
+constructing Manager at the current root. It forwards the bootstrap's qualified
+UV executable, holds the complete inputs through construction and activation,
+and does not export an application footprint. The fetched bootstrap controller
+supplies its own preparation tools. The release reader uses a retained private
+Python environment with `packaging>=25`, installed through the existing
+configured-feed and seven-day dependency policy. It does not add packages to
+bootstrap Python or the installed Manager. Tool preparation shares the release
+deadline, and its environment remains held until the reader exits.
+Explicit prepared inputs, attributed source,
+custom refs, Git-optional bootstrap and repair-source selection keep their
+existing owners. In particular, a fresh machine without a qualified
+repository-scoped release reader still takes the source compatibility path;
+this is not evidence of a wheel installation.
+
+This conversion does not qualify every prior footprint or POSIX caller, Dev
+application preparation, other plugins or installed fleet adoption. The
+[current-flow inventory](../efforts/active/source-managed-runtime-installs/current-footprint-wheel-first.md#current-source-roster)
+retains those separate acceptance rows.
 
 The finite explicit-bootstrap installer retains the submitting caller's working
 directory, so relative filesystem repositories resolve where they were
@@ -2649,8 +3290,9 @@ and immutable prepared payloads live below
 `[runtime_source]` selection. The ordinary versioned installer, global commands,
 data root and mux cutover owner are unchanged. Acquisition, preparation or
 receipt failures are reported without an unqualified fallback; this mode
-requires Git. Main and other refs retain their existing Git/GitHub-tarball
-path and are not yet source-qualified by this contract. Dev self-update now
+requires Git. Legacy-root Main self-update uses the
+[current-footprint wheel path](#current-footprint-main-bootstrap-and-self-update) when available;
+other refs retain their existing Git/GitHub-tarball path. Dev self-update now
 prepares a complete application snapshot once through the packaged canonical
 composition/build/profile owners, carrying one Main seed and deadline. Acquisition
 revalidates before handoff; the existing native input owner then holds the frozen
@@ -2672,6 +3314,28 @@ repair contract below owns that choice.
 Source/actor controls cover this handoff; actual cold-bootstrap and installed-host
 qualification remain open.
 
+An application-root Manager instead prepares a complete footprint with its
+packaged promotion provider, then uses the same whole-slot copy and app-local
+stage/full setup as `worktree-manager-install`. It never calls the legacy
+source constructor or publishes legacy-format launchers into that root.
+The physical running application or selected `application.json` identifies this
+mode, including explicitly named roots. Main, merged Dev, Main-reachable exact
+commits and release tags use canonical source acquisition; named unmerged
+branches are not substituted for tags or granted frozen-WIP admission.
+Git is required and acquisition/preparation failures do not fall back to a
+legacy tarball. Source preparation and setup share one finite deadline.
+App-root acquisition uses `s/<compact-repository-key>` beneath
+its preparation root; the full repository owner record remains authoritative
+and rejects key collisions. That root is a private, caller-owned temporary
+directory, held through complete setup and removed on success or failure.
+Both acquired source and produced footprint stay outside the installation
+root, preserving the consumer's no-overlap contract. On Windows this also
+gives Git's worktree metadata ordinary-path headroom independently of
+application and version-slot names. Legacy source caches keep their existing
+layout.
+The Manager-only `update --target worktree-manager` entry does not load or
+repair the Worktrees installer. Service source policy remains independent.
+
 `worktree-manager update` owns the update run's telemetry: it records the
 self-update as the `manager_self_update` phase, exports the run identity to the
 engine it drives, and writes `~/.copilot-extensions/update/update-status.json`.
@@ -2680,7 +3344,9 @@ started, Manager overlays its run ID, event path and owner for the engine child;
 the original environment and unrelated selection/authentication values remain
 unchanged. The engine participates in that run rather than creating a second
 owner.
-A failed cutover fails the run (`command_failed`, exit 1); the engine's exit
+If the Manager self-update or cutover fails, the plugin update still runs. If the engine succeeds, the command reports the Manager failure (`command_failed`, exit 1). If the engine also fails, its exit code takes precedence. Telemetry records the failed Manager phase in either case and does not change this precedence. A skipped Manager update is not a failure.
+
+The engine's exit
 code is mapped through the shared update exit-code table (0 success, 1
 `command_failed`, 2 usage error, 3 configuration, 4 auth, 5 blocked by a lock,
 6 timeout (never reported as success), 130 interrupted; see the
@@ -2747,9 +3413,15 @@ removed from Git's environment, while configured credential helpers and scoped
 authentication configuration remain available; acquisition does not replace
 the user's authentication mechanism.
 First-use cloning pins the `origin` remote name and publishes a validated,
-owned checkout atomically. Failed initialization cleans only its private
-staging directory, leaving a later acquisition able to retry; an unowned
-incumbent is still refused rather than repaired automatically.
+owned checkout atomically. Bulk Git operations (`clone`, `fetch`, `checkout`)
+default to a 600-second per-command cap while metadata operations keep a
+120-second cap; setting `WORKTREE_MANAGER_RUNTIME_SOURCE_GIT_TIMEOUT_SEC` to a
+positive finite duration up to 3,600 seconds overrides the per-command cap,
+always bounded by the caller's overall deadline. Failed initialization cleans
+only its private staging directory (retrying transient Windows sharing locks
+without masking an in-flight acquisition error), leaving a later acquisition
+able to retry; an unowned incumbent is still refused rather than repaired
+automatically.
 Checkout publication retries only explicit Windows access/sharing/lock errors,
 using the existing versioned-runtime attempt/backoff bounds and the original
 deadline. Before retrying, it revalidates the staged owner, origin, clean
@@ -2854,7 +3526,7 @@ refreshes but are not execution identity: rejoining the same execution cannot
 clear intentional closure or shutdown-interruption evidence.
 
 The daemon inspects previous evidence before admitting ordinary status requests,
-then samples at most one subject per 20 seconds with a four-second owner-query
+then samples at most one subject per 60 seconds with a four-second owner-query
 deadline. Sampling shares the existing active lease and drain fence; passive
 cutover generations do not sample. Last-positive evidence survives missing-mux
 display tombstones. The journal retains at most 16 events per worktree and
@@ -3104,10 +3776,13 @@ Persisted owner launch outcomes are independent of Manager process lifetime;
 `frozen` in the Manager database is historical candidate state, not evidence
 that no native invocation has occurred.
 
-Native Linux and WSL have evidence-epoch readers; WSL includes its init-process
-incarnation because a distro can restart without restarting the shared kernel.
-Native Windows, macOS and container epochs are explicitly unqualified, not
-silently treated as Linux. Qualified native shutdown notification, automatic admission,
+Native Linux, WSL, and Windows have evidence-epoch readers: WSL includes its
+init-process incarnation because a distro can restart without restarting the
+shared kernel, and Windows uses its canonical 64-bit HKLM `MachineGuid` plus
+`BootId` (with signed-bias-compensated boot-time fallback) while failing closed
+inside Windows containers. Native macOS and container epochs remain explicitly
+unqualified, not silently treated as Linux. Qualified native shutdown
+notification, automatic admission,
 qualified exact-conversation Resume and acknowledged restart-seed delivery remain tracked
 under [#4564](https://github.com/ThomasMichon/copilot-extensions/issues/4564).
 An evidence report is not completed restoration or installed-release proof.

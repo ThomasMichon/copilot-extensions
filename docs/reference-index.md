@@ -6,10 +6,21 @@ mechanics. Plugin-local guides and skills own their current commands.
 
 ## Suite references
 
+- [New-footprint machine onboarding](new-footprint-bootstrap.md) and
+  [migrating an existing machine to the new application footprint](footprint-migration.md):
+  primary fresh-machine bootstrap (`~/.copilot-extensions/apps/<app>/`),
+  local promoted footprints (`tools/local_promoted_footprint.py` promote,
+  `--restore`, `--prune-only`), pure-schema marketplace overlays, zero-install
+  smoke verification (`tools/runtime_smoke_test.py`), legacy bootstrap
+  compatibility, and repeatable single-machine / fleet migration.
+- [Installation footprint and repair boundaries](installation-footprint.md):
+  artifact ownership across new and legacy footprints, promoted-footprint
+  recovery, and failed-installer subtask verification.
+- [Suite invariants](INVARIANTS.md) and
+  [transitional compatibility](COMPATIBILITY.md): non-negotiable architectural
+  boundaries, active legacy bridges, and retired paradigms.
 - [Architecture](architecture.md), [configuration](configuration.md), and
   [install contract](install-contract.md).
-- [Installation footprint and repair boundaries](installation-footprint.md):
-  artifact ownership/variants and failed-installer subtask verification.
 - [Harness and knowledge repositories](harness-and-knowledge.md): private-state
   binding, configuration tiers and source ownership.
 - [Harness runbook](harness-runbook.md) and [architecture patterns](patterns/README.md).
@@ -43,7 +54,7 @@ mechanics. Plugin-local guides and skills own their current commands.
 | MCP | [Transport/catalog/auth/materialization](../plugins/agent-mcp/README.md), [bridge workflow](../plugins/agent-mcp/skills/agent-mcp/SKILL.md) |
 | Machines | [Requirements reconciliation](../plugins/agent-machines/README.md) |
 | Vault | [Overview/CLI](../plugins/agent-vault/README.md), [day-to-day use](../plugins/agent-vault/skills/agent-vault/SKILL.md), [setup](../plugins/agent-vault/skills/agent-vault-setup/SKILL.md) |
-| Budget | [Offline posture](../plugins/budget-guidance/README.md) |
+| Quota | [Session quota](../plugins/budget-guidance/README.md) |
 | WSL | [Windows/WSL setup guidance](../plugins/wsl-setup/README.md) |
 | Knowledge binding | [Optional private-state binding](../plugins/harness-knowledge/README.md) |
 | Attribution | [Publication guidance](../plugins/ai-attribution/README.md) |
@@ -62,9 +73,10 @@ mechanics. Plugin-local guides and skills own their current commands.
 - [Diagnosing CLI startup](../plugins/customizing-copilot/skills/diagnosing-copilot-cli-startup/SKILL.md).
 - [Hoisting plugin agents](../plugins/customizing-copilot/skills/hoisting-plugin-agents/SKILL.md).
 - [Componentizing modules](../plugins/customizing-copilot/skills/componentizing-modules/SKILL.md).
-- [Setting up instruction sync](../plugins/customizing-copilot/skills/setting-up-instruction-sync-worker/SKILL.md).
+- [Evaluating guidance changes](../plugins/customizing-copilot/skills/evaluating-guidance-changes/SKILL.md).
 - [Toolkit harness overview](../plugins/copilot-extensions-harness/README.md),
-  [contribution workflow](../plugins/copilot-extensions-harness/skills/contributing-to-copilot-extensions/SKILL.md),
+  [optional maintainer procedures](../plugins/copilot-extensions-maintainer/README.md),
+  [contribution workflow](../plugins/copilot-extensions-maintainer/skills/contributing-to-copilot-extensions/SKILL.md),
   and [toolkit diagnosis](../plugins/copilot-extensions-harness/skills/diagnosing-copilot-extensions/SKILL.md).
 
 ## Planning material, not installation promises
@@ -75,7 +87,7 @@ of current support:
 - [Plugin consolidation discussion](plans/plugin-consolidation.md).
 - [Rollout-readiness plan](plans/rollout-readiness.md).
 - [Fresh-box validation plan](plans/fresh-devbox-validation.md).
-- [Standing visions](../visions/README.md) and [campaign index](../efforts/README.md).
+- [Standing visions](../visions/README.md) and [campaign index](https://github.com/ThomasMichon/copilot-extensions/blob/dev/efforts/README.md).
 
 The [marketplace manifest](../.github/plugin/marketplace.json) is the complete
 plugin roster. Standalone products such as

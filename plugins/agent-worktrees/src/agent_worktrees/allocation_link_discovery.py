@@ -38,10 +38,15 @@ def current_records(project: str) -> list[tracking.WorktreeRecord]:
         return []
     try:
         records = []
+        # One reporter lookup per ledger, as tracking.list_records does: the
+        # lookup reads the machine registry and platform evidence.
+        reporting_context = None
         for path in sorted(paths):
             if path.is_symlink() or not path.is_file():
                 raise ValueError("allocation creator ledger is redirected or unavailable")
-            records.append(tracking.load_record(path, copy_result=False))
+            record = tracking.load_record(path, copy_result=False, reporting_context=reporting_context)
+            reporting_context = record._reporting_context
+            records.append(record)
         return records
     except _PARSE_ERRORS as exc:
         raise AllocationDiscoveryError("current allocation ledger is invalid") from exc

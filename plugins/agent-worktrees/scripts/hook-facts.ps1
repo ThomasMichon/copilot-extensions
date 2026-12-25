@@ -204,128 +204,6 @@ function Read-PostToolBoundedJson {
     }
 }
 
-function Remove-PostToolLateWatch {
-    param([string]$Path, [string]$Snapshot)
-    $claimed = $Path + '.consuming-' + [Guid]::NewGuid().ToString('N')
-    $guard = Enter-PostToolCounterLock ($Path + '.lock')
-    if ($null -eq $guard) { return $false }
-    try {
-        [IO.File]::Move($Path, $claimed)
-        try {
-            $current = $null
-            $null = Read-PostToolBoundedJson $claimed 8192 ([ref]$current)
-            if (-not [string]::Equals($current, $Snapshot, [StringComparison]::Ordinal)) {
-                return $false
-            }
-            [IO.File]::Delete($claimed)
-            return $true
-        } finally {
-            if ([IO.File]::Exists($claimed)) {
-                try { [IO.File]::Move($claimed, $Path) } catch {
-                    if ([IO.File]::Exists($Path)) {
-                        # A newer watch supersedes the claimed snapshot; never overwrite it.
-                        [IO.File]::Delete($claimed)
-                    }
-                }
-            }
-        }
-    } catch {} finally { $guard.Dispose() }
-    return $false
-}
-
-function Test-PostToolWorkerGone {
-    param($Owner)
-    try { $ownerMap = ConvertTo-PostToolFactMap $Owner } catch { return $false }
-    if (($ownerMap['pid'] -isnot [int] -and $ownerMap['pid'] -isnot [long]) -or
-        $ownerMap['pid'] -le 0 -or $ownerMap['pid'] -gt [int]::MaxValue -or
-        $ownerMap['start_time'] -isnot [string]) { return $false }
-    $process = $null
-    try {
-        $process = [Diagnostics.Process]::GetProcessById([int]$ownerMap['pid'])
-    } catch {
-        # A valid absent PID is distinct from access denial or another unknown failure.
-        return ($_.Exception.InnerException -is [ArgumentException])
-    }
-    try { return $process.HasExited } catch { return $false } finally { $process.Dispose() }
-}
-
-function Get-PostToolLateGuidanceNotice {
-    param([string]$SessionHome, [string]$Session, [string]$Cwd)
-    try {
-        if ($Session -cnotmatch '^[A-Za-z0-9_-]{1,128}$') { return $null }
-        $path = [IO.Path]::Combine($SessionHome, 'local-guidance-watch.json')
-        $snapshot = $null
-        $watch = Read-PostToolBoundedJson $path 8192 ([ref]$snapshot)
-        if ($null -eq $watch -or $watch['version'] -ne 1 -or
-            $watch['root'] -isnot [string] -or $watch['metadata'] -isnot [string]) { return $null }
-        $root = Get-PreparedWorktreesPath $watch['root']
-        if (-not [string]::Equals($Cwd, $root, [StringComparison]::OrdinalIgnoreCase) -and
-            -not $Cwd.StartsWith($root.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) { return $null }
-        $metadata = Get-PreparedWorktreesPath $watch['metadata']
-        $state = Read-PostToolBoundedJson ([IO.Path]::Combine($metadata, 'request.json')) 262144
-        if ($null -eq $state -or $state['version'] -ne 1 -or
-            -not [string]::Equals($state['root'], $watch['root'], [StringComparison]::Ordinal)) { return $null }
-        if ($state['phase'] -cin @('spawning', 'queued', 'running')) {
-            if (-not (Test-PostToolWorkerGone $state['owner'])) { return $null }
-            $result = @{ status = 'failed'; counts_known = $false }
-        } else {
-            if ($state['phase'] -cnotin @('done', 'failed')) { return $null }
-            foreach ($value in @($watch['started_at'], $state['completed_at'])) {
-                if (($value -isnot [int] -and $value -isnot [long] -and
-                     $value -isnot [double] -and $value -isnot [decimal]) -or
-                    [double]::IsNaN([double]$value) -or [double]::IsInfinity([double]$value)) { return $null }
-            }
-            if ($state['completed_at'] -lt $watch['started_at']) { return $null }
-            $result = ConvertTo-PostToolFactMap $state['result']
-        }
-        $status = $result['status']
-        if ($status -cnotin @('ready', 'partial', 'skipped', 'failed', 'timeout')) { return $null }
-        if (-not (Remove-PostToolLateWatch $path $snapshot)) { return $null }
-        $latest = $null
-        $publication = Read-PostToolBoundedJson ([IO.Path]::Combine($metadata, 'publication.json')) 4096
-        if ($null -ne $publication -and $publication['version'] -eq 1 -and
-            [string]::Equals($publication['root'], $watch['root'], [StringComparison]::Ordinal) -and
-            $publication['revision'] -is [string] -and
-            $publication['revision'] -cmatch '^[0-9a-f]{32}$') { $latest = $publication['revision'] }
-        $revision = if ($latest) { $latest } else { $result['publication_revision'] }
-        $restart = $result['restart_required'] -is [bool] -and $result['restart_required']
-        $changed = $restart -or ($revision -is [string] -and $revision -and
-            -not [string]::Equals($revision, $watch['publication_revision'], [StringComparison]::Ordinal))
-        if ($status -cin @('failed', 'timeout')) {
-            if ($changed) {
-                return '[local-guidance] Backup refresh failed after possible file changes. ' +
-                    'Retain reviewed fallback and repair preparation. Restart/new context is required ' +
-                    'before discovering refreshed guidance; file changes are not proof of model admission.'
-            }
-            return '[local-guidance] Backup refresh failed; retain reviewed fallback. Model admission is unknown.'
-        }
-        if ($changed) {
-            $coverage = if ($status -ceq 'partial') { 'partially refreshed' } else { 'refreshed' }
-            $description = if ($restart) {
-                "Static guidance files $coverage after session discovery."
-            } elseif ($status -ceq 'partial') {
-                'Static guidance preparation is incomplete after a possible late file change.'
-            } else { 'Static guidance was revalidated after a possible late file change.' }
-            if ($latest -and -not [string]::Equals(
-                $latest, $result['publication_revision'], [StringComparison]::Ordinal
-            )) {
-                $description = if ($status -ceq 'partial') {
-                    'Static guidance preparation is incomplete; files may have changed after its last validation.'
-                } else { 'Static guidance may have changed after its last validation; reprepare it first.' }
-            }
-            $fallback = if ($status -ceq 'partial') { 'Retain reviewed fallback for unresolved sources. ' } else { '' }
-            return "[local-guidance] $description " +
-                'Restart/new context is required to discover the refreshed guidance; ' +
-                'this is file publication, not proof of model admission. ' +
-                $fallback + 'Do not restart automatically; preserve current work first.'
-        }
-        if ($status -ceq 'partial') {
-            return '[local-guidance] Backup refresh is incomplete; retain reviewed fallback. Model admission is unknown.'
-        }
-        return '[local-guidance] Backup verified unchanged guidance; no new model admission is asserted.'
-    } catch { return $null }
-}
-
 function Get-PostToolPositiveInt {
     param([string]$Text, [int]$Default)
     $number = 0
@@ -422,14 +300,121 @@ function Send-PostToolReadDemand {
         $client = [Net.Sockets.TcpClient]::new([Net.Sockets.AddressFamily]::InterNetwork)
         $remaining = 100 - [int]$clock.ElapsedMilliseconds
         if ($remaining -le 0) { return }
-        if (-not $client.ConnectAsync([Net.IPAddress]::Loopback, $port).Wait($remaining)) { return }
+        $connect = $client.ConnectAsync([Net.IPAddress]::Loopback, $port)
+        $remaining = 100 - [int]$clock.ElapsedMilliseconds
+        if ($remaining -le 0 -or -not $connect.Wait($remaining)) { return }
         $remaining = 100 - [int]$clock.ElapsedMilliseconds
         if ($remaining -le 0) { return }
-        $null = $client.GetStream().WriteAsync($bytes, 0, $bytes.Length).Wait($remaining)
+        $write = $client.GetStream().WriteAsync($bytes, 0, $bytes.Length)
+        $remaining = 100 - [int]$clock.ElapsedMilliseconds
+        if ($remaining -le 0) { return }
+        $null = $write.Wait($remaining)
         # A completed write is not receiver acceptance; never read, retry or replay.
     } catch {} finally {
         if ($null -ne $client) { $client.Dispose() }
     }
+}
+
+# Mirrors hook_runtime._follow_lease: leases this process as a writer of the
+# suite's migrated roots (named in the migration census's units) before the
+# fence is read, so a migration that fences later still drains it. Each suite
+# is leased separately and created when absent; held until exit. $false when
+# no lease could be taken: the caller then writes nothing.
+function Enter-FootprintWriterLease([string]$Suite) {
+    if ($null -eq $script:FootprintWriterLeases) { $script:FootprintWriterLeases = @{} }
+    $key = [IO.Path]::GetFullPath($Suite).TrimEnd('\', '/').ToLowerInvariant()
+    if ($script:FootprintWriterLeases.ContainsKey($key)) { return $true }
+    $process = [Diagnostics.Process]::GetCurrentProcess()
+    $start = '-'
+    try {
+        if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
+            $start = [string]$process.StartTime.ToFileTimeUtc()
+        } elseif ([IO.File]::Exists('/proc/self/stat')) {
+            $stat = [IO.File]::ReadAllText('/proc/self/stat')
+            $start = [string][long]$stat.Substring($stat.LastIndexOf(')') + 2).Split(' ')[19]
+        }
+    } catch { $start = '-' }
+    $writers = [IO.Path]::Combine($Suite, 'footprint-writers')
+    try {
+        $null = [IO.Directory]::CreateDirectory($writers)
+        $script:FootprintWriterLeases[$key] = [IO.FileStream]::new(
+            [IO.Path]::Combine($writers, "$($process.Id).$start"), [IO.FileMode]::CreateNew,
+            [IO.FileAccess]::Write, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete), 1,
+            [IO.FileOptions]::DeleteOnClose)
+    } catch { return $false }
+    return $true
+}
+
+# footprint-follow: 1 -- mirrors resolve-runtime.ps1: after `worktree-manager
+# footprint migrate` the resident and its state live under the selected
+# application root. While the migration copies, this reader writes nothing.
+function Get-FollowedWorktreesRuntime([string]$HomeRoot, [string]$Runtime) {
+    if ($env:AGENT_RT_FOLLOW -eq '0') { return $Runtime }
+    $suite = [IO.Path]::Combine($HomeRoot, '.copilot-extensions')
+    $folder = [IO.Path]::Combine($suite, 'footprint-migration')
+    $legacy = [IO.Path]::Combine($HomeRoot, '.agent-worktrees')
+    $app = [IO.Path]::Combine($suite, 'apps', 'agent-worktrees')
+    $mode = [StringComparison]::OrdinalIgnoreCase
+    $isLegacy = [string]::Equals($Runtime.TrimEnd('\'), $legacy, $mode)
+    $isApp = [string]::Equals($Runtime.TrimEnd('\'), $app, $mode)
+    if (-not ($isLegacy -or $isApp)) { return $Runtime }
+    if (-not (Enter-FootprintWriterLease $suite)) { throw "footprint migration writer lease unavailable" }
+    if (-not [IO.Directory]::Exists($folder)) { return $Runtime }
+    # A fence being replaced can be briefly unreadable; one that stays unreadable holds this reader.
+    $fence = $null
+    for ($attempt = 0; $attempt -lt 50 -and $null -eq $fence; $attempt++) {
+        try {
+            $fence = [IO.File]::ReadAllText([IO.Path]::Combine($folder, 'fence')).Split([char[]]" `t`r`n", [StringSplitOptions]::RemoveEmptyEntries)
+        } catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] {
+            $fence = @()
+        } catch {
+            Start-Sleep -Milliseconds 10
+        }
+    }
+    if ($null -eq $fence) { throw "footprint migration ? is copying state" }
+    if ($fence.Count -eq 3 -and $fence[0] -cmatch '^\d+$' -and $fence[1] -cmatch '^\d+$' -and
+        [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() -lt [long]$fence[1] -and
+        $env:COPILOT_FOOTPRINT_FENCE_OWNER -cne $fence[2] -and
+        (Get-Process -Id ([int]$fence[0]) -ErrorAction SilentlyContinue)) {
+        throw "footprint migration $($fence[2]) is copying state"
+    }
+    $selectorPath = [IO.Path]::Combine($suite, 'install-footprint')
+    $selected = 'legacy'
+    if ([IO.File]::Exists($selectorPath)) {
+        try { $raw = [IO.File]::ReadAllText($selectorPath) } catch { $raw = $null }
+        $selected = @('new', 'legacy') | Where-Object { $raw -ceq $_ -or $raw -ceq "$_`n" -or $raw -ceq "$_`r`n" } | Select-Object -First 1
+    }
+    # A failed rollback that left the selector unreadable holds writers until it is repaired.
+    if (-not $selected -and [IO.File]::Exists([IO.Path]::Combine($folder, 'recovery'))) {
+        throw "footprint migration recovery holds writers until the install-footprint selector is repaired"
+    }
+    if (-not $selected) { return $Runtime }
+    # The selector alone sets the direction; the record says a migration published it.
+    try {
+        $record = [IO.File]::ReadAllText([IO.Path]::Combine($folder, 'selected.json')) | ConvertFrom-Json -ErrorAction Stop
+    } catch { return $Runtime }
+    if (-not $selected -or [string]$record.schema -cne 'copilot-extensions.footprint-follow') { return $Runtime }
+    if ($selected -ceq 'new' -and $isLegacy) { return $app }
+    if ($selected -ceq 'legacy' -and $isApp) { return $legacy }
+    return $Runtime
+}
+
+function Get-SelectedWorktreesRuntime([string]$HomeRoot) {
+    $legacy = [IO.Path]::Combine($HomeRoot, '.agent-worktrees') # footprint-path: allow legacy-default-root
+    if ($env:AGENT_RT_FOLLOW -eq '0') { return $legacy }
+    $selectorPath = [IO.Path]::Combine($HomeRoot, '.copilot-extensions', 'install-footprint')
+    if ([IO.File]::Exists($selectorPath)) {
+        try {
+            $item = Get-Item -LiteralPath $selectorPath -Force -ErrorAction Stop
+            if (-not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -and $item.Length -le 64) {
+                $raw = [IO.File]::ReadAllText($selectorPath)
+                if ($raw -ceq 'new' -or $raw -ceq "new`n" -or $raw -ceq "new`r`n") {
+                    return [IO.Path]::Combine($HomeRoot, '.copilot-extensions', 'apps', 'agent-worktrees')
+                }
+            }
+        } catch {}
+    }
+    return $legacy
 }
 
 function Get-PostToolRuntimeRoot {
@@ -455,7 +440,7 @@ function Get-PostToolRuntimeRoot {
         $registryHome = if ($env:AGENT_HOME -and $env:AGENT_HOME.Trim()) {
             $env:AGENT_HOME.Trim()
         } else { $env:USERPROFILE }
-        $runtime = [IO.Path]::Combine($registryHome, '.agent-worktrees')
+        $runtime = Get-FollowedWorktreesRuntime $registryHome (Get-SelectedWorktreesRuntime $registryHome)
     }
     $null = Get-PreparedWorktreesPath $runtime
     return $runtime
@@ -482,7 +467,7 @@ function Test-PostToolDiscoveryContext {
 }
 
 function Invoke-PreparedPostToolRead {
-    param([string]$Raw)
+    param([string]$Raw, [bool]$PreparedMembership = $false)
     if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) { return $null }
     try {
         if ($Raw.Length -gt 1048576) { return $null }
@@ -524,8 +509,13 @@ function Invoke-PreparedPostToolRead {
         else { $session = $env:COPILOT_AGENT_SESSION_ID }
         if ($session -isnot [string] -or
             $session -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$') { return ,@{} }
-        $sessionHome = [IO.Path]::Combine($env:USERPROFILE, '.copilot', 'session-state', $session)
-        if (-not (Test-PreparedManagedWorktreesSession -Raw $Raw)) {
+        $copilotHome = if ($env:COPILOT_HOME -and $env:COPILOT_HOME.Trim()) {
+            Get-PreparedWorktreesPath $env:COPILOT_HOME.Trim()
+        } else {
+            [IO.Path]::Combine($env:USERPROFILE, '.copilot')
+        }
+        $sessionHome = [IO.Path]::Combine($copilotHome, 'session-state', $session)
+        if (-not $PreparedMembership -and -not (Test-PreparedManagedWorktreesSession -Raw $Raw)) {
             if ($env:COPILOT_EXTENSIONS_CONTEXT) { return $null }
             return ,@{}
         }
@@ -552,14 +542,8 @@ function Invoke-PreparedPostToolRead {
         } else {
             Send-PostToolReadDemand -Discovery $discovery
         }
-        $notice = Get-PostToolLateGuidanceNotice -SessionHome $sessionHome -Session $session -Cwd $cwd
-        $result = Invoke-PreparedPostToolReminders -SessionHome $sessionHome -Session $session `
-            -Cwd $cwd -SkipCounter:([bool]$notice) -Discovery $discovery
-        if ($notice) {
-            $text = if ($result.additionalContext) { $notice + "`n`n" + $result.additionalContext } else { $notice }
-            return ,@{ additionalContext = $text }
-        }
-        return ,$result
+        return ,(Invoke-PreparedPostToolReminders -SessionHome $sessionHome -Session $session `
+            -Cwd $cwd -Discovery $discovery)
     } catch {
         return ,@{}
     }
@@ -597,7 +581,13 @@ function Get-PostToolAgendaLaneState {
     # Mirrors nudge_status.agenda_lane_state with local, read-only evidence.
     param([string]$ProjectRoot, [string]$Worktree, [string]$Workspace)
     try {
-        $descriptor = [IO.Path]::Combine($ProjectRoot, 'worktree-state', $Worktree, 'descriptor.json')
+        $candidates = @(
+            [IO.Path]::Combine($ProjectRoot, 'worktrees', $Worktree, 'worktree-data', 'descriptor.json'),
+            [IO.Path]::Combine($ProjectRoot, 'worktree-state', $Worktree, 'descriptor.json')
+        )
+        $present = @($candidates | Where-Object { [IO.File]::Exists($_) })
+        if ($present.Count -gt 1) { return 'unknown' }
+        $descriptor = if ($present.Count) { $present[0] } else { $candidates[0] }
         if ([IO.File]::Exists($descriptor)) {
             $value = Read-PostToolBoundedJson $descriptor 1048576
             if ($null -eq $value) { return 'unknown' }
@@ -649,7 +639,7 @@ function Get-PostToolAgendaReminder {
 
 function Invoke-PreparedPostToolReminders {
     param(
-        [string]$SessionHome, [string]$Session, [string]$Cwd, [switch]$SkipCounter,
+        [string]$SessionHome, [string]$Session, [string]$Cwd,
         [Collections.IDictionary]$Discovery
     )
     try {
@@ -678,7 +668,7 @@ function Invoke-PreparedPostToolReminders {
         $facts = $view['facts']
         $worktree = $binding['worktreeId']
         $stateRuntime = if ($env:COPILOT_EXTENSIONS_CONTEXT) { $runtime } else {
-            [IO.Path]::Combine($env:USERPROFILE, '.agent-worktrees')
+            Get-FollowedWorktreesRuntime $env:USERPROFILE (Get-SelectedWorktreesRuntime $env:USERPROFILE)
         }
         $stateHome = [IO.Path]::Combine($stateRuntime, 'nudge-state')
         $sidecar = [IO.Path]::Combine($stateHome, $worktree + '.json')
@@ -688,8 +678,7 @@ function Invoke-PreparedPostToolReminders {
         $agendaDue = $false
         try {
             $null = Get-PreparedWorktreesPath $sidecar
-            if (-not $SkipCounter -and
-                ([string]$env:AGENT_WORKTREES_NUDGE).Trim().ToLowerInvariant() -notin @('0', 'off', 'false', 'no')) {
+            if (([string]$env:AGENT_WORKTREES_NUDGE).Trim().ToLowerInvariant() -notin @('0', 'off', 'false', 'no')) {
                 $counterLock = Enter-PostToolCounterLock ([IO.Path]::Combine($stateHome, $worktree + '.lock'))
                 if ($null -eq $counterLock) {
                     # Contention is advisory; the independent bind reminder still runs.
@@ -721,12 +710,15 @@ function Invoke-PreparedPostToolReminders {
                                 "[agent-worktrees] It's been $calls tool call(s) / ~$minutes min since " +
                                 "this worktree's Picker disposition was last written, and the focus or " +
                                 'state may have moved. If so, refresh it: `agent-worktrees status ' +
-                                '--activity "<current sub-task>"` most often (pass this whenever the ' +
-                                'immediate focus shifts); add `--summary "<updated recap>"` only ' +
-                                'occasionally, to fold newly completed work into the existing summary; ' +
-                                'add `--title "<short headline>"` only rarely, when the worktree''s ' +
-                                'main theme genuinely changed. Keep `--follow-up`/`--resolved` ' +
-                                'accurate. If nothing consequential changed, ignore this.'
+                                '--activity "<current focus>"` most often (whenever the immediate ' +
+                                'focus shifts, or you block or start waiting); add `--summary ' +
+                                '"<updated recap>"` occasionally, to fold newly completed work into ' +
+                                'the recap. `--title "<goal or role>"` names the worktree''s ' +
+                                'persistent goal or standing role, not the current task: set it as ' +
+                                'soon as that is clear (replacing an auto-derived first-message ' +
+                                'title) and revise it only when the charter, root goal or role ' +
+                                'changes. Keep `--follow-up`/`--resolved` accurate. If nothing ' +
+                                'consequential changed, ignore this.'
                             )
                             $data = @{ count = 0; window_start = $now; seen_note_at = $note }
                         } else { $data['count'] = $calls }

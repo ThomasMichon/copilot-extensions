@@ -12,6 +12,9 @@ from typing import Any
 
 
 def copilot_home() -> Path:
+    override = os.environ.get("COPILOT_HOME", "").strip()
+    if override and os.path.isabs(override):
+        return Path(override)
     return Path(os.path.expanduser("~")) / ".copilot"
 
 
@@ -95,7 +98,7 @@ def merge_floor(live: Any, manifest: Any) -> Any:
             out[key] = merge_floor(out[key], val) if key in out else val
         return out
     if isinstance(live, list) and isinstance(manifest, list):
-        out = list(live)
-        out.extend(item for item in manifest if item not in out)
-        return out
+        out_list = list(live)
+        out_list.extend(item for item in manifest if item not in out_list)
+        return out_list
     return live if live is not None else manifest

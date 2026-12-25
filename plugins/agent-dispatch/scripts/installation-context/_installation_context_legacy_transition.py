@@ -351,9 +351,11 @@ def deactivate_installation(
         wsl_distro=wsl_distro,
     )
     durable = canonical_path(
-        durable_home
-        or Path(caller_environment.get("HOME") or Path.home())
-        / ".copilot-extensions"
+        _default_durable_home(
+            durable_home,
+            Path(caller_environment.get("HOME") or Path.home()),
+            caller_environment,
+        )
     )
     context_path = Path(context)
     if not _path_is_fully_qualified(context_path):

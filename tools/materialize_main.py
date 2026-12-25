@@ -117,7 +117,7 @@ def _pointer_prefix_candidates(root: Path) -> set[Path] | None:
             ["git", "--no-pager", "grep", "--no-index", "--no-textconv",
              "--no-exclude-standard", "--threads=8", "-a", "-l", "-z", "-e", "^<", "--", "."],
             cwd=root, capture_output=True, timeout=30,
-            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
         )
         if result.returncode not in (0, 1):
             return None
@@ -204,13 +204,16 @@ def find_file_pointers(root: Path, *, candidates: list[Path] | None = None) -> l
 
 def find_retired_directory_pointers(root: Path) -> list[Path]:
     """Every retired directory-pointer marker still present under ``root``,
-    a whole-repo-shaped tree (``plugins/<name>/libs/<lib>/`` or
-    ``worktree-manager/libs/<lib>/``)."""
-    return sorted(root.glob("plugins/*/libs/*/" + POINTER_NAME)) + [
-        pointer
-        for consumer in _EXTRA_CONSUMER_DIRS
-        for pointer in sorted(root.glob(f"{consumer}/libs/*/{POINTER_NAME}"))
-    ]
+    covering ``plugins/*``, ``apps/*``, ``services/*``, and extra consumers."""
+    found: set[Path] = set()
+    for pattern in (
+        f"plugins/*/libs/*/{POINTER_NAME}",
+        f"apps/*/libs/*/{POINTER_NAME}",
+        f"services/*/libs/*/{POINTER_NAME}",
+        *(f"{consumer}/libs/*/{POINTER_NAME}" for consumer in _EXTRA_CONSUMER_DIRS),
+    ):
+        found.update(root.glob(pattern))
+    return sorted(found)
 
 
 def find_retired_directory_pointers_in_plugin(plugin_dir: Path) -> list[Path]:
@@ -277,24 +280,13 @@ def materialize_uv_editable_ref_into(
         return [f"SKIP {dest_consumer_dir}: {bad_ancestor} is a symlink -- refusing"]
     materialized_libs: set[str] = set()  # libs already copied THIS call (alias tracking)
     source_pyproject = source_consumer_dir / "pyproject.toml"
-    if source_pyproject.is_symlink():
-        # find_uv_editable_refs() fails closed on a symlinked pyproject.toml
-        # by returning [] -- which would otherwise make this look
-        # identical to "no uv-editable references at all" and silently
-        # leave the symlink (and whatever unresolved external source entry
-        # it hides) in the promoted snapshot untouched.
+    if uer._is_link_or_reparse_point(source_pyproject):
         return [
             f"SKIP {dest_consumer_dir}: {source_pyproject} is a symlink -- "
             "refusing to trust it for uv-editable canonical-reference "
             "expansion"
         ]
-    if canonical_root.is_symlink():
-        # canonical_root.resolve() below would otherwise silently discard
-        # this fact -- every later _find_symlinked_ancestor() walk in this
-        # function terminates AT canonical_root_r, so a symlinked
-        # canonical_root itself would never be inspected, letting its
-        # external target be treated as trusted and copied during
-        # promotion.
+    if uer._is_link_or_reparse_point(canonical_root):
         return [f"SKIP {dest_consumer_dir}: {canonical_root} is a symlink -- refusing"]
     canonical_root_r = canonical_root.resolve()
     try:
@@ -332,16 +324,14 @@ def materialize_uv_editable_ref_into(
         # directly (never from raw_path's own literal route), so checking
         # THAT constructed path is what actually matters, not raw_path's
         # own possibly `..`-laden text.
-        canonical_relative = Path("libs") / lib
-        # Only the reviewed standalone wrapper may embed its own runtime package.
-        if (source_consumer_dir.absolute() == canonical_root_r / "services" / "dispatch"
-                and name == lib == "agent-dispatch"
-                and raw_path == "../../plugins/agent-dispatch"):
+        canonical_relative, check_source_ancestors = uer.resolve_canonical_source_relative(
+            source_consumer_dir, canonical_root_r, name=name, raw_path=raw_path, lib=lib,
+        )
+        if check_source_ancestors:
             bad_source = _find_symlinked_ancestor(source_consumer_dir, canonical_root_r)
             if bad_source is not None:
                 log.append(f"SKIP {dest_consumer_dir}: {bad_source} is a symlink -- refusing")
                 continue
-            canonical_relative = Path("plugins") / "agent-dispatch"
         canonical_unresolved = canonical_root_r / canonical_relative
         bad_ancestor = _find_symlinked_ancestor(canonical_unresolved, canonical_root_r)
         if bad_ancestor is not None:
@@ -564,44 +554,61 @@ def _materialize_one_uv_editable_ref(
     return f"OK   {dest_lib_dir} <- {raw_path}"
 
 
+def _dual_layout_tier_dirs(root: Path, tier: str) -> list[Path]:
+    tier_dir = root / tier
+    return sorted(p for p in tier_dir.iterdir() if p.is_dir()) if tier_dir.is_dir() else []
+
+
 def materialize_uv_editable_refs(dest: Path, *, canonical_root: Path) -> list[str]:
-    """Expand every `uv`-editable canonical-reference entry found across
-    every consumer under ``dest`` (a whole-repo snapshot: every
-    ``plugins/*`` and the extra top-level ``worktree-manager`` tree) --
-    reads each entry's authored relative path against ``canonical_root``
-    (the real checkout the snapshot was copied from), same as the existing
-    directory/file pointer expansion above."""
+    """Expand every `uv`-editable canonical-reference entry across ``dest``.
+
+    Materializes ``plugins/*`` and ``apps/*`` first, then ``services/*`` and
+    standalone consumers (deduplicated) so service wrappers may embed an
+    already-materialized app or legacy plugin package.
+    """
     log: list[str] = []
-    dest_plugins = dest / "plugins"
-    if dest_plugins.is_dir():
-        consumers = sorted(p for p in dest_plugins.iterdir() if p.is_dir())
+    primary_consumers: list[tuple[str, Path]] = [
+        (tier, consumer)
+        for tier in ("plugins", "apps")
+        for consumer in _dual_layout_tier_dirs(dest, tier)
+    ]
 
-        def materialize_plugin(dest_consumer_dir: Path) -> list[str]:
-            source_consumer_dir = canonical_root / "plugins" / dest_consumer_dir.name
-            return materialize_uv_editable_ref_into(
-                source_consumer_dir=source_consumer_dir,
-                dest_consumer_dir=dest_consumer_dir,
-                canonical_root=canonical_root,
-                dest_root=dest,
-            )
+    def materialize_primary(item: tuple[str, Path]) -> list[str]:
+        tier, dest_consumer_dir = item
+        source_consumer_dir = canonical_root / tier / dest_consumer_dir.name
+        return materialize_uv_editable_ref_into(
+            source_consumer_dir=source_consumer_dir,
+            dest_consumer_dir=dest_consumer_dir,
+            canonical_root=canonical_root,
+            dest_root=dest,
+        )
 
-        if len(consumers) > 1 and _parallel_pointer_reads():
-            with ThreadPoolExecutor(max_workers=8) as copies:
-                for entries in copies.map(materialize_plugin, consumers):
-                    log.extend(entries)
-        else:
-            for consumer in consumers:
-                log.extend(materialize_plugin(consumer))
-    # Standalone consumers may embed an already-materialized plugin.
-    for extra in _EXTRA_CONSUMER_DIRS:
+    if len(primary_consumers) > 1 and _parallel_pointer_reads():
+        with ThreadPoolExecutor(max_workers=8) as copies:
+            for entries in copies.map(materialize_primary, primary_consumers):
+                log.extend(entries)
+    else:
+        for item in primary_consumers:
+            log.extend(materialize_primary(item))
+
+    # Standalone and services/* consumers may embed an already-materialized app or plugin.
+    seen_secondary: set[Path] = set()
+    secondary_relpaths: list[str] = list(_EXTRA_CONSUMER_DIRS)
+    for service_dir in _dual_layout_tier_dirs(dest, "services"):
+        rel = f"services/{service_dir.name}"
+        if rel not in secondary_relpaths:
+            secondary_relpaths.append(rel)
+    for extra in secondary_relpaths:
         dest_extra = dest / extra
-        if dest_extra.is_dir():
-            log.extend(materialize_uv_editable_ref_into(
-                source_consumer_dir=canonical_root / extra,
-                dest_consumer_dir=dest_extra,
-                canonical_root=canonical_root,
-                dest_root=dest,
-            ))
+        if dest_extra in seen_secondary or not dest_extra.is_dir():
+            continue
+        seen_secondary.add(dest_extra)
+        log.extend(materialize_uv_editable_ref_into(
+            source_consumer_dir=canonical_root / extra,
+            dest_consumer_dir=dest_extra,
+            canonical_root=canonical_root,
+            dest_root=dest,
+        ))
     return log
 
 
@@ -659,19 +666,55 @@ def materialize_payload_invocation_into(
     )
 
 
+def _canonical_path_key(path: Path) -> str:
+    return os.path.normcase(str(path.resolve()))
+
+
 def materialize(
     dest: Path, *, canonical_root: Path,
     file_pointer_candidates: list[Path] | None = None,
 ) -> list[str]:
-    """Materialize every still-live dev-only reference found under ``dest``.
-
-    ``canonical_root`` is a parameter (not hardcoded to ``REPO``) so a test
-    can point it at an isolated tree instead of the real checkout."""
+    """Materialize every still-live dev-only reference found under ``dest``."""
     from application_sources import declared_projects
 
     declared = declared_projects(canonical_root)
-    declared_consumers = [dest / directory.relative_to(canonical_root) for directory in declared.values()]
     standalone = {dest / extra for extra in _EXTRA_CONSUMER_DIRS}
+
+    # Build ONE canonicalized, deduplicated consumer roster before materialization so
+    # declared projects under apps/*, services/*, plugins/*, or standalone are never
+    # processed twice.
+    tier_consumers: dict[str, list[Path]] = {
+        tier: _dual_layout_tier_dirs(dest, tier) for tier in ("plugins", "apps", "services")
+    }
+    uv_covered_keys = {
+        _canonical_path_key(p)
+        for p in (
+            *tier_consumers["plugins"],
+            *tier_consumers["apps"],
+            *tier_consumers["services"],
+            *(p for p in standalone if p.is_dir()),
+        )
+    }
+    lwa_covered_keys = set(uv_covered_keys)
+    ie_covered_keys = {_canonical_path_key(p) for p in tier_consumers["plugins"]}
+    pi_covered_keys = set(ie_covered_keys)
+
+    roster_by_key: dict[str, Path] = {}
+    for p in (
+        *tier_consumers["plugins"],
+        *tier_consumers["apps"],
+        *tier_consumers["services"],
+        *sorted(standalone),
+        *(dest / directory.relative_to(canonical_root) for directory in declared.values()),
+    ):
+        roster_by_key.setdefault(_canonical_path_key(p), p)
+    consumers = list(roster_by_key.values())
+    extra_declared_consumers = [
+        dest / directory.relative_to(canonical_root)
+        for directory in declared.values()
+        if _canonical_path_key(dest / directory.relative_to(canonical_root)) not in uv_covered_keys
+    ]
+
     for consumer in sorted(standalone):
         if consumer.is_dir() and not (consumer / "pyproject.toml").is_file():
             problems = uer.materialized_local_source_problems(consumer)
@@ -682,7 +725,7 @@ def materialize(
         f"SKIP {pointer_path}: retired directory-pointer kind still present -- refusing"
         for pointer_path in (
             *find_retired_directory_pointers(dest),
-            *(pointer for consumer in declared_consumers
+            *(pointer for consumer in extra_declared_consumers
               for pointer in find_retired_directory_pointers_in_plugin(consumer)),
         )
     ]
@@ -695,35 +738,49 @@ def materialize(
     ))
     log.extend(mpiv.materialize(dest, canonical_root=canonical_root))
     log.extend(materialize_launch_wrapper_assets(dest, canonical_root=canonical_root))
-    for source_consumer in declared.values():
-        consumer = dest / source_consumer.relative_to(canonical_root)
+
+    for consumer in consumers:
+        if not consumer.is_dir():
+            continue
+        source_consumer = canonical_root / consumer.relative_to(dest)
+        if not source_consumer.is_dir():
+            continue
+        key = _canonical_path_key(consumer)
         arguments = {
             "source_consumer_dir": source_consumer, "dest_consumer_dir": consumer,
             "canonical_root": canonical_root, "dest_root": dest,
         }
-        log.extend(materialize_uv_editable_ref_into(**arguments))
-        log.extend(materialize_installer_engine_ref_into(**arguments))
-        log.extend(materialize_launch_wrapper_assets_into(**arguments))
-        log.extend(materialize_payload_invocation_into(
-            source_consumer_dir=source_consumer, dest_consumer_dir=consumer,
-            canonical_root=canonical_root,
-        ))
+        if key not in uv_covered_keys:
+            log.extend(materialize_uv_editable_ref_into(**arguments))
+        if key not in ie_covered_keys:
+            log.extend(materialize_installer_engine_ref_into(**arguments))
+        if key not in lwa_covered_keys:
+            log.extend(materialize_launch_wrapper_assets_into(
+                source_consumer_dir=source_consumer, dest_consumer_dir=consumer,
+                canonical_root=canonical_root, dest_root=dest,
+            ))
+        if key not in pi_covered_keys:
+            log.extend(materialize_payload_invocation_into(
+                source_consumer_dir=source_consumer, dest_consumer_dir=consumer,
+                canonical_root=canonical_root,
+            ))
     log.extend(mie.materialize_human_output_declarations(
         dest, canonical_root=canonical_root, human_sources=human_sources,
     ))
-    consumers = sorted((dest / "plugins").glob("*"))
-    consumers.extend(sorted(standalone))
-    consumers.extend(declared_consumers)
     for consumer in consumers:
         manifest = consumer / "pyproject.toml"
         if (
-            manifest.is_file() or manifest.is_symlink()
+            manifest.is_file() or uer._is_link_or_reparse_point(manifest)
             or consumer in standalone and consumer.is_dir()
         ):
             log.extend(
                 f"SKIP {problem}"
                 for problem in uer.materialized_local_source_problems(consumer)
             )
+    if not any(line.startswith("SKIP") for line in log):
+        from materialize_source_applications import materialize as materialize_applications
+
+        log.extend(materialize_applications(dest))
     return log
 
 
@@ -736,29 +793,12 @@ def _escapes_root(candidate: Path, root: Path) -> bool:
 
 
 def _find_symlinked_ancestor(path: Path, root: Path) -> Path | None:
-    """The first symlink among ``path`` itself and every ancestor directory
-    up to and including ``root``. Checking only ``path`` misses a
-    symlinked ANCESTOR (e.g. ``plugins/<plugin>`` or
-    ``plugins/<plugin>/libs`` itself): a glob-based discovery or
-    ``Path.is_dir()`` probe can already follow such an intermediate symlink
-    before a later write step sees it, and if it resolves to another
-    directory still inside ``root``, a resolved-path escape check alone would
-    accept it too.
-
-    ``is_symlink()`` is checked BEFORE the resolved-path termination test,
-    not after: a symlink whose target happens to RESOLVE to ``root``
-    itself (e.g. ``plugins/evil -> ..``) would otherwise short-circuit the
-    loop as "reached root, nothing to check" without ever inspecting that
-    symlink itself -- exactly the gap an earlier version of this function
-    had (checked live: creates ``root/src`` and removes
-    ``root/VENDOR_POINTER.json`` through the link)."""
-    return mie._find_symlinked_ancestor(path, root)
+    """First symlink or reparse point among ``path`` and its ancestors up to ``root``."""
+    return uer._find_symlinked_ancestor(path, root)
 
 
 def _resolve_within(canonical_root: Path, source_rel: str) -> Path | None:
-    """Resolve ``source_rel`` against ``canonical_root``, refusing an absolute
-    path or any ``../`` traversal that would escape ``canonical_root``
-    (including via a symlink). Returns ``None`` when the candidate escapes."""
+    """Resolve ``source_rel`` against ``canonical_root``; return ``None`` if it escapes."""
     if Path(source_rel).is_absolute():
         return None
     candidate = canonical_root / source_rel
@@ -768,18 +808,7 @@ def _resolve_within(canonical_root: Path, source_rel: str) -> Path | None:
 
 
 def _find_symlink(tree: Path) -> str | None:
-    """A path (relative to ``tree``, or ``"."`` when ``tree`` itself is the
-    symlink) under ``tree`` that is a symlink, or ``None`` if none is found.
-    ``_resolve_within`` only validates the pointer's own ``source`` value; a
-    legitimate-looking canonical directory can still contain (or itself
-    *be*) a symlink (e.g. ``src -> /etc`` or ``src/evil -> /etc``) that
-    ``shutil.copytree`` would otherwise silently follow, copying external
-    content into the release snapshot. Checking ``tree.is_dir()`` alone is
-    not enough: it follows a symlink, so a symlinked ``tree`` itself would
-    otherwise pass through unnoticed and only its *descendants* would be
-    scanned. A legitimate vendored lib has no reason to contain a symlink
-    at all, so any symlink here is refused outright -- simpler than
-    distinguishing escaping from non-escaping, and fails closed."""
+    """First symlink or reparse point under ``tree`` (relative, or ``"."``), or ``None``."""
     return uer._find_symlink(tree)
 
 
@@ -824,6 +853,9 @@ def materialize_file_pointers(
             )
             continue
         source_rel = _file_pointer_source(pointer_path)
+        if source_rel is None:
+            log.append(f"SKIP {pointer_path}: file pointer changed during materialization")
+            continue
         if not Path(source_rel).is_absolute():
             unresolved_candidate = canonical_root / source_rel
             bad_ancestor = _find_symlinked_ancestor(unresolved_candidate, canonical_root)
@@ -851,9 +883,7 @@ def materialize_file_pointers(
 
 
 def _ignore(_dir: str, names: list[str]) -> set[str]:
-    return {n for n in names if n in {
-        ".git", ".venv", "__pycache__", ".pytest_cache", ".ruff_cache", ".test-runs", "build", "dist",
-    } or n.endswith((".pyc", ".pyo")) or n.endswith(".egg-info")}
+    return uer.materialization_ignored_names(names)
 
 
 def build(dest: Path, *, source_root: Path = REPO, replace_existing: bool = True) -> list[str]:

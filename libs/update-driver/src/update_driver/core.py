@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import codecs
 import json
-import importlib
 import math
 import os
 import re
@@ -17,17 +16,26 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
-from typing import Callable, Mapping, Sequence, TextIO
+from typing import Any, Callable, Iterator, Mapping, Sequence, TextIO, cast, overload
 
 from single_instance_lease.operation import OperationLock, OperationLockedError
 from . import _invocation, authority, boot, foundation_state
+from ._self_wait import refuse_self_wait as _refuse_self_wait
 from ._directory import create_queue_directory
-from .pending_updates import capture_home as _capture_home
-from .pending_updates import supersede_waiting as _supersede_waiting
+from .pending_updates import (
+    capture_home as _capture_home,
+    peek_next_request as _peek_next_request,
+    prepare_scope_cache as _prepare_scope_cache,
+    supersede_waiting as _supersede_waiting,
+)
+from ._explicit import run_explicit as run_explicit
+from .automatic_updates import automatic_update_refusal as automatic_update_refusal
 
 SCHEMA = 4
 STATES = frozenset({"pending", "running", "completed", "interrupted", "blocked"})
-_active_transaction = ContextVar("update_driver_active_transaction", default=None)
+_active_transaction: ContextVar[Transaction | None] = ContextVar(
+    "update_driver_active_transaction", default=None,
+)
 
 
 class DriverError(RuntimeError):
@@ -40,6 +48,14 @@ class InvalidRequestError(DriverError):
 
 class StateError(DriverError):
     """Unsupported, malformed or inaccessible durable state."""
+
+
+class UnrecoverableQueueError(StateError):
+    """Structurally corrupt or unsupported queue database/record state."""
+
+
+class HotJournalRecoveryError(StateError):
+    """Read-only observation hit a hot SQLite rollback journal needing writable recovery."""
 
 
 class RequestNotFoundError(DriverError):
@@ -143,7 +159,7 @@ def _spec(spec: RequestSpec) -> RequestSpec:
     return _invocation.validate_spec(spec)
 
 
-def _spec_document(spec: RequestSpec) -> dict:
+def _spec_document(spec: RequestSpec) -> dict[str, Any]:
     document = asdict(spec)
     if not spec.repair:
         # Preserve identities and downlevel readability of ordinary queued jobs.
@@ -153,74 +169,6 @@ def _spec_document(spec: RequestSpec) -> dict:
     if not spec.authority:
         document.pop("authority")
     return document
-
-
-def automatic_update_refusal(spec: RequestSpec) -> str | None:
-    """Read applicable automation vetoes; explicit updates never consult them."""
-    # Older Manager/engine update requests retained flags without the verb.
-    update = spec.argv[:1] == ("update",) or spec.backend in {
-        "manager", "engine", "engine-launch-update",
-    }
-    if not update or "--auto" not in spec.argv:
-        return None
-    context = dict(spec.context)
-    cell = bool(context.get("COPILOT_EXTENSIONS_CONTEXT", "").strip())
-    manager_root = context.get("WORKTREE_MANAGER_ROOT")
-    if not cell or manager_root or spec.backend == "manager":
-        try:
-            root = Path(manager_root).expanduser() if manager_root else Path.home() / ".worktree-manager"
-            if not root.is_absolute():
-                if not spec.cwd or not Path(spec.cwd).is_absolute():
-                    return "Manager automatic-maintenance policy requires an absolute request cwd; nothing ran"
-                root = Path(spec.cwd) / root
-                if not root.is_absolute():
-                    return "Manager automatic-maintenance policy root cannot resolve against request cwd; nothing ran"
-            path = root.resolve() / "config.toml"
-            content = path.read_text(encoding="utf-8")
-        except FileNotFoundError:
-            content = None
-        except (OSError, UnicodeError, RuntimeError) as error:
-            return f"Manager automatic-maintenance policy unavailable: {error}; nothing ran"
-        if content is not None:
-            try:
-                parser = importlib.import_module("tomllib" if sys.version_info >= (3, 11) else "tomli")
-                policy = parser.loads(content).get("maintenance", {})
-                if (
-                    not isinstance(policy, dict) or policy.keys() - {"automatic"}
-                    or type(policy.get("automatic", True)) is not bool
-                ):
-                    raise ValueError("maintenance.automatic must be a boolean")
-                if not policy.get("automatic", True):
-                    return "Manager maintenance.automatic is false; automatic update not run"
-            except (ModuleNotFoundError, ValueError) as error:
-                return f"Manager automatic-maintenance policy invalid or unsupported: {error}; nothing ran"
-    if cell or (spec.backend == "engine-launch-update" and "--no-update" in spec.argv):
-        return None
-    override = spec.killswitch_path
-    try:
-        base = Path.home() / ".copilot-extensions"
-        path = Path(override).expanduser() if override else base / "killSwitches" / "bootstrap-killswitch.json"
-        path = path.parent.resolve() / path.name
-        if not override and not path.exists():
-            path = base / "bootstrap-killswitch.json"
-        with path.open("rb") as stream:
-            data = stream.read(65537)
-    except FileNotFoundError:
-        return None
-    except (OSError, RuntimeError) as error:
-        print(f"[bootstrap-killswitch] unreadable state; automatic update allowed: "
-              f"{type(error).__name__}", file=sys.stderr)
-        return None
-    try:
-        if len(data) > 65536:
-            raise ValueError("state exceeds size limit")
-        state = json.loads(data.decode("utf-8-sig"))
-        if not isinstance(state, dict) or type(state.get("active")) is not bool:
-            raise ValueError("state requires a boolean active field")
-    except (UnicodeError, ValueError):
-        print("[bootstrap-killswitch] invalid state; automatic update allowed", file=sys.stderr)
-        return None
-    return "automatic-update KillSwitch active; nothing ran" if state["active"] else None
 
 
 def _automatic_update_inhibited(spec: RequestSpec) -> bool:
@@ -258,7 +206,7 @@ def _json(value: object) -> str:
 def _validate_db(db: sqlite3.Connection) -> None:
     version = db.execute("PRAGMA user_version").fetchone()[0]
     if version not in {2, 3, SCHEMA, authority.LEGACY_SCHEMA_VERSION, authority.SCHEMA_VERSION}:
-        raise StateError("unsupported update-driver schema")
+        raise UnrecoverableQueueError("unsupported update-driver schema")
     columns = {row[1] for row in db.execute("PRAGMA table_info(requests)")}
     expected = {
         "id", "identity", "spec", "runner", "state", "exit_code", "error",
@@ -269,12 +217,12 @@ def _validate_db(db: sqlite3.Connection) -> None:
     if version >= 4:
         expected.update({"recovery_authority", "released_at"})
     if columns != expected:
-        raise StateError("malformed update-driver schema")
+        raise UnrecoverableQueueError("malformed update-driver schema")
     if version in (authority.LEGACY_SCHEMA_VERSION, authority.SCHEMA_VERSION):
         try:
             authority.validate(db)
         except authority.AuthorityError as error:
-            raise StateError("malformed update authority state") from error
+            raise UnrecoverableQueueError("malformed update authority state") from error
 
 
 def _upgrade_schema(db: sqlite3.Connection, root: Path, custody: OperationLock) -> None:
@@ -311,8 +259,9 @@ def _assert_database_identity(path: Path, expected: os.stat_result) -> None:
 @contextmanager
 def _database(
     root: Path, *, create: bool = False, writable: bool = False,
-    expected_identity: os.stat_result | None = None,
-):
+    expected_identity: os.stat_result | None = None, allow_pristine: bool = False,
+    require_authority_guard: bool = False,
+) -> Iterator[sqlite3.Connection]:
     db = None
     try:
         if create:
@@ -351,11 +300,44 @@ def _database(
             _validate_db(db)
             db.commit()
         else:
-            _validate_db(db)
+            if allow_pristine and not writable:
+                # Observe first-writer initialization in one read-only snapshot.
+                db.execute("BEGIN")
+            version = db.execute("PRAGMA user_version").fetchone()[0]
+            auth_schema = version in (authority.LEGACY_SCHEMA_VERSION, authority.SCHEMA_VERSION)
+            if require_authority_guard and auth_schema != authority.guarded(root):
+                raise StateError("update authority guard is missing" if auth_schema else "update authority transition is incomplete")
+            if not (allow_pristine and version == 0 and not db.execute("SELECT name FROM sqlite_master").fetchall()):
+                _validate_db(db)
         if expected_identity is not None:
             _assert_database_identity(path, expected_identity)
         yield db
-    except (sqlite3.Error, OSError, ValueError, TypeError, KeyError) as error:
+    except StateError:
+        raise
+    except sqlite3.DatabaseError as error:
+        error_code = getattr(error, "sqlite_errorcode", None)
+        message = str(error).lower()
+        if not create and not writable and (
+            error_code in {
+                getattr(sqlite3, "SQLITE_READONLY_ROLLBACK", 776),
+                getattr(sqlite3, "SQLITE_READONLY_RECOVERY", 264),
+            }
+            or (
+                "attempt to write a readonly database" in message
+                and os.path.lexists(root / "queue.sqlite3-journal")
+            )
+        ):
+            raise HotJournalRecoveryError(
+                f"update-driver hot rollback journal requires writable recovery: {type(error).__name__}",
+            ) from error
+        if (
+            (isinstance(error, sqlite3.OperationalError)
+             and "not a database" not in message and "malformed" not in message)
+            or "locked" in message or "busy" in message
+        ):
+            raise StateError(f"update-driver state failure: {type(error).__name__}") from error
+        raise UnrecoverableQueueError(f"update-driver unrecoverable queue: {type(error).__name__}") from error
+    except (OSError, ValueError, TypeError, KeyError) as error:
         raise StateError(f"update-driver state failure: {type(error).__name__}") from error
     finally:
         if db is not None:
@@ -366,24 +348,24 @@ def _request(row: sqlite3.Row, root: Path) -> Request:
     try:
         identifier = row["id"]
         if not isinstance(identifier, str) or not re.fullmatch(r"[0-9a-f]{32}", identifier):
-            raise StateError("malformed request identifier")
+            raise UnrecoverableQueueError("malformed request identifier")
         spec = _spec(RequestSpec(**json.loads(row["spec"])))
         runner = _runner(TrustedRunner(**json.loads(row["runner"])))
         if row["state"] not in STATES:
-            raise StateError("malformed request state")
+            raise UnrecoverableQueueError("malformed request state")
         code = row["exit_code"]
         if code is not None and type(code) is not int:
-            raise StateError("malformed request exit status")
+            raise UnrecoverableQueueError("malformed request exit status")
         if (row["state"] == "completed") != (code is not None):
-            raise StateError("inconsistent request outcome")
+            raise UnrecoverableQueueError("inconsistent request outcome")
         for field in ("created_at", "started_at", "finished_at", "settled_at"):
             value = row[field]
             if value is None and field != "created_at":
                 continue
             if not isinstance(value, (float, int)) or not math.isfinite(value) or value < 0:
-                raise StateError("malformed request timestamp")
+                raise UnrecoverableQueueError("malformed request timestamp")
         if row["error"] is not None and not isinstance(row["error"], str):
-            raise StateError("malformed request error")
+            raise UnrecoverableQueueError("malformed request error")
         kind = (
             row["settlement_kind"] if "settlement_kind" in row.keys()
             else ("kernel_restart" if row["settled_at"] is not None else None)
@@ -405,9 +387,9 @@ def _request(row: sqlite3.Row, root: Path) -> Request:
                 ))
             ))
         ):
-            raise StateError("malformed positive-settlement evidence")
+            raise UnrecoverableQueueError("malformed positive-settlement evidence")
         authority = row["recovery_authority"] if "recovery_authority" in row.keys() else None
-        released = row["released_at"] if "released_at" in row.keys() else None
+        released: Any = row["released_at"] if "released_at" in row.keys() else None
         if (
             (authority is None) != (released is None)
             or (authority is not None and (
@@ -415,26 +397,27 @@ def _request(row: sqlite3.Row, root: Path) -> Request:
                 or row["state"] not in {"interrupted", "blocked"}
                 or row["finished_at"] is None or not row["error"]
                 or type(released) not in (int, float)
-                or not math.isfinite(released) or released < 0
+                or not math.isfinite(cast(float, released)) or cast(float, released) < 0
             ))
         ):
-            raise StateError("malformed recovery-authorization evidence")
+            raise UnrecoverableQueueError("malformed recovery-authorization evidence")
         expected = hashlib.sha256(
             (_json(_spec_document(spec)) + "\n" + _json(asdict(runner))).encode(),
         ).hexdigest()
         if row["identity"] != expected:
-            raise StateError("request identity does not match safe invocation")
+            raise UnrecoverableQueueError("request identity does not match safe invocation")
         return Request(
             identifier, spec, runner, row["state"], code, row["error"], row["created_at"],
             row["started_at"], row["finished_at"], root / f"{identifier}.log",
             row["boot_id"], row["settled_boot_id"], row["settled_at"], kind, authority, released,
         )
-    except (ValueError, TypeError, InvalidRequestError) as error:
-        raise StateError("malformed durable request") from error
+    except (ValueError, TypeError, OverflowError, RecursionError, InvalidRequestError) as error:
+        raise UnrecoverableQueueError("malformed durable request") from error
 
 
 UPDATE_AUTHORITY_CAPABILITY = authority.CAPABILITY
 QUEUED_NATIVE_WRITER_CAPABILITY = authority.QUEUED_NATIVE_WRITER_CAPABILITY
+MANUAL_CONTINUATION_CAPABILITY = "update-driver.manual-continuation/v1"
 current_authority = authority.current
 change_authority = authority.change
 
@@ -456,45 +439,86 @@ def enqueue(
         spec = _spec(replace(spec, killswitch_path=os.path.abspath(path)))
     if type(coalesce_running) is not bool:
         raise InvalidRequestError("active coalescing must be an explicit boolean")
+    from . import _continuation
+
+    manual = _continuation.is_manual_request(spec)
+    if manual and _exclusive_custody is None:
+        if _continuation.needs_pre_authority_retention(root):
+            _continuation.continue_manual_state(
+                root, allow_foundation=False, release_fences=False,
+            )
     with authority.submission(root, spec) as spec:
         spec_json, runner_json = _json(_spec_document(spec)), _json(asdict(runner))
         identity = hashlib.sha256((spec_json + "\n" + runner_json).encode()).hexdigest()
         if _exclusive_custody is None:
-            _reconcile_lost_owner(root)
+            if manual:
+                _continuation.prepare_manual_enqueue(root)
+            else:
+                _reconcile_lost_owner(root)
         else:
             _exclusive_custody.assert_owned()
         _assert_foundation_clear(root, include_running=_exclusive_custody is not None)
-        with _database(root, create=True) as db:
-            db.execute("BEGIN IMMEDIATE")
-            if _exclusive_custody is not None and db.execute(
-                "SELECT 1 FROM requests WHERE state IN ('pending','running') LIMIT 1",
-            ).fetchone() is not None:
-                raise StateError("request-local execution requires an idle queue; nothing replayed")
-            if _has_fence(db, root):
-                raise InterruptedError("installation queue fenced; explicit positive settlement required")
-            row = None
-            if coalesce_running:
-                row = db.execute(
-                    "SELECT * FROM requests WHERE identity=? AND state='running' LIMIT 1", (identity,),
-                ).fetchone()
-            if row is None:
-                row = db.execute(
-                    "SELECT * FROM requests WHERE identity=? AND state='pending'", (identity,),
-                ).fetchone()
-            if row is None:
-                identifier = uuid.uuid4().hex
-                _supersede_waiting(db, root, spec, runner, identifier)
-                db.execute(
-                    "INSERT INTO requests(id,identity,spec,runner,state,created_at) VALUES(?,?,?,?,?,?)",
-                    (identifier, identity, spec_json, runner_json, "pending", time.time()),
-                )
-                row = db.execute("SELECT * FROM requests WHERE id=?", (identifier,)).fetchone()
-            elif row["state"] == "pending":
-                # Coalescing an existing selection also collapses legacy backlog.
-                _supersede_waiting(db, root, spec, runner, row["id"])
-            request = _request(row, root)
-            db.commit()
-            return request
+        for attempt in (0, 1):
+            try:
+                scope_cache = _prepare_scope_cache(spec, runner, db_root=root)
+                with _database(root, create=True) as db:
+                    db.execute("BEGIN IMMEDIATE")
+                    if _exclusive_custody is not None and db.execute(
+                        "SELECT 1 FROM requests WHERE state IN ('pending','running') LIMIT 1",
+                    ).fetchone() is not None:
+                        raise StateError("request-local execution requires an idle queue; nothing replayed")
+                    if _has_fence(db, root):
+                        raise InterruptedError("installation queue fenced; explicit positive settlement required")
+                    row = None
+                    if coalesce_running:
+                        row = db.execute(
+                            "SELECT * FROM requests WHERE identity=? AND state='running' LIMIT 1", (identity,),
+                        ).fetchone()
+                    if row is None:
+                        row = db.execute(
+                            "SELECT * FROM requests WHERE identity=? AND state='pending'", (identity,),
+                        ).fetchone()
+                    if row is None:
+                        identifier = uuid.uuid4().hex
+                        _supersede_waiting(db, root, spec, runner, identifier, scope_cache)
+                        created = time.time()
+                        admitted_boot = None
+                        started = None
+                        if _exclusive_custody is not None:
+                            admitted_boot = boot.kernel_boot_identity()
+                            if not boot.valid_boot_identity(admitted_boot):
+                                raise StateError("native boot identity malformed")
+                            started = created
+                            _exclusive_custody.assert_owned()
+                        db.execute(
+                            """INSERT INTO requests(id,identity,spec,runner,state,created_at,started_at,boot_id)
+                            VALUES(?,?,?,?,?,?,?,?)""",
+                            (
+                                identifier, identity, spec_json, runner_json,
+                                "running" if _exclusive_custody is not None else "pending",
+                                created, started, admitted_boot,
+                            ),
+                        )
+                        row = db.execute("SELECT * FROM requests WHERE id=?", (identifier,)).fetchone()
+                    elif row["state"] == "pending":
+                        # Coalescing an existing selection also collapses legacy backlog.
+                        _supersede_waiting(db, root, spec, runner, row["id"], scope_cache)
+                    request = _request(row, root)
+                    db.commit()
+                    return request
+            except UnrecoverableQueueError:
+                if not manual or _exclusive_custody is not None or attempt == 1:
+                    raise
+                _continuation.continue_manual_state(root, authority_held=True)
+        raise AssertionError("unreachable")
+
+
+@overload
+def status(request_id: str, *, root: Path | None = None) -> Request: ...
+
+
+@overload
+def status(request_id: None = None, *, root: Path | None = None) -> tuple[Request, ...]: ...
 
 
 def status(
@@ -516,7 +540,7 @@ def status(
 
 
 def _outcome(
-    root: Path, request_id: str, state: str, code=None, error=None, *,
+    root: Path, request_id: str, state: str, code: int | None = None, error: str | None = None, *,
     settled_boot_id: str | None = None,
 ) -> None:
     with _database(root, create=True) as db:
@@ -590,7 +614,9 @@ def _reconcile_lost_owner(root: Path) -> None:
                 db.execute("BEGIN IMMEDIATE")
                 _has_fence(db, root)
                 db.execute(
-                    """UPDATE requests SET state='interrupted',error=?,finished_at=?
+                    """UPDATE requests SET state='interrupted',
+                    error=COALESCE(NULLIF(error,''), ?),
+                    finished_at=COALESCE(finished_at, ?)
                     WHERE state='running'""",
                     ("previous owner lost custody; descendant settlement unconfirmed", time.time()),
                 )
@@ -603,7 +629,7 @@ def ensure_worker(
     cwd: Path | None = None, env: Mapping[str, str] | None = None,
     startup_timeout: float = 15,
     python_bootstrap_root: Path | None = None,
-):
+) -> _invocation.WorkerProcess:
     """Launch a trusted pinned product worker; its entry point must call drain."""
     from agent_procutil import spawn_daemon
 
@@ -620,13 +646,13 @@ def ensure_worker(
         raise InterruptedError("installation queue fenced; explicit positive settlement required")
     token = uuid.uuid4().hex
     receipt = root / f".worker-started-{token}"
+    log_offset = _invocation.log_size(log_path := root / "worker.log")
     try:
         process = spawn_daemon(
-            argv, cwd=cwd or root, log_path=root / "worker.log",
+            argv, cwd=cwd or root, log_path=log_path,
             env_overrides={**(env or {}), "UPDATE_DRIVER_STARTUP": token},
             console_children=True, breakaway=True, contained_fallback=False,
-            **({"python_bootstrap_root": python_bootstrap_root}
-               if python_bootstrap_root is not None else {}),
+            **cast("dict[str, Any]", {} if python_bootstrap_root is None else {"python_bootstrap_root": python_bootstrap_root}),
         )
         deadline = time.monotonic() + startup_timeout
         while not receipt.is_file():
@@ -639,7 +665,7 @@ def ensure_worker(
                 ]
                 if admission_errors:
                     raise SpawnError(admission_errors[0])
-                raise SpawnError(f"worker exited before queue startup: exit {code}")
+                raise SpawnError(f"worker exited before queue startup: exit {code}" + _invocation.worker_exit_diagnosis(log_path, log_offset))
             if time.monotonic() >= deadline:
                 raise SpawnError("worker did not acknowledge queue startup before deadline")
             time.sleep(.02)
@@ -672,7 +698,7 @@ class Transaction:
     def __init__(self, request: Request, root: Path, lock: OperationLock):
         self.request, self.root, self.log_path = request, root, request.log_path
         self._lock = lock
-        self._witness = None
+        self._witness: _invocation.Witness | None = None
         self._native_settled = False
 
     def _confirm_native_settlement(self) -> None:
@@ -798,35 +824,51 @@ def drain(
         while True:
             lock.assert_owned()
             reconcile(root, lock)
+            peek_request = _peek_next_request(root, _request_id)
+            if peek_request is None:
+                if _request_id is not None:
+                    raise RequestNotFoundError(_request_id)
+                return 0
+            if _request_id is not None and (
+                peek_request.state != "running" or peek_request.boot_id != admission_boot or _custody is None
+            ):
+                raise StateError("request-local execution requires its original admitted custody")
+            auto_refusal = automatic_update_refusal(peek_request.spec)
             with _database(root, create=True) as db:
                 db.execute("BEGIN IMMEDIATE")
                 if _has_fence(db, root):
                     raise InterruptedError("installation queue fenced by unsettled prior transaction")
-                row = db.execute(
-                    "SELECT * FROM requests WHERE state='pending' ORDER BY rowid LIMIT 1",
-                ).fetchone()
+                row = db.execute("SELECT * FROM requests WHERE id=?", (peek_request.id,)).fetchone()
                 if row is None:
+                    if _request_id is not None:
+                        raise RequestNotFoundError(_request_id)
                     db.commit()
-                    return 0
-                if _request_id is not None and row["id"] != _request_id:
-                    raise StateError("request-local execution cannot consume another queued request")
+                    continue
                 request = _request(row, root)
-                reason = authority.refusal(root, request.spec, db=db) or automatic_update_refusal(request.spec)
-                if reason is not None:
+                if _request_id is not None and (
+                    request.state != "running" or request.boot_id != admission_boot or _custody is None
+                ):
+                    raise StateError("request-local execution requires its original admitted custody")
+                if _request_id is None and request.state != "pending":
+                    db.commit()
+                    continue
+                refusal = authority.refusal(root, request.spec, db=db) or auto_refusal
+                if refusal is not None:
                     db.execute(
                         """UPDATE requests SET state='completed',exit_code=3,error=?,
                         finished_at=? WHERE id=?""",
-                        (reason, time.time(), request.id),
+                        (refusal, time.time(), request.id),
                     )
                     db.commit()
-                    print(f"Update request {request.id}: {reason}", file=sys.stderr)
+                    print(f"Update request {request.id}: {refusal}", file=sys.stderr)
                     if _request_id is not None:
                         return 0
                     continue
-                db.execute(
-                    "UPDATE requests SET state='running',started_at=?,boot_id=?,error=NULL WHERE id=?",
-                    (time.time(), admission_boot, request.id),
-                )
+                if _request_id is None:
+                    db.execute(
+                        "UPDATE requests SET state='running',started_at=?,boot_id=?,error=NULL WHERE id=?",
+                        (time.time(), admission_boot, request.id),
+                    )
                 request = _request(
                     db.execute("SELECT * FROM requests WHERE id=?", (request.id,)).fetchone(), root,
                 )
@@ -879,60 +921,20 @@ def drain(
             lock.release()
 
 
-def run_explicit(
-    spec: RequestSpec, *, runner: TrustedRunner, root: Path | None = None,
-    executor: Callable[[Transaction], int] | None = None,
-) -> Request:
-    """Run only a newly admitted explicit operation; never drain or repair peers."""
-    root = _root(root)
-    with _database(root, create=True):
-        pass
-    lock = OperationLock(root / "execution.lock")
-    try:
-        lock.acquire()
-    except OperationLockedError as error:
-        raise StateError("request-local execution is busy; no request admitted") from error
-    try:
-        _assert_foundation_clear(root, include_running=True)
-        with _database(root, writable=True) as db:
-            db.execute("BEGIN IMMEDIATE")
-            lock.assert_owned()
-            if db.execute("SELECT 1 FROM requests WHERE state='running' LIMIT 1").fetchone() is not None:
-                raise InterruptedError("installation queue has unsettled running work; recovery required")
-            if db.execute(
-                "SELECT 1 FROM requests WHERE state='pending' LIMIT 1",
-            ).fetchone() is not None or _has_fence(db, root):
-                raise StateError("request-local execution requires an idle, unfenced queue; nothing replayed")
-            _upgrade_schema(db, root, lock)
-            db.commit()
-        request = enqueue(spec, runner=runner, root=root, _exclusive_custody=lock)
-        try:
-            drain(root=root, executor=executor, _request_id=request.id, _custody=lock)
-        except BaseException as error:
-            setattr(error, "request_id", request.id)
-            raise
-        result = status(request.id, root=root)
-        if not isinstance(result, Request):
-            raise StateError("request-local execution returned no request")
-        return result
-    finally:
-        lock.release()
-
-
 def wait(
     request_id: str, *, root: Path | None = None, timeout: float | None = None,
-    output: TextIO | None = None, poll_interval: float = .05, worker=None,
+    output: TextIO | None = None, poll_interval: float = .05, worker: _invocation.Pollable | None = None,
 ) -> Request:
     """Follow durable output and return the canonical recorded outcome."""
     if timeout is not None and (not math.isfinite(timeout) or timeout < 0):
         raise InvalidRequestError("wait timeout must be finite and nonnegative")
     if not math.isfinite(poll_interval) or poll_interval <= 0:
         raise InvalidRequestError("poll interval must be finite and positive")
-    deadline = None if timeout is None else time.monotonic() + timeout
-    offset = 0
+    deadline, offset = None if timeout is None else time.monotonic() + timeout, 0
     decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
     while True:
         request = status(request_id, root=root)
+        _refuse_self_wait(_root(root), request_id, request.state)
         if output is not None and request.log_path.exists():
             with request.log_path.open("rb") as logfile:
                 logfile.seek(offset)

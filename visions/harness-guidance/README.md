@@ -3,10 +3,16 @@
 - **Subject:** Ambient guidance across repositories, plugins, skills, and operator policy
 - **Scope:** leaf
 - **Status:** Active
-- **Last revised:** 2026-11-06
+- **Last revised:** 2026-12-18
 - **Reality docs:** `docs/patterns/session-scoped-dynamic-guidance.md`, `docs/patterns/worktree-scoped-dynamic-guidance.md`, `docs/harness-runbook.md`
 
 ## Purpose & Intent
+
+**Expose reach, not a predetermined strategy.** Give the agent the outcome,
+available capabilities, constraints and feedback needed to choose its own
+approach. Prescribe a method only when a real contract, risk or demonstrated
+failure requires it. A shorter prompt that hides a capability or forces a
+search for an essential boundary is a regression.
 
 Harness guidance should reach an agent from the authority that owns it, at the
 scope where it applies, without turning every repository instruction file into a
@@ -30,17 +36,12 @@ portable, attributable, and intentionally budgeted.
 - **Delegated assignments** retain scoped authority, ownership, integration and
   result verification when work is delegated. Generic guidance does not dictate
   whether arbitrary work must or must not be delegated.
-- **Optional model configuration** offers inert, explicitly invoked mechanical
-  lookups without prescribing a driver/delegate hierarchy or requiring a model
+- **Model selection** stays with the host. Harness guidance does not ship
+  model-routing data, prescribe a driver/delegate hierarchy or require a model
   chooser before work.
-- **Budget posture** combines finite allowance, consumption, reset horizon,
-  recent pace, and projection into a sourced, freshness-bearing input that can
-  inform optional monthly economy strategies without blocking requests or
-  becoming model/delegation selection.
-- **Budget adapters** obtain partial or complete posture from provider APIs,
-  manual/static configuration, or explicitly configured external readers behind
-  one portable contract. Each adapter remains attributable and reports
-  unavailable or stale data honestly.
+- **Session quota** is an on-demand view of the user's actual monthly
+  allowance, usage and reset evidence supplied by the requesting Copilot
+  session. It is not an estimate, a spending recommendation or a work gate.
 - **Outcome economics** includes retries, discarded work and follow-up costs,
   so a cheap call is not mistaken for an inexpensive accepted result.
 - **Operator policy** is personal ambient guidance that can follow an agent
@@ -79,24 +80,38 @@ identity, configuration, and invariants should remain with the repository;
 generic plugin policy should evolve with and be delivered by its plugin; and
 detailed procedures should live in skills.
 
+### charter-bounded-autonomy
+
+Guidance should derive the agent's charter from the operator's assigned product,
+outcome and repositories, not from supporting tools, access or role. Normal
+relevant tests, understood rebases and required fork/PR delivery should remain
+autonomous within an assigned source change. Products may span repositories,
+including implementation libraries; required fork/PR delivery to those
+repositories should not need another generic prompt. A supporting tooling failure
+should not create another source assignment or make the product wait for an
+upstream review, merge, release or rollout.
+
+Consumer awareness and safe diagnosis should remain separate from optional
+source-maintenance procedures. Enabling a maintainer package should make
+procedures available, not grant authority. Explicit source contributions should
+remain possible through repository docs without enabling that package.
+Installer-equivalent local repair, bug reporting and source publication should
+retain separate effect authority. Repair should restore canonical artifacts,
+never patch installed package logic. A grant to resolve harness-focused test
+failures should not become authority to fix every incidental problem.
+Bounded automatic maintenance should
+require an explicit operator charter and named destinations.
+
 ### concise-context-kernel
 
-Plugin-owned ambient policy should reach every applicable session as a concise
-kernel containing only what must remain active, with detailed mechanics
-available on demand. **`sessionStart` `additionalContext` composition across
-multiple hooks is empirically unreliable** — observed sessions deliver no
-contributor's output at all, not merely a last-writer-wins loss. Ambient session
-guidance a harness depends on should therefore reach the agent through a
-creation/startup-projected pointer instruction plus a hook-written session-scoped file
-the agent is directed to read (see
-`docs/patterns/session-scoped-dynamic-guidance.md`), not through
-`additionalContext` aggregation alone. When the host natively composes every
-independent hook output and that behavior is proven at the supported version
-floor, direct plugin-owned `additionalContext` should become the preferred
-perfectly dynamic path. Until then, projected pointers plus exact-session
-guidance files should provide the normal delivery path. Offline recovery
-should use periodically synchronized, non-automatically-loaded fallback bodies,
-not a second automatic copy of the same policy.
+Each enabled plugin should identify its purpose and usable entrypoint
+before the agent needs to know its name. Distinguish a command expected
+on the search path from an available skill or extension. Discovery is
+not installation, readiness or permission. Use host-native rules for
+standing plugin guidance, not consumer copies or startup narration.
+Prefer one small owner command for current facts. Keep the
+[five dimensions of reach](../agent-fabric/README.md#five-dimensions-of-reach)
+discoverable without a central catalog in every prompt.
 
 ### circumstance-based-intervention
 
@@ -197,7 +212,7 @@ publication or retention duties.
 
 ### maintenance-aware-tool-unavailability
 
-Normally projected `agent-conduct-guidance` should tell an agent to inspect the
+The `agent-conduct-guidance` rule should tell an agent to inspect the
 retained local maintenance banner when a command advertised by an `agent-*`
 catalog appears missing. An explained active hold means preserve work and
 obligations, report its responsible session, and refrain from self-repair,
@@ -262,41 +277,34 @@ policy into an unattributed central voice.
 
 ### simple-local-static-delivery
 
-Static plugin guidance should be delivered as a simple local operation over the
-complete selected plugin set. Every instruction file declared by those plugins
-should be projected, without runtime judgments about its content, quality,
-size or suitability. Harness-wide review and changes to plugin contributions,
-not on-the-fly admission decisions, should determine what plugins provide.
-All applicable workspace allocation and plugin
-composition should precede one final publication batch, so partial preparation
-does not cause repeated copies from incomplete source sets.
-Disabled or removed sources should not leave generated instructions applying
-indefinitely, and overlapping refreshes should not let an older source
-selection supersede a newer one.
-
-Delivering already-static files should not require a separately packaged
+Static plugin guidance should ship inside the plugin as always-applied plugin
+rules that the host loads with the enabled plugin. It should not be copied,
+projected or mirrored into consuming checkouts, and should not depend on a
 projection engine, authoring/review framework, sibling runtime, service or
-network operation. The implementation should stay simple rather than inherit
-unrelated machinery merely to reuse code from a similar subject.
+network operation. Harness-wide review of plugin contributions, not
+on-the-fly admission decisions, should determine what plugins provide.
 
-Every worktree creation and session start should copy the selected plugins'
-current declared files. Content hashes, fingerprints, provenance envelopes,
-version comparisons and prepared-generation receipts should not gate copying
-or the use of these managed instruction copies. Existing plugin selection and
-harness trust boundaries should own instruction trust rather than a second
-runtime authentication layer.
+Disabling or removing a plugin should remove its guidance with it; no copied
+instruction should keep applying afterwards. Content hashes, fingerprints,
+provenance envelopes and version comparisons should not gate rule loading.
+Existing plugin selection and harness trust boundaries should own instruction
+trust rather than a second runtime authentication layer. A plugin update
+reaches a running session after a restart or new context. Loading a file
+should remain distinct from proving model admission.
 
-Generated instructions may be overwritten while a session is running. An
-operator should be able to restart that session to load corrected upstream
-guidance; protecting a previously copied generation must not prevent refresh.
-Filesystem delivery should remain distinct from proving model admission.
+### live-facts-before-session-copies
 
-Automatically discovered full plugin instruction bodies should come from this
-creation/startup projection, not independently maintained checked-in copies.
-Periodically synchronized offline fallbacks should remain available on demand;
-their content-bearing filenames must not contain `.instructions.md` or otherwise
-match native instruction discovery. Thin recovery locators should not duplicate
-policy or cause an available projected body and its fallback to load together.
+Point from a short static rule to a cheap, scoped, read-only query. Return
+the source, applicable scope, freshness and explicit gaps at the decision
+that needs them. A session folder should not be a documentation cache.
+Computation alone does not justify a writer. Retain a bounded launch record
+only for information that cannot be recovered later or a demonstrated
+bootstrap, recovery or machine-reader dependency. Separate that contract
+from optional prose and preserve it until the replacement is verified.
+Never replay an old authorization as a current decision.
+
+Copies left by earlier releases should be removed by their former owner without
+touching tracked files or anything outside that owner's namespace.
 
 ### strategy-neutral-task-guidance
 
@@ -316,57 +324,60 @@ Domain-specific service catalogs and verbose tool payloads should remain with
 the delegate that owns that domain; compact shared research and orchestration
 signals may remain with the coordinator.
 
-### optional-model-configuration
+### host-owned-model-selection
 
-Inert model APIs may expose configured capability and execution-surface facts
-when explicitly invoked. Their availability should not inject a model chooser,
-discovery hook or delegation policy into unrelated work.
+The host and its own settings select models. Harness guidance should not carry
+purpose-to-model tables, preferred-model lists or model-routing configuration,
+because provider models, costs and capabilities change faster than reviewed
+guidance. It should not inject a model chooser, discovery hook or delegation
+policy into unrelated work.
 
-### advisory-monthly-economy
+### on-demand-monthly-quota
 
-Budget guidance should help users read current usage and quota and understand
-monthly pace, projected exhaustion and remaining balance. Economic suggestions
-may encourage valid-result reuse or consideration of budget before a prolonged
-speculative detour, but never require a lookup, block honoring a request, select
-models, or route drivers and delegates.
+One lightweight extension tool should answer quota questions from the
+current session's supported interface. Preserve provider, period, unit,
+scope and observation time when supplied. Never manufacture a monthly
+allowance from request counts, a billing report, a different account or an
+earlier period. No routine startup read or copied session guidance.
 
-### adapter-based-budget-posture
+### consuming-harness-guidance-trials
 
-Allowance, consumption, reset horizon, and recent usage may come from different
-authorities. Harnesses should compose provider, manual, and external readings
-through a portable contract that carries source, capture time, freshness,
-availability, and explicit errors rather than assuming one universal billing
-surface.
+When a guidance change warrants behavioral comparison, the comparison should
+exercise the harness that consumes it, not a substitute agent hosted by the
+guidance source repository. The preferred full-harness path should compose the
+existing Worktrees and Bridge owners: isolated control and treatment workspaces,
+fresh agents, useful guidance variants, and the same bounded task in parallel.
+Model coverage should be appropriate to the question, with configuration matched
+within each comparison rather than confused with the treatment effect.
 
-### concise-current-budget-guidance
+Tasks should be non-consequential wherever possible: answering questions,
+triaging a bug, or preparing a draft without submitting it. Useful progress,
+correct stops, preserved authority and uncertainty should matter alongside cost
+and latency. Small pilots, missing observations and model-specific outcomes
+should retain their limits rather than become general improvement claims.
 
-The current posture should reach an applicable decision-maker as a concise,
-attributable cue and through equivalent machine-readable status. Detailed
-history and accounting remain external; the harness carries only enough current
-state to understand current usage and monthly pace.
+Candidate guidance should be selected locally for each trial, leaving the
+control, unrelated harness capabilities and global installation unchanged.
+Existing plugin-selection and guidance owners should make that selection
+inspectable and reversible, preserve it through preparation, and finish the
+intended guidance delivery before the agent begins. An unavailable candidate
+should remain visible rather than silently testing the ordinary installed copy.
+Filesystem delivery, actual model exposure and behavioral results should remain
+distinct evidence.
 
-### purpose-to-model-grounding
-
-Optional model eligibility lookups should use attributable, configurable
-grounding that distinguishes demonstrated choices from candidates, holds, and
-known failures. The optional mechanical contract should remain stable while repositories
-and operators can update the models that satisfy it as providers, costs,
-capabilities, and execution surfaces change.
-
-### guarded-real-work-evidence
-
-Model-routing evidence should come from bounded real work whose authority grows
-through explicit stages: read-only investigation, reviewed documentation,
-contained implementation, and ordinary publication gates. Trial workers should
-be isolated from credentials and authority their assigned role does not need.
+The adopting harness should own its scenarios, execution bounds and retained
+results. A public-safe explanation and reproducible flow should be possible
+without requiring publication of private traces or links to execution artifacts.
+Comparative evaluation should not create another projection engine, coordination
+authority or universal gate for every guidance edit.
 
 ## Behaviors
 
 ### generated-output-is-disposable-source-is-not
 
-Local static guidance should occupy a clearly designated, ignored generated
-namespace. Existing untracked outputs there should be freely replaceable,
-without requiring per-file ownership proofs. Tracked repository content should
+Generated session facts should occupy a dedicated owner-scoped location,
+never a second static policy source. Replace outputs only under their owner's
+current write and cleanup contract. Tracked repository content should
 never be overwritten by this publication, even when an ignore rule or forced
 refresh is present. Publication should refuse unsafe destinations before
 changing the batch and report the actual conflict.
@@ -384,41 +395,31 @@ policy should not require synchronized edits across every adopting repository.
 
 ### task-detail-on-demand
 
-Detailed procedures should enter context when their task requires them and
-should remain discoverable from the concise ambient kernel.
+Skills should enable a distinct action, decision or diagnosis with a
+checkable result. A topic, synonym or reference alone should not consume a
+skill slot. Explain concepts in the owning documentation, separate use from
+maintenance and count discovery metadata as well as loaded instructions.
 
 ### resilient-safety-boundary
 
-Critical safety and publication constraints should remain recoverable when a
+Critical safety and publication constraints should remain available when a
 launch path cannot load richer plugin-owned guidance. Repository-owned
-invariants should stay with the repository; plugin-owned offline fallback
-content should be periodically synchronized and read only when needed, never
-automatically loaded beside its current projection. Thin recovery locators may
-remain discoverable without embedding another policy body.
+invariants should stay with the repository. Plugin-owned critical policy should
+ship as plugin rules that load with the plugin itself, so it does not depend on
+a startup hook, a preparation step or a copied file. There should be no second
+offline copy of plugin policy to keep synchronized or to choose between.
 
-For worktree-scoped projected content, creation/startup-generated local guidance
-should be the normal automatic delivery path. A checked-in offline fallback
-should remain usable when no usable current projection exists, including
-hookless/headless or failed preparation. Content-bearing fallback filenames
-must not contain `.instructions.md` or otherwise trigger automatic discovery.
-The selected plugin and its declaration should determine the primary file;
-no separate version, content-provenance or fingerprint comparison should choose
-between it and the fallback. A failed copy should be reported explicitly, not
-hidden by a fallback read or mistaken for successful refresh.
-
-Applicable worktree and session-creation boundaries should establish that
-local guidance is available before the agent begins loading instructions. Session-start
-should copy the current plugin files again, including while another session is
-running, not be the sole delivery opportunity on a path that can prepare them
-earlier. A restart is sufficient to let that running session load the update.
-
+Necessary launch records may depend on session-start writers. Their pointer rules
+should treat a missing exact-session file as a no-op, and a failed writer should
+be reported explicitly rather than hidden or mistaken for successful delivery.
+A restart is sufficient to let a running session load updated plugin rules.
 ### ambient-delivery-fails-open
 
 Ambient delivery plumbing should fail open and never block session startup when
 a contributor is inapplicable, unavailable, or malformed. That delivery
 failure must remain attributable and diagnosable rather than being mistaken for
-successful policy application. Fail-closed behavior belongs at authorization,
-trust, and model-eligibility boundaries, not in the mechanism that lets an
+successful policy application. Fail-closed behavior belongs at authorization
+and trust boundaries, not in the mechanism that lets an
 otherwise-usable session start. A session-scoped dynamic guidance file that has
 not yet been written (or whose owning hook could not run, e.g. an untrusted
 repository-level hook path) is an explicit no-op for the reader, never a
@@ -535,26 +536,18 @@ driver/delegate ranks or automatic worker-control behavior.
 
 ### unavailable-is-not-zero
 
-Missing, stale, unauthorized, contradictory, or adapter-failed budget data is a
+Missing, stale, unauthorized, ambiguous or contradictory quota data is a
 visible state. It must never be converted into zero consumption, full remaining
 allowance, or another optimistic success-shaped default.
 
-### session-attributed-advisory-pacing
+### session-attributed-quota
 
 Quota guidance belongs to the account serving the requesting agent, not an
 unverified default account in a new runtime. Monthly entitlement and reset are
 period-specific facts; acquisition time does not establish provider freshness.
-Run-rate projections describe conditional monthly pace, not worker counts or
-delegation strategy. Provider access validation and product safety gates remain
+Provider access validation and product safety gates remain
 authoritative. Worker mutations, sleeps and suspensions are never side effects
 of quota reads.
-
-### one-posture-many-surfaces
-
-Injected guidance, CLI status and economy information should derive
-from the same resolved budget posture. A presenter may reshape the result for
-its audience, but it should not independently recalculate or reinterpret the
-underlying balance and freshness.
 
 ### accepted-outcome-economics
 
@@ -563,24 +556,17 @@ prices. Retries, abandoned output, repair, review findings and follow-up work
 remain visible; generic guidance does not turn these facts into a model or
 delegation hierarchy.
 
-### independent-promotion
-
-The agents and pairs being evaluated should not validate themselves. Promotion
-into ordinary routing should derive from durable trial evidence and a separate
-reviewed decision with explicit uncertainty and applicability boundaries.
-
 ### product-gates-remain-independent
 
-Economy advice and optional model APIs must not lower correctness, safety,
-review or publication requirements. A cheap result that fails ordinary
-acceptance is not an optimization.
+Quota information must not lower correctness, safety, review or publication
+requirements. A cheap result that fails ordinary acceptance is not an
+optimization.
 
 ### configuration-is-inert-data
 
-Repository, plugin, and operator configuration used to compose guidance or
-resolve model eligibility should be parsed and validated as inert declarative
-data. A harness must not source or execute configuration merely to discover
-policy, availability, or routing choices.
+Repository, plugin, and operator configuration used to compose guidance should
+be parsed and validated as inert declarative data. A harness must not source or
+execute configuration merely to discover policy or availability.
 
 ## Non-Goals / Boundaries
 
@@ -595,6 +581,9 @@ not recreate a second composition runtime beside the host.
 
 ### Additional boundaries
 
+- No separate budget runtime, manual allowance configuration, external
+  readers, billing adapters, pacing forecasts or automatic economy advice.
+  Context-size auditing remains a distinct customization task.
 - This vision does not prescribe one configuration schema or hook script.
 - It does not dictate arbitrary delegation or non-delegation, set count-based
   thresholds, require a model/budget lookup, or prescribe a driver/delegate hierarchy.
@@ -605,12 +594,8 @@ not recreate a second composition runtime beside the host.
   type, or organization-specific usage service.
 - It does not become a longitudinal billing ledger, cost-attribution warehouse,
   or financial dashboard.
-- It does not treat the cheapest available model as qualified merely because it
-  can be launched.
-- It does not let a model, coordinator, worker, or pair promote itself into the
-  accepted routing policy.
-- It does not replace product review, safety, deployment, or publication gates
-  with a routing score.
+- It does not ship model-routing configuration, preferred-model lists, or
+  purpose-to-model lookups.
 - It does not authorize recursive self-delegation or overlapping edit ownership.
 - It does not move repository-specific identity or invariants into plugins.
 - It does not make skills an always-on policy channel.
@@ -631,6 +616,14 @@ not recreate a second composition runtime beside the host.
 
 ## Provenance
 
+- **2026-12-17** - [Freehand](https://github.com/microsoft/FreeHand) and
+  [its evaluation](https://arxiv.org/abs/2612.02442v2) motivate leaving
+  strategy to the model. Results vary by model; neither a single-tool
+  interface nor removal of safety or approval gates is a suite requirement.
+
+- **2026-12-07** - Retired model-routing intent. Model selection stays with the
+  host; harness guidance no longer carries purpose-to-model grounding, routing
+  trials or routing promotion.
 - **2026-10-09** - Restored the canonical placement of existing behaviors and
   boundaries after a duplicate boundary heading split the behavior section.
   All existing guidance, delegation, routing, and safety intent was retained.

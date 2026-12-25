@@ -1,0 +1,44 @@
+{
+  "schema": "copilot-extensions.service-contract/v1",
+  "service_id": "fleet-manager-gateway",
+  "domain": "gateway",
+  "template_id": "gateway.service",
+  "service_ref": "services/gateway",
+  "image_name": "ghcr.io/copilot-extensions/fleet-manager-gateway",
+  "containerfile": "fleet-manager/containers/gateway/Containerfile",
+  "context_dir": ".",
+  "default_port": 8787,
+  "health_path": "/healthz",
+  "readiness_probe": {
+    "type": "tcp",
+    "port": 8787,
+    "auth_required": true,
+    "interval_seconds": 10,
+    "timeout_seconds": 3,
+    "start_period_seconds": 10,
+    "retries": 3
+  },
+  "config_mount": {
+    "path": "/config",
+    "read_only": true
+  },
+  "state_mount": {
+    "path": "/state",
+    "read_only": false
+  },
+  "requires_gateway_conduit": false,
+  "requires_vault_client": false,
+  "non_root_uid": 10001,
+  "protocol_versions": {
+    "api": {
+      "min": 1,
+      "max": 1
+    },
+    "gateway_conduit": 2
+  },
+  "state_compatibility": {
+    "schema_version": 1,
+    "compatible_from": 1,
+    "retention_policy": "preserve-on-delete"
+  }
+}

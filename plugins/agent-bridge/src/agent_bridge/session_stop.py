@@ -14,7 +14,9 @@
 
 ``--force`` skips the notice and the grace (and kills background sub-agent
 tasks). Stopping a session that is already stopped or gone is a no-op success,
-so repeating a stop is idempotent.
+so repeating a stop is idempotent. A stop whose live Session Host the daemon
+cannot reach to cancel its turn (before a restarted daemon reattaches it) is
+``unconfirmed``: nothing is committed and the daemon keeps retrying it.
 """
 
 from __future__ import annotations
@@ -37,6 +39,8 @@ STOP_UNCONFIRMED_EXIT = 1
 STOP_UNSUPPORTED_EXIT = 69
 #: The 409 detail prefix a ``no_resume`` notice gets from a stopped session.
 SESSION_STOPPED = "session_stopped"
+#: The 409 detail prefix a send gets from a stopping session.
+SESSION_STOPPING = "session_stopping"
 #: ... and from a session whose client isn't running (not stopped: still stop it).
 SESSION_NOT_RUNNING = "session_not_running"
 
@@ -104,18 +108,23 @@ def run_stop(
                 f"the running agent-bridge daemon predates cooperative stop (HTTP protocol "
                 f"{COOPERATIVE_STOP_PROTOCOL_VERSION}); restart it, or stop without --grace"))
             return result
-        session_id = _cooperate(client, session_id, session, grace, result, phase,
+        cooperated = _cooperate(client, session_id, session, grace, result, phase,
                                 clock=clock, sleep=sleep, poll=poll)
-        if session_id is None:  # a concurrent stop got there first
+        if cooperated is None:  # a concurrent stop got there first
             phase("confirmed")
             result["outcome"] = "already_stopped"
             return result
+        session_id = cooperated
 
     try:
         client.stop_session(session_id, force=force, reap_host=reap_host)
     except BridgeClientError as exc:
         if exc.status == 409:
-            result.update(outcome="refused_busy", error=str(exc.detail))
+            detail = str(exc.detail)
+            # Its live Host could not be reached to cancel the turn: the stop
+            # is owed and retried by the daemon, not refused.
+            outcome = "unconfirmed" if detail.startswith("stop_unconfirmed") else "refused_busy"
+            result.update(outcome=outcome, error=detail)
             return result
         if exc.status != 404:
             raise
@@ -135,7 +144,11 @@ def run_stop(
         sleep(poll)
 
 
-def _cooperate(client, session_id, session, grace, result, phase, *, clock, sleep, poll) -> str | None:
+def _cooperate(
+    client: Any, session_id: str, session: dict[str, Any], grace: float,
+    result: dict[str, Any], phase: Callable[[str], None], *,
+    clock: Callable[[], float], sleep: Callable[[float], None], poll: float,
+) -> str | None:
     """Submit the notice and wait up to ``grace`` for its turn to settle; returns
     the session id to stop, or ``None`` when a concurrent stop already stopped it.
     The notice is ``no_resume``: the daemon never hands it off, resumes or
@@ -153,7 +166,10 @@ def _cooperate(client, session_id, session, grace, result, phase, *, clock, slee
     except BridgeClientError as exc:
         if exc.status == 409 and str(exc.detail).startswith(SESSION_STOPPED):
             return None
-        if exc.status == 409 and str(exc.detail).startswith(SESSION_NOT_RUNNING):
+        if exc.status == 409 and (
+            str(exc.detail).startswith(SESSION_NOT_RUNNING)
+            or str(exc.detail).startswith(SESSION_STOPPING)
+        ):
             result["acknowledged"] = False  # nothing can take the notice; the provider stop still runs
             return session_id
         if exc.status != 404:
@@ -172,11 +188,11 @@ def _cooperate(client, session_id, session, grace, result, phase, *, clock, slee
             if exc.status != 404:
                 raise
             break  # the session disappeared during the grace window
-        session = _status(client, session_id)
-        if session is None:
+        current = _status(client, session_id)
+        if current is None:
             break
-        if (dequeued_before and session.get("status") == "idle"
-                and int(session.get("turn_count") or 0) > baseline):
+        if (dequeued_before and current.get("status") == "idle"
+                and int(current.get("turn_count") or 0) > baseline):
             result["acknowledged"] = True
             phase("acknowledged")
             return session_id

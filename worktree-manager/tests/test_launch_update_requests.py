@@ -15,7 +15,7 @@ import pytest
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Win32 consoleless-parent control")
-def test_policy_reads_do_not_show_windows_from_consoleless_parent(tmp_path):
+def test_policy_reads_do_not_show_windows_from_consoleless_parent(tmp_path: Path) -> None:
     import mux_windows_observer as observer
 
     python = Path(getattr(sys, "_base_executable", sys.executable))
@@ -55,7 +55,7 @@ def test_policy_reads_do_not_show_windows_from_consoleless_parent(tmp_path):
     env = dict(os.environ, WORKTREE_MANAGER_ROOT=str(home))
     proc = subprocess.Popen(
         [str(pythonw), str(parent)], env=env,
-        creationflags=subprocess.CREATE_NO_WINDOW,
+        creationflags=int(getattr(subprocess, "CREATE_NO_WINDOW", 0)),
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
     owned, visible, foreground = {proc.pid}, set(), set()
@@ -82,7 +82,9 @@ def test_policy_reads_do_not_show_windows_from_consoleless_parent(tmp_path):
     "detach", "wait", "no-update", "no-reconcile", "failed", "worker-refused", "old-engine",
     "no-project", "maintenance-off", "maintenance-invalid", "maintenance-unreadable",
 ])
-def test_native_launch_submits_fixed_phases_and_preserves_progress(tmp_path, shell, mode):
+def test_native_launch_submits_fixed_phases_and_preserves_progress(
+    tmp_path: Path, shell: str, mode: str,
+) -> None:
     if shell == "bash" and os.name != "posix":
         pytest.skip("POSIX native launcher")
     if shell != "bash" and (os.name != "nt" or not shutil.which(shell)):
@@ -135,7 +137,7 @@ def test_native_launch_submits_fixed_phases_and_preserves_progress(tmp_path, she
     if shell != "bash":
         source = (root / "bin" / "launch-session.ps1").read_text(encoding="utf-8")
 
-        def function(name):
+        def function(name: str) -> str:
             start = source.index(f"function {name} {{")
             return source[start:source.index("\n}\n", start) + 3].replace(
                 "$PSScriptRoot", f"'{root / 'bin'}'"
@@ -152,6 +154,7 @@ def test_native_launch_submits_fixed_phases_and_preserves_progress(tmp_path, she
             f"$noUpdate=${'true' if mode == 'no-update' else 'false'}",
             *(function(name) for name in (
                 "Format-SetupLine", "Write-SetupLog", "Write-SetupStatus",
+                "Write-RetainedLaunchTrace",
                 "Test-AutomaticMaintenance", "Invoke-SetupCommand", "Invoke-UpdateApply",
                 "Start-UpdateStage",
             )),
@@ -169,7 +172,7 @@ def test_native_launch_submits_fixed_phases_and_preserves_progress(tmp_path, she
     else:
         source = (root / "bin" / "launch-session.sh").read_text()
 
-        def function(name):
+        def function(name: str) -> str:
             start = source.index(f"{name}() {{")
             return source[start:source.index("\n}\n", start) + 3]
 
@@ -196,7 +199,7 @@ def test_native_launch_submits_fixed_phases_and_preserves_progress(tmp_path, she
         command = ["/bin/bash", str(fixture)]
     result = subprocess.run(
         command, cwd=tmp_path, env=env, capture_output=True, text=True, timeout=20,
-        **({"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}),
+        creationflags=int(getattr(subprocess, "CREATE_NO_WINDOW", 0)),
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert handoff.read_text() == "handoff"
@@ -236,7 +239,9 @@ def test_native_launch_submits_fixed_phases_and_preserves_progress(tmp_path, she
 @pytest.mark.parametrize("shell", ["pwsh", "bash"])
 @pytest.mark.parametrize("followup", ["coalesce", "other-project"])
 @pytest.mark.timeout(120)  # Three 20s handoffs, 20s cold-owner handshake, 30s drain.
-def test_native_handoffs_precede_real_driver_installer_completion(tmp_path, monkeypatch, shell, followup):
+def test_native_handoffs_precede_real_driver_installer_completion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shell: str, followup: str,
+) -> None:
     if shell == "bash" and os.name != "posix":
         pytest.skip("POSIX native launcher")
     if shell == "pwsh" and (os.name != "nt" or not shutil.which(shell)):
@@ -290,6 +295,8 @@ def test_native_handoffs_precede_real_driver_installer_completion(tmp_path, monk
         "update_cli.cmd_update=execute\n"
         "parser=argparse.ArgumentParser(); sub=parser.add_subparsers(dest='verb')\n"
         "update_cli.add_parsers(sub); args=parser.parse_args(argv)\n"
+        "# This fixture exercises the engine lane, not project-controller selection.\n"
+        "args.no_project_controller=True\n"
         "if __name__=='__main__': raise SystemExit("
         "update_cli.cmd_update_request(args) if args.verb=='update' else launch.cmd_launch_update(args))\n",
     )
@@ -309,7 +316,7 @@ def test_native_handoffs_precede_real_driver_installer_completion(tmp_path, monk
     if shell == "pwsh":
         source = (root / "bin" / "launch-session.ps1").read_text(encoding="utf-8")
 
-        def function(name):
+        def function(name: str) -> str:
             start = source.index(f"function {name} {{")
             return source[start:source.index("\n}\n", start) + 3].replace(
                 "$PSScriptRoot", f"'{root / 'bin'}'"
@@ -325,6 +332,7 @@ def test_native_handoffs_precede_real_driver_installer_completion(tmp_path, monk
             "$script:LaunchProject='fixture'; $noUpdate=$false",
             *(function(name) for name in (
                 "Format-SetupLine", "Write-SetupLog", "Write-SetupStatus",
+                "Write-RetainedLaunchTrace",
                 "Test-AutomaticMaintenance", "Invoke-SetupCommand",
                 "Invoke-UpdateApply", "Start-UpdateStage",
             )),
@@ -339,7 +347,7 @@ def test_native_handoffs_precede_real_driver_installer_completion(tmp_path, monk
     else:
         source = (root / "bin" / "launch-session.sh").read_text()
 
-        def function(name):
+        def function(name: str) -> str:
             start = source.index(f"{name}() {{")
             return source[start:source.index("\n}\n", start) + 3]
 
@@ -364,7 +372,7 @@ def test_native_handoffs_precede_real_driver_installer_completion(tmp_path, monk
         fixture.write_text(script)
         command = ["/bin/bash", str(fixture)]
     queue_root = home / ".copilot-extensions" / "update-driver"
-    requests = ()
+    requests: tuple[driver.Request, ...] = ()
     try:
         for cycle in range(3 if followup == "coalesce" else 2):
             shell_entered.unlink(missing_ok=True)
@@ -378,7 +386,7 @@ def test_native_handoffs_precede_real_driver_installer_completion(tmp_path, monk
             try:
                 result = subprocess.run(
                     command, cwd=tmp_path, env=env, capture_output=True, text=True, timeout=20,
-                    **({"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}),
+                    creationflags=int(getattr(subprocess, "CREATE_NO_WINDOW", 0)),
                 )
             except subprocess.TimeoutExpired as error:
                 state = [(row.state, row.error) for row in driver.status(root=queue_root)]

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import errno
+import codecs
 import math
 import os
 import selectors
@@ -11,8 +12,8 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Mapping
-from typing import Callable, Protocol
+from collections.abc import Iterable, Mapping
+from typing import Any, Callable, Protocol, cast
 
 from agent_procutil import (
     SyncProcessLaunchError,
@@ -20,6 +21,10 @@ from agent_procutil import (
     spawn_sync_in_kill_on_close_job,
 )
 from agent_procutil.owned_budget import OwnedExecutionBudget
+from agent_procutil._windows_owned_output import communicate as _communicate_windows
+from agent_procutil.cleanup_diagnostics import (
+    CleanupDiagnostics, _CleanupSettlement, recorded_job_settlement, recorded_native_error,
+)
 
 _THREAD_START_CODE = getattr(threading.Thread.start, "__code__", None)
 
@@ -61,10 +66,18 @@ class OutputLimitExceeded(subprocess.SubprocessError):
 class OwnedCleanupError(subprocess.SubprocessError):
     """Cleanup is unconfirmed; retain exact process/Job custody for the owner."""
 
+    operation_error: BaseException
+    cleanup_error: BaseException
+    _job_empty_confirmed: bool
+
     def __init__(
-        self, process: UnreapedChild | None, job=None, *, cleanup_resources=(),
+        self, process: UnreapedChild | None, job: Any = None, *,
+        cleanup_resources: Iterable[tuple[str, Any]] = (),
         cleanup_retry: Callable[[float], None] | None = None,
         on_settled: Callable[[], None] | None = None,
+        phase: str = "unknown", cause: BaseException | None = None,
+        process_settlement: str = "unknown", job_settlement: str = "unknown",
+        output_settlement: str = "unknown",
     ) -> None:
         self.process = process
         self.job = job
@@ -77,6 +90,20 @@ class OwnedCleanupError(subprocess.SubprocessError):
         self._settlement_attempted = 0
         self._settlement_error: BaseException | None = None
         self._retain_on_settled(on_settled)
+        if isinstance(cause, OwnedCleanupError):
+            kind, code = cause.diagnostics.native_error_kind, cause.diagnostics.native_error_code
+        else:
+            kind, code = recorded_native_error(cause)
+        recorded_settlement = recorded_job_settlement(job)
+        if job_settlement == "unknown" or recorded_settlement == "confirmed":
+            job_settlement = recorded_settlement
+        self.diagnostics: CleanupDiagnostics = CleanupDiagnostics(
+            phase=phase, native_error_kind=kind, native_error_code=code,
+            process_settlement=process_settlement, job_settlement=job_settlement,
+            output_settlement=output_settlement, process_retained=process is not None,
+            job_retained=job is not None, resources_retained=bool(self.cleanup_resources),
+            cleanup_complete=self._cleanup_complete,
+        )
         super().__init__("native child cleanup did not complete")
 
     def _retain_on_settled(self, callback: Callable[[], None] | None) -> None:
@@ -134,7 +161,7 @@ def _require_windows_job() -> None:
     kernel.IsProcessInJob.restype = wintypes.BOOL
     contained = wintypes.BOOL()
     if not kernel.IsProcessInJob(kernel.GetCurrentProcess(), None, ctypes.byref(contained)):
-        raise ctypes.WinError(ctypes.get_last_error())
+        raise getattr(ctypes, "WinError")(getattr(ctypes, "get_last_error")())
     if not contained.value:
         raise RuntimeError("contained worker requires an existing Windows Job")
     # NULL-job limit queries can describe another Job in the nested/venv
@@ -148,19 +175,21 @@ def require_contained_worker() -> None:
         _require_windows_job()
     else:
         pid = os.getpid()
-        if os.getpgrp() != pid or os.getsid(0) != pid:
+        if getattr(os, "getpgrp")() != pid or getattr(os, "getsid")(0) != pid:
             raise RuntimeError("contained worker requires its outer owner's session/group root")
 
 
-def _remaining(deadline: float, argv: list[str], timeout: float) -> float:
+def _remaining(deadline: float | None, argv: list[str], timeout: float | None) -> float:
+    if deadline is None:
+        return math.inf
     remaining = deadline - time.monotonic()
     if remaining <= 0:
-        raise subprocess.TimeoutExpired(argv, timeout)
+        raise subprocess.TimeoutExpired(argv, cast(float, timeout))
     return remaining
 
 
-def _observe_unreaped(process: UnreapedChild):
-    if signal.getsignal(signal.SIGCHLD) != signal.SIG_DFL:
+def _observe_unreaped(process: UnreapedChild) -> Any:
+    if signal.getsignal(getattr(signal, "SIGCHLD")) != signal.SIG_DFL:
         raise RuntimeError("native child custody requires the default SIGCHLD disposition")
     if process.returncode is not None:
         raise RuntimeError("native child custody was already released")
@@ -169,8 +198,9 @@ def _observe_unreaped(process: UnreapedChild):
 
         return observe_unreaped(process)
     try:
-        status = os.waitid(
-            os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT,
+        status = getattr(os, "waitid")(
+            getattr(os, "P_PID"), process.pid,
+            getattr(os, "WEXITED") | getattr(os, "WNOHANG") | getattr(os, "WNOWAIT"),
         )
     except OSError as error:
         raise RuntimeError("native child custody is unconfirmed") from error
@@ -179,13 +209,10 @@ def _observe_unreaped(process: UnreapedChild):
     return status
 
 
-def _zombie_only_group(process: subprocess.Popen) -> bool:
-    """Confirm the group holds no live member besides its exited, unreaped leader."""
-    if sys.platform != "darwin":
-        return False
-    from agent_procutil._darwin_caller_owned import GroupCensus
+def _zombie_only_group(process: UnreapedChild) -> bool:
+    from agent_procutil._caller_owned import _zombie_only_group as observe
 
-    return not GroupCensus().active(process.pid)
+    return observe(process)
 
 
 def _retire_posix_group(
@@ -196,9 +223,9 @@ def _retire_posix_group(
     exited = _observe_unreaped(process) is not None
     try:
         if inherit_process_group:
-            os.kill(process.pid, signal.SIGKILL)
+            os.kill(process.pid, getattr(signal, "SIGKILL"))
         else:
-            os.killpg(process.pid, signal.SIGKILL)
+            getattr(os, "killpg")(process.pid, getattr(signal, "SIGKILL"))
     except ProcessLookupError:
         pass
     except PermissionError:
@@ -208,55 +235,31 @@ def _retire_posix_group(
             raise
 
 
-def _posix_cleanup_error(
-    process, *, confirm_group=False, inherit_process_group=False,
-    output=None, native_settled=False, on_settled=None,
-) -> OwnedCleanupError:
-    """Retain the exact unreaped leader and remaining stream custody for retry."""
-    def retry(deadline):
-        nonlocal native_settled
-
-        def remaining():
-            seconds = deadline - time.monotonic()
-            if seconds <= 0:
-                raise TimeoutError("owned POSIX cleanup deadline expired")
-            return seconds
-
-        if not native_settled:
-            # Popen retains a completed reap even if interruption prevented this
-            # closure from recording its own stage before the previous unwind.
-            if process.returncode is None:
-                remaining()
-                _retire_posix_group(process, inherit_process_group=inherit_process_group)
-                if confirm_group:
-                    from agent_procutil._caller_owned import _confirm_group
-                    _confirm_group(process, budget=OwnedExecutionBudget(deadline, .01))
-                process.wait(timeout=remaining())
-            native_settled = True
-        if output is not None:
-            output.finish(remaining(), deadline=deadline)
-        for stream in (process.stdin, process.stdout, process.stderr):
-            if stream is not None:
-                remaining()
-                stream.close()
-
-    return OwnedCleanupError(
-        process, cleanup_resources=(("output", output),) if output is not None else (),
-        cleanup_retry=retry, on_settled=on_settled,
-    )
-
-
 def _communicate_unreaped(
-    process: subprocess.Popen, *, input_text: str | bytes | None, deadline: float,
-    argv: list[str], timeout: float, capture_limits: tuple[int, int] | None = None,
+    process: Any, *, input_text: str | bytes | None, deadline: float | None,
+    argv: list[str], timeout: float | None, capture_limits: tuple[int, int] | None = None,
     binary: bool = False,
     capture_timeout: bool = False,
-) -> tuple[str | None, str | None]:
+    on_root_exit: Callable[[], None] | None = None,
+    cleanup_deadline: float | None = None,
+    handoff_on_root_exit: bool = False,
+    errors: str = "strict",
+) -> tuple[str | bytes | None, ...]:
     streams = (process.stdout, process.stderr)
     output = (bytearray(), bytearray())
     data = memoryview(input_text.encode("utf-8") if isinstance(input_text, str) else input_text) if input_text is not None else None
     offset = 0
-    def remaining():
+    root_exited = False
+    drain_deadline: float | None = None
+    observe_root = timeout is None and (on_root_exit is not None or handoff_on_root_exit)
+
+    def remaining() -> float:
+        if root_exited:
+            assert drain_deadline is not None
+            seconds = drain_deadline - time.monotonic()
+            if seconds <= 0:
+                raise TimeoutError("native child output settlement deadline expired")
+            return seconds
         try:
             return _remaining(deadline, argv, timeout)
         except subprocess.TimeoutExpired as error:
@@ -270,26 +273,47 @@ def _communicate_unreaped(
     with selectors.DefaultSelector() as selector:
         for index, stream in enumerate(streams):
             if stream is not None:
-                os.set_blocking(stream.fileno(), False)
+                getattr(os, "set_blocking")(stream.fileno(), False)
                 selector.register(stream, selectors.EVENT_READ, index)
         if process.stdin is not None:
             if data:
-                os.set_blocking(process.stdin.fileno(), False)
+                getattr(os, "set_blocking")(process.stdin.fileno(), False)
                 selector.register(process.stdin, selectors.EVENT_WRITE, -1)
             else:
                 process.stdin.close()
         while selector.get_map():
-            for key, _mask in selector.select(remaining()):
+            remaining()
+            if observe_root and not root_exited and _observe_unreaped(process) is not None:
+                root_exited = True
+                drain_deadline = (
+                    cleanup_deadline if cleanup_deadline is not None else time.monotonic() + 2.0
+                )
+                if on_root_exit is not None:
+                    on_root_exit()
+                remaining()
+                if process.stdin is not None and not process.stdin.closed:
+                    selector.unregister(process.stdin)
+                    process.stdin.close()
+            # An inherited group belongs to the enclosing supervisor, which must
+            # publish its completion before retiring that group. Drain available
+            # bytes, but never wait for descendants to close inherited pipe ends.
+            wait = remaining() if deadline is not None or root_exited else None
+            if observe_root:
+                wait = 0 if root_exited else min(.05, wait or .05)
+            events = selector.select(wait)
+            if root_exited and not events:
+                break
+            for key, _mask in events:
                 if key.data == -1:
                     try:
-                        offset += os.write(key.fd, data[offset:offset + 65536])
+                        offset += os.write(key.fd, cast(memoryview, data)[offset:offset + 65536])
                     except BlockingIOError:
                         continue
                     except BrokenPipeError:
-                        offset = len(data)
-                    if offset == len(data):
+                        offset = len(cast(memoryview, data))
+                    if offset == len(cast(memoryview, data)):
                         selector.unregister(key.fileobj)
-                        key.fileobj.close()
+                        cast(Any, key.fileobj).close()
                 else:
                     try:
                         chunk = os.read(key.fd, 65536)
@@ -309,80 +333,20 @@ def _communicate_unreaped(
     while _observe_unreaped(process) is None:
         time.sleep(min(.01, remaining()))
     return tuple(
-        (bytes(data) if binary else data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n"))
+        (bytes(data) if binary else data.decode("utf-8", errors=errors).replace("\r\n", "\n").replace("\r", "\n"))
         if stream is not None else None
         for data, stream in zip(output, streams)
     )
 
 
-def _communicate_windows(
-    process: subprocess.Popen, job, *, input_text: str | None, deadline: float,
-    argv: list[str], timeout: float,
-) -> tuple[str | None, str | None]:
-    if job is None:
-        raise RuntimeError("native child Windows Job custody is unavailable")
-    stop = threading.Event()
-    expired = threading.Event()
-    retirement = threading.Lock()
-    retired = False
-    failures = []
-
-    def retire():
-        nonlocal retired
-        with retirement:
-            if not retired:
-                job.terminate_and_wait(2.0)
-                retired = True
-
-    def supervise():
-        if stop.wait(max(0.0, deadline - time.monotonic())):
-            return
-        expired.set()
-        try:
-            retire()
-        except BaseException as error:
-            failures.append(error)
-
-    watchdog = (
-        threading.Thread(target=supervise, name="pr-native-input-deadline", daemon=False)
-        if input_text is not None else None
-    )
-    try:
-        if watchdog is not None:
-            watchdog.start()
-        stdout, stderr = process.communicate(
-            input_text, timeout=_remaining(deadline, argv, timeout),
-        )
-        completed_at = time.monotonic()
-        stop.set()
-    finally:
-        stop.set()
-        try:
-            retire()
-        finally:
-            if watchdog is not None and watchdog.ident is not None:
-                watchdog.join()
-            process.wait(timeout=2.0)
-            # All Job-owned pipe ends are now closed. Join readers before the
-            # caller closes their streams; stdin writing ran on this caller.
-            for reader in (
-                getattr(process, "stdout_thread", None), getattr(process, "stderr_thread", None),
-            ):
-                if reader is not None:
-                    reader.join()
-        if failures:
-            raise failures[0]
-    if expired.is_set() or completed_at >= deadline:
-        raise subprocess.TimeoutExpired(argv, timeout, stdout, stderr)
-    return stdout, stderr
-
-
 def _communicate_windows_bounded(
-    process: subprocess.Popen, job, *, input_text: str | bytes | None, deadline: float,
-    argv: list[str], timeout: float, capture_limits: tuple[int, int],
+    process: Any, job: Any, *, input_text: str | bytes | None, deadline: float | None,
+    argv: list[str], timeout: float | None, capture_limits: tuple[int, int],
     binary: bool = False,
     budget: OwnedExecutionBudget | None = None,
-) -> tuple[str | None, str | None]:
+    _settlement: _CleanupSettlement | None = None,
+    errors: str = "strict",
+) -> tuple[str | bytes | None, ...]:
     if job is None:
         raise RuntimeError("native child Windows Job custody is unavailable")
     output = (bytearray(), bytearray())
@@ -397,6 +361,12 @@ def _communicate_windows_bounded(
         with error_lock:
             if not primary:
                 primary.append(error)
+
+    def check_workers() -> None:
+        with error_lock:
+            failure = primary[0] if primary else None
+        if failure is not None:
+            raise failure
 
     def cleanup_timeout(retry_deadline: float | None = None) -> float:
         if retry_deadline is None:
@@ -436,7 +406,7 @@ def _communicate_windows_bounded(
             # The retained retirement error is surfaced by the caller's cleanup boundary.
             return
 
-    def read(stream, index: int) -> None:
+    def read(stream: Any, index: int) -> None:
         try:
             while True:
                 size = min(65536, capture_limits[index] - len(output[index]) + 1)
@@ -448,14 +418,15 @@ def _communicate_windows_bounded(
                     return
                 output[index].extend(chunk)
         except (OSError, ValueError) as error:
-            if not retiring.is_set():
-                fail(error)
+            fail(error)
         except BaseException as error:
             fail(error)
 
     def write() -> None:
         try:
-            data = memoryview(input_text.encode("utf-8") if isinstance(input_text, str) else input_text)
+            data = memoryview(
+                input_text.encode("utf-8") if isinstance(input_text, str) else cast(bytes, input_text)
+            )
             offset = 0
             while offset < len(data):
                 written = process.stdin.write(data[offset:offset + 65536])
@@ -478,18 +449,23 @@ def _communicate_windows_bounded(
                 ):
                     fail(error)
 
-    def run_worker(callback, started, completed, *args) -> None:
+    def run_worker(
+        callback: Callable[..., None], started: threading.Event, completed: threading.Event,
+        *args: Any,
+    ) -> None:
         started.set()
         try:
             callback(*args)
         finally:
             completed.set()
 
-    workers = []
-    attempted = []
-    started_workers = {}
-    unstarted = set()
+    workers: list[tuple[threading.Thread, threading.Event]] = []
+    attempted: list[tuple[threading.Thread, threading.Event]] = []
+    started_workers: dict[threading.Thread, threading.Event] = {}
+    unstarted: set[threading.Thread] = set()
     cleanup_error = None
+    cleanup_phase = "unknown"
+    settlement = _settlement if _settlement is not None else _CleanupSettlement()
 
     def retry_cleanup(retry_deadline: float) -> None:
         retire(retry_deadline)
@@ -535,50 +511,70 @@ def _communicate_windows_bounded(
                 if _pipe_worker_definitely_unstarted(worker, started_workers[worker], error):
                     unstarted.add(worker)
                 raise
-        for worker, _completed in workers:
-            while worker.is_alive():
-                worker.join(min(0.05, _remaining(deadline, argv, timeout)))
+        if timeout is not None:
+            for worker, _completed in workers:
+                while worker.is_alive():
+                    check_workers()
+                    worker.join(min(0.05, _remaining(deadline, argv, timeout)))
         while process.poll() is None:
+            check_workers()
             remaining = _remaining(deadline, argv, timeout)
             try:
                 process.wait(timeout=min(0.05, remaining))
             except subprocess.TimeoutExpired:
                 continue
-        if time.monotonic() >= deadline:
-            raise subprocess.TimeoutExpired(argv, timeout)
+        if deadline is not None and time.monotonic() >= deadline:
+            raise subprocess.TimeoutExpired(argv, cast(float, timeout))
     except BaseException as error:
         note(error)
     finally:
         try:
             retire()
+            settlement.job = "confirmed"
         except BaseException as error:
             cleanup_error = error
+            cleanup_phase, settlement.job = "job-retire", "unconfirmed"
         for worker, completed in attempted:
             if worker in unstarted:
                 continue
             try:
+                phase = "pipe-completion"
                 if not completed.wait(budget.cleanup_timeout() if budget else 2.0):
                     raise RuntimeError("native child pipe worker startup or completion is unconfirmed")
+                phase = "pipe-join"
                 worker.join(timeout=budget.cleanup_timeout() if budget else 2.0)
                 if worker.is_alive():
                     raise RuntimeError("native child pipe worker did not settle")
             except BaseException as error:
                 if cleanup_error is None:
                     cleanup_error = error
+                    cleanup_phase = phase
+                settlement.output = "unconfirmed"
+        if settlement.output == "unknown":
+            settlement.output = "confirmed"
         try:
             process.wait(timeout=budget.cleanup_timeout() if budget else 2.0)
+            settlement.process = "confirmed"
         except BaseException as error:
+            settlement.process = "unconfirmed"
             if cleanup_error is None:
                 cleanup_error = error
+                cleanup_phase = "process-wait"
     if cleanup_error is not None:
-        raise OwnedCleanupError(
+        failure = OwnedCleanupError(
             process, job, cleanup_resources=[
                 ("pipe-worker", (worker, completed)) for worker, completed in attempted
             ] + [
                 ("pipe-worker-start", (worker, started_workers[worker])) for worker, _ in attempted
             ] + [("pipe-worker-unstarted", worker) for worker in unstarted],
             cleanup_retry=retry_cleanup,
-        ) from cleanup_error
+            phase=cleanup_phase, cause=cleanup_error,
+            process_settlement=settlement.process, job_settlement=settlement.job,
+            output_settlement=settlement.output,
+        )
+        if primary:
+            failure.operation_error = primary[0]
+        raise failure from cleanup_error
     if primary:
         if isinstance(primary[0], subprocess.TimeoutExpired):
             # Readers have joined and retirement succeeded; preserve raw,
@@ -587,7 +583,7 @@ def _communicate_windows_bounded(
             primary[0].stderr = bytes(output[1]) if process.stderr is not None else None
         raise primary[0]
     return tuple(
-        (bytes(data) if binary else data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n"))
+        (bytes(data) if binary else data.decode("utf-8", errors=errors).replace("\r\n", "\n").replace("\r", "\n"))
         if stream is not None else None
         for data, stream in zip(output, (process.stdout, process.stderr))
     )
@@ -595,25 +591,48 @@ def _communicate_windows_bounded(
 
 def _run_owned(
     argv: list[str], *, timeout: float | None, input_text: str | bytes | None = None,
+    stdin_stream: Any = None, stdout_stream: Any = None,
     capture: bool = True, inherit_process_group: bool = False,
     capture_limits: tuple[int, int] | None = None, pass_fds: tuple[int, ...] = (),
     confirm_posix_group: bool = False,
     on_settled: Callable[[], None] | None = None,
-    cwd: str | os.PathLike | None = None,
+    cwd: str | os.PathLike[str] | None = None,
     env: dict[str, str] | None = None,
     allow_daemon_breakaway: bool = False,
     binary: bool = False,
     budget: OwnedExecutionBudget | None = None,
     borrow_parent_scope: bool = False,
     inactivity_timeout: float | None = None,
+    soft_timeout: float | None = None,
+    errors: str = "strict",
     output_fds: Mapping[str, int] | None = None,
-) -> subprocess.CompletedProcess:
-    streaming = inactivity_timeout is not None or output_fds is not None
-    if timeout is None and not streaming or timeout is not None and (
+    completion_supervisor: bool = False,
+    stdout_fd: int | None = None,
+) -> subprocess.CompletedProcess[Any]:
+    windows = os.name == "nt"
+    codecs.lookup_error(errors)
+    if stdout_fd is not None and (
+        type(stdout_fd) is not int or stdout_fd <= 2 or output_fds is not None
+    ):
+        raise ValueError("stdout_fd requires an open descriptor > 2 and no output_fds")
+    streaming = (
+        inactivity_timeout is not None or output_fds is not None
+        or soft_timeout is not None and not windows
+    )
+    if timeout is None and not streaming and capture_limits is None or timeout is not None and (
         type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0
     ):
         raise ValueError("native child timeout must be finite and positive")
-    windows = os.name == "nt"
+    if soft_timeout is not None and (
+        type(soft_timeout) not in (int, float)
+        or not math.isfinite(soft_timeout) or soft_timeout <= 0
+        or timeout is None or not capture or capture_limits is not None
+    ):
+        raise ValueError("soft timeout requires captured output and an absolute timeout")
+    if type(completion_supervisor) is not bool or completion_supervisor and (
+        windows or not inherit_process_group or borrow_parent_scope
+    ):
+        raise ValueError("completion handoff requires its enclosing POSIX supervisor")
     if streaming and (windows or input_text is not None or inherit_process_group):
         raise ValueError("streaming owned execution requires an exclusive POSIX group without input")
     if inactivity_timeout is not None and (
@@ -621,7 +640,7 @@ def _run_owned(
         or not math.isfinite(inactivity_timeout) or inactivity_timeout <= 0
     ):
         raise ValueError("native child inactivity timeout must be finite and positive")
-    if timeout is None and inactivity_timeout is None:
+    if streaming and timeout is None and inactivity_timeout is None:
         raise ValueError("streaming execution requires an absolute or inactivity deadline")
     if type(inherit_process_group) is not bool:
         raise ValueError("inherit_process_group must be a boolean")
@@ -629,6 +648,10 @@ def _run_owned(
         raise ValueError("binary capture requires explicit stream limits")
     if isinstance(input_text, bytes) and not binary:
         raise ValueError("byte stdin requires binary capture")
+    if stdin_stream is not None and input_text is not None:
+        raise ValueError("inherited stdin cannot be combined with supplied input")
+    if stdout_stream is not None and (capture or streaming or stdout_fd is not None):
+        raise ValueError("inherited stdout requires uncaptured execution without stdout_fd")
     if type(allow_daemon_breakaway) is not bool:
         raise ValueError("allow_daemon_breakaway must be a boolean")
     if inherit_process_group:
@@ -636,11 +659,15 @@ def _run_owned(
             raise ValueError("inherited process-group settlement belongs to its enclosing owner")
         if borrow_parent_scope:
             parent = os.getppid()
-            if os.name == "nt" or os.getpgrp() != parent or os.getsid(0) != parent:
+            if os.name == "nt" or getattr(os, "getpgrp")() != parent or getattr(os, "getsid")(0) != parent:
                 raise RuntimeError("borrowed caller requires its enclosing parent's native group")
         else:
             require_contained_worker()
     if not windows:
+        from agent_procutil._caller_owned import (
+            _finish_posix_process, _posix_cleanup_error, _settle_exited_group,
+        )
+
         _require_posix_execution_support()
     deadline = time.monotonic() + timeout if timeout is not None else None
     if budget is not None:
@@ -651,24 +678,34 @@ def _run_owned(
             else budget.execution_deadline
         )
         if deadline <= time.monotonic():
-            raise _PreparationTimeout(argv, timeout)
+            raise _PreparationTimeout(argv, cast(float, timeout))
     bounded_windows = windows and capture_limits is not None
     if on_settled is not None and not (
         bounded_windows or not windows and confirm_posix_group
     ):
         raise ValueError("settlement notification requires whole-scope native confirmation")
-    spawn = spawn_sync_in_kill_on_close_job
+    spawn: Callable[..., tuple[Any, Any]] = spawn_sync_in_kill_on_close_job
     if bounded_windows:
-        from agent_procutil._windows_caller_owned import spawn
+        from agent_procutil._windows_caller_owned import spawn as windows_spawn
+        spawn = windows_spawn
 
+    from agent_procutil._spawn_signals import SpawnSignals
+
+    spawn_signals = SpawnSignals()
     try:
         process, job = spawn(
             argv, require_job=True, allow_breakaway=allow_daemon_breakaway,
-            stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
-            stdout=subprocess.PIPE if capture or streaming else subprocess.DEVNULL,
+            stdin=stdin_stream if stdin_stream is not None else (
+                subprocess.PIPE if input_text is not None else subprocess.DEVNULL
+            ),
+            stdout=stdout_stream if stdout_stream is not None else (
+                stdout_fd if stdout_fd is not None else (
+                    subprocess.PIPE if capture or streaming else subprocess.DEVNULL
+                )
+            ),
             stderr=subprocess.PIPE if capture or streaming else subprocess.DEVNULL,
-            **({"text": False, "bufsize": 0} if bounded_windows or streaming else {
-                "text": True, "encoding": "utf-8", "errors": "strict",
+            **cast(dict[str, Any], {"text": False, "bufsize": 0} if bounded_windows or streaming or soft_timeout is not None else {
+                "text": True, "encoding": "utf-8", "errors": errors,
             }),
             **no_window_kwargs(),
             **({"start_new_session": True} if not windows and not inherit_process_group else {}),
@@ -679,13 +716,27 @@ def _run_owned(
                if bounded_windows and budget is not None else {}),
         )
     except subprocess.TimeoutExpired as error:
-        raise subprocess.TimeoutExpired(argv, timeout) from error
+        spawn_signals.finish()
+        raise subprocess.TimeoutExpired(argv, cast(float, timeout)) from error
     except OwnedCleanupError as error:
+        try:
+            spawn_signals.restore()
+        except BaseException as interruption:
+            error._retain_on_settled(on_settled)
+            raise error from interruption
         error._retain_on_settled(on_settled)
+        raise
+    except BaseException:
+        spawn_signals.finish()
         raise
     retained = False
     stream_capture = None
+    settlement = _CleanupSettlement()
+    posix_group_settled = False
+    stdout: Any
+    stderr: Any
     try:
+        spawn_signals.finish()
         if streaming:
             from agent_procutil.streaming import SyncProcessOutput
 
@@ -696,29 +747,44 @@ def _run_owned(
             if deadline is not None:
                 _remaining(deadline, argv, timeout)
             stream_capture.wait(
-                inactivity_timeout, deadline=deadline, wait_for_eof=False,
+                inactivity_timeout, deadline=deadline,
+                wait_for_eof=inactivity_timeout is None and output_fds is None,
                 exit_observer=lambda: _observe_unreaped(process) is not None,
                 cleanup_deadline=budget.deadline if budget else None,
+                soft_timeout=soft_timeout,
             )
             if deadline is not None:
                 _remaining(deadline, argv, timeout)
             stdout, stderr = None, None
         elif bounded_windows:
             stdout, stderr = _communicate_windows_bounded(
-                process, job, input_text=input_text, deadline=deadline,
-                argv=argv, timeout=timeout, capture_limits=capture_limits,
+                process, job, input_text=input_text, deadline=cast(float, deadline),
+                argv=argv, timeout=cast(float, timeout), capture_limits=cast(tuple[int, int], capture_limits),
                 binary=binary,
+                _settlement=settlement,
+                errors=errors,
                 **({"budget": budget} if budget is not None else {}),
             )
         elif windows:
             stdout, stderr = _communicate_windows(
-                process, job, input_text=input_text, deadline=deadline, argv=argv, timeout=timeout,
+                process, job, input_text=input_text, deadline=cast(float, deadline),
+                argv=argv, timeout=cast(float, timeout), soft_timeout=soft_timeout,
             )
         else:
+            def settle_exited_group() -> None:
+                nonlocal posix_group_settled
+                _settle_exited_group(process, budget=budget, on_settled=on_settled)
+                posix_group_settled = True
+
             stdout, stderr = _communicate_unreaped(
-                process, input_text=input_text, deadline=deadline, argv=argv, timeout=timeout,
+                process, input_text=input_text, deadline=cast(float, deadline),
+                argv=argv, timeout=cast(float, timeout),
                 capture_limits=capture_limits,
                 binary=binary,
+                on_root_exit=settle_exited_group if timeout is None and not inherit_process_group else None,
+                handoff_on_root_exit=completion_supervisor,
+                errors=errors,
+                cleanup_deadline=budget.deadline if budget is not None else None,
                 **({"capture_timeout": True} if budget is not None else {}),
             )
     except OwnedCleanupError as error:
@@ -727,44 +793,44 @@ def _run_owned(
         if stream_capture is not None:
             error.cleanup_resources = (*error.cleanup_resources, ("output", stream_capture))
         raise
+    except subprocess.TimeoutExpired as error:
+        if timeout is not None:
+            error.timeout = timeout
+        raise
     finally:
         try:
             if bounded_windows and not retained and job.handle:
                 try:
+                    cleanup_phase = "job-retire"
                     process.retire_job(job, budget.cleanup_timeout() if budget else 2.0)
+                    settlement.job, cleanup_phase = "confirmed", "process-wait"
                     process.wait(timeout=budget.cleanup_timeout() if budget else 2.0)
+                    settlement.process = "confirmed"
                 except BaseException as error:
                     retained = True
-                    raise OwnedCleanupError(process, job, on_settled=on_settled) from error
-            elif not windows:
-                if confirm_posix_group:
-                    from agent_procutil._caller_owned import _confirm_group
-
-                    try:
-                        _retire_posix_group(process)
-                        _confirm_group(process, **({"budget": budget} if budget else {}))
-                        process.wait(timeout=budget.cleanup_timeout() if budget else 2.0)
-                    except BaseException as error:
-                        retained = True
-                        raise _posix_cleanup_error(
-                            process, confirm_group=True, output=stream_capture,
-                            native_settled=process.returncode is not None, on_settled=on_settled,
-                        ) from error
-                else:
-                    try:
-                        _retire_posix_group(process, inherit_process_group=inherit_process_group)
-                        process.wait(timeout=budget.cleanup_timeout() if budget else 2.0)
-                    except BaseException as error:
-                        retained = True
-                        raise _posix_cleanup_error(
-                            process, inherit_process_group=inherit_process_group,
-                            native_settled=process.returncode is not None, on_settled=on_settled,
-                        ) from error
+                    raise OwnedCleanupError(
+                        process, job, on_settled=on_settled, phase=cleanup_phase, cause=error,
+                        job_settlement=settlement.job, process_settlement=settlement.process,
+                        output_settlement=settlement.output,
+                    ) from error
+            elif not windows and not retained:
+                try:
+                    _finish_posix_process(
+                        process, confirm_group=confirm_posix_group,
+                        inherit_process_group=inherit_process_group, budget=budget,
+                        group_settled=posix_group_settled, output=stream_capture, on_settled=on_settled,
+                    )
+                except OwnedCleanupError:
+                    retained = True
+                    raise
         finally:
             if not retained:
                 if streaming and stream_capture is None:
                     retained = True
-                    raise OwnedCleanupError(process, on_settled=on_settled) from sys.exc_info()[1]
+                    raise OwnedCleanupError(
+                        process, on_settled=on_settled, phase="stream-capture-start",
+                        cause=sys.exc_info()[1],
+                    ) from sys.exc_info()[1]
                 if stream_capture is not None:
                     try:
                         stream_capture.finish(
@@ -784,25 +850,31 @@ def _run_owned(
                             ) from error
                         raise OwnedCleanupError(
                             process, cleanup_resources=(("output", stream_capture),),
-                            on_settled=on_settled,
+                            on_settled=on_settled, phase="stream-capture-finish", cause=error,
                         ) from error
                 try:
+                    cleanup_phase = "stream-close"
                     for stream in (process.stdin, process.stdout, process.stderr):
                         if stream is not None:
                             stream.close()
                     if bounded_windows:
+                        cleanup_phase = "process-handle-close"
                         process.close()
                 except BaseException as error:
                     if not windows:
                         raise _posix_cleanup_error(
                             process, native_settled=True, on_settled=on_settled,
                         ) from error
-                    raise OwnedCleanupError(process, job, on_settled=on_settled) from error
+                    raise OwnedCleanupError(
+                        process, job, on_settled=on_settled, phase=cleanup_phase, cause=error,
+                        job_settlement=settlement.job, process_settlement=settlement.process,
+                        output_settlement=settlement.output,
+                    ) from error
                 if on_settled is not None:
                     on_settled()
-    if streaming and capture and not binary:
+    if (streaming or windows and soft_timeout is not None) and capture and not binary:
         stdout, stderr = (
-            data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+            data.decode("utf-8", errors=errors).replace("\r\n", "\n").replace("\r", "\n")
             if data is not None else None for data in (stdout, stderr)
         )
     return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
@@ -811,17 +883,22 @@ def _run_owned(
 def run_owned(
     argv: list[str], *, timeout: float | None, input_text: str | None = None,
     capture: bool = True, inherit_process_group: bool = False,
-    cwd: str | os.PathLike | None = None, env: dict[str, str] | None = None,
+    cwd: str | os.PathLike[str] | None = None, env: dict[str, str] | None = None,
     on_settled: Callable[[], None] | None = None,
     inactivity_timeout: float | None = None,
+    soft_timeout: float | None = None,
+    errors: str = "strict",
     output_fds: Mapping[str, int] | None = None,
     budget: OwnedExecutionBudget | None = None,
-) -> subprocess.CompletedProcess:
+) -> subprocess.CompletedProcess[Any]:
     """Own a finite root, or borrow its verified scope without detaching nested work.
 
     Borrowed POSIX children are individually retired before reaping. Only their
     outer owner may sweep the inherited group, including descendants, before
     reporting whole-scope completion. Callers retain exclusive Popen custody.
+    ``soft_timeout`` reports output inactivity without terminating or renewing
+    ``timeout``. It requires capture and a finite hard timeout.
+    UTF-8 output decoding remains strict unless ``errors`` explicitly opts in.
     """
     if on_settled is not None and not callable(on_settled):
         raise TypeError("settlement notification must be callable")
@@ -829,6 +906,7 @@ def run_owned(
         raise ValueError("inherited process-group settlement belongs to its enclosing owner")
     if os.name != "nt" and (
         on_settled is not None or inactivity_timeout is not None or output_fds is not None
+        or soft_timeout is not None
     ):
         try:
             require_caller_owned_support()
@@ -843,9 +921,10 @@ def run_owned(
         inherit_process_group=inherit_process_group,
         cwd=cwd, env=env, on_settled=on_settled,
         confirm_posix_group=on_settled is not None or (
-            inactivity_timeout is not None or output_fds is not None
+            inactivity_timeout is not None or output_fds is not None or soft_timeout is not None
         ),
-        inactivity_timeout=inactivity_timeout, output_fds=output_fds, budget=budget,
+        inactivity_timeout=inactivity_timeout, soft_timeout=soft_timeout, errors=errors,
+        output_fds=output_fds, budget=budget,
     )
 
 
@@ -858,7 +937,7 @@ def _require_posix_execution_support() -> None:
         "waitid", "P_PID", "WEXITED", "WNOHANG", "WNOWAIT",
     )):
         raise RuntimeError("native child execution requires unreaped POSIX custody")
-    if signal.getsignal(signal.SIGCHLD) != signal.SIG_DFL:
+    if signal.getsignal(getattr(signal, "SIGCHLD")) != signal.SIG_DFL:
         raise RuntimeError("native child custody requires the default SIGCHLD disposition")
 
 
@@ -872,39 +951,38 @@ def require_caller_owned_support() -> None:
 
 
 def run_caller_owned(
-    argv: list[str], *, timeout: float, max_stdout_bytes: int, max_stderr_bytes: int,
+    argv: list[str], *, timeout: float | None, max_stdout_bytes: int, max_stderr_bytes: int,
     input_text: str | None = None, capture: bool = True,
     input_bytes: bytes | None = None,
+    stdin_stream: Any = None, stdout_stream: Any = None,
     on_settled: Callable[[], None] | None = None,
-    cwd: str | os.PathLike | None = None,
+    cwd: str | os.PathLike[str] | None = None,
     env: dict[str, str] | None = None,
     binary: bool = False,
     budget: OwnedExecutionBudget | None = None,
     borrow_parent_scope: bool = False,
-) -> subprocess.CompletedProcess:
-    """Execute with caller lifetime/stream budgets; optional binary stdin is byte-exact."""
+    stdout_fd: int | None = None,
+) -> subprocess.CompletedProcess[Any]:
+    """Execute with caller lifetime/stream bounds and an optional execution deadline."""
     from agent_procutil._caller_owned import run
 
     return run(
         argv, timeout=timeout, max_stdout_bytes=max_stdout_bytes,
         max_stderr_bytes=max_stderr_bytes, input_text=input_text, capture=capture,
-        **({"input_bytes": input_bytes} if input_bytes is not None else {}),
-        on_settled=on_settled,
-        **({"cwd": cwd} if cwd is not None else {}),
-        **({"env": env} if env is not None else {}),
-        **({"binary": binary} if binary is not False else {}),
-        **({"budget": budget} if budget is not None else {}),
-        **({"borrow_parent_scope": borrow_parent_scope} if borrow_parent_scope is not False else {}),
+        on_settled=on_settled, input_bytes=input_bytes, cwd=cwd, env=env,
+        binary=binary, budget=budget, borrow_parent_scope=borrow_parent_scope,
+        stdin_stream=stdin_stream, stdout_stream=stdout_stream,
+        stdout_fd=stdout_fd,
     )
 
 
 def run_installation_owned(
     argv: list[str], *, timeout: float, max_stdout_bytes: int, max_stderr_bytes: int,
-    on_settled: Callable[[], None] | None = None,
-    cwd: str | os.PathLike | None = None,
+    on_settled: Callable[[], None] | None = None, input_text: str | None = None,
+    cwd: str | os.PathLike[str] | None = None,
     env: dict[str, str] | None = None,
-) -> subprocess.CompletedProcess:
-    """Own a trusted installer or service transition, allowing detached product daemons.
+) -> subprocess.CompletedProcess[Any]:
+    """Own a trusted installer, service or daemon-lifecycle call (optional stdin).
 
     Ordinary descendants remain in the cleanup Job. Only a daemon's explicit
     breakaway can leave it; an external restrictive Job is never bypassed.
@@ -914,8 +992,7 @@ def run_installation_owned(
 
     return run(
         argv, timeout=timeout, max_stdout_bytes=max_stdout_bytes,
-        max_stderr_bytes=max_stderr_bytes, input_text=None, capture=True,
+        max_stderr_bytes=max_stderr_bytes, input_text=input_text, capture=True,
         on_settled=on_settled, allow_daemon_breakaway=not contained_test_mode(),
-        **({"cwd": cwd} if cwd is not None else {}),
-        **({"env": env} if env is not None else {}),
+        cwd=cwd, env=env,
     )

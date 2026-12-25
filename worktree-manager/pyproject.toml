@@ -10,7 +10,7 @@ name = "copilot-extensions-worktree-manager"
 version = "0.1.0-dev97"
 description = "Standalone, out-of-plugin control plane (installer, configurator & worktree launcher) for the copilot-extensions harness."
 readme = "README.md"
-license = "MIT"
+license = {file = "LICENSE"}
 requires-python = ">=3.11"
 authors = [{ name = "Thomas Michon" }]
 # Textual is the visual-wizard toolkit the Phase 4 configurator UI uses; declared
@@ -38,16 +38,18 @@ dependencies = [
 
 [dependency-groups]
 first-party-core = [
-    "agent-copilot-driver-core", "agent-repository-policy",
+    "agent-copilot-driver-core", "agent-repository-policy", "agent-configuration-layers",
     "agent-process-telemetry", "agent-plugin-resolve", "agent-procutil",
     "agent-dropin-registry", "agent-plugin-activation", "agent-work-coalescing-singleton",
     "agent-zdd", "agent-remote-login-shell", "agent-machine-transport", "agent-ssh-manager",
     "agent-update-telemetry", "agent-update-driver", "agent-worktree-identity",
-    "agent-single-instance-lease",
+    "agent-single-instance-lease", "agent-killswitch",
 ]
 
 [tool.uv.sources]
+agent-killswitch = { path = "../libs/killswitch", editable = true }
 agent-copilot-driver-core = { path = "../libs/copilot-driver-core", editable = true }
+agent-configuration-layers = { path = "../libs/configuration-layers", editable = true }
 agent-repository-policy = { path = "../libs/repository-policy", editable = true }
 agent-single-instance-lease = { path = "../libs/single-instance-lease", editable = true }
 agent-ssh-manager = { path = "../libs/ssh-manager", editable = true }
@@ -117,6 +119,7 @@ agent-update-driver = { path = "../libs/update-driver", editable = true }
 
 [project.scripts]
 worktree-manager = "worktree_manager.__main__:console_entry"
+worktree-manager-install = "worktree_manager.application_footprints:main"
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "setuptools>=83.0.0", "pydantic>=2", "wheel>=0.45", "packaging>=24", "pyyaml>=6.0", "pyte==0.8.2"]
@@ -126,7 +129,12 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 # Ship the declarative plugin-knowledge catalog inside the package.
-worktree_manager = ["data/*.toml"]
+worktree_manager = ["data/*.toml", "data/*.json"]
+
+[tool.copilot-extensions.application]
+setup = []
+start = []
+callback_timeout_seconds = { start = 600 }
 
 [tool.ruff]
 target-version = "py310"

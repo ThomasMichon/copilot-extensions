@@ -19,7 +19,7 @@ from .participant import Witness
 def _plain(path: Path, *, directory: bool = False) -> None:
     info = path.lstat()
     expected = stat.S_ISDIR if directory else stat.S_ISREG
-    if path.resolve() != path or not expected(info.st_mode):
+    if not expected(info.st_mode) or path.resolve() != path:
         raise FoundationInputError("foundation producer requires an ordinary unlinked path")
 
 
@@ -46,6 +46,28 @@ def _uv(bootstrap: Path) -> Path:
     if not result.is_absolute() or not result.is_file() or not os.access(result, os.X_OK):
         raise FoundationInputError("canonical acquisition did not return an executable uv")
     return result
+
+
+def prerequisite_environment(bootstrap: Path, *, path: str) -> dict[str, str]:
+    """Read owned prerequisites without acquisition or mutation.
+
+    UV_CACHE_DIR may be absent for uv's lazy creation; an existing cache must
+    already be an ordinary, unlinked directory.
+    """
+    _plain(bootstrap, directory=True)
+    _plain(bootstrap / "python", directory=True)
+    cache = bootstrap / "cache"
+    try:
+        _plain(cache, directory=True)
+    except FileNotFoundError:
+        # uv may create this leaf lazily under the validated bootstrap.
+        pass
+    uv = _uv(bootstrap)
+    return {
+        "PATH": os.pathsep.join(filter(None, (str(uv.parent), path))),
+        "UV_PYTHON_INSTALL_DIR": str(bootstrap / "python"),
+        "UV_CACHE_DIR": str(cache),
+    }
 
 
 def _run(argv: list[str], log: Path, timeout: int) -> int:
@@ -126,6 +148,8 @@ def produce(
             spec = importlib.util.spec_from_file_location(
                 "_foundation_source_engine", source / "scripts" / "installer_engine.py",
             )
+            if spec is None or spec.loader is None:
+                raise FoundationInputError("foundation installer source is unavailable")
             engine = importlib.util.module_from_spec(spec)
             sys.modules[spec.name] = engine
             sys.path.insert(0, str(source / "scripts"))

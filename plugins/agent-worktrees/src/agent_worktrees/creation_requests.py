@@ -9,20 +9,23 @@ import os
 from pathlib import Path
 import sqlite3
 import stat
+from typing import Any
 
-from . import config as cfg, creation_allocation, creation_replay, dispatch_cohort, tracking
+from . import app_footprint, config as cfg, creation_allocation, creation_replay, dispatch_cohort, tracking
 
 SCHEMA_VERSION = 1
 RECEIVING_IDENTITY_INDEX = "creations_receiving_identity"
 
 
 class CreationRequestFailure(RuntimeError):
-    def __init__(self, status: str, message: str, worktree: dict | None = None):
+    def __init__(
+        self, status: str, message: str, worktree: dict[str, Any] | None = None,
+    ) -> None:
         self.status = status
         self.worktree = worktree
         super().__init__(message)
 
-    def payload(self) -> dict:
+    def payload(self) -> dict[str, Any]:
         return {
             "error": str(self),
             "creation": {
@@ -36,7 +39,7 @@ def _canonical_path(value: str) -> str:
     return os.path.normcase(os.path.realpath(value))
 
 
-def allocation_facts(config: cfg.Config, **options) -> dict:
+def allocation_facts(config: cfg.Config, **options: Any) -> dict[str, Any]:
     repo = config.default_repo
     kind = options["kind"]
     owner_ref = options["owner_ref"]
@@ -64,6 +67,8 @@ def allocation_facts(config: cfg.Config, **options) -> dict:
         "owner_ref": owner_ref,
         "name": options["name"] if kind == "system" else None,
         "bound_agent": (options["bound_agent"] or "").strip() or None,
+        **({"sparse_mode": options["sparse_mode"]} if options.get("sparse_mode") else {}),
+        **({"sparse_paths": list(options["sparse_paths"])} if options.get("sparse_paths") else {}),
         "no_pair": (
             options["no_pair"] if options.get("receiving_allocation") is not None
             else options["no_pair"] or bool(os.environ.get("AGENT_WORKTREES_NO_PAIR"))
@@ -84,18 +89,20 @@ def allocation_facts(config: cfg.Config, **options) -> dict:
     }
 
 
-def inspect(config: cfg.Config, key: str) -> dict | None:
+def inspect(config: cfg.Config, key: str) -> dict[str, Any] | None:
     """Read retained original-operation evidence without creating a missing journal."""
     path = cfg.tracking_dir(config.repo_name).parent / "workspace-creation.sqlite3"
     return inspect_journal(path, key)
 
 
-def inspect_journal(path: Path, key: str) -> dict | None:
+def inspect_journal(path: Path, key: str) -> dict[str, Any] | None:
     """Read the exact journal beside an already-resolved child ledger."""
     if not path.exists():
         return None
     digest = hashlib.sha256(key.encode()).hexdigest()
-    connection = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=5)
+    connection = sqlite3.connect(
+        app_footprint.sqlite_file_uri(path, "mode=ro", resolve=False), uri=True, timeout=5,
+    )
     try:
         row = connection.execute(
             "SELECT version, facts, status, worktree FROM creations WHERE key_digest=?", (digest,),
@@ -135,7 +142,9 @@ def _connection(path: Path) -> sqlite3.Connection:
     return connection
 
 
-def _owner_record(worktree: dict, records: Path, project: str) -> tracking.WorktreeRecord:
+def _owner_record(
+    worktree: dict[str, Any], records: Path, project: str,
+) -> tracking.WorktreeRecord:
     identity_fields = ("id", "repo", "branch", "path")
     if (
         any(not isinstance(worktree.get(field), str) or not worktree[field] for field in identity_fields)
@@ -178,10 +187,10 @@ def _owner_record(worktree: dict, records: Path, project: str) -> tracking.Workt
 
 
 def _replay(
-    row: tuple, facts: str, records: Path, project: str,
+    row: tuple[Any, Any, Any, Any], facts: str, records: Path, project: str,
     validate_record: Callable[[tracking.WorktreeRecord], None] | None = None,
-    validate_replay: Callable[[tracking.WorktreeRecord, dict], None] | None = None,
-) -> dict:
+    validate_replay: Callable[[tracking.WorktreeRecord, dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
     version, saved_facts, status, saved_worktree = row
     if version != SCHEMA_VERSION:
         raise CreationRequestFailure("unsupported", "Unsupported creation journal version")
@@ -252,12 +261,14 @@ def _replay(
 def create(
     config: cfg.Config,
     key: str,
-    facts: dict,
-    allocate: Callable[[Callable[[dict], None]], dict],
+    facts: dict[str, Any],
+    allocate: Callable[
+        [Callable[[dict[str, Any]], None]], dict[str, Any],
+    ],
     *,
     validate_record: Callable[[tracking.WorktreeRecord], None] | None = None,
-    validate_replay: Callable[[tracking.WorktreeRecord, dict], None] | None = None,
-) -> dict:
+    validate_replay: Callable[[tracking.WorktreeRecord, dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
     """Persist intent before effects; only the insert winner may allocate."""
     if not isinstance(key, str) or not key.strip() or len(key) > 1024:
         raise CreationRequestFailure("invalid", "Creation key must be non-empty and at most 1024 characters")
@@ -297,11 +308,13 @@ def create(
                 )
             else:
                 connection.execute(
-                    "INSERT INTO creations VALUES (?, ?, ?, 'pending', NULL)",
+                    "INSERT INTO creations "
+                    "(key_digest, version, facts, status, worktree) "
+                    "VALUES (?, ?, ?, 'pending', NULL)",
                     (digest, SCHEMA_VERSION, encoded_facts),
                 )
 
-        def reserve(worktree: dict) -> None:
+        def reserve(worktree: dict[str, Any]) -> None:
             with connection:
                 changed = connection.execute(
                     "UPDATE creations SET worktree=? WHERE key_digest=? AND status='pending' "

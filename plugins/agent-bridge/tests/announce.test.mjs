@@ -28,6 +28,26 @@ test("announces once per session across extension-host restarts", () => {
   }
 });
 
+test("defaults stateRoot to COPILOT_HOME when set to an absolute path", () => {
+  const copilotHome = root();
+  const prev = process.env.COPILOT_HOME;
+  try {
+    mkdirSync(join(copilotHome, "session-state", "sid-custom"), { recursive: true });
+    process.env.COPILOT_HOME = copilotHome;
+    const now = () => new Date("2026-12-09T00:00:00Z");
+    assert.equal(firstLoadThisSession("sid-custom", { now }), true);
+    assert.equal(firstLoadThisSession("sid-custom", { now }), false);
+    assert.equal(
+      readFileSync(join(copilotHome, "session-state", "sid-custom", ANNOUNCED_MARKER), "utf-8"),
+      "2026-12-09T00:00:00.000Z",
+    );
+  } finally {
+    if (prev === undefined) delete process.env.COPILOT_HOME;
+    else process.env.COPILOT_HOME = prev;
+    rmSync(copilotHome, { recursive: true, force: true });
+  }
+});
+
 test("announces when it cannot remember", () => {
   const stateRoot = root();
   try {

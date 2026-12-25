@@ -1,10 +1,10 @@
 """Guard test: every declared troubleshooting category has an ambient pointer.
 
 Parallel to
-``plugins/copilot-extensions-harness/tests/test_session_context_declarations.py``'s
-``test_dynamic_pointer_projections_have_exact_session_writers`` -- this scans
-each plugin's *static* instruction-projection templates (not skills, not a
-consumer repo's synced copies) and asserts every category a plugin's
+``plugins/copilot-extensions-maintainer/tests/test_session_context_declarations.py``'s
+``test_dynamic_pointer_rules_have_exact_session_writers`` -- this scans
+each plugin's always-on plugin rules (not skills) and asserts every category a
+plugin's
 ``troubleshooting-index.json`` claims is actually backed by a matching marker
 string somewhere in that ambient content. A category that is claimed but
 unindexed is a "dead end" in the ``ambient-guidance-navigability`` audit's own
@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -36,36 +37,20 @@ REPO = Path(__file__).resolve().parents[3]
 PLUGINS = REPO / "plugins"
 
 
-def _write_projected_plugin(
+def _write_rule_plugin(
     root: Path,
     name: str,
     *,
-    template_body: str,
-    categories: list[dict],
+    rule_body: str,
+    categories: list[dict[str, Any]],
 ) -> Path:
-    """Build a synthetic plugin with a static projection + a
+    """Build a synthetic plugin with an always-on rule + a
     troubleshooting-index.json, mirroring the real on-disk shape."""
     plugin = root / name
-    template = plugin / "instructions" / "fallback.instructions.md"
-    template.parent.mkdir(parents=True, exist_ok=True)
-    template.write_text(template_body, encoding="utf-8")
-    (plugin / "instruction-projections.json").write_text(
-        json.dumps(
-            {
-                "schema": "copilot-extensions.instruction-projections",
-                "version": 1,
-                "projections": [
-                    {
-                        "id": "fallback",
-                        "template": "instructions/fallback.instructions.md",
-                        "destination": f".github/instructions/{name}/fallback.instructions.md",
-                        "customizationKind": "instructions",
-                        "applyTo": "**",
-                        "legacyMarkers": [],
-                    }
-                ],
-            }
-        ),
+    rule = plugin / "rules" / "fallback.mdc"
+    rule.parent.mkdir(parents=True, exist_ok=True)
+    rule.write_text(
+        "---\ndescription: Fallback.\nalwaysApply: true\n---\n\n" + rule_body,
         encoding="utf-8",
     )
     (plugin / tix.DECLARATION_FILE).write_text(
@@ -82,10 +67,10 @@ def _write_projected_plugin(
 
 
 def test_uncovered_category_is_reported(tmp_path: Path) -> None:
-    plugin = _write_projected_plugin(
+    plugin = _write_rule_plugin(
         tmp_path,
         "synthetic-plugin",
-        template_body="# Fallback\n\nNothing relevant here.\n",
+        rule_body="# Fallback\n\nNothing relevant here.\n",
         categories=[
             {
                 "id": "widget-jam",
@@ -102,10 +87,10 @@ def test_uncovered_category_is_reported(tmp_path: Path) -> None:
 
 
 def test_covered_category_is_not_reported(tmp_path: Path) -> None:
-    plugin = _write_projected_plugin(
+    plugin = _write_rule_plugin(
         tmp_path,
         "synthetic-plugin",
-        template_body=(
+        rule_body=(
             "# Fallback\n\nIf a widget-jam occurs, run `widget-tool unjam`.\n"
         ),
         categories=[
@@ -127,13 +112,13 @@ def test_plugin_without_declaration_reports_nothing(tmp_path: Path) -> None:
     assert tix.uncovered_categories(plugin) == []
 
 
-def test_declared_category_with_no_static_projections_is_uncovered(
+def test_declared_category_with_no_rules_is_uncovered(
     tmp_path: Path,
 ) -> None:
     # A plugin can declare troubleshooting-index.json without shipping any
-    # instruction-projections.json at all -- that must fail closed (every
+    # always-on rule at all -- that must fail closed (every
     # category uncovered), not silently pass because there's nothing to scan.
-    plugin = tmp_path / "unprojected-plugin"
+    plugin = tmp_path / "ruleless-plugin"
     plugin.mkdir()
     (plugin / tix.DECLARATION_FILE).write_text(
         json.dumps(
@@ -159,6 +144,46 @@ def test_declared_category_with_no_static_projections_is_uncovered(
 
 
 @pytest.mark.parametrize(
+    ("rule", "expected"),
+    [
+        ("---\ndescription: d\nalwaysApply: true\n---\n\nwidget-jam\n", []),
+        ("---\ndescription: d\nalwaysApply: false\n---\n\nwidget-jam\n", ["widget-jam"]),
+        (
+            "---\ndescription: d\nalwaysApply: false\n---\n\nalwaysApply: true\nwidget-jam\n---\n",
+            ["widget-jam"],
+        ),
+        ("---\ndescription: widget-jam\nalwaysApply: true\n---\n\nBody.\n", ["widget-jam"]),
+    ],
+    ids=["always-on", "disabled", "enablement-in-body", "marker-in-description"],
+)
+def test_always_on_plugin_rule_counts_as_coverage(
+    tmp_path: Path, rule: str, expected: list[str]
+) -> None:
+    plugin = tmp_path / "rule-plugin"
+    (plugin / "rules").mkdir(parents=True)
+    (plugin / tix.DECLARATION_FILE).write_text(
+        json.dumps(
+            {
+                "schema": tix.DECLARATION_SCHEMA,
+                "version": tix.DECLARATION_VERSION,
+                "categories": [
+                    {
+                        "id": "widget-jam",
+                        "summary": "The widget jammed.",
+                        "pointer": "`widget-tool unjam`",
+                        "markers": ["widget-jam"],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (plugin / "rules" / "widget.mdc").write_text(rule, encoding="utf-8")
+
+    assert [c.id for c in tix.uncovered_categories(plugin)] == expected
+
+
+@pytest.mark.parametrize(
     "declaration",
     [
         {"schema": "wrong-schema", "version": 1, "categories": [{}]},
@@ -179,7 +204,7 @@ def test_declared_category_with_no_static_projections_is_uncovered(
         },
     ],
 )
-def test_malformed_declaration_fails_closed(tmp_path: Path, declaration: dict) -> None:
+def test_malformed_declaration_fails_closed(tmp_path: Path, declaration: dict[str, Any]) -> None:
     path = tmp_path / tix.DECLARATION_FILE
     path.write_text(json.dumps(declaration), encoding="utf-8")
 

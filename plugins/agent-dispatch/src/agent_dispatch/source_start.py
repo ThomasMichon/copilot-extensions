@@ -3,20 +3,33 @@
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 import importlib.util
+import inspect
 import json
 import math
 import os
-from pathlib import Path
+from pathlib import Path, PurePath
 import re
 import sys
 import time
-import uuid
+from typing import Any, Callable, Protocol, cast
 
 from . import __version__
 from .install_paths import install_dir
+from .source_scheduled_launchers import prepare_scheduled_launchers as prepare_scheduled_launchers
+
+DEFER_SUPERVISOR_ENV = "AGENT_DISPATCH_DEFER_SUPERVISOR"
+
+
+class MasterProfileBinding(Protocol):
+    path: Path
+    generation: str
+
+    def environment(self) -> dict[str, str]: ...
+
+    def preparation(self) -> dict[str, Any]: ...
 
 
 def _path_name(path: Path) -> Path:
@@ -29,7 +42,9 @@ def _path_name(path: Path) -> Path:
     return path
 
 
-def _require_selected_facts(facts, *, owner: str = "Source") -> Path:
+def _require_selected_facts(
+    facts: tuple[str, PurePath, PurePath], *, owner: str = "Source",
+) -> Path:
     from .self_update import read_current_version
 
     generation, slot_path, root_path = facts
@@ -88,7 +103,7 @@ def require_selected_generation() -> Path:
     return _require_selected_facts(facts, owner="Coordinator")
 
 
-def config_identity(cfg, *, base_dir: Path | None = None) -> str:
+def config_identity(cfg: Any, *, base_dir: Path | None = None) -> str:
     # Authentication is exercised by the probe, not serialized into health.
     database = Path(cfg.db_path).expanduser()
     if base_dir is not None and not database.is_absolute():
@@ -106,7 +121,7 @@ def config_identity(cfg, *, base_dir: Path | None = None) -> str:
     return hashlib.sha256(json.dumps(selected, sort_keys=True).encode()).hexdigest()
 
 
-def behavior_identity(cfg) -> str:
+def behavior_identity(cfg: Any) -> str:
     """Fingerprint the version-1 nonsecret coordinator behavior settings."""
     selected = {
         "sweep_interval": float(cfg.sweep_interval),
@@ -117,7 +132,7 @@ def behavior_identity(cfg) -> str:
     return hashlib.sha256(json.dumps(selected, sort_keys=True, allow_nan=False).encode()).hexdigest()
 
 
-def data_auth_matches(payload, required: bool) -> bool:
+def data_auth_matches(payload: dict[str, Any], required: bool) -> bool:
     return (
         payload.get("data_auth_required") is required
         and payload.get("data_token_match_v1") is required
@@ -125,8 +140,9 @@ def data_auth_matches(payload, required: bool) -> bool:
 
 
 def accept_readiness(
-    payload, *, handle, version: str, config_identity: str,
-    active=False, expected_behavior: str | None = None, expected_data_auth: bool | None = None,
+    payload: dict[str, Any], *, handle: Any, version: str, config_identity: str,
+    active: bool = False, expected_behavior: str | None = None,
+    expected_data_auth: bool | None = None,
 ) -> bool:
     from zdd.diagnostics import process_start_time
 
@@ -136,20 +152,23 @@ def accept_readiness(
     accept = getattr(handle, "accept_health", None)
     if accept is not None and not accept(payload):
         return False
-    birth = process_start_time(handle.pid)
+    pid = handle.pid
+    if type(pid) is not int or pid <= 0:
+        return False
+    birth = process_start_time(pid)
     return (
-        type(handle.pid) is int and handle.pid > 0 and bool(birth)
+        bool(birth)
         and payload.get("version") == version and payload.get("status") == "ok"
         and payload.get("runtime_config_identity") == config_identity
         and (expected_behavior is None or payload.get("runtime_behavior_identity_v1") == expected_behavior)
         and (expected_data_auth is None or data_auth_matches(payload, expected_data_auth))
-        and slot.get("pid") == handle.pid and slot.get("process_start_time") == birth
+        and slot.get("pid") == pid and slot.get("process_start_time") == birth
         and (not active or slot.get("role") == "active")
-        and process_start_time(handle.pid) == birth
+        and process_start_time(pid) == birth
     )
 
 
-def _route_owner_state(endpoint):
+def _route_owner_state(endpoint: Any) -> str:
     from agent_procutil._daemon_instance_identity import birth_identity
     from zdd.diagnostics import process_start_time
     from .companion import _process_exists
@@ -170,9 +189,18 @@ def _route_owner_state(endpoint):
 
 
 def run_coordinator(
-    cfg, routing_root, *, token, spawn_passive, pick_free_port, timeout=60.0,
-    verify_selected=None, start_if_missing=True, confirm_inactive=None, expected_table=None,
-):
+    cfg: Any,
+    routing_root: Path,
+    *,
+    token: str | None,
+    spawn_passive: Callable[[int], Any],
+    pick_free_port: Callable[[], int],
+    timeout: float = 60.0,
+    verify_selected: Callable[[], Path] | None = None,
+    start_if_missing: bool = True,
+    confirm_inactive: Callable[[dict[str, Any]], bool] | None = None,
+    expected_table: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     from types import SimpleNamespace
     from zdd import breadcrumb, routing
     from zdd.cutover import CutoverOrchestrator
@@ -201,19 +229,23 @@ def run_coordinator(
         _loopback(old.client_host, old.port)
     identity = config_identity(cfg, base_dir=install_dir())
     behavior = behavior_identity(cfg) if not start_if_missing else None
-    handles = {}
+    handles: dict[int, Any] = {}
 
-    if old is not None and old.version == __version__ and _route_owner_state(old) in {"dead", "reused"}:
+    if old is not None and (owner_state := _route_owner_state(old)) in {"dead", "reused"}:
         if not start_if_missing:
             raise RuntimeError("coordinator inactive state is unconfirmed")
-        if breadcrumb.read_breadcrumb(routing_root) is not None or table.get("previous") is not None:
-            raise RuntimeError("previous cutover remains unsettled; owner-led recovery is required")
+        if os.path.lexists(breadcrumb.breadcrumb_path(routing_root)) or table.get("previous") is not None:
+            raise RuntimeError(
+                f"previous cutover remains unsettled with a {owner_state} coordinator "
+                f"(pid {old.pid}, version {old.version}); owner-led recovery is required"
+            )
         stale = old
 
-        def refuse_stale(current):
+        def refuse_stale(current: dict[str, Any] | None) -> str | None:
             verify_selected()
             if (
                 current != raw or routing.read_table(routing_root, strict=True) != table
+                or os.path.lexists(breadcrumb.breadcrumb_path(routing_root))
                 or _route_owner_state(stale) not in {"dead", "reused"}
             ):
                 return "stale coordinator ownership changed or is unconfirmed"
@@ -242,21 +274,21 @@ def run_coordinator(
 
     probe_timeout = 2.0 if start_if_missing else min(timeout, 2.0)
 
-    def endpoint_url(host, port):
+    def endpoint_url(host: str, port: int) -> str:
         if not start_if_missing:
             from .coordinator_observation import _loopback
 
             host = _loopback(host, port)
         return f"http://{routing.format_authority(host, port)}"
 
-    def selected_client(url, request_timeout):
+    def selected_client(url: str, request_timeout: float) -> Any:
         if start_if_missing:
             return DispatchClient(url, token=token, timeout=request_timeout)
         from .coordinator_observation import _local_client
 
         return _local_client(url, token=token, timeout=request_timeout)
 
-    def make_client(url):
+    def make_client(url: str) -> Any:
         if not start_if_missing:
             from urllib.parse import urlsplit
 
@@ -270,23 +302,23 @@ def run_coordinator(
             url = endpoint_url(parsed.hostname, parsed.port)
         return selected_client(url, timeout)
 
-    def read_health(host, port):
+    def read_health(host: str, port: int) -> dict[str, Any]:
         url = endpoint_url(host, port)
         if not start_if_missing:
             from .coordinator_observation import _local_health
 
-            return _local_health(url, token=token, timeout=probe_timeout)
+            return cast(dict[str, Any], _local_health(url, token=token, timeout=probe_timeout))
         with selected_client(url, probe_timeout) as client:
-            return client.health()
+            return cast(dict[str, Any], client.health())
 
-    def old_is_live():
-        if old is None or not old.process_start_time:
+    def old_is_live() -> bool:
+        if old is None or type(old.pid) is not int or old.pid <= 0 or not old.process_start_time:
             return False
         if not start_if_missing:
             return _route_owner_state(old) == "matching"
         return process_start_time(old.pid) == old.process_start_time
 
-    def probe(host, port, *, active=False):
+    def probe(host: str, port: int, *, active: bool = False) -> bool:
         payload = read_health(host, port)
         handle = handles.get(port)
         if handle is None:
@@ -306,6 +338,8 @@ def run_coordinator(
         handle = SimpleNamespace(
             pid=old.pid, poll=lambda: None if old_is_live() else 0,
         )
+        if old.version is None:
+            raise RuntimeError("incumbent coordinator version is unconfirmed")
         if not accept_readiness(
             payload, handle=handle, version=old.version, config_identity=identity, active=True,
         ):
@@ -334,16 +368,23 @@ def run_coordinator(
     )
     if breadcrumb.read_breadcrumb(routing_root) is not None:
         raise RuntimeError("previous cutover remains unsettled; owner-led recovery is required")
+    previous_raw = (routing.read_table(routing_root, strict=True) or {}).get("previous") if old is None else None
+    if previous_raw is not None:
+        previous = routing.Endpoint.from_dict(previous_raw) if isinstance(previous_raw, dict) else None
+        if previous is None or _route_owner_state(previous) not in {"dead", "reused"}:
+            raise RuntimeError("retained previous coordinator is not confirmed stale; owner-led recovery is required")
 
-    def guard(current):
+    def guard(current: dict[str, Any] | None) -> str | None:
         verify_selected()
         if current != raw:
             return "Source startup predecessor changed"
+        if old is None and (routing.read_table(routing_root, strict=True) or {}).get("previous") != previous_raw:
+            return "Source startup previous generation changed"
         if old is not None and not old_is_live():
             return "Source startup predecessor native ownership is unconfirmed"
         return None
 
-    def spawn(port):
+    def spawn(port: int) -> Any:
         verify_selected()
         if not start_if_missing and (
             not old_is_live()
@@ -354,28 +395,31 @@ def run_coordinator(
         handles[port] = handle
         return handle
 
-    def activate(endpoint):
+    def activate(endpoint: Any) -> None:
         verify_selected()
         if not probe(endpoint.client_host, endpoint.port, active=True):
             raise RuntimeError("published coordinator has not admitted its selected native owner")
 
-    def retire_predecessor(endpoint):
+    def retire_predecessor(endpoint: Any) -> dict[str, Any]:
         deadline = time.monotonic() + timeout
 
-        def remaining():
+        def remaining() -> float:
             value = deadline - time.monotonic()
             if value <= 0:
                 raise TimeoutError("coordinator predecessor retirement timed out")
             return value
 
-        def successor(expected=None):
+        def successor(expected: dict[str, Any] | None = None) -> dict[str, Any]:
             verify_selected()
             table = routing.read_table(routing_root, strict=True) or {}
             active = table.get("active")
-            target = routing.Endpoint.from_dict(active) if isinstance(active, dict) else None
+            if not isinstance(active, dict):
+                raise RuntimeError("coordinator successor is unconfirmed")
+            active_record = cast(dict[str, Any], active)
+            target = routing.Endpoint.from_dict(active_record)
             handle = handles.get(target.port) if target is not None else None
             if (
-                target is None or (expected is not None and active != expected)
+                target is None or (expected is not None and active_record != expected)
                 or target.version != __version__ or handle is None or handle.pid != target.pid
                 or handle.poll() is not None or not target.process_start_time
                 or process_start_time(target.pid) != target.process_start_time
@@ -383,7 +427,7 @@ def run_coordinator(
             ):
                 raise RuntimeError("coordinator successor is unconfirmed")
             remaining()
-            return active
+            return active_record
 
         try:
             if endpoint != old:
@@ -427,24 +471,40 @@ def run_coordinator(
                 raise
             return {"exit_confirmed": False, "reason": type(error).__name__}
 
+    orchestrator_options: dict[str, Any] = {}
+    if manual_retirement:
+        orchestrator_options["retire_failed_predecessor"] = retire_predecessor
+    if not start_if_missing:
+        orchestrator_options["routing_lock_timeout"] = min(5.0, timeout)
+    from .publication_lease import LeaseCoordinatedRouting
+
     orchestrator = CutoverOrchestrator(
         routing_root, bind="::" if cfg.host == "[::]" else cfg.host,
         version=__version__, spawn_passive=spawn, health_check=probe,
         make_client=make_client,
         pick_free_port=pick_free_port, refuse_old=guard, expected_old=old,
+        preserve_raw_active=old is None,
+        routing_mod=LeaseCoordinatedRouting(routing, verify_selected),
         self_retirement=True, activate_successor=activate,
         serving_health_check=lambda host, port: probe(host, port, active=True),
         service="agent-dispatch",
-        **({
-            "retire_failed_predecessor": retire_predecessor,
-            "require_predecessor_retirement": True,
-        } if manual_retirement else {}),
-        **({"routing_lock_timeout": min(5.0, timeout)} if not start_if_missing else {}),
+        require_predecessor_retirement=manual_retirement,
+        **orchestrator_options,
     )
-    return orchestrator.run(
+    outcome = orchestrator.run(
         health_timeout=timeout, drain_timeout=timeout,
         lock_timeout=5.0 if start_if_missing else min(5.0, timeout),
     ).to_dict()
+    if outcome.get("ok") is not True and outcome.get("rolled_back") is True:
+        from .publication_lease import confirm_rolled_back_exit_and_settle_breadcrumb
+
+        outcome["successor_exit_confirmed"] = confirm_rolled_back_exit_and_settle_breadcrumb(
+            routing_root,
+            handles=handles,
+            expected_active=raw,
+            lock_timeout=5.0 if start_if_missing else min(5.0, timeout),
+        )
+    return outcome
 
 
 @dataclass(frozen=True)
@@ -457,25 +517,29 @@ class SupervisorStartupPlan:
     argv: tuple[str, ...] = ()
     profile: Path | None = None
     profile_generation: str | None = None
+    profile_values: dict[str, str] | None = None
 
 
 @dataclass(frozen=True)
 class ClassicStartupPlan:
     root: Path
     profiles: tuple[tuple[Path, list[str], str], ...]
+    profile_environments: dict[Path, dict[str, str]] = field(default_factory=dict)
 
 
 _UNPLANNED = object()
 
 
-def supervisor_plan(root: Path, *, profiles_only=False) -> SupervisorStartupPlan | ClassicStartupPlan | None:
+def supervisor_plan(
+    root: Path, *, profiles_only: bool = False,
+    activation_report: Any = None,
+) -> SupervisorStartupPlan | ClassicStartupPlan | None:
     """Capture supervisor intent without starting a service or publishing a route."""
     from .supervise_registration_cli import build_profile_parser
     from . import remote_dispatch
-    from .pool_source_snapshot import read_supervisor_declarations
+    from .pool_source_snapshot import DeclarationRead, read_supervisor_declarations
     from .registrar_discovery import RegistrarSources, _parse_env_file
-    from .supervise_cli import _registration_scope
-    from .supervisor_registration import supervisor_lease_scope
+    from .supervisor_registration import registration_scope, supervisor_lease_scope
 
     primary = root / "supervisor.env"
     try:
@@ -486,8 +550,14 @@ def supervisor_plan(root: Path, *, profiles_only=False) -> SupervisorStartupPlan
     else:
         primary_content = primary.read_bytes()
         environment = _parse_env_file(primary, strict=True, content=primary_content)
-    def modern_declarations():
-        result = read_supervisor_declarations(RegistrarSources())
+    def modern_declarations() -> DeclarationRead:
+        sources = (
+            RegistrarSources(activation_source=lambda: activation_report)
+            if activation_report is not None
+            else RegistrarSources()
+        )
+        kwargs = {"include_revision": False} if "include_revision" in inspect.signature(read_supervisor_declarations).parameters else {}
+        result = read_supervisor_declarations(sources, **kwargs)
         if not result.complete:
             raise RuntimeError("supervisor declaration source is unconfirmed")
         return result
@@ -501,9 +571,9 @@ def supervisor_plan(root: Path, *, profiles_only=False) -> SupervisorStartupPlan
     else:
         for path in sorted(profiles.iterdir()):
             if path.suffix == ".env":
-                profile = _parse_env_file(path, strict=True)
-                if (profile.get("AGENT_DISPATCH_SUPERVISE_LABELS", "").strip()
-                        or profile.get("AGENT_DISPATCH_SUPERVISE_MODE", "").strip().lower() == "serve"):
+                profile_values = _parse_env_file(path, strict=True)
+                if (profile_values.get("AGENT_DISPATCH_SUPERVISE_LABELS", "").strip()
+                        or profile_values.get("AGENT_DISPATCH_SUPERVISE_MODE", "").strip().lower() == "serve"):
                     legacy = True
     if mode not in ("", "legacy", "serve"):
         raise RuntimeError("supervisor mode is unsupported")
@@ -511,16 +581,17 @@ def supervisor_plan(root: Path, *, profiles_only=False) -> SupervisorStartupPlan
         from .supervisor_lane_status import profile_arguments
 
         modern_declarations()
-        paths = [] if profiles_only else [primary]
+        paths: list[Path] = [] if profiles_only else [primary]
         if profiles.is_dir():
             paths += sorted(path for path in profiles.iterdir() if path.suffix == ".env")
         selected = []
+        selected_envs: dict[Path, dict[str, str]] = {}
         for path in paths:
             try:
                 content = path.read_bytes()
             except FileNotFoundError:
                 continue
-            values = _parse_env_file(path, strict=True)
+            values = _parse_env_file(path, strict=True, content=content)
             explicit_master = values.get("AGENT_DISPATCH_SUPERVISE_MODE", "").strip().lower() == "serve"
             if not explicit_master and not any(re.split(
                 r"[\s,]+", values.get("AGENT_DISPATCH_SUPERVISE_LABELS", "").strip(),
@@ -541,7 +612,8 @@ def supervisor_plan(root: Path, *, profiles_only=False) -> SupervisorStartupPlan
             if path.read_bytes() != content:
                 raise RuntimeError("classic supervisor profile changed during preflight")
             selected.append((path, arguments, hashlib.sha256(content).hexdigest()))
-        return ClassicStartupPlan(root, tuple(selected))
+            selected_envs[path] = values
+        return ClassicStartupPlan(root, tuple(selected), selected_envs)
     if mode == "legacy":
         modern_declarations()
         return None
@@ -560,29 +632,58 @@ def supervisor_plan(root: Path, *, profiles_only=False) -> SupervisorStartupPlan
         raise ValueError("Source supervisor interval must be finite and positive")
     if args.once or args.no_single_instance or args.source_candidate is not None:
         raise ValueError("Source supervisor startup requires its resident admitted role")
-    declarations = read_legacy_declarations(enabled=args.legacy_env) if args.no_declared else modern_declarations()
-    if not declarations.complete:
-        raise RuntimeError("supervisor declaration source is unconfirmed")
-    if not declarations.declarations and mode != "serve":
-        return None
-    machine, env = _registration_scope(args)
+    from .install_paths import capture_supervisor_environment, temporary_environment
+
+    plan_env = capture_supervisor_environment(root, profile_values=environment) if primary_content is not None else None
+    with temporary_environment(plan_env):
+        legacy_reader = cast(Callable[..., DeclarationRead], read_legacy_declarations)
+        declarations = legacy_reader(enabled=args.legacy_env) if args.no_declared else modern_declarations()
+        if not declarations.complete:
+            raise RuntimeError("supervisor declaration source is unconfirmed")
+        if not declarations.declarations and mode != "serve":
+            return None
+        machine, env = registration_scope(args)
     if remote_dispatch.is_peer_machine(machine):
         raise RuntimeError("Source startup cannot take a foreign supervisor scope")
     scope = supervisor_lease_scope(machine, env)
     if primary_content is not None and primary.read_bytes() != primary_content:
         raise RuntimeError("Source supervisor primary profile changed during preflight")
-    profile = primary if mode == "serve" else None
-    generation = hashlib.sha256(primary_content).hexdigest() if profile is not None else None
-    return SupervisorStartupPlan(root, args, machine, env, scope, tuple(argv), profile, generation)
+    profile_path = primary if mode == "serve" else None
+    profile_generation = None
+    if profile_path is not None:
+        if primary_content is None:
+            raise RuntimeError("Source supervisor primary profile disappeared during preflight")
+        profile_generation = hashlib.sha256(primary_content).hexdigest()
+    return SupervisorStartupPlan(
+        root, args, machine, env, scope, tuple(argv), profile_path, profile_generation,
+        dict(environment) if primary_content is not None else None,
+    )
 
 
-def ensure_supervisor(root: Path, *, plan=_UNPLANNED) -> dict:
+_SUPERVISOR_READINESS_TIMEOUT_S = 60.0
+_SUPERVISOR_OWNER_SETTLE_GRACE_S = 60.0
+_SUPERVISOR_WITHDRAWING_HANDOFF_TIMEOUT_S = 150.0
+_SUPERVISOR_CANDIDATE_REDISCOVERY_S = 5.0
+
+
+def ensure_supervisor(
+    root: Path, *, plan: object = _UNPLANNED, pending_on_timeout: bool = False,
+    base_environment: dict[str, str] | None = None,
+    service_environment: dict[str, str] | None = None,
+    coordinator_identity: str | None = None,
+) -> dict[str, Any]:
     """Reconcile only captured, local supervisor intent through the existing owner."""
     from .companion import process_start_token
     from .config import run_dir
+    from .install_paths import capture_supervisor_environment, temporary_environment
     from .single_instance import is_locked, lock_path_for, read_holder_pid
-    from .supervisor_status_io import completed_cycle_ready, read_status, runtime_status_path
-    from .supervisor_source import effective_settings, read_prepared, spawn_candidate
+    from .supervisor_status_io import (
+        OwnerSettleTracker, completed_cycle_ready, first_cycle_pending,
+        read_status, runtime_status_path,
+    )
+    from .supervisor_source import (
+        effective_settings, read_prepared, spawn_candidate, unconfirmed_readiness_detail,
+    )
     from .client_authority import supervisor_authority_target, target_cli_args
 
     if plan is _UNPLANNED:
@@ -595,13 +696,44 @@ def ensure_supervisor(root: Path, *, plan=_UNPLANNED) -> dict:
 
         if not plan.root.samefile(root):
             raise ValueError("classic startup plan belongs to another installation")
+        supports_pending_on_timeout = (
+            pending_on_timeout and "pending_on_timeout" in inspect.signature(ensure).parameters
+        )
         count = 0
-        for profile, arguments, generation in plan.profiles:
+        pending = False
+        env_base = dict(os.environ if base_environment is None else base_environment)
+        for profile, arguments, profile_generation in plan.profiles:
             name = None if profile == root / "supervisor.env" else profile.stem
             if windows_policy(root, supervisor_profile=name)["start_supervisor"]:
-                ensure(root, profile, arguments, generation=generation)
+                profile_env = (
+                    capture_supervisor_environment(
+                        root, profile_values=plan.profile_environments.get(profile),
+                        profile_name=profile.name, base=env_base, service_env=service_environment,
+                        coordinator_identity=coordinator_identity,
+                    )
+                    if base_environment is not None or profile in plan.profile_environments else None
+                )
+                with temporary_environment(profile_env):
+                    kwargs: dict[str, Any] = {"generation": profile_generation}
+                    if supports_pending_on_timeout:
+                        kwargs["pending_on_timeout"] = True
+                    readiness = ensure(root, profile, arguments, **kwargs)
+                if readiness.get("status") == "first-cycle-pending":
+                    if not pending_on_timeout:
+                        raise RuntimeError(
+                            "ordinary supervisor readiness cannot accept a pending first cycle"
+                        )
+                    pending = True
                 count += 1
-        return {"status": "ready" if count else "disabled", "profiles": count}
+        if pending:
+            print(
+                "WARNING: The supervisor is running, but its first cycle is not complete yet.",
+                file=sys.stderr,
+            )
+        return {
+            "status": "first-cycle-pending" if pending else "ready" if count else "disabled",
+            "profiles": count,
+        }
     if not isinstance(plan, SupervisorStartupPlan) or not plan.root.samefile(root):
         raise ValueError("supervisor startup plan belongs to another installation")
     from .installation_policy import windows_policy
@@ -621,25 +753,74 @@ def ensure_supervisor(root: Path, *, plan=_UNPLANNED) -> dict:
     authority = supervisor_authority_target(args)
     from .supervisor_profile import MasterProfile
 
+    master_profile = cast(Callable[..., MasterProfileBinding], MasterProfile)
     binding = (
-        MasterProfile(plan.profile, plan.profile_generation, argv, source_primary=True)
+        master_profile(
+            plan.profile, plan.profile_generation, argv,
+            source_primary=True, profile_values=plan.profile_values,
+        )
         if plan.profile is not None else None
     )
-    expected_settings = effective_settings(args)
-    criteria = (
-        {"expected": {"settings": expected_settings, "profile_binding": binding.preparation()}}
-        if binding is not None else {}
+    effective_settings_for = cast(Callable[[argparse.Namespace], dict[str, Any]], effective_settings)
+    expected_settings = effective_settings_for(args)
+    expected_binding = binding.preparation() if binding is not None else None
+    expected_criteria: dict[str, Any] | None = (
+        {"settings": expected_settings, "profile_binding": expected_binding} if binding is not None else None
     )
-    child = None
-    prepared = read_prepared(root, __version__, scope, authority=authority, **criteria)
+    def _read_prepared(pid: int | None = None) -> dict[str, Any] | None:
+        if pid is None:
+            return read_prepared(root, __version__, scope, authority=authority, expected=expected_criteria)
+        return read_prepared(root, __version__, scope, authority=authority, pid=pid, expected=expected_criteria)
+
+    child, spawned = None, False
+    prepared = _read_prepared()
     if prepared is not None and prepared.get("settings") != expected_settings:
         raise RuntimeError("selected supervisor effective settings do not match startup plan")
-    if prepared is None and not is_locked(lock):
-        child = spawn_candidate(
+    spawn_candidate_for = cast(Callable[..., Any], spawn_candidate)
+    started = time.monotonic()
+    next_discovery_check = started + _SUPERVISOR_CANDIDATE_REDISCOVERY_S if prepared is not None else started
+
+    def _spawn_now() -> Any:
+        return spawn_candidate_for(
             sys.executable, argv, root=root, version=__version__,
             **({"profile_binding": binding.environment()} if binding is not None else {}),
         )
-    deadline = time.monotonic() + 60.0
+
+    def _maybe_spawn_candidate(observed_status: dict[str, Any] | None) -> None:
+        nonlocal child, spawned, next_discovery_check
+        if spawned:
+            return
+        warranted = not is_locked(lock) or (
+            isinstance(observed_status, dict)
+            and isinstance(observed_status.get("runtime_version"), str)
+            and observed_status.get("runtime_version") != __version__
+        )
+        if not warranted:
+            return
+        next_discovery_check = time.monotonic() + _SUPERVISOR_CANDIDATE_REDISCOVERY_S
+        existing = _read_prepared()
+        if existing is not None:
+            if existing.get("settings") != expected_settings:
+                raise RuntimeError("selected supervisor effective settings do not match startup plan")
+            return
+        child, spawned = _spawn_now(), True
+
+    if prepared is None:
+        if not is_locked(lock):
+            child, spawned = _spawn_now(), True
+        else:
+            initial_status, initial_error = read_status(runtime_status_path(scope))
+            if initial_error is None:
+                _maybe_spawn_candidate(initial_status)
+    deadline = started + _SUPERVISOR_READINESS_TIMEOUT_S
+    settle_tracker = OwnerSettleTracker(pre_status_probe_interval_s=_SUPERVISOR_CANDIDATE_REDISCOVERY_S)
+
+    def _current_prepared_pid() -> int | None:
+        candidate = _read_prepared()
+        candidate_gen = candidate.get("generation") if isinstance(candidate, dict) else None
+        candidate_pid = candidate_gen.get("pid") if isinstance(candidate_gen, dict) else None
+        return candidate_pid if type(candidate_pid) is int else None
+
     while True:
         require_selected_source()
         if binding is not None and hashlib.sha256(binding.path.read_bytes()).hexdigest() != binding.generation:
@@ -647,118 +828,135 @@ def ensure_supervisor(root: Path, *, plan=_UNPLANNED) -> dict:
         if child is not None and child.poll() is not None and not is_locked(lock):
             raise RuntimeError("selected supervisor exited before application readiness")
         status, error = read_status(runtime_status_path(scope))
-        generation = status.get("generation") if isinstance(status, dict) else None
+        if error is not None and error != "status-read-unavailable":
+            raise RuntimeError(f"supervisor readiness observation is unavailable: {error}")
+        holder_pid = read_holder_pid(lock) if is_locked(lock) else None
+        current_owner, observed_at = settle_tracker.observe(
+            now=time.monotonic(),
+            holder_pid=holder_pid,
+            status=None if error is not None else status,
+            runtime_version=__version__,
+            expected_binding=expected_binding,
+            expected_settings=expected_settings,
+            get_start_token=process_start_token,
+            read_prepared_for_pid=_read_prepared,
+        )
+        deadline = settle_tracker.apply_grace(
+            deadline=deadline, started=started, observed_at=observed_at,
+            holder_pid=holder_pid, status=None if error is not None else status,
+            get_start_token=process_start_token,
+            settle_grace_s=min(_SUPERVISOR_OWNER_SETTLE_GRACE_S, _SUPERVISOR_READINESS_TIMEOUT_S),
+            withdrawing_timeout_s=_SUPERVISOR_WITHDRAWING_HANDOFF_TIMEOUT_S,
+        )
         if error is not None:
-            if error == "status-read-unavailable" and time.monotonic() < deadline:
+            if time.monotonic() < deadline:
                 time.sleep(0.1)
                 continue
             raise RuntimeError(f"supervisor readiness observation is unavailable: {error}")
-        if isinstance(generation, dict):
-            pid = generation.get("pid")
-            birth = process_start_token(pid) if type(pid) is int and pid > 0 else None
-            if (
-                birth and generation.get("start_token") == birth
-                and status.get("runtime_version") == __version__
-                and is_locked(lock) and read_holder_pid(lock) == pid
-                and completed_cycle_ready(status)
-            ):
-                prepared = read_prepared(root, __version__, scope, authority=authority, pid=pid, **criteria)
+        if not spawned and time.monotonic() >= next_discovery_check:
+            _maybe_spawn_candidate(status)
+        if status is None:
+            if time.monotonic() >= deadline:
+                detail = unconfirmed_readiness_detail(
+                    elapsed=time.monotonic() - started, lock=lock, status=None,
+                    child=child, read_prepared_pid=_current_prepared_pid,
+                )
+                raise RuntimeError(
+                    f"selected supervisor native application readiness remains unconfirmed ({detail})"
+                )
+            time.sleep(0.1)
+            continue
+        if current_owner:
+            assert isinstance(holder_pid, int)
+            pid = holder_pid
+            ready = completed_cycle_ready(status)
+            pending = pending_on_timeout and first_cycle_pending(status)
+            if ready or (time.monotonic() >= deadline and pending):
+                prepared = _read_prepared(pid)
                 if prepared is not None and prepared["generation"]["pid"] == pid:
                     if prepared.get("settings") != expected_settings:
                         raise RuntimeError("selected supervisor effective settings do not match startup plan")
-                    return {"status": "ready", "pid": pid}
+                    if ready:
+                        return {"status": "ready", "pid": pid}
+                    print("WARNING: The supervisor is running, but its first cycle is not complete yet.", file=sys.stderr)
+                    return {"status": "first-cycle-pending", "pid": pid}
+            if time.monotonic() >= deadline and status.get("first_cycle_failed") is True and "completed_cycle" not in status:
+                raise RuntimeError("Source supervisor's first cycle failed before readiness was confirmed")
         if time.monotonic() >= deadline:
-            raise RuntimeError("selected supervisor native application readiness remains unconfirmed")
+            detail = unconfirmed_readiness_detail(
+                elapsed=time.monotonic() - started, lock=lock, status=status,
+                child=child, read_prepared_pid=_current_prepared_pid,
+            )
+            raise RuntimeError(
+                f"selected supervisor native application readiness remains unconfirmed ({detail})"
+            )
         time.sleep(0.1)
 
 
-def prepare_scheduled_launchers(root: Path, *, create=True) -> None:
-    """Explicit Source scheduling activates the existing application owner."""
-    if not _path_name(require_selected_source()).samefile(root):
-        raise RuntimeError("scheduled activation belongs to another installation")
-    body = """# agent-dispatch Source scheduled activation v1
-$ErrorActionPreference = 'Stop'
-$root = $PSScriptRoot
-$version = [IO.File]::ReadAllText((Join-Path $root 'current-version')).Trim()
-if ($version -notmatch '^[A-Za-z0-9_+.-]+$' -or $version -in @('.', '..')) {
-    throw 'Selected Dispatch runtime is unavailable'
-}
-$slot = Join-Path (Join-Path $root 'versions') $version
-$python = Join-Path $slot '.venv\\Scripts\\python.exe'
-if (-not [IO.File]::Exists($python)) { $python = Join-Path $slot 'Scripts\\python.exe' }
-if (-not [IO.File]::Exists($python)) { throw 'Selected Dispatch runtime is unavailable' }
-$env:AGENT_DISPATCH_INSTALL_DIR = $root
-& $python -I -B -c "import sys; from pathlib import Path; from agent_dispatch.action_controls import action_decision; from agent_dispatch.installation_policy import windows_policy; d=action_decision('automatic-runtime-reconcile', automatic=True); p=windows_policy(Path(sys.argv[1]), observe_supervisor=False); raise SystemExit(3 if d.inhibited or d.error or not p['@INTENT@'] else 0)" $root
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-& $python -I -B -m agent_dispatch @COMMAND@
-exit $LASTEXITCODE
-"""
-    for name in ("serve-service.ps1", "supervise-service.ps1"):
-        path = root / name
-        command = "_ensure-coordinator" if name == "serve-service.ps1" else "__source-start"
-        intent = "start_coordinator" if name == "serve-service.ps1" else "start_supervisor"
-        rendered = body.replace("@COMMAND@", command).replace("@INTENT@", intent)
-        try:
-            info = path.lstat()
-        except FileNotFoundError:
-            if create:
-                with path.open("x", encoding="utf-8", newline="\n") as stream:
-                    stream.write(rendered)
-        else:
-            if not path.is_file() or path.is_symlink() or getattr(info, "st_file_attributes", 0) & 0x400:
-                if create:
-                    raise RuntimeError("scheduled activation launcher is not an ordinary file")
-                continue
-            existing = path.read_text(encoding="utf-8-sig")
-            first = existing.splitlines()[0] if existing else ""
-            owned = (
-                first == "# agent-dispatch Source scheduled activation v1"
-                or first == "# agent-dispatch-supervisor-launch-v1"
-                or first.startswith("# agent-dispatch coordinator launcher (generated by install.ps1)")
-            )
-            if owned and existing != rendered:
-                pending = path.with_name(path.name + "." + uuid.uuid4().hex + ".pending")
-                created = False
-                try:
-                    with pending.open("x", encoding="utf-8", newline="\n") as stream:
-                        created = True
-                        stream.write(rendered)
-                    os.replace(pending, path)
-                finally:
-                    if created:
-                        pending.unlink(missing_ok=True)
-
-
 def command(args: argparse.Namespace) -> int:
-    from .install_paths import capture_service_environment
+    from .config import load_config, routing_dir
+    from .install_paths import (
+        capture_service_environment, capture_supervisor_environment,
+        coordinator_config_identity, resolve_plan_supervisor_environment, temporary_environment,
+    )
     from .installation_policy import windows_policy
+    from .windows_coordinator_owner import CoordinatorTokenContextError, require_routed_owner
 
+    # A footprint switch defers supervisors until it commits: they start autonomous
+    # sessions that undoing a failed switch could not stop. Nothing resident inherits it.
+    deferred = os.environ.pop(DEFER_SUPERVISOR_ENV, None) == "1"
     root = _path_name(require_selected_source())
     policy = windows_policy(root, observe_supervisor=False, include_primary=True)
+    if policy["start_coordinator"]:
+        with temporary_environment(capture_service_environment(root)):
+            try:
+                require_routed_owner(routing_dir())
+            except CoordinatorTokenContextError as error:
+                print(f"agent-dispatch: {error}", file=sys.stderr)
+                if getattr(args, "json", False):
+                    print(json.dumps({"ok": False, "error": str(error)}))
+                return 3
     prepare_scheduled_launchers(root, create=policy["windows_scheduled_task"] == "enabled")
     if policy["windows_scheduled_task"] in {"enabled", "absent"}:
         policy = windows_policy(root, reconcile=True, observe_supervisor=False, include_primary=True)
-    captured = capture_service_environment(root)
+    supervise = policy["start_supervisor"] and not deferred
     previous = dict(os.environ)
-    try:
-        os.environ.update(captured)
-        plan = None
-        if policy["start_supervisor"]:
-            primary_enabled = policy["primary_start_supervisor"]
-            plan = supervisor_plan(root) if primary_enabled else supervisor_plan(root, profiles_only=True)
-        result = 0
-        if policy["start_coordinator"]:
-            from .coordinator_cli import _cmd_cutover
-
+    captured = capture_service_environment(root)
+    coord_id = coordinator_config_identity(
+        root, load_config_fn=load_config, config_identity_fn=config_identity, captured=captured,
+    )
+    base_supervisor_env = capture_supervisor_environment(root, base=previous, service_env=captured, coordinator_identity=coord_id)
+    plan: SupervisorStartupPlan | ClassicStartupPlan | None = None
+    supervisor_env = base_supervisor_env
+    if supervise:
+        with temporary_environment(base_supervisor_env):
+            shared_activation = None
+            try:
+                from ._registrar_plugin_cache import reconcile_stale_dropins_with_activation
+                _reconciled, shared_activation = reconcile_stale_dropins_with_activation()
+            except OSError:
+                pass
+            plan_kwargs: dict[str, Any] = {"activation_report": shared_activation} if shared_activation is not None else {}
+            plan = supervisor_plan(root, **plan_kwargs) if policy["primary_start_supervisor"] else supervisor_plan(root, profiles_only=True, **plan_kwargs)
+            supervisor_env = resolve_plan_supervisor_environment(
+                root, plan, base=previous, service_env=captured, coordinator_identity=coord_id, default_env=base_supervisor_env,
+            )
+    result = 0
+    if policy["start_coordinator"]:
+        from .coordinator_cli import _cmd_cutover
+        with temporary_environment(captured):
             result = _cmd_cutover(
                 argparse.Namespace(json=True, health_timeout=60.0, drain_timeout=60.0, force=False, recover=False),
                 source_replacement=True, source_environment=captured,
             )
-        if result != 0:
-            return result
-        if policy["start_supervisor"]:
-            ensure_supervisor(root, plan=plan)
-        return 0
-    finally:
-        os.environ.clear()
-        os.environ.update(previous)
+    if result != 0:
+        return result
+    if supervise:
+        with temporary_environment(supervisor_env):
+            ensure_kwargs: dict[str, Any] = {"plan": plan, "pending_on_timeout": True}
+            if isinstance(plan, ClassicStartupPlan):
+                ensure_kwargs.update(
+                    base_environment=previous, service_environment=captured, coordinator_identity=coord_id,
+                )
+            ensure_supervisor(root, **ensure_kwargs)
+    return 0

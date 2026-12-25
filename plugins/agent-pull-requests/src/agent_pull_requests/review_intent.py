@@ -6,6 +6,7 @@ import copy
 import json
 import math
 import re
+from typing import Any, cast
 
 from .review_workspace import _digest, _scope
 
@@ -13,25 +14,109 @@ SCHEMA = "agent-pull-requests.review-intent"
 MAX_ACTIONS = 16
 MAX_OPERATIONS = 1024
 MAX_INTENT_BYTES = 256 * 1024
+LEGACY_VERDICTS: tuple[str, ...] = ("APPROVED", "CHANGES_REQUESTED")
+EXPANDED_VERDICTS: tuple[str, ...] = (
+    "APPROVED_WITH_SUGGESTIONS",
+    "NO_VOTE",
+    "WAITING_FOR_AUTHOR",
+    "REJECTED",
+)
+SUPPORTED_VERDICTS: tuple[str, ...] = (*LEGACY_VERDICTS, *EXPANDED_VERDICTS)
+Document = dict[str, Any]
 
 
-def encoded(value) -> bytes:
+def uses_expanded_verdicts(selected: Document) -> bool:
+    return any(
+        action.get("kind") == "verdict" and action.get("verdict") in EXPANDED_VERDICTS
+        for action in selected.get("actions", [])
+    )
+
+
+def validate_expanded_verdict_extension(document: Document) -> tuple[str, ...]:
+    if "review_verdict_version" not in document:
+        return ()
+    if type(document["review_verdict_version"]) is not int or document["review_verdict_version"] != 1:
+        from .watch_replay_store import ReplayStoreInvalid
+        raise ReplayStoreInvalid("unsupported expanded review verdict storage contract")
+    return ("review_verdict_version",)
+
+
+def require_verdict_adoption(document: Document, selected: Document) -> None:
+    if uses_expanded_verdicts(selected) and document.get("review_verdict_version") != 1:
+        from .watch_replay_store import ReplayStoreInvalid
+        raise ReplayStoreInvalid("expanded review verdicts require explicit storage adoption")
+
+
+def adopt_expanded_verdicts(
+    store: Any, *, lifecycle_checkpoint: Any, expires_at: int,
+    checkpoint: Any = None,
+) -> Document:
+    """Explicit orthogonal extension; the existing owner excludes old strict readers."""
+    if not callable(lifecycle_checkpoint):
+        raise ValueError("actual reader lifecycle checkpoint required")
+
+    def combined_checkpoint() -> None:
+        if checkpoint is not None:
+            checkpoint()
+        lifecycle_checkpoint()
+
+    def adopt(document: Document) -> Document:
+        lifecycle_checkpoint()
+        status = "already_adopted" if "review_verdict_version" in document else "adopted"
+        document["review_verdict_version"] = 1
+        store._validate_owner(document)
+        lifecycle_checkpoint()
+        return {"status": status, "verdicts": list(SUPPORTED_VERDICTS)}
+
+    result: Document = store._review_transaction(
+        adopt, expires_at=expires_at, checkpoint=combined_checkpoint,
+    )
+    return result
+
+
+def expanded_verdicts_state(
+    store: Any, operation_id: str, scope: Document, *, expires_at: int,
+    checkpoint: Any = None,
+) -> tuple[bool, bool]:
+    """Read-only check: (adopted, operation_already_admitted)."""
+    canonical = _scope(scope)
+
+    def check(document: Document) -> tuple[bool, bool]:
+        adopted = document.get("review_verdict_version") == 1
+        exists = any(
+            row["intent"]["operation_id"] == operation_id
+            and row["intent"]["scope"] == canonical
+            and (
+                not isinstance(row.get("selection"), dict)
+                or row["selection"].get("stage") != "prepared"
+            )
+            for row in document["reviews"]
+        )
+        return adopted, exists
+
+    result: tuple[bool, bool] = store._review_transaction(
+        check, expires_at=expires_at, checkpoint=checkpoint, persist=False,
+    )
+    return result
+
+
+def encoded(value: object) -> bytes:
     return json.dumps(value, allow_nan=False).encode("utf-8")
 
 
-def text(value, limit=256):
+def text(value: object, limit: int = 256) -> str:
     if not isinstance(value, str) or not value or len(value) > limit or any(ord(c) < 32 for c in value):
         raise ValueError("invalid review identity")
     return value
 
 
-def identifier(value):
+def identifier(value: object) -> str:
     if not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{64}", value) is None:
         raise ValueError("review requires a full content identity")
     return value
 
 
-def revision(value):
+def revision(value: object) -> Document:
     if not isinstance(value, dict) or set(value) != {"head_sha", "common_sha", "iteration"}:
         raise ValueError("invalid review revision")
     for name in ("head_sha", "common_sha"):
@@ -42,7 +127,10 @@ def revision(value):
     return copy.deepcopy(value)
 
 
-def intent(value, *, persisted=False, versions=(1,)):
+def intent(
+    value: object, *, persisted: bool = False, versions: tuple[int, ...] = (1,),
+    expanded_verdicts: bool = True,
+) -> Document:
     """Validate selected data, not authority or evidence that it was reviewed."""
     if not isinstance(value, dict) or set(value) != {
         "schema", "version", "operation_id", "scope", "generation_id", "source_id", "revision", "actions",
@@ -99,9 +187,10 @@ def intent(value, *, persisted=False, versions=(1,)):
                 raise ValueError("review requires a positive native identity")
         if "expected_content_id" in action:
             identifier(action["expected_content_id"])
+        allowed_votes = SUPPORTED_VERDICTS if expanded_verdicts else LEGACY_VERDICTS
         votes = (
-            ("APPROVED", "CHANGES_REQUESTED", "COMMENTED")
-            if persisted and result["version"] == 1 else ("APPROVED", "CHANGES_REQUESTED")
+            (*allowed_votes, "COMMENTED")
+            if persisted and result["version"] == 1 else allowed_votes
         )
         if kind == "verdict" and action["verdict"] not in votes:
             raise ValueError("review requires a supported explicit vote; COMMENTED has no vote action")
@@ -110,7 +199,7 @@ def intent(value, *, persisted=False, versions=(1,)):
     return result
 
 
-def receipt(value, *, operation, action, limit):
+def receipt(value: object, *, operation: Document, action: Document, limit: int) -> Document:
     if not isinstance(value, dict) or set(value) != {"origin", "platform_ids", "proof"}:
         raise ValueError("invalid action receipt")
     if value["origin"] not in ("response", "attributable_readback", "no_send"):
@@ -141,7 +230,7 @@ def receipt(value, *, operation, action, limit):
     return copy.deepcopy(value)
 
 
-def confirms(value, selected, scope):
+def confirms(value: Document, selected: Document, scope: Document) -> bool:
     """Native target consistency, not authentication of the effect owner."""
     if value["origin"] == "no_send":
         return False
@@ -150,12 +239,14 @@ def confirms(value, selected, scope):
         if not all(type(ids.get(name)) is int and ids[name] > 0 for name in ("thread_id", "comment_id")):
             return False
         return all(ids[name] == selected[name] for name in ("thread_id", "comment_id") if name in selected)
-    return selected["verdict"] != "COMMENTED" and ids.get("reviewer_id") == scope["principal_id"]
+    return cast(bool, selected["verdict"] != "COMMENTED" and ids.get("reviewer_id") == scope["principal_id"])
 
 
-def new_operation(selected: dict, *, created_at: float, receipt_bytes: int, mappings: bool = False) -> dict:
+def new_operation(
+    selected: Document, *, created_at: float, receipt_bytes: int, mappings: bool = False,
+) -> Document:
     """Reserve one final intent and its eventual attempt/receipt growth."""
-    operation = {
+    operation: Document = {
         "intent": copy.deepcopy(selected), "intent_id": _digest(selected), "created_at": created_at,
         "actions": [{"id": action["id"], "state": "unattempted", "attempt_id": None, "receipt": None}
                     for action in selected["actions"]],
@@ -169,13 +260,21 @@ def new_operation(selected: dict, *, created_at: float, receipt_bytes: int, mapp
     return operation
 
 
-def validate_operations(operations, *, receipt_bytes, review_bytes, versions=(1,), selections=False, mappings=False):
+def validate_operations(
+    operations: object, *, receipt_bytes: int, review_bytes: int, versions: tuple[int, ...] = (1,),
+    selections: bool = False, mappings: bool = False, retained_active: bool = False,
+    expanded_verdicts: bool = False,
+) -> None:
     if not isinstance(operations, list) or len(operations) > MAX_OPERATIONS:
         raise ValueError("invalid persisted review operations")
     identities = set()
     write_ids = set()
     for operation in operations:
         names = {"intent", "intent_id", "reserved_bytes", "created_at", "actions"}
+        if isinstance(operation, dict) and "recovery_only" in operation:
+            if not retained_active or operation["recovery_only"] is not True:
+                raise ValueError("unsupported retained active review operation")
+            names.add("recovery_only")
         if mappings and isinstance(operation, dict) and "comment_observations" in operation:
             names.add("comment_observations")
         selection = operation.get("selection") if isinstance(operation, dict) else None
@@ -188,7 +287,15 @@ def validate_operations(operations, *, receipt_bytes, review_bytes, versions=(1,
                 raise ValueError("invalid retained review selection stage")
         if not isinstance(operation, dict) or set(operation) != names:
             raise ValueError("invalid persisted review operation")
-        selected = intent(operation["intent"], persisted=True, versions=versions)
+        selected = intent(
+            operation["intent"], persisted=True, versions=versions,
+            expanded_verdicts=expanded_verdicts,
+        )
+        if "recovery_only" in operation and (
+            selected["version"] != 1 or selection is not None
+            or "comment_observations" in operation
+        ):
+            raise ValueError("retained active recovery requires the original version-one operation")
         if selection is not None and selected["version"] != 2:
             raise ValueError("retained selection requires prepared intent")
         identity = selected["operation_id"]
@@ -225,6 +332,7 @@ def validate_operations(operations, *, receipt_bytes, review_bytes, versions=(1,
                     state["receipt"] is None or not confirms(state["receipt"], chosen, selected["scope"])
                 ):
                     raise ValueError("confirmed review action lacks a native receipt")
+        # Recovery-only metadata uses the original fixed overhead, not a new receipt reservation.
         reserved = {"intent": selected, "intent_id": _digest(selected), "created_at": operation["created_at"],
                     "actions": [{"id": a["id"], "state": "unattempted", "attempt_id": None, "receipt": None}
                                 for a in selected["actions"]]}

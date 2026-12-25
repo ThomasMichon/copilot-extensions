@@ -17,17 +17,26 @@ def parse_acquisition_page(
     parse_entries: Callable[[Any, str], list[FileEntry]],
 ) -> AcquisitionPage:
     """Require bounded complete units and executing scope/capability before entries."""
-    if not isinstance(data, dict) or not {"acquisition_page_version", "cursor"}.issubset(data):
-        raise ValueError("Acquisition page requires acquisition_page_version/cursor")
-    version = data["acquisition_page_version"]
-    if type(version) is not int or version != 1:
-        raise ValueError("Unsupported connector acquisition-page version")
-    echo = parse_declaration(data, declaration.family)
+    echo = parse_declaration(data, declaration.family) if isinstance(data, dict) else None
     if (
         not declaration.acquisition_page_available
         or echo is None or not echo.acquisition_page_available
     ):
         raise ValueError("Acquisition page requires negotiated acquisition-page v1 scope echo")
+    return parse_acquisition_unit(data, declaration, parse_entries)
+
+
+def parse_acquisition_unit(
+    data: object,
+    declaration: DeltaDeclaration,
+    parse_entries: Callable[[Any, str], list[FileEntry]],
+) -> AcquisitionPage:
+    """Validate shared unit structure after the caller validates its capability."""
+    if not isinstance(data, dict) or not {"acquisition_page_version", "cursor"}.issubset(data):
+        raise ValueError("Acquisition page requires acquisition_page_version/cursor")
+    version = data["acquisition_page_version"]
+    if type(version) is not int or version != 1:
+        raise ValueError("Unsupported connector acquisition-page version")
     upserts, deletions = data.get("upserts"), data.get("deletions")
     if (
         not isinstance(upserts, list) or not isinstance(deletions, list)

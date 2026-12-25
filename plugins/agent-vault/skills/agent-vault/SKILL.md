@@ -34,18 +34,7 @@ registration, a broker, a tunnel, a container, or a remote core.
 
 ## Readiness
 
-Use the exact `argv[0]` from the agent-vault session command catalog for every
-shell operation in this skill. Replace `<agent-vault catalog argv[0]>` with that
-path; in PowerShell invoke it as
-`& "<agent-vault catalog argv[0]>" <args>`. Never search `PATH` for a
-same-named command. The payload shim may self-provision on first use and print
-`::agent-provisioning::` (~30-120s); let that finish.
-
-If session-start hooks did not publish the catalog, enumerate installed
-payloads for this plugin and fail unless exactly one exists. Invoke that
-payload's `bin/agent-vault` on POSIX or `bin\agent-vault.cmd` on Windows
-directly; do not stamp a global wrapper just to recover an in-session command.
-Never choose the first match from multiple marketplaces.
+Invoke `agent-vault` directly on `PATH` (`~/.local/bin`, with `.local/bin/` in the session folder available as a compatibility forwarder when `PATH` was not inherited). First use may self-provision the runtime (~30-120s; watch for `::agent-provisioning::`); let it finish.
 
 For full install/update/status/uninstall, switch to the `agent-vault-setup`
 skill.
@@ -70,10 +59,10 @@ $env:VAULT_GROUP = "Personal"      # optional
 Multiple named vaults:
 
 ```bash
-<agent-vault catalog argv[0]> vault add Personal --kpdb ~/Personal.kdbx --group Personal
-<agent-vault catalog argv[0]> vault add Work --kpdb ~/Work.kdbx --group Work
-<agent-vault catalog argv[0]> vault set-default Personal
-<agent-vault catalog argv[0]> vault list
+agent-vault vault add Personal --kpdb ~/Personal.kdbx --group Personal
+agent-vault vault add Work --kpdb ~/Work.kdbx --group Work
+agent-vault vault set-default Personal
+agent-vault vault list
 ```
 
 Repo-local selector (`.agent-vault.json` at or above the repo root):
@@ -87,8 +76,8 @@ Precedence per call: env vars (`AGENT_VAULT`, `KPDB`, `VAULT_GROUP`,
 defaults. Check the resolved values with:
 
 ```bash
-<agent-vault catalog argv[0]> which
-<agent-vault catalog argv[0]> which --json
+agent-vault which
+agent-vault which --json
 ```
 
 Prerequisite: KeePassXC with `keepassxc-cli` on PATH, or the standard Windows
@@ -101,7 +90,7 @@ owns the operation. For generic HTTP gaps, use the executing runtime's
 `authenticated-curl-v1` capability and an owner-approved URL binding:
 
 ```bash
-<agent-vault catalog argv[0]> curl -- -sS https://api.example.test/v1/items
+agent-vault curl -- -sS https://api.example.test/v1/items
 ```
 
 Never fetch a token yourself to assemble an API header or pass it in argv or the
@@ -116,28 +105,35 @@ redirect/echo refusals, exit codes and version-skew behavior.
 ## Common CLI verbs
 
 ```bash
-<agent-vault catalog argv[0]> ping
-<agent-vault catalog argv[0]> unlock
-<agent-vault catalog argv[0]> unlock --terminal
-<agent-vault catalog argv[0]> get "API/OpenAI"
-<agent-vault catalog argv[0]> get "API/OpenAI" username
-<agent-vault catalog argv[0]> has "API/OpenAI"
-<agent-vault catalog argv[0]> search OpenAI
-<agent-vault catalog argv[0]> list Personal -R -f
-<agent-vault catalog argv[0]> show "API/OpenAI" -s
-<agent-vault catalog argv[0]> add "API/OpenAI" --username alice
-<agent-vault catalog argv[0]> set-password "API/OpenAI"
-<agent-vault catalog argv[0]> set-username "API/OpenAI" alice
-<agent-vault catalog argv[0]> remove "API/OpenAI" -f
-<agent-vault catalog argv[0]> move "API/OpenAI" Archive -f
-<agent-vault catalog argv[0]> lock
+agent-vault ping
+agent-vault unlock
+agent-vault unlock --terminal
+agent-vault get "API/OpenAI"
+agent-vault get "API/OpenAI" username
+agent-vault has "API/OpenAI"
+agent-vault search OpenAI
+agent-vault list Personal -R -f
+agent-vault show "API/OpenAI" -s
+agent-vault add "API/OpenAI" --username alice
+agent-vault set-password "API/OpenAI"
+agent-vault set-username "API/OpenAI" alice
+agent-vault remove "API/OpenAI" -f
+agent-vault move "API/OpenAI" Archive -f
+agent-vault copy "API/OpenAI" "Team/Shared/OpenAI"
+agent-vault lock
 ```
+
+`copy` accepts a destination group (existing, or ending in `/`) or a full entry
+path; an existing destination is refused. It does not carry custom
+attributes, TOTP, tags, expiry or history, refuses a source with notes or a URL
+unless `--skip-notes` / `--skip-url` is passed, and refuses a username or
+password containing a line break or carriage return.
 
 ### SSH keys
 
 ```bash
-<agent-vault catalog argv[0]> import-key "SSH/deploy" ~/.ssh/id_ed25519
-<agent-vault catalog argv[0]> export-key "SSH/deploy" ~/.ssh id_ed25519
+agent-vault import-key "SSH/deploy" ~/.ssh/id_ed25519
+agent-vault export-key "SSH/deploy" ~/.ssh id_ed25519
 ```
 
 `import-key` requires the public key beside the private key (`.pub`).
@@ -157,8 +153,7 @@ does not unlock the vault.
 git config --global credential.helper '!agent-vault git-credential' # marketplace-isolation: allow git-credential-management
 ```
 
-This registration is an explicit out-of-session management boundary: Git
-invokes the helper later, when no session command catalog exists.
+Invoke the plugin CLI directly on `PATH` (`~/.local/bin`, with `.local/bin/` in the session folder available as a compatibility forwarder when `PATH` was not inherited).
 
 ### Persistent cache
 
@@ -167,11 +162,11 @@ unattended job needs previously fetched values while the vault is locked.
 
 ```bash
 export AGENT_VAULT_CACHE=1
-<agent-vault catalog argv[0]> cache-populate --entry API/OpenAI --prompt
-<agent-vault catalog argv[0]> cache-status
-<agent-vault catalog argv[0]> cache-verify --entry API/OpenAI
-<agent-vault catalog argv[0]> get API/OpenAI --cache-only
-<agent-vault catalog argv[0]> cache-clear
+agent-vault cache-populate --entry API/OpenAI --prompt
+agent-vault cache-status
+agent-vault cache-verify --entry API/OpenAI
+agent-vault get API/OpenAI --cache-only
+agent-vault cache-clear
 ```
 
 `cache-verify` exits `2` if any requested entry is missing. Fernet caches require
@@ -182,7 +177,7 @@ cache is preserved, never replaced with an empty store.
 ### Shared owner keys
 
 For configured-vault PR identity setup, run
-`<agent-vault catalog argv[0]> identity-key context --json` to obtain the
+`agent-vault identity-key context --json` to obtain the
 non-secret pinned environment, then explicitly enable its selected protected
 cache and run `identity-key setup --entry Identity/PR-attribution`.
 Retain the exact emitted cache directory: it is scoped to the selected
@@ -193,8 +188,8 @@ never treating a cache miss or read failure as permission to create one.
 When setup is delegated through a contained adapter, pass `--require-running`.
 Provision and explicitly start the selected owning vault outside that adapter
 first; the delegated call must refuse a stopped service, not spawn a resident
-that the adapter's kill-on-close lifetime would retire. Use the catalog's
-owning payload for both independent start and delegated setup.
+that the adapter's kill-on-close lifetime would retire. Use the same installed
+`agent-vault` command for both independent start and delegated setup.
 For a genuinely new owner, obtain separate user confirmation before passing
 both `--initialize-owner --confirm-first-owner`. Initialize once on the
 designated authoritative copy and confirm synchronization before ordinary
@@ -210,14 +205,15 @@ per user on Windows; `0600` file on POSIX) and are independent of the KeePass
 master password, so `seal`/`unseal` work while locked.
 
 ```bash
-printf '%s' "$TOKEN" | <agent-vault catalog argv[0]> seal spark > token.sealed
-<agent-vault catalog argv[0]> unseal spark --in token.sealed
-<agent-vault catalog argv[0]> kek-list
+printf '%s' "$TOKEN" | agent-vault seal spark > token.sealed
+agent-vault unseal spark --in token.sealed
+agent-vault kek-list
 ```
 
-On Windows the catalog names the payload `.cmd` so stdin reaches `seal`.
-Quote ordinary arguments and avoid metacharacter-bearing inline values; use
-files or stdin for structured content.
+On Windows PowerShell, invoke `agent-vault.cmd seal ...` from `PATH` when piping
+stdin, because PowerShell's `.ps1` wrapper does not forward pipeline input to
+Python. Quote ordinary arguments and avoid metacharacter-bearing inline values;
+use files or stdin for structured content.
 
 Requires `pycryptodomex` (the `kek` extra or native `ssh` profile); otherwise the
 command returns a clear error. Existing KEKs and sealed tokens remain compatible.
@@ -252,9 +248,9 @@ holds your sudo password.
 There is no `doctor` command today. Use:
 
 ```bash
-<agent-vault catalog argv[0]> which --json
-<agent-vault catalog argv[0]> ping
-<agent-vault catalog argv[0]> cache-status --json
+agent-vault which --json
+agent-vault ping
+agent-vault cache-status --json
 bash plugins/agent-vault/scripts/install.sh status
 ```
 

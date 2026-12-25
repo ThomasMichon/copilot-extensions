@@ -4,8 +4,9 @@
 Keeps the Worktree Picker's disposition (summary / title / follow-up) honest on a
 long run. The static ``sessionStart`` conduct is delivered exactly ONCE, so on a
 lengthy session the summary/title silently go stale -- only the agent knows the
-focus moved. This hook fires after each successful tool call, maintains a tiny
-per-worktree drift counter + timer sidecar, and injects a lean reminder to run
+focus moved. This hook fires after each successful write/shell tool call (the
+``hooks.json`` matcher skips read-only tools), maintains a tiny per-worktree
+drift counter + timer sidecar, and injects a lean reminder to run
 ``agent-worktrees status --summary`` (and ``--title`` when the focus changed) once
 the agent has drifted far enough from its last disposition write.
 
@@ -33,9 +34,10 @@ hook watches -- and when the worktree is finalized (``finalize`` removes the
 sidecar).
 
 Thresholds (defaults; env-overridable): nudge when the drift since the last
-disposition write reaches **>= AGENT_WORKTREES_NUDGE_CALLS** (25) tool calls OR
-**>= AGENT_WORKTREES_NUDGE_MINUTES** (20) minutes. After a nudge the window
-resets, so the next one needs another full threshold (no per-call spam).
+disposition write reaches **>= AGENT_WORKTREES_NUDGE_CALLS** (25) write/shell
+tool calls OR **>= AGENT_WORKTREES_NUDGE_MINUTES** (20) minutes, checked at the
+next write/shell call. After a nudge the window resets, so the next one needs
+another full threshold (no per-call spam).
 
 Kill switch: ``AGENT_WORKTREES_NUDGE=off`` (or ``0``/``false``/``no``).
 
@@ -63,12 +65,14 @@ from __future__ import annotations
 import json
 import os
 import re
+import sqlite3
 import sys
 import time
-import uuid
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any, cast
 
 _DEFAULT_CALLS = 25
 _DEFAULT_MINUTES = 20
@@ -85,7 +89,7 @@ def _truthy_off(val: str | None) -> bool:
     return (val or "").strip().lower() in _OFF_VALUES
 
 
-def _int_env(env, name: str, default: int) -> int:
+def _int_env(env: Mapping[str, str], name: str, default: int) -> int:
     try:
         v = int(str(env.get(name, "")).strip())
         return v if v > 0 else default
@@ -93,10 +97,253 @@ def _int_env(env, name: str, default: int) -> int:
         return default
 
 
+def _is_new_footprint(home: Path, env: Mapping[str, str] | None = None) -> bool:
+    """Return True when ``install-footprint`` selects ``new`` (non-reparse, bounded)."""
+    if (env if env is not None else os.environ).get("AGENT_RT_FOLLOW") == "0":
+        return False
+    selector = home / ".copilot-extensions" / "install-footprint"
+    try:
+        info = selector.lstat()
+        reparse_tag: int = int(getattr(info, "st_reparse_tag", 0))
+        file_attrs: int = int(getattr(info, "st_file_attributes", 0))
+        if (
+            not os.path.isfile(selector)
+            or os.path.islink(selector)
+            or reparse_tag
+            or (file_attrs & 0x400)
+            or info.st_size > 64
+        ):
+            return False
+        raw = selector.read_bytes()
+        return raw in (b"new", b"new\n", b"new\r\n")
+    except OSError:
+        return False
+
+
+_BINDING_MAX_BYTES = 16384
+_SAFE_SESSION_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+_INDEX_SCHEMA_VERSION = "1"
+
+
+def _repos_index_path(home: Path) -> Path:
+    return (
+        home / ".copilot-extensions" / "apps" / "agent-worktrees"
+        / "nudge-state" / ".repos-worktrees-index.sqlite3"
+    )
+
+
+def _dir_mtime_ns(path: Path) -> int:
+    try:
+        return path.stat().st_mtime_ns
+    except OSError:
+        return 0
+
+
+def _scan_project_worktrees(wt_dir: Path) -> list[str] | None:
+    """Return worktree YAML stems in ``wt_dir``, or ``None`` on transient OSError."""
+    names: list[str] = []
+    try:
+        for entry in wt_dir.iterdir():
+            if entry.name.endswith(".yaml") and entry.is_file():
+                stem = entry.name[:-5]
+                if stem:
+                    names.append(stem)
+    except OSError:
+        return None
+    return names
+
+
+def _open_repos_index(db_path: Path) -> sqlite3.Connection:
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db_path), timeout=0.1)
+    conn.execute("CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)")
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS projects "
+        "(name TEXT PRIMARY KEY, wt_mtime_ns INTEGER NOT NULL)"
+    )
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS worktrees "
+        "(wt_id TEXT NOT NULL, project TEXT NOT NULL, PRIMARY KEY (wt_id, project))"
+    )
+    return conn
+
+
+def _query_repos_worktree_index(
+    home: Path, repos_dir: Path, names: list[str],
+) -> dict[str, list[str]]:
+    """Return ``wt_id -> [project, ...]`` for ``names`` via an mtime-validated SQLite index.
+
+    Scales past any fixed JSON size ceiling, refreshes only repositories whose
+    ``worktrees/`` mtime changed, and never caches failed scans as empty.
+    """
+    repos_mtime_ns = _dir_mtime_ns(repos_dir)
+    if repos_mtime_ns == 0 or not names:
+        return {}
+    # Persist/open only when the follow lease admits writes (never while fenced).
+    if _follow(home, home / ".copilot-extensions" / "apps" / "agent-worktrees") is None:
+        return {}
+    db_path = _repos_index_path(home)
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = _open_repos_index(db_path)
+        meta = dict(conn.execute("SELECT k, v FROM meta").fetchall())
+        if (
+            meta.get("schema_version") == _INDEX_SCHEMA_VERSION
+            and meta.get("repos_mtime_ns") == str(repos_mtime_ns)
+        ):
+            wt_mtimes: dict[str, int] = {
+                str(name): int(mtime)
+                for name, mtime in conn.execute("SELECT name, wt_mtime_ns FROM projects").fetchall()
+            }
+            projects = sorted(wt_mtimes)
+            removed: set[str] = set()
+            roster_changed = False
+        else:
+            roster_changed = True
+            existing = {
+                str(name): int(mtime)
+                for name, mtime in conn.execute("SELECT name, wt_mtime_ns FROM projects").fetchall()
+            }
+            projects = []
+            try:
+                for entry in repos_dir.iterdir():
+                    if entry.is_dir():
+                        projects.append(entry.name)
+            except OSError:
+                return {}
+            projects.sort()
+            removed = set(existing) - set(projects)
+            wt_mtimes = {proj: existing.get(proj, -1) for proj in projects}
+        # Scan all changed worktrees/ directories lock-free BEFORE acquiring SQLite's write lock.
+        scanned: list[tuple[str, int, list[str] | None]] = []
+        for proj in projects:
+            cur_mtime = _dir_mtime_ns(repos_dir / proj / "worktrees")
+            if wt_mtimes.get(proj, -1) != cur_mtime:
+                stems = [] if cur_mtime == 0 else _scan_project_worktrees(repos_dir / proj / "worktrees")
+                scanned.append((proj, cur_mtime, stems))
+        if scanned or roster_changed:
+            with conn:
+                if roster_changed:
+                    for proj in removed:
+                        conn.execute("DELETE FROM worktrees WHERE project = ?", (proj,))
+                        conn.execute("DELETE FROM projects WHERE name = ?", (proj,))
+                    for proj in projects:
+                        conn.execute(
+                            "INSERT OR IGNORE INTO projects (name, wt_mtime_ns) VALUES (?, ?)",
+                            (proj, wt_mtimes[proj]),
+                        )
+                    conn.execute(
+                        "INSERT OR REPLACE INTO meta (k, v) VALUES ('schema_version', ?)",
+                        (_INDEX_SCHEMA_VERSION,),
+                    )
+                    conn.execute(
+                        "INSERT OR REPLACE INTO meta (k, v) VALUES ('repos_mtime_ns', ?)",
+                        (str(repos_mtime_ns),),
+                    )
+                for proj, cur_mtime, stems in scanned:
+                    if cur_mtime == 0:
+                        conn.execute("DELETE FROM worktrees WHERE project = ?", (proj,))
+                        conn.execute(
+                            "INSERT OR REPLACE INTO projects (name, wt_mtime_ns) VALUES (?, 0)",
+                            (proj,),
+                        )
+                        continue
+                    if stems is None:
+                        # Transient scan failure: keep project dirty (-1) so the next call retries.
+                        conn.execute(
+                            "INSERT OR REPLACE INTO projects (name, wt_mtime_ns) VALUES (?, -1)",
+                            (proj,),
+                        )
+                        continue
+                    conn.execute("DELETE FROM worktrees WHERE project = ?", (proj,))
+                    if stems:
+                        conn.executemany(
+                            "INSERT OR IGNORE INTO worktrees (wt_id, project) VALUES (?, ?)",
+                            [(stem, proj) for stem in stems],
+                        )
+                    conn.execute(
+                        "INSERT OR REPLACE INTO projects (name, wt_mtime_ns) VALUES (?, ?)",
+                        (proj, cur_mtime),
+                    )
+        unique_names = list(dict.fromkeys(names))
+        placeholders = ",".join("?" for _ in unique_names)
+        rows = conn.execute(
+            f"SELECT wt_id, project FROM worktrees WHERE wt_id IN ({placeholders}) ORDER BY project",
+            unique_names,
+        ).fetchall()
+        result: dict[str, list[str]] = {}
+        for wt_id, proj in rows:
+            result.setdefault(str(wt_id), []).append(str(proj))
+        return result
+    except (OSError, sqlite3.Error):
+        # Fallback without poisoning persistent state if SQLite is temporarily locked/corrupt.
+        result = {}
+        target_set = set(names)
+        try:
+            for entry in repos_dir.iterdir():
+                if not entry.is_dir():
+                    continue
+                stems = _scan_project_worktrees(entry / "worktrees")
+                if stems is None:
+                    continue
+                for stem in stems:
+                    if stem in target_set:
+                        result.setdefault(stem, []).append(entry.name)
+        except OSError:
+            pass
+        return result
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def _session_bound_tracking_yaml(
+    payload: Mapping[str, Any], cwd: str, home: Path, *, state_home: Path | None = None,
+) -> tuple[str, Path] | None:
+    """Resolve tracking YAML in O(1) from the session's published worktree binding."""
+    session_id = str(payload.get("sessionId") or "").strip()
+    if not session_id or not _SAFE_SESSION_RE.match(session_id):
+        return None
+    binding_path = home / ".copilot" / "session-state" / session_id / "worktree-binding.json"
+    try:
+        with binding_path.open("rb") as stream:
+            raw = stream.read(_BINDING_MAX_BYTES + 1)
+        if len(raw) > _BINDING_MAX_BYTES:
+            return None
+        binding = json.loads(raw.decode("utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(binding, dict) or binding.get("sessionId") != session_id:
+        return None
+    wt_id = binding.get("worktreeId")
+    locator = binding.get("hookFacts")
+    if (
+        not isinstance(wt_id, str) or not wt_id
+        or not isinstance(locator, dict) or locator.get("version") != 1
+    ):
+        return None
+    proj_root = locator.get("projectRoot")
+    workspace = locator.get("workspace")
+    if not isinstance(proj_root, str) or not proj_root or not isinstance(workspace, str) or not workspace:
+        return None
+    try:
+        p = Path(cwd).resolve()
+        ws = Path(workspace).resolve()
+        p.relative_to(ws)
+    except (OSError, ValueError):
+        return None
+    yml = Path(proj_root) / "worktrees" / f"{wt_id}.yaml"
+    if not yml.is_file():
+        return None
+    followed = _follow(state_home if state_home is not None else home, yml, project=True)
+    return (wt_id, followed) if followed is not None and followed.is_file() else None
+
+
 def _find_tracking_yaml(cwd: str, home: Path) -> tuple[str, Path] | None:
     """Resolve ``(worktree_id, tracking_yaml)`` for the worktree owning *cwd*.
 
-    Tracking records live per-project at ``~/.<project>/worktrees/<id>.yaml``, so
+    Tracking records live per-project at ``~/.copilot-extensions/repos/<project>/worktrees/<id>.yaml``
+    (new application footprint) or ``~/.<project>/worktrees/<id>.yaml`` (legacy), so
     we match an ancestor directory name of *cwd* (the worktree root basename IS
     the id) against such a file across every project root. Returns None when
     *cwd* is not inside a tracked worktree (e.g. an anchor / base-repo checkout)."""
@@ -104,22 +351,97 @@ def _find_tracking_yaml(cwd: str, home: Path) -> tuple[str, Path] | None:
         p = Path(cwd).resolve()
     except Exception:
         return None
+    ancestors = (p, *p.parents)
+    if _is_new_footprint(home):
+        repos_dir = home / ".copilot-extensions" / "repos"
+        if repos_dir.is_dir():
+            # O(1) fast path when cwd itself is the root of `<project>.worktrees/<id>`.
+            if p.name and p.parent.name.endswith(".worktrees"):
+                direct_proj = p.parent.name[: -len(".worktrees")]
+                if direct_proj:
+                    direct = repos_dir / direct_proj / "worktrees" / f"{p.name}.yaml"
+                    if direct.is_file():
+                        followed = _follow(home, direct, project=True)
+                        if followed is not None and followed.is_file():
+                            return (p.name, followed)
+            # Indexed nearest-ancestor lookup via the mtime-validated SQLite worktree index:
+            # zero per-repo is_file probes for intermediate subdirectories, immediate invalidation
+            # when any repo's worktrees/ directory changes, and no 64 KiB JSON size ceiling.
+            ancestor_names = [cand.name for cand in ancestors if cand.name]
+            by_name = _query_repos_worktree_index(home, repos_dir, ancestor_names)
+            for cand in ancestors:
+                name = cand.name
+                if not name:
+                    continue
+                projs = by_name.get(name)
+                if not projs:
+                    continue
+                parent_name = cand.parent.name
+                ordered = list(projs)
+                if parent_name.endswith(".worktrees"):
+                    preferred = parent_name[: -len(".worktrees")]
+                    if preferred in ordered:
+                        ordered.remove(preferred)
+                        ordered.insert(0, preferred)
+                for proj in ordered:
+                    yml = repos_dir / proj / "worktrees" / f"{name}.yaml"
+                    if yml.is_file():
+                        followed = _follow(home, yml, project=True)
+                        return (name, followed) if followed is not None and followed.is_file() else None
     # Only real project roots (a ``~/.<project>/worktrees/`` dir) are candidates
     # -- pre-filter so we never stat-probe unrelated home dotdirs (.cache, .ssh,
     # .config, ...) on every tool call.
-    wt_dirs = [d / "worktrees" for d in home.glob(".*")
-               if (d / "worktrees").is_dir()]
-    if not wt_dirs:
+    legacy_dirs = [
+        d / "worktrees" for d in home.glob(".*")
+        if (d / "worktrees").is_dir()
+    ]
+    if not legacy_dirs:
         return None
-    for cand in (p, *p.parents):
+    for cand in ancestors:
         name = cand.name
         if not name:
             continue
-        for wdir in wt_dirs:
+        for wdir in legacy_dirs:
             yml = wdir / f"{name}.yaml"
             if yml.is_file():
-                return name, yml
+                followed = _follow(home, yml, project=True)
+                return (name, followed) if followed is not None and followed.is_file() else None
     return None
+
+
+def _follow(home: Path, path: Path, *, project: bool = False) -> Path | None:
+    """footprint-follow: 1 -- ``path`` on the selected footprint; ``None`` while fenced.
+
+    After ``worktree-manager footprint migrate`` the outgoing roots are never
+    written again, so counters and stamps land where the selected code reads.
+    """
+    runtime = _hook_runtime()
+    if runtime is None:
+        return path
+    follow = runtime.follow_project_path if project else runtime.follow_runtime_root
+    return cast(Path | None, follow(home, path))
+
+
+_RUNTIME_MODULE: list[Any] = []
+
+
+def _hook_runtime() -> Any:
+    if not _RUNTIME_MODULE:
+        module = None
+        try:
+            import importlib.util
+
+            spec = importlib.util.spec_from_file_location(
+                "_nudge_hook_runtime", Path(__file__).with_name("hook_runtime.py"))
+            if spec is not None and spec.loader is not None:
+                module = importlib.util.module_from_spec(spec)
+                sys.modules[spec.name] = module
+                spec.loader.exec_module(module)
+        except Exception:
+            module = None
+        _RUNTIME_MODULE.append(
+            module if module is not None and hasattr(module, "follow_project_path") else None)
+    return _RUNTIME_MODULE[0]
 
 
 _NOTE_RE = re.compile(r"^\s*status_note_at:\s*(.+?)\s*$", re.MULTILINE)
@@ -134,7 +456,7 @@ def _read_record_fields(yaml_path: Path) -> tuple[str | None, str | None]:
     except OSError:
         return None, None
 
-    def _clean(m):
+    def _clean(m: re.Match[str] | None) -> str | None:
         if not m:
             return None
         v = m.group(1).strip().strip("'\"")
@@ -146,7 +468,7 @@ def _read_record_fields(yaml_path: Path) -> tuple[str | None, str | None]:
     return note, (state.lower() if state else None)
 
 
-def _note_identity(value):
+def _note_identity(value: object) -> object:
     if not isinstance(value, str):
         return value
     try:
@@ -159,14 +481,16 @@ def _note_identity(value):
 
 
 @contextmanager
-def _counter_lock(aw: Path, worktree_id: str, deadline=None):
+def _counter_lock(
+    aw: Path, worktree_id: str, deadline: float | None = None,
+) -> Iterator[bool]:
     """Share one bounded byte-range transaction with the shell read consumer."""
     with _byte_lock(aw / "nudge-state" / f"{worktree_id}.lock", deadline) as acquired:
         yield acquired
 
 
 @contextmanager
-def _byte_lock(path: Path, deadline=None):
+def _byte_lock(path: Path, deadline: float | None = None) -> Iterator[bool]:
     if deadline is not None and time.time() >= deadline:
         yield False
         return
@@ -184,11 +508,13 @@ def _byte_lock(path: Path, deadline=None):
                 if os.name == "nt":
                     import msvcrt
 
-                    msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+                    getattr(msvcrt, "locking")(stream.fileno(), getattr(msvcrt, "LK_NBLCK"), 1)
                 else:
                     import fcntl
 
-                    fcntl.lockf(stream, fcntl.LOCK_EX | fcntl.LOCK_NB, 1)
+                    getattr(fcntl, "lockf")(
+                        stream, getattr(fcntl, "LOCK_EX") | getattr(fcntl, "LOCK_NB"), 1,
+                    )
                 acquired = True
                 break
             except OSError:
@@ -205,9 +531,9 @@ def _byte_lock(path: Path, deadline=None):
                 if acquired:
                     stream.seek(0)
                     if os.name == "nt":
-                        msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+                        getattr(msvcrt, "locking")(stream.fileno(), getattr(msvcrt, "LK_UNLCK"), 1)
                     else:
-                        fcntl.lockf(stream, fcntl.LOCK_UN, 1)
+                        getattr(fcntl, "lockf")(stream, getattr(fcntl, "LOCK_UN"), 1)
             finally:
                 stream.close()
 
@@ -217,12 +543,15 @@ def _nudge_text(calls: int, minutes: int) -> str:
         f"[agent-worktrees] It's been {calls} tool call(s) / ~{minutes} min since "
         "this worktree's Picker disposition was last written, and the focus or "
         "state may have moved. If so, refresh it: `agent-worktrees status "
-        "--activity \"<current sub-task>\"` most often (pass this whenever the "
-        "immediate focus shifts); add `--summary \"<updated recap>\"` only "
-        "occasionally, to fold newly completed work into the existing summary; "
-        "add `--title \"<short headline>\"` only rarely, when the worktree's "
-        "main theme genuinely changed. Keep `--follow-up`/`--resolved` "
-        "accurate. If nothing consequential changed, ignore this."
+        "--activity \"<current focus>\"` most often (whenever the immediate "
+        "focus shifts, or you block or start waiting); add `--summary "
+        "\"<updated recap>\"` occasionally, to fold newly completed work into "
+        "the recap. `--title \"<goal or role>\"` names the worktree's "
+        "persistent goal or standing role, not the current task: set it as "
+        "soon as that is clear (replacing an auto-derived first-message "
+        "title) and revise it only when the charter, root goal or role "
+        "changes. Keep `--follow-up`/`--resolved` accurate. If nothing "
+        "consequential changed, ignore this."
     )
 
 
@@ -249,9 +578,15 @@ def agenda_lane_state(yaml_path: Path, worktree_id: str) -> str:
     descriptor, or a non-empty worktree-local ``.effort-agenda/`` home.
     """
     try:
-        descriptor = (
-            Path(yaml_path).parent.parent / "worktree-state" / worktree_id / "descriptor.json"
-        )
+        root = Path(yaml_path).parent.parent
+        candidates = [
+            root / "worktrees" / worktree_id / "worktree-data" / "descriptor.json",
+            root / "worktree-state" / worktree_id / "descriptor.json",
+        ]
+        present = [path for path in candidates if path.exists()]
+        if len(present) > 1:
+            return "unknown"
+        descriptor = present[0] if present else candidates[0]
         if descriptor.is_file():
             if descriptor.stat().st_size > 1_048_576:
                 return "unknown"
@@ -282,7 +617,9 @@ NUDGE_ENV_KEYS = (
 )
 
 
-def forwarded_env(payload: dict, base=None) -> dict | None:
+def forwarded_env(
+    payload: dict[str, Any], base: Mapping[str, str] | None = None,
+) -> dict[str, str] | None:
     """Return the session's forwarded nudge switches over ``base``, else None."""
     metadata = payload.get("_agentWorktrees")
     forwarded = metadata.get("environment") if isinstance(metadata, dict) else None
@@ -315,7 +652,7 @@ def read_agenda_policy(aw: Path, worktree_id: str) -> str | None:
     return policy if isinstance(policy, str) else None
 
 
-def _agenda_nudge(aw, yaml_path, worktree_id) -> str | None:
+def _agenda_nudge(aw: Path, yaml_path: Path, worktree_id: str) -> str | None:
     if _read_record_fields(yaml_path)[1] in _TERMINAL_STATES:
         return None
     if read_agenda_policy(aw, worktree_id) != _AGENDA_EXPECTED:
@@ -325,174 +662,11 @@ def _agenda_nudge(aw, yaml_path, worktree_id) -> str | None:
     return _agenda_nudge_text()
 
 
-def _worker_definitely_gone(owner: object) -> bool:
-    if (
-        not isinstance(owner, dict) or type(owner.get("pid")) is not int
-        or not 0 < owner["pid"] <= 0xFFFFFFFF or not isinstance(owner.get("start_time"), str)
-    ):
-        return False
-    try:
-        runtime = sys.modules.get("agent_worktrees.locks")
-        if runtime is not None and not runtime.lock_is_live(owner):
-            return True
-        pid = owner["pid"]
-        if os.name == "nt":
-            import ctypes
-            from ctypes import wintypes
-
-            kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-            kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-            kernel.OpenProcess.restype = wintypes.HANDLE
-            kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
-            kernel.WaitForSingleObject.restype = wintypes.DWORD
-            kernel.CloseHandle.argtypes = [wintypes.HANDLE]
-            kernel.CloseHandle.restype = wintypes.BOOL
-            handle = kernel.OpenProcess(0x100000, False, pid)  # SYNCHRONIZE, no mutation rights
-            if not handle:
-                return ctypes.get_last_error() == 87  # absent PID, not access denial
-            try:
-                return kernel.WaitForSingleObject(handle, 0) == 0
-            finally:
-                kernel.CloseHandle(handle)
-        os.kill(pid, 0)
-        if sys.platform.startswith("linux"):
-            fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
-            return fields[0] == "Z" or fields[19] != owner["start_time"]
-    except ProcessLookupError:
-        return True
-    except (OSError, ValueError, IndexError, AttributeError, OverflowError):
-        pass
-    return False
-
-
-def _publication_revision(directory: Path, root: str) -> str:
-    try:
-        path = directory / "publication.json"
-        if not path.is_file() or path.stat().st_size > 4096:
-            return ""
-        value = json.loads(path.read_text(encoding="utf-8"))
-        revision = value.get("revision")
-        if (
-            value.get("version") == 1 and value.get("root") == root
-            and isinstance(revision, str) and re.fullmatch(r"[0-9a-f]{32}", revision)
-        ):
-            return revision
-    except (OSError, ValueError, TypeError, AttributeError):
-        pass
-    return ""
-
-
-def _consume_late_watch(path: Path, snapshot: bytes) -> bool:
-    if os.name != "nt":
-        path.unlink()
-        return True
-    with _byte_lock(path.with_name(path.name + ".lock")) as acquired:
-        if not acquired:
-            return False
-        claimed = path.with_name(path.name + ".consuming-" + uuid.uuid4().hex)
-        try:
-            path.rename(claimed)
-            try:
-                with claimed.open("rb") as stream:
-                    if stream.read(8193) != snapshot:
-                        return False
-                claimed.unlink()
-                return True
-            finally:
-                if claimed.exists():
-                    try:
-                        claimed.rename(path)
-                    except FileExistsError:
-                        # A newer watch supersedes the claimed snapshot; never overwrite it.
-                        claimed.unlink()
-        except OSError:
-            return False
-
-
-def _late_guidance_notice(payload: dict, home: Path) -> str | None:
-    session_id = payload.get("sessionId")
-    if not isinstance(session_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", session_id):
-        return None
-    watch_path = home / ".copilot" / "session-state" / session_id / "local-guidance-watch.json"
-    try:
-        if not watch_path.is_file() or watch_path.stat().st_size > 8192:
-            return None
-        with watch_path.open("rb") as stream:
-            snapshot = stream.read(8193)
-        if len(snapshot) > 8192:
-            return None
-        watch = json.loads(snapshot.decode("utf-8"))
-        if (
-            watch.get("version") != 1
-            or not Path(payload.get("cwd") or "").resolve().is_relative_to(Path(watch["root"]).resolve())
-        ):
-            return None
-        metadata = Path(watch["metadata"])
-        request = metadata / "request.json"
-        if not request.is_file() or request.stat().st_size > 256 * 1024:
-            return None
-        state = json.loads(request.read_text(encoding="utf-8"))
-        if state.get("version") != 1 or state.get("root") != watch["root"]:
-            return None
-        if state.get("phase") in ("spawning", "queued", "running"):
-            if not _worker_definitely_gone(state.get("owner")):
-                return None
-            result = {"status": "failed", "counts_known": False}
-        else:
-            if state.get("phase") not in ("done", "failed") or state.get("completed_at", 0) < watch["started_at"]:
-                return None
-            result = state["result"]
-        status = result.get("status")
-        if status not in ("ready", "partial", "skipped", "failed", "timeout"):
-            return None
-        if not _consume_late_watch(watch_path, snapshot):
-            return None
-        latest = _publication_revision(metadata, watch["root"])
-        revision = latest or result.get("publication_revision")
-        changed = result.get("restart_required") is True or (
-            isinstance(revision, str) and revision and revision != watch.get("publication_revision", "")
-        )
-        if status in ("failed", "timeout"):
-            if changed:
-                return (
-                    "[local-guidance] Backup refresh failed after possible file changes. "
-                    "Retain reviewed fallback and repair preparation. Restart/new context is required "
-                    "before discovering refreshed guidance; file changes are not proof of model admission."
-                )
-            return "[local-guidance] Backup refresh failed; retain reviewed fallback. Model admission is unknown."
-        if changed:
-            coverage = "partially refreshed" if status == "partial" else "refreshed"
-            description = (
-                f"Static guidance files {coverage} after session discovery."
-                if result.get("restart_required") is True
-                else "Static guidance preparation is incomplete after a possible late file change."
-                if status == "partial"
-                else "Static guidance was revalidated after a possible late file change."
-            )
-            if latest and latest != result.get("publication_revision"):
-                description = (
-                    "Static guidance preparation is incomplete; files may have changed after its last validation."
-                    if status == "partial"
-                    else "Static guidance may have changed after its last validation; reprepare it first."
-                )
-            fallback = "Retain reviewed fallback for unresolved sources. " if status == "partial" else ""
-            return (
-                f"[local-guidance] {description} "
-                "Restart/new context is required to discover the refreshed guidance; "
-                "this is file publication, not proof of model admission. "
-                f"{fallback}"
-                "Do not restart automatically; preserve current work first."
-            )
-        if status == "partial":
-            return "[local-guidance] Backup refresh is incomplete; retain reviewed fallback. Model admission is unknown."
-        return "[local-guidance] Backup verified unchanged guidance; no new model admission is asserted."
-    except (OSError, ValueError, TypeError, KeyError, AttributeError):
-        return None
-
-
 def decide(
-    payload: dict, *, env=None, home=None, now: float | None = None,
-    tracking_record=_UNSET, deadline: float | None = None, tracking_lookup=None,
+    payload: dict[str, Any], *, env: Mapping[str, str] | None = None,
+    home: Path | str | None = None, now: float | None = None,
+    tracking_record: object = _UNSET, deadline: float | None = None,
+    tracking_lookup: Callable[[str, Path], tuple[str, Path] | None] | None = None,
 ) -> str | None:
     """Return the ``additionalContext`` reminder string, or None for a no-op.
 
@@ -507,9 +681,6 @@ def decide(
     now = time.time() if now is None else now
     if deadline is not None and time.time() >= deadline:
         return None
-    notice = _late_guidance_notice(payload, home)
-    if notice:
-        return notice
     if _truthy_off(env.get("AGENT_WORKTREES_NUDGE")):
         return None
 
@@ -518,11 +689,23 @@ def decide(
     # AGENT_HOME when set, matching the publisher; session-state stays on home.
     agent_home = str(env.get("AGENT_HOME") or "").strip()
     state_home = Path(agent_home) if agent_home else home
-    aw = state_home / ".agent-worktrees"
-    found = (
-        (tracking_lookup or _find_tracking_yaml)(cwd, state_home)
-        if tracking_record is _UNSET else tracking_record
+    initial_aw = (
+        state_home / ".copilot-extensions" / "apps" / "agent-worktrees"
+        if _is_new_footprint(state_home, env)
+        else state_home / ".agent-worktrees"  # footprint-path: allow legacy-default-root
     )
+    followed = _follow(state_home, initial_aw)
+    if followed is None:
+        return None
+    aw = followed
+    found = (
+        tracking_lookup(cwd, state_home)
+        if tracking_lookup is not None
+        else (
+            _session_bound_tracking_yaml(payload, cwd, home, state_home=state_home)
+            or _find_tracking_yaml(cwd, state_home)
+        )
+    ) if tracking_record is _UNSET else cast(tuple[str, Path] | None, tracking_record)
     if not found:
         return None
     worktree_id, yaml_path = found
@@ -539,7 +722,9 @@ def decide(
     return text
 
 
-def _agenda_tick(aw, worktree_id, env, now, deadline) -> bool:
+def _agenda_tick(
+    aw: Path, worktree_id: str, env: Mapping[str, str], now: float, deadline: float | None,
+) -> bool:
     """Advance the agenda window; True when a policy/lane check is due."""
     if _truthy_off(env.get("AGENT_WORKTREES_AGENDA_NUDGE")):
         return False
@@ -572,9 +757,12 @@ def _agenda_tick(aw, worktree_id, env, now, deadline) -> bool:
     return due
 
 
-def _update_counter(aw, worktree_id, yaml_path, env, now, deadline):
-    note_at, state = _read_record_fields(yaml_path)
-    note_at = _note_identity(note_at)
+def _update_counter(
+    aw: Path, worktree_id: str, yaml_path: Path, env: Mapping[str, str],
+    now: float, deadline: float | None,
+) -> str | None:
+    raw_note_at, state = _read_record_fields(yaml_path)
+    note_at = _note_identity(raw_note_at)
     if state in _TERMINAL_STATES:
         if deadline is not None and time.time() >= deadline:
             return None
@@ -590,7 +778,7 @@ def _update_counter(aw, worktree_id, yaml_path, env, now, deadline):
 
     state_dir = aw / "nudge-state"
     sidecar = state_dir / f"{worktree_id}.json"
-    data: dict = {}
+    data: dict[str, Any] = {}
     try:
         if sidecar.is_file():
             data = json.loads(sidecar.read_text("utf-8")) or {}

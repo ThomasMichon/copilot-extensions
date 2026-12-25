@@ -25,11 +25,13 @@
     "r": "."
   },
   "entrypoints": {
+    "r:plugins/agent-remote-driver/src/agent_remote_driver_app/service_lifecycle.py::serve": "$SERVICE",
     "b:service_start_cli.py::_cmd_start": "agent-bridge",
     "b:app_lifecycle.py::lifespan": "agent-bridge",
     "cd:session_host/launcher.py::run_host": "agent-bridge-session-host",
     "b:session_host/agent_runner.py::run_agent_session_host": "agent-bridge-session-host",
     "cd:session_host/host.py::SessionHost.serve": "agent-bridge-session-host",
+    "cd:session_host/launch_v2_host.py::run_v2_host": "agent-bridge-session-host",
     "cd:headed/backend.py::HeadedBackend.serve": "agent-driver-headed-backend",
     "c:connection_owner.py::run_owner_daemon": "agent-codespaces-owner",
     "k:docker_proxy.py::serve": "agent-containers-docker-proxy",
@@ -56,6 +58,7 @@
     "m:__main__.py::_serve_at_socket": "agent-mcp",
     "m:serve.py::Server.serve_forever": "agent-mcp",
     "m:custody_host.py::_run_host": "agent-mcp-custody",
+    "m:warm_cli.py::run_warm_host": "agent-mcp-warm",
     "p:__main__.py::_serve_legacy": "agent-pull-requests",
     "p:watch_entry.py::serve_passive": "agent-pull-requests",
     "v:service.py::run_server": "agent-vault",
@@ -63,12 +66,18 @@
     "w:status_monitor_cli.py::cmd_status_monitor": "agent-worktrees-status-monitor",
     "w:status_updater_cli.py::cmd_status_updater": "agent-worktrees-status-updater",
     "wm:mux_daemon.py::run_daemon_foreground": "worktree-manager-mux",
+    "wm:terminal_bridge_cache.py::run_watch_cache_resident": "worktree-manager-watch-cache",
+    "wm:automatic_updates_runtime.py::Worker.run": "worktree-manager-automatic-updates",
+    "wm:footprint_migration_detach.py::runner_entry": "worktree-manager-footprint-migrate",
     "fm:gateway_server.py::serve": "fleet-manager-gateway",
     "fm:gateway_service_server.py::serve": "fleet-manager-service-gateway",
     "fm:gateway_service_server.py::build_app.lifetime": "fleet-manager-service-gateway",
     "fm:gateway_service_server.py::start": "fleet-manager-service-gateway",
     "fm:gateway_host_runtime.py::run": "fleet-manager-service-gateway",
+    "fm:wsl_podman_keeper.py::_admit_and_run_keeper": "fleet-manager-wsl-podman-keeper",
+    "fm:workstation_opt_in.py::_admit_and_run_conduit": "fleet-manager-gateway-conduit",
     "sc:hosting.py::_run": "agent-chat-service",
+    "b:federation_hub_app.py::run_hub_server": "agent-bridge-hub",
     "sc:hosting.py::HostedChat.__init__": "agent-chat-service",
     "si:__main__.py::_serve": "agent-index",
     "sp:hosting.py::_run_service": "agent-pull-requests-service",
@@ -76,82 +85,286 @@
     "r:plugins/agent-bridge/spikes/session-host/session_host.py::SessionHost.run": "session-host-fixture",
     "t:clean-room/scenarios/plugin-process-hygiene-convergence/fixtures/plugin_process_hygiene_convergence.py::run_daemon": "process-hygiene-mock",
     "t:clean-room/gateway-role-tunnels/fixture_service.py::serve": "gateway-role-fixture",
-    "t:clean-room/scenarios/leased-daemon-instances/fixtures/worker.py::main": "$args.service"
+    "t:clean-room/scenarios/leased-daemon-instances/fixtures/worker.py::main": "$args.service",
+    "sp:http_master.py::run_command": "agent-pull-requests-service"
   },
   "context_required": [
+    "r:plugins/agent-remote-driver/src/agent_remote_driver_app/service_lifecycle.py::serve",
     "r:plugins/agent-bridge/spikes/session-host/session_host.py::SessionHost.run",
     "t:clean-room/scenarios/plugin-process-hygiene-convergence/fixtures/plugin_process_hygiene_convergence.py::run_daemon",
     "t:clean-room/gateway-role-tunnels/fixture_service.py::serve",
     "t:clean-room/scenarios/leased-daemon-instances/fixtures/worker.py::main"
   ],
   "admission_owners": {
-    "t:clean-room/gateway-role-tunnels/fixture_service.py": ["t:clean-room/gateway-role-tunnels/fixture_service.py::serve"],
-    "b:service_process_cli.py": ["b:service_start_cli.py::_cmd_start"],
-    "cd:session_host/launcher.py": ["cd:session_host/launcher.py::run_host"],
-    "cd:session_host/launcher_spawn.py": ["cd:session_host/launcher.py::run_host"],
-    "cd:session_host/host.py": ["cd:session_host/host.py::SessionHost.serve"],
-    "cd:headed/backend.py": ["cd:headed/backend.py::HeadedBackend.serve"],
-    "c:connection_owner.py": ["c:connection_owner.py::run_owner_daemon"],
-    "c:owner_startup.py": ["c:connection_owner.py::run_owner_daemon"],
-    "k:docker_proxy.py": ["k:docker_proxy.py::serve"],
-    "k:forward_keeper.py": ["k:forward_keeper.py::cmd_forward_keeper"],
-    "s:copilot_detach.py": ["s:copilot_detach.py::cmd_forward_keeper"],
-    "d:procutil.py": ["d:server.py::serve", "d:supervise_cli.py::_cmd_supervise_serve"],
-    "d:__main__.py": ["d:coordinator_cli.py::_cmd_serve"],
-    "d:coordinator_cli.py": ["d:coordinator_cli.py::_cmd_serve"],
-    "d:supervise_cli.py": ["d:supervise_cli.py::_cmd_supervise_serve"],
-    "d:supervisor_source.py": ["d:supervise_cli.py::_cmd_supervise_serve"],
-    "d:supervisor_lane_status.py": ["d:supervise_cli.py::_run_supervise"],
-    "d:supervisor_registration.py": ["d:producers/schedule.py::serve", "d:producers/emitter.py::serve", "d:producers/webhook.py::serve", "d:supervise_cli.py::_cmd_supervise_serve"],
-    "d:companion.py": ["r:plugins/agent-ssh/transports/dtssh/scripts/dtssh-host-launcher.ps1"],
-    "d:producers/github_pr_review_webhook.py": ["d:producers/github_pr_review_webhook.py::serve"],
-    "d:producers/webhook.py": ["d:producers/webhook.py::serve"],
-    "i:__main__.py": ["i:server.py::serve"],
-    "i:engine/daemon.py": ["e:app.py::run_engine"],
-    "i:engine/lifecycle.py": ["e:app.py::run_engine"],
-    "i:engine/shim.py": ["i:engine/shim.py::run_shim", "e:app.py::run_engine"],
-    "e:app.py": ["e:app.py::run_engine"],
-    "m:__main__.py": ["m:__main__.py::_serve_at_socket"],
-    "m:serve.py": ["m:serve.py::Server.serve_forever"],
-    "m:forward.py": ["m:__main__.py::_serve_at_socket"],
-    "m:cutover.py": ["m:__main__.py::_serve_at_socket"],
-    "m:custody_host.py": ["m:custody_host.py::_run_host"],
-    "m:custody_launch.py": ["m:custody_host.py::_run_host"],
-    "p:__main__.py": ["p:__main__.py::_serve_legacy"],
-    "p:watch_entry.py": ["p:watch_entry.py::serve_passive"],
-    "v:launch.py": ["v:service.py::run_server"],
-    "v:service.py": ["v:service.py::run_server", "v:service.py::_run_resident"],
-    "v:service_generation.py": ["v:service.py::run_server"],
-    "w:status_monitor_cli.py": ["w:status_monitor_cli.py::cmd_status_monitor"],
-    "w:status_monitor_cutover.py": ["w:status_monitor_cli.py::cmd_status_monitor"],
-    "w:status_updater_cli.py": ["w:status_updater_cli.py::cmd_status_updater"],
-    "wm:mux_daemon.py": ["wm:mux_daemon.py::run_daemon_foreground"],
-    "wm:mux_daemon_process.py": ["wm:mux_daemon.py::run_daemon_foreground"],
-    "wm:mux_daemon_cutover.py": ["wm:mux_daemon.py::run_daemon_foreground"],
-    "wm:production_picker/monitor_roots.py": ["w:status_monitor_cli.py::cmd_status_monitor"],
-    "fm:gateway_server.py": ["fm:gateway_server.py::serve"],
-    "fm:gateway_host_start.py": ["fm:gateway_host_runtime.py::run"],
-    "fm:gateway_service_server.py": ["fm:gateway_service_server.py::serve", "fm:gateway_service_server.py::build_app.lifetime", "fm:gateway_service_server.py::start"],
-    "ss:relay.py": ["ss:__main__.py::_foreground"],
-    "ss:local_service.py": ["ss:__main__.py::_foreground"],
-    "n:self_update_dtssh.py": ["r:plugins/agent-ssh/transports/dtssh/scripts/dtssh-host-launcher.ps1"],
-    "r:plugins/agent-index/scripts/cell-runtime.py": ["i:server.py::serve"],
-    "r:plugins/agent-bridge/spikes/session-host/frontend.py": ["r:plugins/agent-bridge/spikes/session-host/session_host.py::SessionHost.run"],
-    "r:plugins/agent-mcp/examples/multiplexer_ab.py": ["m:__main__.py::_serve_at_socket"],
-    "t:clean-room/scenarios/agent-bridge-concurrent-daemon/fixtures/singleton_guard_probe.py": ["b:service_start_cli.py::_cmd_start"],
-    "t:clean-room/scenarios/agent-bridge-cutover/fixtures/cutover_probe.py": ["b:service_start_cli.py::_cmd_start"],
-    "t:clean-room/scenarios/agent-bridge-cutover/fixtures/live_turn_probe.py": ["b:service_start_cli.py::_cmd_start"],
-    "t:clean-room/scenarios/agent-dispatch-cutover/fixtures/cutover_probe.py": ["d:server.py::serve"],
-    "t:clean-room/scenarios/agent-dispatch-supervisor-self-update/fixtures/supervisor_self_update_probe.py": ["d:supervise_cli.py::_cmd_supervise_serve"],
-    "t:clean-room/scenarios/agent-index-cutover/fixtures/cutover_probe.py": ["i:server.py::serve"],
-    "t:clean-room/scenarios/agent-mcp-multiplexer/fixtures/multiplexer_topology_probe.py": ["m:__main__.py::_serve_at_socket"],
-    "t:clean-room/scenarios/plugin-process-hygiene-convergence/fixtures/plugin_process_hygiene_convergence.py": ["t:clean-room/scenarios/plugin-process-hygiene-convergence/fixtures/plugin_process_hygiene_convergence.py::run_daemon"],
-    "t:clean-room/scenarios/leased-daemon-instances/fixtures/probe.py": ["t:clean-room/scenarios/leased-daemon-instances/fixtures/worker.py::main"],
-    "r:fleet-manager/containers/gateway/Dockerfile": ["fm:gateway_service_server.py::serve"],
-    "r:services/dispatch/Dockerfile": ["d:coordinator_cli.py::_cmd_serve"],
-    "r:services/pr/container/Dockerfile": ["sp:hosting.py::_run_service"],
-    "r:services/chat/container/Dockerfile": ["sc:hosting.py::_run"],
-    "r:services/ssh/container/Dockerfile": ["ss:__main__.py::_foreground"]
+    "r:plugins/agent-remote-driver/src/agent_remote_driver_app/service_lifecycle.py": [
+      "r:plugins/agent-remote-driver/src/agent_remote_driver_app/service_lifecycle.py::serve"
+    ],
+    "t:clean-room/gateway-role-tunnels/fixture_service.py": [
+      "t:clean-room/gateway-role-tunnels/fixture_service.py::serve"
+    ],
+    "b:decision_client.py": [
+      "b:app_lifecycle.py::lifespan"
+    ],
+    "b:service_process_cli.py": [
+      "b:service_start_cli.py::_cmd_start"
+    ],
+    "cd:session_host/launcher.py": [
+      "cd:session_host/launcher.py::run_host"
+    ],
+    "cd:session_host/launcher_spawn.py": [
+      "cd:session_host/launcher.py::run_host"
+    ],
+    "cd:session_host/host.py": [
+      "cd:session_host/host.py::SessionHost.serve"
+    ],
+    "cd:session_host/launch_v2.py": [
+      "cd:session_host/launch_v2_host.py::run_v2_host"
+    ],
+    "cd:session_host/launch_v2_host.py": [
+      "cd:session_host/launch_v2_host.py::run_v2_host"
+    ],
+    "cd:headed/backend.py": [
+      "cd:headed/backend.py::HeadedBackend.serve"
+    ],
+    "c:connection_owner.py": [
+      "c:connection_owner.py::run_owner_daemon"
+    ],
+    "c:owner_startup.py": [
+      "c:connection_owner.py::run_owner_daemon"
+    ],
+    "k:docker_proxy.py": [
+      "k:docker_proxy.py::serve"
+    ],
+    "k:forward_keeper.py": [
+      "k:forward_keeper.py::cmd_forward_keeper"
+    ],
+    "s:copilot_detach.py": [
+      "s:copilot_detach.py::cmd_forward_keeper"
+    ],
+    "d:procutil.py": [
+      "d:server.py::serve",
+      "d:supervise_cli.py::_cmd_supervise_serve"
+    ],
+    "d:__main__.py": [
+      "d:coordinator_cli.py::_cmd_serve"
+    ],
+    "d:coordinator_cli.py": [
+      "d:coordinator_cli.py::_cmd_serve"
+    ],
+    "d:supervise_cli.py": [
+      "d:supervise_cli.py::_cmd_supervise_serve"
+    ],
+    "d:supervisor_source.py": [
+      "d:supervise_cli.py::_cmd_supervise_serve"
+    ],
+    "d:supervisor_lane_status.py": [
+      "d:supervise_cli.py::_run_supervise"
+    ],
+    "d:supervisor_registration.py": [
+      "d:producers/schedule.py::serve",
+      "d:producers/emitter.py::serve",
+      "d:producers/webhook.py::serve",
+      "d:supervise_cli.py::_cmd_supervise_serve"
+    ],
+    "d:companion.py": [
+      "r:plugins/agent-ssh/transports/dtssh/scripts/dtssh-host-launcher.ps1"
+    ],
+    "d:producers/github_pr_review_webhook.py": [
+      "d:producers/github_pr_review_webhook.py::serve"
+    ],
+    "d:producers/webhook.py": [
+      "d:producers/webhook.py::serve"
+    ],
+    "i:__main__.py": [
+      "i:server.py::serve"
+    ],
+    "i:engine/daemon.py": [
+      "e:app.py::run_engine"
+    ],
+    "i:engine/lifecycle.py": [
+      "e:app.py::run_engine"
+    ],
+    "i:engine/shim.py": [
+      "i:engine/shim.py::run_shim",
+      "e:app.py::run_engine"
+    ],
+    "e:app.py": [
+      "e:app.py::run_engine"
+    ],
+    "m:__main__.py": [
+      "m:__main__.py::_serve_at_socket"
+    ],
+    "m:serve.py": [
+      "m:serve.py::Server.serve_forever"
+    ],
+    "m:forward.py": [
+      "m:__main__.py::_serve_at_socket"
+    ],
+    "m:cutover.py": [
+      "m:__main__.py::_serve_at_socket"
+    ],
+    "m:custody_host.py": [
+      "m:custody_host.py::_run_host"
+    ],
+    "m:custody_launch.py": [
+      "m:custody_host.py::_run_host"
+    ],
+    "m:warm_cli.py": [
+      "m:warm_cli.py::run_warm_host"
+    ],
+    "p:__main__.py": [
+      "p:__main__.py::_serve_legacy"
+    ],
+    "p:watch_entry.py": [
+      "p:watch_entry.py::serve_passive"
+    ],
+    "v:launch.py": [
+      "v:service.py::run_server"
+    ],
+    "v:service.py": [
+      "v:service.py::run_server",
+      "v:service.py::_run_resident"
+    ],
+    "v:service_generation.py": [
+      "v:service.py::run_server"
+    ],
+    "w:status_monitor_cli.py": [
+      "w:status_monitor_cli.py::cmd_status_monitor"
+    ],
+    "w:status_monitor_cutover.py": [
+      "w:status_monitor_cli.py::cmd_status_monitor"
+    ],
+    "w:status_updater_cli.py": [
+      "w:status_updater_cli.py::cmd_status_updater"
+    ],
+    "wm:mux_daemon.py": [
+      "wm:mux_daemon.py::run_daemon_foreground"
+    ],
+    "wm:mux_daemon_process.py": [
+      "wm:mux_daemon.py::run_daemon_foreground"
+    ],
+    "wm:mux_daemon_cutover.py": [
+      "wm:mux_daemon.py::run_daemon_foreground"
+    ],
+    "wm:watch_cache_cutover.py": [
+      "wm:terminal_bridge_cache.py::run_watch_cache_resident"
+    ],
+    "wm:automatic_updates_process.py": [
+      "wm:automatic_updates_runtime.py::Worker.run"
+    ],
+    "wm:automatic_updates_runtime.py": [
+      "wm:automatic_updates_runtime.py::Worker.run"
+    ],
+    "wm:footprint_migration_detach.py": [
+      "wm:footprint_migration_detach.py::runner_entry"
+    ],
+    "wm:production_picker/monitor_roots.py": [
+      "w:status_monitor_cli.py::cmd_status_monitor"
+    ],
+    "fm:gateway_server.py": [
+      "fm:gateway_server.py::serve"
+    ],
+    "fm:gateway_host_start.py": [
+      "fm:gateway_host_runtime.py::run"
+    ],
+    "fm:wsl_podman_keeper.py": [
+      "fm:wsl_podman_keeper.py::_admit_and_run_keeper"
+    ],
+    "fm:workstation_opt_in.py": [
+      "fm:workstation_opt_in.py::_admit_and_run_conduit"
+    ],
+    "fm:gateway_service_server.py": [
+      "fm:gateway_service_server.py::serve",
+      "fm:gateway_service_server.py::build_app.lifetime",
+      "fm:gateway_service_server.py::start"
+    ],
+    "ss:relay.py": [
+      "ss:__main__.py::_foreground"
+    ],
+    "ss:local_service.py": [
+      "ss:__main__.py::_foreground"
+    ],
+    "n:self_update_dtssh.py": [
+      "r:plugins/agent-ssh/transports/dtssh/scripts/dtssh-host-launcher.ps1"
+    ],
+    "r:plugins/agent-index/scripts/cell-runtime.py": [
+      "i:server.py::serve"
+    ],
+    "r:plugins/agent-bridge/spikes/session-host/frontend.py": [
+      "r:plugins/agent-bridge/spikes/session-host/session_host.py::SessionHost.run"
+    ],
+    "r:plugins/agent-mcp/examples/multiplexer_ab.py": [
+      "m:__main__.py::_serve_at_socket"
+    ],
+    "t:clean-room/scenarios/agent-bridge-concurrent-daemon/fixtures/singleton_guard_probe.py": [
+      "b:service_start_cli.py::_cmd_start"
+    ],
+    "t:clean-room/scenarios/agent-bridge-cutover/fixtures/cutover_probe.py": [
+      "b:service_start_cli.py::_cmd_start"
+    ],
+    "t:clean-room/scenarios/agent-bridge-cutover/fixtures/live_turn_probe.py": [
+      "b:service_start_cli.py::_cmd_start"
+    ],
+    "t:clean-room/scenarios/agent-dispatch-cutover/fixtures/cutover_probe.py": [
+      "d:server.py::serve"
+    ],
+    "t:clean-room/scenarios/agent-dispatch-supervisor-self-update/fixtures/supervisor_self_update_probe.py": [
+      "d:supervise_cli.py::_cmd_supervise_serve"
+    ],
+    "t:clean-room/scenarios/agent-index-cutover/fixtures/cutover_probe.py": [
+      "i:server.py::serve"
+    ],
+    "t:clean-room/scenarios/agent-mcp-multiplexer/fixtures/multiplexer_topology_probe.py": [
+      "m:__main__.py::_serve_at_socket"
+    ],
+    "t:clean-room/scenarios/plugin-process-hygiene-convergence/fixtures/plugin_process_hygiene_convergence.py": [
+      "t:clean-room/scenarios/plugin-process-hygiene-convergence/fixtures/plugin_process_hygiene_convergence.py::run_daemon"
+    ],
+    "t:clean-room/scenarios/leased-daemon-instances/fixtures/probe.py": [
+      "t:clean-room/scenarios/leased-daemon-instances/fixtures/worker.py::main"
+    ],
+    "r:fleet-manager/containers/gateway/Dockerfile": [
+      "fm:gateway_service_server.py::serve"
+    ],
+    "r:fleet-manager/containers/gateway/Containerfile": [
+      "fm:gateway_service_server.py::serve"
+    ],
+    "r:services/dispatch/Dockerfile": [
+      "d:coordinator_cli.py::_cmd_serve"
+    ],
+    "r:services/dispatch/Containerfile": [
+      "d:coordinator_cli.py::_cmd_serve"
+    ],
+    "r:services/pr/container/Dockerfile": [
+      "sp:hosting.py::_run_service"
+    ],
+    "r:services/pr/Containerfile": [
+      "sp:hosting.py::_run_service"
+    ],
+    "r:services/index/Containerfile": [
+      "si:__main__.py::_serve"
+    ],
+    "r:services/chat/container/Dockerfile": [
+      "sc:hosting.py::_run"
+    ],
+    "r:services/chat/Containerfile": [
+      "sc:hosting.py::_run"
+    ],
+    "r:plugins/agent-bridge/Dockerfile.hub": [
+      "b:federation_hub_app.py::run_hub_server"
+    ],
+    "b:federation_hub_app.py": [
+      "b:federation_hub_app.py::run_hub_server"
+    ],
+    "r:services/ssh/container/Dockerfile": [
+      "ss:__main__.py::_foreground"
+    ],
+    "r:services/ssh/Containerfile": [
+      "ss:__main__.py::_foreground"
+    ],
+    "sp:http_master.py": [
+      "sp:http_master.py::run_command"
+    ]
   },
   "native_entrypoints": {
     "r:plugins/agent-ssh/transports/dtssh/scripts/dtssh-host-launcher.ps1": "agent-ssh-dtssh-watchdog",
@@ -171,7 +384,9 @@
         "lease-fields": "finite-worker"
       },
       "resource": "daemon_instance_runtime.pyz",
-      "platforms": ["linux"]
+      "platforms": [
+        "linux"
+      ]
     }
   ],
   "finite_helpers": {
@@ -195,8 +410,9 @@
   },
   "sites": {
     "resident": {
+      "r:plugins/agent-remote-driver/src/agent_remote_driver_app/service_lifecycle.py::start::spawn_daemon": 1,
       "fm:gateway_host_start.py::ensure::spawn_daemon": 1,
-      "ss:local_service.py::start::spawn_daemon": 1,
+      "ss:local_service.py::_start::spawn_daemon": 1,
       "r:services/ssh/container/Dockerfile::<script>::ENTRYPOINT": 1,
       "r:services/ssh/container/Dockerfile::<script>::CMD": 1,
       "t:clean-room/gateway-role-tunnels/fixture_service.py::_supervise::spawn_daemon": 1,
@@ -206,6 +422,7 @@
       "cd:session_host/host.py::SessionHost.serve::start_server": 1,
       "cd:session_host/host.py::SessionHost.serve::create_server": 1,
       "cd:session_host/host.py::SessionHost.serve_forever::serve_forever": 1,
+      "cd:session_host/launch_v2.py::_fork_host::fork": 1,
       "cd:headed/backend.py::HeadedBackend.serve::start_server": 1,
       "cd:headed/backend.py::HeadedBackend.serve::create_server": 1,
       "c:owner_startup.py::spawn_owner_process::spawn_daemon": 1,
@@ -225,6 +442,8 @@
       "m:forward.py::_spawn_serve_host::spawn_daemon": 1,
       "m:custody_launch.py::_spawn::spawn_daemon": 1,
       "m:custody_host.py::_run_host::serve_forever": 1,
+      "m:warm_cli.py::_spawn_warm_host::spawn_daemon": 1,
+      "m:warm_cli.py::run_warm_host::serve_forever": 1,
       "m:__main__.py::_serve_at_socket::serve_forever": 1,
       "m:serve.py::Server._start_control_listener::start_server": 1,
       "m:serve.py::Server.serve_forever::start_server": 1,
@@ -239,6 +458,10 @@
       "wm:mux_daemon.py::MuxDaemonRuntime.start::start_server": 1,
       "wm:mux_daemon_process.py::spawn_detached::spawn_daemon": 1,
       "wm:mux_daemon_cutover.py::spawn_passive::spawn_daemon": 1,
+      "wm:watch_cache_cutover.py::spawn_watch_cache_slot::spawn_daemon": 1,
+      "wm:automatic_updates_process.py::spawn_worker::spawn_daemon": 1,
+      "wm:footprint_migration_detach.py::spawn_runner::spawn_daemon": 1,
+      "wm:automatic_updates_runtime.py::Worker._run::start_server": 1,
       "wm:production_picker/monitor_roots.py::_spawn_status_monitor::spawn_daemon": 1,
       "d:producers/github_pr_review_webhook.py::serve::uvicorn.run": 1,
       "d:producers/webhook.py::serve::uvicorn.run": 1,
@@ -262,13 +485,31 @@
       "fm:gateway_service_server.py::serve::run_app": 1,
       "r:fleet-manager/containers/gateway/Dockerfile::<script>::ENTRYPOINT": 1,
       "r:fleet-manager/containers/gateway/Dockerfile::<script>::CMD": 1,
+      "r:fleet-manager/containers/gateway/Containerfile::<script>::ENTRYPOINT": 1,
+      "r:fleet-manager/containers/gateway/Containerfile::<script>::CMD": 1,
       "r:services/dispatch/Dockerfile::<script>::ENTRYPOINT": 1,
+      "r:services/dispatch/Containerfile::<script>::ENTRYPOINT": 1,
+      "r:services/dispatch/Containerfile::<script>::CMD": 1,
       "r:services/pr/container/Dockerfile::<script>::ENTRYPOINT": 1,
       "r:services/pr/container/Dockerfile::<script>::CMD": 1,
+      "r:services/pr/Containerfile::<script>::ENTRYPOINT": 1,
+      "r:services/pr/Containerfile::<script>::CMD": 1,
+      "r:services/index/Containerfile::<script>::ENTRYPOINT": 1,
+      "r:services/index/Containerfile::<script>::CMD": 1,
       "r:services/chat/container/Dockerfile::<script>::ENTRYPOINT": 1,
-      "r:services/chat/container/Dockerfile::<script>::CMD": 1
+      "r:services/chat/container/Dockerfile::<script>::CMD": 1,
+      "r:services/chat/Containerfile::<script>::ENTRYPOINT": 1,
+      "r:services/chat/Containerfile::<script>::CMD": 1,
+      "r:services/ssh/Containerfile::<script>::ENTRYPOINT": 1,
+      "r:services/ssh/Containerfile::<script>::CMD": 1,
+      "r:plugins/agent-bridge/Dockerfile.hub::<script>::ENTRYPOINT": 1,
+      "sp:http_master.py::HttpMasterServer.serve_forever::serve_forever": 1,
+      "sp:http_master.py::run_command::serve_forever": 1
     },
     "supervised-service-child": {
+      "b:decision_client.py::PersistentDecisionClient._ensure_started_locked::create_subprocess_exec": 1,
+      "fm:wsl_podman_keeper.py::_run_child_keepalive::Popen": 1,
+      "fm:workstation_opt_in.py::_spawn_ssh_tunnel::Popen": 1,
       "ss:relay.py::NativeRelay.run::Popen": 1,
       "d:supervisor_registration.py::SubprocessLauncher.launch::spawn_instance": 1,
       "d:companion.py::_launch_gated::Popen": 1,
@@ -288,7 +529,7 @@
       "cd:headed/caller.py::execute::Popen": 1,
       "k:stdio_pump.py::exec_stdio::Popen": 1,
       "s:copilot_detach.py::cmd_attached::Popen": 1,
-      "w:__main__.py::cmd_launch::Popen": 1,
+      "w:manager_launch_cli.py::cmd_launch::Popen": 1,
       "w:copilot_cli.py::cmd_copilot::Popen": 1,
       "w:manager_launch_cli.py::_run_direct_launch_fallback::Popen": 2,
       "r:plugins/agent-bridge/spikes/session-host/session_host.py::SessionHost.spawn_child::Popen": 1,
@@ -332,8 +573,7 @@
       "r:plugins/agent-ssh/scripts/command_lifecycle.py::run_lifecycle::Popen": 1,
       "r:plugins/agent-vault/scripts/command_lifecycle.py::run_lifecycle::Popen": 1,
       "r:plugins/agent-worktrees/scripts/command_lifecycle.py::run_lifecycle::Popen": 1,
-      "r:plugins/budget-guidance/scripts/command_lifecycle.py::run_lifecycle::Popen": 1,
-      "r:plugins/agent-worktrees/scripts/runtime_install.py::install::Popen": 1,
+      "r:plugins/agent-worktrees/scripts/runtime_input_verifier.py::wait_for_settlement::Popen": 1,
       "r:plugins/agent-worktrees/scripts/runtime_install_modes.py::run::Popen": 1,
       "r:plugins/agent-bridge/scripts/installer_driver.py::execute::Popen": 1,
       "r:plugins/agent-codespaces/scripts/installer_driver.py::execute::Popen": 1,
@@ -347,7 +587,7 @@
       "r:plugins/agent-ssh/scripts/installer_driver.py::execute::Popen": 1,
       "r:plugins/agent-vault/scripts/installer_driver.py::execute::Popen": 1,
       "r:plugins/agent-worktrees/scripts/installer_driver.py::execute::Popen": 1,
-      "r:plugins/budget-guidance/scripts/installer_driver.py::execute::Popen": 1,
+      "r:plugins/agent-worktrees/src/agent_worktrees/manager_release_custody.py::await_durable_publication::Popen": 1,
       "r:plugins/agent-worktrees/scripts/runtime_install_driver.py::_execute::Popen": 1,
       "r:plugins/agent-worktrees/scripts/runtime_install_driver.py::adopt_broker::Popen": 1,
       "r:worktree-manager/scripts/installer_driver.py::execute::Popen": 1,
@@ -365,12 +605,25 @@
       "r:worktree-manager/bin/pane-wrapper.ps1::<script>::Start-Process": 1,
       "r:services/pr/container/Dockerfile::<script>::HEALTHCHECK": 1,
       "r:services/chat/container/Dockerfile::<script>::HEALTHCHECK": 1,
+      "r:fleet-manager/containers/gateway/Containerfile::<script>::HEALTHCHECK": 1,
+      "r:services/dispatch/Containerfile::<script>::HEALTHCHECK": 1,
+      "r:services/pr/Containerfile::<script>::HEALTHCHECK": 1,
+      "r:services/index/Containerfile::<script>::HEALTHCHECK": 1,
+      "r:services/chat/Containerfile::<script>::HEALTHCHECK": 1,
+      "r:services/ssh/Containerfile::<script>::HEALTHCHECK": 1,
+      "r:plugins/agent-bridge/Dockerfile.hub::<script>::HEALTHCHECK": 1,
       "r:plugins/agent-conduct-guidance/skills/requesting-windows-elevation/scripts/elevation-worker.ps1::<script>::Start-Process": 1,
       "t:clean-room/scenarios/plugin-process-hygiene-convergence/fixtures/plugin_process_hygiene_convergence.py::_spawn::Popen": 1
     },
     "caller-contained": {
+      "s:probe.py::_probe_posix_async::create_subprocess_exec": 1,
+      "s:windows_command_init.py::main::Popen": 1,
+      "l:sync/events_rotate.py::_ProcessTree.popen::Popen": 2,
+      "t:dispatch_bridge_ipc_trial.py::main::Popen": 1,
       "m:owner_bootstrap.py::_windows_start::Popen": 1,
       "t:run-manager-runtime-acceptance.py::_runtime_group::Popen": 1,
+      "t:runtime_source_capture.py::_capture::Popen": 1,
+      "r:plugins/agent-worktrees/scripts/_runtime_admission/tools/runtime_source_capture.py::_capture::Popen": 1,
       "cd:headed/auth_wait.py::AuthWaitReceiver.serve::start_server": 1,
       "v:authenticated_curl.py::execute::create_subprocess_exec": 1,
       "r:plugins/agent-index/scripts/historical_registration_owner.py::NativeTaskOwner.__enter__::Popen": 1,
@@ -378,8 +631,10 @@
       "t:core_native_feed_resolution.py::_serve::serve_forever": 1,
       "r:plugins/efforts/skills/driving-effort-agendas/scripts/agenda_publish.py::_invoke::create_subprocess_exec": 1,
       "wm:agenda_transport.py::_owned_process::Popen": 1,
+      "d:fleet_placement.py::_capture_posix::Popen": 1,
       "r:plugins/customizing-copilot/scripts/run-skill-selection-spike.mjs::<script>::fork": 1,
       "r:plugins/customizing-copilot/scripts/skill-selection-host.mjs::<script>::fork": 1,
+      "r:plugins/agent-worktrees/extensions/agent-worktrees/resident-post-tool.mjs::<script>::spawn": 1,
       "r:plugins/agent-bridge/scripts/daemon_instances.ps1::<script>::Process.Start": 1,
       "r:plugins/agent-codespaces/scripts/daemon_instances.ps1::<script>::Process.Start": 1,
       "r:plugins/agent-containers/scripts/daemon_instances.ps1::<script>::Process.Start": 1,
@@ -392,17 +647,21 @@
       "r:plugins/agent-ssh/scripts/daemon_instances.ps1::<script>::Process.Start": 1,
       "r:plugins/agent-vault/scripts/daemon_instances.ps1::<script>::Process.Start": 1,
       "r:plugins/agent-worktrees/scripts/daemon_instances.ps1::<script>::Process.Start": 1,
-      "r:plugins/budget-guidance/scripts/daemon_instances.ps1::<script>::Process.Start": 1,
       "r:plugins/wsl-setup/skills/setting-up-wsl/references/daemon_instances.ps1::<script>::Process.Start": 1,
       "r:worktree-manager/scripts/daemon_instances.ps1::<script>::Process.Start": 1,
       "t:retirement_custody_acceptance.py::qualify::Popen": 2,
       "t:windows_normal_process_lifetime.py::_launcher::Popen": 1,
       "t:windows_normal_process_lifetime.py::_worker::Popen": 1,
       "t:mcp_bootstrap_lifetime.py::caller::Popen": 1,
-      "r:plugins/agent-worktrees/scripts/pre-tool-hook.ps1::<script>::Process.Start": 1,
+      "r:plugins/copilot-extensions-maintainer/extensions/copilot-extensions-maintainer/mention-guard.mjs::<script>::spawn": 1,
       "r:plugins/agent-worktrees/scripts/managed-session.ps1::<script>::Process.Start": 1,
       "t:windows_broker_protocol_acceptance.py::negative_topology::Popen": 1,
       "t:windows_launch_broker_probe.ps1::<script>::Process.Start": 1,
+      "r:plugins/agent-bridge/scripts/bootstrap-capture.ps1::<script>::Process.Start": 1,
+      "r:plugins/agent-codespaces/scripts/bootstrap-capture.ps1::<script>::Process.Start": 1,
+      "r:plugins/agent-index/scripts/bootstrap-capture.ps1::<script>::Process.Start": 1,
+      "r:plugins/agent-pull-requests/scripts/bootstrap-capture.ps1::<script>::Process.Start": 1,
+      "r:plugins/agent-vault/scripts/bootstrap-capture.ps1::<script>::Process.Start": 1,
       "r:plugins/agent-bridge/scripts/installation-context/shell-caller-owned.ps1::<script>::Process.Start": 1,
       "r:plugins/agent-codespaces/scripts/installation-context/shell-caller-owned.ps1::<script>::Process.Start": 1,
       "r:plugins/agent-containers/scripts/installation-context/shell-caller-owned.ps1::<script>::Process.Start": 1,
@@ -415,18 +674,17 @@
       "r:plugins/agent-ssh/scripts/installation-context/shell-caller-owned.ps1::<script>::Process.Start": 1,
       "r:plugins/agent-vault/scripts/installation-context/shell-caller-owned.ps1::<script>::Process.Start": 1,
       "r:plugins/agent-worktrees/scripts/installation-context/shell-caller-owned.ps1::<script>::Process.Start": 1,
-      "r:plugins/budget-guidance/scripts/installation-context/shell-caller-owned.ps1::<script>::Process.Start": 1,
       "r:plugins/agent-worktrees/scripts/native-seed-boundary.ps1::<script>::Process.Start": 3,
       "r:worktree-manager/bin/pane-wrapper.ps1::<script>::Process.Start": 2,
       "r:worktree-manager/bin/launch-session.ps1::<script>::Process.Start": 3,
+      "wm:automatic_updates_runtime.py::Worker.cycle::create_subprocess_exec": 1,
       "r:fleet-manager/src/fleet_manager/host_profile.py::_parser::Popen": 1,
       "fm:gateway_transport.py::_addresses::Popen": 1,
       "b:acquisition_authority.py::_run_worktree_command::create_subprocess_exec": 1,
-      "b:bridge_lock.py::remove_sync::Popen": 1,
       "b:bridge_lock.py::write::create_subprocess_exec": 1,
+      "b:core_v2/local_driver_transport.py::LocalDriverVenueTransport._run_bundle::create_subprocess_exec": 1,
       "b:procgroup.py::terminate_windows_tree::create_subprocess_exec": 1,
       "b:reader_command.py::OwnedReaderCommand.run::Popen": 1,
-      "b:routes/worktrees.py::_exec_ex::create_subprocess_exec": 1,
       "b:session_host/codespace_transport.py::CodeSpaceTransport.push_file::create_subprocess_exec": 1,
       "b:session_host/codespace_transport.py::_refresh_checkout_metadata::create_subprocess_exec": 1,
       "b:session_host/container_transport.py::_run_provider::create_subprocess_exec": 1,
@@ -440,6 +698,7 @@
       "k:rescue_protocol.py::_docker_bytes::Popen": 1,
       "k:rescue_protocol.py::_stream_member::Popen": 1,
       "d:companion_capture.py::_run_captured::Popen": 1,
+      "d:control_authority.py::ControlAuthority._owned_fetch::Popen": 1,
       "d:procutil.py::run_background_capture::Popen": 1,
       "d:procutil.py::run_ssh_command::Popen": 1,
       "d:ssh_tunnel.py::_open_forward_once::Popen": 1,
@@ -452,6 +711,7 @@
       "m:transports/cli.py::CliTransport._call::create_subprocess_exec": 1,
       "m:transports/stdio.py::StdioTransport.start::create_subprocess_exec": 1,
       "w:__main__.py::_start_project_session_hook::Popen": 1,
+      "w:checkout_hydration_resident.py::run_project_pass::Popen": 1,
       "w:launch_seed_exec.py::_launch::Popen": 1,
       "w:normalized_backend.py::launch::Popen": 1,
       "w:launch_seed_posix.py::execute::fork": 2,
@@ -464,78 +724,85 @@
       "wm:production_picker/picker_tui/data_ssh.py::LiveLoader._spawn::Popen": 1,
       "wm:production_picker/picker_tui/data_ssh.py::LiveLoader._spawn_stream::Popen": 1,
       "r:plugins/agent-worktrees/scripts/_runtime_admission/worktree-manager/src/worktree_manager/engine_origin.py::_native_acquisition::Popen": 1,
-      "r:plugins/agent-worktrees/scripts/hook_client.py::_fallback_legacy_session_start::Popen": 1,
+      "r:plugins/agent-worktrees/scripts/hook_lifecycle_runtime.py::run_legacy_start::Popen": 1,
+      "r:plugins/agent-worktrees/scripts/session_dynamic_guidance.py::_run_dynamic_writer::Popen": 1,
       "t:plugin_test_containment.py::_posix_worker::Popen": 1,
       "t:plugin_test_containment.py::_worker_main::Popen": 1,
       "t:plugin_test_containment.py::_run_contained_process::Popen": 1,
       "t:native_qualification_receiver.py::receive::Popen": 1,
       "t:native_process_stage.py::candidate::Popen": 1,
+      "t:_runtime_smoke_test_proc.py::run_cmd::Popen": 1,
       "r:plugins/agent-index/scripts/cell-runtime.py::_spawn_windows_owned_process::Popen": 1,
       "r:plugins/agent-mcp/examples/ado/probe.py::main::Popen": 1,
-      "r:plugins/budget-guidance/src/budget_guidance/_command_host.py::main::posix_spawn": 1,
       "r:plugins/agent-ssh/scripts/write_session_guidance.py::_run_owned_contributor::Popen": 1,
       "r:plugins/agent-remote-driver/extensions/agent-remote-driver/driver-server.mjs::<script>::createServer": 1,
       "r:plugins/agent-remote-driver/extensions/agent-remote-driver/driver-server.mjs::<script>::listen": 2,
-      "r:plugins/agent-remote-driver/extensions/agent-remote-driver/extension.mjs::<script>::listen": 1,
+      "r:plugins/agent-remote-driver/extensions/agent-remote-driver/driver-extension.mjs::<script>::listen": 1,
       "t:clean-room/scenarios/agent-bridge-concurrent-relay/fixtures/relay_collision_probe.py::_check_live_occupant_ephemeral_fallback::start_server": 1
     },
     "native": {
       "t:windows_normal_process_lifetime.py::_worker::spawn_daemon": 1,
       "t:windows_broker_protocol_acceptance.py::caller::spawn_daemon": 1,
       "t:windows_launch_broker_probe.py::broker::Popen": 1,
-      "r:plugins/agent-bridge/scripts/install.ps1::<script>::Start-Process": 3,
+      "r:plugins/agent-bridge/scripts/install.ps1::<script>::Start-Process": 2,
+      "r:plugins/agent-bridge/scripts/install.ps1::<script>::Process.Start": 1,
       "r:plugins/agent-bridge/scripts/install.ps1::<script>::New-ScheduledTaskAction": 1,
       "r:plugins/agent-bridge/scripts/install.sh::<script>::ExecStart": 1,
       "r:plugins/agent-bridge/scripts/install.sh::<script>::nohup": 1,
       "r:plugins/agent-bridge/scripts/repair-scheduled-task.ps1::<script>::Start-Process": 1,
-      "r:plugins/agent-codespaces/scripts/install.ps1::<script>::Start-Process": 2,
+      "r:plugins/agent-codespaces/scripts/install.ps1::<script>::Start-Process": 1,
+      "r:plugins/agent-codespaces/scripts/install.ps1::<script>::Process.Start": 1,
       "r:plugins/agent-codespaces/scripts/install.ps1::<script>::New-ScheduledTaskAction": 1,
       "r:plugins/agent-codespaces/scripts/install.sh::<script>::ExecStart": 1,
       "r:plugins/agent-containers/scripts/bootstrap-check.ps1::<script>::Start-Process": 1,
       "r:plugins/agent-containers/scripts/bootstrap-check.sh::<script>::nohup": 1,
-      "r:plugins/agent-containers/scripts/init.ps1::<script>::Start-Process": 2,
+      "r:plugins/agent-containers/scripts/init.ps1::<script>::Start-Process": 1,
+      "r:plugins/agent-containers/scripts/init.ps1::<script>::Process.Start": 1,
       "r:plugins/agent-dispatch/scripts/bootstrap-check.ps1::<script>::Start-Process": 1,
       "r:plugins/agent-dispatch/scripts/bootstrap-check.sh::<script>::nohup": 1,
-      "r:plugins/agent-dispatch/scripts/install.ps1::<script>::Start-Process": 2,
+      "r:plugins/agent-dispatch/scripts/install.ps1::<script>::Start-Process": 1,
+      "r:plugins/agent-dispatch/scripts/install.ps1::<script>::Process.Start": 1,
       "r:plugins/agent-dispatch/scripts/install.ps1::<script>::New-ScheduledTaskAction": 3,
       "r:plugins/agent-dispatch/src/agent_dispatch/windows-scheduling.ps1::<script>::New-ScheduledTaskAction": 1,
       "r:plugins/agent-dispatch/scripts/install.sh::<script>::ExecStart": 2,
       "r:plugins/agent-dispatch/scripts/delegated-waiter-callback.ps1::<script>::Process.Start": 1,
       "r:plugins/agent-pull-requests/scripts/bootstrap-check.admission.ps1::<script>::Process.Start": 1,
-      "r:plugins/agent-index/scripts/install.ps1::<script>::Start-Process": 3,
+      "r:plugins/agent-index/scripts/install.ps1::<script>::Start-Process": 2,
+      "r:plugins/agent-index/scripts/install.ps1::<script>::Process.Start": 1,
       "r:plugins/agent-index/scripts/install.ps1::<script>::New-ScheduledTaskAction": 1,
       "r:plugins/agent-index/scripts/install.sh::<script>::ExecStart": 2,
       "r:plugins/agent-index/scripts/install.sh::<script>::nohup": 1,
-      "r:plugins/agent-logger/scripts/install.ps1::<script>::Start-Process": 2,
+      "r:plugins/agent-logger/scripts/install.ps1::<script>::Start-Process": 1,
+      "r:plugins/agent-logger/scripts/install.ps1::<script>::Process.Start": 1,
       "r:plugins/agent-logger/scripts/install.ps1::<script>::New-ScheduledTaskAction": 1,
       "r:plugins/agent-logger/scripts/install.sh::<script>::ExecStart": 1,
       "r:plugins/agent-machines/scripts/bootstrap-check.ps1::<script>::Start-Process": 4,
       "r:plugins/agent-machines/scripts/bootstrap-check.sh::<script>::nohup": 3,
-      "r:plugins/agent-machines/scripts/init.ps1::<script>::Start-Process": 2,
+      "r:plugins/agent-machines/scripts/init.ps1::<script>::Start-Process": 1,
+      "r:plugins/agent-machines/scripts/init.ps1::<script>::Process.Start": 1,
       "r:plugins/agent-machines/scripts/invoke-payload-runtime.ps1::<script>::Start-Process": 1,
-      "r:plugins/agent-mcp/scripts/init.ps1::<script>::Start-Process": 2,
-      "r:plugins/agent-pull-requests/scripts/install.ps1::<script>::Start-Process": 2,
-      "r:plugins/agent-ssh/scripts/install.ps1::<script>::Start-Process": 2,
+      "r:plugins/agent-mcp/scripts/init.ps1::<script>::Start-Process": 1,
+      "r:plugins/agent-mcp/scripts/init.ps1::<script>::Process.Start": 1,
+      "r:plugins/agent-pull-requests/scripts/install.ps1::<script>::Start-Process": 1,
+      "r:plugins/agent-pull-requests/scripts/install.ps1::<script>::Process.Start": 1,
+      "r:plugins/agent-ssh/scripts/install.ps1::<script>::Start-Process": 1,
+      "r:plugins/agent-ssh/scripts/install.ps1::<script>::Process.Start": 1,
       "r:plugins/agent-ssh/transports/dtssh/scripts/dtssh-host-launcher.ps1::<script>::Start-Process": 2,
       "r:plugins/agent-ssh/transports/dtssh/scripts/install-host.ps1::<script>::New-ScheduledTaskAction": 1,
       "r:plugins/agent-ssh/transports/dtssh/scripts/install-host.ps1::<script>::Start-Process": 4,
       "r:plugins/agent-ssh/transports/dtssh/scripts/install-host.ps1::<script>::Win32_Process.Create": 1,
       "r:plugins/agent-worktrees/bin/agent-worktrees-update-entry.ps1::<script>::Win32_Process.Create": 1,
-      "r:plugins/agent-vault/scripts/install.ps1::<script>::Start-Process": 2,
-      "r:plugins/agent-vault/scripts/install.ps1::<script>::New-ScheduledTaskAction": 1,
+      "r:plugins/agent-vault/scripts/install.ps1::<script>::Start-Process": 1,
+      "r:plugins/agent-vault/scripts/install.ps1::<script>::Process.Start": 1,
+      "r:plugins/agent-vault/scripts/install.ps1::<script>::New-ScheduledTaskAction": 2,
       "r:plugins/agent-vault/scripts/install.sh::<script>::ExecStart": 1,
       "r:plugins/agent-worktrees/scripts/default-setup.ps1::<script>::Start-Process": 1,
-      "r:plugins/agent-worktrees/scripts/install.ps1::<script>::Start-Process": 2,
-      "r:plugins/agent-worktrees/scripts/install.ps1::<script>::Process.Start": 1,
+      "r:plugins/agent-worktrees/scripts/install.ps1::<script>::Start-Process": 1,
+      "r:plugins/agent-worktrees/scripts/install.ps1::<script>::Process.Start": 2,
       "r:plugins/agent-worktrees/scripts/invoke-payload-runtime.ps1::<script>::Start-Process": 1,
       "r:plugins/agent-worktrees/scripts/invoke-payload-runtime.sh::<script>::nohup": 2,
       "r:plugins/agent-worktrees/scripts/launch-command.ps1::<script>::Start-Process": 1,
       "r:plugins/agent-worktrees/scripts/service-utils.ps1::<script>::Start-Process": 1,
-      "r:plugins/budget-guidance/scripts/bootstrap-check.ps1::<script>::Start-Process": 1,
-      "r:plugins/budget-guidance/scripts/bootstrap-check.sh::<script>::nohup": 1,
-      "r:plugins/budget-guidance/scripts/install.ps1::<script>::Start-Process": 5,
-      "r:plugins/budget-guidance/scripts/install.ps1::<script>::Process.Start": 1,
-      "r:plugins/budget-guidance/scripts/write-session-guidance.ps1::<script>::Process.Start": 1,
       "r:plugins/efforts/scripts/emit-policy.ps1::<script>::Process.Start": 2,
       "r:plugins/wsl-setup/skills/setting-up-wsl/references/wsl-keepalive.ps1::<script>::New-ScheduledTaskAction": 1,
       "r:plugins/wsl-setup/skills/setting-up-wsl/references/wsl-keepalive-owner.ps1::<script>::Start-Process": 1,

@@ -6,23 +6,14 @@ actually needed.
 
 ## Payload Command Resolution
 
-The agent-worktrees session command catalog supplies an exact `argv[0]`
-owned by this plugin payload. Replace `<agent-worktrees catalog argv[0]>` in
-direct runtime operations with that raw path. Quote the path at each shell
-call site; if assigning it to a variable, store the raw path without
-embedded quote characters and invoke the variable quoted. Never paste an
-absolute path unquoted, search `PATH`, or substitute a same-named command
-from another payload. Project binstubs and commands explicitly labeled as
-management boundaries remain distinct attributable entry points. In
-PowerShell, invoke the catalog path as `& "<agent-worktrees catalog argv[0]>" <args>`.
+Invoke `agent-worktrees` directly on `PATH` (`~/.local/bin`, with `.local/bin/` in the session folder available as a compatibility forwarder when `PATH` was not inherited).
 
-The payload command provisions its runtime on first use and works without
-the interactive launcher. If session-start hooks did not publish the
-catalog, enumerate installed agent-worktrees payloads and fail unless
-exactly one exists. Invoke that payload's `bin/payload/agent-worktrees` on
-POSIX or `bin\payload\agent-worktrees.cmd` on Windows directly; never choose
-the first match from multiple marketplaces or stamp a global wrapper just
-to recover an in-session command.
+The command provisions its runtime on first use and works without the
+interactive launcher. Only if `agent-worktrees` cannot be resolved on `PATH`
+or in the session folder's `.local/bin/`, enumerate installed agent-worktrees
+payloads and fail unless exactly one exists; invoke that payload's
+`bin/payload/agent-worktrees` on POSIX or `bin\payload\agent-worktrees.cmd` on
+Windows directly rather than guessing among multiple marketplaces.
 
 ## Cross-Machine Inspection
 
@@ -49,7 +40,7 @@ To inventory one project across every SSH-ready machine in a single bounded
 call, use the fleet reader instead of per-host SSH scripts:
 
 ```bash
-<agent-worktrees catalog argv[0]> --project <project> fleet --json
+agent-worktrees --project <project> fleet --json
 ```
 
 It runs one `agent-worktrees --project <project> list --json --passive`
@@ -86,7 +77,7 @@ ownership transfer uses the current payload command's
 > **`register` (adopt) is the exception — cwd is the only *implicit* locator.**
 > Because a project binstub / `--project <name>` resolves an *already-adopted*
 > project, those levers don't exist for the repo you're about to adopt.
-> `<agent-worktrees catalog argv[0]> register <name>` therefore takes the repo **path from cwd** (the
+> `agent-worktrees register <name>` therefore takes the repo **path from cwd** (the
 > git root of the current directory → its anchor) unless you name one explicitly;
 > `<name>` is only the project **label**. So run `register` **from inside the
 > target repo's checkout**, or pass `--repo-dir <path>` (or use `repos add <name>
@@ -132,17 +123,17 @@ Follow the repo's normal commit policy.
 Titles appear in the picker for easier identification. Resolution order:
 
 1. **Explicit title** — from the `title` field in worktree YAML. Once set
-   (via `<agent-worktrees catalog argv[0]> push-changes --title`), this wins.
+   (via `agent-worktrees push-changes --title`), this wins.
 2. **Session summary** — auto-derived from the most recent Copilot CLI
    session summary for the worktree path.
 3. **None** — just the worktree ID and age.
 
 ```powershell
 # Set title without pushing (worktree stays active)
-& "<agent-worktrees catalog argv[0]>" push-changes --title "Fix auth regression" --title-only
+agent-worktrees push-changes --title "Fix auth regression" --title-only
 
 # Push changes and set title
-& "<agent-worktrees catalog argv[0]>" push-changes --title "Fix auth regression"
+agent-worktrees push-changes --title "Fix auth regression"
 ```
 
 ## Active Worktree Safety

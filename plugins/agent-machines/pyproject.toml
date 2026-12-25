@@ -3,6 +3,12 @@ requires = ["setuptools>=83.0.0"]
 build-backend = "setuptools.build_meta"
 
 [tool.uv]
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "readiness-isolation.json" },
+    { file = "src/agent_machines/**/*.json" },
+    { file = "src/agent_machines/**/*.py" },
+]
 exclude-newer = "7 days"
 
 [project]
@@ -11,11 +17,14 @@ version = "0.1.1-dev4"
 description = "Portable machine setup and restore for Copilot CLI."
 readme = "README.md"
 license = "MIT"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 authors = [
     { name = "Thomas Michon" }
 ]
 dependencies = [
+    "agent-cli-core",
+    "agent-killswitch",
+    "dbus-fast>=5.2.0,<6; sys_platform == 'linux'",
     "agent-configuration-layers",
     "pyyaml>=6.0.3",
     "agent-dropin-registry",
@@ -27,9 +36,13 @@ dependencies = [
     "agent-installer-readiness",
     "agent-installation-context",
     "agent-process-telemetry",
+    "agent-zdd",
 ]
 
 [tool.uv.sources]
+agent-cli-core = { path = "../../libs/cli-core", editable = true }
+agent-killswitch = { path = "../../libs/killswitch", editable = true }
+agent-zdd = { path = "../../libs/zdd", editable = true }
 agent-configuration-layers = { path = "../../libs/configuration-layers", editable = true }
 agent-process-telemetry = { path = "../../libs/process-telemetry", editable = true }
 agent-remote-login-shell = { path = "../../libs/remote-login-shell", editable = true }
@@ -71,6 +84,9 @@ agent-machines = "agent_machines.__main__:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.data-files]
+"share/copilot-extensions/agent_machines" = ["readiness-isolation.json"]
 
 [tool.setuptools.package-data]
 agent_machines = ["installation-repair-v1.json", "health-collection-v1.json", "preferences-repositories-v1.json"]

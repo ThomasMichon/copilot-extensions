@@ -1,4 +1,5 @@
 """A transaction pin must not become a package-only native installation."""
+import importlib
 import json
 import os
 from pathlib import Path
@@ -7,18 +8,19 @@ import sys
 
 import pytest
 
-from test_runtime_source_identity import LIBRARY, _bash, _function, _posix, identity
+from test_runtime_source_identity import LIBRARY, _bash, _function, _posix
 from test_runtime_source_native import _quote, _run
 
+identity = importlib.import_module("versioned_runtime_source")
 REPOSITORY = LIBRARY.parents[1]
 PLUGINS = (
     "agent-worktrees", "agent-bridge", "agent-codespaces", "agent-containers",
     "agent-dispatch", "agent-index", "agent-logger", "agent-machines", "agent-mcp",
-    "agent-pull-requests", "agent-ssh", "agent-vault", "budget-guidance",
+    "agent-pull-requests", "agent-ssh", "agent-vault",
 )
 
 
-def _adapter(plugin, suffix):
+def _adapter(plugin: str, suffix: str) -> Path:
     scripts = REPOSITORY / "plugins" / plugin / "scripts"
     source = scripts / f"source-runtime.{suffix}"
     if source.is_file():
@@ -30,8 +32,8 @@ def _adapter(plugin, suffix):
 @pytest.mark.parametrize("host", ["bash", "pwsh", "powershell"])
 @pytest.mark.parametrize("receipt_mode", ["lost", "retained", "ordinary"])
 def test_native_initialization_preserves_required_source_selection(
-    tmp_path, plugin, host, receipt_mode,
-):
+    tmp_path: Path, plugin: str, host: str, receipt_mode: str,
+) -> None:
     payload = tmp_path / "payload"
     payload.mkdir()
     version = "1.0.0"
@@ -79,7 +81,7 @@ def test_native_initialization_preserves_required_source_selection(
         )
         result = subprocess.run(
             [executable, "-c", script], capture_output=True, text=True, env=environment, timeout=20,
-            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0) if os.name == "nt" else 0,
         )
     else:
         adapter = _adapter(plugin, "ps1")

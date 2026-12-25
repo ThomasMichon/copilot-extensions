@@ -5,12 +5,15 @@ Context window monitoring and session handoff for GitHub Copilot CLI.
 ## Durable Goal and steer continuity
 
 The extension preserves root operator prompts and peer-origin steers in a local,
-worktree-scoped corpus and supplies current Goal plus paged historical evidence
-at reconstruction boundaries. Historical text never becomes new authority.
+scope-qualified corpus and supplies a bounded Goal and source outline at
+reconstruction boundaries. Exact historical evidence is available on demand
+through pinned pages. Historical text never becomes new authority.
 See [durable intent continuity](docs/intent-continuity.md) for filtering,
-persistence, paging, privacy and explicit native-host/model-reading limits.
+session-only anchor recovery, accumulated linked-worktree history and explicit
+reference-only startup links, persistence, paging, privacy and explicit
+native-host/model-reading limits.
 
-The complete six-file Python helper/test scope is checked with strict MyPy
+The Python helper/test scope is checked with strict MyPy
 on the declared Linux and Windows analysis targets:
 `python tools/typecheck.py context-handoff` from the repository root.
 Prepare a missing checker environment explicitly with the same command's
@@ -52,6 +55,20 @@ in `.context-handoff/config.yaml` to restore plugin-originated soft/hard
 **checkpoint** prompts. Either way native selection suppresses custom force
 capture/pickup and mutating-tool denial, and resets per-window pressure on
 confirmed root `session.context_cleared` (not subagent clears or cwd changes).
+
+One native prompt is not deferred: the multi-model phase `new_context` nudge.
+When the host runs a turn through a multi-model pattern, each phase can use a
+model with a smaller prompt window than the selected model, and the host may
+defer automatic compaction and native rollover until the phase ends, so a long
+phase can reach emergency truncation while `session.usage_info` still looks
+comfortable. The extension reads the root `assistant.usage` event, which
+reports `inputTokens` and `maxPromptTokens` for the model that served the call,
+plus its fusion attribution. When that phase usage reaches the hard tier
+(percent tiers only; absolute token tiers fall back to the default percent
+tiers for a phase window), it sends one immediate-mode prompt per context
+window asking the agent to write its `session_artifacts` checkpoint and call
+`new_context` at the next safe tool boundary. It respects `mode: off` and
+session pauses, and `handoff_pressure status` reports the latest phase usage.
 It does not call native tools, clear a live session, opt subagents in, or change
 worktree ownership. The skill preserves parent gates, current slice, unresolved
 requests, live obligations and one next action in the owner's revision-bound
@@ -97,7 +114,7 @@ pressure.
 
 | Piece | Type | Role |
 |-------|------|------|
-| **continuity guidance hook** | Declarative `sessionStart` hook | Writes the full owner-marked continuity contract to the exact session folder and emits only `{}` |
+| **continuity rules** | Always-applied native plugin rules | Advertise native rollover and the separate transfer procedure without a session-folder copy |
 | **context-handoff extension** | Copilot CLI session extension (`extension.mjs`) | Monitors `session.usage_info` for exact token counts; applies percentage-based soft/hard/**force** thresholds (55% / 70% / 79% by default) with optional repository overrides, delivered on the next idle -- soft/hard warnings fire under the default `manual-only` mode too (any mode other than `off`); only the force tier's auto-draft/store/trigger + mutating-tool-call denial, and `trigger_handoff`'s live-cutover signaling, are opt-in (`mode: auto` in `.context-handoff/config.yaml`; the default, `manual-only`, always still stores/seeds a handoff on request, see § Thresholds); provides `generate_handoff_prompt`, `save_handoff_prompt`, `consume_handoff`, and `trigger_handoff` tools plus **`/handoff-continue`**, **`/consume-handoff`**, and the compatibility **`/resume-handoff`** alias |
 | **context-handoff skill** | Skill | Owns the `/handoff` workflow: compose the continuation prompt from the extension's structured facts and the agent's live context, decide when to store it, and decide whether to ask or trigger |
 | **[context-handoff-setup skill](skills/context-handoff-setup/SKILL.md)** | Skill | Configures the plugin and handoff policy |
@@ -197,74 +214,50 @@ consumed the task before failing. These snapshots grant no authority and do not 
 against the current durable head or Picker resume choice. That passive reader
 and its optional Companion display remain separate work.
 
-## Recovery prompt receipts
+## Turn-1 seed-arrival hints and transcript hygiene
 
-The first root user message captures its recovery locator without invoking a
-CLI. Production registration first restores one pending slot from the actual
-local SDK session's private client metadata (`rpc.metadata.snapshot()`,
-`getClientMetadata()` and `updateClientMetadata({set})`). Unsupported/remote
-hosts, corrupt or over-capacity data, session mismatches and storage errors
-permit no receipt mutation; there is no file or CLI persistence fallback.
+When the first root user message in a session carries a canonical
+`Recovery: context-handoff <task|file>:<id>` locator, `seed-arrival.mjs`
+schedules at most one non-blocking, fire-and-forget, non-provisioning
+notification (`agent-worktrees activity-log context_handoff_prompt_received`,
+bounded to `SEED_ARRIVAL_TIMEOUT_MS = 2000` ms) so a waiting predecessor can
+settle sooner.
 
-The metadata API has no CAS. Up to three immutable identity/phase records
-commute: capture, qualified possibly-sent identity, and monotonic confirmation.
-Each prospective record admission atomically re-publishes the identical
-qualified key and verifies the committed bag plus read-back; a stale read must
-not downgrade confirmation. Conflicting identities refuse new mutation.
-Only own keys are set, never cleared/removed; terminal markers remain so a
-late pending write cannot reopen them. Own values are bounded to 8 KiB within
-native limits (256-byte keys, 16-KiB values, 128 entries, 64-KiB serialized bag),
-without evicting other clients.
+This observation is strictly **ephemeral and in-memory** per
+`visions/plugins/context-handoff/README.md`:
 
-A first prompt without a recovery seed stores a terminal checked capture
-without storing its text. The slot covers one logical first prompt per actual
-native session, not a history of handoff episodes. Missing pre-protocol state
-cannot reconstruct already-lost identity or prove historical first-message
-order. Fresh qualified state queries only its original identity before any
-later record; known in-memory uncertainty with lost native records is not
-silently initialized as a new capture. Fresh capture-only state without a
-qualified tuple stays unavailable rather than selecting a replacement binding.
+- It never reads or writes session `client-metadata.json` (and ignores any
+  legacy `context-handoff/prompt-receipt/v1/*` entries from earlier versions).
+- It never subscribes to `session.idle` or `tool.execution_complete`, never
+  schedules retry timers, and never provisions optional runtimes.
+- When `agent-worktrees` is absent or unavailable, it settles silently with
+  zero recurring chat warnings.
+- Explicit baton consumption (`consume_handoff`), worktree head binding, and
+  durable task claims remain the authoritative proof of pickup.
 
-One coalesced asynchronous observer uses an optional, already-delivered
-resident-control candidate from this session's Worktrees guidance. It reads
-only the selected active route and existing credential, negotiates the closed
-receipt capability, then uses the existing loopback TCP JSON-lines service.
-It never starts a runtime, installer, credential producer, service or helper.
-Missing trusted project/incarnation/session delivery remains unavailable; no
-nonce, path or head identity is guessed.
+All operator-visible warnings emitted by the extension are deduplicated per
+context window via `warning-dedup.mjs` so recurring transport or configuration
+conditions never flood the interactive transcript.
 
-The **2,000 ms whole-observation ceiling** includes metadata restore/commit,
-guidance, token and route reads, health, admission, response and confirmation.
-The client reserves 100 ms for local
-settlement rather than extending that ceiling. A later user, idle or tool
-completion event may reconcile after a 30-second cooldown; there is no periodic
-poll or per-event queue. Successful receipt suppresses further attempts.
-Once a record may have been sent, only an exact query may reconcile it; source
-or incarnation changes do not silently redirect that pending identity.
-Install/activation generations are revalidated against the current health and
-expected-owner handshake, not treated as a different durable installation.
-A retry within the same source, installation, runtime root and subject may
-therefore reconcile after a generation change without issuing a second record.
-Matching incarnation/session/locator receipts are reconciled and appended by
-the [worktrees receipt backend](../agent-worktrees/docs/prompt-receipts.md).
-It reuses the existing durable handoff trace and its cross-process lock, returns
-bounded lookup output, and refuses legacy matching rows without qualified
-incarnation evidence. A missing captured session identity may be filled from the
-same live session later; an already-known identity is never replaced.
-Shutdown destroys the local socket but retains uncertain identity for a later
-registration, including fresh extension state. Uncancellable metadata RPCs
-retain their single-flight owner until actual settlement; disposal/deadlines
-suppress follow-up calls and socket admission. SDK persisted atomic commit is
-not a claim of power-loss/fsync durability; real-host process/refork
-qualification is separate from RPC-owner-double tests.
-It does not claim server rollback or cancellable fsync. Server
-in-flight ownership lasts until settlement; a local timeout is not completion.
-An exact replay is acknowledged only after the backend successfully synchronizes
-the existing receipt; a row left readable by a failed fsync stays uncertain.
-The compatibility activity query enforces the same durability requirement.
-Unsettled local file reads retain a single-flight fence rather than admitting
-more reads. These receipts are
-observational evidence, not ownership or consumption authorization.
+### Modular extension layout
+
+The extension and CLI fallback share focused single-responsibility modules
+under `extensions/context-handoff/`:
+
+- **Entry & surfaces:** `extension.mjs`, `extension-tools.mjs`,
+  `extension-commands.mjs`, `handoff-cli.mjs`
+- **Policy & pressure:** `mode.mjs`, `thresholds.mjs`, `config.mjs`,
+  `live-control.mjs`, `native-context.mjs`, `native-pressure.mjs`,
+  `fusion-pressure.mjs`, `event-log-pressure.mjs`, `force-tier.mjs`,
+  `pressure-monitor.mjs`, `warning-dedup.mjs`
+- **Durable baton & sync core (`handoff-core.mjs` barrel):** `cli-runner.mjs`,
+  `cli-timeouts.mjs`, `git-status.mjs`, `worktree-sync.mjs`,
+  `worktree-queries.mjs`, `baton-store.mjs`, `handoff-consume.mjs`,
+  `handoff-trigger.mjs`, `handoff-abort.mjs`, `cutover-seed.mjs`,
+  `handoff-markdown.mjs`, `handoff-identity.mjs`, `handoff-tasks.mjs`
+- **Observation & diagnostics:** `seed-arrival.mjs`, `intent-corpus.mjs`,
+  `intent-goal.mjs`, `intent-outline.mjs`, `intent-observation.mjs`,
+  `crash-diagnostics.mjs`
 
 ## Why the monitor is an extension
 
@@ -281,9 +274,8 @@ hook surface a plugin normally uses cannot replicate it:
   discarded (only `preToolUse` can *deny* a tool call, not inject a message).
 
 So token monitoring and idle-boundary nudges require the extension payload.
-The ambient continuity contract does not: it is delivered independently through
-the plugin's static instruction pointer plus a declarative `sessionStart` file
-writer.
+The ambient continuity contract does not: it ships in native plugin rules,
+independent of the extension, Worktrees and any session-start writer.
 
 ## How the extension is delivered
 
@@ -297,16 +289,21 @@ plugins/context-handoff/extensions/context-handoff/extension.mjs
 
 There is **no** installed runtime, venv, binstub, copy to
 `~/.copilot/extensions/`, deploy manifest, or `scripts/install.*`. Enabling the
-plugin is the whole setup; the extension activates on the **next** Copilot CLI
+plugin is the plugin setup; the extension activates on the **next** Copilot CLI
 session.
+
+No Python or shell emitter is needed for the rules. Older Worktrees
+versions skip this payload's absent writer; current Worktrees no longer
+selects a handoff writer even beside an older payload. Existing session
+files are left alone. This change does not remove checkpoints, stored
+handoffs, intent records, the extension or the payload-local CLI.
 
 ## Verify
 
-A session where the plugin hooks loaded receives the full owner-marked
-continuity contract in
-`instructions/context-handoff/session-guidance.instructions.md` beneath its
-exact session folder. The checked-in static pointer instructs the agent to read
-that file if present. The hook itself emits only `{}`.
+Check `/instructions` for `context-handoff:awareness` and
+`context-handoff:handoff-fallback` in a fresh session. They carry the
+native-first decision and the fallback procedure. Do not expect a generated
+guidance file. Discovery alone does not prove model use or tool readiness.
 
 A loaded extension exposes `generate_handoff_prompt`, `save_handoff_prompt`,
 `consume_handoff`, and `trigger_handoff`, plus `/handoff-continue` and
@@ -448,13 +445,18 @@ selection:
 
 | Coordinator availability | Storage |
 |---|---|
-| `agent-dispatch` reachable | proposed, handoff-labeled task pinned to the current worktree |
-| no `agent-dispatch` | one-time JSON file under the machine-local worktree state directory |
+| reachable `agent-dispatch` advertises creator-claim contract v1 | proposed, handoff-labeled task pinned to the current worktree |
+| unavailable or older `agent-dispatch` | one-time JSON file under the machine-local worktree state directory |
 
 In both cases the plugin also returns a bounded one-line seed. The seed is a
 locator, not the handoff itself: it contains a task lead, a recommendation to
 use `/consume-handoff`, and one opaque `task:<id>` or `file:<id>` recovery
 locator.
+
+Task cancellation reports task retirement, pending-ledger cancellation and
+exact creator-claim settlement separately. See
+[creator-claim closeout](docs/creator-claim-closeout.md) for guarded retries,
+protected legacy tasks and independently updated peers.
 
 ## Resuming
 
@@ -835,9 +837,23 @@ above):
 
 ## Payload-local CLI fallback
 
+`sync-worktree` inspects tracked, untracked and ignored content before syncing.
+Status output is drained without retaining a path list, so large build trees
+do not exceed a captured-stdout buffer. Inspection keeps its five-second
+deadline and fails closed on process errors; a failed inspection is reported
+as such, not as proof that Git or the checkout is unavailable. Dirty content
+is never automatically committed, stashed or removed.
+
 When the extension does not resolve or fails to load, the plugin's payload
 files are still on disk. Resolve the verified `handoff-cli.mjs` relative to the
 installed plugin root and invoke it with `node`.
+
+`sync-worktree` checks tracked, untracked and ignored content before attempting
+sync. Status output is streamed without retaining its path list, so large
+ignored/dependency trees do not exhaust a stdout buffer. Dirty trees still skip
+sync without committing or stashing; failed or timed-out status inspection also
+skips sync and reports that inspection boundary rather than assuming Git or the
+checkout is unavailable.
 
 ```bash
 CH_ROOT="${COPILOT_PLUGIN_ROOT:-}"
@@ -974,7 +990,7 @@ predecessor and successor ids.
 
 ## Thresholds
 
-| Threshold | Behavior |
+| Threshold | Behavior in `mode: auto` without native context management |
 |-----------|----------|
 | 55% of window | Soft reminder: compose/store a baton at the next clean boundary and trigger directly if work still remains |
 | 70% of window | Urgent reminder: preserve the baton now and trigger directly; compaction remains at ~80% |
@@ -992,6 +1008,9 @@ thresholds:
   soft_percent: 65
   hard_tokens: 75000
   force_percent: 78
+event_log:          # legacy keys, accepted but no longer used for rollover
+  advisory_mb: 50
+  rollover_mb: 100
 ```
 
 **The default mode is `manual-only`, not `auto`** -- the force-tier
@@ -999,9 +1018,10 @@ auto-trigger and `trigger_handoff`'s live-cutover wiring (the
 `handoff_requested` activity event agent-worktrees' resident status-monitor
 watches for, and the agent-bridge ping) are opt-in: a repo (or a user,
 via the home-directory layer) must explicitly set `mode: auto` in
-`.context-handoff/config.yaml` to enable them. The soft/hard context-pressure
-warnings above fire under `manual-only` too -- only the force tier's own
-automatic handoff and any live pickup signaling wait for `mode: auto`.
+`.context-handoff/config.yaml` to enable them. Without native context management,
+soft and hard notices in `manual-only` advise saving state if helpful and continuing
+in the same session. No successor starts automatically; host auto-compaction at
+~80% remains the fallback.
 `save_handoff_prompt`,
 `trigger_handoff`, and `consume_handoff` all keep working under
 `manual-only` -- `trigger_handoff` still stores/seeds/notes the handoff and
@@ -1028,6 +1048,25 @@ deferred until then. Invalid config produces a visible warning and uses the
 55% / 70% / 79% defaults. If the runtime does not report a window size,
 percent-based tiers remain unknown, while absolute-token tiers still work.
 
+### Session event-log size
+
+Explicit pressure-control requests report the current session's `events.jsonl`
+size (under `~/.copilot/session-state/<session-id>/`) as a read-only diagnostic.
+`/handoff-pressure status` takes a fresh `stat()`; other pressure-control actions
+may reuse a recent result. An unknown or unreadable file reports `size unknown`.
+The file is never read, rotated, truncated or edited by this diagnostic.
+
+**File size does not trigger prompts, handoffs or session rollover in any mode.**
+Usage updates and idle boundaries do not probe it. Large history files can be
+useful evidence when investigating CLI performance, but are not a reason to
+require a new session. Token/context-pressure handling is unchanged.
+
+The legacy `event_log.advisory_mb` and `event_log.rollover_mb` keys remain
+accepted and validated for configuration compatibility, but no longer control
+behavior or appear as active thresholds in status. Existing
+`context-handoff-event-log.json` notification sidecars are left untouched and
+are no longer read or written.
+
 ### Live control within a session
 
 Edits to either config layer take effect mid-session: the extension re-reads
@@ -1041,7 +1080,7 @@ any config file, the operator can use `/handoff-pressure`:
 
 | Command | Effect |
 |---------|--------|
-| `/handoff-pressure` or `/handoff-pressure status` | Show config path, config vs. effective thresholds, pause state, and current utilization |
+| `/handoff-pressure` or `/handoff-pressure status` | Show config path, config vs. effective thresholds, pause state, current utilization, and the session event-log size |
 | `/handoff-pressure pause` | Suppress every automatic tier (soft/hard nudges and the force-tier auto-handoff) for this session; also lifts an active force-tier tool block |
 | `/handoff-pressure resume` | Re-enable automatic handling |
 | `/handoff-pressure set soft=60 hard=150k force=78%` | Override any subset of tiers; a bare number or `%` is a percent, `k`/`t`/`tokens` are tokens. Unnamed tiers keep following config |

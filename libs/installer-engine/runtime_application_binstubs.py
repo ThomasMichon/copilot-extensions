@@ -10,14 +10,188 @@ _MODULE = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*")
 _ENVIRONMENT = re.compile(r"[A-Z][A-Z0-9_]*")
 _CLEAR = (
     "UV_PROJECT", "UV_PROJECT_ENVIRONMENT", "UV_NO_SYNC", "UV_NO_PROJECT",
-    "UV_WORKING_DIR", "UV_FROZEN", "PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV",
+    "UV_WORKING_DIR", "UV_FROZEN", "UV_NO_CACHE", "UV_LINK_MODE",
+    "PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV",
+    "PYTHONPYCACHEPREFIX", "__PYVENV_LAUNCHER__",
+    "UV_PYTHON", "UV_PYTHON_PREFERENCE", "UV_MANAGED_PYTHON", "UV_NO_MANAGED_PYTHON",
 )
 _FLAGS = "run --locked --no-dev --no-editable --link-mode hardlink"
+# Legacy hosts reparse native arguments; Windows PowerShell also counts escaped
+# quotes when deciding whether to wrap one, so it doubles them instead.
+_PS_LEGACY_ARGUMENTS = r"""} else {
+    $quote = if ($PSVersionTable.PSVersion.Major -lt 6) { '$1$1""' } else { '$1$1\"' }
+    $forwarded = @($args | ForEach-Object {
+        if ($_ -and $_ -notmatch '[\s"]') { $_ }
+        else { '"' + [regex]::Replace([regex]::Replace([string]$_, '(\\*)"', $quote), '(\\+)$', '$1$1') + '"' }
+    })
+}
+# Keep a literal stop-parsing marker as data, including when arguments are splatted.
+for ($index = 0; $index -lt $forwarded.Count; $index++) {
+    if ($forwarded[$index] -ceq '--%') { $forwarded[$index] = [Text.StringBuilder]::new('--%') }
+}
+"""
+# Resolve uv while errors still stop the launcher, so a missing command can
+# never fall through to a relaxed native call that reports a stale status.
+_PS_UV_RESOLVE = r"""$uv = Get-Command uv -CommandType Application -ErrorAction SilentlyContinue |
+    Select-Object -First 1 -ExpandProperty Source
+if (-not $uv) {
+    [Console]::Error.WriteLine('uv is unavailable; prepare the command prerequisites before launch.')
+    exit 127
+}
+"""
+_PS_SLOT_PYCACHE = r"""$pycache = ''
+try {
+    $slotDir = [IO.Path]::GetDirectoryName($slot)
+    if ($slotDir -and ([IO.Path]::GetFileName($slotDir) -ieq 'versions')) {
+        $cacheRootDir = [IO.Path]::GetDirectoryName($slotDir)
+        if ($cacheRootDir) {
+            $candidate = [IO.Path]::Combine($cacheRootDir, 'cache', 'python', [IO.Path]::GetFileName($slot))
+            if ([IO.Path]::DirectorySeparatorChar -eq [char]'\' -and -not $candidate.StartsWith('\\?\')) {
+                $candidate = if ($candidate.StartsWith('\\')) { '\\?\UNC\' + $candidate.Substring(2) } else { '\\?\' + $candidate }
+            }
+            $pycache = $candidate
+        }
+    }
+} catch { $pycache = '' }
+"""
+_CMD_SLOT_PYCACHE = (
+    'set "_PYCACHE="\r\n'
+    'for %%I in ("%SLOT%\\..") do set "_SLOT_PARENT=%%~nxI"\r\n'
+    'if /I not "%_SLOT_PARENT%"=="versions" goto pycache_done\r\n'
+    'for %%I in ("%SLOT%") do set "_SLOT_VER=%%~nxI"\r\n'
+    'for %%I in ("%SLOT%\\..\\..") do set "_CACHE_APP_ROOT=%%~fI"\r\n'
+    'if "%_CACHE_APP_ROOT:~-1%"=="\\" set "_CACHE_APP_ROOT=%_CACHE_APP_ROOT:~0,-1%"\r\n'
+    'if "%_CACHE_APP_ROOT:~0,4%"=="\\\\?\\" goto pycache_ext\r\n'
+    'if "%_CACHE_APP_ROOT:~0,2%"=="\\\\" goto pycache_unc\r\n'
+    'set "_PYCACHE=\\\\?\\%_CACHE_APP_ROOT%\\cache\\python\\%_SLOT_VER%"\r\n'
+    'goto pycache_done\r\n'
+    ':pycache_unc\r\n'
+    'set "_PYCACHE=\\\\?\\UNC\\%_CACHE_APP_ROOT:~2%\\cache\\python\\%_SLOT_VER%"\r\n'
+    'goto pycache_done\r\n'
+    ':pycache_ext\r\n'
+    'set "_PYCACHE=%_CACHE_APP_ROOT%\\cache\\python\\%_SLOT_VER%"\r\n'
+    ':pycache_done\r\n'
+    'set "_SLOT_PARENT="\r\n'
+    'set "_SLOT_VER="\r\n'
+    'set "_CACHE_APP_ROOT="\r\n'
+)
+_SH_SLOT_PYCACHE = (
+    '_pycache=""\n'
+    '_slot_parent=$(basename -- "$(dirname -- "$_slot_posix")")\n'
+    'case "$_slot_parent" in\n'
+    '    [Vv][Ee][Rr][Ss][Ii][Oo][Nn][Ss])\n'
+    '        _slot_ver=$(basename -- "$_slot_posix")\n'
+    '        _cache_root=$(CDPATH= cd -- "$_slot_posix/../.." && pwd) || exit\n'
+    '        _pycache="$_cache_root/cache/python/$_slot_ver"\n'
+    '        ;;\n'
+    'esac\n'
+)
+_SH_CYGPATH_PYCACHE = (
+    '    if [ -n "$_pycache" ]; then\n'
+    '        _pycache=$(cygpath -w "$_pycache") || exit\n'
+    '        case "$_pycache" in\n'
+    '            \\\\\\\\[?]\\\\*) ;;\n'
+    '            \\\\\\\\*)\n'
+    '                _p=${_pycache#?}; _p=${_p#?}\n'
+    "                _pycache='\\\\?\\UNC\\'\"$_p\"\n"
+    '                ;;\n'
+    "            *) _pycache='\\\\?\\'\"$_pycache\" ;;\n"
+    '        esac\n'
+    '    fi\n'
+)
+_PS_UV_CACHE_GUARD = (
+    "$slotNorm = $slot -replace '^\\\\\\\\\\?\\\\UNC\\\\', '\\\\' -replace '^\\\\\\\\\\?\\\\', ''\n"
+    "$slotRoot = [IO.Path]::GetPathRoot([IO.Path]::GetFullPath($slotNorm))\n"
+    "$cacheRoot = ''\n"
+    "if ($env:UV_CACHE_DIR -and $env:UV_CACHE_DIR.Trim()) {\n"
+    "    $cacheNorm = $env:UV_CACHE_DIR.Trim() -replace '^\\\\\\\\\\?\\\\UNC\\\\', '\\\\' -replace '^\\\\\\\\\\?\\\\', ''\n"
+    "    try {\n"
+    "        $baseDir = $PWD.ProviderPath\n"
+    "        $resolvedCache = if ($cacheNorm -match '^[A-Za-z]:' -or $cacheNorm -match '^[\\\\/]{2}') {\n"
+    "            [IO.Path]::GetFullPath($cacheNorm)\n"
+    "        } elseif ($cacheNorm -match '^[\\\\/]') {\n"
+    "            [IO.Path]::GetFullPath([IO.Path]::Combine([IO.Path]::GetPathRoot($baseDir), $cacheNorm.TrimStart('\\', '/')))\n"
+    "        } else {\n"
+    "            [IO.Path]::GetFullPath([IO.Path]::Combine($baseDir, $cacheNorm))\n"
+    "        }\n"
+    "        for ($hop = 0; $hop -lt 8; $hop++) {\n"
+    "            $probe = $resolvedCache\n"
+    "            $tail = ''\n"
+    "            $rewritten = $false\n"
+    "            while ($probe) {\n"
+    "                if (Test-Path -LiteralPath $probe) {\n"
+    "                    $item = Get-Item -LiteralPath $probe -Force -ErrorAction SilentlyContinue\n"
+    "                    if ($item -and $item.LinkType -and $item.Target) {\n"
+    "                        $linkTarget = [string](@($item.Target)[0]) -replace '^\\\\\\?\\?\\\\', '' -replace '^\\\\\\\\\\?\\\\UNC\\\\', '\\\\' -replace '^\\\\\\\\\\?\\\\', ''\n"
+    "                        if ($linkTarget) {\n"
+    "                            $baseTarget = if ($linkTarget -match '^[A-Za-z]:' -or $linkTarget -match '^[\\\\/]{2}') {\n"
+    "                                [IO.Path]::GetFullPath($linkTarget)\n"
+    "                            } else {\n"
+    "                                [IO.Path]::GetFullPath([IO.Path]::Combine([IO.Path]::GetDirectoryName($probe), $linkTarget))\n"
+    "                            }\n"
+    "                            $resolvedCache = if ($tail) { [IO.Path]::Combine($baseTarget, $tail) } else { $baseTarget }\n"
+    "                            $rewritten = $true\n"
+    "                            break\n"
+    "                        }\n"
+    "                    }\n"
+    "                }\n"
+    "                $parent = [IO.Path]::GetDirectoryName($probe)\n"
+    "                if (-not $parent -or $parent -eq $probe) { break }\n"
+    "                $leaf = [IO.Path]::GetFileName($probe)\n"
+    "                $tail = if ($tail) { [IO.Path]::Combine($leaf, $tail) } else { $leaf }\n"
+    "                $probe = $parent\n"
+    "            }\n"
+    "            if (-not $rewritten) { break }\n"
+    "        }\n"
+    "        $cacheRoot = [IO.Path]::GetPathRoot($resolvedCache)\n"
+    "    } catch { $cacheRoot = '' }\n"
+    "}\n"
+    "if (-not $env:UV_CACHE_DIR -or -not $env:UV_CACHE_DIR.Trim() -or ($slotRoot -match '^(?:[A-Za-z]:|\\\\\\\\)' -and (-not $cacheRoot -or ($cacheRoot -ine $slotRoot)))) {\n"
+    "    $root = [IO.Path]::GetDirectoryName([IO.Path]::GetDirectoryName($slot))\n"
+    "    $env:UV_CACHE_DIR = [IO.Path]::Combine($root, 'cache', 'uv')\n"
+    "}\n"
+    "$env:UV_NO_CACHE = '0'\n"
+)
+_CMD_UV_CACHE_GUARD = (
+    'for %%I in ("%SLOT%\\..\\..") do set "_APP_ROOT=%%~fI"\r\n'
+    'for %%B in ("%SLOT%") do set "_SLOT_DRV=%%~dB"\r\n'
+    'set "_UV_DRV="\r\n'
+    'if defined UV_CACHE_DIR if "%UV_CACHE_DIR: =%"=="" set "UV_CACHE_DIR="\r\n'
+    'if defined UV_CACHE_DIR for %%A in ("%UV_CACHE_DIR%") do set "_UV_DRV=%%~dA"\r\n'
+    'if not defined UV_CACHE_DIR set "UV_CACHE_DIR=%_APP_ROOT%\\cache\\uv"\r\n'
+    'if defined _UV_DRV if defined _SLOT_DRV if /I not "%_UV_DRV%"=="%_SLOT_DRV%" '
+    'set "UV_CACHE_DIR=%_APP_ROOT%\\cache\\uv"\r\n'
+    'set "UV_NO_CACHE=0"\r\n'
+    'set "_APP_ROOT="\r\n'
+    'set "_SLOT_DRV="\r\n'
+    'set "_UV_DRV="\r\n'
+)
+# Legacy payload launchers hand piped PowerShell input only to slots carrying
+# this line; libs/payload-invocation/template_rendering.py mirrors it.
+PIPELINE_INPUT_CAPABILITY = "# launcher-capability: pipeline-input/v1"
+
+
+def setup_binstubs() -> dict[str, str]:
+    """Return version-local setup entries for the canonical install scripts."""
+    return {
+        "setup.ps1": (
+            "$ErrorActionPreference = 'Stop'\n"
+            "& (Join-Path (Split-Path -Parent $PSScriptRoot) 'install.ps1') @args\n"
+            "exit $LASTEXITCODE\n"
+        ),
+        "setup.cmd": '@echo off\r\n"%~dp0..\\install.cmd" %*\r\n',
+        "setup.sh": (
+            "#!/bin/sh\n"
+            'slot=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd) || exit\n'
+            'exec "$slot/install.sh" "$@"\n'
+        ),
+    }
 
 
 def slot_binstubs(
     name: str, module: str, *, python_platform: str | None = None,
-    python_request: str | None = None,
+    python_request: str | None = None, source_project: bool = False,
+    removal: bool = False,
 ) -> dict[str, str]:
     """Return relocatable app/install stubs without publishing any of them."""
     package, separator, attribute = module.partition(":")
@@ -39,60 +213,319 @@ def slot_binstubs(
     flags = _FLAGS + (f" --python-platform {python_platform}" if python_platform else "")
     if python_request is not None:
         flags += f" --python {python_request}"
+    external_flags = "run --no-project --no-sync --managed-python --no-python-downloads"
+    if python_request is not None:
+        external_flags += f" --python {python_request}"
+    install_flags = flags + " --managed-python"
+    app_uv_flags = flags + " --managed-python --no-sync --no-python-downloads"
     result = {}
-    for command, target in (
-        (name, f"-I -X utf8 -B -m {module}" if not separator else None),
-        ("install", None),
-    ):
-        script = "install.py" if command == "install" else name + ".py"
-        ps_target = target or f"-I -X utf8 -B (Join-Path $slot '{script}')"
-        cmd_target = target or f'-I -X utf8 -B "%SLOT%\\{script}"'
-        sh_target = target or f'-I -X utf8 -B "$slot/{script}"'
-        result[command + ".ps1"] = (
-            "$ErrorActionPreference = 'Stop'\n"
-            "$slot = $PSScriptRoot\n"
-            "foreach ($key in @(" + ",".join("'" + key + "'" for key in _CLEAR) + ")) {\n"
-            '    Remove-Item "Env:$key" -ErrorAction SilentlyContinue\n'
+
+    # 1. Slot-local installer: runs through PATH uv to sync and precompile .venv.
+    ps_install_prepare = cmd_install_prepare = sh_install_prepare = ""
+    if source_project:
+        ps_install_prepare = (
+            "if (-not (Test-Path -LiteralPath (Join-Path $slot 'uv.lock'))) {\n"
+            "    & $uv lock --managed-python --project $slot\n"
+            "    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n"
             "}\n"
-            "if (-not $env:UV_CACHE_DIR) {\n"
-            "    $root = Split-Path -Parent (Split-Path -Parent $slot)\n"
-            "    $env:UV_CACHE_DIR = Join-Path $root 'cache\\uv'\n"
-            "}\n"
-            "$forwarded = @($args)\n"
-            "if (Get-Variable PSNativeCommandArgumentPassing -ErrorAction SilentlyContinue) {\n"
-            "    $PSNativeCommandArgumentPassing = 'Standard'\n"
-            "} else {\n"
-            "    $forwarded = @($args | ForEach-Object { if ($_ -eq '') { '\"\"' } else { $_ } })\n"
-            "}\n"
-            f"& uv {flags} --project $slot python {ps_target} @forwarded\n"
-            "exit $LASTEXITCODE\n"
         )
-        result[command + ".cmd"] = (
-            "@echo off\r\nsetlocal EnableExtensions DisableDelayedExpansion\r\n"
-            'for %%I in ("%~dp0.") do set "SLOT=%%~fI"\r\n'
-            + "".join(f'set "{key}="\r\n' for key in _CLEAR)
-            + 'if not defined UV_CACHE_DIR for %%I in ("%SLOT%\\..\\..") do '
-            'set "UV_CACHE_DIR=%%~fI\\cache\\uv"\r\n'
-            + f'uv {flags} --project "%SLOT%" python {cmd_target} %*\r\n'
-            + "exit /b %errorlevel%\r\n"
+        cmd_install_prepare = (
+            'if exist "%SLOT%\\uv.lock" goto source_lock_ready\r\n'
+            'uv lock --managed-python --project "%SLOT%"\r\n'
+            "if errorlevel 1 exit /b %errorlevel%\r\n"
+            ":source_lock_ready\r\n"
         )
-        shell = (
-            "#!/bin/sh\n"
-            'slot=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd) || exit\n'
-            "unset " + " ".join(_CLEAR) + "\n"
-            'if [ -z "${UV_CACHE_DIR:-}" ]; then\n'
-            '    root=$(CDPATH= cd -- "$slot/../.." && pwd) || exit\n'
-            '    UV_CACHE_DIR="$root/cache/uv"\n'
+        sh_install_prepare = (
+            'if [ ! -f "$slot/uv.lock" ]; then\n'
+            '    "$installer_uv" lock --managed-python --project "$slot" || exit\n'
             "fi\n"
-            "if command -v cygpath >/dev/null 2>&1; then\n"
-            '    slot=$(cygpath -w "$slot") || exit\n'
-            '    UV_CACHE_DIR=$(cygpath -w "$UV_CACHE_DIR") || exit\n'
-            "fi\n"
-            "export UV_CACHE_DIR\n"
-            f'exec uv {flags} --project "$slot" python {sh_target} "$@"\n'
         )
-        result[command + ".sh"] = shell
-        result[command] = shell
+    result["install.ps1"] = (
+        "$ErrorActionPreference = 'Stop'\n"
+        "$slot = $PSScriptRoot\n"
+        "foreach ($key in @(" + ",".join("'" + key + "'" for key in _CLEAR) + ")) {\n"
+        '    Remove-Item "Env:$key" -ErrorAction SilentlyContinue\n'
+        "}\n"
+        + _PS_UV_CACHE_GUARD
+        + "$forwarded = @($args)\n"
+        "if (Get-Variable PSNativeCommandArgumentPassing -ErrorAction SilentlyContinue) {\n"
+        "    $PSNativeCommandArgumentPassing = 'Standard'\n"
+        + _PS_LEGACY_ARGUMENTS
+        + _PS_UV_RESOLVE
+        + ps_install_prepare
+        + _PS_SLOT_PYCACHE
+        + "if ($pycache) { $env:PYTHONPYCACHEPREFIX = $pycache }\n"
+        # uv's bytecode worker uses site-packages as cwd; Windows CreateProcess
+        # rejects cwd >= 260 chars (os error 267) on ultra-long repair slots.
+        + "$compileArgs = @(if ([IO.Path]::DirectorySeparatorChar -ne [char]'\\' -or $slot.Length -lt 220) { '--compile-bytecode' })\n"
+        + "$ErrorActionPreference = 'Continue'\n"
+        + PIPELINE_INPUT_CAPABILITY + "\n"
+        "if ($MyInvocation.ExpectingInput -and $MyInvocation.Line) {\n"
+        "    $OutputEncoding = [Text.UTF8Encoding]::new($false)\n"
+        f"    (Get-Variable input -ValueOnly) | & $uv {install_flags} @compileArgs --project $slot python -I -X utf8 -B (Join-Path $slot 'install.py') @forwarded\n"
+        "} else {\n"
+        f"    & $uv {install_flags} @compileArgs --project $slot python -I -X utf8 -B (Join-Path $slot 'install.py') @forwarded\n"
+        "}\n"
+        "exit $LASTEXITCODE\n"
+    )
+    result["install.cmd"] = (
+        "@echo off\r\nsetlocal EnableExtensions DisableDelayedExpansion\r\n"
+        'for %%I in ("%~dp0.") do set "SLOT=%%~fI"\r\n'
+        + "".join(f'set "{key}="\r\n' for key in _CLEAR)
+        + _CMD_UV_CACHE_GUARD
+        + _CMD_SLOT_PYCACHE
+        + 'if defined _PYCACHE set "PYTHONPYCACHEPREFIX=%_PYCACHE%"\r\n'
+        'set "_PYCACHE="\r\n'
+        'set "_COMPILE_ARG="\r\n'
+        'if "%SLOT:~219,1%"=="" set "_COMPILE_ARG=--compile-bytecode"\r\n'
+        + cmd_install_prepare
+        + f'uv {install_flags} %_COMPILE_ARG% --project "%SLOT%" python -I -X utf8 -B "%SLOT%\\install.py" %*\r\n'
+        + "exit /b %errorlevel%\r\n"
+    )
+    install_shell = (
+        "#!/bin/sh\n"
+        "# installer-uv-selection: absolute/v1\n"
+        'installer_uv="${COPILOT_INSTALLER_UV:-uv}"\n'
+        'slot=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd) || exit\n'
+        "unset " + " ".join(_CLEAR) + "\n"
+        '_uv_cache_defaulted=""\n'
+        'if [ -z "${UV_CACHE_DIR:-}" ]; then\n'
+        '    root=$(CDPATH= cd -- "$slot/../.." && pwd) || exit\n'
+        '    UV_CACHE_DIR="$root/cache/uv"\n'
+        '    _uv_cache_defaulted=1\n'
+        "fi\n"
+        '_slot_posix="$slot"\n'
+        '_compile_arg=--compile-bytecode\n'
+        + _SH_SLOT_PYCACHE +
+        "if command -v cygpath >/dev/null 2>&1; then\n"
+        '    slot=$(cygpath -w "$slot") || exit\n'
+        '    if [ "${#slot}" -ge 220 ]; then _compile_arg=""; fi\n'
+        '    _cache_abs=$(cygpath -wa "$UV_CACHE_DIR") || exit\n'
+        '    UV_CACHE_DIR=$(cygpath -w "$UV_CACHE_DIR") || exit\n'
+        + _SH_CYGPATH_PYCACHE +
+        '    _s="$slot"\n'
+        '    case "$_s" in\n'
+        '        \\\\\\\\[?]\\\\[Uu][Nn][Cc]\\\\*) _s="\\\\${_s#\\\\\\\\[?]\\\\[Uu][Nn][Cc]}" ;;\n'
+        '        \\\\\\\\[?]\\\\*) _s="${_s#\\\\\\\\[?]\\\\}" ;;\n'
+        '    esac\n'
+        '    _c="$_cache_abs"\n'
+        '    case "$_c" in\n'
+        '        \\\\\\\\[?]\\\\[Uu][Nn][Cc]\\\\*) _c="\\\\${_c#\\\\\\\\[?]\\\\[Uu][Nn][Cc]}" ;;\n'
+        '        \\\\\\\\[?]\\\\*) _c="${_c#\\\\\\\\[?]\\\\}" ;;\n'
+        '    esac\n'
+        '    _override_cache=""\n'
+        '    case "$_s" in\n'
+        '        [A-Za-z]:*)\n'
+        '            case "$_c" in\n'
+        '                [A-Za-z]:*)\n'
+        '                    case "${_s%%:*}:${_c%%:*}" in\n'
+        '                        [Aa]:[Aa]|[Bb]:[Bb]|[Cc]:[Cc]|[Dd]:[Dd]|[Ee]:[Ee]|[Ff]:[Ff]|[Gg]:[Gg]|[Hh]:[Hh]|[Ii]:[Ii]|[Jj]:[Jj]|[Kk]:[Kk]|[Ll]:[Ll]|[Mm]:[Mm]|[Nn]:[Nn]|[Oo]:[Oo]|[Pp]:[Pp]|[Qq]:[Qq]|[Rr]:[Rr]|[Ss]:[Ss]|[Tt]:[Tt]|[Uu]:[Uu]|[Vv]:[Vv]|[Ww]:[Ww]|[Xx]:[Xx]|[Yy]:[Yy]|[Zz]:[Zz]) ;;\n'
+        '                        *) _override_cache=1 ;;\n'
+        '                    esac\n'
+        '                    ;;\n'
+        '                *) _override_cache=1 ;;\n'
+        '            esac\n'
+        '            ;;\n'
+        '        \\\\\\\\*)\n'
+        '            case "$_c" in\n'
+        '                \\\\\\\\*)\n'
+        '                    _sr="${_s#\\\\\\\\}"; _sh="${_sr%%\\\\*}"; _sr="${_sr#*\\\\}"; _ss="${_sr%%\\\\*}"\n'
+        '                    _cr="${_c#\\\\\\\\}"; _ch="${_cr%%\\\\*}"; _cr="${_cr#*\\\\}"; _cs="${_cr%%\\\\*}"\n'
+        '                    if [ "$(printf "%s\\%s" "$_sh" "$_ss" | tr "A-Z" "a-z")" != "$(printf "%s\\%s" "$_ch" "$_cs" | tr "A-Z" "a-z")" ]; then\n'
+        '                        _override_cache=1\n'
+        '                    fi\n'
+        '                    ;;\n'
+        '                *) _override_cache=1 ;;\n'
+        '            esac\n'
+        '            ;;\n'
+        '    esac\n'
+        '    if [ -n "$_override_cache" ]; then\n'
+        '        root=$(CDPATH= cd -- "$_slot_posix/../.." && pwd) || exit\n'
+        '        UV_CACHE_DIR=$(cygpath -w "$root/cache/uv") || exit\n'
+        '    fi\n'
+        "else\n"
+        '    if [ -z "$_uv_cache_defaulted" ]; then\n'
+        '        _cp="$UV_CACHE_DIR"\n'
+        '        case "$_cp" in\n'
+        '            *[![:space:]]*)\n'
+        '                while [ ! -e "$_cp" ] && [ "$_cp" != "/" ] && [ "$_cp" != "." ]; do\n'
+        '                    _next=$(dirname -- "$_cp")\n'
+        '                    [ "$_next" = "$_cp" ] && break\n'
+        '                    _cp="$_next"\n'
+        '                done\n'
+        '                _slot_dev=$(stat -L -c "%d" -- "$_slot_posix" 2>/dev/null || stat -L -f "%d" -- "$_slot_posix" 2>/dev/null || true)\n'
+        '                _cache_dev=$(stat -L -c "%d" -- "$_cp" 2>/dev/null || stat -L -f "%d" -- "$_cp" 2>/dev/null || true)\n'
+        '                if [ -z "$_slot_dev" ] || [ -z "$_cache_dev" ] || [ "$_slot_dev" != "$_cache_dev" ]; then\n'
+        '                    root=$(CDPATH= cd -- "$_slot_posix/../.." && pwd) || exit\n'
+        '                    UV_CACHE_DIR="$root/cache/uv"\n'
+        '                fi\n'
+        '                ;;\n'
+        '            *)\n'
+        '                root=$(CDPATH= cd -- "$_slot_posix/../.." && pwd) || exit\n'
+        '                UV_CACHE_DIR="$root/cache/uv"\n'
+        '                ;;\n'
+        '        esac\n'
+        '    fi\n'
+        "fi\n"
+        "UV_NO_CACHE=0\n"
+        "export UV_CACHE_DIR UV_NO_CACHE\n"
+        'if [ -n "$_pycache" ]; then\n'
+        '    PYTHONPYCACHEPREFIX="$_pycache"\n'
+        '    export PYTHONPYCACHEPREFIX\n'
+        'fi\n'
+        + sh_install_prepare
+        + f'exec "$installer_uv" {install_flags} '
+        + '${_compile_arg:+"$_compile_arg"} '
+        + '--project "$slot" python -I -X utf8 -B "$slot/install.py" "$@"\n'
+    )
+    result["install.sh"] = install_shell
+    result["install"] = install_shell
+
+    # 2. Staged application launcher: invokes the slot's .venv interpreter
+    # directly with a slot-scoped external pycache_prefix (no per-call uv run).
+    script = name + ".py"
+    ps_app_target = f"-m {module}" if not separator else f"(Join-Path $slot '{script}')"
+    cmd_app_target = f"-m {module}" if not separator else f'"%SLOT%\\{script}"'
+    sh_app_target = f"-m {module}" if not separator else f'"$slot/{script}"'
+
+    ps_removal = cmd_removal = cmd_removal_body = sh_removal = ""
+    if removal:
+        ps_removal = (
+            "if ($args.Count -gt 0 -and $args[0] -ceq 'uninstall') {\n"
+            + "".join("    " + line + "\n" for line in _PS_UV_RESOLVE.splitlines())
+            + "    $ErrorActionPreference = 'Continue'\n"
+            f"    & $uv {external_flags} python -I -X utf8 -B (Join-Path $slot 'install.py') @forwarded\n"
+            "    exit $LASTEXITCODE\n"
+            "}\n"
+        )
+        cmd_removal = 'if "%~1"=="uninstall" goto application_uninstall\r\n'
+        cmd_removal_body = (
+            ":application_uninstall\r\n"
+            f'uv {external_flags} python -I -X utf8 -B "%SLOT%\\install.py" %*\r\n'
+            "exit /b %errorlevel%\r\n"
+        )
+        sh_removal = (
+            'if [ "${1:-}" = uninstall ]; then\n'
+            '    if command -v cygpath >/dev/null 2>&1; then\n'
+            '        slot=$(cygpath -w "$slot") || exit\n'
+            '    fi\n'
+            f'    exec uv {external_flags} python -I -X utf8 -B "$slot/install.py" "$@"\n'
+            "fi\n"
+        )
+    ps_prepare = (
+        "foreach ($file in @('uv.lock', '.venv/pyvenv.cfg')) {\n"
+        "    if (-not (Test-Path -LiteralPath (Join-Path $slot $file) -PathType Leaf)) {\n"
+        "        throw ('Application is not staged; run the installer with --stage: ' + (Join-Path $slot 'install.ps1'))\n"
+        "    }\n"
+        "}\n"
+        "$python = Join-Path $slot '.venv/Scripts/python.exe'\n"
+        "if (-not (Test-Path -LiteralPath $python -PathType Leaf)) {\n"
+        "    $python = Join-Path $slot '.venv/bin/python'\n"
+        "}\n"
+        "if (-not (Test-Path -LiteralPath $python -PathType Leaf)) {\n"
+        "    throw ('Application is not staged; run the installer with --stage: ' + (Join-Path $slot 'install.ps1'))\n"
+        "}\n"
+    )
+    cmd_prepare = (
+        "for %%F in (uv.lock .venv\\pyvenv.cfg .venv\\Scripts\\python.exe) do (\r\n"
+        '    if not exist "%SLOT%\\%%F" (\r\n'
+        '        >&2 echo Application is not staged; run the installer with --stage: "%SLOT%\\install.cmd"\r\n'
+        "        exit /b 1\r\n    )\r\n)\r\n"
+    )
+    sh_preflight = (
+        'if [ ! -f "$slot/uv.lock" ] || [ ! -f "$slot/.venv/pyvenv.cfg" ] || {\n'
+        '    [ ! -f "$slot/.venv/bin/python" ] && [ ! -f "$slot/.venv/Scripts/python.exe" ];\n'
+        "}; then\n"
+        "    printf 'Application is not staged; run the installer with --stage: %s\\n' \"$slot/install.sh\" >&2\n"
+        "    exit 1\nfi\n"
+    )
+    result[name + ".ps1"] = (
+        "$ErrorActionPreference = 'Stop'\n"
+        "$slot = $PSScriptRoot\n"
+        "foreach ($key in @(" + ",".join("'" + key + "'" for key in _CLEAR) + ")) {\n"
+        '    Remove-Item "Env:$key" -ErrorAction SilentlyContinue\n'
+        "}\n"
+        "$forwarded = @($args)\n"
+        "if (Get-Variable PSNativeCommandArgumentPassing -ErrorAction SilentlyContinue) {\n"
+        "    $PSNativeCommandArgumentPassing = 'Standard'\n"
+        + _PS_LEGACY_ARGUMENTS
+        + ps_removal + ps_prepare
+        + _PS_SLOT_PYCACHE
+        + "$cacheArgs = @(if ($pycache) { '-X'; \"pycache_prefix=$pycache\" } else { '-B' })\n"
+        # PowerShell's .NET Process.Start enforces MAX_PATH on direct executable
+        # paths; fall back to uv only for ultra-long Windows slot paths.
+        + "if ([IO.Path]::DirectorySeparatorChar -eq [char]'\\' -and $python.Length -ge 250) {\n"
+        + "".join("    " + line + "\n" for line in _PS_UV_RESOLVE.splitlines())
+        + "    $ErrorActionPreference = 'Continue'\n"
+        + "    if ($MyInvocation.ExpectingInput -and $MyInvocation.Line) {\n"
+        + "        $OutputEncoding = [Text.UTF8Encoding]::new($false)\n"
+        + f"        (Get-Variable input -ValueOnly) | & $uv {app_uv_flags} --project $slot python -I -X utf8 @cacheArgs {ps_app_target} @forwarded\n"
+        + "    } else {\n"
+        + f"        & $uv {app_uv_flags} --project $slot python -I -X utf8 @cacheArgs {ps_app_target} @forwarded\n"
+        + "    }\n"
+        + "    exit $LASTEXITCODE\n"
+        + "}\n"
+        # Native stderr must not terminate a caller that redirects it; the
+        # application's exit status is the contract. Prepend the venv bin dir
+        # (matching uv run) and seed LASTEXITCODE nonzero so a failed process
+        # start never inherits the caller's prior zero exit status.
+        + "$previousPath = $env:PATH\n"
+        + "$env:PATH = (Split-Path -Parent $python) + [IO.Path]::PathSeparator + $env:PATH\n"
+        + "$global:LASTEXITCODE = 1\n"
+        + "$ErrorActionPreference = 'Continue'\n"
+        + PIPELINE_INPUT_CAPABILITY + "\n"
+        "try {\n"
+        "    if ($MyInvocation.ExpectingInput -and $MyInvocation.Line) {\n"
+        "        $OutputEncoding = [Text.UTF8Encoding]::new($false)\n"
+        f"        (Get-Variable input -ValueOnly) | & $python -I -X utf8 @cacheArgs {ps_app_target} @forwarded\n"
+        "    } else {\n"
+        f"        & $python -I -X utf8 @cacheArgs {ps_app_target} @forwarded\n"
+        "    }\n"
+        "} finally {\n"
+        "    $env:PATH = $previousPath\n"
+        "}\n"
+        "exit $LASTEXITCODE\n"
+    )
+    result[name + ".cmd"] = (
+        "@echo off\r\nsetlocal EnableExtensions DisableDelayedExpansion\r\n"
+        'for %%I in ("%~dp0.") do set "SLOT=%%~fI"\r\n'
+        + "".join(f'set "{key}="\r\n' for key in _CLEAR)
+        + cmd_removal + cmd_prepare
+        + 'set "PATH=%SLOT%\\.venv\\Scripts;%PATH%"\r\n'
+        + _CMD_SLOT_PYCACHE
+        + 'if not defined _PYCACHE goto run_no_cache\r\n'
+        + f'"%SLOT%\\.venv\\Scripts\\python.exe" -I -X utf8 -X "pycache_prefix=%_PYCACHE%" {cmd_app_target} %*\r\n'
+        + "exit /b %errorlevel%\r\n"
+        + ":run_no_cache\r\n"
+        + f'"%SLOT%\\.venv\\Scripts\\python.exe" -I -X utf8 -B {cmd_app_target} %*\r\n'
+        + "exit /b %errorlevel%\r\n"
+        + cmd_removal_body
+    )
+    app_shell = (
+        "#!/bin/sh\n"
+        'slot=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd) || exit\n'
+        "unset " + " ".join(_CLEAR) + "\n"
+        + sh_removal + sh_preflight +
+        '_slot_posix="$slot"\n'
+        '_python="$_slot_posix/.venv/bin/python"\n'
+        'if [ ! -f "$_python" ]; then\n'
+        '    _python="$_slot_posix/.venv/Scripts/python.exe"\n'
+        'fi\n'
+        '_venv_bin=$(dirname -- "$_python")\n'
+        'PATH="${_venv_bin}${PATH:+:$PATH}"\n'
+        'export PATH\n'
+        + _SH_SLOT_PYCACHE +
+        "if command -v cygpath >/dev/null 2>&1; then\n"
+        '    slot=$(cygpath -w "$slot") || exit\n'
+        + _SH_CYGPATH_PYCACHE +
+        "fi\n"
+        'if [ -n "$_pycache" ]; then\n'
+        f'    exec "$_python" -I -X utf8 -X "pycache_prefix=$_pycache" {sh_app_target} "$@"\n'
+        'fi\n'
+        f'exec "$_python" -I -X utf8 -B {sh_app_target} "$@"\n'
+    )
+    result[name + ".sh"] = app_shell
+    result[name] = app_shell
     if separator:
         result[name + ".py"] = (
             "import importlib, sys\n"
@@ -105,27 +538,177 @@ def slot_binstubs(
     return result
 
 
+def _launcher_root(root: Path) -> Path:
+    value = str(root)
+    if value.startswith("\\\\?\\"):
+        ordinary = value[4:]
+        if ordinary[:4].casefold() == "unc\\":
+            candidate = "\\\\" + ordinary[4:]
+            components = ordinary[4:].split("\\")
+            if len(components) < 2 or not all(components[:2]):
+                return root
+        elif re.match(r"[A-Za-z]:\\", ordinary):
+            candidate = ordinary
+            components = ordinary[3:].split("\\")
+        else:
+            return root
+        if components[-1] == "":
+            components.pop()
+        for component in components:
+            if (
+                not component or component in {".", ".."} or component.endswith((".", " "))
+                or re.search(r'[<>:"/|?*\x00-\x1f]', component)
+                or re.fullmatch(
+                    r"(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[1-9\u00b9\u00b2\u00b3]"
+                    r"|LPT[1-9\u00b9\u00b2\u00b3])(?:[ .].*)?",
+                    component, re.IGNORECASE,
+                )
+            ):
+                return root
+        return Path(candidate)
+    return root
+
+
+_SUITE_APPS = ".copilot-extensions/apps/"
+
+
+# Windows paths compare case-insensitively with either separator; POSIX paths
+# compare exactly, so a case-distinct custom root stays an explicit binding.
+# Every launch runs this, so a Windows pin spelled from a profile, or one that
+# cannot name a footprint default, is decided by shell patterns alone; only a
+# footprint-shaped pin spelled otherwise folds, once, in a single process.
+_SHELL_INHERITED_ROOT = r'''root="${@ENVIRONMENT@:-}"
+pin=$root home=${HOME:-} user=${USERPROFILE:-}
+if [ -n "$pin" ] && [ "${OS:-}" = Windows_NT ]; then
+    for profile in "$home" "$user"; do
+        [ -n "$profile" ] || continue
+        case "$profile" in *[\\/]) profile=${profile%?} ;; esac
+        case "$root" in
+        "$profile"[\\/]@ANY_DIRECTORY@|"$profile"[\\/]@ANY_DIRECTORY@[\\/]|"$profile"[\\/]@ANY_APPS@*) pin= ;;
+        esac
+    done
+    case "$pin" in
+    *[\\/]@ANY_DIRECTORY@|*[\\/]@ANY_DIRECTORY@[\\/]|*[\\/]@ANY_APPS@*)
+        nl='
+'
+        pin=$(printf '%s\n%s\n%s\n.' "$pin" "$home" "$user" | tr '\\A-Z' '/a-z')
+        home=${pin#*"$nl"}
+        user=${home#*"$nl"}
+        pin=${pin%%"$nl"*} home=${home%%"$nl"*} user=${user%%"$nl"*} ;;
+    *) home= user= ;;
+    esac
+fi
+for profile in "$home" "$user"; do
+    [ -n "$pin" ] && [ -n "$profile" ] || continue
+    profile=${profile%/}
+    case "$pin" in
+    "$profile/@DIRECTORY@"|"$profile/@DIRECTORY@/"|"$profile/@APPS@"*) pin= ;;
+    esac
+done
+[ -n "$pin" ] || root=
+[ -n "$root" ] || root=@ROOT@
+'''
+
+
+def _any_case_pattern(path: str) -> str:
+    """A shell pattern matching ``path`` in any letter case with either separator."""
+    return "".join(
+        "[\\\\/]" if character == "/" else
+        f"[{character}{character.upper()}]" if character.isalpha() else character
+        for character in path
+    )
+
+
+_POWERSHELL_INHERITED_ROOT = r'''$root = $env:@ENVIRONMENT@
+if ($root) {
+    $windowsPaths = [IO.Path]::DirectorySeparatorChar -eq [char]'\'
+    $comparison = if ($windowsPaths) { [StringComparison]::OrdinalIgnoreCase } else { [StringComparison]::Ordinal }
+    $inherited = $root
+    if ($windowsPaths) { $inherited = $inherited.Replace('\', '/') }
+    $inherited = $inherited.TrimEnd('/')
+    foreach ($profileRoot in @($env:USERPROFILE, $env:HOME)) {
+        if (-not $profileRoot) { continue }
+        if ($windowsPaths) { $profileRoot = $profileRoot.Replace('\', '/') }
+        $profileRoot = $profileRoot.TrimEnd('/')
+        if ([string]::Equals($inherited, "$profileRoot/@DIRECTORY@", $comparison) -or
+            $inherited.StartsWith("$profileRoot/@APPS@", $comparison)) { $root = $null }
+    }
+}
+if (-not $root) { $root = @ROOT@ }
+'''
+
+
+def _inherited_shell_root(root_environment: str, default_directory: str, root: Path) -> str:
+    return (
+        _SHELL_INHERITED_ROOT.replace("@ENVIRONMENT@", root_environment)
+        .replace("@ANY_DIRECTORY@", _any_case_pattern(default_directory))
+        .replace("@ANY_APPS@", _any_case_pattern(_SUITE_APPS))
+        .replace("@DIRECTORY@", default_directory).replace("@APPS@", _SUITE_APPS)
+        .replace("@ROOT@", shlex.quote(str(root)))
+    )
+
+
+def _inherited_powershell_root(root_environment: str, default_directory: str, root: Path) -> str:
+    return (
+        _POWERSHELL_INHERITED_ROOT.replace("@ENVIRONMENT@", root_environment)
+        .replace("@DIRECTORY@", default_directory).replace("@APPS@", _SUITE_APPS)
+        .replace("@ROOT@", "'" + str(root).replace("'", "''") + "'")
+    )
+
+
+def _inherited_cmd_root(root_environment: str, default_directory: str, cmd_root: str) -> str:
+    legacy = "%USERPROFILE%\\" + default_directory.replace("/", "\\")
+    apps = _SUITE_APPS.replace("/", "\\")
+    guard = f"if defined {root_environment}"
+    return (
+        f'{guard} set "INHERITED_PIN=%{root_environment}:/=\\%"\r\n'
+        f'{guard} if /I "%INHERITED_PIN%"=="{legacy}" set "{root_environment}="\r\n'
+        f'{guard} if /I "%INHERITED_PIN%"=="{legacy}\\" set "{root_environment}="\r\n'
+        f'{guard} set "INHERITED_TAIL=%INHERITED_PIN:*\\{apps}=%"\r\n'
+        f'{guard} if /I "%USERPROFILE%\\{apps}%INHERITED_TAIL%"=="%INHERITED_PIN%" '
+        f'set "{root_environment}="\r\n'
+        f'if not defined {root_environment} set "{root_environment}={cmd_root}"\r\n'
+    )
+
+
 def global_binstubs(
     name: str, root_environment: str, default_directory: str, *, root: Path | None = None,
+    slot_directory: str = "",
 ) -> dict[str, str]:
-    """Globals only resolve the current marker and invoke the slot-local app."""
+    """Globals only resolve the current marker and invoke the slot-local app.
+
+    A launcher with a baked ``root`` ignores an inherited root binding that
+    names a footprint default it was not installed under: the legacy
+    ``~/<default_directory>`` or any application root under the suite's
+    ``~/.copilot-extensions/apps``. A session launched before ``footprint
+    migrate`` switched the footprint (or before a rollback) keeps that pin, and
+    honoring it would run the unselected footprint's layout. An explicit
+    binding anywhere else, such as an isolated test root, is honored.
+    """
     if (
         not _NAME.fullmatch(name) or not _ENVIRONMENT.fullmatch(root_environment)
         or not re.fullmatch(r"\.[a-z0-9][a-z0-9-]*(?:/[a-z0-9][a-z0-9-]*)*", default_directory)
+        or (slot_directory != "" and not _NAME.fullmatch(slot_directory))
     ):
         raise ValueError("global launchers require an ordinary app and root binding")
+    command = f"{slot_directory}/{name}" if slot_directory else name
+    windows_command = command.replace("/", "\\")
+    if root is not None:
+        root = _launcher_root(root)
     shell_root = (
         f'root="${{{root_environment}:-$HOME/{default_directory}}}"\n' if root is None else
-        f'root="${{{root_environment}:-}}"\n'
-        f'[ -n "$root" ] || root={shlex.quote(str(root))}\n'
+        _inherited_shell_root(root_environment, default_directory, root)
     )
     ps_root = (
-        f"Join-Path $env:USERPROFILE '{default_directory}'" if root is None else
-        "'" + str(root).replace("'", "''") + "'"
+        f"$root = if ($env:{root_environment}) {{ $env:{root_environment} }} "
+        f"else {{ Join-Path $env:USERPROFILE '{default_directory}' }}\n" if root is None else
+        _inherited_powershell_root(root_environment, default_directory, root)
     )
     cmd_root = (
-        "%USERPROFILE%\\" + default_directory.replace("/", "\\")
-        if root is None else str(root).replace("%", "%%")
+        f'if not defined {root_environment} set "{root_environment}=%USERPROFILE%\\'
+        + default_directory.replace("/", "\\") + '"\r\n'
+        if root is None else
+        _inherited_cmd_root(root_environment, default_directory, str(root).replace("%", "%%"))
     )
     shell = (
         "#!/bin/sh\n"
@@ -135,24 +718,35 @@ def global_binstubs(
         "echo 'Invalid current application version' >&2; exit 1;; esac\n"
         'case "$version" in ""|*[!0-9A-Za-z._+-]*) '
         "echo 'Invalid current application version' >&2; exit 1;; esac\n"
-        f'exec "$root/versions/$version/{name}.sh" "$@"\n'
+        f'{root_environment}=$root\n'
+        f"export {root_environment}\n"
+        f'exec "$root/versions/$version/{command}.sh" "$@"\n'
     )
     return {
         name: shell,
         name + ".sh": shell,
         name + ".ps1": (
             "$ErrorActionPreference = 'Stop'\n"
-            f"$root = if ($env:{root_environment}) {{ $env:{root_environment} }} "
-            f"else {{ {ps_root} }}\n"
+            + ps_root +
             "$version = [IO.File]::ReadAllText((Join-Path $root 'current-version')).Trim()\n"
             "if ($version -notmatch '^[0-9][0-9A-Za-z._+-]*$') { throw 'Invalid current application version' }\n"
             "$slot = Join-Path (Join-Path $root 'versions') $version\n"
-            f"& (Join-Path $slot '{name}.ps1') @args\n"
+            f"$priorRoot = $env:{root_environment}\n"
+            f"$env:{root_environment} = $root\n"
+            "try {\n"
+            "    if ($MyInvocation.ExpectingInput -and $MyInvocation.Line) {\n"
+            f"        (Get-Variable input -ValueOnly) | & (Join-Path $slot '{windows_command}.ps1') @args\n"
+            "    } else {\n"
+            f"        & (Join-Path $slot '{windows_command}.ps1') @args\n"
+            "    }\n"
+            "} finally {\n"
+            f"    $env:{root_environment} = $priorRoot\n"
+            "}\n"
             "exit $LASTEXITCODE\n"
         ),
         name + ".cmd": (
             "@echo off\r\nsetlocal EnableExtensions DisableDelayedExpansion\r\n"
-            f'if not defined {root_environment} set "{root_environment}={cmd_root}"\r\n'
+            + cmd_root +
             f'set "ROOT=%{root_environment}%"\r\n'
             'set "VERSION="\r\n'
             "for /L %%R in (1,1,4096) do (\r\n"
@@ -171,7 +765,7 @@ def global_binstubs(
             '%%I in ("!VERSION!") do exit /b 1\r\n'
             'for /f "delims=" %%I in ("!VERSION!") do (\r\n'
             '    endlocal\r\n    set "VERSION=%%I"\r\n)\r\n'
-            f'"%ROOT%\\versions\\%VERSION%\\{name}.cmd" %*\r\n'
+            f'"%ROOT%\\versions\\%VERSION%\\{windows_command}.cmd" %*\r\n'
         ),
     }
 

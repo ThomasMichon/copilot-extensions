@@ -45,7 +45,9 @@ Choose the simplest shape that fits; don't impose structure a plugin doesn't nee
 
 For launch, hook and repeated-work changes, apply
 [performance measurement](performance-measurement.md): explicit caller/work
-budgets, cheap diagnostic emission and honest native qualification.
+budgets, cheap diagnostic emission and honest native qualification. Plugin
+hooks also follow [hook architecture](hook-architecture.md): native shell,
+published files and fire-and-forget Python only.
 
 0. **Architectural change reconciles to the vision.** Before a change that adds
    or alters architecture or behavior, reconcile it to the relevant vision
@@ -97,20 +99,51 @@ budgets, cheap diagnostic emission and honest native qualification.
    Cleanup belongs to the consumer's report-first doctor command, never a
    destructive startup sweep.
 9. **Make safeguards earn their cost.** Serve the service-model vision's
-   `proportionate-cooperation-safeguards` and the agent-fabric vision's
-   `trusted-cooperation-with-economical-evidence`: prefer the simplest reliable
-   cooperation contract within established OS/identity and endpoint boundaries.
-   Extra hardening needs a concrete threat or failure and proportionate benefit,
-   not a hypothetical equally privileged hostile local peer. Keep useful
-   freshness, ownership and integrity checks; do not turn routine authorized
-   IPC into a redundant attestation chain. This principle does not waive any
-   binding invariant or authorize removal of an existing safeguard.
+   `proportionate-cooperation-safeguards`,
+   `consolidated-session-hooks-and-batched-discovery`, and the agent-fabric
+   vision's `trusted-cooperation-with-economical-evidence`: prefer the simplest
+   reliable cooperation contract within established OS/identity and endpoint
+   boundaries. Extra hardening needs a concrete threat or failure and
+   proportionate benefit—not a hypothetical equally privileged hostile local
+   peer, and never slowness that breaks the reliability it claims to protect.
+   Reject excessive per-call guards, defensive uncached refreshes without
+   failure backoff, multi-hop shell wrapper chains on hot or polling paths,
+   unbatched N-per-item spawns, and coarse locks held across slow I/O, Git, or
+   subprocesses. Reject distributed positive-proof chains, remote
+   proof-of-death censuses, and cross-network atomicity fences where
+   caller-supplied deduplication keys, duplicate-request tolerance, and live
+   rediscovery achieve reliable convergence. Keep useful freshness, ownership
+   and integrity checks; do not turn routine authorized IPC into a redundant
+   attestation chain. This principle does not waive any binding invariant or
+   authorize removal of an existing safeguard.
 
 ## Design invariants (binding contracts)
 
 Invariants are **must-always-hold contracts between a vision and the code** — the
 narrow set of properties a change may never quietly break. They are the enforceable
 core of the principles above; a reviewer checks a change against these.
+
+- **Promotion prepares app footprints; Manager owns installation management.**
+  Main and local pinned-Dev/frozen-WIP promotion use the same materialization
+  and version-composition owner to produce wholly-copyable app directories.
+  Manager orchestrates their copy, dependency staging and full setup without a
+  working Worktrees installer. Embedded code is vendored into its consumer;
+  shared IPC providers have separate setup/version lifecycles and are invoked
+  through neutral binstubs and IPC, never implementation imports. Staging
+  publishes no active selection or neutral redirects. See
+  [application footprints](../../visions/installer/application-footprints/README.md)
+  and the [receiving plan](../../efforts/active/source-managed-runtime-installs/app-footprint-transition.md).
+  Existing source mechanisms are adoption evidence, not exceptions to this target.
+
+- **Separate application versions from state lifetimes.** New application
+  footprints use the common application hierarchy and can coexist with legacy
+  installs until explicit global-command activation. Version code/setup inputs
+  remain immutable after construction. Durable configuration/state lives outside
+  slots; only disposable state owned exclusively by one executing version may
+  occupy that slot's separate `state/` directory. No successor depends on that
+  disposable state, and the exception does not waive live-slot retention.
+  See [clean-break state boundaries](../../visions/installer/application-footprints/README.md#clean-break-layout-and-state-lifetimes);
+  repository relocation remains separately scoped.
 
 - **Python belongs to the project installation, not ambient PATH.** Each
   independently installed Python project declares its interpreter requirement;
@@ -164,6 +197,42 @@ core of the principles above; a reviewer checks a change against these.
   See [service-contract-evolution](service-contract-evolution.md). (Serves
   *Vision plugin-services* `version-skew-tolerant-contracts` and
   `interoperate-across-version-skew`.)
+
+- **Distributed operations rely on deduplication keys and duplicate tolerance,
+  not cross-network atomicity.** Across multi-part networked boundaries (local
+  daemons, SSH transports, remote Session Hosts, containers, CodeSpaces, and
+  peer bridges), perfect cross-boundary atomicity and distributed positive
+  proofs of remote absence or death are non-starters. Anti-retry safety uses
+  caller-supplied deduplication / idempotency keys together with receiver
+  tolerance for parallel and duplicate requests (converging concurrent
+  create/ensure calls, deduplicating matching keys while queueing distinct
+  concurrent submissions, and keeping stop and reattach idempotent), backed by
+  live rediscovery from durable target registrations rather than indefinite
+  fail-closed locks.
+  (Serves *Vision agent-fabric* `trusted-cooperation-with-economical-evidence`,
+  *Vision plugin-services* `crash-tolerant-service-recovery`, *Vision
+  session-hosting*, and *Vision agent-bridge*.)
+
+- **Coordination state machines have single state owners, explicit quiescence,
+  and non-forced conditional parking.** In `agent-bridge/core_v2`, only
+  `SessionActor` (`actor.py` / `actor_lifecycle.py`) mutates `_state`, and
+  foreground turn-idle (`status == "idle"`) is never equivalent to parkability:
+  `quiescent` requires `status == "idle"`, not stopping, connected liveness, no
+  in-flight prompt/tool/continuation, and all eight async obligation classes
+  (`reattach_pending`, `adopted_turn`, `active_background_tasks`,
+  `active_background_shells`, `active_schedules`, `active_subscriptions`,
+  `pending_queue`, `pending_interaction`) absent, with startup reattach never
+  clobbering durable `RUNNING` to `IDLE` before Host confirmation. In
+  `agent-dispatch/core_v2`, only the `TaskStoreV2` store layer mutates
+  `tasks.status`, `auto_suspend_on_idle` gates on quiescence with non-forced
+  `if_quiescent=true` parking and restores `STARTED` on HTTP `409`, and neither
+  `core_v2` package imports sibling internals or retired custody/fencing
+  modules. Structural boundaries are enforced by
+  `tools/check-state-machine-boundaries.py` and
+  `tools/promotion_unit_tests/test_state_machine_boundaries.py`; see
+  [`state-machine-coordination.md`](state-machine-coordination.md).
+  (Serves *Vision agent-bridge*, *Vision agent-dispatch*, and *Vision
+  agent-fabric*.)
 
 - **Communication silence and process lifetime are separate clocks.** Services,
   CLIs and tools use a short communication deadline renewed by every received
@@ -274,15 +343,38 @@ core of the principles above; a reviewer checks a change against these.
   [`managed-companion-runtime`](managed-companion-runtime.md) retains its
   delegated installation authority: enabling the lightweight connector does
   not provision the capability, and only its trusted owning supervisor may do so.
+- **Shared-data locks guard short state transitions, never slow work; repeated
+  scans cache and back off.** Never hold a shared-state, record, or SQLite
+  critical-section lock across subprocess execution, Git commands, network I/O,
+  or directory walks: snapshot inputs under a short lock, compute lock-free,
+  and commit atomically (or with CAS) so background reconciliation cannot
+  starve hot-path hooks or interactive callers into `state-lock-busy` failures
+  or timeouts. Dedicated singleton, cutover, and installation ownership leases
+  (per [`graceful-daemon-cutover`](graceful-daemon-cutover.md)) remain separate
+  lifecycle-serialization primitives and do not share or block hot-path state
+  locks. Repeated discovery, runtime slot resolution, and status sweeps reuse
+  TTL + mtime/generation-invalidated snapshots, batch N-per-item lookups into
+  one map read, avoid multi-hop shell wrapper chains on hot or polling paths,
+  and back off persistently failing or timing-out targets rather than spinning
+  CPU or flooding logs. (Serves *Vision plugin-services*
+  §Behaviors/`proportionate-cooperation-safeguards`,
+  §Features/`consolidated-session-hooks-and-batched-discovery`, and *Vision
+  agent-worktrees* §Derived status.)
+
 - **Every runtime command is payload-attributable.** Every runtime-bearing
   marketplace plugin declares all agent-facing commands in
-  `payload-invocation.json`, commits the generated POSIX/PowerShell/CMD shims,
-  and wires both-platform bootstrap and command-glossary hooks through
-  `COPILOT_PLUGIN_ROOT`. Static prose names logical commands, never another
-  plugin's direct path; missing or ambiguous ownership never falls through to
-  `PATH`. Enforced by
-  Core `agent-*` runtimes additionally participate in the installation-cell
-  coverage enforced by `libs/payload-invocation/tests/test_agent_plugin_coverage.py`. See
+  `payload-invocation.json` and commits the generated POSIX/PowerShell/CMD
+  shims. Static command catalogs and `$SESSION_STATE/.local/bin` launchers are
+  materialized by `agent-worktrees`' single consolidated `sessionStart` pass
+  (`session_catalog_consolidator.py`), and genuine dynamic per-session writers
+  (`scripts/write_session_guidance.py`) execute concurrently inside
+  `session_dynamic_guidance.py` rather than registering separate per-plugin
+  `bootstrap-check`, `register-*`, or `write-session-guidance` `sessionStart`
+  hooks. Static prose names logical commands, never another plugin's direct
+  path; missing or ambiguous ownership never falls through to `PATH`. Core
+  `agent-*` runtimes additionally participate in the installation-cell coverage
+  enforced by `libs/payload-invocation/tests/test_agent_plugin_coverage.py` and
+  `tools/test_session_start_consolidation_e2e.py`. See
   [`runtime-agent-plugin.md`](runtime-agent-plugin.md).
 - **Enabled machine-gated runtimes are never silently omitted.** Each enabled
   `runtimeScope: machine-gated` plugin publishes a bounded, plugin-owned
@@ -365,8 +457,10 @@ core of the principles above; a reviewer checks a change against these.
   each flow stage that can fail emits symmetric **start + end** marks, and one
   launch flow is tied together by a **`launch_id`** stamped on every record so a
   trace is reconstructable across process boundaries rather than guessed by
-  timestamp. Verbose per-launch detail is quarantined to the ephemeral setup-log
-  tier. (Serves *Vision plugins/agent-worktrees* — owns the event log + lifecycle
+  timestamp. Verbose detail stays out of the coarse activity log; command traces
+  needed for later investigation use the existing diagnostic retention and
+  discovery owners rather than relying on ephemeral setup files.
+  (Serves *Vision plugins/agent-worktrees* — owns the event log + lifecycle
   hooks; see [`lifecycle-activity-logging.md`](lifecycle-activity-logging.md).)
 - **Session discovery never sweeps the state root.** Linking a worktree to its
   Copilot session(s) resolves subfolders of the session-state root by **exact
@@ -389,12 +483,16 @@ core of the principles above; a reviewer checks a change against these.
   §Features/self-auditing-drop-in-composition* and
   §Behaviors/stale-drop-ins-are-inert-and-legible*; see
   [`drop-in-registry-hygiene.md`](drop-in-registry-hygiene.md).)
-- **Depended-on ambient session guidance never relies solely on `sessionStart`
+- **Query current facts at the point of use.** A short plugin rule gives
+  the expected CLI and purpose. Prefer a bounded, non-mutating owner query
+  over a session copy. Name the unrecoverable fact or machine consumer
+  before adding a launch record.
+- **Indispensable launch evidence never relies solely on `sessionStart`
   `additionalContext` composition.** Multi-hook `additionalContext` aggregation
   is empirically unreliable -- sessions have been observed where no
   contributor's output reached the model at all, not just a last-writer-wins
-  loss. Ambient session guidance a harness depends on must be delivered through a
-  checked-in static pointer projection plus an output-free `sessionStart` hook
+  loss. A required exact-session record must be delivered through a
+  plugin-rule pointer plus an output-free `sessionStart` hook
   side effect that writes session-scoped content to
   `~/.copilot/session-state/<sessionId>/instructions/<plugin>/<topic>.instructions.md`,
   which the pointer instructs the agent to read; the hook itself always emits
@@ -407,18 +505,15 @@ core of the principles above; a reviewer checks a change against these.
   *Vision harness-guidance §Features/concise-context-kernel*,
   *§Behaviors/ambient-delivery-fails-open*; see
   [`session-scoped-dynamic-guidance.md`](session-scoped-dynamic-guidance.md).)
-- **Projected static instruction content gets a worktree-scoped local cache,
-  never a per-session rewrite.** A plugin's rendered `instructions.md` body is
-  too large and too stable to belong in the session-scoped file above, but
-  relying solely on a consumer repo's checked-in copy leaves ordinary
-  contributors unable to self-correct sync-lag they lack push rights to fix.
-  A gitignored auto-discovered `.github/instructions/**/*.local.instructions.md`
-  body, refreshed at worktree create/resume (backed up by `sessionStart`),
-  sits between the checked-in
-  floor and the fully computed session file. (Serves *Vision harness-guidance
-  §Behaviors/ambient-delivery-fails-open*,
-  *§Behaviors/resume-stable-context*; see
-  [`worktree-scoped-dynamic-guidance.md`](worktree-scoped-dynamic-guidance.md).)
+- **Static plugin-owned policy ships as plugin rules, never as projected
+  copies.** Policy that must apply before any skill is chosen is an
+  always-applied `rules/<topic>.mdc` plugin rule that the host loads with the
+  plugin. Do not copy it into consumer checkouts, keep checked-in selectors or
+  reviewed fallback bodies, or rewrite it per session. Only indispensable
+  computed launch records use the exact-session file above. (Serves *Vision
+  harness-guidance §Behaviors/ambient-delivery-fails-open*; see
+  [`worktree-scoped-dynamic-guidance.md`](worktree-scoped-dynamic-guidance.md)
+  for the retired projection and its leftover-copy cleanup.)
 - **A module extracted from a monolith never grows a reverse-import
   accessor back into it.** A sibling module calling back into the root it was
   just split from via a lazy `core()`/`_core()` accessor — kept only so a
@@ -440,10 +535,12 @@ the exemplars, and the vision it serves):
 | [in-picker-device-authorization](in-picker-device-authorization.md) | Existing provider-owned device authentication through summary-conditioned actions and the shared nonblocking Manager modal; safety boundaries, SSH use and bounded candidate consumers |
 | [runtime-agent-plugin](runtime-agent-plugin.md) | The complete “add an `agent-*` plugin” path: choose the smallest runtime shape, implement the cross-platform install contract, generate payload-local commands, wire attributable bootstrap/glossary hooks, write skills against logical commands, and add service/provider ownership without dynamic initial-context snapshots |
 | [circumstantial-hook-contracts](circumstantial-hook-contracts.md) | Binding hook responsibilities and the plugin-delivered practical contract: fact exposure, event-time intervention, acknowledgement, failure/retry behavior and whole-path cleanup budgets |
-| [session-scoped-dynamic-guidance](session-scoped-dynamic-guidance.md) | The primary delivery path for guidance a harness depends on: a checked-in static pointer projection plus a `sessionStart` hook side effect that writes per-session dynamic content to `~/.copilot/session-state/<sessionId>/instructions/<plugin>/<topic>.instructions.md`, avoiding unreliable `additionalContext` aggregation entirely |
-| [worktree-scoped-dynamic-guidance](worktree-scoped-dynamic-guidance.md) | Startup copies deliver current declared bodies without content admission; periodic maintenance keeps thin selectors and non-discovered offline fallbacks, including former inline kernels, with provider-first upgrade and rollback controls |
+| [hook-architecture](hook-architecture.md) | The runtime shape of every plugin hook: native shell (sh, PowerShell 5.1, cmd), a thin redirect to the installed binstub and version slot, reading files that services publish, fire-and-forget Python only, time budgets and the shrink-only allowlist enforced by `tools/check-hook-architecture.py` |
+| [session-scoped-dynamic-guidance](session-scoped-dynamic-guidance.md) | Prefer scoped owner CLI reads. Preserve exact-session files for necessary launch evidence and existing machine readers. |
+| [worktree-scoped-dynamic-guidance](worktree-scoped-dynamic-guidance.md) | Retired: static instruction projection is replaced by plugin rules; `agent-worktrees` only removes leftover generated copies from older releases |
 | [context-handoff-lifecycle](context-handoff-lifecycle.md) | How a stored continuation becomes a successor-owned session without losing prompt fidelity, moving the head early, trusting a reused PID, depending on effort/knowledge state, or crossing an ambient/lossy command boundary |
 | [telemetry-qos-engagement](telemetry-qos-engagement.md) | Proposed QoS/Engagement measurement semantics, OTel span/event/metric mapping, failure buckets and the source-owned event catalog; no runtime adoption claim |
+| [consumer-telemetry-command](consumer-telemetry-command.md) | U0 command-consumer v1 contract: configuration, origin, JSONL framing, bounds, compatibility and source-owner/test scope; runtime adoption remains U1–U4 |
 | [local-endpoint-discovery](local-endpoint-discovery.md) | How a service exposes a discoverable, collision-free, local-first endpoint — the anti-static-port pattern, incl. the rendezvous / port-mapping file |
 | [service-transport](service-transport.md) | Which channel a service exposes — the transport ladder (stdio → OS-native socket/pipe → OS-assigned loopback → tunnel) and the named-pipe/UDS reality |
 | [service-contract-evolution](service-contract-evolution.md) | Strict CLI syntax and versioned process/transport contracts: active-runtime support metadata, provider-first expand/migrate/contract rollout, additive config semantics and focused upgrade/rollback coverage |
@@ -454,8 +551,10 @@ the exemplars, and the vision it serves):
 | [install-vs-adopt-boundary](install-vs-adopt-boundary.md) | Which lifecycle verb may mutate what — `install`/`update` is machine-local (schema-migrate + warn), while each explicit `register`/`adopt` command owns only its documented repo and/or user-state integration scope |
 | [config-schema-migration](config-schema-migration.md) | How a machine-local YAML config gains an explicit `schema_version` + scripted `vN -> vN+1` migrate-by-rewrite (the vendored `config-migrate` primitive), applied lazily on read + eagerly on install/update, with a fixture-guarded backward-compat window |
 | [a-la-carte-independence](a-la-carte-independence.md) | Standalone-first plugins that compose gracefully, incl. the provider-manifest registry pattern |
-| [standalone-service-layout](standalone-service-layout.md) | Reserving `agent-<topic>` for plugins, placing new out-of-plugin standalone service packages at `services/<topic>` instead, and decoupling the durable public install command from internal repo layout via a proxy/dispatcher indirection |
+| [standalone-service-layout](standalone-service-layout.md) | Four-tier repo layout (`libs/`, `apps/<domain>/`, `services/<domain>/`, prose-only `plugins/<domain>/`) with consistent domain naming between host apps and containerized services, dual-layout migration rules, and decoupled `install/` entrypoints |
+| [declarative-fleet-containers](declarative-fleet-containers.md) | Kubernetes-style `<knowledge-repo>/.copilot-extensions/fleet.yaml` manifest, rootless Podman + Compose v2 + Komodo/Periphery across Linux CDEs and Windows `<host>-wsl` MDBs, user-interactive vs. non-interactive auth with per-container `agent-vault` Gateway clients, uniform container-to-Gateway reachability, and the `service-federation/v1` envelope |
 | [entity-relationship-model](entity-relationship-model.md) | The suite's ten tracked entity types (worktree, session, task, machine, agent, repo, project, bridge, container, codespace — nine durable, one transient), their owning plugin tier, and a diagnostic playbook mapping each cross-entity traversal question to its current CLI command — or its tracked gap |
+| [state-machine-coordination](state-machine-coordination.md) | Single-owner `core_v2` state machines across `agent-bridge` and `agent-dispatch`: 4-state `SessionActor`, turn-idle vs. 8-class quiescence (`quiescent` / `if_quiescent=true`), state-gated sends & queued resume-while-stopping, `TaskStoreV2` single-owner transitions, conditional park `409` recovery, and AST/release-gate enforcement |
 | [state-root-coordination](state-root-coordination.md) | How claim/lease/resource producers resolve a qualified owner's versioned durable coordination identity before side effects, while teardown stays available and optional peers degrade by compatible contract |
 | [drop-in-registry-hygiene](drop-in-registry-hygiene.md) | How cross-plugin `*.d` registries keep routine sweeps non-blocking while making malformed, missing, disabled, ambiguous, duplicate, and stale contributions visible and safely cleanable through consumer-owned doctor commands |
 | [historical-installation-cleanup](historical-installation-cleanup.md) | Explicit report-first historical detectors independent of incremental installation, with selected apply through existing resource-owner custody and no update prerequisite |
@@ -476,6 +575,7 @@ the exemplars, and the vision it serves):
 | [immutable development generations](mutable-dev-slot.md) | Frozen non-editable source-hashed venvs; exact healthy reuse, current-identity supersession, best-effort bidirectional handoff and bounded cold takeover; preserves claim restore targets and labels editable behavior as legacy |
 | [vendor-pointer](vendor-pointer.md) | How a duplicated payload surface stays DRY on `dev` yet ships self-contained on `main`: file-pointer stubs for mirrored docs, `uv`-editable canonical references for shared libs, direct canonical source lines for the shared installer engine, and the promotion-time copy-and-rewrite tools that turn each dev-time reference back into shipped local content |
 | [dev-main-promotion-pipeline](dev-main-promotion-pipeline.md) | The reusable, repo-portable template for this repo's own `dev`→`main` split: a stable zero-review `main` gated by content-shape (not identity) rather than a redundant second review, a changefile-driven version-bump system, the wholesale-tree-replace promotion mechanic, and the two ruleset misconfigurations that jammed it in production and why |
+| [github-actions-workflows](github-actions-workflows.md) | Keeping CI within GitHub's 20-job / 5-macOS concurrency cap: mandatory PR `concurrency:` cancellation, changed-files subsystem path scoping, warm cached OS job consolidation, minimizing serial `needs:` hops within trust boundaries, lean `workflow_run` cascades, and mechanical enforcement via `tools/check-workflow-hygiene.py` |
 | [compatibility-root-decoupling](compatibility-root-decoupling.md) | Why a reverse-import accessor back into a module you just extracted from (kept only so tests can keep monkeypatching the original root) is a trap that self-reinforces against every future split, and how to migrate off it incrementally: a real shared-module home for genuinely shared helpers, tests that patch at the definition site, retired per-name instead of a mass rewrite |
 
 The **runtime deploy contract** (venv + binstub + manifest, `uv`, marketplace-vs-
@@ -489,4 +589,4 @@ runtime split) is its own established pattern doc:
 - Reality: [`architecture.md`](../architecture.md) — the as-is topology, ports,
   and install map.
 - Contribution: [`AGENTS.md`](../../AGENTS.md), `CONTRIBUTING.md`, and the
-  `copilot-extensions-harness:contributing-to-copilot-extensions` harness skill (routes design work here).
+  `copilot-extensions-maintainer:contributing-to-copilot-extensions` harness skill (routes design work here).

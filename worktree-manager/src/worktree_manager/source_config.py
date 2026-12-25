@@ -13,6 +13,9 @@ default) under a ``[source]`` table::
     repo = "https://github.com/<fork>/copilot-extensions.git"
     ref  = "canary"
 
+Prepared application commands default to their physical app root instead of
+the legacy root; an explicit ``WORKTREE_MANAGER_ROOT`` still takes precedence.
+
 Resolution is simply **config file → built-in default** (there is no env knob for
 the source). It is managed with the ``worktree-manager source`` command
 (``set`` / ``reset`` / show).
@@ -22,12 +25,15 @@ from __future__ import annotations
 
 import os
 import re
+import sys
+import importlib
 from pathlib import Path
+from typing import Any, cast
 
 try:  # tomllib is stdlib on 3.11+; tomli backports it for 3.10.
-    import tomllib
+    tomllib = importlib.import_module("tomllib")
 except ModuleNotFoundError:  # pragma: no cover - exercised only on 3.10
-    import tomli as tomllib
+    tomllib = importlib.import_module("tomli")
 
 #: Canonical defaults (the bootstrap one-liners fetch from the same place).
 DEFAULT_REPO = "https://github.com/ThomasMichon/copilot-extensions.git"
@@ -36,13 +42,37 @@ CONFIG_NAME = "config.toml"
 SOURCE_ANCHOR_ENV = "WORKTREE_MANAGER_SOURCE_ANCHOR"
 
 
-def default_root() -> Path:
-    """Manager installation/configuration root, without importing its installer."""
+def _follow(path: Path, follow: bool = True) -> Path:
+    if not follow:
+        return path
+    try:
+        from .footprint_follow import follow_root
+    except ImportError:  # loaded standalone, without its package
+        return path
+    return follow_root(path)
+
+
+def default_root(*, follow: bool = True) -> Path:
+    """Manager installation/configuration root, without importing its installer.
+
+    A root of the footprint a completed ``footprint migrate`` left unselected,
+    including one inherited through ``WORKTREE_MANAGER_ROOT``, follows the move
+    unless ``follow`` is false (the root a process started on, as recorded).
+    """
     env = os.environ.get("WORKTREE_MANAGER_ROOT")
     if env:
-        return Path(env).expanduser()
+        return _follow(Path(env).expanduser(), follow)
+    if __package__:
+        import worktree_manager
+        from .runtime_identity import running_application_slot
+
+        slot = running_application_slot()
+        if slot is not None and Path(worktree_manager.__file__).resolve().is_relative_to(
+            Path(sys.prefix).resolve(),
+        ):
+            return _follow(slot.parent.parent, follow)
     home = Path(os.environ.get("USERPROFILE") or os.path.expanduser("~"))
-    return home / ".worktree-manager"
+    return _follow(home / ".worktree-manager", follow)
 
 
 def config_path(root: Path | None = None) -> Path:
@@ -50,9 +80,9 @@ def config_path(root: Path | None = None) -> Path:
     return (root or default_root()).expanduser().resolve() / CONFIG_NAME
 
 
-def _load(root: Path | None = None) -> dict:
+def _load(root: Path | None = None) -> dict[str, Any]:
     try:
-        return tomllib.loads(config_path(root).read_text("utf-8"))
+        return cast(dict[str, Any], tomllib.loads(config_path(root).read_text("utf-8")))
     except (OSError, tomllib.TOMLDecodeError):
         return {}
 
@@ -159,12 +189,27 @@ def _write(repo: str | None, ref: str | None, root: Path | None = None) -> None:
     tmp.replace(p)  # atomic publish
 
 
+def _admit() -> None:
+    """Hold a Manager mutation at a footprint migration's write fence.
+
+    Before any root resolves or locks, so a write held across the copy lands
+    under the selector the migration settled on. Raises ``FenceRefused`` (not
+    an ``OSError``) when the fence outlasts the bounded wait.
+    """
+    try:
+        from .footprint_follow import admit
+    except ImportError:  # loaded standalone, without its package
+        return
+    admit()
+
+
 def set_source(
     *, repo: str | None = None, ref: str | None = None, root: Path | None = None
 ) -> tuple[str | None, str | None]:
     """Set the repo and/or ref override, preserving whichever is not provided."""
     from .config_write_lock import config_write_lock
 
+    _admit()
     with config_write_lock(config_path(root)):
         cur_repo, cur_ref = configured_source(root)
         _write(
@@ -181,6 +226,7 @@ def reset_source(
     """Clear the repo and/or ref override (both when neither flag is given)."""
     from .config_write_lock import config_write_lock
 
+    _admit()
     with config_write_lock(config_path(root)):
         cur_repo, cur_ref = configured_source(root)
         if not repo and not ref:

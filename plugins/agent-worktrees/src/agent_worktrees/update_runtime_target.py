@@ -3,12 +3,13 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import os
 from collections.abc import Mapping
 from pathlib import Path
 import re
 import subprocess
 import sys
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from agent_procutil import no_window_kwargs
 
@@ -25,7 +26,7 @@ TARGET_CONTRACT = 1
 APPLICATION_PROFILE_SCHEMA = "copilot-extensions.runtime-application-profile"
 
 
-def _provider(payload: Path) -> dict | None:
+def _provider(payload: Path) -> dict[str, Any] | None:
     path = payload / PROVIDER_FILE
     if path.is_symlink() or (path.exists() and not path.is_file()):
         raise ValueError("Source target declaration must be an ordinary file")
@@ -56,16 +57,67 @@ class SourceRuntimeTarget:
 
     @property
     def version(self) -> str:
-        return json.loads(self.document)["runtime_version"]
+        return str(json.loads(self.document)["runtime_version"])
 
     @property
     def profile(self) -> str:
-        return json.loads(self.document)["profile"]
+        return str(json.loads(self.document)["profile"])
+
+
+def _validate_application_profile(name: str, root: Path, raw_stdout: str) -> dict[str, Any]:
+    if len(raw_stdout.encode("utf-8")) > 65536:
+        raise ValueError("Installed application profile query exceeded its document bound")
+    value = json.loads(raw_stdout, object_pairs_hook=strict_json_object)
+    if (
+        not isinstance(value, dict)
+        or set(value) != {"schema", "version", "plugin", "runtime_root", "profile", "extras"}
+        or value["schema"] != APPLICATION_PROFILE_SCHEMA
+        or type(value["version"]) is not int or value["version"] != 1
+        or value["plugin"] != name or not isinstance(value["runtime_root"], str)
+        or not Path(value["runtime_root"]).is_absolute()
+        or Path(value["runtime_root"]).resolve() != root.resolve()
+        or not isinstance(value["profile"], str)
+        or re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", value["profile"]) is None
+        or not isinstance(value["extras"], list) or len(value["extras"]) > 64
+        or any(not isinstance(extra, str) or re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", extra) is None
+               for extra in value["extras"])
+        or len(set(value["extras"])) != len(value["extras"])
+    ):
+        raise ValueError("Installed application profile query returned an invalid selection")
+    return value
+
+
+def installed_application_profile(
+    name: str, root: Path, slot: Path, environment: Mapping[str, str],
+) -> dict[str, Any] | None:
+    """Read an installed application slot's owned profile without a plugin payload directory."""
+    if name != "agent-containers":
+        return None
+    python = slot / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    if python.is_symlink() or not python.is_file():
+        raise ValueError("Containers application profile owner is unavailable; update its tooling")
+    result = subprocess.run(
+        [
+            str(python), "-I", "-B", "-c",
+            "import json, sys; from pathlib import Path; "
+            "from agent_containers import _runtime_profile; "
+            "print(json.dumps(_runtime_profile.application_profile(Path(sys.argv[1])), sort_keys=True))",
+            str(root),
+        ],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+        stdin=subprocess.DEVNULL, env=dict(environment), timeout=30, check=False,
+        **no_window_kwargs(),
+    )
+    if result.returncode:
+        raise ValueError(
+            f"Installed application profile query failed: {result.stderr.strip() or result.returncode}"
+        )
+    return _validate_application_profile(name, root, result.stdout)
 
 
 def application_profile(
     name: str, owner: Path, root: Path, environment: Mapping[str, str],
-) -> dict | None:
+) -> dict[str, Any] | None:
     """Read the installed profile owner's preparation inputs, never provision."""
     provider = _provider(owner)
     if provider is None:
@@ -85,26 +137,7 @@ def application_profile(
         raise ValueError(
             f"Installed application profile query failed: {result.stderr.strip() or result.returncode}"
         )
-    if len(result.stdout.encode("utf-8")) > 65536:
-        raise ValueError("Installed application profile query exceeded its document bound")
-    value = json.loads(result.stdout, object_pairs_hook=strict_json_object)
-    if (
-        not isinstance(value, dict)
-        or set(value) != {"schema", "version", "plugin", "runtime_root", "profile", "extras"}
-        or value["schema"] != APPLICATION_PROFILE_SCHEMA
-        or type(value["version"]) is not int or value["version"] != 1
-        or value["plugin"] != name or not isinstance(value["runtime_root"], str)
-        or not Path(value["runtime_root"]).is_absolute()
-        or Path(value["runtime_root"]).resolve() != root.resolve()
-        or not isinstance(value["profile"], str)
-        or re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", value["profile"]) is None
-        or not isinstance(value["extras"], list) or len(value["extras"]) > 64
-        or any(not isinstance(extra, str) or re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", extra) is None
-               for extra in value["extras"])
-        or len(set(value["extras"])) != len(value["extras"])
-    ):
-        raise ValueError("Installed application profile query returned an invalid selection")
-    return value
+    return _validate_application_profile(name, root, result.stdout)
 
 
 def plan_target(
@@ -164,7 +197,7 @@ def check_target(
         raise ValueError("Source target changed after runtime selection")
 
 
-def profile_hash(slot: Path, target: SourceRuntimeTarget, source_fields: dict) -> str | None:
+def profile_hash(slot: Path, target: SourceRuntimeTarget, source_fields: dict[str, Any]) -> str | None:
     """Bind the profile receipt to the canonical completion probe's expected hash."""
     path = slot / "runtime-profile.json"
     if path.is_symlink() or (path.exists() and not path.is_file()):
@@ -181,4 +214,4 @@ def profile_hash(slot: Path, target: SourceRuntimeTarget, source_fields: dict) -
         or re.fullmatch(r"[0-9a-f]{64}", value["payloadHash"]) is None
     ):
         return None
-    return value["payloadHash"]
+    return str(value["payloadHash"])

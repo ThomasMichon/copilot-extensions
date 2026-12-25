@@ -5,19 +5,22 @@ from __future__ import annotations
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import asdict
+import asyncio
 import ipaddress
 import time
 
 from fastapi import APIRouter, HTTPException, Query, Request
 
 from ..db import Database
-from .. import compatible_inbox
+from .. import compatible_inbox, delivery_telemetry
 from ..db_live_message_receipts import MAX_RECOVERY_MESSAGE_ID
 from ..inbox_custody import InboxConsumer
 from ..live_inbox_models import (
     InboxBeginResult, InboxBindingInfo, InboxEnrollRequest, InboxHandoffRequest, InboxPollRequest,
     InboxNegotiateRequest, InboxNegotiationInfo, InboxOutcomeRequest, InboxOutcomeResult,
     InboxPollResult, InboxHandoffReceipt, InboxRecoveryResult, RetainedInboxMessage,
+    InboxDispositionRequest,
+    InboxCurrentRequest,
 )
 from ..live_inbox_runtime import LiveInboxRuntime
 from ..live_message_models import SendMessageRequest
@@ -126,7 +129,7 @@ def _native_receiving(request: Request, body: InboxNegotiateRequest) -> bool:
     )
 
 
-def _compatible_binding(body: InboxEnrollRequest | InboxPollRequest | InboxHandoffRequest) -> None:
+def _compatible_binding(body: InboxCurrentRequest) -> None:
     if body.binding.installation != compatible_inbox.BINDING or body.binding.epoch != 1:
         raise RuntimeCustodyError("Unsupported native SDK inbox binding")
 
@@ -145,11 +148,10 @@ def enqueue_message(
     request: Request, db: Database, session_id: str, body: SendMessageRequest, *,
     kind: str, expected_session_id: str | None, now: float,
 ) -> tuple[int | None, str | None]:
-    """Associate ordinary admitted sends only with their currently enrolled inbox.
+    """Persist ordinary input before a consumer selects its delivery owner.
 
-    Observing unavailable owners is not a legacy fallback. The DB serializes
-    the actual enrollment decision and surfaces this refusal for retained work.
-    Identical keyed recovery needs neither a new enrollment nor an open epoch.
+    Controls and typed startup keep their separate effect-admission contract.
+    Identical keyed recovery retains its original input and receipt.
     """
     if db.read_only:
         raise HTTPException(status_code=503, detail="retained inbox database is read-only")
@@ -158,15 +160,19 @@ def enqueue_message(
         "WHERE session_id=? AND installation=? AND current=1",
         (session_id, compatible_inbox.BINDING),
     ))
-    if compatible and _serving_database(request) is not db:
+    ordinary = not kind.casefold().startswith(("control:", "startup:"))
+    if not ordinary and compatible and _serving_database(request) is not db:
         raise HTTPException(status_code=503, detail="inbox frontend database owner changed")
     admission = None
     refusal = None
     try:
-        current_db = _serving_database(request)
+        if ordinary:
+            current_db = db
+        else:
+            current_db = _serving_database(request)
         if current_db is not db:
             raise RuntimeCustodyError("Inbox frontend database owner changed")
-        if not compatible:
+        if not ordinary and not compatible:
             _, governance, runtime = _current_owners(request)
             admission = runtime.producer_admission(db, governance)
     except HTTPException as exc:
@@ -175,14 +181,19 @@ def enqueue_message(
     except RuntimeCustodyError as exc:
         refusal = str(exc)
     with _refusals():
-        return db.enqueue_live_message_if_fresh(
+        result = db.enqueue_live_message_if_fresh(
             session_id, sender=body.sender, body=body.body, now=now,
             reply_to=body.reply_to, kind=kind, delivery=body.delivery,
             expected_session_id=expected_session_id, idempotency_key=body.idempotency_key,
             report_duplicate=True, runtime_admission=admission,
             enrolled_inbox=True, inbox_refusal=refusal,
             exact_session=body.exact_session,
+            message_version=body.message_version, message_requires=tuple(body.message_requires),
         )
+    message_id, reason = result
+    if message_id is not None and reason is None:
+        delivery_telemetry.committed(db, session_id, message_id, "admitted")
+    return result
 
 
 @router.post("/negotiate", response_model=InboxNegotiationInfo)
@@ -236,30 +247,60 @@ def enroll(
 
 
 @router.post("/poll", response_model=InboxPollResult)
-def poll(session_id: str, body: InboxPollRequest, request: Request) -> InboxPollResult:
+async def poll(session_id: str, body: InboxPollRequest, request: Request) -> InboxPollResult:
     from .live_startup_controls import startup_readiness
+    from ..message_contracts import project_offer
 
-    if _native_receiving(request, body):
-        db = _serving_database(request)
-        with _refusals():
-            _compatible_binding(body)
-            rows = compatible_inbox.poll(
-                db, _consumer(session_id, body), now=time.time(), limit=body.limit,
-                native_only=body.receiving_api is None,
-            )
-    else:
-        db, governance, runtime = _current_owners(request)
-        with _refusals():
-            rows = runtime.poll(
-                db, governance, _consumer(session_id, body), body.binding.observation(),
-                now=time.time(), limit=body.limit,
-            )
-    return InboxPollResult(
-        binding=body.binding, consumer=body.consumer,
-        messages=[RetainedInboxMessage.model_validate({
-            **row, "plugin_readiness": startup_readiness(db, session_id, str(row["kind"])),
-        }) for row in rows],
-    )
+    def _run_poll() -> tuple[InboxPollResult, bool]:
+        if _native_receiving(request, body):
+            db = _serving_database(request)
+            with _refusals():
+                _compatible_binding(body)
+                rows = compatible_inbox.poll(
+                    db, _consumer(session_id, body), now=time.time(), limit=body.limit,
+                    native_only=body.receiving_api is None, reattempt=body.reattempt,
+                )
+        else:
+            db, governance, runtime = _current_owners(request)
+            with _refusals():
+                rows = runtime.poll(
+                    db, governance, _consumer(session_id, body), body.binding.observation(),
+                    now=time.time(), limit=body.limit,
+                )
+        readiness_pending = (
+            compatible_inbox.session_has_pending_readiness_controls(db, session_id)
+            if body.wait_ms is not None
+            else False
+        )
+        result = InboxPollResult(
+            binding=body.binding, consumer=body.consumer,
+            messages=[RetainedInboxMessage.model_validate(project_offer({
+                **row, "plugin_readiness": startup_readiness(db, session_id, str(row["kind"])),
+            })) for row in rows],
+            readiness_controls_pending=readiness_pending if body.wait_ms is not None else None,
+        )
+        return result, readiness_pending
+
+    db_hint = getattr(request.app.state, "db", None)
+    wakeup = getattr(db_hint, "live_inbox_wakeup", None)
+    wake_seq = wakeup.snapshot(session_id) if wakeup is not None else -1
+    result, readiness_pending = await asyncio.to_thread(_run_poll)
+    if (
+        not result.messages
+        and not readiness_pending
+        and body.wait_ms
+        and wakeup is not None
+        and not getattr(request.app.state, "shutting_down", False)
+    ):
+        await wakeup.wait(session_id, since=wake_seq, timeout=body.wait_ms / 1000.0)
+        mgr = getattr(request.app.state, "session_manager", None)
+        if (
+            not getattr(request.app.state, "shutting_down", False)
+            and getattr(request.app.state, "ready", False)
+            and not (mgr is not None and mgr.is_draining)
+        ):
+            result, _ = await asyncio.to_thread(_run_poll)
+    return result
 
 
 @router.post("/begin", response_model=InboxBeginResult)
@@ -270,8 +311,10 @@ def begin(session_id: str, body: InboxHandoffRequest, request: Request) -> Inbox
             _compatible_binding(body)
             granted = compatible_inbox.begin(
                 db, _consumer(session_id, body), body.message_id, body.handoff_id, now=time.time(),
-                native_only=body.receiving_api is None,
+                native_only=body.receiving_api is None, attempt=body.attempt,
             )
+        if granted:
+            delivery_telemetry.committed(db, session_id, body.message_id, "handoff_started")
         return InboxBeginResult(begin=granted)
     db, governance, runtime = _current_owners(request)
     with _refusals():
@@ -279,7 +322,50 @@ def begin(session_id: str, body: InboxHandoffRequest, request: Request) -> Inbox
             db, governance, _consumer(session_id, body), body.binding.observation(),
             body.message_id, body.handoff_id, now=time.time(),
         )
+    if granted:
+        delivery_telemetry.committed(db, session_id, body.message_id, "handoff_started")
     return InboxBeginResult(begin=granted)
+
+
+@router.post("/disposition")
+def disposition(
+    session_id: str, body: InboxDispositionRequest, request: Request,
+) -> dict[str, object]:
+    """Record the current receiver's disposition on the original message."""
+    from ..message_contracts import dispose
+
+    with _refusals():
+        consumer = _consumer(session_id, body)
+        now = time.time()
+        if _native_receiving(request, body):
+            db = _serving_database(request)
+            _compatible_binding(body)
+            with db._runtime_transaction(write=True) as conn:
+                compatible_inbox.require_live(
+                    conn, session_id, now, native_only=body.receiving_api is None,
+                )
+                compatible_inbox.require_current(conn, consumer)
+                if body.state == "started":
+                    original = conn.execute(
+                        "SELECT * FROM live_messages WHERE id=? AND session_id=?",
+                        (body.message_id, session_id),
+                    ).fetchone()
+                    if original is None:
+                        raise RuntimeCustodyError("Original message is unavailable")
+                    if original["kind"] in ("control:set-mode", "control:set-mode-ready"):
+                        compatible_inbox.require_control_admission(db, conn, original)
+                return dispose(
+                    conn, consumer, body.message_id, body.state, body.code, body.reason, now=now,
+                )
+        db, governance, runtime = _current_owners(request)
+        installation, admission = runtime._context(db, governance, binding=body.binding.observation())
+        with db._runtime_transaction(write=True) as conn:
+            identity = db._runtime_installation(installation)
+            db._inbox_admission(conn, identity, admission)
+            db._current_inbox_consumer(conn, consumer, now, identity, admission.epoch)
+            return dispose(
+                conn, consumer, body.message_id, body.state, body.code, body.reason, now=now,
+            )
 
 
 @router.post("/outcome", response_model=InboxOutcomeResult)
@@ -295,4 +381,5 @@ def outcome(
             outcome=body.outcome, now=time.time(),
             compatible_consumer=body.receiving_api == "native-sdk-v1",
         )
+    delivery_telemetry.committed(db, session_id, body.message_id, stage)
     return InboxOutcomeResult.model_validate({"stage": stage})

@@ -13,24 +13,8 @@ description: >-
 
 # agent-mcp
 
-> **Before you start — use the payload-local session command.**
-> The agent-mcp session command catalog supplies an exact `argv[0]` owned by
-> this plugin payload. For every shell invocation below, replace
-> `<agent-mcp catalog argv[0]>` with that exact path; do not search `PATH` or
-> substitute a same-named command from another payload. In PowerShell, invoke
-> it as `& "<agent-mcp catalog argv[0]>" <args>` so paths containing spaces stay
-> one command token. The shim provisions its own runtime on first use and works
-> without agent-worktrees. If the catalog is unavailable because the host did
-> not run session-start hooks, use the
-> compatibility readiness path only after resolving exactly one installed
-> agent-mcp payload. On POSIX, enumerate
-> `~/.copilot/installed-plugins/*/agent-mcp/scripts/init.sh`, fail if more than
-> one exists, then run the sole path with `stamp`; on Windows, apply the same
-> single-match rule to `scripts\init.ps1`. Never choose the first match from
-> multiple marketplaces. Then use the wrapper the installer reports. The first
-> runtime call may take ~30–120s (watch for
-> `::agent-provisioning::`); let it finish. Preserve any provisioning failure
-> exactly instead of improvising a toolchain install.
+> **Readiness (`PATH`-first).** Invoke `agent-mcp` directly on `PATH` (`~/.local/bin`, with `.local/bin/` in the session folder retained as a compatibility forwarder when `PATH` was not inherited).
+> First use may self-provision the runtime (~30-120s; watch for `::agent-provisioning::` on stderr). Let it finish and surface any exact provisioning failure rather than improvising a toolchain install.
 
 `agent-mcp` wraps one upstream MCP server as a local **stdio** MCP server and
 injects host credentials, driven by a single per-bridge config file. It is
@@ -66,7 +50,7 @@ A bridge config can be referenced two ways:
 
 | Form | Reference | Lives in | Use for |
 |------|-----------|----------|---------|
-| **In-repo `--config`** (preferred) | `bridge --config <path>` | the repo (e.g. `.github/agents/<name>.mcp.yaml`) | **repo-scoped agents** -- config is version-controlled, travels with the repo, needs no deploy |
+| **In-repo `--config`** (preferred) | `bridge --config <path>` | the repo (e.g. `.copilot-extensions/agent-mcp/agents/<name>.mcp.yaml`) | **repo-scoped agents** -- config is version-controlled, travels with the repo, needs no deploy |
 | **Named bridge** | `bridge <name>` | `~/.agent-mcp/bridges/<name>.{yaml,yml,json}` | **personal / cross-repo** MCPs not tied to one repo <!-- marketplace-isolation: allow deployed-runtime-diagnostics --> |
 | **Plugin-shipped bridge** | `bridge <name>` | installed plugin `agents/` or `mcp/` directory | a plugin ships its own sub-agent + bridge config; user-space bridge file is not required |
 
@@ -74,6 +58,14 @@ A bridge config can be referenced two ways:
 > Reserve named bridges (user-global `~/.agent-mcp/bridges/`) for MCPs you use <!-- marketplace-isolation: allow deployed-runtime-diagnostics -->
 > across many repos or that do not belong to a checkout. Both forms read the
 > same config schema; only the lookup differs.
+
+> **Legacy location.** In-repo bridge configs used to live at
+> `.github/agents/<name>.mcp.yaml`. That location is deprecated: `.github/` is
+> owned by GitHub Copilot. agent-mcp still reads the legacy file when the new
+> file is absent and prints a one-line deprecation notice to stderr. A
+> `--config` that still names the legacy path uses the new file when it exists.
+> To migrate, move the file to `.copilot-extensions/agent-mcp/agents/` and
+> update the agent's `--config` argument.
 
 > **Customizing an existing bridge on one machine** — to change a committed or
 > plugin-shipped bridge (which tools it exposes, its decorators, headers, auth)
@@ -89,14 +81,14 @@ bridge-specific transport and fallback wiring for giving that agent
 authenticated MCP tools -- e.g. an `@ado-data` agent backed by the Azure DevOps
 MCP.
 
-**1. Write the bridge config in the repo**, next to the agent
-(`.github/agents/<name>.mcp.yaml`). It holds the upstream `server` launch info
+**1. Write the bridge config in the repo**
+(`.copilot-extensions/agent-mcp/agents/<name>.mcp.yaml`). It holds the upstream `server` launch info
 (same shape as a `.mcp.json` entry) plus `auth` and overrides. Copy the full
 annotated example, [`references/ado.mcp.yaml`](references/ado.mcp.yaml), and
 adapt -- at a glance:
 
 ```yaml
-# .github/agents/ado.mcp.yaml
+# .copilot-extensions/agent-mcp/agents/ado.mcp.yaml
 server:
   type: http                       # http | stdio | cli
   url: https://mcp.dev.azure.com/your-org
@@ -108,7 +100,7 @@ tools: { allow: ["repo_*", "wit_*"], deny: [] }    # optional upstream filter
 ```
 
 Validate before wiring:
-`<agent-mcp catalog argv[0]> validate .github/agents/ado.mcp.yaml`.
+`agent-mcp validate .copilot-extensions/agent-mcp/agents/ado.mcp.yaml`.
 
 > **MCP 2.x (dual-era).** agent-mcp speaks both the **modern** stateless
 > revision (`2026-07-28`+ — per-request `_meta`, no `initialize`/session,
@@ -134,7 +126,7 @@ mcp-servers:
   ado-remote-mcp:
     type: stdio
     command: agent-mcp              # marketplace-isolation: allow mcp-server-startup
-    args: ['bridge', '--config', '.github/agents/ado.mcp.yaml']
+    args: ['bridge', '--config', '.copilot-extensions/agent-mcp/agents/ado.mcp.yaml']
     tools: ['*']
 ```
 
@@ -146,7 +138,7 @@ The literal `mcp-servers.command` is an explicit startup compatibility
 boundary. Repository-committed agent frontmatter must stay machine-portable,
 has no plugin-root interpolation contract, and may be launched before or
 independently of session command-catalog context. It therefore cannot consume
-`<agent-mcp catalog argv[0]>`. Keep it literal until the host offers a
+`agent-mcp`. Keep it literal until the host offers a
 plugin-root-capable MCP launcher contract.
 
 **3. Verify end-to-end** by invoking the sub-agent and having it call an upstream
@@ -161,7 +153,7 @@ surfaces fail. Decorator-only restrictions are not applied by the CLI path, and
 frontmatter-only env is not inherited. Use an existing fleet first;
 re-materialize when the expected stub is absent or
 `manifest.json.generated_by` differs from
-`<agent-mcp catalog argv[0]> --version` (config drift needs a deploy-owned
+`agent-mcp --version` (config drift needs a deploy-owned
 digest). Use `--no-serve` for identity-sensitive fallback calls. The
 bridge-specific platform commands, failure matrix, warmth guidance, and
 drift contract live in
@@ -349,22 +341,22 @@ reliable default.
 ## Commands
 
 ```
-<agent-mcp catalog argv[0]> bridge --config FILE    # run an in-repo bridge
-<agent-mcp catalog argv[0]> bridge <name>           # run a named bridge
-<agent-mcp catalog argv[0]> validate <name|FILE>    # parse + schema-check
-<agent-mcp catalog argv[0]> status                  # prerequisites + bridges
-<agent-mcp catalog argv[0]> call <bridge> <tool> [JSON]
-<agent-mcp catalog argv[0]> materialize <bridge>
-<agent-mcp catalog argv[0]> serve [--socket PATH]
+agent-mcp bridge --config FILE    # run an in-repo bridge
+agent-mcp bridge <name>           # run a named bridge
+agent-mcp validate <name|FILE>    # parse + schema-check
+agent-mcp status                  # prerequisites + bridges
+agent-mcp call <bridge> <tool> [JSON]
+agent-mcp materialize <bridge>
+agent-mcp serve [--socket PATH]
 ```
 
 ## Troubleshooting checklist
 
-- Start with `<agent-mcp catalog argv[0]> validate <name-or-config>`; it loads
+- Start with `agent-mcp validate <name-or-config>`; it loads
   the same in-repo, named, plugin-shipped, and machine-overlay config path as
   `bridge`/`call`, but does not contact the upstream or credential source.
 - Reproduce outside Copilot with
-  `<agent-mcp catalog argv[0]> --log-level debug call <bridge> <tool>
+  `agent-mcp --log-level debug call <bridge> <tool>
   '<arguments-json>'`. A `server/discover` rejection in `auto` is normal for a
   legacy server; set `server.protocol: legacy` to skip that probe.
 - Separate runtime provisioning from bridge config: catalog `availability`
@@ -394,9 +386,9 @@ of speaking JSON-RPC.
 
   ```sh
   # POSIX. On Windows, put structured arguments in a request file.
-  <agent-mcp catalog argv[0]> call gitea list_issues '{"owner":"me","repo":"x"}'
-  echo '{"owner":"me","repo":"x"}' | <agent-mcp catalog argv[0]> call gitea list_issues
-  <agent-mcp catalog argv[0]> call gitea create_issue --request-file req.json
+  agent-mcp call gitea list_issues '{"owner":"me","repo":"x"}'
+  echo '{"owner":"me","repo":"x"}' | agent-mcp call gitea list_issues
+  agent-mcp call gitea create_issue --request-file req.json
   ```
 
   The Windows catalog intentionally names the payload `.cmd` so stdio reaches
@@ -424,7 +416,7 @@ of speaking JSON-RPC.
   cell; do not treat this fallback as cross-cell-safe.
 
   ```sh
-  <agent-mcp catalog argv[0]> materialize gitea
+  agent-mcp materialize gitea
   list_issues '{"owner":"me","repo":"x"}' | jq '.[].number'
   ```
 

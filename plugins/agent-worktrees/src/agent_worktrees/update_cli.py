@@ -10,6 +10,8 @@ import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+from types import ModuleType
+from typing import Any, Callable, TypeVar, cast
 
 from . import config as cfg
 from . import output, services as svc
@@ -21,49 +23,53 @@ from .installer_run import InstallerLaunchError
 from .reconcile_freshness import check_runtime_freshness
 from .update_integration import PROJECT_INTEGRATION_CAPABILITY as PROJECT_INTEGRATION_CAPABILITY, run_selected
 from .update_runtime import describe_copilot_spawn_error as _describe_copilot_spawn_error
-from .update_runtime import (  # noqa: F401 - compatibility seams used by the plan collector
-    _installer_timeout, _run_engine_installer, installer_deadline_status,
+from .update_runtime import _run_engine_installer
+from .update_installer_process import (  # noqa: F401 - compatibility seams used by the plan collector
+    _installer_timeout as _installer_timeout,
+    installer_deadline_status as installer_deadline_status,
 )
 from .update_runtime import (
     _invocation_update_context as _invocation_update_context,
     _project_update_context as _project_update_context,
 )
 
+_F = TypeVar("_F", bound=Callable[..., Any])
 
-def _core():
+
+def _core() -> ModuleType:
     from . import __main__ as core
 
     return core
 
 
-def _core_helper(name: str, local):
+def _core_helper(name: str, local: _F) -> _F:
     candidate = vars(_core()).get(name)
     if callable(candidate) and candidate is not local:
-        return candidate
+        return cast(_F, candidate)
     return local
 
 
-def _resolve_copilot(*args, **kwargs):
-    return _core()._resolve_copilot(*args, **kwargs)
+def _resolve_copilot(*args: Any, **kwargs: Any) -> str | None:
+    return cast("str | None", _core()._resolve_copilot(*args, **kwargs))
 
 
-def _usable_worktree_manager(*args, **kwargs):
+def _usable_worktree_manager(*args: Any, **kwargs: Any) -> Any:
     return _core()._usable_worktree_manager(*args, **kwargs)
 
 
-def _exec_worktree_manager(*args, **kwargs):
-    return _core()._exec_worktree_manager(*args, **kwargs)
+def _exec_worktree_manager(*args: Any, **kwargs: Any) -> int | None:
+    return cast("int | None", _core()._exec_worktree_manager(*args, **kwargs))
 
 
-def _refresh_terminal_profiles(*args, **kwargs):
+def _refresh_terminal_profiles(*args: Any, **kwargs: Any) -> Any:
     return picker_profiles_cli._refresh_terminal_profiles(*args, **kwargs)
 
 
-def _resolve_environment(*args, **kwargs):
+def _resolve_environment(*args: Any, **kwargs: Any) -> Any:
     return _core_helper("_resolve_environment", services_cli._resolve_environment)(*args, **kwargs)
 
 
-def add_parsers(sub) -> None:
+def add_parsers(sub: Any) -> None:
     from .update_launch_cli import add_parsers as add_launch_parsers
     from .plugin_preparation import add_parsers as add_payload_parsers
 
@@ -228,15 +234,18 @@ def manager_handoff(args: argparse.Namespace) -> int | None:
     if getattr(args, "target", None) is not None or getattr(args, "phase", None):
         return None
     if not getattr(args, "no_manager", False):
+        from .manager_release_custody import reconcile_project_manager_release
+
+        try:
+            reconcile_project_manager_release(cfg.active_project())
+        except (OSError, RuntimeError, ValueError) as error:
+            output.err(str(error))
+            return 1
         mgr = _usable_worktree_manager()
         if mgr:
-            update_context_env = getattr(
-                _core(), "_UPDATE_CONTEXT_ENV", "AGENT_WORKTREES_UPDATE_CONTEXT"
-            )
+            update_context_env = getattr(_core(), "_UPDATE_CONTEXT_ENV", "AGENT_WORKTREES_UPDATE_CONTEXT")
             previous_context = os.environ.get(update_context_env)
-            invocation_context = _core_helper(
-                "_invocation_update_context", _invocation_update_context
-            )()
+            invocation_context = _core_helper("_invocation_update_context", _invocation_update_context)()
             if invocation_context is not None:
                 os.environ[update_context_env] = str(invocation_context)
             try:
@@ -268,11 +277,12 @@ def _cmd_update_in_plugin(args: argparse.Namespace) -> int:
         except BaseException as exc:
             _events.finish(None, exc)
             raise
-        rc = _events.finish(rc, partial=True) if phase else _events.finish(rc)
+        rc_opt = _events.finish(rc, partial=True) if phase else _events.finish(rc)
+        final_rc = rc if rc_opt is None else rc_opt
         if human is not None:
-            detail = f"partial phase {phase}; full update not attempted; exit {rc}" if phase else f"exit {rc}"
-            human.complete("done" if rc == 0 else "failed", detail)
-        return rc
+            detail = f"partial phase {phase}; full update not attempted; exit {final_rc}" if phase else f"exit {final_rc}"
+            human.complete("done" if final_rc == 0 else "failed", detail)
+        return final_rc
 
 
 def _update_in_plugin_steps(args: argparse.Namespace) -> int:
@@ -302,21 +312,22 @@ def _update_in_plugin_steps(args: argparse.Namespace) -> int:
         _core_helper(name, helper)()
         return 0
     if getattr(args, "recreate_venv", False):
-        output.warn(
-            "--recreate-venv is not supported by the plugin-based "
-            "update flow; use 'agent-worktrees install' instead"
-        )
+        output.warn("--recreate-venv is not supported by the plugin-based update flow; use 'agent-worktrees install' instead")
 
-    registered_targets = {} if phase == "integration" else dict(_core_helper(
-        "_registered_plugin_targets", _registered_plugin_targets
-    )())
+    registered_targets = {} if phase == "integration" else dict(_core_helper("_registered_plugin_targets", _registered_plugin_targets)())
     if selected:
-        registered_targets = update_options.select_plugin_targets(selected, registered_targets)
-        if registered_targets is None:
+        selected_targets = update_options.select_plugin_targets(selected, registered_targets)
+        if selected_targets is None:
             return 1
-    plugin_ref = "agent-worktrees@copilot-extensions"
-    payloads_ok = True
-    if phase in (None, "payloads"):
+        registered_targets = selected_targets
+    plugin_ref, payloads_ok = "agent-worktrees@copilot-extensions", True
+    from .update_runtime_application import fallback_engine_payload, uses_decoupled_applications
+
+    decoupled = uses_decoupled_applications(sources)
+    if phase in (None, "payloads") and decoupled:
+        if phase == "payloads":
+            return 0
+    elif phase in (None, "payloads"):
         _events.enter("payload_refresh")
         if not selected or "agent-worktrees" in selected:
             output.info(f"Updating plugin: {plugin_ref}")
@@ -345,7 +356,9 @@ def _update_in_plugin_steps(args: argparse.Namespace) -> int:
         if phase == "payloads":
             return 0
 
-    plugin_dir = _core_helper("_find_installed_plugin_dir", _find_installed_plugin_dir)()
+    plugin_dir = fallback_engine_payload(
+        _core_helper("_find_installed_plugin_dir", _find_installed_plugin_dir)(), sources,
+    )
     if not plugin_dir:
         output.err("Cannot find installed plugin directory")
         output.err("Expected at ~/.copilot/installed-plugins/copilot-extensions/agent-worktrees/")
@@ -363,8 +376,8 @@ def _update_in_plugin_steps(args: argparse.Namespace) -> int:
     engine_step, module_plan, registered_plan = update_runtime_plan.plan_portfolio(
         plugin_dir, plat, skip_modules, force=force,
         targets=registered_targets, force_runtimes=forced, sources=sources,
-        **({"selected_plugins": selected} if selected else {}),
-        **({"isolated_engine": True} if phase in {"preflight", "runtimes"} else {}),
+        selected_plugins=selected if selected else (),
+        isolated_engine=phase in {"preflight", "runtimes"},
     )
     portfolio = tuple(
         step for step in (engine_step, *module_plan, *registered_plan) if step is not None
@@ -411,12 +424,12 @@ def _update_in_plugin_steps(args: argparse.Namespace) -> int:
     )
     applied_fingerprint = (
         update_stage.fingerprint(plugin_dir)
-        if stage_status.get("plugin_changed") and engine_step.source is None and not engine_step.status
+        if stage_status.get("plugin_changed") and engine_step is not None and engine_step.source is None and not engine_step.status
         else ""
     )
 
     def acknowledge_engine() -> None:
-        if applied_fingerprint:
+        if applied_fingerprint and engine_step is not None and engine_step.runtime_root is not None:
             update_stage.acknowledge_applied(
                 stage_status, plugin_dir, engine_step.runtime_root, applied_fingerprint,
                 status=stage_path, lock=stage_lock,
@@ -488,7 +501,7 @@ def _update_in_plugin_steps(args: argparse.Namespace) -> int:
 
     from .update_integration import finish
 
-    integration_ok = finish(plugin_dir, plat, dict(engine_step.environment))
+    integration_ok = finish(plugin_dir, plat, dict(engine_step.environment) if engine_step is not None else {})
     if payloads_ok and runtimes_ok and integration_ok:
         acknowledge_engine()
     return 0 if payloads_ok and runtimes_ok and integration_ok else 1
@@ -508,12 +521,9 @@ def _refresh_marketplace(marketplace: str, *, cwd: Path | None = None) -> bool:
         r = _auth.run_acquisition(
             subprocess.run,
             [_resolve_copilot() or "copilot", "plugin", "marketplace", "update", marketplace],
-            capture_output=True,
-            text=True,
-            timeout=120,
-            cwd=cwd,
-            context=cwd, marketplace=marketplace,
-            **_auth.child_environment(cwd),
+            capture_output=True, text=True, timeout=120,
+            cwd=cwd, context=cwd, marketplace=marketplace,
+            **cast(dict[str, Any], _auth.child_environment(cwd)),
         )
         if r.returncode != 0:
             output.warn("Marketplace refresh returned non-zero -- continuing")
@@ -535,19 +545,10 @@ def _browse_marketplace_plugins(marketplace: str, *, cwd: Path | None = None) ->
     try:
         r = _auth.run_acquisition(
             subprocess.run,
-            [
-                _resolve_copilot() or "copilot",
-                "plugin",
-                "marketplace",
-                "browse",
-                marketplace,
-            ],
-            capture_output=True,
-            text=True,
-            timeout=120,
-            cwd=cwd,
-            context=cwd, marketplace=marketplace,
-            **_auth.child_environment(cwd),
+            [_resolve_copilot() or "copilot", "plugin", "marketplace", "browse", marketplace],
+            capture_output=True, text=True, timeout=120,
+            cwd=cwd, context=cwd, marketplace=marketplace,
+            **cast(dict[str, Any], _auth.child_environment(cwd)),
         )
     except (OSError, InstallerLaunchError) as exc:
         detail = _describe_copilot_spawn_error(exc, cwd=cwd) if isinstance(exc, OSError) else str(exc)
@@ -624,10 +625,7 @@ _find_installed_plugin_dir = update_runtime._find_installed_plugin_dir
 _BOOTSTRAP_SERVICES = ("agent-worktrees",)
 
 
-_BOOTSTRAP_SERVICES = ("agent-worktrees",)
-
-
-def plan_pre_launch() -> dict:
+def plan_pre_launch() -> dict[str, Any]:
     """Check bootstrap service staleness and return an action plan dict."""
     from . import reconcile as _reconcile
 
@@ -699,7 +697,7 @@ def plan_pre_launch() -> dict:
                 }
             )
 
-    if not aw_resolution_failed and aw_runtime_root is not None:
+    if not aw_resolution_failed and aw_runtime_root is not None and aw_plugin_dir is not None:
         wm_dir = aw_runtime_root
         wm_manifest = wm_dir / "deploy-manifest.json"
         if not wm_manifest.exists():
@@ -707,13 +705,16 @@ def plan_pre_launch() -> dict:
         else:
             _manifest_data = svc._read_manifest(wm_manifest)
             _source_kind = ((_manifest_data or {}).get("source") or {}).get("kind")
-            if _source_kind == "marketplace" and aw_plugin_dir is not None:
+            if _source_kind == "marketplace":
                 staleness = svc.check_marketplace_staleness(wm_manifest, aw_plugin_dir)
             else:
                 staleness = svc.check_staleness(wm_manifest, repo_dir)
         diagnostic = None
+        freshness: Any = None
         if staleness != "current":
-            diagnostic = _reconcile.publication_diagnostic(
+            from .reconcile_deployment import publication_diagnostic
+
+            diagnostic = publication_diagnostic(
                 "agent-worktrees", aw_plugin_dir, aw_runtime_root,
                 context=(
                     Path(aw_environment["COPILOT_EXTENSIONS_CONTEXT"])
@@ -737,7 +738,7 @@ def plan_pre_launch() -> dict:
                 ),
                 None,
             )
-            result = (
+            argv_pair = (
                 _core_helper("_build_installer_argv", _build_installer_argv)(
                     installer,
                     install_dir=aw_runtime_root,
@@ -745,9 +746,9 @@ def plan_pre_launch() -> dict:
                 if installer is not None
                 else None
             )
-            if result is not None:
-                cmd, cmd_argv = result
-                updates: list[dict] = [
+            if argv_pair is not None:
+                cmd, cmd_argv = argv_pair
+                updates: list[dict[str, Any]] = [
                     {
                         "service": "agent-worktrees",
                         "phase": "runtime",
@@ -766,25 +767,25 @@ def plan_pre_launch() -> dict:
                 )
                 for s in bootstrap.values():
                     append_update_if_stale(s, repo_dir, updates)
-                result = {"action": "self-update", "updates": updates}
+                plan_out: dict[str, Any] = {"action": "self-update", "updates": updates}
                 if diagnostics:
-                    result["diagnostics"] = diagnostics
-                return result
+                    plan_out["diagnostics"] = diagnostics
+                return plan_out
 
-    updates: list[dict] = []
+    service_updates: list[dict[str, Any]] = []
     append_update_if_stale = _core_helper("_append_update_if_stale", _append_update_if_stale)
     for s in bootstrap.values():
-        append_update_if_stale(s, repo_dir, updates)
+        append_update_if_stale(s, repo_dir, service_updates)
 
-    if updates:
-        result = {"action": "self-update", "updates": updates}
+    if service_updates:
+        plan_out = {"action": "self-update", "updates": service_updates}
         if diagnostics:
-            result["diagnostics"] = diagnostics
-        return result
-    result = {"action": "continue"}
+            plan_out["diagnostics"] = diagnostics
+        return plan_out
+    plan_out = {"action": "continue"}
     if diagnostics:
-        result["diagnostics"] = diagnostics
-    return result
+        plan_out["diagnostics"] = diagnostics
+    return plan_out
 
 
 def cmd_pre_launch(args: argparse.Namespace) -> int:
@@ -824,7 +825,7 @@ def _build_installer_argv(
 def _append_update_if_stale(
     service: svc.ServiceInfo,
     repo_dir: Path,
-    updates: list[dict[str, str]],
+    updates: list[dict[str, Any]],
 ) -> None:
     """Check staleness and append an update entry if needed."""
     st = svc.get_service_status(service, repo_dir)
@@ -849,7 +850,7 @@ def _append_update_if_stale(
     )
 
 
-def write_reconcile_status(status_arg, payload: dict[str, object]) -> None:
+def write_reconcile_status(status_arg: str | Path | None, payload: dict[str, object]) -> None:
     """Atomically publish canonical provisioning status, including driver failures."""
     if not status_arg:
         return

@@ -6,35 +6,34 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
+from typing import Any
 from uuid import uuid4
 
 from agent_procutil import no_window_kwargs
 from agent_procutil._daemon_instance_owner import mkdir_private
-from agent_procutil import python_cache_permissions as directory_permissions
+from agent_procutil import python_cache_permissions as executable_permissions
 
-from . import agent_policy, config, launch_execution
+from . import agent_policy, launch_execution
 from .launch_seed_exec import _interactive_console
 from .launch_seed_native import _headed_command
 from .process_launcher import bind_execution_directory
 
 
 def _attempt_directory() -> Path:
-    root = config.install_dir()
+    root = Path(tempfile.gettempdir()).resolve()
     try:
-        directory_permissions.check_ancestors(root)
-        mkdir_private(root, exist_ok=True)
-        directory_permissions.check(root)
-        parent = root / "launch-attempts"
-        mkdir_private(parent, exist_ok=True)
-        directory_permissions.check(parent, private=True)
-        attempt = parent / uuid4().hex
+        # Executable staging is independent of the installation's storage modes.
+        executable_permissions.check_ancestors(root)
+        executable_permissions.check(root, ancestor=True)
+        attempt = root / f"copilot-launch-{uuid4().hex}"
         mkdir_private(attempt)
-        directory_permissions.check(attempt, private=True)
+        executable_permissions.check(attempt, private=True)
         mkdir_private(attempt / "runtime")
-        directory_permissions.check(attempt / "runtime", private=True)
+        executable_permissions.check(attempt / "runtime", private=True)
         return attempt
     except (OSError, ValueError) as exc:
-        raise ValueError(f"Recordless launch storage is not private: {exc}") from exc
+        raise ValueError(f"Could not prepare recordless execution staging: {exc}") from exc
 
 
 def launch(command: list[str]) -> int:
@@ -42,10 +41,15 @@ def launch(command: list[str]) -> int:
     if selected is None:
         if os.name != "nt":
             os.execvp(command[0], command)
+        options: dict[str, Any] = {}
+        if not _interactive_console():
+            # A hidden console would otherwise replace redirected stdio (e.g. --acp --stdio pipes).
+            options = {
+                "stdin": sys.stdin, "stdout": sys.stdout, "stderr": sys.stderr,
+                **no_window_kwargs(),
+            }
         # headless-guard: allow an interactive backend to inherit its caller's pane
-        process = subprocess.Popen(
-            command, **({} if _interactive_console() else no_window_kwargs()),
-        )
+        process = subprocess.Popen(command, **options)
         while True:
             try:
                 return process.wait()

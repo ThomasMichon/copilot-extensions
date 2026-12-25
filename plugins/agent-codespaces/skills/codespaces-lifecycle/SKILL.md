@@ -25,16 +25,15 @@ description: >
 Day-to-day operations for GitHub Codespaces via agent-codespaces. For
 first-time setup and config changes, see the `codespaces-setup` skill.
 
-Use the exact `argv` from the agent-codespaces session command catalog for
-CodeSpace operations and the exact `argv` from the agent-worktrees catalog for
-worktree claims. For bridge dispatch, use the exact `argv[0]` from the
-session command catalog for agent-bridge and replace
-`<agent-bridge catalog argv[0]>` below with that path. Never substitute a
-same-named plugin command through ambient PATH. The payload-local commands
-self-provision on first use. Full detail:
-`codespaces-setup` § *Readiness*.
+Invoke `agent-bridge` directly on `PATH` (`~/.local/bin`, with `.local/bin/` in the session folder available as a compatibility forwarder when `PATH` was not inherited).
 
 ## Connecting to CodeSpaces
+
+For a related project, first run `agent-worktrees related resolve <name>`
+from its managed caller with `AGENT_WORKTREES_NO_SELFPROVISION=1` scoped
+to that invocation. Honor the resolved delegate, vessel, machine and
+checkout folder. A Codespaces delegation is not a local edit. If lookup is
+unavailable, report the gap; do not infer a route or start a venue as a probe.
 
 Routine **dispatch** should go through **agent-bridge**, not raw SSH.
 CodeSpace agents are discovered **automatically** via the agent-codespaces
@@ -47,25 +46,25 @@ bare name that collides with another agent makes the bridge **balk** and list
 the candidates.
 
 ```bash
-<agent-bridge catalog argv[0]> send codespace:my-feature-branch "<prompt>"
-<agent-bridge catalog argv[0]> send my-feature-branch "<prompt>"
-<agent-bridge catalog argv[0]> send codespace:my-feature-branch-7qv4rv "..."
+agent-bridge send codespace:my-feature-branch "<prompt>"
+agent-bridge send my-feature-branch "<prompt>"
+agent-bridge send codespace:my-feature-branch-7qv4rv "..."
 ```
 
 ### Agent-Bridge CLI
 
 | Command | Purpose |
 |---------|---------|
-| `<agent-bridge catalog argv[0]> agents` | List all available agents (local + codespace) |
-| `<agent-bridge catalog argv[0]> send codespace:<name> "<prompt>"` | Start a new session (blocks until turn completes) |
-| `<agent-bridge catalog argv[0]> send <session-id> "<prompt>"` | Send follow-up prompt on existing session |
-| `<agent-bridge catalog argv[0]> send --no-wait <target> "<prompt>"` | Deliberate fire-and-forget — returns a session ID without attaching to its feed |
-| `<agent-bridge catalog argv[0]> wait <session-id>` | Block until current turn completes |
-| `<agent-bridge catalog argv[0]> sessions` | List all sessions with status |
-| `<agent-bridge catalog argv[0]> sessions --status idle` | List sessions ready for follow-up |
-| `<agent-bridge catalog argv[0]> stop <session-id>` | Pause session (preserves state for resume) |
-| `<agent-bridge catalog argv[0]> resume <session-id>` | Resume a stopped session |
-| `<agent-bridge catalog argv[0]> end <session-id>` | End and clean up session |
+| `agent-bridge agents` | List all available agents (local + codespace) |
+| `agent-bridge send codespace:<name> "<prompt>"` | Start a new session (blocks until turn completes) |
+| `agent-bridge send <session-id> "<prompt>"` | Send follow-up prompt on existing session |
+| `agent-bridge send --no-wait <target> "<prompt>"` | Deliberate fire-and-forget — returns a session ID without attaching to its feed |
+| `agent-bridge wait <session-id>` | Block until current turn completes |
+| `agent-bridge sessions` | List all sessions with status |
+| `agent-bridge sessions --status idle` | List sessions ready for follow-up |
+| `agent-bridge stop <session-id>` | Pause session (preserves state for resume) |
+| `agent-bridge resume <session-id>` | Resume a stopped session |
+| `agent-bridge end <session-id>` | End and clean up session |
 
 ### Sync pattern (default — recommended for interactive use)
 
@@ -73,7 +72,7 @@ The payload-local `send` operation blocks until the turn completes.
 Use when you need the result before continuing.
 
 ```
-powershell(command: '& "<agent-bridge catalog argv[0]>" send "codespace:<name>" "<prompt>"', initial_wait: 120)
+powershell(command: 'agent-bridge send "codespace:<name>" "<prompt>"', initial_wait: 120)
 ```
 
 ### Long-running interactive work
@@ -84,7 +83,7 @@ thoughts and tools into a low-noise live feed and emits liveness markers during
 quiet tool calls.
 
 ```
-powershell(command: '& "<agent-bridge catalog argv[0]>" send "codespace:<name>" "<prompt>"', initial_wait: 300)
+powershell(command: 'agent-bridge send "codespace:<name>" "<prompt>"', initial_wait: 300)
 ```
 
 If the outer tool runner backgrounds the still-running command after its
@@ -99,10 +98,10 @@ completion notification, and the remote feed accumulates unread until a caller
 attaches to it.
 
 ```
-powershell(command: '& "<agent-bridge catalog argv[0]>" send --no-wait "codespace:<name>" "<prompt>"')
+powershell(command: 'agent-bridge send --no-wait "codespace:<name>" "<prompt>"')
 # Capture the returned session ID.
-powershell(command: '& "<agent-bridge catalog argv[0]>" read <session-id>', initial_wait: 300)
-# `<agent-bridge catalog argv[0]> wait <session-id>` is also valid when only the current turn matters.
+powershell(command: 'agent-bridge read <session-id>', initial_wait: 300)
+# `agent-bridge wait <session-id>` is also valid when only the current turn matters.
 ```
 
 Do not end the host turn with only "implementation is running" when the result
@@ -116,13 +115,13 @@ Sessions are persistent. After the first `send` creates a session, send
 follow-ups using the session ID:
 
 ```bash
-<agent-bridge catalog argv[0]> send "codespace:<name>" "Research the auth module"
+agent-bridge send "codespace:<name>" "Research the auth module"
 # → Session abc123-def (keen-river) created
 
-<agent-bridge catalog argv[0]> send abc123-def "Now implement the changes"
+agent-bridge send abc123-def "Now implement the changes"
 # → [response]
 
-<agent-bridge catalog argv[0]> end abc123-def
+agent-bridge end abc123-def
 ```
 
 ### Startup and Shutdown Behavior
@@ -146,15 +145,15 @@ follow-ups using the session ID:
   refuses ordinary creation; stopping does not free an owned slot. A stopped
   claimed venue needs known wake headroom. The override does not change provider
   limits or relax existing quota-reclaim safety and account scope. Inspect with
-  `<agent-codespaces catalog argv[0]> pool` or preflight with
-  `<agent-codespaces catalog argv[0]> allocate <repo>`.
+  `agent-codespaces pool` or preflight with
+  `agent-codespaces allocate <repo>`.
 
 ### Exclusive control: claim + cross-harness fence
 
 A CodeSpace is fronted by a single bridge, so `agent-codespaces` takes an
 **exclusive, worktree-keyed claim** on connect (`ssh --effort` / `claim`): a
 host-local **L1** lock plus an atomic cross-machine **L2** Git-ref lease
-(`<agent-worktrees catalog argv[0]> lease`, the same-harness authority) — a live claim on another
+(`agent-worktrees lease`, the same-harness authority) — a live claim on another
 machine raises `[BUSY]`/`ClaimConflict` (take over with `--force-claim`). On top,
 a **cross-harness fence** reads a lockfile inside the CodeSpace (`~/.agent-lease`)
 and **refuses** the connect if a *foreign harness* holds it (the seam the
@@ -176,10 +175,10 @@ a session after all (the worker stopped meanwhile), the policy is asked then and
 a refused session is stopped:
 
 ```bash
-<agent-codespaces catalog argv[0]> launch-policy set [--timeout 20] -- <argv...>
-<agent-codespaces catalog argv[0]> launch-policy show [--json]
-<agent-codespaces catalog argv[0]> launch-policy clear
-<agent-codespaces catalog argv[0]> launch-check <name> [--json]   # exit 0 allowed, 79 refused
+agent-codespaces launch-policy set [--timeout 20] -- <argv...>
+agent-codespaces launch-policy show [--json]
+agent-codespaces launch-policy clear
+agent-codespaces launch-check <name> [--json]   # exit 0 allowed, 79 refused
 ```
 
 The command reads `{"schema": 1, "venue": "codespace", "codespace": "<name>"}`
@@ -208,7 +207,7 @@ daemon restarted, so `launch-policy set` warns and `show --json` reports
 
 ## CLI-mode sessions (`copilot`)
 
-`<agent-codespaces catalog argv[0]> copilot <name>` delivers a real interactive Copilot CLI
+`agent-codespaces copilot <name>` delivers a real interactive Copilot CLI
 session, running in a tmux session inside the CodeSpace, into **this**
 terminal (it reserves the CLI-mode slot on the host agent-bridge, forwards the
 credential relay and the host bridge port, and runs the venue's agent-worktrees
@@ -221,12 +220,12 @@ An **orchestrating agent** uses the detached form instead -- nothing takes over
 its terminal:
 
 ```bash
-<agent-codespaces catalog argv[0]> copilot <name> --detach --seed-file task.md \
+agent-codespaces copilot <name> --detach --seed-file task.md \
   --driver orchestrator --copilot-arg=--no-ask-user     # prints a JSON handle
-<agent-codespaces catalog argv[0]> copilot <name> --detach --seed-file task.md \
+agent-codespaces copilot <name> --detach --seed-file task.md \
   --ref-file ./trace.har --ref-file ./session.md        # + reference files for the worker
-<agent-codespaces catalog argv[0]> copilot <name> --detach --dry-run   # resolved plan, no side effects
-<agent-codespaces catalog argv[0]> copilot <name> --stop               # verified stop, then release
+agent-codespaces copilot <name> --detach --dry-run   # resolved plan, no side effects
+agent-codespaces copilot <name> --stop               # verified stop, then release
 ```
 
 Launched with `--effort <owner>`, the attach (`copilot <name>`) and `--stop`
@@ -364,11 +363,11 @@ The caller reports the readiness failure without killing the child, changing
 holds, or replacing a worker. For how often a CodeSpace is being dialed, and how
 each attempt ended (config fetch, connect, direct exec, reconnect -- timeouts,
 transient tunnel resets, errors), run
-`<agent-codespaces catalog argv[0]> dial-log <name> [--json]`: counts per outcome
+`agent-codespaces dial-log <name> [--json]`: counts per outcome
 over the last 10 minutes and hour, the last failure, and the newest attempts. It
 reads the shared ssh-manager's bounded, redacted dial log and never dials.
 Observe and steer it through agent-bridge
-(`live-sessions resolve`, `result`, `send`, `ui`). A detached launch keeps the
+(`show`, `read`, `result`, `send`, `ui`). A detached launch keeps the
 CodeSpace claim active; `--stop` settles it like any finished connection and
 deregisters the stopped session from the host bridge at once. When close-out
 continues on the box (for example `finalize` to recover its session state),
@@ -410,8 +409,8 @@ the bridge connection instead.
 > session). Genuine drops are now rare but still possible (a CodeSpace idle
 > timeout, a network partition). Long jobs should still be **idempotent** and
 > **push early and often**, and you can **resume on drop**
-> (`<agent-bridge catalog argv[0]> end <sid>` →
-> `<agent-bridge catalog argv[0]> create …`).
+> (`agent-bridge end <sid>` →
+> `agent-bridge create …`).
 > See the agent-bridge
 > skill's *Dispatching Long Autonomous Work* flow.
 
@@ -423,29 +422,29 @@ the bridge connection instead.
 
 ```bash
 # Interactive SSH session (with credential relay tunnel)
-<agent-codespaces catalog argv[0]> ssh <codespace-name>
+agent-codespaces ssh <codespace-name>
 
 # Run a command and return output
-<agent-codespaces catalog argv[0]> ssh <codespace-name> --remote-cmd "ls -la"
+agent-codespaces ssh <codespace-name> --remote-cmd "ls -la"
 
 # Structured stdio for agent-bridge transport
-<agent-codespaces catalog argv[0]> ssh <codespace-name> --stdio --remote-cmd "copilot --acp --stdio"
+agent-codespaces ssh <codespace-name> --stdio --remote-cmd "copilot --acp --stdio"
 
 # Skip credential relay tunnel setup
-<agent-codespaces catalog argv[0]> ssh <codespace-name> --no-relay
+agent-codespaces ssh <codespace-name> --no-relay
 ```
 
 ## Listing and Status
 
 ```bash
-<agent-codespaces catalog argv[0]> list
-<agent-codespaces catalog argv[0]> list --json
-<agent-codespaces catalog argv[0]> pool
-<agent-codespaces catalog argv[0]> pool --json
-<agent-codespaces catalog argv[0]> allocate <owner/repo> --json
-<agent-codespaces catalog argv[0]> status
-<agent-codespaces catalog argv[0]> doctor
-<agent-codespaces catalog argv[0]> version
+agent-codespaces list
+agent-codespaces list --json
+agent-codespaces pool
+agent-codespaces pool --json
+agent-codespaces allocate <owner/repo> --json
+agent-codespaces status
+agent-codespaces doctor
+agent-codespaces version
 ```
 
 > **A raw `gh codespace list --json gitStatus` (or any `hasUncommittedChanges`/
@@ -463,18 +462,18 @@ the bridge connection instead.
 
 ```bash
 # Create a CodeSpace on a repo + run on_create provisioning from config
-<agent-codespaces catalog argv[0]> create <owner/repo>
-<agent-codespaces catalog argv[0]> create <owner/repo> --branch <branch> --display-name <name>
-<agent-codespaces catalog argv[0]> create <owner/repo> --devcontainer-path .devcontainer/devcontainer.json
-<agent-codespaces catalog argv[0]> create <owner/repo> --force-create
-<agent-codespaces catalog argv[0]> create <owner/repo> --no-wait
+agent-codespaces create <owner/repo>
+agent-codespaces create <owner/repo> --branch <branch> --display-name <name>
+agent-codespaces create <owner/repo> --devcontainer-path .devcontainer/devcontainer.json
+agent-codespaces create <owner/repo> --force-create
+agent-codespaces create <owner/repo> --no-wait
 
-<agent-codespaces catalog argv[0]> delete <codespace-name>
-<agent-codespaces catalog argv[0]> delete <codespace-name> --no-sync
+agent-codespaces delete <codespace-name>
+agent-codespaces delete <codespace-name> --no-sync
 
 # Remove stale local state (orphaned SSH configs, ControlMaster sockets)
-<agent-codespaces catalog argv[0]> cleanup
-<agent-codespaces catalog argv[0]> cleanup --dry-run
+agent-codespaces cleanup
+agent-codespaces cleanup --dry-run
 ```
 
 CodeSpace creation uses `gh codespace create` with defaults by convention
@@ -494,11 +493,11 @@ Only the `session-state` tree and the
 
 ```bash
 # Recover sessions, stop the CodeSpace, and mark it recovered/reusable
-<agent-codespaces catalog argv[0]> finalize <codespace-name>
+agent-codespaces finalize <codespace-name>
 
 # Recover sessions, require a fresh off-box-safety verdict, then delete
-<agent-codespaces catalog argv[0]> verify <codespace-name>
-<agent-codespaces catalog argv[0]> finalize <codespace-name> --delete
+agent-codespaces verify <codespace-name>
+agent-codespaces finalize <codespace-name> --delete
 ```
 
 Plain `finalize` is the preserve path: it recovers Copilot session-state, stops
@@ -507,7 +506,7 @@ releases the borrow so the box can be reused later. It does **not** delete.
 
 `finalize --delete` is the destructive path. It first checks the no-SSH
 `codespace-clean` beacon; if safety is unknown, run
-`<agent-codespaces catalog argv[0]> verify <name>` to SSH-probe git cleanliness
+`agent-codespaces verify <name>` to SSH-probe git cleanliness
 and publish a fresh verdict, then retry.
 It also refuses deletion after failed session recovery unless `--force` is
 explicitly supplied.
@@ -526,8 +525,8 @@ rather than reaching for `--force`.
 > unknown/dirty off-box safety (`verify` or push/settle the work), a
 > still-booting CodeSpace, or an SSH/relay hiccup. For a genuinely unrecoverable
 > CodeSpace, deletion is break-glass:
-> `<agent-codespaces catalog argv[0]> finalize <name> --delete --force` or
-> `<agent-codespaces catalog argv[0]> delete <name> --force --no-sync`.
+> `agent-codespaces finalize <name> --delete --force` or
+> `agent-codespaces delete <name> --force --no-sync`.
 
 `delete` also runs recovery automatically as a **best-effort pre-delete hook**
 (skip with `--no-sync`); unlike `finalize --delete`, it does not gate on
@@ -564,8 +563,8 @@ explicit start needed).
 
 ```bash
 # Recover sessions, then gracefully stop (preserve for later resume)
-<agent-codespaces catalog argv[0]> stop <codespace-name>
-<agent-codespaces catalog argv[0]> stop <codespace-name> --no-sync
+agent-codespaces stop <codespace-name>
+agent-codespaces stop <codespace-name> --no-sync
 ```
 
 Unlike `finalize --delete`, a failed pre-stop recovery does **not** block the
@@ -579,21 +578,21 @@ Never use a bare `gh codespace stop` — it bypasses the session-recovery hook.
 
 Use the catalog command's `ssh` action to pull latest:
 ```bash
-<agent-codespaces catalog argv[0]> ssh <name> --remote-cmd "cd /workspaces/.codespaces/.persistedshare/dotfiles && git pull origin main && bash install.sh"
+agent-codespaces ssh <name> --remote-cmd "cd /workspaces/.codespaces/.persistedshare/dotfiles && git pull origin main && bash install.sh"
 ```
 
 If credential relay isn't active, pass the token via `--remote-cmd`:
 ```bash
 token=$(gh auth token)
-<agent-codespaces catalog argv[0]> ssh <name> --no-relay --remote-cmd "cd /workspaces/.codespaces/.persistedshare/dotfiles && git pull https://x-access-token:${token}@github.com/<user>/dotfiles.git main"
+agent-codespaces ssh <name> --no-relay --remote-cmd "cd /workspaces/.codespaces/.persistedshare/dotfiles && git pull https://x-access-token:${token}@github.com/<user>/dotfiles.git main"
 ```
 
 ### Fresh clone (when .git is missing or corrupted)
 
 ```bash
 token=$(gh auth token)
-<agent-codespaces catalog argv[0]> ssh <name> --no-relay --remote-cmd "rm -rf /workspaces/.codespaces/.persistedshare/dotfiles && git clone https://x-access-token:${token}@github.com/<user>/dotfiles.git /workspaces/.codespaces/.persistedshare/dotfiles"
-<agent-codespaces catalog argv[0]> ssh <name> --no-relay --remote-cmd "bash /workspaces/.codespaces/.persistedshare/dotfiles/install.sh"
+agent-codespaces ssh <name> --no-relay --remote-cmd "rm -rf /workspaces/.codespaces/.persistedshare/dotfiles && git clone https://x-access-token:${token}@github.com/<user>/dotfiles.git /workspaces/.codespaces/.persistedshare/dotfiles"
+agent-codespaces ssh <name> --no-relay --remote-cmd "bash /workspaces/.codespaces/.persistedshare/dotfiles/install.sh"
 ```
 
 > **Do NOT use `tar` or `git archive` pipes** to sync dotfiles. They
@@ -648,19 +647,16 @@ does not substitute `gh auth token` for git credential `get`/`fill`.
 
 ## Agent-Bridge Integration
 
-**No manual registration is required.** When agent-codespaces is installed, its
-sessionStart hook drops a small **namespace-provider manifest** into
-`~/.agent-bridge/providers.d/` (declaring the `codespace:` namespace and the <!-- marketplace-isolation: allow deployed-runtime-diagnostics -->
-absolute path to the agent-codespaces binstub). agent-bridge discovers that
-manifest there and registers the `codespace:` **namespace resolver**, driving
+**No manual registration is required.** Bridge discovers the active
+plugin's `references/bridge-provider.json` on demand and registers
+the `codespace:` **namespace resolver**, driving
 the provider over a process boundary. That resolver lists and resolves your
 CodeSpaces **live** (via `gh codespace list`) on demand — so
 the payload-local `agents` output shows them and
-`<agent-bridge catalog argv[0]> send codespace:<name>` works immediately,
+`agent-bridge send codespace:<name>` works immediately,
 with no expiry, including newly-created CodeSpaces.
 
-Because discovery is declarative (a dropped manifest carrying an absolute
-command), it works even though the agent-bridge daemon runs from its own
+Because discovery is declarative, it works even though the agent-bridge daemon runs from its own
 isolated venv and does not need agent-codespaces importable or on `PATH`. There
 is **no imperative `bridge register` step** — installing the plugin is all
 that's needed.
@@ -668,23 +664,20 @@ that's needed.
 The bridge-facing relay/session-host paths are likewise CLI-seam first:
 The bridge calls the registered **management entry point** with
 `relay-profile`, `relay-launch-env`, and `provision-command` when it needs the
-CodeSpace relay policy or launch prelude. Session command catalogs do not
-replace this provider/supervisor boundary; moving that launcher requires
-installation-context ownership in a later phase.
-In-process imports remain only as degrade-safe fallbacks when the bridge venv
+CodeSpace relay policy or launch prelude. In-process imports remain only as degrade-safe fallbacks when the bridge venv
 happens to vendor the package; the agent-codespaces CLI/runtime is still owned
 by agent-codespaces.
 
 ## Troubleshooting
 
 - **SSH hangs** -- test with
-  `<agent-codespaces catalog argv[0]> ssh <name> --remote-cmd "echo ok" --no-relay`.
+  `agent-codespaces ssh <name> --remote-cmd "echo ok" --no-relay`.
   If that works, check credential relay. If it doesn't, verify
-  `<agent-codespaces catalog argv[0]> doctor` / `gh auth status` is authenticated.
+  `agent-codespaces doctor` / `gh auth status` is authenticated.
 - **Bridge connection fails** -- the bridge auto-starts Shutdown
   CodeSpaces and retries SSH (up to ~180 s). If it still fails, try
-  `<agent-codespaces catalog argv[0]> ssh <name> --remote-cmd "echo ok" --no-relay`.
-  Check `<agent-bridge catalog argv[0]> status` and
+  `agent-codespaces ssh <name> --remote-cmd "echo ok" --no-relay`.
+  Check `agent-bridge status` and
   `~/.agent-bridge/agent-bridge-err.log`. <!-- marketplace-isolation: allow deployed-runtime-diagnostics -->
 - **No `codespace:` targets** -- provider registration still uses the explicit
   management binstub, not the session catalog. If that binstub is missing,
@@ -702,7 +695,7 @@ by agent-codespaces.
 - **Quota exceeded** -- creating or connecting to a CodeSpace (a Shutdown one
   boots on connect) returns HTTP 400 "too many codespaces running" once the
   concurrently-running cap is hit.
-  `<agent-codespaces catalog argv[0]> stop <name>` idle
+  `agent-codespaces stop <name>` idle
   CodeSpaces first (preserves them), then retry.
 - **"gh CLI not found"** -- install from https://cli.github.com/
 - **WSL credential slowness** -- first GCM call through PowerShell

@@ -1,0 +1,6 @@
+---
+description: 'Discover the on-demand session quota tool'
+alwaysApply: true
+---
+
+Prefer `budget_guidance_session_quota` with `{}` for this session's monthly quota and usage on demand. Unavailable is not zero.

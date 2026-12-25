@@ -105,6 +105,23 @@ I/O failures.
 
 ## Package releases and runtime generations
 
+The generated Bash attached-construction adapter retains its existing nine
+positional arguments. A caller can append a complete `--wheel-profile`,
+`--wheel-directory`, `--payload`, `--uv` and `--health-module` selection.
+That form uses the same payload's `install_source.py --native-session`;
+it does not invoke the legacy source builder. Optional `--health-callable`,
+`--nested-environment` and `--repair` reach that same provider. A wheel
+selection cannot also supply a development owner or footprint plan.
+Incomplete, duplicate and unknown options fail before construction.
+
+The adapter verifies the returned generation and content hash, then retains
+the candidate through the existing completion/settlement protocol. Native
+POSIX Python is required for the FIFO transport; Git Bash with Windows Python
+is not this execution contract. Old callers keep the positional source form.
+New wheel callers use the provider shipped with their own payload, not a
+separately updated installed helper. Artifact discovery, source selection,
+activation and service readiness remain caller responsibilities.
+
 The [immutable development pattern](../../docs/patterns/mutable-dev-slot.md)
 sets the target for frozen, non-editable, source-hashed venvs and bidirectional
 current-generation handoff. Existing editable dev claims described below are
@@ -127,10 +144,17 @@ health before reuse. No marker, timestamp, or package file is rewritten; failed
 health requires explicit repair, and a generation with different content cannot
 be selected as a successful reuse.
 
+Static environment admission tolerates a CPython atomic bytecode temporary
+(`__pycache__/*.pyc.<numeric-id>`) that disappeared between directory enumeration
+and inspection. This does not ignore missing source, metadata or completed
+bytecode, nor accept an existing redirected cache entry. Admission does not
+delete caches or rewrite installed content.
+
 ## Source fingerprinting
 
 `fingerprint_source()` retains its complete input, symlink and framed-digest
-contract while overlapping content reads in batches of at most four. Frames
+contract while overlapping content reads in a sliding window of at most four.
+Path labels are computed once per call, without caching file content. Frames
 are hashed in label order regardless of read completion order; failures remain
 fail-closed and all in-flight readers settle before return or error. Each call
 reads current bytes again: there is no persistent content-hash cache or
@@ -174,6 +198,13 @@ Its shared `Invoke-Hidden` captures both native streams concurrently without
 allocating a console, preserves exit status, and can return stderr separately
 for precise refusal diagnostics. Its PowerShell 5.1 argument encoding preserves
 empty/quoted arguments without unnecessarily quoting Python launcher selectors.
+Its `Environment` overrides apply only to the child: a null value removes an
+inherited variable, an empty string remains an empty value, and other values
+replace the child's copy. The original process environment is unchanged in
+captured, bounded and streaming modes.
+`CaptureEncoding` optionally selects the redirected stdout/stderr decoders for
+that process. UTF-8-producing helpers can request UTF-8 without changing the
+caller's console code page; omission preserves the existing decoding default.
 Source selection and deferred stamping support a host exposing only `py.exe`.
 Native driver ingress qualifies an existing Python 3.11+ physical base before
 any driver action: application commands, launcher-listed local or UNC paths,
@@ -182,6 +213,23 @@ Windows installation roots. It skips WindowsApps aliases without changing PATH
 or installing Python. Removal still requires the base outside the target runtime.
 Selector results use ASCII-safe JSON so redirected legacy Python output can
 preserve non-ASCII installation paths.
+
+Captured calls with a non-null `-ErrorOutput ([ref]$diagnostics)` may opt into
+`Invoke-Hidden -TimeoutMilliseconds N`, reserving
+`-CleanupMilliseconds` (3,000 by default) **inside** that invocation's budget.
+The caller supplies its remaining stage allowance, rather than restarting an
+installation clock. This mode includes asynchronous stdin delivery, child exit
+and both stream drains in the execution allowance; streaming modes retain
+their existing behavior and reject this option. Bounded calls require captured
+diagnostics before launch: they never synchronously write stderr to the caller's
+possibly undrained pipe. On timeout or capture failure
+the helper attempts to stop its original direct child within the remaining
+allowance and throws, retaining `RootExitConfirmed` separately from
+`CleanupConfirmed = false`. It does not own or certify descendant cleanup.
+Use it inside the existing enclosing Job/process owner, which must settle the
+whole operation before any retry. The option alone is not a contained
+bootstrap provider and does not migrate Python discovery or permit acquisition.
+Calls without a timeout keep the previous capture/streaming contract.
 
 Because plugins are pulled **independently** from the marketplace, the file
 cannot be a shared runtime import — it must physically exist in each plugin. So
@@ -267,7 +315,9 @@ being hashed. Callback errors propagate; callers own cleanup and must wait for
 the complete fingerprint before treating collected bytes as admitted evidence.
 The installer engine buffers that first pass with a 32 MiB in-memory ceiling
 and disk spill for larger graphs, then copies only after the full baseline is
-complete. It independently rechecks the source file set, source content and
+complete. Copying keeps at most four file buffers/writes pending, reports progress
+on the caller thread and settles every writer before cleanup or validation.
+It independently rechecks the source file set, source content and
 frozen content afterward; the buffer closes before frozen-tree validation.
 Read-only Windows scans may prefetch four regular files at a time, while
 framing and per-file digest collection remain ordered. Calls with `on_file`
@@ -636,6 +686,57 @@ errors remain explicit publication failures, never a fallback winner.
 Source preparation and the metadata contract are documented at
 [`prepare_runtime_source`](../../tools/prepare_runtime_source.md). The
 `runtime-source` bounded test target covers the producer and native consumers.
+
+## Native bootstrap readers
+
+The shared native bootstrap reader uses the installer engine's packaged
+`bootstrap-uv.ps1` and exact `installer-instance-python-version.txt` request.
+The optional `BootstrapDirectory` argument defaults to the co-located assets.
+A caller with an already-selected canonical installer engine can supply that
+engine's directory for unmaterialized source execution; composed callers retain
+their payload-local directory. This does not search ancestors, acquire missing
+assets or permit an incomplete packaged payload to borrow source support.
+It only inspects an already prepared UV-managed interpreter; inspection,
+readiness and removal never acquire Python or fall back to PATH Python,
+`py`, execution aliases or system installation directories. Selection overrides
+remain child-scoped. The optional `InvokeCaptured` callback uses the existing
+UV capture contract (`FilePath`, `ArgList`, child `Environment`, and one
+`ExitCode`/`Stdout`/`Stderr` result). It supplies both selection and the
+interpreter probe, so callers can retain one finite clock and their existing
+contained cleanup owner across the whole read. Omitting it retains the existing
+native capture path; the reader introduces no process supervisor.
+UV output is captured as UTF-8 even under a legacy Windows console code page,
+so a Unicode managed-storage path is not decoded using the console default.
+Removal and broker removal validate UV's original lexical/resolved selection,
+`sys.executable`, `sys.prefix`, `sys.base_prefix` and the base executable
+outside both the requested root and its resolved target before returning the
+physical base. Those removal probes retain normal prefix discovery rather than
+suppressing it with `-S`; inspection keeps its existing isolated probe flags.
+A venv inside the removal root cannot hide behind an external base.
+Missing prerequisites refuse admission
+before the installer driver runs. Explicit wheel/bootstrap inputs retain their
+existing separate admission paths.
+
+Containers' legacy removal supplies its existing native Job capture with a
+thirty-second whole-selection/probe deadline and cleanup reserved inside it.
+Its composed payload uses the capture assets already declared by Invocation;
+raw source uses the selected canonical bootstrap directory. Before depending
+on the callback contract it checks the actual co-located reader's parameter
+metadata and refuses unsupported older readers without an unbounded downgrade.
+Existing callers need no new argument; co-publish the updated reader before
+migrating a caller, and roll back its helper/reader pair together.
+
+The focused `runtime-source` selection
+`--test-file tests/test_native_bootstrap_python.py --allow-explicit-tiers`
+covers prepared/missing selection, failure without fallback, interpreter-floor
+and removal boundaries, child-only environment policy and actual managed-driver
+argument transport. Native CI requires both Windows PowerShell engines and
+Linux PowerShell without accepting prerequisite skips for their controls.
+The same actual-driver control records first-in-shell and repeated selection
+timings as JUnit suite properties. These two samples cover this reader only,
+with a prepared interpreter and uncontrolled OS caches, not a complete hook or
+session-start budget. Exact work-count controls require two UV captures and one
+physical-base probe per successful selection; child CPU remains unmeasured.
 
 ## Create-once completion publication
 

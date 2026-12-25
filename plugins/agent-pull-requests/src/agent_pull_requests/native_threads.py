@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable
 import json
 import subprocess
 import sys
+from typing import Any
 
 from .native_command import run_command
 from .watch_provider import NATIVE_SNAPSHOT_TIMEOUT, command_path
@@ -17,11 +19,11 @@ def _positive_number(value: str) -> int:
     return number
 
 
-def add_parser(subparsers, *, repo_type, handler):
+def add_parser(subparsers: Any, *, repo_type: Callable[[str], str], handler: Any) -> None:
     """Register the native-only explicit target read."""
     from .native_cli import validate_selector
 
-    def repository(value):
+    def repository(value: str) -> str:
         if value.startswith("-"):
             raise argparse.ArgumentTypeError("repo must not begin with an option prefix")
         return repo_type(value)
@@ -29,14 +31,27 @@ def add_parser(subparsers, *, repo_type, handler):
     parser = subparsers.add_parser(
         "threads", help="read native discussion bodies on demand", allow_abbrev=False,
     )
-    parser.add_argument("--repo", required=True, type=repository)
-    parser.add_argument("--number", required=True, type=_positive_number)
-    parser.add_argument("--worktrees-command", required=True, type=validate_selector)
+    parser.add_argument("--repo", default=None, type=repository)
+    parser.add_argument("--number", default=None, type=_positive_number)
+    parser.add_argument("--worktrees-command", default=None, type=validate_selector)
+    parser.add_argument("--claimant-dir", default=None)
+    from .worktree_author_parsers import add_binding_arguments
+
+    add_binding_arguments(parser)
+    parser.add_argument(
+        "--format",
+        choices=("table", "json", "jsonl"),
+        default=None,
+        dest="out_format",
+        help="output format for standalone threads (table, json, or jsonl)",
+    )
     parser.add_argument("--json", action="store_true")
     parser.set_defaults(handler=handler)
 
 
-def _report(text, repo, number, *, max_bytes=1_048_576):
+def _report(
+    text: str, repo: str, number: int, *, max_bytes: int = 1_048_576,
+) -> dict[str, Any]:
     if not isinstance(text, str) or len(text) > max_bytes or len(text.encode("utf-8")) > max_bytes:
         raise ValueError("native thread report is unavailable or exceeds its size budget")
     try:
@@ -62,10 +77,36 @@ def _report(text, repo, number, *, max_bytes=1_048_576):
     return body
 
 
-def run(args, prefix_factory=None) -> int:
+def run(
+    args: argparse.Namespace,
+    prefix_factory: Callable[[], list[str]] | None = None,
+) -> int:
     """Preserve valid owner evidence, independently reporting invocation failure."""
+    import os
+    from .worktree_author import WORKTREES_COMMAND_ENV, resolve_project, resolve_worktrees_prefix
+
+    if getattr(args, "out_format", None) is not None:
+        msg = "--format is a standalone threads option and is not supported with --worktrees-command"
+        if getattr(args, "json", False) or getattr(args, "out_format", None) in {"json", "jsonl"}:
+            print(json.dumps({"repo": args.repo, "number": args.number, "error": msg}))
+        else:
+            print(f"agent-pull-requests threads: {msg}", file=sys.stderr)
+        return 2
+    if (
+        args.worktrees_command is None
+        and prefix_factory is None
+        and not os.environ.get(WORKTREES_COMMAND_ENV, "").strip()
+        and resolve_project(args) is None
+    ):
+        print(
+            "agent-pull-requests threads: --worktrees-command is required with explicit --repo/--number",
+            file=sys.stderr,
+        )
+        raise SystemExit(2)
     try:
-        launch = prefix_factory() if prefix_factory is not None else [command_path(args.worktrees_command)]
+        launch = resolve_worktrees_prefix(
+            args, prefix_factory=prefix_factory, command_path_fn=command_path,
+        )
         if not launch or any(not isinstance(arg, str) or not arg or "\0" in arg for arg in launch):
             raise ValueError("invalid attributed native peer prefix")
         command_path(launch[0])

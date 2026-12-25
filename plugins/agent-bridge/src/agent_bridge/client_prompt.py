@@ -11,6 +11,43 @@ from .session_status import SessionStatus
 
 
 class PromptClientMixin(_Base):
+    def submit_managed_message(
+        self, session_id: str, prompt: str, *, idempotency_key: str,
+        caller_id: str | None = None, expected_native_session_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Accept into the existing queue; never implicitly resume, retry or submit a turn."""
+        from .client_managed_message import submit
+        from .managed_messages import ManagedMessage
+
+        return submit(self, session_id, ManagedMessage(
+            prompt=prompt, idempotency_key=idempotency_key, caller_id=caller_id,
+            expected_native_session_id=expected_native_session_id,
+        ))
+
+    def submit_remote_exact_live_prompt(
+        self, host: str, *, session_id: str, invocation_key: str,
+        sender: str, prompt: str,
+    ) -> dict[str, Any]:
+        """Attempt one exact registered-inbox admission without alias following."""
+        from .client_remote_live_prompt import submit_remote
+
+        return submit_remote(
+            self, host, session_id=session_id, invocation_key=invocation_key,
+            sender=sender, prompt=prompt,
+        )
+
+    def submit_remote_native_prompt(
+        self, host: str, *, session_id: str, native_session_id: str,
+        invocation_key: str, prompt: str, caller_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Attempt one exact keyed admission; never create, resume or replay."""
+        from .client_remote_native_prompt import submit_remote
+
+        return submit_remote(
+            self, host, session_id=session_id, native_session_id=native_session_id,
+            invocation_key=invocation_key, prompt=prompt, caller_id=caller_id,
+        )
+
     def submit_prompt(
         self,
         session_id: str,

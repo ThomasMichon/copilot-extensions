@@ -1,0 +1,153 @@
+{
+  "schema": "copilot-extensions.killswitch-registry",
+  "version": 1,
+  "guids": [
+    {
+      "guid": "fd8e4b10-5c2a-4e91-8b3d-1a7c9e20f411",
+      "component": "worktree-manager",
+      "introduced_on": "2026-12-12",
+      "bake_days": 14,
+      "summary": "Refuse blocking interactive Picker/session TUI when COPILOT_AGENT_SESSION_ID is set without --force-tty"
+    },
+    {
+      "guid": "9c4e7a21-3f8b-4d19-a6e2-5b8d0f1e3c47",
+      "component": "agent-worktrees",
+      "introduced_on": "2026-12-12",
+      "bake_days": 14,
+      "summary": "Emit PATH-first session guidance and retire static per-plugin session-command-catalog files while keeping .local/bin forwarders"
+    },
+    {
+      "guid": "7b3d91e4-6a12-4c88-9f05-2e4a8c1d7b63",
+      "component": "agent-worktrees",
+      "introduced_on": "2026-12-12",
+      "bake_days": 14,
+      "summary": "Enable MIGRATION_MAP real-time CLI verb forwarding and structured [CLI-RELEARN] palette hints"
+    },
+    {
+      "guid": "61e30431-d330-42a0-8daa-5d3b6833718e",
+      "component": "agent-bridge",
+      "introduced_on": "2026-12-12",
+      "bake_days": 14,
+      "summary": "Reap local Session Hosts on ACP disconnect, reap dormant stopped local Hosts, and idle-end unwatched zero-turn orphan sessions"
+    },
+    {
+      "guid": "c3a9f418-7d2e-4b65-8e13-6a9c0f5b2d81",
+      "component": "agent-worktrees",
+      "introduced_on": "2026-12-13",
+      "bake_days": 14,
+      "summary": "Enable agent-worktrees job outer-script ledger, space NDJSON pipelines, and automatic $CE_JOB_ID emergent-artifact recording"
+    },
+    {
+      "guid": "4e9a2c71-8b35-4d60-a1f4-9c2d7e5b8012",
+      "component": "agent-worktrees",
+      "introduced_on": "2026-12-12",
+      "bake_days": 14,
+      "summary": "Enforce automatic source-worktree and agent-worktree attribution on PR/issue descriptions and comments, and restore attribution on description rewrites"
+    },
+    {
+      "guid": "8d4c62f9-1b73-4e85-9a24-7c0f5e3b6190",
+      "component": "agent-pull-requests",
+      "introduced_on": "2026-12-13",
+      "bake_days": 14,
+      "summary": "Enable agent-pull-requests [DATA] --format jsonl streaming, [PROC] --dry-run plans, scoped --key idempotency, outbound @mention sanitization, MIGRATION_MAP re-learning, and $CE_JOB_ID artifact capture"
+    },
+    {
+      "guid": "3f7a1c84-5e29-4b10-9d63-8a4e2f7c1b50",
+      "component": "agent-dispatch",
+      "introduced_on": "2026-12-13",
+      "bake_days": 14,
+      "summary": "Enable agent-dispatch [DATA] --format streaming, [PROC] --dry-run plans, coordinator-reconciled --key idempotency, task noun-verb routing, bind --allocate parent claims, MIGRATION_MAP re-learning, and $CE_JOB_ID artifact capture"
+    },
+    {
+      "guid": "6c2e94b1-8d37-4f52-a190-3e7b5c8d2a14",
+      "component": "agent-bridge",
+      "introduced_on": "2026-12-13",
+      "bake_days": 14,
+      "summary": "Enable agent-bridge [DATA] --format streaming, session feed NDJSON streaming, [PROC] --dry-run plans, receiver-reconciled --key idempotency, session noun-verb routing, MIGRATION_MAP re-learning, and $CE_JOB_ID artifact capture"
+    },
+    {
+      "guid": "a4d82f61-5b39-4e17-8c93-2f7b6e1d4a82",
+      "component": "agent-vault",
+      "introduced_on": "2026-12-14",
+      "bake_days": 14,
+      "summary": "Enable agent-vault metadata-only [DATA] --format streaming, [PROC] --dry-run plans, noun-verb routing, MIGRATION_MAP re-learning, and $CE_JOB_ID artifact capture"
+    },
+    {
+      "guid": "6e2d8b47-9a14-4c58-b306-7d4f1a8e5c20",
+      "component": "agent-mcp",
+      "introduced_on": "2026-12-14",
+      "bake_days": 14,
+      "summary": "Enable agent-mcp non-stdio [DATA] --format streaming, [PROC] --dry-run plans, noun-verb routing, and MIGRATION_MAP re-learning"
+    },
+    {
+      "guid": "3c7a9f15-4d82-4e63-8b20-5f1d8e4a6c93",
+      "component": "agent-logger",
+      "introduced_on": "2026-12-14",
+      "bake_days": 14,
+      "summary": "Enable agent-logger [DATA] --format streaming, [PROC] --dry-run plans, noun-verb routing, and MIGRATION_MAP re-learning"
+    },
+    {
+      "guid": "8a5f1c39-2e74-4b91-9d42-1c6e7b3a9f58",
+      "component": "agent-index",
+      "introduced_on": "2026-12-14",
+      "bake_days": 14,
+      "summary": "Enable agent-index [DATA] --format streaming, [PROC] --dry-run plans, noun-verb routing, and MIGRATION_MAP re-learning"
+    },
+    {
+      "guid": "9a4c7e18-3b52-4d81-8f26-6e1a0c9d3b74",
+      "component": "agent-codespaces",
+      "introduced_on": "2026-12-14",
+      "bake_days": 14,
+      "summary": "Enable agent-codespaces [DATA] --format NDJSON streaming, [PROC] --dry-run plans, space/lease noun-verb routing, MIGRATION_MAP re-learning, and $CE_JOB_ID emergent artifact recording"
+    },
+    {
+      "guid": "2e8b5c41-6d19-4a73-9b04-8f3c1e7a5d29",
+      "component": "agent-containers",
+      "introduced_on": "2026-12-14",
+      "bake_days": 14,
+      "summary": "Enable agent-containers [DATA] --format NDJSON streaming, [PROC] --dry-run plans, container/fleet/lease noun-verb routing, MIGRATION_MAP re-learning, and $CE_JOB_ID emergent artifact recording"
+    },
+    {
+      "guid": "4a8b2e71-9c35-4f10-b6d4-1e7a9c2f5b80",
+      "component": "agent-ssh",
+      "introduced_on": "2026-12-13",
+      "bake_days": 14,
+      "summary": "Enable agent-ssh [DATA] --format streaming, [PROC] --dry-run plans, noun-verb routing, and MIGRATION_MAP re-learning"
+    },
+    {
+      "guid": "5d9e3c14-7a28-4b61-9f03-2c8e6a4d1b95",
+      "component": "agent-machines",
+      "introduced_on": "2026-12-13",
+      "bake_days": 14,
+      "summary": "Enable agent-machines [DATA] --format streaming, explicit --dry-run plans, noun-verb routing, and MIGRATION_MAP re-learning"
+    },
+    {
+      "guid": "7f2a6d83-4b19-4e52-8c71-9a3f5e2b0d64",
+      "component": "services/chat",
+      "introduced_on": "2026-12-13",
+      "bake_days": 14,
+      "summary": "Enable agent-chat [DATA] --format streaming, [PROC] --dry-run plans, --key idempotency, noun-verb routing, MIGRATION_MAP re-learning, and standalone KillSwitch parity"
+    },
+    {
+      "guid": "31194418-ad45-47bb-b100-89a200302915",
+      "component": "agent-bridge",
+      "introduced_on": "2026-12-13",
+      "bake_days": 14,
+      "summary": "Exclude automatic plugin arguments from keyed creation identity digests while retaining trailing caller arguments"
+    },
+    {
+      "guid": "f3ede658-4898-4235-b28f-026522121e6c",
+      "component": "agent-dispatch",
+      "introduced_on": "2026-12-13",
+      "bake_days": 14,
+      "summary": "Raise ordinary bridge create subprocess timeout to 360s while leaving status and send at 180s"
+    },
+    {
+      "guid": "59a7377d-e3e2-49f7-8bd9-5fcf54c19471",
+      "component": "agent-dispatch",
+      "introduced_on": "2026-12-13",
+      "bake_days": 14,
+      "summary": "Hold tasks atomically via fenced_hold handshake on terminal creation_conflict or creation_terminal 409 refusals"
+    }
+  ]
+}

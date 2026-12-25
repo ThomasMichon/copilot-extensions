@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import hmac
+from collections.abc import Callable
+from typing import Any, cast
 
 from . import execution_context, incoming
 from .checkpoint import Binding, CheckpointRefused
@@ -20,7 +22,7 @@ from .transports.base import Transport
 _origin = contextvars.ContextVar("custody_input_sequence", default=0)
 
 
-def capability(server):
+def capability(server: Any) -> dict[str, Any]:
     """Advertise only from an admitted physical backend, never a keeper."""
     if (
         server._runtime_root is not None
@@ -35,7 +37,7 @@ def capability(server):
 class RetainedTransport(Transport):
     """Address one existing custody connection; never own its process or pipes."""
 
-    def __init__(self, cfg, binding, epoch, peer) -> None:
+    def __init__(self, cfg: Any, binding: Any, epoch: int, peer: Any) -> None:
         self.cfg, self.binding, self.epoch, self.peer = cfg, binding, epoch, peer
         self._emit = None
 
@@ -46,7 +48,7 @@ class RetainedTransport(Transport):
         if not isinstance(result, dict) or type(result.get("retained")) is not bool:
             raise ValueError("custody did not confirm the retained connection")
 
-    async def send(self, message: dict) -> None:
+    async def send(self, message: dict[str, Any]) -> None:
         result = await self.peer.request(
             "send", epoch=self.epoch, origin=_origin.get(), message=message,
         )
@@ -61,33 +63,36 @@ class RetainedTransport(Transport):
 class BackendSession:
     """One epoch on one authenticated link; a lost receipt never causes replay."""
 
-    def __init__(self, reader, writer, request, qualify) -> None:
+    def __init__(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
+        request: dict[str, Any], qualify: Callable[[], Any],
+    ) -> None:
         self.request, self.qualify = request, qualify
-        self.epoch = request["epoch"]
-        self.peer = Peer(reader, writer, self.handle)
-        self.session = None
-        self.transport = None
+        self.epoch: int = request["epoch"]
+        self.peer: Any = cast(Any, Peer)(reader, writer, self.handle)
+        self.session: Any = None
+        self.transport: RetainedTransport | None = None
         self.state = "new"
         self.committed = False
-        self.accepted = {}
-        self._settlers = set()
+        self.accepted: dict[int, asyncio.Task[Any]] = {}
+        self._settlers: set[asyncio.Task[Any]] = set()
         self._last_origin = 0
         self._application = 0
         self._control = 0
         self._quiescence = asyncio.Lock()
         self._quiescence_token = asyncio.Event()
 
-    async def output(self, message):
+    async def output(self, message: dict[str, Any]) -> None:
         result = await self.peer.request(
             "output", epoch=self.epoch, origin=_origin.get(), message=message,
         )
         if not isinstance(result, dict) or result.get("delivered") is not True:
             raise ConnectionError("client delivery outcome is unknown; no replay")
 
-    async def _prepare(self, data):
+    async def _prepare(self, data: dict[str, Any]) -> dict[str, Any]:
         if self.state != "new" or not supports(data.get("contract")):
             raise ValueError("unsupported or repeated custody preparation")
-        binding = Binding.from_wire(data.get("binding"))
+        binding: Any = cast(Any, Binding).from_wire(data.get("binding"))
         cfg = self.qualify()
         binding.identity(cfg)
         self.state = "preparing"
@@ -104,7 +109,7 @@ class BackendSession:
         self.state = "prepared"
         return {"contract": backend_descriptor(), "prepared": True, "epoch": self.epoch}
 
-    async def _settle(self, task, sequence, control):
+    async def _settle(self, task: asyncio.Task[Any], sequence: int, control: bool) -> None:
         await task
         if control:
             self._control -= 1
@@ -118,13 +123,13 @@ class BackendSession:
             raise ConnectionError("input settlement outcome is unknown; no replay")
         self.accepted.pop(sequence)
 
-    def _settled(self, task):
+    def _settled(self, task: asyncio.Task[Any]) -> None:
         self._settlers.discard(task)
         if not task.cancelled() and task.exception() is not None:
             self.state = "failed"
             self.peer.writer.close()
 
-    def _input(self, data):
+    def _input(self, data: dict[str, Any]) -> dict[str, Any]:
         message, sequence = data.get("message"), data.get("origin")
         if (
             not isinstance(message, dict)
@@ -160,11 +165,11 @@ class BackendSession:
             _origin.reset(token)
         return {"accepted": sequence}
 
-    def _require_quiescence(self, token):
+    def _require_quiescence(self, token: asyncio.Event) -> None:
         if token is not self._quiescence_token:
             raise ValueError("backend quiescence was superseded by resumption")
 
-    async def _quiesce(self):
+    async def _quiesce(self) -> dict[str, Any]:
         token = self._quiescence_token
         worker = asyncio.create_task(self._finish_quiesce(token))
         invalidated = asyncio.create_task(token.wait())
@@ -177,7 +182,7 @@ class BackendSession:
             invalidated.cancel()
             await asyncio.gather(worker, invalidated, return_exceptions=True)
 
-    async def _finish_quiesce(self, token):
+    async def _finish_quiesce(self, token: asyncio.Event) -> dict[str, Any]:
         async with self._quiescence:
             self._require_quiescence(token)
             if not self.committed or self.state not in {"active", "quiescing", "quiescent"}:
@@ -196,12 +201,12 @@ class BackendSession:
             self.state = "quiescent"
             return {"quiescent": True}
 
-    async def handle(self, operation, data):
+    async def handle(self, operation: str, data: dict[str, Any]) -> dict[str, Any]:
         if type(data.get("epoch")) is not int or data["epoch"] != self.epoch:
             raise ValueError("backend attachment epoch differs")
         if operation == "prepare":
             return await self._prepare(data)
-        if self.session is None or self.state in {"new", "preparing", "failed", "closed"}:
+        if self.session is None or self.transport is None or self.state in {"new", "preparing", "failed", "closed"}:
             raise ValueError("backend epoch is not prepared")
         if operation == "activate":
             if self.state != "prepared" or self.committed:
@@ -225,7 +230,7 @@ class BackendSession:
         if operation == "checkpoint":
             if self.state != "quiescent" or self.accepted:
                 raise ValueError("backend epoch has not quiesced")
-            return self.session.checkpoint()
+            return cast(dict[str, Any], self.session.checkpoint())
         if operation == "resume":
             if self.state not in {"active", "quiescing", "quiescent"} or not self.committed:
                 raise ValueError("backend epoch cannot resume")
@@ -237,7 +242,7 @@ class BackendSession:
             return {"active": True, "epoch": self.epoch}
         raise ValueError(f"unknown backend operation: {operation}")
 
-    async def run(self):
+    async def run(self) -> None:
         try:
             await self.peer.run()
         finally:
@@ -250,7 +255,10 @@ class BackendSession:
                 await self.session.aclose()
 
 
-async def run_backend(server, request, reader, writer):
+async def run_backend(
+    server: Any, request: dict[str, Any],
+    reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
+) -> None:
     """Prepare only the selected physical backend, never an old capable keeper."""
     token = request.get("token")
     if server._token is not None and (
@@ -259,7 +267,7 @@ async def run_backend(server, request, reader, writer):
         await server._send(writer, {"ok": False, "error": "unauthorized"})
         return
 
-    def qualify():
+    def qualify() -> Any:
         if (
             not isinstance(request.get("generation"), str) or not request["generation"]
             or not isinstance(request.get("runtime_root"), str) or not request["runtime_root"]
@@ -283,15 +291,21 @@ async def run_backend(server, request, reader, writer):
     except Exception as exc:
         await server._send(writer, execution_context.config_failure(exc))
         return
+    owner = asyncio.current_task()
+    attached_connections = getattr(server, "_attached_connections", None)
     server._attached += 1
+    if owner is not None and isinstance(attached_connections, set):
+        attached_connections.add(owner)
     server._touch()
     try:
         await server._send(
             writer,
             {"ok": True, "contract": backend_descriptor(), "generation": server._version,
-             "runtime_root": str(server._runtime_root), "epoch": request["epoch"]},
+             "runtime_root": request["runtime_root"], "epoch": request["epoch"]},
         )
         await BackendSession(reader, writer, request, qualify).run()
     finally:
+        if owner is not None and isinstance(attached_connections, set):
+            attached_connections.discard(owner)
         server._attached -= 1
         server._touch()

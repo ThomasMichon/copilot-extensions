@@ -1,13 +1,62 @@
 #!/usr/bin/env bash
 set -euo pipefail
+entry_fail() {
+    local code="$1" cause="${2:-runtime-selection-failed}"
+    local evidence="${BASH_SOURCE[0]%/*}/command-errors/command-errors.sh"
+    if [[ -f "$evidence" ]] && . "$evidence" &&
+        declare -F command_error_write >/dev/null &&
+        command_error_write agent-codespaces agent-codespaces-runtime-gate "$cause" "$code"; then
+        :
+    else
+        printf '%s\n' 'command evidence unavailable (Codespaces entry); inspect command-error discovery' >&2
+    fi
+    exit "$code"
+}
+entry_unhandled() {
+    local code="$1"
+    [[ $- != *e* ]] || entry_fail "$code" explicit-error
+}
+trap 'entry_unhandled "$?"' ERR
 
 export PYTHONUTF8=1
 unset PYTHONPATH PYTHONHOME
+# Launch-plan contract: v1
+# A namespace poller may request this, then replay the reported launch while
+# every reported admission input is unchanged; never inherit the request.
+LAUNCH_PLAN="${COPILOT_EXTENSIONS_LAUNCH_PLAN:-}"
+unset COPILOT_EXTENSIONS_LAUNCH_PLAN
+LAUNCH_PLAN_EMITTER='import json,os,sys
+a=sys.argv[1:];n=int(a[1]);s=a[2:2+n];m=int(a[2+n]);v=a[3+n:3+n+m]
+e={k:x for k,x in os.environ.items() if k not in ("COPILOT_EXTENSIONS_BOOT_TRACE_SHIM_START_MS","__PYVENV_LAUNCHER__")}
+sys.stdout.write(json.dumps({"contract":"copilot-extensions.launch-plan/v1","runtimeRoot":a[0],"checks":[s]+([v] if v else []),"argv":a[3+n+m:],"cwd":os.getcwd(),"environment":e}))'
+
+READINESS_PROBE=0
+SKIP_PROJECT=0
+for ARGUMENT in "$@"; do
+    if [[ "$SKIP_PROJECT" == 1 ]]; then SKIP_PROJECT=0; continue; fi
+    case "$ARGUMENT" in
+        --p|--pr|--pro|--proj|--proje|--projec|--project|-p) SKIP_PROJECT=1 ;;
+        --p=*|--pr=*|--pro=*|--proj=*|--proje=*|--projec=*|--project=*|-p?*) ;;
+        --v|--ve|--ver|--verb|--verbo|--verbos|--verbose) ;;
+        -v*)
+            SHORT_ARGUMENT="${ARGUMENT#-}"
+            while [[ "$SHORT_ARGUMENT" == v* ]]; do SHORT_ARGUMENT="${SHORT_ARGUMENT#v}"; done
+            case "$SHORT_ARGUMENT" in
+                '') ;;
+                p) SKIP_PROJECT=1 ;;
+                p?*) ;;
+                *) break ;;
+            esac
+            ;;
+        installer-readiness|invocation-contract) READINESS_PROBE=1; break ;;
+        *) break ;;
+    esac
+done
 
 PAYLOAD_ROOT="${AGENT_CODESPACES_PAYLOAD_ROOT:-}"
 [[ "$PAYLOAD_ROOT" == /* && -d "$PAYLOAD_ROOT" ]] || {
     printf '[agent-codespaces] owning payload root is unavailable.\n' >&2
-    exit 126
+    entry_fail 126 entrypoint-unavailable
 }
 
 SCRIPT_DIR="$PAYLOAD_ROOT/scripts"
@@ -36,15 +85,23 @@ json_type() {
 }
 
 resolve_runtime() {
+    local result
     AGENT_RT_PY=""
     AGENT_RT_ROOT="$RUNTIME_ROOT"
     export AGENT_RT_ROOT
     local AGENT_RT_RESOLVE_TRACE_MODE="${1:-ready}"
-    # Slot misses are resolver control flow, not this dispatcher's errexit failures.
+    # Bash 3.2 does not reliably extend the caller's conditional through source.
+    set +e
     # shellcheck source=/dev/null
-    if ! . "$RUNTIME_RESOLVER"; then
+    . "$RUNTIME_RESOLVER"
+    result=$?
+    set -e
+    if [[ "$result" -eq 0 && -n "${AGENT_RT_ROOT:-}" ]]; then
+        RUNTIME_ROOT="$AGENT_RT_ROOT"
+    fi
+    if [[ "$result" -ne 0 ]]; then
         printf '[agent-codespaces] runtime resolver failed. Re-enable/update the plugin, then retry.\n' >&2
-        exit 126
+        entry_fail 126
     fi
 }
 
@@ -58,23 +115,66 @@ apply_runtime_env() {
     fi
 }
 
+admit_runtime_python() (
+    local expected="$1" provider="$SCRIPT_DIR/_bootstrap_python/bootstrap-uv.sh"
+    local capture="$SCRIPT_DIR/native_capture.sh" uv
+    # Admission owns these descriptors only in its subshell, not the application.
+    exec 5>&- 6>&- 7>&- 8>&- 9>&-
+    if [[ ! -f "$capture" ]]; then
+        capture="$PAYLOAD_ROOT/../../libs/agent-procutil/src/agent_procutil/native_capture.sh"
+    fi
+    if [[ ! -f "$provider" || ! -f "$capture" ]]; then
+        printf '%s\n' '[agent-codespaces] application runtime admission support is unavailable; use explicit setup.' >&2
+        entry_fail 126 entrypoint-unavailable
+    fi
+    uv="$(command -v uv)" || {
+        printf '%s\n' '[agent-codespaces] uv is unavailable; prepare the command prerequisites through explicit setup.' >&2
+        entry_fail 126 uv-unavailable
+    }
+    . "$capture"
+    if ! capture_native_process 10 "$BASH" -c \
+        '. "$1"; resolve_uv_runtime_python "$2" "$3"' \
+        codespaces-runtime-admission "$provider" "$expected" "$uv"; then
+        printf '%s\n' '[agent-codespaces] application runtime admission failed; use explicit setup.' >&2
+        entry_fail 126
+    fi
+    printf '%s\n' "$__native_capture_output"
+)
+
+launch_runtime() {
+    [[ "$LAUNCH_PLAN" == v1 ]] || exec "$@"
+    exec "$1" -I -S -c "$LAUNCH_PLAN_EMITTER" "$RUNTIME_ROOT" \
+        "${#STATUS_ARGS[@]}" "${STATUS_ARGS[@]}" \
+        "${#VALIDATE_ARGS[@]}" ${VALIDATE_ARGS[@]+"${VALIDATE_ARGS[@]}"} "$@"
+}
+
 run_runtime() {
+    AGENT_RT_PY="$(admit_runtime_python "$AGENT_RT_PY")" || exit 126
     apply_runtime_env
+    if [[ "$READINESS_PROBE" == 1 ]]; then
+        exec "$AGENT_RT_PY" -I -B -X utf8 "$PAYLOAD_ROOT/scripts/versioned_runtime_probe.py" --plugin agent-codespaces --module agent_codespaces -- "$@"
+    fi
+    if [[ -f "$SCRIPT_DIR/command-errors.pyz" ]]; then
+        launch_runtime "$AGENT_RT_PY" "$SCRIPT_DIR/command-errors.pyz" run \
+            agent-codespaces agent-codespaces-runtime agent_codespaces -- "$@"
+    fi
+    printf '%s\n' '[agent-codespaces] command evidence support unavailable; original command continues.' >&2
     exec "$AGENT_RT_PY" -m agent_codespaces "$@"
 }
 
 [[ -f "$MODE_RUNNER" && -f "$JSON_QUERY" && -f "$RUNTIME_RESOLVER" &&
    -f "$INSTALLER" ]] || {
     printf '[agent-codespaces] installation-context runtime support is unavailable.\n' >&2
-    exit 126
+    entry_fail 126 entrypoint-unavailable
 }
 if ! grep -Fq '# Trace contract: normal/read-only/ready-v1' "$RUNTIME_RESOLVER"; then
     printf '[agent-codespaces] read-only runtime resolver is unavailable. Re-enable/update the plugin, then retry.\n' >&2
-    exit 126
+    entry_fail 126 entrypoint-unavailable
 fi
 
 RUNTIME_ROOT="$LEGACY_ROOT"
 CONTEXT=""
+VALIDATE_ARGS=()
 STATUS_ARGS=(
     status
     --payload-root "$PAYLOAD_ROOT"
@@ -96,7 +196,7 @@ set -e
 if [[ "$RESOLUTION_RC" -ne 0 ]]; then
     printf '[agent-codespaces] installation context could not be resolved: %s\n' \
         "$RESOLUTION" >&2
-    exit 126
+    entry_fail 126
 fi
 
 RESOLUTION_STATUS="$(json_get "$RESOLUTION" "$(json_path status)" 2>/dev/null || true)"
@@ -113,7 +213,7 @@ if [[ "$RESOLUTION_STATUS" == ready &&
       "$DESIRED_MODE" == legacy ]]; then
     if [[ -n "${COPILOT_EXTENSIONS_CONTEXT:-}" ]]; then
         printf '[agent-codespaces] requested installation context is not active.\n' >&2
-        exit 126
+        entry_fail 126
     fi
 elif [[ -z "${COPILOT_EXTENSIONS_CONTEXT:-}" &&
         "$RESOLUTION_STATUS" == provenance-blocked &&
@@ -129,40 +229,41 @@ elif [[ ( "$RESOLUTION_STATUS" == ready &&
     CONTEXT="$(json_get "$RESOLUTION" "$(json_path context)" 2>/dev/null || true)"
     if [[ -z "$RUNTIME_ROOT" || -z "$CONTEXT" ]]; then
         printf '[agent-codespaces] active installation context is incomplete.\n' >&2
-        exit 126
+        entry_fail 126
     fi
     VALIDATION_DURABLE_HOME="$CONTEXT"
     for _part in 1 2 3 4 5; do
         VALIDATION_DURABLE_HOME="$(dirname -- "$VALIDATION_DURABLE_HOME")"
     done
-    VALIDATION="$(
-        bash "$MODE_RUNNER" validate \
-            --context "$CONTEXT" \
-            --durable-home "$VALIDATION_DURABLE_HOME" \
-            --expected-plugin-id agent-codespaces \
-            --expected-payload-root "$PAYLOAD_ROOT"
-    )" || {
+    VALIDATE_ARGS=(
+        validate
+        --context "$CONTEXT"
+        --durable-home "$VALIDATION_DURABLE_HOME"
+        --expected-plugin-id agent-codespaces
+        --expected-payload-root "$PAYLOAD_ROOT"
+    )
+    VALIDATION="$(bash "$MODE_RUNNER" "${VALIDATE_ARGS[@]}")" || {
         printf '[agent-codespaces] installation context validation failed.\n' >&2
-        exit 126
+        entry_fail 126
     }
     VALIDATED_INSTALL_GENERATION="$(
         json_get "$VALIDATION" "$(json_path generation)" 2>/dev/null || true
     )"
     [[ "$VALIDATED_INSTALL_GENERATION" == "$INSTALL_GENERATION" ]] || {
         printf '[agent-codespaces] installation context generation does not match governance.\n' >&2
-        exit 126
+        entry_fail 126
     }
 else
     printf '[agent-codespaces] installation context blocks invocation: status=%s reason=%s.\n' \
         "${RESOLUTION_STATUS:-invalid}" "${RESOLUTION_REASON:-invalid}" >&2
-    exit 126
+    entry_fail 126
 fi
 
 if [[ -z "$CONTEXT" ]]; then
     RUNTIME_ROOT="$(json_get "$RESOLUTION" "$(json_path legacy root)" 2>/dev/null || true)"
     if [[ "$RUNTIME_ROOT" != /* ]]; then
         printf '[agent-codespaces] installation context is missing the canonical legacy root.\n' >&2
-        exit 126
+        entry_fail 126
     fi
 fi
 
@@ -173,7 +274,7 @@ fi
 
 if [[ -n "${AGENT_CODESPACES_NO_SELFPROVISION:-}" ]]; then
     printf '[agent-codespaces] runtime not provisioned (AGENT_CODESPACES_NO_SELFPROVISION set).\n' >&2
-    exit 1
+    entry_fail 1 python-unavailable
 fi
 
 PUBLICATION_ARGS=(
@@ -194,7 +295,7 @@ if [[ "$PUBLICATION_RC" != 0 ||
       "$(json_get "$PUBLICATION" "$(json_path deployment path)" 2>/dev/null || true)" != "$RUNTIME_ROOT/runtime-deployment.json" ]]; then
     printf '[agent-codespaces] Runtime publication refused: %s Use explicit installation management to install or repair this runtime.\n' \
         "$PUBLICATION" >&2
-    exit 3
+    entry_fail 3
 fi
 resolve_runtime normal
 if [[ -n "$AGENT_RT_PY" ]]; then
@@ -257,7 +358,7 @@ if [[ "$PROVISION_EXIT" -ne 0 ]]; then
     printf 'failed rc=%s %s\n' "$PROVISION_EXIT" "$(date -u +%FT%TZ 2>/dev/null)" > "$STATUS_PATH" 2>/dev/null || true
     printf '[agent-codespaces] provisioning FAILED. See the log above; retry, or run: bash "%s" provision --install-dir "%s"\n' \
         "$INSTALLER" "$RUNTIME_ROOT" >&2
-    exit "$PROVISION_EXIT"
+    entry_fail "$PROVISION_EXIT" bootstrap-failed
 fi
 
 resolve_runtime
@@ -269,4 +370,4 @@ if [[ -n "$AGENT_RT_PY" ]]; then
 fi
 printf 'failed rc=1 %s\n' "$(date -u +%FT%TZ 2>/dev/null)" > "$STATUS_PATH" 2>/dev/null || true
 printf '[agent-codespaces] provisioning completed without a resolvable runtime.\n' >&2
-exit 1
+entry_fail 1 bootstrap-failed

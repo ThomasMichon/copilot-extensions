@@ -1554,10 +1554,274 @@ LOCATOR_MARKETPLACE_KEY=""
 LOCATOR_MARKETPLACE_ROOT=""
 LOCATOR_DECLARED_IN=()
 
+_path_chain_unlinked() {
+    local target="$1" cursor parent
+    [[ -n "$target" && "$target" == /* ]] || return 1
+    [[ "$target" != */../* && "$target" != */.. ]] || return 1
+    cursor="${target%/}"
+    [[ -n "$cursor" ]] || cursor="/"
+    while true; do
+        [[ ! -L "$cursor" ]] || return 1
+        dirname_into parent "$cursor" || return 1
+        if [[ "$parent" == "$cursor" ]]; then
+            return 0
+        fi
+        cursor="$parent"
+    done
+}
+
+_has_ordinary_plugin_json() {
+    local pdir="$1" pj
+    for rel in "plugin.json" ".github/plugin/plugin.json" ".claude-plugin/plugin.json"; do
+        pj="$pdir/$rel"
+        if [[ "$rel" == ".github/plugin/plugin.json" ]]; then
+            if [[ -L "$pdir/.github" || -L "$pdir/.github/plugin" || -L "$pj" ]]; then
+                return 1
+            fi
+        elif [[ "$rel" == ".claude-plugin/plugin.json" ]]; then
+            if [[ -L "$pdir/.claude-plugin" || -L "$pj" ]]; then
+                return 1
+            fi
+        elif [[ -L "$pj" ]]; then
+            return 1
+        fi
+        if [[ -e "$pj" ]]; then
+            [[ -f "$pj" ]]
+            return $?
+        fi
+    done
+    return 1
+}
+
+_has_valid_marketplace_manifest() {
+    local mp_dir="$1" manifest plugins_type records rec_kind enc_name enc_src
+    local p_name p_src seg has_part pdir seen_names="|" plugin_count=0
+    local -a src_parts=()
+    [[ -d "$mp_dir" && ! -e "$mp_dir/.changefiles" && ! -L "$mp_dir/.changefiles" ]] || return 1
+    for rel in ".github/plugin/marketplace.json" ".claude-plugin/marketplace.json"; do
+        manifest="$mp_dir/$rel"
+        if [[ "$rel" == ".github/plugin/marketplace.json" ]]; then
+            if [[ -L "$mp_dir/.github" || -L "$mp_dir/.github/plugin" || -L "$manifest" ]]; then
+                return 1
+            fi
+        elif [[ -L "$mp_dir/.claude-plugin" || -L "$manifest" ]]; then
+            return 1
+        fi
+        if [[ ! -e "$manifest" ]]; then
+            continue
+        fi
+        [[ -f "$manifest" ]] || return 1
+        plugins_type="$(json_optional_type_path "$manifest" plugins)"
+        [[ "$plugins_type" == array ]] || return 1
+        records="$(
+            INSTALLATION_CONTEXT_QUERY_PLUGIN="" LC_ALL=C \
+                awk -f "$JSON_QUERY" -v mode=directory "$manifest"
+        )" || return 1
+        plugin_count=0
+        seen_names="|"
+        while IFS=: read -r rec_kind enc_name enc_src; do
+            [[ "$rec_kind" == plugin ]] || continue
+            decode_hex_into p_name "$enc_name"
+            decode_hex_into p_src "$enc_src"
+            [[ -n "${p_name//[[:space:]]/}" ]] || return 1
+            [[ "$seen_names" != *"|$p_name|"* ]] || return 1
+            seen_names+="$p_name|"
+            [[ -n "$p_src" && "$p_src" != [[:space:]]* && "$p_src" != *[[:space:]] ]] || return 1
+            [[ "$p_src" != *$'\n'* && "$p_src" != *$'\r'* && "$p_src" != /* && "$p_src" != *\\* && "$p_src" != *:* ]] || return 1
+            src_parts=()
+            IFS='/' read -r -a src_parts <<<"$p_src"
+            has_part=false
+            pdir="$mp_dir"
+            for seg in "${src_parts[@]}"; do
+                [[ "$seg" != ".." ]] || return 1
+                if [[ -n "$seg" && "$seg" != "." ]]; then
+                    has_part=true
+                    pdir="$pdir/$seg"
+                    [[ ! -L "$pdir" ]] || return 1
+                fi
+            done
+            [[ "$has_part" == true && -d "$pdir" ]] || return 1
+            path_is_within "$pdir" "$mp_dir" || return 1
+            _has_ordinary_plugin_json "$pdir" || return 1
+            plugin_count=$((plugin_count + 1))
+        done <<<"$records"
+        ((plugin_count > 0)) || return 1
+        return 0
+    done
+    return 1
+}
+
+_resolve_safe_promoted_rel_dir() {
+    local target_var="$1" root="$2" rel="$3" require_mp="${4:-true}" cursor segment
+    cursor="$root"
+    [[ -n "$rel" && "$rel" != [[:space:]]* && "$rel" != *[[:space:]] ]] || return 1
+    [[ "$rel" != *$'\n'* && "$rel" != *$'\r'* && "$rel" != /* && "$rel" != *\\* && "$rel" != *:* ]] || return 1
+    local IFS='/'
+    local -a parts=()
+    read -r -a parts <<<"$rel"
+    ((${#parts[@]} > 0)) || return 1
+    for segment in "${parts[@]}"; do
+        [[ -n "$segment" && "$segment" != . && "$segment" != .. ]] || return 1
+        cursor="$cursor/$segment"
+        [[ ! -L "$cursor" && ! -e "$cursor/.changefiles" && ! -L "$cursor/.changefiles" ]] || return 1
+    done
+    [[ -d "$cursor" ]] || return 1
+    if [[ "$require_mp" == true ]]; then
+        _has_valid_marketplace_manifest "$cursor" || return 1
+    fi
+    path_is_within "$cursor" "$root" || return 1
+    printf -v "$target_var" '%s' "$cursor"
+}
+
+_raw_path_unlinked_to_root() {
+    local raw_path="$1" raw_root="$2" footprint_root="$3" cursor parent norm_raw norm_canon
+    [[ -n "$raw_path" && "$raw_path" == /* ]] || return 1
+    [[ "$raw_path" != */../* && "$raw_path" != */.. ]] || return 1
+    cursor="${raw_path%/}"
+    [[ -n "$cursor" ]] || cursor="/"
+    norm_raw="${raw_root%/}"
+    [[ -n "$norm_raw" ]] || norm_raw="/"
+    norm_canon="${footprint_root%/}"
+    [[ -n "$norm_canon" ]] || norm_canon="/"
+    while true; do
+        [[ ! -L "$cursor" && ! -e "$cursor/.changefiles" && ! -L "$cursor/.changefiles" ]] || return 1
+        if [[ "$cursor" == "$norm_raw" || "$cursor" == "$norm_canon" ]]; then
+            return 0
+        fi
+        dirname_into parent "$cursor" || return 1
+        [[ "$parent" != "$cursor" ]] || return 1
+        cursor="$parent"
+    done
+}
+
+is_verified_promoted_overlay_dir() {
+    local declared="$1" settings_path="$2" raw_declared="$3"
+    (
+        local raw_root="${COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT:-}" override_file schema version
+        local footprint_root manifest_path pipeline_path kind commit tree field rel
+        local receipt_path r_commit r_tree dev_head ledger_path entry_src entry_path
+        if [[ -z "$raw_root" ]]; then
+            [[ "${COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT_DISABLE:-}" != "1" ]] || exit 1
+            override_file="$DURABLE_HOME/promoted-footprint-override.json"
+            if [[ -e "$override_file" || -L "$override_file" ]]; then
+                _path_chain_unlinked "$override_file" || exit 1
+                [[ -f "$override_file" ]] || exit 1
+                json_optional_string_into schema "$override_file" schema
+                version="$(json_optional_path "$override_file" version)"
+                [[ "$schema" == "copilot-extensions.promoted-footprint-override" && "$version" == 1 ]] || exit 1
+                json_optional_string_into raw_root "$override_file" path
+            else
+                local selector="$DURABLE_HOME/install-footprint" selector_val=""
+                _path_chain_unlinked "$selector" || exit 1
+                [[ -f "$selector" && ! -L "$selector" ]] || exit 1
+                IFS= read -r -n 10 selector_val < "$selector" || true
+                selector_val="${selector_val%$'\r'}"
+                [[ "$selector_val" == "new" ]] || exit 1
+                raw_root="$DURABLE_HOME/main-marketplace"
+                [[ -e "$raw_root" || -L "$raw_root" ]] || exit 1
+            fi
+        fi
+        _path_chain_unlinked "$raw_root" || exit 1
+        [[ -d "$raw_root" ]] || exit 1
+        [[ ! -e "$raw_root/.changefiles" && ! -L "$raw_root/.changefiles" ]] || exit 1
+        [[ ! -e "$raw_root/.local-promotion-in-progress.json" && ! -L "$raw_root/.local-promotion-in-progress.json" ]] || exit 1
+        canonical_path_into footprint_root "$raw_root" || exit 1
+        _raw_path_unlinked_to_root "$raw_declared" "$raw_root" "$footprint_root" || exit 1
+        manifest_path="$footprint_root/promoted-footprint.json"
+        pipeline_path="$footprint_root/.github/release-pipeline-state.json"
+        if [[ -e "$manifest_path" || -L "$manifest_path" ]]; then
+            [[ -f "$manifest_path" && ! -L "$manifest_path" ]] || exit 1
+            json_optional_string_into schema "$manifest_path" schema
+            version="$(json_optional_path "$manifest_path" version)"
+            json_optional_string_into kind "$manifest_path" kind
+            json_optional_string_into commit "$manifest_path" source_commit
+            json_optional_string_into tree "$manifest_path" source_tree
+            [[ "$schema" == "copilot-extensions.promoted-footprint" && "$version" == 1 && "$kind" == "local-promotion" ]] || exit 1
+            [[ "$commit" =~ ^[0-9a-f]{40}$ && "$tree" =~ ^[0-9a-f]{40}$ ]] || exit 1
+            local gen_type gen_rel gen_mp mp_type mp_rel mp_dir_resolved
+            local pers_type pers_rel pers_resolved resolved_mp=""
+            gen_type="$(json_optional_type_path "$manifest_path" generation_dir)"
+            if [[ -n "$gen_type" && "$gen_type" != null ]]; then
+                [[ "$gen_type" == string ]] || exit 1
+                json_optional_string_into gen_rel "$manifest_path" generation_dir
+                _resolve_safe_promoted_rel_dir gen_mp "$footprint_root" "$gen_rel" false || exit 1
+                ! paths_equal "$gen_mp" "$footprint_root" || exit 1
+            fi
+            mp_type="$(json_optional_type_path "$manifest_path" marketplace_dir)"
+            [[ "$mp_type" == string ]] || exit 1
+            json_optional_string_into mp_rel "$manifest_path" marketplace_dir
+            _resolve_safe_promoted_rel_dir mp_dir_resolved "$footprint_root" "$mp_rel" true || exit 1
+            if [[ -n "$gen_type" && "$gen_type" != null ]] && paths_equal "$mp_dir_resolved" "$footprint_root"; then
+                exit 1
+            fi
+            pers_type="$(json_optional_type_path "$manifest_path" persistent_marketplace_dir)"
+            if [[ -n "$pers_type" && "$pers_type" != null ]]; then
+                [[ "$pers_type" == string ]] || exit 1
+                json_optional_string_into pers_rel "$manifest_path" persistent_marketplace_dir
+                _resolve_safe_promoted_rel_dir pers_resolved "$footprint_root" "$pers_rel" true || exit 1
+                ! paths_equal "$pers_resolved" "$footprint_root" || exit 1
+            fi
+            if paths_equal "$declared" "$mp_dir_resolved"; then
+                exit 0
+            fi
+            if [[ -n "${pers_resolved:-}" ]] && paths_equal "$declared" "$pers_resolved"; then
+                exit 0
+            fi
+            receipt_path="$footprint_root/marketplace-manifest.json"
+            if [[ -f "$receipt_path" && ! -L "$receipt_path" ]]; then
+                if (
+                    json_optional_string_into r_commit "$receipt_path" source_commit
+                    json_optional_string_into r_tree "$receipt_path" source_tree
+                    [[ "$r_commit" == "$commit" && "$r_tree" == "$tree" ]] &&
+                        _resolve_safe_promoted_rel_dir resolved_mp "$footprint_root" "marketplace" true &&
+                        paths_equal "$declared" "$resolved_mp"
+                ) 2>/dev/null; then
+                    exit 0
+                fi
+            fi
+            if [[ -d "$footprint_root/generations" && ! -L "$footprint_root/generations" && -d "$declared" && ! -L "$declared" ]] &&
+                path_is_within "$declared" "$footprint_root/generations" &&
+                _has_valid_marketplace_manifest "$declared"; then
+                ledger_path="$DURABLE_HOME/agent-worktrees/promoted-footprint-overlays.json"
+                if _path_chain_unlinked "$ledger_path" && [[ -f "$ledger_path" ]]; then
+                    json_optional_string_into schema "$ledger_path" schema
+                    version="$(json_optional_path "$ledger_path" version)"
+                    if [[ "$schema" == "copilot-extensions.promoted-footprint-overlays" && "$version" == 1 ]]; then
+                        local canonical_settings entry_prefix value_prefix source_prefix mkt
+                        canonical_path_into canonical_settings "$settings_path" || exit 1
+                        entry_prefix="$(path_join entries "$canonical_settings")"
+                        value_prefix="$(path_join "$entry_prefix" value)"
+                        source_prefix="$(path_join "$value_prefix" source)"
+                        json_optional_string_into mkt "$ledger_path" "$(path_join "$entry_prefix" marketplace)"
+                        json_optional_string_into entry_src "$ledger_path" "$(path_join "$source_prefix" source)"
+                        json_optional_string_into entry_path "$ledger_path" "$(path_join "$source_prefix" path)"
+                        if [[ "$mkt" == "copilot-extensions" && ( "$entry_src" == "directory" || "$entry_src" == "local" ) && "$entry_path" == /* ]] &&
+                            paths_equal "$entry_path" "$declared"; then
+                            exit 0
+                        fi
+                    fi
+                fi
+            fi
+            exit 1
+        elif [[ -e "$pipeline_path" || -L "$pipeline_path" ]]; then
+            [[ ! -L "$footprint_root/.github" && -f "$pipeline_path" && ! -L "$pipeline_path" ]] || exit 1
+            json_optional_string_into schema "$pipeline_path" schema
+            version="$(json_optional_path "$pipeline_path" version)"
+            json_optional_string_into dev_head "$pipeline_path" "$(path_join last_promotion dev_head)"
+            [[ "$schema" == "copilot-extensions.release-pipeline-state" && "$version" == 1 && "$dev_head" =~ ^[0-9a-f]{40}$ ]] || exit 1
+            _has_valid_marketplace_manifest "$footprint_root" || exit 1
+            paths_equal "$declared" "$footprint_root" && exit 0
+        fi
+        exit 1
+    ) 2>/dev/null
+}
+
 resolve_installed_evidence() {
     local payload="$1" copilot_home="$2" project_root="$3"
     local installed relative key plugin first_identity="" source_identity settings_path declaration_prefix prefix type
-    local -a settings_paths=() labels=() bases=()
+    local has_conflict=false is_local_overlay declared_dir raw_declared_path
+    local -a settings_paths=() labels=() bases=() is_copilot_locals=()
+    local -a decl_kinds=() decl_canonicals=() decl_refs=() decl_labels=() decl_paths=() decl_locals=() decl_raw_paths=()
     EVIDENCE_FOUND=false
     canonical_path_into installed "$copilot_home/installed-plugins" || return
     [[ "$payload" == "$installed/"* ]] || return 0
@@ -1572,6 +1836,7 @@ resolve_installed_evidence() {
     settings_paths+=("$copilot_home/settings.json" "$copilot_home/settings.local.json")
     labels+=("user" "user-local")
     bases+=("$copilot_home" "$copilot_home")
+    is_copilot_locals+=("false" "false")
     if [[ -n "$project_root" ]]; then
         settings_paths+=(
             "$project_root/.claude/settings.json"
@@ -1586,6 +1851,7 @@ resolve_installed_evidence() {
             "project:$project_root"
         )
         bases+=("$project_root" "$project_root" "$project_root" "$project_root")
+        is_copilot_locals+=("false" "false" "false" "true")
     fi
 
     for ((index_value = 0; index_value < ${#settings_paths[@]}; index_value++)); do
@@ -1599,20 +1865,67 @@ resolve_installed_evidence() {
         prefix="$(path_join "$declaration_prefix" source)"
         [[ "$(json_optional_type_path "$settings_path" "$prefix")" == object ]] ||
             fail "Marketplace '$key' has no source in '$settings_path'."
+        raw_declared_path=""
+        if [[ "${is_copilot_locals[index_value]}" == true ]]; then
+            json_optional_string_into raw_declared_path "$settings_path" "$(path_join "$prefix" path)"
+            if [[ -n "$raw_declared_path" && "$raw_declared_path" != /* ]]; then
+                raw_declared_path="${bases[index_value]}/$raw_declared_path"
+            fi
+        fi
         normalize_source "$settings_path" "$prefix" "${bases[index_value]}"
         source_identity="$SOURCE_KIND"$'\n'"$SOURCE_CANONICAL"$'\n'"$SOURCE_REF"
+        decl_kinds+=("$SOURCE_KIND")
+        decl_canonicals+=("$SOURCE_CANONICAL")
+        decl_refs+=("$SOURCE_REF")
+        decl_labels+=("${labels[index_value]}")
+        decl_paths+=("$settings_path")
+        decl_locals+=("${is_copilot_locals[index_value]}")
+        decl_raw_paths+=("$raw_declared_path")
         if [[ -z "$first_identity" ]]; then
             first_identity="$source_identity"
             RESOLVED_SOURCE_KIND="$SOURCE_KIND"
             RESOLVED_SOURCE_CANONICAL="$SOURCE_CANONICAL"
             RESOLVED_SOURCE_REF="$SOURCE_REF"
         elif [[ "$source_identity" != "$first_identity" ]]; then
+            has_conflict=true
+        fi
+    done
+    ((${#decl_labels[@]} > 0)) ||
+        fail "No user or explicit project extraKnownMarketplaces declaration found for installed key '$key'."
+    LOCATOR_DECLARED_IN=()
+    if [[ "$has_conflict" == true ]]; then
+        if [[ "$key" == "copilot-extensions" ]]; then
+            first_identity=""
+            has_conflict=false
+            for ((index_value = 0; index_value < ${#decl_labels[@]}; index_value++)); do
+                is_local_overlay=false
+                if [[ "${decl_locals[index_value]}" == true && "${decl_kinds[index_value]}" == directory && -z "${decl_refs[index_value]}" && "${decl_canonicals[index_value]}" == directory:* ]]; then
+                    declared_dir="${decl_canonicals[index_value]#directory:}"
+                    if is_verified_promoted_overlay_dir "$declared_dir" "${decl_paths[index_value]}" "${decl_raw_paths[index_value]}"; then
+                        is_local_overlay=true
+                    fi
+                fi
+                if [[ "$is_local_overlay" == true ]]; then
+                    continue
+                fi
+                source_identity="${decl_kinds[index_value]}"$'\n'"${decl_canonicals[index_value]}"$'\n'"${decl_refs[index_value]}"
+                if [[ -z "$first_identity" ]]; then
+                    first_identity="$source_identity"
+                    RESOLVED_SOURCE_KIND="${decl_kinds[index_value]}"
+                    RESOLVED_SOURCE_CANONICAL="${decl_canonicals[index_value]}"
+                    RESOLVED_SOURCE_REF="${decl_refs[index_value]}"
+                elif [[ "$source_identity" != "$first_identity" ]]; then
+                    has_conflict=true
+                fi
+                LOCATOR_DECLARED_IN+=("${decl_labels[index_value]}")
+            done
+        fi
+        if [[ "$has_conflict" == true || ${#LOCATOR_DECLARED_IN[@]} -eq 0 ]]; then
             fail "Conflicting declarations for marketplace key '$key'. Supply explicit management provenance."
         fi
-        LOCATOR_DECLARED_IN+=("${labels[index_value]}")
-    done
-    ((${#LOCATOR_DECLARED_IN[@]} > 0)) ||
-        fail "No user or explicit project extraKnownMarketplaces declaration found for installed key '$key'."
+    else
+        LOCATOR_DECLARED_IN=("${decl_labels[@]}")
+    fi
     SOURCE_KIND="$RESOLVED_SOURCE_KIND"
     SOURCE_CANONICAL="$RESOLVED_SOURCE_CANONICAL"
     SOURCE_REF="$RESOLVED_SOURCE_REF"
@@ -4168,6 +4481,7 @@ policy_snapshot() {
 
 maintenance_sidecar_snapshot() {
     local file="$1" owner host pid reason entered_at expected_until entered_epoch expected_epoch now_epoch state
+    local token="" admitted=false
     [[ "$(json_type_path "$file" "")" == object ]] ||
         fail "Maintenance sidecar must be a JSON object."
     [[ "$(json_type_path "$file" owner)" == string ]] || fail "Maintenance owner must be a string."
@@ -4198,8 +4512,16 @@ maintenance_sidecar_snapshot() {
         ((entered_epoch <= now_epoch)) && ((now_epoch <= expected_epoch)); then
         state=active
     fi
-    printf 'state\t%s\nowner\t%s\nhost\t%s\npid\t%s\nreason\t%s\nenteredAt\t%s\nexpectedUntil\t%s\n' \
-        "$state" "$owner" "$host" "$pid" "$reason" "$entered_at" "$expected_until"
+    # maintenance admission: token-env-v1. Only the active owner's exact
+    # private token admits its own lifecycle commands; it is never printed.
+    if [[ "$state" == active && -n "${COPILOT_EXTENSIONS_MAINTENANCE_TOKEN-}" ]]; then
+        json_optional_string_into token "$file" token
+        if ((${#token} >= 32)) && [[ "$token" == "$COPILOT_EXTENSIONS_MAINTENANCE_TOKEN" ]]; then
+            admitted=true
+        fi
+    fi
+    printf 'state\t%s\nowner\t%s\nhost\t%s\npid\t%s\nreason\t%s\nenteredAt\t%s\nexpectedUntil\t%s\nadmitted\t%s\n' \
+        "$state" "$owner" "$host" "$pid" "$reason" "$entered_at" "$expected_until" "$admitted"
 }
 
 activation_snapshot() {
@@ -4643,6 +4965,7 @@ MAINTENANCE_PID=""
 MAINTENANCE_REASON_TEXT=""
 MAINTENANCE_ENTERED_AT=""
 MAINTENANCE_EXPECTED_UNTIL=""
+MAINTENANCE_ADMITTED=false
 
 apply_maintenance_marker() {
     local scope="$1" marker="$2" sidecar="$3" snapshot
@@ -4655,6 +4978,7 @@ apply_maintenance_marker() {
     MAINTENANCE_REASON_TEXT=""
     MAINTENANCE_ENTERED_AT=""
     MAINTENANCE_EXPECTED_UNTIL=""
+    MAINTENANCE_ADMITTED=false
     if [[ -L "$marker" || -L "$sidecar" || ! -f "$sidecar" ]]; then
         MAINTENANCE_STATE=stale
         return 0
@@ -4670,6 +4994,7 @@ apply_maintenance_marker() {
     MAINTENANCE_REASON_TEXT="$(snapshot_value "$snapshot" reason || true)"
     MAINTENANCE_ENTERED_AT="$(snapshot_value "$snapshot" enteredAt || true)"
     MAINTENANCE_EXPECTED_UNTIL="$(snapshot_value "$snapshot" expectedUntil || true)"
+    MAINTENANCE_ADMITTED="$(snapshot_value "$snapshot" admitted || printf false)"
 }
 
 resolve_maintenance_result() {
@@ -4685,6 +5010,7 @@ resolve_maintenance_result() {
     MAINTENANCE_REASON_TEXT=""
     MAINTENANCE_ENTERED_AT=""
     MAINTENANCE_EXPECTED_UNTIL=""
+    MAINTENANCE_ADMITTED=false
     user_marker="$CURRENT_PROFILE_HOME/.copilot-extensions/maintenance"
     user_sidecar="$CURRENT_PROFILE_HOME/.copilot-extensions/maintenance.json"
     if [[ -e "$user_marker" || -L "$user_marker" ]]; then
@@ -5259,7 +5585,7 @@ run_status_action() {
     elif [[ "$ACTIVATION_STATUS" == invalid ]]; then
         status=invalid
         reason=activation-invalid
-    elif [[ "$MAINTENANCE_STATE" == active ]]; then
+    elif [[ "$MAINTENANCE_STATE" == active && "$MAINTENANCE_ADMITTED" != true ]]; then
         status=maintenance-blocked
         reason=maintenance-active
     elif [[ "$MAINTENANCE_STATE" == stale ]]; then
@@ -5352,9 +5678,9 @@ SOURCE_FILE=""
 MARKETPLACE_KEY=""
 PLUGIN_ID=""
 PAYLOAD_ROOT=""
-COPILOT_HOME="${HOME}/.copilot"
+COPILOT_HOME="${COPILOT_HOME:-${HOME}/.copilot}"
 PROJECT_ROOT=""
-DURABLE_HOME="${HOME}/.copilot-extensions"
+DURABLE_HOME="${COPILOT_EXTENSIONS_DURABLE_HOME:-${HOME}/.copilot-extensions}"
 DURABLE_HOME_SUPPLIED=false
 RESERVATION_ROOT=""
 EXPECTED_RESERVATION_GENERATION=""

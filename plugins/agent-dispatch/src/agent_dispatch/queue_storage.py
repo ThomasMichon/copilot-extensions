@@ -1,15 +1,7 @@
 """``TaskQueue`` mixin: task-row storage, payload/result I/O, and creation.
 
-Extracted from :mod:`agent_dispatch.queue` as the storage-facing core that the
-other queue mixins already build on: canonical repo/token normalization,
-attachment/event persistence, payload/result reads, and the task-creation path
-all revolve around durable task-row storage rather than task-state transitions.
-
-This mixin is composed into :class:`agent_dispatch.queue.TaskQueue` via
-multiple inheritance; it relies on queue-owned connection state
-(``self._connect()``, ``self.payloads``, ``self.lease_seconds``) and on helper
-methods supplied by the other composed mixins (notably the producer-fence
-helpers). It is not usable standalone.
+Composed into :class:`agent_dispatch.queue.TaskQueue`; its connection, payload,
+admission and producer-fence dependencies are described by ``StorageOwner``.
 """
 
 from __future__ import annotations
@@ -22,6 +14,12 @@ import sqlite3
 import time
 import uuid
 from collections.abc import Iterable, Mapping, Sequence
+from typing import TYPE_CHECKING, cast
+
+if TYPE_CHECKING:
+    from .queue_storage_types import ProducerFence, StorageOwner
+else:
+    StorageOwner = object
 
 from .identity import canonical_reviewer_target, canonicalize_remote
 from .payload import is_blob_ref
@@ -42,12 +40,24 @@ from .queue_producer_fences import (
 from .queue_execution_handoff import require_execution_admission
 from .queue_records import Status, TaskError
 from .queue_dedup import find_live_dedup_task
+from .task_execution import (
+    build_keyed_fingerprint,
+    creation_contract_fields,
+    encode_creation_intent,
+    record_keyed_create_in_txn,
+    require_matching_execution_intent,
+    resolve_keyed_create_in_txn,
+    validate_create_scalars,
+)
 
 log = logging.getLogger("agent-dispatch.queue")
 
 
-class QueueStorageMixin:
+class QueueStorageMixin(StorageOwner):
     """Storage, payload/result I/O, and create methods for :class:`TaskQueue`."""
+
+    def _new_task_id(self) -> str:
+        return uuid.uuid4().hex
 
     @staticmethod
     def _now(now: float | None) -> float:
@@ -113,64 +123,32 @@ class QueueStorageMixin:
         machine: str | None,
         detach_reason: str,
     ) -> None:
-        """Append to the task's durable attachment history when the owner session changes."""
-        if old_session_id == new_session_id:
-            return
-        if old_session_id is not None:
-            conn.execute(
-                "UPDATE task_attachments SET detached_at = ?, detach_reason = ? "
-                "WHERE task_id = ? AND session_id = ? AND detached_at IS NULL",
-                (ts, detach_reason, task_id, old_session_id),
-            )
-        if new_session_id is not None:
-            conn.execute(
-                "INSERT INTO task_attachments "
-                "(task_id, session_id, worktree_id, machine, attached_at, detached_at) "
-                "VALUES (?, ?, ?, ?, ?, NULL)",
-                (task_id, new_session_id, worktree_id, machine, ts),
-            )
+        from .attachment_workspace import record_attachment
+
+        record_attachment(
+            conn,
+            task_id,
+            ts=ts,
+            old_session_id=old_session_id,
+            new_session_id=new_session_id,
+            worktree_id=worktree_id,
+            machine=machine,
+            detach_reason=detach_reason,
+        )
 
     def attachment_history(self, task_id: str) -> list[AttachmentRecord]:
         """Every session that has ever attached to ``task_id``, newest first."""
+        from .attachment_workspace import fetch_attachment_history
+
         with self._connect() as conn:
-            rows = conn.execute(
-                "SELECT session_id, worktree_id, machine, attached_at, detached_at, "
-                "detach_reason FROM task_attachments WHERE task_id = ? "
-                "ORDER BY attached_at DESC",
-                (task_id,),
-            ).fetchall()
-        return [
-            AttachmentRecord(
-                session_id=row["session_id"],
-                worktree_id=row["worktree_id"],
-                machine=row["machine"],
-                attached_at=row["attached_at"],
-                detached_at=row["detached_at"],
-                detach_reason=row["detach_reason"],
-            )
-            for row in rows
-        ]
+            return fetch_attachment_history(conn, task_id)
 
     def tasks_for_session(self, session_id: str) -> list[TaskAttachmentEntry]:
         """Every task ``session_id`` has ever attached to, newest first."""
+        from .attachment_workspace import fetch_tasks_for_session
+
         with self._connect() as conn:
-            rows = conn.execute(
-                "SELECT task_id, worktree_id, machine, attached_at, detached_at, "
-                "detach_reason FROM task_attachments WHERE session_id = ? "
-                "ORDER BY attached_at DESC",
-                (session_id,),
-            ).fetchall()
-        return [
-            TaskAttachmentEntry(
-                task_id=row["task_id"],
-                worktree_id=row["worktree_id"],
-                machine=row["machine"],
-                attached_at=row["attached_at"],
-                detached_at=row["detached_at"],
-                detach_reason=row["detach_reason"],
-            )
-            for row in rows
-        ]
+            return fetch_tasks_for_session(conn, session_id)
 
     def _fetch(self, conn: sqlite3.Connection, task_id: str) -> Task | None:
         row = conn.execute(f"SELECT {_TASK_SELECT} FROM tasks WHERE id = ?", (task_id,)).fetchone()
@@ -302,6 +280,7 @@ class QueueStorageMixin:
         repo: str | None = None,
         prompt: str = "",
         category: str = "work",
+        execution_mode: str = "legacy",
         status: str = Status.QUEUED,
         requires: Sequence[str] | None = None,
         excludes: Sequence[str] | None = None,
@@ -329,6 +308,7 @@ class QueueStorageMixin:
         require_verification: bool = False,
         standing_parent_id: str | None = None,
         claim_as: str | None = None,
+        creation_intent: Mapping[str, object] | None = None,
         now: float | None = None,
         _with_outcome: bool = False,
     ) -> Task | CreationOutcome:
@@ -367,23 +347,11 @@ class QueueStorageMixin:
         the child keeps its own claim, verification, completion and exclusive key,
         and neither its conclusion nor the parent's retirement changes the other.
         """
-        if status not in (Status.QUEUED, Status.PROPOSED):
-            raise TaskError(f"new task must be 'queued' or 'proposed', not {status!r}")
-        if standing_parent_id is not None and (
-            not isinstance(standing_parent_id, str)
-            or not standing_parent_id
-            or standing_parent_id != standing_parent_id.strip()
-            or len(standing_parent_id) > 1024
-        ):
-            raise TaskError("standing_parent_id must be a bounded task id")
-        from .task_categories import category_value
-        category_value(category)
-        if not isinstance(require_verification, bool):
-            raise TaskError("require_verification must be true/false")
-        if exclusive_key is not None:
-            exclusive_key = exclusive_key.strip() or None
-        if supersede_exclusive_key and exclusive_key is None:
-            raise TaskError("supersede_exclusive_key requires a non-empty exclusive_key")
+        exclusive_key = validate_create_scalars(
+            status=status, standing_parent_id=standing_parent_id, category=category,
+            execution_mode_val=execution_mode, require_verification=require_verification,
+            exclusive_key=exclusive_key, supersede_exclusive_key=supersede_exclusive_key,
+        )
         canonical_repo = self._canonical_repo(repo)
         if not canonical_repo:
             raise TaskError(
@@ -405,7 +373,7 @@ class QueueStorageMixin:
         not_before = float(not_before)
         normalized_requires = self._canonical_selector_tokens(requires or ())
         normalized_excludes = self._canonical_selector_tokens(excludes or ())
-        fence = self._normalize_producer_fence(
+        fence = cast("ProducerFence | None", self._normalize_producer_fence(
             producer_scope,
             producer_id,
             producer_generation,
@@ -413,7 +381,7 @@ class QueueStorageMixin:
             producer_request_id,
             repo=canonical_repo,
             source=source,
-        )
+        ))
         fence_record = None
         if fence is not None:
             fence_record = {
@@ -456,10 +424,7 @@ class QueueStorageMixin:
                 "goal": goal,
                 "done_criteria": done_criteria,
             }
-            if category != "work":
-                request_fields["category"] = category
-            if standing_parent_id is not None:
-                request_fields["standing_parent_id"] = standing_parent_id
+            request_fields.update(creation_contract_fields(category=category, execution_mode=execution_mode, standing_parent_id=standing_parent_id))
             request_hash = self._producer_request_hash(request_fields)
             compatible_request_hashes.add(request_hash)
             pre_exclusive_fields = dict(request_fields)
@@ -500,15 +465,32 @@ class QueueStorageMixin:
                         self._producer_request_hash(legacy_fields_no_verification)
                     )
         ts = self._now(now)
-        task_id = uuid.uuid4().hex
+        task_id = self._new_task_id()
         spill_content = (
             payload_inline if self._payload_needs_spill(payload_ref, payload_inline) else None
+        )
+        coord_fp = build_keyed_fingerprint(
+            repo=canonical_repo, title=title, prompt=prompt, category=category,
+            execution_mode=execution_mode, status=status, requires=normalized_requires,
+            excludes=normalized_excludes, affinity=affinity, labels=labels,
+            payload_ref=payload_ref, payload_inline=payload_inline,
+            target_machine=target_machine, target_worktree=target_worktree,
+            target_repo=target_repo, source=source, origin_ref=origin_ref,
+            evaluator_ref=evaluator_ref, exclusive_key=exclusive_key,
+            supersede_exclusive_key=supersede_exclusive_key, goal=goal,
+            done_criteria=done_criteria, require_verification=require_verification,
+            standing_parent_id=standing_parent_id, not_before=not_before,
+            claim_as=claim_as, creation_intent=creation_intent,
         )
         accepted: Task | None = None
         request_already_recorded = False
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
+                accepted, request_already_recorded = resolve_keyed_create_in_txn(
+                    conn, repo=canonical_repo, dedup_key=dedup_key,
+                    creation_intent=creation_intent, coord_fp=coord_fp,
+                )
                 managed = self._producer_scope_row(conn, repo=canonical_repo, source=source)
                 label_scopes = self._required_label_scope_rows(
                     conn,
@@ -790,6 +772,7 @@ class QueueStorageMixin:
                             "conflicting_task_status": accepted.status,
                         },
                     )
+                require_matching_execution_intent(accepted, execution_mode)
                 if (
                     accepted is not None
                     and standing_parent_id is not None
@@ -844,6 +827,11 @@ class QueueStorageMixin:
                                 to_status=Status.ABANDONED,
                                 note=f"superseded by exclusive task {task_id}",
                             )
+                    intent_json = encode_creation_intent(
+                        status=status, claim_as=claim_as,
+                        supersede_exclusive_key=supersede_exclusive_key,
+                        extra=creation_intent, coord_fingerprint=coord_fp,
+                    )
                     conn.execute(
                         "INSERT INTO tasks (id, title, prompt, status, repo, requires, excludes,"
                         " affinity, labels, payload_ref, payload_inline, target_machine,"
@@ -851,8 +839,9 @@ class QueueStorageMixin:
                         " source, origin_ref, evaluator_ref, exclusive_key, dedup_key,"
                         " goal, done_criteria, require_verification,"
                         " producer_fence, producer_request_hash,"
-                        " not_before, created_at, updated_at, category, standing_parent_id)"
-                        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        " not_before, created_at, updated_at, category, standing_parent_id,"
+                        " execution_mode, creation_intent)"
+                        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                         (
                             task_id,
                             title,
@@ -883,6 +872,8 @@ class QueueStorageMixin:
                             ts,
                             category,
                             standing_parent_id,
+                            execution_mode,
+                            intent_json,
                         ),
                     )
                     self._audit(
@@ -925,6 +916,11 @@ class QueueStorageMixin:
                     ).fetchone()
                     assert row is not None
                     accepted = Task._from_row(row)
+                record_keyed_create_in_txn(
+                    conn, repo=canonical_repo, dedup_key=dedup_key,
+                    creation_intent=creation_intent, coord_fp=coord_fp,
+                    task_id=accepted.id, ts=ts,
+                )
                 if fence is not None and not request_already_recorded:
                     scope = fence["scope"]
                     assert isinstance(scope, dict)

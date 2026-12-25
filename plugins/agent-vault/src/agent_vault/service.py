@@ -13,6 +13,7 @@ import signal
 import sys
 import threading
 import time
+from uuid import uuid4
 from argparse import Namespace
 from collections.abc import Callable
 from pathlib import Path
@@ -22,15 +23,19 @@ from typing import Any
 from .service_cache import get_cache
 from .cache import PersistentCache
 from .cache_warm import CacheWarmQueue, CacheWarmRuntime as CacheWarmRuntime
+from .unlock_broker import provide_unlock_with_broker
+from . import cache_warm_selection
 from .credential_fields import canonical_field
 from . import __version__ as _PROCESS_VERSION
 from .config import (
+    CONFIG_ENV,
     DEFAULT_TCP_PORT as DEFAULT_TCP_PORT,
     ENDPOINT_ENV,
     IS_WINDOWS as IS_WINDOWS,
-    LOG_FILE,
+    LOG_FILE as LOG_FILE,
     PID_FILE as PID_FILE,
     SOCKET_PATH as SOCKET_PATH,
+    _global_config_path,
     load_config,
     normalize_entry,
     resolve_kpdb,
@@ -44,7 +49,7 @@ from .config import within_group as _within_group
 from .extensions import ActionContext, UnlockContext, get_registry as get_registry
 from .extensions import StartupContext as StartupContext
 from .gcm import git_credential_action
-from .keepassxc import KeePassXCBackend, PasswordMutationAmbiguous
+from .keepassxc import KeePassXCBackend, PasswordMutationAmbiguous, canonical_kpdb
 from .federated_relay import RelayRuntime
 from .prompt import prompt_password
 from .rendezvous import (
@@ -55,11 +60,15 @@ from .rendezvous import (
 )
 from .rendezvous import write_endpoint as write_endpoint
 from .service_endpoints import advertised_endpoint as advertised_endpoint
-from .service_connections import Closable as PipeServer, VaultConnections, settle_owned
-from .service_runtime import serve as _serve
-from . import service_cache
+from .service_connections import (
+    Closable as PipeServer, VaultConnections, close_client, drain_client, settle_owned,
+)
+from .service_diagnostics import ServiceDiagnostics
+from .service_runtime import prepare_resident as _prepare_service, serve as _serve
+from . import cache_maintenance, service_cache, service_copy
 from .service_generation import PROCESS_GENERATION, PROTOCOL, ServiceGeneration as ServiceGeneration
 from .service_handoff import supported_versions
+from .service_health import generation_health
 from .winpipe import pipe_send
 from .winpipe import pipe_absent as pipe_absent
 from .winpipe import start_pipe_server as start_pipe_server
@@ -83,11 +92,13 @@ PASSWORD_MUTATION_MAX_QUEUE_SECONDS = 30.0
 UNLOCK_REQUIRED_ACTIONS = frozenset({
     "get", "has", "search", "add", "set-password", "set-username",
     "import-key", "export-key", "list", "ls", "show", "remove", "rm",
-    "move", "mv", "identity-key-setup", "ssh-key-prepare", "ssh-key-read",
+    "move", "mv", "copy", "cp", "identity-key-setup", "ssh-key-prepare", "ssh-key-read",
 })
 _DISPATCH_WITHOUT_CREDENTIAL_LOCK = frozenset({
-    "ping", "stop", "handoff-export", "git-credential", "seal", "unseal", "kek-list",
+    "ping", "stop", "handoff-export", "git-credential", "token-cache",
+    "seal", "unseal", "kek-list",
     "set-password", "identity-key-setup", "ssh-key-prepare", "ssh-key-read",
+    "cache-observation", "diagnostics",
 })
 
 log = logging.getLogger("agent-vault.service")  # marketplace-isolation: allow logger-namespace
@@ -97,6 +108,7 @@ class VaultService:
     _generation: ServiceGeneration
     _federated_relay: RelayRuntime | None
     _instance_registry_root: Path
+    _serving_context: dict[str, str]
 
     def __init__(self) -> None:
         backend_factory: Callable[[], KeePassXCBackend] = KeePassXCBackend
@@ -109,8 +121,14 @@ class VaultService:
         self._password_handoff_deadlines: dict[str, float] = {}
         self._shutdown = False
         self._runtime_can_work = True
+        self._attachment_import_owner = uuid4().hex
+        self._cache_observation_receiver = uuid4().hex
         self._default_kpdb: str | None = None
+        from .token_cache import TokenCacheStore
+
+        self._token_cache = TokenCacheStore()
         self.ttl_override: int | None = None  # 0 = persistent (never expire)
+        self.password_ttl = PASSWORD_TTL
         self._unlock_lock = threading.Lock()  # prevents concurrent GUI prompts
         self._credential_lock = threading.RLock()
         self._unlock_failed_at: dict[str, float] = {}
@@ -118,6 +136,7 @@ class VaultService:
         self._last_dismiss: dict[str, bool] = {}
         self._request_ctx = threading.local()  # per-thread request context
         self._cache_warm = CacheWarmQueue(self)
+        self._diagnostics = ServiceDiagnostics()
 
     def keepalive(self) -> None:
         self.last_activity = time.time()
@@ -312,7 +331,7 @@ class VaultService:
         return self.ttl <= 0
 
     def _password_expiration(self, kpdb: str, set_at: float) -> float | None:
-        deadline = set_at + PASSWORD_TTL if PASSWORD_TTL > 0 else None
+        deadline = set_at + self.password_ttl if self.password_ttl > 0 else None
         inherited = self._password_handoff_deadlines.get(kpdb)
         return (
             min(deadline, inherited) if deadline is not None and inherited is not None
@@ -325,8 +344,9 @@ class VaultService:
         expire_passwords(self)
 
     def initialize(self) -> None:
-        kpdb = resolve_kpdb(required=False)
-        self._default_kpdb = kpdb
+        from .configuration import resident_startup_kpdb
+        kpdb = canonical_kpdb(resident_startup_kpdb(resolve_kpdb) or "")
+        self._default_kpdb = kpdb or None
         log.info("Initializing - KPDB=%s, CLI=%s", kpdb or "<unset>", self.cli._cli_path)
         if not kpdb:
             log.error("KeePass database path is not configured; set KPDB to your .kdbx path")
@@ -338,8 +358,9 @@ class VaultService:
             self.cache.clear()
             self._credential_generations.clear()
         else:
-            for key in [key for key in self.cache if key[0] == kpdb]:
-                del self.cache[key]
+            targets = (kpdb, canonical_kpdb(kpdb))
+            for key in [k for k in tuple(self.cache) if k[0] in targets]:
+                self.cache.pop(key, None)
                 self._credential_generations.pop(key, None)
         if persistent:
             self._blocked_service_cache.add(
@@ -377,6 +398,7 @@ class VaultService:
         """
         if allow_prompt is None:
             allow_prompt = getattr(self._request_ctx, "allow_prompt", False)
+        kpdb = canonical_kpdb(kpdb) if kpdb else kpdb
         if not reason:
             reason = getattr(self._request_ctx, "reason", "")
         if not vault_name:
@@ -414,7 +436,7 @@ class VaultService:
             # of the providers, so a single dismissed/failed prompt suppressed the
             # broker provider for the whole cooldown window, and a freshly-deposited
             # master password went unused until it lapsed.)
-            provided = get_registry().provide_unlock(
+            provided = provide_unlock_with_broker(
                 UnlockContext(kpdb=kpdb, vault_name=vault_name, reason=reason),
                 lambda candidate: self.cli.verify_password(kpdb, candidate),
             )
@@ -426,11 +448,11 @@ class VaultService:
                 self._unlock_failed_at.pop(kpdb, None)
                 self._record_unlock_error(kpdb, None)
                 self._last_dismiss[kpdb] = False
-                self._cache_warm.enqueue(
-                    kpdb, getattr(self._request_ctx, "group", None), confirmed=True,
+                cache_warm_selection.enqueue(
+                    self, kpdb, getattr(self._request_ctx, "group", None), confirmed=True,
                 )
                 log.info("CLI backend unlocked via provider %r (TTL %ds)%s",
-                         provider_name, PASSWORD_TTL, f" [{reason}]" if reason else "")
+                         provider_name, self.password_ttl, f" [{reason}]" if reason else "")
                 return True
 
             # Fail-fast: inline resolution (providers) did not unlock and the
@@ -494,11 +516,11 @@ class VaultService:
                     self._unlock_failed_at.pop(kpdb, None)
                     self._record_unlock_error(kpdb, None)
                     self._last_dismiss[kpdb] = False
-                    self._cache_warm.enqueue(
-                        kpdb, getattr(self._request_ctx, "group", None), confirmed=True,
+                    cache_warm_selection.enqueue(
+                        self, kpdb, getattr(self._request_ctx, "group", None), confirmed=True,
                     )
                     log.info("CLI backend unlocked (TTL %ds)%s",
-                             PASSWORD_TTL, f" [{reason}]" if reason else "")
+                             self.password_ttl, f" [{reason}]" if reason else "")
                     return True
 
                 wrong_streak += 1
@@ -566,60 +588,78 @@ class VaultService:
         return self._handle_admitted_request(request, peer, transport)
 
     def _generation_health(self) -> dict[str, Any]:
-        return {
-            "ok": True,
-            "pid": os.getpid(),
-            "version": _PROCESS_VERSION,
-            "runtime_generation": PROCESS_GENERATION,
-            "generation_protocol": PROTOCOL,
-            "accepting_work": self._runtime_can_work,
-            "auth_handoff_versions": supported_versions(),
-            "auth_handoff_receiver": (
-                self._generation.handoff_advertisement()
-                if getattr(self, "_generation", None) is not None else None
-            ),
-            "auth_handoff": (
-                self._generation.handoff_result
-                if getattr(self, "_generation", None) is not None else "not-requested"
-            ),
-            "predecessor_retirement": (
-                self._generation.predecessor_retirement
-                if getattr(self, "_generation", None) is not None else "not-requested"
-            ),
-            "writer_predecessor_retirement": (
-                self._generation.writer_predecessor_retirement
-                if getattr(self, "_generation", None) is not None else "not-requested"
-            ),
-        }
+        return generation_health(
+            self, _PROCESS_VERSION, PROCESS_GENERATION, PROTOCOL, supported_versions(),
+        )
 
     def _handle_admitted_request(self, request: dict[str, Any], peer: str = "?",
                                  transport: str = "unknown") -> dict[str, Any]:
         """Dispatch work whose lifecycle admission was decided by the server."""
-        with self._cache_warm.foreground():
-            try:
-                if request.get("action") in _DISPATCH_WITHOUT_CREDENTIAL_LOCK:
-                    return self._dispatch_request(request, peer, transport)
-                with self._credential_lock, contextlib.ExitStack() as custody:
-                    self._check_password_ttl()
-                    if request.get("action") in {"add", "set-username", "remove", "rm", "move", "mv"}:
-                        kpdb = request.get("kpdb") or resolve_kpdb(required=False)
-                        custody.enter_context(service_cache.backend_custody(get_cache(), kpdb))
-                    return self._dispatch_request(request, peer, transport)
-            except service_cache.ServiceCacheUnavailable:
-                return {"ok": False, "error": service_cache.UNAVAILABLE}
+        from .service_dispatch import handle_admitted
+
+        return handle_admitted(self, request, peer, transport, resolve_kpdb, get_cache)
 
     def _dispatch_request(self, request: dict[str, Any], peer: str,
                           transport: str) -> dict[str, Any]:
         self.keepalive()
         action: Any = request.get("action")
+        if action == "cache-maintenance" and (invalid := cache_maintenance.validate_selector(request)) is not None:
+            return invalid
         if action == "ping" and request.get("health_only") is True:
             return self._generation_health()
+        if action == "diagnostics":
+            return self._diagnostics.handle(request)
+        if action == "cache-observation":
+            from .cache_observation import handle as observe_cache
+
+            return observe_cache(self, request, get_cache)
+        if action == "export-key-nonactivating":
+            from .attachment_export import handle_request as export_request
+
+            if request.get("expected_export_owner") != self._attachment_import_owner:
+                export_result: dict[str, Any] = {
+                    "ok": False, "code": "export_owner_changed", "error": "export_owner_changed",
+                }
+            else:
+                self._check_password_ttl()
+                export_result = export_request(
+                    self.cli, request.get("kpdb") or resolve_kpdb(required=False),
+                    request.get("group"), request,
+                )
+            return {**export_result, "key_attachment_export_owner": self._attachment_import_owner}
+        if action == "import-key-create-only":
+            from .attachment_import import handle_request
+
+            if request.get("expected_import_owner") != self._attachment_import_owner:
+                import_result: dict[str, Any] = {
+                    "ok": False, "code": "import_owner_changed", "error": "import_owner_changed",
+                }
+            else:
+                self._check_password_ttl()
+                import_result = handle_request(
+                    self.cli, request.get("kpdb") or resolve_kpdb(required=False),
+                    request.get("group"), request,
+                )
+            return {**import_result, "key_attachment_import_owner": self._attachment_import_owner}
         self._check_password_ttl()
+        if action == "stop":
+            self._shutdown = True
+            return {"ok": True}
+        if action == "handoff-export":
+            from .cutover import handoff_export_response
+            return handoff_export_response(
+                self, transport=transport, receiver_versions=request.get("auth_state_versions"),
+            )
+        if action == "git-credential":
+            return git_credential_action({**request, "allow_prompt": bool(request.get("allow_prompt", False))})
+        if action == "token-cache":
+            from .token_cache import handle_service_request
+
+            return handle_service_request(self._token_cache, request, transport=transport)
         client = request.get("_client", "")
-        kpdb: Any = request.get("kpdb")
-        if not kpdb:
-            kpdb = self._default_kpdb if action == "ping" else resolve_kpdb(required=False)
-        group = request.get("group")
+        kpdb: Any = request.get("kpdb") or (self._default_kpdb if action == "ping" else resolve_kpdb(required=False))
+        kpdb = canonical_kpdb(kpdb) if isinstance(kpdb, str) and kpdb else kpdb
+        group = "" if ("group" in request and request["group"] is None and action not in ("ping", "unlock", "cache-maintenance")) else request.get("group")
         vault_name = request.get("vault", "") or ""
 
         reason_parts = [f"action={action}"]
@@ -640,6 +680,7 @@ class VaultService:
         self._request_ctx.kpdb = kpdb
         self._request_ctx.group = group
         self._request_ctx.vault_name = vault_name
+        cache_warm_selection.bind(self._request_ctx, request)
         # Fail-fast by default: credential ops do not pop an interactive prompt
         # unless the caller explicitly opts in (allow_prompt=True). Unlock-source
         # providers still run inside ensure_unlocked, so inline resolution is not
@@ -648,30 +689,29 @@ class VaultService:
         self._request_ctx.allow_prompt = bool(request.get("allow_prompt", False))
 
         if action == "ping":
+            from .cache_protection import inspect
             from .password_lifetime import describe_password_lifetime
 
             relay = getattr(self, "_federated_relay", None)
+            protection = {}
+            if request.get("inspect_cache_protection") is True:
+                protection["cache_protection"] = inspect(get_cache(), inspect_replica=True)
             return {
                 **self._generation_health(),
+                **protection,
                 "ttl": self.ttl,
                 "daemon_persistent": self.ttl_override == 0,
                 "password_lifetime": describe_password_lifetime(self, kpdb),
-                "cache_warm": self._cache_warm.status(kpdb, group),
+                "cache_warm": cache_warm_selection.status(self, kpdb, group),
+                "cache_maintenance": cache_maintenance.describe(),
                 "federated_relay": (
                     relay.status() if relay else {"state": "disabled", "channel_attached": False}
                 ),
                 "cached": len(self.cache),
+                "memory": self._diagnostics.ping_summary(),
                 "cli": self.cli.status(kpdb or None),
                 "unlocked_vaults": self.cli.unlocked_vaults(),
             }
-
-        if action == "handoff-export":
-            # Drain-safe cutover (#743): hand the unlocked master secret to an
-            # incoming generation, but ONLY over the owner-gated local transport
-            # (AF_UNIX / pipe). The response carries the plaintext master
-            # password(s) -- never log it, never serve it over loopback TCP.
-            from .cutover import handoff_export_response
-            return handoff_export_response(self, transport=transport)
 
         if action == "identity-key-setup":
             from .identity_key import IdentityKeyError, provision
@@ -689,6 +729,9 @@ class VaultService:
             from .ssh_key import handle_prepare_request
 
             return handle_prepare_request(self, kpdb, group, request)
+
+        if action == "cache-maintenance":
+            return cache_maintenance.handle(self, get_cache(), kpdb, group, request)
 
         if action == "get":
             entry = request.get("entry", "")
@@ -719,16 +762,14 @@ class VaultService:
             return {"ok": True, "exists": result}
 
         if action == "lock":
-            lock_kpdb = request.get("kpdb")
+            lock_kpdb = canonical_kpdb(request.get("kpdb") or "") or None
             if lock_kpdb:
                 was_unlocked = self.cli.has_password(lock_kpdb)
                 self.cli.clear_password(lock_kpdb)
                 self.invalidate_cache(lock_kpdb)
-                self._password_set_at.pop(lock_kpdb, None)
-                self._password_handoff_deadlines.pop(lock_kpdb, None)
-                self._unlock_failed_at.pop(lock_kpdb, None)
+                for _m in (self._password_set_at, self._password_handoff_deadlines, self._unlock_failed_at, self._last_dismiss):
+                    _m.pop(lock_kpdb, None)
                 self._record_unlock_error(lock_kpdb, None)
-                self._last_dismiss.pop(lock_kpdb, None)
             else:
                 was_unlocked = bool(self.cli.unlocked_vaults())
                 self.cli.clear_password()
@@ -745,33 +786,11 @@ class VaultService:
             return {"ok": True, "was_unlocked": was_unlocked}
 
         if action == "unlock":
-            password = request.get("password", "")
-            if not password:
-                # Passwordless unlock runs the unlock-source providers (e.g. the
-                # operator-held broker deposit) via ensure_unlocked. ``prompt``
-                # opts into the interactive dialog when no provider resolves;
-                # without it this is a *silent provider-only* unlock that
-                # fail-fasts to needs_unlock -- so a bare `unlock` is broker-first,
-                # matching the get/has path, instead of forcing a client prompt.
-                want_prompt = bool(request.get("prompt"))
-                if self.ensure_unlocked(kpdb, vault_name, reason, allow_prompt=want_prompt):
-                    self._cache_warm.enqueue(kpdb, group)
-                    return {"ok": True}
-                error_msg = self._last_error(kpdb) or self._last_error("") or "Unlock failed"
-                return {"ok": False, "error": error_msg, "needs_unlock": True}
-            if not kpdb:
-                return {"ok": False, "error": "KeePass database path is not configured; set KPDB"}
-            if self.cli.verify_password(kpdb, password):
-                self.cli.set_password(kpdb, password)
-                self._password_set_at[kpdb] = time.time()
-                self._password_handoff_deadlines.pop(kpdb, None)
-                self._unlock_failed_at.pop(kpdb, None)
-                self._record_unlock_error(kpdb, None)
-                self._last_dismiss[kpdb] = False
-                self._cache_warm.enqueue(kpdb, group, confirmed=True)
-                log.info("CLI backend unlocked (TTL %ds) [%s]", PASSWORD_TTL, reason)
-                return {"ok": True}
-            return {"ok": False, "error": "Invalid password"}
+            from .service_unlock import handle_unlock
+
+            return handle_unlock(
+                self, request, kpdb, group, vault_name, reason, password_ttl=self.password_ttl, logger=log,
+            )
 
         if action == "search":
             query = request.get("query", "")
@@ -914,7 +933,7 @@ class VaultService:
             if not entry:
                 return {"ok": False, "error": "No entry path provided"}
             force = bool(request.get("force", False))
-            effective_group = group or load_config().group
+            effective_group = (group or None) if group is not None else load_config().group
             if not force and not _within_group(entry, effective_group):
                 return {"ok": False, "error": (
                     f"Entry '{entry}' is outside the '{effective_group}' group "
@@ -939,7 +958,7 @@ class VaultService:
             if not dest_group:
                 return {"ok": False, "error": "No destination group provided"}
             force = bool(request.get("force", False))
-            effective_group = group or load_config().group
+            effective_group = (group or None) if group is not None else load_config().group
             if not force and not _within_group(entry, effective_group):
                 return {"ok": False, "error": (
                     f"Entry '{entry}' is outside the '{effective_group}' group "
@@ -960,14 +979,8 @@ class VaultService:
                 log.info("Moved entry %s -> %s", entry, dest_group)
             return {"ok": ok, "message": msg} if ok else {"ok": False, "error": msg}
 
-        if action == "stop":
-            self._shutdown = True
-            return {"ok": True}
-
-        if action == "git-credential":
-            # Delegate an HTTPS git credential to the local GCM for allowlisted
-            # hosts. Independent of KeePassXC -- no vault unlock required.
-            return git_credential_action({**request, "allow_prompt": self._request_ctx.allow_prompt})
+        if action in ("copy", "cp"):
+            return service_copy.handle(self, kpdb, group, vault_name, reason, request, get_cache)
 
         if action in ("seal", "unseal", "kek-list"):
             # Envelope KEK ops. The KEK is DPAPI/file-backed (independent of the
@@ -1030,7 +1043,7 @@ async def handle_client(
         except json.JSONDecodeError:
             response = {"ok": False, "error": "Invalid JSON"}
             writer.write((json.dumps(response) + "\n").encode())
-            await writer.drain()
+            await drain_client(writer)
             return
 
         action = request.get("action", "?")
@@ -1057,19 +1070,20 @@ async def handle_client(
         )
 
         writer.write((json.dumps(response) + "\n").encode())
-        await writer.drain()
+        await drain_client(writer)
     except TimeoutError:
-        log.debug("Client %s timed out waiting for request", peer)
+        log.debug("Client %s timed out during request/response", peer)
     except Exception as exc:
         log.debug("Client %s error: %s", peer, exc)
     finally:
-        writer.close()
-        with contextlib.suppress(Exception):
-            await settle_owned(writer.wait_closed())
+        await close_client(writer)
 
 
 async def run_server(service: VaultService, tcp_port: int | None = None) -> None:
     with admit_daemon_instance("agent-vault", source=__file__, purpose="production") as custody:
+        from .serving_context import verify
+
+        service._serving_context = verify()
         service._instance_registry_root = custody.receipt.registry_root
         servers: list[asyncio.Server] = []
         pipe_servers: list[PipeServer] = []
@@ -1164,11 +1178,12 @@ def send_command(request: dict[str, Any]) -> dict[str, Any] | None:
             result = pipe_send(ep.address, request)
             if result is not None:
                 return result
-        elif ep.transport == "unix" and not IS_WINDOWS:
+            ep = ep.usable(lambda t: t == "tcp")
+        if ep is not None and ep.transport == "unix" and not IS_WINDOWS:
             result = _dial_unix(request, ep.address)
             if result is not None:
                 return result
-        elif ep.transport == "tcp":
+        elif ep is not None and ep.transport == "tcp":
             try:
                 d_host, d_port = ep.tcp_host_port
             except ValueError:
@@ -1251,41 +1266,23 @@ def daemonize_windows(argv: list[str]) -> None:
     spawn_service([*argv[2:], "--foreground"])
 
 
-def _prepare_service(
-    args: Namespace, *, handoff_payload: dict[str, Any] | None = None, handoff_consumed: bool = False,
-) -> VaultService:
-    from .service_logging import configure_logging
-
-    configure_logging(log, str(LOG_FILE), verbose=args.verbose)
-    service = VaultService()
-    if args.persistent:
-        service.ttl_override = 0
-        log.info("Persistent mode - inactivity timeout disabled")
-    service.initialize()
-    if args.handoff_stdin:
-        from .cutover import apply_handoff_payload, consume_pending_handoff
-
-        payload = handoff_payload if handoff_consumed else consume_pending_handoff(
-            environ=os.environ, stdin=sys.stdin,
-        )
-        warmed = apply_handoff_payload(service, payload)
-        log.info("Drain-safe cutover: warmed %d vault(s) from predecessor handoff", warmed)
-    return service
-
-
 def _run_resident(
     args: Namespace, *, handoff_payload: dict[str, Any] | None = None, handoff_consumed: bool = False,
+    password_ttl: int | None = None,
 ) -> None:
     """Admit the actual resident before initialization and retain it through shutdown."""
     with admit_daemon_instance("agent-vault", source=__file__, purpose="production"):
+        from .serving_context import verify
+
+        verify()
         service = _prepare_service(
             args, handoff_payload=handoff_payload, handoff_consumed=handoff_consumed,
+            password_ttl=password_ttl,
         )
         if args.foreground:
-            print(
-                f"Vault service starting (cli={service.cli.status(resolve_kpdb(required=False))}, "
-                f"TCP bind 127.0.0.1:{args.tcp_port if args.tcp_port is not None else daemon_bind_port(resolve_context())})"
-            )
+            from .configuration import resident_startup_context as _startup_ctx
+            ctx = _startup_ctx()
+            print(f"Vault service starting (cli={service.cli.status(ctx.kpdb or '')}, TCP bind 127.0.0.1:{args.tcp_port if args.tcp_port is not None else daemon_bind_port(ctx)})")
 
         def sig_handler(signum: int, frame: FrameType | None) -> None:
             service._shutdown = True
@@ -1297,6 +1294,7 @@ def _run_resident(
 
 def main() -> None:
     from .service_arguments import parse_service_arguments
+    from .serving_context import ServingContextError, verify
 
     args = parse_service_arguments()
 
@@ -1312,7 +1310,7 @@ def main() -> None:
     if args.ensure_selected:
         from .service_generation import ensure_selected
 
-        sys.exit(0 if ensure_selected() else 1)
+        sys.exit(0 if ensure_selected(timeout=300.0) else 1)
 
     if args.ping:
         resp = send_command({"action": "ping"})
@@ -1353,15 +1351,25 @@ def main() -> None:
         print("Vault runtime generation already running or starting")
         return
 
-    if args.foreground:
-        _run_resident(args)
-        return
+    from .password_lifetime import configured_password_ttl
+
+    password_ttl = configured_password_ttl(PASSWORD_TTL)
+    try:
+        if args.foreground:
+            _run_resident(args, password_ttl=password_ttl)
+            return
+        verify()
+    except ServingContextError as error:
+        print(f"Vault launch refused ({error.code}): {error}", file=sys.stderr)
+        sys.exit(1)
 
     handoff_payload = None
     if args.handoff_stdin:
         from .cutover import consume_pending_handoff
 
         handoff_payload = consume_pending_handoff(environ=os.environ, stdin=sys.stdin)
+    if not IS_WINDOWS and os.environ.get(CONFIG_ENV):
+        os.environ[CONFIG_ENV] = str(_global_config_path())
     if IS_WINDOWS:
         try:
             if handoff_payload is not None:
@@ -1379,6 +1387,7 @@ def main() -> None:
     elif daemonize_unix():
         _run_resident(
             args, handoff_payload=handoff_payload, handoff_consumed=True,
+            password_ttl=password_ttl,
         )
     else:
         time.sleep(0.3)

@@ -64,7 +64,11 @@ if [[ -z "${COPILOT_PLUGIN_INSTALL_STAGED:-}" ||
     __ss_payload="$(cd "$__ss_self_dir/.." && pwd)"
     case "$(printf '%s' "$__ss_payload" | tr '\\' '/')" in
         */.copilot/installed-plugins/*)
-            __ss_name="$(sed -n 's/.*"name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$__ss_payload/plugin.json" 2>/dev/null | head -1)"
+            if declare -F _install_self_stage_plugin_name _install_self_stage_directory >/dev/null; then
+                __ss_name="$(_install_self_stage_plugin_name)"
+            else
+                __ss_name="$(sed -n 's/.*"name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$__ss_payload/plugin.json" 2>/dev/null | head -1)"
+            fi
             if [[ -n "$__ss_name" ]]; then
                 case "${OSTYPE:-}:$PWD" in
                     msys*:*/.copilot/installed-plugins/*|cygwin*:*/.copilot/installed-plugins/*)
@@ -79,7 +83,11 @@ if [[ -z "${COPILOT_PLUGIN_INSTALL_STAGED:-}" ||
                 fi
                 __ss_root="$HOME/.$__ss_name/.install-stage"
                 __ss_stage="$__ss_root/$(date -u +%Y%m%dT%H%M%S)-$$"
-                if mkdir -p "$__ss_stage" && cp -a "$__ss_payload" "$__ss_stage/"; then
+                if { if declare -F _install_self_stage_directory >/dev/null; then
+                         _install_self_stage_directory "$__ss_stage"
+                     else
+                         mkdir -p "$__ss_stage"
+                     fi; } && cp -a "$__ss_payload" "$__ss_stage/"; then
                     __ss_staged_payload="$__ss_stage/$(basename "$__ss_payload")"
                     __ss_entry="$__ss_staged_payload/scripts/$(basename "${BASH_SOURCE[0]}")"
                     # Reap prior stage dirs; NEVER touch a live one. Remove only a
@@ -98,7 +106,7 @@ if [[ -z "${COPILOT_PLUGIN_INSTALL_STAGED:-}" ||
                     # COPILOT_PLUGIN_INSTALL_DEADLINE_SEC, else 480s; <=0 disables.
                     __ss_deadline=480
                     __ss_dl_var="$(printf '%s' "$__ss_name" | sed 's/[^A-Za-z0-9][^A-Za-z0-9]*/_/g' | tr '[:lower:]' '[:upper:]')_INSTALL_DEADLINE_SEC"
-                    __ss_dl_raw="${!__ss_dl_var:-}"
+                    __ss_dl_raw="$(printenv "$__ss_dl_var" 2>/dev/null || true)"
                     if [[ -z "$__ss_dl_raw" ]]; then __ss_dl_raw="${COPILOT_PLUGIN_INSTALL_DEADLINE_SEC:-}"; fi
                     if [[ "$__ss_dl_raw" =~ ^-?[0-9]+$ ]]; then __ss_deadline="$__ss_dl_raw"; fi
                     export COPILOT_PLUGIN_INSTALL_STAGED=1
@@ -228,23 +236,61 @@ _scoped_identity_suffix() {
 }
 
 _normalize_install_dir() {
-    local raw="$1" py
-    for py in python3 python; do
-        if command -v "$py" >/dev/null 2>&1; then
-            "$py" -c 'import os, sys; print(os.path.normpath(os.path.abspath(os.path.expanduser(sys.argv[1]))))' "$raw"
-            return 0
+    # Root identity is needed before Python or its UV prerequisite can be prepared.
+    local raw="$1" user entry name password uid gid gecos home shell part rest prefix="/" normalized index working
+    local expand_home=false
+    if [[ "$raw" == "~" || "$raw" == "~/"* ]]; then
+        home="$HOME"
+        rest="${raw:1}"
+        expand_home=true
+    elif [[ "$raw" == "~"* ]]; then
+        user="${raw#\~}"
+        user="${user%%/*}"
+        home=""
+        if command -v getent >/dev/null 2>&1; then
+            entry="$(getent passwd "$user" 2>/dev/null)" || entry=""
+            if [[ -n "$entry" ]]; then
+                IFS=: read -r name password uid gid gecos home shell <<< "$entry"
+            fi
+        elif command -v dscacheutil >/dev/null 2>&1; then
+            home="$(dscacheutil -q user -a name "$user" 2>/dev/null | sed -n 's/^dir: //p')"
         fi
-    done
-    if [[ "$raw" == "~" ]]; then
-        raw="$HOME"
-    elif [[ "$raw" == "~/"* ]]; then
-        raw="$HOME/${raw#~/}"
+        if [[ -n "$home" ]]; then
+            rest="${raw:$((${#user} + 1))}"
+            expand_home=true
+        fi
+    fi
+    if [[ "$expand_home" == true ]]; then
+        while [[ "$home" == */ ]]; do home="${home%/}"; done
+        raw="${home}${rest}"
+        [[ -n "$raw" ]] || raw="/"
     fi
     case "$raw" in
         /*) ;;
-        *) raw="$PWD/$raw" ;;
+        *)
+            working="$(builtin pwd -P && builtin printf .)" || return
+            working="${working%$'\n.'}"
+            raw="${working%/}/$raw"
+            ;;
     esac
-    printf '%s\n' "$raw"
+    [[ "$raw" != //* || "$raw" == ///* ]] || prefix="//"
+    local -a parts=("")
+    rest="$raw/"
+    while [[ "$rest" == */* ]]; do
+        part="${rest%%/*}"
+        rest="${rest#*/}"
+        case "$part" in
+            ""|.) ;;
+            ..) if ((${#parts[@]} > 1)); then unset "parts[$((${#parts[@]} - 1))]"; fi ;;
+            *) parts+=("$part") ;;
+        esac
+    done
+    normalized="$prefix"
+    for ((index=1; index<${#parts[@]}; index++)); do
+        ((index == 1)) || normalized+="/"
+        normalized+="${parts[$index]}"
+    done
+    printf '%s\n' "$normalized"
 }
 
 LEGACY_INSTALL_DIR="$HOME/.agent-bridge"
@@ -348,7 +394,11 @@ if [[ "$REQUIRE_GRACEFUL_CUTOVER" -eq 1 && "$ACTION" != update ]]; then
     exit 1
 fi
 
-INSTALL_DIR="$(_normalize_install_dir "$INSTALL_DIR")"
+. "$SCRIPT_DIR/installer-bootstrap.sh"
+BRIDGE_BOOTSTRAP_PYTHON=""
+BRIDGE_INSTALLER_UV=""
+INSTALL_DIR="$(_normalize_install_dir "$INSTALL_DIR" && builtin printf .)" || exit $?
+INSTALL_DIR="${INSTALL_DIR%$'\n.'}"
 
 PUBLISH_GLOBAL_BINSTUBS=true
 SERVICE_SUFFIX=""
@@ -506,17 +556,19 @@ _venv_healthy() {
     [[ -x "$1/bin/python" && -f "$1/pyvenv.cfg" ]]
 }
 
-_uv_venv_resilient() {
-    local venv_dir="$1"; shift
-    local out rc
-    out="$(invoke_uv_venv_resilient uv "$venv_dir" "$@")"; rc=$?
-    if [[ $rc -eq 0 ]]; then
-        printf '%s\n' "$out"
-        return 0
-    fi
-    printf '%s\n' "$out" >&2
-    return "$rc"
-}
+_create_application_venv() (
+    local support
+    [[ -n "${BRIDGE_INSTALLER_UV:-}" ]] || _initialize_bridge_bootstrap Inspect || return
+    support="$(_bridge_installer_support)" || return
+    . "$support/bootstrap-uv.sh" || return
+    unset UV_CONFIG_FILE BASH_ENV ENV
+    export UV_NO_CONFIG=1
+    invoke_uv_bootstrap_environment "$BASH" --noprofile --norc -c '
+        . "$1/installer-engine.sh" || exit
+        _warn() { printf "%s\n" "$1" >&2; }
+        new_signed_venv "$2" "$3" 3.12
+    ' bridge-application-construction "$support" "$BRIDGE_INSTALLER_UV" "$VENV_DIR"
+)
 
 # === install-contract:v3 versioned-venv helpers (agent-bridge) ===
 _versioned_activate() {
@@ -596,16 +648,9 @@ _bridge_cli() {
 }
 
 _bootstrap_python() {
-    # A python to run the stdlib-only versioned_runtime.py helper BEFORE the slot
-    # venv exists (e.g. the pre-build toss). Prefers the current `venv` link's
-    # python, then python3/python on PATH. Prints nothing + returns 1 if none
-    # found (#935).
-    if [[ -x "$LINK_DIR/bin/python" ]]; then echo "$LINK_DIR/bin/python"; return 0; fi
-    local __c
-    for __c in python3 python; do
-        if command -v "$__c" >/dev/null 2>&1; then command -v "$__c"; return 0; fi
-    done
-    return 1
+    [[ -n "${BRIDGE_BOOTSTRAP_PYTHON:-}" ]] ||
+        _initialize_bridge_bootstrap Inspect || return
+    printf '%s\n' "$BRIDGE_BOOTSTRAP_PYTHON"
 }
 
 _initialize_source_runtime() {
@@ -915,10 +960,9 @@ _active_port() {
     # is no routing table (fresh install / pinned-port deployment) so callers fall back to $PORT.
     local aj="$INSTALL_DIR/active.json"
     [[ -f "$aj" ]] || return 1
-    local py="$VENV_DIR/bin/python"
-    [[ -x "$py" ]] || py="$(command -v python3 || command -v python || true)"
-    [[ -n "$py" ]] || return 1
-    "$py" - "$aj" <<'PYEOF' 2>/dev/null
+    local py=""
+    py="$(_route_python)" || return 1
+    "$py" -I -B - "$aj" <<'PYEOF' 2>/dev/null
 import json, sys
 try:
     d = json.load(open(sys.argv[1]))
@@ -941,7 +985,7 @@ _active_is_forward() {
     local aj="$INSTALL_DIR/active.json" py=""
     [[ -f "$aj" ]] || return 1
     py="$(_route_python)" || return 0
-    "$py" - "$aj" <<'PYEOF' 2>/dev/null
+    "$py" -I -B - "$aj" <<'PYEOF' 2>/dev/null
 import json, sys
 try:
     a = json.load(open(sys.argv[1])).get("active") or {}
@@ -957,15 +1001,10 @@ PYEOF
 }
 
 _route_python() {
-    # An interpreter that can read active.json, resolved like the rest of this
-    # installer: the managed runtime (_rt_python), then the current venv link
-    # or PATH python (_bootstrap_python), then PATH directly. These guards run
-    # before this run's slot exists, so $VENV_DIR alone is not enough.
+    # Quiet route probes must not depend on a healthy incumbent application slot.
     local py=""
-    py="$(_rt_python 2>/dev/null)" && [[ -x "$py" ]] && { printf '%s' "$py"; return 0; }
-    py="$(_bootstrap_python 2>/dev/null)" && [[ -n "$py" ]] && { printf '%s' "$py"; return 0; }
-    py="$(command -v python3 || command -v python || true)"
-    [[ -n "$py" ]] || return 1
+    py="$(_bootstrap_python 2>/dev/null)" || return 1
+    [[ -f "$py" && -x "$py" ]] || return 1
     printf '%s' "$py"
 }
 
@@ -973,7 +1012,7 @@ _active_signature() {
     local aj="$INSTALL_DIR/active.json" py=""
     [[ -f "$aj" ]] || return 1
     py="$(_route_python)" || return 1
-    "$py" - "$aj" <<'PYEOF' 2>/dev/null
+    "$py" -I -B - "$aj" <<'PYEOF' 2>/dev/null
 import json, sys
 try:
     a = json.load(open(sys.argv[1])).get("active") or {}
@@ -1026,7 +1065,7 @@ _pinned_base_url() {
         return 0
     fi
     py="$(_route_python)" || return 1
-    "$py" -c 'import json, sys
+    "$py" -I -B -c 'import json, sys
 a = json.loads(sys.argv[1])
 port = int(a["port"])
 bind = a.get("bind") or "127.0.0.1"
@@ -1056,7 +1095,9 @@ _update_lifecycle_drain_stop() {
 
 _update_lifecycle_start() {
     local pinned="${1:-}" message="${2:-Starting service...}"
+    _UPDATE_START_SKIPPED=0
     if ! _update_lifecycle_still_targets_predecessor "$pinned" allow-absent; then
+        _UPDATE_START_SKIPPED=1
         return 1
     fi
     _step "$message"
@@ -1072,11 +1113,9 @@ _active_host() {
     local aj="$INSTALL_DIR/active.json"
     local host="" py=""
     if [[ -f "$aj" ]]; then
-        py="$VENV_DIR/bin/python"
-        [[ -x "$py" ]] || py="$(command -v python3 || command -v python || true)"
-        if [[ -n "$py" ]]; then
+        if py="$(_route_python)"; then
             host="$(
-                "$py" - "$aj" 2>/dev/null <<'PYEOF'
+                "$py" -I -B - "$aj" 2>/dev/null <<'PYEOF'
 import json, re, sys
 try:
     active = json.load(open(sys.argv[1])).get("active") or {}
@@ -1153,13 +1192,17 @@ _drain_service() {
 # Returns 0 if found, 1 if not.
 _resolve_vendored_lib() {
     local lib_name="$1"
-    local candidate
+    local candidate python reader_dir capture
 
     # 1. Vendored inside agent-bridge (marketplace install layout)
     candidate="$PLUGIN_DIR/libs/$lib_name"
     if [[ -f "$candidate/pyproject.toml" ]]; then
         cd "$candidate" && pwd
         return 0
+    fi
+    if [[ -e "$PLUGIN_DIR/runtime-source.json" || -L "$PLUGIN_DIR/runtime-source.json" ]]; then
+        _fail "Source-qualified payload is missing its materialized library: $lib_name"
+        return 1
     fi
 
     # 2. Relative path (git checkout layout: plugins/agent-bridge/../../libs/<name>)
@@ -1169,25 +1212,46 @@ _resolve_vendored_lib() {
         return 0
     fi
 
-    # 3. Git repo registry (~/.git-repos) -- use Python for safe YAML parsing
+    # 3. Optional registry lookup uses only prepared Python and bundled support.
+    reader_dir="$SCRIPT_DIR"
+    [[ -f "$reader_dir/resolve_effective_config.py" ]] ||
+        reader_dir="$SCRIPT_DIR/../../agent-index/scripts"
+    capture="$SCRIPT_DIR/native_capture.sh"
+    [[ -f "$capture" ]] ||
+        capture="$SCRIPT_DIR/../../../libs/agent-procutil/src/agent_procutil/native_capture.sh"
     if [[ -f "$HOME/.git-repos" ]]; then
-        candidate="$(python3 -c "
-import pathlib, os
-try:
-    import yaml
-except ImportError:
+        candidate="$(
+            # Only the installer parent owns these transaction locks and settlement.
+            trap - EXIT
+            exec 5>&- 6>&- 7>&- 8>&- 9>&-
+            unset BASH_ENV ENV
+            [[ -f "$reader_dir/resolve_effective_config.py" &&
+                -f "$reader_dir/config_schema.py" && -f "$reader_dir/config_yaml.py" &&
+                -f "$capture" ]] || exit 1
+            python="$(_bootstrap_python)" || exit
+            . "$capture" || exit
+            if capture_native_process 30 "$python" -I -S -B -X utf8 -c '
+import pathlib, os, sys
+sys.path.insert(0, sys.argv[1])
+from resolve_effective_config import _load_yaml_mapping
+state, reg = _load_yaml_mapping(pathlib.Path(sys.argv[2]))
+if state != "ready":
     raise SystemExit(1)
-reg = yaml.safe_load(pathlib.Path.home().joinpath('.git-repos').read_text())
-repo = (reg or {}).get('repos', {}).get('copilot-extensions', {})
+repo = (reg or {}).get("repos", {}).get("copilot-extensions", {})
 if repo:
-    p = repo.get('path', os.path.join(reg.get('srcroot', ''), 'copilot-extensions'))
+    p = repo.get("path", os.path.join(reg.get("srcroot", ""), "copilot-extensions"))
     p = os.path.expanduser(p)
-    lib = os.path.join(p, 'libs', '$lib_name')
-    if os.path.isfile(os.path.join(lib, 'pyproject.toml')):
+    lib = os.path.join(p, "libs", sys.argv[3])
+    if os.path.isfile(os.path.join(lib, "pyproject.toml")):
         print(lib)
         raise SystemExit(0)
 raise SystemExit(1)
-" 2>/dev/null)" && {
+' "$reader_dir" "$HOME/.git-repos" "$lib_name"; then
+                printf '%s' "$__native_capture_output"
+            else
+                exit $?
+            fi
+        )" 2>/dev/null && {
             echo "$candidate"
             return 0
         }
@@ -1243,6 +1307,19 @@ _single_instance_lease_installed() {
 _config_migrate_installed() {
     [[ -x "$VENV_DIR/bin/python" ]] || return 1
     "$VENV_DIR/bin/python" -c 'from config_migrate import migrate_file' 2>/dev/null
+}
+
+# Fail closed when a required vendored lib is neither resolvable nor already
+# installed; the single package install resolves them via [tool.uv.sources].
+_assert_vendored_libs() {
+    local lib fn
+    for lib in ssh-manager credential-relay zdd single-instance-lease config-migrate; do
+        fn="${lib//-/_}"
+        if ! "_resolve_$fn" >/dev/null && ! "_${fn}_installed"; then
+            _fail "Cannot locate $lib library. Reinstall the agent-bridge plugin from the marketplace (copilot plugin install agent-bridge@copilot-extensions), then rerun this installer."
+            return 1
+        fi
+    done
 }
 
 # #1643: venue providers (agent-codespaces / agent-containers) are PURE
@@ -1341,20 +1418,97 @@ _write_deploy_manifest() {
     write_deploy_manifest "agent-bridge" "agent-bridge" "$INSTALL_DIR" "$PLUGIN_DIR" "$VENV_DIR" "$fields" "$source_path" "$PACKAGE_VERSION"
 }
 
+_write_service_binstub() {
+    local service_uv launcher="$INSTALL_DIR/bin/start-agent-bridge" staged
+    service_uv="$(command -v uv)" || return 1
+    [[ "$service_uv" == /* && -x "$service_uv" ]] || return 1
+    _runtime_publication_state "$launcher" >/dev/null || return 1
+    _runtime_publication_stage "$launcher" staged || return 1
+    printf '%s\n_uv_directory=%q\n' '#!/usr/bin/env bash' "${service_uv%/*}" \
+        > "$staged" || return 1
+    cat >> "$staged" << 'SERVICE' || return 1
+set -euo pipefail
+[[ -z "$_uv_directory" ]] || export PATH="$_uv_directory:$PATH"
+root="$(CDPATH= cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
+export AGENT_RT_ROOT="$root"
+AGENT_RT_RESOLVE_TRACE_MODE=read-only
+if ! . "$root/bin/resolve-runtime.sh"; then
+    printf '[agent-bridge] service runtime resolver failed.\n' >&2
+    exit 126
+fi
+[[ -n "$AGENT_RT_PY" ]] || {
+    printf '[agent-bridge] service runtime unavailable; use explicit installation management.\n' >&2
+    exit 126
+}
+[[ -f "$root/bin/native_owned.sh" && -f "$root/bin/daemon_instance_runtime.pyz" ]] || {
+    printf '[agent-bridge] service custody support unavailable; use explicit installation management.\n' >&2
+    exit 126
+}
+. "$root/bin/native_owned.sh"
+selection="$(mktemp -d -t agent-bridge-selector.XXXXXXXX)" || exit 1
+_selection_owner=$BASHPID
+_unlink_selection_files() {
+    [[ "$BASHPID" == "$_selection_owner" && -n "$selection" ]] || return 0
+    rm -f -- "$selection/lifetime" "$selection/readiness" \
+        "$selection/selector.log" "$selection/python" || return 1
+    rmdir -- "$selection" || return 1
+    selection=''
+}
+trap _unlink_selection_files EXIT
+_canonical_selection="$(CDPATH= cd -P -- "$selection" && pwd -P)" || exit 1
+selection="$_canonical_selection"
+exec {_selection_result}<>"$selection/python" {_selection_log}<>"$selection/selector.log"
+start_native_owned_process "$selection" "$selection/selector.log" 300 \
+    "$BASH" -c '. "$1"; resolve_uv_runtime_python "$2" > "$3"' \
+    service-selector "$root/bin/bootstrap-uv.sh" "$AGENT_RT_PY" \
+    "/proc/self/fd/$_selection_result" || exit 1
+_unlink_selection_files || exit 1
+trap - EXIT
+wait_native_owned_process 300 || exit 1
+cat <&"$_selection_log" >&2
+[[ "$__native_owned_code" == 0 ]] || exit "$__native_owned_code"
+python="$(cat <&"$_selection_result")"
+exec {_selection_result}>&- {_selection_log}>&-
+[[ "$python" == "$AGENT_RT_PY" ]] || exit 1
+export PYTHONUTF8=1
+unset PYTHONHOME PYTHONPATH
+app_root="${AGENT_RT_ROOT:-$root}"
+export AGENT_BRIDGE_INSTALL_DIR="$app_root"
+export AGENT_BRIDGE_CONFIG_DIR="$app_root"
+export AGENT_BRIDGE_CONNECT_LOG="$app_root/logs/connect.log"
+cd -- "$app_root"
+exec "$python" -I -B -c '
+import os
+import sys
+sys.path.insert(0, sys.argv[2])
+from agent_procutil.native_child import NativeChildCustody
+NativeChildCustody(int(sys.argv[1])).retire()
+os.close(8)
+os.execv(sys.argv[3], sys.argv[3:])
+' "$__native_owned_pid" "$root/bin/daemon_instance_runtime.pyz" \
+    "$python" -m agent_bridge start "$@"
+SERVICE
+    chmod +x "$staged" || return 1
+    _runtime_publication_commit_file "$launcher" "$staged"
+}
+
 _install_systemd_unit() {
     # Only install systemd unit if systemd is available and we have user units
     if ! command -v systemctl &>/dev/null; then
         _skip "systemd not available -- skipping unit installation"
         return
     fi
+    _write_service_binstub || return 1
 
     local unit_dir="$HOME/.config/systemd/user"
     mkdir -p "$unit_dir"
 
-    # Resolve the daemon through the stable `venv` link (a symlink to the active
-    # versions/<v> slot in the immutable-versioned layout), never a versions/<v>
-    # absolute a `gc` could remove.
-    local venv_bridge="$VENV_DIR/bin/agent-bridge"
+    # Keep the unit independent of an immutable slot and admit its interpreter
+    # through uv before executing any application Python.
+    local unit_root="${INSTALL_DIR//\\/\\\\}"
+    unit_root="${unit_root//\"/\\\"}"
+    unit_root="${unit_root//%/%%}"
+    local working_directory="${INSTALL_DIR//%/%%}"
 
     cat > "$unit_dir/$SYSTEMD_UNIT" << EOF
 [Unit]
@@ -1372,14 +1526,14 @@ Type=simple
 # non-host sessions, so nothing else leaks. This is the systemd analog of the
 # Windows Job Object breakaway.
 KillMode=process
-ExecStart=$venv_bridge start
+ExecStart=/bin/bash bin/start-agent-bridge
 ExecStopPost=/bin/sleep 2
 Restart=on-failure
 RestartSec=5
-WorkingDirectory=$INSTALL_DIR
-Environment=AGENT_BRIDGE_INSTALL_DIR=$INSTALL_DIR
-Environment=AGENT_BRIDGE_CONFIG_DIR=$INSTALL_DIR
-Environment=AGENT_BRIDGE_CONNECT_LOG=$INSTALL_DIR/logs/connect.log
+WorkingDirectory=$working_directory/.
+Environment="AGENT_BRIDGE_INSTALL_DIR=$unit_root"
+Environment="AGENT_BRIDGE_CONFIG_DIR=$unit_root"
+Environment="AGENT_BRIDGE_CONNECT_LOG=$unit_root/logs/connect.log"
 Environment=PYTHONUTF8=1
 
 [Install]
@@ -1429,23 +1583,23 @@ _ensure_uv() {
     return 1
 }
 
-# Mirror pip's configured index to uv on a governed box (public PyPI TLS-blocked):
-# uv does not read pip.conf, so derive index-url from pip config / the pip.conf
-# files and export it. No-op where pip has no index (e.g. pristine -- the index
-# then arrives via env / the clean-room fixture).
 _ensure_uv_index() {
     [[ -n "${UV_INDEX_URL:-}${UV_DEFAULT_INDEX:-}" ]] && return 0
-    local idx=""
-    if command -v pip &>/dev/null; then idx="$(pip config get global.index-url 2>/dev/null | tr -d '[:space:]' || true)"; fi
-    if [[ -z "$idx" ]] && command -v pip3 &>/dev/null; then idx="$(pip3 config get global.index-url 2>/dev/null | tr -d '[:space:]' || true)"; fi
-    if [[ -z "$idx" ]]; then
-        local f
-        for f in "${PIP_CONFIG_FILE:-}" "$HOME/.config/pip/pip.conf" "$HOME/.pip/pip.conf" /etc/pip.conf /etc/xdg/pip/pip.conf; do
-            [[ -n "$f" && -f "$f" ]] || continue
-            idx="$(sed -n 's/^[[:space:]]*index-url[[:space:]]*=[[:space:]]*//p' "$f" | head -n1 | tr -d '[:space:]')"
-            [[ -n "$idx" ]] && break
-        done
+    local support py idx site_prefix=""
+    support="$(_bridge_installer_support)" || return
+    [[ -f "$support/installer_pip_index.py" ]] || {
+        _fail 'The index reader is not prepared; use the owning source-preparation flow.'
+        return 1
+    }
+    if [[ -n "${VIRTUAL_ENV:-}" && -f "$VIRTUAL_ENV/pyvenv.cfg" ]]; then
+        site_prefix="$VIRTUAL_ENV"
+    elif [[ -n "${CONDA_PREFIX:-}" && -d "$CONDA_PREFIX/conda-meta" ]]; then
+        site_prefix="$CONDA_PREFIX"
     fi
+    [[ -n "${BRIDGE_INSTALLER_UV:-}" ]] || _initialize_bridge_bootstrap Inspect || return
+    py="$(_bootstrap_python)" || return
+    idx="$("$py" -I -B -X utf8 "$support/installer_pip_index.py" \
+        --uv "$BRIDGE_INSTALLER_UV" --site-prefix "$site_prefix" </dev/null)" || return
     if [[ -n "$idx" ]]; then export UV_DEFAULT_INDEX="$idx"; _step "uv index derived from pip config (governed-feed bridge)"; fi
 }
 
@@ -1454,20 +1608,25 @@ _ensure_uv_index() {
 # line + a machine-readable ::agent-provisioning:: signal so a caller can extend
 # its timeout), observing the canonical queued installer rather than owning it.
 deploy_binstub() {
+    [[ -f "$SCRIPT_DIR/bootstrap-uv.sh" && -f "$SCRIPT_DIR/native_owned.sh" &&
+        -f "$SCRIPT_DIR/daemon_instance_runtime.pyz" ]] || {
+        _fail "Service runtime admission support is unavailable; update the owning installation"
+        return 1
+    }
     mkdir -p "$INSTALL_DIR/bin" || return 1
     if $PUBLISH_GLOBAL_BINSTUBS; then
         mkdir -p "$LOCAL_BIN" || return 1
     fi
     # Co-deploy the canonical marker-only resolver so the binstub resolves the
     # interpreter the ONE uniform way (uniform-runtime-resolution, #765).
-    for r in resolve-runtime.sh resolve-runtime.ps1; do
+    for r in resolve-runtime.sh resolve-runtime.ps1 bootstrap-uv.sh native_owned.sh daemon_instance_runtime.pyz; do
         if [[ -f "$SCRIPT_DIR/$r" ]]; then
             _runtime_publication_copy "$SCRIPT_DIR/$r" "$INSTALL_DIR/bin/$r" || return 1
         fi
     done
     # Native service callers use the Python resolver without a payload or PATH.
     mkdir -p "$INSTALL_DIR/scripts" || return 1
-    for r in versioned_runtime.py versioned_runtime_leases.py versioned_runtime_construction.py versioned_runtime_source.py versioned_runtime_publication.py; do
+    for r in versioned_runtime.py versioned_runtime_leases.py versioned_runtime_construction.py versioned_runtime_source.py versioned_runtime_identity.py versioned_runtime_publication.py; do
         _runtime_publication_copy "$SCRIPT_DIR/$r" "$INSTALL_DIR/scripts/$r" || return 1
     done
     if ! $PUBLISH_GLOBAL_BINSTUBS; then
@@ -1502,9 +1661,10 @@ if [[ -z "$_payload" || ! -f "$_payload/scripts/runtime-gate.sh" ]] ||
                 exit 126
             fi
             if [[ -n "$AGENT_RT_PY" ]]; then
-                export AGENT_BRIDGE_INSTALL_DIR="$_root"
-                export AGENT_BRIDGE_CONFIG_DIR="$_root"
-                export AGENT_BRIDGE_CONNECT_LOG="$_root/logs/connect.log"
+                _app_root="${AGENT_RT_ROOT:-$_root}"
+                export AGENT_BRIDGE_INSTALL_DIR="$_app_root"
+                export AGENT_BRIDGE_CONFIG_DIR="$_app_root"
+                export AGENT_BRIDGE_CONNECT_LOG="$_app_root/logs/connect.log"
                 unset AGENT_BRIDGE_INSTALLATION_ID
                 exec "$AGENT_RT_PY" -m agent_bridge "$@"
             fi
@@ -1622,14 +1782,15 @@ _enter_install_lock() {
     # .install.lock through Python, so this run still excludes flock-based and
     # PowerShell (FileShare.None) installers. The lock belongs to fd 8's open
     # file description and outlives the short-lived Python process.
-    local __py="" __c
-    for __c in python3 python; do
-        command -v "$__c" >/dev/null 2>&1 && { __py="$(command -v "$__c")"; break; }
-    done
-    if [[ -n "$__py" && "${COPILOT_EXT_NO_PYFLOCK:-}" != "1" ]]; then
+    local __py=""
+    if [[ "${COPILOT_EXT_NO_PYFLOCK:-}" != "1" ]]; then
+        if ! __py="$(_bootstrap_python)" || [[ -z "$__py" || ! -f "$__py" || ! -x "$__py" ]]; then
+            _fail "Prepared bootstrap Python is unavailable or invalid; run explicit installer preparation before retrying no-flock locking"
+            return 1
+        fi
         { exec 8>"$INSTALL_DIR/.install.lock"; } 2>/dev/null || return 1
         local __prc=0
-        "$__py" -c '
+        "$__py" -I -B -c '
 import sys, time
 try:
     import fcntl
@@ -1750,121 +1911,22 @@ _install_slot_build() {
             rm -rf "$VENV_DIR"
         fi
         _step "Creating venv via uv..."
-        if ! _uv_venv_resilient "$VENV_DIR" --python 3.10 --allow-existing; then
-            if ! _uv_venv_resilient "$VENV_DIR" --allow-existing; then
-                _fail "Failed to create venv at $VENV_DIR"
-                exit 1
-            fi
+        if ! _create_application_venv; then
+            _fail "Failed to create venv at $VENV_DIR"
+            exit 1
         fi
         _ok "Venv created"
     else
         _skip "Venv already exists"
     fi
 
-    # Install package via uv (ssh-manager library first, then agent-bridge)
+    # Install package via uv
     _step "Installing agent-bridge package..."
-    local ssh_manager_dir
-    if ssh_manager_dir="$(_resolve_ssh_manager)"; then
-        if ! _uv_pip_install_resilient "$ssh_manager_dir" --python "$VENV_DIR/bin/python" \
-                --reinstall-package agent-ssh-manager --refresh-package agent-ssh-manager \
-                "$ssh_manager_dir" --quiet; then
-            _fail "ssh-manager install failed"
-            exit 1
-        fi
-    elif _ssh_manager_installed; then
-        _step "ssh-manager already installed in venv (marketplace layout)"
-    else
-        _fail "Cannot locate ssh-manager library. Reinstall the agent-bridge plugin from the marketplace (copilot plugin install agent-bridge@copilot-extensions), then rerun this installer."
-        exit 1
-    fi
-    # credential-relay (the relay framework agent-bridge runs in its daemon).
-    local cred_relay_dir
-    if cred_relay_dir="$(_resolve_credential_relay)"; then
-        if ! _uv_pip_install_resilient "$cred_relay_dir" --python "$VENV_DIR/bin/python" \
-                --reinstall-package agent-credential-relay --refresh-package agent-credential-relay \
-                "$cred_relay_dir" --quiet; then
-            _fail "credential-relay install failed"
-            exit 1
-        fi
-    elif _credential_relay_installed; then
-        _step "credential-relay already installed in venv (marketplace layout)"
-    else
-        _fail "Cannot locate credential-relay library. Reinstall the agent-bridge plugin from the marketplace (copilot plugin install agent-bridge@copilot-extensions), then rerun this installer."
-        exit 1
-    fi
-    # zdd (zero-downtime cutover primitives: routing table + orchestrator).
-    local zdd_dir
-    if zdd_dir="$(_resolve_zdd)"; then
-        if ! _uv_pip_install_resilient "$zdd_dir" --python "$VENV_DIR/bin/python" \
-                --reinstall-package agent-zdd --refresh-package agent-zdd \
-                "$zdd_dir" --quiet; then
-            _fail "zdd install failed"
-            exit 1
-        fi
-    elif _zdd_installed; then
-        _step "zdd already installed in venv (marketplace layout)"
-    else
-        _fail "Cannot locate zdd library. Reinstall the agent-bridge plugin from the marketplace (copilot plugin install agent-bridge@copilot-extensions), then rerun this installer."
-        exit 1
-    fi
-    # single-instance-lease (one active daemon per host: lease + self-retire + reaper).
-    local sil_dir
-    if sil_dir="$(_resolve_single_instance_lease)"; then
-        if ! _uv_pip_install_resilient "$sil_dir" --python "$VENV_DIR/bin/python" --reinstall-package agent-single-instance-lease --refresh-package agent-single-instance-lease "$sil_dir" --quiet; then
-            _fail "single-instance-lease install failed"
-            exit 1
-        fi
-    elif _single_instance_lease_installed; then
-        _step "single-instance-lease already installed in venv (marketplace layout)"
-    else
-        _fail "Cannot locate single-instance-lease library. Reinstall the agent-bridge plugin from the marketplace (copilot plugin install agent-bridge@copilot-extensions), then rerun this installer."
-        exit 1
-    fi
-    # config-migrate (config schema versioning + migration).
-    local cfg_migrate_dir
-    if cfg_migrate_dir="$(_resolve_config_migrate)"; then
-        if ! _uv_pip_install_resilient "$cfg_migrate_dir" --python "$VENV_DIR/bin/python" \
-                --reinstall-package agent-config-migrate --refresh-package agent-config-migrate \
-                "$cfg_migrate_dir" --quiet; then
-            _fail "config-migrate install failed"
-            exit 1
-        fi
-    elif _config_migrate_installed; then
-        _step "config-migrate already installed in venv (marketplace layout)"
-    else
-        _fail "Cannot locate config-migrate library. Reinstall the agent-bridge plugin from the marketplace (copilot plugin install agent-bridge@copilot-extensions), then rerun this installer."
-        exit 1
-    fi
-    # --refresh-package agent-procutil / agent-plugin-resolve /
-    # agent-dropin-registry / agent-plugin-activation / agent-remote-login-shell:
-    # none of these has a
-    # dedicated install call of its own (all resolved transitively while
-    # installing agent-bridge below), so they never get an explicit
-    # cache-bust anywhere else. uv's local-path build cache is keyed by
-    # source path, not source content -- a stale wheel from a prior build can
-    # silently be served instead of a fresh one. This is the confirmed root
-    # cause behind ThomasMichon/copilot-extensions#2863 (agent-dispatch's
-    # identical exposure) and directly implicated in a live LAUNCH_ACP
-    # "session host exited early" incident on the same host during the same
-    # outage window -- session_host/launcher.py imports agent_procutil at
-    # module level, so a stale build there crashes every headless-spawn
-    # session host launch.
-    if ! _uv_pip_install_resilient "" --python "$VENV_DIR/bin/python" \
-            --reinstall-package agent-bridge --refresh-package agent-bridge \
-            --reinstall-package agent-procutil --refresh-package agent-procutil \
-            --reinstall-package agent-copilot-driver-core --refresh-package agent-copilot-driver-core \
-            --reinstall-package agent-configuration-layers --refresh-package agent-configuration-layers \
-            --reinstall-package agent-repository-policy --refresh-package agent-repository-policy \
-            --reinstall-package agent-venue-copilot --refresh-package agent-venue-copilot \
-            --reinstall-package agent-plugin-resolve --refresh-package agent-plugin-resolve \
-            --reinstall-package agent-dropin-registry --refresh-package agent-dropin-registry \
-            --reinstall-package agent-plugin-activation --refresh-package agent-plugin-activation \
-            --reinstall-package agent-remote-login-shell --refresh-package agent-remote-login-shell \
-            --reinstall-package agent-machine-transport --refresh-package agent-machine-transport \
-            --reinstall-package agent-worktree-identity --refresh-package agent-worktree-identity \
-            --reinstall-package agent-process-telemetry --refresh-package agent-process-telemetry \
-            --reinstall-package agent-update-driver --refresh-package agent-update-driver \
-            "$PLUGIN_DIR" --quiet; then
+    _assert_vendored_libs || exit 1
+    # One transaction installs agent-bridge and every vendored lib (resolved
+    # through [tool.uv.sources]); each lib's [tool.uv] cache-keys makes uv
+    # rebuild it whenever its source changes, even without a version bump.
+    if ! _uv_pip_install_resilient "" --python "$VENV_DIR/bin/python" "$PLUGIN_DIR" --quiet; then
         _fail "Package install failed"
         exit 1
     fi
@@ -1879,11 +1941,8 @@ _install_slot_build() {
 do_install() {
     _step "agent-bridge install"
 
-    # Prerequisite: uv (self-acquired if absent) + governed-feed index
+    # Prerequisite: uv (self-acquired if absent).
     _ensure_uv || exit 1
-    _ensure_uv_index
-
-    _migration_check
 
     # Guard against a stale checkout downgrading an existing healthy install
     # (#1790). No-op on first install (no installed version to compare).
@@ -1904,6 +1963,8 @@ do_install() {
         return 0
     fi
     _versioned_slot_clean || exit 1
+    [[ "${SLOT_ADMISSION:-}" == reuse ]] || _ensure_uv_index || return
+    _migration_check
 
     mkdir -p "$INSTALL_DIR"
     if $PUBLISH_GLOBAL_BINSTUBS; then
@@ -2029,35 +2090,6 @@ do_uninstall() {
     else
         _ok "agent-bridge uninstalled"
     fi
-}
-
-_uninstall_external_python() {
-    local root="${1:?runtime root required}" candidate selected probe
-    probe='import sys
-from pathlib import Path
-assert sys.version_info >= (3, 10)
-root = Path(sys.argv[1]).absolute()
-assert ".." not in root.parts
-roots = (root, root.resolve())
-paths = (sys.argv[2], sys.executable, sys.prefix, sys.base_prefix,
-         getattr(sys, "_base_executable", sys.executable))
-for value in paths:
-    path = Path(value).absolute()
-    for actual in (path, path.resolve(strict=True)):
-        assert all(not actual.is_relative_to(boundary) for boundary in roots)
-sys.stdout.write(str(Path(sys.executable).resolve(strict=True)))'
-    while IFS= read -r candidate; do
-        case "$candidate" in "$root"/*|*WindowsApps*) continue ;; esac
-        case "${OSTYPE:-}" in
-            msys*|cygwin*) [[ "$candidate" == *.exe || ! -f "$candidate.exe" ]] || candidate="$candidate.exe" ;;
-        esac
-        selected="$("$candidate" -I -B -c "$probe" "$root" "$candidate" 2>/dev/null)" || continue
-        [[ -n "$selected" && -x "$selected" ]] || continue
-        printf '%s' "$selected"
-        return 0
-    done < <(type -aP python3 python 2>/dev/null)
-    _fail "Uninstall requires an existing external Python outside runtime and prefix closure" >&2
-    return 1
 }
 
 _bridge_uninstall_tool() {
@@ -2494,9 +2526,7 @@ _update_core() {
         fi
         if ! _venv_healthy "$VENV_DIR"; then
             _step "Building runtime slot versions/$SRC_VERSION..."
-            if ! _uv_venv_resilient "$VENV_DIR" --python 3.10 --allow-existing; then
-                _uv_venv_resilient "$VENV_DIR" --allow-existing || { _fail "Venv build failed (versions/$SRC_VERSION)"; return 1; }
-            fi
+            _create_application_venv || { _fail "Venv build failed (versions/$SRC_VERSION)"; return 1; }
             _ok "Built runtime slot versions/$SRC_VERSION"
         fi
     elif ! _venv_healthy "$VENV_DIR"; then
@@ -2506,107 +2536,16 @@ _update_core() {
             _fail "agent-bridge not installed. Run: install.sh install"
             return 1
         fi
-        if ! _uv_venv_resilient "$VENV_DIR" --python 3.10 --allow-existing; then
-            _uv_venv_resilient "$VENV_DIR" --allow-existing || { _fail "Venv repair failed"; return 1; }
-        fi
+        _create_application_venv || { _fail "Venv repair failed"; return 1; }
         _ok "Venv repaired"
     fi
 
     _step "Updating agent-bridge package..."
-    local ssh_manager_dir
-    if ssh_manager_dir="$(_resolve_ssh_manager)"; then
-        if ! _uv_pip_install_resilient "$ssh_manager_dir" --python "$VENV_DIR/bin/python" --reinstall-package agent-ssh-manager --refresh-package agent-ssh-manager \
-                "$ssh_manager_dir" --quiet; then
-            _fail "ssh-manager update failed"
-            return 1
-        fi
-    elif _ssh_manager_installed; then
-        _step "ssh-manager already installed in venv (marketplace layout)"
-    else
-        _fail "Cannot locate ssh-manager library. Reinstall the agent-bridge plugin from the marketplace (copilot plugin install agent-bridge@copilot-extensions), then rerun this installer."
-        return 1
-    fi
-    # credential-relay: force-reinstall so a local code change propagates even
-    # without a version bump (uv otherwise skips a same-version path dep).
-    local cred_relay_dir
-    if cred_relay_dir="$(_resolve_credential_relay)"; then
-        if ! _uv_pip_install_resilient "$cred_relay_dir" --python "$VENV_DIR/bin/python" --reinstall-package agent-credential-relay --refresh-package agent-credential-relay \
-                "$cred_relay_dir" --quiet; then
-            _fail "credential-relay update failed"
-            return 1
-        fi
-    elif _credential_relay_installed; then
-        _step "credential-relay already installed in venv (marketplace layout)"
-    else
-        _fail "Cannot locate credential-relay library. Reinstall the agent-bridge plugin from the marketplace (copilot plugin install agent-bridge@copilot-extensions), then rerun this installer."
-        return 1
-    fi
-    # zdd: force-reinstall so a local code change propagates even without a
-    # version bump (uv otherwise skips a same-version path dep).
-    local zdd_dir
-    if zdd_dir="$(_resolve_zdd)"; then
-        if ! _uv_pip_install_resilient "$zdd_dir" --python "$VENV_DIR/bin/python" --reinstall-package agent-zdd --refresh-package agent-zdd \
-                "$zdd_dir" --quiet; then
-            _fail "zdd update failed"
-            return 1
-        fi
-    elif _zdd_installed; then
-        _step "zdd already installed in venv (marketplace layout)"
-    else
-        _fail "Cannot locate zdd library. Reinstall the agent-bridge plugin from the marketplace (copilot plugin install agent-bridge@copilot-extensions), then rerun this installer."
-        return 1
-    fi
-    # single-instance-lease: force-reinstall so a local code change propagates.
-    local sil_dir
-    if sil_dir="$(_resolve_single_instance_lease)"; then
-        if ! _uv_pip_install_resilient "$sil_dir" --python "$VENV_DIR/bin/python" --reinstall-package agent-single-instance-lease --refresh-package agent-single-instance-lease \
-                "$sil_dir" --quiet; then
-            _fail "single-instance-lease update failed"
-            return 1
-        fi
-    elif _single_instance_lease_installed; then
-        _step "single-instance-lease already installed in venv (marketplace layout)"
-    else
-        _fail "Cannot locate single-instance-lease library. Reinstall the agent-bridge plugin from the marketplace (copilot plugin install agent-bridge@copilot-extensions), then rerun this installer."
-        return 1
-    fi
-    # config-migrate: force-reinstall so a local code change propagates.
-    local cfg_migrate_dir
-    if cfg_migrate_dir="$(_resolve_config_migrate)"; then
-        if ! _uv_pip_install_resilient "$cfg_migrate_dir" --python "$VENV_DIR/bin/python" --reinstall-package agent-config-migrate --refresh-package agent-config-migrate \
-                "$cfg_migrate_dir" --quiet; then
-            _fail "config-migrate update failed"
-            return 1
-        fi
-    elif _config_migrate_installed; then
-        _step "config-migrate already installed in venv (marketplace layout)"
-    else
-        _fail "Cannot locate config-migrate library. Reinstall the agent-bridge plugin from the marketplace (copilot plugin install agent-bridge@copilot-extensions), then rerun this installer."
-        return 1
-    fi
-    # --refresh-package agent-procutil / agent-plugin-resolve /
-    # agent-dropin-registry / agent-plugin-activation / agent-remote-login-shell:
-    # see the matching
-    # comment in the initial-install path above -- none has a dedicated
-    # install call, all are only ever resolved transitively here, and
-    # agent-procutil was directly implicated in a live LAUNCH_ACP "session
-    # host exited early" incident (#2863's sibling defect class) caused by
-    # exactly this gap.
-    if ! _uv_pip_install_resilient "" --python "$VENV_DIR/bin/python" --reinstall-package agent-bridge --refresh-package agent-bridge \
-            --reinstall-package agent-procutil --refresh-package agent-procutil \
-            --reinstall-package agent-copilot-driver-core --refresh-package agent-copilot-driver-core \
-            --reinstall-package agent-configuration-layers --refresh-package agent-configuration-layers \
-            --reinstall-package agent-repository-policy --refresh-package agent-repository-policy \
-            --reinstall-package agent-venue-copilot --refresh-package agent-venue-copilot \
-            --reinstall-package agent-plugin-resolve --refresh-package agent-plugin-resolve \
-            --reinstall-package agent-dropin-registry --refresh-package agent-dropin-registry \
-            --reinstall-package agent-plugin-activation --refresh-package agent-plugin-activation \
-            --reinstall-package agent-remote-login-shell --refresh-package agent-remote-login-shell \
-            --reinstall-package agent-machine-transport --refresh-package agent-machine-transport \
-            --reinstall-package agent-worktree-identity --refresh-package agent-worktree-identity \
-            --reinstall-package agent-process-telemetry --refresh-package agent-process-telemetry \
-            --reinstall-package agent-update-driver --refresh-package agent-update-driver \
-            "$PLUGIN_DIR" --quiet; then
+    _assert_vendored_libs || return 1
+    # One transaction installs agent-bridge and every vendored lib (resolved
+    # through [tool.uv.sources]); each lib's [tool.uv] cache-keys makes uv
+    # rebuild it whenever its source changes, even without a version bump.
+    if ! _uv_pip_install_resilient "" --python "$VENV_DIR/bin/python" "$PLUGIN_DIR" --quiet; then
         _fail "Package update failed"
         return 1
     fi
@@ -2660,16 +2599,69 @@ _reconcile_serving_runtime() {
     fi
 }
 
-_required_graceful_cutover() {
-    local output
-    if output="$(_bridge_cli deploy --require-live-predecessor --json \
-            --health-timeout 180 --drain-timeout "${AGENT_BRIDGE_DRAIN_TIMEOUT:-300}")"; then
-        if printf '%s' "$output" | "$VENV_DIR/bin/python" -c 'import json, sys; result = json.load(sys.stdin); sys.exit(0 if isinstance(result, dict) and result.get("ok") is True and result.get("skipped") is not True else 1)'; then
-            _ok "Required graceful cutover confirmed"
+_confirm_serving_activation() {
+    local wait_seconds="${1:-0}"
+    if (( wait_seconds > 0 )) && [[ -n "${AGENT_BRIDGE_READINESS_WAIT_TIMEOUT:-}" ]]; then
+        wait_seconds="$AGENT_BRIDGE_READINESS_WAIT_TIMEOUT"
+    fi
+    local poll="${AGENT_BRIDGE_READINESS_POLL_SECONDS:-1}"
+    local deadline=$(( SECONDS + wait_seconds ))
+    local output="" rc=0 decision=1
+    while true; do
+        rc=0
+        output="$(_bridge_cli deploy --reconcile-serving --probe-serving --json \
+            --health-timeout 180 --drain-timeout "${AGENT_BRIDGE_DRAIN_TIMEOUT:-300}")" || rc=$?
+        decision=0
+        printf '%s' "$output" | "$VENV_DIR/bin/python" -c '
+import json, sys
+rc = int(sys.argv[1])
+try:
+    result = json.load(sys.stdin)
+except Exception:
+    sys.exit(1)
+if not isinstance(result, dict) or type(result.get("ok")) is not bool:
+    sys.exit(1)
+if rc == 0 and result["ok"] is True and result.get("skipped") is not True:
+    sys.exit(0)
+if rc == 1 and result["ok"] is False:
+    err = str(result.get("error") or "")
+    if not err.startswith(("serving protocol version", "serving daemon is newer", "existing Bridge credential")):
+        sys.exit(2)
+sys.exit(1)
+' "$rc" || decision=$?
+        if (( decision == 0 )); then
+            _ok "Serving activation confirmed"
             return 0
         fi
+        if (( decision != 2 || wait_seconds <= 0 || SECONDS >= deadline )); then
+            break
+        fi
+        sleep "$poll"
+    done
+    _fail "Update activation was not confirmed: $output"
+    _fail "Runtime selection may already have changed; no fallback restart or garbage collection attempted."
+    return 1
+}
+
+_required_graceful_cutover() {
+    local output
+    local mode=(deploy --require-live-predecessor)
+    [[ "${1:-}" != ordinary ]] || mode=(deploy)
+    if output="$(_bridge_cli "${mode[@]}" --json \
+            --health-timeout 180 --drain-timeout "${AGENT_BRIDGE_DRAIN_TIMEOUT:-300}")" &&
+        printf '%s' "$output" | "$VENV_DIR/bin/python" -c 'import json, sys; result = json.load(sys.stdin); sys.exit(0 if isinstance(result, dict) and result.get("ok") is True and result.get("skipped") is not True else 1)'; then
+        if [[ "${1:-}" == ordinary ]]; then
+            _confirm_serving_activation
+            return $?
+        fi
+        _ok "Required graceful cutover confirmed"
+        return 0
     fi
-    _fail "Required graceful cutover was not confirmed: $output"
+    if [[ "${1:-}" == ordinary ]]; then
+        _fail "Update activation was not confirmed: $output"
+    else
+        _fail "Required graceful cutover was not confirmed: $output"
+    fi
     _fail "Runtime selection may already have changed; no fallback restart or garbage collection attempted."
     return 1
 }
@@ -2703,9 +2695,8 @@ _lifecycle_finish() {
 do_update() {
     _step "agent-bridge update"
 
-    # Prerequisite: uv (self-acquired if absent) + governed-feed index
+    # Prerequisite: uv (self-acquired if absent).
     _ensure_uv || exit 1
-    _ensure_uv_index
 
     # Refuse a downgrade from a stale checkout before touching the live daemon
     # (#1790). Runs first so a rejected update never drains/stops the service.
@@ -2728,6 +2719,7 @@ do_update() {
         _write_deploy_manifest
         return 0
     fi
+    [[ "${SLOT_ADMISSION:-}" == reuse ]] || _ensure_uv_index || return
 
     local active_forward=false
     if _active_is_forward; then
@@ -2787,10 +2779,9 @@ do_update() {
     #     Restart=on-failure never resurrects it; the detached survivor serves and
     #     the refreshed unit starts the new slot at next boot (the POSIX twin of
     #     Windows conhost detaching the daemon from its Scheduled Task).
-    #   - Fallback (drain-then-swap): when a cutover cannot run or fails, drain
-    #     in-flight work for a grace window, then stop/reinstall/start -- no active
-    #     turn is hard-killed up to the drain timeout, though a brief API-unavailable
-    #     window remains. (AGENT_BRIDGE_ZERO_DOWNTIME is still ACCEPTED as a
+    #   - Classic (drain-then-swap): retained only when no cutover was selected.
+    #     A failed cutover never falls back to stopping the predecessor.
+    #     (AGENT_BRIDGE_ZERO_DOWNTIME is still ACCEPTED as a
     #     deprecated no-op so existing callers don't break.)
     #
     # Versioned layout: the new version builds into its OWN slot, so cutover no
@@ -2893,17 +2884,15 @@ do_update() {
         _step "Zero-downtime cutover (agent-bridge deploy)..."
         if [[ "${REQUIRE_GRACEFUL_CUTOVER:-0}" -eq 1 ]]; then
             _required_graceful_cutover || return 1
-        elif _bridge_cli deploy \
-                --drain-timeout "${AGENT_BRIDGE_DRAIN_TIMEOUT:-300}"; then
-            _ok "Cutover complete -- new daemon active, old retired"
         else
-            _warn "Cutover failed -- falling back to drain/stop/start"
-            if _update_lifecycle_drain_stop "$predecessor_signature" 30; then
-                _update_lifecycle_start "$predecessor_signature" "Starting service..." || true
-            fi
+            _required_graceful_cutover ordinary || return 1
         fi
     else
-        _update_lifecycle_start "$predecessor_signature" "Starting service..." || true
+        if _update_lifecycle_start "$predecessor_signature" "Starting service..."; then
+            _confirm_serving_activation 180 || return 1
+        elif [[ "${_UPDATE_START_SKIPPED:-0}" -ne 1 ]]; then
+            return 1
+        fi
     fi
 
     # Versioned layout: prune old version slots now that the new one is healthy
@@ -2917,6 +2906,18 @@ do_update() {
 
 # -- Dispatch ----------------------------------------------------------------
 
+case "$ACTION" in
+    install|update|provision)
+        _ensure_uv || exit $?
+        _initialize_bridge_bootstrap Prepare || exit $?
+        ;;
+    stamp|status|start|stop)
+        if [[ -n "${COPILOT_EXTENSIONS_RUNTIME_SOURCE_PIN+x}" ||
+            -e "$PLUGIN_DIR/runtime-source.json" || -L "$PLUGIN_DIR/runtime-source.json" ]]; then
+            _initialize_bridge_bootstrap Inspect || exit $?
+        fi
+        ;;
+esac
 _LIFECYCLE_ACTION=""
 case "$ACTION" in
     install|provision) _LIFECYCLE_ACTION=install ;;

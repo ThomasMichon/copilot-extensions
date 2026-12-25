@@ -6,26 +6,32 @@ import argparse
 import json
 import os
 import sys
+from collections.abc import Callable, Sequence
+from typing import TYPE_CHECKING, Any, cast
 
 from update_telemetry import redact
 
-from . import __version__, engine_client
+from . import __version__, engine_client as engine_client
+
+if TYPE_CHECKING:
+    from .production_picker.picker_tui.configuration_form import ConfigurationResultScreen
+    from .production_picker.picker_tui.pivots import RegisteredPivot
 
 PIVOT_NAME = "manager-installation-updates"
 ENGINE_INVENTORY_TIMEOUT = 8
 
 
-def _stored_target(arguments):
+def _stored_target(arguments: Sequence[str]) -> str | None:
     parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False, exit_on_error=False)
     parser.add_argument("--target")
     try:
         parsed, _unknown = parser.parse_known_args(arguments)
     except argparse.ArgumentError as error:
         raise ValueError(f"Invalid durable update target: {error}") from error
-    return parsed.target
+    return cast(str | None, parsed.target)
 
 
-def _restore_engine_context(pointer):
+def _restore_engine_context(pointer: str) -> None:
     from . import agent_plugin_runtime
 
     environment = {**os.environ, "COPILOT_EXTENSIONS_CONTEXT": pointer}
@@ -35,7 +41,7 @@ def _restore_engine_context(pointer):
     os.environ["COPILOT_EXTENSIONS_CONTEXT"] = pointer
 
 
-def _engine_rows(payload):
+def _engine_rows(payload: object) -> list[dict[str, Any]]:
     from .maintenance_policy import CONTROL_ID
     from .bootstrap_policy import CONTROL_ID as BOOTSTRAP_CONTROL_ID
 
@@ -55,22 +61,26 @@ def _engine_rows(payload):
         ):
             raise ValueError("Selected engine returned invalid or duplicate component facts; refresh after repairing its inventory")
         seen.add(row["id"])
-    return rows
+    return cast(list[dict[str, Any]], rows)
 
 
-def run_targeted_update(rest: list[str]) -> int:
+def run_targeted_update(
+    rest: list[str], *, trigger: str = "manual", automatic_trigger: str | None = None,
+) -> int:
     from .update_driver_cli import parse_options
     from .update_events import UpdateRun
 
-    _options, forwarded = parse_options(rest)
+    _options, forwarded = parse_options(rest, allow_receiver_options=True)
     parser = argparse.ArgumentParser(allow_abbrev=False)
     parser.add_argument("--auto", action="store_true")
     parser.add_argument("--target", required=True)
     parser.add_argument("--project")
     parser.add_argument("--no-manager", action="store_true")
     parser.add_argument("--no-project-controller", action="store_true")
+    parser.add_argument("--no-anchor-sync", action="store_true")
+    parser.add_argument("--no-prune-pivots", action="store_true")
     args = parser.parse_args(forwarded)
-    run = UpdateRun()
+    run = UpdateRun(trigger=trigger, automatic_trigger=automatic_trigger)
     try:
         if args.target == "worktree-manager":
             from .self_install import self_update
@@ -78,8 +88,9 @@ def run_targeted_update(rest: list[str]) -> int:
             with run.self_update_phase():
                 result = self_update(dry_run=False)
                 cutover = result.cutover if isinstance(result.cutover, dict) else {}
+                cutover_result = cutover.get("result")
                 failed = cutover.get("action") == "error" or (
-                    isinstance(cutover.get("result"), dict) and cutover["result"].get("ok") is False
+                    isinstance(cutover_result, dict) and cutover_result.get("ok") is False
                 )
                 run.say(f"Manager: {result.action}; {result.reason or result.version}")
                 if failed:
@@ -91,10 +102,14 @@ def run_targeted_update(rest: list[str]) -> int:
         if not preflight_runtime_source(run):
             return run.finish(1)
         # Strictly parsed by the selected engine; an older provider rejects it.
-        rc = engine_client.run_engine_passthrough(
-            args.project, ["update", "--no-manager", "--target", args.target,
-                           *(["--auto"] if args.auto else [])],
-        )
+        engine_args = ["update", "--no-manager", "--target", args.target]
+        if args.auto:
+            engine_args.append("--auto")
+        if args.no_anchor_sync:
+            engine_args.append("--no-anchor-sync")
+        if args.no_prune_pivots:
+            engine_args.append("--no-prune-pivots")
+        rc = engine_client.run_engine_passthrough(args.project, engine_args)
         return run.finish(rc)
     except (engine_client.EngineError, OSError, ValueError) as error:
         run.say(str(error), state="failed")
@@ -104,33 +119,70 @@ def run_targeted_update(rest: list[str]) -> int:
         raise
 
 
-def _operations(*, engine_source=None):
+def _operations(*, engine_source: str | None = None) -> dict[str, dict[str, Any]]:
     import update_driver
+    from .agent_plugin_runtime import resolve_installed_plugin_invocation
     from .update_driver_cli import _source_key
 
-    operations = {}
+    operations: dict[str, dict[str, Any]] = {}
+    resolutions: dict[tuple[tuple[str, str], ...], tuple[str | None, str | None]] = {}
     source = _source_key()
-    for request in update_driver.status():
+    requests = update_driver.status()
+    if not isinstance(requests, tuple):
+        raise ValueError("Durable update history returned an invalid request list")
+    for request in requests:
         argv = request.spec.argv
         target = _stored_target(argv)
-        if target is None or (request.spec.backend == "manager" and target != "worktree-manager"):
+        if target is None:
             continue
         expected_source = source if request.spec.backend == "manager" else (
             engine_source if request.spec.backend == "engine" else None
         )
         if expected_source is None or request.spec.source != expected_source:
             continue
-        state, error = request.state, request.error
+        if request.spec.backend == "manager" and target != "worktree-manager":
+            try:
+                if not engine_source:
+                    raise ValueError("selected engine did not report its installation identity")
+                context = dict(request.spec.context)
+                key = tuple(sorted(context.items()))
+                if key not in resolutions:
+                    try:
+                        if (
+                            context.get(engine_client.ENGINE_CMD_ENV, "").strip()
+                            or context.get(engine_client.ENGINE_ARGV_ENV)
+                        ):
+                            raise ValueError("saved engine command override has no retained installation identity")
+                        invocation = resolve_installed_plugin_invocation(
+                            "agent-worktrees", environment=context,
+                        )
+                        if invocation is None:
+                            raise ValueError("saved engine installation context is unavailable or invalid")
+                        resolutions[key] = (str(invocation[1].resolve()), None)
+                    except (OSError, ValueError, RuntimeError) as error:
+                        resolutions[key] = (None, str(error))
+                execution_source, resolution_error = resolutions[key]
+                if resolution_error is not None:
+                    raise ValueError(resolution_error)
+                if execution_source != engine_source:
+                    continue
+            except (OSError, ValueError, RuntimeError) as error:
+                operations[target] = {
+                    "state": "unknown", "request_id": request.id,
+                    "error": f"Durable update attribution unavailable: {error}; refresh after repairing its saved context",
+                }
+                continue
+        state, operation_error = request.state, request.error
         if state == "completed":
             state = "succeeded" if request.exit_code == 0 else "failed"
         elif state == "pending":
             if getattr(request, "unresolved", False):
                 state = "blocked"
-                error = error or "pending execution evidence requires recovery"
+                operation_error = operation_error or "pending execution evidence requires recovery"
             else:
                 state = "queued"
         operations[target] = {
-            "state": state, "request_id": request.id, "error": error,
+            "state": state, "request_id": request.id, "error": operation_error,
             "exit_code": request.exit_code, "log": str(request.log_path),
         }
         if request.log_path.is_file():
@@ -141,13 +193,13 @@ def _operations(*, engine_source=None):
     return operations
 
 
-def inventory():
+def inventory() -> dict[str, Any]:
     from .catalog import load_catalog
     from .discovery import DiscoverySource, discover
     from .self_install import current_version, default_root, manager_ref, manager_repo
 
     root = default_root()
-    rows = [{
+    rows: list[dict[str, Any]] = [{
         "id": "worktree-manager", "title": "Worktree Manager", "kind": "application",
         "enabled": "not applicable", "installed": current_version(root) is not None,
         "payload": __version__, "selected": current_version(root) or "missing",
@@ -156,7 +208,7 @@ def inventory():
         "limitation": "",
     }]
     findings = []
-    authored = {}
+    authored: dict[str, Any] = {}
     try:
         authored = {item.name: item for item in load_catalog().plugins}
     except (OSError, ValueError, KeyError, TypeError) as error:
@@ -215,8 +267,8 @@ def inventory():
         findings.append(history_error)
     for row in rows:
         if row["id"] in authored:
-            item = authored[row["id"]]
-            row["kind"] = f"{getattr(item, 'kind', 'component')} / {row['kind']}"
+            catalog_item = authored[row["id"]]
+            row["kind"] = f"{getattr(catalog_item, 'kind', 'component')} / {row['kind']}"
         if row["id"] != "worktree-manager":
             from .runtime_source_config import configured_source, require_marketplace
 
@@ -254,7 +306,7 @@ def inventory():
     }}
 
 
-def request_result_screen(label):
+def request_result_screen(label: str) -> ConfigurationResultScreen:
     from .production_picker.picker_tui.configuration_form import ConfigurationResultScreen
 
     class InstallationRequestScreen(ConfigurationResultScreen):
@@ -262,10 +314,10 @@ def request_result_screen(label):
         success_message = "Request accepted. Installation is not yet complete; return and refresh for owner progress."
         failure_message = "Submission failed. Inspect the owner receipt below before retrying."
 
-    return InstallationRequestScreen(label)
+    return cast(Callable[[str], ConfigurationResultScreen], InstallationRequestScreen)(label)
 
 
-def diagnostic_result_screen(label):
+def diagnostic_result_screen(label: str) -> ConfigurationResultScreen:
     from .production_picker.picker_tui.configuration_form import ConfigurationResultScreen
 
     class DiagnosticResultScreen(ConfigurationResultScreen):
@@ -273,7 +325,7 @@ def diagnostic_result_screen(label):
         success_message = "Diagnostics completed. Read the report for scope and limitations; no setup or repair was applied."
         failure_message = "Diagnostics failed or are incomplete. Read the report before retrying; no repair was applied."
 
-    return DiagnosticResultScreen(label)
+    return cast(Callable[[str], ConfigurationResultScreen], DiagnosticResultScreen)(label)
 
 
 def submit(target: str) -> int:
@@ -287,7 +339,7 @@ def submit(target: str) -> int:
     return cmd_update_request(["--target", target, "--detach", "--json"])
 
 
-def main(argv=None):
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--engine-argv", help=argparse.SUPPRESS)
     parser.add_argument("--engine-context", help=argparse.SUPPRESS)
@@ -342,7 +394,7 @@ def main(argv=None):
     return submit(args.target)
 
 
-def configuration_pivot():
+def configuration_pivot() -> RegisteredPivot:
     from .maintenance_policy import CONTROL_ID
     from .bootstrap_policy import CONTROL_ID as BOOTSTRAP_CONTROL_ID
     from .production_picker.picker_tui.pivots import parse_manifest

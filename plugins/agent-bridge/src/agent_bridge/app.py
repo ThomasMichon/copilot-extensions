@@ -7,8 +7,9 @@ import contextlib
 import logging
 import threading
 import time
+from collections.abc import AsyncIterator, Callable
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, ParamSpec, TypeVar
 
 from fastapi import FastAPI
 
@@ -19,15 +20,27 @@ from .app_supersession import release_own_host_claims, retire_previous_daemon, s
 from .app_worktree_cache import start_worktree_cache, stop_worktree_cache
 from .config import load_config, load_or_create_auth_token
 from .db import Database
+from .heartbeat_loop import HeartbeatHooks, run_heartbeat_loop
 from .loop_governance import LoopGovernance
+from .owned_passes import cancel_all as cancel_owned_passes
+from .served_live_sessions import LiveSessionSource, served_view
 from .session_manager import session_manager_from_config
 from .transport import shutdown_ssh
 
 if TYPE_CHECKING:
+    from credential_relay import CredentialRelayServer
+    from zdd.routing import Endpoint
+
     from .agent_registry_resolver import AgentResolver
+    from .client import BridgeClient
+    from .models import ServiceConfig
     from .runtime_restore import RestoredRuntime
+    from .session_manager import SessionManager
 
 log = logging.getLogger("agent-bridge")
+_P = ParamSpec("_P")
+_T = TypeVar("_T")
+_Value = TypeVar("_Value")
 _GOVERNANCE_BACKOFF_SECONDS = 10.0
 
 # Session statuses that mean "a host is actively using this daemon". When none
@@ -35,13 +48,13 @@ _GOVERNANCE_BACKOFF_SECONDS = 10.0
 _ACTIVE_STATUSES = {"created", "starting", "running", "idle"}
 
 
-def daemon_resolver(cfg) -> AgentResolver:
+def daemon_resolver(cfg: ServiceConfig) -> AgentResolver:
     from .agent_registry import daemon_resolver as resolve
 
     return resolve(cfg)
 
 
-def _count_active_sessions(mgr, db=None) -> int:
+def _count_active_sessions(mgr: SessionManager, db: LiveSessionSource | None = None) -> int:
     """Count work this daemon still owns or represents.
 
     Supersession self-retire uses this as its idleness gate. Count both
@@ -50,6 +63,11 @@ def _count_active_sessions(mgr, db=None) -> int:
     deliberately ignored; the live-session reaper reconciles those separately.
     """
     n = 0
+    from .launch_activity import in_flight
+
+    # Creates/resumes still preparing (worktree resolve, slow Copilot start)
+    # are not registered sessions yet but must keep the daemon alive.
+    n += in_flight(mgr)
     for s in mgr.list_sessions():
         st = getattr(s, "status", None)
         st = getattr(st, "value", st)
@@ -74,18 +92,20 @@ def _count_active_sessions(mgr, db=None) -> int:
     return n
 
 
-async def _run_in_daemon_thread(fn, *args):
+async def _run_in_daemon_thread(
+    fn: Callable[_P, _T], /, *args: _P.args, **kwargs: _P.kwargs,
+) -> _T:
     """Await blocking readiness work without letting it pin process shutdown."""
     loop = asyncio.get_running_loop()
-    future = loop.create_future()
+    future: asyncio.Future[_T] = loop.create_future()
 
-    def deliver(setter, value) -> None:
+    def deliver(setter: Callable[[_Value], None], value: _Value) -> None:
         if not future.done():
             setter(value)
 
     def run() -> None:
         try:
-            result = fn(*args)
+            result = fn(*args, **kwargs)
         except BaseException as exc:
             try:
                 loop.call_soon_threadsafe(deliver, future.set_exception, exc)
@@ -133,6 +153,8 @@ _SELF_RETIRE_DEFAULT_CONFIRMATIONS = 3
 _SUPERSESSION_DRAIN_TIMEOUT_S = 30.0
 _SUPERSESSION_DRAIN_POLL_S = 0.25
 _HEARTBEAT_INTERVAL_S = 15.0
+# Owned cold-recovery cadence while no session has heartbeat work.
+_HEARTBEAT_IDLE_INTERVAL_S = 60.0
 
 
 def _self_retire_settings() -> tuple[bool, float, int]:
@@ -168,7 +190,7 @@ def _self_retire_settings() -> tuple[bool, float, int]:
     return enabled, poll, k
 
 
-def _same_daemon(left, right) -> bool:
+def _same_daemon(left: Endpoint | None, right: Endpoint | None) -> bool:
     """Whether two routing endpoints identify the same daemon process."""
     if left is None or right is None:
         return False
@@ -177,23 +199,23 @@ def _same_daemon(left, right) -> bool:
     return left.bind == right.bind and left.port == right.port
 
 
-def _owns_generation(endpoint, owner) -> bool:
+def _owns_generation(endpoint: Endpoint | None, owner: Endpoint) -> bool:
     """Whether *endpoint* is the exact active generation published by *owner*."""
     return (
-        _same_daemon(endpoint, owner)
+        endpoint is not None and _same_daemon(endpoint, owner)
         and endpoint.generation == owner.generation
     )
 
 
 async def _retire_previous_daemon(
     app: FastAPI,
-    previous,
-    successor,
+    previous: Endpoint,
+    successor: Endpoint,
     *,
-    make_client=None,
+    make_client: Callable[[Endpoint], BridgeClient] | None = None,
     drain_timeout: float = _SUPERSESSION_DRAIN_TIMEOUT_S,
     retirement_timeout: float = 30.0,
-    initial_recovery_task: asyncio.Task | None = None,
+    initial_recovery_task: asyncio.Task[None] | None = None,
 ) -> None:
     """Retire a predecessor with native exit evidence before owned cold recovery."""
     await retire_previous_daemon(
@@ -207,7 +229,7 @@ async def _retire_previous_daemon(
 
 
 async def _recover_owned_cold(
-    app: FastAPI, successor=None, *, initial_recovery_task: asyncio.Task | None = None,
+    app: FastAPI, successor: Endpoint | None = None, *, initial_recovery_task: asyncio.Task[None] | None = None,
     predecessor_exited: bool = False, automatic: bool = False,
 ) -> int:
     """Use the existing active owner and heartbeat, never an unverified predecessor exit."""
@@ -225,6 +247,9 @@ async def _recover_owned_cold(
         await asyncio.shield(initial_recovery_task)
     server = getattr(app.state, "uvicorn_server", None)
     if getattr(app.state, "shutting_down", False) or getattr(server, "should_exit", False):
+        return 0
+    deferred = getattr(app.state, "deferred_cold_start", None)
+    if deferred is not None and not (await deferred.ensure_loaded() and deferred.settled):
         return 0
     table = await asyncio.to_thread(routing.read_table, config_dir())
     raw = table.get("active") if isinstance(table, dict) else None
@@ -250,31 +275,36 @@ async def _recover_owned_cold(
     manager = getattr(app.state, "session_manager", None)
     if manager is None or manager.is_draining:
         return 0
+    full_pass = bool(getattr(app.state, "cold_recovery_ready", False))
     try:
-        return await cold_outages.recover(
-            manager, automatic=automatic,
-            confirmed_only=not getattr(app.state, "cold_recovery_ready", False),
+        recovered = await cold_outages.recover(
+            manager, automatic=automatic, confirmed_only=not full_pass,
         )
     except (OSError, ValueError, RuntimeError, sqlite3.Error):
         log.exception("Owned cold recovery deferred; retained dispositions remain fenced")
         return 0
+    if full_pass:  # lets an idle heartbeat defer the next pass (heartbeat_loop)
+        app.state.cold_recovery_full_pass_at = time.monotonic()
+    return recovered
 
 
 @contextlib.asynccontextmanager
-async def _lifespan(app: FastAPI):
+async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Application lifespan -- initialize DB, topology, and session manager."""
+    from . import __version__ as _ver, lifecycle_hooks
     from .app_lifecycle import close_database
+    from .install_paths import install_dir
+    from .source_start import _check_ordinary_selection, _publish_selected_route
 
     cfg = app.state.config
-
     lifecycle_start_task = None
     independent_source = getattr(app.state, "independent_runtime_start", False)
     source_published = asyncio.Event() if independent_source else None
-    # Record the *actually-running* daemon version so the launch-path reconciler
-    # can detect a daemon lagging its installed plugin even when the on-disk
-    # deploy manifest already matches (dotfiles #533). Only the **primary** daemon
-    # writes it: the elevated sub-daemon (enable_credential_relay=False) shares the
-    # runtime dir and would otherwise clobber the marker with a non-primary pid.
+    publish_on_ready = getattr(app.state, "publish_on_ready", False) and not independent_source
+    if publish_on_ready:
+        _check_ordinary_selection(install_dir(), _ver)
+    # Only the primary publishes its running version; the elevated sub-daemon
+    # shares the runtime dir and would otherwise clobber the primary marker.
     if getattr(cfg, "enable_credential_relay", True) and not independent_source:
         from .runtime_version import write_running_version
 
@@ -285,11 +315,23 @@ async def _lifespan(app: FastAPI):
     db.start_writer()
     app.state.db = db
 
+    # A passive cutover start loads sessions only once it owns them.
+    defer_sessions = bool(getattr(app.state, "passive", False)) and not independent_source
     if independent_source:
-        (db_path.parent / "hosts").mkdir(parents=True, exist_ok=True)
+        from .session_host.host_index import HostIndex
+
+        HostIndex.provision_root(db_path.parent / "hosts")
         mgr = session_manager_from_config(db, cfg, read_only_rehydrate=True)
     else:
-        mgr = session_manager_from_config(db, cfg)
+        mgr = session_manager_from_config(db, cfg, defer_rehydrate=defer_sessions)
+    app.state.deferred_cold_start = None
+    if defer_sessions:
+        from .config import config_dir as _root
+        from .deferred_cold_start import DeferredColdStart
+
+        app.state.deferred_cold_start = DeferredColdStart(
+            mgr, _root(), getattr(app.state, "bound_port", cfg.port),
+            shutting_down=lambda: bool(getattr(app.state, "shutting_down", False)))
     app.state.session_manager = mgr
     # Record/stage this process's real generation_id -- see
     # runtime_version.py's own module docstring for the full rationale (why
@@ -325,21 +367,19 @@ async def _lifespan(app: FastAPI):
     # orchestrator owns the health-gated routing flip.
     published_endpoint = None
     previous_endpoint = None
-    if getattr(app.state, "publish_on_ready", False) and not independent_source:
+    if publish_on_ready:
         import os as _os
 
-        from . import __version__ as _ver
-        from . import lifecycle_hooks
         from .config import config_dir
-        from .routing_state import ForwardedRouteRefused, publish_daemon_route_unless_forwarded, skip_forwarded_daemon_start
+        from .routing_state import ForwardedRouteRefused, skip_forwarded_daemon_start
         from zdd import routing
 
         _bound_port = getattr(app.state, "bound_port", cfg.port)
         await asyncio.to_thread(lifecycle_hooks.startup_sweep, config_dir())
         try:
             published_endpoint, previous_endpoint = await asyncio.to_thread(
-                publish_daemon_route_unless_forwarded, config_dir(), bind=cfg.bind,
-                port=_bound_port, pid=_os.getpid(), version=_ver,
+                _publish_selected_route, install_dir(), config_dir(), bind=cfg.bind,
+                port=_bound_port, pid=_os.getpid(), version=_ver, require_selector=False,
             )
         except ForwardedRouteRefused as exc:
             await close_database(db)
@@ -384,13 +424,22 @@ async def _lifespan(app: FastAPI):
             logging.getLogger("agent-bridge").warning(
                 "Session-Host reattach on startup failed", exc_info=True)
 
+    if not getattr(app.state, "passive", False) and not independent_source:
+        # Before admission opens: a retiring far-side launch's venue stays
+        # reserved across this restart until its stop is confirmed.
+        try:
+            mgr._reserve_retiring_targets()
+        except Exception:
+            logging.getLogger("agent-bridge").warning("Retiring Session Host target reservation failed", exc_info=True)
+    if not getattr(app.state, "passive", False):
+        (_mark_pending := getattr(mgr, "mark_startup_reattach_pending", None)) and _mark_pending()
     reattach_task = asyncio.create_task(_reattach_session_hosts_bg())
     app.state.cold_initial_recovery_task = reattach_task
 
-    relay_server = None
+    relay_server: CredentialRelayServer | None = None
     relay_start_lock = asyncio.Lock()
 
-    async def _ensure_relay():
+    async def _ensure_relay() -> None:
         nonlocal relay_server
         async with relay_start_lock:
             relay_server = await _start_credential_relay(app)
@@ -398,7 +447,6 @@ async def _lifespan(app: FastAPI):
                 relay_server is not None
                 and getattr(relay_server, "running", False)
             )
-            return relay_server
 
     async def _initialize_readiness() -> None:
         retry_delay = 0.25
@@ -455,12 +503,10 @@ async def _lifespan(app: FastAPI):
             reattach_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await reattach_task
-            if published_endpoint is not None:
+            if published_endpoint is not None and published_endpoint.pid is not None:
                 await asyncio.to_thread(
-                    routing.restore_previous_if_owner,
-                    config_dir(),
-                    pid=published_endpoint.pid,
-                    generation=published_endpoint.generation,
+                    routing.restore_previous_if_owner, config_dir(),
+                    pid=published_endpoint.pid, generation=published_endpoint.generation,
                 )
             await asyncio.to_thread(db.close)
             raise RuntimeError(str(readiness_exception)) from readiness_exception
@@ -487,9 +533,9 @@ async def _lifespan(app: FastAPI):
     # Expose a relay-adoption hook so a passive cutover instance can bind the
     # shared relay port *after* the retiring daemon releases it (the relay is a
     # singleton on 9857). The /api/v1/relay/adopt endpoint calls this.
-    async def _adopt_relay():
+    async def _adopt_relay() -> bool:
         await _ensure_relay()
-        return relay_server is not None and getattr(relay_server, "running", False)
+        return relay_server is not None and relay_server.running
 
     app.state.adopt_relay = _adopt_relay
 
@@ -500,8 +546,13 @@ async def _lifespan(app: FastAPI):
                 not independent_source
                 or (lifecycle_start_task is not None and lifecycle_start_task.done())
             )
-            and app.state.cold_recovery_ready
+            and bool(app.state.cold_recovery_ready)
+            and _sessions_settled()
         )
+
+    def _sessions_settled() -> bool:
+        deferred = app.state.deferred_cold_start
+        return deferred is None or deferred.settled
 
     # Periodic GC sweep -- prune aged terminal/disconnected sessions and
     # compact the DB while the daemon runs (startup GC already ran in the
@@ -540,82 +591,17 @@ async def _lifespan(app: FastAPI):
     # means the channel died (tunnel drop / host sleep); a fresh heartbeat with a
     # stale last_output_at means the agent stalled while the channel is up. This
     # is what lets `sessions`/`status` report a real liveness signal instead of
-    # the misleading turn-boundary `updated_at`. Cheap; always on.
-    async def _heartbeat_loop() -> None:
-        while True:
-            await asyncio.sleep(_HEARTBEAT_INTERVAL_S)
-            try:
-                if await _governance_backoff(
-                    governance,
-                    "iteration-boundary:heartbeat",
-                    loop_name="heartbeat loop",
-                ):
-                    continue
-                if await _governance_backoff(
-                    governance,
-                    "pre-mutation:recover-disconnected-hosts",
-                    loop_name="heartbeat loop",
-                ):
-                    continue
-                await _recover_owned_cold(app, published_endpoint, automatic=True)
-            except Exception:
-                log.warning("Owned cold recovery failed", exc_info=True)
-            if not _session_maintenance_ready():
-                continue
-            try:
-                if await _governance_backoff(
-                    governance,
-                    "pre-mutation:heartbeat",
-                    loop_name="heartbeat loop",
-                ):
-                    continue
-                mgr.note_heartbeats()
-            except Exception:
-                log.warning("Liveness heartbeat beat failed", exc_info=True)
-            # Liveness-driven reattach (P1): the beat above only *detects* a
-            # dropped transport (a host-backed session reading `disconnected`
-            # while its Session Host + child survive); this *acts* on it,
-            # redialing the host and resuming by cursor with no restart and no
-            # lost turn.
-            try:
-                if await _governance_backoff(
-                    governance,
-                    "pre-mutation:recover-disconnected-hosts",
-                    loop_name="heartbeat loop",
-                ):
-                    continue
-                await mgr.recover_disconnected_hosts()
-            except Exception:
-                log.warning("Liveness-driven reattach failed", exc_info=True)
-            # Reconcile each host-backed session's reapable state to its
-            # host so a subsequently-lost front can self-reap an idle child
-            # (#51). Backstop beneath the precise turn-boundary pushes.
-            try:
-                if await _governance_backoff(
-                    governance,
-                    "pre-mutation:refresh-host-reapable",
-                    loop_name="heartbeat loop",
-                ):
-                    continue
-                await mgr.refresh_host_reapable()
-            except Exception:
-                log.warning("Host reapable-state refresh failed", exc_info=True)
-            # Eventual-terminal reconciliation (#2384): heal any session wedged
-            # in RUNNING with no live turn (output stopped, no prompt task) so it
-            # cannot mirror "Responding..." forever. Runs regardless of host mode;
-            # it never touches a progressing or locally-driven turn.
-            try:
-                if await _governance_backoff(
-                    governance,
-                    "pre-mutation:reconcile-wedged-running",
-                    loop_name="heartbeat loop",
-                ):
-                    continue
-                await mgr.reconcile_wedged_running()
-            except Exception:
-                log.warning("Wedged-session reconciliation failed", exc_info=True)
-
-    heartbeat_task = asyncio.create_task(_heartbeat_loop())
+    # the misleading turn-boundary `updated_at`. Always on; an idle tick stays in
+    # memory (see heartbeat_loop).
+    heartbeat_task = asyncio.create_task(run_heartbeat_loop(mgr, app.state, HeartbeatHooks(
+        interval=lambda: _HEARTBEAT_INTERVAL_S if _sessions_settled() else 1.0,
+        idle_interval=lambda: _HEARTBEAT_IDLE_INTERVAL_S,
+        backoff=lambda checkpoint: _governance_backoff(
+            governance, checkpoint, loop_name="heartbeat loop",
+        ),
+        recover_cold=lambda: _recover_owned_cold(app, published_endpoint, automatic=True),
+        maintenance_ready=_session_maintenance_ready,
+    )))
 
     # Idle auto-shutdown -- the elevated sub-daemon (and any caller that passes
     # idle_shutdown_seconds) exits once no host needs it, so it does not linger.
@@ -690,7 +676,10 @@ async def _lifespan(app: FastAPI):
                     loop_name="host sweep",
                 ):
                     continue
-                n = await asyncio.to_thread(mgr.sweep_stranded_hosts)
+                if not _sessions_settled():
+                    continue
+                # On the loop: the sweep's busy samples must not race its reaps.
+                n = mgr.sweep_stranded_hosts()
                 if n:
                     log.info("Version-mux sweep reaped %d stranded host(s)", n)
             except Exception:
@@ -773,18 +762,27 @@ async def _lifespan(app: FastAPI):
                     db.reap_stale_live_sessions, now=time.time()
                 )
                 if n:
-                    log.info(
-                        "Live-session reaper demoted %d lapsed registration(s) "
-                        "(expired/wedged)", n
-                    )
+                    log.info("Live-session reaper demoted %d lapsed registration(s)", n)
+                from .live_memory_bounds import prune_orphaned_live_state
+                await prune_orphaned_live_state(db, app.state)
             except Exception:
                 log.warning("Live-session lease reap failed", exc_info=True)
 
     live_reap_task = asyncio.create_task(_live_reap_loop())
 
+    from .log_rotation import capture_rotation_safe, run_periodic_log_rotation_loop
+
+    log_rotation_task = asyncio.create_task(
+        run_periodic_log_rotation_loop(
+            can_rotate_capture=lambda: capture_rotation_safe(
+                bound_port=getattr(app.state, "bound_port", None),
+            ),
+        ),
+    )
+
     # The route was published before slow startup work. Record the durable START
     # event only after uvicorn confirms that it is accepting connections.
-    if independent_source:
+    if source_published is not None:
         from .source_start import complete_source_start
 
         lifecycle_start_task = asyncio.create_task(
@@ -885,7 +883,7 @@ async def _lifespan(app: FastAPI):
                 try:
                     superseded, ready, why = await asyncio.to_thread(
                         retire_check, config_dir(), my_pid, my_gen,
-                        lambda: _count_active_sessions(mgr, db),
+                        lambda: _count_active_sessions(mgr, served_view(db)),
                     )
                     if superseded or getattr(app.state, "source_retire_drain", None):
                         handoff_ready = await source_self_retire_ready(app, my_gen)
@@ -985,6 +983,10 @@ async def _lifespan(app: FastAPI):
     reattach_task.cancel()
     with contextlib.suppress(asyncio.CancelledError):
         await reattach_task
+    # A passive start's real reattach belongs to its deferred load; stop it
+    # before the detach-only drain and host-claim release below.
+    if app.state.deferred_cold_start is not None:
+        await app.state.deferred_cold_start.close()
 
     # Shutdown: stop the periodic GC sweep
     if gc_task is not None:
@@ -1004,10 +1006,13 @@ async def _lifespan(app: FastAPI):
         with contextlib.suppress(asyncio.CancelledError):
             await idle_reap_task
 
-    # Shutdown: stop the live-session lease reaper (#2880/#2906)
+    # Shutdown: stop the live-session lease reaper (#2880/#2906) and native log rotator
     live_reap_task.cancel()
     with contextlib.suppress(asyncio.CancelledError):
         await live_reap_task
+    log_rotation_task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await log_rotation_task
 
     # Shutdown: stop credential relay
     if relay_server and relay_server.running:
@@ -1018,11 +1023,18 @@ async def _lifespan(app: FastAPI):
     await stop_worktree_cache(app)
     await stop_agent_roster_cache(app)  # Phase 3b
 
+    # Shutdown: owned heartbeat reaches end with the heartbeat; their
+    # obligations persist for the successor.
+    await cancel_owned_passes(mgr)
+
     # Shutdown: prepare in-flight turns for the frontend restart. By default
     # (dotfiles#1661) this is DETACH-ONLY -- it does NOT cancel the remote
     # agent's turn; the Session Host keeps running it and the successor frontend
     # reattaches and continues the SAME turn. Only the opt-in
     # `cancel_turns_on_redeploy` restores the legacy cancel-then-Resume.
+    from .queued_resume import cancel_all_queued_resumes
+
+    await cancel_all_queued_resumes(mgr)
     try:
         await mgr.graceful_cancel_for_redeploy()
     except Exception:
@@ -1045,6 +1057,7 @@ async def _lifespan(app: FastAPI):
                     exc_info=True,
                 )
 
+    await cancel_all_queued_resumes(mgr)
     release_own_host_claims(mgr)
 
     # Shutdown: disconnect SSH master connections (after sessions are stopped)
@@ -1055,7 +1068,7 @@ async def _lifespan(app: FastAPI):
 
 
 def create_app(
-    *, config=None, token: str | None = None,
+    *, config: ServiceConfig | None = None, token: str | None = None,
     restored_runtime: RestoredRuntime | None = None,
 ) -> FastAPI:
     """Create and configure the FastAPI application."""

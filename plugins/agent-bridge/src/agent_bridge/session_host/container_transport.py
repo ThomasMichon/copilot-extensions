@@ -16,10 +16,20 @@ import posixpath
 import re
 import shlex
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from agent_procutil import no_window_flags
 from ssh_manager import ConnectionManager, SSHConfig
+
+from .runtime_state import (
+    RuntimeState,
+    classify_container,
+    container_identity,
+    valid_container_identity,
+)
+
+if TYPE_CHECKING:
+    from .spawner import CodeSpaceSpawner
 
 log = logging.getLogger("agent-bridge.session-host.container")
 
@@ -34,10 +44,16 @@ async def _run_provider(
     timeout: float,
     cwd: str | None = None,
     input_bytes: bytes | None = None,
+    environment: dict[str, str | None] | None = None,
 ) -> tuple[int, bytes, bytes]:
     from ..transport import _wrap_batch_for_windows
 
     env = os.environ.copy()
+    for key, value in (environment or {}).items():
+        if value is None:
+            env.pop(key, None)
+        else:
+            env[key] = value
     command = _wrap_batch_for_windows(list(command), env)
     proc = await asyncio.create_subprocess_exec(
         *command,
@@ -47,7 +63,7 @@ async def _run_provider(
         creationflags=no_window_flags(),
         start_new_session=os.name != "nt",
         env=env,
-        **({"cwd": cwd} if cwd is not None else {}),
+        cwd=cwd,
     )
     try:
         communicate = proc.communicate(input_bytes) if input_bytes is not None else proc.communicate()
@@ -134,7 +150,8 @@ async def prepare_container_session_host(
             "agent-containers session-host preparation returned invalid JSON"
         ) from exc
     if (
-        result.get("name") != name
+        not isinstance(result, dict)
+        or result.get("name") != name
         or expected_instance and result.get("execution_instance") != expected_instance
         or not isinstance(result.get("ssh"), dict)
         or not result.get("remote_command")
@@ -448,6 +465,34 @@ class ContainerTransport:
             and identity_matches
         )
 
+    async def _query_state(self, *extra: str) -> object:
+        """One provider reply, or ``None`` when the query failed."""
+        from ..transport import _reresolve_stale_interpreter
+
+        self._state_command = _reresolve_stale_interpreter(self._state_command)
+        try:
+            rc, out, _err = await _run_provider(
+                [*self._state_command, *extra], timeout=45.0,
+            )
+            return json.loads(out.decode()) if rc == 0 else None
+        except (OSError, RuntimeError, ValueError):  # ValueError: undecodable output
+            return None
+
+    async def runtime_identity(self) -> dict[str, Any]:
+        """The running container's identity to pin, or ``{}``; never wakes it."""
+        return container_identity(
+            await self._query_state(), self._name, self._container_id_prefix,
+        )
+
+    async def runtime_state(self, recorded: object) -> RuntimeState:
+        """Classify the pinned container, queried by its full id; never wakes it."""
+        if not valid_container_identity(recorded):
+            return classify_container(None, recorded)
+        reply = await self._query_state(
+            "--expected-container-id", recorded["container_id"],
+        )
+        return classify_container(reply, recorded)
+
     def ssh_config(self) -> SSHConfig:
         return self._config
 
@@ -469,7 +514,7 @@ def build_container_spawner(
     unexpected_reap_seconds: float = 60.0,
     active_reap_seconds: float = 0.0,
     require_relay_ready: bool = False,
-):
+) -> CodeSpaceSpawner:
     """Construct the generic remote spawner for a trusted container."""
     from .spawner import CodeSpaceSpawner
 

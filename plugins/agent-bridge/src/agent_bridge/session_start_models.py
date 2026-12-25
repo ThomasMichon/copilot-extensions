@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import Field, model_validator
 
@@ -17,16 +17,29 @@ class StartSessionRequest(PreferenceRequestFields):
     agent: str | None = None
     remote_session_id: str | None = Field(default=None, min_length=1, max_length=1024)
     target_dir: str | None = None
+    subdir: str | None = None
+    plugin_policy: Literal["inherit", "isolated"] | None = None
     topology: str | None = None
     worktree_id: str | None = None  # agent-worktrees worktree ID for session roll
     creation_key: str | None = Field(default=None, min_length=1, max_length=1024)
     creation_prompt: str | None = None
+    no_pair: bool = False  # skip paired-knowledge worktree creation during keyed allocation
     provider_instance: bool = False  # explicit keyed provider-native creation, never a worktree
     worktree_writer: WorktreeWriterRequirement | None = None
     dispatch_origin: DispatchSessionOrigin | None = None
+    anchor_direct: bool = False
+    anchor_break_glass: Literal["direct-anchor", "additional-anchor"] | None = None
 
     @model_validator(mode="after")
     def require_provider_creation_key(self) -> StartSessionRequest:
+        if self.anchor_break_glass is not None and not self.anchor_direct:
+            raise ValueError("anchor_break_glass requires explicit anchor_direct selection")
+        if self.anchor_direct and self.anchor_break_glass is None:
+            raise ValueError(
+                "anchor_direct requires scoped anchor_break_glass ('direct-anchor' or 'additional-anchor')",
+            )
+        if self.anchor_direct and (self.creation_key is not None or self.provider_instance):
+            raise ValueError("anchor_direct cannot combine with keyed workspace or provider-instance creation")
         if self.dispatch_origin is not None and (
             not self.creation_key or not self.worktree_id or self.provider_instance
             or self.target_dir is not None or self.remote_session_id is not None
@@ -35,12 +48,24 @@ class StartSessionRequest(PreferenceRequestFields):
             raise ValueError("dispatch origin requires keyed creation into a prepared local worktree")
         if self.provider_instance and self.creation_key is None:
             raise ValueError("provider_instance requires creation_key")
+        if self.no_pair and (
+            self.creation_key is None or self.provider_instance
+            or self.worktree_id is not None or self.target_dir is not None
+            or self.remote_session_id is not None or self.anchor_direct
+            or self.worktree_writer is not None or self.dispatch_origin is not None
+        ):
+            raise ValueError("no_pair requires keyed local workspace allocation")
         if self.worktree_writer is not None and (
             self.creation_key is None or not self.worktree_id or self.provider_instance
             or self.target_dir is not None or self.remote_session_id is not None
             or self.parity_fault is not None
         ):
             raise ValueError("worktree_writer requires keyed creation into a prepared local worktree")
+        if self.subdir is not None or self.plugin_policy is not None:
+            from . import subtree_targeting
+
+            self.subdir = subtree_targeting.normalize_subdir(self.subdir)
+            self.plugin_policy = subtree_targeting.normalize_plugin_policy(self.plugin_policy)
         return self
 
     caller_id: str | None = None  # caller identity for session affinity

@@ -1,0 +1,300 @@
+"""Configuration models for opt-in agent-bridge hub-and-spoke federation."""
+
+from __future__ import annotations
+
+import hmac
+import os
+import shlex
+import subprocess
+from typing import Any
+from urllib.parse import urlparse, urlunparse
+
+from agent_procutil import no_window_kwargs
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+_ALLOWED_ENDPOINT_SCHEMES = frozenset({"http", "https", "ws", "wss"})
+_TOKEN_COMMAND_TIMEOUT_S = 10.0
+_AUTH_SCHEME_WORD = "Bear" + "er"
+_AUTH_SCHEME_PREFIX = _AUTH_SCHEME_WORD + " "
+
+
+def build_federation_auth_headers(token: str) -> dict[str, str]:
+    """Build an Authorization header for federation HTTP/WS requests."""
+    cleaned = token.strip()
+    if not cleaned:
+        return {}
+    return {"Authorization": _AUTH_SCHEME_PREFIX + cleaned}
+
+
+def extract_federation_token(header_value: str | None) -> str:
+    """Extract a token from an Authorization header value, or return empty string."""
+    if not header_value:
+        return ""
+    parts = header_value.strip().split(None, 1)
+    if len(parts) == 2 and parts[0].lower() == _AUTH_SCHEME_WORD.lower():
+        return parts[1].strip()
+    return ""
+
+
+def _validate_endpoint_url(value: str | None) -> str | None:
+    if value is None:
+        return None
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    parsed = urlparse(cleaned)
+    if parsed.scheme.lower() not in _ALLOWED_ENDPOINT_SCHEMES:
+        raise ValueError(
+            f"federation endpoint scheme must be one of {sorted(_ALLOWED_ENDPOINT_SCHEMES)}"
+        )
+    if not parsed.netloc or not parsed.hostname:
+        raise ValueError("federation endpoint must include a hostname")
+    # Accessing parsed.port validates numeric syntax and 0..65535 range.
+    port = parsed.port
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError("federation endpoint port must be between 1 and 65535")
+    return cleaned.rstrip("/")
+
+
+class FederationSpokeConfig(BaseModel):
+    """Spoke-side configuration connecting a local agent-bridge daemon to a hub."""
+
+    model_config = {"extra": "forbid", "hide_input_in_errors": True}
+
+    endpoint: str | None = Field(
+        default=None,
+        description="Base HTTP(S) or WS(S) URL of the federated hub endpoint.",
+    )
+    token: str | None = Field(
+        default=None,
+        description="Optional inline spoke auth token (prefer token_env or token_command).",
+    )
+    token_env: str | None = Field(
+        default=None,
+        description="Environment variable holding the spoke auth token.",
+    )
+    token_command: str | list[str] | None = Field(
+        default=None,
+        description="Command returning the spoke auth token on stdout.",
+    )
+    spoke_id: str | None = Field(
+        default=None,
+        description="Explicit spoke identifier; defaults to local execution space or hostname.",
+    )
+    machine: str | None = Field(
+        default=None,
+        description="Optional human-readable machine label reported to the hub.",
+    )
+    environment: str | None = Field(
+        default=None,
+        description="Optional environment label (e.g. linux, wsl, windows, container).",
+    )
+    heartbeat_interval_s: float = Field(default=15.0, gt=0.0, allow_inf_nan=False)
+    reconnect_min_s: float = Field(default=1.0, gt=0.0, allow_inf_nan=False)
+    reconnect_max_s: float = Field(default=30.0, gt=0.0, allow_inf_nan=False)
+    snapshot_interval_s: float = Field(default=60.0, ge=0.0, allow_inf_nan=False)
+    rpc_timeout_s: float = Field(default=60.0, gt=0.0, allow_inf_nan=False)
+    verify_tls: bool = True
+    enabled: bool = True
+
+    @field_validator("endpoint")
+    @classmethod
+    def _check_endpoint(cls, value: str | None) -> str | None:
+        return _validate_endpoint_url(value)
+
+    @model_validator(mode="after")
+    def _check_backoff_bounds(self) -> FederationSpokeConfig:
+        if self.reconnect_max_s < self.reconnect_min_s:
+            raise ValueError("reconnect_max_s must be >= reconnect_min_s")
+        return self
+
+    @property
+    def is_active(self) -> bool:
+        """True when federation is enabled and an endpoint URL is configured."""
+        return bool(self.enabled and self.endpoint)
+
+    def http_base_url(self, ws_suffix: str = "/api/v1/federation/ws") -> str:
+        """Return the normalized http(s) base URL for the hub."""
+        if not self.endpoint:
+            raise ValueError("federation endpoint is not configured")
+        parsed = urlparse(self.endpoint)
+        scheme_map = {"ws": "http", "wss": "https", "http": "http", "https": "https"}
+        scheme = scheme_map[parsed.scheme.lower()]
+        path = parsed.path.rstrip("/")
+        norm_suffix = ws_suffix if ws_suffix.startswith("/") else f"/{ws_suffix}"
+        if path.endswith(norm_suffix):
+            path = path[: -len(norm_suffix)].rstrip("/")
+        return urlunparse(parsed._replace(scheme=scheme, path=path, query="", fragment=""))
+
+    def ws_url(self, suffix: str = "/api/v1/federation/ws") -> str:
+        """Return the WebSocket ingress URL for the hub, preserving any path prefix."""
+        if not self.endpoint:
+            raise ValueError("federation endpoint is not configured")
+        parsed = urlparse(self.endpoint)
+        scheme_map = {"http": "ws", "https": "wss", "ws": "ws", "wss": "wss"}
+        scheme = scheme_map[parsed.scheme.lower()]
+        base_path = parsed.path.rstrip("/")
+        norm_suffix = suffix if suffix.startswith("/") else f"/{suffix}"
+        if base_path.endswith(norm_suffix):
+            full_path = base_path
+        else:
+            full_path = f"{base_path}{norm_suffix}"
+        return urlunparse(parsed._replace(scheme=scheme, path=full_path, query="", fragment=""))
+
+    def resolve_token(self, *, env: dict[str, str] | None = None) -> str:
+        """Resolve spoke auth token: token_command -> token_env -> inline token."""
+        environ = os.environ if env is None else env
+        if self.token_command:
+            argv = (
+                shlex.split(self.token_command)
+                if isinstance(self.token_command, str)
+                else list(self.token_command)
+            )
+            if not argv:
+                raise ValueError("federation.token_command must not be empty")
+            proc = subprocess.run(
+                argv,
+                capture_output=True,
+                text=True,
+                timeout=_TOKEN_COMMAND_TIMEOUT_S,
+                check=False,
+                **no_window_kwargs(),
+            )
+            if proc.returncode != 0:
+                detail = str(proc.stderr or "").strip() or f"exit status {proc.returncode}"
+                raise RuntimeError(f"federation token_command failed: {detail}")
+            resolved = str(proc.stdout or "").strip()
+            if resolved:
+                return resolved
+        if self.token_env:
+            from_env = environ.get(self.token_env, "").strip()
+            if from_env:
+                return from_env
+        return (self.token or "").strip()
+
+
+class FederationHubConfig(BaseModel):
+    """Configuration for running agent-bridge in zero-agent federated hub mode."""
+
+    model_config = {"extra": "forbid", "hide_input_in_errors": True}
+
+    host: str = "0.0.0.0"
+    port: int = Field(default=9285, ge=0, le=65535)
+    hub_id: str = Field(default="hub-default", min_length=1)
+    caller_token: str | None = Field(default=None, repr=False)
+    caller_tokens: dict[str, str] = Field(default_factory=dict, repr=False)
+    spoke_token: str | None = None
+    spoke_tokens: dict[str, str] = Field(default_factory=dict)
+    heartbeat_timeout_s: float = Field(default=45.0, gt=0.0, allow_inf_nan=False)
+    disconnect_evict_s: float = Field(default=300.0, ge=0.0, allow_inf_nan=False)
+    max_events_per_session: int = Field(default=2000, ge=1)
+    max_fleet_events: int = Field(default=2000, ge=1)
+    rpc_timeout_s: float = Field(default=60.0, gt=0.0, allow_inf_nan=False)
+    allow_insecure_no_auth: bool = False
+
+    def validate_auth_ready(self) -> None:
+        """Fail closed unless both caller and spoke auth are configured."""
+        if self.allow_insecure_no_auth:
+            return
+        caller_secrets = self._caller_secrets()
+        if not caller_secrets:
+            raise ValueError(
+                "Federation hub requires caller_token or caller_tokens"
+            )
+        if any(not name.strip() or not token.strip() for name, token in self.caller_tokens.items()):
+            raise ValueError("Federation hub caller_tokens requires non-empty names and tokens")
+        if len(set(caller_secrets)) != len(caller_secrets):
+            raise ValueError("Federation hub caller credentials must be distinct")
+        spoke_secrets = {
+            token.strip()
+            for token in (self.spoke_token or "", *self.spoke_tokens.values())
+            if token.strip()
+        }
+        if not spoke_secrets:
+            raise ValueError(
+                "Federation hub requires spoke_token or spoke_tokens "
+                "(or AGENT_BRIDGE_HUB_SPOKE_TOKEN)"
+            )
+        if spoke_secrets.intersection(caller_secrets):
+            raise ValueError("Federation hub caller and spoke credentials must be distinct")
+
+    def _caller_secrets(self) -> tuple[str, ...]:
+        return tuple(
+            token.strip()
+            for token in (self.caller_token or "", *self.caller_tokens.values())
+            if token.strip()
+        )
+
+    def authorize_caller(self, provided_token: str) -> bool:
+        """Verify a caller token in constant time."""
+        if self.allow_insecure_no_auth:
+            return True
+        if not provided_token:
+            return False
+        provided = provided_token.encode()
+        matched = False
+        for expected in self._caller_secrets():
+            matched |= hmac.compare_digest(provided, expected.encode())
+        return matched
+
+    def authorize_spoke(self, provided_token: str, *, spoke_id: str | None = None) -> bool:
+        """Verify a spoke token against per-spoke and shared tokens in constant time."""
+        if self.allow_insecure_no_auth:
+            return True
+        if not provided_token:
+            return False
+        if spoke_id and spoke_id in self.spoke_tokens:
+            expected = self.spoke_tokens[spoke_id].strip()
+            if expected and hmac.compare_digest(provided_token, expected):
+                return True
+        if spoke_id is None:
+            for candidate in self.spoke_tokens.values():
+                expected = candidate.strip()
+                if expected and hmac.compare_digest(provided_token, expected):
+                    return True
+        shared = (self.spoke_token or "").strip()
+        if shared and hmac.compare_digest(provided_token, shared):
+            return True
+        return False
+
+    @classmethod
+    def from_env(
+        cls,
+        *,
+        env: dict[str, str] | None = None,
+        overrides: dict[str, Any] | None = None,
+    ) -> FederationHubConfig:
+        """Construct hub configuration from AGENT_BRIDGE_HUB_* env vars and overrides."""
+        environ = os.environ if env is None else env
+        data: dict[str, Any] = {}
+        if environ.get("AGENT_BRIDGE_HUB_HOST"):
+            data["host"] = environ["AGENT_BRIDGE_HUB_HOST"].strip()
+        if environ.get("AGENT_BRIDGE_HUB_PORT"):
+            data["port"] = int(environ["AGENT_BRIDGE_HUB_PORT"].strip())
+        if environ.get("AGENT_BRIDGE_HUB_ID"):
+            data["hub_id"] = environ["AGENT_BRIDGE_HUB_ID"].strip()
+        if environ.get("AGENT_BRIDGE_HUB_CALLER_TOKEN"):
+            data["caller_token"] = environ["AGENT_BRIDGE_HUB_CALLER_TOKEN"].strip()
+        if environ.get("AGENT_BRIDGE_HUB_SPOKE_TOKEN"):
+            data["spoke_token"] = environ["AGENT_BRIDGE_HUB_SPOKE_TOKEN"].strip()
+        if environ.get("AGENT_BRIDGE_HUB_HEARTBEAT_TIMEOUT_S"):
+            data["heartbeat_timeout_s"] = float(
+                environ["AGENT_BRIDGE_HUB_HEARTBEAT_TIMEOUT_S"].strip()
+            )
+        if environ.get("AGENT_BRIDGE_HUB_DISCONNECT_EVICT_S"):
+            data["disconnect_evict_s"] = float(
+                environ["AGENT_BRIDGE_HUB_DISCONNECT_EVICT_S"].strip()
+            )
+        if environ.get("AGENT_BRIDGE_HUB_MAX_EVENTS_PER_SESSION"):
+            data["max_events_per_session"] = int(
+                environ["AGENT_BRIDGE_HUB_MAX_EVENTS_PER_SESSION"].strip()
+            )
+        if environ.get("AGENT_BRIDGE_HUB_RPC_TIMEOUT_S"):
+            data["rpc_timeout_s"] = float(
+                environ["AGENT_BRIDGE_HUB_RPC_TIMEOUT_S"].strip()
+            )
+        if overrides:
+            for key, value in overrides.items():
+                if value is not None:
+                    data[key] = value
+        return cls(**data)

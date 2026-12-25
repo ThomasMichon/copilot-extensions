@@ -5,7 +5,7 @@
   Copilot execution.
 - **Scope:** leaf (cross-cutting capability within the agent fabric)
 - **Status:** Active
-- **Last revised:** 2026-11-05
+- **Last revised:** 2026-12-09
 - **Reality docs:** [`plugins/agent-bridge/docs/architecture.md`](../../plugins/agent-bridge/docs/architecture.md) ·
   [`plugins/agent-worktrees/docs/architecture.md`](../../plugins/agent-worktrees/docs/architecture.md)
 
@@ -91,16 +91,19 @@ state remains the authority if an endpoint, observer, UI, or provider restarts.
 
 ### Claim and fencing
 
-Exactly one provider claims a transition. A provider that lost ownership or
-holds stale identity cannot launch a duplicate successor or retire an unrelated
-predecessor.
+A transition uses local ownership checks, caller-supplied deduplication keys,
+and live rediscovery of target registrations so competing attempts converge
+without retiring an unrelated predecessor. Across networked boundaries,
+ownership relies on keyed idempotency and duplicate tolerance rather than
+cross-machine atomicity or distributed positive-proof chains.
 
 ### Takeover and retirement authorization
 
-Launching a successor is provisional. Durable agency authority moves only after
-the successor proves its identity and acknowledges takeover. Retirement is a
-separate authorization issued after that transition; the provider that owns the
-predecessor performs the host-specific shutdown.
+Launching a successor is provisional until the successor confirms the expected
+session and opening context. Retirement of a predecessor is then issued by the
+owning provider as a best-effort, idempotent operation rather than a
+distributed two-phase proof gate that blocks recovery indefinitely when a
+transport drops.
 
 ### Hosting clients and control planes
 
@@ -291,19 +294,25 @@ worktree's.
 ### launch-receipts-are-provisional
 
 A process, pane, window, or protocol launch receipt never proves a usable
-successor. The resulting execution leg must independently prove the expected
-session and opening context before takeover.
+successor on its own. Takeover confirms the expected session and opening
+context against the resulting execution leg (including rediscovery from target
+registration files after a disconnect), while retries carrying the same
+deduplication key converge on that leg instead of spawning duplicates.
 
 ### retirement-follows-authoritative-takeover
 
-The predecessor remains recoverable until the successor has acknowledged the
-handoff and durable agency state records the new head. Only then may the owning
-provider act on a fenced retirement authorization.
+The predecessor remains recoverable until the successor confirms the expected
+session and opening context and durable agency state records the new head.
+Retirement then runs idempotently through the owning provider without
+requiring cross-network proof-of-death chains before the system can make
+progress.
 
 ### one-transition-one-provider
 
-Competing providers cannot both realize one cutover. Claiming and fencing make
-selection deterministic and stale work harmless.
+Competing transition requests converge through local serialization and
+caller-supplied deduplication keys rather than relying on cross-network
+two-phase locks; stale or duplicate requests become harmless no-ops or return
+the existing target.
 
 ### preserve-interactive-ownership
 
@@ -393,3 +402,8 @@ continuation.
   "survives this host process dying" to "survives the machine it runs on
   restarting entirely" — the harder, and more common in practice, failure mode
   an operator's laptop or any facility machine periodically produces.
+- **2026-12-09** — Shifted §Concepts/*Claim and fencing*,
+  *Takeover and retirement authorization*, and §Behaviors/*launch-receipts-are-provisional*,
+  *retirement-follows-authoritative-takeover*, and *one-transition-one-provider*
+  from strict cross-boundary proof/atomicity framing to caller-supplied
+  deduplication keys, duplicate tolerance, and live registration rediscovery.

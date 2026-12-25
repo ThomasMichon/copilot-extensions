@@ -6,14 +6,20 @@ answer than what was already cached."""
 from __future__ import annotations
 
 import types
+from pathlib import Path
+
+import pytest
 
 from single_instance_lease import SingleInstance
 
-from agent_worktrees import git_ops, tracking
+from agent_worktrees import config as cfg
+from agent_worktrees import git_ops, tracking, worktree_git_facts
 
 
-def _rec(path, *, worktree_id="wt-lease", status="active", git_state=None,
-         session_turns=None):
+def _rec(path: Path, *, worktree_id: str = "wt-lease",
+         status: tracking.WorktreeStatus = "active",
+         git_state: str | None = None,
+         session_turns: int | None = None) -> tracking.WorktreeRecord:
     return tracking.WorktreeRecord(
         worktree_id=worktree_id, branch="worktree/" + worktree_id,
         worktree_path=str(path), repo="ext", machine="m", platform="wsl",
@@ -23,7 +29,7 @@ def _rec(path, *, worktree_id="wt-lease", status="active", git_state=None,
     )
 
 
-def _write(rec, tracking_dir):
+def _write(rec: tracking.WorktreeRecord, tracking_dir: Path) -> None:
     """Persist ``rec`` as a real, fully-valid tracking YAML via the actual
     save path -- never a hand-written partial YAML, which ``load_record``
     can reject for missing fields it doesn't default (masking test bugs as
@@ -36,11 +42,14 @@ class TestClassifyRecordsLeaseWiring:
     release -- and the lease file actually exists afterward, proving the
     real lease code path ran rather than being skipped."""
 
-    def _wire_live(self, monkeypatch, *, raw_state=git_ops.WorktreeState.DIRTY):
+    def _wire_live(
+        self, monkeypatch: pytest.MonkeyPatch, *,
+        raw_state: git_ops.WorktreeState = git_ops.WorktreeState.DIRTY,
+    ) -> types.ModuleType:
         from agent_worktrees import __main__ as m
 
         monkeypatch.setattr(
-            m.cfg, "load_config",
+            cfg, "load_config",
             lambda: types.SimpleNamespace(
                 default_repo=types.SimpleNamespace(
                     remote="origin", default_branch="master",
@@ -49,17 +58,17 @@ class TestClassifyRecordsLeaseWiring:
         )
         monkeypatch.setattr(m, "_build_active_paths", lambda *a, **k: set())
         monkeypatch.setattr(
-            m.git_ops, "classify_worktree",
+            git_ops, "classify_worktree",
             lambda *a, **k: git_ops.WorktreeStateInfo(state=raw_state),
         )
-        monkeypatch.setattr(m, "_apply_tracking_override", lambda r, i: i)
+        monkeypatch.setattr(worktree_git_facts, "apply_tracking_override", lambda r, i: i)
         return m
 
     def test_uncontended_call_classifies_live_and_releases(
-        self, monkeypatch, tmp_path
-    ):
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
         m = self._wire_live(monkeypatch)
-        monkeypatch.setattr(m.cfg, "project_dir", lambda: tmp_path)
+        monkeypatch.setattr(cfg, "project_dir", lambda: tmp_path)
         rec = _rec(tmp_path)
 
         out = m._classify_records([rec])
@@ -72,19 +81,19 @@ class TestClassifyRecordsLeaseWiring:
         SingleInstance(tmp_path, service="classify").acquire()  # must not raise
 
     def test_lease_layer_failure_degrades_to_live_classify(
-        self, monkeypatch, tmp_path
-    ):
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
         """An unexpected OSError acquiring the lease (not contention) must
         never block correctness -- classify live exactly as before this
         guard existed."""
         m = self._wire_live(monkeypatch)
-        monkeypatch.setattr(m.cfg, "project_dir", lambda: tmp_path)
+        monkeypatch.setattr(cfg, "project_dir", lambda: tmp_path)
 
         class _BoomLease:
-            def acquire(self):
+            def acquire(self) -> None:
                 raise OSError("disk full")
 
-            def release(self):
+            def release(self) -> None:
                 pass
 
         monkeypatch.setattr(
@@ -96,16 +105,16 @@ class TestClassifyRecordsLeaseWiring:
         assert out["wt-lease"].state == git_ops.WorktreeState.DIRTY
 
     def test_no_resolvable_project_dir_degrades_to_live_classify(
-        self, monkeypatch, tmp_path
-    ):
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
         """cfg.project_dir() raising (no active project resolved) must not
         block correctness either."""
         m = self._wire_live(monkeypatch)
 
-        def _boom():
+        def _boom() -> Path:
             raise RuntimeError("no active project")
 
-        monkeypatch.setattr(m.cfg, "project_dir", _boom)
+        monkeypatch.setattr(cfg, "project_dir", _boom)
         rec = _rec(tmp_path)
 
         out = m._classify_records([rec])
@@ -116,21 +125,25 @@ class TestClassifyRecordsLeaseContention:
     """A losing caller must never run its own live classification, and must
     never invent a state the record hasn't actually observed."""
 
-    def test_losing_caller_never_classifies_live(self, monkeypatch, tmp_path):
+    def test_losing_caller_never_classifies_live(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
         from agent_worktrees import __main__ as m
 
-        m.cfg.set_active_project("test-project")
-        monkeypatch.setattr(m.cfg, "project_dir", lambda: tmp_path)
-        monkeypatch.setattr(m.cfg, "tracking_dir", lambda: tmp_path)
+        cfg.set_active_project("test-project")
+        monkeypatch.setattr(cfg, "project_dir", lambda: tmp_path)
+        monkeypatch.setattr(cfg, "tracking_dir", lambda: tmp_path)
         # Simulate a winner already holding the lease.
         winner = SingleInstance(tmp_path, service="classify")
         winner.acquire()
         try:
-            live_called = []
-            monkeypatch.setattr(
-                m, "_classify_records_live",
-                lambda *a, **k: live_called.append(1) or {}
-            )
+            live_called: list[int] = []
+
+            def _record_live_call(*a: object, **k: object) -> dict[str, object]:
+                live_called.append(1)
+                return {}
+
+            monkeypatch.setattr(m, "_classify_records_live", _record_live_call)
             # Make the wait loop resolve immediately rather than really
             # sleeping/polling for the full timeout.
             monkeypatch.setattr(
@@ -147,11 +160,13 @@ class TestClassifyRecordsLeaseContention:
         finally:
             winner.release()
 
-    def test_wait_then_cache_polls_until_winner_releases(self, monkeypatch, tmp_path):
+    def test_wait_then_cache_polls_until_winner_releases(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
         from agent_worktrees import __main__ as m
 
-        m.cfg.set_active_project("test-project")
-        monkeypatch.setattr(m.cfg, "tracking_dir", lambda: tmp_path)
+        cfg.set_active_project("test-project")
+        monkeypatch.setattr(cfg, "tracking_dir", lambda: tmp_path)
         winner = SingleInstance(tmp_path, service="classify")
         winner.acquire()
         rec = _rec(tmp_path, git_state="dirty")
@@ -175,14 +190,14 @@ class TestClassifyRecordsLeaseContention:
         assert out["wt-lease"].state == git_ops.WorktreeState.DIRTY
 
     def test_wait_then_cache_times_out_and_still_answers_from_cache(
-        self, monkeypatch, tmp_path
-    ):
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
         """A winner that never releases within the budget must not wedge the
         loser forever -- it degrades to whatever is currently cached."""
         from agent_worktrees import __main__ as m
 
-        m.cfg.set_active_project("test-project")
-        monkeypatch.setattr(m.cfg, "tracking_dir", lambda: tmp_path)
+        cfg.set_active_project("test-project")
+        monkeypatch.setattr(cfg, "tracking_dir", lambda: tmp_path)
         winner = SingleInstance(tmp_path, service="classify")
         winner.acquire()
         try:
@@ -201,11 +216,13 @@ class TestClassifyRecordsLeaseContention:
 class TestClassifyFromCache:
     """The cache-derived answer never invents a state; it degrades honestly."""
 
-    def test_reads_fresh_git_state_off_disk(self, monkeypatch, tmp_path):
+    def test_reads_fresh_git_state_off_disk(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
         from agent_worktrees import __main__ as m
 
-        m.cfg.set_active_project("test-project")
-        monkeypatch.setattr(m.cfg, "tracking_dir", lambda: tmp_path)
+        cfg.set_active_project("test-project")
+        monkeypatch.setattr(cfg, "tracking_dir", lambda: tmp_path)
         stale_in_memory = _rec(tmp_path, git_state="dirty")
         fresh_on_disk = _rec(tmp_path, git_state="convo")
         _write(fresh_on_disk, tmp_path)  # disk says convo -- must win over
@@ -215,14 +232,14 @@ class TestClassifyFromCache:
         assert out["wt-lease"].state == git_ops.WorktreeState.CONVO
 
     def test_unclassified_active_record_is_unknown_not_wip(
-        self, monkeypatch, tmp_path
-    ):
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
         """The exact bug this whole fix chases: an absent/never-classified
         state must render as UNKNOWN, never a guessed WIP."""
         from agent_worktrees import __main__ as m
 
-        m.cfg.set_active_project("test-project")
-        monkeypatch.setattr(m.cfg, "tracking_dir", lambda: tmp_path)
+        cfg.set_active_project("test-project")
+        monkeypatch.setattr(cfg, "tracking_dir", lambda: tmp_path)
         rec = _rec(tmp_path, status="active", git_state=None)
         _write(rec, tmp_path)
 
@@ -230,12 +247,12 @@ class TestClassifyFromCache:
         assert out["wt-lease"].state == git_ops.WorktreeState.UNKNOWN
 
     def test_finalized_without_cached_state_is_completed(
-        self, monkeypatch, tmp_path
-    ):
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
         from agent_worktrees import __main__ as m
 
-        m.cfg.set_active_project("test-project")
-        monkeypatch.setattr(m.cfg, "tracking_dir", lambda: tmp_path)
+        cfg.set_active_project("test-project")
+        monkeypatch.setattr(cfg, "tracking_dir", lambda: tmp_path)
         rec = _rec(tmp_path, status="finalized", git_state=None)
         _write(rec, tmp_path)
 
@@ -243,13 +260,13 @@ class TestClassifyFromCache:
         assert out["wt-lease"].state == git_ops.WorktreeState.COMPLETED
 
     def test_session_ctx_refines_unused_with_turns_to_convo(
-        self, monkeypatch, tmp_path
-    ):
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
         from agent_worktrees import __main__ as m
         from agent_worktrees import sessions
 
-        m.cfg.set_active_project("test-project")
-        monkeypatch.setattr(m.cfg, "tracking_dir", lambda: tmp_path)
+        cfg.set_active_project("test-project")
+        monkeypatch.setattr(cfg, "tracking_dir", lambda: tmp_path)
         rec = _rec(tmp_path, git_state="unused", session_turns=3)
         _write(rec, tmp_path)
 
@@ -257,14 +274,14 @@ class TestClassifyFromCache:
         assert out["wt-lease"].state == git_ops.WorktreeState.CONVO
 
     def test_unreadable_record_falls_back_to_in_memory_copy(
-        self, monkeypatch, tmp_path
-    ):
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
         """A disk read hiccup degrades to the in-memory record rather than
         crashing the whole classify pass for every other row."""
         from agent_worktrees import __main__ as m
 
         rec = _rec(tmp_path, git_state="dirty")
-        monkeypatch.setattr(m.cfg, "tracking_dir", lambda: tmp_path)
+        monkeypatch.setattr(cfg, "tracking_dir", lambda: tmp_path)
         # No YAML file on disk at all -> load_record raises -> use `rec`.
 
         out = m._classify_from_cache([rec])

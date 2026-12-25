@@ -10,12 +10,14 @@ import zipfile
 from pathlib import Path
 
 import agent_procutil
+from agent_procutil._daemon_instance_owner import private_temp_dir
 
-_MAIN = "agent_remote_driver.session_host.launcher:main"
+_MAIN = "agent_remote_driver.session_host.entry:main"
 _LEGACY_MAIN = "agent_remote_driver.session_host.legacy_launcher:main"
 _DRIVER_MODULES = (
     "__init__.py",
     "winjob.py",
+    "windows_env.py",
     "native_arguments.py",
     "mux_creation.py",
     "mux_observation_types.py",
@@ -32,34 +34,51 @@ _DRIVER_MODULES = (
     "headed/recovery.py",
     "headed/recovery_codec.py",
     "headed/extension.mjs",
+    "headed/connection.mjs",
+    "headed/connector-extension.mjs",
     "headed/acp-adapter.mjs",
     "headed/host-client.mjs",
     "session_host/__init__.py",
     "session_host/__main__.py",
+    "session_host/entry.py",
+    "session_host/boot_identity.py",
     "session_host/protocol.py",
     "session_host/client.py",
     "session_host/inspection.py",
+    "session_host/host_auth.py",
+    "session_host/host_peer.py",
+    "session_host/host_shutdown.py",
     "session_host/support.py",
     "session_host/host.py",
     "session_host/osutil.py",
     "session_host/preference_spawn.py",
     "session_host/launcher.py",
     "session_host/host_state.py",
+    "session_host/host_custody.py",
+    "session_host/host_registration.py",
+    "session_host/launch_v2.py",
+    "session_host/launch_v2_host.py",
+    "session_host/strict_json.py",
     "session_host/startup_admission.py",
     "session_host/legacy_launcher.py",
     "session_host/receiver_policy.py",
+    "session_host/child_io.py",
 )
 _PROCUTIL_MODULES = (
     "__init__.py", "_async.py", "_caller_owned.py", "_darwin_caller_owned.py", "_job_scopes.py",
-    "_suspended_handoff.py",
+    "_suspended_handoff.py", "_native_types.py",
+    "_daemon_instance_bootstrap.py", "_daemon_instance_bootstrap_identity.py",
     "_daemon_instance_child.py", "_daemon_instance_identity.py", "_daemon_instance_native.py",
-    "_daemon_instance_owner.py", "_daemon_instance_clock.py", "_daemon_instance_reconcile.py",
-    "_daemon_instance_records.py",
+    "_daemon_instance_owner.py", "_daemon_instance_clock.py", "_daemon_instance_prune.py",
+    "_daemon_instance_reconcile.py",
+    "_daemon_instance_records.py", "_daemon_instance_io.py",
     "_daemon_instance_store.py", "_interpreter.py", "_linux_pidfd.py", "_output_relay.py",
-    "_windows_caller_owned.py", "_windows_job_types.py", "python_cache.py",
+    "_windows_caller_owned.py", "_windows_job_types.py", "_windows_low_integrity.py",
+    "_windows_low_integrity_io.py", "_windows_owned_output.py", "python_cache.py",
     "python_cache_store.py", "python_cache_permissions.py", "python_cache_catalog.py",
-    "daemon.py", "daemon_broker.py", "daemon_instances.py", "linux_daemon_scope.py", "native_child.py",
-    "owned_process.py", "owned_budget.py", "startup.py", "streaming.py",
+    "daemon.py", "daemon_broker.py", "daemon_instances.py", "daemon_observation.py",
+    "linux_daemon_scope.py", "log_rotation.py", "native_child.py",
+    "owned_process.py", "cleanup_diagnostics.py", "owned_budget.py", "startup.py", "streaming.py",
 )
 
 
@@ -72,11 +91,19 @@ def _bundle_sources() -> tuple[tuple[str, Path], ...]:
     """Archive-relative paths and their source files for the host closure."""
     procutil_root = Path(agent_procutil.__file__).resolve().parent
     driver_root = _pkg_root()
+    optional_helpers = ("_windows_owned_output.py", "_native_types.py")
+    procutil_modules = tuple(
+        name for name in _PROCUTIL_MODULES
+        if name not in optional_helpers or (procutil_root / name).is_file()
+    )
+    for name in optional_helpers:
+        if name not in procutil_modules and (procutil_root / name).is_file():
+            procutil_modules += (name,)
     return tuple(
         (f"agent_remote_driver/{rel}", driver_root / rel)
         for rel in _DRIVER_MODULES
     ) + tuple(
-        (f"agent_procutil/{name}", procutil_root / name) for name in _PROCUTIL_MODULES
+        (f"agent_procutil/{name}", procutil_root / name) for name in procutil_modules
     )
 
 
@@ -172,8 +199,8 @@ def build_session_host_bundle(
     if out.exists():
         return out, sha
 
-    with tempfile.TemporaryDirectory(prefix="agent-driver-bundle-", dir=dest) as td:
-        tmp_out = Path(td) / "bundle.pyz"
+    with private_temp_dir(dest, prefix="agent-driver-bundle-") as td:
+        tmp_out = td / "bundle.pyz"
         with tmp_out.open("wb") as stream:
             stream.write(b"#!/usr/bin/env python3\n")
             with zipfile.ZipFile(stream, "w", compression=zipfile.ZIP_DEFLATED) as archive:

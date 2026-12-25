@@ -72,25 +72,65 @@ def write(path: Path, content: bytes) -> None:
             os.unlink(pending)
 
 
+_DENY_FORWARD = "deny.invalid:1"
+
+
+def _row_inbound(row: Document) -> bool:
+    if "effective_inbound" in row:
+        return bool(row["effective_inbound"])
+    return row.get("reverse_port") is not None
+
+
+def _row_outbound(row: Document) -> bool:
+    if "effective_outbound" in row:
+        return bool(row["effective_outbound"])
+    return True
+
+
 def authorization(rows: list[Document]) -> bytes:
     """Never reuse target-login keys as relay credentials or allow session channels."""
-    destinations = [f'permitopen="127.0.0.1:{row["reverse_port"]}"' for row in rows]
+    destinations = []
+    for row in rows:
+        if _row_inbound(row):
+            port = row.get("reverse_port")
+            check(type(port) is int and 1 <= port <= 65535, "inbound-reverse-port-required")
+            destinations.append(f'permitopen="127.0.0.1:{port}"')
     lines = []
     for row in rows:
-        options = [
-            "restrict", "port-forwarding", 'command="/bin/false"',
-            f'permitlisten="127.0.0.1:{row["reverse_port"]}"', *destinations,
-        ]
+        inbound = _row_inbound(row)
+        outbound = _row_outbound(row)
+        if not inbound and not (outbound and destinations):
+            options = ["restrict", 'command="/bin/false"']
+        else:
+            listen = (
+                f'permitlisten="127.0.0.1:{row["reverse_port"]}"'
+                if inbound else f'permitlisten="{_DENY_FORWARD}"'
+            )
+            opens = (
+                destinations
+                if outbound and destinations
+                else [f'permitopen="{_DENY_FORWARD}"']
+            )
+            options = [
+                "restrict", "port-forwarding", 'command="/bin/false"',
+                listen, *opens,
+            ]
         lines.append(",".join(options) + " " + row["relay_public_key"] + "\n")
     return "".join(lines).encode("ascii")
 
 
-def native_config(selected: Document, root: Path) -> bytes:
+def _render_native_config(
+    selected: Document, root: Path, *, loopback_permits: bool,
+) -> bytes:
     def quoted(path: str | Path) -> str:
         text = str(path)
         check(not any(char in text for char in '"%\r\n'), "invalid-native-relay-path")
         return '"' + text + '"'
 
+    permits = (
+        ("PermitListen 127.0.0.1:*", "PermitOpen 127.0.0.1:*")
+        if loopback_permits else ()
+    )
     return ("\n".join((
         "# agent-ssh-service native forward-only relay v1",
         "Port " + str(selected["port"]),
@@ -106,12 +146,21 @@ def native_config(selected: Document, root: Path) -> bytes:
         "HostbasedAuthentication no", "GSSAPIAuthentication no", "UsePAM no",
         "PermitRootLogin no", "PermitEmptyPasswords no", "StrictModes yes",
         "AllowTcpForwarding yes", "GatewayPorts no",
+        *permits,
         "AllowStreamLocalForwarding no", "AllowAgentForwarding no",
         "X11Forwarding no", "PermitTunnel no", "PermitTTY no",
         "PermitUserEnvironment no", "PermitUserRC no", "MaxSessions 0",
         "UseDNS no", "LoginGraceTime 30", "MaxAuthTries 3",
         "MaxStartups 8:30:16", "LogLevel VERBOSE", "",
     ))).encode("utf-8")
+
+
+def native_config(selected: Document, root: Path) -> bytes:
+    return _render_native_config(selected, root, loopback_permits=True)
+
+
+def _legacy_native_config(selected: Document, root: Path) -> bytes:
+    return _render_native_config(selected, root, loopback_permits=False)
 
 
 def verify_host_pin(derived: str, expected: str) -> None:
@@ -189,7 +238,11 @@ class NativeRelay:
         self.configuration = content
         config = self.root / "sshd_config"
         if config.exists():
-            check(config.read_bytes() == content, "native-relay-config-drift")
+            existing = config.read_bytes()
+            if existing == _legacy_native_config(selected, self.root):
+                write(config, content)
+            else:
+                check(existing == content, "native-relay-config-drift")
         else:
             write(config, content)
         result = run_caller_owned(

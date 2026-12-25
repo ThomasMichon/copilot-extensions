@@ -1,0 +1,50 @@
+# Top-level entries stay on Dev until a reviewer releases or excludes them by
+# name
+# below; tools/check-promotion-release-scope.py reports any entry only this
+# line decides.
+/*
+
+# Released to Main, the install form.
+!/.agent-dispatch
+!/.agent-worktrees
+!/.copilot-extensions
+!/.devcontainer
+!/.dockerignore
+!/.gitattributes
+!/.github
+!/.gitignore
+!/.promotionignore
+!/.python-version
+!/AGENTS.md
+!/CONTRIBUTING.md
+!/LICENSE
+!/README.md
+!/REVIEW.md
+!/TESTING.md
+!/apps
+!/bundle
+!/docs
+!/fleet-manager
+!/install
+!/libs
+!/plugins
+!/schemas
+!/services
+!/tools
+!/visions
+!/worktree-manager
+
+# Pending release notes; promotion consumes them into version bumps before
+# composing Main.
+/.changefiles
+
+# Contributor planning records. No install, runtime, promotion or candidate
+# test path reads them.
+/efforts
+
+# Tests inside a vendored library copy. Installs and runtimes read only the
+# copy's src and pyproject; vendored-sync checks compare src; no runner,
+# workflow or consumer runs them; the canonical libs/<lib>/tests stay
+# released.
+/*/libs/*/tests
+/*/*/libs/*/tests

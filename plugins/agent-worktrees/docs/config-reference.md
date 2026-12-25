@@ -65,6 +65,43 @@ Malformed projections and explicit binding/cell failures are errors; absence
 of an optional legacy owner retains standalone defaults without fabricated IDs.
 Source roots and JSON-pointer provenance are data, not trust or execution authority.
 
+The exact `state-root --configuration --json` read selects native identity data
+without acquiring launch, codename or PR policy. Native configuration layers,
+machine identity, repository identity and explicit knowledge-binding errors
+retain their normal owners.
+
+In legacy installation scope, this read can use the existing authenticated
+status-monitor control service. Its guarded `status-monitor.lock` publication
+adds `configuration_owner: {contract_version: 1, endpoint: "127.0.0.1:<port>"}`.
+The client also requires the running peer's `configuration-owner-read/v1`
+health capability, ready/published state, and matching process birth and runtime
+generation. Dependency imports finish before the capability is advertised.
+Each request reads the native sources again; no configuration report is cached.
+The discovered project supplies only a request-local fallback for `repo_name`;
+configured machine and global values retain their standalone precedence.
+If native drop-in acquisition uses a retained contribution after an
+indeterminate read, the resident returns `unavailable` instead of reporting
+that retained value as current. The client then uses the standalone path.
+
+The optional `configuration-owner-read` action uses control-frame version 1.
+Its payload contains `contract_version: 1`, absolute `cwd` and `registry_root`,
+and the caller's `platform`. The receiver verifies the root and platform,
+resolves the project from that directory, and returns
+`{contract_version: 1, status: "ok", report: <existing report>}` or
+`{contract_version: 1, status: "unavailable"}`. It does not change the process's
+active project. Admission and drain handling include this read. The client
+uses the existing bounded JSON-line transport, a shared 1.25-second resident
+budget and a 64-KiB frame bound, then rechecks discovery before returning data.
+
+Older callers ignore the additive discovery and health fields. New callers do
+not send the optional action without advertised support. Missing, stale,
+incompatible or unavailable residents retain the standalone read and its
+existing report/error semantics, including after provider rollback. Structured
+installation contexts and explicit `AGENT_CONFIGURATION_CONTEXT` projections
+also retain their existing path. Relative registered roots use the standalone
+path rather than borrowing the daemon's working directory. The optimization never starts a service or
+changes installation selection, configuration, policy or credentials.
+
 agent-worktrees merges configuration from the layers below at load time.
 **Highest precedence wins**, per key (deep merge):
 
@@ -436,7 +473,8 @@ With `expected`, each session start (including resume) adds an `Agenda:` block
 to the bound-session guidance and publishes the effective value for that
 worktree's post-tool hooks. The hooks re-check on the same call/minute cadence
 as the disposition nudge (`AGENT_WORKTREES_NUDGE_CALLS` /
-`AGENT_WORKTREES_NUDGE_MINUTES`) without resolving configuration themselves, so
+`AGENT_WORKTREES_NUDGE_MINUTES`, counted and checked on write/shell tool calls;
+see the README's tool hook scope) without resolving configuration themselves, so
 a changed setting reaches a running session at its next start, resume or
 `agent-worktrees status` disposition write. The
 reminder is emitted only while no agenda lane is detected, and
@@ -547,8 +585,11 @@ other-environment target still uses its configured transport.
 Machine maps are optional for local detection and configuration loading.
 Missing, empty and unrelated-only maps do not require enrollment of the
 current OS or substrate. A matching map customizes the local physical name and
-execution key through the shared local-execution context; invalid declarations,
-ambiguous matches and explicitly selected platform conflicts still fail.
+execution key through the shared local-execution context. Explicit machine
+selection still rejects invalid declarations, ambiguous matches and platform
+conflicts. Ordinary configuration loading retains the configured or detected
+name when optional topology fails, so a topology error cannot veto a proven
+retained local checkout. Acquisition reports retain the failed observation.
 Existing config-source routing includes machine-local project maps for ordinary
 projects and bound knowledge overlays where applicable; no repository copy is
 required to retain those customizations.
@@ -703,7 +744,9 @@ agent-worktrees ≥ 1.5.3-dev113.)
 ### Required applications before New authoring
 
 `require_application_readiness: true` opts this repository into required-module
-observation after the existing knowledge prerequisite. The native New planner
+observation after validating any configured knowledge binding. An absent binding
+does not block basic local New; personal storage and coordination requirements
+remain independent. The native New planner
 and initial structured New admission enforce it; creation-time rechecking keeps
 an admitted-but-unstarted request's original allocation recoverable. Source-only
 allocation, existing sessions and recovery do not acquire this New-only gate.
@@ -742,7 +785,7 @@ An edited or unstaged profile cannot silently activate a different roster after
 the application check.
 New also observes the actual prepared worktree before returning its launch plan,
 because its Git tree, local settings or paired preparation may enable different
-plugins from the anchor. This check also runs when instruction projection is
+plugins from the anchor. This check also runs when launch preparation is
 deferred. It uses the original checked profile input and a separate 60-second
 observation budget, not an unbounded extension of the pre-allocation read.
 If it refuses after allocation, the error retains the created worktree identity;
@@ -928,12 +971,12 @@ repos:
       windows: "otools\\bin\\OpenEnlistment.bat"
 ```
 
-### Persisted model/effort/context preference at launch
+### Persisted model/effort/Fusion/context preference at launch
 
-Every launch built by `_build_launch_cmd` (interactive worktree create,
-resume, and recovery) appends `--model`, `--reasoning-effort`, and `--context`
+Fresh-conversation launches built by `_build_launch_cmd` append `--model`,
+`--reasoning-effort`, `--fusion-tier`, and `--context`
 flags derived from the persisted `~/.copilot/settings.json` keys `model`,
-`effortLevel`, and `contextTier` — whichever of the three are present and
+`effortLevel`, `fusionTier`, and `contextTier` — whichever are present and
 non-empty. This exists because Copilot CLI has been observed to ignore its
 own persisted settings values at startup, honoring only an explicit CLI flag
 or a mid-session `/model` change; without this, a machine's intended default
@@ -943,13 +986,29 @@ that settings file). The settings file may contain `//` line comments
 (JSON-with-comments); the reader tolerates them rather than silently
 dropping every preference on a strict-JSON parse failure.
 
-An explicit `--model`, `--reasoning-effort`, or `--context` already present
+The launcher passes the configured `fusionTier` as `--fusion-tier` only when the effective launch model is `auto` (matching Copilot CLI's requirement that Fusion tier applies only to `auto`). When the effective model is a named non-`auto` model or is unset, `fusionTier` is omitted so Copilot CLI does not reject the launch. It does not choose a tier or verify the CLI's orchestration behavior. Removing the setting disables its injection without changing the other preferences.
+
+Resume, including recovery, embodiment and restart of an existing conversation,
+does not inject ambient `model`, `effortLevel`, or `fusionTier` defaults. Instead,
+the launcher reads the resumed session's last-known model, reasoning effort,
+Fusion tier, and context tier (observed incrementally from the session's
+`events.jsonl` while ignoring subagent model events, and persisted on the
+worktree/session record on creation and session end) and re-expresses those
+values as explicit CLI flags so Copilot CLI retains mid-session `/model`
+switches across Resume. When no session selection is recorded, model, reasoning
+effort, and Fusion tier are left to Copilot and context still falls back to
+`contextTier`. Fusion tier is not reasoning effort.
+The resume target is selected before preference injection. Embodiment refuses a
+fresh/resume transition during preparation rather than launching a command with
+the wrong preference policy.
+
+An explicit `--model`, `--reasoning-effort`, `--fusion-tier`, or `--context` already present
 *anywhere* in the assembled launch command — a configured `launch` template,
 `copilot_args`, or a backend profile's `copilot_args` — always wins; this
 never duplicates or overrides it, bare or `=`-form. No
-`~/.copilot/settings.json`, or none of the three keys set, means no flags are
+`~/.copilot/settings.json`, or none of these keys set, means no flags are
 injected; the launch falls back to Copilot's own default resolution.
-Launch reads those defaults without restoring or rewriting global settings.
+Launch reads those defaults without restoring or rewriting global settings. On a managed machine, the file is the applied output of `agent-machines`, not a fresh desired-state resolution; unapplied configuration changes or local drift can therefore affect the launch.
 Settings changes belong to explicit machine setup/restore or configured
 background maintenance, not per-worktree or per-session startup. Folder pretrust
 is independent and remains enabled.
@@ -978,7 +1037,7 @@ all resolve `profile=None` unless the caller passes an explicit `--profile
 universal default the way the persisted-settings mechanism above does — see
 [ThomasMichon/copilot-extensions#4849](https://github.com/ThomasMichon/copilot-extensions/issues/4849).
 Until that lands, prefer the persisted `~/.copilot/settings.json`
-`model`/`effortLevel`/`contextTier` mechanism above for a default that must
+`model`/`effortLevel`/`fusionTier`/`contextTier` mechanism above for a default that must
 survive every launch path; reach for a named `copilot_profiles` entry plus an
 explicit `--profile` when a specific call site needs it (e.g. a different
 backend/provider per profile, not just a model string).
@@ -1066,10 +1125,10 @@ admission and is not waived by this ordinary merge.
 | `provider` | string | `gitea` | `gitea` \| `github` \| `azure-devops`. Selects which sub-agent / CLI opens the PR. |
 | `strategy` | string | `keep-alive` | Default disposition after `create-pr`: `keep-alive` (keep the worktree open to iterate on review feedback, pushing updates to the feature branch) or `detach` (finalize the worktree immediately; resume later via a fresh `create`). **`keep-alive` is the safe default** — driving every opened PR through to merge is the default conduct, so an unset `strategy` fails safe here, never to `detach`. Does **not** affect squash timing — squashing (when it happens at all) is always driven by `create-pr`'s own publish-vs-reuse decision (see `head_scheme` below and `pr-workflow.md`'s "Head scheme + branch topology" section), never by `strategy`. |
 | `branch_prefix` | string | `feature` | Prefix for generated feature-branch names (e.g. `feature/<slug>-<suffix>`). Used by the `snapshot` head scheme and as the `{prefix}` token in `head_pattern`. |
-| `push_timeout_seconds` | number | `180` | Positive, finite per-attempt deadline in seconds for managed PR-head pushes (`create-pr`, including reruns, and PR-mode `push-changes`). Set a larger bounded value when valid pre-push hooks need longer. Booleans, strings, null, zero, negatives, non-finite numbers, and values whose dependent budgets exceed portable signed 32-bit millisecond wait limits are configuration errors. Real hooks still run; expiration terminates the entire push/hook process tree. Publication-lock waits cover initial and stale-head recovery pushes, each with two authentication attempts, plus 30 seconds for the tip probe/cleanup (`4 * timeout + 30`). PR-update finalization wait/stale budgets cover both publication-lock waiting and the caller's publication, plus 120 seconds of fetch/rebase overhead (`8 * timeout + 180`). |
+| `push_timeout_seconds` | number | `180` | Positive, finite per-attempt deadline in seconds for managed PR-head pushes (`create-pr`, including reruns, and PR-mode `push-changes`). Set a larger bounded value when valid pre-push hooks need longer. Booleans, strings, null, zero, negatives, non-finite numbers, and values whose dependent budgets exceed portable signed 32-bit millisecond wait limits are configuration errors. Real hooks still run; expiration terminates the entire push/hook process tree. A complete authority holder allows four push attempts, eight bounded network acquisitions (base/fork acquisition, reconciliation, independent head proofs, final readback and remote discovery), and 90 seconds of local work: `holder = 4 * timeout + 8 * network_hard_timeout + 90`. Publication-lock waits cover that holder; PR-update wait/stale budgets cover authority contention plus the caller's complete publication (`2 * holder`). Network reads use a five-minute absolute ceiling and a resettable thirty-second output-idle warning; credential preparation and authentication retries share their original acquisition deadline. Legacy remote discovery shares one five-minute acquisition deadline across all configured candidates, rather than granting each candidate a fresh budget. |
 | `head_scheme` | string | `refspec` | How `create-pr` publishes the PR head — **naming + push mechanism only**. Both schemes leave the local worktree on `worktree/<id>` at its current PR-head commit (the squashed commit on first publish; a later reuse push against an already-open PR adds its new commits on top unsquashed, see `pr-workflow.md`'s "Head scheme + branch topology" — either way `worktree/<id>` is never reset off it, #1804). `refspec` (default, #1815/#1899): push `worktree/<id>` directly to the provider-resolved PR head ref — for example `worktree/<id>:refs/heads/pr/<slug>-<suffix>` on non-Azure-DevOps repos, or `worktree/<id>:refs/heads/user/<username>/<slug>-<suffix>` on Azure DevOps when no explicit `head_pattern` overrides it — with no local feature branch. Requires the repo's pre-push hook to permit the mediated push (honor `AGENT_WORKTREES_PR_PUSH=1`). `snapshot` (legacy/compatible): copy the current PR-head commit onto a separate local publish branch (`feature/<slug>-<suffix>` by default; Azure DevOps still defaults to `user/<username>/<slug>-<suffix>` when no explicit `head_pattern` is set) and push that — no reset, no checkout dance; needs no pre-push-hook cooperation, so it's the safe opt-out for a repo whose hook still blocks the refspec push. A parallel `--new` PR auto-falls-back to a snapshot ref even under `refspec`. A present-but-invalid value falls back to `snapshot` (the compatible scheme), not the refspec default. |
-| `head_pattern` | string | *(provider/scheme default)* | Template for the PR head branch name. Tokens: `{prefix}` `{slug}` `{suffix}` `{username}` `{machine}` `{topic}`. Empty ⇒ provider-aware default: `azure-devops` uses `user/{username}/{slug}-{suffix}` regardless of `head_scheme`; other providers keep the scheme defaults (`pr/{slug}-{suffix}` under `refspec` and `{prefix}/{slug}-{suffix}` under `snapshot` / `feature/<slug>`). `{username}` resolves from the repo's git identity (`user.email` local-part, then `user.name`). `create-pr --topic <token>` slugifies the token and folds it into those generated defaults as `...-{topic}-{suffix}`; an explicit `head_pattern` uses it only when the pattern itself references `{topic}` (otherwise `--topic` is a no-op with an informational note). **When `source_attribution` isn't `true`, a `head_pattern` (or an explicit `--branch`, or an existing-PR-reuse) whose effective resolved head embeds `{machine}`, the raw worktree id, or an unresolved `{worktree_id}` marker is a hard `create-pr` error, not a warning** — see `attribution-audit` below.
-| `source_attribution` | bool, or `"codename"` | `"codename"` | Embed a hidden marker in the initial PR body and publish later pushed heads as dedicated managed PR comments. Consumers use the newest marker. `"codename"` (default, codename-attribution-by-default) — a public-safe marker carrying the worktree's assigned codename (see `agent_worktrees.codename`), for a public repo that still wants an author to trace a stalled PR back to its worktree without publishing anything that decodes on its own; resolve it via `resolve --codename`/`embody --codename`, which resolves locally first and then via an automated cross-machine SSH scan (Phase 3) — a match on a different machine reports it (fails closed) rather than launching remotely. When the worktree is itself claimed as an outbound resource by another worktree (`owner_ref`), the marker also carries an optional `root=<codename>` field naming the ROOT ancestor worktree's own codename (`agent_worktrees.root_chain`; full detail: `docs/architecture.md`'s *PR Attribution & Codenames* section) — never a raw identifier, and omitted whenever that chain can't be safely resolved. Under `"codename"` mode specifically, the marker may also carry a THIRD, independent `enc=<token>` field — an AES-256-GCM-encrypted full identity (`agent_worktrees.identity_marker`), decryptable only by the holder of a shared symmetric key; opaque ciphertext to anyone else, so it is emitted automatically whenever a key is configured, no separate opt-in needed. Scoped to `"codename"` mode only: `true` mode already discloses the same identity in plaintext (nothing gained by also encrypting it), and `false` continues to emit no marker of any kind. A PR-active repo (`pr.enabled: true`) with a custom `codename.wordlist_path` configured must set this key explicitly before a new codename may be allocated (see `CodenameAttributionPolicyError`) -- a PR-disabled repo may still allocate from a custom wordlist without this setting, since it can never publish a marker. `false` — no marker at all; the fully anonymous opt-out. `true` — the full raw marker (worktree id, machine, session, head SHA); closed-circuit systems only, never a public repo. An unrecognized string value falls back to `false`, not `true` — a typo can't silently enable the raw-marker mode. `--no-attribution` can suppress any mode for one invocation. **Applies beyond the hidden marker too:** whenever this isn't exactly `true`, `create-pr` also hard-blocks publishing a *branch name* that itself carries the raw worktree id or machine name (the branch-name leak class, effort `pr-attribution-codenames` Phase 5) — run `attribution-audit` to check whether this repo's `head_pattern` is at risk under its current setting. |
+| `head_pattern` | string | *(provider/scheme default)* | Template for the PR head branch name. Tokens: `{prefix}` `{slug}` `{suffix}` `{username}` `{machine}` `{topic}`. Empty ⇒ provider-aware default: `azure-devops` uses `user/{username}/{slug}-{suffix}` regardless of `head_scheme`; other providers keep the scheme defaults (`pr/{slug}-{suffix}` under `refspec` and `{prefix}/{slug}-{suffix}` under `snapshot` / `feature/<slug>`). `{username}` resolves from the repo's git identity (`user.email` local-part, then `user.name`). `create-pr --topic <token>` slugifies the token and folds it into those generated defaults as `...-{topic}-{suffix}`; an explicit `head_pattern` uses it only when the pattern itself references `{topic}` (otherwise `--topic` is a no-op with an informational note). **When `source_attribution` isn't `true`, an effective head (including explicit or reused heads) containing a machine name, private worktree ID, or unresolved `{machine}` or `{worktree_id}` marker is a hard error.** An approved codename-plus-suffix alias may equal the stored ID. See `attribution-audit` below. |
+| `source_attribution` | bool, or `"codename"` | `"codename"` | Embed a hidden marker in the initial PR body and publish later pushed heads as dedicated managed PR comments. Consumers use the newest marker. `"codename"` publishes an approved alias, optionally including its allocation suffix and an approved root alias. It doesn't publish raw identity fields, even if the alias equals a codename-only worktree ID. Resolve the alias via `resolve --codename` or `embody --codename`; remote matches are reported rather than launched. If a shared key is configured, the marker also carries the full identity in the encrypted `enc=<token>` field. A PR-active repo (`pr.enabled: true`) with a custom `codename.wordlist_path` must set `source_attribution` explicitly before allocating a new codename. `false` emits no marker; `true` emits raw worktree, machine, session and head fields for closed-circuit systems only. An unrecognized string falls back to `false`. `--no-attribution` suppresses the marker for one invocation. The private-identifier check above still applies when the effective mode isn't `true`. |
 | `required_body_sections` | list[string] | `[]` | Markdown heading names that must exist with non-empty visible content before `create-pr` may publish, for example `[Intent, Changes, Validation]`. Use `--body` or `--body-file`; hidden comments do not satisfy a section. |
 | `automerge_label` | string | *(empty)* | **Review-vocabulary binding** for the `pr-*` command family. The label whose presence signals **merge consent** — the author's post-approval "auto-complete this" (applied by `pr-merge`). Empty ⇒ no auto-merge mechanism configured (the family declines rather than guessing a label). Example value: `auto-merge`. |
 | `hold_labels` | list | `[]` | **Review-vocabulary binding.** Labels that **block** consent/merge — an explicit hold or a state needing author action (e.g. a rebase). Empty ⇒ nothing is treated as a hold. Example value: `[do-not-merge, needs-rebase, wip]`. |
@@ -1083,6 +1142,7 @@ admission and is not waived by this ordinary merge.
 | `bypass_reason` | string | *(empty)* | Reason recorded on the policy bypass. |
 | `fork` | object | *(disabled)* | Role-aware fork-PR flow (see `efforts/2026/09/26 role-aware-fork-pr-flow/README.md`, GitHub-only). `{enabled, remote, owner}` — repo-wide default for whether `create-pr` publishes through a personal fork instead of a direct push; `push-changes` and a `create-pr` re-run then update a fork-headed PR's head on the remote and fork repo recorded when it was published, and refuse rather than push elsewhere if that remote is gone or now points at another repo (an older record without them: a PR branch found on `remote` and not on the repo's own remote). `enabled` (bool, default `false`); `remote` (string, default `"fork"`) — the local git remote name pointed at the fork; `owner` (string, default `""`) — override the fork-owner login used to build the `<owner>:<branch>` PR head (default: whoever the resolved token belongs to). Disabled by default — an unconfigured repo's push/PR flow is unchanged. |
 | `roles` | map | `{}` | Per-**live-permission-level** overrides layered onto this `PRConfig`, keyed by one of `read` / `triage` / `write` / `maintain` / `admin` (GitHub's permission vocabulary). Each entry may set any of `reviewer`, `review_blocking`, `self_approve`, `merge_actor`, `fork` — omitted fields inherit the base `PRConfig` unchanged. Networked actor-specific surfaces (`create-pr`, `pr-status`, `pr-watch wait`, and `pr-merge`) resolve the caller's live GitHub permission and layer the matching role before classifying or acting. Empty (the default) keeps the single configured flow. Example: a conservative base can omit `merge_actor`, while `maintain` adds `merge_actor: submitter-direct`; conversely, a `write` override can explicitly clear an inherited self-merge actor. |
+| `observation` | object | `{}` | Optional PR policy observation block (`requirements`, declarative `policy_rules`, and trusted `policy_extensions`) consumed by `agent-pull-requests`. See [Pluggable PR policy rules and extensions](../../agent-pull-requests/docs/configuration.md#pluggable-pr-policy-rules-and-extensions-probservation) for field schemas, trust/provenance rules, timeouts, and the JSON extension contract. |
 | `notes` | string | *(empty)* | Free-text, repo-specific guidance surfaced as an extra `Note:` line on every `pr_reminder()` (the "Reminder [...]" text every `pr-*` verb and `push-changes` already print). Exists because an agent interacts with PR config through `agent-worktrees repos get`/the `pr-*` verbs, not by reading this file's own comments — a comment explaining a non-obvious repo choice (e.g. why a bypass mode is `pull_request` and not `always`/`exempt`) never reaches a calling agent unless it rides along through a command's own output. Keep it short — one or two sentences. |
 
 > **`pr.fork`/`pr.roles` confirmation gate.** When the resolved flow for a
@@ -1382,8 +1442,9 @@ Reads degrade safely (a missing/malformed file yields an empty index); a bare
 `<anchor>/.agent-worktrees/related.yaml` fallback and an explicit marketplace
 overlay at
 `<anchor>/.copilot-extensions/agent-worktrees/marketplaces/<marketplace-id>/related.yaml`.
-Writes emit only non-empty fields, except that an explicitly empty `pr` block
-is retained to preserve clearing of inherited PR defaults.
+Writes emit only non-empty fields, except that explicitly empty `pr` and
+`plugins` declarations (`pr: {}`, `plugins: []`) are retained to preserve
+clearing of inherited defaults.
 
 An active plugin may contribute a lowest-precedence related-repo fragment by
 shipping `.agent-worktrees/related.yaml` in its payload. The active corpus is
@@ -1393,4 +1454,6 @@ and identity-verified rules. Disabled or unresolved plugins contribute nothing;
 the project and knowledge layers still replace relationship metadata wholesale.
 If a higher entry omits `pr`, contributed PR defaults survive; an explicit
 `pr` value replaces the lower related PR block without merging old target or
-credential fields. Empty blocks clear the inherited PR defaults.
+credential fields. Empty blocks clear the inherited PR defaults. The same
+omission rule applies to `plugins`: omitting `plugins` retains lower plugin
+selections, while an explicit `plugins` list (including `[]`) replaces them.

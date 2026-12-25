@@ -6,8 +6,13 @@ establish ownership. This module must remain importable with isolated Python.
 
 from __future__ import annotations
 
-import platform
+import sys
 from pathlib import Path
+
+TYPE_CHECKING = False
+if TYPE_CHECKING:
+    from collections.abc import Callable
+    from typing import Any
 
 
 def process_start_time(pid: int) -> str | None:
@@ -26,9 +31,10 @@ def process_start_time(pid: int) -> str | None:
     """
     if pid <= 0:
         return None
-    if platform.system() == "Windows":
+    # sys.platform avoids platform.system(), which queries WMI on Windows.
+    if sys.platform == "win32":
         return _start_time_windows(pid)
-    if platform.system() == "Darwin":
+    if sys.platform == "darwin":
         return _start_time_darwin(pid)
     return _start_time_posix(pid)
 
@@ -37,19 +43,22 @@ def _start_time_darwin(pid: int) -> str | None:
     import ctypes
 
     # Public proc_bsdinfo ABI from XNU bsd/sys/proc_info.h.
+    fields: list[tuple[str, Any]] = [
+        (name, ctypes.c_uint32) for name in (
+            "flags", "status", "exit_status", "pid", "parent_pid",
+            "uid", "gid", "real_uid", "real_gid", "saved_uid", "saved_gid", "reserved",
+        )
+    ]
+    fields += [
+        ("command", ctypes.c_char * 16), ("name", ctypes.c_char * 32),
+        ("files", ctypes.c_uint32), ("group", ctypes.c_uint32),
+        ("job_count", ctypes.c_uint32), ("tty_device", ctypes.c_uint32),
+        ("tty_group", ctypes.c_uint32), ("nice", ctypes.c_int32),
+        ("start_seconds", ctypes.c_uint64), ("start_microseconds", ctypes.c_uint64),
+    ]
+
     class BsdInfo(ctypes.Structure):
-        _fields_ = [
-            (name, ctypes.c_uint32) for name in (
-                "flags", "status", "exit_status", "pid", "parent_pid",
-                "uid", "gid", "real_uid", "real_gid", "saved_uid", "saved_gid", "reserved",
-            )
-        ] + [
-            ("command", ctypes.c_char * 16), ("name", ctypes.c_char * 32),
-            ("files", ctypes.c_uint32), ("group", ctypes.c_uint32),
-            ("job_count", ctypes.c_uint32), ("tty_device", ctypes.c_uint32),
-            ("tty_group", ctypes.c_uint32), ("nice", ctypes.c_int32),
-            ("start_seconds", ctypes.c_uint64), ("start_microseconds", ctypes.c_uint64),
-        ]
+        _fields_ = fields
 
     try:
         query = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True).proc_pidinfo
@@ -70,12 +79,14 @@ def process_is_alive(pid: int, birth: str) -> bool:
     """Require the original birth and native live state, not a retained dead PID."""
     if not isinstance(birth, str) or not birth:
         return False
-    if platform.system() == "Windows":
+    if sys.platform == "win32":
         return _start_time_windows(pid, require_live=True) == birth
     return process_start_time(pid) == birth
 
 
-def _windows_kernel():
+def _windows_kernel() -> Any:
+    if TYPE_CHECKING and sys.platform != "win32":  # narrows mypy only; never runs
+        raise AssertionError
     import ctypes
     from ctypes import wintypes
 
@@ -97,7 +108,9 @@ def _windows_kernel():
     return k32
 
 
-def _windows_handle_birth(k32, handle) -> str:
+def _windows_handle_birth(k32: Any, handle: Any) -> str:
+    if TYPE_CHECKING and sys.platform != "win32":  # narrows mypy only; never runs
+        raise AssertionError
     import ctypes
     from ctypes import wintypes
 
@@ -127,7 +140,7 @@ def _start_time_windows(pid: int, *, require_live: bool = False) -> str | None:
         k32.CloseHandle(handle)
 
 
-def open_windows_caller_lifetime():
+def open_windows_caller_lifetime() -> tuple[Callable[[], bool], Callable[[], None]]:
     """Pin the original caller across only the selected, known venv redirector.
 
     CPython's redirector waits for the real interpreter after its own caller
@@ -140,23 +153,25 @@ def open_windows_caller_lifetime():
     import sys
     from ctypes import wintypes
 
+    if TYPE_CHECKING and sys.platform != "win32":  # narrows mypy only; never runs
+        raise AssertionError
     k32 = _windows_kernel()
     k32.GetCurrentProcess.restype = wintypes.HANDLE
     k32.QueryFullProcessImageNameW.argtypes = [
         wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD),
     ]
     k32.QueryFullProcessImageNameW.restype = wintypes.BOOL
-    handles = []
+    handles: list[Any] = []
 
-    def close():
-        errors = []
+    def close() -> None:
+        errors: list[OSError] = []
         while handles:
             if not k32.CloseHandle(handles.pop()):
                 errors.append(ctypes.WinError(ctypes.get_last_error()))
         if errors:
             raise errors[0]
 
-    def pin(pid):
+    def pin(pid: int) -> Any:
         if pid <= 1 or pid == os.getpid():
             raise ProcessLookupError("original caller identity unavailable")
         handle = k32.OpenProcess(0x1000 | 0x100000, False, pid)
@@ -165,13 +180,13 @@ def open_windows_caller_lifetime():
         handles.append(handle)
         return handle
 
-    def image(handle):
+    def image(handle: Any) -> str:
         value, size = ctypes.create_unicode_buffer(32768), wintypes.DWORD(32768)
         if not k32.QueryFullProcessImageNameW(handle, 0, value, ctypes.byref(size)):
             raise ctypes.WinError(ctypes.get_last_error())
-        return value.value
+        return str(value.value)
 
-    def live():
+    def live() -> bool:
         return bool(handles) and all(k32.WaitForSingleObject(handle, 0) == 0x102 for handle in handles)
 
     try:
@@ -183,7 +198,8 @@ def open_windows_caller_lifetime():
             raise ProcessLookupError("original parent identity changed")
         selected = Path(sys.executable)
         if os.path.samefile(image(parent), selected) and not os.path.samefile(image(current), selected):
-            if not (selected.parent.parent / "pyvenv.cfg").is_file() or not os.path.samefile(image(current), sys._base_executable):
+            base = sys._base_executable  # type: ignore[attr-defined,unused-ignore]  # win32 stubs
+            if not (selected.parent.parent / "pyvenv.cfg").is_file() or not os.path.samefile(image(current), base):
                 raise ProcessLookupError("selected venv interpreter identity changed")
 
             class ProcessBasicInformation(ctypes.Structure):

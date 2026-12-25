@@ -20,6 +20,23 @@ PLUGIN_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 unset __index_publication_root
 . "$SCRIPT_DIR/../../../libs/installer-engine/installer-engine.sh"
 
+_bootstrap_python() {
+    local bootstrap_dir python
+    bootstrap_dir="${INSTALLER_ENGINE_DEPENDENCY_POLICY:-}"
+    bootstrap_dir="${bootstrap_dir%/*}"
+    if [[ "$bootstrap_dir" == /* && -f "$bootstrap_dir/bootstrap-uv.sh" ]] &&
+        python="$(
+            . "$bootstrap_dir/bootstrap-uv.sh" &&
+            resolve_uv_bootstrap_python "$bootstrap_dir/installer-instance-python-version.txt" Inspect </dev/null
+        )" &&
+        "$python" -I -S -B -c 'import sys; sys.exit(0 if sys.version_info >= (3,11) else 1)' </dev/null >/dev/null 2>&1; then
+        printf '%s\n' "$python"
+        return 0
+    fi
+    printf '%s\n' 'Agent Index requires prepared uv-managed Python from its prerequisite setup owner; no installation was attempted.' >&2
+    return 1
+}
+
 _uninstall_external_python() {
     local root="${1:?runtime root required}" candidate selected probe
     probe='import sys
@@ -35,17 +52,13 @@ for value in paths:
     for actual in (path, path.resolve(strict=True)):
         assert all(not actual.is_relative_to(boundary) for boundary in roots)
 sys.stdout.write(str(Path(sys.executable).resolve(strict=True)))'
-    while IFS= read -r candidate; do
-        case "$candidate" in "$root"/*|*WindowsApps*) continue ;; esac
-        case "${OSTYPE:-}" in
-            msys*|cygwin*) [[ "$candidate" == *.exe || ! -f "$candidate.exe" ]] || candidate="$candidate.exe" ;;
-        esac
-        selected="$("$candidate" -I -B -c "$probe" "$root" "$candidate" 2>/dev/null)" || continue
-        [[ -n "$selected" && -x "$selected" ]] || continue
+    candidate="$(_bootstrap_python)" || return 1
+    if selected="$("$candidate" -I -B -c "$probe" "$root" "$candidate" 2>/dev/null)" &&
+        [[ -n "$selected" && -x "$selected" ]]; then
         printf '%s' "$selected"
         return 0
-    done < <(type -aP python3 python 2>/dev/null)
-    printf '%s\n' 'Uninstall requires an existing external Python outside runtime and prefix closure' >&2
+    fi
+    printf '%s\n' 'Uninstall requires prepared uv-managed Python outside runtime and prefix closure' >&2
     return 1
 }
 
@@ -129,6 +142,13 @@ if [[ "$__legacy_action" == cell-provision ||
       "$__legacy_action" == slot-cutover ]]; then
     cd "$HOME"
 fi
+# agent-index provisions a host server venv (lancedb/pyarrow/numpy/fastapi), so
+# the shared 480s watchdog default can expire during cold wheel builds. Keep any
+# explicit operator override authoritative; supply 900s only as default.
+if [ -z "${AGENT_INDEX_INSTALL_DEADLINE_SEC:-}" ] && [ -z "${COPILOT_PLUGIN_INSTALL_DEADLINE_SEC:-}" ]; then
+    AGENT_INDEX_INSTALL_DEADLINE_SEC=900
+    export AGENT_INDEX_INSTALL_DEADLINE_SEC
+fi
 if [[ "$__skip_self_stage" -eq 0 ]]; then
 # === install-contract:v4 self-stage -- keep byte-identical across plugins ===
 # dotfiles #935: a plugin installer reads its own payload (src/, libs/,
@@ -157,7 +177,11 @@ if [[ -z "${COPILOT_PLUGIN_INSTALL_STAGED:-}" ||
     __ss_payload="$(cd "$__ss_self_dir/.." && pwd)"
     case "$(printf '%s' "$__ss_payload" | tr '\\' '/')" in
         */.copilot/installed-plugins/*)
-            __ss_name="$(sed -n 's/.*"name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$__ss_payload/plugin.json" 2>/dev/null | head -1)"
+            if declare -F _install_self_stage_plugin_name _install_self_stage_directory >/dev/null; then
+                __ss_name="$(_install_self_stage_plugin_name)"
+            else
+                __ss_name="$(sed -n 's/.*"name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$__ss_payload/plugin.json" 2>/dev/null | head -1)"
+            fi
             if [[ -n "$__ss_name" ]]; then
                 case "${OSTYPE:-}:$PWD" in
                     msys*:*/.copilot/installed-plugins/*|cygwin*:*/.copilot/installed-plugins/*)
@@ -172,7 +196,11 @@ if [[ -z "${COPILOT_PLUGIN_INSTALL_STAGED:-}" ||
                 fi
                 __ss_root="$HOME/.$__ss_name/.install-stage"
                 __ss_stage="$__ss_root/$(date -u +%Y%m%dT%H%M%S)-$$"
-                if mkdir -p "$__ss_stage" && cp -a "$__ss_payload" "$__ss_stage/"; then
+                if { if declare -F _install_self_stage_directory >/dev/null; then
+                         _install_self_stage_directory "$__ss_stage"
+                     else
+                         mkdir -p "$__ss_stage"
+                     fi; } && cp -a "$__ss_payload" "$__ss_stage/"; then
                     __ss_staged_payload="$__ss_stage/$(basename "$__ss_payload")"
                     __ss_entry="$__ss_staged_payload/scripts/$(basename "${BASH_SOURCE[0]}")"
                     # Reap prior stage dirs; NEVER touch a live one. Remove only a
@@ -191,7 +219,7 @@ if [[ -z "${COPILOT_PLUGIN_INSTALL_STAGED:-}" ||
                     # COPILOT_PLUGIN_INSTALL_DEADLINE_SEC, else 480s; <=0 disables.
                     __ss_deadline=480
                     __ss_dl_var="$(printf '%s' "$__ss_name" | sed 's/[^A-Za-z0-9][^A-Za-z0-9]*/_/g' | tr '[:lower:]' '[:upper:]')_INSTALL_DEADLINE_SEC"
-                    __ss_dl_raw="${!__ss_dl_var:-}"
+                    __ss_dl_raw="$(printenv "$__ss_dl_var" 2>/dev/null || true)"
                     if [[ -z "$__ss_dl_raw" ]]; then __ss_dl_raw="${COPILOT_PLUGIN_INSTALL_DEADLINE_SEC:-}"; fi
                     if [[ "$__ss_dl_raw" =~ ^-?[0-9]+$ ]]; then __ss_deadline="$__ss_dl_raw"; fi
                     export COPILOT_PLUGIN_INSTALL_STAGED=1
@@ -428,17 +456,7 @@ if [[ "$ACTION" == "cell-provision" ||
         _fail 'Installation-cell runtime coordinator is unavailable'
         exit 1
     }
-    CELL_PYTHON=""
-    for _candidate in python3 python; do
-        if command -v "$_candidate" >/dev/null 2>&1; then
-            CELL_PYTHON="$(command -v "$_candidate")"
-            break
-        fi
-    done
-    [[ -n "$CELL_PYTHON" ]] || {
-        _fail 'Python 3.10+ is required for installation-cell lifecycle actions'
-        exit 1
-    }
+    CELL_PYTHON="$(_bootstrap_python)" || exit 1
     CELL_ARGS=(
         "$CELL_RUNTIME"
         "$ACTION"
@@ -593,19 +611,6 @@ _versioned_gc() {
     fi
 }
 # === end install-contract:v3 versioned-venv ===
-
-_bootstrap_python() {
-    # A python to run the stdlib-only versioned_runtime.py helper BEFORE the slot
-    # venv exists (e.g. the pre-build toss). Prefers the current `venv` link's
-    # python, then python3/python on PATH. Prints nothing + returns 1 if none
-    # found (#935).
-    if [[ -x "$LINK_DIR/bin/python" ]]; then echo "$LINK_DIR/bin/python"; return 0; fi
-    local __c
-    for __c in python3 python; do
-        if command -v "$__c" >/dev/null 2>&1; then command -v "$__c"; return 0; fi
-    done
-    return 1
-}
 
 _payload_hash() {
     if [[ -n "${SOURCE_RUNTIME_IDENTITY:-}" ]]; then
@@ -931,7 +936,7 @@ _versioned_slot_clean() {
     py="$(_bootstrap_python)" || return 1
     [[ -n "$py" ]] || return 1
     if ! declare -F _runtime_construction_begin >/dev/null; then
-        helpers="$("$py" -I "$vr" --root "$INSTALL_DIR" construction-shell --shell sh)" || return 1
+        helpers="$("$py" -I -B "$vr" --root "$INSTALL_DIR" construction-shell --shell sh)" || return 1
         eval "$helpers"
     fi
     _runtime_construction_begin "$py" "$vr" "$INSTALL_DIR" "$SRC_VERSION" \
@@ -970,7 +975,7 @@ _source_kind() {
 # Returns 0 if found, 1 if not.
 _resolve_vendored_lib() {
     local lib_name="$1"
-    local candidate
+    local candidate python
 
     # 1. Vendored inside agent-index (marketplace install layout)
     candidate="$PLUGIN_DIR/libs/$lib_name"
@@ -991,24 +996,24 @@ _resolve_vendored_lib() {
     fi
 
     # 3. Git repo registry (~/.git-repos) -- use Python for safe YAML parsing
-    if [[ -f "$HOME/.git-repos" ]]; then
-        candidate="$(python3 -c "
-import pathlib, os
-try:
-    import yaml
-except ImportError:
+    if [[ -f "$HOME/.git-repos" ]] && python="$(_bootstrap_python)"; then
+        candidate="$("$python" -I -B -c '
+import pathlib, os, sys
+sys.path.insert(0, sys.argv[1])
+from resolve_effective_config import _load_yaml_mapping
+state, reg = _load_yaml_mapping(pathlib.Path.home() / ".git-repos")
+if state != "ready":
     raise SystemExit(1)
-reg = yaml.safe_load(pathlib.Path.home().joinpath('.git-repos').read_text())
-repo = (reg or {}).get('repos', {}).get('copilot-extensions', {})
+repo = (reg or {}).get("repos", {}).get("copilot-extensions", {})
 if repo:
-    p = repo.get('path', os.path.join(reg.get('srcroot', ''), 'copilot-extensions'))
+    p = repo.get("path", os.path.join(reg.get("srcroot", ""), "copilot-extensions"))
     p = os.path.expanduser(p)
-    lib = os.path.join(p, 'libs', '$lib_name')
-    if os.path.isfile(os.path.join(lib, 'pyproject.toml')):
+    lib = os.path.join(p, "libs", sys.argv[2])
+    if os.path.isfile(os.path.join(lib, "pyproject.toml")):
         print(lib)
         raise SystemExit(0)
 raise SystemExit(1)
-" 2>/dev/null)" && {
+' "$SCRIPT_DIR" "$lib_name" 2>/dev/null)" && {
             echo "$candidate"
             return 0
         }
@@ -1115,15 +1120,7 @@ _downgrade_guard() {
 }
 
 _find_python() {
-    local candidate
-    for candidate in python3 python; do
-        if command -v "$candidate" >/dev/null 2>&1 \
-           && "$candidate" --version 2>&1 | grep -qi python; then
-            printf '%s\n' "$candidate"
-            return 0
-        fi
-    done
-    return 1
+    _bootstrap_python
 }
 
 # --- self-provisioning helpers (runtime-self-provisioning pattern) -----------
@@ -1135,26 +1132,49 @@ _ensure_uv() {
 }
 
 _uv_pip_install() {
-    invoke_uv_pip_install_resilient "${UV_COMMAND:-uv}" "$@"
+    local out rc=0 delay attempt=0
+    local -a delays=(5 15 30)
+    if [[ -n "${_INDEX_METADATA_404_RETRY_DELAYS+x}" ]]; then
+        delays=("${_INDEX_METADATA_404_RETRY_DELAYS[@]}")
+    fi
+    local max_retries="${#delays[@]}"
+    out="$(invoke_uv_pip_install_resilient "${UV_COMMAND:-uv}" "$@" 2>&1)" || rc=$?
+    for delay in "${delays[@]}"; do
+        if [[ $rc -eq 0 ]] || ! {
+            grep -qiE '\.whl\.metadata([^[:alnum:]_]|$)' <<<"$out" &&
+            grep -qiE 'HTTP[[:space:]]+status([[:space:]]+client[[:space:]]+error)?[[:space:]]*\(?[[:space:]]*404([^0-9]|$)|HTTP[[:space:]]+404([^0-9]|$)|(^|[^0-9])404[[:space:]]+(Not[[:space:]]+Found|Client[[:space:]]+Error)([^[:alnum:]_]|$)|status([[:space:]]+code)?[:=]?[[:space:]]*404([^0-9]|$)' <<<"$out"
+        }; then
+            break
+        fi
+        attempt=$((attempt + 1))
+        local warn_msg="uv resolution hit a transient HTTP 404 on .whl.metadata (feed ingestion lag) -- retrying in ${delay}s (attempt ${attempt}/${max_retries})"
+        if declare -F _warn >/dev/null 2>&1; then _warn "$warn_msg"; else printf '%s\n' "$warn_msg" >&2; fi
+        if [[ "$delay" -gt 0 ]]; then sleep "$delay"; fi
+        rc=0
+        out="$(invoke_uv_pip_install_resilient "${UV_COMMAND:-uv}" "$@" 2>&1)" || rc=$?
+    done
+    printf '%s\n' "$out"
+    return "$rc"
 }
 
 # Mirror pip's configured index to uv on a governed box (public PyPI TLS-blocked):
-# uv does not read pip.conf, so derive index-url from pip config / the pip.conf
-# files and export it. No-op where pip has no index (e.g. pristine -- the index
-# then arrives via env / the clean-room fixture).
+# uv does not read pip.conf; the canonical data reader retains its precedence.
 _ensure_uv_index() {
     [[ -n "${UV_INDEX_URL:-}${UV_DEFAULT_INDEX:-}" ]] && return 0
-    local idx=""
-    if command -v pip >/dev/null 2>&1; then idx="$(pip config get global.index-url 2>/dev/null | tr -d '[:space:]' || true)"; fi
-    if [[ -z "$idx" ]] && command -v pip3 >/dev/null 2>&1; then idx="$(pip3 config get global.index-url 2>/dev/null | tr -d '[:space:]' || true)"; fi
-    if [[ -z "$idx" ]]; then
-        local f
-        for f in "${PIP_CONFIG_FILE:-}" "$HOME/.config/pip/pip.conf" "$HOME/.pip/pip.conf" /etc/pip.conf /etc/xdg/pip/pip.conf; do
-            [[ -n "$f" && -f "$f" ]] || continue
-            idx="$(sed -n 's/^[[:space:]]*index-url[[:space:]]*=[[:space:]]*//p' "$f" | head -n1 | tr -d '[:space:]')"
-            [[ -n "$idx" ]] && break
-        done
+    local uv_cmd="${1:?selected uv command required}" py idx site_prefix=""
+    local helper_dir="${INSTALLER_ENGINE_DEPENDENCY_POLICY%/*}"
+    if [[ ! -f "$helper_dir/installer_pip_index.py" ]]; then
+        _fail 'The index reader is not prepared; use the owning source-preparation flow.'
+        return 1
     fi
+    if [[ -n "${VIRTUAL_ENV:-}" && -f "$VIRTUAL_ENV/pyvenv.cfg" ]]; then
+        site_prefix="$VIRTUAL_ENV"
+    elif [[ -n "${CONDA_PREFIX:-}" && -d "$CONDA_PREFIX/conda-meta" ]]; then
+        site_prefix="$CONDA_PREFIX"
+    fi
+    py="$(_bootstrap_python)" || return 1
+    idx="$("$py" -I -B -X utf8 "$helper_dir/installer_pip_index.py" \
+        --uv "$uv_cmd" --site-prefix "$site_prefix" </dev/null)" || return 1
     if [[ -n "$idx" ]]; then export UV_DEFAULT_INDEX="$idx"; _step "uv index derived from pip config (governed-feed bridge)"; fi
 }
 
@@ -1260,27 +1280,29 @@ _test_index_venv() {
     [[ "$actual" == "$expected" ]]
 }
 
-_new_index_venv() {
-    local dir="$1" python="$2" base_python="$3" have_uv="$4" output rc=0
+_new_index_venv() (
+    local dir="$1" python="$2" output rc=0
     if _test_index_venv "$dir" "$python"; then return 0; fi
-    if [[ "$dir" != "$VENV_DIR" && -e "$dir" ]]; then
-        _warn "Existing venv failed interpreter/prefix health validation -- rebuilding: $dir"
-        rm -rf -- "$dir" || return 1
-    fi
-    if [[ "$have_uv" == 1 ]]; then
-        output="$(invoke_uv_venv_resilient "${UV_COMMAND:-uv}" "$dir" --allow-existing 2>&1)" || rc=$?
-        if [[ "$rc" == 0 ]] && _test_index_venv "$dir" "$python"; then return 0; fi
-        _warn "uv venv failed health validation (exit $rc): $output"
-    fi
-    if ! output="$("$base_python" -m venv "$dir" 2>&1)"; then
-        _warn "Python venv fallback failed: $output"
+    local uv_command="${UV_COMMAND:-}" helper_dir="${INSTALLER_ENGINE_DEPENDENCY_POLICY:-}"
+    helper_dir="${helper_dir%/*}"
+    if [[ "$uv_command" != /* || ! -f "$uv_command" || ! -x "$uv_command" ||
+          "$helper_dir" != /* || ! -f "$helper_dir/bootstrap-uv.sh" ]]; then
+        _warn 'uv venv requires the selected UV executable and prepared bootstrap support'
         return 1
     fi
-    if ! _test_index_venv "$dir" "$python"; then
-        _warn "Created venv failed interpreter/prefix health validation: $dir"
-        return 1
-    fi
-}
+    . "$helper_dir/bootstrap-uv.sh" || return 1
+    unset UV_CONFIG_FILE
+    export UV_NO_CONFIG=1
+    _index_construct_venv() {
+        invoke_uv_bootstrap_environment "$uv_command" "$@"
+    }
+    # Runtime 3.12 is selected independently of the helper; the slot owner retains cleanup.
+    output="$(invoke_uv_venv_resilient _index_construct_venv "$dir" \
+        --python 3.12 --managed-python --no-project --allow-existing 2>&1)" || rc=$?
+    if [[ "$rc" == 0 ]] && _test_index_venv "$dir" "$python"; then return 0; fi
+    _warn "uv venv failed health validation (exit $rc): $output"
+    return 1
+)
 
 _test_index_server_venv() {
     local dir="$1" python="$2"
@@ -1293,7 +1315,7 @@ _test_index_server_venv() {
 _install_server_venv() {
     # Hosts require one complete sibling service runtime. The primary CLI is
     # base-only; failed sibling provisioning must prevent candidate activation.
-    local install_role="$1" py="$2"
+    local install_role="$1"
     if [[ "$install_role" != "host" ]]; then
         _skip 'Server venv: skipped (client role never runs the service)'
         return 0
@@ -1304,11 +1326,13 @@ _install_server_venv() {
     local have_uv=0
     command -v uv >/dev/null 2>&1 && have_uv=1
 
-    if ! _new_index_venv "$server_venv_dir" "$server_venv_python" "$py" "$have_uv"; then
+    if declare -F _step >/dev/null 2>&1; then _step 'Server venv: preparing virtual environment'; fi
+    if ! _new_index_venv "$server_venv_dir" "$server_venv_python"; then
             _warn "Server venv creation failed -- $server_venv_python not found"
             return 1
     fi
 
+    if declare -F _step >/dev/null 2>&1; then _step 'Server venv: installing vendored libraries'; fi
     local lib_name lib_dir
     for lib_name in zdd agent-procutil dropin-registry; do
         if ! lib_dir="$(_resolve_vendored_lib "$lib_name")"; then
@@ -1316,7 +1340,7 @@ _install_server_venv() {
             return 1
         fi
         if [[ "$have_uv" -eq 1 ]]; then
-            _uv_pip_install --python "$server_venv_python" "$lib_dir" --quiet >/dev/null 2>&1
+            _uv_pip_install --python "$server_venv_python" "$lib_dir" --quiet >/dev/null
         else
             "$server_venv_python" -I "$SCRIPT_DIR/installer_dependency_policy.py" --uv uv -- --python "$server_venv_python" "$lib_dir" >/dev/null 2>&1
         fi || {
@@ -1325,9 +1349,10 @@ _install_server_venv() {
         }
     done
 
+    if declare -F _step >/dev/null 2>&1; then _step 'Server venv: installing [store,server] dependencies'; fi
     local srv_out srv_rc=0
     if [[ "$have_uv" -eq 1 ]]; then
-        srv_out="$(_uv_pip_install --python "$server_venv_python" "${PLUGIN_DIR}[store,server]" 2>&1)" || srv_rc=$?
+        srv_out="$(_uv_pip_install --python "$server_venv_python" "${PLUGIN_DIR}[store,server]")" || srv_rc=$?
     else
         srv_out="$("$server_venv_python" -I "$SCRIPT_DIR/installer_dependency_policy.py" --uv uv -- --python "$server_venv_python" "${PLUGIN_DIR}[store,server]" 2>&1)" || srv_rc=$?
     fi
@@ -1336,6 +1361,7 @@ _install_server_venv() {
         printf '%s\n' "$srv_out" >&2
         return 1
     fi
+    if declare -F _step >/dev/null 2>&1; then _step 'Server venv: validating host health'; fi
     if ! _test_index_server_venv "$server_venv_dir" "$server_venv_python"; then
         _warn 'Server venv failed complete host health validation'
         return 1
@@ -1492,11 +1518,11 @@ _ensure_runtime() {
         exit 1
     fi
     local py
-    py="$(_find_python)" || { _fail 'Python not found on PATH (need 3.10+)'; exit 1; }
+    py="$(_find_python)" || { _fail 'Prepared uv-managed Python is unavailable'; exit 1; }
     _ok "Python: $py"
     # Self-acquire uv (vendored if absent) + mirror the governed pip index to uv
     # so a solo/standalone install works on a pristine or governed box.
-    _ensure_uv_index
+    _ensure_uv_index "${UV_COMMAND:-}" || return 1
     local have_uv=0
     command -v uv >/dev/null 2>&1 && have_uv=1
 
@@ -1515,7 +1541,7 @@ _ensure_runtime() {
         active_python="$INSTALL_DIR/versions/$active_version/bin/python"
         [[ -x "$active_python" ]] || active_python="$INSTALL_DIR/versions/$active_version/Scripts/python.exe"
         if _test_index_venv "$INSTALL_DIR/versions/$active_version" "$active_python" \
-            && "$active_python" "$SCRIPT_DIR/versioned_runtime.py" --root "$INSTALL_DIR" --link-name ".venv" is-complete "$active_version" >/dev/null 2>&1 \
+            && "$active_python" -B "$SCRIPT_DIR/versioned_runtime.py" --root "$INSTALL_DIR" --link-name ".venv" is-complete "$active_version" >/dev/null 2>&1 \
             && _runtime_origin_under "$active_python" "$INSTALL_DIR/versions/$active_version"; then
             active_ready=1
         fi
@@ -1536,56 +1562,36 @@ _ensure_runtime() {
     if [[ "$preparation_rc" == 3 ]]; then _skip 'Runtime preparation superseded'; return 0; fi
     [[ "$preparation_rc" == 0 ]] || return "$preparation_rc"
     if ! _test_index_venv "$VENV_DIR" "$VENV_PYTHON"; then _versioned_slot_clean || return 1; fi
-    if ! _new_index_venv "$VENV_DIR" "$VENV_PYTHON" "$py" "$have_uv"; then
+    if ! _new_index_venv "$VENV_DIR" "$VENV_PYTHON"; then
         _fail "Runtime venv failed interpreter/prefix health validation: $VENV_DIR"
         exit 1
     fi
 
 
-    # zdd (zero-downtime cutover primitives: routing table + orchestrator).
-    local zdd_dir
-    if zdd_dir="$(_resolve_zdd)"; then
-        if [[ "$have_uv" -eq 1 ]]; then
-            _uv_pip_install --python "$VENV_PYTHON" "$zdd_dir" --reinstall-package agent-zdd --refresh-package agent-zdd --quiet
-        else
-            "$VENV_PYTHON" -I "$SCRIPT_DIR/installer_dependency_policy.py" --uv uv -- --python "$VENV_PYTHON" "$zdd_dir" >/dev/null
-        fi || {
-            _fail "zdd install failed"
-            exit 1
-        }
-    elif _zdd_installed; then
-        _skip "zdd already installed in venv (marketplace layout)"
-    else
+    # Required vendored sources. uv resolves every one of them through
+    # [tool.uv.sources] in the single package install below (each lib's
+    # [tool.uv] cache-keys rebuilds it when its source changes); only the
+    # non-uv fallback preinstalls them one by one.
+    local zdd_dir procutil_dir dropin_dir lib_dir
+    zdd_dir="$(_resolve_zdd)" || zdd_dir=""
+    if [[ -z "$zdd_dir" ]] && ! _zdd_installed; then
         _fail "Cannot locate zdd library. Reinstall the agent-index plugin from the marketplace (copilot plugin install agent-index@copilot-extensions), then rerun this installer."
         exit 1
     fi
-
-    # agent-procutil is a `uv`-editable canonical reference in a dev
-    # checkout (vendor-pointer-generalization effort: no local copy at
-    # all) and not on PyPI -- pre-install it the same way as zdd above, so
-    # the non-uv (bare-pip) fallback below can still resolve it.
-    local procutil_dir
-    if procutil_dir="$(_resolve_vendored_lib agent-procutil)"; then
-        if [[ "$have_uv" -eq 1 ]]; then
-            _uv_pip_install --python "$VENV_PYTHON" "$procutil_dir" --reinstall-package agent-procutil --refresh-package agent-procutil --quiet
-        else
-            "$VENV_PYTHON" -I "$SCRIPT_DIR/installer_dependency_policy.py" --uv uv -- --python "$VENV_PYTHON" "$procutil_dir" >/dev/null
-        fi || {
-            _fail "agent-procutil install failed"
-            exit 1
-        }
-    fi
-
-    local dropin_dir
     if ! dropin_dir="$(_resolve_vendored_lib dropin-registry)"; then
         _fail 'Cannot locate dropin-registry dependency source'
         exit 1
     fi
-    if [[ "$have_uv" -eq 1 ]]; then
-        _uv_pip_install --python "$VENV_PYTHON" "$dropin_dir" --quiet
-    else
-        "$VENV_PYTHON" -I "$SCRIPT_DIR/installer_dependency_policy.py" --uv uv -- --python "$VENV_PYTHON" "$dropin_dir"
-    fi || { _fail 'dropin-registry install failed'; exit 1; }
+    if [[ "$have_uv" -ne 1 ]]; then
+        procutil_dir="$(_resolve_vendored_lib agent-procutil)" || procutil_dir=""
+        for lib_dir in "$zdd_dir" "$procutil_dir" "$dropin_dir"; do
+            [[ -n "$lib_dir" ]] || continue
+            "$VENV_PYTHON" -I "$SCRIPT_DIR/installer_dependency_policy.py" --uv uv -- --python "$VENV_PYTHON" "$lib_dir" >/dev/null || {
+                _fail "Vendored library install failed: $lib_dir"
+                exit 1
+            }
+        done
+    fi
 
     _pip_install() {
         # Both roles retain a light primary CLI. A host's service dependencies
@@ -1606,7 +1612,7 @@ _ensure_runtime() {
     install_role="$(_required_runtime_role)"
     _ok 'Package installed: agent-index'
 
-    if ! _install_server_venv "$install_role" "$py"; then
+    if ! _install_server_venv "$install_role"; then
         _fail 'Required host runtime failed provisioning -- not activating'
         exit 1
     fi
@@ -1752,8 +1758,7 @@ _activation_role() {
     me="$(printf '%s' "${AGENT_INDEX_MACHINE:-$(hostname -s)}" |
         tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
     local py role
-    py="$(command -v python3 || command -v python || true)"
-    [[ -n "$py" ]] || { printf 'unconfigured'; return 0; }
+    py="$(_bootstrap_python)" || { printf 'unconfigured'; return 0; }
     if ! role="$("$py" -B -E -X utf8 "$SCRIPT_DIR/resolve-activation-role.py" --repo "$repo_root" --machine "$me" 2>/dev/null)"; then
         _warn 'Activation role resolver failed -- leaving this repository unconfigured'
         printf 'unconfigured'
@@ -1770,7 +1775,7 @@ _install_engine() {
     local py vr="$SCRIPT_DIR/versioned_runtime.py" selected engine_version="$SRC_VERSION"
     py="$(_bootstrap_python)" || return 1
     if [[ -e "$ENGINE_HOME/current-version" || -e "$ENGINE_HOME/last-known-good" ]] \
-        && selected="$("$py" -I "$vr" --root "$ENGINE_HOME" resolve-python)" \
+        && selected="$("$py" -I -B "$vr" --root "$ENGINE_HOME" resolve-python)" \
         && [[ -n "$selected" && "${1:-}" != upgrade ]]; then
         ENGINE_VENV_PYTHON="$selected"
         ENGINE_VENV="$(dirname "$(dirname "$selected")")"
@@ -1784,7 +1789,8 @@ _install_engine() {
     ENGINE_VENV_PYTHON="$ENGINE_VENV/bin/python"
     _install_engine_build() (
     local helpers payload_hash
-    helpers="$("$py" -I "$vr" --root "$ENGINE_HOME" construction-shell --shell sh)" || return 1
+    _ensure_uv_index "${UV_COMMAND:-}" || return 1
+    helpers="$("$py" -I -B "$vr" --root "$ENGINE_HOME" construction-shell --shell sh)" || return 1
     eval "$helpers"
     payload_hash="$(_payload_hash)" || return 1
     _runtime_construction_begin "$py" "$vr" "$ENGINE_HOME" "$engine_version" \
@@ -1802,30 +1808,16 @@ _install_engine() {
         _step 'Provisioning durable engine runtime (torch stack) -- one-time, may take a while'
     fi
     mkdir -p "$ENGINE_HOME"
-    _ensure_uv_index
-    _new_index_venv "$ENGINE_VENV" "$ENGINE_VENV_PYTHON" "$py" "$have_uv" || return 1
+    _new_index_venv "$ENGINE_VENV" "$ENGINE_VENV_PYTHON" || return 1
 
-    # zdd is a declared dependency of agent-index but is not on PyPI -- install it
-    # from the vendored lib first so pip can satisfy the requirement.
-    local zdd_dir
-    if zdd_dir="$(_resolve_zdd)"; then
-        if [[ "$have_uv" -eq 1 ]]; then
-            _uv_pip_install --python "$ENGINE_VENV_PYTHON" "$zdd_dir" --reinstall-package agent-zdd --refresh-package agent-zdd --quiet >/dev/null 2>&1 || { _warn 'Engine zdd install failed'; return 1; }
-        else
-            "$ENGINE_VENV_PYTHON" -I "$SCRIPT_DIR/installer_dependency_policy.py" --uv uv -- --python "$ENGINE_VENV_PYTHON" "$zdd_dir" >/dev/null 2>&1 || { _warn 'Engine zdd install failed'; return 1; }
-        fi
-    fi
-
-    # Local libraries remain source-attributable; external dependencies resolve
-    # through the same configured-feed seasoning policy.
-    local rc=0
-    local procutil_dir
-    if procutil_dir="$(_resolve_vendored_lib agent-procutil)"; then
-        if [[ "$have_uv" -eq 1 ]]; then
-            _uv_pip_install --python "$ENGINE_VENV_PYTHON" "$procutil_dir" --reinstall-package agent-procutil --refresh-package agent-procutil --quiet >/dev/null 2>&1 || rc=$?
-        else
-            "$ENGINE_VENV_PYTHON" -I "$SCRIPT_DIR/installer_dependency_policy.py" --uv uv -- --python "$ENGINE_VENV_PYTHON" "$procutil_dir" >/dev/null 2>&1 || rc=$?
-        fi
+    # uv resolves the vendored libs through [tool.uv.sources] in the single
+    # engine transaction below; only the non-uv fallback preinstalls them.
+    local rc=0 lib_dir
+    if [[ "$have_uv" -ne 1 ]]; then
+        for lib_dir in "$(_resolve_zdd)" "$(_resolve_vendored_lib agent-procutil)"; do
+            [[ -n "$lib_dir" && "$rc" -eq 0 ]] || continue
+            "$ENGINE_VENV_PYTHON" -I "$SCRIPT_DIR/installer_dependency_policy.py" --uv uv -- --python "$ENGINE_VENV_PYTHON" "$lib_dir" >/dev/null 2>&1 || rc=$?
+        done
     fi
 
     # agent-index-engine (plugins/agent-index/server/) -- a SEPARATE, independently
@@ -1840,12 +1832,9 @@ _install_engine() {
     if [[ "$rc" -ne 0 ]]; then
         :
     elif [[ "$have_uv" -eq 1 ]]; then
-        _uv_pip_install --python "$ENGINE_VENV_PYTHON" "$PLUGIN_DIR" || rc=$?
-        if [[ "$rc" -eq 0 ]]; then
-            local uv_args=(--python "$ENGINE_VENV_PYTHON" "$PLUGIN_DIR" "$PLUGIN_DIR/server")
-            [[ "$upgrade" -eq 1 ]] && uv_args+=(--upgrade)
-            _uv_pip_install "${uv_args[@]}" || rc=$?
-        fi
+        local uv_args=(--python "$ENGINE_VENV_PYTHON" "$PLUGIN_DIR" "$PLUGIN_DIR/server")
+        [[ "$upgrade" -eq 1 ]] && uv_args+=(--upgrade)
+        _uv_pip_install "${uv_args[@]}" || rc=$?
         if [[ "$rc" -eq 0 && -n "$torch_idx" ]]; then
             _step "Resolving CUDA torch and dependencies from the configured CUDA wheel index"
             _uv_pip_install --python "$ENGINE_VENV_PYTHON" --index-url "$torch_idx"  --reinstall-package torch torch || rc=$?
@@ -1878,7 +1867,7 @@ _install_engine() {
     for name in versioned_runtime_leases.py versioned_runtime_construction.py versioned_runtime_source.py versioned_runtime_publication.py versioned_runtime.py; do
         _runtime_publication_copy "$SCRIPT_DIR/$name" "$ENGINE_HOME/$name" || return 1
     done
-    "$py" -I "$vr" --root "$ENGINE_HOME" --link-name '.venv' activate "$engine_version" --no-link || return 1
+    "$py" -I -B "$vr" --root "$ENGINE_HOME" --link-name '.venv' activate "$engine_version" --no-link || return 1
     _runtime_construction_finish || return 1
     if [[ "${1:-}" == upgrade ]]; then
         _ok "Engine runtime updated (durable venv): $ENGINE_VENV"
@@ -1901,6 +1890,7 @@ _restart_engine_daemon() {
         return 0
     fi
     if command -v systemctl >/dev/null 2>&1 && [[ -f "$UNIT_DIR/$ENGINE_SYSTEMD_UNIT" ]]; then
+        _write_engine_files || return $?
         systemctl --user restart "$ENGINE_SYSTEMD_UNIT" 2>/dev/null || true
         if systemctl --user is-active "$ENGINE_SYSTEMD_UNIT" >/dev/null 2>&1; then
             _ok "Engine daemon restarted (new engine runtime loaded) ($ENGINE_SYSTEMD_UNIT)"
@@ -1912,37 +1902,129 @@ _restart_engine_daemon() {
     fi
 }
 
+_write_native_service_launcher() {
+    local root="$1" launcher="$2" mode="$3" legacy_python="${4:-}"
+    local uv support source staged
+    uv="$(ensure_uv "$INSTALL_DIR" tool 0)" || return 1
+    [[ "$uv" == /* && -x "$uv" ]] || return 1
+    mkdir -p "$root/bin" || return 1
+    for support in service-runtime.sh resolve-runtime.sh bootstrap-uv.sh native_owned.sh daemon_instance_runtime.pyz; do
+        source="$SCRIPT_DIR/$support"
+        if [[ ! -f "$source" ]]; then
+            case "$support" in
+                bootstrap-uv.sh) source="$SCRIPT_DIR/../../../libs/installer-engine/$support" ;;
+                native_owned.sh) source="$SCRIPT_DIR/../../../libs/agent-procutil/src/agent_procutil/$support" ;;
+            esac
+        fi
+        [[ -f "$source" ]] || { _fail "Service admission support unavailable: $support"; return 1; }
+        _runtime_publication_copy "$source" "$root/bin/$support" || return 1
+    done
+    _runtime_publication_stage "$launcher" staged || return 1
+    {
+        printf '%s\n' '#!/bin/bash' 'set -euo pipefail'
+        printf 'exec /bin/bash %q %q %q %q %q "$@"\n' \
+            "$root/bin/service-runtime.sh" "$root" "$uv" "$mode" "$legacy_python"
+    } > "$staged" || return 1
+    chmod +x "$staged" || return 1
+    _runtime_publication_commit_file "$launcher" "$staged"
+}
+
 _write_engine_files() {
     if [[ ! -f "$ENGINE_ENV_FILE" ]]; then
         cat > "$ENGINE_ENV_FILE" << 'ENVEOF'
 # agent-index engine daemon environment
 AGENT_INDEX_ENGINE_HOST=127.0.0.1
 AGENT_INDEX_ENGINE_PORT=8421
+AGENT_INDEX_PORT=8421
 ENVEOF
         _ok "Engine env: $ENGINE_ENV_FILE"
     else
         _skip "Engine env already exists: $ENGINE_ENV_FILE"
     fi
-    cat > "$ENGINE_LAUNCHER" << EOF
-#!/usr/bin/env bash
-set -euo pipefail
-export PYTHONUTF8=1
-export AGENT_INDEX_ENGINE_HOME="$ENGINE_HOME"
-if [[ -f "$ENGINE_ENV_FILE" ]]; then
+    if [[ "$(uname -s)" == Linux ]]; then
+        _write_native_service_launcher "$ENGINE_HOME" "$ENGINE_LAUNCHER" engine "$ENGINE_VENV_PYTHON"
+        return $?
+    fi
+    local uv support source staged
+    uv="$(ensure_uv "$INSTALL_DIR" tool 0)" || return 1
+    [[ "$uv" == /* && -x "$uv" ]] || return 1
+    mkdir -p "$ENGINE_HOME/bin" || return 1
+    for support in resolve-runtime.sh bootstrap-uv.sh native_capture.sh; do
+        source="$SCRIPT_DIR/$support"
+        if [[ "$support" == bootstrap-uv.sh && ! -f "$source" ]]; then
+            source="$SCRIPT_DIR/../../../libs/installer-engine/$support"
+        elif [[ "$support" == native_capture.sh && ! -f "$source" ]]; then
+            source="$SCRIPT_DIR/../../../libs/agent-procutil/src/agent_procutil/$support"
+        fi
+        [[ -f "$source" ]] || { _fail "Engine admission support unavailable: $support"; return 1; }
+        _runtime_publication_copy "$source" "$ENGINE_HOME/bin/$support" || return 1
+    done
+    _runtime_publication_stage "$ENGINE_LAUNCHER" staged || return 1
+    {
+        printf '%s\n' '#!/bin/bash' 'set -euo pipefail' 'export PYTHONUTF8=1'
+        printf 'root=%q\nuv=%q\npython=%q\nenv_file=%q\n' \
+            "$ENGINE_HOME" "$uv" "$ENGINE_VENV_PYTHON" "$ENGINE_ENV_FILE"
+        cat << 'EOF'
+export AGENT_INDEX_ENGINE_HOME="$root"
+if [[ -f "$env_file" ]]; then
     set -a
     # shellcheck disable=SC1090
-    . "$ENGINE_ENV_FILE"
+    . "$env_file"
     set +a
 fi
-cd "$ENGINE_HOME"
-python="$ENGINE_VENV_PYTHON"
-if [[ -e "$ENGINE_HOME/current-version" || -e "$ENGINE_HOME/last-known-good" ]]; then
-    python="\$("\$python" -I "$ENGINE_HOME/versioned_runtime.py" --root "$ENGINE_HOME" resolve-python)"
-    [[ -n "\$python" ]] || { printf '%s\n' 'No completed engine runtime is selectable' >&2; exit 1; }
+# Match _default_engine_port() and docs/configuration.md across launchers.
+engine_port="${AGENT_INDEX_ENGINE_PORT:-}"
+legacy_port="${AGENT_INDEX_PORT:-}"
+if [[ -n "${engine_port//[[:space:]]/}" ]]; then
+    if [[ "$engine_port" =~ ^[[:space:]]*([0-9]{1,5})[[:space:]]*$ ]] &&
+       (( 10#${BASH_REMATCH[1]} >= 1 && 10#${BASH_REMATCH[1]} <= 65535 )); then
+        AGENT_INDEX_ENGINE_PORT="$((10#${BASH_REMATCH[1]}))"
+    else
+        AGENT_INDEX_ENGINE_PORT=8421
+    fi
+elif [[ -n "${legacy_port//[[:space:]]/}" ]]; then
+    if [[ "$legacy_port" =~ ^[[:space:]]*([0-9]{1,5})[[:space:]]*$ ]] &&
+       (( 10#${BASH_REMATCH[1]} >= 1 && 10#${BASH_REMATCH[1]} <= 65535 )); then
+        AGENT_INDEX_ENGINE_PORT="$((10#${BASH_REMATCH[1]}))"
+    else
+        AGENT_INDEX_ENGINE_PORT=8421
+    fi
+else
+    AGENT_INDEX_ENGINE_PORT=8421
 fi
-exec "\$python" -I -X utf8 -m agent_index engine run
+export AGENT_INDEX_ENGINE_PORT
+AGENT_INDEX_PORT="$AGENT_INDEX_ENGINE_PORT"
+export AGENT_INDEX_PORT
+for support in resolve-runtime.sh bootstrap-uv.sh native_capture.sh; do
+    [[ -f "$root/bin/$support" ]] || {
+        printf '%s\n' 'Engine admission support unavailable; use explicit installation management.' >&2
+        exit 126
+    }
+done
+if [[ -e "$root/current-version" || -L "$root/current-version" ||
+      -e "$root/last-known-good" || -L "$root/last-known-good" ]]; then
+    AGENT_RT_ROOT="$root"
+    AGENT_RT_RESOLVE_TRACE_MODE=read-only
+    # Bash 3.2 still applies errexit inside a guarded sourced file.
+    set +e
+    . "$root/bin/resolve-runtime.sh"
+    resolver_status=$?
+    set -e
+    [[ "$resolver_status" == 0 ]] || exit 126
+    python="$AGENT_RT_PY"
+fi
+. "$root/bin/native_capture.sh"
+capture_native_process 10 /bin/bash -c \
+    '. "$1"; resolve_uv_runtime_python "$2" "$3"' engine-admission \
+    "$root/bin/bootstrap-uv.sh" "$python" "$uv"
+python="$__native_capture_output"
+export AGENT_INDEX_UV="$uv"
+cd -- "$root"
+exec "$python" -I -B -X utf8 -m agent_index engine run "$@"
 EOF
-    chmod +x "$ENGINE_LAUNCHER"
+    } > "$staged" || return 1
+    chmod +x "$staged" || return 1
+    _runtime_publication_commit_file "$ENGINE_LAUNCHER" "$staged"
 }
 
 _register_engine_daemon() {
@@ -1957,12 +2039,14 @@ _register_engine_daemon() {
         _skip "Engine runtime not provisioned -- daemon not registered"
         return 0
     fi
-    _write_engine_files
+    _write_engine_files || return $?
     if ! command -v systemctl >/dev/null 2>&1; then
         _skip "systemd not available -- run 'agent-index engine run' via your own supervisor on this host"
         return 0
     fi
     mkdir -p "$UNIT_DIR"
+    local unit_env="${ENGINE_ENV_FILE//\\/\\\\}" unit_home="${ENGINE_HOME//%/%%}"
+    unit_env="${unit_env//\"/\\\"}"; unit_env="${unit_env//%/%%}"
     cat > "$UNIT_DIR/$ENGINE_SYSTEMD_UNIT" << EOF
 [Unit]
 Description=agent-index -- durable, persistent embedding-engine daemon (warm, torch)
@@ -1971,12 +2055,11 @@ After=network.target
 [Service]
 Type=simple
 Environment=PYTHONUTF8=1
-Environment=AGENT_INDEX_ENGINE_HOME=$ENGINE_HOME
-EnvironmentFile=-$ENGINE_ENV_FILE
-ExecStart=$ENGINE_LAUNCHER
+EnvironmentFile=-"$unit_env"
+ExecStart=/bin/bash engine.sh
 Restart=on-failure
 RestartSec=5
-WorkingDirectory=$ENGINE_HOME
+WorkingDirectory=$unit_home/.
 
 [Install]
 WantedBy=default.target
@@ -2006,6 +2089,10 @@ ENVEOF
         _ok "Service env: $ENV_FILE"
     else
         _skip "Service env already exists: $ENV_FILE"
+    fi
+    if [[ "$(uname -s)" == Linux ]]; then
+        _write_native_service_launcher "$INSTALL_DIR" "$SERVICE_LAUNCHER" service
+        return $?
     fi
     cat > "$SERVICE_LAUNCHER" << EOF
 #!/usr/bin/env bash
@@ -2045,7 +2132,9 @@ _install_service() {
         return 0
     fi
     mkdir -p "$UNIT_DIR"
-    _write_service_files
+    _write_service_files || return $?
+    local unit_env="${ENV_FILE//\\/\\\\}" unit_home="${INSTALL_DIR//%/%%}"
+    unit_env="${unit_env//\"/\\\"}"; unit_env="${unit_env//%/%%}"
     cat > "$UNIT_DIR/$SYSTEMD_UNIT" << EOF
 [Unit]
 Description=agent-index -- portable indexing/search service shell
@@ -2053,12 +2142,12 @@ After=network.target
 
 [Service]
 Type=simple
-EnvironmentFile=-$ENV_FILE
+EnvironmentFile=-"$unit_env"
 Environment=PYTHONUTF8=1
-ExecStart=$SERVICE_LAUNCHER
+ExecStart=/bin/bash service.sh
 Restart=on-failure
 RestartSec=5
-WorkingDirectory=$INSTALL_DIR
+WorkingDirectory=$unit_home/.
 
 [Install]
 WantedBy=default.target
@@ -2114,26 +2203,65 @@ _status() {
     bash "$SCRIPT_DIR/runtime-gate.sh" status
 }
 
+_index_management_uv() {
+    local uv="${AGENT_INDEX_UV:-${UV_COMMAND:-}}"
+    if [[ -z "$uv" ]]; then
+        uv="$(command -v uv)" || uv="$INSTALL_DIR/tool/uv"
+    fi
+    [[ "$uv" == /* && -f "$uv" && -x "$uv" ]] || {
+        _fail 'Prepared uv is unavailable; use explicit installation management'
+        return 1
+    }
+    printf '%s\n' "$uv"
+}
+
+_index_management_python() (
+    local helper_dir="${INSTALLER_ENGINE_DEPENDENCY_POLICY:-}"
+    helper_dir="${helper_dir%/*}"
+    [[ "$helper_dir" == /* && -f "$helper_dir/bootstrap-uv.sh" ]] || {
+        _fail 'Prepared runtime admission support is unavailable'
+        return 1
+    }
+    . "$helper_dir/bootstrap-uv.sh" || return 1
+    resolve_uv_runtime_python "$1" "$2" </dev/null
+)
+
+_active_index_python() (
+    AGENT_RT_ROOT="$INSTALL_DIR"
+    AGENT_RT_RESOLVE_TRACE_MODE=read-only
+    . "$SCRIPT_DIR/resolve-runtime.sh" || return 1
+    [[ -n "$AGENT_RT_PY" ]] || {
+        _fail 'No completed application runtime is selectable'
+        return 1
+    }
+    printf '%s\n' "$AGENT_RT_PY"
+)
+
 _start() {
     if command -v systemctl >/dev/null 2>&1 && [[ -f "$UNIT_DIR/$SYSTEMD_UNIT" ]]; then
         systemctl --user start "$SYSTEMD_UNIT"
         _ok "Service started ($SYSTEMD_UNIT)"
-    elif [[ -x "$LINK_PYTHON" ]]; then
+    else
         if _service_healthy; then _skip 'Service already running -- not starting a second daemon'; return 0; fi
+        local uv LINK_PYTHON
+        LINK_PYTHON="$(_active_index_python)" || return 1
+        uv="$(_index_management_uv)" || return 1
+        LINK_PYTHON="$(_index_management_python "$LINK_PYTHON" "$uv")" || return 1
         # A session of its own: an installer deadline that kills the
         # installer's session must not take the service with it.
-        nohup "$LINK_PYTHON" -I -X utf8 -c "$_NEW_SESSION_PY" "$LINK_PYTHON" -I -X utf8 -m agent_index start \
+        AGENT_INDEX_UV="$uv" nohup "$LINK_PYTHON" -I -B -X utf8 -c "$_NEW_SESSION_PY" "$LINK_PYTHON" -I -B -X utf8 -m agent_index start \
             >> "$INSTALL_DIR/service.log" 2>&1 &
         _ok "Service process started"
-    else
-        _fail 'Runtime not installed'
-        exit 1
     fi
 }
 
 _stop() {
-    if [[ -x "$LINK_PYTHON" ]]; then
-        "$LINK_PYTHON" -I -X utf8 -m agent_index stop || true
+    if [[ -d "$INSTALL_DIR/versions" || -x "$LINK_PYTHON" ]]; then
+        local uv python
+        python="$(_active_index_python)" || return 1
+        uv="$(_index_management_uv)" || return 1
+        python="$(_index_management_python "$python" "$uv")" || return 1
+        AGENT_INDEX_UV="$uv" "$python" -I -B -X utf8 -m agent_index stop || true
         # The durable engine daemon is a SEPARATE detached process from the
         # light service stopped above (daemon.py, launched by 'engine start' /
         # Ensure-Running, outliving any systemd unit that happens to exist for
@@ -2142,7 +2270,7 @@ _stop() {
         # (service-lifecycle-supervision.md) applied to a plain process
         # rather than a scheduled task/unit. `engine stop` is idempotent and a
         # no-op when the engine was never started.
-        "$LINK_PYTHON" -I -X utf8 -m agent_index engine stop || true
+        AGENT_INDEX_UV="$uv" "$python" -I -B -X utf8 -m agent_index engine stop || true
     fi
     if command -v systemctl >/dev/null 2>&1 && [[ -f "$UNIT_DIR/$SYSTEMD_UNIT" ]]; then
         systemctl --user stop "$SYSTEMD_UNIT" 2>/dev/null || true
@@ -2168,7 +2296,7 @@ _uninstall() {
         echo "agent-index uninstall dry run complete -- nothing was changed"
         return 0
     fi
-    _stop
+    _stop || return $?
     if command -v systemctl >/dev/null 2>&1 && [[ -f "$UNIT_DIR/$SYSTEMD_UNIT" ]]; then
         systemctl --user disable "$SYSTEMD_UNIT" 2>/dev/null || true
         rm -f "$UNIT_DIR/$SYSTEMD_UNIT"
@@ -2190,7 +2318,12 @@ _uninstall() {
 
 _service_healthy() {
     if [[ -n "${1:-}" ]]; then
-        "$LINK_PYTHON" -I -B -X utf8 -c '
+        local python="${2:-}" uv="${AGENT_INDEX_UV:-}"
+        if [[ -z "$python" ]]; then
+            uv="$(_index_management_uv)" || return 1
+            python="$(_index_management_python "$LINK_PYTHON" "$uv")" || return 1
+        fi
+        AGENT_INDEX_UV="$uv" "$python" -I -B -X utf8 -c '
 import re, sys
 from agent_index.__main__ import _owned_service_status, _routing_endpoint
 endpoint = _routing_endpoint()
@@ -2210,15 +2343,14 @@ raise SystemExit(0 if health.get("status") == "ok" else 1)
     fi
     # Health-gate on the LIVE routing endpoint (active.json ephemeral port); a
     # stale active.json pointing at a dead pid correctly reads as unhealthy.
-    # Prefer the runtime's OWN venv python (always present when installed) over a
-    # global python3; fall back to curl so a host without either still works.
+    # This stdlib-only reader does not depend on the application generation.
+    # Keep the existing curl fallback when managed prerequisites are unavailable.
     local aj="$INSTALL_DIR/active.json"
     [ -f "$aj" ] || return 1
     local py=""
-    if [ -x "$LINK_PYTHON" ]; then py="$LINK_PYTHON"
-    elif command -v python3 >/dev/null 2>&1; then py="python3"; fi
+    py="$(_bootstrap_python)" || py=""
     if [ -n "$py" ]; then
-        "$py" - "$aj" <<'PY' 2>/dev/null
+        "$py" -I -B - "$aj" <<'PY' 2>/dev/null
 import json, sys, urllib.request
 try:
     p = json.load(open(sys.argv[1]))["active"]["port"]
@@ -2252,7 +2384,6 @@ _ensure_service_running() {
         _skip "Local indexer service skipped (role: $role) -- only an explicitly configured host runs a local daemon"
         return 0
     fi
-    [[ -x "$LINK_PYTHON" ]] || { _skip 'Runtime not installed -- service not ensured'; return 0; }
     if _service_healthy; then _skip 'Service already healthy (user-mode daemon serving)'; return 0; fi
     # Unhealthy: if a systemd unit exists, RESTART it -- a hung-but-"active" unit
     # will not recover from `start` (a no-op). Else fall through to _start.
@@ -2274,7 +2405,10 @@ _ensure_engine_running() {
     if command -v systemctl >/dev/null 2>&1 && [[ -f "$UNIT_DIR/$ENGINE_SYSTEMD_UNIT" ]]; then
         systemctl --user start "$ENGINE_SYSTEMD_UNIT" 2>/dev/null || true
     else
-        "$ENGINE_VENV_PYTHON" -I -X utf8 -m agent_index engine start 2>/dev/null || true
+        local uv python
+        uv="$(_index_management_uv)" || return 1
+        python="$(_index_management_python "$ENGINE_VENV_PYTHON" "$uv")" || return 1
+        AGENT_INDEX_UV="$uv" "$python" -I -B -X utf8 -m agent_index engine start 2>/dev/null || true
     fi
     _ok 'Engine ensured (user-mode durable daemon)'
 }
@@ -2283,7 +2417,7 @@ _ensure_running() {
     # The DEFAULT user-mode lifecycle. No elevation. A host runs the engine then
     # the local service; a client runs neither (_ensure_service_running self-gates
     # on role), so this is a no-op on a client.
-    if [[ "$(_activation_role)" == "host" ]]; then _ensure_engine_running; fi
+    if [[ "$(_activation_role)" == "host" ]]; then _ensure_engine_running || return $?; fi
     _ensure_service_running
 }
 
@@ -2308,6 +2442,9 @@ _service_cutover() (
         fi
     fi
     [[ -x "$LINK_PYTHON" ]] || { _fail 'Required service runtime is unavailable'; return 1; }
+    local deploy_python management_uv
+    management_uv="$(_index_management_uv)" || return 1
+    deploy_python="$(_index_management_python "$LINK_PYTHON" "$management_uv")" || return 1
     _write_service_files || return $?
     if [[ -f "$ENV_FILE" ]]; then
         set -a
@@ -2315,14 +2452,15 @@ _service_cutover() (
         . "$ENV_FILE" || return $?
         set +a
     fi
+    export AGENT_INDEX_UV="$management_uv"
     _step 'Deploying the selected service runtime through its native owner...'
     local deploy_exit=0
-    "$LINK_PYTHON" -I -X utf8 -m agent_index deploy || deploy_exit=$?
+    "$deploy_python" -I -B -X utf8 -m agent_index deploy || deploy_exit=$?
     if [[ "$deploy_exit" -ne 0 ]]; then
         _fail "Service deployment failed (exit $deploy_exit); a healthy predecessor is not update success"
         return "$deploy_exit"
     fi
-    _service_healthy "$SRC_VERSION" || { _fail "Selected service runtime $SRC_VERSION is not serving with its expected ownership"; return 1; }
+    _service_healthy "$SRC_VERSION" "$deploy_python" || { _fail "Selected service runtime $SRC_VERSION is not serving with its expected ownership"; return 1; }
     _ok "Selected service runtime $SRC_VERSION is ready (warm engine untouched)"
 )
 
@@ -2339,7 +2477,7 @@ esac
 if [[ "$ACTION" != uninstall && "$ACTION" != stamp && "$ACTION" != engine && "$ACTION" != engine-update ]] \
     && [[ -e "$ENGINE_HOME/current-version" || -e "$ENGINE_HOME/last-known-good" ]]; then
     bootstrap="$(_bootstrap_python)" || exit 1
-    ENGINE_VENV_PYTHON="$("$bootstrap" -I "$SCRIPT_DIR/versioned_runtime.py" --root "$ENGINE_HOME" resolve-python)" || exit 1
+    ENGINE_VENV_PYTHON="$("$bootstrap" -I -B "$SCRIPT_DIR/versioned_runtime.py" --root "$ENGINE_HOME" resolve-python)" || exit 1
     [[ -n "$ENGINE_VENV_PYTHON" ]] || { _fail 'No completed engine runtime is selectable'; exit 1; }
     ENGINE_VENV="$(dirname "$(dirname "$ENGINE_VENV_PYTHON")")"
 fi
@@ -2369,7 +2507,7 @@ case "$ACTION" in
             mkdir -p "$INSTALL_DIR" "$LOCAL_BIN"
             deploy_binstub
         }
-        _ensure_running
+        _ensure_running || return $?
         _install_logon_autostart
         ;;
     stamp) do_stamp ;;

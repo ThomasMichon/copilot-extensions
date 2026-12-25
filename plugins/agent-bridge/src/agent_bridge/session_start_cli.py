@@ -4,15 +4,17 @@ from __future__ import annotations
 
 import sys
 from dataclasses import dataclass
+from types import ModuleType
+from typing import Any, cast
 
 
-def _core():
+def _core() -> ModuleType:
     from . import __main__ as core
 
     return core
 
 
-def _resolve_read_target(client, target: str) -> tuple[str | None, str | None]:
+def _resolve_read_target(client: Any, target: str) -> tuple[str | None, str | None]:
     from .client import BridgeClientError
 
     get_session = getattr(client, "get_session", None)
@@ -32,19 +34,49 @@ def _resolve_read_target(client, target: str) -> tuple[str | None, str | None]:
     return target, None
 
 
-def _session_status_name(session: dict) -> str:
+def _session_status_name(session: dict[str, Any]) -> str:
     status = session.get("status")
     if hasattr(status, "value"):
-        status = status.value
+        status = getattr(status, "value")
     return str(status or "").lower()
 
 
 def _resolve_read_worktree_session(
-    client,
+    client: Any,
     worktree_id: str,
     *,
     exclude_session_id: str | None = None,
+    project: str | None = None,
+    owner: str | None = None,
+    target_dir: str | None = None,
+    requested_worktree_id: str | None = None,
+    creating_agent: bool = False,
+    standalone_target: bool = False,
+    owner_projects: dict[str, str] | None = None,
 ) -> str | None:
+    from .target_resolution_cli import resolve_workspace
+
+    scope: dict[str, Any] = {}
+    if project is not None:
+        scope["project"] = project
+    if owner is not None:
+        scope["owner"] = owner
+    if target_dir is not None:
+        scope["target_dir"] = target_dir
+    if requested_worktree_id is not None:
+        scope["worktree_id"] = requested_worktree_id
+    if creating_agent:
+        scope["creating_agent"] = True
+    if standalone_target:
+        scope["standalone_target"] = True
+    if owner_projects:
+        scope["owner_projects"] = owner_projects
+    hydrated = resolve_workspace(
+        client, worktree_id, exclude_session_id=exclude_session_id, **scope,
+    )
+    if hydrated is not None:
+        session_id = hydrated["session_id"]
+        return session_id if session_id != exclude_session_id else None
     list_sessions = getattr(client, "list_sessions", None)
     if list_sessions is None:
         return None
@@ -58,6 +90,8 @@ def _resolve_read_worktree_session(
         session_id = str(session.get("session_id") or "")
         if not session_id or session.get("worktree_id") != worktree_id:
             continue
+        if project is not None and session.get("project") != project:
+            continue
         if exclude_session_id and session_id == exclude_session_id:
             continue
         if _session_status_name(session) in {"created", "starting", "running", "idle"}:
@@ -68,7 +102,7 @@ def _resolve_read_worktree_session(
 
 
 def _wait_for_worktree_read_target(
-    client,
+    client: Any,
     target: str,
     *,
     prior_session_id: str | None = None,
@@ -104,7 +138,7 @@ def _report_unavailable_read_target(target: str) -> None:
     )
 
 
-def _reuse_existing(client, session: dict, agent_name: str) -> str:
+def _reuse_existing(client: Any, session: dict[str, Any], agent_name: str) -> str:
     core = _core()
     sid = session.get("session_id", "")
     name = session.get("name", "")
@@ -117,10 +151,10 @@ def _reuse_existing(client, session: dict, agent_name: str) -> str:
         except Exception:
             pass
     print(f"[>] Reusing session {sid} ({name}) for '{agent_name}' ({turns} prior turn(s))")
-    return sid
+    return cast(str, sid)
 
 
-def _await_coming_up_settled(client, session: dict) -> dict:
+def _await_coming_up_settled(client: Any, session: dict[str, Any]) -> dict[str, Any]:
     import time as _time
 
     core = _core()
@@ -144,7 +178,7 @@ def _await_coming_up_settled(client, session: dict) -> dict:
         _time.sleep(core._COMING_UP_POLL_INTERVAL)
 
 
-def _find_caller_session(client, agent_name: str, caller_id: str | None) -> dict | None:
+def _find_caller_session(client: Any, agent_name: str, caller_id: str | None) -> dict[str, Any] | None:
     core = _core()
     try:
         sessions = client.list_sessions()
@@ -158,18 +192,18 @@ def _find_caller_session(client, agent_name: str, caller_id: str | None) -> dict
             and (s.get("status", "") != "stopped" or bool(s.get("acp_session_id")))
             and not s.get("read_only", False)
         ):
-            return s
+            return cast(dict[str, Any], s)
     return None
 
 
 def _sender_repo_for_target(
-    agent_name: str, *, agent_inventory: list[dict] | None = None,
+    agent_name: str, *, agent_inventory: list[dict[str, Any]] | None = None,
 ) -> str | None:
     """Derive a preference only for targets whose resolver consumes it."""
     from .remote_acp_config import is_remote_address
 
     if is_remote_address(agent_name):
-        return _core()._sender_repo()
+        return cast(str | None, _core()._sender_repo())
     repo, separator, venue = agent_name.partition("@")
     if separator and repo.strip() and venue.strip():
         return None
@@ -192,22 +226,22 @@ def _sender_repo_for_target(
             ):
                 return None
             if entry.get("derived") and entry.get("host"):
-                return _core()._sender_repo()
+                return cast(str | None, _core()._sender_repo())
     if ":" in agent_name:
         # A namespaced provider owns its target; an unlisted namespace remains
         # directly resolvable even when provider enumeration is incomplete.
         return None
-    return _core()._sender_repo()
+    return cast(str | None, _core()._sender_repo())
 
 
-def _read_agent_inventory(client) -> list[dict]:
+def _read_agent_inventory(client: Any) -> list[dict[str, Any]]:
     from .client import BridgeClientError
 
     list_agents = getattr(client, "list_agents", None)
     if list_agents is None:
         return []
     try:
-        return list_agents()
+        return cast(list[dict[str, Any]], list_agents())
     except BridgeClientError as exc:
         print(
             f"[WARN] Agent roster unavailable (HTTP {exc.status}); "
@@ -224,12 +258,19 @@ class _SenderPreference:
 
 
 def _prepare_sender_preference(
-    client, agent_name: str, *, agent_inventory: list[dict] | None = None,
+    client: Any, agent_name: str, *, agent_inventory: list[dict[str, Any]] | None = None,
 ) -> _SenderPreference:
     from .remote_acp_config import is_remote_address
+    from .container_fleet_context import is_container_target
 
     if is_remote_address(agent_name):
         return _SenderPreference(agent_name, _core()._sender_repo())
+    if is_container_target(agent_name):
+        scope = _core()._worktrees_get("session-scope-id")
+        # Managed worktrees already send their owner reference. An ambient
+        # default project outside an anchor must not select a different fleet.
+        project = _core()._worktrees_get("project") if scope and scope.startswith("anchor-") else None
+        return _SenderPreference(agent_name, project if project and scope == f"anchor-{project}" else None)
     repo, separator, venue = agent_name.partition("@")
     if separator and repo.strip() and venue.strip():
         return _SenderPreference(agent_name, None)
@@ -249,7 +290,7 @@ class _CallerContext:
     owner_ref: str | None
 
 
-def _prepare_caller_context(client, agent_name: str, caller_id: str | None) -> _CallerContext:
+def _prepare_caller_context(client: Any, agent_name: str, caller_id: str | None) -> _CallerContext:
     from .client import BridgeClientError
     from .protocol import REMOTE_ACP_OWNERSHIP_PROTOCOL_VERSION
     from .remote_acp_config import is_remote_address
@@ -274,7 +315,7 @@ def _prepare_caller_context(client, agent_name: str, caller_id: str | None) -> _
 
 
 def _start_agent_session(
-    client,
+    client: Any,
     agent_name: str,
     *,
     force_new: bool = False,
@@ -284,11 +325,15 @@ def _start_agent_session(
     effort: str | None = None,
     charter: str | None = None,
     target_dir: str | None = None,
+    subdir: str | None = None,
+    plugin_policy: str | None = None,
     worktree_id: str | None = None,
-    agent_inventory: list[dict] | None = None,
+    agent_inventory: list[dict[str, Any]] | None = None,
     sender_preference: _SenderPreference | None = None,
     caller_id: str | None = None,
     caller_context: _CallerContext | None = None,
+    anchor_direct: bool = False,
+    anchor_break_glass: str | None = None,
 ) -> str:
     core = _core()
     from .client import BridgeClientError
@@ -348,6 +393,8 @@ def _start_agent_session(
             agent=agent_name,
             charter=charter,
             target_dir=target_dir,
+            **({"subdir": subdir} if subdir is not None else {}),
+            **({"plugin_policy": plugin_policy} if plugin_policy is not None else {}),
             caller_id=caller_id,
             caller_session_id=caller_context.session_id,
             sender_repo=sender_preference.project,
@@ -357,6 +404,8 @@ def _start_agent_session(
             model=model,
             effort=effort,
             request_timeout=core._startup_request_timeout(),
+            **({"anchor_direct": True, "anchor_break_glass": anchor_break_glass}
+               if anchor_direct or anchor_break_glass is not None else {}),
         )
     except BridgeClientError as exc:
         if _render_head_guard_refusal(exc):
@@ -425,10 +474,10 @@ def _start_agent_session(
     timeouts = core._phased_timeouts()
     start_timeout = timeouts.codespace_boot if agent_name.startswith("codespace:") else timeouts.session_start
     core._wait_for_idle(client, sid, timeout=start_timeout)
-    return sid
+    return cast(str, sid)
 
 
-def _render_head_guard_refusal(exc) -> bool:
+def _render_head_guard_refusal(exc: Any) -> bool:
     if getattr(exc, "status", None) != 409:
         return False
     detail = getattr(exc, "detail", None)
@@ -444,7 +493,7 @@ def _render_head_guard_refusal(exc) -> bool:
     return True
 
 
-def _conflict_session_id(exc) -> str | None:
+def _conflict_session_id(exc: Any) -> str | None:
     if getattr(exc, "status", None) != 409:
         return None
     detail = getattr(exc, "detail", None)
@@ -453,7 +502,7 @@ def _conflict_session_id(exc) -> str | None:
     return None
 
 
-def _wait_for_idle(client, session_id: str, timeout: float = 30.0) -> None:
+def _wait_for_idle(client: Any, session_id: str, timeout: float = 30.0) -> None:
     import time
 
     deadline = time.monotonic() + timeout
@@ -472,7 +521,7 @@ def _wait_for_idle(client, session_id: str, timeout: float = 30.0) -> None:
     sys.exit(1)
 
 
-def _session_failure_detail(client, session_id: str) -> str | None:
+def _session_failure_detail(client: Any, session_id: str) -> str | None:
     try:
         events = client.read_range(session_id)
     except Exception:
@@ -492,3 +541,79 @@ def _session_failure_detail(client, session_id: str) -> str | None:
             if message:
                 return message
     return None
+
+
+def _resolve_target_scope(
+    client: Any,
+    target: str,
+    *,
+    force_new: bool = False,
+    project: str | None = None,
+    target_dir: str | None = None,
+    worktree_id: str | None = None,
+) -> tuple[dict[str, Any], list[dict[str, Any]] | None]:
+    """Derive explicit project/owner scope for workspace-completeness checks."""
+    core = _core()
+    explicit_project = project or getattr(core, "_PROJECT_OVERRIDE", None)
+    if not (force_new or explicit_project or target_dir is not None or worktree_id is not None):
+        return {}, None
+    from .session_targeting_cli import _match_agents
+
+    agents = _read_agent_inventory(client)
+    owner_projects = {
+        a["name"]: a["project"]
+        for a in agents
+        if isinstance(a, dict)
+        and isinstance(a.get("name"), str) and a["name"]
+        and isinstance(a.get("project"), str) and a["project"]
+    }
+    matched_names = _match_agents(target, agents) if agents else []
+    scope: dict[str, Any] = {}
+    if owner_projects:
+        scope["owner_projects"] = owner_projects
+    if target_dir is not None:
+        scope["target_dir"] = target_dir
+    if worktree_id is not None:
+        scope["requested_worktree_id"] = worktree_id
+    if len(matched_names) == 1:
+        matched_name = matched_names[0]
+        entry = next((a for a in agents if isinstance(a, dict) and a.get("name") == matched_name), {})
+        entry_project = entry.get("project") if isinstance(entry.get("project"), str) and entry.get("project") else None
+        resolved_project = explicit_project or entry_project
+        if resolved_project:
+            scope["project"] = resolved_project
+        if matched_name:
+            scope["owner"] = matched_name
+        if force_new:
+            scope["creating_agent"] = True
+            if resolved_project is None and worktree_id is None:
+                scope["standalone_target"] = True
+    else:
+        if explicit_project:
+            scope["project"] = explicit_project
+        if force_new:
+            scope["creating_agent"] = True
+            if explicit_project is None and worktree_id is None and target_dir is not None:
+                scope["standalone_target"] = True
+    return scope, agents
+
+
+def validate_anchor_create_args(args: Any) -> tuple[bool, str | None]:
+    """Validate ``--anchor`` and ``--break-glass`` CLI combinations for ``create``."""
+    anchor_direct = bool(getattr(args, "anchor_direct", False))
+    anchor_break_glass = getattr(args, "anchor_break_glass", None)
+    if anchor_direct and anchor_break_glass is None:
+        print("[FAIL] --anchor requires --break-glass (direct-anchor or additional-anchor)", file=sys.stderr)
+        sys.exit(2)
+    if anchor_break_glass is not None and not anchor_direct:
+        print("[FAIL] --break-glass requires explicit --anchor selection", file=sys.stderr)
+        sys.exit(2)
+    if anchor_direct and (
+        getattr(args, "cli", False)
+        or getattr(args, "creation_key", None) is not None
+        or getattr(args, "provider_instance", False)
+    ):
+        print("[FAIL] --anchor cannot combine with --cli, --creation-key, or --provider-instance", file=sys.stderr)
+        sys.exit(2)
+    return anchor_direct, anchor_break_glass
+

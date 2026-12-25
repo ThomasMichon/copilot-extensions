@@ -2,59 +2,40 @@
 
 from __future__ import annotations
 
-from agent_procutil.daemon_instances import DaemonInstanceSpec, daemon_entrypoint
-
 import argparse
 import json
 import os
-import re
 import shutil
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
 
 from agent_procutil import no_window_kwargs
+from agent_procutil.daemon_instances import DaemonInstanceSpec, daemon_entrypoint
 
 from . import __version__
-from .cli_output import render_status as _render_status, version as _cmd_version
+from .cli_output import version as _cmd_version
+from .github_contract import validate_repo_slug as _validate_repo_slug
+from .github_peer import WATCH_QUERY as _WATCH_QUERY
+from .github_peer import claimant_subprocess_env as _claimant_subprocess_env
+from .github_peer import clean_gh_text as _clean_gh_text
+from .github_peer import graphql_pr_args as _graphql_pr_args
+from .github_peer import parse_gh_json as _parse_gh_json
+from .github_peer import reject_ambient_auth_diagnostic as _reject_ambient_auth_diagnostic
+from .github_peer import resolve_strict_github_prefix as _resolve_strict_github_prefix
+from .github_peer import validate_claimant_dir as _validate_claimant_dir
+from .github_peer import watch_snapshot_from_payload as _watch_snapshot_from_payload
+from .watch_contract import PRSnapshot
 
-_STATUS_QUERY = (
-    "query($owner: String!, $name: String!, $number: Int!) { "
-    "repository(owner: $owner, name: $name) { "
-    "pullRequest(number: $number) { "
-    "number title url state isDraft mergeable reviewDecision "
-    "} } }"
-)
+if TYPE_CHECKING:
+    from .watch_invocation import WatchInvocation
 
-_WATCH_QUERY = (
-    "query($owner: String!, $name: String!, $number: Int!) { "
-    "repository(owner: $owner, name: $name) { "
-    "pullRequest(number: $number) { "
-    "state merged mergeable reviewDecision headRefOid updatedAt "
-    "commits(last: 1) { nodes { commit { statusCheckRollup { state } } } } "
-    "} } }"
-)
-
-_PR_URL_NUMBER_RE = re.compile(r"/pull/(\d+)\s*$")
-
-_WAIT_TERMINAL_STATES = frozenset({"MERGED", "CLOSED"})
 _WATCH_HANDLER_DRAIN_TIMEOUT_S = 5.0
 _WATCH_RESTART_STOP_TIMEOUT_S = 45.0
-_WATCH_INVOCATION = None
-
-
-def _parse_repo_slug(value: str) -> tuple[str, str]:
-    owner, sep, name = value.partition("/")
-    if not sep or not owner or not name:
-        raise argparse.ArgumentTypeError("repo must be 'owner/name'")
-    return owner, name
-
-
-def _validate_repo_slug(value: str) -> str:
-    _parse_repo_slug(value)
-    return value
+_WATCH_INVOCATION: WatchInvocation | None = None
 
 
 def _agent_worktrees_command() -> str:
@@ -62,8 +43,15 @@ def _agent_worktrees_command() -> str:
     if command:
         return command
     raise RuntimeError(
-        "agent-worktrees command not found on PATH; this initial scaffold "
-        "depends on 'agent-worktrees repos gh <repo> -- ...' for GitHub auth"
+        "agent-worktrees command not found on PATH; this CLI depends on "
+        "'agent-worktrees repos gh --require-account <repo> -- ...' for GitHub auth"
+    )
+
+
+def _github_gh_prefix() -> list[str]:
+    return _resolve_strict_github_prefix(
+        invocation=_WATCH_INVOCATION,
+        command_resolver=_agent_worktrees_command,
     )
 
 
@@ -71,9 +59,10 @@ def _run_agent_worktrees_gh_raw(
     repo: str, gh_args: list[str], *, timeout: float | None = None,
 ) -> subprocess.CompletedProcess[str]:
     command = [
-        *_agent_worktrees_prefix(),
+        *_github_gh_prefix(),
         "repos",
         "gh",
+        "--require-account",
         repo,
         "--",
         *gh_args,
@@ -85,7 +74,7 @@ def _run_agent_worktrees_gh_raw(
         encoding="utf-8",
         errors="replace",
         check=False,
-        **({"timeout": timeout} if timeout is not None else {}),
+        timeout=timeout,
         **no_window_kwargs(),
     )
 
@@ -102,98 +91,35 @@ def _run_agent_worktrees_gh(
     proc = _run_agent_worktrees_gh_raw(
         repo, gh_args, **({"timeout": timeout} if timeout is not None else {}),
     )
+    _reject_ambient_auth_diagnostic(proc.stderr)
     if proc.returncode != 0:
+        _reject_ambient_auth_diagnostic(proc.stdout)
         detail = (proc.stderr or proc.stdout).strip() or "unknown gh failure"
         raise RuntimeError(detail)
-    return _parse_json_tail(proc.stdout)
+    return _parse_gh_json(proc.stdout, stderr=proc.stderr)
 
 
 def _strip_leading_diagnostic(stdout: str) -> str:
-    """Drop a leading 'ambient auth' warning line 'repos gh' may emit on stdout.
-
-    Mirrors the tolerance already applied to JSON output in
-    ``_parse_json_tail``, but for plain-text gh output (e.g. the PR URL
-    printed by ``gh pr create``, or ``gh pr merge``'s status lines).
-    """
-    lines = stdout.strip("\n").splitlines()
-    while lines and "using ambient auth" in lines[0]:
-        lines = lines[1:]
-    return "\n".join(lines).strip()
+    """Return plain-text gh output after refusing any ambient-auth diagnostic."""
+    return _clean_gh_text(stdout)
 
 
 def _parse_json_tail(stdout: str) -> dict[str, Any]:
-    """Parse the JSON payload from gh output that may be preceded by warnings.
-
-    'agent-worktrees repos gh' can write a diagnostic (e.g. an ambient-auth
-    token-fallback warning) to stdout ahead of the actual JSON response. Fall
-    back to locating the last top-level JSON object/array in the output
-    rather than assuming the whole stream is JSON.
-    """
-    stripped = stdout.strip()
-    try:
-        return json.loads(stripped)
-    except json.JSONDecodeError:
-        pass
-    for marker in ("{", "["):
-        idx = stripped.rfind(marker)
-        while idx != -1:
-            candidate = stripped[idx:]
-            try:
-                return json.loads(candidate)
-            except json.JSONDecodeError:
-                idx = stripped.rfind(marker, 0, idx)
-    raise RuntimeError(
-        "agent-worktrees repos gh returned non-JSON output: " + stripped[:200]
-    )
+    """Parse JSON from gh output after refusing any ambient-auth diagnostic."""
+    return _parse_gh_json(stdout)
 
 
-def _watch_github_snapshot(repo: str, number: int):
-    """Fetch one :class:`~agent_pull_requests.watch_contract.PRSnapshot` for
-    ``repo``#``number`` -- the richer query the watch daemon's poll loop
-    needs (merged flag, CI rollup), separate from ``status``'s own stable
-    human-facing query/output contract."""
-    from .watch_contract import PRSnapshot
-
-    owner, name = _parse_repo_slug(repo)
+def _watch_github_snapshot(repo: str, number: int) -> PRSnapshot:
     payload = _run_agent_worktrees_gh(
-        repo,
-        [
-            "api",
-            "graphql",
-            "-F",
-            f"owner={owner}",
-            "-F",
-            f"name={name}",
-            "-F",
-            f"number={number}",
-            "-f",
-            f"query={_WATCH_QUERY}",
-        ],
-        timeout=20.0,
+        repo, _graphql_pr_args(repo, number, _WATCH_QUERY), timeout=20.0,
     )
-    repository = payload.get("data", {}).get("repository")
-    pull_request = repository.get("pullRequest") if isinstance(repository, dict) else None
-    if not isinstance(pull_request, dict):
-        raise RuntimeError(f"GitHub did not return pull request #{number} for {repo}")
-    commits = pull_request.get("commits") or {}
-    nodes = commits.get("nodes") or []
-    checks_state = ""
-    if nodes and isinstance(nodes[0], dict):
-        commit = nodes[0].get("commit") or {}
-        rollup = commit.get("statusCheckRollup") or {}
-        checks_state = str(rollup.get("state") or "").lower()
-    return PRSnapshot(
-        pr_state=str(pull_request.get("state") or "open").lower(),
-        merged=bool(pull_request.get("merged", False)),
-        head_sha=str(pull_request.get("headRefOid") or ""),
-        mergeable=str(pull_request.get("mergeable") or ""),
-        review_decision=str(pull_request.get("reviewDecision") or ""),
-        checks_state=checks_state,
-        updated_at=str(pull_request.get("updatedAt") or ""),
-    )
+    return _watch_snapshot_from_payload(repo, number, payload)
 
 
-def _watch_native_snapshot(repo: str, number: int, command: str):
+_LEGACY_WATCH_GITHUB_SNAPSHOT = _watch_github_snapshot
+
+
+def _watch_native_snapshot(repo: str, number: int, command: str) -> PRSnapshot:
     from .watch_provider import fetch_snapshot
 
     if _WATCH_INVOCATION is None:
@@ -201,88 +127,150 @@ def _watch_native_snapshot(repo: str, number: int, command: str):
     return fetch_snapshot(repo, number, command, prefix=_agent_worktrees_prefix())
 
 
+def _state_root() -> Path:
+    from .standalone_subscriptions import resolve_state_root
+
+    return resolve_state_root(_WATCH_INVOCATION)
+
+
+def _best_effort_journal_pr_claim(
+    worktree_id: str, url: str, *, note: str, claimant_dir: Path | None = None,
+) -> str | None:
+    """Journal a PR claim onto ``worktree_id`` when ``agent-worktrees`` is installed.
+
+    Returns a diagnostic string (not ``None``) when ``agent-worktrees`` is absent
+    so standalone callers surface ``claim_warning`` instead of falsely reporting
+    ``claimed_by`` without having written a Worktrees claim.
+    """
+    if _WATCH_INVOCATION is None and shutil.which("agent-worktrees") is None:
+        return "agent-worktrees command not found on PATH"
+    return _journal_pr_claim(worktree_id, url, note=note, claimant_dir=claimant_dir)
+
+
 def _github_status(repo: str, number: int) -> dict[str, Any]:
-    owner, name = _parse_repo_slug(repo)
-    payload = _run_agent_worktrees_gh(
-        repo,
-        [
-            "api",
-            "graphql",
-            "-F",
-            f"owner={owner}",
-            "-F",
-            f"name={name}",
-            "-F",
-            f"number={number}",
-            "-f",
-            f"query={_STATUS_QUERY}",
-        ],
+    from .standalone_cli import fetch_status_standalone
+
+    return fetch_status_standalone(
+        repo, number, watch_request=_watch_request, state_root=_state_root(),
     )
-    repository = payload.get("data", {}).get("repository")
-    pull_request = repository.get("pullRequest") if isinstance(repository, dict) else None
-    if not isinstance(pull_request, dict):
-        raise RuntimeError(f"GitHub did not return pull request #{number} for {repo}")
-    return {
-        "repo": repo,
-        "number": int(pull_request.get("number", number)),
-        "title": str(pull_request.get("title") or ""),
-        "url": str(pull_request.get("url") or ""),
-        "state": str(pull_request.get("state") or ""),
-        "isDraft": bool(pull_request.get("isDraft", False)),
-        "mergeable": str(pull_request.get("mergeable") or ""),
-        "reviewDecision": str(pull_request.get("reviewDecision") or ""),
-        "transport": "agent-worktrees repos gh",
-    }
+
+
+_DEFAULT_GITHUB_STATUS = _github_status
+_DEFAULT_RUN_AGENT_WORKTREES_GH = _run_agent_worktrees_gh
+
+
+def _peer_prefix_factory() -> Callable[[], list[str]] | None:
+    return _agent_worktrees_prefix if _WATCH_INVOCATION is not None else None
+
+
+def _cmd_worktree_simple(args: argparse.Namespace) -> int:
+    if getattr(args, "worktrees_command", None) is not None:
+        from .worktree_author import run_worktree_simple
+
+        return run_worktree_simple(
+            args, prefix_factory=_peer_prefix_factory(), command_resolver=_agent_worktrees_command,
+        )
+    from .standalone_mutations import dispatch_standalone_verb
+
+    return dispatch_standalone_verb(args, watch_request=_watch_request, state_root=_state_root())
 
 
 def _cmd_status(args: argparse.Namespace) -> int:
-    if args.worktrees_command is not None:
+    if getattr(args, "worktrees_command", None) is not None:
+        if (
+            args.repo is None or args.number is None
+            or any(getattr(args, f, False) for f in ("all", "no_live", "threads", "resolve_threads"))
+        ):
+            from .worktree_author import run_worktree_status
+
+            return run_worktree_status(
+                args, prefix_factory=_peer_prefix_factory(), command_resolver=_agent_worktrees_command,
+            )
         return _cmd_native(args)
-    try:
-        status = _github_status(args.repo, args.number)
-    except RuntimeError as exc:
-        if args.json:
-            print(json.dumps({"error": str(exc), "repo": args.repo, "number": args.number}))
-        else:
-            print(f"agent-pull-requests: {exc}", file=sys.stderr)
-        return 1
-    if args.json:
-        print(json.dumps(status, indent=2, sort_keys=True))
-    else:
-        print(_render_status(status))
-    return 0
+    from .standalone_cli import run_status
 
-
-def _cmd_native(args: argparse.Namespace) -> int:
-    from .native_cli import run
-
-    return run(args, prefix_factory=_agent_worktrees_prefix if _WATCH_INVOCATION is not None else None)
-
-
-def _run_agent_worktrees_raw(argv: list[str]) -> subprocess.CompletedProcess[str]:
-    """Run a plain ``agent-worktrees <argv>`` call (NOT the ``repos gh``
-    proxy -- this is agent-worktrees' own claim/identity surface, local to
-    THIS worktree, with no cross-account GitHub auth to route)."""
-    return subprocess.run(
-        [_agent_worktrees_command(), *argv],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-        **no_window_kwargs(),
+    override = _github_status if _github_status is not _DEFAULT_GITHUB_STATUS else None
+    return run_status(
+        args, watch_request=_watch_request, state_root=_state_root(), status_override=override,
     )
 
 
-def _resolve_claimant_worktree_id() -> str | None:
-    """The worktree CWD traces back to, or ``None`` if it doesn't trace to
-    any tracked worktree at all -- same claimant contract
-    ``agent_worktrees.pr_cli.require_claimant_worktree`` enforces for
-    ``create-pr``/``pr-watch``/``pr-merge`` (owning project is always the
-    CWD; this plugin can't import that check directly since it lives in a
-    separate package, so it shells the equivalent query instead)."""
+def _cmd_list(args: argparse.Namespace) -> int:
+    if _run_agent_worktrees_gh is not _DEFAULT_RUN_AGENT_WORKTREES_GH:
+        from .cli_convergence import run_list
+
+        return run_list(args, gh_runner=_run_agent_worktrees_gh)
+    from .standalone_cli import run_list as run_standalone_list
+
+    return run_standalone_list(args, watch_request=_watch_request, state_root=_state_root())
+
+
+def _cmd_checks(args: argparse.Namespace) -> int:
+    if getattr(args, "worktrees_command", None) is not None:
+        from .worktree_author import run_worktree_checks
+
+        return run_worktree_checks(
+            args, prefix_factory=_peer_prefix_factory(), command_resolver=_agent_worktrees_command,
+        )
+    if _run_agent_worktrees_gh is not _DEFAULT_RUN_AGENT_WORKTREES_GH:
+        from .cli_convergence import run_checks
+
+        return run_checks(args, gh_runner=_run_agent_worktrees_gh)
+    from .standalone_cli import run_checks as run_standalone_checks
+
+    return run_standalone_checks(args, watch_request=_watch_request, state_root=_state_root())
+
+
+def _cmd_native(args: argparse.Namespace) -> int:
+    if getattr(args, "worktrees_command", None) is not None or args.command in (
+        "associations", "cancel-creation", "reconcile-creation",
+    ):
+        from .native_cli import run
+
+        return run(
+            args,
+            prefix_factory=_agent_worktrees_prefix if _WATCH_INVOCATION is not None else None,
+        )
+    from .standalone_mutations import dispatch_standalone_verb
+
+    return dispatch_standalone_verb(args, watch_request=_watch_request, state_root=_state_root())
+
+
+def _run_agent_worktrees_raw(
+    argv: list[str], *, cwd: Path | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """Run a plain ``agent-worktrees <argv>`` call (NOT the ``repos gh``
+    proxy -- this is agent-worktrees' own claim/identity surface, routed
+    through the same-cell governed peer prefix when active)."""
+    kwargs: dict[str, Any] = {
+        "capture_output": True,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "check": False,
+        **no_window_kwargs(),
+    }
+    if cwd is not None:
+        kwargs["cwd"] = str(cwd)
+        kwargs["env"] = _claimant_subprocess_env()
     try:
-        proc = _run_agent_worktrees_raw(["get", "worktree-id"])
+        prefix = _agent_worktrees_prefix()
+    except ValueError as exc:
+        raise RuntimeError(str(exc)) from exc
+    return subprocess.run([*prefix, *argv], **kwargs)
+
+
+def _resolve_claimant_worktree_id(*, claimant_dir: Path | None = None) -> str | None:
+    """The worktree *claimant_dir* (or CWD when omitted) traces back to, or
+    ``None`` if it doesn't trace to any tracked worktree at all -- same
+    claimant contract ``agent_worktrees.pr_cli.require_claimant_worktree``
+    enforces for ``create-pr``/``pr-watch``/``pr-merge``."""
+    try:
+        proc = (
+            _run_agent_worktrees_raw(["get", "worktree-id"], cwd=claimant_dir)
+            if claimant_dir is not None
+            else _run_agent_worktrees_raw(["get", "worktree-id"])
+        )
     except (RuntimeError, OSError):
         return None
     if proc.returncode != 0:
@@ -294,22 +282,27 @@ def _resolve_claimant_worktree_id() -> str | None:
 _CLAIMANT_REFUSAL = (
     "agent-pull-requests: this directory isn't a tracked agent-worktrees "
     "worktree, so there's no claimant to own this PR. Run this FROM the "
-    "worktree responsible for the work (your own project's worktree -- `cd` "
-    "there, or launch/resume it first) and address the target repo as an "
+    "worktree responsible for the work (or pass --claimant-dir <abs-path> "
+    "pointing at that tracked worktree) and address the target repo as an "
     "explicit argument -- this works for a repo you have no local checkout "
     "of at all. Do not fall back to a bare `gh pr create` -- that skips the "
     "claim this command journals automatically."
 )
 
 
-def _journal_pr_claim(worktree_id: str, url: str, *, note: str) -> str | None:
+def _journal_pr_claim(
+    worktree_id: str, url: str, *, note: str, claimant_dir: Path | None = None,
+) -> str | None:
     """Best-effort: journal a ``pr``-kind claim for ``url`` onto
     ``worktree_id``'s own ledger. Returns an error string on failure (never
     raises) -- a failed journal must never un-create the PR that already
     exists; the caller surfaces it as a warning instead."""
+    argv = ["claims", "add", "pr", url, "--worktree", worktree_id, "--note", note, "--json"]
     try:
-        proc = _run_agent_worktrees_raw(
-            ["claims", "add", "pr", url, "--worktree", worktree_id, "--note", note, "--json"]
+        proc = (
+            _run_agent_worktrees_raw(argv, cwd=claimant_dir)
+            if claimant_dir is not None
+            else _run_agent_worktrees_raw(argv)
         )
     except (RuntimeError, OSError) as e:
         return str(e)
@@ -322,151 +315,144 @@ def _journal_pr_claim(worktree_id: str, url: str, *, note: str) -> str | None:
 def _github_create(
     repo: str, head: str, base: str | None, title: str, body: str, draft: bool
 ) -> dict[str, Any]:
-    gh_args = ["pr", "create", "--repo", repo, "--head", head, "--title", title, "--body", body]
-    if base:
-        gh_args += ["--base", base]
-    if draft:
-        gh_args.append("--draft")
-    proc = _run_agent_worktrees_gh_raw(repo, gh_args)
-    if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout).strip() or "unknown gh failure"
-        raise RuntimeError(detail)
-    url = _strip_leading_diagnostic(proc.stdout)
-    match = _PR_URL_NUMBER_RE.search(url)
-    if not match:
-        raise RuntimeError(f"could not parse a PR number from gh output: {url!r}")
-    return {
-        "repo": repo,
-        "number": int(match.group(1)),
-        "title": title,
-        "url": url,
-        "head": head,
-        "base": base,
-        "isDraft": draft,
-    }
+    from .standalone_mutations import create_via_driver
+
+    return create_via_driver(repo, head, base, title, body, draft)
+
+
+_DEFAULT_GITHUB_CREATE = _github_create
+_DEFAULT_RESOLVE_CLAIMANT = _resolve_claimant_worktree_id
+_DEFAULT_RUN_WORKTREES_RAW = _run_agent_worktrees_raw
 
 
 def _cmd_create(args: argparse.Namespace) -> int:
-    if args.worktrees_command is not None:
-        return _cmd_native(args)
-    if (
-        any(getattr(args, field, None) for field in ("source_workspace", "expected_head", "body_file"))
-        or getattr(args, "config", None) is not None
-    ):
-        message = "Delegated creation requires an explicit --worktrees-command; no GitHub fallback was attempted."
-        print(json.dumps({"error": message, "repo": args.repo})) if args.json else print(message, file=sys.stderr)
-        return 2
-    worktree_id = _resolve_claimant_worktree_id()
-    if not worktree_id:
-        if args.json:
-            print(json.dumps({"error": _CLAIMANT_REFUSAL, "repo": args.repo}))
-        else:
-            print(_CLAIMANT_REFUSAL, file=sys.stderr)
-        return 2
-    try:
-        result = _github_create(args.repo, args.head, args.base, args.title, args.body, args.draft)
-    except RuntimeError as exc:
-        if args.json:
-            print(json.dumps({"error": str(exc), "repo": args.repo}))
-        else:
-            print(f"agent-pull-requests: {exc}", file=sys.stderr)
-        return 1
-    claim_error = _journal_pr_claim(
-        worktree_id, result["url"], note=f"PR #{result['number']} ({result['repo']})",
-    )
-    result["claimed_by"] = worktree_id if claim_error is None else None
-    if claim_error:
-        result["claim_warning"] = (
-            f"PR opened, but claiming it onto worktree {worktree_id!r} failed: "
-            f"{claim_error}. Run `agent-worktrees claims add pr {result['url']} "
-            f"--worktree {worktree_id}` manually."
+    if getattr(args, "worktrees_command", None) is not None:
+        if args.head is None:
+            from .worktree_author import run_worktree_create
+
+            return run_worktree_create(
+                args, prefix_factory=_peer_prefix_factory(), command_resolver=_agent_worktrees_command,
+            )
+        from .cli_convergence import run_converged_create
+
+        return run_converged_create(
+            args,
+            native_runner=_cmd_native,
+            validate_claimant_dir=_validate_claimant_dir,
+            resolve_claimant=_resolve_claimant_worktree_id,
+            claimant_refusal=_CLAIMANT_REFUSAL,
+            github_create=_github_create,
+            journal_claim=_journal_pr_claim,
         )
-    if args.json:
-        print(json.dumps(result, indent=2, sort_keys=True))
-    else:
-        print(f"created:  {result['url']}")
-        print(f"repo:     {result['repo']}")
-        print(f"number:   #{result['number']}")
-        print(f"head/base: {result['head']} -> {result['base'] or '(default)'}")
-        if result.get("claimed_by"):
-            print(f"claimed:  {result['claimed_by']}")
-        elif result.get("claim_warning"):
-            print(f"agent-pull-requests: {result['claim_warning']}", file=sys.stderr)
-    return 0
+    if args.head is not None and (
+        _github_create is not _DEFAULT_GITHUB_CREATE
+        or _resolve_claimant_worktree_id is not _DEFAULT_RESOLVE_CLAIMANT
+        or _run_agent_worktrees_raw is not _DEFAULT_RUN_WORKTREES_RAW
+    ):
+        if not args.repo or not args.title:
+            msg = "creating a pull request with --head requires both --repo and --title"
+            print(json.dumps({"error": msg}) if args.json else f"agent-pull-requests: {msg}", file=sys.stdout if args.json else sys.stderr)
+            return 2
+        wt_only = [
+            flag for attr, flag in (
+                ("no_open", "--no-open"), ("branch", "--branch"), ("topic", "--topic"),
+                ("new", "--new"), ("no_attribution", "--no-attribution"), ("confirm_fork", "--confirm-fork"),
+            )
+            if getattr(args, attr, False)
+        ]
+        if wt_only:
+            msg = f"{', '.join(wt_only)} cannot be used with --head; omit --head for local worktree creation"
+            print(json.dumps({"error": msg, "repo": args.repo}) if args.json else f"agent-pull-requests: {msg}", file=sys.stdout if args.json else sys.stderr)
+            return 2
+        from .cli_convergence import run_converged_create
 
+        return run_converged_create(
+            args,
+            native_runner=_cmd_native,
+            validate_claimant_dir=_validate_claimant_dir,
+            resolve_claimant=_resolve_claimant_worktree_id,
+            claimant_refusal=_CLAIMANT_REFUSAL,
+            github_create=_github_create,
+            journal_claim=_journal_pr_claim,
+        )
+    from .standalone_create_merge import run_create
 
-_MERGE_METHOD_FLAGS = {"merge": "--merge", "squash": "--squash", "rebase": "--rebase"}
+    return run_create(
+        args,
+        watch_request=_watch_request,
+        state_root=_state_root(),
+        journal_claim=_best_effort_journal_pr_claim,
+        peer_prefix=_peer_prefix_factory(),
+    )
 
 
 def _github_merge(
     repo: str, number: int, method: str, auto: bool, delete_branch: bool
 ) -> dict[str, Any]:
-    gh_args = ["pr", "merge", str(number), "--repo", repo, _MERGE_METHOD_FLAGS[method]]
-    if auto:
-        gh_args.append("--auto")
-    if delete_branch:
-        gh_args.append("--delete-branch")
-    proc = _run_agent_worktrees_gh_raw(repo, gh_args)
-    if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout).strip() or "unknown gh failure"
-        raise RuntimeError(detail)
-    return {
-        "repo": repo,
-        "number": number,
-        "method": method,
-        "auto": auto,
-        "message": _strip_leading_diagnostic(proc.stdout) or _strip_leading_diagnostic(proc.stderr),
-    }
+    from .standalone_mutations import merge_via_driver
+
+    return merge_via_driver(repo, number, method, auto, delete_branch)
+
+
+_DEFAULT_GITHUB_MERGE = _github_merge
 
 
 def _cmd_merge(args: argparse.Namespace) -> int:
-    if args.worktrees_command is not None:
-        return _cmd_native(args)
-    try:
-        result = _github_merge(args.repo, args.number, args.method, args.auto, args.delete_branch)
-    except RuntimeError as exc:
-        if args.json:
-            print(json.dumps({"error": str(exc), "repo": args.repo, "number": args.number}))
-        else:
-            print(f"agent-pull-requests: {exc}", file=sys.stderr)
-        return 1
-    if args.json:
-        print(json.dumps(result, indent=2, sort_keys=True))
-    else:
-        print(result["message"])
-    return 0
+    if getattr(args, "worktrees_command", None) is not None:
+        if args.repo is None or args.number is None or getattr(args, "all", False):
+            from .worktree_author import run_worktree_merge
+
+            return run_worktree_merge(
+                args, prefix_factory=_peer_prefix_factory(), command_resolver=_agent_worktrees_command,
+            )
+        from .cli_convergence import run_converged_merge
+
+        return run_converged_merge(
+            args,
+            native_runner=_cmd_native,
+            github_merge=_github_merge,
+        )
+    if _github_merge is not _DEFAULT_GITHUB_MERGE and args.repo is not None and args.number is not None:
+        from .cli_convergence import run_converged_merge
+
+        return run_converged_merge(
+            args,
+            native_runner=_cmd_native,
+            github_merge=_github_merge,
+        )
+    from .standalone_mutations import run_merge
+
+    return run_merge(
+        args,
+        watch_request=_watch_request,
+        state_root=_state_root(),
+    )
 
 
 def _cmd_wait(args: argparse.Namespace) -> int:
-    if args.worktrees_command is not None:
+    if getattr(args, "worktrees_command", None) is not None:
+        if (
+            args.repo is None
+            or args.number is None
+            or getattr(args, "until", None) is not None
+            or getattr(args, "since", None) is not None
+        ):
+            from .worktree_author import run_worktree_wait
+
+            return run_worktree_wait(
+                args, prefix_factory=_peer_prefix_factory(), command_resolver=_agent_worktrees_command,
+            )
         return _cmd_native(args)
-    deadline = time.monotonic() + args.timeout
-    status: dict[str, Any] | None = None
-    timed_out = False
-    while True:
-        try:
-            status = _github_status(args.repo, args.number)
-        except RuntimeError as exc:
-            if args.json:
-                print(json.dumps({"error": str(exc), "repo": args.repo, "number": args.number}))
-            else:
-                print(f"agent-pull-requests: {exc}", file=sys.stderr)
-            return 1
-        if status["state"] in _WAIT_TERMINAL_STATES:
-            break
-        if time.monotonic() >= deadline:
-            timed_out = True
-            break
-        time.sleep(args.interval)
-    assert status is not None
-    if args.json:
-        print(json.dumps({**status, "timedOut": timed_out}, indent=2, sort_keys=True))
-    else:
-        print(_render_status(status))
-        print(f"timed out:       {'yes' if timed_out else 'no'}")
-    if timed_out:
-        return 3
-    return 0 if status["state"] == "MERGED" else 1
+    from .standalone_cli import run_wait
+
+    override = _github_status if _github_status is not _DEFAULT_GITHUB_STATUS else None
+    return run_wait(
+        args,
+        watch_request=_watch_request,
+        state_root=_state_root(),
+        status_override=override,
+        sleep_fn=time.sleep,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -479,9 +465,9 @@ def _watch_dial() -> tuple[str, int, str] | None:
         from .watch_entry import dial
 
         return dial(_WATCH_INVOCATION)
-    from .watch_daemon import endpoint_from_rendezvous, read_lock_data
-
     from single_instance_lease import pid_alive
+
+    from .watch_daemon import endpoint_from_rendezvous, read_lock_data
 
     data = read_lock_data()
     pid = data.get("pid") if isinstance(data, dict) else None
@@ -508,9 +494,13 @@ def _watch_boot() -> None:
         return
     from agent_procutil import spawn_daemon
 
-    from .watch_storage import state_dir
+    from .watch_daemon import state_dir
+    from .watch_transition_active import preflight_watch_state
+    from .watch_transition_fresh import has_pending_fresh_bootstrap
 
     root = state_dir().resolve()
+    if not has_pending_fresh_bootstrap(root):
+        preflight_watch_state(root)
     root.mkdir(parents=True, exist_ok=True)
     # The child runs from ``root``: a relative override would resolve again there.
     home = "AGENT_PULL_REQUESTS_HOME"
@@ -526,35 +516,45 @@ def _watch_boot() -> None:
 
 
 def _watch_request(
-    kind: str, payload: dict, *, boot_wait_s: float = 6.0, boot: bool = True
-) -> dict:
+    kind: str, payload: dict[str, Any], *, boot_wait_s: float = 6.0, boot: bool = True
+) -> dict[str, Any]:
     if _WATCH_INVOCATION is not None:
         from .watch_entry import call
 
         return call(_WATCH_INVOCATION, kind, payload, boot=boot)
-    from work_coalescing_singleton import call_with_fallback
     import uuid
 
-    def _fallback() -> dict:
-        result = {"error": "no watch daemon reachable and no inline fallback for this kind"}
+    from work_coalescing_singleton import call_with_fallback
+
+    def _fallback() -> dict[str, Any]:
+        result: dict[str, Any] = {
+            "error": "no watch daemon reachable and no inline fallback for this kind",
+        }
         if kind == "register":
             result["ambiguous_registration"] = True
         elif kind == "unregister":
             result["ambiguous_cancellation"] = True
         return result
 
+    if kind in ("register", "unregister", "ensure_subscription", "retire_subscription", "pr_cache_put", "pr_cache_invalidate") or (
+        kind == "cached_snapshot" and payload.get("ensure_temp")
+    ) or kind == "qualify_target":
+        req_key = uuid.uuid4().hex
+    elif kind in ("list_subscriptions", "cached_snapshot", "pr_cache_get"):
+        req_key = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    else:
+        req_key = f"{payload.get('repo', '')}#{payload.get('number', '')}"
+
     return call_with_fallback(
         dial=_watch_dial,
         boot=_watch_boot if boot else None,
         boot_wait_s=boot_wait_s,
         kind=kind,
-        key=(
-            uuid.uuid4().hex if kind in ("register", "unregister")
-            else f"{payload.get('repo', '')}#{payload.get('number', '')}"
-        ),
+        key=req_key,
         payload=payload,
         request_deadline_s=(
-            27.0 if kind == "register" and payload.get("worktrees_command") else 5.0
+            27.0 if kind in ("register", "qualify_target")
+            and payload.get("worktrees_command") else 5.0
         ),
         fallback=_fallback,
     )
@@ -564,6 +564,12 @@ def _cmd_watch_subscribe(args: argparse.Namespace) -> int:
     from .watch_subscription import subscribe
 
     return subscribe(args, _watch_request)
+
+
+def _cmd_watch_qualify(args: argparse.Namespace) -> int:
+    from .watch_subscription import qualify
+
+    return qualify(args, lambda k, p: _watch_request(k, p, boot_wait_s=0.0, boot=False))
 
 
 def _cmd_watch_unsubscribe(args: argparse.Namespace) -> int:
@@ -609,50 +615,52 @@ def _cmd_watch_status(args: argparse.Namespace) -> int:
 
 
 def _cmd_serve(args: argparse.Namespace) -> int:
-    """Ensure the governed owner or run the legacy foreground daemon.
-
-    For the legacy foreground daemon, a long-lived host is deferred to a
-    follow-up per ``docs/patterns/service-lifecycle-supervision.md`` -- this
-    first slice is manually invocable and auto-booted on demand by
-    ``_watch_boot`` (``call_with_fallback``'s own boot path), matching
-    ``agent-worktrees``' resident status-monitor's own bootstrap shape
-    before its own supervised-task wiring landed. The single-instance lease
-    (not just "last rendezvous-file write wins") is what actually makes two
-    racing ``_watch_boot`` callers safe: the loser raises
-    ``AlreadyRunningError`` and exits 0 immediately rather than silently
-    running a second, orphaned daemon nobody will ever discover.
-
-    On startup the daemon reattaches every subscription a prior generation
-    persisted (``WatchDaemon``'s own ``_reattach_from_disk``) -- a
-    ``serve stop`` followed by ``serve restart`` (the update path) never
-    silently drops a caller that's suspended waiting on this daemon to wake
-    it.
-    """
+    """Ensure the governed owner or run the legacy foreground daemon."""
     if _WATCH_INVOCATION is not None:
-        from .watch_entry import ensure, serve_passive
+        from .master_cli import select_daemon_github_fetch, serve_governed
 
-        if getattr(args, "passive_instance", None):
-            return serve_passive(
-                _WATCH_INVOCATION, args, fetch=_watch_github_snapshot,
-                native_fetch=_watch_native_snapshot,
-            )
-        ensure(_WATCH_INVOCATION, poll_interval=args.poll_interval)
-        return 0
+        _, bound_fallback = select_daemon_github_fetch(_watch_github_snapshot, _LEGACY_WATCH_GITHUB_SNAPSHOT)
+        return serve_governed(
+            _WATCH_INVOCATION, args, fetch=bound_fallback, native_fetch=_watch_native_snapshot,
+        )
     if getattr(args, "passive_instance", None) or getattr(args, "port", 0):
         raise PermissionError("watch passive entry requires an explicit installation context")
-    return _serve_legacy(args)
+    from .watch_daemon import state_dir
+    from .watch_transition_active import preflight_watch_state
+    from .watch_transition_fresh import has_pending_fresh_bootstrap
+
+    if not has_pending_fresh_bootstrap(state_dir()):
+        preflight_watch_state()
+    return cast(Callable[[argparse.Namespace], int], _serve_legacy)(args)
 
 
 @daemon_entrypoint("agent-pull-requests", source=__file__, purpose="production")
 def _serve_legacy(args: argparse.Namespace) -> int:
-    """Admit only the actual legacy foreground owner, not its controller."""
+    """Admit only the actual standalone foreground owner, not its controller."""
     from single_instance_lease import AlreadyRunningError, SingleInstance
     from work_coalescing_singleton import CoalescingServer
 
+    from .master_cli import select_daemon_github_fetch, wrap_daemon_bound_fetch, wrap_daemon_fetch
     from .watch_daemon import WatchDaemon, rendezvous_fields, state_dir, write_lock_data
     from .watch_retirement import WatchRetirement
+    from .watch_transition_active import preflight_watch_state, serve_active_isolated
+    from .watch_transition_fresh import bootstrap_fresh_isolated_root
 
-    lease = SingleInstance(state_dir(), service="agent-pull-requests-watch")
+    root = state_dir()
+    gh_fetch, bound_fallback = select_daemon_github_fetch(
+        _watch_github_snapshot, _LEGACY_WATCH_GITHUB_SNAPSHOT,
+    )
+    fetch = wrap_daemon_fetch(gh_fetch, state_root=root)
+    bound_fetch = wrap_daemon_bound_fetch(bound_fallback, state_root=root)
+    bootstrap_fresh_isolated_root(root)
+    mode = preflight_watch_state(root)
+    if mode == "active":
+        return serve_active_isolated(
+            root, fetch=fetch, native_fetch=_watch_native_snapshot,
+            bound_fetch=bound_fetch,
+            poll_interval=args.poll_interval, drain_timeout=_WATCH_HANDLER_DRAIN_TIMEOUT_S,
+        )
+    lease = SingleInstance(root, service="agent-pull-requests-watch")
     try:
         lease.acquire()
     except AlreadyRunningError as exc:
@@ -662,7 +670,8 @@ def _serve_legacy(args: argparse.Namespace) -> int:
     with WatchRetirement(timeout=_WATCH_HANDLER_DRAIN_TIMEOUT_S) as retirement:
         retirement.release = lease.release
         daemon = WatchDaemon(
-            fetch=_watch_github_snapshot, native_fetch=_watch_native_snapshot,
+            fetch=fetch, native_fetch=_watch_native_snapshot,
+            bound_fetch=bound_fetch,
             poll_interval=args.poll_interval,
         )
         retirement.close_owner = daemon.close
@@ -723,39 +732,74 @@ def _cmd_serve_restart(args: argparse.Namespace) -> int:
     interpreter -- the update/reattach path: every durable subscription
     survives (see ``_cmd_serve``'s own docstring), so 'restart to pick up
     an update' never orphans a caller that's suspended waiting on a PR."""
+    if_running = bool(getattr(args, "if_running", False))
     if _WATCH_INVOCATION is not None:
         from .watch_entry import ensure
 
-        was_running = ensure(_WATCH_INVOCATION, restart=True)
+        was_running = ensure(_WATCH_INVOCATION, restart=True, if_running=True) if if_running else ensure(_WATCH_INVOCATION, restart=True)
+        restarted = was_running if if_running else True
         if args.json:
-            print(json.dumps({"restarted": True, "was_running": was_running}))
-        else:
+            print(json.dumps({"restarted": restarted, "was_running": was_running}))
+        elif restarted:
             print("agent-pull-requests: watch daemon restarted")
         return 0
     from single_instance_lease import AlreadyRunningError, SingleInstance
 
     from .watch_daemon import state_dir
+    from .watch_storage import WATCH_ENGINE_GENERATION, WATCH_MAP_ENGINE_GENERATION
+    from .watch_transition_active import active_lease_probe, preflight_watch_state
+    from .watch_transition_fresh import bootstrap_fresh_isolated_root
 
-    lease = SingleInstance(state_dir(), service="agent-pull-requests-watch")
-    try:
-        lease.acquire()
-    except AlreadyRunningError:
-        was_running = True
+    root = state_dir()
+    if not if_running:
+        bootstrap_fresh_isolated_root(root)
+    mode = preflight_watch_state(root)
+    expected_identity: tuple[int, int] | None = None
+    lease: SingleInstance | None
+    if mode == "active":
+        probe = active_lease_probe(root)
+        lease, expected_identity = (None, None) if probe is None else probe
+        restart_generation = WATCH_MAP_ENGINE_GENERATION
+    elif if_running and not os.path.lexists(root / "agent-pull-requests-watch.lock"):
+        lease = None
+        restart_generation = WATCH_ENGINE_GENERATION
     else:
-        lease.release()
+        lease = SingleInstance(root, service="agent-pull-requests-watch")
+        restart_generation = WATCH_ENGINE_GENERATION
+
+    def _probe_lease(target: SingleInstance) -> None:
+        if expected_identity is None:
+            target.acquire()
+        else:
+            target.acquire(expected_file_identity=expected_identity)
+
+    if lease is None:
         was_running = False
-    if was_running:
+    else:
+        try:
+            _probe_lease(lease)
+        except AlreadyRunningError:
+            was_running = True
+        else:
+            lease.release()
+            was_running = False
+    if if_running and not was_running:
+        if args.json:
+            print(json.dumps({"restarted": False, "was_running": False}))
+        return 0
+    if was_running and lease is not None:
         stop_result = _watch_request(
-            "shutdown", {"repo": "", "number": 0}, boot_wait_s=0.0, boot=False
+            "shutdown", {"repo": "", "number": 0, "restart_engine_generation": restart_generation},
+            boot_wait_s=0.0, boot=False,
         )
         if not stop_result.get("shutting_down"):
-            print("agent-pull-requests: could not reach the running daemon to stop it")
+            print(stop_result.get("error") or "agent-pull-requests: could not reach the running daemon to stop it")
             return 1
         # A persistent rendezvous file is not proof of lease availability.
         deadline = time.monotonic() + _WATCH_RESTART_STOP_TIMEOUT_S
         while time.monotonic() < deadline:
             try:
-                lease.acquire()
+                _probe_lease(lease)
             except AlreadyRunningError:
                 time.sleep(0.2)
             else:
@@ -782,158 +826,66 @@ def _cmd_serve_restart(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
+    from .cli_hints import MigratingArgumentParser
     from .native_cli import MergeMethodAction, validate_selector
-    from .watch_contract import ALL_TRANSITIONS
 
-    parser = argparse.ArgumentParser(
+    parser = MigratingArgumentParser(
         prog="agent-pull-requests",
-        description="Cross-repository pull-request commands for owner/repo targets.",
+        description="Provider-neutral pull-request commands for local worktrees and cross-repo targets.",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
-    subparsers = parser.add_subparsers(dest="command", required=True)
-    from .workspace_cli import add_parser as add_workspace_parser
-    add_workspace_parser(subparsers)
-    from .report_cli import add_parser as add_report_parser
-    add_report_parser(subparsers)
-    from .attention_cli import add_parser as add_attention_parser
-    add_attention_parser(subparsers)
-
-    status = subparsers.add_parser("status", help="read one pull request by owner/repo + number")
-    status.add_argument(
-        "--repo",
-        required=True,
-        type=_validate_repo_slug,
-        help="owner/name (or configured project/repository with --worktrees-command)",
+    parser.add_argument(
+        "-p", "--project", default=None,
+        help="registered project name (injected by `<repo> pull-requests ...`)",
     )
-    status.add_argument("--number", required=True, type=int, help="pull request number")
-    status.add_argument("--json", action="store_true", help="emit machine-readable JSON")
-    status.set_defaults(handler=_cmd_status)
-
-    create = subparsers.add_parser("create", help="open a pull request on owner/repo")
-    create.add_argument("--repo", required=True, type=_validate_repo_slug, help="owner/name")
-    create.add_argument("--head", required=True, help="head branch (must already be pushed)")
-    create.add_argument("--base", default=None, help="base branch (defaults to the repo default)")
-    create.add_argument("--title", required=True, help="pull request title")
-    create_body = create.add_mutually_exclusive_group()
-    create_body.add_argument("--body", default="", help="pull request body (default: empty)")
-    create_body.add_argument("--body-file", help="UTF-8 body file read by the native owner")
-    create.add_argument("--draft", action="store_true", help="open as a draft pull request")
-    create.add_argument("--source-workspace", help="Exact reachable delegated Git root (native only)")
-    create.add_argument("--expected-head", help="Full reviewed source commit (native only)")
-    create.add_argument("--config", help="Explicit delivered worker policy (native only)")
-    create.add_argument("--json", action="store_true", help="emit machine-readable JSON")
-    create.set_defaults(handler=_cmd_create)
-
-    merge = subparsers.add_parser("merge", help="merge an existing pull request")
-    merge.add_argument("--repo", required=True, type=_validate_repo_slug, help="owner/name")
-    merge.add_argument("--number", required=True, type=int, help="pull request number")
-    method_group = merge.add_mutually_exclusive_group()
-    method_group.add_argument(
-        "--squash", dest="method", action=MergeMethodAction, nargs=0, const="squash",
-        help="squash-merge (default)",
+    subparsers = parser.add_subparsers(
+        dest="command", required=True, parser_class=MigratingArgumentParser,
     )
-    method_group.add_argument(
-        "--merge", dest="method", action=MergeMethodAction, nargs=0, const="merge", help="ordinary merge commit"
-    )
-    method_group.add_argument(
-        "--rebase", dest="method", action=MergeMethodAction, nargs=0, const="rebase", help="rebase-merge"
-    )
-    merge.set_defaults(method="squash", method_explicit=False)
-    merge.add_argument(
-        "--auto", action="store_true", help="enable auto-merge instead of merging immediately"
-    )
-    merge.add_argument(
-        "--delete-branch", action="store_true", help="delete the head branch after merging"
-    )
-    merge.add_argument("--json", action="store_true", help="emit machine-readable JSON")
-    merge.set_defaults(handler=_cmd_merge)
+    from . import attention_cli, attribution_cli, master_cli, report_cli, workspace_cli
+    cast(Callable[[Any], None], workspace_cli.add_parser)(subparsers)
+    cast(Callable[[Any], None], report_cli.add_parser)(subparsers)
+    attention_cli.add_parser(subparsers)
+    master_cli.add_parser(subparsers)
+    attribution_cli.add_parser(subparsers, prefix_factory=lambda: _agent_worktrees_prefix() if _WATCH_INVOCATION is not None else None)
 
-    wait = subparsers.add_parser("wait", help="poll a pull request until it merges or closes")
-    wait.add_argument("--repo", required=True, type=_validate_repo_slug, help="owner/name")
-    wait.add_argument("--number", required=True, type=int, help="pull request number")
-    wait.add_argument("--interval", type=float, default=15.0, help="poll interval in seconds")
-    wait.add_argument("--timeout", type=float, default=600.0, help="give up after this many seconds")
-    wait.add_argument("--json", action="store_true", help="emit machine-readable JSON")
-    wait.set_defaults(handler=_cmd_wait)
-
-    for command in (status, create, merge, wait):
-        command.add_argument(
-            "--worktrees-command", type=validate_selector,
-            help="absolute attributable Worktrees command for native configured PR operations",
-        )
-
+    from .worktree_author_parsers import register_core_parsers, register_worktree_author_parsers
+    status, create, merge, _wait = register_core_parsers(
+        subparsers, repo_type=_validate_repo_slug, validate_selector=validate_selector,
+        merge_method_action=MergeMethodAction, status_handler=_cmd_status,
+        create_handler=_cmd_create, merge_handler=_cmd_merge, wait_handler=_cmd_wait,
+    )
+    from .cli_convergence import register_parsers as register_convergence_parsers
+    register_convergence_parsers(
+        subparsers, status_parser=status, create_parser=create, merge_parser=merge,
+        list_handler=_cmd_list, checks_handler=_cmd_checks,
+    )
     from .native_author import add_parsers as add_author_parsers
     add_author_parsers(subparsers, repo_type=_validate_repo_slug, handler=_cmd_native)
     from .native_creation_cancel import add_parser as add_cancellation_parser
-    add_cancellation_parser(subparsers, _cmd_native)
+    cast(Callable[..., None], add_cancellation_parser)(subparsers, _cmd_native)
     from .native_threads import add_parser as add_threads_parser
-    add_threads_parser(subparsers, repo_type=_validate_repo_slug, handler=_cmd_native)
+    cast(Callable[..., None], add_threads_parser)(subparsers, repo_type=_validate_repo_slug, handler=_cmd_native)
     from .native_diff import add_parser as add_diff_parser
-    add_diff_parser(subparsers, repo_type=_validate_repo_slug, handler=_cmd_native)
-
+    cast(Callable[..., None], add_diff_parser)(subparsers, repo_type=_validate_repo_slug, handler=_cmd_native)
+    from .native_associations import add_parser as add_associations_parser
+    add_associations_parser(subparsers, handler=_cmd_native)
+    register_worktree_author_parsers(
+        subparsers, repo_type=_validate_repo_slug, validate_selector=validate_selector,
+        simple_handler=_cmd_worktree_simple,
+    )
     watch = subparsers.add_parser(
         "watch", help="non-blocking subscription against the shared watch daemon"
     )
-    watch_sub = watch.add_subparsers(dest="watch_command", required=True)
+    watch_sub = watch.add_subparsers(
+        dest="watch_command", required=True, parser_class=MigratingArgumentParser,
+    )
 
-    watch_subscribe = watch_sub.add_parser(
-        "subscribe",
-        help="register interest in a PR; returns immediately (boots the daemon if needed)",
-    )
-    watch_subscribe.add_argument("--repo", required=True, type=_validate_repo_slug)
-    watch_subscribe.add_argument("--number", required=True, type=int)
-    watch_subscribe.add_argument(
-        "--subscriber-id", required=True, help="caller-chosen unique id for this registration"
-    )
-    watch_subscribe.add_argument(
-        "--until",
-        action="append",
-        choices=ALL_TRANSITIONS,
-        help="transition(s) to wake on (default: merged, closed); repeatable",
-    )
-    watch_subscribe.add_argument(
-        "--timeout", type=float, default=None, help="also fire (timed_out) after this many seconds"
-    )
-    watch_subscribe.add_argument(
-        "--acknowledged-notifications", action="store_true",
-        help="opt in to durable at-least-once callbacks; exit 0 acknowledges the event",
-    )
-    watch_subscribe.add_argument(
-        "--notify-timeout", type=float, default=None,
-        help="acknowledged callback deadline in seconds (positive, at most 30; default: 30)",
-    )
-    watch_subscribe.add_argument(
-        "--notify-argv",
-        nargs="+",
-        metavar="ARGV",
-        help="command to run (no agent-pull-requests-specific meaning; the "
-        "fired event is passed as JSON on its stdin) when this fires -- "
-        "use an idempotent consumer when opting into acknowledged notifications",
-    )
-    watch_subscribe.add_argument(
-        "--notify-stdin", action="store_true",
-        help="read a bounded notify JSON specification from stdin (supports option-looking argv)",
-    )
-    watch_subscribe.add_argument("--json", action="store_true")
-    watch_subscribe.add_argument(
-        "--worktrees-command", help="absolute attributable command for native configured snapshots",
-    )
-    watch_subscribe.add_argument(
-        "--continuous", action="store_true",
-        help="retain native acknowledged subscription through terminal delivery",
-    )
-    watch_subscribe.set_defaults(handler=_cmd_watch_subscribe)
+    from .watch_subscription import add_watch_parsers
 
-    watch_unsubscribe = watch_sub.add_parser(
-        "unsubscribe", help="cancel a registration or its pending delivery"
+    add_watch_parsers(
+        watch_sub, repo_type=_validate_repo_slug, subscribe_handler=_cmd_watch_subscribe,
+        unsubscribe_handler=_cmd_watch_unsubscribe, qualify_handler=_cmd_watch_qualify,
     )
-    watch_unsubscribe.add_argument("--repo", required=True, type=_validate_repo_slug)
-    watch_unsubscribe.add_argument("--number", required=True, type=int)
-    watch_unsubscribe.add_argument("--subscriber-id", required=True)
-    watch_unsubscribe.add_argument("--registration-id", help="cancel only this exact registration")
-    watch_unsubscribe.add_argument("--worktrees-command")
-    watch_unsubscribe.add_argument("--json", action="store_true")
-    watch_unsubscribe.set_defaults(handler=_cmd_watch_unsubscribe)
 
     watch_status = watch_sub.add_parser(
         "status", help="list active subscriptions, if a daemon answers"
@@ -950,9 +902,7 @@ def build_parser() -> argparse.ArgumentParser:
     serve = subparsers.add_parser(
         "serve", help="run the resident PR-watch daemon in the foreground"
     )
-    serve.add_argument(
-        "--poll-interval", type=float, default=30.0, help="seconds between polls per watched PR"
-    )
+    serve.add_argument("--poll-interval", type=float, default=30.0, help="seconds between polls per watched PR")
     serve.add_argument("--passive-instance", help=argparse.SUPPRESS)
     serve.add_argument("--port", type=int, default=0, help=argparse.SUPPRESS)
     serve.set_defaults(handler=_cmd_serve)
@@ -968,32 +918,82 @@ def build_parser() -> argparse.ArgumentParser:
         help="stop (if running) then start a fresh watch daemon -- the update/reattach path",
     )
     restart.add_argument("--json", action="store_true")
+    restart.add_argument("--if-running", action="store_true", help="restart only when a watch daemon holds its lease")
     restart.set_defaults(handler=_cmd_serve_restart)
 
     version = subparsers.add_parser("version", help="print the agent-pull-requests version and exit")
     version.set_defaults(handler=_cmd_version)
 
+    from .dynamic_subscriptions_cli import add_dynamic_subscription_parsers
+    from .master_cli import installation_state_root
+    from .watch_storage import state_dir as _default_state_dir
+
+    add_dynamic_subscription_parsers(
+        subparsers,
+        watch_request=_watch_request,
+        state_root_resolver=lambda: installation_state_root(_WATCH_INVOCATION) or _default_state_dir(),
+    )
+
     return parser
 
 
-def main(argv: list[str] | None = None, *, workspace_host=None, attention_host=None, report_host=None) -> int:
+def main(
+    argv: list[str] | None = None, *, workspace_host: Any = None,
+    attention_host: Any = None, report_host: Any = None,
+) -> int:
     global _WATCH_INVOCATION
-    args = build_parser().parse_args(argv)
+    # Older Manager footprints invoke this callback even for the on-demand CLI.
+    if (sys.argv[1:] if argv is None else argv) == ["__source-start"]:
+        return 0
+    from .cli_convergence import rewrite_legacy_argv
+    argv = rewrite_legacy_argv(argv)
+    parser = build_parser()
+    raw_tokens = sys.argv[1:] if argv is None else list(argv)
+    cmd_idx = 0
+    while cmd_idx < len(raw_tokens) and raw_tokens[cmd_idx].startswith("-"):
+        cmd_idx += 2 if raw_tokens[cmd_idx] in ("-p", "--project") else 1
+    try:
+        if cmd_idx < len(raw_tokens) and raw_tokens[cmd_idx] in ("bar", "rounds"):
+            args, extra_unknown = parser.parse_known_args(raw_tokens)
+            args.passthrough = [*extra_unknown, *list(getattr(args, "passthrough", ()) or ())]
+        else:
+            args = parser.parse_args(argv)
+    except SystemExit as exc:
+        if exc.code == 2:
+            from . import consumer_telemetry as _ct
+            from . import rotating_logs as _rl
+            _ct.note_failure_reason("usage_error")
+            _rl.note_cli_detail("argparse usage error (exit 2)")
+        raise
     if args.command == "workspace":
-        from .workspace_cli import run
-        return run(args, workspace_host)
+        from .workspace_cli import run as run_workspace
+        return cast(Callable[..., int], run_workspace)(args, workspace_host)
     if args.command == "attention":
-        from .attention_cli import run
-        return run(args, attention_host)
+        from .attention_cli import run as run_attention
+        return cast(Callable[..., int], run_attention)(args, attention_host)
     if args.command == "report":
-        from .report_cli import run
-        return run(args, report_host)
+        from .report_cli import run as run_report
+        return cast(Callable[..., int], run_report)(args, report_host)
+    if args.command == "master":
+        from .master_cli import installation_state_root, run_master_command
+        from .watch_invocation import WatchInvocation
+        inv = WatchInvocation.capture(require_selected=False)
+        return run_master_command(args, state_root=installation_state_root(inv))
+    from . import consumer_telemetry
     from .watch_invocation import WatchInvocation
-    _WATCH_INVOCATION = WatchInvocation.capture(
-        require_selected=not (args.command == "serve" and args.passive_instance),
-    )
-    return args.handler(args)
+    previous = _WATCH_INVOCATION
+    _WATCH_INVOCATION = WatchInvocation.capture(require_selected=not (args.command == "serve" and args.passive_instance))
+    consumer_telemetry.note_validated_invocation(_WATCH_INVOCATION)
+    try:
+        if getattr(args, "worktrees_command", None) is not None:
+            from .worktree_author_parsers import reject_peer_binding_overrides
+            if (err_rc := reject_peer_binding_overrides(args)) is not None:
+                return err_rc
+        return cast(Callable[[argparse.Namespace], int], args.handler)(args)
+    finally:
+        _WATCH_INVOCATION = previous
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    from ._process_entry import main as _entry_main
+    raise SystemExit(_entry_main())

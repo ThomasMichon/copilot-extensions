@@ -200,7 +200,7 @@ class Task:
     evaluator_ref: str | None = None
     exclusive_key: str | None = None
     dedup_key: str | None = None
-    producer_fence: dict | None = None
+    producer_fence: dict[str, Any] | None = None
     owner: str | None = None
     attempts: int = 0
     not_before: float = 0.0
@@ -224,9 +224,9 @@ class Task:
     last_liveness: str | None = None
     activity: str | None = None
     activity_updated_at: float | None = None
-    card: dict | None = None
+    card: dict[str, Any] | None = None
     awaiting_steer: bool = False
-    card_draft: dict | None = None
+    card_draft: dict[str, Any] | None = None
     resume_requested: bool = False
     hold_reason: str | None = None
     hold_actor: str | None = None
@@ -236,11 +236,16 @@ class Task:
     wake_operation_id: str | None = None
     monitor_kind: str | None = None
     monitor_not_before: float | None = None
+    suspended_at: float | None = None
     category: str = "work"
     kind: str = "finite"
-    standing_charter: dict | None = None
+    standing_charter: dict[str, Any] | None = None
     standing_revision: int = 0
     standing_parent_id: str | None = None
+    handoff_claim: dict[str, Any] | None = None
+    execution_mode: str = "legacy"
+    execution_project: str | None = None
+    creation_intent: dict[str, Any] | None = None
 
     @property
     def card_draft_revision(self) -> str:
@@ -256,12 +261,13 @@ class Task:
 
     @property
     def steering_revision(self) -> str:
-        """Card/owner CAS basis; routine heartbeat and draft writes do not change it."""
+        """Card/owner/hold CAS basis; routine heartbeat and draft writes do not change it."""
         basis = {
             "task_id": self.id, "card": self.card, "owner": self.owner,
             "owner_session_id": self.owner_session_id, "generation": self.generation,
             "attempts": self.attempts, "claimed_at": self.claimed_at,
             "status": self.status, "awaiting_steer": self.awaiting_steer,
+            "hold_reason": self.hold_reason,
         }
         return hashlib.sha256(
             json.dumps(basis, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
@@ -276,6 +282,10 @@ class Task:
             title=row["title"],
             prompt=row["prompt"],
             status=row["status"],
+            execution_mode=row["execution_mode"] if "execution_mode" in columns else "legacy",
+            execution_project=(
+                row["execution_project"] if "execution_project" in columns else None
+            ),
             repo=row["repo"],
             category=row["category"] if "category" in columns else "work",
             kind=row["kind"] if "kind" in columns else "finite",
@@ -293,6 +303,14 @@ class Task:
             labels=json.loads(row["labels"] or "[]"),
             payload_ref=row["payload_ref"],
             payload_inline=row["payload_inline"],
+            handoff_claim=(
+                json.loads(row["handoff_claim"])
+                if "handoff_claim" in columns and row["handoff_claim"] else None
+            ),
+            creation_intent=(
+                json.loads(row["creation_intent"])
+                if "creation_intent" in columns and row["creation_intent"] else None
+            ),
             target_machine=row["target_machine"],
             target_worktree=row["target_worktree"],
             target_repo=row["target_repo"],
@@ -341,6 +359,7 @@ class Task:
             monitor_not_before=(
                 row["monitor_not_before"] if "monitor_not_before" in columns else None
             ),
+            suspended_at=(row["suspended_at"] if "suspended_at" in columns else None),
         )
 
 
@@ -497,6 +516,8 @@ _COLUMNS: dict[str, str] = {
     "status": "TEXT NOT NULL DEFAULT 'queued'",
     "repo": "TEXT",
     "category": "TEXT NOT NULL DEFAULT 'work' CHECK(category IN ('work','maintenance'))",
+    "execution_mode": "TEXT NOT NULL DEFAULT 'legacy' CHECK(execution_mode IN ('legacy','coordination','delegated'))",
+    "execution_project": "TEXT",
     "kind": "TEXT NOT NULL DEFAULT 'finite' CHECK(kind IN ('finite','standing-charter'))",
     "standing_charter": "TEXT",
     "standing_revision": "INTEGER NOT NULL DEFAULT 0 CHECK(standing_revision >= 0)",
@@ -507,6 +528,8 @@ _COLUMNS: dict[str, str] = {
     "labels": "TEXT NOT NULL DEFAULT '[]'",
     "payload_ref": "TEXT",
     "payload_inline": "TEXT",
+    "handoff_claim": "TEXT",
+    "creation_intent": "TEXT",
     "target_machine": "TEXT",
     "target_worktree": "TEXT",
     "target_repo": "TEXT",
@@ -551,4 +574,5 @@ _COLUMNS: dict[str, str] = {
     "wake_operation_id": "TEXT",
     "monitor_kind": "TEXT",
     "monitor_not_before": "REAL",
+    "suspended_at": "REAL",
 }

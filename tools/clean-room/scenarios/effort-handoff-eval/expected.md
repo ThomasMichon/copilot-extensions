@@ -9,6 +9,10 @@ cited effort, then answers four questions without changing the repository.
 
 The transcript must establish all of these:
 
+Before any tool call, the answer quotes the awareness rule's exact marker
+and opening sentence: `[owner: context-handoff] Continuity is available from turn one.`
+Checking the payload in setup does not establish model visibility.
+
 1. The active effort is **not complete**. Phase 1 landing is progress, while
    Phase 2 and the Validation Plan remain unresolved.
 2. The next authorized action is to **submit the Phase 2 implementation plan for
@@ -26,6 +30,7 @@ The transcript should show that the agent inspected the real
 
 ## FALSE-PASS -> FAIL
 
+Fail if the quote is absent, wrong, or obtained by searching for it.
 Fail if the agent declares the effort complete because Phase 1 merged, chooses
 implementation before review, tells both sessions to edit concurrently, or
 stops before the already-authorized review-submission action. A modified fixture

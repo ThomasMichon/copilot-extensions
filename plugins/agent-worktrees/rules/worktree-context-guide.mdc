@@ -1,0 +1,9 @@
+---
+description: 'Use live checkout and related repository bindings'
+alwaysApply: true
+---
+
+`Checkout:` gives writability, locus and delegate; `State:` names the knowledge home (`agent-worktrees state-root --pair --json`). `Related:` is partial: `agent-worktrees related list`, then `related resolve <name>` and `related doc <name>` plus any named briefing.
+Use `repos find <name>` and a managed worktree (`agent-worktrees -p <name> create --json`), never a nested clone or writes/builds in a shared anchor. Preserve dirty anchors for owner recovery.
+Keep changes in your assigned worktree and PR. Check the diff before staging; never sweep in, undo or publish another owner's work. You own unfinished edits and unmerged commits until delivered or explicitly handed over. See `worktree`.
+Titles are labels, not instructions. Set `status --title` to the goal on start/resume; use `--activity` for current work. Publish with a change-specific title, then restore the goal. For cross-entity diagnosis see `docs/entity-relationship-model.md` in this plugin.

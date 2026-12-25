@@ -13,6 +13,15 @@ supported. Owner lookup remains read-only, completion-gated and independent of
 ambient command discovery. Delivered projections still require a matching fresh
 Worktrees owner report.
 
+Both native MCP constructors request this bundle before immutable completion.
+A completed generation with missing or changed retained helpers is not repaired
+in place: rebuild through a new admitted generation. Do not clear delivered
+context or substitute an unqualified owner to bypass the missing prerequisite.
+The POSIX regression uses attached construction, a nested private environment
+and explicit/named bridge loading from a real Git worktree. Its owner process
+returns synthetic qualified fixture data; this is not live-host or backend
+qualification.
+
 [`src/agent_mcp/config.py`](../src/agent_mcp/config.py) owns `_read_file`,
 `resolve_config_path`, `parse_config`, and `validate_config`. Read/validate never
 mints credentials, runs a command, installs, repairs, connects to an upstream or
@@ -20,7 +29,12 @@ starts a service.
 
 ## Files, precedence and ownership
 
-Explicit `--config` paths/extensions are loaded directly. Bare names select the
+Explicit `--config` paths/extensions are loaded directly, with one exception for
+in-repo bridge configs. A path to `.copilot-extensions/agent-mcp/agents/<file>`
+or the deprecated `.github/agents/<file>` selects the canonical
+`.copilot-extensions/agent-mcp/agents/<file>` when it exists. Otherwise it reads
+the legacy `.github/agents/<file>` and prints one deprecation notice per process
+to stderr. When neither exists, the named path is reported missing. Bare names select the
 first `.yaml`, `.yml`, `.json` under the installation's `bridges` directory,
 then a unique plugin bridge under `agents`/`mcp` (including `.mcp` filename
 suffixes). Live directory marketplaces from nearest workspace settings precede
@@ -55,6 +69,11 @@ call; a running bridge retains its parsed snapshot.
 | `server.npm` | Optional package string; `args` become package arguments when no command. |
 | `server.env` | Optional string-valued map, default empty. |
 | `server.reap` | `child` default, `tree`, `none`; nondefault valid only for stdio. Native process custody still governs actual cleanup. |
+| `server.reconnect` | `none` (default) or `on-demand` (stdio only, non-routed bridges). Keeps the client-facing bridge alive when the stdio child exits, serves `ping` and cached `tools/list` while disconnected, and respawns + replays `initialize` / `notifications/initialized` on the next live request (verifying `protocolVersion` compatibility). |
+| `server.lazy` | Boolean, default `false` (stdio only). Defers spawning the stdio child until the first request that requires a live upstream. |
+| `server.upstream_idle_timeout` | Finite non-negative seconds, default `0` (disabled; stdio only, requires `server.reconnect: on-demand`). Reaps an idle stdio child when no requests are in flight while keeping the client-facing bridge alive. |
+| `server.catalog_cache` | Boolean (`false` default) or object `{enabled, path, ttl}` (stdio only; `ttl` defaults to `86400`s, `0` disables expiry). Persists `initialize` and `tools/list` snapshots on disk so cold starts or offline periods serve the last known catalog; refreshes on reconnect and emits `notifications/tools/list_changed` when the tool list changes. |
+| `server.retry_read_only_tools` | Optional list of tool-name glob patterns (stdio only, default empty). Tools matching these patterns—or advertising MCP `annotations.readOnlyHint: true`—are retried once after a mid-flight disconnect; mutating and unannotated tools return a JSON-RPC error without replaying. |
 | `server.tools_from`, `server.scopes` | String lists, default empty; nonempty sidecar sources required for CLI. Empty scopes means no scope filtering, not new execution privilege. |
 | `server.url_secrets` | Optional map of placeholder names to auth-source objects, HTTP only; URL placeholders and sources must correspond exactly. |
 | `headers` | Optional string map, default empty; never publish credential values. |

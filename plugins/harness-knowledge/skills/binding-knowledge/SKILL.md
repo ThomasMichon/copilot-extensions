@@ -24,16 +24,13 @@ description: >
 
 # Binding a stateless harness to its knowledge repo (harness-first)
 
-Use the exact `argv[0]` from the agent-worktrees session command catalog for
-state and repository operations below. Replace
-`<agent-worktrees catalog argv[0]>` with the raw path and quote it at each
-shell call site on POSIX; in PowerShell invoke it as
-`& "<agent-worktrees catalog argv[0]>" <args>`.
+Invoke `agent-worktrees` directly on `PATH` (`~/.local/bin`, with `.local/bin/` in the session folder available as a compatibility forwarder when `PATH` was not inherited).
 
 A **stateless harness** is a shareable/forkable control plane that holds the
 *intelligence* (instructions, config, skills, sub-agents) but **no personal
-state**. Personal state -- efforts, logs, visions, notes, artifacts, personal
-issues -- lives in a separate **knowledge** repo, bound **per machine**. This
+state**. Durable personal knowledge belongs in a separate **knowledge** repo,
+bound **per machine**. Use the configured logging and delivery owners for
+session history and finished reports. Binding does not export session files. This
 skill performs that binding **harness-first**: you already cloned the harness;
 now point it at your knowledge repo (or create one).
 
@@ -44,7 +41,7 @@ config, never committed into the harness.
 ## When to run
 
 - Right after cloning/forking a stateless harness on a new machine.
-- When `<agent-worktrees catalog argv[0]> state-root` reports the harness **requires an external
+- When `agent-worktrees state-root` reports the harness **requires an external
   state root but none is bound**.
 - To re-point the harness at a different knowledge repo.
 
@@ -53,7 +50,7 @@ config, never committed into the harness.
 Confirm the launch repo is a stateless harness:
 
 ```
-<agent-worktrees catalog argv[0]> state-root --json
+agent-worktrees state-root --json
 ```
 
 If `requires_external` is `true` and `bound` is `false` (or `state_root` is
@@ -86,7 +83,7 @@ control_plane:
 The native read-only front door is:
 
 ```text
-<agent-worktrees catalog argv[0]> knowledge control-plane --path <machines.yaml> --json
+agent-worktrees knowledge control-plane --path <machines.yaml> --json
 ```
 
 It works before a local harness binding exists. Require the returned source,
@@ -175,7 +172,7 @@ python skills/binding-knowledge/scripts/bind_knowledge.py \
   --knowledge <knowledge-name> \
   --knowledge-path "<knowledge-path>" \
   --harness-path "<harness-anchor-path>" \
-  --agent-worktrees-path "<agent-worktrees catalog argv[0]>" \
+  --agent-worktrees-path agent-worktrees \
   --account "<writable-github-login-if-needed>" \
   --register
 ```
@@ -243,7 +240,7 @@ registered, the same writer can resolve both names and paths directly:
 
 ```text
 python <this-skill>/scripts/bind_knowledge.py --control-plane <machines.yaml> \
-  --agent-worktrees-path "<agent-worktrees catalog argv[0]>" --json
+  --agent-worktrees-path agent-worktrees --json
 ```
 
 This path requires a current native pair reader, exact canonical registrations,
@@ -300,8 +297,7 @@ remains a compatibility delegate:
 ```
 python skills/binding-knowledge/scripts/assemble_plugins.py \
   --harness-path "<harness-anchor-path>" \
-  --knowledge-path "<knowledge-path>" \
-  --agent-worktrees-path "<agent-worktrees catalog argv[0]>"
+  --knowledge-path "<knowledge-path>"
 ```
 
 The canonical composer carries local (`directory`/`local`) marketplaces,
@@ -333,7 +329,7 @@ exact managed values are tracked so stale entries can be retired safely.
 ## 4. Verify
 
 ```
-<agent-worktrees catalog argv[0]> state-root --json
+agent-worktrees state-root --json
 ```
 
 Expect `requires_external: true`, `bound: true`, and `state_root` pointing at the
@@ -342,7 +338,7 @@ knowledge anchor. Then launch or create a harness worktree through
 worktree. Confirm from the harness worktree:
 
 ```
-<agent-worktrees catalog argv[0]> state-root --pair --json
+agent-worktrees state-root --pair --json
 ```
 
 Expect `paired: true` and a `sibling` with `role: knowledge`, `kind: worktree`,

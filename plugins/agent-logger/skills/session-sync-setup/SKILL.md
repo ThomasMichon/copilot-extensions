@@ -9,21 +9,13 @@ description: >
   Trigger phrases include: - 'set up session sync' - 'sync my sessions' - 'ingest
   rescued sessions' - 'rescue-push' - 'change the sync target' - 'sync to
   OneDrive' - 'sync sessions over SSH' - 'session-sync config' - 'where do my
-  sessions go' - 'compact-logs' - 'process-log ZIP snapshots'
+  sessions go' - 'compact-logs' - 'process-log ZIP snapshots' - 'chunk-events'
+  - 'chunk oversized events.jsonl' - 'slow Copilot startup from large events.jsonl'
 ---
 
 # Session Sync Setup
 
-> **Before you start — payload-local readiness.**
-> Use command ids `agent-logger` and `session-sync` from the agent-logger
-> session command catalog. Invoke each exact `argv`; never search `PATH`, scan
-> installed marketplaces, or invoke the legacy venv path. The first call
-> provisions the shared runtime (~30–120s; watch for
-> `::agent-provisioning::`). Surface an exact failure instead of improvising a
-> toolchain install.
-> If either catalog entry is absent or unavailable, fail closed and ask the
-> operator to select this payload explicitly through the host's plugin
-> management surface.
+> **Readiness (`PATH`-first).** Invoke `agent-logger`, `prepare-session-log`, `collate-session`, `read-session-digest`, `ramp-up-session`, and `session-sync` directly on `PATH` (`~/.local/bin`, with `.local/bin/` in the session folder retained as a compatibility forwarder when `PATH` was not inherited). First use may self-provision the shared runtime (~30-120s; watch for `::agent-provisioning::`); let it finish and surface any exact failure rather than improvising a toolchain install.
 
 `session-sync` pushes raw Copilot session data from `~/.copilot` to a
 configurable **target**, under a `{machine}/` subpath, so any consumer sees
@@ -64,7 +56,7 @@ the same layout. Configuration lives at `~/.agent-logger/config.yaml` <!-- marke
 > separate from Windows' own OpenSSH** -- an `ssh`/`ssh-tunnel` host alias
 > and key must be set up *inside* WSL (`wsl -- ssh <host>` should succeed
 > non-interactively) for this to work, not just in the Windows OpenSSH
-> config. Run `<agent-logger catalog "session-sync" argv[0]> doctor` to see
+> config. Run `session-sync doctor` to see
 > which runtime (WSL or native) was selected and whether rsync/ssh were
 > actually found there.
 
@@ -239,16 +231,16 @@ registered default branch -- an unregistered clone or a feature/PR branch
 gets no repo-local config at all, silently. See
 `plugins/agent-logger/docs/manifest-contract.md`'s trust-gate section for the
 full mechanics. Run
-`<agent-logger catalog "agent-logger" argv[0]> organization` to inspect the
+`agent-logger organization` to inspect the
 manifest-ready result.
 
 ## Verify
 
 ```
-<agent-logger catalog "session-sync" argv[0]> status
-<agent-logger catalog "session-sync" argv[0]> doctor
-<agent-logger catalog "session-sync" argv[0]> run --dry-run --verbose
-<agent-logger catalog "session-sync" argv[0]> run --prune
+session-sync status
+session-sync doctor
+session-sync run --dry-run --verbose
+session-sync run --prune
 ```
 
 `doctor` reports per-check `[ok]`/`[FAIL]` lines. For `onedrive`, a `FAIL`
@@ -263,7 +255,7 @@ publication rejects OneDrive replicas and push-only targets until they
 implement the same destination-side compare-and-set contract:
 
 ```
-<agent-logger catalog "session-sync" argv[0]> rescue-push \
+session-sync rescue-push \
   --rescue-root <provider-state>/rescues \
   --provider agent-containers \
   --target-prefix container \
@@ -305,6 +297,50 @@ remove `$AGENT_LOGGER_HOME/rescue-sync/checkpoint.json`; this does not remove
 published evidence. Renaming a provider container creates a new venue identity
 under the current name-based contract. Rescue-venue destination pruning is not
 yet wired to `sync.retention_days`.
+
+## Chunking oversized event logs (startup/resume performance)
+
+Long-lived sessions whose `~/.copilot/session-state/<id>/events.jsonl` grows to
+hundreds of MiB or multi-GiB add tens of seconds to minutes of Copilot CLI
+startup/resume latency and raise per-session memory use. Use offline
+`session-sync chunk-events` on **inactive** sessions to split older history
+into bounded `<= 100 MiB` linked `events.<n>.jsonl` segments and rewrite a
+compact head `events.jsonl` starting at the latest `session.context_cleared` or
+`session.compaction_complete` boundary (100% SHA-256 history conservation
+verified through `journal_chain`):
+
+```text
+session-sync chunk-events --session <id> --json
+session-sync chunk-events --session <id> --apply --json
+session-sync chunk-events --restore <backup.zip> --session <id> --apply
+session-sync chunk-events --repair --session <id> --json
+session-sync chunk-events --repair --session <id> --apply --json
+```
+
+Omit `--session <id>` only for an explicitly authorized source-wide sweep of
+all eligible idle sessions (add `--limit <N>` to bound a sweep, or
+`--session-state-dir <path>` to target a specific session-state directory).
+
+- **Safe by default:** automatically skips live/locked sessions (`inuse.*`) and
+  logs modified within `--min-idle-seconds` (default `1800`), works with
+  `sync.session_files: essential` (which publishes canonical `events.<n>.jsonl`
+  predecessor segments alongside `events.jsonl`), verifies
+  standalone head window-ordinal parity against `recovery/agents/*/checkpoint.json`
+  fail-closed before mutating, and writes a SHA-256-verified lossless pre-chunk
+  (or pre-repair) ZIP backup under `<agent-logger-home>/events-backups/<session-id>/`
+  before mutating any session (keep backups enabled unless explicitly opting
+  out with `--no-backup`). `--repair` is strictly idempotent and preserves
+  post-chunk appended events byte-for-byte.
+- **Performance, not disk space (today):** chunking shrinks only the active
+  head `events.jsonl` that Copilot CLI parses on startup/resume. Total disk
+  usage does **not** decrease today because archived `events.<n>.jsonl` segments
+  remain uncompressed on disk (plus the pre-chunk ZIP backups) unless Copilot
+  CLI gains support for reading compressed older segments. For disk reclamation
+  on old untracked sessions, use `sync.compact` below.
+- **Vs. `rotate-events`:** `rotate-events` drives live runtime rotation via
+  headless `copilot --acp` (and the runtime may decline sessions it cannot
+  checkpoint); `chunk-events` works completely offline with bounded segments
+  and verified pre-chunk ZIP backups.
 
 ## Compaction (cold-session archival)
 
@@ -376,9 +412,9 @@ uncompressed tree. **When `compact.enabled`, the scheduled session-sync `run`
 performs the whole lifecycle itself** (no separate command needed):
 
 ```
-<agent-logger catalog "session-sync" argv[0]> run
-<agent-logger catalog "session-sync" argv[0]> compact
-<agent-logger catalog "session-sync" argv[0]> compact-hub
+session-sync run
+session-sync compact
+session-sync compact-hub
 ```
 
 Both `compact`/`compact-hub` remain for manual/`--dry-run` use, but the deployed
@@ -432,7 +468,7 @@ shared Windows/WSL corpus.
 Inspect without writing or publishing:
 
 ```text
-<agent-logger catalog "session-sync" argv[0]> compact-logs --dry-run
+session-sync compact-logs --dry-run
 ```
 
 Omitting `--dry-run` creates additive snapshots under the sync lock, without
@@ -501,7 +537,7 @@ local db ever drifts (corrupted, stale after manual destination surgery, or
 just suspect), realign it from scratch:
 
 ```
-<agent-logger catalog "session-sync" argv[0]> run --full
+session-sync run --full
 ```
 
 This forces a full, segmented reconciliation against the real destination
@@ -520,14 +556,14 @@ reusing stale "already synced" state from the old one.
 ## Troubleshoot
 
 - **Runtime not ready:** run
-  `<agent-logger catalog "agent-logger" argv[0]> version` and keep the exact
+  `agent-logger version` and keep the exact
   self-provisioning error if it fails. The plugin owns uv acquisition on
   Linux/WSL; on Windows, a missing signed Python may be reported by the
   installer.
 - **Target unreachable:** run
-  `<agent-logger catalog "session-sync" argv[0]> doctor`; fix the first `[FAIL]`
+  `session-sync doctor`; fix the first `[FAIL]`
   before retrying
-  `<agent-logger catalog "session-sync" argv[0]> run --dry-run --verbose`.
+  `session-sync run --dry-run --verbose`.
 - **Scheduled sync not firing:** use the plugin installer status command first:
   `pwsh -File plugins\agent-logger\scripts\install.ps1 status` or
   `bash plugins/agent-logger/scripts/install.sh status`. On Windows the task is

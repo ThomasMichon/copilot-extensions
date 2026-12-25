@@ -1,0 +1,254 @@
+"""Project-scoped read-only Bridge listing and exact inspection."""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from typing import Any
+
+
+def _scope(args: argparse.Namespace) -> dict[str, Any]:
+    from . import __main__ as core
+
+    all_projects = getattr(args, "all_projects", False) or (
+        getattr(args, "fleet", False) and not getattr(args, "project", None)
+    )
+    project = None if all_projects else core._sender_repo()
+    if not project and not all_projects:
+        raise SystemExit(
+            "Cannot determine the current project from the working directory; "
+            "use --project REPO before the verb (list, show and potential-targets also "
+            "accept it after the verb) or --all-projects. "
+            "Project names appear in the 'project' field of 'list --all-projects --json'."
+        )
+    return {
+        "project": project,
+        "machine": getattr(args, "machine", None),
+        "namespace": getattr(args, "namespace", None),
+        "all_projects": all_projects,
+    }
+
+
+def command(args: argparse.Namespace) -> None:
+    from . import __main__ as core
+
+    scope: dict[str, Any] = {
+        **_scope(args),
+        "status": getattr(args, "status", None),
+        "live": getattr(args, "live", False),
+    }
+    hosts = getattr(args, "hosts", None)
+    if hosts:
+        scope["hosts"] = hosts
+    if getattr(args, "active", False):
+        scope["active"] = True
+    if getattr(args, "fleet", False):
+        scope["fleet"] = True
+    if getattr(args, "excluded_hosts", None):
+        scope["excluded_hosts"] = args.excluded_hosts
+    if getattr(args, "archived", False):
+        scope["archived"] = True
+    result = core._get_client().list_bridges(**scope)
+    worktree_id = getattr(args, "worktree_id", None)
+    if worktree_id:
+        result = {
+            **result,
+            "bridges": [row for row in result["bridges"] if row.get("worktree_id") == worktree_id],
+            **({"unlisted_live": [
+                candidate for candidate in result["unlisted_live"]
+                if candidate.get("worktree_id") == worktree_id
+            ]} if "unlisted_live" in result else {}),
+        }
+    if args.json:
+        core._json_out(result)
+        return
+    cross_project = scope.get("project") is None
+    for row in result["bridges"]:
+        route = row.get("route") or {}
+        handle = route.get("host") or row.get("machine") or "unknown-host"
+        disposition = row.get("disposition") or {}
+        activity = (
+            disposition.get("activity") or disposition.get("summary") or row.get("title") or ""
+        )
+        project = f" project={row.get('project') or 'unknown'}" if cross_project else ""
+        hosting = row.get("hosting", "unknown")
+        if hosting_reason := row.get("hosting_reason"):
+            hosting = f"{hosting}({hosting_reason})"
+        print(
+            f"{handle}/{row['handle']} [{row['status']}] "
+            f"{hosting}/{row.get('transport', 'unknown')} "
+            f"control={row['control']}{project}"
+            f"{' archived' if row.get('archived') else ''} {activity}".rstrip()
+        )
+    candidates = result.get("unlisted_live", [])
+    for candidate in candidates:
+        host = candidate["host"] or "unknown-host"
+        print(
+            f"[WARN] unlisted-live {host}/{candidate['handle']}: "
+            f"{candidate['activity_reason']}",
+            file=sys.stderr,
+        )
+    for host, evidence in sorted(result.get("unreachable_hosts", {}).items()):
+        print(
+            f"[WARN] Bridge host {host} unreachable: {evidence['reason']} "
+            f"(last seen: {evidence['last_seen'] or 'unknown'}).",
+            file=sys.stderr,
+        )
+    if excluded_hosts := result.get("excluded_hosts"):
+        print(f"[INFO] Excluded Bridge hosts: {', '.join(excluded_hosts)}.", file=sys.stderr)
+    if result.get("fleet_summary", {}).get("discovery_complete") is False:
+        print("[WARN] Declared fleet discovery is incomplete; inspect JSON source evidence.",
+              file=sys.stderr)
+    if (
+        not result["bridges"] and not candidates and not cross_project
+        and result.get("complete_strict", result["complete"])
+    ):
+        print(
+            f"[INFO] No bridges matched project {scope['project']!r} with these filters. "
+            "Drop --project and use --all-projects (or --fleet) to see other projects "
+            "and their names.",
+            file=sys.stderr,
+        )
+    if not result["complete"]:
+        print("[WARN] Bridge inventory is incomplete; inspect JSON source evidence.", file=sys.stderr)
+
+
+def show(args: argparse.Namespace) -> None:
+    """Inspect one conversation through the same inventory and project scope as list."""
+    from . import __main__ as core
+
+    scope = _scope(args)
+    if getattr(args, "hosts", None):
+        scope["hosts"] = args.hosts
+    result = core._get_client().resolve_bridge(args.target, **scope)
+    if args.json:
+        core._json_out(result)
+        return
+    row = result["bridge"]
+    route = row.get("route") or {}
+    host = route.get("host") or row.get("machine") or "unknown-host"
+    print(f"{host}/{row['handle']} [{row['status']}] control={row['control']}")
+    for key in ("session_id", "hosting", "hosting_reason", "transport", "directory", "title"):
+        if row.get(key) is not None:
+            print(f"  {key}: {row[key]}")
+    if not result["complete"]:
+        print(
+            "[WARN] Bridge inventory is incomplete; inspect JSON source evidence.", file=sys.stderr
+        )
+
+
+def potential_targets(args: argparse.Namespace) -> None:
+    """Potential placements are not conversation handles or allocation permission."""
+    from . import __main__ as core
+
+    scope = _scope(args)
+    result = core._get_client().list_potential_targets(**scope)
+    if args.json:
+        core._json_out(result)
+        return
+    for row in result["targets"]:
+        allocation = row["allocation"]
+        print(
+            f"{row.get('machine') or 'unknown-host'}/{row['handle']} [{row['kind']}] "
+            f"assignment={row['assignment']['status']} "
+            f"allocation={allocation['behavior']} admission={allocation['admission']}"
+        )
+    if not result["complete"]:
+        print(
+            "[WARN] Potential placement inventory is incomplete; inspect JSON source evidence.",
+            file=sys.stderr,
+        )
+
+
+_SCOPE_EPILOG = """\
+Scope: by default only the project that owns the current working directory.
+  --project REPO      another project, without changing directories
+                      (accepted before or after the verb)
+  --all-projects      every project known to this Bridge host
+  --fleet             (list only) every declared machine and venue; spans
+                      all projects unless --project is also given
+Discover names without prior knowledge: run 'list --all-projects --json' (or
+'list --fleet --json') and read each row's 'project', 'machine' and
+'namespace'. A namespace is the hosting venue kind, for example local,
+container or codespace. With fleet coverage, 'complete' applies only to
+reachable hosts; inspect 'unreachable_hosts' separately. An empty partial
+result cannot establish absence.
+"""
+
+
+def _add_scope_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--json", action="store_true", default=argparse.SUPPRESS,
+                        help="Output in JSON format")
+    parser.add_argument(
+        "--project", "-p", dest="project", metavar="REPO", default=argparse.SUPPRESS,
+        help="Scope to project REPO instead of the current directory's project",
+    )
+    parser.add_argument(
+        "--all-projects", action="store_true",
+        help="Include every project, not only the current one",
+    )
+    parser.add_argument("--machine", help="Filter the conversation's machine")
+    parser.add_argument(
+        "--namespace",
+        help="Filter the venue namespace, for example local, container or codespace",
+    )
+
+
+def register(sub: argparse._SubParsersAction[Any]) -> None:
+    placements = sub.add_parser(
+        "potential-targets",
+        help="List cached potential placements, without discovery or allocation",
+        allow_abbrev=False, epilog=_SCOPE_EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    _add_scope_arguments(placements)
+    placements.set_defaults(func=potential_targets)
+    parser = sub.add_parser(
+        "list", help="List CLI and ACP conversations, including dormant workspaces",
+        description="List conversations without starting Bridge. The current project is the default scope. "
+        "Use --active only when you need confirmed native process activity.",
+        epilog=_SCOPE_EPILOG, formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    _add_scope_arguments(parser)
+    parser.add_argument("--status", choices=("running", "dormant", "retained"),
+                        help="Filter the conversation status")
+    parser.add_argument("--live", action="store_true",
+                        help="Only conversations confirmed live (live: true; unknown is excluded)")
+    parser.add_argument(
+        "--active", action="store_true",
+        help="Only conversations with confirmed native Copilot process activity",
+    )
+    parser.add_argument(
+        "--fleet", action="store_true",
+        help="Read declared machine and venue sources; defaults to all projects",
+    )
+    parser.add_argument(
+        "--archived", action="store_true",
+        help="Read archived worktree history from owners (local coordinator only)",
+    )
+    parser.add_argument(
+        "--exclude-host", dest="excluded_hosts", action="append",
+        help="Do not contact this declared host; retain explicit excluded-source evidence",
+    )
+    parser.add_argument(
+        "--host",
+        dest="hosts",
+        action="append",
+        help="Read this configured Bridge host (repeatable)",
+    )
+    parser.set_defaults(func=command)
+    inspection = sub.add_parser(
+        "show", help="Inspect one bridge by exact workspace, native or managed identity",
+        description="Inspect a single conversation from list in the same project and host scope. "
+        "Conflicting matches refuse; incomplete inventory is not proof of absence.",
+        epilog=_SCOPE_EPILOG, formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    inspection.add_argument("target", help="Exact workspace handle, native CLI/ACP session ID, or exposed alias")
+    _add_scope_arguments(inspection)
+    inspection.add_argument(
+        "--host",
+        dest="hosts",
+        action="append",
+        help="Read this configured Bridge host (repeatable)",
+    )
+    inspection.set_defaults(func=show)

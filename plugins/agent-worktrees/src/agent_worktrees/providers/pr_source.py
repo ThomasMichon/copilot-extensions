@@ -4,49 +4,118 @@ from __future__ import annotations
 
 import json
 import re
+from typing import Any
 from urllib.parse import quote, unquote, urlsplit
 
 from .base import ProviderError
 
 
+def _canonical_azure(identity: str) -> str:
+    identity = "/".join(
+        quote(unquote(component, errors="strict").lower(), safe="")
+        for component in identity.split("/")
+    )
+    ssh = re.fullmatch(r"ssh\.dev\.azure\.com/v3/([^/]+)/([^/]+)/([^/]+)", identity)
+    if ssh:
+        organization, project, repository = ssh.groups()
+        return f"dev.azure.com/{organization}/{project}/_git/{repository}"
+    legacy = re.fullmatch(
+        r"([^./:]+)\.visualstudio\.com/(?:DefaultCollection/)?([^/]+)/_git/([^/]+)",
+        identity, re.IGNORECASE,
+    )
+    if legacy:
+        organization, project, repository = legacy.groups()
+        return f"dev.azure.com/{organization}/{project}/_git/{repository}"
+    return identity
+
+
 def same_repository(source_identity: str, destination_identity: str, provider: str) -> bool:
     """Match Azure's secure SSH/HTTPS layouts without weakening other identities."""
     def canonical(identity: str) -> str:
-        if provider == "azure-devops":
-            identity = "/".join(
-                quote(unquote(component, errors="strict").lower(), safe="")
-                for component in identity.split("/")
-            )
-            ssh = re.fullmatch(r"ssh\.dev\.azure\.com/v3/([^/]+)/([^/]+)/([^/]+)", identity)
-            if ssh:
-                organization, project, repository = ssh.groups()
-                return f"dev.azure.com/{organization}/{project}/_git/{repository}"
-            legacy = re.fullmatch(
-                r"([^./:]+)\.visualstudio\.com/(?:DefaultCollection/)?([^/]+)/_git/([^/]+)",
-                identity, re.IGNORECASE,
-            )
-            if legacy:
-                organization, project, repository = legacy.groups()
-                return f"dev.azure.com/{organization}/{project}/_git/{repository}"
-        return identity
+        return _canonical_azure(identity) if provider == "azure-devops" else identity
 
     return bool(source_identity and destination_identity) and (
         canonical(source_identity) == canonical(destination_identity)
     )
 
 
-def pull_payload(body: str) -> dict:
+def canonical_destination(
+    identity: str, provider: str, *,
+    api_base: str = "", url: str = "", repo_slug: str = "", gitea_ssh_url: str = "",
+) -> str:
+    """Canonicalize one destination identity with its own endpoint-bound SSH/HTTPS alias."""
+    if not identity:
+        return ""
+    if provider == "azure-devops":
+        return _canonical_azure(identity)
+    if provider == "github":
+        from . import get_provider
+
+        endpoint = get_provider(provider).authority_endpoint(api_base)
+        if endpoint.removesuffix(":443") == "github.com":
+            if url:
+                parsed = urlsplit(url)
+                if (parsed.scheme == "ssh"
+                        and (parsed.hostname or "").lower() == "ssh.github.com"
+                        and parsed.port == 443):
+                    path = parsed.path.strip("/")
+                    return f"github.com/{path[:-4] if path.endswith('.git') else path}".lower()
+            elif identity.startswith("ssh.github.com:443/"):
+                return "github.com/" + identity[len("ssh.github.com:443/"):]
+    if provider == "gitea" and gitea_ssh_url and repo_slug and api_base:
+        from ..pr_publication_config import _ssh_url
+        from ..pr_publish import _identity
+        from . import get_provider
+
+        try:
+            _ssh_url(gitea_ssh_url)
+        except ValueError:
+            return identity
+        gitea_ssh = _identity(gitea_ssh_url, "")
+        if identity == gitea_ssh:
+            if url:
+                try:
+                    _ssh_url(url)
+                except ValueError:
+                    return identity
+            endpoint = get_provider(provider).authority_endpoint(api_base)
+            return _identity(f"{endpoint.rstrip('/')}/{repo_slug}", "")
+    return identity
+
+
+def same_destination(
+    left_identity: str, right_identity: str, provider: str, *,
+    api_base: str = "", left_url: str = "", right_url: str = "",
+    repo_slug: str = "", gitea_ssh_url: str = "",
+) -> bool:
+    """Match destination identities, preserving supported endpoint-bound SSH/HTTPS aliases."""
+    left = canonical_destination(
+        left_identity, provider, api_base=api_base, url=left_url,
+        repo_slug=repo_slug, gitea_ssh_url=gitea_ssh_url,
+    )
+    right = canonical_destination(
+        right_identity, provider, api_base=api_base, url=right_url,
+        repo_slug=repo_slug, gitea_ssh_url=gitea_ssh_url,
+    )
+    return bool(left and right) and left == right
+
+
+def pull_payload(body: str) -> dict[str, Any]:
     """Decode a provider response without accepting a non-object payload."""
     try:
         data = json.loads(body)
     except (ValueError, TypeError) as exc:
-        raise ProviderError("Malformed pull-request response: expected JSON object.") from exc
+        raise ProviderError(
+            "Malformed pull-request response: expected JSON object.", error_kind="response_parse_failure",
+        ) from exc
     if not isinstance(data, dict):
-        raise ProviderError("Malformed pull-request response: expected JSON object.")
+        raise ProviderError(
+            "Malformed pull-request response: expected JSON object.", error_kind="response_parse_failure",
+        )
     return data
 
 
-def source_text(data: dict, field: str) -> str:
+def source_text(data: dict[str, Any], field: str) -> str:
     """Return a nullable source field, rejecting non-string identity values."""
     value = data.get(field)
     if value is None:
@@ -56,7 +125,7 @@ def source_text(data: dict, field: str) -> str:
     return value
 
 
-def source_object(data: dict, field: str) -> dict:
+def source_object(data: dict[str, Any], field: str) -> dict[str, Any]:
     value = data.get(field)
     if value is None:
         return {}
@@ -65,7 +134,7 @@ def source_object(data: dict, field: str) -> dict:
     return value
 
 
-def github_source(data: dict) -> dict[str, str]:
+def github_source(data: dict[str, Any]) -> dict[str, str]:
     repository = source_object(data, "headRepository")
     name = source_text(repository, "nameWithOwner")
     try:
@@ -86,7 +155,7 @@ def github_source(data: dict) -> dict[str, str]:
     }
 
 
-def gitea_source(data: dict) -> dict[str, str]:
+def gitea_source(data: dict[str, Any]) -> dict[str, str]:
     head = source_object(data, "head")
     return {
         "head_sha": source_text(head, "sha"),
@@ -95,8 +164,9 @@ def gitea_source(data: dict) -> dict[str, str]:
     }
 
 
-def azure_source(data: dict) -> dict[str, str]:
+def azure_source(data: dict[str, Any]) -> dict[str, str]:
     fork = data.get("forkSource")
+    target = source_object(data, "repository")
     repository = (
         source_object(source_object(data, "forkSource"), "repository")
         if fork is not None else source_object(data, "repository")
@@ -104,4 +174,10 @@ def azure_source(data: dict) -> dict[str, str]:
     return {
         "head_ref": source_text(data, "sourceRefName").removeprefix("refs/heads/"),
         "head_url": source_text(repository, "remoteUrl"),
+        # ``az repos pr show`` reads a PR by organization and number alone:
+        # report the repository the response actually names.
+        "target_project": source_text(source_object(target, "project"), "name"),
+        "target_project_id": source_text(source_object(target, "project"), "id"),
+        "target_repository": source_text(target, "name"),
+        "target_repository_id": source_text(target, "id"),
     }

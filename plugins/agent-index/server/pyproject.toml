@@ -3,6 +3,10 @@ requires = ["setuptools>=83.0.0"]
 build-backend = "setuptools.build_meta"
 
 [tool.uv]
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "src/agent_index_engine/**/*.py" },
+]
 exclude-newer = "7 days"
 
 [project]
@@ -11,7 +15,7 @@ version = "0.1.0-dev1"
 description = "Heavy embedding-engine server for agent-index -- a separate, independently-installable program that owns the torch/sentence-transformers stack. Installed only on a host role, never on a search client."
 readme = "README.md"
 license = "MIT"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 authors = [
     { name = "Thomas Michon" }
 ]
@@ -33,6 +37,8 @@ dependencies = [
     # stays a genuinely self-contained, independently-installable dependency
     # footprint -- agent-index's own base no longer carries this triplet.
     "fastapi>=0.110",
+    # Avoid fastapi/telemetry/_asgi.py:332 TypeError under opentelemetry-api==1.46.0.
+    "opentelemetry-api>=1.44.0,<1.46.0",
     "uvicorn>=0.52.3",
     "pydantic>=2.0",
     # The heavy embedding stack -- the durable, persistent ENGINE runtime only,
@@ -64,6 +70,12 @@ dependencies = [
 dev = [
     "pytest",
 ]
+
+[project.scripts]
+agent-index-engine = "agent_index_engine.app:main"
+
+[tool.copilot-extensions.application-sources]
+agent-index = "agent-index"
 
 [tool.setuptools.packages.find]
 where = ["src"]

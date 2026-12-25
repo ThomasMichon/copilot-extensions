@@ -40,6 +40,116 @@ export AGENT_WORKTREES_INSTALL_DEADLINE_SEC
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PLUGIN_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 
+_aw_prepare_bootstrap_python() (
+    # Preparing may download CPython before any installer watchdog exists, so
+    # bound it and reap the selector's whole process group on expiry.
+    local deadline="${AGENT_WORKTREES_BOOTSTRAP_PREPARE_TIMEOUT_SEC:-600}" child watcher rc=0
+    [[ "$deadline" =~ ^[1-9][0-9]*$ ]] || deadline=600
+    set -m
+    "$BASH" "$SCRIPT_DIR/_bootstrap_python/select.sh" Prepare &
+    child=$!
+    set +m
+    (
+        waited=0
+        while kill -0 "$child" 2>/dev/null; do
+            if [[ "$waited" -ge "$deadline" ]]; then
+                kill -- -"$child" 2>/dev/null || kill "$child" 2>/dev/null || :
+                for _ in 1 2 3 4 5; do
+                    kill -0 -- -"$child" 2>/dev/null || kill -0 "$child" 2>/dev/null || exit 124
+                    sleep 1
+                done
+                kill -KILL -- -"$child" 2>/dev/null || kill -KILL "$child" 2>/dev/null || :
+                exit 124
+            fi
+            sleep 1
+            waited=$((waited + 1))
+        done
+    ) >/dev/null &
+    watcher=$!
+    wait "$child" || rc=$?
+    if ! wait "$watcher"; then
+        printf 'ERROR: Preparing the declared bootstrap Python exceeded %ss.\n' "$deadline" >&2
+        return 124
+    fi
+    return "$rc"
+)
+
+_bootstrap_python_candidates() {
+    if [[ -n "${COPILOT_EXTENSIONS_BOOTSTRAP_PYTHON:-}" ]]; then
+        case "$COPILOT_EXTENSIONS_BOOTSTRAP_PYTHON" in
+            /*) printf '%s\n' "$COPILOT_EXTENSIONS_BOOTSTRAP_PYTHON" ;;
+            *) printf '%s\n' "ERROR: Bootstrap Python must be an absolute executable." >&2; return 1 ;;
+        esac
+    elif [[ -f "$SCRIPT_DIR/bootstrap-python-launcher.txt" ]]; then
+        [[ -f "$SCRIPT_DIR/_bootstrap_python/select.sh" ]] || {
+            printf '%s\n' "ERROR: Declared command bootstrap selector is unavailable; update the owning payload." >&2
+            return 1
+        }
+        # Installer actions may prepare the declared managed Python, so a host whose
+        # payload first declares it does not fail with managed-python-not-prepared.
+        case "${__aw_action:-status}" in
+            uninstall|status|start|stop) "$BASH" "$SCRIPT_DIR/_bootstrap_python/select.sh" ;;
+            *) _aw_prepare_bootstrap_python ;;
+        esac
+    else
+        type -ap python3 python
+    fi
+}
+
+_installer_diagnostics_notice() (
+    # Bootstrap fallback also owns and reaps its bounded best-effort writer.
+    local writer
+    local stop_writer=(kill -s KILL)
+    case "${OSTYPE:-}" in
+        msys*|cygwin*)
+            [[ -x /usr/bin/kill ]] || exit 0
+            stop_writer=(/usr/bin/kill -f -s KILL) ;;
+    esac
+    trap '' PIPE
+    "$@" 2>/dev/null &
+    writer=$!
+    trap '"${stop_writer[@]}" "$writer" 2>/dev/null || :; wait "$writer" 2>/dev/null || :' EXIT
+    trap 'exit 0' HUP INT TERM
+    sleep 0.1 >/dev/null 2>&1 || :
+    exit 0
+) 2>/dev/null
+_installer_diagnostics_fallback() {
+    installer_diagnostics_complete() { :; }
+    installer_diagnostics_write() { :; }
+    installer_diagnostics_run() { "$@"; }
+    installer_diagnostics_present() { _installer_diagnostics_notice "$@"; }
+}
+_installer_diagnostics_fallback
+if [[ -f "$SCRIPT_DIR/installer-diagnostics.sh" ]] &&
+    source "$SCRIPT_DIR/installer-diagnostics.sh" >/dev/null 2>&1 &&
+    installer_diagnostics_init agent-worktrees >/dev/null 2>&1 &&
+    [[ "${COPILOT_EXTENSIONS_DIAGNOSTICS_MISSING:-1}" == 0 &&
+       -n "${COPILOT_EXTENSIONS_DIAGNOSTICS_DIRECTORY:-}" ]]; then
+    _installer_diagnostics_notice printf 'Installer diagnostics: %s\n' \
+        "$COPILOT_EXTENSIONS_DIAGNOSTICS_DIRECTORY" >&2
+else
+    _installer_diagnostics_fallback
+    export COPILOT_EXTENSIONS_DIAGNOSTICS_MISSING=1
+    _installer_diagnostics_notice printf '%s\n' \
+        'WARNING: installer diagnostics unavailable; continuing with missing diagnostics.' >&2
+fi
+_installer_exit() {
+    local rc=$?
+    trap - EXIT
+    if declare -F _release_versioned_slot_lease >/dev/null; then
+        if ! _release_versioned_slot_lease; then
+            if declare -F installer_diagnostics_write >/dev/null; then
+                installer_diagnostics_write 'installer lease cleanup failed' || :
+            fi
+            installer_diagnostics_present printf '%s\n' \
+                'WARNING: installer lease cleanup failed; preserving native exit status.' >&2
+        fi
+    fi
+    installer_diagnostics_complete "$rc" || :
+    exit "$rc"
+}
+trap '_installer_exit' EXIT
+
 # A structured caller supplies both the validated context and its exact root.
 # Validate them again before any installer staging or runtime mutation.
 CONTEXTUAL_INSTALL=false
@@ -190,7 +300,7 @@ if [[ -z "${COPILOT_EXTENSIONS_CONTEXT:-}" ]]; then
                 fi
                 __aw_admission_python="$(cd "$(dirname "$__aw_candidate_path")" && pwd -P)/$(basename "$__aw_candidate_path")"
                 break
-            done < <(type -ap python3 python)
+            done < <(_bootstrap_python_candidates)
             [[ -n "$__aw_admission_python" ]] || {
                 printf '%s\n' "ERROR: Attributable runtime admission requires bootstrap Python." >&2
                 exit 1
@@ -233,7 +343,7 @@ if [[ -z "${COPILOT_EXTENSIONS_CONTEXT:-}" ]]; then
             __aw_admission_operation=publish
             [[ "$__aw_action" != uninstall ]] || __aw_admission_operation=teardown
             if [[ -n "${COPILOT_EXTENSIONS_COMMAND_LIFECYCLE:-}" ]]; then
-                "$__aw_admission_python" "${__aw_admission_args[@]}" \
+                installer_diagnostics_run "$__aw_admission_python" "${__aw_admission_args[@]}" \
                     --check-lifecycle --lifecycle-operation "$__aw_admission_operation" || exit $?
             else
                 __aw_admission_bash="$BASH"
@@ -246,7 +356,7 @@ if [[ -z "${COPILOT_EXTENSIONS_CONTEXT:-}" ]]; then
                 if [[ "$__aw_action" == install || "$__aw_action" == update ]]; then
                     __aw_admission_args+=(--human-operation "$__aw_action")
                 fi
-                "$__aw_admission_python" "${__aw_admission_args[@]}" --run-lifecycle -- \
+                installer_diagnostics_run "$__aw_admission_python" "${__aw_admission_args[@]}" --run-lifecycle -- \
                     "$__aw_admission_bash" "$SCRIPT_DIR/install.sh" "${__aw_args[@]}"
                 exit $?
             fi
@@ -661,7 +771,11 @@ if [[ -z "${COPILOT_PLUGIN_INSTALL_STAGED:-}" ||
     __ss_payload="$(cd "$__ss_self_dir/.." && pwd)"
     case "$(printf '%s' "$__ss_payload" | tr '\\' '/')" in
         */.copilot/installed-plugins/*)
-            __ss_name="$(sed -n 's/.*"name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$__ss_payload/plugin.json" 2>/dev/null | head -1)"
+            if declare -F _install_self_stage_plugin_name _install_self_stage_directory >/dev/null; then
+                __ss_name="$(_install_self_stage_plugin_name)"
+            else
+                __ss_name="$(sed -n 's/.*"name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$__ss_payload/plugin.json" 2>/dev/null | head -1)"
+            fi
             if [[ -n "$__ss_name" ]]; then
                 case "${OSTYPE:-}:$PWD" in
                     msys*:*/.copilot/installed-plugins/*|cygwin*:*/.copilot/installed-plugins/*)
@@ -676,7 +790,11 @@ if [[ -z "${COPILOT_PLUGIN_INSTALL_STAGED:-}" ||
                 fi
                 __ss_root="$HOME/.$__ss_name/.install-stage"
                 __ss_stage="$__ss_root/$(date -u +%Y%m%dT%H%M%S)-$$"
-                if mkdir -p "$__ss_stage" && cp -a "$__ss_payload" "$__ss_stage/"; then
+                if { if declare -F _install_self_stage_directory >/dev/null; then
+                         _install_self_stage_directory "$__ss_stage"
+                     else
+                         mkdir -p "$__ss_stage"
+                     fi; } && cp -a "$__ss_payload" "$__ss_stage/"; then
                     __ss_staged_payload="$__ss_stage/$(basename "$__ss_payload")"
                     __ss_entry="$__ss_staged_payload/scripts/$(basename "${BASH_SOURCE[0]}")"
                     # Reap prior stage dirs; NEVER touch a live one. Remove only a
@@ -695,7 +813,7 @@ if [[ -z "${COPILOT_PLUGIN_INSTALL_STAGED:-}" ||
                     # COPILOT_PLUGIN_INSTALL_DEADLINE_SEC, else 480s; <=0 disables.
                     __ss_deadline=480
                     __ss_dl_var="$(printf '%s' "$__ss_name" | sed 's/[^A-Za-z0-9][^A-Za-z0-9]*/_/g' | tr '[:lower:]' '[:upper:]')_INSTALL_DEADLINE_SEC"
-                    __ss_dl_raw="${!__ss_dl_var:-}"
+                    __ss_dl_raw="$(printenv "$__ss_dl_var" 2>/dev/null || true)"
                     if [[ -z "$__ss_dl_raw" ]]; then __ss_dl_raw="${COPILOT_PLUGIN_INSTALL_DEADLINE_SEC:-}"; fi
                     if [[ "$__ss_dl_raw" =~ ^-?[0-9]+$ ]]; then __ss_deadline="$__ss_dl_raw"; fi
                     export COPILOT_PLUGIN_INSTALL_STAGED=1
@@ -1086,9 +1204,13 @@ _versioned_activate_inner() {
     # prev undetected and unprotected.
     local prev=""
     local _saved_rt_root="${AGENT_RT_ROOT-}"
+    local _saved_rt_follow="${AGENT_RT_FOLLOW-}"
+    local _had_rt_follow="${AGENT_RT_FOLLOW+1}"
     local _resolver_src="$SCRIPT_DIR/resolve-runtime.sh"
     if [[ -f "$_resolver_src" ]]; then
         AGENT_RT_ROOT="$INSTALL_DIR"
+        # Probe this root's own slot, never a migrated footprint it follows.
+        AGENT_RT_FOLLOW=0
         # install.sh runs under `set -euo pipefail`; resolve-runtime.sh has
         # bare (non-&&/||-guarded) commands that can return non-zero on a
         # normal miss (e.g. an invalid marker), which would abort THIS script
@@ -1107,6 +1229,11 @@ _versioned_activate_inner() {
             AGENT_RT_ROOT="$_saved_rt_root"
         else
             unset AGENT_RT_ROOT
+        fi
+        if [[ -n "$_had_rt_follow" ]]; then
+            AGENT_RT_FOLLOW="$_saved_rt_follow"
+        else
+            unset AGENT_RT_FOLLOW
         fi
     fi
     _versioned_mark_complete || return $?
@@ -1225,9 +1352,8 @@ header()  { echo ""; echo "═══ $* $(printf '═%.0s' $(seq 1 $((56 - ${#1}
 
 _bootstrap_python() {
     # A python to run the stdlib-only versioned_runtime.py helper BEFORE the slot
-    # venv exists (e.g. the pre-build toss). Prefers the current `venv` link's
-    # python, then python3/python on PATH. Prints nothing + returns 1 if none
-    # found (#935).
+    # venv exists (e.g. the pre-build toss). An explicit prepared interpreter
+    # excludes every fallback; legacy callers prefer the current link, then PATH.
     #
     # Pass "exclude-venv-dir" when the caller is about to INSPECT $VENV_DIR
     # itself (the slot-clean liveness census, and the lease's own resident
@@ -1266,6 +1392,9 @@ _bootstrap_python() {
             [[ -n "$link_real" && -n "$venv_real" && "$link_real" == "$venv_real" ]] && use_link_python=0
         fi
     fi
+    if [[ -n "${COPILOT_EXTENSIONS_BOOTSTRAP_PYTHON:-}" ]]; then
+        use_link_python=0
+    fi
     if [[ "$use_link_python" == 1 ]] && [[ -x "$LINK_DIR/bin/python" ]]; then
         echo "$LINK_DIR/bin/python"
         return 0
@@ -1281,10 +1410,25 @@ _bootstrap_python() {
             # (one level under the directory venv_real points at), not AT
             # venv_real itself -- compare with a prefix match, not equality.
             __resolved_bin_real="$(cd "$(dirname "$__resolved")" 2>/dev/null && pwd -P)"
-            [[ -n "$__resolved_bin_real" && "$__resolved_bin_real" == "$venv_real"/* ]] && continue
+            [[ -n "$__resolved_bin_real" &&
+               ( "$__resolved_bin_real" == "$venv_real" || "$__resolved_bin_real" == "$venv_real"/* ) ]] && continue
         fi
+        local __probe_root="$venv_real" __probe_candidate="$__resolved"
+        case "${OSTYPE:-}" in
+            msys*|cygwin*)
+                [[ -z "$__probe_root" ]] || __probe_root="$(cygpath -m "$__probe_root")" || continue
+                __probe_candidate="$(cygpath -m "$__probe_candidate")" || continue ;;
+        esac
         __resolved="$("$__resolved" -I -B -X utf8 -c \
-            'import sys; assert sys.version_info >= (3, 11); print(sys.executable)' 2>/dev/null)" \
+            'import sys
+from pathlib import Path
+assert sys.version_info >= (3, 11)
+if sys.argv[1]:
+    boundary = Path(sys.argv[1]).resolve()
+    for value in (sys.argv[2], sys.executable, sys.prefix, sys.base_prefix,
+                  getattr(sys, "_base_executable", sys.executable)):
+        assert not Path(value).resolve().is_relative_to(boundary)
+print(sys.executable)' "$__probe_root" "$__probe_candidate" 2>/dev/null)" \
             || continue
         case "${OSTYPE:-}" in
             msys*|cygwin*)
@@ -1293,7 +1437,16 @@ _bootstrap_python() {
         esac
         echo "$__resolved"
         return 0
-    done < <(type -ap python3 python)
+    done < <(
+        if [[ -n "${COPILOT_EXTENSIONS_BOOTSTRAP_PYTHON:-}" ]]; then
+            case "$COPILOT_EXTENSIONS_BOOTSTRAP_PYTHON" in
+                /*) printf '%s\n' "$COPILOT_EXTENSIONS_BOOTSTRAP_PYTHON" ;;
+                *) printf '%s\n' "ERROR: Bootstrap Python must be an absolute executable." >&2; return 1 ;;
+            esac
+        else
+            type -ap python3 python
+        fi
+    )
     return 1
 }
 
@@ -1352,8 +1505,32 @@ _deploy_python_runtime() {
         --result "$result_path" --expected-source-identity "$source_pin" \
         "${mode_args[@]}" || runtime_rc=$?
     if [[ "$runtime_rc" != 0 ]]; then
+        local refusal_detail=''
+        if [[ "$runtime_rc" == 1 ]]; then
+            refusal_detail="$("$base" -I -X utf8 -c '
+import json, sys
+try:
+    with open(sys.argv[1], encoding="utf-8") as stream:
+        result = json.load(stream)
+    refusal = result.get("installation_refused")
+    if (
+        isinstance(result.get("runtime_version"), str) and result["runtime_version"]
+        and isinstance(refusal, dict)
+        and set(refusal) == {"version", "settled", "publication_committed", "error"}
+        and type(refusal["version"]) is int and refusal["version"] == 1
+        and refusal["settled"] is True
+        and type(refusal["publication_committed"]) is bool
+        and isinstance(refusal["error"], str) and refusal["error"].strip()
+    ):
+        error = refusal["error"]
+        committed = str(refusal["publication_committed"]).lower()
+        print(f"{error} (publication_committed={committed}).")
+except (OSError, ValueError, TypeError, AttributeError):
+    pass
+' "$result_path" 2>/dev/null)" || refusal_detail=''
+        fi
         rm -f -- "$result_path"
-        err "Python runtime lifecycle failed"
+        err "Python runtime lifecycle failed (exit $runtime_rc).${refusal_detail:+ $refusal_detail}"
         return "$runtime_rc"
     fi
     parsed="$("$base" -I -X utf8 -c '
@@ -1506,13 +1683,14 @@ _VERSIONED_SLOT_LEASE_MKDIR_DIR=""
 # that wrapper entirely (an `exit` terminates the whole script before the
 # caller's next line, let alone `_versioned_activate`, ever runs).
 # `_release_versioned_slot_lease` is already idempotent/safe to call with
-# nothing held, so registering it unconditionally here -- rather than only
+# nothing held, so registering it unconditionally at entry -- rather than only
 # once a lease is actually acquired -- is simplest and cannot double-release
 # anything. The flock/fcntl strengthening layers are released by the kernel
 # on process exit regardless; the universal mkdir gate has no such
 # auto-release, so without this trap a process that exits abnormally here
 # leaves it for a later contender's bounded stale-reclaim to clear instead.
-trap '_release_versioned_slot_lease' EXIT
+# The early _installer_exit trap composes lease release with diagnostic
+# completion and preserves the installer result even when either cleanup fails.
 # Human-readable reason the most recent _acquire_versioned_slot_lease call
 # failed, so callers can tell genuine contention (another live process
 # already holds the lease) apart from a persistent lease-machinery failure
@@ -2161,88 +2339,6 @@ deploy_package() {
         [[ -e "$_art" ]] && rm -rf "$_art"
     done
 
-    # Vendored config-schema-migration lib (agent-config-migrate / module
-    # config_migrate). Install it first so the package's dependency is satisfied
-    # from the local path on every deploy (install and update). It lives inside
-    # the plugin folder, so the path is identical in the git-checkout and
-    # marketplace layouts.
-    local cfg_migrate_dir="$PLUGIN_DIR/libs/config-migrate"
-    if [[ -f "$cfg_migrate_dir/pyproject.toml" ]]; then
-        if ! "$VENV_PYTHON" -I "$SCRIPT_DIR/installer_dependency_policy.py" --uv uv -- --python "$VENV_PYTHON" --reinstall-package agent-config-migrate \
-                "$cfg_migrate_dir" --quiet; then
-            err "config-migrate library install failed"
-            return 1
-        fi
-    fi
-
-    # Vendored plugin-resolution lib (agent-plugin-resolve / module
-    # plugin_resolve). Install it first so the package's dependency is satisfied
-    # from the local path (mirrors config-migrate above).
-    local plugin_resolve_dir="$PLUGIN_DIR/libs/plugin-resolve"
-    if [[ -f "$plugin_resolve_dir/pyproject.toml" ]]; then
-        if ! "$VENV_PYTHON" -I "$SCRIPT_DIR/installer_dependency_policy.py" --uv uv -- --python "$VENV_PYTHON" --reinstall-package agent-plugin-resolve \
-                "$plugin_resolve_dir" --quiet; then
-            err "plugin-resolve library install failed"
-            return 1
-        fi
-    fi
-
-    # Vendored zero-downtime cutover lib (agent-zdd / module zdd). Install it
-    # before the main package so the bare `python -m pip` fallback path on
-    # Windows (which ignores `[tool.uv.sources]`) never tries to resolve this
-    # unpublished dependency from the package index.
-    local zdd_dir="$PLUGIN_DIR/libs/zdd"
-    if [[ -f "$zdd_dir/pyproject.toml" ]]; then
-        if ! "$VENV_PYTHON" -I "$SCRIPT_DIR/installer_dependency_policy.py" --uv uv -- --python "$VENV_PYTHON" --reinstall-package agent-zdd \
-                "$zdd_dir" --quiet; then
-            err "zdd library install failed"
-            return 1
-        fi
-    fi
-
-    # Vendored remote-login-shell lib (agent-remote-login-shell / module
-    # remote_login_shell, copilot-extensions#5207). Same materialized-release
-    # guard as zdd above.
-    local remote_login_shell_dir="$PLUGIN_DIR/libs/remote-login-shell"
-    if [[ ! -f "$remote_login_shell_dir/pyproject.toml" ]]; then
-        remote_login_shell_dir="$(cd "$PLUGIN_DIR/../.." && pwd)/libs/remote-login-shell"
-    fi
-    if [[ -f "$remote_login_shell_dir/pyproject.toml" ]]; then
-        if ! "$VENV_PYTHON" -I "$SCRIPT_DIR/installer_dependency_policy.py" --uv uv -- --python "$VENV_PYTHON" --reinstall-package agent-remote-login-shell \
-                "$remote_login_shell_dir" --quiet; then
-            err "remote-login-shell library install failed"
-            return 1
-        fi
-    fi
-
-    # Vendored machine-transport lib (agent-machine-transport / module
-    # machine_transport); local release payload or canonical dev source.
-    # Installed after remote-login-shell since machine-transport itself
-    # depends on remote-login-shell.
-    local machine_transport_dir="$PLUGIN_DIR/libs/machine-transport"
-    if [[ ! -f "$machine_transport_dir/pyproject.toml" ]]; then
-        machine_transport_dir="$(cd "$PLUGIN_DIR/../.." && pwd)/libs/machine-transport"
-    fi
-    if [[ -f "$machine_transport_dir/pyproject.toml" ]]; then
-        if ! "$VENV_PYTHON" -I "$SCRIPT_DIR/installer_dependency_policy.py" --uv uv -- --python "$VENV_PYTHON" --reinstall-package agent-machine-transport \
-                "$machine_transport_dir" --quiet; then
-            err "machine-transport library install failed"
-            return 1
-        fi
-    fi
-
-    # Vendored update-telemetry lib (agent-update-telemetry / module
-    # update_telemetry). Same materialized-release guard as machine-transport
-    # above; stdlib-only, so it has no ordering constraint of its own.
-    local update_telemetry_dir="$PLUGIN_DIR/libs/update-telemetry"
-    if [[ -f "$update_telemetry_dir/pyproject.toml" ]]; then
-        if ! "$VENV_PYTHON" -I "$SCRIPT_DIR/installer_dependency_policy.py" --uv uv -- --python "$VENV_PYTHON" --reinstall-package agent-update-telemetry \
-                "$update_telemetry_dir" --quiet; then
-            err "update-telemetry library install failed"
-            return 1
-        fi
-    fi
-
     # Shared PR filter semantics must resolve locally, never from an index.
     local pr_filters_dir="$PLUGIN_DIR/libs/pr-filters"
     if [[ ! -f "$pr_filters_dir/pyproject.toml" ]]; then
@@ -2252,13 +2348,11 @@ deploy_package() {
         err "Required pr-filters library source is unavailable"
         return 1
     fi
-    if ! "$VENV_PYTHON" -I "$SCRIPT_DIR/installer_dependency_policy.py" --uv uv -- --python "$VENV_PYTHON" --reinstall-package agent-pr-filters \
-            "$pr_filters_dir" --quiet; then
-        err "pr-filters library install failed"
-        return 1
-    fi
 
-    if ! "$VENV_PYTHON" -I "$SCRIPT_DIR/installer_dependency_policy.py" --uv uv -- --python "$VENV_PYTHON" --reinstall-package agent-worktrees "$PLUGIN_DIR" --quiet; then
+    # One transaction installs agent-worktrees and every vendored lib (resolved
+    # through [tool.uv.sources]); each lib's [tool.uv] cache-keys makes uv
+    # rebuild it whenever its source changes, even without a version bump.
+    if ! "$VENV_PYTHON" -I "$SCRIPT_DIR/installer_dependency_policy.py" --uv uv -- --python "$VENV_PYTHON" "$PLUGIN_DIR" --quiet; then
         err "Package install failed"
         return 1
     fi
@@ -2366,7 +2460,7 @@ deploy_venv() {
         err "Runtime slot still in use after retries -- refusing to build into a possibly-contended slot: $VENV_DIR. Re-run update once the prior process has exited."
         return 1
     fi
-    if ! uv venv "$VENV_DIR" --python 3.11 --allow-existing 2>/dev/null; then
+    if ! uv venv "$VENV_DIR" --python 3.12 --allow-existing 2>/dev/null; then
         if ! uv venv "$VENV_DIR" --allow-existing 2>/dev/null; then
             err "Failed to create venv at $VENV_DIR"
             return 1
@@ -2593,6 +2687,16 @@ deploy_runtime_resolvers() {
         _publish_runtime_file "$src" "$BIN_DIR/$resolver" || return 1
         ok "Runtime resolver: $resolver"
     done
+    if [[ -f "$PLUGIN_DIR/bin/terminal-launch.ps1" ]]; then
+        _publish_runtime_file "$PLUGIN_DIR/bin/terminal-launch.ps1" "$BIN_DIR/terminal-launch.ps1" 0 || return 1
+        mkdir -p "$INSTALL_DIR/scripts" || return 1
+        for dep in daemon_instances.ps1 daemon_instance_runtime.pyz; do
+            if [[ -f "$SCRIPT_DIR/$dep" ]]; then
+                _publish_runtime_file "$SCRIPT_DIR/$dep" "$INSTALL_DIR/scripts/$dep" 0 || return 1
+            fi
+        done
+        ok "Runtime terminal host: terminal-launch.ps1"
+    fi
 }
 
 deploy_wrappers() {
@@ -2607,7 +2711,7 @@ deploy_wrappers() {
     deploy_runtime_resolvers || return 1
 
     # Deploy hook scripts, including the consolidated pre/post client and its fallback modules.
-    for script in versioned_runtime.py versioned_runtime_leases.py versioned_runtime_construction.py versioned_runtime_source.py versioned_runtime_readiness.py versioned_runtime_publication.py killswitch_mutation.py session-conduct.ps1 session-conduct.sh session-machine.ps1 session-machine.sh bootstrap-killswitch-guard.ps1 bootstrap-killswitch-guard.sh bootstrap-check.ps1 bootstrap-check.sh project-hooks.ps1 project-hooks.sh register-nudge.ps1 register-nudge.sh register-session.ps1 register-session.sh deregister-session.ps1 deregister-session.sh anchor-hygiene-check.ps1 anchor-hygiene-check.sh provision-check.ps1 provision-check.sh statelessness_guard.py guarded_anchor_map.py cross_repo_guard.py anchor_shell_parser.py anchor_write_guard.py pr_supersede_guard.py registry_root.py nudge_status.py bind_nudge.py hook_runtime.py hook_process_identity.py hook_pre_relevance.py hook_pre_policy.py hook_policy_process.py hook_lifecycle_runtime.py native_source_context.py pretool_killswitch.py hook_client.py managed_session.py tool_call_forms.py managed-session.ps1 managed-session.sh execution_platform.py managed_project_identity.py remote_identity.py hook-read-policy.json versioned_runtime_native.ps1 pre-tool-hook.ps1 post-tool-hook.ps1 hook-facts.ps1 terminal_probe.py bind-nudge.sh bind-nudge.ps1; do
+    for script in hook_resident_selection.py resident-handover.ps1 resident-handover.sh versioned_runtime.py versioned_runtime_leases.py versioned_runtime_construction.py versioned_runtime_source.py versioned_runtime_readiness.py versioned_runtime_publication.py killswitch_mutation.py session-conduct.ps1 session-conduct.sh session-machine.ps1 session-machine.sh bootstrap-killswitch-json-query.awk bootstrap-killswitch-uv.sh bootstrap-killswitch-python-version.txt bootstrap-killswitch-guard.ps1 bootstrap-killswitch-guard.sh bootstrap-check.ps1 bootstrap-check.sh project-hooks.ps1 project-hooks.sh register-nudge.ps1 register-nudge.sh register-session.ps1 register-session.sh deregister-session.ps1 deregister-session.sh footprint-paths.ps1 anchor-hygiene-check.ps1 anchor-hygiene-check.sh provision-check.ps1 provision-check.sh statelessness_guard.py guarded_anchor_map.py cross_repo_guard.py posix_heredoc_parser.py anchor_shell_parser.py anchor_registry.py anchor_write_guard.py pr_supersede_guard.py registry_root.py nudge_status.py bind_nudge.py hook_runtime.py hook_process_identity.py hook_pre_relevance.py hook_pre_policy.py hook_policy_process.py hook_lifecycle_runtime.py hook_native_tool.py hook_telemetry.py native_source_context.py pretool_killswitch.py hook_client.py path_first_guidance.py session_catalog_consolidator.py session_dynamic_guidance.py managed_session.py tool_call_forms.py managed-session.ps1 managed-session.sh execution_platform.py managed_project_identity.py remote_identity.py hook-read-policy.json versioned_runtime_native.ps1 pre-tool-hook.ps1 post-tool-hook.ps1 hook-facts.ps1 terminal_probe.py bind-nudge.sh bind-nudge.ps1; do
         local script_src="$SCRIPT_DIR/$script"
         if [[ "$script" == native_source_context.py ]]; then
             script_src="$PLUGIN_DIR/src/agent_worktrees/$script"

@@ -6,11 +6,16 @@ import logging
 import os
 import re
 import subprocess
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import PureWindowsPath
+from typing import Any
 
 from agent_procutil import no_window_kwargs
-from agent_remote_driver.mux_observation import observe_psmux
+from agent_remote_driver.mux_observation import (
+    list_psmux as list_psmux,
+    observe_psmux as observe_psmux,
+)
 
 from .mux_child_process import run as run_mux_child
 from .mux_mapping_registry import MuxMappingRegistry
@@ -24,7 +29,7 @@ def passive_cli_supported(binary: str) -> bool:
     return PureWindowsPath(binary).stem.casefold() != "psmux"
 
 
-def confirm_creation_cli(payload: dict) -> dict:
+def confirm_creation_cli(payload: dict[str, Any]) -> dict[str, Any]:
     """Confirm the actual launch pane; psmux's session_path may remain HOME."""
     if not passive_cli_supported(payload["mux_bin"]):
         observed = observe_psmux(payload["mux_session"], timeout=2)
@@ -61,17 +66,17 @@ def confirm_creation_cli(payload: dict) -> dict:
         return {"applied": False, "reason": "session-unconfirmed"}
     if rows and rows[0][3] != payload["session_incarnation"]:
         return {"applied": False, "reason": "stale-incarnation"}
-    matches = [row for row in rows if row[0] == payload["panes"][0]["pane_id"]]
-    if len(matches) != 1 or matches[0][1] != "0" or not matches[0][4]:
+    matched_rows = [row for row in rows if row[0] == payload["panes"][0]["pane_id"]]
+    if len(matched_rows) != 1 or matched_rows[0][1] != "0" or not matched_rows[0][4]:
         return {"applied": False, "reason": "cli-unconfirmed"}
-    if os.path.normcase(os.path.realpath(matches[0][4])) != os.path.normcase(
+    if os.path.normcase(os.path.realpath(matched_rows[0][4])) != os.path.normcase(
         os.path.realpath(payload["worktree_path"])
     ):
         return {"applied": False, "reason": "unattributed-path"}
     return {"applied": True}
 
 
-def _valid_native_incarnation(value) -> bool:
+def _valid_native_incarnation(value: object) -> bool:
     if not isinstance(value, str):
         return False
     session_id, separator, created = value.partition(":")
@@ -94,8 +99,9 @@ def parse_rendered_at(value: str) -> float | None:
 
 
 def handle_discovery(
-    registry: MuxMappingRegistry, payload: dict, runtime=None, handler_tracker=None,
-) -> dict:
+    registry: MuxMappingRegistry, payload: dict[str, Any], runtime: Any = None,
+    handler_tracker: Any = None,
+) -> dict[str, Any]:
     from .mux_daemon_live import _mapping_to_observation
 
     if runtime is not None and not runtime.accepting_requests():
@@ -112,7 +118,7 @@ def handle_discovery(
     return result
 
 
-def status_key_content(payload: dict, values: dict) -> dict:
+def status_key_content(payload: dict[str, Any], values: dict[str, Any]) -> dict[str, Any]:
     """Different mapping identities must not coalesce onto an earlier render."""
     return {"values": values, **{
         field: payload[field] for field in (
@@ -121,7 +127,10 @@ def status_key_content(payload: dict, values: dict) -> dict:
     }}
 
 
-def status_fence_failure(entry: dict, payload: dict, *, registry=None) -> dict | None:
+def status_fence_failure(
+    entry: dict[str, Any], payload: dict[str, Any], *,
+    registry: MuxMappingRegistry | None = None,
+) -> dict[str, Any] | None:
     if any(
         field in payload and payload[field] != entry.get(field)
         for field in ("mapping_revision", "mux_session", "session_incarnation")
@@ -138,37 +147,144 @@ def status_fence_failure(entry: dict, payload: dict, *, registry=None) -> dict |
     return None
 
 
-def retire_missing_mapping(registry: MuxMappingRegistry, entry: dict) -> dict:
-    from .mux_daemon_live import publish_live_observation
+def retire_missing_mapping_with_status(
+    registry: MuxMappingRegistry,
+    entry: dict[str, Any],
+    *,
+    publish: Callable[..., dict[str, Any]] | None = None,
+    ensure_monitor: bool = False,
+) -> tuple[dict[str, Any] | None, bool]:
+    """Retire a confirmed-absent mapping; return ``(tombstone, published)``."""
+    from .mux_daemon_live import is_settled_publish_result, publish_live_observation
 
+    publish_fn = publish if publish is not None else publish_live_observation
     result = registry.remove(
         entry["project"], entry["worktree_id"],
         mapping_revision=entry["mapping_revision"], mux_session=entry["mux_session"],
         session_incarnation=entry.get("session_incarnation"),
+        mux_bin=entry.get("mux_bin"),
     )
     if result.get("applied"):
         current = registry.get(entry["project"], entry["worktree_id"])
         if current is not None and not current["live"] and all(
             current.get(field) == entry.get(field)
-            for field in ("mapping_revision", "mux_session", "session_incarnation")
+            for field in ("mapping_revision", "mux_session", "session_incarnation", "mux_bin")
         ):
-            publish_live_observation(current, ensure_monitor=False)
+            pub_result = publish_fn(current, ensure_monitor=ensure_monitor)
+            return current, is_settled_publish_result(pub_result)
+    return None, True
+
+
+def retire_missing_mapping(
+    registry: MuxMappingRegistry,
+    entry: dict[str, Any],
+    *,
+    publish: Callable[..., dict[str, Any]] | None = None,
+    ensure_monitor: bool = False,
+) -> dict[str, Any]:
+    retire_missing_mapping_with_status(
+        registry, entry, publish=publish, ensure_monitor=ensure_monitor,
+    )
     return {"applied": False, "reason": "not-live"}
 
 
-def initial_status_values(entry: dict, values: dict) -> dict:
+def list_live_sessions(
+    mux_bin: str, *, timeout_s: float = 2.0,
+) -> dict[str, str | None] | None:
+    """Batch-enumerate live sessions for ``mux_bin``; fail closed (``None``) on error."""
+    if not passive_cli_supported(mux_bin):
+        observed = list_psmux(timeout=min(timeout_s, 5.0))
+        if observed is None or any(
+            item.status not in {"present", "absent"} for item in observed.values()
+        ):
+            return None
+        return {
+            name: item.incarnation
+            for name, item in observed.items()
+            if item.status == "present"
+        }
+    try:
+        probe = run_mux_child(
+            [mux_bin, "list-sessions", "-F", "#{session_name}\t#{session_id}:#{session_created}"],
+            capture_output=True, text=True, timeout=timeout_s, **no_window_kwargs(),
+        )
+    except (OSError, RuntimeError, subprocess.SubprocessError, UnicodeError) as exc:
+        LOG.warning("Batch mux session enumeration failed using %s: %s", mux_bin, exc)
+        return None
+    if probe.returncode != 0:
+        if (
+            (probe.stdout is None or isinstance(probe.stdout, str))
+            and (probe.stderr is None or isinstance(probe.stderr, str))
+            and _is_empty_tmux_listing(mux_bin, probe)
+        ):
+            return {}
+        return None
+    if not isinstance(probe.stdout, str) or (probe.stderr or "").strip():
+        return None
+    sessions: dict[str, str | None] = {}
+    for line in probe.stdout.splitlines():
+        if not line.strip():
+            continue
+        parts = line.split("\t")
+        if (
+            len(parts) != 2
+            or not parts[0]
+            or not _valid_native_incarnation(parts[1])
+            or parts[0] in sessions
+        ):
+            return None
+        sessions[parts[0]] = parts[1]
+    return sessions
+
+
+def mapping_confirmed_absent(
+    entry: dict[str, Any], live_sessions: dict[str, str | None],
+) -> bool:
+    """Return True only when ``live_sessions`` proves this mapping's session is gone."""
+    name = entry["mux_session"]
+    if name not in live_sessions:
+        return True
+    expected = entry.get("session_incarnation")
+    observed = live_sessions[name]
+    return (
+        _valid_native_incarnation(expected)
+        and _valid_native_incarnation(observed)
+        and observed != expected
+    )
+
+
+def _is_tmux_binary(binary: object) -> bool:
+    if not isinstance(binary, str) or not binary:
+        return False
+    name = binary.replace("\\", "/").rsplit("/", 1)[-1].casefold().removesuffix(".exe")
+    return name == "tmux"
+
+
+def initial_status_values(
+    entry: dict[str, Any],
+    values: dict[str, Any],
+    *,
+    force_formats: bool = False,
+) -> dict[str, Any]:
     """Use the launcher's cached-option formats through the existing status writer."""
-    if not entry.get("native_session_incarnation") or entry.get("last_status_rendered_at"):
+    is_discovered = bool(entry.get("native_session_incarnation"))
+    is_managed_tmux = bool(entry.get("worktree_id")) and _is_tmux_binary(entry.get("mux_bin"))
+    if not (is_discovered or is_managed_tmux):
+        return values
+    if not force_formats and entry.get("last_status_rendered_at"):
+        return values
+    if not ("@aw_ctx" in values or "@aw_seg" in values):
         return values
     return {
         "status": "on", "status-interval": "15",
         "status-left-length": "100", "status-left": "#{@aw_ctx} ",
         "status-right-length": "150", "status-right": "#{@aw_seg} %H:%M ",
+        "window-status-format": " ", "window-status-current-format": " ",
         **values,
     }
 
 
-def discover_mapping(registry: MuxMappingRegistry, payload: dict) -> dict:
+def discover_mapping(registry: MuxMappingRegistry, payload: dict[str, Any]) -> dict[str, Any]:
     """Admit native-confirmed identity only against the pre-probe registry snapshot."""
     for key in ("project", "worktree_id", "worktree_path", "mux_session",
                 "mux_bin", "session_incarnation"):
@@ -201,7 +317,9 @@ def _is_empty_tmux_listing(binary: str, result: subprocess.CompletedProcess[str]
     )
 
 
-def legacy_session_presence(binary: str, session: str, probe) -> bool | None:
+def legacy_session_presence(
+    binary: str, session: str, probe: Callable[[], subprocess.CompletedProcess[Any]],
+) -> bool | None:
     """Classify a bounded legacy probe without turning failures into retirement."""
     if not passive_cli_supported(binary):
         observation = observe_psmux(session)
@@ -227,16 +345,20 @@ def legacy_session_presence(binary: str, session: str, probe) -> bool | None:
 
 
 def confirm_native_session(
-    payload: dict, *, connected_only: bool, timeout_s: float = 2.0,
+    payload: dict[str, Any], *, connected_only: bool, timeout_s: float = 2.0,
     require_worktree_path: bool = True,
-) -> dict:
-    """A failed enumeration remains unknown and cannot mutate a stored fence."""
+    psmux_inventory: Callable[[], dict[str, tuple[str, int]]] | None = None,
+) -> dict[str, Any]:
+    """A failed enumeration remains unknown and cannot mutate a stored fence.
+
+    ``psmux_inventory`` lets a caller share one native inventory across
+    several psmux probes; a failed inventory is unknown, never absence."""
     name = payload["mux_session"]
     if not _valid_native_incarnation(payload.get("session_incarnation")):
         LOG.warning("Refusing malformed native mux identity for %s", name)
         return {"applied": False, "reason": "session-unconfirmed"}
     if not passive_cli_supported(payload["mux_bin"]):
-        observed = observe_psmux(name, timeout=min(timeout_s, 5))
+        observed = observe_psmux(name, timeout=min(timeout_s, 5), _inventory=psmux_inventory)
         if observed.status != "present":
             return {
                 "applied": False,

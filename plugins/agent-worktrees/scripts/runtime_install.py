@@ -2,35 +2,63 @@
 
 from __future__ import annotations
 
+
+if __name__ == "__main__":
+    # Enter diagnostics before implementation imports and argparse can fail.
+    # Re-enter this same trusted source in-process, not through another child.
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from runtime_install_diagnostics import run_entry
+
+    run_entry(Path(__file__))
+
 import argparse
 import hashlib
 import importlib.util
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
 import time
-import tomllib
 import uuid
 from contextlib import ExitStack, nullcontext
 from pathlib import Path
+from typing import TYPE_CHECKING, Any, cast
+if TYPE_CHECKING:
+    from installer_wheel_snapshot import WheelInstallInputs
+    from single_instance_lease import SingleInstance
+tomllib = importlib.import_module("tomllib")
 
 
 SCRIPTS = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS))
 
-import installer_engine as engine
+import installer_engine as _engine
+engine = _engine
 import versioned_runtime as runtime
-import versioned_runtime_source as runtime_source
+import versioned_runtime_source as _runtime_source
+runtime_source = _runtime_source
 import runtime_install_publication as helper_publication
 import runtime_install_driver as install_driver
+import runtime_install_diagnostics as diagnostic_entry
+import runtime_input_verifier as verification
+from runtime_install_profiles import runtime_profile_policy
 from runtime_install_governance import Governance, InstallationRefused
+import runtime_install_governance as governance_types
+__all__ = [
+    "engine", "runtime", "runtime_source", "helper_publication", "install_driver",
+    "Governance", "InstallationRefused", "install", "settle_candidate", "main",
+]
 
 
-def helper_publication_plan(path: Path, digest: str) -> dict:
+diagnostics = globals().get("_entry_diagnostics") or diagnostic_entry.load_diagnostics()
+
+
+def helper_publication_plan(path: Path, digest: str, *, prepare_only: bool = False) -> dict[str, Any]:
     """Validate data under the existing live lifecycle, without acquiring its locks."""
     publication = runtime._runtime_component("versioned_runtime_publication")
     before = publication.state_path(path, private=True)
@@ -61,13 +89,20 @@ def helper_publication_plan(path: Path, digest: str) -> dict:
         raise InstallationRefused("Callback copy inventory is not its owner-created file")
     governance = Governance(
         Path(plan["root"]), Path(plan["owner"]),
-        **({"source_descriptor": plan["governance"]["source_descriptor"]}
-           if "source_descriptor" in plan["governance"] else {}),
+        **cast(governance_types.SourceDescriptorOptions, {"source_descriptor": plan["governance"]["source_descriptor"]}
+               if "source_descriptor" in plan["governance"] else {}),
+        **cast(governance_types.RuntimeProfilePolicyOptions, {"runtime_profile_policy": plan["governance"]["runtime_profile_policy"]}
+               if "runtime_profile_policy" in plan["governance"] else {}),
+        **cast(governance_types.RuntimeProfileModeOptions, {"runtime_profile_mode": plan["governance"]["runtime_profile_mode"]}
+               if "runtime_profile_mode" in plan["governance"] else {}),
+        **cast(governance_types.InputVerificationOptions, {"runtime_input_verification": plan["governance"]["runtime_input_verification"],
+            "prepare_only": prepare_only}
+           if "runtime_input_verification" in plan["governance"] else {}),
     )
     if governance.signature() != plan["governance"]:
         raise InstallationRefused("Helper publication governance changed")
     if governance.context:
-        receipt = governance.initial[1]
+        receipt = cast(dict[str, Any], governance.initial[1])
         specs = (
             (governance.durable_home / "marketplaces" / ".locks" /
              f"{receipt['marketplaceId']}.genesis", "genesis", None),
@@ -118,13 +153,12 @@ def helper_publication_plan(path: Path, digest: str) -> dict:
 
 
 def _publish_helpers(
-    governance: Governance, frontend: dict | None, content: Path, slot: Path,
-    descriptor: int, *, timeout: float,
-    base_python: Path,
+    governance: Governance, frontend: dict[str, str] | None, content: Path, slot: Path,
+    descriptor: int, *, timeout: float, base_python: Path,
     expected_payload_hash: str | None = None,
 ) -> helper_publication.HelperPublication | None:
     if frontend is None:
-        return
+        return None
     if expected_payload_hash is not None and not re.fullmatch(r"[0-9a-f]{64}", expected_payload_hash):
         raise InstallationRefused("Helper publication requires a full source SHA256 pin")
     if (
@@ -162,7 +196,7 @@ def _publish_helpers(
             "package_version": (
                 pin["runtime_source"]["package_version"] if pin else identity["build_info"]["version"]
             ), "governance": governance.signature(),
-            "locks": [dict(lock._owner()) for lock in governance.publication_locks],
+            "locks": [dict(held_lock._owner()) for held_lock in governance.publication_locks],
             "pid": (
                 governance.publication_locks[0]._owner()["pid"]
                 if governance.publication_locks else os.getpid()
@@ -194,12 +228,12 @@ def _publish_helpers(
                     raise InstallationRefused("PowerShell helper source is not an ordinary absolute path")
             argv = [str(executable), "-NoProfile", "-NonInteractive", "-File", entry_name,
                     "publish-runtime-helpers", "-InstallDir", str(governance.root),
-                    "-BootstrapPython", sys._base_executable,
+                    "-BootstrapPython", getattr(sys, "_base_executable"),
                     "-RuntimePublicationPlan", str(plan_path), "-RuntimePublicationDigest", digest]
         else:
             argv = [str(executable), entry.as_posix(), "publish-runtime-helpers",
                     "--install-dir", str(governance.root),
-                    "--runtime-publication-python", sys._base_executable,
+                    "--runtime-publication-python", getattr(sys, "_base_executable"),
                     "--runtime-publication-plan", str(plan_path), "--runtime-publication-digest", digest]
         if governance.source_descriptor is not None:
             argv.extend([
@@ -215,7 +249,7 @@ def _publish_helpers(
         import agent_procutil
 
         try:
-            completed = engine.run_owned(
+            completed = getattr(engine, "run_owned")(
                 argv, cwd=Path(governance.root.anchor), env=environment, timeout=timeout,
                 procutil=agent_procutil, construction_fd=descriptor,
                 runtime_root=governance.root, runtime_version=slot.name,
@@ -236,12 +270,14 @@ def _publish_helpers(
             "file_identity": [result_state.device, result_state.inode],
         }:
             raise InstallationRefused("Native helper publication returned an invalid acknowledgement")
+        def validate_inputs() -> None:
+            helper_publication_plan(plan_path, digest)
         return helper_publication.publish(
             plan, directory,
             {plan_path: (plan_state.device, plan_state.inode),
              copies_path: (copies_state.device, copies_state.inode),
              result_path: (result_state.device, result_state.inode)},
-            validate_inputs=lambda: helper_publication_plan(plan_path, digest),
+            validate_inputs=validate_inputs,
         )
 
 
@@ -260,22 +296,11 @@ def _load_installed(slot: Path) -> None:
 
 
 def _selected(root: Path) -> str | None:
-    python = runtime.resolve_python(root)
-    if python is None or not python.is_absolute() or ".." in python.parts:
-        return None
-    environment = python.parent.parent
-    version = environment.parent.name if environment.name == ".venv" else environment.name
-    return version if runtime.slot_python(root, version) == python else None
+    return install_driver.selected_version(root, runtime)
 
 
 def _selector_snapshot(root: Path) -> dict[str, bytes | None]:
-    result = {}
-    for name in ("current-version", "last-known-good"):
-        try:
-            result[name] = (root / name).read_bytes()
-        except FileNotFoundError:
-            result[name] = None
-    return result
+    return install_driver.selector_snapshot(root)
 
 
 def _restore_selectors(root: Path, version: str, snapshot: dict[str, bytes | None]) -> None:
@@ -334,103 +359,53 @@ def _monitor_slot(root: Path, identity: tuple[int, str]) -> str | None:
 
 
 def _settle_monitor(
-    root: Path, slot: Path, summary: dict,
-    predecessor: tuple[int, str] | None, handles: list[subprocess.Popen],
+    root: Path, slot: Path, summary: dict[str, Any],
+    predecessor: tuple[int, str] | None, handles: list[subprocess.Popen[str]],
 ) -> bool:
     from agent_worktrees.runtime_monitor_settlement import settle_monitor
 
-    return settle_monitor(
-        root, slot, summary, predecessor, handles,
-        candidate_serving=_candidate_serving, refused=InstallationRefused,
-    )
+    return settle_monitor(root, slot, summary, predecessor, handles,
+                          candidate_serving=_candidate_serving, refused=InstallationRefused)
 
 
 def _source_provenance(
     payload: Path, version: str, source_identity: runtime_source.SourceIdentity | None = None,
 ) -> dict[str, str]:
-    provenance = {"version": version, "source": payload.as_posix()}
-    for field, arguments in (
-        ("commit", ["rev-parse", "HEAD"]),
-        ("branch", ["rev-parse", "--abbrev-ref", "HEAD"]),
-    ):
-        if source_identity is not None:
-            provenance[field] = source_identity.source_commit if field == "commit" else "unknown"
-            continue
-        if shutil.which("git") is None:
-            provenance[field] = "unknown"
-            continue
-        result = subprocess.run(
-            ["git", "-C", str(payload), *arguments],
-            capture_output=True, text=True, timeout=30,
-            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-        )
-        if result.returncode != 0:
-            if "not a git repository" not in result.stderr:
-                raise InstallationRefused(f"Source provenance lookup failed: {result.stderr}")
-            provenance[field] = "unknown"
-        else:
-            provenance[field] = result.stdout.strip()
-    kind = "marketplace" if "/.copilot/installed-plugins/" in payload.as_posix() else "local"
-    dirty = None
-    if source_identity is None and kind == "local" and provenance["commit"] != "unknown":
-        status = subprocess.run(
-            ["git", "-C", str(payload), "status", "--porcelain", "--", str(payload)],
-            capture_output=True, text=True, timeout=30, check=True,
-            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-        )
-        dirty = bool(status.stdout.strip())
-    if source_identity is not None:
-        provenance["commit"] = source_identity.source_commit
-    provenance["deployment_source"] = json.dumps({
-        "kind": kind, "path": payload.as_posix(), "repo": "copilot-extensions",
-        "plugin": "agent-worktrees", "version": version,
-        "commit": provenance["commit"] if kind == "local" else None,
-        "branch": provenance["branch"] if kind == "local" else None, "dirty": dirty,
-        **runtime_source.manifest_fields(source_identity),
-    })
-    return provenance
+    return install_driver.source_provenance(
+        payload, version, source_identity, runtime_source=runtime_source, refusal=InstallationRefused,
+    )
 
 
-def _installed_identity(slot: Path) -> dict:
-    python = runtime.slot_python(slot.parent.parent, slot.name)
-    if python is None:
-        raise InstallationRefused("Retained runtime has no interpreter for deployment evidence")
-    probe = (
-        "import json,pathlib,sys; from importlib.metadata import version; "
-        "from agent_worktrees import _build_info; "
-        "assert pathlib.Path(_build_info.__file__).resolve().is_relative_to("
-        "pathlib.Path(sys.prefix).resolve()); "
-        "print(json.dumps({'package_version':version('agent-worktrees'),"
-        "'build_info':_build_info.BUILD_INFO}))"
+def _installed_identity(slot: Path) -> dict[str, Any]:
+    return install_driver.installed_identity(slot, runtime, InstallationRefused)
+
+
+def _associate_diagnostics(governance: Governance, slot: Path, identity: dict[str, Any], manifest: bytes) -> None:
+    diagnostic_entry.associate(
+        governance, slot, identity, manifest,
+        runtime=runtime, diagnostics=diagnostics, refusal=InstallationRefused,
     )
-    result = subprocess.run(
-        [str(python), "-I", "-B", "-c", probe],
-        executable=str(python) if os.name == "nt" else None,
-        capture_output=True, text=True, timeout=30, check=True,
-        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-    )
-    return json.loads(result.stdout)
 
 
 @install_driver.owned
 def install(
     root: Path, plugin: Path, *, payload: Path, uv: Path, base_python: Path,
     wait_timeout: float = 180, child_timeout: float = 180,
-    expected_source_identity: dict | None = None,
-    frontend: dict | None = None,
+    expected_source_identity: dict[str, Any] | None = None,
+    frontend: dict[str, str] | None = None,
     recover_adopted_manager: bool = False,
-    wheel_inputs: engine.WheelInstallInputs | None = None,
-    native_wheel_inputs: engine.WheelInstallInputs | None = None,
+    wheel_inputs: WheelInstallInputs | None = None,
+    native_wheel_inputs: WheelInstallInputs | None = None,
     repair: bool = False,
-    source_descriptor: dict | None = None,
-) -> dict:
+    source_descriptor: dict[str, Any] | None = None,
+    input_verifier: verification.LiveInputVerifier | None = None,
+) -> dict[str, Any]:
     if base_python.resolve(strict=True) != Path(sys.executable).resolve():
         raise InstallationRefused("The lifecycle driver must run under the selected base interpreter")
-    governance = Governance(
-        root, payload, **({"source_descriptor": source_descriptor} if source_descriptor is not None else {}),
-    )
-    os.environ["AGENT_WORKTREES_PAYLOAD_ROOT"] = str(governance.payload)
-    root = governance.root
+    if input_verifier is not None:
+        if not isinstance(input_verifier, verification.LiveInputVerifier):
+            raise InstallationRefused("Installation requires its live input-verifier owner")
+        verification.require_source_contract(plugin)
     package_version = tomllib.loads(
         (plugin / "pyproject.toml").read_text(encoding="utf-8"),
     )["project"]["version"]
@@ -442,18 +417,23 @@ def install(
     ):
         raise InstallationRefused("Source identity changed after frontend runtime selection")
     version = source_identity.runtime_version if source_identity is not None else package_version
-    wheel_options = {}
+    wheel_options: install_driver.ConstructionOptions = {}
     if native_wheel_inputs is not None:
         if wheel_inputs is not None or source_identity is not None:
             raise InstallationRefused("Native release wheels cannot replace a Source association")
         version, wheel_options = install_driver.native_construction_options(plugin, native_wheel_inputs)
+    policy = None
     if wheel_inputs is not None:
-        if source_identity is None or not isinstance(wheel_inputs, engine.WheelInstallInputs):
+        if source_identity is None or not isinstance(wheel_inputs, getattr(engine, "WheelInstallInputs")):
             raise InstallationRefused("Closed source wheels require an attributed retained source selection")
         wheel_inputs.verify()
         receipt = wheel_inputs.receipt()
-        profile = receipt["binding"]
-        if profile.get("component") != "agent-worktrees" or profile.get("release") != {
+        policy = runtime_profile_policy(receipt, source_identity)
+        profile = receipt["binding"].get("profile", receipt["binding"])
+        if profile.get("mode") == "artifact":
+            if policy is None or input_verifier is None:
+                raise InstallationRefused("Artifact wheels require their live admission owner")
+        elif profile.get("component") != "agent-worktrees" or profile.get("release") != {
             "identity": "source:" + source_identity.source_commit,
             "sha256": "sha256:" + source_identity.assembly_hash,
         } or profile.get("mode") != "source":
@@ -470,6 +450,16 @@ def install(
         if wheel_inputs is None and native_wheel_inputs is None:
             raise InstallationRefused("Direct source repair requires complete wheel inputs")
         version += ".repair." + uuid.uuid4().hex
+    governance = Governance(
+        root, payload,
+        **cast(governance_types.SourceDescriptorOptions, {"source_descriptor": source_descriptor} if source_descriptor is not None else {}),
+        **cast(governance_types.RuntimeProfileOptions, {"runtime_profile_policy": policy, "runtime_profile_mode": profile["mode"]}
+               if policy is not None else {}),
+        **cast(governance_types.InputVerificationOptions, {"runtime_input_verification": input_verifier.identity, "verify_inputs": input_verifier.check}
+               if input_verifier is not None else {}),
+    )
+    os.environ["AGENT_WORKTREES_PAYLOAD_ROOT"] = str(governance.payload)
+    root = governance.root
     provenance = _source_provenance(governance.payload, package_version, source_identity)
     print(f"Runtime {version}: admitting frozen inputs", flush=True)
     with ExitStack() as custody:
@@ -477,9 +467,13 @@ def install(
         if previous is not None:
             custody.enter_context(runtime.retention_lease(root, previous, timeout=wait_timeout))
         try:
+            diagnostics.phase("governance-wait")
             with governance.held(timeout=wait_timeout):
+                diagnostics.phase("governance-acquired")
                 if source_identity is not None:
+                    diagnostics.phase("publish-source-snapshot")
                     plugin = runtime_source.publish_source_snapshot(plugin, root, source_identity)
+                    diagnostics.phase("source-snapshot-ready")
                 if source_identity is not None or native_wheel_inputs is not None:
                     version = install_driver.selected_repair(root, version, previous, source_identity, governance)
                 candidate = custody.enter_context(engine.numbered_candidate(
@@ -491,6 +485,10 @@ def install(
                     reuse_generations=source_identity is None and not wheel_options,
                     expected_source_identity=runtime_source.manifest_fields(source_identity),
                     wait_timeout=wait_timeout, child_timeout=child_timeout,
+                    progress=diagnostics.phase,
+                    diagnostics=True,
+                    **cast(install_driver.ValidationOptions, {"validate_candidate": lambda _slot: governance.recheck()}
+                           if policy is not None else {}),
                     **wheel_options,
                 ))
         except engine.HealthRepairRequired:
@@ -503,6 +501,8 @@ def install(
                     expected_source_identity=runtime_source.manifest_fields(source_identity),
                     frontend=frontend, recover_adopted_manager=recover_adopted_manager,
                     wheel_inputs=wheel_inputs, repair=True,
+                    source_descriptor=source_descriptor,
+                    input_verifier=input_verifier,
                 )
             import runtime_install_modes as modes
 
@@ -541,27 +541,15 @@ def install(
             for name in ("PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV"):
                 environment.pop(name, None)
             environment["PYTHONDONTWRITEBYTECODE"] = "1"
-            process = subprocess.Popen(
-                argv, env=environment, stdin=subprocess.DEVNULL,
-                executable=argv[0] if os.name == "nt" else None,
-                text=True,
-                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+            completed = diagnostic_entry.settle_publication(
+                argv, environment, diagnostics=diagnostics, verifier=input_verifier,
             )
-            try:
-                stdout, stderr = process.communicate()
-            except BaseException:
-                # This child owns both retained generations and cutover authority.
-                # A caller interruption must not turn its unfinished transition
-                # into permission for cleanup.
-                process.communicate()
-                raise
+            stdout, stderr = completed.stdout, completed.stderr
             if stdout:
                 print(stdout, end="", flush=True)
             if stderr:
                 print(stderr, end="", file=sys.stderr, flush=True)
-            if process.returncode != 0:
-                raise subprocess.CalledProcessError(process.returncode, argv, stdout, stderr)
-            result = json.loads(result_path.read_text(encoding="utf-8"))
+            result = install_driver.read_result(result_path, completed.returncode, argv)
             result["reused"] = candidate.reused
             return result
 
@@ -569,22 +557,28 @@ def install(
 @install_driver.owned
 def settle_candidate(
     root: Path, version: str, *, payload: Path, payload_hash: str,
-    expected_governance: dict, previous: str | None = None, wait_timeout: float = 180,
-    cutover_guard=None, lifecycle_slot: Path | None = None, package_version: str | None = None,
+    expected_governance: dict[str, Any], previous: str | None = None, wait_timeout: float = 180,
+    cutover_guard: SingleInstance | None = None, lifecycle_slot: Path | None = None, package_version: str | None = None,
     force_monitor_transition: bool = False,
     dev_owner: str | None = None,
-    frontend: dict | None = None, publication_source_root: Path | None = None,
+    frontend: dict[str, str] | None = None, publication_source_root: Path | None = None,
     publication_payload_hash: str | None = None,
     child_timeout: float = 180,
     base_python: Path | None = None,
     governance: Governance | None = None,
     recover_adopted_manager: bool = False,
-    release_dev_claim: dict | None = None,
-) -> dict:
+    release_dev_claim: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     governance = governance if governance is not None else Governance(
         root, payload,
-        **({"source_descriptor": expected_governance["source_descriptor"]}
-           if "source_descriptor" in expected_governance else {}),
+        **cast(governance_types.SourceDescriptorOptions, {"source_descriptor": expected_governance["source_descriptor"]}
+               if "source_descriptor" in expected_governance else {}),
+        **cast(governance_types.RuntimeProfilePolicyOptions, {"runtime_profile_policy": expected_governance["runtime_profile_policy"]}
+               if "runtime_profile_policy" in expected_governance else {}),
+        **cast(governance_types.RuntimeProfileModeOptions, {"runtime_profile_mode": expected_governance["runtime_profile_mode"]}
+               if "runtime_profile_mode" in expected_governance else {}),
+        **cast(governance_types.InputVerificationOptions, {"runtime_input_verification": expected_governance["runtime_input_verification"]}
+               if "runtime_input_verification" in expected_governance else {}),
     )
     if governance.signature() != expected_governance:
         raise InstallationRefused("Installation governance changed before candidate handover")
@@ -602,9 +596,7 @@ def settle_candidate(
             from agent_worktrees.manager_recovery import recover
 
             recover()
-        from agent_worktrees import (
-            config as cfg, status_monitor_cutover as cutover, runtime_deployment as deployment,
-        )
+        from agent_worktrees import config as cfg, status_monitor_cutover as cutover, runtime_deployment as deployment
         from agent_worktrees.runtime_monitor_settlement import PublicationOutcomePending
         from agent_worktrees.runtime_monitor_identity import AsyncRetirementUnsupported
 
@@ -615,7 +607,6 @@ def settle_candidate(
             if Version(identity["package_version"]) != Version(package_version):
                 raise InstallationRefused("Retained runtime differs from the requested package version")
         manifest = deployment.manifest_bytes(identity, candidate_slot, payload_hash)
-
         monitor_scope = cfg.install_dir().resolve() == root
         with governance.held(timeout=wait_timeout), ExitStack() as cutover_custody:
             manifest = cutover_custody.enter_context(governance.manifest_publication(manifest))
@@ -682,8 +673,8 @@ def settle_candidate(
                     descriptor, timeout=child_timeout, base_python=base_python,
                     expected_payload_hash=publication_payload_hash,
                 )
-            handles: list[subprocess.Popen] = []
-            summary = {"action": "interrupted", "self_retirement": True}
+            handles: list[subprocess.Popen[str]] = []
+            summary: dict[str, Any] = {"action": "interrupted", "self_retirement": True}
             retiring_dev = serving_slot == "dev" or (
                 serving_slot is not None and runtime.is_dev_generation(serving_slot)
             )
@@ -714,7 +705,7 @@ def settle_candidate(
                 print(f"Runtime {version}: selection published", flush=True)
                 committed = True
                 if monitor_scope and not already_serving:
-                    summary = cutover.activate_after_update(
+                    summary = cast(dict[str, Any], cutover.activate_after_update(
                         runtime_python=str(runtime.slot_python(root, version)),
                         monitor_was_live=predecessor is not None,
                         cutover_guard=guard,
@@ -722,7 +713,7 @@ def settle_candidate(
                         transition_custody=custody,
                         asynchronous_retirement=True,
                         retirement_predecessor=retirement_predecessor,
-                    )
+                    ))
                     summary["self_retirement"] = True
                     if outgoing_deferred:
                         summary.setdefault("result", {})["retirement_pending"] = True
@@ -738,13 +729,13 @@ def settle_candidate(
                         f"Monitor activation failed after settlement: {(summary.get('result') or {}).get('error')}"
                     )
                 if deferred_release:
-                    replacement.settle_release(root, release_dev_claim, committed=True)
+                    replacement.settle_release(root, cast(dict[str, Any], release_dev_claim), committed=True)
                 deployment.publish(root, manifest)
             except PublicationOutcomePending:
                 if helpers is not None:
                     helpers.keep()
                 raise
-            except BaseException:
+            except BaseException as failure:
                 if summary.get("action") == "interrupted" and not handles:
                     summary["action"] = "preparing"
                 announced = False
@@ -763,14 +754,14 @@ def settle_candidate(
 
                                 retirements.cancel(root, retirement_predecessor, runtime=runtime)
                             if deferred_release:
-                                replacement.settle_release(root, release_dev_claim, committed=False)
+                                replacement.settle_release(root, cast(dict[str, Any], release_dev_claim), committed=False)
                         elif any(content not in (
                             (version + "\n").encode("utf-8"), (version + "\r\n").encode("utf-8"),
                         ) for content in _selector_snapshot(root).values()):
                             runtime.activate(root, version, link_free=True, dev_owner=dev_owner)
                         if committed:
                             if deferred_release:
-                                replacement.settle_release(root, release_dev_claim, committed=True)
+                                replacement.settle_release(root, cast(dict[str, Any], release_dev_claim), committed=True)
                             deployment.publish(root, manifest)
                         break
                     except PublicationOutcomePending:
@@ -791,10 +782,15 @@ def settle_candidate(
                         helpers.keep()
                     else:
                         helpers.rollback()
+                if committed:
+                    _associate_diagnostics(governance, candidate_slot, identity, manifest)
+                if isinstance(failure, InstallationRefused):
+                    return install_driver.refusal_result(version, failure, committed=committed)
                 raise
             else:
                 if helpers is not None:
                     helpers.keep()
+                _associate_diagnostics(governance, candidate_slot, identity, manifest)
         return {
             "runtime_version": version,
             "package_version": identity["build_info"]["version"],
@@ -900,12 +896,12 @@ def main(argv: list[str] | None = None) -> int:
                 frontend=arguments.frontend,
                 recover_adopted_manager=arguments.recover_adopted_manager,
                 wheel_inputs=wheels, repair=arguments.mode == "repair",
-                **({"source_descriptor": selected.source_descriptor}
+                **cast(governance_types.SourceDescriptorOptions, {"source_descriptor": selected.source_descriptor}
                    if getattr(selected, "source_descriptor", None) is not None else {}),
             )
     elif arguments.inspect_helper_publication or arguments.complete_helper_publication:
         path = arguments.inspect_helper_publication or arguments.complete_helper_publication
-        plan = helper_publication_plan(path, arguments.publication_digest)
+        plan = helper_publication_plan(path, arguments.publication_digest, prepare_only=True)
         if Path(plan["root"]).resolve() != arguments.root.resolve():
             raise InstallationRefused("Helper publication runtime root differs from its invocation")
         try:
@@ -947,7 +943,7 @@ def main(argv: list[str] | None = None) -> int:
 
         if arguments.mode_owner and arguments.governance_generation is None:
             parser.error("whole-operation owner requires its original governance generation")
-        mode_arguments = (
+        mode_arguments: dict[str, Any] = (
             {"expected_governance": arguments.governance_generation}
             if arguments.mode_owner else {}
         )
@@ -987,8 +983,11 @@ def main(argv: list[str] | None = None) -> int:
     temporary = arguments.result.with_name(f"{arguments.result.name}.tmp-{os.getpid()}")
     temporary.write_text(json.dumps(result) + "\n", encoding="utf-8")
     os.replace(temporary, arguments.result)
-    return 0
+    return install_driver.result_exit_code(result)
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    finally:
+        verification.close_clients()

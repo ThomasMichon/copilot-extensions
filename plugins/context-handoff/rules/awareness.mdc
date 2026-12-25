@@ -1,0 +1,8 @@
+---
+description: 'Distinguish native context rollover from successor handoff'
+alwaysApply: true
+---
+
+[owner: context-handoff] Continuity is available from turn one. Use `context-handoff`; never shorten the objective to fit a window. Prefer native context-only rollover if `contextManagementTools` is enabled or all four tools are present without explicit false. Unknown metadata does not prove unavailability. Follow host cadence and revisions: current-owner `session_artifacts` checkpoint then terminal `new_context`, no competing loop.
+Preserve parent gate, original authority and limits, holds, obligations and one next action. Refresh durable guidance afterward. Custom handoff is for actual owner/process transfer or diagnosed native unavailability, never a policy workaround.
+`Resume: /consume-handoff` is a locator, not the brief: use `/consume-handoff`, read only needed sources and continue. Check `mode` before pickup; only `auto` arms cutover.

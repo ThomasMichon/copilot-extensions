@@ -65,12 +65,31 @@ def _manifest(tmp_path: Path) -> Path:
     return path
 
 
-@pytest.mark.parametrize("kind", ["sh", "sh-installed", "sh-old", "ps1", "ps1-installed", "ps1-old",
-                                  "cmd", "cmd-installed", "cmd-old",
-                                  "dispatcher", "dispatcher-installed", "dispatcher-old"] if os.name == "nt"
-                         else ["sh", "sh-installed", "ps1", "ps1-installed", "dispatcher", "dispatcher-installed",
-                               "dispatcher-sh", "dispatcher-sh-installed", "sh-old", "ps1-old",
-                               "dispatcher-old", "dispatcher-sh-old"])
+def _cache_ancestor_refusal(python: Path, cwd: Path, env: dict[str, str]) -> str:
+    # Check host prerequisites without preparing the namespace before the cold launch.
+    result = subprocess.run(
+        [str(python), "-I", "-B", "-c", """
+from agent_procutil.python_cache_permissions import check_ancestors
+from agent_procutil.python_cache_store import user_cache
+try:
+    check_ancestors(user_cache())
+except PermissionError as error:
+    print(error)
+"""],
+        cwd=cwd, env=env, capture_output=True, text=True, timeout=30,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), check=True,
+    )
+    return result.stdout.strip()
+
+
+@pytest.mark.portfolio_tier("T3")
+@pytest.mark.effect("process")
+@pytest.mark.timeout(120)
+@pytest.mark.parametrize("kind", [
+    entry + variant
+    for entry in ("sh", "ps1", "dispatcher", "dispatcher-sh", *(("cmd",) if os.name == "nt" else ()))
+    for variant in ("", "-installed", "-old")
+])
 def test_generated_shim_external_cache_cold_and_warm(
     tmp_path: Path, kind: str, record_property: Callable[[str, object], None],
 ) -> None:
@@ -78,7 +97,6 @@ def test_generated_shim_external_cache_cold_and_warm(
     old_provider = kind.endswith("-old")
     installed = kind.endswith("-installed") or old_provider
     kind = kind.removesuffix("-installed").removesuffix("-old")
-    writable = installed and not old_provider
     manifest = _manifest(tmp_path)
     (manifest.parent / "plugin.json").write_text('{"name":"agent-example"}', encoding="utf-8")
     profile = tmp_path / "profile"
@@ -101,6 +119,7 @@ def test_generated_shim_external_cache_cold_and_warm(
         "sys.dont_write_bytecode, sys.argv[1:]]))\n",
         encoding="utf-8",
     )
+    bytecode_refusal_log = tmp_path / "check-bytecode-refusals.log"
     if installed:
         procutil = site / "agent_procutil"
         shutil.copytree(
@@ -111,6 +130,22 @@ def test_generated_shim_external_cache_cold_and_warm(
             (procutil / "python_cache.py").write_text(
                 "def cache_arguments(*args, **kwargs):\n"
                 "    raise AssertionError('legacy selector must not be used')\n", encoding="utf-8",
+            )
+        elif os.name == "nt":
+            # Record any check_bytecode refusal directly from the actual selector launch.
+            permissions_file = procutil / "python_cache_permissions.py"
+            permissions_file.write_text(
+                permissions_file.read_text(encoding="utf-8") + (
+                    "\n_original_check_bytecode = check_bytecode\n"
+                    "def check_bytecode(path: Path, *, max_entries: int = 256, seconds: float = 0.05) -> None:\n"
+                    "    try:\n"
+                    "        _original_check_bytecode(path, max_entries=max_entries, seconds=seconds)\n"
+                    "    except PermissionError as _error:\n"
+                    f"        with open({str(bytecode_refusal_log)!r}, 'a', encoding='utf-8') as _stream:\n"
+                    "            _stream.write(str(_error) + '\\n')\n"
+                    "        raise\n"
+                ),
+                encoding="utf-8",
             )
         (slot / ".install-complete.json").write_text(json.dumps({
             "version": slot.name, "completed_at": "fixture", "pid": 0, "payload_hash": "a" * 64,
@@ -123,10 +158,17 @@ def test_generated_shim_external_cache_cold_and_warm(
         "$AgentRtPy = '" + str(python).replace("'", "''") + "'\n", encoding="utf-8",
     )
     (scripts / "resolve-runtime.sh").write_text(
-        "AGENT_RT_PY=" + shlex.quote(str(python).replace("\\", "/")) + "\n", encoding="utf-8",
+        "AGENT_RT_PY=" + shlex.quote(str(python).replace("\\", "/")) + "\n",
+        encoding="utf-8", newline="\n",
     )
     assert generator.process_manifest(manifest, check=False) == []
     shim = manifest.parent / "bin" / ("agent-example" + ("" if kind == "sh" else "." + kind))
+    bash = "bash"
+    if os.name == "nt" and kind in ("sh", "dispatcher-sh"):
+        git = shutil.which("git")
+        bash_host = Path(git).parent.parent / "bin" / "bash.exe" if git else None
+        assert bash_host and bash_host.is_file(), "native Git Bash is required"
+        bash = str(bash_host)
     if kind == "cmd":
         argv = [os.environ["COMSPEC"], "/d", "/c", str(shim)]
     elif kind in ("ps1", "dispatcher"):
@@ -137,40 +179,40 @@ def test_generated_shim_external_cache_cold_and_warm(
         if dispatcher:
             source = (REPO / "plugins" / "agent-worktrees" / "scripts"
                       / "invoke-payload-runtime.ps1").read_text(encoding="utf-8")
-            start = source.index("function Invoke-AgentWorktreesRuntime(")
+            error_handlers = source[source.index("function Write-WorktreesEntryError"):source.index("trap {")]
+            start = source.index("function ConvertTo-WorktreesNativeArguments")
             end = source.index("$python = Resolve-AgentWorktreesRuntime", start)
             shim = tmp_path / "dispatcher-cache.ps1"
             shim.write_text(
                 "$ErrorActionPreference = 'Stop'\n"
                 "$context = $null\n"
-                "$forwardArgs = @('argument with spaces')\n"
+                "$forwardArgs = @($args)\n"
+                "$readinessEntry = $false\n"
                 "$runtimeRoot = '" + str(root).replace("'", "''") + "'\n"
                 "$payloadRoot = '" + str(manifest.parent).replace("'", "''") + "'\n"
-                + source[start:end]
+                "$scriptDir = Join-Path $payloadRoot 'scripts'\n"
+                + error_handlers + source[start:end]
                 + "\nInvoke-AgentWorktreesRuntime '" + str(python).replace("'", "''") + "'\n",
                 encoding="utf-8",
             )
         argv = [host, "-NoProfile", "-NonInteractive", "-File", str(shim)]
-    elif kind.startswith("dispatcher-sh"):
+    elif kind == "dispatcher-sh":
         source = (REPO / "plugins" / "agent-worktrees" / "scripts"
                   / "invoke-payload-runtime.sh").read_text(encoding="utf-8")
         start = source.index("run_runtime() {")
         end = source.index('[[ -f "$MODE_RUNNER"', start)
         shim = tmp_path / "dispatcher-cache.sh"
         shim.write_text(
-            "set -eu\nCONTEXT=''\nRUNTIME_ROOT=" + shlex.quote(str(root)) + "\n"
-            "AGENT_RT_PY=" + shlex.quote(str(python)) + "\n"
-            + source[start:end] + '\nrun_runtime "$@"\n', encoding="utf-8",
+            "set -euo pipefail\nCONTEXT=''\n_aw_readiness_entry=0\n"
+            "PAYLOAD_ROOT=" + shlex.quote(manifest.parent.as_posix()) + "\n"
+            'SCRIPT_DIR="$PAYLOAD_ROOT/scripts"\n'
+            "RUNTIME_ROOT=" + shlex.quote(root.as_posix()) + "\n"
+            "AGENT_RT_PY=" + shlex.quote(python.as_posix()) + "\n"
+            + source[start:end] + '\nrun_runtime "$@"\n', encoding="utf-8", newline="\n",
         )
-        argv = ["bash", str(shim)]
+        argv = [bash, str(shim)]
     else:
-        if os.name == "nt":
-            git = shutil.which("git")
-            bash_host = Path(git).parent.parent / "bin/bash.exe" if git else None
-            assert bash_host and bash_host.is_file(), "native Git Bash is required"
-            argv = [str(bash_host), str(shim)]
-        else:
-            argv = ["sh", str(shim)]
+        argv = [bash if os.name == "nt" else "sh", str(shim)]
     environment = dict(os.environ)
     cache_base = (
         profile / "Library" / "Caches" if sys.platform == "darwin"
@@ -180,8 +222,16 @@ def test_generated_shim_external_cache_cold_and_warm(
         **environment, "USERPROFILE": str(profile), "HOME": str(profile),
         "LOCALAPPDATA": str(cache_base), "XDG_CACHE_HOME": str(cache_base),
     }
-    child_env.pop("PYTHONDONTWRITEBYTECODE", None)
-    child_env.pop("PYTHONPYCACHEPREFIX", None)
+    for key in ("AGENT_HOME", "COPILOT_EXTENSIONS_CACHE_HOME", "PYTHONDONTWRITEBYTECODE",
+                "PYTHONPYCACHEPREFIX", "PYTHONPATH"):
+        child_env.pop(key, None)
+    cache_base.parent.mkdir(exist_ok=True)
+    refusal = _cache_ancestor_refusal(python, tmp_path, child_env) if installed and not old_provider else ""
+    if refusal:
+        record_property("cache_ancestor_refusal", refusal)
+    writable = installed and not old_provider and not refusal
+    namespace = cache_base / "copilot-extensions"
+    assert not namespace.exists()
 
     def snapshot() -> dict[str, tuple[bytes | None, int, int, int]]:
         return {
@@ -196,6 +246,7 @@ def test_generated_shim_external_cache_cold_and_warm(
     cached_before = None
     previous_cache = None
     for attempt in range(2):
+        bytecode_refusal_log.unlink(missing_ok=True)
         started = time.perf_counter()
         result = subprocess.run(
             [*argv, "argument with spaces"], cwd=tmp_path, env=child_env,
@@ -208,14 +259,28 @@ def test_generated_shim_external_cache_cold_and_warm(
         )
         assert result.returncode == 0, result.stderr
         output = json.loads(result.stdout)
-        assert output[0] == 42 and output[2:] == [not writable, ["argument with spaces"]]
+        if writable and attempt == 1 and os.name == "nt" and output[2] is True:
+            budget_refusal = (
+                bytecode_refusal_log.read_text(encoding="utf-8").strip()
+                if bytecode_refusal_log.is_file() else ""
+            )
+            assert "time budget" in budget_refusal, (budget_refusal, result.stderr)
+            record_property("cache_warm_budget_refusal", budget_refusal)
+            assert output[0] == 42 and output[3] == ["argument with spaces"]
+            assert not (root / "cache").exists()
+            assert (cast(Path, previous_cache).read_bytes(), cast(Path, previous_cache).stat().st_mtime_ns,
+                    cast(Path, previous_cache).stat().st_ino) == cached_before
+            assert snapshot() == before
+            continue
+        assert output[0] == 42 and output[2:] == [not writable, ["argument with spaces"]], (refusal, result.stderr)
         assert not (root / "cache").exists()
         if not writable:
             assert not Path(output[1]).exists()
-            assert not cache_base.exists()
+            # PowerShell can create a sibling host cache under XDG_CACHE_HOME.
+            assert not namespace.exists()
             assert snapshot() == before
             continue
-        prefix = str(cache_base / "copilot-extensions" / "python" / "v1")
+        prefix = str(namespace / "python" / "v1")
         if os.name == "nt":
             prefix = "\\\\?\\" + prefix
         cached = Path(output[1])
@@ -224,7 +289,7 @@ def test_generated_shim_external_cache_cold_and_warm(
         if cached_before is not None:
             assert (cast(Path, previous_cache).read_bytes(), cast(Path, previous_cache).stat().st_mtime_ns,
                     cast(Path, previous_cache).stat().st_ino) == cached_before
-            assert (cached == previous_cache) is installed
+            assert cached == previous_cache
         cached_before = current
         previous_cache = cached
         assert snapshot() == before
@@ -463,6 +528,7 @@ def test_generates_three_payload_local_shims(tmp_path: Path) -> None:
     assert generator.process_manifest(manifest, check=False) == []
     generated = generator.expected_files(manifest)
     assert {path.name for path in generated} == {
+        "command-errors.pyz",
         "agent-example",
         "agent-example.cmd",
         "agent-example.ps1",
@@ -470,9 +536,10 @@ def test_generates_three_payload_local_shims(tmp_path: Path) -> None:
         "emit-command-catalog.sh",
     }
     for path, expected in generated.items():
-        assert path.read_text(encoding="utf-8") == expected
-        assert ".local/bin" not in expected
-        assert "installed-plugins/*" not in expected
+        data = expected.encode("utf-8") if isinstance(expected, str) else expected
+        assert path.read_bytes() == data
+        assert b".local/bin" not in data
+        assert b"installed-plugins/*" not in data
     if os.name != "nt":
         assert (manifest.parent / "bin" / "agent-example").stat().st_mode & 0o100
         assert (
@@ -657,14 +724,48 @@ def test_catalog_gate_is_root_relative_and_rendered_on_both_platforms(
         manifest.parent / "scripts" / "emit-command-catalog.ps1"
     ]
     assert 'catalog_gate="$self_root/scripts/catalog_gate.py"' in posix
-    assert '"$py" -E -X utf8 "$catalog_gate" --check --cwd "$PWD"' in posix
+    assert '"$py" -B -E -X utf8 "$catalog_gate" --check --cwd "$PWD"' in posix
     assert "$catalogGate = Join-Path $selfRoot 'scripts\\catalog_gate.py'" in powershell
-    assert "-E -X utf8 $catalogGate --check" in powershell
+    assert "-B -E -X utf8 $catalogGate --check" in powershell
 
     data["catalogGate"] = "../escape.py"
     manifest.write_text(json.dumps(data), encoding="utf-8")
     with pytest.raises(ValueError, match="catalogGate"):
         generator.load_manifest(manifest)
+
+
+@pytest.mark.parametrize("shell", ["bash", "pwsh"])
+def test_catalog_gate_does_not_create_payload_bytecode(tmp_path: Path, shell: str) -> None:
+    if shell == "bash" and (os.name == "nt" or shutil.which("bash") is None):
+        pytest.skip("POSIX catalog execution test")
+    executable = shutil.which(shell)
+    if executable is None:
+        pytest.skip(f"{shell} is not installed")
+    manifest = _manifest(tmp_path)
+    scripts = manifest.parent / "scripts"
+    (scripts / "gate_helper.py").write_text("VALUE = True\n", encoding="utf-8")
+    (scripts / "catalog_gate.py").write_text("import gate_helper\n", encoding="utf-8")
+    data = json.loads(manifest.read_text())
+    data["catalogGate"] = "scripts/catalog_gate.py"
+    manifest.write_text(json.dumps(data), encoding="utf-8")
+    generator.process_manifest(manifest, check=False)
+    environment = os.environ.copy()
+    environment.update(
+        HOME=str(tmp_path / "home"), USERPROFILE=str(tmp_path / "home"),
+        PYTHONDONTWRITEBYTECODE="1",
+        PATH=str(Path(sys.executable).parent) + os.pathsep + environment["PATH"],
+    )
+    command = [executable]
+    if shell == "pwsh":
+        command.extend(["-NoProfile", "-File", str(scripts / "emit-command-catalog.ps1")])
+    else:
+        command.append(str(scripts / "emit-command-catalog.sh"))
+    result = subprocess.run(
+        command, cwd=tmp_path, env=environment, check=True, capture_output=True,
+        text=True, timeout=30, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    assert "additionalContext" in json.loads(result.stdout)
+    assert not list(manifest.parent.rglob("__pycache__"))
 
 
 def test_required_installation_context_uses_fixed_dispatchers(tmp_path: Path) -> None:
@@ -2726,18 +2827,26 @@ def test_payload_catalog_adopters_publish_payload_catalogs(plugin: str) -> None:
             continue
         # Exact-session-writer wiring: the sessionStart hook invokes a writer
         # (write-session-guidance.* or hook_client.py) that composes
-        # the catalog internally rather than emitting it directly.
+        # the catalog internally, OR the plugin's static catalog is consolidated
+        # into agent-worktrees' single sessionStart pass (#15385), with its static
+        # pointer shipped as a plugin rule (rules/*.mdc).
         writer_hooks = [
             hook
             for hook in session_hooks
             if "write-session-guidance." in hook[shell]
             or "hook_client.py" in hook[shell]
         ]
-        assert len(writer_hooks) == 1, (
-            f"{plugin} ({shell}): no direct emit-command-catalog hook and no "
-            "write-session-guidance/hook_client.py writer hook found"
+        consolidated_static = (
+            not writer_hooks
+            and any((plugin_root / "rules").glob("*.mdc"))
+            and (REPO / "plugins" / "agent-worktrees" / "scripts" / "session_catalog_consolidator.py").is_file()
         )
-        assert "COPILOT_PLUGIN_ROOT" in writer_hooks[0][shell]
+        if not consolidated_static:
+            assert len(writer_hooks) == 1, (
+                f"{plugin} ({shell}): no direct emit-command-catalog hook and no "
+                "write-session-guidance/hook_client.py writer hook found"
+            )
+            assert "COPILOT_PLUGIN_ROOT" in writer_hooks[0][shell]
         for writer_name in (
             "write_session_guidance.py",
             "hook_client.py",
@@ -2844,7 +2953,11 @@ def test_skill_catalog_references_name_payload_adopters() -> None:
                     "hook_client.py",
                 )
             )
-            writer_wired = has_writer_hook and composes_catalog
+            consolidated_static = (
+                any((plugin_root / "rules").glob("*.mdc"))
+                and (REPO / "plugins" / "agent-worktrees" / "scripts" / "session_catalog_consolidator.py").is_file()
+            )
+            writer_wired = (has_writer_hook or consolidated_static) and composes_catalog
         if not (direct_wired or writer_wired):
             missing_hooks[plugin] = paths
     assert missing_hooks == {}
@@ -3840,12 +3953,41 @@ def _catalog_parts(context: str) -> tuple[str, dict[str, Any]]:
     return prose, json.loads(encoded.split("\n```", 1)[0])
 
 
-def _flight_snapshot(home: Path) -> dict[Path, bytes]:
-    # Native PowerShell owns its AppData startup cache, independently of the hook.
+def _flight_snapshot(home: Path, *, powershell_cache: Path | None = None) -> dict[Path, bytes]:
+    # Ignore only files the noninteractive host itself can write on startup.
+    host_files = {
+        powershell_cache / name for name in (
+            "StartupProfileData-NonInteractive", "ModuleAnalysisCache", "telemetry.uuid",
+        )
+    } if powershell_cache is not None else set()
     return {
-        path.relative_to(home): path.read_bytes()
+        relative: path.read_bytes()
         for path in home.rglob("*")
-        if path.is_file() and path.relative_to(home).parts[0] != "AppData"
+        if path.is_file() and (relative := path.relative_to(home)) not in host_files
+    }
+
+
+@pytest.mark.parametrize("powershell_cache", [
+    Path(".cache", "powershell"),
+    Path("AppData", "Local", "Microsoft", "PowerShell"),
+])
+def test_flight_snapshot_ignores_only_shell_startup_files(tmp_path: Path, powershell_cache: Path) -> None:
+    startup = powershell_cache / "StartupProfileData-NonInteractive"
+    (tmp_path / startup).parent.mkdir(parents=True)
+    (tmp_path / startup).write_bytes(b"shell startup")
+    (tmp_path / powershell_cache / "ModuleAnalysisCache").write_bytes(b"module analysis")
+    assert startup in _flight_snapshot(tmp_path)
+    assert _flight_snapshot(tmp_path, powershell_cache=powershell_cache) == {}
+    mutations = [
+        Path(".cache", "catalog", startup.name), Path(".agent-example", "current-version"),
+        Path(".copilot-extensions", "context.json"), Path("AppData", "unexpected"),
+        powershell_cache / "unexpected",
+    ]
+    for path in mutations:
+        (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / path).write_bytes(b"catalog mutation")
+    assert _flight_snapshot(tmp_path, powershell_cache=powershell_cache) == {
+        path: b"catalog mutation" for path in mutations
     }
 
 
@@ -3869,9 +4011,16 @@ def _flight_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, state: str,
     for key, value in (
         ("HOME", str(home)), ("USERPROFILE", str(home)),
         ("HOMEDRIVE", home.drive), ("HOMEPATH", str(home)[len(home.drive):]),
+        ("LOCALAPPDATA", str(home / "AppData" / "Local")),
+        ("APPDATA", str(home / "AppData" / "Roaming")),
+        ("XDG_CACHE_HOME", str(home / ".cache")), ("XDG_CONFIG_HOME", str(home / ".config")),
+        ("XDG_DATA_HOME", str(home / ".local" / "share")),
+        ("POWERSHELL_TELEMETRY_OPTOUT", "1"), ("POWERSHELL_UPDATECHECK", "Off"),
+        ("PSModuleAnalysisCachePath", os.devnull),
     ):
         monkeypatch.setenv(key, value)
-    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    for key in ("AGENT_HOME", "COPILOT_EXTENSIONS_CACHE_HOME", "COPILOT_EXTENSIONS_CONTEXT"):
+        monkeypatch.delenv(key, raising=False)
     runtime = home / ".agent-example"
     if state != "missing":
         slot = runtime / "versions/1.2.3"
@@ -3918,6 +4067,8 @@ def test_in_process_catalog_flight_check_is_passive(tmp_path: Path, monkeypatch:
     assert not list(manifest.parent.rglob("__pycache__"))
 
 
+@pytest.mark.portfolio_tier("T3")
+@pytest.mark.effect("process")
 @pytest.mark.parametrize("shell", [
     pytest.param("powershell", marks=pytest.mark.skipif(os.name != "nt", reason="native Windows host")),
     "pwsh",
@@ -3932,6 +4083,13 @@ def test_native_catalog_flight_check_is_passive(tmp_path: Path, monkeypatch: pyt
     executable = shutil.which(shell)
     if not executable:
         pytest.skip("native catalog shell unavailable")
+    powershell_cache = None
+    if shell != "bash":
+        if os.name == "nt":
+            product = ("Windows", "PowerShell") if shell == "powershell" else ("PowerShell",)
+            powershell_cache = Path("AppData", "Local", "Microsoft", *product)
+        else:
+            powershell_cache = Path(".cache", "powershell")
     manifest, home, before = _flight_fixture(tmp_path, monkeypatch, state)
     if shell == "bash":
         command = [executable, str(manifest.parent / "scripts/emit-command-catalog.sh")]
@@ -3945,7 +4103,7 @@ def test_native_catalog_flight_check_is_passive(tmp_path: Path, monkeypatch: pyt
     catalog = _catalog_parts(context)[1]
     assert "binding" not in catalog
     assert all(row["availability"] == "ready" for row in catalog["commands"])
-    assert _flight_snapshot(home) == before
+    assert _flight_snapshot(home, powershell_cache=powershell_cache) == before
     assert not list(manifest.parent.rglob("__pycache__"))
 
 
@@ -3965,6 +4123,26 @@ def test_flight_check_selected_root_does_not_substitute_legacy(tmp_path: Path, m
     assert _flight_snapshot(home) == before
 
 
+def _prepared_hook_python_environment(env: dict[str, str]) -> dict[str, str] | None:
+    """Return `env` aimed at a prepared uv-managed 3.12, or None; never downloads."""
+    uv = shutil.which("uv", path=env.get("PATH"))
+    if uv is None:
+        return None
+    candidates: list[str | None] = [None, str(Path(sys.base_prefix).parent)]
+    for directory in candidates:
+        probe = dict(env)
+        if directory is not None:
+            probe["UV_PYTHON_INSTALL_DIR"] = directory
+        found = subprocess.run(
+            [uv, "python", "find", "--no-config", "--managed-python", "--no-python-downloads", "3.12"],
+            env=probe, capture_output=True, text=True, timeout=60, check=False,
+        )
+        if found.returncode == 0:
+            return probe
+    return None
+
+
+@pytest.mark.timeout(120)  # About 14 real hook-shell launches, each through uv.
 @pytest.mark.parametrize("plugin", _IN_PROCESS_ADOPTERS)
 def test_in_process_catalog_registered_writer_native_entry(tmp_path: Path, plugin: str) -> None:
     if os.name == "nt":
@@ -3985,6 +4163,10 @@ def test_in_process_catalog_registered_writer_native_entry(tmp_path: Path, plugi
         "emit-command-catalog.ps1", "emit-command-catalog.sh",
     ):
         shutil.copyfile(source / "scripts" / name, scripts / name)
+    # Plugins that adopt the vendored uv-Python hook helper source it next to the wrapper.
+    for name in ("hook-uv-python.ps1", "hook-uv-python.sh"):
+        if (source / "scripts" / name).is_file():
+            shutil.copyfile(source / "scripts" / name, scripts / name)
     writer_path = scripts / "write_session_guidance.py"
     audit = tmp_path / "writer-audit.jsonl"
     # Observe the real writer process and its spawn boundary, not a mocked producer.
@@ -4026,7 +4208,7 @@ def test_in_process_catalog_registered_writer_native_entry(tmp_path: Path, plugi
             target.write_text(trap, encoding="utf-8")
             target.chmod(0o755)
     hooks = json.loads((source / "hooks.json").read_text())["hooks"]["sessionStart"]
-    entry = next(h for h in hooks if "write-session-guidance." in h["powershell"])
+    entry = next((h for h in hooks if "write-session-guidance." in h["powershell"]), None)
     home = tmp_path / "home"
     home.mkdir()
     env = {**os.environ, "HOME": str(home), "USERPROFILE": str(home),
@@ -4035,10 +4217,22 @@ def test_in_process_catalog_registered_writer_native_entry(tmp_path: Path, plugi
            "POWERSHELL_UPDATECHECK": "Off"}
     for key in ("PYTHONHOME", "PYTHONPATH", "VIRTUAL_ENV", "COPILOT_EXTENSIONS_CONTEXT"):
         env.pop(key, None)
-    command = (
-        [shell, "-NoProfile", "-NonInteractive", "-Command", entry["powershell"]]
-        if os.name == "nt" else [shell, "-c", entry["bash"]]
-    )
+    if (source / "scripts" / "hook-uv-python.sh").is_file():
+        # Session hooks never download Python; point uv at an already prepared 3.12.
+        prepared = _prepared_hook_python_environment(env)
+        if prepared is None:
+            pytest.skip("uv-managed Python 3.12 is not prepared on this host")
+        env = prepared
+    if entry is not None:
+        command = (
+            [shell, "-NoProfile", "-NonInteractive", "-Command", entry["powershell"]]
+            if os.name == "nt" else [shell, "-c", entry["bash"]]
+        )
+    else:
+        command = (
+            [shell, "-NoProfile", "-File", str(scripts / "write-session-guidance.ps1")]
+            if os.name == "nt" else [shell, str(scripts / "write-session-guidance.sh")]
+        )
     target = home / ".copilot/session-state/session-1/instructions" / plugin / "session-guidance.instructions.md"
     calls = 0
 

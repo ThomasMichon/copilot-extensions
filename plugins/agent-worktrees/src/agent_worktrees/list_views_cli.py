@@ -34,11 +34,15 @@ from __future__ import annotations
 import argparse
 import base64
 import json
+import math
 import os
 import shlex
 import subprocess
 import sys
 import time
+from collections.abc import Iterable, Iterator
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any
 
 from agent_procutil import no_window_kwargs
 
@@ -48,18 +52,24 @@ from . import config as cfg
 #: must degrade the fleet call to a partial result, never stall it.
 DEFAULT_TIMEOUT = 15.0
 
+#: Bounded concurrency for direct host probes in :func:`_probe_targets`.
+DEFAULT_MAX_WORKERS = 16
+
+#: Bounded loopback read timeout for the local resident fleet mirror.
+MIRROR_READ_TIMEOUT = 1.0
+
 #: Process-local monotonic time a host's probe started. A resident measured
 #: ``refreshed_age_s`` no earlier, so its age plus the time elapsed since this
 #: stamp bounds the roster's age now. Never serialized (:func:`public_host_rows`).
 PROBE_STARTED_KEY = "_probe_started_monotonic"
 
 
-def public_host_rows(rows: list[dict]) -> list[dict]:
+def public_host_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Fleet host rows without the process-local probe clock."""
     return [{key: value for key, value in row.items() if key != PROBE_STARTED_KEY} for row in rows]
 
 
-def _fleet_targets(config):
+def _fleet_targets(config: Any) -> Iterator[tuple[str, str, str, str, bool]]:
     """Yield ``(machine_key, env_name, alias, shell, is_local)`` for every
     Copilot-enabled, ssh-ready machine x environment in ``machines.yaml``,
     plus the current machine's own environment (``is_local=True``, run
@@ -165,7 +175,7 @@ def _local_project_argv(project: str) -> list[str]:
     return [sys.executable, "-I", "-X", "utf8", "-m", "agent_worktrees", "--project", project]
 
 
-def _parse_list_envelope(raw: str) -> dict | None:
+def _parse_list_envelope(raw: str) -> dict[str, Any] | None:
     """Extract the enveloped ``list --json`` payload (``{"worktrees": [...],
     "projection": {...}, "availability": ...}`` -- see ``emit_current``), or
     None on any parse/shape failure.
@@ -197,16 +207,19 @@ def _parse_list_envelope(raw: str) -> dict | None:
     return data
 
 
-def _parse_list_payload(raw: str) -> list | None:
+def _parse_list_payload(raw: str) -> list[Any] | None:
     """The ``worktrees`` array of :func:`_parse_list_envelope`, or None."""
     envelope = _parse_list_envelope(raw)
-    return None if envelope is None else envelope["worktrees"]
+    if envelope is None:
+        return None
+    worktrees = envelope["worktrees"]
+    return worktrees if isinstance(worktrees, list) else None
 
 
 def _probe_host(
     machine_key: str, env_name: str, alias: str, shell: str, is_local: bool,
     *, project: str, extra_args: list[str], timeout: float,
-) -> dict:
+) -> dict[str, Any]:
     """Run ``list --json`` on one host (locally or over SSH), returning a
     fleet row. Every failure mode (unreachable, timeout, unparseable
     output) degrades to ``reachable: false`` with an ``error`` message --
@@ -215,7 +228,7 @@ def _probe_host(
     ``worktrees`` is always present (``[]`` when unreachable) so a
     consumer never has to special-case a missing key alongside
     ``reachable: false`` (review #3134)."""
-    row: dict = {
+    row: dict[str, Any] = {
         "machine": machine_key, "env": env_name,
         "reachable": False, "worktrees": [],
     }
@@ -276,6 +289,227 @@ def _probe_host(
     return row
 
 
+def _read_local_fleet_mirror(project: str, *, timeout: float) -> dict[str, Any] | None:
+    """Passively read warm mirrored peer rosters from the local resident monitor.
+
+    Never starts, wakes, or waits for a status-monitor; returns ``None`` on
+    any unavailable resident, unsupported action, timeout, or invalid shape
+    so callers cleanly fall back to direct parallel probes.
+    """
+    from . import status_monitor_cutover as control
+    from . import worktrees_client
+    from .fleet_mirror_transport import CONTRACT_VERSION, READ_ACTION
+
+    try:
+        runtime_home = cfg.install_dir()
+        endpoint = worktrees_client.resident_endpoint(runtime_home)
+        with control.control_token_path(runtime_home).open(encoding="utf-8") as token_file:
+            token = token_file.read(4097).strip()
+        if not token or len(token) > 4096:
+            return None
+        read_timeout = min(float(timeout), MIRROR_READ_TIMEOUT)
+        client = control.ControlClient(
+            endpoint.base_url,
+            token=token,
+            timeout=read_timeout,
+        )
+        result = client._request(
+            READ_ACTION,
+            {"contract_version": CONTRACT_VERSION, "project": project},
+            max_response_bytes=16 * 1024 * 1024,
+            total_timeout=read_timeout,
+        )
+    except Exception:
+        return None
+    if (
+        not isinstance(result, dict)
+        or result.get("ok") is not True
+        or result.get("contract_version") != CONTRACT_VERSION
+        or not isinstance(result.get("peers"), list)
+        or not isinstance(result.get("worktrees"), list)
+    ):
+        return None
+    return result
+
+
+def _mirror_peer_index(
+    mirror: dict[str, Any], *, project: str,
+) -> tuple[dict[str, dict[str, Any]], dict[str, list[dict[str, Any]]], int]:
+    """Index ``fleet-mirror-read`` peer metadata and rows by ``origin_env_id``."""
+    peers_by_origin: dict[str, dict[str, Any]] = {}
+    for peer in mirror.get("peers") or ():
+        if not isinstance(peer, dict) or peer.get("project") != project:
+            continue
+        origin = peer.get("origin_env_id")
+        if isinstance(origin, str) and origin:
+            peers_by_origin[origin.strip().lower()] = peer
+    rows_by_origin: dict[str, list[dict[str, Any]]] = {}
+    for entry in mirror.get("worktrees") or ():
+        if not isinstance(entry, dict) or entry.get("project") != project:
+            continue
+        origin = entry.get("origin_env_id")
+        wt = entry.get("wt")
+        if isinstance(origin, str) and origin and isinstance(wt, dict):
+            rows_by_origin.setdefault(origin.strip().lower(), []).append(wt)
+    raw_seq = mirror.get("mirror_seq", 0)
+    mirror_seq = raw_seq if type(raw_seq) is int and raw_seq >= 0 else 0
+    return peers_by_origin, rows_by_origin, mirror_seq
+
+
+def _finite_non_negative(value: object, *, positive: bool = False) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    result = float(value)
+    if not math.isfinite(result):
+        return None
+    if positive and result <= 0:
+        return None
+    if result < 0:
+        return None
+    return result
+
+
+def _selection_covers_fleet(selection: object, *, tracking_status: str | None) -> bool:
+    """Return True only when a peer's subscription selection covers this fleet read."""
+    if not isinstance(selection, dict):
+        return False
+    if (
+        selection.get("worktree_id") is not None
+        or selection.get("codename") is not None
+        or selection.get("include_missing") is not False
+    ):
+        return False
+    status_filter = selection.get("status_filter")
+    if status_filter is None:
+        return True
+    return isinstance(status_filter, str) and bool(tracking_status) and status_filter == tracking_status
+
+
+def _mirror_host_row(
+    machine_key: str,
+    env_name: str,
+    *,
+    peer: dict[str, Any],
+    peer_rows: list[dict[str, Any]],
+    mirror_seq: int,
+    tracking_status: str | None,
+) -> dict[str, Any] | None:
+    """Build a fleet host row from one warm, live mirrored peer, or ``None`` to fall back."""
+    conn_state = peer.get("conn_state")
+    if (
+        conn_state != "live"
+        or peer.get("charter_included") is not True
+        or not _selection_covers_fleet(peer.get("selection"), tracking_status=tracking_status)
+    ):
+        return None
+    generation = peer.get("origin_generation")
+    revision = peer.get("origin_revision")
+    observed_at = _finite_non_negative(peer.get("observed_at"), positive=True)
+    last_seen_at = _finite_non_negative(peer.get("last_seen_at"))
+    row_count = peer.get("row_count")
+    if (
+        not isinstance(generation, str)
+        or not generation
+        or type(revision) is not int
+        or revision < 0
+        or observed_at is None
+        or last_seen_at is None
+        or type(row_count) is not int
+        or row_count != len(peer_rows)
+    ):
+        return None
+    reporting_context: dict[str, Any] | None = None
+    if "reporting_context" in peer:
+        from . import worktrees_reporting
+
+        raw_ctx = peer["reporting_context"]
+        try:
+            worktrees_reporting.validate(raw_ctx)
+        except ValueError:
+            return None
+        reporting_context = raw_ctx
+    from . import list_inventory
+
+    if tracking_status and tracking_status != "all":
+        selected = [
+            list_inventory.annotate_row(dict(wt))
+            for wt in peer_rows
+            if wt.get("status") == tracking_status
+        ]
+    else:
+        selected = [list_inventory.annotate_row(dict(wt)) for wt in peer_rows]
+    origin_env_id = str(peer.get("origin_env_id") or f"{machine_key}:{env_name}").strip().lower()
+    row: dict[str, Any] = {
+        "machine": machine_key,
+        "env": env_name,
+        "reachable": True,
+        "worktrees": selected,
+        "projection": {
+            "quality": "current",
+            "generation": generation,
+            "revision": revision,
+            "observed_at": observed_at,
+            "roster_count": row_count,
+            "selected_count": len(selected),
+            "source": "fleet-mirror",
+            "conn_state": conn_state,
+            "last_seen_at": last_seen_at,
+        },
+        "availability": {
+            "status": "advisory",
+            "reason": f"served from local fleet mirror (conn_state={conn_state})",
+        },
+        "mirror": {
+            "origin_env_id": origin_env_id,
+            "conn_state": conn_state,
+            "observed_at": observed_at,
+            "last_seen_at": last_seen_at,
+            "mirror_seq": mirror_seq,
+        },
+    }
+    if reporting_context is not None:
+        row["reporting_context"] = reporting_context
+    return row
+
+
+def _probe_targets(
+    targets: list[tuple[str, str, str, str, bool]],
+    *,
+    project: str,
+    extra_args: list[str],
+    timeout: float,
+    max_workers: int = DEFAULT_MAX_WORKERS,
+) -> list[dict[str, Any]]:
+    """Probe ``targets`` with bounded parallelism while preserving target order."""
+    if not targets:
+        return []
+    if len(targets) == 1:
+        machine_key, env_name, alias, shell, is_local = targets[0]
+        return [
+            _probe_host(
+                machine_key, env_name, alias, shell, is_local,
+                project=project, extra_args=extra_args, timeout=timeout,
+            )
+        ]
+    worker_count = min(len(targets), max(1, int(max_workers)))
+    rows: list[dict[str, Any] | None] = [None] * len(targets)
+    with ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix="fleet-probe") as pool:
+        futures = [
+            (
+                idx,
+                pool.submit(
+                    _probe_host,
+                    machine_key, env_name, alias, shell, is_local,
+                    project=project, extra_args=extra_args, timeout=timeout,
+                ),
+            )
+            for idx, (machine_key, env_name, alias, shell, is_local) in enumerate(targets)
+        ]
+        for idx, future in futures:
+            rows[idx] = future.result()
+    return [row for row in rows if row is not None]
+
+
 def run_fleet(argv: list[str]) -> int:
     """Entry point for the ``fleet`` verb (manual dispatch from ``__main__.py``)."""
     parser = argparse.ArgumentParser(
@@ -284,10 +518,13 @@ def run_fleet(argv: list[str]) -> int:
         "reachable machine x environment -- one invocation per SSH target, "
         "never per-worktree (#2732). Covers the selected project only (the "
         "current or `--project <project>` one), not every project on a host. "
+        "Warm, live remote peers in the local resident fleet mirror are read "
+        "directly without SSH (unless `--refresh`/`--live` or `--all` is "
+        "passed); remaining targets are probed in parallel. "
         "A host that is unreachable, times out, lacks the owner command or "
         "exits nonzero degrades to a partial row (`reachable: false` with an "
-        "`error`), which means unknown, not zero worktrees. Each host is read "
-        "with `list --json --passive`: one bounded, demand-free resident "
+        "`error`), which means unknown, not zero worktrees. Each probed host "
+        "is read with `list --json --passive`: one bounded, demand-free resident "
         "attempt that never starts, waits for or wakes a host's status-monitor, "
         "otherwise that host's "
         "saved roster labeled by the row's `availability` (status advisory) "
@@ -315,6 +552,10 @@ def run_fleet(argv: list[str]) -> int:
     parser.add_argument(
         "--all", action="store_true",
         help="Passed through to each host's own `list --json --all`",
+    )
+    parser.add_argument(
+        "--refresh", "--live", dest="refresh", action="store_true",
+        help="Bypass the local resident fleet mirror and probe every host directly",
     )
     args = parser.parse_args(argv)
     # Fail fast on a bad --timeout (0/negative/NaN/inf) -- an uncaught one
@@ -349,13 +590,48 @@ def run_fleet(argv: list[str]) -> int:
         print(f"agent-worktrees fleet: could not load machines.yaml: {exc}", file=sys.stderr)
         return 1
 
-    rows = [
-        _probe_host(
-            machine_key, env_name, alias, shell, is_local,
-            project=project, extra_args=extra_args, timeout=args.timeout,
-        )
-        for machine_key, env_name, alias, shell, is_local in targets
-    ]
+    # Peer subscriptions stream present checkouts (without `--all`), so skip
+    # the mirror when `--all` or explicit `--refresh`/`--live` is requested.
+    mirror = (
+        None if (args.refresh or args.all)
+        else _read_local_fleet_mirror(project, timeout=args.timeout)
+    )
+    peers_by_origin: dict[str, dict[str, Any]] = {}
+    rows_by_origin: dict[str, list[dict[str, Any]]] = {}
+    mirror_seq = 0
+    if mirror is not None:
+        peers_by_origin, rows_by_origin, mirror_seq = _mirror_peer_index(mirror, project=project)
+
+    resolved: list[dict[str, Any] | None] = [None] * len(targets)
+    to_probe_indices: list[int] = []
+    to_probe: list[tuple[str, str, str, str, bool]] = []
+    for idx, target in enumerate(targets):
+        machine_key, env_name, _alias, _shell, is_local = target
+        mirrored_row: dict[str, Any] | None = None
+        if not is_local and env_name and peers_by_origin:
+            origin_env_id = f"{machine_key.strip().lower()}:{env_name.strip().lower()}"
+            peer = peers_by_origin.get(origin_env_id)
+            if peer is not None:
+                mirrored_row = _mirror_host_row(
+                    machine_key,
+                    env_name,
+                    peer=peer,
+                    peer_rows=rows_by_origin.get(origin_env_id, []),
+                    mirror_seq=mirror_seq,
+                    tracking_status=args.tracking_status,
+                )
+        if mirrored_row is not None:
+            resolved[idx] = mirrored_row
+        else:
+            to_probe_indices.append(idx)
+            to_probe.append(target)
+
+    probed_rows = _probe_targets(
+        to_probe, project=project, extra_args=extra_args, timeout=args.timeout,
+    )
+    for idx, probed_row in zip(to_probe_indices, probed_rows, strict=True):
+        resolved[idx] = probed_row
+    rows = [row for row in resolved if row is not None]
     from . import delegate_cli
 
     # Only a host's current publication can prove a caller gone or terminal.
@@ -375,10 +651,12 @@ def run_fleet(argv: list[str]) -> int:
         total += n
         availability = row.get("availability")
         status = availability.get("status") if isinstance(availability, dict) else None
+        mirror_meta = row.get("mirror")
         # Anything not provably current (including an older resident's
         # unlabeled reply) is qualified, never shown as a plain count.
         saved = (
             "" if delegate_cli.host_roster_is_current(row)
+            else " (mirrored roster)" if isinstance(mirror_meta, dict)
             else " (saved roster)" if status == "advisory" else " (stale roster)"
         )
         print(f"  {label:30} {n} worktree(s){saved}")
@@ -386,7 +664,7 @@ def run_fleet(argv: list[str]) -> int:
     return 0
 
 
-def cmd_list_glance(records) -> int:
+def cmd_list_glance(records: Iterable[Any]) -> int:
     """Render a compact "at a glance" digest of ACTIVE worktrees for agent /
     sub-agent consumption (situational awareness).
 
@@ -403,7 +681,7 @@ def cmd_list_glance(records) -> int:
 
     active = [r for r in records if r.status == "active"]
 
-    def _has_disp(r) -> bool:
+    def _has_disp(r: Any) -> bool:
         return bool((r.title and r.title != "null") or r.summary)
 
     disposed = [r for r in active if _has_disp(r)]

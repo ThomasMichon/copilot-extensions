@@ -3,23 +3,57 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from collections.abc import Callable, Iterator, Mapping, Sequence
 import os
 from pathlib import Path
 import stat
 import sys
+from typing import TYPE_CHECKING, Any, Protocol, cast
+
+if TYPE_CHECKING:
+    from plugin_test_job_observation import ENVIRONMENT as JOB_OBSERVATION_ENV
+    from plugin_test_resources import scratch_root
+elif __package__:
+    from .plugin_test_job_observation import ENVIRONMENT as JOB_OBSERVATION_ENV
+    from .plugin_test_resources import scratch_root
+else:
+    from plugin_test_job_observation import ENVIRONMENT as JOB_OBSERVATION_ENV
+    from plugin_test_resources import scratch_root
+
+
+def _native_application_sandbox(sandbox: Path, runner_temp: Path) -> bool:
+    resolved = sandbox.resolve()
+    if resolved.is_relative_to(runner_temp.resolve()):
+        return True
+    return (
+        sys.platform == "win32" and os.environ.get("AGENT_SCRATCH_ROOT") is None
+        and resolved.parent == scratch_root(Path(__file__).resolve().parents[1], create=False).resolve()
+    )
+
+
+class _PinnedProcess(Protocol):
+    _handle: int
+
+    def close(self) -> None: ...
+
+    def poll(self) -> int | None: ...
+
+
+class _CleanupOutcome(Protocol):
+    status: str
 
 
 class _NativeInstancePins:
-    def __init__(self, root, limit):
+    def __init__(self, root: Path, limit: int) -> None:
         self.root = root
         self.limit = limit
-        self.run_id = None
-        self.processes = {}
+        self.run_id: str | None = None
+        self.processes: dict[str, _PinnedProcess] = {}
 
-    def bind(self, environment):
+    def bind(self, environment: dict[str, str]) -> None:
         from agent_procutil._daemon_instance_store import _test_context
 
-        context = _test_context(environment)
+        context = cast(Callable[[dict[str, str]], dict[str, Any] | None], _test_context)(environment)
         if (
             context is None or int(context["pid"]) != os.getpid()
             or Path(context["registry_root"]).resolve() != self.root
@@ -27,13 +61,27 @@ class _NativeInstancePins:
             raise ValueError("Native instance observation requires its existing lifecycle owner.")
         self.run_id = context["run_id"]
 
-    def observe(self):
+    def observe(self) -> None:
         from agent_procutil._daemon_instance_identity import _windows_birth, _windows_handle
         from agent_procutil.daemon_instances import inspect_instances
 
-        for count, _entry in enumerate(self.root.iterdir(), 1):
+        present: set[str] = set()
+        for count, entry in enumerate(self.root.iterdir(), 1):
             if count > self.limit * 4:
                 raise RuntimeError("Native instance inventory exceeded its existing process budget.")
+            if entry.name.endswith(".instance"):
+                present.add(entry.stem)
+        for key, retained_process in tuple(self.processes.items()):
+            if key not in present:
+                try:
+                    returncode = retained_process.poll()
+                except OSError:
+                    continue
+                if type(returncode) is int:
+                    retained_process.close()
+                    del self.processes[key]
+        if self.processes and present <= self.processes.keys():
+            return
         for record in inspect_instances(self.root):
             key = record["instance_id"]
             if (
@@ -56,7 +104,7 @@ class _NativeInstancePins:
                 if process is not None:
                     process.close()
 
-    def close(self):
+    def close(self) -> None:
         error = None
         for process in reversed(tuple(self.processes.values())):
             try:
@@ -69,7 +117,9 @@ class _NativeInstancePins:
 
 
 @contextmanager
-def _native_instance_pins(selected, sandbox, limit):
+def _native_instance_pins(
+    selected: bool, sandbox: Path, limit: int,
+) -> Iterator[_NativeInstancePins | None]:
     pins = _NativeInstancePins(sandbox.resolve() / "daemon-instances", limit) if (
         selected and os.name == "nt"
     ) else None
@@ -80,14 +130,14 @@ def _native_instance_pins(selected, sandbox, limit):
             pins.close()
 
 
-def _native_scope_environment(environment):
+def _native_scope_environment(environment: dict[str, str]) -> dict[str, str]:
     if sys.platform != "linux":
         return environment
     from agent_procutil.linux_daemon_scope import caller_unit
 
     if caller_unit() is None:
         return environment
-    uid = os.getuid()
+    uid = cast(Callable[[], int], getattr(os, "getuid"))()
     bus = Path(f"/run/user/{uid}/bus")
     try:
         info = bus.lstat()
@@ -99,13 +149,53 @@ def _native_scope_environment(environment):
     return {**environment, "DBUS_SESSION_BUS_ADDRESS": "unix:path=" + str(bus)}
 
 
+def _bind_native_scope_bus(environment: dict[str, str], sandbox: Path) -> None:
+    if sys.platform != "linux" or not environment.get("DBUS_SESSION_BUS_ADDRESS"):
+        return
+    from agent_procutil.linux_daemon_scope import caller_unit
+
+    if caller_unit() is None:
+        return
+    uid = os.getuid()
+    native = Path(f"/run/user/{uid}/systemd/private")
+    try:
+        info = native.lstat()
+    except OSError:
+        raise ValueError("Native application testing requires an existing private user-manager bus.") from None
+    if not stat.S_ISSOCK(info.st_mode) or info.st_uid != uid:
+        raise ValueError("Native application private user-manager bus is not owned by the current user.")
+    runtime = Path(environment["XDG_RUNTIME_DIR"])
+    info = runtime.lstat()
+    if (
+        not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
+        or not runtime.resolve().is_relative_to(sandbox.resolve())
+    ):
+        raise ValueError("Native application runtime directory must remain inside its sandbox.")
+    manager = runtime / "systemd"
+    manager.mkdir(mode=0o700)
+    (manager / "private").symlink_to(native)
+
+
 def run_contained(
-    owner, command, *, cwd, env, sandbox, limits, daemon_purpose,
-    daemon_lease, qualification, native_application,
-):
+    owner: Any, command: Sequence[str], *, cwd: Path, env: Mapping[str, str], sandbox: Path,
+    limits: Any, daemon_purpose: str, daemon_lease: Any, qualification: Any,
+    native_application: bool,
+) -> int:
     # Keep the original owner's native operations and instrumentation seams.
+    absolute_deadline = getattr(limits, "absolute_deadline", None)
     if type(native_application) is not bool:
         raise ValueError("native application testing must be explicitly selected")
+    observation = getattr(owner.os, "environ", {}).get(JOB_OBSERVATION_ENV) == "1"
+    if observation and (
+        owner.os.name != "nt" or qualification is not None
+        or owner.os.environ.get("GITHUB_ACTIONS") != "true"
+        or owner.os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted"
+        or owner.os.environ.get(owner.CONTAINED_ENV) == "1"
+    ):
+        raise owner.ContainmentError("CI Job observation requires its disposable hosted Windows owner.")
+    if observation:
+        env = dict(env)
+        env.pop(JOB_OBSERVATION_ENV, None)
     if native_application:
         temporary = owner.os.environ.get("RUNNER_TEMP")
         if (
@@ -113,14 +203,15 @@ def run_contained(
             or owner.os.environ.get("GITHUB_ACTIONS") != "true"
             or owner.os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted"
             or not temporary or not owner.Path(temporary).is_absolute()
-            or not sandbox.resolve().is_relative_to(owner.Path(temporary).resolve())
+            or not _native_application_sandbox(sandbox, owner.Path(temporary))
             or owner.os.environ.get(owner.CONTAINED_ENV) == "1"
         ):
             raise owner.ContainmentError("Native application testing requires its disposable hosted CI owner.")
         env = dict(env)
         env.pop(owner.CONTAINED_ENV, None)
         env = _native_scope_environment(env)
-    lifecycle_results = []
+        _bind_native_scope_bus(env, sandbox)
+    lifecycle_results: list[_CleanupOutcome] = []
     if qualification is not None:
         if owner.os.name != "nt":
             raise owner.QualificationError("Absolute native qualification requires the original Windows Job owner.")
@@ -132,14 +223,14 @@ def run_contained(
     environment_snapshot = owner._read_registry_environment()
     if qualification is not None:
         qualification.boundary.require(owner.time.monotonic, work=True)
-    unreaped = None
+    unreaped: Any = None
     try:
         execution_error = None
         controller_error = None
         teardown_complete = False
         try:
             with _native_instance_pins(
-                native_application, sandbox, limits.max_processes,
+                native_application or owner.os.name == "nt", sandbox, limits.max_processes,
             ) as pins, owner.daemon_test_lifecycle(
                 owner=f"contained-test-runner:{owner.os.getpid()}",
                 registry_root=sandbox.resolve() / "daemon-instances",
@@ -147,18 +238,22 @@ def run_contained(
                 lease=daemon_lease,
                 **(
                     {"deadline": qualification.boundary.whole_deadline, "cleanup_results": lifecycle_results}
-                    if qualification is not None else {"cleanup_results": lifecycle_results}
+                    if qualification is not None else {
+                        "cleanup_results": lifecycle_results,
+                        **({"deadline": absolute_deadline} if absolute_deadline is not None else {}),
+                    }
                 ),
             ) as daemon_environment:
                 if pins is not None:
                     pins.bind(daemon_environment)
                 try:
-                    result = owner._run_contained_process(
+                    result: int = owner._run_contained_process(
                         command, cwd=cwd, env={**env, **daemon_environment},
                         sandbox=sandbox, limits=limits,
                         **({"qualification": qualification} if qualification is not None else {}),
                         **({"native_application": True} if native_application else {}),
                         **({"native_observer": pins.observe} if pins is not None else {}),
+                        **({"job_observation": True} if observation else {}),
                     )
                 except BaseException as error:
                     controller_error = error
@@ -188,7 +283,7 @@ def run_contained(
         try:
             if qualification is not None:
                 qualification.boundary.require(owner.time.monotonic)
-            changed = owner._registry_environment_drift(environment_snapshot)
+            changed: list[str] = owner._registry_environment_drift(environment_snapshot)
             if changed:
                 print(
                     "[HOST-STATE] contained test changed persistent Windows "
@@ -204,7 +299,9 @@ def run_contained(
             ) from unreaped
     if changed:
         return 125
+    if absolute_deadline is not None and owner.time.monotonic() >= absolute_deadline:
+        return 124
     if qualification is not None:
         qualification.registry_unchanged = True
         qualification.require_settled(owner.time.monotonic)
-    return result
+    return 1 if observation and result == 0 else result

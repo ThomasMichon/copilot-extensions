@@ -37,6 +37,8 @@ on:
           - bridge-http52-capture
           - bridge-binding
           - vault-activation
+          - vault-cache-diagnostic
+          - dispatch-recipes
           - dispatch-binding
           - dispatch-publication
           - dispatch-maintenance
@@ -49,6 +51,7 @@ on:
           - manager-uninstall
           - komodo-recovery
           - manager-suite
+          - manager-worktrees-source
           - manager-lifecycle
           - manager-engine-routing
           - worktrees-git-probes
@@ -69,6 +72,10 @@ on:
         type: boolean
         default: false
 
+concurrency:
+  group: installation-context-full-${{ github.event_name == 'schedule' && 'schedule' || github.run_id }}
+  cancel-in-progress: false
+
 permissions:
   contents: read
 
@@ -78,8 +85,6 @@ jobs:
     name: Fleet client generation consumers (Linux)
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    env: &fleet-client-generations-env
-      UV_PYTHON: "3.12"
     steps: &fleet-client-generations-steps
       - uses: actions/checkout@v4
         with:
@@ -87,7 +92,9 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
+      - name: Pin uv to .python-version
+        uses: ./.github/actions/pin-uv-python
       - uses: astral-sh/setup-uv@v9.0.0
         with:
           version: "0.12.6"
@@ -210,7 +217,6 @@ jobs:
     name: Fleet client generation consumers (Windows)
     runs-on: windows-latest
     timeout-minutes: 15
-    env: *fleet-client-generations-env
     steps: *fleet-client-generations-steps
   coverage-selection-linux:
     if: github.event_name == 'workflow_dispatch' && inputs.portfolio == 'coverage-selection'
@@ -224,7 +230,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
       - uses: astral-sh/setup-uv@v9.0.0
         with:
           version: "0.12.6"
@@ -264,7 +270,6 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 10
     env:
-      UV_PYTHON: "3.12"
       PYTEST_ADDOPTS: "-vv --durations=10"
     steps:
       - uses: actions/checkout@v4
@@ -273,7 +278,9 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
+      - name: Pin uv to .python-version
+        uses: ./.github/actions/pin-uv-python
       - uses: astral-sh/setup-uv@v9.0.0
         with:
           version: "0.12.6"
@@ -289,8 +296,6 @@ jobs:
     name: CodeSpaces canonical and materialized installers (Linux)
     runs-on: ubuntu-latest
     timeout-minutes: 125
-    env: &codespaces-installer-env
-      UV_PYTHON: "3.12"
     steps: &codespaces-installer-steps
       - uses: actions/checkout@v4
         with:
@@ -298,7 +303,9 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
+      - name: Pin uv to .python-version
+        uses: ./.github/actions/pin-uv-python
       - uses: astral-sh/setup-uv@v9.0.0
         with:
           version: "0.12.6"
@@ -363,7 +370,6 @@ jobs:
     name: CodeSpaces canonical and materialized installers (Windows)
     runs-on: windows-latest
     timeout-minutes: 125
-    env: *codespaces-installer-env
     steps: *codespaces-installer-steps
   vault-activation-linux:
     if: github.event_name == 'workflow_dispatch' && inputs.portfolio == 'vault-activation'
@@ -377,12 +383,25 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
       - uses: astral-sh/setup-uv@v9.0.0
         with:
           version: "0.12.6"
       - name: Record exact source
         run: python -c "import os,subprocess; actual=subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip(); assert actual == os.environ['GITHUB_SHA']; print('source='+actual)"
+      - name: Qualify ordinary configuration source readers
+        run: >-
+          python tools/run-plugin-tests.py configuration-layers --allow-explicit-tiers
+          --test-file tests/test_configuration_layers.py
+          --plugin-timeout 120 --timeout 90 --test-timeout 30
+          --junit-dir vault-configuration-critical-junit
+      - name: Qualify native bytecode ownership without relaxing metadata custody
+        if: runner.os == 'Windows'
+        run: >-
+          python tools/run-plugin-tests.py agent-procutil
+          --test-file tests/test_python_cache_owner.py
+          --plugin-timeout 120 --timeout 90 --test-timeout 30
+          --junit-dir vault-configuration-critical-junit
       - name: Qualify Vault launcher and cold peer capture
         timeout-minutes: 5
         run: >-
@@ -423,16 +442,153 @@ jobs:
         run: >-
           python tools/run-plugin-tests.py agent-vault --max-files-per-sub-suite 2
           --test-file tests/test_configuration_layers.py
+          --test-file tests/test_default_owner.py
+          --test-file tests/test_cache_recovery_context.py
+          --test-file tests/test_default_warm.py
+          --test-file tests/test_cache_warm.py
+          --test-file tests/test_cache_warm_selection.py
+          --test-file tests/test_unlock_client.py
           --test-file tests/test_installer_readiness.py
           --test-file tests/test_bootstrap_driver.py
           --test-file tests/test_bootstrap_check_reconcile_always_on.py
           --test-file tests/test_runtime_activation.py
           --test-file tests/test_install_snapshot_ps1.py
           --test-file tests/test_service_launch.py
+          --test-file tests/test_native_default_uninstall.py
+          --junit-dir vault-configuration-consumers-junit
+      - name: Qualify private native protected-cache warming transport
+        if: runner.os == 'Windows'
+        run: >-
+          python tools/run-plugin-tests.py agent-vault --allow-explicit-tiers
+          --test-file tests/test_service_cache_native.py
+          --plugin-timeout 120 --timeout 90 --test-timeout 30
+          --junit-dir vault-configuration-native-junit
+      - name: Retain Vault configuration consumer results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vault-configuration-consumers-${{ runner.os }}-${{ github.sha }}
+          path: |
+            vault-configuration-consumers-junit
+            vault-configuration-native-junit
+          if-no-files-found: warn
       - name: Qualify accepted activation context under a different queue worker
         run: >-
           python tools/run-plugin-tests.py update-driver
-          --test-file tests/test_first_use.py -k activation_selectors
+          --test-file tests/test_first_use.py
+          --test-file tests/test_vault_selection_context.py
+          -k "activation_selectors or first_use_root_survives"
+      - name: Diagnose native cache policy on failure
+        if: failure() && runner.os == 'Windows'
+        shell: python
+        run: &vault-cache-diagnostic-program |
+          import json
+          import os
+          from pathlib import Path
+          import shutil
+          import subprocess
+          import sys
+          import tempfile
+          import venv
+
+          sys.stdout.reconfigure(encoding="utf-8")
+          sys.stderr.reconfigure(encoding="utf-8")
+          source = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+          assert source == os.environ["GITHUB_SHA"]
+          requested = os.environ.get("REQUESTED_SOURCE_SHA")
+          if requested:
+              assert source == requested
+          print(f"diagnostic-only=true; source={source}; native-platform={sys.platform}", flush=True)
+          sys.path.insert(0, str(Path.cwd() / "libs/agent-procutil/src"))
+          from agent_procutil import python_cache_permissions
+          import agent_procutil
+
+          temporary = Path(os.environ["TEMP"])
+          for path in (temporary, *temporary.parents):
+              try:
+                  python_cache_permissions.check(path, ancestor=True)
+              except (OSError, ValueError) as error:
+                  print(f"cache-ancestor={path}; refusal={type(error).__name__}: {error}")
+              else:
+                  print(f"cache-ancestor={path}; protection=accepted")
+          with tempfile.TemporaryDirectory(prefix="vault-cache-diagnostic-") as directory:
+              root = Path(directory).resolve() / "vault home-\u03bb"
+              slot = root / "versions" / "1.0.0"
+              venv.EnvBuilder(with_pip=False).create(slot)
+              site = slot / "Lib" / "site-packages"
+              shutil.copytree(Path(agent_procutil.__file__).parent, site / "agent_procutil")
+              (site / "diagnostic_cache_import.py").write_text("VALUE = 42\n", encoding="utf-8")
+              (slot / ".install-complete.json").write_text(
+                  '{"version":"1.0.0","completed_at":"fixture","pid":0,"payload_hash":"'
+                  + "a" * 64 + '"}', encoding="utf-8",
+              )
+              record = site / "fixture.dist-info" / "RECORD"
+              record.parent.mkdir()
+              record.write_text("fixture.py,sha256=" + "a" * 43 + ",1\n", encoding="utf-8")
+              probe = (
+                  "import json,sys,traceback\nfrom pathlib import Path\n"
+                  "from agent_procutil import python_cache as cache\n"
+                  "root=Path(sys.argv[1]);slot=root/'versions'/'1.0.0'\n"
+                  "identity=cache._installed_identity(slot)\n"
+                  "print(json.dumps({'executable':sys.executable,'prefix':sys.prefix,"
+                  "'root':str(root),'identity':identity,"
+                  "'policy':cache.policy_arguments(root,runtime=sys.executable)}),flush=True)\n"
+                  "try:\n"
+                  " print(cache._store().prepare(root,slot,identity,read_record=cache._read_regular))\n"
+                  "except Exception:\n"
+                  " traceback.print_exc()\n"
+              )
+              result = subprocess.run(
+                  [str(slot / "Scripts" / "python.exe"), "-I", "-B", "-c", probe, str(root)],
+                  env={
+                      **os.environ, "LOCALAPPDATA": str(root.parent / "user-cache"),
+                      "PYTHONIOENCODING": "utf-8",
+                  },
+                  capture_output=True, text=True, encoding="utf-8",
+                  check=False, timeout=30, creationflags=subprocess.CREATE_NO_WINDOW,
+              )
+              print(result.stdout, end="", flush=True)
+              print(result.stderr, end="", file=sys.stderr, flush=True)
+              result.check_returncode()
+              policy = json.loads(result.stdout.splitlines()[0])["policy"]
+              for phase, arguments in (
+                  ("cached-import", [
+                      str(slot / "Scripts" / "python.exe"), "-I", *policy, "-c",
+                      "import json,sys,diagnostic_cache_import as module; "
+                      "print(json.dumps({'cached':module.__cached__,"
+                      "'prefix':sys.pycache_prefix,'readonly':sys.dont_write_bytecode}))",
+                  ]),
+                  ("reuse-after-import", [
+                      str(slot / "Scripts" / "python.exe"), "-I", "-B", "-c", probe, str(root),
+                  ]),
+              ):
+                  print("diagnostic-phase=" + phase, flush=True)
+                  repeated = subprocess.run(
+                      arguments, env={
+                          **os.environ, "LOCALAPPDATA": str(root.parent / "user-cache"),
+                          "PYTHONIOENCODING": "utf-8",
+                      },
+                      capture_output=True, text=True, encoding="utf-8", check=False,
+                      timeout=30, creationflags=subprocess.CREATE_NO_WINDOW,
+                  )
+                  print(repeated.stdout, end="", flush=True)
+                  print(repeated.stderr, end="", file=sys.stderr, flush=True)
+                  repeated.check_returncode()
+                  if phase == "cached-import":
+                      observed = json.loads(repeated.stdout)
+                      ownership = python_cache_permissions._owner()
+                      print(json.dumps({
+                          "diagnostic-token-sids": ownership._current_sids(os.getpid()),
+                      }), flush=True)
+                      cached = Path(observed["cached"]).resolve()
+                      prefix = Path(observed["prefix"]).resolve()
+                      for member in (cached, *cached.parents):
+                          if not member.is_relative_to(prefix):
+                              break
+                          print(json.dumps({
+                              "diagnostic-cache-entry": str(member),
+                              "owner-sid": ownership._path_owner_sid(member),
+                          }), flush=True)
 
   vault-activation-windows:
     if: github.event_name == 'workflow_dispatch' && inputs.portfolio == 'vault-activation'
@@ -440,13 +596,29 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 15
     steps: *vault-activation-steps
+  vault-cache-diagnostic-windows:
+    if: github.event_name == 'workflow_dispatch' && inputs.portfolio == 'vault-cache-diagnostic'
+    name: Vault cache diagnostic only (not native acceptance)
+    runs-on: windows-latest
+    timeout-minutes: 5
+    env:
+      REQUESTED_SOURCE_SHA: ${{ inputs.source_sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version-file: .python-version
+      - name: Diagnose sealed-cache policy without the activation portfolio
+        shell: python
+        run: *vault-cache-diagnostic-program
   related-knowledge-linux:
     if: github.event_name == 'workflow_dispatch' && inputs.portfolio == 'related-knowledge'
     name: Bound knowledge related readers (Linux)
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    env: &related-knowledge-env
-      UV_PYTHON: "3.12"
     steps: &related-knowledge-steps
       - uses: actions/checkout@v4
         with:
@@ -454,7 +626,9 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
+      - name: Pin uv to .python-version
+        uses: ./.github/actions/pin-uv-python
       - uses: astral-sh/setup-uv@v9.0.0
         with:
           version: "0.12.6"
@@ -528,7 +702,6 @@ jobs:
     name: Bound knowledge related readers (Windows)
     runs-on: windows-latest
     timeout-minutes: 20
-    env: *related-knowledge-env
     steps: *related-knowledge-steps
   registration-inspection-linux:
     if: github.event_name == 'workflow_dispatch' && inputs.portfolio == 'registration-inspection'
@@ -536,7 +709,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env: &registration-inspection-env
-      UV_PYTHON: "3.12"
       REGISTRATION_INSPECTION_SOURCE: ${{ inputs.source_sha }}
     steps: &registration-inspection-steps
       - uses: actions/checkout@v4
@@ -545,7 +717,9 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
+      - name: Pin uv to .python-version
+        uses: ./.github/actions/pin-uv-python
       - uses: astral-sh/setup-uv@v9.0.0
         with:
           version: "0.12.6"
@@ -649,7 +823,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env: &worktrees-runtime-only-env
-      UV_PYTHON: "3.12"
       WORKTREES_RUNTIME_ONLY_SOURCE: ${{ inputs.source_sha }}
     steps: &worktrees-runtime-only-steps
       - uses: actions/checkout@v4
@@ -658,7 +831,9 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
+      - name: Pin uv to .python-version
+        uses: ./.github/actions/pin-uv-python
       - uses: astral-sh/setup-uv@v9.0.0
         with:
           version: "0.12.6"
@@ -737,7 +912,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env: &worktrees-git-probes-env
-      UV_PYTHON: "3.12"
       PYTEST_ADDOPTS: "-n 2 --max-worker-restart=0"
     steps: &worktrees-git-probes-steps
       - uses: actions/checkout@v4
@@ -746,7 +920,9 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
+      - name: Pin uv to .python-version
+        uses: ./.github/actions/pin-uv-python
       - uses: astral-sh/setup-uv@v9.0.0
         with:
           version: "0.12.6"
@@ -790,7 +966,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
       - uses: astral-sh/setup-uv@v9.0.0
         with:
           version: "0.12.6"
@@ -812,10 +988,13 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
       - uses: astral-sh/setup-uv@v9.0.0
         with:
-          version: "0.12.6"
+          version: "0.13.7"
+          enable-cache: true
+      - name: Prepare managed interpreter for installation-context tests
+        run: uv python install --no-bin --no-registry cpython@3.12.16
       - run: python tools/seasoned_uv.py --uv uv -- --system pytest pytest-xdist==3.8.0
       - name: Run exhaustive installation-context portfolio
         env:
@@ -839,7 +1018,7 @@ jobs:
           fetch-depth: 0
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
       - uses: astral-sh/setup-uv@v9.0.0
         with:
           version: "0.12.6"
@@ -917,8 +1096,6 @@ jobs:
     name: Komodo original recovery (Linux)
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    env:
-      UV_PYTHON: "3.12"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -926,7 +1103,9 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
+      - name: Pin uv to .python-version
+        uses: ./.github/actions/pin-uv-python
       - uses: astral-sh/setup-uv@v9.0.0
         with:
           version: "0.12.6"
@@ -991,6 +1170,94 @@ jobs:
                   lease.release()
           raise SystemExit(result)
           PY
+  dispatch-recipes-linux:
+    if: github.event_name == 'workflow_dispatch' && inputs.portfolio == 'dispatch-recipes'
+    name: Dispatch recipes (Ubuntu, ${{ matrix.packet.name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        packet: &dispatch-recipe-packets
+          - name: python-refusals
+            file: test_first_use_dispatch.py
+            select: (refusal or actual_installer_missing_prerequisite) and python-api
+          - name: native-policy-refusals
+            file: test_first_use_dispatch.py
+            select: refusal and native-front and (client-only or no-self or pinned or managed or malformed or custom-root or cell or installation-policy or nested or dispatcher or module)
+          - name: native-source-refusals
+            file: test_first_use_dispatch.py
+            select: (refusal or actual_installer_missing_prerequisite) and native-front and not (client-only or no-self or pinned or managed or malformed or custom-root or cell or installation-policy or nested or dispatcher or module)
+          - name: recipe-controls
+            file: test_first_use_dispatch.py
+            select: (not refusal and not actual) or copied_foundation_supplies_the_actual_lifecycle_archive
+          - name: deferred-stamp
+            file: test_first_use_dispatch.py
+            select: actual and stamp
+          - name: cold-original
+            file: test_first_use_dispatch.py
+            select: original_provision
+          - name: concurrent
+            file: test_first_use_dispatch.py
+            select: actual and concurrent
+          - name: reuse-failed-source
+            file: test_first_use_dispatch.py
+            select: reuse_failed
+          - name: supervisor-failure
+            file: test_first_use_dispatch.py
+            select: supervisor_effect_failure
+          - name: bridge-python-refusals
+            file: test_first_use_bridge.py
+            select: refusal and False
+          - name: bridge-native-refusals
+            file: test_first_use_bridge.py
+            select: refusal and True
+          - name: bridge-recipe-controls
+            file: test_first_use_bridge.py
+            select: not refusal and not actual
+    env:
+      UPDATE_DRIVER_NATIVE_LINUX_GENESIS: "1"
+      UV_PYTHON: "3.12"
+    steps: &dispatch-recipe-steps
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@v9.0.0
+        with:
+          version: "0.13.8"
+      - name: Qualify one bounded Dispatch recipe packet
+        if: runner.os != 'Windows' || matrix.packet.name != 'cold-original'
+        run: >-
+          python tools/run-plugin-tests.py update-driver
+          --test-file tests/${{ matrix.packet.file }}
+          -k "${{ matrix.packet.select }}" --test-timeout 900 --timeout 1080
+      - name: Prepare the Windows original-caller lifetime packet
+        if: runner.os == 'Windows' && matrix.packet.name == 'cold-original'
+        shell: pwsh
+        run: |
+          python tools/run-plugin-tests.py update-driver --test-file tests/test_first_use_dispatch.py -k original_provision --collect-only
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Qualify Windows original-caller lifetime under its native owner
+        if: runner.os == 'Windows' && matrix.packet.name == 'cold-original'
+        run: python tools/qualify_foundation_lifetime.py dispatch-original
+  dispatch-recipes-windows:
+    if: github.event_name == 'workflow_dispatch' && inputs.portfolio == 'dispatch-recipes'
+    name: Dispatch recipes (Windows, ${{ matrix.packet.name }})
+    runs-on: windows-latest
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        packet: *dispatch-recipe-packets
+    env:
+      UPDATE_DRIVER_NATIVE_FOUNDATION_GENESIS: "1"
+      UV_PYTHON: "3.12"
+      PYTEST_ADDOPTS: ${{ matrix.packet.name == 'cold-original' && '-o faulthandler_timeout=60 -o faulthandler_exit_on_timeout=false' || '' }}
+    steps: *dispatch-recipe-steps
   bridge-commands-linux:
     if: github.event_name == 'workflow_dispatch' && inputs.portfolio == 'bridge-commands'
     name: Bridge commands (Ubuntu, ${{ matrix.packet.name }})
@@ -1016,14 +1283,15 @@ jobs:
           - {name: transport, select: cold_wait}
     env:
       UPDATE_DRIVER_NATIVE_LINUX_GENESIS: "1"
-      UV_PYTHON: "3.12"
     steps: &bridge-command-steps
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
+      - name: Pin uv to .python-version
+        uses: ./.github/actions/pin-uv-python
       - uses: astral-sh/setup-uv@v9.0.0
         with:
           version: "0.12.6"
@@ -1045,7 +1313,6 @@ jobs:
           - packet: {name: cmd, select: original_operation and cmd}
     env:
       UPDATE_DRIVER_NATIVE_FOUNDATION_GENESIS: "1"
-      UV_PYTHON: "3.12"
     steps: *bridge-command-steps
   bridge-command-publication-linux:
     if: github.event_name == 'workflow_dispatch' && inputs.portfolio == 'bridge-commands'
@@ -1067,15 +1334,15 @@ jobs:
           - "actual and stamped-global"
           - "actual and stamped-unavailable"
           - "actual and stamped-no-pointer"
-    env:
-      UV_PYTHON: "3.12"
     steps: &bridge-command-publication-steps
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
+      - name: Pin uv to .python-version
+        uses: ./.github/actions/pin-uv-python
       - uses: astral-sh/setup-uv@v9.0.0
         with:
           version: "0.12.6"
@@ -1090,23 +1357,21 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 35
     strategy: *bridge-command-publication-packets
-    env:
-      UV_PYTHON: "3.12"
     steps: *bridge-command-publication-steps
   bridge-command-controls-linux:
     if: github.event_name == 'workflow_dispatch' && inputs.portfolio == 'bridge-commands'
     name: Bridge command controls (Ubuntu)
     runs-on: ubuntu-latest
     timeout-minutes: 35
-    env:
-      UV_PYTHON: "3.12"
     steps: &bridge-command-control-steps
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
+      - name: Pin uv to .python-version
+        uses: ./.github/actions/pin-uv-python
       - uses: astral-sh/setup-uv@v9.0.0
         with:
           version: "0.12.6"
@@ -1125,8 +1390,6 @@ jobs:
     name: Bridge command controls (Windows)
     runs-on: windows-latest
     timeout-minutes: 35
-    env:
-      UV_PYTHON: "3.12"
     steps: *bridge-command-control-steps
   bridge-snapshots-linux:
     if: github.event_name == 'workflow_dispatch' && inputs.portfolio == 'bridge-snapshots'
@@ -1135,14 +1398,15 @@ jobs:
     timeout-minutes: 35
     env:
       UPDATE_DRIVER_NATIVE_LINUX_GENESIS: "1"
-      UV_PYTHON: "3.12"
     steps: &bridge-snapshots-steps
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
+      - name: Pin uv to .python-version
+        uses: ./.github/actions/pin-uv-python
       - uses: astral-sh/setup-uv@v9.0.0
         with:
           version: "0.12.6"
@@ -1196,7 +1460,6 @@ jobs:
     timeout-minutes: 35
     env:
       UPDATE_DRIVER_NATIVE_FOUNDATION_GENESIS: "1"
-      UV_PYTHON: "3.12"
     steps: *bridge-snapshots-steps
   bridge-bootstrap-linux:
     if: github.event_name == 'workflow_dispatch' && inputs.portfolio == 'bridge-bootstrap'
@@ -1206,14 +1469,15 @@ jobs:
     env:
       UPDATE_DRIVER_BRIDGE_BOOTSTRAP_ACCEPTANCE: "1"
       UPDATE_DRIVER_NATIVE_LINUX_GENESIS: "1"
-      UV_PYTHON: "3.12"
     steps: &bridge-bootstrap-steps
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
+      - name: Pin uv to .python-version
+        uses: ./.github/actions/pin-uv-python
       - uses: astral-sh/setup-uv@v9.0.0
         with:
           version: "0.12.6"
@@ -1257,15 +1521,12 @@ jobs:
     env:
       UPDATE_DRIVER_BRIDGE_BOOTSTRAP_ACCEPTANCE: "1"
       UPDATE_DRIVER_NATIVE_FOUNDATION_GENESIS: "1"
-      UV_PYTHON: "3.12"
     steps: *bridge-bootstrap-steps
   manager-lifecycle-windows:
     if: github.event_name == 'workflow_dispatch' && inputs.portfolio == 'manager-lifecycle'
     name: Installed-core Manager lifecycle (isolated Windows)
     runs-on: windows-latest
     timeout-minutes: 30
-    env:
-      UV_PYTHON: "3.12"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -1274,13 +1535,15 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
+      - name: Pin uv to .python-version
+        uses: ./.github/actions/pin-uv-python
       - uses: astral-sh/setup-uv@v9.0.0
         with:
           version: "0.12.6"
       - name: Prepare pinned native lifecycle prerequisites
         shell: pwsh
-        run: |
+        run: &manager-native-prerequisites |
           $ErrorActionPreference = 'Stop'
           $root = Join-Path $env:RUNNER_TEMP "manager-lifecycle-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
           $null = New-Item -ItemType Directory -Path $root
@@ -1292,8 +1555,8 @@ jobs:
             },
             @{
               Name = 'psmux'; Variable = 'PSMUX_TEST_BIN'
-              Url = 'https://github.com/psmux/psmux/releases/download/v3.3.8/psmux-v3.3.8-windows-x64.zip'
-              Hash = '1ad127ba937194a890b933a73d9b023e297bd73dc742abd841bf159984c2effe'
+              Url = 'https://github.com/psmux/psmux/releases/download/v3.4.0/psmux-v3.4.0-windows-x64.zip'
+              Hash = 'a66b6be7c13c6fa0dc3660a267b9e34eaa91a4eb7f07fbd55a0468018bd0f721'
             }
           )
           foreach ($pin in $pins) {
@@ -1474,8 +1737,6 @@ jobs:
     name: Installed Manager and engine routing (isolated Windows)
     runs-on: windows-latest
     timeout-minutes: 25
-    env:
-      UV_PYTHON: "3.12"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -1483,7 +1744,9 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
+      - name: Pin uv to .python-version
+        uses: ./.github/actions/pin-uv-python
       - uses: astral-sh/setup-uv@v9.0.0
         with:
           version: "0.12.6"
@@ -1521,27 +1784,48 @@ jobs:
           retention-days: 2
 
   manager-suite-windows:
-    if: github.event_name == 'workflow_dispatch' && inputs.portfolio == 'manager-suite'
-    name: Manager whole-suite replacement (Windows, ${{ matrix.mode }})
+    if: github.event_name == 'workflow_dispatch' && contains(fromJSON('["manager-suite", "manager-worktrees-source"]'), inputs.portfolio)
+    name: Manager replacement (Windows, ${{ matrix.mode }})
     runs-on: windows-latest
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        mode: [normal, repair]
-    env:
-      UV_PYTHON: "3.12"
+        mode: ${{ fromJSON(inputs.portfolio == 'manager-worktrees-source' && '["source"]' || '["normal","repair","fresh"]') }}
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
+      - name: Pin uv to .python-version
+        uses: ./.github/actions/pin-uv-python
       - uses: astral-sh/setup-uv@v9.0.0
         with:
           version: "0.12.6"
+      - name: Prepare pinned full-suite lifecycle prerequisites
+        if: matrix.mode == 'fresh'
+        shell: pwsh
+        run: *manager-native-prerequisites
+      - name: Prepare pinned Vault backend for fresh suite readiness
+        if: matrix.mode == 'fresh'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:RUNNER_TEMP "manager-vault-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          $null = New-Item -ItemType Directory -Path $root
+          $archive = Join-Path $root 'keepassxc.zip'
+          & ".\tools\download_pinned_native.ps1" -Uri 'https://github.com/keepassxreboot/keepassxc/releases/download/2.7.11/KeePassXC-2.7.11-Win64.zip' -OutFile $archive -TimeoutSeconds 120
+          if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne '63ec66632bf5b1448c873f8d959a8a5885bbccdd7dcf1af0231667ce4d7121f0') {
+            throw 'Pinned KeePassXC prerequisite archive digest mismatch'
+          }
+          Expand-Archive -LiteralPath $archive -DestinationPath (Join-Path $root 'payload')
+          $binaries = @(Get-ChildItem -LiteralPath $root -Filter keepassxc-cli.exe -Recurse -File)
+          if ($binaries.Count -ne 1) { throw 'Expected exactly one pinned KeePassXC CLI' }
+          $binaries[0].DirectoryName >> $env:GITHUB_PATH
       - name: Record exact native source
         shell: pwsh
         env:
@@ -1551,12 +1835,35 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or $actual -cne $env:EXPECTED_SOURCE) {
             throw 'Suite replacement source does not match the dispatch SHA'
           }
+      - name: Freeze authentic Main and merged-Dev source objects
+        if: matrix.mode == 'source'
+        shell: pwsh
+        env:
+          SELECTED_DEV: ${{ inputs.source_sha }}
+        run: |
+          if ($env:SELECTED_DEV -cnotmatch '^[0-9a-f]{40}$') {
+            throw 'Source portfolio requires source_sha naming an exact merged-Dev commit'
+          }
+          git fetch --no-tags origin '+refs/heads/main:refs/remotes/origin/main' '+refs/heads/dev:refs/remotes/origin/dev'
+          if ($LASTEXITCODE -ne 0) { throw 'Could not acquire complete source histories' }
+          git merge-base --is-ancestor $env:SELECTED_DEV origin/dev
+          if ($LASTEXITCODE -ne 0) { throw 'Selected Dev input is not merged' }
+          $main = git rev-parse origin/main
+          if ($LASTEXITCODE -ne 0) { throw 'Could not freeze Main' }
+          "SOURCE_MAIN=$main" >> $env:GITHUB_ENV
+          "SOURCE_DEV=$env:SELECTED_DEV" >> $env:GITHUB_ENV
       - name: Qualify installed V1 to V2 through the real Manager
         shell: pwsh
-        run: >-
-          python tools\run-manager-suite-acceptance.py
-          --root .v --mode ${{ matrix.mode }}
-      - name: Retain synthetic qualification diagnostics
+        env:
+          QUALIFICATION_MODE: ${{ matrix.mode }}
+        run: |
+          $sourceArgs = @()
+          if ($env:QUALIFICATION_MODE -eq 'source') {
+            $sourceArgs = @('--main-commit', $env:SOURCE_MAIN, '--dev-commit', $env:SOURCE_DEV)
+          }
+          python tools\run-manager-suite-acceptance.py --root .v --mode $env:QUALIFICATION_MODE @sourceArgs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Retain installed suite qualification diagnostics
         if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -1565,6 +1872,8 @@ jobs:
             .v/*-runner.json
             .v/*-process-trace.json
             .v/*/result.json
+            .v/*/setup.json
+            .v/*/diagnostics/*
             .v/*/preparation-error.json
             .v/*/settlement.json
             .v/*/commands.jsonl
@@ -1581,8 +1890,6 @@ jobs:
     name: Manager installed uninstall (Windows)
     runs-on: windows-latest
     timeout-minutes: 15
-    env:
-      UV_PYTHON: "3.12"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -1590,7 +1897,9 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
+      - name: Pin uv to .python-version
+        uses: ./.github/actions/pin-uv-python
       - uses: astral-sh/setup-uv@v9.0.0
         with:
           version: "0.12.6"
@@ -1615,7 +1924,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
       - uses: astral-sh/setup-uv@v9.0.0
         with:
           version: "0.12.6"
@@ -1646,14 +1955,15 @@ jobs:
     timeout-minutes: 35
     env:
       UPDATE_DRIVER_NATIVE_LINUX_GENESIS: "1"
-      UV_PYTHON: "3.12"
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
+      - name: Pin uv to .python-version
+        uses: ./.github/actions/pin-uv-python
       - uses: astral-sh/setup-uv@v9.0.0
         with:
           version: "0.12.6"
@@ -1688,14 +1998,15 @@ jobs:
     timeout-minutes: 35
     env:
       UPDATE_DRIVER_NATIVE_FOUNDATION_GENESIS: "1"
-      UV_PYTHON: "3.12"
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
+      - name: Pin uv to .python-version
+        uses: ./.github/actions/pin-uv-python
       - uses: astral-sh/setup-uv@v9.0.0
         with:
           version: "0.12.6"
@@ -1731,14 +2042,15 @@ jobs:
     env: &mcp-recipes-env
       UPDATE_DRIVER_NATIVE_FOUNDATION_GENESIS: "1"
       UPDATE_DRIVER_NATIVE_LINUX_GENESIS: "1"
-      UV_PYTHON: "3.12"
     steps: &mcp-recipes-steps
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
+      - name: Pin uv to .python-version
+        uses: ./.github/actions/pin-uv-python
       - uses: astral-sh/setup-uv@v9.0.0
         with:
           version: "0.12.6"
@@ -1789,14 +2101,15 @@ jobs:
       UPDATE_DRIVER_MCP_BOOTSTRAP_ACCEPTANCE: "1"
       UPDATE_DRIVER_NATIVE_FOUNDATION_GENESIS: "1"
       UPDATE_DRIVER_NATIVE_LINUX_GENESIS: "1"
-      UV_PYTHON: "3.12"
     steps: &mcp-bootstrap-steps
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
+      - name: Pin uv to .python-version
+        uses: ./.github/actions/pin-uv-python
       - uses: astral-sh/setup-uv@v9.0.0
         with:
           version: "0.12.6"
@@ -1880,7 +2193,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
       - uses: astral-sh/setup-uv@v9.0.0
         with:
           version: "0.12.6"
@@ -1909,14 +2222,15 @@ jobs:
     timeout-minutes: 35
     env:
       UPDATE_DRIVER_NATIVE_LINUX_GENESIS: "1"
-      UV_PYTHON: "3.12"
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
+      - name: Pin uv to .python-version
+        uses: ./.github/actions/pin-uv-python
       - uses: astral-sh/setup-uv@v9.0.0
         with:
           version: "0.12.6"
@@ -1940,14 +2254,15 @@ jobs:
     timeout-minutes: 35
     env:
       UPDATE_DRIVER_NATIVE_FOUNDATION_GENESIS: "1"
-      UV_PYTHON: "3.12"
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
+      - name: Pin uv to .python-version
+        uses: ./.github/actions/pin-uv-python
       - uses: astral-sh/setup-uv@v9.0.0
         with:
           version: "0.12.6"
@@ -1975,7 +2290,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
       - uses: astral-sh/setup-uv@v9.0.0
         with:
           version: "0.12.6"
@@ -1996,7 +2311,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
       - uses: astral-sh/setup-uv@v9.0.0
         with:
           version: "0.12.6"
@@ -2012,7 +2327,6 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 15
     env:
-      UV_PYTHON: "3.12"
       PYTEST_ADDOPTS: "-ra"
     steps:
       - uses: actions/checkout@v4
@@ -2021,10 +2335,12 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
+      - name: Pin uv to .python-version
+        uses: ./.github/actions/pin-uv-python
       - uses: astral-sh/setup-uv@v9.0.0
         with:
-          version: "0.12.6"
+          version: "0.13.7"
       - &dispatch-maintenance-preflight
         name: Verify native Windows and immutable qualification source
         shell: pwsh
@@ -2033,6 +2349,15 @@ jobs:
           if (-not (Get-Command pwsh -ErrorAction SilentlyContinue)) { throw 'PowerShell is required' }
           $actual = git rev-parse HEAD
           if ($actual -cne $env:GITHUB_SHA) { throw 'Qualification source differs from dispatch SHA' }
+      - name: Prepare the policy fixture's declared managed interpreter
+        # Prepared storage is inherited by run_ps's private-home child environment.
+        # Admission itself must remain acquisition-free.
+        shell: pwsh
+        run: |
+          $env:UV_PYTHON_INSTALL_DIR = Join-Path $env:RUNNER_TEMP 'dispatch-policy-managed-python'
+          uv python install --no-bin --no-registry cpython@3.12.16
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "UV_PYTHON_INSTALL_DIR=$env:UV_PYTHON_INSTALL_DIR" >> $env:GITHUB_ENV
       - name: Qualify real policy refusal and captured cutover environment
         run: >-
           python tools/run-plugin-tests.py agent-dispatch
@@ -2048,7 +2373,6 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 15
     env:
-      UV_PYTHON: "3.12"
       PYTEST_ADDOPTS: "-ra"
     steps:
       - uses: actions/checkout@v4
@@ -2057,7 +2381,9 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
+      - name: Pin uv to .python-version
+        uses: ./.github/actions/pin-uv-python
       - uses: astral-sh/setup-uv@v9.0.0
         with:
           version: "0.12.6"
@@ -2078,7 +2404,6 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 15
     env:
-      UV_PYTHON: "3.12"
       PYTEST_ADDOPTS: "-ra"
     steps:
       - uses: actions/checkout@v4
@@ -2087,11 +2412,20 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
+      - name: Pin uv to .python-version
+        uses: ./.github/actions/pin-uv-python
       - uses: astral-sh/setup-uv@v9.0.0
         with:
-          version: "0.12.6"
+          version: "0.13.7"
       - *dispatch-maintenance-preflight
+      - name: Prepare the worker fixture's declared managed interpreter
+        shell: pwsh
+        run: |
+          $env:UV_PYTHON_INSTALL_DIR = Join-Path $env:RUNNER_TEMP 'dispatch-worker-managed-python'
+          uv python install --no-bin --no-registry cpython@3.12.16
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "UV_PYTHON_INSTALL_DIR=$env:UV_PYTHON_INSTALL_DIR" >> $env:GITHUB_ENV
       - name: Qualify native background-worker identity, completion and owned cleanup
         run: >-
           python tools/run-plugin-tests.py agent-dispatch
@@ -2101,7 +2435,7 @@ jobs:
 
   generic-mux-windows:
     if: github.event_name == 'workflow_dispatch' && (inputs.portfolio == 'generic-mux' || inputs.portfolio == 'resume-pane' || inputs.portfolio == 'mux-continuity')
-    name: PSMux ${{ inputs.portfolio == 'mux-continuity' && '3.4.0' || '3.3.8' }} consumer qualification (isolated sessions)
+    name: PSMux 3.4.0 consumer qualification (isolated sessions)
     runs-on: windows-latest
     timeout-minutes: 10
     steps:
@@ -2110,7 +2444,9 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
+      - name: Pin uv to .python-version
+        uses: ./.github/actions/pin-uv-python
       - uses: astral-sh/setup-uv@v9.0.0
         with:
           version: "0.12.6"
@@ -2123,12 +2459,8 @@ jobs:
           $root = Join-Path $env:RUNNER_TEMP 'generic-mux-psmux'
           $null = New-Item -ItemType Directory -Path $root
           $archive = Join-Path $root 'psmux.zip'
-          $version = '3.3.8'
-          $digest = '1ad127ba937194a890b933a73d9b023e297bd73dc742abd841bf159984c2effe'
-          if ($env:PORTFOLIO -eq 'mux-continuity') {
-            $version = '3.4.0'
-            $digest = 'a66b6be7c13c6fa0dc3660a267b9e34eaa91a4eb7f07fbd55a0468018bd0f721'
-          }
+          $version = '3.4.0'
+          $digest = 'a66b6be7c13c6fa0dc3660a267b9e34eaa91a4eb7f07fbd55a0468018bd0f721'
           try {
             Invoke-WebRequest -Uri "https://github.com/psmux/psmux/releases/download/v$version/psmux-v$version-windows-x64.zip" -OutFile $archive -TimeoutSec 60
           } catch {
@@ -2149,8 +2481,6 @@ jobs:
           $binaries[0].DirectoryName >> $env:GITHUB_PATH
       - name: Qualify concurrent Resume consumers before controller activation
         if: inputs.portfolio == 'resume-pane' || inputs.portfolio == 'mux-continuity'
-        env:
-          UV_PYTHON: "3.12"
         shell: pwsh
         run: |
           python tools/run-plugin-tests.py worktree-manager --test-file tests/native/test_resume_pane_startup.py --allow-explicit-tiers --junit-dir "$env:RUNNER_TEMP\resume-evidence" --timeout 360 --plugin-timeout 600 --test-timeout 180
@@ -2167,7 +2497,6 @@ jobs:
         if: inputs.portfolio == 'generic-mux'
         env:
           PSMUX_FILE_LAUNCH_E2E: "1"
-          UV_PYTHON: "3.12"
           EXPECTED_SOURCE: ${{ github.sha }}
         run: |
           python -c "import os,subprocess; actual=subprocess.check_output(['git','rev-parse','HEAD'],creationflags=subprocess.CREATE_NO_WINDOW,text=True).strip(); assert actual == os.environ['EXPECTED_SOURCE']; print('Source:',actual)"
@@ -2184,7 +2513,9 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
+      - name: Pin uv to .python-version
+        uses: ./.github/actions/pin-uv-python
       - uses: astral-sh/setup-uv@v9.0.0
         with:
           version: "0.12.6"
@@ -2216,7 +2547,6 @@ jobs:
         if: inputs.portfolio == 'pane-argv'
         env:
           PSMUX_FILE_LAUNCH_E2E: "1"
-          UV_PYTHON: "3.12"
           EXPECTED_SOURCE: ${{ github.sha }}
         run: |
           python -c "import os,subprocess,sys; actual=subprocess.check_output(['git','rev-parse','HEAD'],creationflags=subprocess.CREATE_NO_WINDOW,text=True).strip(); assert actual == os.environ['EXPECTED_SOURCE'], (actual,os.environ['EXPECTED_SOURCE']); print('Source:',actual); print('Python:',sys.version)"
@@ -2225,7 +2555,6 @@ jobs:
       - name: Qualify native Companion navigation and daemon observations
         if: inputs.portfolio == 'mux-companion'
         env:
-          UV_PYTHON: "3.12"
           EXPECTED_SOURCE: ${{ github.sha }}
           COMPANION_MEMBERSHIP_PROFILE: "1"
         run: |
@@ -2234,8 +2563,6 @@ jobs:
           python tools/run-plugin-tests.py worktree-manager --test-file tests/native/test_companion_python_startup.py --test-file tests/native/test_companion_pane_native.py --test-file tests/native/test_companion_app_psmux.py --test-file tests/native/test_companion_joined_psmux.py --test-file tests/native/test_companion_joined_fixture.py --test-file tests/test_companion_membership_diagnostics.py --test-file tests/test_companion_attention.py --test-file tests/test_companion_attention_ui.py --test-file tests/test_daemons_status.py --test-file tests/test_daemons_cli.py --test-file tests/test_windows_daemon_observation.py --test-file tests/native/test_daemon_observation_native.py --allow-explicit-tiers --test-timeout 120
       - name: Qualify native bounded owner lookups and writable preparation
         if: inputs.portfolio == 'mux-companion'
-        env:
-          UV_PYTHON: "3.12"
         run: >-
           python tools/run-plugin-tests.py agent-bridge
           --test-file tests/test_owner_membership_budget.py
@@ -2247,8 +2574,6 @@ jobs:
     name: Worktree state native Windows durability (private fixtures)
     runs-on: windows-latest
     timeout-minutes: 5
-    env:
-      UV_PYTHON: "3.12"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -2256,7 +2581,9 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
+      - name: Pin uv to .python-version
+        uses: ./.github/actions/pin-uv-python
       - uses: astral-sh/setup-uv@v9.0.0
         with:
           version: "0.12.6"
@@ -2299,7 +2626,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
       - uses: astral-sh/setup-uv@v9.0.0
         with:
           version: "0.12.6"
@@ -2322,7 +2649,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
       - uses: astral-sh/setup-uv@v9.0.0
         with:
           version: "0.12.6"
@@ -2340,14 +2667,15 @@ jobs:
     timeout-minutes: 25
     env:
       UPDATE_DRIVER_NATIVE_LINUX_GENESIS: "1"
-      UV_PYTHON: "3.12"
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
+      - name: Pin uv to .python-version
+        uses: ./.github/actions/pin-uv-python
       - uses: astral-sh/setup-uv@v9.0.0
         with:
           version: "0.12.6"
@@ -2382,14 +2710,15 @@ jobs:
     timeout-minutes: 25
     env:
       UPDATE_DRIVER_NATIVE_FOUNDATION_GENESIS: "1"
-      UV_PYTHON: "3.12"
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
+      - name: Pin uv to .python-version
+        uses: ./.github/actions/pin-uv-python
       - uses: astral-sh/setup-uv@v9.0.0
         with:
           version: "0.12.6"
@@ -2431,7 +2760,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
       - uses: astral-sh/setup-uv@v9.0.0
         with:
           version: "0.12.6"
@@ -2480,6 +2809,12 @@ jobs:
           sys.argv = ["tools/capture_bridge_http52.py", "--source-commit", os.environ["SOURCE_SHA"], "--write"]
           runpy.run_path(sys.argv[0], run_name="__main__")
           PY
+      - name: Retain original HTTP-52 checkpoint compatibility
+        if: inputs.portfolio == 'bridge-http52-capture'
+        timeout-minutes: 2
+        run: |
+          python tools/seasoned_uv.py --uv uv -- --system "pytest==9.1.1" pyyaml
+          python -m pytest -q tools/test_bridge_http52_probe_selection.py
       - name: Independently verify current HTTP-52 controlled source evidence
         if: inputs.portfolio == 'bridge-http52-capture'
         timeout-minutes: 10
@@ -2533,14 +2868,15 @@ jobs:
     timeout-minutes: 25
     env:
       UPDATE_DRIVER_NATIVE_LINUX_GENESIS: "1"
-      UV_PYTHON: "3.12"
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
+      - name: Pin uv to .python-version
+        uses: ./.github/actions/pin-uv-python
       - name: Install tooling
         uses: astral-sh/setup-uv@v9.0.0
         with:
@@ -2563,14 +2899,15 @@ jobs:
     timeout-minutes: 25
     env:
       UPDATE_DRIVER_NATIVE_FOUNDATION_GENESIS: "1"
-      UV_PYTHON: "3.12"
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
+      - name: Pin uv to .python-version
+        uses: ./.github/actions/pin-uv-python
       - name: Install tooling
         uses: astral-sh/setup-uv@v9.0.0
         with:
@@ -2593,14 +2930,15 @@ jobs:
     timeout-minutes: 25
     env:
       UPDATE_DRIVER_NATIVE_LINUX_GENESIS: "1"
-      UV_PYTHON: "3.12"
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
+      - name: Pin uv to .python-version
+        uses: ./.github/actions/pin-uv-python
       - name: Install tooling
         uses: astral-sh/setup-uv@v9.0.0
         with:
@@ -2627,14 +2965,15 @@ jobs:
     timeout-minutes: 25
     env:
       UPDATE_DRIVER_NATIVE_FOUNDATION_GENESIS: "1"
-      UV_PYTHON: "3.12"
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
+      - name: Pin uv to .python-version
+        uses: ./.github/actions/pin-uv-python
       - name: Install tooling
         uses: astral-sh/setup-uv@v9.0.0
         with:
@@ -2661,14 +3000,15 @@ jobs:
     timeout-minutes: 25
     env:
       UPDATE_DRIVER_NATIVE_LINUX_GENESIS: "1"
-      UV_PYTHON: "3.12"
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
+      - name: Pin uv to .python-version
+        uses: ./.github/actions/pin-uv-python
       - name: Install tooling
         uses: astral-sh/setup-uv@v9.0.0
         with:
@@ -2690,14 +3030,15 @@ jobs:
     timeout-minutes: 25
     env:
       UPDATE_DRIVER_NATIVE_FOUNDATION_GENESIS: "1"
-      UV_PYTHON: "3.12"
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
+      - name: Pin uv to .python-version
+        uses: ./.github/actions/pin-uv-python
       - name: Install tooling
         uses: astral-sh/setup-uv@v9.0.0
         with:
@@ -2719,14 +3060,15 @@ jobs:
     timeout-minutes: 25
     env:
       UPDATE_DRIVER_NATIVE_LINUX_GENESIS: "1"
-      UV_PYTHON: "3.12"
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
+      - name: Pin uv to .python-version
+        uses: ./.github/actions/pin-uv-python
       - name: Install tooling
         uses: astral-sh/setup-uv@v9.0.0
         with:
@@ -2748,14 +3090,15 @@ jobs:
     timeout-minutes: 25
     env:
       UPDATE_DRIVER_NATIVE_FOUNDATION_GENESIS: "1"
-      UV_PYTHON: "3.12"
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
+      - name: Pin uv to .python-version
+        uses: ./.github/actions/pin-uv-python
       - name: Install tooling
         uses: astral-sh/setup-uv@v9.0.0
         with:
@@ -2777,14 +3120,15 @@ jobs:
     timeout-minutes: 25
     env:
       UPDATE_DRIVER_NATIVE_LINUX_GENESIS: "1"
-      UV_PYTHON: "3.12"
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
+      - name: Pin uv to .python-version
+        uses: ./.github/actions/pin-uv-python
       - name: Install tooling
         uses: astral-sh/setup-uv@v9.0.0
         with:
@@ -2814,14 +3158,15 @@ jobs:
     timeout-minutes: 25
     env:
       UPDATE_DRIVER_NATIVE_FOUNDATION_GENESIS: "1"
-      UV_PYTHON: "3.12"
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
+      - name: Pin uv to .python-version
+        uses: ./.github/actions/pin-uv-python
       - name: Install tooling
         uses: astral-sh/setup-uv@v9.0.0
         with:
@@ -2851,14 +3196,15 @@ jobs:
     timeout-minutes: 25
     env:
       UPDATE_DRIVER_NATIVE_LINUX_GENESIS: "1"
-      UV_PYTHON: "3.12"
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
+      - name: Pin uv to .python-version
+        uses: ./.github/actions/pin-uv-python
       - name: Install tooling
         uses: astral-sh/setup-uv@v9.0.0
         with:
@@ -2886,14 +3232,15 @@ jobs:
     timeout-minutes: 25
     env:
       UPDATE_DRIVER_NATIVE_FOUNDATION_GENESIS: "1"
-      UV_PYTHON: "3.12"
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
+      - name: Pin uv to .python-version
+        uses: ./.github/actions/pin-uv-python
       - name: Install tooling
         uses: astral-sh/setup-uv@v9.0.0
         with:
@@ -2921,14 +3268,15 @@ jobs:
     timeout-minutes: 25
     env:
       UPDATE_DRIVER_NATIVE_LINUX_GENESIS: "1"
-      UV_PYTHON: "3.12"
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
+      - name: Pin uv to .python-version
+        uses: ./.github/actions/pin-uv-python
       - name: Install tooling
         uses: astral-sh/setup-uv@v9.0.0
         with:
@@ -2960,14 +3308,15 @@ jobs:
     timeout-minutes: 25
     env:
       UPDATE_DRIVER_NATIVE_FOUNDATION_GENESIS: "1"
-      UV_PYTHON: "3.12"
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
+      - name: Pin uv to .python-version
+        uses: ./.github/actions/pin-uv-python
       - name: Install tooling
         uses: astral-sh/setup-uv@v9.0.0
         with:
@@ -2999,14 +3348,15 @@ jobs:
     timeout-minutes: 25
     env:
       UPDATE_DRIVER_NATIVE_LINUX_GENESIS: "1"
-      UV_PYTHON: "3.12"
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
+      - name: Pin uv to .python-version
+        uses: ./.github/actions/pin-uv-python
       - name: Install tooling
         uses: astral-sh/setup-uv@v9.0.0
         with:
@@ -3029,14 +3379,15 @@ jobs:
     timeout-minutes: 25
     env:
       UPDATE_DRIVER_NATIVE_FOUNDATION_GENESIS: "1"
-      UV_PYTHON: "3.12"
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
+      - name: Pin uv to .python-version
+        uses: ./.github/actions/pin-uv-python
       - name: Install tooling
         uses: astral-sh/setup-uv@v9.0.0
         with:
@@ -3061,11 +3412,14 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
       - name: Install tooling
         uses: astral-sh/setup-uv@v9.0.0
         with:
-          version: "0.12.6"
+          version: "0.13.7"
+          enable-cache: true
+      - name: Prepare managed interpreter for installation-context tests
+        run: uv python install --no-bin --no-registry cpython@3.12.16
       - run: python tools/seasoned_uv.py --uv uv -- --system pytest pytest-xdist==3.8.0
       - name: Run exhaustive installation-context portfolio
         env:
@@ -3082,14 +3436,15 @@ jobs:
       UPDATE_DRIVER_FOUNDATION_BUILD: "1"
       UPDATE_DRIVER_NATIVE_LINUX_GENESIS: "1"
       COPILOT_EXTENSIONS_DAEMON_PYTHON: /usr/bin/python3
-      UV_PYTHON: "3.12"
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
+      - name: Pin uv to .python-version
+        uses: ./.github/actions/pin-uv-python
       - name: Install tooling
         uses: astral-sh/setup-uv@v9.0.0
         with:
@@ -3204,15 +3559,15 @@ jobs:
     name: Repository PR sweep contracts (Ubuntu)
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    env:
-      UV_PYTHON: "3.12"
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
+      - name: Pin uv to .python-version
+        uses: ./.github/actions/pin-uv-python
       - uses: astral-sh/setup-uv@v9.0.0
         with:
           version: "0.12.6"
@@ -3243,14 +3598,15 @@ jobs:
     env:
       UPDATE_DRIVER_FOUNDATION_BUILD: "1"
       UPDATE_DRIVER_NATIVE_FOUNDATION_GENESIS: "1"
-      UV_PYTHON: "3.12"
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
+      - name: Pin uv to .python-version
+        uses: ./.github/actions/pin-uv-python
       - name: Install tooling
         uses: astral-sh/setup-uv@v9.0.0
         with:
@@ -3337,14 +3693,15 @@ jobs:
       UPDATE_DRIVER_FOUNDATION_BUILD: "1"
       UPDATE_DRIVER_NATIVE_FOUNDATION_GENESIS: "1"
       UPDATE_DRIVER_NATIVE_STACKS: ${{ inputs.diagnostic_stacks && (matrix.module == 'vault_command' || matrix.module == 'vault_bootstrap') && '1' || '' }}
-      UV_PYTHON: "3.12"
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
+      - name: Pin uv to .python-version
+        uses: ./.github/actions/pin-uv-python
       - name: Install tooling
         uses: astral-sh/setup-uv@v9.0.0
         with:

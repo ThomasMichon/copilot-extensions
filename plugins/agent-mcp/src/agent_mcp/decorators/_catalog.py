@@ -10,12 +10,13 @@ from __future__ import annotations
 import keyword
 from typing import Any
 
+from ..auth.base import CredentialUnavailableError, is_credential_unavailable
 from .base import BridgeContext, Next
 
 _PAGE_LIMIT = 100  # safety bound on pagination loops
 
 
-def tool_call_name(request: dict) -> str | None:
+def tool_call_name(request: dict[str, Any]) -> str | None:
     """The tool name from a ``tools/call`` request, or ``None``."""
     if request.get("method") != "tools/call":
         return None
@@ -24,21 +25,25 @@ def tool_call_name(request: dict) -> str | None:
     return name if isinstance(name, str) else None
 
 
-def tool_call_args(request: dict) -> dict:
+def tool_call_args(request: dict[str, Any]) -> dict[str, Any]:
     """The ``arguments`` mapping from a ``tools/call`` request."""
     params = request.get("params") or {}
     args = params.get("arguments")
     return args if isinstance(args, dict) else {}
 
 
-def text_result(text: str, *, is_error: bool = False) -> dict:
+def text_result(text: str, *, is_error: bool = False) -> dict[str, Any]:
     """A ``tools/call`` result with a single text content block."""
     return {"content": [{"type": "text", "text": text}], "isError": is_error}
 
 
-async def fetch_all_tools(nxt: Next, ctx: BridgeContext) -> list[dict]:
-    """Issue ``tools/list`` (following pagination) and return every tool."""
-    tools: list[dict] = []
+async def fetch_all_tools(nxt: Next, ctx: BridgeContext) -> list[dict[str, Any]]:
+    """Issue ``tools/list`` (following pagination) and return every tool.
+
+    Raises :class:`CredentialUnavailableError` when the transport refused to
+    send without its configured credential, rather than ending the catalog.
+    """
+    tools: list[dict[str, Any]] = []
     cursor: str | None = None
     for _ in range(_PAGE_LIMIT):
         params: dict[str, Any] = {}
@@ -47,6 +52,13 @@ async def fetch_all_tools(nxt: Next, ctx: BridgeContext) -> list[dict]:
         req = {"jsonrpc": "2.0", "id": ctx.new_id(), "method": "tools/list",
                "params": params}
         resp = await nxt(req)
+        if isinstance(resp, dict) and is_credential_unavailable(resp.get("error")):
+            # The transport refused to send without its credential: that is a
+            # failure, not the end of the catalog, so never return it as an
+            # empty or truncated list.
+            error = resp["error"]
+            raise CredentialUnavailableError(
+                str(error.get("message") or "credential unavailable"), error=error)
         if not isinstance(resp, dict) or "result" not in resp:
             break
         result = resp.get("result") or {}
@@ -103,7 +115,7 @@ def _ts_literal(value: Any) -> str:
     return "any"
 
 
-def _ts_object(schema: dict) -> str:
+def _ts_object(schema: dict[str, Any]) -> str:
     props = schema.get("properties")
     if not isinstance(props, dict) or not props:
         return "Record<string, any>"
@@ -121,12 +133,12 @@ def _ts_key(key: str) -> str:
     return '"' + key.replace('"', '\\"') + '"'
 
 
-def _safe_method_name(name: str) -> str:
+def _safe_method_name(name: str) -> bool:
     """Whether ``name`` can be a dotted JS method (``tools.name``)."""
     return bool(name) and name.isidentifier() and not keyword.iskeyword(name)
 
 
-def render_tools_interface(tools: list[dict], *, interface: str = "Tools") -> str:
+def render_tools_interface(tools: list[dict[str, Any]], *, interface: str = "Tools") -> str:
     """Render a ``Tools`` TypeScript interface declaring every tool as a method."""
     lines = [f"interface {interface} {{"]
     for tool in tools:

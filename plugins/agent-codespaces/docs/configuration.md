@@ -50,6 +50,22 @@ Connection Owner, borrow a venue, authenticate or issue credentials.
 
 ## YAML fields
 
+### Connection Owner state directory
+
+On POSIX (including WSL), new runtime state directories are created with
+owner-only permissions, even under a group-writable umask. The Manager creates
+the same private application root before staging a version. Application setup
+checks the exact incoming runtime directory and any predecessor-exclusion
+record before switching the selected version or global launchers. It refuses a
+group- or other-writable directory, a foreign owner, a redirected path, or
+invalid exclusion evidence. A refusal leaves the prior selection in place.
+
+The installer does not change ownership, tighten an existing directory, or
+delete state. If an older directory was writable by other users, review its
+contents and verify the predecessor-exclusion record before removing group
+and other write access and retrying. An owned, direct directory that is not
+writable by others (such as mode `0755`) does not need a mode change.
+
 ### Windows scheduling
 
 The installation's own `<runtime>/config.yaml` has an installer-only
@@ -71,6 +87,12 @@ On normal install/update, `absent` does not disable the Owner: enabled capabilit
 still ensures the selected Owner generation through its existing direct launcher,
 never through Task Scheduler. Disabled capability starts nothing. Unknown
 capability status fails explicitly rather than reporting complete readiness.
+
+On Windows, the source installer gives an enabled Connection Owner up to
+60 seconds to publish readiness for the selected slot. Ordinary on-demand
+startup still defaults to 30 seconds. A timeout does not verify that startup
+failed: the installer retains the startup attempt and does not advance
+last-known-good.
 
 For registration-only retirement without selecting an incoming source runtime:
 

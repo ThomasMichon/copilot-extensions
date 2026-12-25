@@ -19,8 +19,17 @@ TRUSTED_JOB_CONDITION = (
     "vars.TRUSTED_SELF_HOSTED_CI == 'enabled'"
 )
 UNIT_CONDITION = "steps.impact.outputs.run == 'true'"
+METADATA_PR_EDIT = (
+    "github.event.action == 'edited' && "
+    "github.event.pull_request.head.repo.full_name == github.repository && "
+    "github.event.changes != null && github.event.changes.base == null && "
+    "(github.event.changes.title != null || github.event.changes.body != null)"
+)
+METADATA_ONLY_PR_EDIT = f"github.run_attempt == 1 && {METADATA_PR_EDIT}"
+NOT_METADATA_ONLY_PR_EDIT = f"!({METADATA_ONLY_PR_EDIT})"
 SOURCE_JOB_CONDITION = (
-    "github.event_name != 'pull_request' || github.event.pull_request.state != 'closed'"
+    "github.event_name != 'pull_request' || "
+    f"(github.event.pull_request.state != 'closed' && {NOT_METADATA_ONLY_PR_EDIT})"
 )
 UNIT_JOB_CONDITION = "github.event_name != 'push' && (" + SOURCE_JOB_CONDITION + ")"
 UNIT_GATE_CONDITION = (
@@ -31,9 +40,39 @@ UNIT_GATE_NAME = (
     "${{ github.event_name == 'pull_request' && "
     "'PR gate (required check)' || 'Non-PR CI summary' }}"
 )
+UNIT_RUN_NAME = (
+    "${{ github.event_name == 'pull_request' && "
+    f"({METADATA_ONLY_PR_EDIT} && "
+    "format('CI metadata-only edit #{0}', github.event.pull_request.number) || "
+    "format('CI PR #{0}', github.event.pull_request.number)) || '' }}"
+)
+UNIT_GATE_PERMISSIONS = {
+    "contents": "read",
+    "actions": "read",
+    "pull-requests": "read",
+}
+UNIT_GATE_ENV = {
+    "RESULTS": "${{ toJson(needs) }}",
+    "METADATA_EDIT": "${{ " + METADATA_PR_EDIT + " }}",
+    "GH_TOKEN": "${{ github.token }}",
+    "REPO": "${{ github.repository }}",
+    "PR_NUMBER": "${{ github.event.pull_request.number }}",
+    "HEAD_SHA": "${{ github.event.pull_request.head.sha }}",
+    "BASE_SHA": "${{ github.event.pull_request.base.sha }}",
+    "BASE_REF": "${{ github.event.pull_request.base.ref }}",
+}
 UNIT_COMMAND = (
     'python tools/ci_pr_unit_reuse.py --source-sha "$GITHUB_SHA" '
-    '--output-dir "$RUNNER_TEMP/promotion-unit-evidence"'
+    '--output-dir "$RUNNER_TEMP/promotion-unit-evidence" '
+    '--main-controller "$RUNNER_TEMP/main-release-controller.yml"'
+)
+MAIN_CONTROLLER_STEP = "Read Main's active release controller"
+MAIN_CONTROLLER_COMMAND = (
+    # A separate shallow repository keeps the checked-out history unchanged.
+    'git init -q "$RUNNER_TEMP/main-controller"\n'
+    'git -C "$RUNNER_TEMP/main-controller" fetch -q --no-tags --depth=1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" main\n'
+    'git -C "$RUNNER_TEMP/main-controller" show FETCH_HEAD:.github/workflows/validate-and-promote.yml'
+    ' > "$RUNNER_TEMP/main-release-controller.yml"\n'
 )
 UNIT_UPLOAD_CONDITION = "steps.units.outputs.mode == 'executed'"
 CODE_CONDITION = "steps.code-impact.outputs.run == 'true'"
@@ -70,6 +109,11 @@ CODE_IMPACT_ENV = {
     "BASE": "${{ github.event.pull_request.base.sha || github.event.before }}",
     "HEAD": "${{ github.event.pull_request.head.sha || github.sha }}",
 }
+RATCHET_SCRIPT = '''if [ "${{ github.event_name }}" = "pull_request" ]; then
+  BASE="$(git merge-base "$BASE" "$HEAD")"
+fi
+python tools/typecheck.py --new-code --base "$BASE" --head "$HEAD" --prepare
+python tools/typecheck.py --new-code --base "$BASE" --head "$HEAD"'''
 CODE_GUARD_COMMANDS = (
     "python tools/typecheck.py --prepare",
     "python tools/typecheck.py --enforced",
@@ -84,15 +128,155 @@ CODE_GUARD_COMMANDS = (
     "python tools/check-vendored-libs-sync.py",
     "python tools/check-picker-inbox-discipline.py",
     "python tools/check-hook-process-hygiene.py",
+    "python tools/check-hook-architecture.py",
     "python tools/check-feed-neutrality.py",
+    "python tools/check-gh-aw-action-pins.py",
+    "python tools/check-gh-aw-compiler-version.py",
     "ruff check --select F,E9 --output-format=github .",
 )
 UNIT_GATE_SCRIPT = """python - <<'PY'
 import json
 import os
 import re
+import subprocess
+import time
+
 rows = json.loads(os.environ["RESULTS"])
-if set(rows) != {"checks", "unit-tests"} or any(row["result"] != "success" for row in rows.values()):
+if set(rows) != {"checks", "unit-tests"}:
+    raise RuntimeError("source guard or unit-impact execution failed")
+metadata_edit = os.environ["METADATA_EDIT"]
+if metadata_edit not in ("true", "false"):
+    raise RuntimeError("metadata edit flag is invalid")
+jobs_skipped = all(row["result"] == "skipped" for row in rows.values())
+# A failed-job-only retry can retain both skips from the initial edit.
+if metadata_edit == "true" and (os.environ["GITHUB_RUN_ATTEMPT"] == "1" or jobs_skipped):
+    if not jobs_skipped:
+        raise RuntimeError("metadata-only PR edit did not skip executable jobs")
+    repo = os.environ["REPO"]
+    pr_number = int(os.environ["PR_NUMBER"])
+    head_sha = os.environ["HEAD_SHA"]
+    base_sha = os.environ["BASE_SHA"]
+    base_ref = os.environ["BASE_REF"]
+    current = int(os.environ["GITHUB_RUN_ID"])
+    if (
+        not re.fullmatch(r"[\\w.-]+/[\\w.-]+", repo)
+        or not re.fullmatch(r"[0-9a-f]{40}", head_sha)
+        or not re.fullmatch(r"[0-9a-f]{40}", base_sha)
+    ):
+        raise RuntimeError("invalid repository or commit identity")
+
+    def api(path):
+        return json.loads(subprocess.check_output(["gh", "api", path], text=True))
+
+    deadline = time.monotonic() + 780
+    metadata_title = f"CI metadata-only edit #{pr_number}"
+    metadata_runs = set()
+    while True:
+        pr = api(f"repos/{repo}/pulls/{pr_number}")
+        if (
+            pr.get("state") != "open"
+            or pr.get("head", {}).get("sha") != head_sha
+            or pr.get("head", {}).get("repo", {}).get("full_name") != repo
+            or pr.get("base", {}).get("ref") != base_ref
+            or pr.get("base", {}).get("sha") != base_sha
+        ):
+            raise RuntimeError("pull request state, head, or base no longer matches this metadata edit")
+        runs = []
+        total_runs = 0
+        for page in range(1, 11):
+            listing = api(
+                f"repos/{repo}/actions/workflows/ci.yml/runs"
+                f"?event=pull_request&head_sha={head_sha}&per_page=100&page={page}"
+            )
+            batch = listing.get("workflow_runs")
+            if not isinstance(batch, list):
+                raise RuntimeError("workflow run inventory unavailable")
+            total_runs = int(listing.get("total_count", len(batch)))
+            runs.extend(batch)
+            if len(runs) >= total_runs or not batch:
+                break
+        if len(runs) < total_runs:
+            raise RuntimeError("workflow run inventory truncated")
+        candidates = sorted(
+            (
+                run for run in runs
+                if isinstance(run, dict) and run.get("id") != current
+                and run.get("head_sha") == head_sha
+                and any(
+                    isinstance(item, dict)
+                    and item.get("number") == pr_number
+                    and item.get("base", {}).get("ref") == base_ref
+                    and item.get("base", {}).get("sha") == base_sha
+                    and item.get("head", {}).get("sha") == head_sha
+                    for item in (run.get("pull_requests") or [])
+                )
+            ),
+            key=lambda run: (str(run.get("created_at", "")), int(run.get("id", 0))),
+            reverse=True,
+        )
+        active = False
+        newest_real = None
+        for run in candidates:
+            if run.get("run_attempt") == 1 and run.get("display_title") == metadata_title:
+                continue
+            run_key = (run.get("id"), run.get("run_attempt"))
+            if run.get("status") == "completed" and run_key in metadata_runs:
+                continue
+            job_listing = api(f"repos/{repo}/actions/runs/{run['id']}/jobs?per_page=100")
+            jobs = job_listing.get("jobs")
+            if not isinstance(jobs, list) or job_listing.get("total_count", 0) > len(jobs):
+                raise RuntimeError("workflow job inventory unavailable or truncated")
+            by_name = {job.get("name"): job for job in jobs if isinstance(job, dict)}
+            checks_job = by_name.get("guards + lint")
+            units_job = by_name.get("Eligible units with coverage")
+            if (
+                checks_job is not None and units_job is not None
+                and checks_job.get("status") == "completed" and checks_job.get("conclusion") == "skipped"
+                and units_job.get("status") == "completed" and units_job.get("conclusion") == "skipped"
+            ):
+                if run.get("status") == "completed":
+                    metadata_runs.add(run_key)
+                continue
+            if run.get("status") != "completed":
+                active = True
+                break
+            if newest_real is None:
+                newest_real = (run, by_name)
+                gate_job = by_name.get("PR gate (required check)")
+                if (
+                    run.get("conclusion") == "success"
+                    and all(
+                        job is not None and job.get("status") == "completed"
+                        and job.get("conclusion") == "success"
+                        for job in (checks_job, units_job, gate_job)
+                    )
+                ):
+                    break
+        if active:
+            if time.monotonic() >= deadline:
+                raise RuntimeError("timed out waiting for in-flight PR CI run")
+            time.sleep(15)
+            continue
+        if newest_real is None:
+            raise RuntimeError(
+                "no completed executable PR CI run matches this head and base; "
+                "rerun all jobs in this workflow to execute full CI"
+            )
+        run, by_name = newest_real
+        gate_job = by_name.get("PR gate (required check)")
+        checks_job = by_name.get("guards + lint")
+        units_job = by_name.get("Eligible units with coverage")
+        if (
+            run.get("conclusion") != "success"
+            or any(
+                job is None or job.get("status") != "completed" or job.get("conclusion") != "success"
+                for job in (checks_job, units_job, gate_job)
+            )
+        ):
+            raise RuntimeError(f"latest executable PR CI run {run['id']} did not pass required jobs")
+        print(f"Metadata-only PR edit verified against executable CI run {run['id']} for {head_sha[:12]}.")
+        raise SystemExit(0)
+if any(row["result"] != "success" for row in rows.values()):
     raise RuntimeError("source guard or unit-impact execution failed")
 outputs = rows["unit-tests"]["outputs"]
 selected = outputs.get("run")
@@ -461,10 +645,10 @@ def _validate_ci(path: Path) -> list[str]:
         ):
             errors.append("ci.yml must exclude only main-base pull requests and include retarget edits")
         ci_jobs = _mapping(ci_workflow.get("jobs"))
-        unit_profile = _mapping(ci_workflow.get("env"))
+        ci_env = _mapping(ci_workflow.get("env"))
         unit_profile = (
-            unit_profile is not None
-            and unit_profile.get("PROMOTION_UNIT_PROFILE") == "copilot-extensions.promotion-units/v1"
+            ci_env is not None
+            and ci_env.get("PROMOTION_UNIT_PROFILE") == "copilot-extensions.promotion-units/v1"
         )
         expected_guard = "python tools/check-trusted-ci.py"
         if not unit_profile:
@@ -498,6 +682,8 @@ def _validate_ci(path: Path) -> list[str]:
                 + ("" if unit_profile else " and tests")
             )
         if unit_profile and ci_jobs is not None:
+            if ci_workflow.get("run-name") != UNIT_RUN_NAME:
+                errors.append("unit-only CI must distinguish metadata-only and executable PR run names")
             if set(ci_jobs) != {"checks", "unit-tests", "pr-gate"}:
                 errors.append("unit-only CI must contain only guards, combined units and aggregate")
             check_steps = (_mapping(ci_jobs.get("checks")) or {}).get("steps", [])
@@ -512,6 +698,20 @@ def _validate_ci(path: Path) -> list[str]:
                 or any(key in code_impact[0] for key in ("if", "continue-on-error"))
             ):
                 errors.append("code guards require conservative pinned-input coverage admission")
+            pre_uv_steps = [
+                step for step in check_steps if isinstance(step, dict)
+                and str(step.get("run", "")).strip() == "tools/check-pre-uv-tier"
+            ]
+            if len(pre_uv_steps) != 1 or (
+                len(pre_uv_steps) == 1 and (
+                    pre_uv_steps[0].get("if") != CODE_CONDITION
+                    or pre_uv_steps[0].get("timeout-minutes") != "3"
+                    or "continue-on-error" in pre_uv_steps[0]
+                    or len(code_impact) != 1
+                    or check_steps.index(pre_uv_steps[0]) <= check_steps.index(code_impact[0])
+                )
+            ):
+                errors.append("pre-uv compilation requires prior code admission and its bounded required step")
             typecheck_steps = [
                 [
                     step for step in check_steps if isinstance(step, dict)
@@ -609,7 +809,7 @@ def _validate_ci(path: Path) -> list[str]:
                 units is None or "needs" in units
                 or units.get("if") != UNIT_JOB_CONDITION
                 or units.get("runs-on") != "ubuntu-latest"
-                or units.get("timeout-minutes") != "5"
+                or units.get("timeout-minutes") != "10"
                 or units.get("permissions") != {"contents": "read", "actions": "read"}
                 or "continue-on-error" in units
                 or units.get("outputs") != {
@@ -621,7 +821,7 @@ def _validate_ci(path: Path) -> list[str]:
                     "packet_sha256": "${{ steps.units.outputs.packet_sha256 }}",
                 }
             ):
-                errors.append("unit packet must have the reviewed independent hosted five-minute job")
+                errors.append("unit packet must have the reviewed independent hosted ten-minute job")
             unit_steps = units.get("steps", []) if units else []
             impact = [
                 step for step in unit_steps if isinstance(step, dict)
@@ -646,6 +846,18 @@ def _validate_ci(path: Path) -> list[str]:
                 or unit_steps.index(impact[0]) >= unit_steps.index(runner[0])
             ):
                 errors.append("unit-only CI must execute the exact admitted packet once")
+            controller = [
+                step for step in unit_steps if isinstance(step, dict)
+                and step.get("name") == MAIN_CONTROLLER_STEP
+                and step.get("run") == MAIN_CONTROLLER_COMMAND
+                and step.get("if") == UNIT_CONDITION
+                and not any(key in step for key in ("continue-on-error", "env"))
+            ]
+            if (
+                len(controller) != 1 or len(runner) != 1
+                or unit_steps.index(controller[0]) >= unit_steps.index(runner[0])
+            ):
+                errors.append("units must read Main's active release controller before qualifying its helpers")
             uploads = [
                 step for step in unit_steps if isinstance(step, dict)
                 and step.get("name") == "Upload freshly executed PR unit evidence"
@@ -673,9 +885,11 @@ def _validate_ci(path: Path) -> list[str]:
             if (
                 set(gate.get("needs", [])) != {"checks", "unit-tests"}
                 or gate.get("if") != UNIT_GATE_CONDITION
+                or gate.get("permissions") != UNIT_GATE_PERMISSIONS
+                or gate.get("timeout-minutes") != "15"
                 or gate_step is None or set(gate_step) != {"name", "env", "run"}
                 or gate_step.get("name") != "Require actual admitted unit evidence when selected"
-                or gate_step.get("env") != {"RESULTS": "${{ toJson(needs) }}"}
+                or gate_step.get("env") != UNIT_GATE_ENV
                 or str(gate_step.get("run", "")).strip() != UNIT_GATE_SCRIPT
                 or "continue-on-error" in gate
             ):
@@ -690,8 +904,27 @@ def _validate_ci(path: Path) -> list[str]:
     return errors
 
 
+def validate_dev_ratchet(path: Path) -> list[str]:
+    """Check PR wiring in the development workflow, not the composed release workflow."""
+    workflow, errors = _load(path)
+    if workflow is None:
+        return errors
+    jobs = _mapping(workflow.get("jobs")) or {}
+    steps = (_mapping(jobs.get("checks")) or {}).get("steps")
+    ratchets = [
+        step for step in steps if isinstance(step, dict)
+        and step.get("name") == "Whole-file strict new-code ratchet"
+    ] if isinstance(steps, list) else []
+    if len(ratchets) != 1 or (
+        ratchets[0].get("env") != {key: CODE_IMPACT_ENV[key] for key in ("BASE", "HEAD")}
+        or str(ratchets[0].get("run", "")).strip() != RATCHET_SCRIPT
+    ):
+        errors.append("the whole-file ratchet must compare the feature head to its PR merge base")
+    return errors
+
+
 def main() -> int:
-    errors = validate_workflow()
+    errors = validate_workflow() + validate_dev_ratchet(WORKFLOW.with_name("ci.yml"))
     for error in errors:
         print(f"ERROR: {error}")
     if errors:

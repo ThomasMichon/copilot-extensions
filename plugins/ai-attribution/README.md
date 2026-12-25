@@ -20,9 +20,9 @@ resilient safety boundary through the exact-session dynamic-guidance pattern.
 | Entry point | When it applies | Result |
 |-------------|-----------------|--------|
 | `sessionStart` hook | Every session whose launch payload names a valid session and git repository | Writes the generic publication-safety kernel, operator tightening, host-qualified local remote hint, and additive target-repo contribution-guide paths to the exact session file; emits `{}`. The underlying policy computation is cached per repository (bounded TTL) so a session in an already-seen, unchanged repository skips re-spawning it. |
-| checked-in instruction projections | Every adopting repository | Preserve a static publication-safety fallback and a load-before-action pointer to the exact-session guidance file. |
+| plugin rules (`rules/*.mdc`) | Every session with the plugin enabled | Load a static publication-safety fallback and a load-before-action pointer to the exact-session guidance file with the plugin, without a hook or checked-in repository copy. |
 | `ai-attribution` skill | Preparing or auditing code, issues, pull requests, comments, releases, docs, or other published artifacts | Walks through audience and ownership classification, disclosure placement, public writing, sanitization, and live post-publication verification. |
-| `ai-attribution-setup` skill | Adopting or repairing the plugin in a repository | Idempotently reconciles the marked always-on fallback, configures host-qualified operator policy, and validates hook-less launch paths. |
+| `ai-attribution-setup` skill | Adopting or repairing the plugin in a repository | Confirms the plugin-rule fallback is loaded, configures host-qualified operator policy, and validates hook-less launch paths. |
 | optional signature profile / pure helper | Configuring header/footer wording for a surface, visibility and activity | Renders fresh layered JSON defaults/overrides in session guidance; optionally resolves/decorates a draft before approval, without publishing it. |
 | optional compact comment preparer | An admitted publisher supplies source data and retained comment/write GUIDs | Composes the current signature profile and one compact hidden marker before approval; no allocation, persistence or publication. See [comment preparation](docs/comment-preparation.md). |
 
@@ -61,12 +61,15 @@ inference is treated as proof, and uncertainty uses the third-party policy.
    copilot plugin install ai-attribution@copilot-extensions
    ```
 
-2. Invoke **`ai-attribution-setup`** in the adopting repository. It installs or
-   updates the stable marked fallback in the repository's always-on instructions
-   and configures host-qualified operator ownership policy.
+2. Invoke **`ai-attribution-setup`** in the adopting repository. It confirms
+   the plugin-rule fallback (`rules/publication-safety.mdc`) is loaded and
+   configures host-qualified operator ownership policy.
 3. Optionally add the target repo's additive
-   `.github/ai-attribution.conf`, following
+   `.copilot-extensions/ai-attribution/config.conf`, following
    [`examples/repository.ai-attribution.conf`](examples/repository.ai-attribution.conf).
+   The legacy `.github/ai-attribution.conf` location is still read when the new
+   file is absent. A deprecation notice then appears on stderr and in the
+   session guidance file.
 4. Launch Copilot in a git repository. The pointer loads the exact-session file
    written by the hook; invoke **`ai-attribution`** for the detailed workflow
    before publication.
@@ -89,7 +92,7 @@ optional pure decorator, see [docs/signature-profiles.md](docs/signature-profile
   remote identities can enter ambient context.
 - Host-qualified local git remote hints without network access.
 - A detailed publication and sanitization skill.
-- An explicit setup skill for the stable static fallback and operator policy.
+- An explicit setup skill for operator policy and validating the static plugin-rule fallback.
 - Equivalent dependency-free Bash and PowerShell writers and policy emitters.
 - A retained emitter seam for direct plugin-owned `additionalContext` after
   native host composition is proven at the supported version floor.
@@ -117,8 +120,14 @@ optional pure decorator, see [docs/signature-profiles.md](docs/signature-profile
   console output encoding when it finishes.
 - The plugin is independently installable and assumes no sibling plugin,
   jq, YAML module, network access, or authenticated account.
-- The exact-session writer and optional JSON profile helper use Python 3.9+
-  (standard library only); the native policy emitters remain dependency-free.
+- The exact-session writer and optional JSON profile helper are Python standard
+  library only; the native policy emitters remain dependency-free. The
+  `sessionStart` hook runs the writer through the vendored
+  `scripts/hook-uv-python.*` helper on uv-managed CPython 3.12 (the repository
+  pin). This plugin has no installer, so prepare that once per host: install
+  [uv](https://docs.astral.sh/uv/), then run `uv python install 3.12` (existing
+  3.11-only hosts must also run this command after upgrading). The hook never
+  downloads Python and never uses a system Python.
 - The optional comment preparer is also Python standard library only. Its
   source projection is supplied by the caller; importing or running it does
   not install or contact Worktrees.
@@ -136,16 +145,26 @@ optional pure decorator, see [docs/signature-profiles.md](docs/signature-profile
 | `scripts/write-session-guidance.*` | Cross-platform hook wrappers for the exact-session writer. |
 | `scripts/write_session_guidance.py` | Validates session identity and atomically writes the session guidance file. |
 | `skills/ai-attribution/SKILL.md` | Source of truth for the detailed on-demand publication workflow. |
-| `skills/ai-attribution-setup/SKILL.md` | Idempotent fallback adoption and operator-policy setup workflow. |
+| `skills/ai-attribution-setup/SKILL.md` | Fallback validation and operator-policy setup workflow. |
 | `docs/configuration.md` | Config grammar, keys, precedence, authority boundary, ownership inference, and failure behavior. |
 | `examples/*.conf` | Generic operator and target-repository config examples. |
 | `tests/test_emit_policy.py` | Hook behavior, safety, exact-output, size, and parity tests. |
+
+The standalone session writer disables Python bytecode writes before loading
+its profile helper. Cold and repeated reads preserve the installed payload;
+the existing policy cache, profile discovery and disclosure decisions are
+unchanged. Importing the writer does not change its caller's cache policy.
 
 ## Troubleshooting, contributing & issues
 
 - **The hook emits `{}`:** that is the required output-free contract. Inspect the
   exact session's `instructions/ai-attribution/session-guidance.instructions.md`
   file to diagnose unavailable policy.
+- **No session-guidance file is written:** the hook needs `uv` and a prepared
+  uv-managed Python 3.12. Read the hook's stderr. If it says that `uv` is not
+  found, install uv. If uv reports no interpreter for 3.12 (including on hosts
+  that previously prepared only 3.11), run `uv python install 3.12`. Then start
+  a new session.
 - **A setting is ignored:** read stderr. Malformed, unknown, invalid, and
   unauthorized keys are diagnosed and ignored without weakening safe defaults.
 - **Ownership is unresolved or unexpectedly treated as addressing another
@@ -178,7 +197,8 @@ with strict MyPy on the declared Linux and Windows targets:
 `--prepare` when needed. Validated profile/signature data has structured types;
 the resolver's heterogeneous intermediate slot data remains an explicit dynamic
 boundary. This check does not qualify embedded shell Python or change disclosure
-policy, native hook behavior or the helpers' Python 3.9+ runtime support.
+policy or native hook behavior. The hook launches the helpers on uv-managed
+Python 3.11.
 
 Contributions follow this repository's PR-required flow in
 [`CONTRIBUTING.md`](../../CONTRIBUTING.md), including synchronized plugin and

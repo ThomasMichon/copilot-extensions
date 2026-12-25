@@ -32,7 +32,7 @@ def validate_retirement_options(
 def adopt_relay(
     self: CutoverOrchestrator, new_port: int, result: CutoverResult, *,
     make_client: Callable[[str], _Client] | None = None,
-    adopt_relay: Callable[[], dict] | None = None,
+    adopt_relay: Callable[[], dict[str, Any]] | None = None,
 ) -> None:
     from .cutover import CutoverError
 
@@ -63,7 +63,7 @@ def _drain_old(
             conditional=conditional, on_drain=on_drain,
         )
     except Exception as exc:
-        if conditional is not None or self.retire_failed_predecessor is None:
+        if conditional is not None or getattr(self, "retire_failed_predecessor", None) is None:
             raise
         result.predecessor_cleanup = {
             "exit_confirmed": False, "attempted": False, "reason": type(exc).__name__,
@@ -133,28 +133,42 @@ def _drain(
     )
 
 
-def _retire_failed_predecessor(self: CutoverOrchestrator, old: Endpoint, result: CutoverResult) -> None:
-    """Cleanup failure cannot reverse a healthy incoming generation."""
+def _retire_failed_predecessor(
+    self: CutoverOrchestrator, old: Endpoint, result: CutoverResult, *, designed: bool = False,
+) -> None:
+    """Cleanup failure cannot reverse a healthy incoming generation.
+
+    ``designed`` marks the configured native-owner retirement path (no drain
+    was requested and no earlier recovery failed), so its step is not reported
+    as a recovery failure.
+    """
     result.retirement_requested = True
     try:
-        cleanup = self.retire_failed_predecessor(old)
+        retire = self.retire_failed_predecessor
+        if retire is None:
+            raise ValueError("predecessor retirement owner is unavailable")
+        cleanup = retire(old)
         if not isinstance(cleanup, dict):
             raise ValueError("predecessor cleanup returned no outcome")
     except Exception as exc:
         cleanup = {"exit_confirmed": False, "reason": type(exc).__name__}
     result.predecessor_cleanup = cleanup
     result.retirement_confirmed = cleanup.get("exit_confirmed") is True
-    result.steps.append(
-        "predecessor recovery failed; best-effort retirement "
-        + ("confirmed" if result.retirement_confirmed else "unconfirmed")
-    )
+    outcome = "confirmed" if result.retirement_confirmed else "unconfirmed"
+    if designed:
+        result.steps.append(f"predecessor retired by bounded native owner; retirement {outcome}")
+    else:
+        result.steps.append(f"predecessor recovery failed; best-effort retirement {outcome}")
 
 
-def shutdown_predecessor(self: CutoverOrchestrator, old: Endpoint, client, result: CutoverResult) -> None:
+def shutdown_predecessor(
+    self: CutoverOrchestrator, old: Endpoint, client: _Client, result: CutoverResult,
+) -> None:
     from .cutover import CutoverError
 
     if not self.drain_predecessor or result.predecessor_cleanup is not None:
-        _retire_failed_predecessor(self, old, result)
+        designed = not self.drain_predecessor and result.predecessor_cleanup is None
+        _retire_failed_predecessor(self, old, result, designed=designed)
         return
     try:
         retirement = client.shutdown()

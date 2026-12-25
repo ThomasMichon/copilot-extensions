@@ -143,12 +143,26 @@ the audit owner's private scratch.
 When the selected Bridge client/service has a documented no-wake read path:
 
 ```text
-<bridge-argv> --json live-sessions list
-<bridge-argv> --json live-sessions resolve --handle <worktree-or-session>
+<bridge-argv> list --fleet --json
+<bridge-argv> list --active --all-projects --json
+<bridge-argv> list --active --fleet --json
+<bridge-argv> show <worktree-or-session> --all-projects --json
 <bridge-argv> session-usage <session>
 <bridge-argv> read <session> --range <first>:<last>
 <bridge-argv> read <session> --tail <count>
 ```
+
+**Central fleet status caches (sync into the ledger every tick):** both
+`agent-worktrees` (`worktree-status-cache.sqlite3`, queried passively via
+`<worktrees-argv> --project <project> fleet --json` or `list --json --passive`)
+and `agent-bridge` (`app_worktree_cache` / `GET /api/v1/fleet-snapshot`,
+queried via `<bridge-argv> list --fleet --json`) maintain central cached fleet
+projections covering running **and** dormant worktrees, activity strings, and
+open PRs. Never filter a tick probe down to `status == "running"` IDs alone:
+pipe both central cache snapshots into
+`fleet_steward_ledger.py sync --bridge-fleet <file|-> --worktrees-fleet <file|->`
+so newly created, dormant, transitioned, and finalized worktrees are reconciled
+programmatically before running `tick digest`.
 
 Do not assume a status-like command is passive: some clients ensure or repair a
 service before querying it. When the client offers a documented no-ensure
@@ -158,6 +172,43 @@ otherwise ensure the service then only probes for a running one, so a down
 service fails the read instead of being started. A reader run without the
 switch is not read-only. If no no-wake path is available, use already
 available source snapshots or report that reader unavailable.
+
+## Dynamic PR policy discovery
+
+Do not hardcode per-repository pull-request contribution rules (merge strategy,
+self-merge vs reviewer-merge vs human-merge profile, required review bot, or
+consent labels) in supervisor adapters when the owning workspace tooling already
+declares them. Discover each repository's active PR policy dynamically from:
+
+1. **Repo configuration:** `.agent-worktrees/config.yaml` in the target repo
+   (`pr.strategy`, `pr.provider`, `pr.base`, consent labels, and maintainer
+   self-merge guidance).
+2. **Live PR tool reminders:** `<worktrees-argv> pr-status <pr> --json` and
+   `<worktrees-argv> pr-watch` output (`merge.operation`, `merge.consent_label`,
+   `merge.ready_for_direct_merge`, and `reminder.profile` / `reminder.cautions`).
+3. **Cross-repo narratives:** `<worktrees-argv> related resolve <repo>` and
+   `related doc <repo>` when a worker operates across repositories.
+
+**Never treat an empty GitHub `reviewDecision` or advisory overview prose alone
+as a missing human review.**
+When a target branch's protection requires status checks (such as a PR gate or
+`maintainer-approval` check) without requiring GitHub pull-request reviews,
+GitHub's `reviewDecision` field remains permanently `""`, and non-required
+cancelled or failing checks can leave `mergeStateStatus == "UNSTABLE"` even
+while the PR is immediately mergeable. Likewise, on agent-reviewed repos, an
+automated reviewer's advisory `Needs a closer look` / *"human review is
+needed"* overview banner with zero open Medium/High findings is **not** a
+human-review gate. Inspect `statusCheckRollup`, branch protection, or
+`pr-status --json` (`merge.ready_for_direct_merge`) before classifying a PR as
+waiting on review, track unsettled PR obligations via **unsettled PR claims**
+(`claims` / `open_prs`) rather than parsing a display `STATUS` label, and
+actively check open PRs for `REQUEST_CHANGES` / `changes_requested` verdicts
+whose author is sitting idle at prompt.
+
+Optionally cache a concise, dated summary of a repo's discovered policy in a
+ledger thread/note for quick reference, and re-verify against the live config or
+`pr-status` whenever a reminder or review gate changes. Never override or bypass
+a repository's declared merge/review policy from stale prose notes.
 
 A live-session registry can be per host: one host's roster may omit sessions
 on another host or in a guest environment on the same machine. Read each host

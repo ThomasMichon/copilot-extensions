@@ -19,6 +19,7 @@ from typing import Any, Protocol
 import yaml
 
 from .bridge_event_worker import BridgeEventWorker
+from .install_paths import sibling_install_dir
 
 log = logging.getLogger("agent-dispatch.supervisor.events")
 
@@ -118,10 +119,12 @@ class LocalBridgeEventClient:
         self._config_dir = config_dir
 
     def _connection(self) -> tuple[str, str]:
-        _default_dir = "~/.agent-bridge"  # marketplace-isolation: allow registry
-        config_dir = self._config_dir or Path(
-            os.environ.get("AGENT_BRIDGE_CONFIG_DIR", _default_dir)
-        ).expanduser()
+        override = os.environ.get("AGENT_BRIDGE_CONFIG_DIR") or os.environ.get(
+            "AGENT_BRIDGE_INSTALL_DIR"
+        )
+        config_dir = self._config_dir or (
+            Path(override).expanduser() if override else sibling_install_dir("agent-bridge")
+        )
         explicit = os.environ.get("AGENT_BRIDGE_BASE_URL")
         if explicit:
             base_url = explicit.rstrip("/")

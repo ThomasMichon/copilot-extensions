@@ -12,9 +12,13 @@ from __future__ import annotations
 import argparse
 import json
 import sqlite3
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from agent_bridge import __main__ as m
@@ -28,14 +32,13 @@ from agent_bridge.caller_session import (
 )
 from agent_bridge.client import BridgeClient
 from agent_bridge.db import SCHEMA_VERSION, Database
-from agent_bridge.models import (
-    ServiceConfig,
-    SessionStatus,
-    StartSessionRequest,
-    StartSessionResponse,
-)
+from agent_bridge.models import ServiceConfig, StartSessionResponse
+from agent_bridge.persisted_session_views import persisted_session_info
 from agent_bridge.protocol import CALLER_SESSION_ID_PROTOCOL_VERSION
 from agent_bridge.session_manager import Session, SessionManager
+from agent_bridge.session_start_cli import _start_agent_session
+from agent_bridge.session_start_models import StartSessionRequest
+from agent_bridge.session_status import SessionStatus
 from agent_bridge.transport import SpawnTarget
 
 SID = "3f2a9c1e-7b4d-4e8a-9c0f-1a2b3c4d5e6f"
@@ -61,7 +64,7 @@ SID = "3f2a9c1e-7b4d-4e8a-9c0f-1a2b3c4d5e6f"
         (12345, None),
     ],
 )
-def test_normalize_caller_session_id(value, expected) -> None:
+def test_normalize_caller_session_id(value: object, expected: str | None) -> None:
     assert normalize_caller_session_id(value) == expected
 
 
@@ -72,7 +75,7 @@ def test_env_capture_present_absent_invalid() -> None:
     assert caller_session_id_from_env({CALLER_SESSION_ENV: "bad id!"}) is None
 
 
-def test_env_capture_reads_process_env(monkeypatch) -> None:
+def test_env_capture_reads_process_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv(CALLER_SESSION_ENV, SID)
     assert m._get_caller_session_id() == SID
     monkeypatch.delenv(CALLER_SESSION_ENV)
@@ -84,21 +87,21 @@ def test_env_capture_reads_process_env(monkeypatch) -> None:
 
 class _RecordingClient:
     def __init__(self) -> None:
-        self.started: list[dict] = []
+        self.started: list[dict[str, Any]] = []
 
-    def list_agents(self):
+    def list_agents(self) -> list[dict[str, Any]]:
         return []
 
-    def list_sessions(self, *, status=None):
+    def list_sessions(self, *, status: str | None = None) -> list[dict[str, Any]]:
         return []
 
-    def start_session(self, **kwargs):
+    def start_session(self, **kwargs: Any) -> dict[str, str]:
         self.started.append(kwargs)
         return {"session_id": "fresh-sid", "name": "neat-forge"}
 
 
 @pytest.fixture
-def _cli(monkeypatch):
+def _cli(monkeypatch: pytest.MonkeyPatch) -> _RecordingClient:
     monkeypatch.setattr(m, "_get_caller_id", lambda: "host-A")
     monkeypatch.setattr(m, "_wait_for_idle", lambda *a, **k: None)
     return _RecordingClient()
@@ -108,12 +111,15 @@ def _cli(monkeypatch):
     ("env_value", "expected"),
     [(SID, SID), (None, None), ("", None), ("not valid!", None)],
 )
-def test_cli_create_captures_env(monkeypatch, _cli, env_value, expected) -> None:
+def test_cli_create_captures_env(
+    monkeypatch: pytest.MonkeyPatch, _cli: _RecordingClient, env_value: str | None,
+    expected: str | None,
+) -> None:
     if env_value is None:
         monkeypatch.delenv(CALLER_SESSION_ENV, raising=False)
     else:
         monkeypatch.setenv(CALLER_SESSION_ENV, env_value)
-    sid = m._start_agent_session(_cli, "codespace:cs", force_new=True)
+    sid = _start_agent_session(_cli, "codespace:cs", force_new=True)
     assert sid == "fresh-sid"  # never fails the command
     assert _cli.started[0]["caller_session_id"] == expected
     assert _cli.started[0]["caller_id"] == "host-A"
@@ -133,7 +139,8 @@ def test_client_start_session_body_carries_field() -> None:
     "daemon_proto", [(CALLER_SESSION_ID_PROTOCOL_VERSION - 1, 1), (0, 0)],
 )
 def test_client_omits_field_for_older_daemon_and_warns_once(
-    monkeypatch, capsys, daemon_proto,
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    daemon_proto: tuple[int, int],
 ) -> None:
     """An older (or unversioned) daemon would silently ignore the field, so the
     client omits it, still creates the session, and says so exactly once."""
@@ -162,7 +169,7 @@ def test_client_skips_protocol_probe_without_field() -> None:
 
 
 def test_response_model_defaults_field_to_none() -> None:
-    resp = StartSessionResponse(session_id="s", name="n", status="idle")
+    resp = StartSessionResponse(session_id="s", name="n", status=SessionStatus.IDLE)
     assert resp.caller_session_id is None
 
 
@@ -174,7 +181,7 @@ def test_request_model_tolerates_absent_field() -> None:
 # -- DB: migration + round trip ----------------------------------------------
 
 
-def _session_columns(path) -> set[str]:
+def _session_columns(path: Path) -> set[str]:
     conn = sqlite3.connect(str(path))
     try:
         return {r[1] for r in conn.execute("PRAGMA table_info(sessions)")}
@@ -182,7 +189,7 @@ def _session_columns(path) -> set[str]:
         conn.close()
 
 
-def test_migrates_existing_v24_database(tmp_path) -> None:
+def test_migrates_existing_v24_database(tmp_path: Path) -> None:
     path = tmp_path / "v24.db"
     Database(str(path)).close()
     conn = sqlite3.connect(str(path))
@@ -208,13 +215,14 @@ def test_migrates_existing_v24_database(tmp_path) -> None:
             probe.close()
         assert version == SCHEMA_VERSION
         old = db.get_session("old")
+        assert old is not None
         assert old["caller_id"] == "/wt"
         assert old["caller_session_id"] is None
     finally:
         db.close()
 
 
-def test_db_round_trip(tmp_path) -> None:
+def test_db_round_trip(tmp_path: Path) -> None:
     db = Database(str(tmp_path / "rt.db"))
     try:
         db.create_session(
@@ -223,6 +231,7 @@ def test_db_round_trip(tmp_path) -> None:
             caller_id="/wt", caller_session_id=SID,
         )
         row = db.get_session("s1")
+        assert row is not None
         assert row["caller_id"] == "/wt"
         assert row["caller_session_id"] == SID
     finally:
@@ -233,7 +242,7 @@ def test_db_round_trip(tmp_path) -> None:
 
 
 @pytest.fixture
-def http(tmp_path, monkeypatch):
+def http(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[FastAPI, TestClient]]:
     monkeypatch.setenv(
         "AGENT_WORKTREES_PROJECTS_YAML", str(tmp_path / "none-projects.yaml"),
     )
@@ -245,7 +254,7 @@ def http(tmp_path, monkeypatch):
         yield app, c
 
 
-def test_live_session_rows_expose_field(http) -> None:
+def test_live_session_rows_expose_field(http: tuple[FastAPI, TestClient]) -> None:
     app, c = http
     session = Session(
         "live-1", "reviewer", SpawnTarget(type="local", cwd="/repo"),
@@ -264,7 +273,7 @@ def test_live_session_rows_expose_field(http) -> None:
     assert status["caller_session_id"] == SID
 
 
-def test_create_route_round_trip(http) -> None:
+def test_create_route_round_trip(http: tuple[FastAPI, TestClient]) -> None:
     """POST with the field -> persisted -> listed; an invalid value is dropped."""
     app, c = http
     app.state.resolver = MagicMock()
@@ -272,9 +281,9 @@ def test_create_route_round_trip(http) -> None:
         return_value=SpawnTarget(type="local", cwd="/repo", project="p")
     )
     mgr = app.state.session_manager
-    started: list[dict] = []
+    started: list[dict[str, Any]] = []
 
-    async def _fake_start(target, **kwargs):
+    async def _fake_start(target: SpawnTarget, **kwargs: Any) -> Session:
         started.append(kwargs)
         n = len(started)
         session = Session(
@@ -324,13 +333,13 @@ def test_create_route_round_trip(http) -> None:
     by_id = {s["session_id"]: s for s in c.get("/api/v1/sessions").json()["sessions"]}
     assert by_id["new-1"]["caller_session_id"] == SID
     assert by_id["new-2"]["caller_session_id"] is None
-    assert mgr.db.get_session("new-1")["caller_session_id"] == SID
+    persisted = mgr.db.get_session("new-1")
+    assert persisted is not None
+    assert persisted["caller_session_id"] == SID
 
 
-def test_persisted_rows_expose_field(http) -> None:
+def test_persisted_rows_expose_field(http: tuple[FastAPI, TestClient]) -> None:
     """A session known only from the DB (e.g. after a restart) still shows it."""
-    from agent_bridge.routes.sessions import _persisted_session_info
-
     app, _ = http
     db = app.state.session_manager.db
     db.create_session(
@@ -338,7 +347,9 @@ def test_persisted_rows_expose_field(http) -> None:
         target_type="local", status="stopped", now=1.0,
         caller_id="/wt", caller_session_id=SID,
     )
-    info = _persisted_session_info(db.get_session("cold-1"), daemon_running=False)
+    row = db.get_session("cold-1")
+    assert row is not None
+    info = persisted_session_info(row, daemon_running=False)
     assert info.caller_id == "/wt"
     assert info.caller_session_id == SID
 
@@ -349,11 +360,21 @@ def test_persisted_rows_expose_field(http) -> None:
 class _InProcessClient(BridgeClient):
     """A real BridgeClient whose HTTP goes to the in-process daemon app."""
 
-    def __init__(self, http_client) -> None:
+    def __init__(self, http_client: TestClient) -> None:
         super().__init__("http://127.0.0.1:0", "test-token")
         self._http = http_client
 
-    def _request(self, method, path, body=None, *, params=None, request_timeout=None):
+    def _request(
+        self,
+        method: str,
+        path: str,
+        body: dict[str, Any] | None = None,
+        *,
+        params: dict[str, Any] | list[tuple[str, Any]] | None = None,
+        request_timeout: float | None = None,
+        allow_retry: bool = True,
+        _endpoint: str | None = None,
+    ) -> dict[str, Any] | None:
         from agent_bridge.client import BridgeClientError
 
         resp = self._http.request(method, path, json=body, params=params)
@@ -371,7 +392,8 @@ class _InProcessClient(BridgeClient):
 )
 @pytest.mark.parametrize("verb", ["create", "send"])
 def test_remote_venue_cli_records_caller_session(
-    http, monkeypatch, capsys, agent, target, verb,
+    http: tuple[FastAPI, TestClient], monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str], agent: str, target: SpawnTarget, verb: str,
 ) -> None:
     """A local CLI create/send against a remote venue is served by the LOCAL
     daemon, so the caller session lands on the local row and is listed by
@@ -383,7 +405,7 @@ def test_remote_venue_cli_records_caller_session(
     app.state.resolver.resolve_async = AsyncMock(return_value=target)
     mgr = app.state.session_manager
 
-    async def _fake_spawn(spawn_target, **kwargs):
+    async def _fake_spawn(spawn_target: SpawnTarget, **kwargs: Any) -> Session:
         session = Session(
             "remote-1", "remote-name", spawn_target,
             agent_name=kwargs.get("agent_name"),
@@ -434,14 +456,16 @@ def test_remote_venue_cli_records_caller_session(
 
 
 @pytest.fixture
-def _real_spawn(mock_acp_client):
+def _real_spawn(mock_acp_client: MagicMock) -> Iterator[None]:
     """Stub only the process spawn + ACP transport; the real
     ``SessionManager.start_session`` / ``handoff_session`` run unchanged."""
     proc = MagicMock()
     proc.proc = MagicMock(pid=12345, returncode=None)
     proc.proc.stderr.readline = AsyncMock(return_value=b"")
 
-    async def _fake_host_connect(self, target, **kwargs):
+    async def _fake_host_connect(
+        self: SessionManager, target: SpawnTarget, **kwargs: Any,
+    ) -> tuple[MagicMock, str]:
         return mock_acp_client, mock_acp_client.acp_session_id
 
     with patch("agent_bridge.session_manager.spawn", return_value=proc), \
@@ -456,16 +480,19 @@ def _real_spawn(mock_acp_client):
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("raw", "expected"), [(SID, SID), ("bad id!", None)])
 async def test_real_start_session_normalizes_and_persists(
-    session_manager, tmp_db, spawn_target, _real_spawn, raw, expected,
+    session_manager: SessionManager, tmp_db: Database, spawn_target: SpawnTarget,
+    _real_spawn: None, raw: str, expected: str | None,
 ) -> None:
     session = await session_manager.start_session(
         spawn_target, caller_id="/wt", caller_session_id=raw,
     )
     assert session.caller_session_id == expected
-    assert tmp_db.get_session(session.session_id)["caller_session_id"] == expected
+    row = tmp_db.get_session(session.session_id)
+    assert row is not None
+    assert row["caller_session_id"] == expected
 
 
-def test_rehydrate_restores_caller_session_id(tmp_db) -> None:
+def test_rehydrate_restores_caller_session_id(tmp_db: Database) -> None:
     tmp_db.create_session(
         session_id="cold-1", name="n", agent_name=None, target_dir="/r",
         target_type="local", status="idle", now=1.0,
@@ -479,7 +506,8 @@ def test_rehydrate_restores_caller_session_id(tmp_db) -> None:
 
 @pytest.mark.asyncio
 async def test_handoff_successor_inherits_caller_session_id(
-    session_manager, tmp_db, spawn_target, _real_spawn,
+    session_manager: SessionManager, tmp_db: Database, spawn_target: SpawnTarget,
+    _real_spawn: None,
 ) -> None:
     pred = await session_manager.start_session(
         spawn_target, caller_id="/wt", caller_session_id=SID,
@@ -491,4 +519,6 @@ async def test_handoff_successor_inherits_caller_session_id(
         await succ._prompt_task
     assert succ.session_id != pred.session_id
     assert succ.caller_session_id == SID
-    assert tmp_db.get_session(succ.session_id)["caller_session_id"] == SID
+    row = tmp_db.get_session(succ.session_id)
+    assert row is not None
+    assert row["caller_session_id"] == SID

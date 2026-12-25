@@ -5,16 +5,14 @@ Vendored independently; do not import a sibling plugin's runtime.
 """
 from __future__ import annotations
 
-import argparse
-import getpass
 import json
 import os
-import socket
 import sys
-import tempfile
-from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable, cast
+from typing import TYPE_CHECKING, Callable, cast
+
+if TYPE_CHECKING:
+    import argparse
 
 MAX_STATE_BYTES = 16 * 1024
 CONTRACT = {"id": "copilot-extensions.pretool-killswitch", "version": 1,
@@ -30,6 +28,12 @@ def state_file() -> Path:
         if not path.is_absolute():
             raise ValueError("PRETOOL_KILLSWITCH_STATE_FILE must be an absolute path")
         return path
+    durable_override = os.environ.get("COPILOT_EXTENSIONS_DURABLE_HOME", "").strip()
+    if durable_override:
+        durable_path = Path(durable_override).expanduser()
+        if not durable_path.is_absolute():
+            raise ValueError("COPILOT_EXTENSIONS_DURABLE_HOME must be an absolute path")
+        return durable_path / "killSwitches" / "pretool-killswitch.json"
     return Path.home() / ".copilot-extensions" / "killSwitches" / "pretool-killswitch.json"
 
 
@@ -79,6 +83,12 @@ def command(args: argparse.Namespace) -> int:
         path = state_file()
         verb = args.pretool_killswitch_command or "status"
         if verb == "on":
+            # Hook evaluation only reads state; mutation imports stay off that path.
+            import getpass
+            import socket
+            import tempfile
+            from datetime import datetime, timezone
+
             state = {"contract": CONTRACT, "active": True, "reason": args.reason,
                      "set_by": f"{getpass.getuser()}@{socket.gethostname()}",
                      "set_at": datetime.now(timezone.utc).isoformat()}
@@ -137,6 +147,8 @@ def register_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) ->
 
 
 def main(argv: list[str] | None = None) -> int:
+    import argparse
+
     parser = argparse.ArgumentParser(description=__doc__)
     verbs = parser.add_subparsers(dest="command", required=True)
     register_parser(verbs)

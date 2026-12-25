@@ -27,6 +27,11 @@ declaration and parser, then explicitly requests the new empty placement.
 Missing or old providers refuse without installation, host startup, filesystem
 search or a checkout-local fallback. No independently installed package is
 imported into the efforts process.
+Capability reads have a 30-second process budget, including cold interpreter
+startup. Durable allocation has a
+120-second budget because it flushes the descriptor and directory ancestry.
+A timeout is an unknown mutation result, not proof that no placement exists;
+retain the same identities for recovery.
 
 The allocator returns a home beneath its canonical admitted project root.
 Supported root aliases therefore work without relaxing efforts' rejection of
@@ -64,3 +69,5 @@ This source path qualifies only new managed stores. It does not import an
 active legacy lane, move data, archive it, change checkout cleanup or authorize
 deletion. Filesystem durability remains conditional on the actual owner/store
 barriers; source API doubles do not establish native Windows acceptance.
+The separate [format-2 rescue helper](agenda-rescue.md) reuses the same
+allocator for explicit history-preserving relocation; `init` remains fresh-only.

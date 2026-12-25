@@ -767,6 +767,21 @@ read_custom_instruction_configs() {
     done
 }
 
+# The repository config lives under .copilot-extensions/; the retired
+# .github/ location is still read, with a deprecation diagnostic, only when the
+# canonical file is absent. A present but unsafe canonical file never falls
+# back to the legacy one.
+read_repo_config() {
+    local canonical="$repo_root/.copilot-extensions/ai-attribution/config.conf"
+    local legacy="$repo_root/.github/ai-attribution.conf"
+    if [[ -e "$canonical" || -L "$canonical" ]]; then
+        read_config "$canonical" "repo"
+    elif [[ -e "$legacy" || -L "$legacy" ]]; then
+        diag "deprecated .github/ai-attribution.conf; move it to .copilot-extensions/ai-attribution/config.conf"
+        read_config "$legacy" "repo"
+    fi
+}
+
 main() {
     local config_home account guide kernel payload_cwd payload_nul=0
     local script_dir plugin_root manifest_version
@@ -814,7 +829,7 @@ main() {
         read_custom_instruction_configs
     fi
 
-    read_config "$repo_root/.github/ai-attribution.conf" "repo"
+    read_repo_config
 
     kernel="[owner: ai-attribution@$plugin_version] Before publishing, determine the audience of this specific contribution and the repository's host. "
 
@@ -826,7 +841,7 @@ main() {
     else
         kernel+="Disclosure turns on who this specific contribution addresses, not on who owns the repository: a self-authored PR/issue with no other party's content or participation yet, or an inline reply to an automated review bot's own comment thread (not a PR-level review/verdict), may omit disclosure; everything else -- a comment, reply, review, or verdict on a PR, issue, or thread another party authored or participates in, including one that also engages with bot findings -- requires a prominent one-line italicized AI-assistance disclosure at the top, in every repository, public or private, including one the operator owns. "
     fi
-    kernel+="Every public artifact must remain persona-neutral, use first-person singular and target-repo conventions, and be scrubbed of private/internal identifiers, credentials, paths, hosts, accounts, record IDs, and private rationale; use generic placeholders. Audit the live published surface after publication. "
+    kernel+="Every public artifact must remain persona-neutral, use first-person singular and target-repo conventions, and be scrubbed of private/internal identifiers, credentials, paths, hosts, accounts, private record IDs, and private rationale. Legacy worktree IDs with machine names stay private; an approved public codename with its allocation suffix may equal the stored worktree ID. Audit the live published surface after publication. "
 
     if [[ -z "$account" ]]; then
         kernel+="Ownership for the session-start repository is unresolved; treat any contribution there as addressing another party until verified otherwise. "

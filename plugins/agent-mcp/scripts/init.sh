@@ -19,9 +19,14 @@ _step() { printf '  ...    %s\n' "$1"; }
 
 FORCE=0
 INSTALL_DIR=""
-# Honor an inherited action: the install-contract:v4 self-stage below re-execs
-# this script with an already-shifted (empty) "$@", so a positional action would
-# be lost across the staging boundary. Carry it through the exec via the env.
+INSTALL_ARGUMENTS=("$@")
+WHEEL_PROFILE=""
+WHEEL_DIRECTORY=""
+WHEEL_PYTHON=""
+WHEEL_UV=""
+WHEEL_OPTIONS=""
+# Honor an inherited action when the caller supplies no positional action.
+# Original arguments are retained across self-staging.
 ACTION="${AGENT_MCP_ACTION:-init}"
 UNINSTALL_REQUESTED=0
 EXPLICIT_ACTION=""
@@ -29,6 +34,22 @@ INSTALL_DIR_SET=0
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --force) FORCE=1; shift ;;
+        --wheel-profile|--wheel-directory|--wheel-python|--wheel-uv)
+            if [[ $# -lt 2 || -z "${2:-}" || "${2:-}" == --* ]]; then
+                _fail "$1 requires a nonempty value"
+                exit 2
+            fi
+            case " $WHEEL_OPTIONS " in
+                *" $1 "*) _fail "Duplicate installer argument: $1"; exit 2;;
+            esac
+            WHEEL_OPTIONS="$WHEEL_OPTIONS $1"
+            case "$1" in
+                --wheel-profile) WHEEL_PROFILE="$2";;
+                --wheel-directory) WHEEL_DIRECTORY="$2";;
+                --wheel-python) WHEEL_PYTHON="$2";;
+                --wheel-uv) WHEEL_UV="$2";;
+            esac
+            shift 2 ;;
         --install-dir)
             if [[ $# -lt 2 || -z "${2:-}" || "${2:-}" == -* ]]; then
                 _fail '--install-dir requires a nonempty path value'
@@ -52,6 +73,18 @@ while [[ $# -gt 0 ]]; do
             exit 2 ;;
     esac
 done
+if [[ -n "$WHEEL_OPTIONS" ]]; then
+    if [[ -z "$WHEEL_PROFILE" || -z "$WHEEL_DIRECTORY" || -z "$WHEEL_PYTHON" || -z "$WHEEL_UV" ||
+        "$WHEEL_PROFILE" != /* || "$WHEEL_DIRECTORY" != /* ||
+        "$WHEEL_PYTHON" != /* || "$WHEEL_UV" != /* ||
+        ( "$ACTION" != install && "$ACTION" != init && "$ACTION" != provision ) ]]; then
+        _fail 'Closed wheels require a complete absolute profile, directory, Python and uv for install/init/provision'
+        exit 2
+    fi
+elif [[ -n "${COPILOT_EXTENSIONS_NATIVE_WHEEL_SELECTION+x}" ]]; then
+    _fail 'Native wheel selection requires its complete explicit installation input'
+    exit 2
+fi
 if [[ "$ACTION" == uninstall && "$UNINSTALL_REQUESTED" != 1 ]]; then
     _fail 'Uninstall must be an explicit action, not inherited from the environment'
     exit 2
@@ -61,6 +94,7 @@ if [[ "$ACTION" == uninstall && "/$INSTALL_DIR/" == *"/../"* ]]; then
     exit 2
 fi
 export AGENT_MCP_ACTION="$ACTION"
+set -- ${INSTALL_ARGUMENTS[@]+"${INSTALL_ARGUMENTS[@]}"}
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PLUGIN_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -93,7 +127,11 @@ if [[ -z "${COPILOT_PLUGIN_INSTALL_STAGED:-}" ||
     __ss_payload="$(cd "$__ss_self_dir/.." && pwd)"
     case "$(printf '%s' "$__ss_payload" | tr '\\' '/')" in
         */.copilot/installed-plugins/*)
-            __ss_name="$(sed -n 's/.*"name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$__ss_payload/plugin.json" 2>/dev/null | head -1)"
+            if declare -F _install_self_stage_plugin_name _install_self_stage_directory >/dev/null; then
+                __ss_name="$(_install_self_stage_plugin_name)"
+            else
+                __ss_name="$(sed -n 's/.*"name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$__ss_payload/plugin.json" 2>/dev/null | head -1)"
+            fi
             if [[ -n "$__ss_name" ]]; then
                 case "${OSTYPE:-}:$PWD" in
                     msys*:*/.copilot/installed-plugins/*|cygwin*:*/.copilot/installed-plugins/*)
@@ -108,7 +146,11 @@ if [[ -z "${COPILOT_PLUGIN_INSTALL_STAGED:-}" ||
                 fi
                 __ss_root="$HOME/.$__ss_name/.install-stage"
                 __ss_stage="$__ss_root/$(date -u +%Y%m%dT%H%M%S)-$$"
-                if mkdir -p "$__ss_stage" && cp -a "$__ss_payload" "$__ss_stage/"; then
+                if { if declare -F _install_self_stage_directory >/dev/null; then
+                         _install_self_stage_directory "$__ss_stage"
+                     else
+                         mkdir -p "$__ss_stage"
+                     fi; } && cp -a "$__ss_payload" "$__ss_stage/"; then
                     __ss_staged_payload="$__ss_stage/$(basename "$__ss_payload")"
                     __ss_entry="$__ss_staged_payload/scripts/$(basename "${BASH_SOURCE[0]}")"
                     # Reap prior stage dirs; NEVER touch a live one. Remove only a
@@ -127,7 +169,7 @@ if [[ -z "${COPILOT_PLUGIN_INSTALL_STAGED:-}" ||
                     # COPILOT_PLUGIN_INSTALL_DEADLINE_SEC, else 480s; <=0 disables.
                     __ss_deadline=480
                     __ss_dl_var="$(printf '%s' "$__ss_name" | sed 's/[^A-Za-z0-9][^A-Za-z0-9]*/_/g' | tr '[:lower:]' '[:upper:]')_INSTALL_DEADLINE_SEC"
-                    __ss_dl_raw="${!__ss_dl_var:-}"
+                    __ss_dl_raw="$(printenv "$__ss_dl_var" 2>/dev/null || true)"
                     if [[ -z "$__ss_dl_raw" ]]; then __ss_dl_raw="${COPILOT_PLUGIN_INSTALL_DEADLINE_SEC:-}"; fi
                     if [[ "$__ss_dl_raw" =~ ^-?[0-9]+$ ]]; then __ss_deadline="$__ss_dl_raw"; fi
                     export COPILOT_PLUGIN_INSTALL_STAGED=1
@@ -281,44 +323,41 @@ VENV_PYTHON="$VENV_DIR/bin/python"
 LINK_DIR="$VENV_DIR"
 
 # --- self-provisioning (runtime-self-provisioning pattern) -------------------
-# Vendor a standalone uv when absent (pristine box has neither uv nor pip/venv).
-_ensure_uv() {
-    command -v uv >/dev/null 2>&1 && return 0
-    local tooldir="$INSTALL_DIR/tool"
-    if [[ -x "$tooldir/uv" ]]; then export PATH="$tooldir:$PATH"; return 0; fi
-    _step "uv not found -- vendoring a standalone uv into $tooldir"
-    mkdir -p "$tooldir"
-    local url="https://astral.sh/uv/install.sh" script="$tooldir/uv-install.sh" got=""
-    if command -v curl >/dev/null 2>&1; then curl -LsSf "$url" -o "$script" 2>/dev/null && got=1; fi
-    if [[ -z "$got" ]] && command -v wget >/dev/null 2>&1; then wget -qO "$script" "$url" 2>/dev/null && got=1; fi
-    if [[ -z "$got" ]] && command -v python3 >/dev/null 2>&1; then
-        python3 - "$url" "$script" <<'PY' 2>/dev/null && got=1
-import sys, urllib.request
-urllib.request.urlretrieve(sys.argv[1], sys.argv[2])
-PY
-    fi
-    if [[ -n "$got" && -s "$script" ]]; then
-        env UV_INSTALL_DIR="$tooldir" UV_UNMANAGED_INSTALL="$tooldir" INSTALLER_NO_MODIFY_PATH=1 sh "$script" >/dev/null 2>&1 || true
-    fi
-    [[ -x "$tooldir/bin/uv" && ! -x "$tooldir/uv" ]] && ln -sf "$tooldir/bin/uv" "$tooldir/uv" 2>/dev/null || true
-    if [[ -x "$tooldir/uv" ]]; then export PATH="$tooldir:$PATH"; _ok "Vendored uv into $tooldir"; return 0; fi
-    return 1
-}
 # Mirror pip's configured index to uv on a governed box (public PyPI TLS-blocked).
 _ensure_uv_index() {
     [[ -n "${UV_INDEX_URL:-}${UV_DEFAULT_INDEX:-}" ]] && return 0
-    local idx=""
-    if command -v pip >/dev/null 2>&1; then idx="$(pip config get global.index-url 2>/dev/null | tr -d '[:space:]' || true)"; fi
-    if [[ -z "$idx" ]] && command -v pip3 >/dev/null 2>&1; then idx="$(pip3 config get global.index-url 2>/dev/null | tr -d '[:space:]' || true)"; fi
-    if [[ -z "$idx" ]]; then
-        local f
-        for f in "${PIP_CONFIG_FILE:-}" "$HOME/.config/pip/pip.conf" "$HOME/.pip/pip.conf" /etc/pip.conf /etc/xdg/pip/pip.conf; do
-            [[ -n "$f" && -f "$f" ]] || continue
-            idx="$(sed -n 's/^[[:space:]]*index-url[[:space:]]*=[[:space:]]*//p' "$f" | head -n1 | tr -d '[:space:]')"
-            [[ -n "$idx" ]] && break
-        done
+    local support py idx site_prefix=""
+    support="$(_mcp_installer_support)" || return
+    [[ -f "$support/installer_pip_index.py" ]] || {
+        _fail 'The index reader is not prepared; use the owning source-preparation flow.'
+        return 1
+    }
+    if [[ -n "${VIRTUAL_ENV:-}" && -f "$VIRTUAL_ENV/pyvenv.cfg" ]]; then
+        site_prefix="$VIRTUAL_ENV"
+    elif [[ -n "${CONDA_PREFIX:-}" && -d "$CONDA_PREFIX/conda-meta" ]]; then
+        site_prefix="$CONDA_PREFIX"
     fi
+    py="$(_bootstrap_python)" || return
+    idx="$("$py" -I -B -X utf8 "$support/installer_pip_index.py" \
+        --uv "$UV_CMD" --site-prefix "$site_prefix" </dev/null)" || return
     if [[ -n "$idx" ]]; then export UV_DEFAULT_INDEX="$idx"; _step "uv index derived from pip config (governed-feed bridge)"; fi
+}
+
+_create_application_venv() (
+    local support
+    support="$(_mcp_installer_support)" || return
+    . "$support/bootstrap-uv.sh" || return
+    unset UV_CONFIG_FILE BASH_ENV ENV
+    export UV_NO_CONFIG=1
+    invoke_uv_bootstrap_environment "$BASH" --noprofile --norc -c '
+        . "$1/installer-engine.sh" || exit
+        _warn() { printf "%s\n" "$1" >&2; }
+        new_signed_venv "$2" "$3" 3.12
+    ' mcp-application-construction "$support" "$UV_CMD" "$VENV_DIR"
+)
+
+_install_mcp_package() {
+    "$VENV_PYTHON" -I "$SCRIPT_DIR/installer_dependency_policy.py" --uv "$UV_CMD" -- "$@"
 }
 # Deploy the self-provisioning binstub (install-on-first-use). Fast path execs the
 # venv's `python -m agent_mcp`; otherwise it provisions on first use -- announcing
@@ -562,17 +601,40 @@ _enter_install_lock() {
 # === end install-transaction lock ===
 
 _bootstrap_python() {
-    if [[ "${1:-}" != external && -x "$LINK_DIR/bin/python" ]]; then echo "$LINK_DIR/bin/python"; return 0; fi
-    local candidate
-    for candidate in python3 python; do
-        if command -v "$candidate" >/dev/null 2>&1; then command -v "$candidate"; return 0; fi
-    done
-    return 1
+    if [[ -n "${WHEEL_PROFILE:-}" ]]; then printf '%s\n' "$WHEEL_PYTHON"; return 0; fi
+    [[ -n "${MCP_BOOTSTRAP_PYTHON:-}" ]] ||
+        _initialize_mcp_bootstrap Inspect || return
+    printf '%s\n' "$MCP_BOOTSTRAP_PYTHON"
+}
+
+_native_wheel_selection() {
+    "$WHEEL_PYTHON" -I -B "$SCRIPT_DIR/install_source.py" --native-inputs \
+        --wheel-profile "$WHEEL_PROFILE" --wheel-directory "$WHEEL_DIRECTORY" \
+        --payload "$PLUGIN_DIR" --component agent-mcp
+}
+
+_initialize_native_wheel_runtime() {
+    [[ -n "${WHEEL_PROFILE:-}" ]] || return 0
+    local selection fields
+    selection="$(_native_wheel_selection)" || return 1
+    fields="$("$WHEEL_PYTHON" -I -B -c 'import json,re,sys
+d=json.loads(sys.argv[1])
+assert re.fullmatch(r"[0-9][A-Za-z0-9._+-]*", d["runtime_version"])
+assert re.fullmatch(r"[0-9a-f]{64}", d["payload_hash"])
+print(d["runtime_version"])' "$selection")" || return 1
+    export COPILOT_EXTENSIONS_NATIVE_WHEEL_SELECTION="$selection"
+    SRC_VERSION="$fields"
+    VENV_DIR="$INSTALL_DIR/versions/$SRC_VERSION/.venv"
+    VENV_PYTHON="$VENV_DIR/bin/python"
+    LINK_DIR="$VENV_DIR"
 }
 
 source "$SCRIPT_DIR/source-runtime.sh"
+. "$SCRIPT_DIR/installer-bootstrap.sh"
 _uninstall_external_python() {
     local root="${1:?runtime root required}" candidate selected probe
+    _initialize_mcp_bootstrap Inspect || return
+    candidate="$MCP_BOOTSTRAP_PYTHON"
     probe='import sys
 from pathlib import Path
 assert sys.version_info >= (3, 10)
@@ -586,24 +648,16 @@ for value in paths:
     for actual in (path, path.resolve(strict=True)):
         assert all(not actual.is_relative_to(boundary) for boundary in roots)
 sys.stdout.write(str(Path(sys.executable).resolve(strict=True)))'
-    while IFS= read -r candidate; do
-        case "$candidate" in "$root"/*|*WindowsApps*) continue ;; esac
-        case "${OSTYPE:-}" in
-            msys*|cygwin*) [[ "$candidate" == *.exe || ! -f "$candidate.exe" ]] || candidate="$candidate.exe" ;;
-        esac
-        selected="$("$candidate" -I -B -c "$probe" "$root" "$candidate" 2>/dev/null)" || continue
-        [[ -n "$selected" && -x "$selected" ]] || continue
-        printf '%s' "$selected"
-        return 0
-    done < <(type -aP python3 python 2>/dev/null)
-    printf '%s\n' 'Uninstall requires an existing external Python outside runtime and prefix closure' >&2
-    return 1
+    case "$candidate" in "$root"/*|*WindowsApps*) return 1 ;; esac
+    selected="$("$candidate" -I -B -c "$probe" "$root" "$candidate" 2>/dev/null)" || return 1
+    [[ -n "$selected" && -x "$selected" ]] || return 1
+    printf '%s' "$selected"
 }
 UNINSTALL_PYTHON=""
 if [[ "$ACTION" == uninstall ]]; then
-    UNINSTALL_PYTHON="$(_uninstall_external_python "$INSTALL_DIR")" || exit 1
-    if [[ -z "$UNINSTALL_PYTHON" ]]; then
-        _fail 'Uninstall requires an existing Python 3.10+ outside the runtime'
+    if ! UNINSTALL_PYTHON="$(_uninstall_external_python "$INSTALL_DIR")" ||
+        [[ -z "$UNINSTALL_PYTHON" ]]; then
+        _fail 'Uninstall requires the prepared uv-managed bootstrap Python outside runtime and prefix closure; nothing removed'
         exit 1
     fi
     uninstall_status="$("$UNINSTALL_PYTHON" -I -B "$SCRIPT_DIR/uninstall_runtime.py" check \
@@ -613,7 +667,19 @@ if [[ "$ACTION" == uninstall ]]; then
         exit 0
     fi
 else
+    if [[ -z "${WHEEL_PROFILE:-}" ]]; then
+        case "$ACTION" in
+            install|init|provision) _initialize_mcp_bootstrap Prepare || exit $? ;;
+            stamp)
+                if [[ -n "${COPILOT_EXTENSIONS_RUNTIME_SOURCE_PIN+x}" ||
+                    -e "$PLUGIN_DIR/runtime-source.json" || -L "$PLUGIN_DIR/runtime-source.json" ]]; then
+                    _initialize_mcp_bootstrap Inspect || exit $?
+                fi
+                ;;
+        esac
+    fi
     _initialize_source_runtime || exit 1
+    _initialize_native_wheel_runtime || exit 1
 fi
 if ! _enter_install_lock; then
     _fail "Could not acquire the install transaction lock ($INSTALL_DIR/.install.lock) within $(_install_lock_timeout)s -- another install is still running; refusing to proceed unlocked"
@@ -650,6 +716,12 @@ if [[ "$ACTION" == "stamp" ]]; then
 fi
 
 _payload_hash() {
+    if [[ -n "${WHEEL_PROFILE:-}" ]]; then
+        local selection
+        selection="$(_native_wheel_selection)" || return 1
+        "$WHEEL_PYTHON" -I -B -c 'import json,sys; print(json.loads(sys.argv[1])["payload_hash"])' "$selection"
+        return $?
+    fi
     # Cheap payload fingerprint for the completion marker (#935): sha256 of
     # pyproject.toml + the vendored-lib version set. Detects a dev-checkout that
     # changed the payload WITHOUT bumping the version. Fails on any error.
@@ -690,9 +762,20 @@ _versioned_slot_clean() {
         helpers="$("$py" -I "$vr" --root "$INSTALL_DIR" construction-shell --shell sh)" || return 1
         eval "$helpers"
     fi
-    _runtime_construction_begin "$py" "$vr" "$INSTALL_DIR" "$SRC_VERSION" \
-        "$(_payload_hash)" "$(basename "$LINK_DIR")" "" \
-        "$SCRIPT_DIR/uninstall-profile.json" agent-mcp || return 1
+    local hash
+    hash="$(_payload_hash)" || return 1
+    if [[ -n "${WHEEL_PROFILE:-}" ]]; then
+        local options=(--wheel-profile "$WHEEL_PROFILE" --wheel-directory "$WHEEL_DIRECTORY"
+            --payload "$PLUGIN_DIR" --uv "$WHEEL_UV" --health-module agent_mcp
+            --nested-environment)
+        [[ "$FORCE" != 1 ]] || options+=(--repair)
+        _runtime_construction_begin "$py" "$vr" "$INSTALL_DIR" "$SRC_VERSION" \
+            "$hash" "$(basename "$LINK_DIR")" "" "" agent-mcp "${options[@]}" || return 1
+    else
+        _runtime_construction_begin "$py" "$vr" "$INSTALL_DIR" "$SRC_VERSION" \
+            "$hash" "$(basename "$LINK_DIR")" "" \
+            "$SCRIPT_DIR/uninstall-profile.json" agent-mcp || return 1
+    fi
     SRC_VERSION="$_RUNTIME_CONSTRUCTION_VERSION"
     VENV_DIR="$INSTALL_DIR/versions/$SRC_VERSION/.venv"
     VENV_PYTHON="$VENV_DIR/bin/python"
@@ -708,7 +791,7 @@ _versioned_mark_complete() {
         printf '%s\n' 'Payload changed during construction; completion refused' >&2
         return 1
     fi
-    _runtime_construction_complete "$actual_hash"
+    _runtime_construction_complete "$actual_hash" --retain-helpers
 }
 
 _step 'agent-mcp init'
@@ -718,25 +801,8 @@ if [[ ! -d "$PKG_SRC_DIR" ]]; then
     exit 1
 fi
 
-# Find a Python interpreter
-PYTHON_CMD=""
-for candidate in python3 python; do
-    if command -v "$candidate" >/dev/null 2>&1; then
-        if "$candidate" --version 2>&1 | grep -qi python; then
-            PYTHON_CMD="$candidate"
-            break
-        fi
-    fi
-done
-if [[ -z "$PYTHON_CMD" ]]; then
-    _fail 'Python not found on PATH (need 3.10+)'
-    exit 1
-fi
-_ok "Python: $PYTHON_CMD"
-
-_ensure_uv_index
-HAVE_UV=0
-if _ensure_uv; then HAVE_UV=1; fi
+UV_CMD="${WHEEL_UV:-${MCP_INSTALLER_UV:-}}"
+[[ -n "$UV_CMD" ]] || { _fail 'Prepared installer UV is unavailable'; exit 1; }
 
 # -- 1. Directories ----------------------------------------------------
 mkdir -p "$INSTALL_DIR" "$LOCAL_BIN"
@@ -745,18 +811,10 @@ _ok "Directories: $INSTALL_DIR"
 # -- 2. Venv -----------------------------------------------------------
 _versioned_slot_clean || exit 1
 if [[ "$_RUNTIME_CONSTRUCTION_REUSE" != 1 ]]; then
+_ensure_uv_index || exit 1
 if [[ "$FORCE" -eq 1 || ! -x "$VENV_PYTHON" ]]; then
-    if [[ "$HAVE_UV" -eq 1 ]]; then
-        _step 'Creating venv via uv...'
-        _versioned_slot_clean
-        uv venv "$VENV_DIR" --allow-existing >/dev/null 2>&1 || {
-            _step 'uv venv failed -- falling back to python -m venv'
-            "$PYTHON_CMD" -m venv "$VENV_DIR" >/dev/null 2>&1
-        }
-    else
-        _step 'Creating venv via python -m venv...'
-        "$PYTHON_CMD" -m venv "$VENV_DIR" >/dev/null 2>&1
-    fi
+    _step 'Creating application venv via managed uv...'
+    _create_application_venv || exit 1
     if [[ ! -x "$VENV_PYTHON" ]]; then
         _fail "Venv creation failed -- $VENV_PYTHON not found"
         exit 1
@@ -766,53 +824,15 @@ else
     _skip 'Venv already exists'
 fi
 
-# -- 2b. Preinstall workspace path deps (non-uv fallback) --------------
 _assert_source_runtime || exit 1
-# `agent-credential-relay`/`agent-procutil`/`agent-single-instance-lease`
-# are `uv`-editable canonical references (vendor-pointer-generalization
-# effort, Phase 1: no local copy in a dev checkout at all); `agent-zdd` is
-# a real local copy. All 4 are `[tool.uv.sources]` workspace path deps, so
-# when `uv` is unavailable the fallback below (bare `python -m pip
-# install`) cannot resolve any of them without this explicit preinstall --
-# it does NOT honor `[tool.uv.sources]` at all.
-for _lib_entry in \
-    'credential-relay:agent-credential-relay' \
-    'agent-procutil:agent-procutil' \
-    'single-instance-lease:agent-single-instance-lease' \
-    'zdd:agent-zdd' \
-    'update-driver:agent-update-driver'; do
-    _lib_dir_name="${_lib_entry%%:*}"
-    _lib_pkg_name="${_lib_entry#*:}"
-    _lib_path="$PLUGIN_DIR/libs/$_lib_dir_name"
-    if [[ ! -f "$_lib_path/pyproject.toml" ]]; then
-        _lib_path="$(cd "$PLUGIN_DIR/../.." && pwd)/libs/$_lib_dir_name"
-    fi
-    if [[ -f "$_lib_path/pyproject.toml" ]]; then
-        if [[ "$HAVE_UV" -eq 1 ]]; then
-            "$VENV_PYTHON" -I "$SCRIPT_DIR/installer_dependency_policy.py" --uv uv -- --python "$VENV_PYTHON" --reinstall-package "$_lib_pkg_name" \
-                "$_lib_path" --quiet || _lib_install_rc=$?
-        else
-            "$VENV_PYTHON" -I "$SCRIPT_DIR/installer_dependency_policy.py" --uv uv -- --python "$VENV_PYTHON" --quiet "$_lib_path" || _lib_install_rc=$?
-        fi
-        if [[ "${_lib_install_rc:-0}" -ne 0 ]]; then
-            _fail "$_lib_dir_name library install failed"
-            exit 1
-        fi
-        _lib_install_rc=0
-    fi
-done
 
 # -- 3. Install the package into the venv ------------------------------
-if [[ "$HAVE_UV" -eq 1 ]]; then
-    if ! "$VENV_PYTHON" -I "$SCRIPT_DIR/installer_dependency_policy.py" --uv uv -- --python "$VENV_PYTHON" "$PLUGIN_DIR" --quiet 2>/dev/null; then
-        _fail 'Failed to install agent-mcp package into venv'
-        exit 1
-    fi
-else
-    if ! "$VENV_PYTHON" -I "$SCRIPT_DIR/installer_dependency_policy.py" --uv uv -- --python "$VENV_PYTHON" --quiet "$PLUGIN_DIR" 2>/dev/null; then
-        _fail 'Failed to install agent-mcp package into venv'
-        exit 1
-    fi
+# The single package install below resolves every vendored lib through
+# [tool.uv.sources]; each lib's [tool.uv] cache-keys rebuilds it when its
+# source changes, so no per-lib preinstall or cache bust is needed.
+if ! _install_mcp_package --python "$VENV_PYTHON" "$PLUGIN_DIR" --quiet 2>/dev/null; then
+    _fail 'Failed to install agent-mcp package into venv'
+    exit 1
 fi
 _ok 'Package installed: agent-mcp'
 
@@ -942,8 +962,8 @@ EOF
 )" || exit 1
 if [[ -n "${COPILOT_EXTENSIONS_RUNTIME_SOURCE_PIN:-}" ]]; then
     if ! printf '%s\n' "$manifest_json" |
-        "$VENV_PYTHON" -I -B -X utf8 "$SOURCE_MANIFEST_PATH/scripts/command_binding.py" \
-            --payload-root "$SOURCE_MANIFEST_PATH" --source-payload-root "$SOURCE_MANIFEST_PATH" \
+        "$VENV_PYTHON" -I -B -X utf8 "$PLUGIN_DIR/scripts/command_binding.py" \
+            --payload-root "$PLUGIN_DIR" --source-payload-root "$SOURCE_MANIFEST_PATH" \
             --plugin-id agent-mcp --legacy-root "$INSTALL_DIR" \
             --project-root "${COPILOT_EXTENSIONS_INSTALL_PROJECT_ROOT:-$PWD}" \
             --publish-legacy --write-manifest >/dev/null; then

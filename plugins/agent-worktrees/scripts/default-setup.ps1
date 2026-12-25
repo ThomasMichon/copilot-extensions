@@ -117,13 +117,49 @@ function Get-SetupRuntimePython {
     if ($RuntimePython) { return $RuntimePython }
     $runtimeRoot = if ($env:AGENT_WORKTREES_LAUNCH_RUNTIME_ROOT) {
         $env:AGENT_WORKTREES_LAUNCH_RUNTIME_ROOT
-    } else { Join-Path $env:USERPROFILE '.agent-worktrees' }
+    } elseif ($env:AGENT_RT_ROOT) {
+        $env:AGENT_RT_ROOT
+    } else {
+        $_fpH = @(
+            (Join-Path $PSScriptRoot 'footprint-paths.ps1'),
+            (Join-Path $PSScriptRoot '..\bin\footprint-paths.ps1')
+        ) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+        if ($_fpH) {
+            . $_fpH
+            Resolve-CopilotExtensionRoot -Name 'agent-worktrees'
+        } else {
+            $_fpSel = Join-Path (Join-Path $env:USERPROFILE '.copilot-extensions') 'install-footprint'
+            $_fpNew = $false
+            if (Test-Path -LiteralPath $_fpSel -PathType Leaf) {
+                try {
+                    $_fpItem = Get-Item -LiteralPath $_fpSel -Force -ErrorAction Stop
+                    if (-not ($_fpItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -and $_fpItem.Length -le 64) {
+                        $_fs = [IO.File]::Open($_fpSel, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+                        try {
+                            $_buf = New-Object byte[] 65; $_read = 0
+                            while ($_read -lt $_buf.Length) {
+                                $_n = $_fs.Read($_buf, $_read, $_buf.Length - $_read); if ($_n -eq 0) { break }; $_read += $_n
+                            }
+                        } finally { $_fs.Dispose() }
+                        if ($_read -le 64) {
+                            $_fpNew = ((New-Object Text.UTF8Encoding($false, $true)).GetString($_buf, 0, $_read) -cmatch '^new(?:\r?\n)?\z')
+                        }
+                    }
+                } catch { }
+            }
+            if ($_fpNew) {
+                Join-Path $env:USERPROFILE '.copilot-extensions\apps\agent-worktrees'
+            } else {
+                Join-Path $env:USERPROFILE '.agent-worktrees' # footprint-path: allow standalone-fallback
+            }
+        }
+    }
     $resolver = Join-Path $runtimeRoot 'bin\resolve-runtime.ps1'
     if (-not (Test-Path -LiteralPath $resolver)) { return $null }
     $previousRoot = $env:AGENT_RT_ROOT
     $AwPy = $null
     try {
-        if ($env:AGENT_WORKTREES_LAUNCH_RUNTIME_ROOT) { $env:AGENT_RT_ROOT = $runtimeRoot }
+        $env:AGENT_RT_ROOT = $runtimeRoot
         . $resolver
         return $AwPy
     } finally {
@@ -264,12 +300,31 @@ if ($EnvScript) {
     if (Test-Path -LiteralPath $EnvScript) {
         Write-Host "  Env:      $EnvScript" -ForegroundColor DarkGray
         $captured = & cmd.exe /c "call `"$EnvScript`" >nul 2>&1 && set" 2>$null
+        # A parent that upper-cased the block (e.g. Python's os.environ) makes
+        # `set` echo SYSTEMROOT; restore the standard spelling. Win32 keeps an
+        # existing name's casing on update, so a re-cased name is removed first.
+        $canonical = @{}
+        foreach ($known in 'SystemRoot', 'SystemDrive', 'ComSpec', 'Path', 'windir', 'ProgramFiles',
+            'ProgramFiles(x86)', 'ProgramW6432', 'ProgramData', 'CommonProgramFiles',
+            'CommonProgramFiles(x86)', 'CommonProgramW6432', 'DriverData', 'PSModulePath') {
+            $canonical[$known] = $known
+        }
+        $existingKeys = @{}
+        foreach ($key in [Environment]::GetEnvironmentVariables('Process').Keys) { $existingKeys[$key] = $key }
         foreach ($line in $captured) {
             $eq = $line.IndexOf('=')
             if ($eq -gt 0) {
                 $name = $line.Substring(0, $eq)
                 $value = $line.Substring($eq + 1)
+                if ($name -ceq $name.ToUpperInvariant() -and $canonical.ContainsKey($name)) {
+                    $name = $canonical[$name]
+                }
+                $existingKey = $existingKeys[$name]
+                if ($existingKey -and $existingKey -cne $name) {
+                    [Environment]::SetEnvironmentVariable($existingKey, $null, 'Process')
+                }
                 [Environment]::SetEnvironmentVariable($name, $value, 'Process')
+                $existingKeys[$name] = $name
             }
         }
     } else {
@@ -392,9 +447,19 @@ function Invoke-CopilotBackend {
     $backendRecord = $LaunchSeedRecord
     if (
         -not $backendRecord -and $nativeSetup -and
-        [IO.Path]::GetFileName($Executable) -in @('copilot', 'copilot.exe') -and
-        (Test-AwHeadedPreparation $LaunchSeedNativeRoot (Get-AwNativeSeedRuntime $LaunchSeedNativeRoot))
-    ) { $backendRecord = $nativeSetupRecord }
+        [IO.Path]::GetFileName($Executable) -in @('copilot', 'copilot.exe')
+    ) {
+        $contractDiagnostics = @{}
+        $headedSupported = Test-AwHeadedPreparation $LaunchSeedNativeRoot (
+            Get-AwNativeSeedRuntime $LaunchSeedNativeRoot
+        ) -Diagnostics $contractDiagnostics
+        if ($contractDiagnostics['timed_out'] -eq $true) {
+            Write-AwNativeSeedContractProbeTimeout -Diagnostics $contractDiagnostics
+            $global:LASTEXITCODE = 3
+            return
+        }
+        if ($headedSupported) { $backendRecord = $nativeSetupRecord }
+    }
     if (-not $backendRecord) {
         if (
             -not $nativeSetup -and $LeadingArgs.Count -eq 0 -and

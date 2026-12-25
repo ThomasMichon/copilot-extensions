@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import shutil
 import subprocess
+from collections.abc import Iterable, Sequence
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -20,7 +23,7 @@ pytestmark = pytest.mark.skipif(shutil.which("ssh") is None, reason="OpenSSH req
 
 
 @pytest.fixture
-def ssh_profile(tmp_path):
+def ssh_profile(tmp_path: Path) -> Path:
     path = tmp_path / "ssh_config"
     path.write_text(
         "Host profile-host\n"
@@ -36,15 +39,16 @@ def ssh_profile(tmp_path):
     return path
 
 
-def _profile_source(monkeypatch, module, path):
-    def source(*args, **kwargs):
-        return SSHProfileSource(*args, config_file=str(path), **kwargs)
+def _profile_source(monkeypatch: pytest.MonkeyPatch, module: ModuleType, path: Path) -> None:
+    def source(*args: Any, **kwargs: Any) -> SSHProfileSource:
+        assert "config_file" not in kwargs
+        return SSHProfileSource(*args, **{**kwargs, "config_file": str(path)})
 
     monkeypatch.setattr(module, "SSHProfileSource", source)
 
 
-def _assert_profile(items):
-    values = {}
+def _assert_profile(items: Iterable[Sequence[str]]) -> None:
+    values: dict[str, list[str]] = {}
     for key, value in items:
         values.setdefault(key, []).append(value)
     assert values["hostname"] == ["configured.example.invalid"]
@@ -59,8 +63,8 @@ def _assert_profile(items):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("topology_port", [22, 30222])
 async def test_remote_carrier_preserves_profile_identity(
-    monkeypatch, ssh_profile, topology_port,
-):
+    monkeypatch: pytest.MonkeyPatch, ssh_profile: Path, topology_port: int,
+) -> None:
     before = ssh_profile.read_bytes()
     environment = SshEnvironment(
         name="windows", alias="profile-host", port=topology_port,
@@ -70,9 +74,9 @@ async def test_remote_carrier_preserves_profile_identity(
     resolver.resolve_ssh_environment.return_value = (
         SimpleNamespace(ssh_environments=[environment]), environment,
     )
-    acquired = []
+    acquired: list[Any] = []
 
-    async def acquire(_key, _platform, *, config_source, manager):
+    async def acquire(_key: Any, _platform: Any, *, config_source: Any, manager: Any) -> object:
         acquired.append(config_source.get_ssh_config())
         return object()
 
@@ -89,7 +93,9 @@ async def test_remote_carrier_preserves_profile_identity(
 
 
 @pytest.mark.asyncio
-async def test_acp_connection_preserves_profile_user(monkeypatch, ssh_profile):
+async def test_acp_connection_preserves_profile_user(
+    monkeypatch: pytest.MonkeyPatch, ssh_profile: Path,
+) -> None:
     before = ssh_profile.read_bytes()
     manager = MagicMock()
     manager.ensure_connected = AsyncMock()
@@ -113,8 +119,8 @@ async def test_acp_connection_preserves_profile_user(monkeypatch, ssh_profile):
 
 @pytest.mark.asyncio
 async def test_discovery_and_session_reads_preserve_profile_user(
-    monkeypatch, ssh_profile,
-):
+    monkeypatch: pytest.MonkeyPatch, ssh_profile: Path,
+) -> None:
     before = ssh_profile.read_bytes()
     execute = AsyncMock(return_value=("{}", ""))
     monkeypatch.setattr(worktrees, "_exec_ex", execute)
@@ -126,11 +132,12 @@ async def test_discovery_and_session_reads_preserve_profile_user(
 
     await worktrees._run_for_agent(
         "remote",
-        SimpleNamespace(project="example", host="remote", ssh_user="agent-user"),
+        cast(Any, SimpleNamespace(project="example", host="remote", ssh_user="agent-user")),
         resolver,
         ["list"],
     )
 
+    assert execute.await_args is not None
     command = execute.await_args.args[0]
     result = subprocess.run(
         ["ssh", "-G", "-F", str(ssh_profile), *command[1:-1]],
@@ -143,13 +150,15 @@ async def test_discovery_and_session_reads_preserve_profile_user(
 
 
 @pytest.mark.asyncio
-async def test_native_owner_launch_preserves_profile_user(monkeypatch, ssh_profile):
+async def test_native_owner_launch_preserves_profile_user(
+    monkeypatch: pytest.MonkeyPatch, ssh_profile: Path,
+) -> None:
     before = ssh_profile.read_bytes()
     process = SimpleNamespace(
         communicate=AsyncMock(return_value=(b'{"ok":true}', b"")), returncode=0,
     )
     spawn = AsyncMock(return_value=process)
-    monkeypatch.setattr(worktree_owner_operation.asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
     resolver = SimpleNamespace(resolve=lambda _: transport.SpawnTarget(
         type="ssh", host="profile-host", user="legacy-user", ssh_shell="pwsh",
     ))
@@ -157,6 +166,7 @@ async def test_native_owner_launch_preserves_profile_user(monkeypatch, ssh_profi
         "remote", SimpleNamespace(project="example"), resolver,
         ["embody", "--worktree-id", "example-worktree", "--json"],
     )
+    assert spawn.await_args is not None
     command = spawn.await_args.args
     result = subprocess.run(
         ["ssh", "-G", "-F", str(ssh_profile), *command[1:-1]],
@@ -171,7 +181,9 @@ async def test_native_owner_launch_preserves_profile_user(monkeypatch, ssh_profi
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("host", ["", None])
-async def test_missing_profile_alias_refuses_before_execution(monkeypatch, host):
+async def test_missing_profile_alias_refuses_before_execution(
+    monkeypatch: pytest.MonkeyPatch, host: str | None,
+) -> None:
     execute = AsyncMock()
     monkeypatch.setattr(worktrees, "_exec_ex", execute)
 

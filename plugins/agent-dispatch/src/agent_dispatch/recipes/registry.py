@@ -30,6 +30,7 @@ from __future__ import annotations
 import re
 import string
 from dataclasses import dataclass, field
+from typing import Any
 
 from ..identity import canonical_reviewer_target
 from . import worktree_audit
@@ -100,7 +101,7 @@ class RenderedRecipe:
     require_verification: bool | None = None
     params: dict[str, str] = field(default_factory=dict)
 
-    def to_dict(self) -> dict:
+    def to_dict(self) -> dict[str, Any]:
         return {
             "recipe": self.recipe,
             "title": self.title,
@@ -145,7 +146,7 @@ _SUSPEND_CLAUSE = (
 )
 
 _EXTERNAL_AUTHOR_CLAUSE = (
-    "Owning landing never means replacing the author's own contribution with a "
+    "By default, owning landing never means replacing the author's own contribution with a "
     "competing pull request under your own identity -- not even a 'repair patch' "
     "explicitly marked not to merge independently -- even when their fork or "
     "branch is temporarily unreachable. If you cannot push directly to the "
@@ -156,7 +157,15 @@ _EXTERNAL_AUTHOR_CLAUSE = (
     "runs an agentic workflow: address feedback to that contributor's own "
     "process so it can land the change on its own schedule, rather than acting "
     "unilaterally. Escalate with a steering card if landing genuinely requires "
-    "access this identity does not have."
+    "access this identity does not have. "
+    "Exception: a Maintainer may follow a direct operator instruction naming the "
+    "source PR and requesting its replacement, supersession, or closure. For a "
+    "reviewer this requires land=self; land=author remains feedback-only. Preserve "
+    "the original contributor's attribution, link the source PR in the replacement, "
+    "and keep it open until the replacement passes required review and checks and "
+    "merges, unless the operator directs another order. Then close only the named "
+    "source PR with an explanation. This exception does not bypass repository "
+    "permissions, review, checks, or merge gates."
 )
 
 _STAGNATION_CLAUSE = (
@@ -368,7 +377,7 @@ def _fill(template: str, values: dict[str, str]) -> str:
     rather than raising -- required params are validated separately, and prose in
     a charter may legitimately contain braces."""
 
-    class _Safe(dict):
+    class _Safe(dict[str, str]):
         def __missing__(self, key: str) -> str:  # pragma: no cover - via format_map
             return "{" + key + "}"
 

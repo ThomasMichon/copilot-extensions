@@ -22,37 +22,24 @@ def _read(name: str) -> str:
     return path.read_text(encoding="utf-8")
 
 
-def test_session_start_hooks_use_payload_root_and_fail_open():
+def test_session_start_hooks_use_payload_root_and_fail_open() -> None:
     hooks = json.loads((PLUGIN_ROOT / "hooks.json").read_text(encoding="utf-8"))
     session_hooks = hooks["hooks"]["sessionStart"]
-    expected_order = [
-        "bootstrap-check",
-        "register-bridge-provider",
-        "write-session-guidance",
-    ]
+    assert session_hooks == []
+    assert "bootstrap-check" not in json.dumps(session_hooks)
+    assert "register-bridge-provider" not in json.dumps(session_hooks)
+    assert "write-session-guidance" not in json.dumps(session_hooks)
 
-    assert len(session_hooks) == 3
-    assert [
-        next(name for name in expected_order if name in hook["bash"])
-        for hook in session_hooks
-    ] == expected_order
-    for hook in session_hooks:
-        for shell in ("bash", "powershell"):
-            command = hook[shell]
-            assert "COPILOT_PLUGIN_ROOT" in command
-            assert "'{}'" in command
-
-def test_provider_management_boundary_stays_explicit():
+def test_provider_management_boundary_stays_explicit() -> None:
     text = _read("codespaces-lifecycle")
-    normalized = " ".join(text.split())
 
     assert "registered **management entry point**" in text
-    assert "Session command catalogs do not replace this provider/supervisor boundary" in normalized
-    assert "<agent-bridge catalog argv[0]> send codespace:" in text
+    assert "agent-bridge send codespace:" in text
+    assert "catalog argv[0]" not in text
     assert "marketplace-isolation: allow agent-bridge-management" not in text
 
 
-def test_cleaning_codespaces_skill_contract():
+def test_cleaning_codespaces_skill_contract() -> None:
     text = _read("cleaning-codespaces")
     lowered = text.lower()
 
@@ -67,16 +54,16 @@ def test_cleaning_codespaces_skill_contract():
     assert "explicit confirmation" in lowered
     assert "optional repository export hook" in lowered
     assert "user's state repo" in lowered
-    assert "<agent-codespaces catalog argv[0]> finalize <name> --delete" in text
-    assert "<agent-codespaces catalog argv[0]> mark <name> prunable" in text
-    assert "<agent-codespaces catalog argv[0]> prune" in text
-    assert "<agent-containers catalog argv[0]> release <effort-slug>" in text
-    assert "never substitute a same-named command" in lowered
+    assert "agent-codespaces finalize <name> --delete" in text
+    assert "agent-codespaces mark <name> prunable" in text
+    assert "agent-codespaces prune" in text
+    assert "agent-containers release <effort-slug>" in text
+    assert "catalog argv[0]" not in text
 
     assert not any(term in lowered for term in FORBIDDEN)
 
 
-def test_recovering_codespaces_skill_contract():
+def test_recovering_codespaces_skill_contract() -> None:
     text = _read("recovering-codespaces")
     lowered = text.lower()
 
@@ -99,8 +86,8 @@ def test_recovering_codespaces_skill_contract():
         "phase 7: restore",
     ):
         assert phase in lowered
-    assert "<agent-codespaces catalog argv[0]> delete <name> --force" in text
-    assert "never substitute a same-named command" in lowered
+    assert "agent-codespaces delete <name> --force" in text
+    assert "catalog argv[0]" not in text
     assert "<owner/repo>" in text
     assert "configured source-control provider" in lowered
 

@@ -61,6 +61,31 @@ provider/endpoint/repository/observe binding before every request. It cannot
 use that credential object for a forge mutation. Credential loss is not
 retried as an unrelated transient provider failure.
 
+The native snapshot may also carry `reviews_complete` and `updated_at`.
+The snapshot decoder preserves these additive fields, leaving absent review
+coverage unknown. The native Gitea owner rejects malformed or overlapping pages
+and can qualify exhaustion with consistent raw-count metadata while traversing
+filtered empty pages. Body-only/prior native readers leave coverage unknown;
+an empty response alone is never completeness. See the
+[native coverage contract](../../agent-worktrees/docs/pr-observation.md).
+Coverage is not atomic PR/review evidence or reviewer policy, and a PR
+mutation timestamp does not identify an author update. The unselected
+version-1/2 repository projection does not retain these extra fields.
+
+With the optional [reviewer-action selection](../../../services/pr/REVIEWER.md),
+the existing continuing envelope adopts `repository_activity_version:1` in
+place. That selected projection retains these fields and stable candidate/
+conflict causes; legacy facts remain unknown. The cache-only service/client
+query uses the existing attention owner, without protected workspace readers.
+Minimal fingerprints distinguish an actually observed pre-candidate review set
+from an unqualified differing head or newly visible record in a non-atomic snapshot.
+Real-provider coverage and streaming remain separate qualification.
+
+The optional [GitHub batch caller](snapshot-batches.md) groups only already-selected
+PRs through the existing native boundary. It adds explicitly adopted, bounded
+backoff metadata to this same owner; it does not change scalar defaults,
+inventory fairness or per-PR publication.
+
 ## Storage and backend identity
 
 `RepositoryIdentity` binds namespace, provider, canonical HTTPS endpoint,
@@ -106,8 +131,14 @@ selected inventory receiver refuses rather than substituting an ambient source.
 One cycle unions those configured targets with existing registered waits.
 The existing four-reader executor shares each account-qualified PR read across
 overlapping interests. At most 32 configured-only snapshot targets join each cycle,
-with a rotating cursor so unread members are not permanently hidden behind the
-first page; existing legacy-wait admission remains unchanged. Inventory remains
+with separate rotating cursors for current inventory members and unresolved
+departures. Cohorts use effective retained membership, so partial/unavailable
+inventory does not misclassify still-current rows or shrink their read allowance.
+Current members take the first slots; at most one four-reader wave
+of departure reconciliation is interleaved within that same 32-read allowance.
+Rotation advances with consumed results, with at least one slot of progress on
+an interrupted pass, rather than skipping a whole planned batch that never ran.
+Existing legacy-wait admission remains unchanged. Inventory remains
 bounded by the native page/member/time limits. A finite cycle's supplied expiry
 and checkpoint govern every persistence boundary; a stale cycle cannot publish
 after authority withdrawal, and the executor still joins actual native cleanup.
@@ -150,8 +181,11 @@ snapshot interface. Only the selected projection reads are retained for the
 publication batch; legacy-only snapshots are released after ordinary observation.
 Already-acquired configured wait results are projected even outside the rotation
 window. Only configured-only acquisition consumes the 32-read allowance.
-Projection batches contain at most 32 normalized results, not full raw snapshots;
-each batch commits its current facts and corresponding events atomically.
+Each completed configured read commits its current facts and corresponding
+events before waiting for a later read. A subsequent expiry cannot discard that
+committed progress, and no flush renews the expired cycle's authority.
+Inventory and pre-inventory wait reconciliation use batches of at most 32
+normalized results, not full raw snapshots.
 Recorded observation times conservatively identify the cycle start rather than
 overstating freshness after a delayed batch.
 Existing unrelated legacy waits are serviced before repository acquisition,
@@ -161,9 +195,15 @@ them `selection_reentry_unconfirmed` until a bounded read refreshes them.
 Selection entry does not publish an old terminal summary as new current evidence.
 Passive qualification is now separate from provider inventory: once bounds are
 confirmed, already-admitted configured waits are read before inventory pages.
-Their bounded normalized evidence is retained across inventory and projected
-for every known cached PR, including a departed terminal summary absent from
-the current inventory plan. No duplicate acquisition is charged to that wait.
+Their bounded normalized evidence immediately refreshes known cached PRs without
+changing inventory coverage, timestamps or membership. Unknown PRs are not
+invented from a wait. Evidence is also retained across inventory and projected
+for every then-known cached PR, including a departed terminal summary absent
+from the current inventory plan. No duplicate acquisition is charged to that wait.
+Repository event backpressure during an early wait defers only its cache
+publication, retaining that evidence for the existing reconciliation after
+registered waits have recorded their results. It cannot starve a later
+terminal wait; expiry, cancellation and all other failures remain authoritative.
 The transient prepared bound is the existing at-most-1,024 wait targets times
 64 KiB normalized facts, plus at most 32 configured-only results; raw results
 remain limited to the four-reader phases. These phases are sequential under one
@@ -175,6 +215,9 @@ events; coverage and departure remain separately typed. Submitted-time/cursor
 refreshes alone produce no PR-change event. Event sequence and IDs are durable.
 Current facts, event identities and coverage survive restart. The fixed current
 summary/event capacities apply backpressure rather than erasing unsettled state.
+When activity storage is selected, retained review-submission and PR-mutation
+metadata also participate in its semantic facts; the original pending candidate/
+conflict cause does not reset merely because those fields refresh.
 
 This remains the internal observation/projection seam. Supported local clients
 use the bounded HTTP handler and never read the state file directly. Continuing

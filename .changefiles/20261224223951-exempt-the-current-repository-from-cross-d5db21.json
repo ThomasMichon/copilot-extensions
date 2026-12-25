@@ -1,0 +1,9 @@
+{
+  "comment": "Exempt the current repository from cross-repo self-delegation while preserving posture and other-repo guards.",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

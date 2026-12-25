@@ -384,11 +384,147 @@ Any change that makes these files slightly smaller is a win."
       repo's own CI full-matrix run (on isolated GitHub Actions runners,
       unaffected by local host contention) as the Validation Plan's own
       designated authoritative confirmation for this slice.
-- [ ] `_apply_tracking_override`, `_build_active_paths` (next-highest
-      traffic; re-measure with `--progress` before picking exact order --
-      several of these have outsized monkeypatch counts relative to
-      call-site counts, which may make them higher-value than raw
-      call-site ranking suggests).
+- [x] `_apply_tracking_override`. Picked up mid-effort after a ~2-month gap
+      (real elapsed time; the repo moved 1681 commits on `origin/dev` in
+      the interim). Re-verified from scratch rather than trusting any
+      stale local state: confirmed via `git log`/`git grep` against
+      current `origin/dev` that the name was still genuinely unmigrated
+      (no one else had landed it), and that the "preserved, unpublished
+      extraction into `worktree_identity.py`" an earlier same-session
+      journal note referred to never actually existed anywhere durable --
+      it was local uncommitted edits in a worktree that was later
+      finalized clean (nothing to commit), so there was nothing to
+      reconcile; this slice is a fresh migration, not a duplicate.
+      Also discovered mid-slice that the real implementation had
+      *already* been extracted by unrelated concurrent work (not credited
+      to this effort) into a new `worktree_git_facts.py` module as a
+      public `apply_tracking_override(record, info)` function -- so this
+      slice's job was narrower than expected: redirect every remaining
+      caller to that already-correct canonical home, not invent a new one.
+      8 shim/definition sites (`__main__.py`'s own thin wrapper plus 7
+      sibling-module shims: `cleanup_gc_cli.py`, `list_cli.py`,
+      `reap_cli.py`, `resolve_picker_cli.py`, `resolve_system_cli.py`,
+      `status_bar_cli.py`, `worktree_ops_cli.py`) all forwarded to
+      `core()._apply_tracking_override(...)`; `fleet_audit_cli.py` called
+      `core()._apply_tracking_override(...)` inline with no local shim at
+      all. `status_bar_cli.py`'s shim used the `_core_helper` "prefer a
+      monkeypatched override, else fall back to the module-level name
+      itself" idiom, which would have infinite-recursed once
+      `__main__.py`'s own binding was deleted (the fallback and the
+      caller were the same local function object) -- caught by reading
+      the shim's actual body before deleting anything, not assumed safe
+      by pattern-matching the simpler shims. Deleted all 8
+      definitions/shims and `__main__.py`'s own 2 internal bare callers
+      (one a direct call, one passed as a `tracking_override=` callback
+      parameter), redirecting every one of the resulting 11 real call
+      sites (8 shim-internal + `fleet_audit_cli.py` + `__main__.py`'s 2)
+      to `worktree_git_facts.apply_tracking_override` directly, importing
+      the module at whichever scope (module-level vs. local-to-function)
+      matched each file's existing convention. list_cli.py's and
+      resolve_picker_cli.py's shims turned out to have zero and one
+      internal caller respectively (not uniform) -- confirmed per-file via
+      grep rather than assumed from the shim's mere presence; the
+      list_cli.py import I initially added turned out unused and was
+      removed after `ruff check` caught it (F401).
+      Updated all 11 test monkeypatch sites across 6 files
+      (`test_classify_daemon_wiring.py` x2, `test_classify_lease.py`,
+      `test_pr_tracking.py`, `test_session_lease.py` x2,
+      `test_status_segment.py` x4, `test_worktree_git_facts.py`) from
+      `monkeypatch.setattr(<alias>, "_apply_tracking_override", ...)` to
+      `monkeypatch.setattr(worktree_git_facts, "apply_tracking_override",
+      ...)`; one of those (`test_worktree_git_facts.py`) was itself
+      explicitly named and written to test root-compat-shim behavior
+      (`test_batch_preserves_root_tracking_override_compatibility`) --
+      renamed to drop the now-retired "root"/compatibility framing since
+      that behavior is exactly what this slice intentionally removes,
+      while preserving the underlying assertion (an overridden tracking
+      state still propagates through `_classify_one_record`).
+      Validated: `tools/compat-root-migration.py --name
+      _apply_tracking_override` now errors "has no definition site, call
+      site, or patch site anywhere" -- the strongest possible zero-result,
+      stronger than the usual "[done] zero remaining" report; `ruff check
+      --select F,E9` clean across all 8 source + 6 test files; `python
+      tools/check-module-size.py` clean; `python
+      tools/check-headless-launch.py` clean (a check that did not exist
+      two slices ago -- re-ran it as a now-standing habit after any
+      line-shifting edit). Targeted sweep blocked by a **pre-existing,
+      environment-local tooling bug**, not a code defect: the test
+      runner's own venv-build step fails with `FileNotFoundError:
+      [WinError 206] The filename or extension is too long`, because its
+      per-run `uv` build-isolation staging directory nests the full
+      absolute worktree path a second time inside itself
+      (`<worktree>\uv-<hash>\inputs\<hash>\Data\Src\...\<worktree>\...`),
+      overflowing a Windows path-length limit somewhere under the longer
+      package list this repo now resolves (46 packages, several new
+      libs: `fleet-manager`, `cli-core`, `configuration-layers`,
+      `repository-policy`, `copilot-driver-core`, `process-telemetry`,
+      `update-driver`/`update-telemetry`, `worktree-identity` -- none of
+      which existed as separate packages at this effort's last slice).
+      Confirmed pre-existing and unrelated to this change by reproducing
+      the identical failure after `git stash`-ing every edit this slice
+      made, and again with `UV_CACHE_DIR` redirected to a short path
+      (ruled out the obvious "default cache path too long" hypothesis --
+      the offending path is inside the worktree itself, not the cache
+      dir). Not this slice's scope to fix a pre-existing cross-cutting
+      test-harness bug; deferring to this repo's own CI (isolated
+      runners, unaffected by this local path-length ceiling) as the
+      Validation Plan's designated authoritative confirmation, same
+      precedent as the `_find_repo_dir` slice's local-contention deferral.
+
+      **Follow-up (same PR #16415, after the local venv-build bug above
+      blocked local pytest and the slice was pushed on the strength of
+      "zero remaining sites" + CI deferral alone):** CI's `guards + lint`
+      job failed on a gate this effort hadn't hit before --
+      **whole-file-strict MyPy new-code ratchet** (every file a PR
+      *touches*, not just the lines changed, must be 100% `mypy --strict`
+      clean; no grandfathering -- `docs/python-typechecking.md`). All 7
+      files this slice touched were legacy, never-annotated files
+      carrying ~462 combined pre-existing errors unrelated to this
+      slice's own diff. Operator chose "annotate now" after being shown
+      the tradeoff; annotated all 7 (parallel sub-agents for the 4 large
+      test files, direct work for the rest) -- purely additive type
+      annotations, zero logic changes, confirmed via a scoped single-file
+      `mypy --strict` invocation that exactly reproduces the CI job
+      without the official harness's project-wide noise. **Budget for
+      this on every future slice of this effort**: a file this effort
+      merely *touches* (even a one-line redirect) must already be (or
+      must become) strict-clean, regardless of the project's own overall
+      admission tier.
+
+      Then the PR's own Copilot review caught something the "zero
+      remaining sites" `compat-root-migration.py` self-check and the
+      original commit's own grep-based verification both missed: **the
+      migration had NOT actually redirected every real caller**, despite
+      its commit message claiming completeness. Two production call
+      sites still referenced the deleted `__main__`/`worktree_ops_cli`
+      bindings and raised `AttributeError`/`ImportError` at runtime
+      (`status_cli.py`'s read-mode `status`/`status --json`, and
+      `worktree_sync.py`'s paired sync) -- genuinely broken, not a test
+      artifact. Six more test files (5 under `plugins/agent-worktrees/
+      tests/`, 1 in a completely different top-level project,
+      `worktree-manager/tests/production_picker/
+      test_closure_cross_surface_parity.py`) still called or monkeypatched
+      the retired name. All nine were redirected to
+      `worktree_git_facts.apply_tracking_override`, verified by running
+      the actual test suite (113 passed covering every one of these
+      sites) -- not just re-running the structural zero-sites probe,
+      which cannot see a caller that imports a *different*, also-deleted
+      name, or a test file a prior grep simply never widened its search
+      to cover. **Lesson for every future slice**: `compat-root-
+      migration.py --name <x>` proves zero *direct* references to the
+      literal old name; it does NOT prove every *caller* still resolves.
+      Always (1) grep the **whole repo**, not just the owning plugin's own
+      tree -- a sibling top-level project's test suite can import and
+      patch `agent_worktrees` internals too -- and (2) run the real test
+      suite (not just the structural probe) before declaring a migration
+      slice complete. Also needed a new `worktree-manager` changefile once
+      that project's own test file was touched (`check-changefile-
+      presence.py` enforces this per-plugin, independent of which plugin
+      "owns" the effort).
+- [x] `_status_monitor_recheck`: move the guard and its deferral exception to
+      `loop_governance` ([validation notes](journal/2026/12.24-status-monitor-recheck.md)).
+- [ ] Re-rank the remaining candidates, including `_worktree_to_dict` and
+      `_build_active_paths`, against the current base.
 - [ ] Re-measure scope after each name lands; update this Plan with the next
       batch rather than pre-committing to a fixed list up front.
 
@@ -465,6 +601,8 @@ _(Agent-recommended tracking refinement; no migration is performed here.)_
 _Pending._
 
 ## Journal
+
+- 2026-12-24: [Resident monitor governance migration](journal/2026/12.24-status-monitor-recheck.md).
 
 ### 2026-10-30 - Proposed same-canonical retirement clarification
 

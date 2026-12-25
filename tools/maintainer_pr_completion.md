@@ -20,7 +20,7 @@ Network observations also require that Main workflow context, so this is not
 an alternate local observer using an ambient account. Manual recovery is a
 targeted workflow dispatch; a local disabled preview never contacts GitHub.
 
-`.github/maintainer-pr-completion.json` owns the repository/base, consent,
+`.copilot-extensions/maintainer-pr-completion.json` owns the repository/base, consent,
 hold and WIP bindings. The initial scope is an open, same-repository Dev PR
 from an invited collaborator in the pinned base's root CODEOWNERS roster.
 Drafts, forks, release candidates, missing consent and holds are excluded.
@@ -108,6 +108,6 @@ reconciliation obligations. Neither an auto-merge label nor a controller
 result transfers those claims or finalizes the submitter's worktree.
 
 Focused contracts live in the repository-harness test suite:
-`plugins/copilot-extensions-harness/tests/test_maintainer_completion_*.py`.
+`plugins/copilot-extensions-maintainer/tests/test_maintainer_completion_*.py`.
 That existing suite owns the regression execution; no additional CI job is
 required.

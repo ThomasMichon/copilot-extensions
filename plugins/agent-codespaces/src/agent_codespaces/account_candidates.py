@@ -82,10 +82,17 @@ def read_candidates(
         current = gh_account.active_account()
         return (current,) if current else ()
 
+    def keep_bound(account: str, inv: gh_account.AccountInventory) -> bool:
+        if not inv.is_remapped_owner(account):
+            return True
+        if any(login.casefold() == account.casefold() for login in providers):
+            return True
+        return not gh_account.is_account_confirmed_unauthenticated(account)
+
     if not concurrent:
         routing = gh_account.account_inventory()
         record(0, routing.accounts)
-        record(1, bound)
+        record(1, tuple(a for a in bound if keep_bound(a, routing)))
         record(2, providers)
         record(3, configured_accounts(lambda: routing))
         record(4, active_accounts())
@@ -109,6 +116,8 @@ def read_candidates(
     seen = set()
     for rank in sorted(groups):
         for account in groups[rank]:
+            if concurrent and rank == 1 and not keep_bound(account, routing):
+                continue
             if account.casefold() in seen:
                 continue
             seen.add(account.casefold())
@@ -117,6 +126,8 @@ def read_candidates(
         selected.append(None)
         if on_account is not None:
             on_account(None)
+    assert configuration is not None
+    assert provider_reports is not None
     return CandidateRead(
         tuple(selected), routing, configuration, provider_reports, bound,
         tuple(providers.items()), groups[4][0] if groups[4] else None,

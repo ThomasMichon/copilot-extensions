@@ -5,44 +5,58 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import json
+import types
 from collections.abc import Callable
 from pathlib import Path
+from typing import TYPE_CHECKING, Any, cast
+
+import yaml
 
 from . import finalize as fin, finalize_local, git_ops, output, prune, reap_cli, sessions, tracking
+from . import session_lease
 from . import claimant as claimant_mod
 from . import config as cfg
+from . import worktree_git_facts
+from .cleanup_blockers import (
+    _closure_blockers as _closure_blockers,
+    _enrich_reason_with_blockers as _enrich_reason_with_blockers,
+)
+from .checkout_hydration_catalog import is_dehydrated
 from .retirement_safety import retirement_blocker
 
+if TYPE_CHECKING:
+    from .finalize_lock import FinalizeLock
 
-def _core():
+
+def _core() -> types.ModuleType:
     from . import __main__ as core
     return core
 
 
-def _core_helper(name: str, local):
+def _core_helper(name: str, local: Callable[..., Any]) -> Callable[..., Any]:
     candidate = vars(_core()).get(name)
     if callable(candidate) and candidate is not local:
-        return candidate
+        return cast(Callable[..., Any], candidate)
     return local
 
 
-def _age_str(*args, **kwargs): return _core()._age_str(*args, **kwargs)
-def _apply_tracking_override(*args, **kwargs): return _core()._apply_tracking_override(*args, **kwargs)
-def _build_active_paths(*args, **kwargs): return _core()._build_active_paths(*args, **kwargs)
-def _hosted_session_blocks_cleanup(*args, **kwargs): return _core()._hosted_session_blocks_cleanup(*args, **kwargs)
-def _local_claimant_alive(*args, **kwargs): return _core()._local_claimant_alive(*args, **kwargs)
-def _make_pr_lookup(*args, **kwargs): return _core()._make_pr_lookup(*args, **kwargs)
-def _reap_worktree(*args, **kwargs): return _core()._reap_worktree(*args, **kwargs)
-def reap_one(*args, **kwargs): return _core().reap_one(*args, **kwargs)
-def reap_orphan_launcher_shells(*args, **kwargs): return reap_cli.reap_orphan_launcher_shells(*args, **kwargs)
-def sweep_managed_worktrees(*args, **kwargs): return reap_cli.sweep_managed_worktrees(*args, **kwargs)
-def sweep_finished_session_worktrees(*args, **kwargs): return reap_cli.sweep_finished_session_worktrees(*args, **kwargs)
+def _age_str(*args: Any, **kwargs: Any) -> Any: return _core()._age_str(*args, **kwargs)
+def _build_active_paths(*args: Any, **kwargs: Any) -> Any: return _core()._build_active_paths(*args, **kwargs)
+def _hosted_session_blocks_cleanup(*args: Any, **kwargs: Any) -> Any: return _core()._hosted_session_blocks_cleanup(*args, **kwargs)
+def _local_claimant_alive(*args: Any, **kwargs: Any) -> Any: return _core()._local_claimant_alive(*args, **kwargs)
+def _make_pr_lookup(*args: Any, **kwargs: Any) -> Any: return _core()._make_pr_lookup(*args, **kwargs)
+def _reap_worktree(*args: Any, **kwargs: Any) -> Any: return _core()._reap_worktree(*args, **kwargs)
+def reap_one(*args: Any, **kwargs: Any) -> Any: return _core().reap_one(*args, **kwargs)
+def reap_orphan_launcher_shells(*args: Any, **kwargs: Any) -> Any: return reap_cli.reap_orphan_launcher_shells(*args, **kwargs)
+def sweep_managed_worktrees(*args: Any, **kwargs: Any) -> Any: return reap_cli.sweep_managed_worktrees(*args, **kwargs)
+def sweep_finished_session_worktrees(*args: Any, **kwargs: Any) -> Any: return reap_cli.sweep_finished_session_worktrees(*args, **kwargs)
 
 
-def add_parsers(sub) -> None:
+def add_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     p = sub.add_parser("cleanup", help="List and clean orphaned worktrees")
     p.add_argument("--clean", action="store_true")
-    p.add_argument("--worktree-id", default=None, help="Clean a single worktree by ID (non-interactive, re-checks prune-safety; pair with --json for the picker's per-item progress)")
+    p.add_argument("--paired", action="store_true", help="With --clean or --worktree-id (repeatable): admit and remove finalized pair members together; never overrides execution or content holds")
+    p.add_argument("--worktree-id", action="append", default=None, help="Clean worktree(s) by ID (repeatable with --paired; non-interactive, re-checks prune-safety; pair with --json for per-item progress)")
     p.add_argument("--force", action="store_true", help="With --worktree-id: override content checks (never active sessions, open PRs, or held resource obligations)")
     p.add_argument("--automatic", action="store_true", help="With --worktree-id and without --force: preserve dispatch allocations for their owner conclusion")
     p.add_argument("--json", action="store_true", help="With --worktree-id: emit a single JSON result object")
@@ -89,8 +103,17 @@ def add_parsers(sub) -> None:
 
 def _cleanup_one(args: argparse.Namespace) -> int:
     """``cleanup --worktree-id <id>`` -- thin CLI wrapper over :func:`reap_one`."""
+    from . import paired_cleanup_bulk
+
+    try:
+        ids = paired_cleanup_bulk.selected_worktree_ids(args)
+    except ValueError as exc:
+        return output._json_error(str(exc), 2)
+    if getattr(args, "paired", False):
+        return paired_cleanup_bulk.handle_paired_cleanup(args, ids)
+    wid = ids[0]
     payload = _core_helper("reap_one", reap_one)(
-        args.worktree_id,
+        wid,
         force=getattr(args, "force", False),
         include_unused=getattr(args, "include_unused", False),
         include_conversations=getattr(args, "include_conversations", False),
@@ -137,52 +160,6 @@ def _cleanup_per_item_skip_reason(disp: prune.CleanupDisposition) -> str:
     return ""
 
 
-def _closure_blockers(
-    rec: tracking.WorktreeRecord,
-    info: git_ops.WorktreeStateInfo,
-    disp: prune.CleanupDisposition,
-    *,
-    turn_count: int = 0,
-) -> list[dict]:
-    """The closure descriptor's full ``blockers`` list for ``rec``/``info``/
-    ``disp`` (worktree-finality-and-obligations Phase 4) -- REPORTING only,
-    never a decision input; cleanup/GC's actual cleanable/not gate stays
-    exactly ``disp.cleanable`` (see the Plan bullet's own note on why a full
-    switch to the descriptor's ``action_disposition`` was deferred: it
-    degrades "safe" to "blocked" whenever evidence isn't a fresh fetch,
-    which would newly block cleanups this revalidation path -- no-fetch by
-    design -- has always allowed).
-
-    Unlike ``disp.reason`` (only the single FIRST blocking condition
-    ``cleanup_disposition`` short-circuited on), ``blockers`` independently
-    names every concurrently-true one -- e.g. a worktree that is both
-    held-claims AND has open follow-ups reports both, not just whichever
-    check ran first. ``evidence_mode``/``repo_fetch_fresh`` are fixed,
-    conservative placeholders: this helper only ever reads the returned
-    ``blockers`` field, which does not depend on either.
-    """
-    held_claims = sum(1 for c in rec.resources if c.is_live)
-    open_follow_ups = tracking.effective_open_follow_up_count(rec)
-    descriptor = prune.assemble_closure_descriptor(
-        rec, info, disp,
-        held_claims=held_claims, open_follow_ups=open_follow_ups,
-        evidence_mode="cached", turn_count=turn_count,
-        cross_machine_claims=prune.cross_machine_claim_count(rec),
-    )
-    return descriptor.blockers
-
-
-def _enrich_reason_with_blockers(reason: str, blockers: list[dict]) -> str:
-    """Append every blocker code+count beyond the single one already named in
-    ``reason``, when :func:`_closure_blockers` found more than one
-    concurrently-true blocker -- a no-op (returns ``reason`` unchanged) when
-    there are 0 or 1, since the existing text already says everything."""
-    if len(blockers) <= 1:
-        return reason
-    parts = [f"{b['code']}\u00d7{b['count']}" for b in blockers]
-    return f"{reason} \u00b7 blockers: {', '.join(parts)}"
-
-
 @dataclasses.dataclass
 class RevalidationResult:
     """The canonical outcome of :func:`_revalidate_cleanup_safety`."""
@@ -203,7 +180,7 @@ class RevalidationResult:
 def _revalidate_cleanup_safety(
     wt_id: str,
     *,
-    repo,
+    repo: cfg.RepoConfig,
     tracking_path: Path,
     force: bool = False,
     include_unused: bool = False,
@@ -272,14 +249,17 @@ def _revalidate_cleanup_safety(
     if not yaml_path.exists():
         return RevalidationResult(False, f"worktree not found: {wt_id}", "gone")
 
-    def _fresh_liveness(latest: tracking.WorktreeRecord) -> tuple[
+    def _fresh_liveness(latest: tracking.WorktreeRecord, retired: bool) -> tuple[
         git_ops.WorktreeStateInfo, set[str], sessions.SessionContext
     ]:
-        from .execution_spaces import require_cleanup_identity
-        require_cleanup_identity(latest, repo.anchor)
+        from .retained_checkout import record_only_state
+
+        retired_info = record_only_state(latest, repo.anchor, retired=retired)
         session_ctx = sessions.scan_sessions_fast([latest])
-        active_paths = _build_active_paths([latest], session_ctx)
-        if latest.worktree_path and Path(latest.worktree_path).exists():
+        active_paths = _build_active_paths([latest], session_ctx, copilot_only=False)
+        if retired_info is not None:
+            fresh_info = retired_info
+        elif latest.worktree_path and Path(latest.worktree_path).exists():
             fresh_info = git_ops.classify_worktree(
                 latest.worktree_path,
                 latest.branch,
@@ -288,7 +268,7 @@ def _revalidate_cleanup_safety(
                 default_branch=repo.default_branch,
                 active_paths=active_paths,
             )
-            fresh_info = _apply_tracking_override(latest, fresh_info)
+            fresh_info = worktree_git_facts.apply_tracking_override(latest, fresh_info)
         elif latest.status == "finalized":
             fresh_info = git_ops.WorktreeStateInfo(state=git_ops.WorktreeState.COMPLETED)
         else:
@@ -297,10 +277,15 @@ def _revalidate_cleanup_safety(
 
     def _do_reap(
         latest: tracking.WorktreeRecord, fresh_info: git_ops.WorktreeStateInfo,
-        reason: str, bucket: str,
+        reason: str, bucket: str, retired: bool = False,
     ) -> RevalidationResult:
         failures, warnings = reap(latest, fresh_info) if reap is not None else (0, [])
-        deferred = bool(failures and latest.worktree_path and Path(latest.worktree_path).exists())
+        # An admitted retired checkout (even a paired member refused joint
+        # cleanup) that fails to reap keeps its ledger though nothing "exists".
+        deferred = bool(failures and (
+            retired or fresh_info.retired_checkout
+            or (latest.worktree_path and Path(latest.worktree_path).exists())
+        ))
         return RevalidationResult(
             not deferred,
             ("; ".join(warnings) or "checkout retirement deferred") if deferred else reason,
@@ -308,18 +293,23 @@ def _revalidate_cleanup_safety(
             latest, fresh_info, failures=failures, warnings=warnings, reaped=reap is not None,
         )
 
+    from .retained_checkout import prepared_record, retired_finalized_cleanup_scope
+
     try:
         from . import worktree_lifecycle
 
-        with worktree_lifecycle.guard(yaml_path), tracking._RecordLock(
-            yaml_path, require_sidecar=True,
-        ):
+        # After lifecycle admission (busy launch refuses first), before the lock.
+        with worktree_lifecycle.guard(yaml_path), prepared_record(yaml_path, repo), (
+            tracking._RecordLock(yaml_path, require_sidecar=True)
+        ), retired_finalized_cleanup_scope():
             from .execution_spaces import ExecutionSpaceError, require_cleanup_identity
 
             try:
                 latest = tracking.load_record(yaml_path)
-            except (ExecutionSpaceError, ValueError, OSError, cfg.yaml.YAMLError) as exc:
+            except (ExecutionSpaceError, ValueError, OSError, yaml.YAMLError) as exc:
                 return RevalidationResult(False, f"record/reporting context unavailable: {exc}", "execution-space")
+            if is_dehydrated(latest):  # even --force: the checkout is held, not gone
+                return RevalidationResult(False, "checkout is dehydrated; rehydrate first", "dehydrated")
             if automatic and (
                 latest.dispatch_attempt is not None or latest.dispatch_attempt_opaque
             ):
@@ -328,7 +318,9 @@ def _revalidate_cleanup_safety(
                     "dispatch-pending",
                 )
             try:
-                require_cleanup_identity(latest, repo.anchor)
+                # Admitted once: a checkout that reappears during the liveness
+                # probes below is a replacement, never this record's to reap.
+                retired = require_cleanup_identity(latest, repo.anchor)
             except ExecutionSpaceError as exc:
                 return RevalidationResult(False, str(exc), "execution-space")
             if _hosted_session_blocks_cleanup(latest):
@@ -337,13 +329,20 @@ def _revalidate_cleanup_safety(
             mux = sessions._list_mux_sessions()
             if mux is None:
                 return RevalidationResult(
-                    False, "mux presence is unknown; cleanup deferred", "mux-unknown",
+                    False,
+                    "mux presence is unknown; cleanup deferred. Next step: run 'psmux ls' (Windows) or 'tmux ls' (POSIX), then retry cleanup.",
+                    "mux-unknown",
                 )
-            if sessions.mux_session_name(latest.worktree_id) in mux:
+            fresh_info, active_paths, session_ctx = _fresh_liveness(latest, retired)
+            from . import cleanup_liveness
+            if unknown_reason := cleanup_liveness.unconfirmed_liveness_reason(latest, session_ctx, mux):
+                return RevalidationResult(False, unknown_reason, "liveness-unknown")
+            if sessions.mux_session_name(latest.worktree_id) in mux and session_lease.pane_holds_checkout(
+                latest, active_paths, session_ctx.active_sessions,
+            ):
                 return RevalidationResult(
                     False, "worktree became active since the initial scan", "active",
                 )
-            fresh_info, active_paths, session_ctx = _fresh_liveness(latest)
             if fresh_info.state == git_ops.WorktreeState.ACTIVE:
                 return RevalidationResult(
                     False, "worktree became active since the initial scan",
@@ -355,7 +354,7 @@ def _revalidate_cleanup_safety(
                     return RevalidationResult(False, blocker.reason, blocker.bucket)
 
             if force:
-                return _do_reap(latest, fresh_info, "forced", "forced")
+                return _do_reap(latest, fresh_info, "forced", "forced", retired)
 
             if fresh_info.state == git_ops.WorktreeState.GONE:
                 upstream = f"{repo.remote}/{repo.default_branch}"
@@ -366,7 +365,7 @@ def _revalidate_cleanup_safety(
                         False,
                         "branch has unmerged commits (worktree dir missing)",
                         "unmerged")
-                return _do_reap(latest, fresh_info, "gone; branch merged", "clean")
+                return _do_reap(latest, fresh_info, "gone; branch merged", "clean", retired)
 
             norm = sessions._normalize_path(latest.worktree_path) if latest.worktree_path else ""
             turns = session_ctx.turn_count.get(norm, 0)
@@ -386,6 +385,9 @@ def _revalidate_cleanup_safety(
             if (
                 latest.status == "finalized" and latest.checkout_managed
                 and latest.worktree_path
+                # A verified retired checkout keeps its branch: only its
+                # ledger is retired, so there is nothing to strand here.
+                and not fresh_info.retired_checkout
             ):
                 try:
                     error = finalize_local.cleanup_error(repo, latest.worktree_path, latest.branch)
@@ -393,45 +395,35 @@ def _revalidate_cleanup_safety(
                     return RevalidationResult(False, str(exc), "unmerged")
                 if error:
                     return RevalidationResult(False, error, "unmerged")
-            return _do_reap(latest, fresh_info, disp.reason, disp.bucket)
+            return _do_reap(latest, fresh_info, disp.reason, disp.bucket, retired)
     except TimeoutError:
         return RevalidationResult(
             False, "revalidation lock contended", "locked")
 
 
 def cmd_cleanup(args: argparse.Namespace) -> int:
+    from . import paired_cleanup_bulk
+
+    try:
+        worktree_ids = paired_cleanup_bulk.selected_worktree_ids(args)
+    except ValueError as exc:
+        return output._json_error(str(exc), 2)
+    if getattr(args, "paired", False):
+        return paired_cleanup_bulk.handle_paired_cleanup(args, worktree_ids)
     if getattr(args, "automatic", False) and (
-        not getattr(args, "worktree_id", None) or getattr(args, "force", False)
+        not worktree_ids or getattr(args, "force", False)
     ):
         return output._json_error("--automatic requires --worktree-id and forbids --force", 2)
-    if getattr(args, "worktree_id", None):
-        return _core_helper("_cleanup_one", _cleanup_one)(args)
+    if len(worktree_ids) > 1:
+        return output._json_error("multiple --worktree-id selectors require --paired", 2)
+    if worktree_ids:
+        return cast(int, _core_helper("_cleanup_one", _cleanup_one)(args))
 
     config = cfg.load_config()
     repo = config.default_repo
     tracking_path = cfg.tracking_dir()
 
-    records = tracking.list_records(tracking_path)
-    if not records:
-        print("No tracked sessions.")
-        return 0
-
-    # System worktrees are daemon-owned (never auto-removed here). Archived
-    # records have nothing left to reap -- exclude both from cleanup.
-    # A dispatch-created worktree that hasn't yet been concluded (its `kind`
-    # is still an ordinary one, not yet flipped to a MANAGED_KINDS value by
-    # `terminal_conclusion.conclude_disposable_worktree`) is excluded too:
-    # only that explicit conclusion step -- driven by the owning
-    # agent-dispatch task reaching a terminal state -- may hand it to the
-    # managed sweep. Without this, a dispatch-created worktree sitting idle
-    # between retry attempts (clean, no commits yet, no active session --
-    # indistinguishable from an ordinary "unused" worktree) is a routine
-    # auto-clean candidate for THIS sweep despite a still-pending task
-    # depending on it (observed live: a dispatch task's spawn kept retrying a
-    # worktree that had been swept out from under it between retry attempts).
-    records = [r for r in records if r.kind not in tracking.MANAGED_KINDS
-               and r.status != "archived"
-               and r.dispatch_attempt is None]
+    records = paired_cleanup_bulk.list_unpaired_cleanup_records(tracking_path)
     if not records:
         print("No tracked sessions.")
         return 0
@@ -455,9 +447,10 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
         git_ops.fetch(repo.remote, cwd=repo.anchor)
     upstream = f"{repo.remote}/{repo.default_branch}"
 
-    # Scan for live Copilot sessions and mux sessions
+    # Scan for live Copilot sessions and mux sessions (reuse one snapshot across batch).
+    from . import cleanup_liveness
     session_ctx = sessions.scan_sessions_fast(records)
-    active_paths = _build_active_paths(records, session_ctx)
+    active_paths, batch_liveness = cleanup_liveness.capture_batch_active_paths(records, session_ctx, _build_active_paths)
 
     # Optional: heal stale tracked PR state from the provider (network) so a
     # PR merged externally (local record still "open") is recognized as landed.
@@ -473,8 +466,11 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
                 default_branch=repo.default_branch,
                 active_paths=active_paths,
             )
-            info = _apply_tracking_override(rec, info)
+            info = worktree_git_facts.apply_tracking_override(rec, info)
             state_str = info.state.value
+        elif is_dehydrated(rec):
+            info = git_ops.WorktreeStateInfo(state=git_ops.WorktreeState.DEHYDRATED)
+            state_str = "dehydrated"
         elif rec.status == "finalized":
             state_str = "completed"
             info = git_ops.WorktreeStateInfo(state=git_ops.WorktreeState.COMPLETED)
@@ -483,7 +479,8 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
             state_str = "gone"
 
         age = _age_str(rec.started_at)
-        path_display = rec.worktree_path if Path(rec.worktree_path).exists() else "(gone)"
+        absent = "(dehydrated)" if state_str == "dehydrated" else "(gone)"
+        path_display = rec.worktree_path if Path(rec.worktree_path).exists() else absent
 
         # Compute prune-safety verdict (combines git state, PR records, and
         # session activity) -- drives the cleanup decision and enriches display.
@@ -538,6 +535,9 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
             )
             cleanable = disp.cleanable
             skip_reason = _cleanup_per_item_skip_reason(disp)
+            if disp.bucket == "active" and norm in session_ctx.unavailable_paths:
+                if unknown_reason := batch_liveness.unconfirmed_reason(rec, session_ctx):
+                    skip_reason = unknown_reason
             if skip_reason:
                 # worktree-finality-and-obligations Phase 4: enrich with any
                 # OTHER concurrently-true blocker cleanup_disposition's own
@@ -553,6 +553,10 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
                 dirty_count += 1
             elif not skip_reason and disp.bucket == "wip":
                 wip_count += 1
+
+        if cleanable and (pair_skip := paired_cleanup_bulk.unpaired_pair_skip_reason(rec)):
+            cleanable = False
+            skip_reason = pair_skip
 
         if cleanable:
             to_clean.append((rec, info))
@@ -608,7 +612,8 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
 
     # Acquire finalization lock to prevent races with post-exit finalization
     lock_path = Path(repo.worktree_root) / ".finalize.lock"
-    lock = fin.FinalizeLock(lock_path)
+    lock_cls: Callable[[Path], FinalizeLock] = getattr(fin, "FinalizeLock")
+    lock = lock_cls(lock_path)
     try:
         lock.acquire()
     except TimeoutError:
@@ -620,8 +625,13 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
     try:
         for rec, info in to_clean:
 
-            def _reap_cb(latest_rec, latest_info):
-                return _reap_worktree(latest_rec, latest_info, repo, tracking_path)
+            def _reap_cb(
+                latest_rec: tracking.WorktreeRecord, latest_info: git_ops.WorktreeStateInfo,
+            ) -> tuple[int, list[str]]:
+                return cast(
+                    tuple[int, list[str]],
+                    _reap_worktree(latest_rec, latest_info, repo, tracking_path),
+                )
 
             result = _core_helper("_revalidate_cleanup_safety", _revalidate_cleanup_safety)(
                 rec.worktree_id,
@@ -638,7 +648,8 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
             for w in result.warnings:
                 output.warn(w)
             failures += result.failures
-            cleaned_count += 1
+            if not result.failures:
+                cleaned_count += 1
 
         # Prune stale worktree entries
         git_ops.prune_worktrees(cwd=repo.anchor)
@@ -653,7 +664,7 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
     return 0
 
 
-def _print_gc_orphans(report: dict, dry_run: bool) -> None:
+def _print_gc_orphans(report: dict[str, Any], dry_run: bool) -> None:
     """Human-facing summary of the orphan-directory sweep."""
     removed = report.get("removed", [])
     skipped = report.get("skipped", [])
@@ -674,7 +685,7 @@ def _print_gc_orphans(report: dict, dry_run: bool) -> None:
         output.ok(f"Removed {len(removed)} orphan dir(s); {len(skipped)} skipped.")
 
 
-def _print_gc_managed(report: dict, dry_run: bool) -> None:
+def _print_gc_managed(report: dict[str, Any], dry_run: bool) -> None:
     """Human-facing summary of the managed (system/bridge) worktree sweep."""
     removed = report.get("removed", [])
     skipped = report.get("skipped", [])
@@ -695,7 +706,7 @@ def _print_gc_managed(report: dict, dry_run: bool) -> None:
         output.ok(f"Reaped {len(removed)} managed worktree(s); {len(skipped)} kept.")
 
 
-def _print_gc_shells(report: dict, dry_run: bool) -> None:
+def _print_gc_shells(report: dict[str, Any], dry_run: bool) -> None:
     """Human-facing summary of the orphaned launcher-shell reap."""
     reaped = report.get("reaped", [])
     candidates = report.get("candidates", [])
@@ -892,8 +903,8 @@ def _run_claim_history_mirror(args: argparse.Namespace) -> dict[str, object]:
 def _print_gc_claim_history_mirror(result: dict[str, object], dry: bool) -> None:
     if not result.get("available"):
         return
-    refs = result.get("refs") or []
-    failed = result.get("failed") or []
+    refs = cast(list[dict[str, Any]], result.get("refs") or [])
+    failed = cast(list[dict[str, Any]], result.get("failed") or [])
     if dry:
         pending = sum(int(r.get("pending", 0)) for r in refs)
         confirmed = len(refs)
@@ -941,7 +952,7 @@ def _run_lease_gc(args: argparse.Namespace) -> dict[str, object]:
 def _print_gc_lease(lease_gc: dict[str, object], dry: bool) -> None:
     if not lease_gc.get("available"):
         return
-    squashed = lease_gc.get("squashed") or []
+    squashed = cast(list[dict[str, Any]], lease_gc.get("squashed") or [])
     verb = "Would squash" if dry else "Squashed"
     if not squashed:
         print(f"{verb} 0 stale lease ref(s).")

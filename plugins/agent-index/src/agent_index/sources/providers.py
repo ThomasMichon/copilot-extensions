@@ -72,6 +72,11 @@ units. Continuations pass the original ``--last-commit`` and opaque ``--cursor``
 The existing pending-crawl journal pins the target and persists each complete
 unit before requesting the next; see :mod:`agent_index.sources.provider_acquisition`.
 
+Optional ``source_delta.change_hints_versions`` and
+``hint_acquisition_page_versions`` select typed v1 hints on the same changed
+verb, with bounded UTF-8 stdin. Complete claim and scope echoes preserve the
+original polling checkpoint; see :mod:`agent_index.sources.provider_hints`.
+
 A response's own ``"source"`` field(s) (in ``entries`` or ``content-list-
 paths``' keys) are **verified against the requested ``--source``** -- an
 entry must claim exactly that source or a strict descendant of it
@@ -90,7 +95,8 @@ Not yet implemented (tracked as follow-up, not a silent gap): mid-call
 cancellation of a running provider subprocess (``cancel_check``
 is honored before and after a call, not while one is in flight -- a
 runaway provider is still bounded by the per-call timeout), and periodic
-re-scanning on demand (this module's discovery runs once, at server startup).
+re-scanning on demand (discovery runs at server startup and once per admitted
+default indexing worker, not during individual connector operations).
 """
 
 from __future__ import annotations
@@ -120,6 +126,7 @@ from agent_index.sources.provider_delta import (
 )
 
 if TYPE_CHECKING:
+    from agent_index.indexing.hinted_crawl import HintDiscovery, HintPageDiscovery
     from agent_index.indexing.paged_crawl import DiscoverPage
     from agent_index.indexing.snapshot_crawl import DiscoverSnapshotPage
 
@@ -402,10 +409,23 @@ class CliSourceConnector:
 
     def _run(
         self, verb: str, *args: str, cancel_check: Callable[[], None] | None = None,
+        input_text: str | None = None,
     ) -> Any:
         if cancel_check is not None:
             cancel_check()
+        from agent_index.sources.provider_measurement import observe_provider_call
+
+        with observe_provider_call(self._source, verb, self._declaration) as received:
+            data = self._invoke(verb, *args, cancel_check=cancel_check, input_text=input_text)
+            received(data)
+            return data
+
+    def _invoke(
+        self, verb: str, *args: str, cancel_check: Callable[[], None] | None = None,
+        input_text: str | None = None,
+    ) -> Any:
         cmd = [*self._manifest.command, verb, *args]
+        input_kwargs: dict[str, Any] = {"input": input_text} if input_text is not None else {}
         try:
             result = subprocess.run(  # noqa: S603 -- provider path is operator-configured
                 cmd,
@@ -415,6 +435,7 @@ class CliSourceConnector:
                 errors="replace",
                 timeout=_verb_timeout(),
                 check=False,
+                **input_kwargs,
                 **no_window_kwargs(),
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
@@ -539,7 +560,9 @@ class CliSourceConnector:
         try:
             return parse_snapshot(data, declaration, self._entries)
         except ValueError as exc:
-            raise ProviderError(f"content-domain provider returned invalid snapshot: {exc}") from exc
+            raise ProviderError(
+                f"content-domain provider returned invalid snapshot: {exc}",
+            ) from exc
 
     def discover_changed(
         self,
@@ -552,6 +575,28 @@ class CliSourceConnector:
         )
         self._validate_acquisition_scope(data)
         return self._entries(data, "content-discover-changed")
+
+    @property
+    def hint_scope(self) -> tuple[str, str] | None:
+        self._negotiate()
+        if self._declaration is not None and self._declaration.change_hints_available:
+            return self._declaration.family, self._declaration.account
+        return None
+
+    @property
+    def discover_hints(self) -> HintDiscovery | None:
+        from agent_index.sources.provider_hints import ProviderHints
+
+        return ProviderHints(self).discover if self.hint_scope is not None else None
+
+    @property
+    def discover_hints_page(self) -> HintPageDiscovery | None:
+        from agent_index.sources.provider_hints import ProviderHints
+
+        self._negotiate()
+        if self._declaration is not None and self._declaration.hint_acquisition_page_available:
+            return ProviderHints(self).discover_page
+        return None
 
     @property
     def discover_delta_page(self) -> DiscoverPage | None:
@@ -570,7 +615,9 @@ class CliSourceConnector:
 
         declaration = self._declaration
         if declaration is None or not declaration.acquisition_page_available:
-            raise ProviderError("acquisition-page v1 not negotiated; use ordinary delta acquisition")
+            raise ProviderError(
+                "acquisition-page v1 not negotiated; use ordinary delta acquisition",
+            )
         AcquisitionPage(SourceDelta(commit=last_commit), cursor).validate(declaration.family)
         validate_cli_tokens(last_commit, cursor)
         args = (
@@ -584,7 +631,9 @@ class CliSourceConnector:
         try:
             return parse_acquisition_page(data, declaration, self._entries)
         except ValueError as exc:
-            raise ProviderError(f"content-domain provider returned invalid acquisition page: {exc}") from exc
+            raise ProviderError(
+                f"content-domain provider returned invalid acquisition page: {exc}",
+            ) from exc
 
     def _validate_acquisition_scope(self, data: object) -> None:
         declaration = self._declaration
@@ -593,7 +642,9 @@ class CliSourceConnector:
         try:
             validate_scope_echo(data, declaration)
         except ValueError as exc:
-            raise ProviderError(f"content-domain provider invalid acquisition scope: {exc}") from exc
+            raise ProviderError(
+                f"content-domain provider invalid acquisition scope: {exc}",
+            ) from exc
 
     def discover_delta(
         self,
@@ -687,8 +738,8 @@ class CliSourceConnector:
         self._negotiated = True
 
 
-setattr(CliSourceConnector._discover_snapshot_page, "snapshot_page_versions", (1,))
-setattr(CliSourceConnector._discover_delta_page, "acquisition_page_versions", (1,))
+setattr(CliSourceConnector._discover_snapshot_page, "snapshot_page_versions", (1,))  # noqa: B010 -- typed callable metadata
+setattr(CliSourceConnector._discover_delta_page, "acquisition_page_versions", (1,))  # noqa: B010 -- typed callable metadata
 
 
 def _prefixes_overlap(a: str, b: str) -> bool:
@@ -716,6 +767,7 @@ def discover_and_register_providers(
     providers.
     """
     from agent_index.sources import register_connector, registered_source_prefixes
+    from agent_index.sources.provider_factory import ExternalProviderFactory
 
     report = scan_provider_registry(directory)
     findings = list(report.findings)
@@ -749,10 +801,7 @@ def discover_and_register_providers(
                 )
             )
             continue
-        register_connector(
-            name,
-            lambda *, source, _manifest=manifest, **_kwargs: CliSourceConnector(source, _manifest),
-        )
+        register_connector(name, ExternalProviderFactory(manifest))
         claimed.add(name)
         registered[name] = manifest
     for finding in findings:

@@ -13,25 +13,29 @@ import time
 import uuid
 from dataclasses import replace
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 from agent_procutil import windowless_daemon_kwargs
 from single_instance_lease import AlreadyRunningError, SingleInstance, read_owner_pid
 
 from . import activity, locks
 
+if TYPE_CHECKING:
+    from .local_cache_refresh import RefreshResult
+
 _LOG = logging.getLogger(__name__)
 _MAX_STATE_BYTES = 256 * 1024
 _MAX_LOG_BYTES = 8192
 
 
-def _owner(pid: int) -> dict:
+def _owner(pid: int) -> dict[str, Any]:
     start = locks.process_start_time(pid)
     if start is None:
         raise OSError(f"cannot verify guidance worker process {pid}")
     return {"pid": pid, "start_time": start}
 
 
-def _read(path: Path) -> dict | None:
+def _read(path: Path) -> dict[str, Any] | None:
     try:
         with path.open("rb") as handle:
             raw = handle.read(_MAX_STATE_BYTES + 1)
@@ -68,7 +72,7 @@ def _write(path: Path, text: str) -> None:
         staged.unlink(missing_ok=True)
 
 
-def _save(directory: Path, state: dict) -> None:
+def _save(directory: Path, state: dict[str, Any]) -> None:
     _write(directory / "request.json", json.dumps(state) + "\n")
 
 
@@ -84,19 +88,15 @@ def _gate(directory: Path) -> SingleInstance:
     return SingleInstance(directory, service="local-guidance")
 
 
-def _failed(state: dict, root: Path) -> None:
-    from .static_preparation import publication_revision
-
+def _failed(state: dict[str, Any], root: Path) -> None:
+    del root  # Retained for callers; the failure record needs no checkout facts.
     state.update(
         phase="failed", completed_at=time.time(),
-        result={
-            "status": "failed", "model_admission": "unknown", "counts_known": False,
-            "publication_revision": publication_revision(root),
-        },
+        result={"status": "failed", "model_admission": "unknown", "counts_known": False},
     )
 
 
-def _reap(process: subprocess.Popen, root: Path, directory: Path, request_id: str) -> None:
+def _reap(process: subprocess.Popen[Any], root: Path, directory: Path, request_id: str) -> None:
     code = process.wait()
     if code:
         activity.log_event("local_guidance_worker_failed", root=str(root), exit_code=code)
@@ -114,7 +114,7 @@ def _reap(process: subprocess.Popen, root: Path, directory: Path, request_id: st
             )
             if state and state["request_id"] == request_id and not terminal:
                 _failed(state, root)
-                _log(directory, f"[local-guidance] failed: worker exited {code} before publication")
+                _log(directory, f"[local-guidance] failed: worker exited {code} before completing")
                 _save(directory, state)
         except (OSError, ValueError, AlreadyRunningError) as exc:
             _LOG.warning("Could not record failed guidance worker: %s", exc)
@@ -122,7 +122,7 @@ def _reap(process: subprocess.Popen, root: Path, directory: Path, request_id: st
             gate.release()
 
 
-def queue(root: Path, directory: Path):
+def queue(root: Path, directory: Path) -> RefreshResult:
     import agent_procutil
     cache_arguments = getattr(agent_procutil, "python_cache_policy_args", lambda *a, **k: ["-B"])
 
@@ -217,6 +217,11 @@ def run(root: Path, directory: Path, request_id: str | None = None) -> int:
     copy_deadline = None
     restart_required = False
     while True:
+        from . import promoted_footprint_overlay
+
+        overlay_res = promoted_footprint_overlay.sync_checkout_overlay_best_effort(root, ensure_trust=False)
+        if overlay_res.get("changed"):
+            restart_required = True
         guard_diagnostic = guarded_anchors.prepare(root)
         if copy_deadline is None:
             copy_deadline = time.monotonic() + DEFAULT_TIMEOUT_S
@@ -265,7 +270,6 @@ def run(root: Path, directory: Path, request_id: str | None = None) -> int:
                     "removed": result.removed if result.counts_known else None,
                     "counts_known": result.counts_known,
                     "generation": result.generation, "model_admission": "unknown",
-                    "publication_revision": result.publication_revision,
                     "restart_required": restart_required or (None if not result.counts_known else False),
                 },
             )
@@ -294,31 +298,6 @@ def metadata_directory(root: str | Path) -> Path | None:
     else:
         return None
     return git_dir.resolve() / "agent-worktrees-local-guidance"
-
-
-def watch_completion(
-    root: Path, session_id: str | None, *, prepared: bool = False, initial_revision: str = "",
-    started_at: float | None = None,
-) -> None:
-    """A hook-owned watch lets the next post-tool hook surface late completion."""
-    import re
-
-    if not session_id or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", session_id):
-        return
-    directory = Path.home() / ".copilot" / "session-state" / session_id
-    if not directory.is_dir() or directory.is_symlink():
-        return
-    path = directory / "local-guidance-watch.json"
-    if prepared:
-        path.unlink(missing_ok=True)
-        return
-    metadata = metadata_directory(root)
-    if metadata is not None:
-        _write(path, json.dumps({
-            "version": 1, "root": str(root), "metadata": str(metadata),
-            "started_at": time.time() if started_at is None else started_at,
-            "publication_revision": initial_revision,
-        }) + "\n")
 
 
 def is_active(root: str | Path) -> bool:

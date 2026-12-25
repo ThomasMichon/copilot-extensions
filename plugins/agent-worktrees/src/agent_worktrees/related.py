@@ -60,7 +60,7 @@ import json as json
 import os
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import Any
+from typing import Any, Callable, cast
 
 import yaml
 from plugin_activation import ActivationReport
@@ -207,6 +207,8 @@ class RelatedEntry:
     # source. Consumed by agent-bridge, which injects them into the dispatched
     # agent's launch (``--plugin-dir`` / user-settings), never by agent-worktrees.
     plugins: list[dict[str, Any]] = field(default_factory=list)
+    # Retain explicit plugin-selection intent across composed layers, including empty clears.
+    plugins_declared: bool = field(default=False, compare=False, repr=False)
     # PR-workflow config for THIS related repo, supplied by the control plane
     # (this repo's checked-in ``related.yaml``) or by a ``<repo>-harness`` plugin
     # that contributes a related entry. Same schema as a repo's own in-repo /
@@ -620,6 +622,8 @@ def write_related(anchor: str | Path, cfg: RelatedConfig) -> None:
                         lines.append(f"      - {{ source: {src} }}")
                     else:
                         lines.append(f"      - {{ source: {src}, enable: false }}")
+            elif entry.plugins_declared:
+                lines.append("    plugins: []")
             if entry.pr:
                 _emit_pr(lines, entry.pr, "    ")
             elif entry.pr_declared:
@@ -752,10 +756,12 @@ class _ConfigContributionAnchor(str):
 
     source_layer: str
     state_repo: str
+    directory_form: bool
+    source_tier: str | None
 
     def __new__(
-        cls, value: str, source_layer: str, *, directory_form=False, source_tier=None,
-        state_repo="",
+        cls, value: str, source_layer: str, *, directory_form: bool = False,
+        source_tier: str | None = None, state_repo: str = "",
     ) -> "_ConfigContributionAnchor":
         marker = super().__new__(cls, value)
         marker.source_layer = source_layer
@@ -766,8 +772,8 @@ class _ConfigContributionAnchor(str):
 
 
 def config_contribution_anchor(
-    anchor: str | Path, source_layer: str, *, directory_form=False, source_tier=None,
-    state_repo="",
+    anchor: str | Path, source_layer: str, *, directory_form: bool = False,
+    source_tier: str | None = None, state_repo: str = "",
 ) -> str:
     """Tag one repository config anchor with its stable public source layer."""
     layer = source_layer if source_layer in {"harness", "machine", "knowledge"} else "repository"
@@ -820,7 +826,9 @@ def installed_plugins_root() -> Path:
     override = os.environ.get(INSTALLED_PLUGINS_ENV)
     if override:
         return Path(override).expanduser()
-    return Path.home() / ".copilot" / "installed-plugins"
+    from . import config as cfg
+
+    return cfg.copilot_home() / "installed-plugins"
 
 
 def _has_plugin_manifest(plugin_dir: Path) -> bool:
@@ -838,6 +846,7 @@ def installed_plugin_related_anchors(
     *,
     home: str | Path | None = None,
     report: ActivationReport | None = None,
+    project_root: Path | None = None,
 ) -> list[str]:
     """Discover active plugins that ship a ``.agent-worktrees/related.yaml``.
 
@@ -850,11 +859,14 @@ def installed_plugin_related_anchors(
     marketplace-nested and flat layouts and requires a plugin manifest.
     ``report`` reuses an already-resolved scan to avoid repeating this
     not-cheap resolution (see ``related_briefing.write_related_briefings``).
+    ``project_root`` resolves activation for that checkout only, so its own
+    disable overrides exclude a globally enabled contributor.
 
     These anchors are the lowest-precedence config-graft layer (see the module
     note above); callers prepend them ahead of the base/knowledge anchors.
     """
-    return related_acquisition.installed(root, home=home, report=report)
+    installed = cast(Callable[..., list[str]], related_acquisition.installed)
+    return installed(root, home=home, report=report, project_root=project_root)
 
 
 def _is_installed_plugin_anchor(anchor: str | Path) -> bool:
@@ -889,7 +901,8 @@ def read_related_grafted(anchors: list[str | Path]) -> RelatedConfig:
     A single-anchor list reproduces the pre-graft single-repo behavior exactly, so
     callers can always route reads through this function.
     """
-    return related_acquisition.grafted(anchors)
+    grafted = cast(Callable[[list[str | Path]], RelatedConfig], related_acquisition.grafted)
+    return grafted(anchors)
 
 
 def list_related_grafted(
@@ -1326,7 +1339,7 @@ def _explore_hint(kind: str, *, name: str, workspace: str, delegate: str,
             _EXPLORE_LEAD,
             f"CodeSpace checkout at {ws}: `agent-codespaces ssh {name}` and "
             f"grep/read there, or delegate a read task via "
-            f"`agent-bridge send codespace:<name> \"<read-only task>\"`.",
+            f"`agent-bridge send codespace:<name> \"<read-only task>\" --legacy-selector`.",
         ]
     if kind == "container":
         if available_here:
@@ -1340,13 +1353,13 @@ def _explore_hint(kind: str, *, name: str, workspace: str, delegate: str,
         return [
             _EXPLORE_LEAD,
             f"No local container here -- delegate the exploration to a fleet "
-            f"host ({avail}) via `agent-bridge send <machine> \"<read task>\"`.",
+            f"host ({avail}) via `agent-bridge send <machine> \"<read task>\" --legacy-selector`.",
         ]
     if kind == "machine":
         return [
             _EXPLORE_LEAD,
             f"The checkout lives on '{target_machine}' -- explore it there via "
-            f"`agent-bridge send {target_machine} \"<read task>\"` rather than "
+            f"`agent-bridge send {target_machine} \"<read task>\" --legacy-selector` rather than "
             f"reading it remotely from here.",
         ]
     return []
@@ -1438,7 +1451,7 @@ def build_resolution(
             f"Preferred locus is a CodeSpace (delegate via "
             f"{entry.delegate or 'agent-codespaces'}).",
             f"Provision/reuse (headless, no TTY): {create}",
-            "Dispatch work: `agent-bridge send codespace:<name> \"<task>\"` "
+            "Dispatch work: `agent-bridge send codespace:<name> \"<task>\" --legacy-selector` "
             "(or `agent-codespaces ssh <name>`).",
         ]
         if mach or loc:
@@ -1460,7 +1473,7 @@ def build_resolution(
             res.notes.append(
                 f"A local container fleet is also available here: "
                 f"`agent-containers up {name}` then "
-                f"`agent-bridge send container:<name> \"<task>\"`."
+                f"`agent-bridge send container:<name> \"<task>\" --legacy-selector`."
             )
         return res
 
@@ -1476,7 +1489,7 @@ def build_resolution(
                 f"{entry.delegate or 'agent-containers'}).",
                 f"Bring up/reuse the fleet (built from {repo}): "
                 f"`agent-containers up {name}`.",
-                "Dispatch work: `agent-bridge send container:<name> \"<task>\"`.",
+                "Dispatch work: `agent-bridge send container:<name> \"<task>\" --legacy-selector`.",
             ]
             if ws:
                 res.notes.append(f"Workspace checkout in the container: {ws}.")
@@ -1494,7 +1507,7 @@ def build_resolution(
             )
             res.steps = [
                 f"Delegate via {via} to a fleet host: "
-                f"`agent-bridge send <machine> \"<task>\"`.",
+                f"`agent-bridge send <machine> \"<task>\" --legacy-selector`.",
             ]
             res.explore = _explore_hint(
                 "container", name=name, workspace=ws, delegate=via,
@@ -1506,7 +1519,7 @@ def build_resolution(
                 res.notes.append(
                     f"Or use the CodeSpace from any machine: "
                     f"`agent-codespaces create {cs_repo}` then "
-                    f"`agent-bridge send codespace:<name> \"<task>\"`."
+                    f"`agent-bridge send codespace:<name> \"<task>\" --legacy-selector`."
                 )
         return res
 
@@ -1522,7 +1535,7 @@ def build_resolution(
             res.steps = [
                 f"Preferred locus is machine '{target}' (you are on "
                 f"'{current_machine}').",
-                f"Delegate via {via}: `agent-bridge send {target} \"<task>\"`.",
+                f"Delegate via {via}: `agent-bridge send {target} \"<task>\" --legacy-selector`.",
             ]
             res.explore = _explore_hint(
                 "machine", name=name, workspace="", delegate=via,
@@ -1540,13 +1553,13 @@ def build_resolution(
         )
         res.steps = [
             f"Delegate via {via} to one of [{', '.join(machines)}]: "
-            f"`agent-bridge send <machine> \"<task>\"`.",
+            f"`agent-bridge send <machine> \"<task>\" --legacy-selector`.",
         ]
         res.explore = [
             _EXPLORE_LEAD,
             f"The checkout lives on [{', '.join(machines)}], not here -- "
             f"explore it there via `agent-bridge send <machine> "
-            f"\"<read task>\"` rather than reading it remotely from here.",
+            f"\"<read task>\" --legacy-selector` rather than reading it remotely from here.",
         ]
         return res
 

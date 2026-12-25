@@ -19,10 +19,14 @@ the right one is the whole game:
   readers. It *travels with that repo*. A reusable harness carries shared
   conventions; its bound private knowledge repo can carry adopter preferences
   and topology without making them part of the shared harness.
-- **Machine-local / user-global** — under `~/` (`~/.copilot`,
-  `~/.copilot-extensions/marketplaces/<marketplace-id>/`, and transitional
-  `~/.agent-*` / `~/.{project}` roots), **per-user and per-machine**, and
-  **never committed**. Holds secrets, absolute paths, machine identity, and
+- **Machine-local / user-global** — under `~/.copilot-extensions/` (primary
+  new application footprint: `install-footprint`, `registry/`, `apps/<app>/`,
+  `promoted-footprint-override.json`, `maintenance.json`, `killswitches.yaml`),
+  `~/.copilot/` (strictly Copilot CLI settings/state only — zero non-Copilot
+  files), shared Worktrees provider registrations
+  (`~/.agent-worktrees/control-plane-providers.d/`), and legacy `~/.agent-*` /
+  `~/.{project}` roots on unmigrated machines. **Per-user and per-machine**,
+  and **never committed**. Holds secrets, absolute paths, machine identity, and
   personal preferences.
 
 This split is not arbitrary — it follows the
@@ -70,7 +74,7 @@ installation receipts or live registrations.
 | agent-pull-requests | [Configuration and delegated policy](../plugins/agent-pull-requests/docs/configuration.md) | Worktrees owns target/provider policy; watch/review records are state |
 | agent-logger | [Configuration reference](../plugins/agent-logger/docs/config-reference.md) | Logging/sync opt-in, private sources/sinks and scheduled-process ownership |
 | agent-index | [Configuration reference](../plugins/agent-index/docs/configuration.md) | Installation role, index readiness and authorized corpus access |
-| agent-conduct-guidance | [Configuration and model-routing schema](../plugins/agent-conduct-guidance/docs/configuration.md) | Repository trust and demonstrated model eligibility |
+| agent-conduct-guidance | [Payload configuration and operational state](../plugins/agent-conduct-guidance/docs/configuration.md) | No preference schema; the maintenance notice is operational state |
 | agent-machines | [Requirement package configuration](../plugins/agent-machines/docs/configuration.md) | Resource authority, installation admission and explicit application |
 | agent-ssh | [Mesh and transport configuration](../plugins/agent-ssh/docs/configuration.md) | Logical execution identity, transport admission and credentials |
 | agent-bridge | [Configuration reference](../plugins/agent-bridge/docs/configuration.md), [machine profiles](../plugins/agent-bridge/docs/machine-config.md) | Adopted profile, selected execution target and service/resource custody |
@@ -113,34 +117,50 @@ machine key, not the address grammar.
 | `<repo>/.copilot-extensions/agent-codespaces/config.yaml` | **Supplementary** Codespace overrides + credential-relay policy (control repo). Most repos need none — machine defaults, `/workspaces/<basename>`, and the git-credential relay are convention-derived. Legacy `.agent-codespaces/config.yaml` and repo-root `codespaces.yaml` remain readable (relocate with `config migrate`). Explicit marketplace-specific overrides live under `.copilot-extensions/agent-codespaces/marketplaces/<marketplace-id>/config.yaml`. | `codespaces-setup` |
 | `<repo>/.copilot-extensions/agent-dispatch/registrar/` · `identities/` | Repo-owned declarative supervisor registrations and reusable worker identities. Legacy `.agent-dispatch/registrar/` and `.agent-dispatch/identities/` remain readable. Explicit marketplace-specific overrides live under `.copilot-extensions/agent-dispatch/marketplaces/<marketplace-id>/...`. | normal repo edit / `agent-dispatch ... setup` |
 | `<repo>/.copilot-extensions/agent-index/config.yaml` | Repo-owned indexer designation and corpus scopes. Legacy `<repo>/.agent-index/config.yaml` remains readable. Explicit marketplace-specific overrides live under `.copilot-extensions/agent-index/marketplaces/<marketplace-id>/config.yaml`. | `agent-index setup` / normal repo edit |
-| `<repo>/.copilot-extensions/agent-machines/` | Repo-owned requirement packages under `all/` and `machines/<machine>/`. Legacy `.agent-machines/` and `.github/machine-state/` remain readable. Explicit marketplace-specific overlays live under `.copilot-extensions/agent-machines/marketplaces/<marketplace-id>/`. | normal repo edit / `agent-machines migrate` |
+| `<repo>/.copilot-extensions/agent-machines/` | Repo-owned requirement packages under `all/` and `machines/<machine>/`. Legacy `.agent-machines/` remains readable; the retired `.github/machine-state/` is not read (`agent-machines migrate` moves it). Explicit marketplace-specific overlays live under `.copilot-extensions/agent-machines/marketplaces/<marketplace-id>/`. | normal repo edit / `agent-machines migrate` |
 | `<repo>/.copilot-extensions/agent-containers/containers.yaml` | Container fleet defaults (control repo). Legacy `<repo>/containers.yaml` remains readable. Fleets shipped by active plugins (`containersConfig` in `plugin.json`) merge beneath it per fleet and per key; an empty fleet entry removes a plugin-shipped fleet. | `containers-fleet` |
-| `.github/agents/<name>.mcp.yaml` | A **repo-scoped** agent-mcp bridge config | you (per the `agent-mcp:agent-mcp` skill) |
+| `<repo>/.copilot-extensions/agent-mcp/agents/<name>.mcp.yaml` | A **repo-scoped** agent-mcp bridge config. The deprecated `.github/agents/<name>.mcp.yaml` is still read, with a notice, when the new file is absent. | you (per the `agent-mcp:agent-mcp` skill) |
+| `<repo>/.copilot-extensions/ai-attribution/config.conf` · `config.json` | Repository attribution defaults (`config.conf`) and signature/comment profile (`config.json`). The deprecated `.github/ai-attribution.conf` and `.github/ai-attribution.json` are still read, with a notice, when the new file is absent. | `ai-attribution-setup` / normal repo edit |
 | `<repo>/.context-handoff/config.yaml` | Optional repository-owned context-handoff policy (`mode`, percent or absolute-token thresholds). Merges per key over the user-global `~/.context-handoff/config.yaml` defaults. | context-handoff repo setup / normal repo edit |
 | `<repo>/.copilot-extensions/efforts/config.json` | Exact repository adoption marker for required effort-backed planning (`version: 1`, `enforcement: required`) | `efforts:efforts-setup` / normal repo edit |
 | `tools/setup/setup.{ps1,sh}` | The session setup script run before Copilot launches | `create-setup-script` |
 
 ### Machine-local / user-global (never committed)
 
+On the **new application footprint** (`~/.copilot-extensions/install-footprint`
+= `new`), managed runtime configuration and durable state live under
+`~/.copilot-extensions/apps/<app>/` (outside immutable `versions/<slot>/`
+directories). On unmigrated **legacy-footprint** machines, the legacy
+`~/.agent-*` and `~/.{project}` roots remain in use until migrated via
+[footprint migration](footprint-migration.md).
+
 | File | Purpose | Written by |
 |------|---------|-----------|
-| `~/.copilot/settings.json` | Per-user CLI settings and user-global plugin activation, including session extensions | you |
-| `~/.copilot-extensions/installation-mode.json` | OS-profile-pinned desired installation mode: legacy by default, with namespaced opt-in and exact marketplace/plugin overrides | you, through explicit machine-local policy |
-| `~/.copilot-extensions/maintenance` + `maintenance.json` | Existence gate plus strict ownership sidecar that quiesces new plugin activity during user-wide surgical maintenance | maintenance command / you |
-| `~/.agent-worktrees/config.yaml` | Machine-wide defaults: `srcroot`, `machine`, `platform`, `copilot_profiles` | `install` |
-| `~/.agent-worktrees/repos.yaml` · `projects.yaml` | The repos registry + adopted-projects registry (checkout paths, class) | `repos` / `register` |
+| `~/.copilot/settings.json` | Per-user Copilot CLI settings and user-global plugin activation, including session extensions (no non-Copilot files belong under `~/.copilot/`) | you |
+| `<checkout>/.github/copilot/settings.local.json` | Pure-schema, untracked, git-excluded (`.git/info/exclude`) marketplace directory overlay when a local promoted-footprint override is active | `agent-worktrees refresh-promoted-overlays` / session preparation |
+| `~/.copilot-extensions/install-footprint` | User-wide application footprint selector: `new` selects `~/.copilot-extensions/apps/<app>/` ([new bootstrap](new-footprint-bootstrap.md)); missing or `legacy` keeps the legacy `~/.<app>/` footprint | you, `bootstrap.{sh,ps1} --force-new-footprint`, or `worktree-manager footprint migrate` |
+| `~/.copilot-extensions/promoted-footprint-override.json` | Optional persistent machine-local promoted-footprint override (`schema: "copilot-extensions.promoted-footprint-override"`, `version: 1`, `path: "<abs-root>"`); lower precedence than bootstrap `--promoted-footprint` / `-PromotedFootprint` and `COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT` | you / local promotion workflow |
+| `~/.copilot-extensions/agent-worktrees/promoted-footprint-overlays.json` | External ownership ledger for pure-schema `settings.local.json` overlays across managed checkouts | `agent-worktrees` |
+| `~/.copilot-extensions/registry/` | New-footprint suite registry (`config.yaml`, `repos.yaml`, `projects.yaml`, `footprint.json`) | `install/new-footprint/bootstrap.{sh,ps1}`, `repos` / `register`, `worktree-manager footprint migrate` |
+| `~/.copilot-extensions/apps/<app>/` | New-footprint application home (`versions/<slot>/.venv`, `current-version`, durable `state/` and config outside slots) | `install/new-footprint/bootstrap.{sh,ps1}`, `<repo> update`, `worktree-manager footprint migrate` |
+| `~/.agent-worktrees/control-plane-providers.d/` | Machine-global provider discovery manifests (remains in place across both new and legacy footprints, alongside `accounts.yaml`) | Manager / application setup |
+| `~/.copilot-extensions/maintenance` + `maintenance.json` | Existence gate plus strict ownership sidecar that quiesces new plugin activity during user-wide maintenance or footprint migration | maintenance / migration command or you |
+| `~/.copilot-extensions/killswitches.yaml` | `<1s` subsystem and GUID revertibility table (alongside `CE_KILLSWITCH` / `CE_BREAKGLASS=1`) | you |
+| `~/.copilot-extensions/footprint-migration/` | Legacy-to-new migration journals and rollback evidence | `worktree-manager footprint migrate` |
+| `<manager-configuration-root>/config.toml` | Manager-owned configuration (`~/.copilot-extensions/apps/worktree-manager/config.toml` on new footprint; `~/.worktree-manager/config.toml` on legacy); includes `[ahp]`, `[restart_recovery]`, `[maintenance]`, and optional `[repository_suite]` association ([fresh-source-recovery](fresh-source-recovery.md#association-adapter-receiving-contract)). Semantic `[[model_slots]]` and `[role_models]` live strictly in the consumer harness at `<repo>/.copilot-extensions/worktree-manager/model-slots.toml` | Existing Manager configuration owner; consumer harness for `model-slots.toml` |
+| `~/.copilot-extensions/registry/config.yaml` (legacy: `~/.agent-worktrees/config.yaml`) | Machine-wide defaults: `srcroot`, `machine`, `platform`, `copilot_profiles` | `install` / `register` |
+| `~/.copilot-extensions/registry/repos.yaml` · `projects.yaml` (legacy: `~/.agent-worktrees/`) | The repos registry + adopted-projects registry (checkout paths, class) | `repos` / `register` |
 | `~/.{project}/config.yaml` | Per-machine overrides + the adapter that makes a *foreign* repo compatible | `register` (machine wiring) |
-| `~/.agent-bridge/config.yaml` · `auth.yaml` | Bridge service config + bearer token (**secret**) | `install`, `agent-bridge config adopt`, and the service |
-| `~/.agent-logger/config.yaml` | Session-logging config (store dir, sync target) | `install` / you |
+| `~/.agent-bridge/config.yaml` · `auth.yaml` (legacy root; `apps/agent-bridge/` on new footprint) | Bridge service config + bearer token (**secret**) | `install`, `agent-bridge config adopt`, and the service |
+| `~/.agent-logger/config.yaml` (legacy root; `apps/agent-logger/` on new footprint) | Session-logging config (store dir, sync target) | `install` / you |
 | `~/.context-handoff/config.yaml` | User-global default context-handoff policy for payload-only sessions (lower priority than a repo's `.context-handoff/config.yaml`) | you |
-| `~/.agent-mcp/bridges/<name>` | A **personal / cross-repo** agent-mcp bridge config | you (per the `agent-mcp:agent-mcp` skill) |
-| `~/.budget-guidance/config.json` | Inert, per-user current budget readings and source authority | you / `budget-guidance-setup` |
-| `~/.agent-*/deploy-manifest.json`, runtime state | Per-machine runtime footprint (version, source, venv) | `install` / `update` |
+| `~/.agent-mcp/bridges/<name>` (legacy root; `apps/agent-mcp/` on new footprint) | A **personal / cross-repo** agent-mcp bridge config | you (per the `agent-mcp:agent-mcp` skill) |
+| `~/.copilot-extensions/installation-mode.json` (retired) | Historical marketplace-cell opt-in flag; marketplace installation cells are a [retired paradigm](COMPATIBILITY.md#2-explicitly-retired-paradigms-do-not-extend-or-re-introduce) (do not enable for new setups) | historical / migration only |
 
 The table is an ownership map, not a requirement to create every file.
-Resolve actual runtime roots and command paths from the selected plugin's
-installation context; `~/.agent-*` entries are documented legacy locations,
-not safe hardcoded cross-plugin discovery paths. See
+Resolve actual runtime roots and command paths from the active footprint
+(`~/.copilot-extensions/install-footprint`) and the selected owner's
+configuration rather than hardcoding legacy `~/.agent-*` paths. See
 [agent-facing invocation](architecture.md#agent-facing-invocation-and-command-glossaries).
 
 Plugin payloads can be activated through trusted repository settings, while
@@ -155,6 +175,14 @@ and the [install contract](install-contract.md). Do not apply that extension
 prerequisite to every ordinary plugin payload.
 
 ### Marketplace installation cells
+
+> **Retired for new adoption:** per
+> [COMPATIBILITY.md](COMPATIBILITY.md#2-explicitly-retired-paradigms-do-not-extend-or-re-introduce),
+> multi-marketplace installation cells (`~/.copilot-extensions/marketplaces/<marketplace-id>/`)
+> are retired in favor of one active `~/.copilot-extensions/apps/<app>/`
+> footprint per OS user account (with `$COPILOT_EXTENSIONS_HOME` available for
+> isolated clean-room testing). The summary below is retained only for
+> diagnosing or migrating pre-existing cell-mode installations.
 
 The target machine-local contract qualifies plugin-owned configuration and
 state by globally distinguishing marketplace provenance:
@@ -216,7 +244,7 @@ unqualified state automatically. See
 
 - **The same capability has both an in-repo and a user-global slot.** `agent-mcp`
   is the clearest case: a **repo-scoped** MCP bridge belongs in
-  `.github/agents/<name>.mcp.yaml` (committed, shared with the repo); a
+  `.copilot-extensions/agent-mcp/agents/<name>.mcp.yaml` (committed, shared with the repo); a
   **personal / cross-repo** one belongs in `~/.agent-mcp/bridges/<name>`
   (machine-local). Same file format, different home, chosen by *who the config is
   for*. The plugin-enable split is analogous: repo-scoped `enabledPlugins` in

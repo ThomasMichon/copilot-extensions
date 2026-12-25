@@ -9,19 +9,52 @@ import re
 import shutil
 import stat
 import sys
-import tempfile
 import time
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
-from typing import Any, Callable, ContextManager, Iterator
+from typing import Any, Callable, ContextManager, Iterator, cast
+
+
+_cached_identity_component: ModuleType | None = None
+
+
+def _identity_component(runtime: ModuleType | None = None) -> Any:
+    global _cached_identity_component
+    loader = getattr(runtime, "_runtime_component", None)
+    if callable(loader):
+        return loader("versioned_runtime_identity")
+    if _cached_identity_component is None:
+        source = Path(__file__).with_name("versioned_runtime_identity.py")
+        spec = importlib.util.spec_from_file_location(__name__ + "_identity", source)
+        if spec is None or spec.loader is None:
+            raise FileNotFoundError(f"Runtime identity component is unavailable: {source}")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
+        exec(compile(native_path(source).read_bytes(), str(source), "exec"), module.__dict__)
+        _cached_identity_component = module
+    return _cached_identity_component
+
+
+def private_staging_dir(
+    parent: Path, *, prefix: str = ".stage-", runtime: ModuleType | None = None,
+) -> ContextManager[Path]:
+    return cast(ContextManager[Path], _identity_component(runtime).private_staging_dir(parent, prefix=prefix))
+
+
+def pin_and_verify_private_directory_acl(
+    path: Path, *, runtime: ModuleType | None = None,
+) -> None:
+    _identity_component(runtime).pin_and_verify_private_directory_acl(path)
 
 
 def publish_prepared_snapshot(
     candidate: Path, snapshot: Path, *, runtime: ModuleType, verify: Callable[[Path], None],
 ) -> None:
     """Publish a verified candidate, retrying only bounded Windows sharing failures."""
+    if sys.platform == "win32" and native_path(candidate).is_dir():
+        pin_and_verify_private_directory_acl(candidate, runtime=runtime)
     for attempt in range(runtime._AV_RETRY_ATTEMPTS):
         verify(candidate)
         if os.path.lexists(snapshot):
@@ -50,8 +83,8 @@ def publish_source_snapshot(
             verify(snapshot)
             verify(payload)
             return snapshot
-        with tempfile.TemporaryDirectory(prefix=".source-", dir=snapshots) as temporary:
-            candidate = Path(temporary) / "payload"
+        with private_staging_dir(snapshots, prefix=".source-", runtime=runtime) as temporary:
+            candidate = temporary / "payload"
             def copy(origin: str | os.PathLike[str], destination: str | os.PathLike[str]) -> str | os.PathLike[str]:
                 result = shutil.copy2(origin, destination)
                 if on_progress is not None:
@@ -193,126 +226,12 @@ def retention_custody(
         yield vdir, descriptor
 
 
-def require_immutable_environment(
-    slot: Path, *, error_type: type[RuntimeError], read_json: Callable[[Path], object],
-) -> None:
-    """Inspect installed files without executing a candidate's Python or hooks.
-
-    Non-Python slots remain supported. Python slots may use the base interpreter,
-    but their installed packages and path hooks must not refer outside the slot.
-    Historical published slots are diagnosed, never repaired by this check.
-    """
-    base = native_path(slot).resolve()
-
-    def text_lines(path: Path) -> list[str]:
-        try:
-            return native_path(path).read_text(encoding="utf-8-sig").splitlines()
-        except UnicodeError as exc:
-            raise error_type(f"Invalid installed text metadata: {path}") from exc
-
-    def ordinary(path: Path) -> None:
-        info = native_path(path).lstat()
-        if (
-            not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode))
-            or getattr(info, "st_file_attributes", 0) & 0x400
-        ):
-            raise error_type(f"Installed runtime content must be ordinary files, not redirected: {path}")
-
-    environments = [slot]
-    nested = slot / ".venv"
-    if os.path.lexists(native_path(nested)):
-        ordinary(nested)
-        environments.append(nested)
-    sites = []
-    for environment in environments:
-        config = environment / "pyvenv.cfg"
-        if os.path.lexists(native_path(config)):
-            ordinary(config)
-            for line in text_lines(config):
-                key, separator, value = line.partition("=")
-                if separator and key.strip().casefold() == "include-system-site-packages":
-                    if value.strip().casefold() != "false":
-                        raise error_type("Deployed Python must not include system site-packages")
-
-        sites.append(environment / "Lib" / "site-packages")
-        for name in ("lib", "lib64"):
-            library = environment / name
-            if os.path.lexists(native_path(library)):
-                if not native_path(library).resolve().is_relative_to(base):
-                    raise error_type(f"Installed library path escapes its runtime: {library}")
-                sites.extend(native_path(library).glob("python*/site-packages"))
-    seen = set()
-    for site in sites:
-        if not os.path.lexists(native_path(site)):
-            continue
-        resolved = native_path(site).resolve()
-        if not resolved.is_relative_to(base):
-            raise error_type(f"Installed site-packages escapes its runtime: {site}")
-        ordinary(site)
-        if resolved in seen:
-            continue
-        seen.add(resolved)
-
-        def walk_error(error: OSError) -> None:
-            raise error
-
-        for directory, directories, files in os.walk(native_path(site), onerror=walk_error):
-            parent = site / Path(directory).relative_to(native_path(site))
-            for name in directories + files:
-                path = parent / name
-                ordinary(path)
-                if name.casefold().endswith(".egg-link") or name.casefold().startswith("__editable__"):
-                    raise error_type(f"Editable installation is not deployable: {path}")
-            for name in files:
-                path = parent / name
-                if name.casefold() == "direct_url.json" and parent.name.casefold().endswith(".dist-info"):
-                    try:
-                        origin = read_json(native_path(path))
-                    except ValueError as exc:
-                        raise error_type(f"Invalid installed origin metadata: {path}") from exc
-                    if not isinstance(origin, dict) or not isinstance(origin.get("dir_info", {}), dict):
-                        raise error_type(f"Invalid installed origin metadata: {path}")
-                    editable = origin.get("dir_info", {}).get("editable", False)
-                    if editable is not False:
-                        raise error_type(f"Editable installation is not deployable: {path}")
-                if parent != site or not name.casefold().endswith(".pth"):
-                    continue
-                for line in text_lines(path):
-                    line = line.rstrip()
-                    if not line or line.startswith("#"):
-                        continue
-                    if line.startswith(("import ", "import\t")):
-                        # These are standard installed-package bootstrap hooks.
-                        # Unknown executable hooks cannot prove source independence.
-                        if name == "immutable_runtime.pth" and line == (
-                            "import sys; sys.dont_write_bytecode = True"
-                        ):
-                            continue
-                        if name == "_virtualenv.pth" and line == "import _virtualenv":
-                            if native_path(site / "_virtualenv.py").is_file():
-                                continue
-                        if name == "distutils-precedence.pth" and line == (
-                            "import os; var = 'SETUPTOOLS_USE_DISTUTILS'; "
-                            "enabled = os.environ.get(var, 'local') == 'local'; "
-                            "enabled and __import__('_distutils_hack').add_shim();"
-                        ) and native_path(site / "_distutils_hack" / "__init__.py").is_file():
-                            continue
-                        if (
-                            name == "pywin32.pth" and line == "import pywin32_bootstrap"
-                            and native_path(site / "win32" / "lib" / "pywin32_bootstrap.py").is_file()
-                            and native_path(site / "pywin32_system32").is_dir()
-                        ):
-                            continue
-                        raise error_type(f"Unverified executable installed path hook: {path}")
-                    if not native_path(site / line).resolve().is_relative_to(base):
-                        raise error_type(f"Installed path hook escapes its runtime: {path}")
-
-
 def retain_helpers(slot: Path, *, complete: bool, context_source: Path | None = None) -> None:
     """Retain the canonical helper bundle before publishing an immutable slot."""
     source = Path(__file__).resolve().parent
     names = (
         "runtime_launcher.py", "versioned_runtime.py", "versioned_runtime_leases.py", "versioned_runtime_source.py",
+        "versioned_runtime_identity.py", "versioned_runtime_fingerprint.py",
         "versioned_runtime_construction.py", "versioned_runtime_publication.py",
         "versioned_runtime_cache.py", "daemon_instance_runtime.pyz",
     )
@@ -645,6 +564,45 @@ _runtime_construction_begin() {
     local python="$1" helper="$2" root="$3" version="$4" hash="$5" link="$6"
     local owner="${7:-}"
     local footprint="${8:-}" plugin="${9:-}"
+    local profile="" directory="" payload="" uv="" health=""
+    local repair=0 seen="" option
+    local native_args=()
+    if [[ "$#" -gt 9 ]]; then
+        shift 9
+        while [[ "$#" -gt 0 ]]; do
+            option="$1"
+            case " $seen " in
+                *" $option "*) printf '%s\n' "Duplicate construction option: $option" >&2; return 1;;
+            esac
+            seen="$seen $option"
+            case "$option" in
+                --wheel-profile|--wheel-directory|--payload|--uv|--health-module|--health-callable)
+                    [[ "$#" -ge 2 && -n "$2" && "$2" != --* ]] || {
+                        printf '%s\n' "Construction option requires a value: $option" >&2; return 1;
+                    }
+                    case "$option" in
+                        --wheel-profile) profile="$2";;
+                        --wheel-directory) directory="$2";;
+                        --payload) payload="$2";;
+                        --uv) uv="$2";;
+                        --health-module) health="$2";;
+                        --health-callable) :;;
+                    esac
+                    native_args+=("$option" "$2")
+                    shift 2;;
+                --repair) repair=1; native_args+=("$option"); shift;;
+                --nested-environment) native_args+=("$option"); shift;;
+                *) printf '%s\n' "Unsupported construction option: $option" >&2; return 1;;
+            esac
+        done
+    fi
+    if [[ -n "$seen" ]]; then
+        [[ -n "$profile" && -n "$directory" && -n "$payload" && -n "$uv" &&
+            -n "$health" && -n "$plugin" && -z "$owner" && -z "$footprint" ]] || {
+            printf '%s\n' 'Wheel construction requires its complete independent native input' >&2
+            return 1
+        }
+    fi
     if [[ -n "${_RUNTIME_CONSTRUCTION_PID:-}" ]]; then
         [[ "$_RUNTIME_CONSTRUCTION_KEY" == "$root/$version" ]] || {
             printf '%s\n' 'A different runtime construction is still unsettled' >&2; return 1;
@@ -681,6 +639,8 @@ _runtime_construction_begin() {
     trap 'exit 130' INT
     trap 'exit 143' TERM
     _RUNTIME_CONSTRUCTION_COMPLETE=0
+    _RUNTIME_CONSTRUCTION_NATIVE=0
+    [[ -z "$profile" ]] || _RUNTIME_CONSTRUCTION_NATIVE=1
     _RUNTIME_CONSTRUCTION_CHANNEL=""
     mkdir -p -- "$root" || return 1
     _RUNTIME_CONSTRUCTION_CHANNEL="$(mktemp -d "$root/.construction-channel.XXXXXXXX")" || return 1
@@ -709,9 +669,16 @@ _runtime_construction_begin() {
         eval "exec $write_fd>&- $read_fd<&- $bootstrap_fd>&-"
         rm -f -- "$_RUNTIME_CONSTRUCTION_CHANNEL/commands" "$_RUNTIME_CONSTRUCTION_CHANNEL/replies" &&
             rmdir -- "$_RUNTIME_CONSTRUCTION_CHANNEL" || exit 1
-        set -- "$base" -I -B "$helper" --root "$root" --link-name "$link" construction-session "$version" --payload-hash "$hash"
-        [[ -z "$owner" ]] || set -- "$@" --dev-owner "$owner"
-        [[ -z "$footprint" ]] || set -- "$@" --footprint "$footprint" --plugin "$plugin"
+        if [[ -n "$profile" ]]; then
+            set -- "$base" -I -B "${helper%/*}/install_source.py" \
+                --native-session --component "$plugin" --root "$root" --base-python "$base" \
+                --expected-runtime-version "$version" --expected-payload-hash "$hash" \
+                "${native_args[@]}"
+        else
+            set -- "$base" -I -B "$helper" --root "$root" --link-name "$link" construction-session "$version" --payload-hash "$hash"
+            [[ -z "$owner" ]] || set -- "$@" --dev-owner "$owner"
+            [[ -z "$footprint" ]] || set -- "$@" --footprint "$footprint" --plugin "$plugin"
+        fi
         exec "$@"
     } &
     _RUNTIME_CONSTRUCTION_PID="$!"
@@ -730,6 +697,21 @@ _runtime_construction_begin() {
     fi
     # The child removed its private rendezvous before emitting admission.
     _RUNTIME_CONSTRUCTION_CHANNEL=""
+    if [[ -n "$profile" ]]; then
+        local selected
+        selected="$("$base" -I -B -c 'import json,re,sys
+d=json.loads(sys.argv[1])
+version, digest, repair = sys.argv[2:]
+assert set(d)=={"admission","version","payload_hash","reused"}
+assert d["admission"]=="reuse" and d["payload_hash"]==digest
+assert type(d["reused"]) is bool
+assert (re.fullmatch(re.escape(version)+r"\.repair\.[0-9a-f]{32}",d["version"]) and not d["reused"]
+        if repair=="1" else d["version"]==version)
+print(d["version"])' "$reply" "$version" "$hash" "$repair")" || return 1
+        _RUNTIME_CONSTRUCTION_VERSION="$selected"
+        _RUNTIME_CONSTRUCTION_KEY="$root/$selected"
+        reply='{"admission": "reuse"}'
+    fi
     if [[ -n "$footprint" ]]; then
         local fields
         fields="$("$base" -I -c 'import json,re,sys
@@ -785,7 +767,11 @@ _runtime_construction_finish() {
     if [[ "$command" == settled ]]; then
         [[ "$reply" == '{"settled": true}' ]] || rc=1
     else
-        [[ "$reply" == '{"aborted": true}' ]] || rc=1
+        if [[ "${_RUNTIME_CONSTRUCTION_NATIVE:-0}" == 1 ]]; then
+            [[ "$reply" == '{"aborted": true, "candidate_retained": true}' ]] || rc=1
+        else
+            [[ "$reply" == '{"aborted": true}' ]] || rc=1
+        fi
     fi
     _runtime_construction_channels_close
     wait "$_RUNTIME_CONSTRUCTION_PID" || rc=1

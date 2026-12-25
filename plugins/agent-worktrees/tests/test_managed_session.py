@@ -5,6 +5,8 @@ from __future__ import annotations
 import importlib.util
 import hashlib
 import io
+from contextlib import ExitStack, contextmanager
+from collections.abc import Iterator
 import json
 import os
 from pathlib import Path
@@ -13,11 +15,19 @@ import shutil
 import subprocess
 import sys
 import time
+from types import ModuleType
+from typing import Any, Callable, NoReturn
 
 import pytest
 from agent_procutil import no_window_kwargs
+from native_rpc_fixture import (
+    PHASE_BUFFER_WRITER, RPC_DETAIL_PHASES, RPC_PHASES, SHARED_PHASE_BUFFER_WRITER,
+    instrument_native_transport,
+    retained_rpc_command, retained_rpc_phases, rpc_clock_phase,
+)
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
+ResidentFactory = Callable[..., list[dict[str, Any]]]
 WRITE_ALIASES = (
     "str_replace", "str_replace_editor", "str_replace_based_edit_tool",
     "write", "write_file", "insert", "new_file", "multi_edit",
@@ -32,6 +42,7 @@ PATCH_PROTECTED_CASES = (
     "patch-protected-move", "patch-protected-direct", "patch-protected-structured",
     "patch-protected-batch", "patch-protected-freeform", "patch-protected-commented-json",
 )
+NATIVE_RPC_PHASES = RPC_PHASES
 NATIVE_WRITE_PHASES = {
     "command-entry", "helper-loaded", "input-complete", "output-complete",
     "script-entry", "membership-start", "membership-complete",
@@ -42,16 +53,19 @@ NATIVE_WRITE_PHASES = {
     "command-complete", "admission-start", "admission-complete", "read-proof-start",
     "read-proof-complete", "source-proof-start", "source-proof-complete", "policy-complete",
     "runtime-start", "runtime-complete",
-}
+} | set(NATIVE_RPC_PHASES)
 NATIVE_WRITE_PHASE_WRITER = (
+    PHASE_BUFFER_WRITER +
     "function Write-NativeWriteFixturePhase([string]$Name) { "
+    "if (Add-NativeWriteFixturePhase $Name) { return }; "
     "[Console]::Error.WriteLine('NATIVE_WRITE_FIXTURE_PHASE ' + "
     "[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds().ToString("
     "[Globalization.CultureInfo]::InvariantCulture) + ' ' + $Name) }; "
     "Write-NativeWriteFixturePhase 'command-entry'; "
 )
-NATIVE_WRITE_LOAD_WRITER = """
+NATIVE_WRITE_LOAD_WRITER = PHASE_BUFFER_WRITER + """
 function Write-NativeWriteFixtureCpuPhase([string]$Name) {
+    if (Add-NativeWriteFixturePhase $Name) { return }
     $process = [Diagnostics.Process]::GetCurrentProcess()
     try { $cpu = $process.TotalProcessorTime.Ticks }
     finally { $process.Dispose() }
@@ -169,7 +183,7 @@ function Test-NativePreToolRead([object]$Payload, [bool]$PreparedMembership = $f
 """
 
 
-def native_write_fixture_launch(stderr):
+def native_write_fixture_launch(stderr: bytes) -> tuple[dict[str, int] | None, bytes]:
     launch, errors = None, []
     fields = ("birth_filetime", "entry_utc_ms", "qpc", "frequency", "cpu_ticks")
     for line in stderr.splitlines(keepends=True):
@@ -189,9 +203,25 @@ def native_write_fixture_launch(stderr):
     return launch, b"".join(errors)
 
 
-def native_write_fixture_stderr(stderr):
+def require_native_write_fixture_success(
+    result: subprocess.CompletedProcess[bytes], progress: str, *,
+    start_ms: int, launch: dict[str, int] | None, native_seconds: float,
+) -> None:
+    """Keep launch identity outside pytest's abbreviated container rendering."""
+    context = {"start_ms": start_ms, "launch": launch, "native_entry_seconds": native_seconds}
+    assert result.returncode == 0 and not result.stderr, (
+        "native_launch_context=" + json.dumps(context, sort_keys=True)
+        + "\n" + repr((result.stdout, result.stderr, progress))
+    )
+
+
+def native_write_fixture_stderr(stderr: bytes) -> tuple[str, bytes]:
     phases, errors = [], []
     for line in stderr.splitlines(keepends=True):
+        clock = rpc_clock_phase(line)
+        if clock is not None:
+            phases.append(clock)
+            continue
         match = re.fullmatch(
             rb"NATIVE_WRITE_FIXTURE_PHASE ([0-9]{1,20}) ([a-z-]+)"
             rb"( cpu_ticks=[0-9]{1,20}( utility=[01] web=[01])?)?\r?\n", line,
@@ -205,6 +235,7 @@ def native_write_fixture_stderr(stderr):
                     b"json-web-load", b"json-resolver-type", b"json-resolver-create",
                     b"json-serializer-create", b"json-deserialize", b"json-deserialized",
                 }
+                or not match[4] and match[2].decode("ascii") in NATIVE_RPC_PHASES
             )
         ):
             phases.append(
@@ -216,7 +247,7 @@ def native_write_fixture_stderr(stderr):
     return "\n".join(phases), b"".join(errors)
 
 
-def instrument_prepared_admission(source):
+def instrument_prepared_admission(source: str, *, retain: bool = False) -> str:
     prepared_function = "function Test-PreparedManagedWorktreesSession {"
     prefix, prepared = source.split(prepared_function, 1)
     opened = "        $openedLength = $stream.Length"
@@ -254,18 +285,23 @@ def instrument_prepared_admission(source):
         "    Write-NativeWriteFixtureCpuPhase 'json-deserialized'\n"
         "    return ,$fixtureDecoded", 1,
     )
-    return NATIVE_WRITE_LOAD_WRITER + source
+    writer = (
+        NATIVE_WRITE_LOAD_WRITER.replace(PHASE_BUFFER_WRITER, SHARED_PHASE_BUFFER_WRITER, 1)
+        if retain else NATIVE_WRITE_LOAD_WRITER
+    )
+    return writer + source
 
 
 def qualify_complete_native_entry(
-    scripts, entry, executable, event, env, workspace, capsys, *, literal_read=False,
-    command_key="command", literal_batch=False, argument_read=False,
-):
+    scripts: Path, entry: str, executable: str, event: dict[str, Any], env: dict[str, str], workspace: Path, capsys: pytest.CaptureFixture[str], *, literal_read: bool=False,
+    command_key: str="command", literal_batch: bool=False, argument_read: bool=False,
+) -> None:
     entry_started = time.monotonic()
     shell_event = "toolCalls" not in event and event.get("toolName") == "powershell"
     shell_proof = shell_event or literal_batch
-    source_names = (
-        "pre-tool-hook.ps1", "managed-session.ps1", "hook-read-policy.json",
+    source_names: tuple[str, ...] = (
+        "pre-tool-hook.ps1", "post-tool-hook.ps1", "hook-facts.ps1",
+        "managed-session.ps1", "hook-read-policy.json",
         "statelessness_guard.py", "cross_repo_guard.py", "anchor_write_guard.py",
         "pr_supersede_guard.py", "tool_call_forms.py", "guarded_anchor_map.py",
     )
@@ -280,22 +316,24 @@ def qualify_complete_native_entry(
         name: hashlib.sha256((SCRIPTS / name).read_bytes()).hexdigest() for name in source_names
     }
     original = {
-        name: (scripts / name).read_bytes() for name in ("pre-tool-hook.ps1", "managed-session.ps1")
+        name: (scripts / name).read_bytes()
+        for name in ("pre-tool-hook.ps1", "post-tool-hook.ps1", "managed-session.ps1")
     }
     contract = (scripts / "hook-read-policy.json").read_bytes()
     assert contract == (SCRIPTS / "hook-read-policy.json").read_bytes()
     instrumented = {name: content.decode("utf-8") for name, content in original.items()}
+    instrumented["post-tool-hook.ps1"] = instrument_native_transport(instrumented["post-tool-hook.ps1"])
     for filename, name, parameters, phase in (
-        ("managed-session.ps1", "Test-ManagedWorktreesSession",
-         "[Parameter(Mandatory = $true)][AllowEmptyString()][string]$Raw, [ref]$Prepared, [ref]$Facts",
+        ("managed-session.ps1", "Test-PreparedManagedWorktreesSession",
+         "[Parameter(Mandatory = $true)][AllowEmptyString()][string]$Raw, [ref]$Facts",
          "admission"),
         ("pre-tool-hook.ps1", "Test-NativePreToolRead",
          "[object]$Payload, [bool]$PreparedMembership = $false", "read-proof"),
         ("pre-tool-hook.ps1", "Test-NativePreToolSources",
          "[bool]$WriteProof = $false, [string]$ShellCommand, [object]$ShellArguments, [object[]]$ShellBatch",
          "source-proof"),
-        ("pre-tool-hook.ps1", "Invoke-PreToolPolicy",
-         "[string]$Python, [string]$Payload, [ref]$Diagnostic", "policy"),
+        ("post-tool-hook.ps1", "Invoke-SelectedResidentToolHook",
+         "[string]$Kind, [string]$Raw, [bool]$PreparedMembership = $false, [object]$DecodedPayload", "policy"),
     ):
         declaration = f"function {name}"
         assert instrumented[filename].count(declaration) == 1
@@ -313,15 +351,6 @@ def qualify_complete_native_entry(
     instrumented["pre-tool-hook.ps1"] = instrumented["pre-tool-hook.ps1"].replace(
         script_entry, script_entry + "\nWrite-NativeWriteFixturePhase 'script-entry'", 1,
     )
-    if shell_proof:
-        for phase, statement in (
-            ("runtime-start", "    try { Set-Location -LiteralPath $env:USERPROFILE -ErrorAction Stop }"),
-            ("runtime-complete", "    $script:preToolBoundary = 'policy worker execution'"),
-        ):
-            assert instrumented["pre-tool-hook.ps1"].count(statement) == 1
-            instrumented["pre-tool-hook.ps1"] = instrumented["pre-tool-hook.ps1"].replace(
-                statement, f"Write-NativeWriteFixturePhase '{phase}'\n" + statement, 1,
-            )
     if literal_batch or argument_read:
         source = instrumented["pre-tool-hook.ps1"]
         declaration = "function Read-PreToolJson"
@@ -333,12 +362,14 @@ function Read-PreToolJson([string]$Path, [int]$Limit) {
     return FixtureOriginalReadPreToolJson $Path $Limit
 }
 function FixtureOriginalReadPreToolJson""", 1)
-        statement = '            $text = [IO.File]::ReadAllText($path, $utf8).Replace("`r`n", "`n")'
+        statement = '            $text = (Read-PreToolText $path 131072 $true).Replace("`r`n", "`n")'
         assert source.count(statement) == 1
         instrumented["pre-tool-hook.ps1"] = source.replace(
             statement, "            $global:batchSourceReads++\n" + statement, 1,
         )
     writer = "$global:nativeEntryClock=[Diagnostics.Stopwatch]::StartNew(); " + NATIVE_WRITE_PHASE_WRITER.replace(
+        "[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()", "$global:nativeEntryClock.ElapsedMilliseconds",
+    ) + NATIVE_WRITE_LOAD_WRITER.replace(
         "[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()", "$global:nativeEntryClock.ElapsedMilliseconds",
     )
     samples = []
@@ -358,7 +389,7 @@ function FixtureOriginalReadPreToolJson""", 1)
             ),
         ]}
 
-    def report_progress(variant, state):
+    def report_progress(variant: str, state: str) -> None:
         with capsys.disabled():
             print(json.dumps({"complete_native_entry_progress": {
                 "shell": str(executable), "cell": bool(env.get("COPILOT_EXTENSIONS_CONTEXT")),
@@ -455,31 +486,45 @@ function FixtureOriginalReadPreToolJson""", 1)
             assert result.returncode == 0 and not errors, (variant, result.stdout, result.stderr)
             assert len(builds) == 1, (variant, builds, result.stderr)
             assert len(management) == 1, (variant, management, result.stderr)
-            assert bool(management[0]) is (
-                shell_proof and not native_literal or variant == "attributed-protected"
-            ), (variant, sample)
+            assert not management[0], (variant, sample)
             assert [tick for tick, _ in phases] == sorted(tick for tick, _ in phases), phases
-            names = [name for _, name in phases]
+            names = [
+                name.split(" ", 1)[0] if name.split(" ", 1)[0] in NATIVE_RPC_PHASES else name
+                for _, name in phases
+                if name.split(" ", 1)[0] not in RPC_DETAIL_PHASES
+            ]
             if attributed:
-                required = [
-                    "command-entry", "script-entry", "admission-start", "admission-complete",
-                    "read-proof-start",
-                ]
-                if shell_proof and not native_literal:
-                    required += ["source-proof-start", "source-proof-complete"]
-                    required += [
-                        "read-proof-complete",
-                        "runtime-start", "runtime-complete",
-                        "policy-start", "policy-complete",
+                if shell_event and not env.get("COPILOT_EXTENSIONS_CONTEXT"):
+                    required = [
+                        "command-entry", "script-entry", "read-proof-start",
+                        "source-proof-start", "source-proof-complete", "read-proof-complete",
                     ]
-                elif variant == "attributed-read":
-                    required += ["source-proof-start", "source-proof-complete", "read-proof-complete"]
+                    required += (
+                        ["admission-start", "admission-complete"]
+                        if native_literal else ["policy-start", "policy-complete"]
+                    )
                 else:
-                    required += [
-                        "read-proof-complete", "source-proof-start", "source-proof-complete",
-                        "policy-start", "policy-complete",
+                    required = [
+                        "command-entry", "script-entry", "admission-start", "admission-complete",
+                        "read-proof-start",
                     ]
+                    if shell_proof and not native_literal:
+                        required += ["source-proof-start", "source-proof-complete"]
+                        required += [
+                            "read-proof-complete",
+                            "policy-start", "policy-complete",
+                        ]
+                    elif variant == "attributed-read":
+                        required += ["source-proof-start", "source-proof-complete", "read-proof-complete"]
+                    else:
+                        required += [
+                            "read-proof-complete", "source-proof-start", "source-proof-complete",
+                            "policy-start", "policy-complete",
+                        ]
                 required += ["command-complete"]
+                if "policy-start" in required:
+                    position = required.index("policy-start") + 1
+                    required[position:position] = NATIVE_RPC_PHASES
                 assert names == required, (variant, phases)
             else:
                 assert not phases, (variant, phases)
@@ -532,13 +577,15 @@ function FixtureOriginalReadPreToolJson""", 1)
 
 
 @pytest.mark.parametrize("newline", [b"\n", b"\r\n"])
-def test_native_write_fixture_stderr_preserves_errors(newline):
+def test_native_write_fixture_stderr_preserves_errors(newline: bytes) -> None:
     phase = b"NATIVE_WRITE_FIXTURE_PHASE 123 command-entry" + newline
     before = b"NATIVE_WRITE_FIXTURE_PHASE 124 json-web-load cpu_ticks=250000 utility=1 web=0" + newline
     after = b"NATIVE_WRITE_FIXTURE_PHASE 126 json-resolver-type cpu_ticks=500000 utility=1 web=1" + newline
     minimal = b"NATIVE_WRITE_FIXTURE_PHASE 126 json-web-load cpu_ticks=500000" + newline
     deserialize = b"NATIVE_WRITE_FIXTURE_PHASE 126 json-deserialize cpu_ticks=625000" + newline
     decoded = b"NATIVE_WRITE_FIXTURE_PHASE 127 json-deserialized cpu_ticks=750000" + newline
+    rpc_start = b"NATIVE_WRITE_FIXTURE_PHASE 128 rpc-context cpu_ticks=800000" + newline
+    rpc_end = b"NATIVE_WRITE_FIXTURE_PHASE 129 rpc-result cpu_ticks=900000" + newline
     errors = (
         newline + b"real error\xff" + newline
         + b"NATIVE_WRITE_FIXTURE_PHASE 124 unknown-stage" + newline
@@ -549,18 +596,23 @@ def test_native_write_fixture_stderr_preserves_errors(newline):
         + b"NATIVE_WRITE_FIXTURE_PHASE 130 json-web-load cpu_ticks=" + b"1" * 21 + b" utility=1 web=0" + newline
         + b"NATIVE_WRITE_FIXTURE_PHASE 131 json-deserialize cpu_ticks=1 utility=1 web=0" + newline
         + b"NATIVE_WRITE_FIXTURE_PHASE 132 command-entry cpu_ticks=1" + newline
+        + b"NATIVE_WRITE_FIXTURE_PHASE 133 rpc-unknown cpu_ticks=1" + newline
+        + b"NATIVE_WRITE_FIXTURE_PHASE 134 rpc-result cpu_ticks=1 utility=1 web=0" + newline
         + b"NATIVE_WRITE_FIXTURE_PHASE 125 json-entry"
     )
-    assert native_write_fixture_stderr(phase + before + after + minimal + deserialize + decoded + errors) == (
+    assert native_write_fixture_stderr(
+        phase + before + after + minimal + deserialize + decoded + rpc_start + rpc_end + errors,
+    ) == (
         "123 command-entry\n124 json-web-load cpu_ticks=250000 utility=1 web=0\n"
         "126 json-resolver-type cpu_ticks=500000 utility=1 web=1\n"
         "126 json-web-load cpu_ticks=500000\n"
-        "126 json-deserialize cpu_ticks=625000\n127 json-deserialized cpu_ticks=750000", errors,
+        "126 json-deserialize cpu_ticks=625000\n127 json-deserialized cpu_ticks=750000\n"
+        "128 rpc-context cpu_ticks=800000\n129 rpc-result cpu_ticks=900000", errors,
     )
 
 
 @pytest.mark.parametrize("newline", [b"\n", b"\r\n"])
-def test_native_write_fixture_launch_preserves_phases_and_errors(newline):
+def test_native_write_fixture_launch_preserves_phases_and_errors(newline: bytes) -> None:
     launch = (
         b"NATIVE_WRITE_FIXTURE_LAUNCH birth_filetime=134125000000000000"
         b" entry_utc_ms=1768026400000 qpc=123456 frequency=10000000 cpu_ticks=0" + newline
@@ -581,7 +633,7 @@ def test_native_write_fixture_launch_preserves_phases_and_errors(newline):
 
 
 @pytest.mark.parametrize("change", ["duplicate", "frequency", "overflow", "truncated"])
-def test_native_write_fixture_launch_rejects_malformed_or_duplicate_frame(change):
+def test_native_write_fixture_launch_rejects_malformed_or_duplicate_frame(change: str) -> None:
     launch = (
         b"NATIVE_WRITE_FIXTURE_LAUNCH birth_filetime=134125000000000000"
         b" entry_utc_ms=1768026400000 qpc=123456 frequency=10000000 cpu_ticks=1\n"
@@ -596,20 +648,220 @@ def test_native_write_fixture_launch_rejects_malformed_or_duplicate_frame(change
     assert native_write_fixture_launch(original) == (None, original)
 
 
+@pytest.mark.parametrize("returncode,stderr", [(0, b"resident unavailable"), (1, b"")])
+def test_native_write_fixture_launch_survives_failed_success_assertion(
+    returncode: int, stderr: bytes,
+) -> None:
+    raw = (
+        b"NATIVE_WRITE_FIXTURE_LAUNCH birth_filetime=123 entry_utc_ms=456 "
+        b"qpc=789 frequency=1000 cpu_ticks=0\n"
+    )
+    launch, remaining = native_write_fixture_launch(raw + stderr)
+    assert launch is not None
+    result = subprocess.CompletedProcess(["fixture"], returncode, b"notification", remaining)
+    with pytest.raises(AssertionError) as failure:
+        require_native_write_fixture_success(
+            result, "456 command-entry", start_ms=400, launch=launch, native_seconds=0.25,
+        )
+    message = str(failure.value)
+    assert "notification" in message and "456 command-entry" in message
+    context = json.loads(message.splitlines()[0].removeprefix("native_launch_context="))
+    assert context == {"start_ms": 400, "launch": launch, "native_entry_seconds": 0.25}
+    assert result.stdout == b"notification" and result.stderr == stderr
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+def test_buffered_rpc_phase_source_contract(newline: str) -> None:
+    source = (SCRIPTS / "post-tool-hook.ps1").read_text(encoding="utf-8").replace("\n", newline)
+    generated = instrument_native_transport(source)
+    assert "Shared" not in generated
+    assert "\n" not in generated.replace(newline, "")
+    start = generated.index("function Invoke-ResidentPostTool {")
+    end = generated.index("function Invoke-SelectedResidentToolHook {")
+    body = generated[start:end]
+    assert "Write-NativeWriteFixtureCpuPhase" not in body
+    assert body.index("$fixtureRpcCapture = ") < body.index("$timer = [Diagnostics.Stopwatch]::StartNew()")
+    assert body.index("$socket.Dispose()") < body.index("[Console]::Error.WriteLine")
+    assert body.count("$remaining = 500 - [int]$timer.ElapsedMilliseconds") == 3
+    assert "if ($timer.ElapsedMilliseconds -gt 500) { return $null }" in body
+    for before, statement, after in (
+        (
+            "rpc-encode-start",
+            '$bytes = $utf8.GetBytes((ConvertTo-PostToolJson $request) + "`n")',
+            "rpc-encoded",
+        ),
+        (
+            "rpc-socket-start",
+            "$socket = [Net.Sockets.Socket]::new(",
+            "rpc-socket-created",
+        ),
+    ):
+        assert source.count(statement) == body.count(statement) == 1
+        assert (
+            body.index(f"Add-NativeWriteFixturePhase '{before}'")
+            < body.index(statement)
+            < body.index(f"Add-NativeWriteFixturePhase '{after}'")
+        )
+    assert (
+        body.index("Add-NativeWriteFixturePhase 'rpc-connect-start'")
+        < body.index("[Net.Sockets.SocketTaskExtensions]::ConnectAsync(")
+        < body.index("Add-NativeWriteFixturePhase 'rpc-connect-call-returned'")
+        < body.index("Add-NativeWriteFixturePhase 'rpc-connect-returned'")
+        < body.index("$connection.Wait($remaining)")
+        < body.index("Add-NativeWriteFixturePhase 'rpc-connected'")
+    )
+    with pytest.raises(AssertionError):
+        instrument_native_transport(generated)
+
+
 @pytest.mark.portfolio_tier("T2")
 @pytest.mark.effect("process")
 @pytest.mark.skipif(os.name != "nt", reason="Native Windows launch observation")
 @pytest.mark.parametrize("shell", ["pwsh", "powershell.exe"])
-def test_native_write_fixture_launch_observes_native_birth(tmp_path, shell):
+@pytest.mark.parametrize("case", ["batch-structured", "cell-protected-write-name-multi_edit"])
+def test_native_pretool_reuses_decoded_event(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    shell: str, case: str, native_resident: ResidentFactory,
+) -> None:
+    instrument = instrument_native_transport
+
+    def reject_second_decode(source: str, **kwargs: Any) -> str:
+        statement = "    $payload = ConvertFrom-PostToolJson $PayloadJson"
+        assert source.count(statement) == 1
+        return instrument(source, **kwargs).replace(
+            statement, "    throw 'The event was decoded again inside the RPC clock'", 1,
+        )
+
+    monkeypatch.setattr(sys.modules[__name__], "instrument_native_transport", reject_second_decode)
+    test_registered_file_local_write_reuses_original_guard_facts(
+        tmp_path, monkeypatch, capsys, shell, case, native_resident,
+    )
+
+
+@pytest.mark.portfolio_tier("T2")
+@pytest.mark.effect("process")
+@pytest.mark.skipif(os.name != "nt", reason="Native Windows launch observation")
+@pytest.mark.parametrize("shell", ["pwsh", "powershell.exe"])
+def test_rpc_phase_diagnostics_do_not_consume_transport_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    shell: str, native_resident: ResidentFactory,
+) -> None:
+    statement = "    $process = [Diagnostics.Process]::GetCurrentProcess()"
+    assert NATIVE_WRITE_LOAD_WRITER.count(statement) == 1
+    slow = NATIVE_WRITE_LOAD_WRITER.replace(
+        statement,
+        "    if ($Name.StartsWith('rpc-')) { [Threading.Thread]::Sleep(150) }\n" + statement,
+        1,
+    )
+    module = sys.modules[__name__]
+    monkeypatch.setattr(module, "NATIVE_WRITE_LOAD_WRITER", slow)
+    phase_statement = "[Console]::Error.WriteLine('NATIVE_WRITE_FIXTURE_PHASE ' + "
+    assert NATIVE_WRITE_PHASE_WRITER.count(phase_statement) == 1
+    monkeypatch.setattr(module, "NATIVE_WRITE_PHASE_WRITER", NATIVE_WRITE_PHASE_WRITER.replace(
+        phase_statement,
+        "if ($Name -in @('json-entry', 'json-utility-load', 'json-utility-ready')) "
+        "{ [Threading.Thread]::Sleep(150) }; " + phase_statement,
+        1,
+    ))
+    original = require_native_write_fixture_success
+    observed: list[str] = []
+
+    def retain(
+        result: subprocess.CompletedProcess[bytes], progress: str, *,
+        start_ms: int, launch: dict[str, int], native_seconds: float,
+    ) -> None:
+        observed.append(progress)
+        original(result, progress, start_ms=start_ms, launch=launch, native_seconds=native_seconds)
+
+    monkeypatch.setattr(module, "require_native_write_fixture_success", retain)
+    test_registered_file_local_write_reuses_original_guard_facts(
+        tmp_path, monkeypatch, capsys, shell, "batch-structured", native_resident,
+    )
+    assert len(observed) == 1
+    assert set(NATIVE_RPC_PHASES) <= {line.split(" ", 2)[1] for line in observed[0].splitlines()}
+    details = [
+        line.split(" ", 2)[1] for line in observed[0].splitlines()
+        if line.split(" ", 2)[1] in RPC_DETAIL_PHASES
+    ]
+    assert details in (
+        ["rpc-connect-call-returned"], ["rpc-connect-catch", "rpc-connect-unwrapped"],
+    )
+    clocks = [
+        int(line.split("qpc=", 1)[1].split(" ", 1)[0])
+        for line in observed[0].splitlines() if " qpc=" in line
+    ]
+    assert clocks and clocks == sorted(clocks)
+
+
+@pytest.mark.portfolio_tier("T2")
+@pytest.mark.effect("process")
+@pytest.mark.skipif(os.name != "nt", reason="Native Windows launch observation")
+@pytest.mark.parametrize("shell", ["pwsh", "powershell.exe"])
+def test_rpc_phase_diagnostics_report_truncation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    shell: str, native_resident: ResidentFactory,
+) -> None:
+    instrument = instrument_native_transport
+    require = require_native_write_fixture_success
+    observed: list[tuple[subprocess.CompletedProcess[bytes], str]] = []
+
+    def burst(source: str, **kwargs: Any) -> str:
+        statement = "    if ($null -eq $payload -or"
+        assert source.count(statement) == 1
+        return instrument(source.replace(
+            statement,
+            "    for ($fixtureRepeat = 0; $fixtureRepeat -lt 70; $fixtureRepeat++) {\n"
+            "        Write-NativeWriteFixturePhase 'json-entry'\n    }\n" + statement, 1,
+        ), **kwargs)
+
+    def retain(
+        result: subprocess.CompletedProcess[bytes], progress: str, *,
+        start_ms: int, launch: dict[str, int], native_seconds: float,
+    ) -> None:
+        observed.append((result, progress))
+        require(result, progress, start_ms=start_ms, launch=launch, native_seconds=native_seconds)
+
+    module = sys.modules[__name__]
+    monkeypatch.setattr(module, "instrument_native_transport", burst)
+    monkeypatch.setattr(module, "require_native_write_fixture_success", retain)
+    with pytest.raises(AssertionError, match="NATIVE_WRITE_FIXTURE_RPC_TRUNCATED"):
+        test_registered_file_local_write_reuses_original_guard_facts(
+            tmp_path, monkeypatch, capsys, shell, "batch-structured", native_resident,
+        )
+    assert len(observed) == 1
+    result, progress = observed[0]
+    assert result.returncode == 0 and result.stderr.strip() == b"NATIVE_WRITE_FIXTURE_RPC_TRUNCATED"
+    assert b"resident policy response" not in result.stdout
+    assert sum(" qpc=" in line for line in progress.splitlines()) == 64
+
+
+@pytest.mark.portfolio_tier("T2")
+@pytest.mark.effect("process")
+@pytest.mark.skipif(os.name != "nt", reason="Native Windows launch observation")
+@pytest.mark.parametrize("shell", ["pwsh", "powershell.exe"])
+def test_native_write_fixture_launch_observes_native_birth(tmp_path: Path, shell: str) -> None:
     executable = shutil.which(shell)
     if not executable:
         pytest.skip(f"{shell} is unavailable")
-    result = subprocess.run(
-        [executable, "-NoProfile", "-NonInteractive", "-Command",
-         NATIVE_WRITE_PHASE_WRITER + NATIVE_WRITE_LAUNCH_WRITER
-         + "[Console]::Error.WriteLine('real fixture error')"],
-        input=b"", capture_output=True, timeout=10, cwd=tmp_path, **no_window_kwargs(),
-    )
+    try:
+        result = subprocess.run(
+            [executable, "-NoProfile", "-NonInteractive", "-Command",
+             NATIVE_WRITE_PHASE_WRITER + NATIVE_WRITE_LAUNCH_WRITER
+             + "[Console]::Error.WriteLine('real fixture error')"],
+            input=b"", capture_output=True, timeout=10, cwd=tmp_path, **no_window_kwargs(),
+        )
+    except subprocess.TimeoutExpired as error:
+        launch, remaining = native_write_fixture_launch((error.stderr or b"")[:16384])
+        progress, _ = native_write_fixture_stderr(remaining)
+        context = {
+            "launch": launch, "phases": progress[:1024] or None,
+            "phases_truncated": len(progress) > 1024,
+            "stderr_available": error.stderr is not None,
+            "stderr_bytes": len(error.stderr) if error.stderr is not None else None,
+            "stderr_prefix_truncated": error.stderr is not None and len(error.stderr) > 16384,
+        }
+        print("native_launch_timeout_context=" + json.dumps(context, sort_keys=True), file=sys.stderr)
+        raise
     assert result.returncode == 0 and result.stdout == b""
     launch, remaining = native_write_fixture_launch(result.stderr)
     assert launch is not None, result.stderr
@@ -622,7 +874,7 @@ def test_native_write_fixture_launch_observes_native_birth(tmp_path, shell):
 @pytest.mark.effect("process")
 @pytest.mark.skipif(os.name != "nt", reason="Native Windows timeout diagnostics")
 @pytest.mark.parametrize("shell", ["pwsh", "powershell.exe"])
-def test_native_write_fixture_stderr_survives_timeout(tmp_path, shell):
+def test_native_write_fixture_stderr_survives_timeout(tmp_path: Path, shell: str) -> None:
     executable = shutil.which(shell)
     if not executable:
         pytest.skip(f"{shell} is unavailable")
@@ -637,6 +889,7 @@ def test_native_write_fixture_stderr_survives_timeout(tmp_path, shell):
             [executable, "-NoProfile", "-NonInteractive", "-Command", command],
             input=b"", capture_output=True, timeout=10, cwd=tmp_path, **no_window_kwargs(),
         )
+    assert captured.value.stderr is not None
     launch, remaining = native_write_fixture_launch(captured.value.stderr)
     assert launch is not None, captured.value.stderr
     progress, errors = native_write_fixture_stderr(remaining)
@@ -648,8 +901,165 @@ def test_native_write_fixture_stderr_survives_timeout(tmp_path, shell):
     assert captured.value.stdout == b""
 
 
-def load(name):
+@pytest.mark.portfolio_tier("T2")
+@pytest.mark.effect("process")
+@pytest.mark.skipif(os.name != "nt", reason="Native Windows timeout retention")
+@pytest.mark.parametrize("shell", ["pwsh", "powershell.exe"])
+@pytest.mark.parametrize("record_state", ["partial", "invalid"])
+def test_rpc_phase_diagnostics_retained_timeout(
+    tmp_path: Path, shell: str, record_state: str, capsys: pytest.CaptureFixture[str],
+) -> None:
+    executable = shutil.which(shell)
+    if not executable:
+        pytest.skip(f"{shell} is unavailable")
+    source = instrument_native_transport(
+        (SCRIPTS / "post-tool-hook.ps1").read_text(encoding="utf-8"), retain=True,
+    )
+    marker = "    [void](Add-NativeWriteFixturePhase 'rpc-entry')"
+    assert source.count(marker) == 1
+    copied = tmp_path / "retained-control.ps1"
+    mutation = (
+        "$global:nativeWriteRpcShared.Write(104, [long]7)"
+        if record_state == "partial" else "$global:nativeWriteRpcShared.Write(96, [long]0)"
+    )
+    copied.write_text(source.replace(
+        marker, marker + "\n    " + mutation + "\n"
+        "    [Threading.Thread]::Sleep(60000)", 1,
+    ), encoding="utf-8")
+    with retained_rpc_phases(enabled=True) as prefix:
+        with pytest.raises(subprocess.TimeoutExpired) as captured:
+            subprocess.run(
+                [executable, "-NoProfile", "-NonInteractive", "-Command",
+                 retained_rpc_command(
+                     prefix, ". '" + str(copied).replace("'", "''")
+                     + "'; Invoke-ResidentPostTool -Endpoint @{} -PayloadJson '{}'",
+                 )],
+                input=b"", capture_output=True, timeout=10, cwd=tmp_path, **no_window_kwargs(),
+            )
+    assert captured.value.stderr in (None, b"")
+    assert captured.value.stdout in (None, b"")
+    report = json.loads(capsys.readouterr().err.removeprefix("retained_rpc_phases="))
+    assert report["status"] == ("partial" if record_state == "partial" else "unavailable")
+    assert report["region_closed"] is True
+    assert report["diagnostic_only"] is True
+    if record_state == "partial":
+        assert not report["truncated"] and not report["error"]
+        assert len(report["records"]) == 1 and report["records"][0]["phase_id"] == 2
+    else:
+        assert report["records"] == []
+    import ctypes
+    from ctypes import wintypes
+
+    if sys.platform != "win32":
+        raise RuntimeError("The native mapping cleanup control requires Windows")
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenFileMappingW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+    kernel.OpenFileMappingW.restype = wintypes.HANDLE
+    name = re.search(r"OpenExisting\('([^']+)'\)", prefix)
+    assert name is not None
+    handle = kernel.OpenFileMappingW(4, False, name[1])
+    if handle:
+        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel.CloseHandle(handle)
+        pytest.fail("Fixture mapping survived parent close and child termination")
+    assert ctypes.get_last_error() == 2
+
+
+@pytest.mark.portfolio_tier("T2")
+@pytest.mark.effect("process")
+@pytest.mark.skipif(os.name != "nt", reason="Native Windows bounded retention")
+@pytest.mark.parametrize("shell", ["pwsh", "powershell.exe"])
+def test_rpc_phase_diagnostics_retained_capacity(
+    tmp_path: Path, shell: str, capsys: pytest.CaptureFixture[str],
+) -> None:
+    executable = shutil.which(shell)
+    if not executable:
+        pytest.skip(f"{shell} is unavailable")
+    source = instrument_native_transport(
+        (SCRIPTS / "post-tool-hook.ps1").read_text(encoding="utf-8"), retain=True,
+    )
+    marker = "    [void](Add-NativeWriteFixturePhase 'rpc-entry')"
+    assert source.count(marker) == 1
+    copied = tmp_path / "retained-control.ps1"
+    copied.write_text(source.replace(
+        marker, marker + "\n    for ($i = 0; $i -lt 70; $i++) { "
+        "[void](Add-NativeWriteFixturePhase 'json-entry') }\n", 1,
+    ), encoding="utf-8")
+    with retained_rpc_phases(enabled=True) as prefix:
+        result = subprocess.run(
+            [executable, "-NoProfile", "-NonInteractive", "-Command",
+             retained_rpc_command(
+                 prefix, ". '" + str(copied).replace("'", "''")
+                 + "'; Invoke-ResidentPostTool -Endpoint @{} -PayloadJson '{}'",
+             )],
+            input=b"", capture_output=True, timeout=10, cwd=tmp_path, **no_window_kwargs(),
+        )
+    report = json.loads(capsys.readouterr().err.removeprefix("retained_rpc_phases="))
+    assert result.returncode == 0 and result.stdout == b"", result.stderr
+    assert report["status"] == "complete" and report["region_closed"] is True
+    assert report["truncated"] is True and report["error"] is False
+    assert len(report["records"]) == 64
+    phases = [
+        phase for line in result.stderr.splitlines(keepends=True)
+        if (phase := rpc_clock_phase(line)) is not None
+    ]
+    assert len(phases) == 64
+    assert result.stderr.splitlines()[-1] == b"NATIVE_WRITE_FIXTURE_RPC_TRUNCATED"
+    assert [int(phase.split("qpc=", 1)[1].split()[0]) for phase in phases] == [
+        row["qpc"] for row in report["records"]
+    ]
+
+
+@pytest.mark.parametrize("partial", ["clocks", "unavailable", "oversized"])
+def test_native_launch_timeout_reports_captured_context(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str], partial: str,
+) -> None:
+    launch = {
+        "birth_filetime": 134125000000000000, "entry_utc_ms": 1768026400000,
+        "qpc": 123456, "frequency": 10000000, "cpu_ticks": 0,
+    }
+    stderr = {
+        "clocks": (
+            b"NATIVE_WRITE_FIXTURE_PHASE 123 command-entry\r\n"
+            b"NATIVE_WRITE_FIXTURE_LAUNCH birth_filetime=134125000000000000"
+            b" entry_utc_ms=1768026400000 qpc=123456 frequency=10000000 cpu_ticks=0\r\n"
+            b"unrelated diagnostic\r\n"
+        ),
+        "unavailable": None,
+        "oversized": b"unrelated diagnostic" * 2000,
+    }[partial]
+    error = subprocess.TimeoutExpired(["fixture"], 10, output=b"", stderr=stderr)
+    calls: list[dict[str, Any]] = []
+
+    def expire(*args: Any, **kwargs: Any) -> NoReturn:
+        calls.append(kwargs)
+        raise error
+
+    monkeypatch.setattr(shutil, "which", lambda _: "fixture")
+    monkeypatch.setattr(subprocess, "run", expire)
+    with pytest.raises(subprocess.TimeoutExpired) as captured:
+        test_native_write_fixture_launch_observes_native_birth(tmp_path, "powershell.exe")
+    assert captured.value is error
+    assert len(calls) == 1 and calls[0]["timeout"] == 10
+    assert calls[0]["capture_output"] is True and calls[0]["input"] == b""
+    output = capsys.readouterr()
+    assert output.out == "" and len(output.err) < 4096
+    context = json.loads(output.err.removeprefix("native_launch_timeout_context="))
+    assert context == {
+        "launch": launch if partial == "clocks" else None,
+        "phases": "123 command-entry" if partial == "clocks" else None,
+        "phases_truncated": False,
+        "stderr_available": stderr is not None,
+        "stderr_bytes": len(stderr) if stderr is not None else None,
+        "stderr_prefix_truncated": stderr is not None and len(stderr) > 16384,
+    }
+    assert "unrelated diagnostic" not in output.err
+
+
+def load(name: str) -> ModuleType:
     spec = importlib.util.spec_from_file_location(f"admission_test_{name}", SCRIPTS / f"{name}.py")
+    assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
@@ -657,7 +1067,7 @@ def load(name):
 
 
 @pytest.mark.parametrize("kind", ["preToolUse", "postToolUse", "sessionStart", "sessionEnd"])
-def test_unmanaged_event_never_dispatches(kind, tmp_path, monkeypatch, capsys):
+def test_unmanaged_event_never_dispatches(kind: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     client = load("hook_client")
     monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
@@ -671,7 +1081,7 @@ def test_unmanaged_event_never_dispatches(kind, tmp_path, monkeypatch, capsys):
         "toolArgs": {"path": "source.py"},
     })))
 
-    def forbidden(*args, **kwargs):
+    def forbidden(*args: Any, **kwargs: Any) -> NoReturn:
         pytest.fail("unmanaged event reached policy or lifecycle activation")
 
     monkeypatch.setattr(client, "decide", forbidden)
@@ -684,7 +1094,7 @@ def test_unmanaged_event_never_dispatches(kind, tmp_path, monkeypatch, capsys):
     assert not (tmp_path / ".copilot").exists()
 
 
-def fixture_project(tmp_path):
+def fixture_project(tmp_path: Path) -> tuple[Path, Path]:
     anchor = tmp_path / "anchor-\u00e9"
     git_dir = anchor / ".git"
     for folder in ("objects", "refs"):
@@ -700,7 +1110,7 @@ def fixture_project(tmp_path):
     return anchor, registry
 
 
-def fixture_linked_worktree(tmp_path, anchor, *, relative=False):
+def fixture_linked_worktree(tmp_path: Path, anchor: Path, *, relative: bool=False) -> tuple[Path, Path]:
     worktree = tmp_path / "worktree"
     worktree.mkdir()
     admin = anchor / ".git" / "worktrees" / "example-worktree"
@@ -715,14 +1125,14 @@ def fixture_linked_worktree(tmp_path, anchor, *, relative=False):
     return worktree, admin
 
 
-def fixture_checkout(path):
+def fixture_checkout(path: Path) -> Path:
     for folder in ("objects", "refs"):
         (path / ".git" / folder).mkdir(parents=True)
     (path / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
     return path
 
 
-def test_positive_membership_is_cached_but_registration_alone_is_not(tmp_path, monkeypatch):
+def test_positive_membership_is_cached_but_registration_alone_is_not(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     module = load("managed_session")
     monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
     anchor, registry = fixture_project(tmp_path)
@@ -740,7 +1150,7 @@ def test_positive_membership_is_cached_but_registration_alone_is_not(tmp_path, m
     assert not module.admitted({**payload, "sessionId": "../bad"}, home=tmp_path)
 
 
-def test_native_session_association_avoids_warm_git_traversal(tmp_path, monkeypatch):
+def test_native_session_association_avoids_warm_git_traversal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     module = load("managed_session")
     monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
     anchor, registry = fixture_project(tmp_path)
@@ -765,7 +1175,7 @@ def test_native_session_association_avoids_warm_git_traversal(tmp_path, monkeypa
 
 
 @pytest.mark.parametrize("relative", [False, True])
-def test_linked_worktree_requires_the_adopted_common_directory(tmp_path, monkeypatch, relative):
+def test_linked_worktree_requires_the_adopted_common_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, relative: bool) -> None:
     module = load("managed_session")
     monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
     anchor, _ = fixture_project(tmp_path)
@@ -779,7 +1189,7 @@ def test_linked_worktree_requires_the_adopted_common_directory(tmp_path, monkeyp
 
 
 @pytest.mark.parametrize("tags", ["[selected, local]", "\n    - selected\n    - local"])
-def test_generated_registry_admission_needs_no_yaml_install(tmp_path, monkeypatch, tags):
+def test_generated_registry_admission_needs_no_yaml_install(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tags: str) -> None:
     module = load("managed_session")
     monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
     monkeypatch.setitem(sys.modules, "yaml", None)
@@ -798,8 +1208,8 @@ def test_generated_registry_admission_needs_no_yaml_install(tmp_path, monkeypatc
 ])
 @pytest.mark.parametrize("implementation", ["standalone", "runtime"])
 def test_admission_shares_kernel_and_container_platform_detection(
-    tmp_path, monkeypatch, substrate, implementation,
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, substrate: str, implementation: str,
+) -> None:
     from types import SimpleNamespace
 
     module = load("managed_session")
@@ -819,13 +1229,13 @@ def test_admission_shares_kernel_and_container_platform_detection(
     ))
 
     class Probe:
-        def __init__(self, path):
+        def __init__(self, path: str | Path) -> None:
             self.path = path
 
-        def is_file(self):
+        def is_file(self) -> bool:
             return False
 
-        def read_text(self, **kwargs):
+        def read_text(self, **kwargs: Any) -> str:
             if self.path == "/proc/1/cgroup":
                 return (
                     "0::/docker/example" if substrate == "container" else "0::/user.slice"
@@ -854,7 +1264,7 @@ def test_admission_shares_kernel_and_container_platform_detection(
         assert module.admitted({"sessionId": "classified", "cwd": str(anchor)}, home=tmp_path)
 
 
-def test_sdk_cell_cache_revokes_changed_resolver_ownership(tmp_path, monkeypatch):
+def test_sdk_cell_cache_revokes_changed_resolver_ownership(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from types import SimpleNamespace
     import test_registry_paths as fixtures
 
@@ -910,7 +1320,7 @@ for (const path of [namespace, manifest]) {
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-def test_linked_admission_cache_tracks_failed_owner_and_common_metadata(tmp_path):
+def test_linked_admission_cache_tracks_failed_owner_and_common_metadata(tmp_path: Path) -> None:
     node = shutil.which("node")
     if not node:
         pytest.skip("Node is unavailable")
@@ -966,15 +1376,19 @@ assert.equal(await check(input), false, "anchor HEAD remains a live ownership in
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-def test_cache_is_scoped_to_session_and_selected_registry(tmp_path, monkeypatch):
+def test_cache_is_scoped_to_session_and_selected_registry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     module = load("managed_session")
     monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
     anchor, registry = fixture_project(tmp_path)
     payload = {"sessionId": "first", "cwd": str(anchor)}
     assert module.admitted(payload, home=tmp_path)
-    calls = []
+    calls: list[tuple[Any, ...]] = []
     original = module._entries
-    monkeypatch.setattr(module, "_entries", lambda *args: calls.append(args) or original(*args))
+    def counted_entries(*args: Any) -> Any:
+        calls.append(args)
+        return original(*args)
+
+    monkeypatch.setattr(module, "_entries", counted_entries)
     assert module.admitted({**payload, "sessionId": "second"}, home=tmp_path)
     assert len(calls) == 2
     other = tmp_path / "other-installation"
@@ -986,7 +1400,7 @@ def test_cache_is_scoped_to_session_and_selected_registry(tmp_path, monkeypatch)
     assert (registry / "cache").is_dir()
 
 
-def test_persistent_membership_does_not_cross_execution_platforms(tmp_path, monkeypatch):
+def test_persistent_membership_does_not_cross_execution_platforms(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     module = load("managed_session")
     monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
     anchor, registry = fixture_project(tmp_path)
@@ -1003,7 +1417,7 @@ def test_persistent_membership_does_not_cross_execution_platforms(tmp_path, monk
 
 
 @pytest.mark.parametrize("syntax", ["json", "yaml", "quoted-yaml"])
-def test_machine_anchor_override_precedes_registered_anchor_and_invalidates_reuse(tmp_path, monkeypatch, syntax):
+def test_machine_anchor_override_precedes_registered_anchor_and_invalidates_reuse(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, syntax: str) -> None:
     module = load("managed_session")
     monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
     monkeypatch.setitem(sys.modules, "yaml", None)
@@ -1033,8 +1447,8 @@ def test_machine_anchor_override_precedes_registered_anchor_and_invalidates_reus
 @pytest.mark.parametrize("quote", ['"', "'"])
 @pytest.mark.parametrize("indent", [2, 4])
 def test_commented_yaml_ownership_paths_preserve_quotes_hashes_and_indentation(
-    tmp_path, monkeypatch, source, quote, indent,
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str, quote: str, indent: int,
+) -> None:
     module = load("managed_session")
     monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
     monkeypatch.setitem(sys.modules, "yaml", None)
@@ -1055,7 +1469,7 @@ def test_commented_yaml_ownership_paths_preserve_quotes_hashes_and_indentation(
     assert module.admitted({**payload, "cwd": str(current)}, home=tmp_path)
 
 
-def test_quoted_yaml_platform_override_precedes_execution_platform_without_yaml(tmp_path, monkeypatch):
+def test_quoted_yaml_platform_override_precedes_execution_platform_without_yaml(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     module = load("managed_session")
     monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
     monkeypatch.setitem(sys.modules, "yaml", None)
@@ -1074,7 +1488,7 @@ def test_quoted_yaml_platform_override_precedes_execution_platform_without_yaml(
 
 
 @pytest.mark.parametrize("scalar", ["null", "~", "Null", "NULL", "", "json"])
-def test_per_anchor_null_clears_to_registry_without_yaml(tmp_path, monkeypatch, scalar):
+def test_per_anchor_null_clears_to_registry_without_yaml(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scalar: str) -> None:
     module = load("managed_session")
     monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
     monkeypatch.setitem(sys.modules, "yaml", None)
@@ -1088,7 +1502,7 @@ def test_per_anchor_null_clears_to_registry_without_yaml(tmp_path, monkeypatch, 
     assert module.admitted({"sessionId": "cleared", "cwd": str(anchor)}, home=tmp_path)
 
 
-def test_wsl_does_not_inherit_linux_only_registration(tmp_path, monkeypatch):
+def test_wsl_does_not_inherit_linux_only_registration(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     module = load("managed_session")
     monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
     monkeypatch.setattr(module, "detect_platform", lambda: "wsl")
@@ -1107,8 +1521,8 @@ def test_wsl_does_not_inherit_linux_only_registration(tmp_path, monkeypatch):
 @pytest.mark.parametrize("without_yaml", [False, True])
 @pytest.mark.parametrize("platform", ["windows", "linux", "wsl"])
 def test_stale_project_anchor_never_supplies_registry_ownership(
-    tmp_path, monkeypatch, without_yaml, platform,
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, without_yaml: bool, platform: str,
+) -> None:
     module = load("managed_session")
     monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
     if without_yaml:
@@ -1131,7 +1545,7 @@ def test_stale_project_anchor_never_supplies_registry_ownership(
     assert not module.admitted(payload, home=tmp_path)
 
 
-def test_namespaced_anchor_override_uses_canonical_repository_identity(tmp_path, monkeypatch):
+def test_namespaced_anchor_override_uses_canonical_repository_identity(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from types import SimpleNamespace
     import test_registry_paths as fixtures
     from agent_worktrees import project_state
@@ -1155,7 +1569,9 @@ def test_namespaced_anchor_override_uses_canonical_repository_identity(tmp_path,
     }))
     fixtures._select(monkeypatch, context, payload_root)
     identity = project_state._identity("example", remote=remote)
-    generated = module.project_identity("example", remote, module.resolve_registry_context())
+    generated = importlib.import_module("managed_project_identity").project_identity(
+        "example", remote, module.resolve_registry_context(),
+    )
     assert generated.state_root == identity.state_root
     identity.state_root.mkdir(parents=True)
     receipt = identity.repository_root / "identity.json"
@@ -1174,7 +1590,7 @@ def test_namespaced_anchor_override_uses_canonical_repository_identity(tmp_path,
     assert module.admitted(payload)
 
 
-def test_sdk_rechecks_new_ownership_fragments_and_explicit_precedence(tmp_path):
+def test_sdk_rechecks_new_ownership_fragments_and_explicit_precedence(tmp_path: Path) -> None:
     node = shutil.which("node")
     if not node:
         pytest.skip("Node is unavailable")
@@ -1215,7 +1631,7 @@ assert.equal(await check(input), true);
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-def test_real_installation_cells_do_not_share_admission_or_fall_back(tmp_path, monkeypatch):
+def test_real_installation_cells_do_not_share_admission_or_fall_back(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from types import SimpleNamespace
     import test_registry_paths as fixtures
 
@@ -1265,7 +1681,7 @@ def test_real_installation_cells_do_not_share_admission_or_fall_back(tmp_path, m
     assert not (legacy / "cache").exists()
 
 
-def environment(home, anchor):
+def environment(home: Path, anchor: Path) -> dict[str, str]:
     env = dict(os.environ)
     for key in list(env):
         if key.startswith(("COPILOT_", "AGENT_WORKTREES_", "WORKTREE_")):
@@ -1278,10 +1694,87 @@ def environment(home, anchor):
     return env
 
 
+@contextmanager
+def registered_policy_resident(
+    home: Path, registry: Path, env: dict[str, str], *, real_policy: bool = False,
+    require_admission: bool = False,
+) -> Iterator[list[dict[str, Any]]]:
+    from agent_worktrees.hook_ipc import HookIpcServer
+    from agent_worktrees.native_tool_policy import POLICY_SWITCHES, decide_pre
+
+    observed: list[dict[str, Any]] = []
+    client = load("hook_client")
+    modules: dict[str, ModuleType] = {}
+
+    def sibling(filename: str) -> ModuleType:
+        if filename in modules:
+            return modules[filename]
+        original = load(filename.removesuffix(".py"))
+        module = original
+        if filename in {
+            "statelessness_guard.py", "cross_repo_guard.py",
+            "anchor_write_guard.py", "pr_supersede_guard.py",
+        }:
+            def decide(event: dict[str, Any], **kwargs: Any) -> Any:
+                forwarded = kwargs.pop("env")
+                kwargs.pop("home")
+                settings = dict(env)
+                for name in POLICY_SWITCHES:
+                    settings.pop(name, None)
+                    if name in forwarded:
+                        settings[name] = forwarded[name]
+                return original.decide(event, env=settings, home=home, **kwargs)
+
+            module = ModuleType(filename)
+            setattr(module, "decide", decide)
+        modules[filename] = module
+        return module
+
+    def dispatch(kind: str, event: dict[str, Any], deadline: float) -> dict[str, Any]:
+        if require_admission and not client._managed_session_admitted(event, home=home):
+            return {}
+        assert kind == "preToolUse"
+        observed.append({key: value for key, value in event.items() if key != "_agentWorktrees"})
+        if real_policy:
+            return decide_pre(
+                event, load_sibling=sibling, merge=client._merge_pre_decisions, deadline=deadline,
+            )
+        return {"permissionDecision": "deny", "permissionDecisionReason": "fixture policy"}
+
+    if real_policy:
+        for filename in (
+            "hook_pre_policy.py", "tool_call_forms.py", "statelessness_guard.py",
+            "cross_repo_guard.py", "anchor_write_guard.py", "pr_supersede_guard.py",
+        ):
+            sibling(filename)
+    server = HookIpcServer(dispatch)
+    lock = registry / "status-monitor.lock"
+    server.start()
+    try:
+        discovery = server.rendezvous()
+        context = env.get("COPILOT_EXTENSIONS_CONTEXT")
+        if context:
+            discovery.update(
+                marketplaceId=registry.parent.parent.name, installReceipt=context,
+                pluginRoot=str(registry),
+            )
+        lock.write_text(json.dumps(discovery), encoding="utf-8")
+        yield observed
+    finally:
+        server.close()
+        lock.unlink(missing_ok=True)
+
+
+@pytest.fixture
+def native_resident() -> Iterator[ResidentFactory]:
+    with ExitStack() as stack:
+        yield lambda *args, **kwargs: stack.enter_context(registered_policy_resident(*args, **kwargs))
+
+
 @pytest.mark.skipif(os.name != "nt", reason="Native Windows prepared membership")
 @pytest.mark.parametrize("shell", ["pwsh", "powershell.exe"])
 @pytest.mark.parametrize("linked", [False, True])
-def test_prepared_native_membership_reuses_original_association(tmp_path, monkeypatch, capsys, shell, linked):
+def test_prepared_native_membership_reuses_original_association(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], shell: str, linked: bool) -> None:
     executable = shutil.which(shell)
     if not executable:
         if os.environ.get("AGENT_WORKTREES_REQUIRE_NATIVE_MEMBERSHIP") == "1":
@@ -1343,7 +1836,10 @@ def test_prepared_native_membership_reuses_original_association(tmp_path, monkey
 @pytest.mark.skipif(os.name != "nt", reason="Native Windows registered pre-tool consumer")
 @pytest.mark.parametrize("shell", ["pwsh", "powershell.exe"])
 @pytest.mark.parametrize("case", ["read", "write", "revoked", "cold-read", "cold-write", "read-batch"])
-def test_registered_pre_tool_entry_reuses_prepared_membership(tmp_path, monkeypatch, shell, case):
+def test_registered_pre_tool_entry_reuses_prepared_membership(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shell: str, case: str,
+    native_resident: ResidentFactory,
+) -> None:
     executable = shutil.which(shell)
     if not executable:
         pytest.skip(f"{shell} is unavailable")
@@ -1353,7 +1849,7 @@ def test_registered_pre_tool_entry_reuses_prepared_membership(tmp_path, monkeypa
     workspace = fixture_linked_worktree(tmp_path, anchor)[0]
     session = tmp_path / ".copilot" / "session-state" / "pre-tool"
     session.mkdir(parents=True)
-    payload = {
+    payload: dict[str, Any] = {
         "sessionId": "pre-tool", "cwd": str(workspace),
         "toolName": "view" if case in {"read", "cold-read", "read-batch"} else "edit",
         "toolArgs": {"path": "non-ascii-\u00e9.txt", "text": "quote'\"\\\n\t"},
@@ -1368,26 +1864,15 @@ def test_registered_pre_tool_entry_reuses_prepared_membership(tmp_path, monkeypa
     if case.startswith("cold-"):
         shutil.copytree(SCRIPTS, scripts, dirs_exist_ok=True)
     for name in (
-        "pre-tool-hook.ps1", "managed-session.ps1", "hook-read-policy.json",
+        "pre-tool-hook.ps1", "post-tool-hook.ps1", "hook-facts.ps1",
+        "managed-session.ps1", "hook-read-policy.json",
         "statelessness_guard.py", "cross_repo_guard.py", "anchor_write_guard.py",
         "pr_supersede_guard.py",
     ):
         shutil.copyfile(SCRIPTS / name, scripts / name)
-    observed = tmp_path / "policy-input"
-    (scripts / "resolve-runtime.ps1").write_text(
-        "$AwPy='" + sys.executable.replace("'", "''") + "'\n",
-        encoding="utf-8",
-    )
-    shutil.copyfile(SCRIPTS / "hook_policy_process.py", scripts / "hook_policy_process_original.py")
-    (scripts / "hook_policy_process.py").write_text(
-        "import base64,json,sys\nfrom pathlib import Path\n"
-        + "# Re-export the real admission helper's caller-lifetime watcher without executing policy on import.\n"
-        + "from hook_policy_process_original import _watch_caller\n"
-        + "if __name__ == '__main__':\n"
-        + f"    with Path({str(observed)!r}).open('xb') as output: output.write(base64.b64decode(sys.stdin.readline()))\n"
-        + "    print(json.dumps({'permissionDecision':'deny','permissionDecisionReason':'fixture policy'}))\n",
-        encoding="utf-8",
-    )
+    (scripts / "resolve-runtime.ps1").write_text("throw 'runtime lookup is forbidden'\n", encoding="utf-8")
+    with (scripts / "managed-session.ps1").open("a", encoding="utf-8") as output:
+        output.write("\nfunction Get-ManagedWorktreesPython { throw 'interpreter lookup is forbidden' }\n")
     if case == "revoked":
         (registry / "projects.yaml").write_text("projects: {}\n", encoding="utf-8")
     env = environment(tmp_path, workspace)
@@ -1397,6 +1882,7 @@ def test_registered_pre_tool_entry_reuses_prepared_membership(tmp_path, monkeypa
     raw = json.dumps(payload, ensure_ascii=False, indent=2)
     if case.startswith("cold-"):
         assert not (registry / "cache").exists()
+    observed = native_resident(tmp_path, registry, env)
     result = subprocess.run(
         [executable, "-NoProfile", "-NonInteractive", "-Command", entry["powershell"]],
         input=raw.encode("utf-8"), capture_output=True, timeout=10,
@@ -1405,21 +1891,23 @@ def test_registered_pre_tool_entry_reuses_prepared_membership(tmp_path, monkeypa
     assert result.returncode == 0, result.stderr
     assert result.stderr == b""
     if case.startswith("cold-"):
-        assert (session / "agent-worktrees" / "managed-session.json").is_file()
-    if case in {"write", "cold-write", "read-batch"}:
-        assert observed.read_bytes() == raw.encode("utf-8")
+        assert not (session / "agent-worktrees" / "managed-session.json").exists()
+    if case != "read":
+        assert observed == [payload]
         assert json.loads(result.stdout) == {
             "permissionDecision": "deny", "permissionDecisionReason": "fixture policy",
         }
     else:
-        assert not observed.exists()
+        assert not observed
         assert result.stdout == b""
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Native Windows registered prepared-cell pre-tool consumer")
 @pytest.mark.parametrize("shell", ["pwsh", "powershell.exe"])
 @pytest.mark.parametrize("case", ["view", "rg", "glob", "guard-drift", "incomplete", "receipt", "write", "read-batch"])
-def test_registered_prepared_cell_membership_read_requires_complete_native_proof(tmp_path, monkeypatch, shell, case):
+def test_registered_prepared_cell_membership_read_requires_complete_native_proof(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shell: str, case: str, native_resident: ResidentFactory,
+) -> None:
     from types import SimpleNamespace
     import test_registry_paths as fixtures
 
@@ -1439,7 +1927,8 @@ def test_registered_prepared_cell_membership_read_requires_complete_native_proof
     plugin = fixtures._payload(tmp_path, "selected")
     scripts = plugin / "scripts"
     for name in (
-        "pre-tool-hook.ps1", "managed-session.ps1", "managed_session.py",
+        "pre-tool-hook.ps1", "post-tool-hook.ps1", "hook-facts.ps1",
+        "managed-session.ps1", "managed_session.py",
         "execution_platform.py", "managed_project_identity.py", "remote_identity.py",
         "guarded_anchor_map.py", "hook_policy_process.py", "hook-read-policy.json",
         "statelessness_guard.py", "cross_repo_guard.py", "anchor_write_guard.py", "pr_supersede_guard.py",
@@ -1453,7 +1942,7 @@ def test_registered_prepared_cell_membership_read_requires_complete_native_proof
     fixtures._select(monkeypatch, context, plugin)
     session = tmp_path / ".copilot" / "session-state" / "pre-cell"
     session.mkdir(parents=True)
-    event = {
+    event: dict[str, Any] = {
         "sessionId": "pre-cell", "cwd": str(workspace),
         "toolName": case if case in {"view", "rg", "glob"} else "edit" if case == "write" else "view",
         "toolArgs": {"path": "non-ascii-\u00e9.txt", "text": "quote'\"\\\n\t"},
@@ -1473,12 +1962,11 @@ def test_registered_prepared_cell_membership_read_requires_complete_native_proof
             output.write("\n# changed guard implementation\n")
     membership = tmp_path / "membership-interpreter"
     validation = tmp_path / "context-validator"
-    policy = tmp_path / "policy-input"
     with (scripts / "managed-session.ps1").open("a", encoding="utf-8") as output:
         output.write(
             "\nfunction Get-ManagedWorktreesPython { "
             + "[IO.File]::WriteAllText('" + str(membership).replace("'", "''") + "', 'called'); "
-            + "return '" + sys.executable.replace("'", "''") + "' }\n"
+            + "throw 'interpreter lookup is forbidden' }\n"
         )
     (scripts / "installation-context" / "installation-context.ps1").write_text(
         "[IO.File]::WriteAllText('" + str(validation).replace("'", "''") + "', 'called')\n"
@@ -1486,18 +1974,7 @@ def test_registered_prepared_cell_membership_read_requires_complete_native_proof
         + "$global:LASTEXITCODE = 0\n",
         encoding="utf-8",
     )
-    (scripts / "resolve-runtime.ps1").write_text(
-        "$AwPy='" + sys.executable.replace("'", "''") + "'\n", encoding="utf-8",
-    )
-    shutil.copyfile(scripts / "hook_policy_process.py", scripts / "hook_policy_process_original.py")
-    (scripts / "hook_policy_process.py").write_text(
-        "import base64,json,sys\nfrom pathlib import Path\n"
-        + "from hook_policy_process_original import _watch_caller\n"
-        + "if __name__ == '__main__':\n"
-        + f"    Path({str(policy)!r}).write_bytes(base64.b64decode(sys.stdin.readline()))\n"
-        + "    print(json.dumps({'permissionDecision':'deny','permissionDecisionReason':'fixture policy'}))\n",
-        encoding="utf-8",
-    )
+    (scripts / "resolve-runtime.ps1").write_text("throw 'runtime lookup is forbidden'\n", encoding="utf-8")
     flag = tmp_path / "default-stop.json"
     flag.write_text('{"active":true}', encoding="utf-8")
     env = environment(tmp_path, workspace)
@@ -1506,6 +1983,7 @@ def test_registered_prepared_cell_membership_read_requires_complete_native_proof
         AGENT_WORKTREES_PAYLOAD_ROOT=str(plugin), PRETOOL_KILLSWITCH_STATE_FILE=str(flag),
     )
     env.pop("AGENT_WORKTREES_PRE_TOOL_IMPLEMENTATION", None)
+    policy = native_resident(tmp_path, registry, env)
     entry = json.loads((SCRIPTS.parent / "hooks.json").read_text(encoding="utf-8"))["hooks"]["preToolUse"][0]
     raw = json.dumps(event, ensure_ascii=False, indent=2).encode("utf-8")
     result = native_run(
@@ -1513,16 +1991,20 @@ def test_registered_prepared_cell_membership_read_requires_complete_native_proof
         input=raw, capture_output=True, timeout=10,
         cwd=workspace, env=env, **no_window_kwargs(),
     )
-    assert result.returncode == 0 and not result.stderr, result.stdout + result.stderr
-    assert membership.exists() is (case in {"incomplete", "receipt"})
-    policy_required = case not in {"view", "rg", "glob"}
-    assert validation.exists() is policy_required, (result.stdout, result.stderr)
-    assert policy.exists() is policy_required
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert not membership.exists()
+    assert not validation.exists()
+    unavailable = case in {"incomplete", "receipt"}
+    policy_required = case in {"guard-drift", "write", "read-batch"}
+    assert bool(policy) is policy_required
     if policy_required:
-        assert policy.read_bytes() == raw
+        assert policy == [event]
         assert json.loads(result.stdout)["permissionDecision"] == "deny"
+    elif unavailable:
+        assert "not authorization" in json.loads(result.stdout)["additionalContext"]
+        assert b"unavailable" in result.stderr
     else:
-        assert result.stdout == b""
+        assert result.stdout == b"" and not result.stderr
     assert not (legacy / "cache").exists()
 
 
@@ -1618,9 +2100,62 @@ def test_registered_prepared_cell_membership_read_requires_complete_native_proof
     "patch-field-oversized", "patch-union-overflow", "patch-json-nonobject",
     "cell-patch-union", "cell-patch-protected-move", "cell-patch-real-policy",
 ])
-def test_registered_file_local_write_reuses_original_guard_facts(tmp_path, monkeypatch, capsys, shell, case):
+def test_registered_file_local_write_reuses_original_guard_facts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    shell: str, case: str, native_resident: ResidentFactory,
+) -> None:
+    qualify_registered_file_local_write(
+        tmp_path, monkeypatch, capsys, shell, case, native_resident,
+        observe_native_phases=True,
+    )
+
+
+@pytest.mark.portfolio_tier("T2")
+@pytest.mark.effect("process")
+@pytest.mark.effect("network")
+@pytest.mark.skipif(os.name != "nt", reason="Native Windows registered phase retention")
+@pytest.mark.parametrize("shell", ["pwsh", "powershell.exe"])
+@pytest.mark.parametrize("case", ["personal-state", "real-policy"])
+@pytest.mark.parametrize("mode", ["report-only", "post-exit"])
+def test_rpc_phase_diagnostics_retained_registered_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    shell: str, case: str, mode: str, native_resident: ResidentFactory,
+) -> None:
+    monkeypatch.setenv("AGENT_WORKTREES_NATIVE_OBSERVATION_MODE", mode)
+    qualify_registered_file_local_write(
+        tmp_path, monkeypatch, capsys, shell, case, native_resident,
+        observe_native_phases=True,
+    )
+    reports = [
+        json.loads(line.removeprefix("retained_rpc_phases="))
+        for line in capsys.readouterr().err.splitlines()
+    ]
+    assert len(reports) == (3 if case == "real-policy" else 1)
+    for index, report in enumerate(reports):
+        assert report["status"] == "complete" and report["region_closed"] is True
+        assert not report["truncated"] and not report["error"]
+        phases = {row["phase_id"] for row in report["records"]}
+        if case == "real-policy" and index == 0:
+            assert not phases
+        else:
+            assert phases >= {
+                NATIVE_RPC_PHASES.index("rpc-entry"), NATIVE_RPC_PHASES.index("rpc-result"),
+            }
+
+
+def qualify_registered_file_local_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    shell: str, case: str, native_resident: ResidentFactory, *,
+    observe_native_phases: bool,
+) -> None:
     from agent_worktrees import guarded_anchors
 
+    if not observe_native_phases:
+        assert case in {
+            "personal-state", "cell-personal-state",
+            "write-name-real-policy", "cell-write-name-real-policy",
+            "patch-protected-input",
+        }
     cell = case.startswith("cell-")
     if cell:
         case = case.removeprefix("cell-")
@@ -1649,7 +2184,7 @@ def test_registered_file_local_write_reuses_original_guard_facts(tmp_path, monke
         config.write_bytes(f"default_branch: main{newline}stateless: true{newline}".encode("utf-8"))
     session = tmp_path / ".copilot" / "session-state" / "pre-write"
     session.mkdir(parents=True)
-    event = {
+    event: dict[str, Any] = {
         "sessionId": "pre-write", "cwd": str(workspace), "toolName": "edit",
         "toolArgs": {
             "path": {
@@ -1678,7 +2213,7 @@ def test_registered_file_local_write_reuses_original_guard_facts(tmp_path, monke
     elif case == "structured":
         event["toolArgs"]["edits"] = [{"path": "other.py"}]
     elif case.startswith("structured-"):
-        args = event["toolArgs"]
+        args: dict[str, Any] = event["toolArgs"]
         args["edits"] = [{"path": "other.py"}]
         if case in {"structured-files", "structured-changes"}:
             args[case.removeprefix("structured-")] = args.pop("edits")
@@ -1736,7 +2271,7 @@ def test_registered_file_local_write_reuses_original_guard_facts(tmp_path, monke
     if case.startswith("patch-"):
         event["toolName"] = "apply_patch"
 
-        def patch(*headers):
+        def patch(*headers: str) -> str:
             return "*** Begin Patch\n" + "".join(f"*** {header}\n" for header in headers) + "*** End Patch\n"
 
         args = {"input": patch("Update File: source-\u00e9.py")}
@@ -1816,8 +2351,8 @@ def test_registered_file_local_write_reuses_original_guard_facts(tmp_path, monke
         elif case == "patch-anchor":
             args["input"] = patch(f"Update File: {anchor / 'source.py'}")
     if case.startswith("batch-"):
-        first = {"name": "create", "args": event["toolArgs"]}
-        last = {"name": "edit", "args": {"path": "second.py"}}
+        first: dict[str, Any] = {"name": "create", "args": event["toolArgs"]}
+        last: dict[str, Any] = {"name": "edit", "args": {"path": "second.py"}}
         event["toolCalls"] = [first, {"name": "view", "args": {"path": "read.txt"}}, last]
         # A top-level read must not hide a later write or supply its arguments.
         event["toolName"] = "view"
@@ -2169,7 +2704,8 @@ def test_registered_file_local_write_reuses_original_guard_facts(tmp_path, monke
         for path in SCRIPTS.glob("*.py"):
             shutil.copyfile(path, scripts / path.name)
     for name in (
-        "pre-tool-hook.ps1", "managed-session.ps1", "hook-read-policy.json",
+        "pre-tool-hook.ps1", "post-tool-hook.ps1", "hook-facts.ps1",
+        "managed-session.ps1", "hook-read-policy.json",
         "statelessness_guard.py", "cross_repo_guard.py", "anchor_write_guard.py",
         "pr_supersede_guard.py", "guarded_anchor_map.py", "tool_call_forms.py",
         "hook_pre_relevance.py",
@@ -2211,21 +2747,11 @@ def test_registered_file_local_write_reuses_original_guard_facts(tmp_path, monke
                 "duplicate": ["cmd", "cmd"], "overflow": [f"key-{index}" for index in range(129)],
             }[case.removeprefix("literal-shell-selection-invalid-")]
         policy.write_text(json.dumps(value), encoding="utf-8")
-    observed = tmp_path / "policy-input"
-    (scripts / "resolve-runtime.ps1").write_text(
-        "$AwPy='" + sys.executable.replace("'", "''") + "'\n", encoding="utf-8",
-    )
+    (scripts / "resolve-runtime.ps1").write_text("throw 'runtime lookup is forbidden'\n", encoding="utf-8")
     if cell:
         (scripts / "installation-context" / "installation-context.ps1").write_text(
             "Write-Output '" + json.dumps({"pluginRoot": str(registry)}).replace("'", "''") + "'\n"
             + "$global:LASTEXITCODE = 0\n", encoding="utf-8",
-        )
-    if not real_policy:
-        (scripts / "hook_policy_process.py").write_text(
-            "import base64,json,sys\nfrom pathlib import Path\n"
-            + f"Path({str(observed)!r}).write_bytes(base64.b64decode(sys.stdin.readline()))\n"
-            + "print(json.dumps({'permissionDecision':'deny','permissionDecisionReason':'fixture policy'}))\n",
-            encoding="utf-8",
         )
     membership = tmp_path / "membership-interpreter"
     inventory_probe = tmp_path / "inventory-probe"
@@ -2249,27 +2775,21 @@ def test_registered_file_local_write_reuses_original_guard_facts(tmp_path, monke
     if case in {"old-admission", "batch-read-only-old-admission", "literal-shell-unprepared", "literal-batch-unprepared"}:
         admission = scripts / "managed-session.ps1"
         admission.write_text(
-            admission.read_text(encoding="utf-8").replace(
-                "function Test-ManagedWorktreesSession {", "function Test-OriginalManagedWorktreesSession {",
-            )
-            + "\nfunction Test-ManagedWorktreesSession {\n"
-            "    param([Parameter(Mandatory = $true)][string]$Raw, [ref]$Prepared)\n"
-            + (
-                "    return Test-OriginalManagedWorktreesSession -Raw $Raw -Prepared $Prepared\n"
-                if case == "old-admission" else
-                "    $admitted = Test-OriginalManagedWorktreesSession -Raw $Raw\n"
-                "    if ($null -ne $Prepared) { $Prepared.Value = $false }\n"
-                "    return $admitted\n"
-            ) + "}\n",
+            admission.read_text(encoding="utf-8")
+            + "\nfunction Test-PreparedManagedWorktreesSession {\n"
+            "    param([string]$Raw, [ref]$Facts)\n"
+            "    return $false\n}\n",
             encoding="utf-8",
         )
+    membership_guard = (
+        "\nfunction Get-ManagedWorktreesPython { "
+        + "[IO.File]::WriteAllText('" + str(membership).replace("'", "''") + "', 'called'); "
+        + "throw 'interpreter lookup is forbidden' }\n"
+    )
     with (scripts / "managed-session.ps1").open("a", encoding="utf-8") as output:
-        output.write(
-            "\nfunction Get-ManagedWorktreesPython { "
-            + "[IO.File]::WriteAllText('" + str(membership).replace("'", "''") + "', 'called'); "
-            + "return '" + sys.executable.replace("'", "''") + "' }\n"
-        )
+        output.write(membership_guard)
     env["COPILOT_PLUGIN_ROOT"] = str(plugin)
+    observed = native_resident(tmp_path, registry, env, real_policy=real_policy)
     entry = json.loads((SCRIPTS.parent / "hooks.json").read_text(encoding="utf-8"))["hooks"]["preToolUse"][0]
     if case in {"argument-shell-attribution", "argument-batch-attribution"}:
         qualify_complete_native_entry(
@@ -2301,66 +2821,125 @@ def test_registered_file_local_write_reuses_original_guard_facts(tmp_path, monke
     native_entry = scripts / "pre-tool-hook.ps1"
     if case in {"literal-shell-prior-reader", "literal-batch-prior-reader"} or case.startswith("literal-shell-selection-prior-reader"):
         source = native_entry.read_text(encoding="utf-8")
-        boundary = "\ntry {\n    $reader = [IO.StreamReader]"
+        boundary = "\ntry {\n    if (-not $script:rawBound) {"
         assert source.count(boundary) == 1
-        reader = NATIVE_READ_V1 if case == "literal-shell-prior-reader" else NATIVE_SHELL_READ_V1
-        native_entry.write_text(source.replace(boundary, "\n" + reader + boundary, 1), encoding="utf-8")
-    # Fixture-only markers classify a timeout without retrying or extending the child.
-    instrumented = native_entry.read_text(encoding="utf-8")
-    for boundary, source in (
-        ("script-entry", "$ErrorActionPreference = 'Stop'"),
-        ("membership-start", "    $admitted = if ($supportsFacts) {"),
-        ("membership-complete", "    if (-not $admitted) { exit 0 }"),
-        ("native-proof-start", "function Test-NativePreToolWrite([object]$Payload, [object]$Facts) {"),
-        ("policy-start", "function Invoke-PreToolPolicy([string]$Python, [string]$Payload, [ref]$Diagnostic) {"),
-    ):
-        assert instrumented.count(source) == 1
-        marker = f"Write-NativeWriteFixturePhase '{boundary}'"
-        instrumented = instrumented.replace(
-            source, source + "\n" + marker if source.endswith("{") else marker + "\n" + source,
-        )
-    native_entry.write_text(instrumented, encoding="utf-8")
-    admission = scripts / "managed-session.ps1"
-    admission.write_text(
-        instrument_prepared_admission(admission.read_text(encoding="utf-8")), encoding="utf-8",
+        prior_reader = NATIVE_READ_V1 if case == "literal-shell-prior-reader" else NATIVE_SHELL_READ_V1
+        native_entry.write_text(source.replace(boundary, "\n" + prior_reader + boundary, 1), encoding="utf-8")
+    retain_rpc = (
+        observe_native_phases
+        and os.environ.get("AGENT_WORKTREES_NATIVE_OBSERVATION_MODE") in {
+            "report-only", "post-exit", "code-stack",
+        }
     )
-    raw = json.dumps(event, ensure_ascii=False, indent=2).encode("utf-8")
-    started = time.monotonic()
-    started_ms = time.time_ns() // 1_000_000
-    try:
-        result = subprocess.run(
-            [executable, "-NoProfile", "-NonInteractive", "-Command",
-             NATIVE_WRITE_PHASE_WRITER + NATIVE_WRITE_LAUNCH_WRITER + entry["powershell"]],
-            input=raw, capture_output=True, timeout=10,
-            cwd=workspace, env=env, **no_window_kwargs(),
+    if observe_native_phases:
+        # Fixture-only markers classify a timeout without retrying or extending the child.
+        instrumented = native_entry.read_text(encoding="utf-8")
+        for boundary, statement, after in (
+            ("script-entry", "$ErrorActionPreference = 'Stop'", False),
+            (
+                "membership-start",
+                "        $preparedMembership = Test-PreparedManagedWorktreesSession -Raw $raw -Facts ([ref]$membershipFacts)",
+                False,
+            ),
+            (
+                "membership-complete",
+                "        $preparedMembership = Test-PreparedManagedWorktreesSession -Raw $raw -Facts ([ref]$membershipFacts)",
+                True,
+            ),
+            ("native-proof-start", "function Test-NativePreToolWrite([object]$Payload, [object]$Facts) {", True),
+            (
+                "policy-start",
+                "    $result = Invoke-SelectedResidentToolHook -Kind preToolUse -Raw $raw -PreparedMembership $preparedMembership",
+                False,
+            ),
+        ):
+            assert instrumented.count(statement) == 1, boundary
+            phase_marker = f"Write-NativeWriteFixturePhase '{boundary}'"
+            instrumented = instrumented.replace(
+                statement,
+                statement + "\n" + phase_marker if after else phase_marker + "\n" + statement,
+                1,
+            )
+        native_entry.write_text(instrumented, encoding="utf-8")
+        admission = scripts / "managed-session.ps1"
+        admission.write_text(
+            instrument_prepared_admission(
+                admission.read_text(encoding="utf-8"), retain=retain_rpc,
+            ), encoding="utf-8",
         )
-    except subprocess.TimeoutExpired as error:
-        launch, remaining = native_write_fixture_launch(error.stderr or b"")
-        progress, diagnostic = native_write_fixture_stderr(remaining)
-        raise AssertionError(
-            f"{shell} native write exceeded the original 10s child limit; start_ms={started_ms}; "
-            f"launch={launch!r}; phases={progress or 'no command entry'!r}; "
-            f"stdout={error.stdout!r}; stderr={diagnostic!r}"
-        ) from error
-    native_seconds = time.monotonic() - started
+        transport = scripts / "post-tool-hook.ps1"
+        transport_source = transport.read_text(encoding="utf-8")
+        transport.write_text(
+            instrument_native_transport(transport_source, retain=retain_rpc),
+            encoding="utf-8",
+        )
+    phase_writer = NATIVE_WRITE_PHASE_WRITER if observe_native_phases else ""
+    launch_writer = NATIVE_WRITE_LAUNCH_WRITER if observe_native_phases else ""
+    raw = json.dumps(event, ensure_ascii=False, indent=2).encode("utf-8")
+    with retained_rpc_phases(enabled=retain_rpc) as prefix:
+        started = time.monotonic()
+        started_ms = time.time_ns() // 1_000_000
+        try:
+            result = subprocess.run(
+                [executable, "-NoProfile", "-NonInteractive", "-Command",
+                 phase_writer + launch_writer + retained_rpc_command(prefix, entry["powershell"])],
+                input=raw, capture_output=True, timeout=10,
+                cwd=workspace, env=env, **no_window_kwargs(),
+            )
+        except subprocess.TimeoutExpired as error:
+            launch, remaining = native_write_fixture_launch(error.stderr or b"")
+            progress, diagnostic = native_write_fixture_stderr(remaining)
+            raise AssertionError(
+                f"{shell} native write exceeded the original 10s child limit; start_ms={started_ms}; "
+                f"launch={launch!r}; phases={progress or 'no command entry'!r}; "
+                f"stdout={error.stdout!r}; stderr={diagnostic!r}"
+            ) from error
+        native_seconds = time.monotonic() - started
     launch, result.stderr = native_write_fixture_launch(result.stderr)
-    assert launch is not None, result.stderr
     progress, result.stderr = native_write_fixture_stderr(result.stderr)
-    assert " command-entry" in progress, result.stderr
+    phase_free_sources: dict[str, bytes] = {}
+    if observe_native_phases:
+        assert launch is not None, result.stderr
+        assert " command-entry" in progress, result.stderr
+    else:
+        assert launch is None and not progress, (launch, progress)
+        phase_free_sources = {
+            name: (scripts / name).read_bytes()
+            for name in ("pre-tool-hook.ps1", "post-tool-hook.ps1", "managed-session.ps1")
+        }
+        for name, value in phase_free_sources.items():
+            guard = membership_guard.replace("\n", os.linesep).encode("utf-8") if name == "managed-session.ps1" else b""
+            assert value == (SCRIPTS / name).read_bytes() + guard
     phase_names = [line.split(" ", 1)[1] for line in progress.splitlines()]
+    if case == "patch-protected-input" and observe_native_phases:
+        assert set(NATIVE_RPC_PHASES) <= {
+            line.split(" ", 2)[1] for line in progress.splitlines()
+        }, progress
     if "prepared-marker-json" in phase_names:
         assert "prepared-marker-opened" in phase_names, progress
         assert phase_names.index("prepared-marker-opened") < phase_names.index("prepared-marker-json"), progress
-    assert result.returncode == 0 and not result.stderr, result.stdout + result.stderr
+    require_native_write_fixture_success(
+        result, progress, start_ms=started_ms, launch=launch, native_seconds=native_seconds,
+    )
     with capsys.disabled():
-        print(json.dumps({"native_write_launch": {
+        launch_context: dict[str, Any] = {
             "shell": shell, "case": case, "start_ms": started_ms,
             "native_entry_seconds": native_seconds, "launch": launch,
             "executable_sha256": hashlib.sha256(Path(executable).read_bytes()).hexdigest(),
             "registered_command_sha256": hashlib.sha256(
                 entry["powershell"].encode("utf-8"),
             ).hexdigest(),
-        }}), flush=True)
+        }
+        if not observe_native_phases:
+            launch_context.update(
+                cell=cell,
+                fixture_source_sha256={
+                    name: hashlib.sha256(value).hexdigest() for name, value in phase_free_sources.items()
+                },
+            )
+        print(json.dumps({
+            "native_write_launch" if observe_native_phases else "phase_free_native_write": launch_context,
+        }), flush=True)
     assert not membership.exists()
     if case == "ordinary-unrelated-inventory":
         assert native_membership.read_text() == "True"
@@ -2385,23 +2964,25 @@ def test_registered_file_local_write_reuses_original_guard_facts(tmp_path, monke
         "literal-batch-single", "literal-batch-limit", "literal-batch-shadowed-members",
         "literal-batch-old-proof-command",
     })
-    assert observed.exists() is policy_required, result.stdout
+    assert bool(observed) is policy_required, result.stdout
     if policy_required:
-        assert observed.read_bytes() == raw
+        assert observed == [event]
         assert json.loads(result.stdout)["permissionDecision"] == "deny"
     else:
         assert result.stdout == b""
     if case == "literal-shell-prior-reader":
-        observed.unlink()
+        observed.clear()
         read_event = {**event, "toolName": "view", "toolArgs": {"path": "read.txt"}}
-        prior_read = subprocess.run(
-            [executable, "-NoProfile", "-NonInteractive", "-Command", NATIVE_WRITE_PHASE_WRITER + entry["powershell"]],
-            input=json.dumps(read_event).encode("utf-8"), capture_output=True, timeout=10,
-            cwd=workspace, env=env, **no_window_kwargs(),
-        )
+        with retained_rpc_phases(enabled=retain_rpc) as prefix:
+            prior_read = subprocess.run(
+                [executable, "-NoProfile", "-NonInteractive", "-Command",
+                 NATIVE_WRITE_PHASE_WRITER + retained_rpc_command(prefix, entry["powershell"])],
+                input=json.dumps(read_event).encode("utf-8"), capture_output=True, timeout=10,
+                cwd=workspace, env=env, **no_window_kwargs(),
+            )
         _, prior_read.stderr = native_write_fixture_stderr(prior_read.stderr)
         assert prior_read.returncode == 0 and not prior_read.stderr and prior_read.stdout == b""
-        assert not observed.exists()
+        assert not observed
     if case in {"patch-protected-input", "personal-state"}:
         with capsys.disabled():
             print(json.dumps({
@@ -2413,13 +2994,15 @@ def test_registered_file_local_write_reuses_original_guard_facts(tmp_path, monke
         value = json.loads(contract.read_text(encoding="utf-8"))
         value.pop("nativeWriteDependencies")
         contract.write_text(json.dumps(value), encoding="utf-8")
-        started = time.monotonic()
-        fallback = subprocess.run(
-            [executable, "-NoProfile", "-NonInteractive", "-Command", NATIVE_WRITE_PHASE_WRITER + entry["powershell"]],
-            input=raw, capture_output=True, timeout=10,
-            cwd=workspace, env=env, **no_window_kwargs(),
-        )
-        fallback_seconds = time.monotonic() - started
+        with retained_rpc_phases(enabled=retain_rpc) as prefix:
+            started = time.monotonic()
+            fallback = subprocess.run(
+                [executable, "-NoProfile", "-NonInteractive", "-Command",
+                 phase_writer + retained_rpc_command(prefix, entry["powershell"])],
+                input=raw, capture_output=True, timeout=10,
+                cwd=workspace, env=env, **no_window_kwargs(),
+            )
+            fallback_seconds = time.monotonic() - started
         _, fallback.stderr = native_write_fixture_stderr(fallback.stderr)
         assert fallback.returncode == 0 and not fallback.stderr, fallback.stdout + fallback.stderr
         assert json.loads(fallback.stdout) == {}
@@ -2431,11 +3014,13 @@ def test_registered_file_local_write_reuses_original_guard_facts(tmp_path, monke
                 *event["toolCalls"][:-1],
                 {"name": "edit", "args": {"path": "efforts/private.md"}},
             ]
-        denied = subprocess.run(
-            [executable, "-NoProfile", "-NonInteractive", "-Command", NATIVE_WRITE_PHASE_WRITER + entry["powershell"]],
-            input=json.dumps(protected).encode("utf-8"), capture_output=True, timeout=10,
-            cwd=workspace, env=env, **no_window_kwargs(),
-        )
+        with retained_rpc_phases(enabled=retain_rpc) as prefix:
+            denied = subprocess.run(
+                [executable, "-NoProfile", "-NonInteractive", "-Command",
+                 phase_writer + retained_rpc_command(prefix, entry["powershell"])],
+                input=json.dumps(protected).encode("utf-8"), capture_output=True, timeout=10,
+                cwd=workspace, env=env, **no_window_kwargs(),
+            )
         _, denied.stderr = native_write_fixture_stderr(denied.stderr)
         assert denied.returncode == 0 and not denied.stderr, denied.stdout + denied.stderr
         assert json.loads(denied.stdout)["permissionDecision"] == "deny"
@@ -2444,6 +3029,137 @@ def test_registered_file_local_write_reuses_original_guard_facts(tmp_path, monke
             "shell": shell, "same_fixture": True, "native_entry_seconds": native_seconds,
             "real_policy_entry_seconds": fallback_seconds,
         }))
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Native Windows prepared write control")
+@pytest.mark.parametrize("shell", ["pwsh", "powershell.exe"])
+@pytest.mark.parametrize("case", [
+    "personal-state", "cell-personal-state",
+    "write-name-real-policy", "cell-write-name-real-policy",
+    "patch-protected-input",
+])
+def test_phase_free_registered_write_control(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    shell: str, case: str, native_resident: ResidentFactory,
+) -> None:
+    qualify_registered_file_local_write(
+        tmp_path, monkeypatch, capsys, shell, case, native_resident,
+        observe_native_phases=False,
+    )
+
+
+def test_phase_free_control_workflow_placement() -> None:
+    import shlex
+
+    import yaml
+
+    root = Path(__file__).resolve().parents[3]
+    path = root / ".github" / "workflows" / "prepared-membership-native.yml"
+    jobs = yaml.safe_load(path.read_text(encoding="utf-8"))["jobs"]
+    selected = [
+        (name, index, step)
+        for name, job in jobs.items()
+        for index, step in enumerate(job["steps"])
+        if "phase_free_registered_write_control" in step.get("run", "")
+    ]
+    assert len(selected) == 1
+    name, index, step = selected[0]
+    assert name == "prepared-write-windows-core"
+    job = jobs[name]
+    original = next(
+        position for position, candidate in enumerate(job["steps"])
+        if candidate.get("name") == "Qualify native writes (write-name-policy)"
+    )
+    assert index > original
+    assert step["if"] == "${{ !cancelled() && steps.setup_uv.outcome == 'success' }}"
+    assert job["timeout-minutes"] == 20
+    assert "--test-timeout 30 --timeout 300" in step["run"]
+    assert step["env"]["AGENT_WORKTREES_REQUIRE_NATIVE_MEMBERSHIP"] == "1"
+    assert all(step["env"][key] == "" for key in (
+        "COPILOT_EXTENSIONS_CI_JOB_OBSERVATION", "PYTEST_PLUGINS",
+        "AGENT_WORKTREES_NATIVE_OBSERVATION_MODE",
+    ))
+    cell_job = jobs["prepared-membership-windows"]
+    cell_steps = cell_job["steps"]
+    cell_original = next(
+        candidate for candidate in cell_steps
+        if candidate.get("name")
+        == "Require actual Windows PowerShell and PowerShell 7 membership and post-tool controls"
+    )
+    sender = next(
+        candidate for candidate in cell_steps
+        if candidate.get("name")
+        == "Observe the exact original packet without accepting an instrumented result"
+    )
+    for key in (
+        "COPILOT_EXTENSIONS_CI_JOB_OBSERVATION", "PYTEST_PLUGINS",
+        "AGENT_WORKTREES_NATIVE_OBSERVATION_MODE",
+    ):
+        assert job["env"][key] == cell_job["env"][key]
+    selector = (
+        "prepared_cell_membership or registered_prepared_cell or send_debits_allocation "
+        "or prepared_json_engine_retains_shell_semantics"
+    )
+    for candidate, files, expression in (
+        (cell_original, [
+            "tests/test_managed_session.py", "tests/test_post_tool_shell.py",
+        ], selector),
+        (sender, [
+            "tests/test_hook_packet_receiver_diagnostics.py", "tests/test_managed_session.py",
+            "tests/test_post_tool_shell.py",
+        ], "enable_original_packet_receiver_observer or " + selector),
+    ):
+        argv = shlex.split(candidate["run"])
+        assert [
+            argv[position + 1] for position, value in enumerate(argv)
+            if value == "--test-file"
+        ] == files
+        assert argv[argv.index("-k") + 1] == expression
+        assert "--test-timeout 30 --timeout 300" in candidate["run"]
+    assert set(jobs) == {
+        "prepared-write-windows-core",
+        "prepared-write-windows-fallback",
+        "prepared-write-windows-patch",
+        "prepared-membership-windows",
+        "prepared-write-diagnostics-windows",
+        "prepared-membership-linux",
+    }
+    sender_only = (
+        "${{ !cancelled() && steps.setup_uv.outcome == 'success' "
+        "&& inputs.sender_diagnostics == true && inputs.full_native_diagnostics != true }}"
+    )
+    previous = index
+    for label, full_only in (
+        ("Check diagnostic timeout cleanup after the original packets", True),
+        ("Check bounded RPC phase reporting after the original packets", False),
+    ):
+        placements = [
+            (owner, position, candidate)
+            for owner, definition in jobs.items()
+            for position, candidate in enumerate(definition["steps"])
+            if candidate.get("name") == label
+        ]
+        assert len(placements) == 2, label
+        assert {owner for owner, _, _ in placements} == {
+            "prepared-write-windows-core", "prepared-membership-windows",
+        }
+        light_position, light = next(
+            (position, candidate) for owner, position, candidate in placements
+            if owner == "prepared-write-windows-core"
+        )
+        cell = next(candidate for owner, _, candidate in placements
+                    if owner == "prepared-membership-windows")
+        assert light_position > previous
+        previous = light_position
+        expected = "${{ !cancelled() && steps.setup_uv.outcome == 'success'"
+        if full_only:
+            expected += " && inputs.full_native_diagnostics == true"
+        assert light["if"] == expected + " }}"
+        assert cell["if"] == sender_only
+        assert light["run"] == cell["run"]
+        assert light["env"] == cell["env"]
+        assert "--test-timeout 30 --timeout 300" in light["run"]
+    assert jobs["prepared-membership-windows"]["timeout-minutes"] == 15
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Native Windows prepared cell membership")
@@ -2459,8 +3175,8 @@ def test_registered_file_local_write_reuses_original_guard_facts(tmp_path, monke
     "receipt-payload-fallback", "receipt-plugin-fallback", "receipt-namespace-fallback",
 ])
 def test_prepared_cell_membership_reuses_only_complete_current_owner_observation(
-    tmp_path, monkeypatch, shell, case,
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shell: str, case: str,
+) -> None:
     from types import SimpleNamespace
     import test_registry_paths as fixtures
 
@@ -2534,7 +3250,7 @@ def test_prepared_cell_membership_reuses_only_complete_current_owner_observation
     resolution_errors = []
     original_resolve = module.resolve_registry_context
 
-    def resolve_with_diagnostics(*args, **kwargs):
+    def resolve_with_diagnostics(*args: Any, **kwargs: Any) -> Any:
         try:
             return original_resolve(*args, **kwargs)
         except Exception as error:
@@ -2676,8 +3392,8 @@ def test_prepared_cell_membership_reuses_only_complete_current_owner_observation
     "session-array", "cwd-array", "working-directory-array",
 ])
 def test_prepared_native_membership_rejects_changed_or_unavailable_inputs(
-    tmp_path, monkeypatch, shell, damage,
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shell: str, damage: str,
+) -> None:
     executable = shutil.which(shell)
     if not executable:
         pytest.skip(f"{shell} is unavailable")
@@ -2689,7 +3405,7 @@ def test_prepared_native_membership_rejects_changed_or_unavailable_inputs(
     nested.mkdir()
     session = tmp_path / ".copilot" / "session-state" / "prepared"
     session.mkdir(parents=True)
-    payload = {"sessionId": "prepared", "cwd": str(anchor if damage == "workspace-unicode" else nested)}
+    payload: dict[str, Any] = {"sessionId": "prepared", "cwd": str(anchor if damage == "workspace-unicode" else nested)}
     assert module.admitted(payload, home=tmp_path)
     marker = session / "agent-worktrees" / "managed-session.json"
     env = environment(tmp_path, nested)
@@ -2747,7 +3463,7 @@ def test_prepared_native_membership_rejects_changed_or_unavailable_inputs(
 
 @pytest.mark.parametrize("kind", ["preToolUse", "postToolUse", "sessionStart", "sessionEnd"])
 @pytest.mark.parametrize("repo_class", ["worktree", "reference", None])
-def test_real_python_entry_is_inert_for_registry_only_repo(kind, repo_class, tmp_path):
+def test_real_python_entry_is_inert_for_registry_only_repo(kind: str, repo_class: str, tmp_path: Path) -> None:
     anchor, registry = fixture_project(tmp_path)
     (registry / "projects.yaml").write_text("projects: {}\n")
     repos = registry / "repos.yaml"
@@ -2770,7 +3486,7 @@ def test_real_python_entry_is_inert_for_registry_only_repo(kind, repo_class, tmp
     assert not (registry / "cache").exists()
 
 
-def test_real_managed_pretool_preserves_anchor_write_protection(tmp_path):
+def test_real_managed_pretool_preserves_anchor_write_protection(tmp_path: Path) -> None:
     anchor, _ = fixture_project(tmp_path)
     result = subprocess.run(
         [sys.executable, "-B", str(SCRIPTS / "hook_client.py"), "preToolUse"],
@@ -2786,7 +3502,11 @@ def test_real_managed_pretool_preserves_anchor_write_protection(tmp_path):
 
 @pytest.mark.parametrize("entry", ["python", "powershell"])
 @pytest.mark.timeout(120)
-def test_native_batch_entry_and_live_scoped_grants(tmp_path, record_testsuite_property, entry):
+def test_native_batch_entry_and_live_scoped_grants(
+    tmp_path: Path, record_testsuite_property: Callable[[str, object], None], entry: str,
+    native_resident: ResidentFactory, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
     anchor, registry = fixture_project(tmp_path)
     caller, _ = fixture_linked_worktree(tmp_path, anchor)
     reader = load("guarded_anchor_map")
@@ -2822,14 +3542,11 @@ def test_native_batch_entry_and_live_scoped_grants(tmp_path, record_testsuite_pr
             pytest.skip("PowerShell is unavailable")
         payload = tmp_path / "payload"
         shutil.copytree(SCRIPTS, payload / "scripts")
-        (payload / "scripts" / "resolve-runtime.ps1").write_text(
-            "param([string]$TraceMode)\n$AwPy = '" + sys.executable.replace("'", "''") + "'\n",
-            encoding="utf-8-sig",
-        )
         env["COPILOT_PLUGIN_ROOT"] = str(payload)
         hooks = json.loads((SCRIPTS.parent / "hooks.json").read_text())
         command = [powershell, "-NoProfile", "-NonInteractive", "-Command",
-                   hooks["hooks"]["preToolUse"][0]["powershell"]]
+                   "function Get-Command { throw 'native hook requested executable lookup' }; "
+                   + hooks["hooks"]["preToolUse"][0]["powershell"]]
     session = tmp_path / ".copilot" / "session-state" / "native-entry"
     session.mkdir(parents=True)
     event = {"sessionId": "native-entry", "cwd": str(caller), "toolCalls": [
@@ -2838,9 +3555,12 @@ def test_native_batch_entry_and_live_scoped_grants(tmp_path, record_testsuite_pr
             f"*** Begin Patch\n*** Update File: {targets[0] / 'source.py'}\n*** End Patch\n"
         )},
     ]}
+    if entry == "powershell":
+        assert load("managed_session").admitted(event, home=tmp_path)
+        native_resident(tmp_path, registry, env, real_policy=True, require_admission=True)
     timings = []
 
-    def invoke(value):
+    def invoke(value: dict[str, Any]) -> Any:
         started = time.monotonic()
         result = subprocess.run(
             command, input=json.dumps(value), text=True, capture_output=True,
@@ -2880,7 +3600,7 @@ def test_native_batch_entry_and_live_scoped_grants(tmp_path, record_testsuite_pr
     record_testsuite_property(f"native_batch_inventory:{entry}", len(rows))
 
 
-def test_invalid_query_does_not_reuse_ambient_admission(tmp_path):
+def test_invalid_query_does_not_reuse_ambient_admission(tmp_path: Path) -> None:
     anchor, registry = fixture_project(tmp_path)
     env = environment(tmp_path, anchor)
     env["COPILOT_AGENT_SESSION_ID"] = "managed"
@@ -2894,7 +3614,11 @@ def test_invalid_query_does_not_reuse_ambient_admission(tmp_path):
 
 
 @pytest.mark.parametrize("kind", ["preToolUse", "postToolUse", "sessionStart", "sessionEnd"])
-def test_real_powershell_hook_does_not_activate_unmanaged_repo(kind, tmp_path):
+def test_real_powershell_hook_does_not_activate_unmanaged_repo(
+    kind: str, tmp_path: Path, native_resident: ResidentFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
     powershell = shutil.which("pwsh") or shutil.which("powershell.exe")
     if not powershell:
         pytest.skip("PowerShell is unavailable")
@@ -2902,12 +3626,15 @@ def test_real_powershell_hook_does_not_activate_unmanaged_repo(kind, tmp_path):
     (registry / "projects.yaml").write_text("projects: {}\n")
     hooks = json.loads((SCRIPTS.parent / "hooks.json").read_text())
     command = hooks["hooks"][kind][0]["powershell"]
+    env = environment(tmp_path, anchor)
+    if kind in {"preToolUse", "postToolUse"}:
+        native_resident(tmp_path, registry, env, real_policy=True, require_admission=True)
     result = subprocess.run(
         [powershell, "-NoProfile", "-NonInteractive", "-Command", command],
         input=json.dumps({"sessionId": "unmanaged", "cwd": str(anchor), "toolName": "edit",
                           "toolArgs": {"path": str(anchor / "source.py")}}),
         text=True, capture_output=True, timeout=15, cwd=anchor,
-        env=environment(tmp_path, anchor), **no_window_kwargs(),
+        env=env, **no_window_kwargs(),
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() in {"", "{}"}, result.stdout
@@ -2917,7 +3644,7 @@ def test_real_powershell_hook_does_not_activate_unmanaged_repo(kind, tmp_path):
 
 @pytest.mark.parametrize("shell", ["pwsh", "powershell.exe", "bash"])
 @pytest.mark.parametrize("case", ["unmanaged", "managed", "missing-helper"])
-def test_session_start_gates_older_client_before_fallback(shell, case, tmp_path, native_bash):
+def test_session_start_gates_older_client_before_fallback(shell: str, case: str, tmp_path: Path, native_bash: str) -> None:
     executable = native_bash if shell == "bash" else shutil.which(shell)
     if not executable:
         pytest.skip(f"{shell} is unavailable")
@@ -2960,7 +3687,7 @@ def test_session_start_gates_older_client_before_fallback(shell, case, tmp_path,
 
 
 @pytest.mark.parametrize("shell", ["pwsh", "powershell.exe"])
-def test_session_start_forwards_unicode_membership_query(shell, tmp_path):
+def test_session_start_forwards_unicode_membership_query(shell: str, tmp_path: Path) -> None:
     powershell = shutil.which(shell)
     if not powershell:
         pytest.skip("PowerShell is unavailable")
@@ -2992,7 +3719,7 @@ def test_session_start_forwards_unicode_membership_query(shell, tmp_path):
     {"__type": None, "Name": 1, "name": 2, "": 3},
     {"__type": "opaque", "Name": 1, "name": 2, "": 3},
 ])
-def test_real_admission_accepts_opaque_json_keys(tmp_path, shell, opaque):
+def test_real_admission_accepts_opaque_json_keys(tmp_path: Path, shell: str, opaque: str) -> None:
     executable = shutil.which(shell)
     if not executable:
         pytest.skip(f"{shell} is unavailable")
@@ -3026,7 +3753,7 @@ def test_real_admission_accepts_opaque_json_keys(tmp_path, shell, opaque):
 @pytest.mark.parametrize("shell,old_engine", [
     ("pwsh", False), ("pwsh", True), ("powershell.exe", False),
 ])
-def test_admission_query_serialization_cold_fallback(tmp_path, shell, old_engine, capsys):
+def test_admission_query_serialization_cold_fallback(tmp_path: Path, shell: str, old_engine: bool, capsys: pytest.CaptureFixture[str]) -> None:
     executable = shutil.which(shell)
     if not executable:
         pytest.skip(f"{shell} is unavailable")
@@ -3144,8 +3871,8 @@ if ($null -ne $script:queryFrame) { throw 'Warm admission serialized another que
 @pytest.mark.parametrize("consumer", ["powershell.exe", "pwsh", "node"])
 @pytest.mark.parametrize("cell", [False, True])
 def test_admission_resolves_healthy_selected_runtime(
-    tmp_path, monkeypatch, record_testsuite_property, consumer, cell,
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, record_testsuite_property: Callable[[str, object], None], consumer: str, cell: bool,
+) -> None:
     import venv
     from types import SimpleNamespace
     import test_registry_paths as fixtures
@@ -3235,8 +3962,11 @@ assert.equal(calls, 4,
         command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         text=True, cwd=anchor, env=env, **no_window_kwargs(),
     )
-    visible, foreground, observed = set(), set(), set()
+    visible: set[int] = set()
+    foreground: set[int] = set()
+    observed: set[int] = set()
     try:
+        assert process.stdin is not None
         process.stdin.write(frame)
         process.stdin.close()
         process.stdin = None
@@ -3276,7 +4006,7 @@ assert.equal(calls, 4,
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Git Bash consumer on Windows")
-def test_posix_session_end_uses_runtime_without_path_python(tmp_path, native_bash):
+def test_posix_session_end_uses_runtime_without_path_python(tmp_path: Path, native_bash: str) -> None:
     import venv
 
     anchor, runtime = fixture_project(tmp_path)
@@ -3313,7 +4043,7 @@ def test_posix_session_end_uses_runtime_without_path_python(tmp_path, native_bas
 
 
 @pytest.mark.skipif(os.name == "nt", reason="Native POSIX extension process")
-def test_posix_extension_resolves_runtime_without_path_python(tmp_path):
+def test_posix_extension_resolves_runtime_without_path_python(tmp_path: Path) -> None:
     node = shutil.which("node")
     if not node:
         pytest.skip("Node is unavailable")
@@ -3353,33 +4083,40 @@ assert.equal(await check({sessionId: "runtime-only", workingDirectory}), true);
 
 
 @pytest.mark.parametrize("shell", ["pwsh", "powershell.exe"])
-def test_real_powershell_managed_pretool_preserves_protection(tmp_path, record_testsuite_property, shell):
+def test_real_powershell_managed_pretool_preserves_protection(
+    tmp_path: Path, record_testsuite_property: Callable[[str, object], None], shell: str,
+    native_resident: ResidentFactory, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
     powershell = shutil.which(shell)
     if not powershell:
         pytest.skip("PowerShell is unavailable")
-    anchor, _ = fixture_project(tmp_path)
+    anchor, registry = fixture_project(tmp_path)
     hooks = json.loads((SCRIPTS.parent / "hooks.json").read_text())
     env = environment(tmp_path, anchor)
-    env["AGENT_WORKTREES_RESIDENT_PRE_TOOL_PYTHON"] = sys.executable
     payload = tmp_path / "payload"
     shutil.copytree(SCRIPTS, payload / "scripts")
-    (payload / "scripts" / "resolve-runtime.ps1").write_text(
-        "param([string]$TraceMode)\n$AwPy = '" + sys.executable.replace("'", "''") + "'\n",
-        encoding="utf-8-sig",
-    )
     env["COPILOT_PLUGIN_ROOT"] = str(payload)
-    event = json.dumps({"sessionId": "managed", "cwd": str(anchor), "toolName": "edit",
-                        "toolArgs": {"path": str(anchor / "source.py")}})
-    visible, foreground, observed, timings = set(), set(), set(), []
+    event_payload = {"sessionId": "managed", "cwd": str(anchor), "toolName": "edit",
+                     "toolArgs": {"path": str(anchor / "source.py")}}
+    assert load("managed_session").admitted(event_payload, home=tmp_path)
+    native_resident(tmp_path, registry, env, real_policy=True, require_admission=True)
+    event = json.dumps(event_payload)
+    visible: set[int] = set()
+    foreground: set[int] = set()
+    observed: set[int] = set()
+    timings: list[float] = []
     for _ in range(2):
         started = time.monotonic()
         process = subprocess.Popen(
             [powershell, "-NoProfile", "-NonInteractive", "-Command",
-             hooks["hooks"]["preToolUse"][0]["powershell"]],
+             "function Get-Command { throw 'native hook requested executable lookup' }; "
+             + hooks["hooks"]["preToolUse"][0]["powershell"]],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True, cwd=anchor, env=env, **no_window_kwargs(),
         )
         try:
+            assert process.stdin is not None
             process.stdin.write(event)
             process.stdin.close()
             process.stdin = None
@@ -3410,14 +4147,116 @@ def test_real_powershell_managed_pretool_preserves_protection(tmp_path, record_t
         assert process.returncode == 0, stderr
         assert json.loads(stdout).get("permissionDecision") == "deny", stdout + stderr
     if os.name == "nt":
-        assert len(observed) >= 2, "both windowless cycles must observe actual Python descendants"
+        assert not observed, "native hook cycles started a Python descendant"
         assert not visible and not foreground
     record_testsuite_property(f"native_hook_cold_warm_ms:{shell}", json.dumps(timings))
     record_testsuite_property(f"visible_windows:{shell}", len(visible))
     record_testsuite_property(f"foreground_transitions:{shell}", len(foreground))
 
 
-def test_extension_is_inert_until_adoption_and_stops_after_revocation(tmp_path):
+@pytest.mark.skipif(os.name != "nt", reason="Native Windows hook session identity")
+@pytest.mark.parametrize("shell", ["pwsh", "powershell.exe"])
+@pytest.mark.parametrize("case", ["implicit", "explicit", "null", "missing"])
+def test_native_entry_resolves_caller_session_before_resident_admission(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    native_resident: ResidentFactory, shell: str, case: str,
+) -> None:
+    executable = shutil.which(shell)
+    if not executable:
+        pytest.skip(f"{shell} is unavailable")
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    if case == "implicit":
+        monkeypatch.delenv("COPILOT_AGENT_SESSION_ID", raising=False)
+    else:
+        monkeypatch.setenv("COPILOT_AGENT_SESSION_ID", "resident-session")
+    anchor, registry = fixture_project(tmp_path)
+    env = environment(tmp_path, anchor)
+    if case != "missing":
+        env["COPILOT_AGENT_SESSION_ID"] = "caller-session"
+    payload: dict[str, Any] = {
+        "cwd": str(anchor), "toolName": "edit",
+        "toolArgs": {"path": str(anchor / "source.py")},
+    }
+    if case in {"explicit", "null"}:
+        payload["sessionId"] = "payload-session" if case == "explicit" else None
+    observed = native_resident(
+        tmp_path, registry, env, real_policy=True, require_admission=True,
+    )
+    hooks = json.loads((SCRIPTS.parent / "hooks.json").read_text())
+    command = (
+        "function Get-Command { throw 'native hook requested executable lookup' }; "
+        + hooks["hooks"]["preToolUse"][0]["powershell"]
+    )
+    result = subprocess.run(
+        [executable, "-NoProfile", "-NonInteractive", "-Command", command],
+        input=json.dumps(payload), text=True, capture_output=True, timeout=10,
+        cwd=anchor, env=env, **no_window_kwargs(),
+    )
+    assert result.returncode == 0 and not result.stderr, result.stdout + result.stderr
+    decision = json.loads(result.stdout or "{}")
+    if case in {"implicit", "explicit"}:
+        assert decision["permissionDecision"] == "deny", decision
+        assert observed[0]["sessionId"] == (
+            "caller-session" if case == "implicit" else "payload-session"
+        )
+    else:
+        assert decision == {} and not observed
+    assert not (tmp_path / ".copilot" / "session-state" / "resident-session").exists()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Native Windows hook directory identity")
+@pytest.mark.parametrize("shell", ["pwsh", "powershell.exe"])
+@pytest.mark.parametrize("case", ["implicit", "explicit", "working-directory", "null", "missing"])
+def test_native_entry_resolves_caller_directory_before_resident_admission(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    native_resident: ResidentFactory, shell: str, case: str,
+) -> None:
+    executable = shutil.which(shell)
+    if not executable:
+        pytest.skip(f"{shell} is unavailable")
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    anchor, registry = fixture_project(tmp_path)
+    unmanaged = fixture_checkout(tmp_path / "unmanaged")
+    monkeypatch.setenv(
+        "COPILOT_PROJECT_DIR", str(anchor if case == "missing" else unmanaged),
+    )
+    env = environment(tmp_path, anchor)
+    payload: dict[str, Any] = {
+        "sessionId": "caller-session", "toolName": "edit",
+        "toolArgs": {"path": "source.py"},
+    }
+    if case in {"explicit", "working-directory"}:
+        env["COPILOT_PROJECT_DIR"] = str(unmanaged)
+        payload["cwd" if case == "explicit" else "workingDirectory"] = str(anchor)
+    elif case == "null":
+        payload["cwd"] = None
+    elif case == "missing":
+        env.pop("COPILOT_PROJECT_DIR", None)
+    observed = native_resident(
+        tmp_path, registry, env, real_policy=True, require_admission=True,
+    )
+    hooks = json.loads((SCRIPTS.parent / "hooks.json").read_text())
+    command = (
+        "function Get-Command { throw 'native hook requested executable lookup' }; "
+        + hooks["hooks"]["preToolUse"][0]["powershell"]
+    )
+    result = subprocess.run(
+        [executable, "-NoProfile", "-NonInteractive", "-Command", command],
+        input=json.dumps(payload), text=True, capture_output=True, timeout=10,
+        cwd=anchor, env=env, **no_window_kwargs(),
+    )
+    assert result.returncode == 0 and not result.stderr, result.stdout + result.stderr
+    decision = json.loads(result.stdout or "{}")
+    if case in {"implicit", "explicit", "working-directory"}:
+        assert decision["permissionDecision"] == "deny", decision
+        assert observed[0]["cwd"] == str(anchor)
+        if case == "working-directory":
+            assert observed[0]["workingDirectory"] == str(anchor)
+    else:
+        assert decision == {} and not observed
+
+
+def test_extension_is_inert_until_adoption_and_stops_after_revocation(tmp_path: Path) -> None:
     node = shutil.which("node")
     if not node:
         pytest.skip("Node is unavailable")
@@ -3506,7 +4345,7 @@ assert.equal(policies, 1);
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows venv redirector lifetime")
-def test_admission_timeout_retires_the_actual_python_worker(tmp_path):
+def test_admission_timeout_retires_the_actual_python_worker(tmp_path: Path) -> None:
     from test_hook_policy_lifetime import _pin_descendant
 
     node = shutil.which("node")
@@ -3563,12 +4402,12 @@ console.log(JSON.stringify(await check({sessionId: "timeout-fixture", workingDir
         if process.poll() is None:
             process.kill()
             process.communicate(timeout=5)
-        if close:
+        if close is not None:
             close()
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows application execution aliases")
-def test_extension_admission_never_launches_windowsapps_aliases(tmp_path):
+def test_extension_admission_never_launches_windowsapps_aliases(tmp_path: Path) -> None:
     node = shutil.which("node")
     if not node:
         pytest.skip("Node is unavailable")

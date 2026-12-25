@@ -23,14 +23,23 @@
 // cwd, exactly as it already does for the context-usage sidecar.
 
 import { existsSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { homedir } from "node:os";
-import { approveAll } from "@github/copilot-sdk";
-import { joinSession } from "@github/copilot-sdk/extension";
 import { fileURLToPath } from "node:url";
 import { createPythonPolicy, createResidentPreToolHook, selectResidentPreToolHooks } from "./resident-pre-tool.mjs";
 import { createManagedSessionAdmission } from "./managed-session.mjs";
+import { createHandover } from "./resident-handover.mjs";
+import { createResidentPostToolHook, selectResidentPostToolHooks } from "./resident-post-tool.mjs";
+import { resolveResidentPython } from "./runtime-python.mjs";
 import { notifyWorktreeChanged } from "./worktree-changed.mjs";
+import { acquireGenerationLease } from "./generation-lease.mjs";
+
+const { loadExtensionSdk } = await import(
+  existsSync(new URL("./sdk-compat.mjs", import.meta.url))
+    ? new URL("./sdk-compat.mjs", import.meta.url).href
+    : new URL("../../../../libs/copilot-driver-core/src/agent_remote_driver/bridge_extension/sdk-compat.mjs", import.meta.url).href
+);
+const { joinSession, approveAll } = await loadExtensionSdk();
 
 // Coalesce bursts of intent updates: flush at most once per this interval.
 // A long turn re-reports intent repeatedly; the trailing-edge flush keeps the
@@ -132,7 +141,12 @@ function persistSubStatus() {
     if (!admitSession.current(sessionInput())) return;
     const sid = state.sessionId;
     if (!sid || (!state.lastIntent && !state.lastMessageAt)) return;
-    const dir = join(homedir(), ".copilot", "session-state", sid);
+    const rawCopilotHome = process.env.COPILOT_HOME?.trim();
+    const copilotRoot =
+      rawCopilotHome && isAbsolute(rawCopilotHome)
+        ? rawCopilotHome
+        : join(homedir(), ".copilot");
+    const dir = join(copilotRoot, "session-state", sid);
     if (!existsSync(dir)) return;
     const payload = {
       sessionId: sid,
@@ -219,25 +233,37 @@ function maybeNudgeDisposition(longTurn = false) {
 
 // The same launch-time mode gates command entries before any policy work.
 const scriptsRoot = fileURLToPath(new URL("../../scripts/", import.meta.url));
-const admitSession = createManagedSessionAdmission({
-  scriptsRoot, python: process.env.AGENT_WORKTREES_RESIDENT_PRE_TOOL_PYTHON,
-});
+// Resident selection resolves the owning installation's slot interpreter when no
+// explicit interpreter is given, so the launch-time selection is version-free.
+// Resolution reads the installation, so it waits for the first hook or event after
+// joinSession(); admission, policy and elevation probing share its one result.
+let residentPythonResolution;
+const residentPython = () => (residentPythonResolution ??= {
+  value: process.env.AGENT_WORKTREES_PRE_TOOL_IMPLEMENTATION === "resident"
+    ? resolveResidentPython() : process.env.AGENT_WORKTREES_RESIDENT_PRE_TOOL_PYTHON,
+}).value;
+const admitSession = createManagedSessionAdmission({ scriptsRoot, python: residentPython });
 const sessionInput = () => ({
   sessionId: state.sessionId,
   workingDirectory: process.env.COPILOT_PROJECT_DIR || process.cwd(),
 });
 let pythonPolicy;
-const residentHooks = selectResidentPreToolHooks({
+// One proof file per session, shared by both resident hooks.
+const handover = createHandover();
+const residentPreHooks = selectResidentPreToolHooks({
   createHook: () => createResidentPreToolHook({
-    scriptsRoot, admit: admitSession,
+    scriptsRoot, admit: admitSession, python: residentPython, handover,
     invokePolicy: payload => {
-      pythonPolicy ??= createPythonPolicy({
-        scriptsRoot, python: process.env.AGENT_WORKTREES_RESIDENT_PRE_TOOL_PYTHON,
-      });
+      pythonPolicy ??= createPythonPolicy({ scriptsRoot, python: residentPython() });
       return pythonPolicy(payload);
     },
   }),
 });
+const residentPostHooks = selectResidentPostToolHooks({
+  createHook: () => createResidentPostToolHook({ scriptsRoot, handover }),
+});
+const residentHooks = residentPreHooks || residentPostHooks
+  ? { ...residentPreHooks, ...residentPostHooks } : undefined;
 
 const session = await joinSession({
   onPermissionRequest: approveAll,
@@ -245,6 +271,7 @@ const session = await joinSession({
 });
 
 state.sessionId = session.sessionId ?? null;
+void acquireGenerationLease({ plugin: "agent-worktrees" });
 
 function on(name, callback) {
   session.on(name, async event => {

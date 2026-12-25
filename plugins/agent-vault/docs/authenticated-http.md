@@ -60,6 +60,35 @@ credential. Missing, disabled or overlapping active bindings fail closed:
 `no binding for <host>` or `ambiguous binding for <host>`. There is no
 longest-prefix identity guess.
 
+Set `"exact_path": true` on a binding to match the URL's complete path instead
+of a path prefix. `/v1/action` then permits neither `/v1/action/` nor its
+children. Query strings do not affect the match. Both a matching exact record
+and a matching prefix record still make the selection ambiguous. Before
+deploying policy using `exact_path`, require `authenticated-curl-exact-path-v1`
+from the executing runtime. Older runtimes reject the updated document;
+restore the prior policy before downgrading.
+
+Set `"allowed_methods": ["GET"]` to limit a binding to GET. The list must be
+nonempty and contain distinct uppercase methods from the supported request
+table below. Omitting it preserves the existing unrestricted method behavior.
+Vault first requires a unique destination match, then checks the method before
+looking up credentials or launching curl. A method mismatch does not fall back
+to another binding.
+
+The check uses the HTTP method curl will send: the last explicit `--request`
+value as spelled, otherwise HEAD for `--head`, POST for inline data (even if
+empty), or GET by default. Curl's incompatible combination of `--head` and
+inline data is refused before credential lookup on a method-scoped binding.
+This limits credential attachment by wire method; it does not make an endpoint
+read-only or replace server-side authorization. A server rejection alone is
+not equivalent because it happens after the credential has been sent.
+
+Before deploying this policy, require `authenticated-curl-allowed-methods-v1`
+from the executing runtime. Older runtimes reject a document containing the
+unknown field rather than ignoring it. Before downgrading, restore a compatible
+document that leaves the method-scoped binding inactive; do not strip the
+restriction while leaving the binding enabled.
+
 Userinfo, fragments, trailing-dot/ambiguous hosts, dot segments, repeated
 slashes and percent-encoded paths are refused. Query encoding remains allowed.
 Use HTTPS for credentials crossing a network; HTTP bindings also support
@@ -72,6 +101,32 @@ explicitly selected local endpoints.
 | `token` | Authorization with the token scheme | `password` |
 | `bearer` | Authorization with the Bearer scheme | `password` |
 | `basic` | Authorization with a UTF-8 user/password pair encoded as Basic | `username`, `password` |
+| `headers` | Named `X-API-*` credential headers | Mapped to `username` or `password` in the same entry |
+
+For an API that expects a key and secret in separate headers, configure an
+owner-selected binding like this:
+
+```json
+{
+  "url_prefix": "https://api.example.test/v1/",
+  "entry": "API/scoped-actor",
+  "scheme": "headers",
+  "allow_injection": true,
+  "headers": {"X-API-Key": "username", "X-API-Secret": "password"}
+}
+```
+
+This scheme allows one to four case-insensitively distinct `X-API-*` names,
+and requires HTTPS except for a literal loopback address. Each mapped field
+must be nonempty visible ASCII. The caller cannot supply a conflicting
+header. All required fields must resolve before curl starts, and the same
+argument, subprocess environment, and response screening applies to every
+resolved field. Before adding such a binding, verify
+`authenticated-curl-custom-headers-v1` in the executing runtime's
+`invocation-contract --json`; older runtimes reject policy containing this
+scheme. Keep the prior bindings document for rollback. Before downgrading an
+owner, restore compatible policy without the new record; do not activate the
+new document for consumers sharing an owner that does not advertise support.
 
 Basic permits an empty username or password (but not both), supporting API-key
 conventions. With an empty password, the username value is protected as the

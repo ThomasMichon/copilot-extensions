@@ -98,6 +98,16 @@ Owned creation also rechecks current task admission immediately before calling
 Bridge, including when hosting lookup retained a workspace but the task became
 held. A keyed recovery receipt cannot authorize a newly held task's launch.
 
+For a new, non-relationship-managed ordinary Bridge allocation, the caller
+requires `ordinary_allocation_nonce_versions: [1]` before creation. It sends
+the Worktrees owner's returned nonce as `pool_creation_nonce` and checks the
+reservation read-back. If an older preparation omitted the nonce, the provider
+can still retain it from Bridge's original keyed, sessionless creation receipt.
+Agent publication checks the current pool claim, original allocation cohort,
+workspace, attempt and nonce in the same transaction that stores the native.
+Conflicting or incomplete evidence stops publication before the first prompt.
+This does not create a task relationship or backfill already published agents.
+
 ### Conditional ordinary writer consumer
 
 The prepared-workspace provider can retain the same optional
@@ -204,6 +214,55 @@ fallback. A child's ambient machine variable or detected hostname cannot admit
 a managed instance; an unreadable installed binding refuses rather than falling
 through to a different authority. Registration scope remains literal: a physical
 host name is not silently equated with a distinct execution-environment identity.
+
+To enable one instance rather than every eligible child, set the operator-owned
+environment variable to a single JSON object. Use the actual spelling of all
+three registered fields; comparison is literal and case-sensitive. For example,
+the portable `KEY=VALUE` line for the Source installation's `service.env` is:
+
+```dotenv
+AGENT_DISPATCH_POOL_ALLOCATION={"registration_id":"review","machine":"build-host","env":"linux"}
+```
+
+For several eligible pools, use an `instances` list rather than the
+system-wide boolean:
+
+```dotenv
+AGENT_DISPATCH_POOL_ALLOCATION={"instances":[{"registration_id":"review","machine":"build-host","env":"linux"},{"registration_id":"docs","machine":"build-host","env":"linux"}]}
+```
+
+List 1 to 128 distinct exact instances. An invalid or duplicate entry
+invalidates the entire list; an unlisted pool gets no allocation permission.
+This is the positive allocation policy, not a way to clear an admission hold.
+
+In that file the double quotes are JSON; **do not** wrap the value in shell
+quotes or add `export`. Source startup captures the service environment for
+the master and its children. For other launchers, set the same value in the
+supervisor process environment. For example, when launching the existing
+master from a POSIX shell, prefix its command with
+`AGENT_DISPATCH_POOL_ALLOCATION='{"registration_id":"review","machine":"build-host","env":"linux"}'`.
+In PowerShell set
+`$env:AGENT_DISPATCH_POOL_ALLOCATION='{"registration_id":"review","machine":"build-host","env":"linux"}'`
+in the launching process. Shell quotes are not part of the child environment.
+For a launcher that takes a per-child environment mapping, set this entry in
+the existing child's inherited environment (JSON syntax shown):
+
+```json
+{"AGENT_DISPATCH_POOL_ALLOCATION":"{\"registration_id\":\"review\",\"machine\":\"build-host\",\"env\":\"linux\"}"}
+```
+
+The escapes belong only to the outer JSON. This is not a registration spec
+field or a task setting; do not launch a separate allocator.
+
+Nonmatching and unqualified children get no scoped opt-in. Malformed JSON,
+duplicate, missing or extra keys, and non-string or blank values enable
+nothing. The existing broad opt-ins (`1`, `true`, `yes`, `on`, ignoring case
+and surrounding whitespace) still enable all otherwise qualified instances.
+Use `0` or remove the setting to roll back, then use the normal lifecycle to
+replace processes that inherited the previous environment. This stops new
+managed allocations, not reconciliation of existing reservations. Selection
+does not change global election: if another instance wins, the selected
+caller still cannot claim in its place.
 
 The managed caller first reads the ordinary data-authorized
 `/health.pool_cohort` version-1 revision observation. A positively unprojected
@@ -504,6 +563,16 @@ the same 1/3/6/12-hour task-wide cooldown while preserving a later
 retained; the native attachment history is preserved. Late affirmation and
 stale queued sends refuse. Exhaustion is not physical stop, retirement,
 absence evidence or permission to free the slot.
+
+An unacknowledged [source-relevance closeout](task-relevance.md#automatic-next-moves)
+never blocks pool startup, retry, exhaustion or recovery: the body that starts
+becomes the closeout owner and receives the closeout wake instead of the goal.
+Before that, the reservation's supervisor may finalize an unstarted claim's
+worktree itself (finalize-first) and abandon the task without a worker. When
+the reservation is instead exhausted and retired with no live custody left,
+the ownerless obsolete task is abandoned at retirement. A pending startup retry
+accepts the exact relevance-abandoned incarnation as resolved, so the slot is
+freed.
 
 Non-pool interactive and supervised continuation retain their legacy behavior.
 Full installed, mixed-lane and cohort qualification remains an

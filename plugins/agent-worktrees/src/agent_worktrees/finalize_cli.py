@@ -8,23 +8,32 @@ import secrets
 import sys
 from datetime import datetime
 from pathlib import Path
+from types import ModuleType
+from typing import Any
+
+import yaml
 
 from . import codename_tracking, config as cfg, finalize as fin, git_ops, output, pr_ops, tracking, worktree_identity
 from . import context_cli, pr_break_glass
 
 
-def _core():
+def _core() -> ModuleType:
     from . import __main__ as core
 
     return core
 
 
-def cmd_publication_labels(args):
+def cmd_publication_labels(args: argparse.Namespace) -> int:
     from .pr_publication_labels_cli import cmd_publication_labels as repair
     return repair(args)
 
 
-def _warn_publication_labels(result):
+def _refuse(message: str, code: int) -> int:
+    output.err(message)
+    return code
+
+
+def _warn_publication_labels(result: dict[str, Any]) -> None:
     checks = result.get("publication_checks")
     if checks and not checks.get("ok"):
         output.warn(
@@ -40,7 +49,7 @@ def _warn_publication_labels(result):
                     "Run pr-publication-labels without another push.")
 
 
-def add_parsers(sub) -> None:
+def add_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     from . import pr_author_cli, pr_publication_labels_cli
     pr_author_cli.add_parsers(sub)
     pr_publication_labels_cli.add_parser(sub)
@@ -59,6 +68,10 @@ def add_parsers(sub) -> None:
         help="Worktree ID to finalize (explicit automation form)",
     )
     p.add_argument("--dry-run", action="store_true")
+    p.add_argument(
+        "--retain-checkout", action="store_true",
+        help="Complete normal finalization without removing the checkout or branch; cleanup stays separate",
+    )
     p.add_argument(
         "--recover-retired-owner", metavar="OWNER",
         help="Explicitly recover finalization of a legacy child with an absent archived "
@@ -98,19 +111,22 @@ def add_parsers(sub) -> None:
     p.add_argument("--dispatch-reservation-key")
     p.add_argument("--dispatch-native-id")
 
-    p = sub.add_parser("push-changes", help="Push worktree changes to remote default branch")
+    p = sub.add_parser(
+        "push-changes",
+        help="Push worktree changes to remote default branch (for PR updates, use agent-pull-requests push)",
+    )
     pr_publication_labels_cli.add_options(p)
     p.add_argument("--rewrite-pr", action="store_true",
-                   help="Intentionally publish rewritten owned PR history using its recorded exact head lease")
+                   help="Intentionally rewrite a verified private PR head from its owning worktree")
     p.add_argument(
         "--break-glass-reason", default=None, metavar="REASON",
-        help="Preview operator recovery of an existing PR despite incomplete historical ownership. "
-        "Requires per-PR sign-off; preserves exact-head leases, hooks and merge gates.",
+        help="Recover the owning worktree's existing PR despite incomplete historical ownership. "
+        "Line-of-business for the author; binds the current preview and preserves exact-head "
+        "leases, hooks and merge gates. Combine with --dry-run to preview.",
     )
     p.add_argument(
         "--confirm-break-glass", default=None, metavar="PREVIEW_FINGERPRINT",
-        help="Confirm the exact previewed source/remote operation only after real operator sign-off. "
-        "Never add this automatically after a refusal.",
+        help="Optionally pin a previously previewed operation; refuses if the preview changed.",
     )
     p.add_argument("worktree_id", nargs="?", default=None)
     p.add_argument("--title", default=None, help="Set worktree title")
@@ -134,8 +150,7 @@ def add_parsers(sub) -> None:
     p = sub.add_parser(
         "create-pr",
         aliases=["pr-create"],
-        help="Squash worktree commits, create + push a feature branch for a PR "
-        "(pr-create is the pr-* family alias)",
+        help="[Deprecated: use agent-pull-requests create] Squash worktree commits, create + push a feature branch for a PR",
     )
     p.add_argument("worktree_id", nargs="?", default=None)
     p.add_argument("--title", default=None, help="Title for the squashed commit / PR slug")
@@ -281,6 +296,9 @@ def cmd_post_exit(args: argparse.Namespace) -> int:
     yaml_path = cfg.tracking_dir() / f"{worktree_id}.yaml"
     if not yaml_path.exists():
         output.warn(f"No tracking record for {worktree_id} -- skipping post-exit.")
+        from . import checkout_hydration_auto
+
+        checkout_hydration_auto.run_housekeeping()
         _invoke_post_exit_sweep()
         return 0
 
@@ -290,11 +308,15 @@ def cmd_post_exit(args: argparse.Namespace) -> int:
         output.err(f"Failed to load record {worktree_id}: {e}")
         return 1
 
+    from . import checkout_hydration_auto
+
     if record.status == "finalized":
         output.ok(f"Worktree {worktree_id} already finalized.")
         rc = 0
+        checkout_hydration_auto.run_housekeeping()
     else:
         rc = _post_exit_gate(record, config)
+        checkout_hydration_auto.after_post_exit(worktree_id, config)
 
     _invoke_post_exit_sweep()
     return rc
@@ -325,7 +347,7 @@ def _post_exit_gate(record: tracking.WorktreeRecord, config: cfg.Config) -> int:
     return 0
 
 
-def _explain_landing(worktree_id: str, config, use_json: bool) -> int:
+def _explain_landing(worktree_id: str, config: cfg.Config, use_json: bool) -> int:
     """``finalize --explain-landing``: what finalize would test, read-only."""
     from . import finalize_landing
     try:
@@ -367,21 +389,19 @@ def cmd_finalize(args: argparse.Namespace) -> int:
         if any(value is None for value in dispatch) or any(getattr(args, name, None) for name in (
             "worktree_id", "worktree_id_flag", "config", "dry_run", "abandon",
             "handoff_to", "force_open_pr", "explain_landing",
-            "recover_retired_owner",
+            "recover_retired_owner", "retain_checkout",
         )):
             return output._json_error(
                 "Dispatch closeout requires task, reservation and native IDs without finalize overrides", 2,
             )
         from . import dispatch_worker_closeout
         return dispatch_worker_closeout.main([
-            "--task-id", dispatch[0], "--reservation-key", dispatch[1], "--native-id", dispatch[2],
+            "--task-id", str(dispatch[0]), "--reservation-key", str(dispatch[1]), "--native-id", str(dispatch[2]),
         ])
     use_json = getattr(args, "json", False)
-    if use_json:
-        ctx = output.stdout_to_stderr()
+    ctx = output.stdout_to_stderr() if use_json else None
+    if ctx is not None:
         ctx.__enter__()
-    else:
-        ctx = None  # type: ignore[assignment]
 
     try:
         try:
@@ -412,7 +432,7 @@ def cmd_finalize(args: argparse.Namespace) -> int:
         if getattr(args, "explain_landing", False):
             if getattr(args, "recover_retired_owner", None) is not None:
                 message = "Retired-owner recovery cannot be combined with --explain-landing"
-                return output._json_error(message, 2) if use_json else (output.err(message) or 2)
+                return output._json_error(message, 2) if use_json else _refuse(message, 2)
             return _explain_landing(worktree_id, config, use_json)
         abandon = getattr(args, "abandon", False)
         handoff_to = (getattr(args, "handoff_to", None) or "").strip()
@@ -438,7 +458,7 @@ def cmd_finalize(args: argparse.Namespace) -> int:
         recovery_owner = getattr(args, "recover_retired_owner", None)
         if recovery_owner is not None and (abandon or getattr(args, "force_open_pr", False)):
             message = "Retired-owner recovery cannot be combined with finalization overrides"
-            return output._json_error(message, 2) if use_json else (output.err(message) or 2)
+            return output._json_error(message, 2) if use_json else _refuse(message, 2)
         try:
             with retired_owner_finalization.scope(worktree_id, config, recovery_owner):
                 success = fin.validate_and_finalize(
@@ -448,12 +468,13 @@ def cmd_finalize(args: argparse.Namespace) -> int:
                     abandon=abandon,
                     handoff_to=handoff_to or None,
                     force_open_pr=getattr(args, "force_open_pr", False),
+                    retain_checkout=getattr(args, "retain_checkout", False),
                 )
-        except (ExecutionSpaceError, OSError, ValueError, KeyError, TimeoutError, cfg.yaml.YAMLError) as exc:
+        except (ExecutionSpaceError, OSError, ValueError, KeyError, TimeoutError, yaml.YAMLError) as exc:
             if recovery_owner is None:
                 raise
             message = f"Retired-owner finalization refused: {exc}"
-            return output._json_error(message) if use_json else (output.err(message) or 1)
+            return output._json_error(message) if use_json else _refuse(message, 1)
 
         if use_json:
             yaml_path = cfg.tracking_dir() / f"{worktree_id}.yaml"
@@ -480,11 +501,9 @@ def cmd_finalize(args: argparse.Namespace) -> int:
 
 def cmd_push_changes(args: argparse.Namespace) -> int:
     use_json = getattr(args, "json", False)
-    if use_json:
-        ctx = output.stdout_to_stderr()
+    ctx = output.stdout_to_stderr() if use_json else None
+    if ctx is not None:
         ctx.__enter__()
-    else:
-        ctx = None  # type: ignore[assignment]
 
     try:
         recovery_reason = getattr(args, "break_glass_reason", None)
@@ -497,7 +516,7 @@ def cmd_push_changes(args: argparse.Namespace) -> int:
             )
         ):
             message = "Recovery confirmation requires a reason and cannot be combined with title/squash options."
-            return output._json_error(message) if use_json else (output.err(message) or 2)
+            return output._json_error(message) if use_json else _refuse(message, 2)
         try:
             config = cfg.load_config(Path(args.config) if args.config else None)
         except Exception as e:
@@ -523,7 +542,7 @@ def cmd_push_changes(args: argparse.Namespace) -> int:
             try:
                 tracking.normalize_asserted_title(args.title)
             except ValueError as error:
-                return output._json_error(str(error)) if use_json else (output.err(str(error)) or 1)
+                return output._json_error(str(error)) if use_json else _refuse(str(error), 1)
             yaml_path = (cfg.tracking_dir(config.repo_name) if getattr(args, "rewrite_pr", False) else cfg.tracking_dir()) / f"{worktree_id}.yaml"
             if not yaml_path.exists():
                 output.err(f"Tracking file not found for {worktree_id}")
@@ -541,6 +560,11 @@ def cmd_push_changes(args: argparse.Namespace) -> int:
                 return 1
             return 0
 
+        from . import pr_deprecation
+        pr_deprecation.maybe_warn_push_changes_pr_mode(
+            config, worktree_id, explicit_rewrite=explicit_rewrite,
+        )
+        pr_break_glass.last_preview.set(None)
         try:
             success = fin.push_changes(
                 worktree_id,
@@ -562,7 +586,7 @@ def cmd_push_changes(args: argparse.Namespace) -> int:
                 print(json.dumps(exc.preview, sort_keys=True, indent=2))
             return 2
         except ValueError as exc:
-            return output._json_error(str(exc)) if use_json else (output.err(str(exc)) or 1)
+            return output._json_error(str(exc)) if use_json else _refuse(str(exc), 1)
 
         reminder = context_cli._pr_reminder_for(
             config,
@@ -586,6 +610,10 @@ def cmd_push_changes(args: argparse.Namespace) -> int:
             from .pr_publication_labels import last_result
             if success and last_result.get() is not None:
                 out["publication_labels"] = last_result.get()
+            if success and args.dry_run and recovery_reason is not None:
+                preview = pr_break_glass.last_preview.get()
+                if preview is not None:
+                    out["recovery_preview"] = preview
             if reminder is not None:
                 out["reminder"] = reminder.as_dict()
             output._json_output(out)
@@ -600,11 +628,9 @@ def cmd_push_changes(args: argparse.Namespace) -> int:
 
 def cmd_create_pr(args: argparse.Namespace) -> int:
     use_json = getattr(args, "json", False)
-    if use_json:
-        ctx = output.stdout_to_stderr()
+    ctx = output.stdout_to_stderr() if use_json else None
+    if ctx is not None:
         ctx.__enter__()
-    else:
-        ctx = None  # type: ignore[assignment]
 
     try:
         try:
@@ -629,9 +655,7 @@ def cmd_create_pr(args: argparse.Namespace) -> int:
 
             _claimant_id, claimant_error = _pr_cli.require_claimant_worktree("create-pr")
             if claimant_error:
-                return output._json_error(claimant_error) if use_json else (
-                    output.err(claimant_error) or 2
-                )
+                return output._json_error(claimant_error) if use_json else _refuse(claimant_error, 2)
 
         worktree_id = worktree_identity._infer_worktree_id(args.worktree_id, config)
         if not worktree_id:
@@ -655,7 +679,7 @@ def cmd_create_pr(args: argparse.Namespace) -> int:
                 body = Path(body_file).read_bytes().decode("utf-8")
             except (OSError, UnicodeError) as e:
                 msg = f"Could not read --body-file '{body_file}': {e}"
-                return output._json_error(msg) if use_json else (output.err(msg) or 1)
+                return output._json_error(msg) if use_json else _refuse(msg, 1)
 
         resolution = None
         if target_repo_arg:
@@ -671,7 +695,7 @@ def cmd_create_pr(args: argparse.Namespace) -> int:
             getattr(args, "source_workspace", None) or getattr(args, "expected_head", None)
         ):
             msg = "Delegated source inputs require --repo and foreign --from-branch."
-            return output._json_error(msg) if use_json else (output.err(msg) or 2)
+            return output._json_error(msg) if use_json else _refuse(msg, 2)
         if from_branch and not is_foreign_from_branch:
             msg = (
                 "create-pr: --from-branch requires --repo naming a "
@@ -680,64 +704,23 @@ def cmd_create_pr(args: argparse.Namespace) -> int:
                 "local-checkout path. Pass --repo <owner/name> alongside "
                 "it, or drop --from-branch to use the normal local path."
             )
-            return output._json_error(msg) if use_json else (output.err(msg) or 2)
+            return output._json_error(msg) if use_json else _refuse(msg, 2)
 
         if is_foreign_from_branch:
-            if getattr(args, "dry_run", False) or getattr(args, "no_open", False):
-                msg = (
-                    "create-pr: --from-branch opens a real PR immediately "
-                    "(there is no local squash/push step to preview or "
-                    "skip) -- --dry-run and --no-open are not meaningful "
-                    "with it."
-                )
-                return output._json_error(msg) if use_json else (output.err(msg) or 2)
-            title = (args.title or "").strip()
-            if not title:
-                msg = (
-                    "create-pr: --from-branch has no local commit history "
-                    "to derive a title from (unlike the local path) -- "
-                    "pass a non-blank --title explicitly."
-                )
-                return output._json_error(msg) if use_json else (output.err(msg) or 2)
+            assert target_repo_arg and from_branch
+            from . import pr_author_cli
 
-            from . import pr_foreign_create
-
-            result = pr_foreign_create.create_foreign_pr_from_branch(
-                worktree_id, config,
-                target_repo=target_repo_arg, from_branch=from_branch,
-                title=title, body=body or "",
-                draft=getattr(args, "draft", False) or getattr(args, "hold", False),
-                attribution=(False if getattr(args, "no_attribution", False) else None),
-                new=getattr(args, "new", False),
-                publication_origin=getattr(args, "publication_origin", None),
-                publication_labels=tuple(getattr(args, "publication_label", ())),
-                source_workspace=getattr(args, "source_workspace", None),
-                expected_head=getattr(args, "expected_head", None),
+            return pr_author_cli.run_foreign_branch_create_pr(
+                args,
+                worktree_id=worktree_id,
+                config=config,
+                target_repo_arg=target_repo_arg,
+                from_branch=from_branch,
+                body=body,
+                use_json=use_json,
+                refuse=_refuse,
+                warn_publication_labels=_warn_publication_labels,
             )
-            if result.get("error"):
-                output._json_output(result) if use_json else output.err(result["error"])
-                return 2
-            if use_json:
-                output._json_output(result)
-            else:
-                verb = "Reused existing" if result.get("reused") else "Opened"
-                _warn_publication_labels(result)
-                output.ok(
-                    f"{verb} PR #{result.get('number')} via foreign-repo "
-                    f"create: {result.get('url', '')}"
-                )
-                print(
-                    f"  head/base: {result.get('head')} -> {result.get('base')}"
-                )
-                if result.get("pr_label_error"):
-                    output.warn(
-                        f"PR opened, but a label did not apply: "
-                        f"{result['pr_label_error']}. Re-apply the label(s) "
-                        f"via the provider."
-                    )
-                if not result.get("claimed"):
-                    output.warn(result.get("claim_warning", "PR not claimed."))
-            return 0
 
         if resolution is not None and resolution.resolved and not resolution.same_as_active:
             msg = (
@@ -756,7 +739,7 @@ def cmd_create_pr(args: argparse.Namespace) -> int:
                 "built for exactly this (no local checkout required). "
                 "Do not fall back to gh/az repos/git directly."
             )
-            return output._json_error(msg) if use_json else (output.err(msg) or 2)
+            return output._json_error(msg) if use_json else _refuse(msg, 2)
 
         try:
             result = pr_ops.create_pr(
@@ -779,7 +762,13 @@ def cmd_create_pr(args: argparse.Namespace) -> int:
             )
         except (codename_tracking.CodenameAttributionPolicyError, TimeoutError, ValueError) as e:
             msg = str(e)
-            return output._json_error(msg) if use_json else (output.err(msg) or 1)
+            return output._json_error(msg) if use_json else _refuse(msg, 1)
+
+        if result.get("success") and result.get("pr_existing"):
+            from . import auto_attribution as _aa
+            _aa.sync_reused_pr_metadata(
+                config, result, args=args, title=getattr(args, "title", None), body=body, warn=output.warn
+            )
 
         reminder_flow = None
         if result.get("viewer_permission"):
@@ -809,6 +798,11 @@ def cmd_create_pr(args: argparse.Namespace) -> int:
         if reminder is not None:
             result["reminder"] = reminder.as_dict()
         if result.get("pr_opened") and result.get("url"):
+            from . import job_orchestration_cli
+
+            job_orchestration_cli.record_emergent_pr(
+                result, fallback_repo=config.default_repo.pr.repository or ""
+            )
             result["pr"] = {
                 "ref": result.get("url"),
                 "url": result.get("url"),
@@ -828,6 +822,8 @@ def cmd_create_pr(args: argparse.Namespace) -> int:
                 output.ok(str(result["history_action"]))
             if result.get("topic_note"):
                 output.warn(result["topic_note"])
+            for warning in result.get("warnings") or ():
+                output.warn(str(warning))
             print(
                 f"  base: {result.get('base_sha', '')[:10]}  "
                 f"head: {result.get('head_sha', '')[:10]}"
@@ -882,7 +878,7 @@ def cmd_attribution_audit(args: argparse.Namespace) -> int:
     try:
         config = cfg.load_config(Path(args.config) if args.config else None)
     except Exception as e:
-        return output._json_error(str(e)) if use_json else (output.err(str(e)) or 1)
+        return output._json_error(str(e)) if use_json else _refuse(str(e), 1)
     findings = pr_ops.audit_attribution_risk(config)
     if use_json:
         output._json_output({"success": True, "findings": findings})

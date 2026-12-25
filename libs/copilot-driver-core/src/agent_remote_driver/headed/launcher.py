@@ -9,24 +9,31 @@ from pathlib import Path
 import secrets
 import subprocess
 import sys
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING, Any, Callable, cast
 
 from agent_procutil import contained_test_mode, no_window_kwargs
+from agent_procutil.daemon_instances import INSTANCE_ENV, REGISTRY_ENV
 
 from .backend import HeadedBackend
-from .staging import stage_extension
+from .staging import (
+    CONNECTOR_ENV, GLOBAL_CONNECTOR_CONTRACT, connector_selection, selected_connector_roots, stage_extension,
+)
 from .receipt import PROCESS_RECEIPT
 from ..native_arguments import VALUE_OPTIONS
-from ..session_host.host import SessionHost
+from ..windows_env import windows_spawn_env
+from ..session_host.host import ChildProcess, SessionHost
 from ..session_host.launcher import (
-    _ACQUISITION_ENV, _NONCE_ENV, _STARTUP_ENV,
-    _require_receiving_policy, _resolve_child_exe, _write_host_state,
+    _ACQUISITION_ENV, _NONCE_ENV, _require_receiving_policy, _resolve_child_exe,
 )
+from ..session_host.host_state import write_host_state as _write_host_state
 from ..session_host.osutil import process_start_time
-from ..session_host.startup_admission import StartupAdmissionClient
+from ..session_host.startup_admission import CONTEXT_ENV as _STARTUP_ENV, StartupAdmissionClient
 from ..session_host import protocol
 
 if TYPE_CHECKING:
+    from agent_procutil import JobHandle
+    from .auth_child import AuthPaneChild
+    from .auth_wait import AuthWaitReceiver
     from .native_handoff import WindowsNativeHandoff
 
 BINDING_ENV = "COPILOT_DRIVER_HEADED_BINDING"
@@ -85,7 +92,8 @@ def prepare_headed_command(
 def _native_request(argv: list[str], session_id: str) -> str | None:
     if not argv or not isinstance(session_id, str) or not 1 <= len(session_id) <= 256:
         raise ValueError("Headed execution requires the caller's selected native session")
-    identities, prompts = [], []
+    identities: list[str] = []
+    prompts: list[str] = []
     index = 1
     while index < len(argv):
         argument = argv[index]
@@ -111,7 +119,7 @@ def _native_request(argv: list[str], session_id: str) -> str | None:
     return prompts[0] if prompts else None
 
 
-def _extension_command(argv: list[str], plugin: Path) -> list[str]:
+def _extension_command(argv: list[str], plugin: Path | None) -> list[str]:
     index = 1
     experimental = False
     while index < len(argv):
@@ -120,7 +128,7 @@ def _extension_command(argv: list[str], plugin: Path) -> list[str]:
             break
         experimental = experimental or argument == "--experimental"
         index += 2 if argument in VALUE_OPTIONS | {"-C", "--resume"} else 1
-    additions = ["--plugin-dir", str(plugin)]
+    additions = ["--plugin-dir", str(plugin)] if plugin is not None else []
     if not experimental:
         additions.append("--experimental")
     return [*argv[:index], *additions, *argv[index:]]
@@ -128,12 +136,15 @@ def _extension_command(argv: list[str], plugin: Path) -> list[str]:
 
 class _PaneChild:
     def __init__(self) -> None:
-        self.proc: subprocess.Popen | None = None
+        self.proc: subprocess.Popen[Any] | None = None
         self.started = asyncio.Event()
-        self.job = None
-        self._cleanup_task: asyncio.Task | None = None
+        self.job: JobHandle | None = None
+        self._cleanup_task: asyncio.Task[None] | None = None
 
-    def launch(self, argv: list[str], *, native_handoff=None, **kwargs) -> None:
+    def launch(
+        self, argv: list[str], *, native_handoff: WindowsNativeHandoff | None = None,
+        **kwargs: Any,
+    ) -> None:
         if self.proc is not None:
             raise RuntimeError("A native incarnation cannot be launched twice")
         if native_handoff is None:
@@ -146,6 +157,7 @@ class _PaneChild:
     def _settle_handoff(self) -> None:
         from agent_procutil.owned_process import OwnedCleanupError
 
+        assert self.proc is not None and self.job is not None
         try:
             self.job.terminate_and_wait(5)
             self.proc.wait(timeout=5)
@@ -192,12 +204,12 @@ class _PaneChild:
                     self._cleanup_task.result()
                 except OwnedCleanupError:
                     raise
-                except BaseException as failure:
-                    error = failure
+                except BaseException as cleanup_error:
+                    error = cleanup_error
                 else:
                     raise
             failure = OwnedCleanupError(self.proc, self.job)
-            failure.cleanup_task = self._cleanup_task
+            setattr(failure, "cleanup_task", self._cleanup_task)
             failure.cleanup_error = error
             raise failure from error
 
@@ -216,7 +228,7 @@ def _interactive_console() -> bool:
     if os.name == "nt":
         import ctypes
 
-        return bool(ctypes.windll.kernel32.GetConsoleCP())
+        return bool(getattr(ctypes, "windll").kernel32.GetConsoleCP())
     return True
 
 
@@ -226,7 +238,7 @@ async def run_headed(
     env: dict[str, str] | None = None, port: int = 0, ws_port: int | None = None,
     nonce: str = "", policy_context: str | None = None,
     before_exec: Callable[[], None] | None = None,
-    auth_wait: dict | None = None,
+    auth_wait: dict[str, Any] | None = None,
     native_handoff: WindowsNativeHandoff | None = None,
 ) -> int:
     """Run legacy headed execution, or an explicitly source-authorized receiver."""
@@ -238,7 +250,7 @@ async def run_headed(
             or os.name != "nt" or auth_wait is not None
         ):
             raise ValueError("Native handoff requires the Windows non-auth headed creation owner")
-    arguments = dict(
+    arguments: dict[str, Any] = dict(
         session_id=session_id, attempt_directory=attempt_directory, state_file=state_file,
         cwd=cwd, env=env, port=port, ws_port=ws_port, nonce=nonce,
         policy_context=policy_context, before_exec=before_exec,
@@ -305,7 +317,7 @@ async def _run_headed_once(
     state_file: str | os.PathLike[str], cwd: str | None = None,
     env: dict[str, str] | None = None, port: int = 0, ws_port: int | None = None,
     nonce: str = "", policy_context: str | None = None,
-    before_exec: Callable[[], None] | None = None, auth_receiver=None,
+    before_exec: Callable[[], None] | None = None, auth_receiver: AuthWaitReceiver | None = None,
     auth_resume: bool = False,
     native_handoff: WindowsNativeHandoff | None = None,
 ) -> int:
@@ -316,6 +328,7 @@ async def _run_headed_once(
     _require_receiving_policy(cwd, policy_context)
     if ws_port is not None:
         from ..session_host.ws_transport import WebSocketTransport
+    owner: _PaneChild | AuthPaneChild
     if auth_receiver is None:
         owner = _PaneChild()
     else:
@@ -327,18 +340,35 @@ async def _run_headed_once(
         auth_wait=auth_receiver,
     )
     nonce = nonce or (env or {}).get(_NONCE_ENV) or os.environ.get(_NONCE_ENV) or secrets.token_hex(32)
-    plugin = stage_extension(Path(attempt_directory))
     child_env = {**os.environ, **(env or {})}
+    connector = connector_selection(child_env, session_id=session_id, cwd=cwd)
+    global_connector = connector is not None and connector["contract"] == GLOBAL_CONNECTOR_CONTRACT
+    native_argv = child_argv
+    if connector is not None:
+        native_argv = selected_connector_roots(connector, child_argv, value_options=VALUE_OPTIONS)
+    plugin = stage_extension(
+        Path(attempt_directory), **({"native_connector": True} if connector is not None else {}),
+    )
+    if connector is not None:
+        child_env[CONNECTOR_ENV] = json.dumps({
+            **connector, "connectorPluginRoot": connector["driverPluginRoot"] if global_connector else str(plugin),
+        })
     startup_context = None if auth_resume else child_env.get(_STARTUP_ENV)
     if not auth_resume and child_env.get(_ACQUISITION_ENV) is not None and before_exec is None:
         raise ValueError("Original launch context requires its receiving owner")
     startup = StartupAdmissionClient(startup_context) if startup_context is not None else None
     for key in ("COPILOT_PLUGIN_ROOT", _NONCE_ENV, _ACQUISITION_ENV, _STARTUP_ENV):
         child_env.pop(key, None)
+    daemon_env = {INSTANCE_ENV, REGISTRY_ENV}
+    for key in [
+        name for name in child_env
+        if (name.upper() if os.name == "nt" else name) in daemon_env
+    ]:
+        child_env.pop(key, None)
     host, websocket = None, None
-    tasks: list[asyncio.Task] = []
-    state: dict = {}
-    expiry_task = None
+    tasks: list[asyncio.Task[Any]] = []
+    state: dict[str, Any] = {}
+    expiry_task: asyncio.Task[None] | None = None
 
     def publish(status: str) -> None:
         state["state"] = status
@@ -347,6 +377,7 @@ async def _run_headed_once(
         _write_host_state(Path(state_file), state)
 
     async def expire() -> None:
+        assert auth_receiver is not None
         await auth_receiver.expiry()
         publish("auth_stopping")
         await backend.freeze_auth()
@@ -354,6 +385,10 @@ async def _run_headed_once(
         publish("auth_wait" if auth_receiver.hold is None else "auth_held")
 
     try:
+        # Headed pane execution is self-admitted, never launched through a
+        # spawn_daemon reservation; drop any leaked ancestor reservation pair.
+        if os.environ.pop(INSTANCE_ENV, None) is not None:
+            os.environ.pop(REGISTRY_ENV, None)
         await backend.serve()
         child_env[BINDING_ENV] = json.dumps(backend.declaration())
         child_env[CLIENT_ENV] = json.dumps({
@@ -362,7 +397,9 @@ async def _run_headed_once(
             "nonce": nonce, "hostPid": os.getpid(),
             "client": str(plugin / "extensions" / "copilot-driver-headed" / "host-client.mjs"),
         })
-        argv = _extension_command(_resolve_child_exe(child_argv, child_env.get("PATH")), plugin)
+        argv = _extension_command(
+            _resolve_child_exe(native_argv, child_env.get("PATH")), None if global_connector else plugin,
+        )
         _require_receiving_policy(cwd, policy_context)
         if startup is not None:
             startup.check(child_argv, cwd, session_id, {**os.environ, **(env or {})})
@@ -377,7 +414,7 @@ async def _run_headed_once(
                 raise RuntimeError("The headed coordinator could not contain its native child")
         # headless-guard: allow: the interactive child inherits the caller's existing pane console
         native_kwargs = dict(
-            cwd=cwd, env=child_env, **({} if _interactive_console() else no_window_kwargs()),
+            cwd=cwd, env=windows_spawn_env(child_env), **({} if _interactive_console() else no_window_kwargs()),
         )
         if auth_receiver is None:
             owner.launch(argv, native_handoff=native_handoff, **native_kwargs)
@@ -390,18 +427,26 @@ async def _run_headed_once(
         if startup is not None:
             startup.close()
             startup = None
+        native_pid = owner.pid
+        assert native_pid is not None
         state.update({
             "version": 2, "mode": "headed", "session_id": session_id,
             "cwd": cwd, "headed_client": ["native-send-v1"],
             "process_receipt": PROCESS_RECEIPT,
             "pid": os.getpid(), "host_pid": os.getpid(), "child_pid": owner.pid,
             "host_process_start_time": process_start_time(os.getpid()),
-            "child_process_start_time": process_start_time(owner.pid),
+            "child_process_start_time": process_start_time(native_pid),
             "protocol_version": protocol.PROTOCOL_VERSION, "nonce": nonce,
             "lifetime_policy": "cli", "automatic_idle_retirement": "unavailable",
             "extension_assets": str(plugin), "restoration": "unqualified",
         })
         publish("native_starting")
+        publish_backend_state = getattr(backend, "publish_state_file", None)
+        if callable(publish_backend_state):
+            try:
+                publish_backend_state(Path(state_file))
+            except (OSError, ValueError, RuntimeError):
+                pass
         native_exit = asyncio.create_task(owner.wait())
         binding = asyncio.create_task(backend.bound.wait())
         tasks.extend((native_exit, binding))
@@ -414,13 +459,15 @@ async def _run_headed_once(
             return await native_exit
         if native_exit in done:
             if auth_receiver is not None and auth_receiver.stopped_for_auth:
+                assert expiry_task is not None
                 await expiry_task
             state["child_exit_code"] = native_exit.result()
             if auth_receiver is None or not auth_receiver.stopped_for_auth:
                 publish("child_exited")
             return native_exit.result()
-        host = SessionHost(backend, nonce=nonce, lifetime_policy="cli")
+        host = SessionHost(cast(ChildProcess, backend), nonce=nonce, lifetime_policy="cli")
         state["port"] = await host.serve(port=port)
+        state["host_instance_id"] = host.instance_id
         state["extension_pid"] = backend.extension_pid
         if ws_port is not None:
             websocket = WebSocketTransport(state["port"], nonce)
@@ -432,6 +479,7 @@ async def _run_headed_once(
         if auth_receiver is not None and auth_receiver.authorized():
             auth_receiver.phase = "running"
         publish("control_unavailable" if backend.lost.is_set() else "running")
+        host.publish_state_file(Path(state_file))
         lost = asyncio.create_task(backend.lost.wait())
         tasks.append(lost)
         done, _ = await asyncio.wait(
@@ -452,6 +500,7 @@ async def _run_headed_once(
                 await expiry_task
         result = await native_exit
         if auth_receiver is not None and auth_receiver.stopped_for_auth:
+            assert expiry_task is not None
             await expiry_task
         state["child_exit_code"] = result
         if auth_receiver is None or not auth_receiver.stopped_for_auth:

@@ -19,14 +19,21 @@ import logging
 import re
 import subprocess
 import sys
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
+from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
 from agent_procutil import no_window_flags
 from credential_relay.sources.git_credential import GitCredentialSource
 
-from .provision import DOTFILES_DIR
+from .config import DOTFILES_DIR
+
+if TYPE_CHECKING:
+    from .account_binding import AccountBinding
+    from .lifecycle import CodespaceInfo
 
 log = logging.getLogger("agent-codespaces.auth-preflight")
 
@@ -80,15 +87,47 @@ def _timeout_finding(login: str) -> str:
             "GitHub -- retry once GitHub is reachable")
 
 
-def _live_codespaces() -> list | None:
-    """The CodeSpaces that still exist, or None when they can't be listed."""
+def _live_codespaces_with_provenance() -> tuple[list[CodespaceInfo] | None, object | None]:
+    """Return ``(live_codespaces, provenance)`` where provenance is non-None on real listings."""
     try:
-        from .lifecycle import list_codespaces
+        from . import lifecycle
 
-        return list(list_codespaces())
+        sink: list[lifecycle._ListProvenance] = []
+        token = lifecycle._LAST_LIST_PROVENANCE.set(sink)
+        try:
+            rows = list(lifecycle.list_codespaces(concurrent=True))
+        finally:
+            lifecycle._LAST_LIST_PROVENANCE.reset(token)
+        return rows, (sink[-1] if sink else None)
     except Exception:
         log.debug("could not list CodeSpaces; keeping every account binding", exc_info=True)
-        return None
+        return None, None
+
+
+def _live_codespaces() -> list[CodespaceInfo] | None:
+    """The CodeSpaces that still exist, or None when they can't be listed."""
+    return _live_codespaces_with_provenance()[0]
+
+
+_STALE_BINDING_FINDINGS: ContextVar[tuple[str, ...]] = ContextVar(
+    "agent_codespaces_stale_binding_findings", default=(),
+)
+_KNOWN_GH_ACCOUNTS: ContextVar[frozenset[str] | None] = ContextVar(
+    "agent_codespaces_known_gh_accounts", default=None,
+)
+_DOCTOR_SCOPE_CACHE: ContextVar[list[tuple[tuple[str, ...], bool]] | None] = ContextVar(
+    "agent_codespaces_doctor_scope_cache", default=None,
+)
+
+
+@contextmanager
+def doctor_scope_cache() -> Iterator[None]:
+    """Share the classified CodeSpace account scope across doctor checks."""
+    token = _DOCTOR_SCOPE_CACHE.set([])
+    try:
+        yield
+    finally:
+        _DOCTOR_SCOPE_CACHE.reset(token)
 
 
 def codespace_scope_accounts(*, live_only: bool = False) -> tuple[tuple[str, ...], bool]:
@@ -98,41 +137,134 @@ def codespace_scope_accounts(*, live_only: bool = False) -> tuple[tuple[str, ...
     bindings whose CodeSpace is gone (only ``delete_codespace`` unbinds, so one
     deleted elsewhere leaves its binding behind), and counts a live CodeSpace
     that is neither bound nor owned by a mapped account (an empty ``account``)
-    as ambient ownership. When CodeSpaces can't be listed, every binding is
-    kept and ambient use comes from configured repos alone.
+    as ambient ownership. When authenticated ``gh`` accounts are known (inside
+    ``gh_auth_preflight``), unauthenticated bound-only accounts are excluded
+    from login remedies and reported as repairable stale bindings.
     """
     accounts: list[str] = []
     uses_ambient = False
-    bindings: list = []
+    bindings: list[AccountBinding] = []
     try:
         from . import account_binding
 
         bindings = account_binding.list_bindings()
     except Exception:
         log.debug("could not read CodeSpace account bindings", exc_info=True)
+    repos: list[str] = []
     try:
-        from . import gh_account
         from .config import load_merged_config
 
         cfg = load_merged_config(include_cwd=False)
-        for repo in cfg.repos.keys():
-            account = gh_account.account_for_repo(repo)
-            if account:
-                accounts.append(account)
-            else:
-                uses_ambient = True
+        repos = list(cfg.repos.keys())
     except Exception:
-        log.debug("could not resolve configured CodeSpace repo accounts", exc_info=True)
-    live = _live_codespaces() if live_only else None
+        log.debug("could not load CodeSpace repo config", exc_info=True)
+    live, prov = _live_codespaces_with_provenance() if live_only else (None, None)
+    live_by_name = {cs.name: cs for cs in live} if live is not None else None
+    known_gh = _KNOWN_GH_ACCOUNTS.get()
+    provider_accounts: set[str] = set()
+    if known_gh is not None:
+        try:
+            from . import picker_auth
+
+            provider_accounts = {
+                login.casefold() for login in picker_auth.authorized_configs() if login
+            }
+        except Exception:
+            pass
+    listed_ok_accounts: set[str] = set()
+    if prov is not None:
+        listed_ok_accounts = set(getattr(prov, "live_by_account", {}).keys())
+    elif live is not None:
+        listed_ok_accounts = {
+            cs.account.casefold() for cs in live if getattr(cs, "account", "")
+        }
+    inventory = None
+    need_inventory = bool(repos) or (
+        known_gh is not None and bool(bindings) and (
+            live_by_name is None
+            or prov is not None
+            or any(b.codespace in live_by_name for b in bindings)
+        )
+    )
+    if need_inventory:
+        try:
+            from . import gh_account
+
+            # One routing snapshot serves every configured repo; a per-repo
+            # lookup spawns agent-worktrees once per repo and dominates
+            # readiness time.
+            inventory = gh_account.account_inventory()
+            for repo in repos:
+                account = inventory.account_for(repo) if repo else None
+                if account:
+                    accounts.append(account)
+                else:
+                    uses_ambient = True
+        except Exception:
+            log.debug("could not resolve configured CodeSpace repo accounts", exc_info=True)
+    configured_lower = {account.casefold() for account in accounts if account}
+    prov_complete = getattr(prov, "complete_accounts", None) if prov is not None else None
+    prov_live_by_acct = getattr(prov, "live_by_account", None) if prov is not None else None
+
+    def _confirmed_deleted(binding: AccountBinding) -> bool:
+        if live_by_name is None:
+            return False
+        if prov_complete is not None and prov_live_by_acct is not None:
+            key = binding.account.casefold()
+            return key in prov_complete and binding.codespace not in prov_live_by_acct.get(key, ())
+        return binding.codespace not in live_by_name
+
+    kept_bindings: list[AccountBinding] = []
+    stale_findings: list[str] = []
+    for binding in bindings:
+        if not binding.account:
+            continue
+        acct_key = binding.account.casefold()
+        authenticated_locally = (
+            (known_gh is not None and acct_key in known_gh)
+            or acct_key in provider_accounts
+            or acct_key in listed_ok_accounts
+        )
+        if known_gh is not None and not authenticated_locally and acct_key not in configured_lower:
+            mapped = (
+                inventory.remapped_owner_target(binding.account)
+                if inventory is not None else None
+            )
+            if isinstance(mapped, str) and mapped:
+                stale_findings.append(
+                    f"stale account binding for CodeSpace '{binding.codespace}': "
+                    f"bound to '{binding.account}' (mapped to gh account '{mapped}') "
+                    "-- run: agent-codespaces cleanup"
+                )
+                continue
+            if _confirmed_deleted(binding):
+                continue
+            if live_by_name is not None and binding.codespace in live_by_name:
+                live_acct = getattr(live_by_name[binding.codespace], "account", "") or ""
+                if live_acct:
+                    stale_findings.append(
+                        f"stale account binding for CodeSpace '{binding.codespace}': "
+                        f"bound to unauthenticated account '{binding.account}' "
+                        f"(live owner: '{live_acct}') -- run: agent-codespaces cleanup"
+                    )
+                    continue
+            stale_findings.append(
+                f"stale account binding for CodeSpace '{binding.codespace}': "
+                f"bound to unauthenticated account '{binding.account}' "
+                "-- run: agent-codespaces cleanup"
+            )
+            continue
+        if _confirmed_deleted(binding):
+            continue
+        kept_bindings.append(binding)
     if live is not None:
-        names = {cs.name for cs in live}
-        bindings = [b for b in bindings if b.codespace in names]
-        bound = {b.codespace for b in bindings}
+        bound = {b.codespace for b in kept_bindings}
         unbound = [cs for cs in live if cs.name not in bound]
         uses_ambient = uses_ambient or any(not getattr(cs, "account", "") for cs in unbound)
         accounts.extend(cs.account for cs in unbound if getattr(cs, "account", ""))
+    _STALE_BINDING_FINDINGS.set(tuple(stale_findings))
     seen: list[str] = []
-    for account in [*(b.account for b in bindings if b.account), *accounts]:
+    for account in [*(b.account for b in kept_bindings if b.account), *accounts]:
         if account and account not in seen:
             seen.append(account)
     return tuple(seen), uses_ambient
@@ -146,9 +278,9 @@ def _active_scope_findings(
 
     active = gh_account.active_account()
     failure = (failures or {}).get(active.casefold()) if active else None
-    if failure == "timeout":
+    if active and failure == "timeout":
         return [_timeout_finding(active)]
-    if failure == "failed":
+    if active and failure == "failed":
         remedy = account_login_remedy(active) if account_login_remedy else "run: gh auth login"
         return [f"active gh account '{active}' is not logged in -- {remedy}"]
     scopes = lowered.get(active.casefold()) if active else None
@@ -165,7 +297,10 @@ def _active_scope_findings(
     return []
 
 
-def gh_auth_preflight(status_func, account_login_remedy) -> list[str]:
+def gh_auth_preflight(
+    status_func: Callable[[], tuple[int, str]],
+    account_login_remedy: Callable[[str], str],
+) -> list[str]:
     """Check gh auth and codespace scope only for CodeSpace-serving accounts."""
     msgs: list[str] = []
     rc, combined = status_func()
@@ -183,23 +318,47 @@ def gh_auth_preflight(status_func, account_login_remedy) -> list[str]:
         login.casefold(): scopes for login, scopes in per_account.items()
         if login.casefold() not in failures
     }
-    accounts, uses_ambient = codespace_scope_accounts(live_only=True)
+    known_gh = frozenset({login.casefold() for login in per_account} | set(failures))
+    known_token = _KNOWN_GH_ACCOUNTS.set(known_gh)
+    stale_token = _STALE_BINDING_FINDINGS.set(())
+    try:
+        accounts, uses_ambient = codespace_scope_accounts(live_only=True)
+        stale_findings = list(_STALE_BINDING_FINDINGS.get())
+    finally:
+        _KNOWN_GH_ACCOUNTS.reset(known_token)
+        _STALE_BINDING_FINDINGS.reset(stale_token)
+    scope_cache = _DOCTOR_SCOPE_CACHE.get()
+    if scope_cache is not None:
+        scope_cache.append((accounts, uses_ambient))
     if not accounts:
         msgs.extend(_active_scope_findings(lowered, combined, failures, account_login_remedy))
+        msgs.extend(stale_findings)
         return msgs
     if uses_ambient:
         msgs.extend(_active_scope_findings(lowered, combined, failures, account_login_remedy))
+    provider_accounts: set[str] = set()
+    try:
+        from . import picker_auth
+
+        provider_accounts = {
+            login.casefold() for login in picker_auth.authorized_configs() if login
+        }
+    except Exception:
+        pass
     for login in accounts:
         scopes = lowered.get(login.casefold())
         if failures.get(login.casefold()) == "timeout":
             msgs.append(_timeout_finding(login))
         elif scopes is None:
+            if login.casefold() in provider_accounts:
+                continue
             msgs.append(f"CodeSpace gh account '{login}' is not logged in -- {account_login_remedy(login)}")
         elif "codespace" not in {scope.casefold() for scope in scopes}:
             msgs.append(
                 f"CodeSpace gh account '{login}' is missing the 'codespace' scope "
                 f"-- run: gh auth refresh -h github.com -u {login} -s codespace"
             )
+    msgs.extend(stale_findings)
     return msgs
 
 
@@ -222,9 +381,8 @@ def host_from_url(url: str) -> str | None:
             return host or None
         return None
 
-    parts = urlsplit(url)
-    host = parts.hostname
-    return host or None
+    hostname = urlsplit(url).hostname
+    return hostname or None
 
 
 def parse_remote_hosts(remote_output: str) -> list[str]:
@@ -420,7 +578,11 @@ def run_github_credential_doctor_checks() -> list[GithubCredentialPreflight]:
     """
     from . import gh_account
 
-    accounts, uses_ambient = codespace_scope_accounts(live_only=True)
+    scope_cache = _DOCTOR_SCOPE_CACHE.get()
+    if scope_cache:
+        accounts, uses_ambient = scope_cache[-1]
+    else:
+        accounts, uses_ambient = codespace_scope_accounts(live_only=True)
     targets: list[str | None] = list(accounts)
     if uses_ambient or not targets:
         active = gh_account.active_account()

@@ -1,0 +1,6 @@
+---
+description: 'Distinguish blocked tasks from ordinary waits'
+alwaysApply: true
+---
+
+[owner: agent-dispatch] Inspect `agent-dispatch show <task-id>`, `card show` and `events`. Use steering for pending input, suspend for external waits. For owned work use the `agent-dispatch` skill before release, yield or terminal abandonment. Never hand-edit records or clear another owner's reservations.

@@ -45,7 +45,8 @@ class LegendScreen(ModalScreen[None]):
     _STATE_MEANINGS = [
         ("ACTIVE", "a live Copilot session (or attached mux) owns this worktree"),
         ("DIRTY", "uncommitted changes present"),
-        ("WIP", "committed work not yet merged to the default branch"),
+        ("WIP", "committed work not yet merged and without an open PR"),
+        ("PR", "this worktree has published its branch to an open pull request"),
         ("FINAL", "completed, upstream-settled, and provably safe to prune"),
         ("MERGED", "completed but blocked -- see its compact markers below"),
         ("CONVO", "idle, no commits, but the session holds conversation turns"),

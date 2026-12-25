@@ -33,7 +33,43 @@ The optional request `context` field requires target-settings mode. The
 existing explicit `model`, `effort`, and declared Copilot arguments retain
 their meanings.
 
-## Execution-side receipt and capability boundary
+Local keyed launches selected by Core v2 do not yet apply target-settings.
+Bridge refuses that combination for a new key before creating a session or
+submitting its prompt. An exact retry of a pre-existing key can report a
+recorded session and prompt admission without launching or submitting again.
+An interrupted turn can still prove admission without proving execution.
+If the original outcome cannot be confirmed, Bridge reports it as unconfirmed
+rather than claiming nothing started. A historical receipt does not verify
+which preferences were applied.
+
+## Ordinary same-user local launches
+
+A direct local ACP launch in target-settings mode reads `model`, `effortLevel`,
+and `contextTier` from the effective child home (`HOME` on POSIX, `USERPROFILE`
+or its standard fallback on Windows) unless the launch selects an absolute
+`COPILOT_HOME`. It uses the child environment and arguments after applying
+Host environment removals, not the caller's worktree or its settings. This also applies
+when a managed caller selects an explicit non-repository directory with isolated
+plugin policy. The local settings read does not require the configured
+executable to provide provenance or a Host attestation.
+
+If the profile is missing or has no model configured, the session can keep its
+native model when ACP advertises a current model that can be saved for later
+load. Any requested model or effort still has to be verified by ACP.
+Profile reads and the launch-default plugin lookup run off the event loop with
+bounded admission and deadlines before spawn: up to two seconds for optional
+plugin lookup and five seconds for preference resolution (or less if the
+configured ACP startup timeout is shorter). Both cap each settings file at
+256 KiB. If the optional plugin lookup
+cannot finish, event-log defaults still apply without changing `USE_TGREP`.
+Stalled optional probes do not occupy required preference-read slots.
+An unreadable or malformed preference profile refuses a fresh launch, even
+with an explicit request. This path does not
+interpret Worktrees-managed wrappers or identify the user or profile of an
+elevated, remote or opaque provider command. It does not change launch
+authorization or workspace custody.
+
+## Cross-venue receipt and capability boundary
 
 The local settings reader handles only `model`, `effortLevel`, and `contextTier`
 from its executing user's `.copilot/settings.json` (including line comments),
@@ -52,8 +88,8 @@ prefix. Legacy clients still read that prefix. New clients validate version,
 shape, size and child binding; a legacy host or invalid receipt is an
 unavailable capability, **never permission to use caller settings**.
 
-Target-default inheritance requires a target-local attestor, not a guessed
-path/name mapping. Unattested configured executables, shell
+Across execution boundaries, target-default inheritance requires a target-local
+attestor, not a guessed path/name mapping. Unattested shell
 commands, `.cmd` wrappers and custom scripts report `unsupported`. Their
 explicit request/profile selections still
 work when ACP verifies them; target-settings inheritance itself is not claimed.
@@ -151,7 +187,8 @@ For a fresh session, precedence per field is:
 2. Declared target arguments/provider model or execution-side launch profile.
 3. Explicit compatibility environment override.
 4. Execution-user settings.
-5. No unrelated default: unresolved model intent prevents a ready session.
+5. A known unconfigured local model can use the native default. Unresolved
+   cross-venue model intent still prevents a ready session.
 
 An execution receipt proving intentional provider selection may use that
 provider's native advertised model. It is not overwritten by a cloud default
@@ -177,6 +214,17 @@ readback produce `preference_application` status `unsupported`/`error` and fail
 startup before the session becomes ready. Failed application does not replace
 the prior confirmed selection snapshot with a fallback model.
 
+Caller-settings mode also checks the returned configuration before emitting
+`model_applied` or a model usage label. A successful RPC with missing or
+mismatched readback records `model_fallback`, not the requested value as applied.
+Later option responses cannot leave an earlier reverted selection reported as
+applied. A mutation without usable readback also invalidates earlier application
+claims until a later response confirms the current configuration; strict target
+mode refuses startup if required selections remain unverified.
+Caller mode remains degrade-safe: these refusals do not fail startup
+or override the native model control. Configuration readback confirms the
+session selection, not the model that executes each provider call.
+
 Confirmed selections are recorded in `preference_selected` events,
 including later ACP configuration notifications. Reattach does not apply
 defaults. Load/recreation reasserts a confirmed selection snapshot instead of
@@ -192,10 +240,11 @@ by ACP do not establish long context.
 
 The event stream exposes `preference_resolution`, `preference_application`
 (status, requested values, actual effective values and failures), `model_applied`,
-`model_fallback` (not-advertised/not-offered/RPC failure), and
-`preference_selected`. A create response can have `status: failed`; its selected
-policy field alone is
-not evidence of inheritance or long-context enforcement.
+`model_fallback` (not-advertised/not-offered/RPC failure or unavailable/mismatched
+readback), and `preference_selected`. `preference_application` reports
+`native-default` when a known local profile requests no preferences. A create
+response can have `status: failed`; its selected policy field alone is not
+evidence of inheritance or long-context enforcement.
 
 ## Detached CLI launch helpers
 

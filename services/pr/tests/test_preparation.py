@@ -31,9 +31,9 @@ else:
 def prepared_host(configuration: Configuration, tmp_path: Path) -> tuple[HostConfig, Path, Path]:
     path, value = workspace_config(configuration)
     root, home = tmp_path / "producer", tmp_path / "producer-home"
-    (root / ".github").mkdir(parents=True)
+    (root / ".copilot-extensions" / "ai-attribution").mkdir(parents=True)
     home.mkdir()
-    profile = root / ".github/ai-attribution.json"
+    profile = root / ".copilot-extensions/ai-attribution/config.json"
     profile.write_text(json.dumps({
         "version": 1, "rules": [
             {"header": "[Producer] "},

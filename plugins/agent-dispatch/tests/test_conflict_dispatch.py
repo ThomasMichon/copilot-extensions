@@ -7,19 +7,19 @@ import json
 from agent_dispatch import conflict_dispatch as cd
 
 
-def test_dedup_key_is_label_scoped_to_domain():
+def test_dedup_key_is_label_scoped_to_domain() -> None:
     assert cd.dedup_key(label="projection-conflict", domain="my-consumer-repo") == (
         "projection-conflict:my-consumer-repo"
     )
 
 
-def test_build_conflict_descriptor_shape():
+def test_build_conflict_descriptor_shape() -> None:
     descriptor = cd.build_conflict_descriptor(
         kind="projection-conflict",
         domain="my-consumer-repo",
         repo="owner/my-consumer-repo",
         pr=42,
-        branch="projection-reflect/instructions",
+        branch="reflect/instructions",
         base="main",
         label="projection-conflict",
     )
@@ -30,13 +30,13 @@ def test_build_conflict_descriptor_shape():
         "domain": "my-consumer-repo",
         "repo": "owner/my-consumer-repo",
         "pr": 42,
-        "branch": "projection-reflect/instructions",
+        "branch": "reflect/instructions",
         "base": "main",
         "dedup_key": "projection-conflict:my-consumer-repo",
     }
 
 
-def test_build_conflict_descriptor_carries_optional_extra():
+def test_build_conflict_descriptor_carries_optional_extra() -> None:
     descriptor = cd.build_conflict_descriptor(
         kind="config-conflict",
         domain="shelly",
@@ -51,13 +51,13 @@ def test_build_conflict_descriptor_carries_optional_extra():
     assert descriptor["extra"] == {"subtree": "config/shelly"}
 
 
-def test_descriptor_line_roundtrips_through_parse():
+def test_descriptor_line_roundtrips_through_parse() -> None:
     descriptor = cd.build_conflict_descriptor(
         kind="projection-conflict",
         domain="my-consumer-repo",
         repo="owner/my-consumer-repo",
         pr=42,
-        branch="projection-reflect/instructions",
+        branch="reflect/instructions",
         base="main",
         label="projection-conflict",
     )
@@ -68,11 +68,11 @@ def test_descriptor_line_roundtrips_through_parse():
     assert parsed == descriptor
 
 
-def test_parse_descriptor_line_rejects_non_marker_lines():
+def test_parse_descriptor_line_rejects_non_marker_lines() -> None:
     assert cd.parse_descriptor_line("just an ordinary log line", kind="x") is None
 
 
-def test_parse_descriptor_line_rejects_wrong_kind():
+def test_parse_descriptor_line_rejects_wrong_kind() -> None:
     descriptor = cd.build_conflict_descriptor(
         kind="config-conflict",
         domain="shelly",
@@ -89,19 +89,19 @@ def test_parse_descriptor_line_rejects_wrong_kind():
     assert cd.parse_descriptor_line(line, kind="projection-conflict") is None
 
 
-def test_parse_descriptor_line_rejects_malformed_json():
+def test_parse_descriptor_line_rejects_malformed_json() -> None:
     line = f"{cd.DESCRIPTOR_MARKER} not-json-at-all"
     assert cd.parse_descriptor_line(line, kind="x") is None
 
 
-def test_build_dispatch_reuses_conflict_resolution_recipe():
+def test_build_dispatch_reuses_conflict_resolution_recipe() -> None:
     dispatch = cd.build_dispatch(
         kind="projection-conflict",
         domain="my-consumer-repo",
         label="projection-conflict",
         repo="owner/my-consumer-repo",
         pr=42,
-        branch="projection-reflect/instructions",
+        branch="reflect/instructions",
         base="main",
         reconciler_agent="projection-reconciler",
     )
@@ -137,7 +137,7 @@ def test_build_dispatch_reuses_conflict_resolution_recipe():
     assert payload == dispatch.descriptor
 
 
-def test_build_dispatch_includes_target_machine_when_given():
+def test_build_dispatch_includes_target_machine_when_given() -> None:
     dispatch = cd.build_dispatch(
         kind="config-conflict",
         domain="shelly",
@@ -153,7 +153,7 @@ def test_build_dispatch_includes_target_machine_when_given():
     assert dispatch.argv[-2:] == ("--target-machine", "ember")
 
 
-def test_build_dispatch_omits_target_machine_by_default():
+def test_build_dispatch_omits_target_machine_by_default() -> None:
     dispatch = cd.build_dispatch(
         kind="config-conflict",
         domain="shelly",
@@ -168,7 +168,7 @@ def test_build_dispatch_omits_target_machine_by_default():
     assert "--target-machine" not in dispatch.argv
 
 
-def test_different_domains_same_label_get_distinct_dedup_keys():
+def test_different_domains_same_label_get_distinct_dedup_keys() -> None:
     a = cd.build_dispatch(
         kind="projection-conflict",
         domain="repo-a",

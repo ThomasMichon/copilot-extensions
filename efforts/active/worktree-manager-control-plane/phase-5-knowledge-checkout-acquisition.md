@@ -164,7 +164,7 @@ repository operation follows from this source contract.
 This agent-recommended source plan addresses the follow-up recorded under
 #1419 without changing acquisition, credential or first-task admission semantics.
 It closes part of the existing knowledge-selection intent and follows
-[the test portfolio](../../../TESTING.md#select-the-evidence-first) and
+[the test portfolio](../../../docs/testing/select-the-evidence-first.md) and
 [version-skew-safe contracts](../../../docs/patterns/service-contract-evolution.md):
 reuse the current test/execution owners, and review any new independently
 deployed controller packet before a caller selects it.
@@ -187,7 +187,7 @@ accept an empty observation, or report a skipped case as native acceptance.
 
 First qualify an already-authorized disposable Windows execution venue through
 its existing owner. The
-[owner-only hosted Windows lane](../../../TESTING.md#owner-only-hosted-windows-escape-hatch)
+[owner-only hosted Windows lane](../../../docs/testing/owner-only-hosted-windows-escape-hatch.md)
 is an existing submission boundary, not a promise of an interactive desktop.
 Its protected controller, source selection, eligibility, budgets, containment
 and artifact handling remain authoritative. Do not add a competing workflow,

@@ -6,13 +6,14 @@ import importlib.util
 import os
 import sys
 from pathlib import Path
+from types import ModuleType
 
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def _load_source(name: str, path: Path):
+def _load_source(name: str, path: Path) -> ModuleType:
     specification = importlib.util.spec_from_file_location(name, path)
     assert specification and specification.loader
     module = importlib.util.module_from_spec(specification)
@@ -35,7 +36,7 @@ _original = _load_source(
 
 
 @pytest.fixture(autouse=True)
-def _synthetic_file_operations(monkeypatch):
+def _synthetic_file_operations(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(_original.state, "open_binary_shared", lambda path: path.open("rb"))
     monkeypatch.setattr(_original.state, "_replace_state", os.replace)
 
@@ -58,6 +59,8 @@ for _name in (
     "test_project_identity_memo_unit_rejects_legacy_origin",
     "test_project_identity_memo_unit_native_write_version",
     "test_project_identity_memo_unit_windows_handle_cleanup",
+    "test_explicit_copilot_home_selects_its_settings_and_installed_payload",
+    "test_explicit_copilot_home_resolves_relative_marketplace_without_moving_user_registry",
 ):
     assert _name not in globals(), f"duplicate original identity test: {_name}"
     globals()[_name] = getattr(_identity_original, _name)

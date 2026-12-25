@@ -1,10 +1,11 @@
 {
   "kind": "in-process-catalog-v1",
-  "module": "4bfb1933f81e734a01897d1d4fef3ab42063330835aed46cff917963ab361907",
+  "module": "82b06a26a00caa27077c2fac1329136e02a137ff3be3b7d3472e2ca9a64d6b0d",
   "functions": {
     "_load_command": "76011bf59a00ec95fe6df935d3fa46331f01c2d3ef9ae04b273d1e060e643a10",
-    "load_manifest": "cf8c996ba231d53aaeda3e01bedde5305845b480a70f72d22d1890cc0667d326",
-    "render": "edb27da92bc690b896c59a275537b4b89be16bb4f86929349cd60629c9ccdbb7",
-    "expected_files": "4bddaf04ee35a91ec18a697eaefee65d548f17350120f7fd76daee7a03f401f3"
-  }
+    "load_manifest": "3598baeebdc64ad1fb2ff3126e1a0b2682978904ad1f4132b8967c92dec33c9e",
+    "render": "941706ad858365838b310dbba329e72f7b297658e6c7cd4f68e2598f2020129f",
+    "expected_files": "1699a1608cb9a1a5f3f789f36276996391c2febaea46a8d8cef3d2a877a11ef2"
+  },
+  "template_renderer": "8f8287fa3d6c08fbf71861731a7bd10be8bb712fbc904b89978f882e847cc823"
 }

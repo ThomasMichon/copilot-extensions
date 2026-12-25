@@ -5,10 +5,12 @@ from __future__ import annotations
 import sqlite3
 import uuid
 import json
+from typing import cast
 
 from venue_copilot.portable_mux import MuxEndpoint
 
 from .db_core import LIVE_SESSION_STALE_SECONDS
+from .db_operations import DatabaseOperations
 from .db_live_session_aliases import PROCESS_START_TOLERANCE_SECONDS
 from .inbox_custody import InboxConsumer, decode_handoff, handoff_stage, observed_time, original_handoff
 from .runtime_custody import (
@@ -16,7 +18,7 @@ from .runtime_custody import (
 )
 
 
-class _InboxCustodyMixin:
+class _InboxCustodyMixin(DatabaseOperations):
     @staticmethod
     def _inbox_consumer(consumer: InboxConsumer) -> None:
         if type(consumer) is not InboxConsumer:
@@ -32,6 +34,8 @@ class _InboxCustodyMixin:
         conn: sqlite3.Connection, consumer: InboxConsumer, now: float, *,
         require_portable_admission: bool = False,
     ) -> None:
+        from .compatible_inbox import require_live
+
         # Exact native id, not alias resolution: a renamed conversation cannot
         # inherit a send capability even when the OS process did not change.
         row = conn.execute(
@@ -50,6 +54,7 @@ class _InboxCustodyMixin:
             ).fetchone() is not None
         ):
             raise RuntimeCustodyError("Inbox consumer registration changed or is unqualified")
+        require_live(conn, consumer.session_id, now)
         if row["venue"] is None:
             if consumer.portable_launch is not None:
                 raise RuntimeCustodyError("Portable inbox consumer has no reserved venue")
@@ -77,6 +82,7 @@ class _InboxCustodyMixin:
                 if (
                     predecessor.portable_launch == consumer.portable_launch
                     and predecessor.pid == consumer.pid
+                    and predecessor.process_started_at is not None
                     and abs(predecessor.process_started_at - consumer.process_started_at)
                     < PROCESS_START_TOLERANCE_SECONDS
                 ):
@@ -108,12 +114,6 @@ class _InboxCustodyMixin:
         with self._runtime_transaction(write=True) as conn:
             self._inbox_admission(conn, identity, admission)
             self._registered_inbox_consumer(conn, consumer, now, require_portable_admission=True)
-            if conn.execute(
-                "SELECT 1 FROM live_messages WHERE session_id=? AND kind LIKE 'control:%' "
-                "AND kind != 'control:plugin-readiness' "
-                "AND delivered_at IS NULL LIMIT 1", (consumer.session_id,),
-            ).fetchone() is not None:
-                raise RuntimeCustodyError("Pending legacy controls prevent retained inbox enrollment")
             original = conn.execute(
                 "SELECT * FROM bridge_inbox_consumers WHERE incarnation=?",
                 (consumer.incarnation,),
@@ -207,7 +207,7 @@ class _InboxCustodyMixin:
             or not matches
         ):
             raise RuntimeCustodyError("Original inbox handoff observations changed")
-        return row
+        return cast(sqlite3.Row, row)
 
     def poll_live_message_handoffs(
         self, installation: RuntimeInstallation, admission: RuntimeAdmission,
@@ -228,34 +228,87 @@ class _InboxCustodyMixin:
         with self._runtime_transaction(write=True) as conn:
             self._inbox_admission(conn, identity, admission)
             self._current_inbox_consumer(conn, consumer, now, identity, admission.epoch)
+            from .message_contracts import envelope, pending_controls
+
+            controls = pending_controls(conn, consumer, limit or 100, now=now)
             rows = conn.execute(
                 "SELECT * FROM live_messages WHERE session_id=? AND consumed_at IS NULL "
+                "AND disposition_json IS NULL "
+                "AND NOT (producer_target_json IS NOT NULL AND handoff_json IS NULL AND claimed_at IS NOT NULL) "
                 "AND kind NOT LIKE 'control:%' ORDER BY id" + (" LIMIT ?" if limit is not None else ""),
                 (consumer.session_id, limit) if limit is not None else (consumer.session_id,),
             ).fetchall()
             result = []
             for row in rows:
-                if row["runtime_custody_json"] is None:
+                producer_queued = row["producer_target_json"] is not None
+                if row["runtime_custody_json"] is None and not producer_queued:
+                    if consumer.message_base == 1 and all(row[name] is None for name in (
+                        "claimed_at", "handoff_started_at", "delivered_at", "consumed_at", "outcome",
+                    )):
+                        result.append({
+                            **dict(row), "handoff_stage": "offered", "consumer": consumer.document(),
+                            "message_contract": {
+                                **envelope(conn, row, consumer), "contract_error": "unsupported_admission",
+                            },
+                        })
+                        continue
                     raise RuntimeCustodyError("Legacy or foreign inbox admission remains unqualified")
-                if row["delivery"] not in ("steer", "queue"):
+                if row["delivery"] not in ("steer", "queue") and producer_queued and all(
+                    row[name] is None for name in (
+                        "handoff_json", "claimed_at", "handoff_started_at", "delivered_at", "outcome",
+                    )
+                ):
+                    from .message_contracts import dispose
+
+                    dispose(
+                        conn, consumer, row["id"], "rejected", "unsupported_reader",
+                        "This receiver cannot enforce the requested delivery effect.", now=now,
+                    )
+                    continue
+                if row["delivery"] not in ("steer", "queue") and consumer.message_base != 1:
                     raise RuntimeCustodyError("Retained inbox interrupt delivery remains unsupported")
-                original_admission = RuntimeAdmission.parse(row["runtime_custody_json"])
+                association = row["runtime_custody_json"]
+                if association is None and producer_queued:
+                    association = (
+                        original_handoff(row)["admission"]
+                        if row["handoff_json"] is not None else admission.document()
+                    )
+                original_admission = RuntimeAdmission.parse(association)
                 self._inbox_admission(conn, identity, original_admission)
+                if consumer.message_base is None:
+                    from .message_contracts import dispose, require_supported as require_contract
+
+                    try:
+                        require_contract(envelope(conn, row, consumer), row["kind"])
+                    except RuntimeCustodyError:
+                        dispose(
+                            conn, consumer, row["id"], "rejected", "unsupported_reader",
+                            "This reader cannot enforce the stored message contract.", now=now,
+                        )
+                        continue
                 raw = row["handoff_json"]
                 if raw is None:
                     if row["delivered_at"] is not None or row["claimed_at"] is not None:
                         raise RuntimeCustodyError("Prior inbox delivery remains unqualified")
                     raw = encode({
                         "version": 1, "id": uuid.uuid4().hex, "message_id": row["id"],
-                        "consumer": consumer.document(), "admission": row["runtime_custody_json"],
+                        "consumer": consumer.document(), "admission": association,
                     })
                     conn.execute("UPDATE live_messages SET handoff_json=? WHERE id=?",
                                  (raw, row["id"]))
                 retained = decode_handoff(raw)
-                original = self._original_handoff(conn, row["id"], consumer, retained["id"])
+                retained_consumer = InboxConsumer(**retained["consumer"])
+                original = self._original_handoff(
+                    conn, row["id"], retained_consumer if consumer.message_base == 1 else consumer,
+                    retained["id"],
+                )
                 result.append({**dict(original), "handoff": retained,
-                               "handoff_stage": handoff_stage(original)})
-            return result
+                               "handoff_stage": handoff_stage(original),
+                               **({
+                                   "consumer": retained["consumer"],
+                                   "message_contract": envelope(conn, original, consumer),
+                               } if consumer.message_base == 1 else {})})
+            return sorted([*controls, *result], key=lambda row: row["id"])[:limit or 100]
 
     def begin_live_message_handoff(
         self, installation: RuntimeInstallation, admission: RuntimeAdmission,
@@ -272,8 +325,26 @@ class _InboxCustodyMixin:
         with self._runtime_transaction(write=True) as conn:
             self._inbox_admission(conn, identity, admission)
             self._current_inbox_consumer(conn, consumer, now, identity, admission.epoch)
-            row = self._original_handoff(conn, message_id, consumer, handoff_id)
-            self._inbox_admission(conn, identity, RuntimeAdmission.parse(row["runtime_custody_json"]))
+            original = conn.execute(
+                "SELECT * FROM live_messages WHERE id=? AND session_id=?",
+                (message_id, consumer.session_id),
+            ).fetchone()
+            if original is None:
+                raise RuntimeCustodyError("Original inbox handoff is absent")
+            retained_consumer = InboxConsumer(**original_handoff(original)["consumer"])
+            row = self._original_handoff(
+                conn, message_id, retained_consumer if consumer.message_base == 1 else consumer,
+                handoff_id,
+            )
+            from .message_contracts import envelope, require_supported
+
+            require_supported(envelope(conn, row, consumer), row["kind"])
+            if row["disposition_json"] is not None:
+                raise RuntimeCustodyError("Original message already has a disposition")
+            original_admission = original_handoff(row)["admission"]
+            if original_admission is None:
+                raise RuntimeCustodyError("Original inbox delivery admission is unavailable")
+            self._inbox_admission(conn, identity, RuntimeAdmission.parse(original_admission))
             if row["session_id"] != consumer.session_id:
                 raise RuntimeCustodyError("Inbox handoff cannot move to another native context")
             if row["delivery"] not in ("steer", "queue"):
@@ -299,6 +370,18 @@ class _InboxCustodyMixin:
             )
             if row["handoff_started_at"] is None:
                 raise RuntimeCustodyError("Inbox handoff never reached final admission")
+            if row["disposition_json"] is not None:
+                # A terminal disposition stays final, but late acceptance or
+                # consumption of an exhausted original is still recorded (on its
+                # attempt ledger) so its report settles instead of blocking later
+                # deliveries.
+                from . import retained_attempts
+
+                if json.loads(row["disposition_json"]).get("code") == retained_attempts.EXHAUSTED:
+                    late = retained_attempts.record_late(conn, message_id, outcome, now=now)
+                    if late is not None:
+                        return late
+                return handoff_stage(row)
             if outcome == "sdk_accepted" and row["delivered_at"] is None:
                 conn.execute("UPDATE live_messages SET delivered_at=? WHERE id=?", (now, message_id))
             elif outcome == "consumed" and row["consumed_at"] is None:

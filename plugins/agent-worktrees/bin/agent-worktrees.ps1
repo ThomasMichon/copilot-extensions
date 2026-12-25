@@ -46,30 +46,68 @@ foreach ($_pyEnvVar in @('PYTHONHOME', 'PYTHONPATH', 'PYTHONEXECUTABLE', 'VIRTUA
 # from the snapshot the stamp recorded, then dispatch. Opt out with
 # AGENT_WORKTREES_NO_SELFPROVISION=1 (then falls through to a PATH python).
 $_root = Join-Path $env:USERPROFILE '.agent-worktrees'
+function Get-AwTerminalHost {
+    # The installer publishes a byte-identical copy of this file to the user
+    # command directory, where no sibling plugin.json exists. Locate the
+    # selected payload's terminal host through the deploy manifest's command
+    # binding (the current selection record), then the retired payload-dir
+    # snapshot pointer. Without the host, Picker Python would stay resident as
+    # the parent of every interactive Manager session.
+    if (Test-Path -LiteralPath (Join-Path $_awPayloadRoot 'plugin.json') -PathType Leaf) {
+        $hostScript = Join-Path $_awPayloadRoot 'bin\terminal-launch.ps1'
+        if (Test-Path -LiteralPath $hostScript -PathType Leaf) { return $hostScript }
+        return $null
+    }
+    $selected = @()
+    try {
+        $manifest = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText(
+            (Join-Path $_root 'deploy-manifest.json'))) -ErrorAction Stop
+        foreach ($candidate in @($manifest.commandBinding.payloadRoot, $manifest.source.path)) {
+            if ($candidate -is [string] -and $candidate -and [IO.Path]::IsPathRooted($candidate) -and
+                (Test-Path -LiteralPath (Join-Path $candidate 'plugin.json') -PathType Leaf)) {
+                $selected += $candidate
+            }
+        }
+    } catch {}
+    try { $selected += ([IO.File]::ReadAllText((Join-Path $_root 'payload-dir'))).Trim() } catch {}
+    foreach ($payload in $selected) {
+        if (-not $payload) { continue }
+        $hostScript = Join-Path $payload 'bin\terminal-launch.ps1'
+        if (Test-Path -LiteralPath $hostScript -PathType Leaf) { return $hostScript }
+    }
+    $runtimeHost = Join-Path $_root 'bin\terminal-launch.ps1'
+    if ((Test-Path -LiteralPath $runtimeHost -PathType Leaf) -and
+        (Test-Path -LiteralPath (Join-Path $_root 'scripts\daemon_instances.ps1') -PathType Leaf) -and
+        (Test-Path -LiteralPath (Join-Path $_root 'scripts\daemon_instance_runtime.pyz') -PathType Leaf)) {
+        return $runtimeHost
+    }
+    return $null
+}
+function Test-AwInteractiveConsole {
+    return $env:OS -eq 'Windows_NT' -and -not [Console]::IsInputRedirected
+}
 function Invoke-AwTerminalPython {
     param([string]$Python, [string[]]$PythonArguments, [string[]]$QueryArguments)
-    $payload = $_awPayloadRoot
-    if (-not (Test-Path -LiteralPath (Join-Path $payload 'plugin.json') -PathType Leaf)) {
-        $pointer = Join-Path $_root 'payload-dir'
-        if (-not (Test-Path -LiteralPath $pointer -PathType Leaf)) {
-            & $Python @PythonArguments
-            return
-        }
-        $payload = ([IO.File]::ReadAllText($pointer)).Trim()
-    }
-    $hostScript = Join-Path $payload 'bin\terminal-launch.ps1'
-    if (Test-Path -LiteralPath $hostScript -PathType Leaf) {
+    $hostScript = Get-AwTerminalHost
+    if ($hostScript) {
         . $hostScript
         Invoke-WorktreeTerminalLaunch -Executable $Python -Arguments $PythonArguments `
             -QueryArguments $QueryArguments -Package agent_worktrees
-    } else {
-        & $Python @PythonArguments
+        return
     }
+    if (Test-AwInteractiveConsole) {
+        [Console]::Error.WriteLine('[agent-worktrees] terminal launch host not found; the session stays attached to Python. Repair the agent-worktrees install.')
+    }
+    & $Python @PythonArguments
 }
 function _resolve_aw_py {
     $resolver = Join-Path $_root 'bin\resolve-runtime.ps1'
     if (-not (Test-Path -LiteralPath $resolver -PathType Leaf)) { return $null }
+    $AwFenced = $null
     . $resolver
+    # A migration copy-window fence outlasted the resolver's wait: a missing $AwPy
+    # is not a missing install, so never provision or fall back to PATH python.
+    if ($AwFenced) { exit 75 }
     return $AwPy
 }
 function Get-AwPythonCache([string]$Python) {
@@ -96,7 +134,7 @@ print(json.dumps(arguments, ensure_ascii=True))
     return '-B'
 }
 $_py = _resolve_aw_py
-if ($_py) { $_cache = @(Get-AwPythonCache $_py); Invoke-AwTerminalPython $_py ($_cache + @('-m', 'agent_worktrees') + $args) @('-I', '-B', '-m', 'agent_worktrees', '--version'); exit $LASTEXITCODE }
+if ($_py) { $_cache = @(Get-AwPythonCache $_py); Invoke-AwTerminalPython $_py (@('-I', '-X', 'utf8') + $_cache + @('-m', 'agent_worktrees') + $args) @('-I', '-B', '-m', 'agent_worktrees', '--version'); exit $LASTEXITCODE }
 if ($env:AGENT_WORKTREES_INTERNAL_REQUIRE_RUNTIME) { exit 127 }
 if ($_awUpdateDiagnostic) {
     [Console]::Error.WriteLine('[agent-worktrees] selected update operation requires a provisioned runtime; use ordinary update to repair it.')
@@ -224,6 +262,6 @@ try {
     $mutex.Dispose()
 }
 $_py = _resolve_aw_py
-if ($_py) { $_cache = @(Get-AwPythonCache $_py); Invoke-AwTerminalPython $_py ($_cache + @('-m', 'agent_worktrees') + $args) @('-I', '-B', '-m', 'agent_worktrees', '--version'); exit $LASTEXITCODE }
+if ($_py) { $_cache = @(Get-AwPythonCache $_py); Invoke-AwTerminalPython $_py (@('-I', '-X', 'utf8') + $_cache + @('-m', 'agent_worktrees') + $args) @('-I', '-B', '-m', 'agent_worktrees', '--version'); exit $LASTEXITCODE }
 [Console]::Error.WriteLine('[agent-worktrees] provisioning did not yield a runtime. See the log above; retry, or run the installer manually.')
 exit 1

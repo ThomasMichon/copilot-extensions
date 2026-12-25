@@ -27,11 +27,17 @@ from __future__ import annotations
 
 import os
 import shutil
+import signal
 import subprocess
+import sys
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from .engine_client import LaunchPlan
+
+if TYPE_CHECKING:
+    from .picker_app import LaunchRequest
 
 #: Force/override the mux probe. ``off`` forces non-muxed regardless of backend.
 MUX_ENV = "WORKTREE_MANAGER_MUX"
@@ -59,7 +65,7 @@ _NO_MUX = MuxCapability()
 _capability: MuxCapability = _NO_MUX
 
 
-def uses_ahp(req, worktree_id: str) -> bool:
+def uses_ahp(req: LaunchRequest, worktree_id: str) -> bool:
     """Select the persisted backend before deciding who prepares a local launch."""
     from . import engine_client
 
@@ -116,10 +122,21 @@ class LaunchExec:
     kind: str
     argv: list[str]
     cwd: str | None
-    env: dict
+    env: dict[str, str]
     muxed: bool
     exit_code: int
     session: str | None
+    error: str = ""
+    replace_process: bool = False
+
+
+def _windows_host() -> bool:
+    return os.name == "nt"
+
+
+def _windows_command_too_long(argv: list[str]) -> bool:
+    # CreateProcessW counts UTF-16 code units, including its terminating NUL.
+    return len(subprocess.list2cmdline(argv).encode("utf-16-le")) // 2 + 1 > 32767
 
 
 def compose_launch(
@@ -145,14 +162,22 @@ def compose_launch(
             return LaunchExec(
                 kind="invalid", argv=[], cwd=None, env={},
                 muxed=False, exit_code=1, session=None)
+        argv = ["ssh", "-t", "-o", "ConnectTimeout=10", ssh_alias, remote_command]
+        if _windows_host() and _windows_command_too_long(argv):
+            return LaunchExec(
+                kind="invalid", argv=[], cwd=None, env={}, muxed=False, exit_code=1, session=None,
+                error="SSH arguments exceed the Windows command-line limit; "
+                "shorten the startup prompt. The target was not contacted.",
+            )
         return LaunchExec(
             kind="exec",
-            argv=["ssh", "-t", ssh_alias, remote_command],
+            argv=argv,
             cwd=None,
             env=dict(os.environ),
             muxed=False,
             exit_code=plan.exit_code,
             session=None,
+            replace_process=True,
         )
 
     if plan.action != "exec":
@@ -183,7 +208,23 @@ def execute(le: LaunchExec) -> int:
     if le.kind == "none":
         return le.exit_code
     if le.kind != "exec" or not le.argv:
+        if le.error:
+            print(f"error: {le.error}", file=sys.stderr)
         return 1
+    if le.replace_process and not _windows_host():
+        if le.cwd is not None:
+            os.chdir(le.cwd)
+        previous = {}
+        try:
+            # Match subprocess restore_signals when replacing the interpreter.
+            for name in ("SIGPIPE", "SIGXFZ", "SIGXFSZ"):
+                signum = getattr(signal, name, None)
+                if signum is not None:
+                    previous[signum] = signal.signal(signum, signal.SIG_DFL)
+            os.execvpe(le.argv[0], le.argv, le.env)
+        finally:
+            for signum, handler in previous.items():
+                signal.signal(signum, handler)
     proc = subprocess.run(le.argv, cwd=le.cwd, env=le.env)
     return proc.returncode
 
@@ -206,7 +247,7 @@ def launch(
     return execute(compose_launch(plan, capability, want_mux=want_mux))
 
 
-def open_venue(provider: str, venue: str) -> int:
+def open_venue(provider: str, venue: str, *, attempt_id: str | None = None) -> int:
     """Exec a remote venue's own ``copilot`` verb with a real TTY (picker-
     venue-pivots Phase 3): the Codespaces/Containers pivots' "Open" action,
     dispatched here after the Picker has already exited (the venue command
@@ -220,4 +261,13 @@ def open_venue(provider: str, venue: str) -> int:
         print(f"error: '{provider}' is not on PATH." if provider
               else "error: missing provider/venue for open-venue.")
         return 1
+    from . import relocated_launch, terminal_launch as _tl
+
+    script = relocated_launch._core()._relocated_launch_script()
+    if script is not None and (not _windows_host() or _tl.available()):
+        rc = relocated_launch._run_relocated_venue_launch(
+            provider, venue, binstub, script, attempt_id=attempt_id,
+        )
+        if rc is not None:
+            return rc
     return subprocess.run([binstub, "copilot", venue]).returncode

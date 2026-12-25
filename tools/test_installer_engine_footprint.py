@@ -10,7 +10,6 @@ import os
 from pathlib import Path
 import shutil
 import sys
-import tomllib
 from typing import Any
 
 import pytest
@@ -35,11 +34,19 @@ SPEC.loader.exec_module(subject)
 
 
 def _record() -> dict[str, Any]:
-    return subject.decode(PATH.read_text(encoding="utf-8"))
+    record: dict[str, Any] = subject.decode(PATH.read_text(encoding="utf-8"))
+    return record
 
 
 def _legacy_record() -> dict[str, Any]:
-    return subject.decode(LEGACY.read_text(encoding="utf-8"))
+    record: dict[str, Any] = subject.decode(LEGACY.read_text(encoding="utf-8"))
+    return record
+
+
+def _v3_record(digest: str = "0" * 64) -> dict[str, Any]:
+    """The previous serialization: the same contract plus per-scope source digests."""
+    record = _record()
+    return {**record, "version": 3, "producers": dict.fromkeys(record["producers"], digest)}
 
 
 def _assess(previous: dict[str, Any], current: dict[str, Any]) -> None:
@@ -59,7 +66,7 @@ def _assess(previous: dict[str, Any], current: dict[str, Any]) -> None:
 def test_current_document_preserves_real_v2_effective_contract() -> None:
     old = subject.parse(_legacy_record(), "agent-mcp")
     current = subject.parse(_record(), "agent-mcp")
-    assert old.serialization_version == 2 and current.serialization_version == 3
+    assert old.serialization_version == 2 and current.serialization_version == 4
     assert old.revision == current.revision == 36
     assert old.profile == current.profile
     assert old.effects == current.effects
@@ -85,7 +92,7 @@ def test_actual_old_reader_remains_paired_with_its_old_document() -> None:
     assert LEGACY.read_bytes() == before
 
 
-@pytest.mark.parametrize("document", ["v1", "v2", "v3"])
+@pytest.mark.parametrize("document", ["v1", "v2", "v3", "v4"])
 def test_actual_uninstall_inventory_supports_document_upgrade_and_rollback(
     tmp_path: Path, document: str,
 ) -> None:
@@ -96,7 +103,7 @@ def test_actual_uninstall_inventory_supports_document_upgrade_and_rollback(
     shutil.copyfile(PAYLOAD / "scripts/installer_engine_uninstall.py", scripts / "installer_engine_uninstall.py")
     path = scripts / "uninstall-profile.json"
     expected = subject.parse(_record(), "agent-mcp").profile
-    record = {"v1": expected, "v2": _legacy_record(), "v3": _record()}[document]
+    record = {"v1": expected, "v2": _legacy_record(), "v3": _v3_record(), "v4": _record()}[document]
     path.write_text(json.dumps(record), encoding="utf-8")
     spec = importlib.util.spec_from_file_location(
         "upgrade_uninstall_inventory", scripts / "installer_engine_uninstall.py",
@@ -115,7 +122,7 @@ def test_actual_uninstall_inventory_supports_document_upgrade_and_rollback(
         inventory.profile_for(payload, "agent-mcp", path)
 
 
-@pytest.mark.parametrize("document", ["v2", "v3"])
+@pytest.mark.parametrize("document", ["v2", "v3", "v4"])
 def test_actual_constructor_loads_only_the_same_payload_provider(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, document: str,
 ) -> None:
@@ -125,7 +132,10 @@ def test_actual_constructor_loads_only_the_same_payload_provider(
         shutil.copyfile(source, scripts / source.name)
     shutil.copyfile(PAYLOAD / "scripts/installer_engine_footprint.py", scripts / "installer_engine_footprint.py")
     declaration = scripts / "uninstall-profile.json"
-    declaration.write_bytes(LEGACY.read_bytes() if document == "v2" else PATH.read_bytes())
+    declaration.write_bytes(
+        LEGACY.read_bytes() if document == "v2"
+        else json.dumps(_v3_record()).encode("utf-8") if document == "v3" else PATH.read_bytes()
+    )
     spec = importlib.util.spec_from_file_location("paired_constructor", scripts / "versioned_runtime.py")
     assert spec is not None and spec.loader is not None
     runtime = importlib.util.module_from_spec(spec)
@@ -151,17 +161,17 @@ def test_actual_constructor_loads_only_the_same_payload_provider(
     assert not (root / "versions/1.2.5").exists()
 
 
-def test_repeated_source_hash_refreshes_do_not_grow_the_contract() -> None:
-    previous = _record()
-    size = len(json.dumps(previous, sort_keys=True))
-    for number in range(100):
-        current = deepcopy(previous)
-        current["producers"]["scripts"] = f"{number:064x}"
+def test_v3_source_digests_convert_without_a_contract_revision() -> None:
+    current = _record()
+    for number in range(3):
+        previous = _v3_record(f"{number:064x}")
+        assert subject.parse(previous, "agent-mcp").producers == ("scripts", "src")
+        assert subject.contract_delta(
+            subject.parse(previous, "agent-mcp"), subject.parse(current, "agent-mcp"),
+        ) == {"introduced": [], "changed": [], "retired": []}
         subject.require_transition(previous, current, "agent-mcp")
-        assert current["revision"] == 36
-        assert current["contract"]["recognizers"] == previous["contract"]["recognizers"]
-        assert len(json.dumps(current, sort_keys=True)) == size
-        previous = current
+    with pytest.raises(subject.FootprintError, match="current footprint serialization"):
+        subject.require_transition(current, _v3_record(), "agent-mcp")
 
 
 @pytest.mark.parametrize("change", ["add-artifact", "remove-artifact", "edit-effect", "retire-effect-entry",
@@ -181,7 +191,7 @@ def test_semantic_changes_require_an_exact_deliberate_transition(change: str) ->
     elif change == "retire-legacy-support":
         contract["recognizers"].clear()
     else:
-        current["producers"]["other-scope"] = "0" * 64
+        current["producers"] = sorted([*current["producers"], "other-scope"])
     with pytest.raises(subject.FootprintError, match="next revision and exact assessment"):
         subject.require_transition(previous, current, "agent-mcp")
     _assess(previous, current)
@@ -226,7 +236,7 @@ def test_equivalent_legacy_effect_can_move_to_an_explicit_named_rule() -> None:
 
 def test_unrelated_producer_scope_is_not_retained_coverage() -> None:
     previous, current = _record(), _record()
-    del current["producers"]["src"]
+    current["producers"].remove("src")
     _assess(previous, current)
     current["change"]["dispositions"]["producers:src"] = {
         "action": "retained", "reason": "Different scopes cannot prove equivalent coverage.",
@@ -255,8 +265,9 @@ def test_retiring_a_layout_selects_fresh_without_discarding_the_incumbent(tmp_pa
 
 
 @pytest.mark.parametrize("mutation", ["unknown-schema", "boolean-version", "boolean-revision", "mandatory-field",
-                                    "unknown-recognizer", "unsafe-scope", "unsafe-entry", "boolean-profile",
-                                    "duplicate-effect", "invalid-disposition"])
+                                    "unknown-recognizer", "unsafe-scope", "unsorted-scopes", "digest-scopes",
+                                    "unsafe-entry", "boolean-profile", "duplicate-effect",
+                                    "invalid-disposition"])
 def test_unknown_or_malformed_incoming_semantics_are_refused(mutation: str) -> None:
     record = _record()
     if mutation == "unknown-schema":
@@ -270,7 +281,11 @@ def test_unknown_or_malformed_incoming_semantics_are_refused(mutation: str) -> N
     elif mutation == "unknown-recognizer":
         record["contract"]["recognizers"]["legacy-complete-v1"]["kind"] = "unknown-provider"
     elif mutation == "unsafe-scope":
-        record["producers"] = {"../outside": "0" * 64}
+        record["producers"] = ["../outside"]
+    elif mutation == "unsorted-scopes":
+        record["producers"] = ["src", "scripts"]
+    elif mutation == "digest-scopes":
+        record["producers"] = {"scripts": "0" * 64, "src": "0" * 64}
     elif mutation == "unsafe-entry":
         record["contract"]["profile"]["root_entries"].append("../outside")
     elif mutation == "boolean-profile":
@@ -358,8 +373,8 @@ def test_source_manifest_does_not_inherit_the_installed_marker_budget(
     assert manifest.profile == snapshot["profile"]
     assert manifest.effects == snapshot["effects"]
     assert manifest.recognizers == snapshot["recognizers"]
-    assert manifest.producers == (
-        snapshot["producers"] if document == "legacy" else record["producers"]
+    assert manifest.producers == tuple(
+        sorted(snapshot["producers"]) if document == "legacy" else record["producers"]
     )
     assert path.read_text(encoding="utf-8") == text
     with pytest.raises(subject.FootprintError, match="read budget"):
@@ -570,25 +585,6 @@ def test_invalid_history_or_protection_is_rejected(mutation: str) -> None:
         subject.parse(record, "agent-mcp")
 
 
-@pytest.mark.parametrize("change", ("edited-installer", "new-producer"))
-def test_producer_output_change_requires_current_digest(tmp_path: Path, change: str) -> None:
-    manifest = subject.parse(_record(), "agent-mcp")
-    for name in manifest.producers:
-        target = tmp_path / name
-        shutil.copytree(PAYLOAD / name, target, ignore=shutil.ignore_patterns("__pycache__"))
-    assert subject.producer_problems(manifest, tmp_path) == []
-    if change == "edited-installer":
-        path = tmp_path / "scripts/init.sh"
-        path.write_text(path.read_text(encoding="utf-8") + '\nmkdir -p "$INSTALL_DIR/untracked-runtime"\n', encoding="utf-8")
-        scope = "scripts"
-    else:
-        (tmp_path / "src/untracked_producer.py").write_text("new_footprint = True\n", encoding="utf-8")
-        scope = "src"
-    assert subject.producer_problems(manifest, tmp_path) == [
-        f"{scope}: producer changed without refreshing its source digest",
-    ]
-
-
 def test_native_mcp_adapter_consumes_the_manifest_profile() -> None:
     spec = importlib.util.spec_from_file_location("mcp_footprint_adapter_test", PAYLOAD / "scripts/uninstall_runtime.py")
     assert spec is not None and spec.loader is not None
@@ -699,39 +695,22 @@ def test_actual_admission_repairs_noncurrent_target_without_changing_incumbents(
     assert {name: (root / name).read_bytes() for name in before} == before
 
 
-def test_generated_package_metadata_is_not_a_source_producer(tmp_path: Path) -> None:
-    source = tmp_path / "src/agent_mcp"
-    source.mkdir(parents=True)
-    (source / "module.py").write_text("value = 1\n", encoding="utf-8")
-    expected = subject.producer_digest(tmp_path, "src")
-    metadata = tmp_path / "src/agent_mcp.egg-info"
-    metadata.mkdir()
-    (metadata / "PKG-INFO").write_text("generated development metadata\n", encoding="utf-8")
-    cache = source / "__pycache__"
-    cache.mkdir()
-    (cache / "module.cpython-312.pyc").write_bytes(b"generated bytecode")
-    (source / "module.pyc").write_bytes(b"legacy bytecode")
-    assert subject.producer_digest(tmp_path, "src") == expected
-
-
 def test_promoted_mcp_materialization_preserves_footprint_coverage(tmp_path: Path) -> None:
     payload = tmp_path / "plugins/agent-mcp"
     shutil.copytree(PAYLOAD, payload, ignore=materialize_main._ignore)
     manifest = subject.parse(_record(), "agent-mcp")
-    assert subject.producer_problems(manifest, payload) == []
-    version = tomllib.loads((payload / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+    assert all((payload / scope).is_dir() for scope in manifest.producers)
+    version = accumulate_bumps.read_pyproject_project_version(payload)
+    assert version is not None
     assert accumulate_bumps._write_source_fallbacks(payload, version, "99.0.0") == 1
     log = materialize_main.materialize_uv_editable_ref_into(
         source_consumer_dir=PAYLOAD, dest_consumer_dir=payload,
         canonical_root=ROOT, dest_root=tmp_path,
     )
     assert not any(line.startswith("SKIP") for line in log), log
-    assert subject.producer_problems(manifest, payload) == []
-    source = payload / "src/agent_mcp/__init__.py"
-    source.write_text(source.read_text(encoding="utf-8") + "\nnew_producer = True\n", encoding="utf-8")
-    assert subject.producer_problems(manifest, payload) == [
-        "src: producer changed without refreshing its source digest",
-    ]
+    promoted = subject.load_manifest(payload / "scripts/uninstall-profile.json", "agent-mcp")
+    assert promoted.producers == manifest.producers
+    assert all((payload / scope).is_dir() for scope in promoted.producers)
 
 
 def test_existing_install_contract_includes_footprint_guard() -> None:
@@ -765,9 +744,32 @@ def test_source_guard_checks_native_manifest_read_budget(tmp_path: Path) -> None
     ]
 
 
+def test_producer_edits_need_no_declaration_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    payload = tmp_path / "plugins/agent-mcp"
+    (payload / "scripts").mkdir(parents=True)
+    shutil.copyfile(PATH, payload / "scripts" / PATH.name)
+    (payload / "src/agent_mcp").mkdir(parents=True)
+    helpers = tmp_path / "libs/installer-engine"
+    helpers.mkdir(parents=True)
+    for name in ("installer_engine_footprint.py", "installer_engine_uninstall.py"):
+        shutil.copyfile(ROOT / "libs/installer-engine" / name, helpers / name)
+    monkeypatch.setattr(guard, "_baseline", lambda *args: PATH.read_text(encoding="utf-8"))
+    declaration = (payload / "scripts" / PATH.name).read_bytes()
+    (payload / "scripts/init.sh").write_text('mkdir -p "$INSTALL_DIR/new-runtime"\n', encoding="utf-8")
+    (payload / "src/agent_mcp/new_producer.py").write_text("new_footprint = True\n", encoding="utf-8")
+    assert guard.check(tmp_path) == []
+    assert (payload / "scripts" / PATH.name).read_bytes() == declaration
+    shutil.rmtree(payload / "src")
+    assert guard.check(tmp_path) == [
+        "agent-mcp: installed footprint invalid (Declared producer scope is missing: src)",
+    ]
+
+
 def test_changed_producer_scope_cannot_hide_new_output(monkeypatch: pytest.MonkeyPatch) -> None:
     record = _record()
-    record["producers"] = {"scripts/init.sh": "0" * 64}
+    record["producers"] = ["scripts/init.sh"]
     original = Path.open
     monkeypatch.setattr(
         Path, "open",

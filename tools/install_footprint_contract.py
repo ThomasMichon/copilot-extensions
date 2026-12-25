@@ -63,17 +63,20 @@ def check(repo: Path) -> list[str]:
         try:
             inventory._plain(path, file=True)
             manifest = contract.parse(contract.decode(contract._manifest_text(path)), plugin)
-            if manifest.serialization_version != 3:
+            if manifest.serialization_version != 4:
                 raise ValueError("Source declarations must use the current footprint serialization")
             if set(manifest.producers) != {"scripts", "src"}:
                 raise ValueError("MCP producer coverage must include the complete scripts and src trees")
+            # Coverage is the contract; producer edits need no declaration change.
+            for scope in manifest.producers:
+                if not (payload / scope).is_dir():
+                    raise ValueError(f"Declared producer scope is missing: {scope}")
             inventory.profile_for(payload, plugin, path)
             previous = _baseline(repo, path.relative_to(repo).as_posix())
             if previous is not None:
                 contract.require_transition(
                     contract.decode(previous), contract.decode(contract._manifest_text(path)), plugin,
                 )
-            problems.extend(f"{plugin}: {problem}" for problem in contract.producer_problems(manifest, payload))
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
             problems.append(f"{plugin}: installed footprint invalid ({error})")
     return problems

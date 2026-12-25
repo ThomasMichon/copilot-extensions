@@ -10,8 +10,8 @@ name = "agent-dispatch-service"
 version = "0.1.0-dev1"
 description = "Standalone, Copilot-independent distribution of the agent-dispatch coordinator daemon."
 readme = "README.md"
-license = "MIT"
-requires-python = ">=3.10"
+license = {file = "LICENSE"}
+requires-python = ">=3.11"
 authors = [{ name = "Thomas Michon" }]
 # The coordinator lifecycle (CLI, `serve` command, installer) already lives
 # entirely in the `agent-dispatch` package itself; this standalone
@@ -38,6 +38,9 @@ dependencies = [
 
 [project.scripts]
 agent-dispatch-service = "agent_dispatch_service.__main__:main"
+
+[tool.copilot-extensions.application-sources]
+agent-dispatch = "agent-dispatch"
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]

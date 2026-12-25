@@ -8,14 +8,14 @@ import sys
 from pathlib import Path
 
 from . import peer_launch
-from .install_paths import install_dir, uses_legacy_install_dir
+from .install_paths import install_dir, native_sibling_install_dir, uses_application_install_dir
 from .procutil import no_window_kwargs, resolve_runtime_python
 
 
 def _legacy_owner(own_root: Path) -> Path:
-    if not uses_legacy_install_dir(own_root):
+    root = native_sibling_install_dir("agent-bridge", own_root)
+    if root is None:
         raise ValueError("non-legacy Dispatch requires an installation context")
-    root = Path.home() / ".agent-bridge"  # marketplace-isolation: allow legacy-compatibility
     tombstone = root / ".installation-ownership.json"
     if tombstone.exists() or tombstone.is_symlink():
         raise ValueError("legacy Bridge owner has installation-cell ownership")
@@ -55,12 +55,16 @@ def main() -> int:
             raise ValueError("expected owner root, retained interpreter and original build identity")
         if os.environ.get(peer_launch.CONTEXT_ENV, ""):
             raise ValueError("legacy Bridge launch cannot adopt an installation context")
-        root = _legacy_owner(Path(arguments[0]))
+        own_root = Path(arguments[0])
+        root = _legacy_owner(own_root)
         prefix = peer_launch.retained_runtime_prefix(
             root, Path(arguments[2]), "agent_bridge", runtime_identity=arguments[4],
         )
         command = [*prefix, *arguments[5:]]
         environment = peer_launch.legacy_peer_environment(dict(os.environ))
+        if uses_application_install_dir(own_root):
+            environment["AGENT_BRIDGE_INSTALL_DIR"] = str(root)
+            environment["AGENT_BRIDGE_CONFIG_DIR"] = str(root)
         if os.name != "nt":
             os.execve(command[0], command, environment)
         return subprocess.call(

@@ -12,26 +12,27 @@ enabling the plugin does not entangle one module's guidance with another's —
 but they share one README, one version, one install line, and one place to
 look for "is there ambient guidance for X."
 
-Periodic maintenance retains full offline fallbacks outside automatic instruction
-discovery, with thin recovery selectors rather than duplicate policy bodies.
-The [delivery pattern](../../docs/patterns/worktree-scoped-dynamic-guidance.md)
-owns publication, recovery and provider upgrade/rollback mechanics.
+Each module's standing policy ships as an always-applied plugin rule under
+`rules/`, which the host loads whenever this plugin is enabled. No module copies
+guidance into consuming repositories.
 
 ## Modules
 
-| Module | Instruction projection | Skill | What it covers |
+| Module | Plugin rule | Skill | What it covers |
 |--------|------------------------|-------|-----------------|
-| Useful autonomy and standing authority | [`useful-autonomy`](instructions/useful-autonomy.instructions.md) | [`using-standing-authority`](skills/using-standing-authority/SKILL.md) | Ordinary charter-bounded work without repeated permission questions; explicit effect-scope pre-clearance with original evidence, blast radius, limits and non-widening continuity |
-| Operator question framing | [`question-framing`](instructions/question-framing.instructions.md) | [`using-standing-authority`](skills/using-standing-authority/SKILL.md) | How-to-proceed questions framed at the real decision or operation class: broadest default within the requested authority including routine follow-through, a standing option for recurring questions, no self-invented narrowing qualifiers, and operator-chosen narrowing still binding |
-| Per-machine maintenance standby | [`maintenance-standby`](instructions/maintenance-standby.instructions.md) | Projection only | Read an owner-attributed local maintenance notice and wait using native Copilot 30-minute scheduled prompts when supporting agent tools are intentionally unavailable |
-| Consented Windows elevation | [`elevation-fallback`](instructions/elevation-fallback.instructions.md) | [`requesting-windows-elevation`](skills/requesting-windows-elevation/SKILL.md) | One reviewed administrator operation through a temporary limited interactive task, genuine RunAs consent, specified private output log, matching terminal marker and scoped task cleanup; no persistent elevation grant |
-| Multi-agent rules of engagement | [`multi-agent-rules-of-engagement`](instructions/multi-agent-rules-of-engagement.instructions.md) | [`using-multi-agent-rules-of-engagement`](skills/using-multi-agent-rules-of-engagement/SKILL.md) | In-scope same-operator peer authority without redundant approval, scope attenuation, real custody and gates, collective decisions/handoff, authoritative countermand, external ingress and minimal provenance |
-| Process-spawn hygiene | [`process-hygiene-fallback`](instructions/process-hygiene-fallback.instructions.md) | [`spawning-headless-processes`](skills/spawning-headless-processes/SKILL.md) | Spawn every ad hoc CMD/PowerShell/Python/Node/etc. child process headlessly — especially on Windows, where a naive spawn allocates a visible, focus-stealing console window per invocation |
-| Scratch-space hygiene | [`scratch-space-fallback`](instructions/scratch-space-fallback.instructions.md) | [`using-scratch-space`](skills/using-scratch-space/SKILL.md) | Resolve a portable scratch root and a dated, worktree-stamped task folder with an ownership breadcrumb; keep ad hoc outputs attributable without treating names, age or receipts as deletion permission |
-| Secret-pattern masking avoidance | [`secret-masking-fallback`](instructions/secret-masking-fallback.instructions.md) | [`avoiding-secret-pattern-masking`](skills/avoiding-secret-pattern-masking/SKILL.md) | Never construct an auth header as one scheme-plus-secret literal or f-string (e.g. a bearer-scheme word concatenated or interpolated directly with a token variable) -- Copilot's own content pipeline can silently rewrite that shape into a masked placeholder, with no error and no diff marker; split the scheme word across its own concatenation instead, and verify with a non-rendering byte/boolean check, never a plain read-back |
+| Assigned charter boundaries | [`charter-boundary`](rules/charter-boundary.mdc) | Rule only | Normal tests, rebases and required PR delivery stay autonomous; supporting dependency source stays frozen during another product's task; repair, reporting and source publication remain separate authorities |
+| Useful autonomy and standing authority | [`useful-autonomy`](rules/useful-autonomy.mdc) | [`using-standing-authority`](skills/using-standing-authority/SKILL.md) | Ordinary charter-bounded work without repeated permission questions; explicit effect-scope pre-clearance with original evidence, blast radius, limits and non-widening continuity |
+| Operator question framing | [`question-framing`](rules/question-framing.mdc) | [`using-standing-authority`](skills/using-standing-authority/SKILL.md) | How-to-proceed questions framed at the real decision or operation class: broadest default within the requested authority including routine follow-through, a standing option for recurring questions, no self-invented narrowing qualifiers, and operator-chosen narrowing still binding |
+| Per-machine maintenance standby | [`maintenance-standby`](rules/maintenance-standby.mdc) | Rule only | Read an owner-attributed local maintenance notice and wait using native Copilot 30-minute scheduled prompts when supporting agent tools are intentionally unavailable |
+| Consented Windows elevation | [`elevation-fallback`](rules/elevation-fallback.mdc) | [`requesting-windows-elevation`](skills/requesting-windows-elevation/SKILL.md) | One reviewed administrator operation through a temporary limited interactive task, genuine RunAs consent, specified private output log, matching terminal marker and scoped task cleanup; no persistent elevation grant |
+| Multi-agent rules of engagement | [`multi-agent-rules-of-engagement`](rules/multi-agent-rules-of-engagement.mdc) | [`using-multi-agent-rules-of-engagement`](skills/using-multi-agent-rules-of-engagement/SKILL.md) | In-scope same-operator peer authority without redundant approval, scope attenuation, real custody and gates, collective decisions/handoff, authoritative countermand, external ingress and minimal provenance |
+| Process-spawn hygiene | [`process-hygiene-fallback`](rules/process-hygiene-fallback.mdc) | [`spawning-headless-processes`](skills/spawning-headless-processes/SKILL.md) | Spawn every ad hoc CMD/PowerShell/Python/Node/etc. child process headlessly — especially on Windows, where a naive spawn allocates a visible, focus-stealing console window per invocation |
+| Scratch-space hygiene | [`scratch-space-fallback`](rules/scratch-space-fallback.mdc) | [`using-scratch-space`](skills/using-scratch-space/SKILL.md) | Prohibit disorganized ad hoc `notes/` in git or knowledge worktrees; route durable notes to timestamped or structured effort folders (committed/PR'd via repo flow) and transient notes/briefs to native session state or a dated, worktree-stamped scratch folder with an ownership breadcrumb without treating names, age or receipts as deletion permission |
+| Secret-pattern masking avoidance | [`secret-masking-fallback`](rules/secret-masking-fallback.mdc) | [`avoiding-secret-pattern-masking`](skills/avoiding-secret-pattern-masking/SKILL.md) | Never construct an auth header as one scheme-plus-secret literal or f-string (e.g. a bearer-scheme word concatenated or interpolated directly with a token variable) -- Copilot's own content pipeline can silently rewrite that shape into a masked placeholder, with no error and no diff marker; split the scheme word across its own concatenation instead, and verify with a non-rendering byte/boolean check, never a plain read-back |
+| Skeptical blocker review | [`blocker-review-fallback`](rules/blocker-review-fallback.mdc) | [`reviewing-blockers-skeptically`](skills/reviewing-blockers-skeptically/SKILL.md) | A failed preferred route is not a blocker: before declaring work blocked, parking it, escalating a prerequisite, or asking a human/owner about a failure, state the blocker precisely, enumerate the alternate tools, routes, already-authorized credentials, and narrower changes actually available, and test each cheaply -- while explicit safety, policy, content-exclusion, and access denials still stop immediately with no bypass attempt; report the surviving human-only action with evidence |
 
-New modules declare their instruction projection in
-[`instruction-projections.json`](instruction-projections.json), adding a paired
+New modules ship their ambient guidance as an always-applied plugin rule under
+[`rules/`](rules/), loaded with the plugin, adding a paired
 skill only for a separate task-time procedure. Document both surfaces in the
 table above and in **What's in this plugin** below.
 
@@ -58,12 +59,13 @@ patches or weakened update gates.
 |-------------|-----------------|--------------|
 | [`using-standing-authority`](skills/using-standing-authority/SKILL.md) skill | Pre-clearing scope, receiving upfront/one-time approval, or recovering it through continuity | Captures original evidence, qualifies current effects and reuses only the approved scope; no automatic tool approval or default deployment/data grant |
 | [`requesting-windows-elevation`](skills/requesting-windows-elevation/SKILL.md) skill | Windows UAC, run as administrator, or an approved headless operation that cannot reach the user's consent desktop | Uses Windows and PowerShell 7.2+ only; stages a limited interactive task, requests RunAs, streams both outputs, waits for the actual result and removes the confirmed owned task |
-| startup-generated instruction copies | Every prepared adopting repository | Loads each module's complete owner-marked reminder; an unavailable current copy uses its separately maintained offline fallback |
+| `rules/*.mdc` plugin rules | Every session with this plugin enabled | Loads each module's complete owner-marked reminder with the plugin |
 | [`using-multi-agent-rules-of-engagement`](skills/using-multi-agent-rules-of-engagement/SKILL.md) skill | peer work directives, repeated-approval questions, conflicting directives, leadership handoff or external-domain instructions | Resolves the existing domain/scope/custody evidence and applies bounded authority rules without adding an authorization service |
 | [`spawning-headless-processes`](skills/spawning-headless-processes/SKILL.md) skill | "run this in the background", authoring a script/service that shells out, "why does a window keep flashing", any CMD/PowerShell/Python/Node child-process spawn | Selects the correct windowless/headless mechanism for the target language and OS before the spawn happens |
 | [`delegating-work`](skills/delegating-work/SKILL.md) skill | "prepare a delegate assignment", "write a bounded sub-agent prompt" | Authors an explicitly requested assignment prompt/contract; ordinary delegation or task execution does not select it |
 | [`using-scratch-space`](skills/using-scratch-space/SKILL.md) skill | writing a draft PR/issue body, a captured log, a one-off JSON dump, or any other ad hoc file outside a repository checkout | Resolves a portable scratch root, owner-stamped dated task folders, ownership breadcrumbs and scoped temporary-output placement |
 | [`avoiding-secret-pattern-masking`](skills/avoiding-secret-pattern-masking/SKILL.md) skill | writing or reviewing an `Authorization` header, or any auth-scheme-plus-secret string construction; an auth header that still fails despite a reviewed, seemingly-correct diff | Confirms whether a credential-shaped string got silently masked, and applies the split-literal construction that avoids the rewrite |
+| [`reviewing-blockers-skeptically`](skills/reviewing-blockers-skeptically/SKILL.md) skill | about to report "blocked" / "cannot proceed" / "waiting on", park or defer work, escalate a prerequisite, or ask a human or owner to explain or fix a failure | Separates hard stops from assumed ones, tests the available alternatives cheaply, challenges the conclusion, and -- only if a blocker survives -- produces an evidence-backed blocked report with one concrete human-only ask |
 
 Enable it in Copilot settings:
 
@@ -115,7 +117,18 @@ The agent should bind the scheme word to its own variable, split across its
 own concatenation, and combine it with the token in a separate statement --
 never a single scheme-plus-secret literal or f-string -- then verify the
 real header value landed with a non-rendering byte/boolean check rather
-than a plain read-back, per the secret-masking skill.
+than a plain read-back, per the secret-masking skill. Or:
+
+> The integration test fails with a 401 and the CLI I'd normally use isn't on
+> PATH -- I think we're blocked until someone fixes access.
+
+Before reporting it blocked, the agent should classify the 401 (expired
+credential, wrong token scope, explicit entitlement denial, or transient),
+locate the CLI through its supported install route or an equivalent tool,
+compare with peer cases on the same dependency, and only then -- if an
+explicit denial or a genuinely human-only action remains -- report the
+operation, evidence, alternatives tried, and the single concrete ask, per the
+blocker-review skill.
 
 ## Useful autonomy and durable pre-clearance
 
@@ -177,11 +190,11 @@ presence is not consent; explicit all-work/privacy/resource holds still govern.
 
 ## Per-machine maintenance notice
 
-The [standby instruction](instructions/maintenance-standby.instructions.md) is
-static and normally projected into adopting sessions; it needs no live plugin,
-Bridge, MCP, Vault or runtime helper to interpret a notice. Its normal projection
-must be delivered before maintenance; adding this source file does not hot-load
-it into an existing session or prove native scheduled-prompt availability.
+The [standby instruction](rules/maintenance-standby.mdc) is
+a static plugin rule loaded with the plugin; it needs no Bridge, MCP, Vault or
+runtime helper to interpret a notice. The rule must be loaded before
+maintenance; changing this source file does not hot-load it into an existing
+session or prove native scheduled-prompt availability.
 
 An operator or already-authorized maintenance session can leave the inert
 [`examples/maintenance.json`](examples/maintenance.json) format at
@@ -206,8 +219,8 @@ standby instruction. It is not an authorization grant, lock, election or repair
 API. An owner change or another start time describes a different window.
 
 This plugin does not create notices, schedule prompts, activate a hold, uninstall
-anything or add a scheduler/daemon. The projection tests certify declarative
-delivery and retained offline bytes, not model compliance, live polling or
+anything or add a scheduler/daemon. The rule tests certify declarative
+delivery, not model compliance, live polling or
 Mux/Copilot survival during teardown.
 
 ## Consented Windows elevation
@@ -223,51 +236,14 @@ only a separately approved RunAs invocation can qualify administrator execution.
 Cancellation, missing completion and nonzero command results remain failures,
 not successful setup. See the skill for bounded waiting, resumption and cleanup.
 
-## Optional model-routing configuration
+## Retired model routing
 
-The complete [configuration reference](docs/configuration.md) links every
-field to its schema and documents trusted knowledge grafting, operator and
-repository+machine precedence without weakening demonstrated-model eligibility.
-
-The inert model resolver is an optional mechanical API, not a delegation
-strategy or an ambient prerequisite. It ships no real preferred models.
-A trusted repository may provide
-`.github/copilot/model-routing.json`; the operator may provide
-`~/.copilot/model-routing.json`. The operator layer overrides the same
-purpose/model entry.
-
-Use the bundled stdlib-only resolver when Python is available:
-
-```text
-python <plugin-root>/scripts/resolve-model-routing.py --repo <repository-root>
-```
-
-The resolver validates both layers as inert JSON, ignores malformed or
-unsupported layers with bounded diagnostics, and emits one deterministic merged
-registry. Repository configuration is ignored unless that exact repository is
-listed in Copilot's `trustedFolders`. If an operator config exists but is
-invalid, lower-precedence repository choices are suppressed so an intended
-operator hold cannot disappear because of a typo.
-
-Pass `--purpose`, `--surface`, repeated `--available-model` values, and optional
-context/reasoning/constraint facts to receive a deterministic `decision`. An
-ordinary selection can return only a demonstrated eligible model. Selecting a
-candidate requires both its exact `--trial-model` and a non-empty `--trial-id`.
-An explicit `--operator-model` selects that exact demonstrated eligible model
-instead of the lowest-cost default. It does not qualify a held, failed,
-unavailable, expired, or candidate entry; candidate admission still requires the
-separate trial pair. The operator and trial flags are mutually exclusive.
-
-Start from [`examples/model-routing.json`](examples/model-routing.json) and
-validate against
-[`schemas/model-routing.schema.json`](schemas/model-routing.schema.json). The
-example model IDs are intentionally synthetic.
-
-Budget composition is retired: `--budget-posture`, `--budget-at`, and
-`decision.budgetAdvice` are no longer supported. The resolver rejects retired
-flags rather than silently ignoring them. Use budget-guidance's independent
-usage/quota status and optional monthly economy information instead; no budget
-lookup or model resolver invocation is required to honor a request.
+The optional model-routing resolver, schema and example are retired. Static
+model preferences became stale quickly, and the host selects models. The
+plugin no longer reads `.github/copilot/model-routing.json` or
+`~/.copilot/model-routing.json`. An existing file is ignored and causes no
+error; you can delete it. The [configuration reference](docs/configuration.md)
+lists the remaining payload configuration and operational state.
 
 ## What this plugin provides - and what it doesn't
 
@@ -285,16 +261,28 @@ lookup or model resolver invocation is required to honor a request.
   process at all, and a verification checklist (real parent shape, multiple
   cycles, forced timeout);
 - explicitly requested bounded assignment prompt/contract authoring, non-recursion,
-  edit ownership, integration and result verification; an optional inert
-  purpose-to-model configuration API with deterministic ordinary, fallback,
-  explicit-trial and no-route decisions;
-- (scratch-space module) a portable scratch-root resolution order (explicit
-  override, operator-configured default, falling back to the operating
-  system's own preferred temporary-folder system), owner-stamped dated task
-  folders and discovery-only ownership breadcrumbs, a boundary against using session-managed
-  state folders as a checkout/build/sensitive-data scratch root, and
+  edit ownership, integration and result verification;
+- (scratch-space module) an explicit prohibition against disorganized ad hoc
+  `notes/` directories or loose untracked working files inside git or knowledge
+  worktrees (routing durable notes to timestamped or structured effort
+  `docs/`/`journal/` folders via normal repo flow, and transient notes, prompt
+  copies, and briefs to native session state or task scratch), plus a portable
+  scratch-root resolution order (explicit override, operator-configured
+  default, falling back to the operating system's own preferred
+  temporary-folder system), owner-stamped dated task folders and discovery-only
+  ownership breadcrumbs, a boundary against using session-managed state folders
+  as a checkout/build/sensitive-data scratch root, and
   reuse/cleanup/durable-filing guidance — with no hardcoded path for any
-  operator or machine.
+  operator or machine;
+- (blocker-review module) a hard-stop versus assumed-stop split that keeps
+  explicit safety/policy/content-exclusion/access denials as immediate stops,
+  a precise blocker statement (operation, scope, condition, dated evidence,
+  origin), an enumerate-and-cheaply-test pass over the alternatives actually
+  available, a table of common assumed stops with their discriminating
+  checks, an optional independent challenge with upheld/overturned/
+  narrowed/unresolved verdicts, and an evidence-backed blocked-report shape —
+  stateless, with any verdict record left to the operator's own task or
+  knowledge store.
 
 **Does NOT provide**
 
@@ -312,10 +300,10 @@ lookup or model resolver invocation is required to honor a request.
   already in scope; this plugin's skill explicitly defers to them;
 - process supervision, restart policy, or orphaned-tree reaping;
 - a sub-agent runtime, task queue, cross-machine transport, or MCP server;
-- named domain agents, real preferred models, or environment-specific
-  defaults; a general direct-versus-delegated work policy, model/delegate
-  hierarchy or automatic delegation enforcement; custom-agent authoring or
-  validation guidance.
+- named domain agents, model selection or preferred models, or
+  environment-specific defaults; a general direct-versus-delegated work policy,
+  model/delegate hierarchy or automatic delegation enforcement; custom-agent
+  authoring or validation guidance.
 
 **Assumes**
 
@@ -335,8 +323,6 @@ lookup or model resolver invocation is required to honor a request.
 ## Dependencies & assumptions
 
 The plugin has no runtime, service, network, or authentication dependency.
-Model-routing configuration is optional; the stdlib-only resolver uses Python
-when invoked, while the checked-in projections remain independent of it.
 The optional Windows elevation helper requires PowerShell 7.2+, Task Scheduler,
 an active same-user desktop and genuine operator UAC approval. It does not
 provision these prerequisites or override policy when consent is unavailable.
@@ -348,34 +334,32 @@ agent, MCP, bridge, or dispatch plugins separately when a task needs them.
 
 | Path | Purpose |
 |------|---------|
-| [`instructions/useful-autonomy.instructions.md`](instructions/useful-autonomy.instructions.md) | Concise charter-bounded continuation and explicit effect-authority policy |
-| [`instructions/question-framing.instructions.md`](instructions/question-framing.instructions.md) | Decision-scoped operator question framing without self-invented narrowing qualifiers |
+| [`rules/useful-autonomy.mdc`](rules/useful-autonomy.mdc) | Concise charter-bounded continuation and explicit effect-authority policy |
+| [`rules/question-framing.mdc`](rules/question-framing.mdc) | Decision-scoped operator question framing without self-invented narrowing qualifiers |
 | [`skills/using-standing-authority/SKILL.md`](skills/using-standing-authority/SKILL.md) | Capture, qualify, reuse and recover original scoped operator approvals |
 | [`skills/using-standing-authority/references/approval-evidence.md`](skills/using-standing-authority/references/approval-evidence.md) | Procedural record fields, synthetic pre-clearance and decision cases; not a grant API |
-| [`instructions/maintenance-standby.instructions.md`](instructions/maintenance-standby.instructions.md) | Static per-machine missing-tool standby policy, independent of removed payload helpers |
+| [`rules/maintenance-standby.mdc`](rules/maintenance-standby.mdc) | Static per-machine missing-tool standby policy, independent of removed payload helpers |
 | [`examples/maintenance.json`](examples/maintenance.json) | Inert owner-attributed local maintenance-notice example; never automatically activated |
 | [`skills/using-multi-agent-rules-of-engagement/SKILL.md`](skills/using-multi-agent-rules-of-engagement/SKILL.md) | Bounded peer-authority, conflict, handoff and external-ingress procedure with policy decision examples |
-| [`instructions/multi-agent-rules-of-engagement.instructions.md`](instructions/multi-agent-rules-of-engagement.instructions.md) | Static ambient authority/custody boundaries between task-time skill invocations |
+| [`rules/multi-agent-rules-of-engagement.mdc`](rules/multi-agent-rules-of-engagement.mdc) | Static ambient authority/custody boundaries between task-time skill invocations |
 | [`skills/spawning-headless-processes/SKILL.md`](skills/spawning-headless-processes/SKILL.md) | Per-language/per-OS headless-spawn route table and verification checklist (process-hygiene module) |
 | [`skills/delegating-work/SKILL.md`](skills/delegating-work/SKILL.md) | Explicit assignment prompt/contract authoring, not ordinary delegation execution |
 | [`skills/using-scratch-space/SKILL.md`](skills/using-scratch-space/SKILL.md) | Scratch-root resolution, owner-stamped dated task folders, discovery breadcrumbs and cleanup boundaries (scratch-space module) |
-| [`instruction-projections.json`](instruction-projections.json) | Declares every module's checked-in ambient fallback |
-| [`instructions/process-hygiene-fallback.instructions.md`](instructions/process-hygiene-fallback.instructions.md) | The projected fallback content for the process-hygiene module |
-| [`instructions/scratch-space-fallback.instructions.md`](instructions/scratch-space-fallback.instructions.md) | The projected fallback content for the scratch-space module |
-| [`scripts/resolve-model-routing.py`](scripts/resolve-model-routing.py) | Optional strict inert repository/operator registry resolver |
-| [`schemas/model-routing.schema.json`](schemas/model-routing.schema.json) | Versioned purpose-to-model configuration contract |
-| [`examples/model-routing.json`](examples/model-routing.json) | Synthetic configuration example |
-| [`tests/`](tests/) | Scoped policy, projection/discovery and optional model API contracts; these do not certify model behavior or runtime authorization |
+| [`skills/reviewing-blockers-skeptically/SKILL.md`](skills/reviewing-blockers-skeptically/SKILL.md) | Hard-stop split, alternatives-testing pass, challenge verdicts, and blocked-report shape (blocker-review module) |
+| [`rules/process-hygiene-fallback.mdc`](rules/process-hygiene-fallback.mdc) | The always-applied rule for the process-hygiene module |
+| [`rules/scratch-space-fallback.mdc`](rules/scratch-space-fallback.mdc) | The always-applied rule for the scratch-space module |
+| [`rules/blocker-review-fallback.mdc`](rules/blocker-review-fallback.mdc) | The always-applied rule for the blocker-review module |
+| [`docs/configuration.md`](docs/configuration.md) | Payload configuration, operational state and the retired model-routing note |
+| [`tests/`](tests/) | Scoped policy and rule/discovery contracts; these do not certify model behavior or runtime authorization |
 
 For modules with a paired skill, that skill owns the detailed task-time
-procedure. Projection-only modules retain their complete bounded policy in the
-canonical template, current startup copy and non-discovered offline fallback,
-not in the checked-in selector.
+procedure. Rule-only modules retain their complete bounded policy in the
+always-applied plugin rule.
 
 ## Troubleshooting, contributing & issues
 
-- **No ambient guidance:** confirm the plugin is enabled and that its declared
-  instruction projections have synchronized into the adopting repository.
+- **No ambient guidance:** confirm the plugin is enabled and that its
+  rules (from `rules/`) are listed in `/instructions`.
 - **A window still flashes after following the process-hygiene skill's
   route:** confirm the actual parent process shape (windowless script vs.
   interactive terminal) — a launch that looks fixed from an interactive
@@ -388,9 +372,8 @@ not in the checked-in selector.
   already-adopted one.
 - **A requested sub-agent is unavailable:** report that boundary; the plugin
   does not install agent types or authorize an alternate execution surface.
-- **Repository routing config is ignored:** confirm the exact repository root
-  is listed in Copilot `trustedFolders` and the config matches the bundled
-  schema.
+- **A `model-routing.json` file has no effect:** this is expected. Model
+  routing is retired and the plugin no longer reads the file. Delete it.
 
 Contributions follow the repository's PR-required workflow in
 [`CONTRIBUTING.md`](../../CONTRIBUTING.md). File issues in the

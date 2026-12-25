@@ -7,15 +7,15 @@ import json
 from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass, field
 from functools import wraps
-from typing import TYPE_CHECKING, Any, Literal, ParamSpec, TypeVar
+from typing import TYPE_CHECKING, Any, Literal, ParamSpec, TypeVar, cast
 
 from pydantic import TypeAdapter
 from zdd.private_protocol import MAX_FRAME_BYTES, Deadline, PrivateIPCError, Refusal
 
 from .resolver_runtime import _encode
-from .session_host.acp_boundary import AcpWireBoundary, AcpWireStamp
+from agent_remote_driver.session_host.acp_boundary import AcpWireBoundary, AcpWireStamp
 from .session_host.private_receipt import HostReceipt, VerifiedHostReceipt, decode_host_receipt
-from .session_host.protocol import MAX_MESSAGE_BYTES
+from agent_remote_driver.session_host.protocol import MAX_MESSAGE_BYTES
 
 if TYPE_CHECKING:
     from .acp_client import AcpClient
@@ -29,7 +29,7 @@ def idle_operation(method: Callable[_P, Awaitable[_T]]) -> Callable[_P, Awaitabl
     """Fence outer client operations, including their post-RPC reducer work."""
     @wraps(method)
     async def run(*args: _P.args, **kwargs: _P.kwargs) -> _T:
-        owner = args[0]
+        owner = cast(Any, args[0])
         owner._idle_operations += 1
         try:
             return await method(*args, **kwargs)
@@ -96,7 +96,7 @@ class IdleAcpTransport:
         self.boundary.observe(raw, to_child=False)
         if self.boundary._fault:
             raise ValueError("Unsupported private idle ACP wire data")
-        return json.loads(raw)
+        return cast("dict[str, Any] | None", json.loads(raw))
 
     async def close(self) -> None:
         self.closed = True
@@ -106,7 +106,7 @@ class IdleAcpTransport:
         if (
             asyncio.get_running_loop() is not self.loop or self.closed or self.sending
             or self.reader.at_eof() or self.writer.is_closing()
-            or self.reader._buffer or self.writer.transport.get_write_buffer_size()
+            or getattr(self.reader, "_buffer", None) or self.writer.transport.get_write_buffer_size()
         ):
             raise PrivateIPCError(Refusal.AUTHORITY)
         self.boundary.require_unchanged(stamp, stamp.cursor, stamp.cursor)
@@ -161,13 +161,13 @@ class IdleContinuation:
     next_event_id: int
 
 
-_ADAPTER = TypeAdapter(IdleContinuation)
+_ADAPTER: TypeAdapter[IdleContinuation] = TypeAdapter(IdleContinuation)
 
 
 def decode_idle_continuation(payload: object) -> IdleContinuation:
     """Strict bounded private data; event cursor is not independent DB proof."""
     from .acp_preferences import AcpPreferencesMixin
-    from .session_preferences import SOURCES
+    from agent_remote_driver.session_preferences import SOURCES
 
     try:
         wire = _encode(payload)
@@ -253,6 +253,7 @@ def capture_idle_continuation(
         or client._selected_preferences(client._verified_options) != client.confirmed_preferences
         or client._idle_operations or client._prompt_in_flight or client._prompt_lock.locked()
         or client._loading_session or client._out_of_turn_open
+        or client._subagent_attr.native_turn_active
         or client._out_of_turn_settle_handle is not None
         or client._pending_permission_future is not None or client._pending_permission_id is not None
         or client._pending_permission_options or client._pending_elicitations
@@ -261,6 +262,8 @@ def capture_idle_continuation(
         or event_log._session_id != host.session_id
         or event_log._telemetry._identity.get("acp_session_id") != client._acp_session_id
         or event_log.merged_into is not None or host.acp_wire is None
+        or client._connection is None
+        or client._idle_transport is None
         or client._connection._conn._next_request_id != host.acp_wire.next_client_request_id
     ):
         raise PrivateIPCError(Refusal.AUTHORITY)
@@ -282,7 +285,7 @@ def _client_snapshot(client: AcpClient, host: HostReceipt, cursor: int) -> dict[
             for option in options
         ]
     state = IdleContinuation(
-        1, "idle-sdk-reducer-event-observation-v1", client._acp_session_id, host,
+        1, "idle-sdk-reducer-event-observation-v1", client._acp_session_id or "", host,
         IdlePreferences(
             client.preference_source, client.model_override, client.effort_override,
             client.context_override, client.target_preferences, client.launch_preferences,
@@ -300,7 +303,7 @@ def _client_snapshot(client: AcpClient, host: HostReceipt, cursor: int) -> dict[
         cursor,
     )
     try:
-        payload = json.loads(_encode(asdict(state)))
+        payload = cast("dict[str, object]", json.loads(_encode(asdict(state))))
     except (TypeError, ValueError, AttributeError, RecursionError):
         raise PrivateIPCError(Refusal.AUTHORITY) from None
     return payload
@@ -322,13 +325,15 @@ def require_prepared_continuation(
         client._idle_event_log is not log
         or client.is_running or not client._host_mode or client._host_child_exit_code is not None
         or client._host_child_pid != state.host.child_pid or not client._preferences_ready
-        or not client._idle_transport.inert or client._idle_operations
+        or client._idle_transport is None or not client._idle_transport.inert or client._idle_operations
         or client._prompt_in_flight or client._prompt_lock.locked()
         or client._loading_session or client._out_of_turn_open
+        or client._subagent_attr.native_turn_active
         or client._out_of_turn_settle_handle is not None
         or client._pending_permission_future is not None or client._pending_permission_id is not None
         or client._pending_permission_options or client._pending_elicitations
         or client._pending_ask_user_meta or client._stderr_task is not None
+        or client._connection is None or state.host.acp_wire is None
         or client._connection._conn._next_request_id != state.host.acp_wire.next_client_request_id
         or _encode(_client_snapshot(client, state.host, cursor)) != _encode(payload)
     ):
@@ -348,7 +353,8 @@ def prepare_idle_continuation(
     persistence. Until that owner exists this client cannot report itself alive.
     """
     from acp.client.connection import ClientSideConnection
-    from .acp_client import AcpClient, ToolCallRecord, _BridgeClientImpl
+    from .acp_callbacks import _BridgeClientImpl
+    from .acp_client import AcpClient, ToolCallRecord
     from .events import EventLog
 
     state = decode_idle_continuation(payload)
@@ -364,7 +370,7 @@ def prepare_idle_continuation(
         or event_log.merged_into is not None or cursor != state.next_event_id
         or not isinstance(reader, asyncio.StreamReader)
         or not isinstance(writer, asyncio.StreamWriter)
-        or reader._buffer or reader.at_eof() or writer.is_closing()
+        or getattr(reader, "_buffer", None) or reader.at_eof() or writer.is_closing()
         or writer.transport.get_write_buffer_size()
     ):
         raise PrivateIPCError(Refusal.AUTHORITY)

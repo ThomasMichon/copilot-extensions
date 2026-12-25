@@ -9,13 +9,18 @@ from pathlib import Path
 import sys
 import tempfile
 import time
+from typing import Any
 import uuid
+
+from agent_procutil._daemon_instance_owner import mkdtemp_private
 
 _PENDING_DIRECTORY = ".worktree-manager-publication-pending"
 _PENDING_CONTENT = b"worktree-manager.directory-publication.v1\n"
 
 
-def _windows_move(source, destination, *, replace: bool) -> None:
+def _windows_move(source: str | os.PathLike[str], destination: str | os.PathLike[str], *, replace: bool) -> None:
+    if sys.platform != "win32":
+        raise NotImplementedError("Windows directory move requires Windows")
     import ctypes
     from ctypes import wintypes
 
@@ -28,6 +33,8 @@ def _windows_move(source, destination, *, replace: bool) -> None:
 
 
 def _windows_flush_directory(path: Path) -> None:
+    if sys.platform != "win32":
+        raise NotImplementedError("Windows directory flush requires Windows")
     import ctypes
     from ctypes import wintypes
 
@@ -54,10 +61,14 @@ def _windows_flush_directory(path: Path) -> None:
 
 
 def _posix_move_directory(source: Path, destination: Path) -> None:
+    if sys.platform == "win32":
+        raise OSError(errno.ENOTSUP, "Exclusive directory publication is unavailable", str(destination))
     import ctypes
 
     library = ctypes.CDLL(None, use_errno=True)
     paths = (os.fsencode(source), os.fsencode(destination))
+    move: Any
+    arguments: tuple[Any, ...]
     try:
         if sys.platform == "darwin":
             move = library.renamex_np
@@ -94,7 +105,7 @@ def _ensure_directory(path: Path) -> None:
     if path.parent == path:
         raise FileNotFoundError(errno.ENOENT, "Draft directory root is unavailable", str(path))
     _ensure_directory(path.parent)
-    temporary = Path(tempfile.mkdtemp(dir=path.parent))
+    temporary = mkdtemp_private(path.parent)
     pending = temporary / _PENDING_DIRECTORY
     try:
         # Persist uncertainty before the rename: a failed publication barrier
@@ -133,7 +144,9 @@ def _sync_directory(path: Path) -> None:
         os.close(descriptor)
 
 
-def write_draft(base: Path, binding, task_id, values, *, pending: bool) -> Path:
+def write_draft(
+    base: Path, binding: Any, task_id: Any, values: Any, *, pending: bool,
+) -> Path:
     path = base if binding is None else base.with_stem(f"{base.stem}-{uuid.uuid4().hex}")
     write_record(path, {
         "task_id": task_id, "binding": binding, "values": values,
@@ -142,7 +155,7 @@ def write_draft(base: Path, binding, task_id, values, *, pending: bool) -> Path:
     return path
 
 
-def write_record(path: Path, record: dict) -> None:
+def write_record(path: Path, record: dict[str, Any]) -> None:
     path = path.absolute()
     temporary = None
     try:
@@ -165,7 +178,7 @@ def write_record(path: Path, record: dict) -> None:
                 pass
 
 
-def read_drafts(base: Path, binding) -> list[tuple[Path, dict]]:
+def read_drafts(base: Path, binding: Any) -> list[tuple[Path, dict[str, Any]]]:
     records = []
     paths = [base] if binding is None else base.parent.glob(f"{base.stem}-*.json")
     for path in paths:

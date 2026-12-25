@@ -8,6 +8,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -21,7 +22,7 @@ SERVICE_UTILS = PLUGIN / "scripts" / "service-utils.ps1"
 pytestmark = pytest.mark.guard
 
 
-def _run_signed_base_python_fixture(tmp_path: Path, body: str, **environment: str):
+def _run_signed_base_python_fixture(tmp_path: Path, body: str, **environment: str) -> Any:
     powershell = shutil.which("powershell.exe") if os.name == "nt" else None
     if not powershell:
         pytest.skip("Windows PowerShell 5.1 is unavailable")
@@ -80,13 +81,13 @@ $script:signatureCalls = 0
 @pytest.mark.portfolio_tier("T3")
 @pytest.mark.effect("process")
 @pytest.mark.effect("filesystem")
-def test_signed_base_python_actual_ps51_probe_and_native_signature(tmp_path: Path):
+def test_signed_base_python_actual_ps51_probe_and_native_signature(tmp_path: Path) -> None:
     python_home = tmp_path / "Python with spaces"
     executable = python_home / "Scripts" / "python.exe"
     executable.parent.mkdir(parents=True)
     shutil.copy2(sys.executable, executable)
     (python_home / "pyvenv.cfg").write_text(
-        f"home = {Path(sys._base_executable).parent}\n"
+        f"home = {Path(getattr(sys, '_base_executable', sys.executable)).parent}\n"
         "include-system-site-packages = false\n",
         encoding="utf-8",
     )
@@ -138,7 +139,7 @@ $nativeSelected = Get-SignedBasePython
 def test_signed_base_python_selection_preserves_version_and_signature_gates(
     tmp_path: Path, version: str, exit_code: int, signature: str,
     accepted: bool, signature_calls: int,
-):
+) -> None:
     result = _run_signed_base_python_fixture(
         tmp_path,
         r"""
@@ -167,7 +168,7 @@ $selected = Get-SignedBasePython
     assert result["signatureCalls"] == signature_calls
 
 
-def test_context_stage_captures_both_streams_before_wait_and_retains_unsettled_stage():
+def test_context_stage_captures_both_streams_before_wait_and_retains_unsettled_stage() -> None:
     installer = INSTALLER.read_text(encoding="utf-8")
     stage = installer.split("$contextStart = ", 1)[1].split(
         "# === install-contract:v4 self-stage", 1,
@@ -192,7 +193,7 @@ def test_context_stage_captures_both_streams_before_wait_and_retains_unsettled_s
     )
 
 
-def test_windows_provision_bootstraps_uv_before_runtime_build():
+def test_windows_provision_bootstraps_uv_before_runtime_build() -> None:
     installer = INSTALLER.read_text(encoding="utf-8")
     provision = installer.split("'provision' {", 1)[1].split("'install' {", 1)[0]
     runtime = installer.split("function Deploy-PythonRuntime {", 1)[1].split("\nfunction ", 1)[0]
@@ -216,7 +217,7 @@ def test_windows_provision_bootstraps_uv_before_runtime_build():
     assert "$urlTemplate.Replace('{asset}', $asset)" in installer
 
 
-def test_uv_index_bridge_preserves_file_configured_index(tmp_path: Path):
+def test_uv_index_bridge_preserves_file_configured_index(tmp_path: Path) -> None:
     installer = INSTALLER.read_text(encoding="utf-8")
     configured = installer.split("function Test-UvConfiguredIndex", 1)[1].split(
         "function Ensure-UvIndex", 1
@@ -268,7 +269,7 @@ function Test-UvConfiguredIndex {{
     assert proc.stdout == "True"
 
 
-def test_posix_uv_index_bridge_preserves_file_configured_index(tmp_path: Path):
+def test_posix_uv_index_bridge_preserves_file_configured_index(tmp_path: Path) -> None:
     installer = (PLUGIN / "scripts" / "install.sh").read_text(encoding="utf-8")
     bridge = installer.split("_ensure_uv_index() {", 1)[1].split(
         "# Deploy ONLY", 1
@@ -309,7 +310,7 @@ _ensure_uv_index
     assert proc.returncode == 0, proc.stderr
 
 
-def test_uv_bootstrap_python_survives_windows_powershell_argument_passing():
+def test_uv_bootstrap_python_survives_windows_powershell_argument_passing() -> None:
     installer = INSTALLER.read_text(encoding="utf-8")
     bootstrap = installer.split("$bootstrap = @'", 1)[1].split("'@", 1)[0]
 
@@ -318,7 +319,7 @@ def test_uv_bootstrap_python_survives_windows_powershell_argument_passing():
     assert "$ErrorActionPreference = 'Continue'" in installer
 
 
-def test_application_path_selects_one_usable_match(tmp_path: Path):
+def test_application_path_selects_one_usable_match(tmp_path: Path) -> None:
     pwsh = (
         (shutil.which("powershell.exe") if os.name == "nt" else None)
         or shutil.which("pwsh")
@@ -381,7 +382,7 @@ Get-ApplicationPath -Name @('python')
 @pytest.mark.skipif(os.name != "nt", reason="WinGet paths are Windows-only")
 def test_application_path_resolves_winget_link_to_package_binary(
     tmp_path: Path,
-):
+) -> None:
     pwsh = shutil.which("powershell.exe") or shutil.which("pwsh")
     if not pwsh:
         pytest.skip("PowerShell is unavailable")
@@ -448,7 +449,7 @@ Get-ApplicationPath -Name @('uv')
 
 
 @pytest.mark.skipif(os.name != "nt", reason="WinGet paths are Windows-only")
-def test_application_path_preserves_ambiguous_winget_link(tmp_path: Path):
+def test_application_path_preserves_ambiguous_winget_link(tmp_path: Path) -> None:
     pwsh = shutil.which("powershell.exe") or shutil.which("pwsh")
     if not pwsh:
         pytest.skip("PowerShell is unavailable")
@@ -513,7 +514,7 @@ Get-ApplicationPath -Name @('tool')
     assert proc.stdout.strip() == str(link)
 
 
-def test_venv_install_invokes_resolved_uv_path():
+def test_venv_install_invokes_resolved_uv_path() -> None:
     installer = INSTALLER.read_text(encoding="utf-8")
     body = installer.split("function Invoke-VenvPackageInstall", 1)[1].split(
         "function Deploy-Venv", 1
@@ -522,7 +523,7 @@ def test_venv_install_invokes_resolved_uv_path():
     assert "$uvPath = Get-ApplicationPath -Name @('uv')" in body
     assert "& $VenvPython -I (Join-Path $PSScriptRoot 'installer_dependency_policy.py')" in body
     assert "--uv $uvPath -- --python $VenvPython" in body
-    assert "--reinstall-package $PkgName" in body
+    assert "--reinstall-package" not in body
     assert "& $uvPath pip install" not in body
     assert "& uv pip install" not in body
 
@@ -537,7 +538,7 @@ def test_venv_install_invokes_resolved_uv_path():
 def test_python_runtime_resolves_one_uv_application(
     tmp_path: Path, host: str | None, complete: bool, exit_code: int, contextual: bool,
     targeted: bool,
-):
+) -> None:
     if os.name != "nt" or host is None:
         pytest.skip("native Windows PowerShell application discovery")
     for name in ("first", "second"):
@@ -644,7 +645,7 @@ if (@((Get-Command uv -CommandType Application).Source).Count -ne $before.Count)
     assert not list((tmp_path / "root" / ".installer-inputs").glob("result-*.json"))
 
 
-def test_slot_clean_reports_failure_instead_of_silently_downgrading_signed_venv():
+def test_slot_clean_reports_failure_instead_of_silently_downgrading_signed_venv() -> None:
     """#5416 regression guard: a stale/still-in-use runtime slot means
     another process may genuinely own (or still be building into) $VenvDir
     right now, so `Deploy-Venv` must refuse to build ANYTHING into it --
@@ -686,7 +687,7 @@ def test_slot_clean_reports_failure_instead_of_silently_downgrading_signed_venv(
     assert "return $false" in slot_dirty_branch
 
 
-def test_slot_clean_uses_an_interpreter_outside_the_target_slot():
+def test_slot_clean_uses_an_interpreter_outside_the_target_slot() -> None:
     """`Invoke-VersionedSlotClean` inspects whether a live process is
     running FROM the target slot -- using that slot's OWN interpreter to
     run the census would make the helper process itself show up as such a
@@ -724,7 +725,7 @@ def test_slot_clean_uses_an_interpreter_outside_the_target_slot():
 @pytest.mark.parametrize("exclusion", ["ExcludeVenvDir", "ExcludeRuntimeRoot"])
 def test_get_bootstrap_python_excludes_the_target_slot_even_when_link_dir_equals_venv_dir(
     tmp_path: Path, exclusion: str,
-):
+) -> None:
     """Reproduces the exact production invariant a purely textual check
     can't: $LinkDir can equal $VenvDir (the current versioned-runtime
     wiring always sets them equal), so `Get-BootstrapPython -ExcludeVenvDir`
@@ -794,7 +795,7 @@ Get-BootstrapPython @options
 @pytest.mark.parametrize("exclusion", ["ExcludeVenvDir", "ExcludeRuntimeRoot"])
 def test_get_bootstrap_python_excludes_a_path_fallback_resolving_into_venv_dir(
     tmp_path: Path, exclusion: str,
-):
+) -> None:
     """The `py -3` launcher and `Get-ApplicationPath` PATH-search fallbacks
     must be excluded too, not just the initial $dirs candidates: if an
     activated target venv has put its own `Scripts` directory on PATH,
@@ -867,7 +868,7 @@ Get-BootstrapPython @options
     )
 
 
-def test_deploy_venv_acquires_exclusive_build_lease_before_slot_clean():
+def test_deploy_venv_acquires_exclusive_build_lease_before_slot_clean() -> None:
     """A slot-clean liveness check alone is check-then-act -- two concurrent
     installer invocations could both observe a clean slot (neither has
     started its external build yet) and then both build into it (#5439).
@@ -910,7 +911,7 @@ def test_deploy_venv_acquires_exclusive_build_lease_before_slot_clean():
     assert "Exit-VersionedSlotLease" in activate_wrapper
 
 
-def test_versioned_slot_lease_distinguishes_contention_from_a_persistent_failure():
+def test_versioned_slot_lease_distinguishes_contention_from_a_persistent_failure() -> None:
     """Catching bare `[System.IO.IOException]` and always reporting
     "another process is building this slot" would misattribute EVERY
     lease-file failure (permission denied, path too long, disk full, ...)
@@ -951,7 +952,7 @@ def test_versioned_slot_lease_distinguishes_contention_from_a_persistent_failure
     assert "AGENT_WORKTREES_SLOT_LEASE_WAIT_SEC" in deploy_fn
 
 
-def test_versioned_slot_lease_handle_initialized_before_use_under_strict_mode():
+def test_versioned_slot_lease_handle_initialized_before_use_under_strict_mode() -> None:
     """This installer runs under `Set-StrictMode -Version Latest` (asserted
     below): reading a script-scoped variable that was never assigned throws
     `VariableIsUndefined` rather than treating it as falsy/null. The first
@@ -1008,7 +1009,7 @@ function Exit-VersionedSlotLease {{
 """
 
 
-def test_versioned_slot_lease_classifies_only_platform_contention_codes(tmp_path: Path):
+def test_versioned_slot_lease_classifies_only_platform_contention_codes(tmp_path: Path) -> None:
     pwsh = shutil.which("pwsh") or shutil.which("powershell.exe") or shutil.which("powershell")
     if not pwsh:
         pytest.skip("PowerShell is unavailable")
@@ -1050,7 +1051,7 @@ function Test-FixtureOSPlatform {
     result = subprocess.run(
         [pwsh, "-NoProfile", "-File", str(script)],
         capture_output=True, text=True, timeout=15,
-        **({"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}),
+        creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0) if os.name == "nt" else 0,
     )
     assert result.returncode == 0, result.stderr
     results = json.loads(result.stdout)
@@ -1061,7 +1062,7 @@ function Test-FixtureOSPlatform {
     ]
 
 
-def test_versioned_slot_lease_enforces_real_cross_process_exclusion(tmp_path: Path):
+def test_versioned_slot_lease_enforces_real_cross_process_exclusion(tmp_path: Path) -> None:
     """Behavioral (not just textual) regression guard: under
     `Set-StrictMode -Version Latest`, a process acquiring the lease must not
     crash, acquiring it twice in the SAME process must be idempotent, and a
@@ -1163,7 +1164,7 @@ Exit-VersionedSlotLease
 )
 def test_wrapped_slot_lease_io_errors_keep_platform_specific_reasons(
     tmp_path: Path, native_code: int, platform: str, contention: bool,
-):
+) -> None:
     powershell = shutil.which("pwsh") or shutil.which("powershell.exe") or shutil.which("powershell")
     if not powershell:
         pytest.skip("PowerShell is unavailable")
@@ -1206,7 +1207,7 @@ if (-not $isContention -and $script:VersionedSlotLeaseFailureReason -notlike '*f
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-def test_wait_for_versioned_slot_lease_reuses_winner_within_bounded_budget(tmp_path: Path):
+def test_wait_for_versioned_slot_lease_reuses_winner_within_bounded_budget(tmp_path: Path) -> None:
     """Bounded-join regression (phase-3-runtime-admission, #5472/#5788):
     a contender calling Wait-ForVersionedSlotLease while another process
     holds the lease must NOT give up on first contention. It must poll,
@@ -1281,7 +1282,7 @@ Exit-VersionedSlotLease
     assert holder.returncode == 0, holder.stderr.read() if holder.stderr else ""
 
 
-def test_wait_for_versioned_slot_lease_times_out_when_never_released(tmp_path: Path):
+def test_wait_for_versioned_slot_lease_times_out_when_never_released(tmp_path: Path) -> None:
     """The bounded wait must actually be bounded: if the holder never
     releases, a contender configured with a short budget must return
     $false at (approximately) that budget, not hang indefinitely."""
@@ -1354,7 +1355,7 @@ Exit-VersionedSlotLease
         except subprocess.TimeoutExpired:
             holder.kill()
     assert holder.returncode == 0, holder.stderr.read() if holder.stderr else ""
-def test_deploy_venv_calls_uv_retry_helper():
+def test_deploy_venv_calls_uv_retry_helper() -> None:
     """Deploy-Venv's uv fallback must go through the shared retry helper
     (behavior is covered standalone by the Invoke-UvVenvWithRetry tests
     below) rather than re-inlining its own ad hoc retry loop."""
@@ -1366,7 +1367,7 @@ def test_deploy_venv_calls_uv_retry_helper():
     assert "$uvResult = Invoke-UvVenvWithRetry -VenvDir $VenvDir" in deploy_fn
 
 
-def test_early_installer_utilities_are_powershell_51_safe_ascii():
+def test_early_installer_utilities_are_powershell_51_safe_ascii() -> None:
     utilities = SERVICE_UTILS.read_text(encoding="utf-8")
 
     assert "#Requires -Version 7.0" not in utilities
@@ -1377,7 +1378,7 @@ def test_early_installer_utilities_are_powershell_51_safe_ascii():
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows PowerShell compatibility")
 @pytest.mark.parametrize("host", ["powershell.exe", "pwsh"])
-def test_native_stamp_directory_copy_preserves_complete_tree(tmp_path: Path, host):
+def test_native_stamp_directory_copy_preserves_complete_tree(tmp_path: Path, host: str) -> None:
     powershell = shutil.which(host)
     if not powershell:
         pytest.skip("PowerShell is unavailable")
@@ -1402,7 +1403,7 @@ def test_native_stamp_directory_copy_preserves_complete_tree(tmp_path: Path, hos
     result = subprocess.run(
         [powershell, "-NoProfile", "-File", str(script), str(source), str(destination)],
         capture_output=True, text=True, timeout=15,
-        **({"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}),
+        creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0) if os.name == "nt" else 0,
     )
     assert result.returncode == 0, result.stderr
     payload = [
@@ -1418,7 +1419,7 @@ def test_native_stamp_directory_copy_preserves_complete_tree(tmp_path: Path, hos
 
 
 @pytest.mark.parametrize("paused", [False, True])
-def test_powershell_hook_bootstrap_never_enters_installation_lifecycle(tmp_path: Path, paused):
+def test_powershell_hook_bootstrap_never_enters_installation_lifecycle(tmp_path: Path, paused: bool) -> None:
     powershell = shutil.which("powershell.exe")
     if not powershell:
         pytest.skip("Windows PowerShell 5.1 is unavailable")
@@ -1438,7 +1439,7 @@ def test_powershell_hook_bootstrap_never_enters_installation_lifecycle(tmp_path:
         [powershell, "-NoProfile", "-File", str(PLUGIN / "scripts" / "bootstrap-check.ps1"),
          "-BootstrapPython", sys.executable],
         capture_output=True, text=True, env=env, timeout=25,
-        creationflags=subprocess.CREATE_NO_WINDOW,
+        creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
     )
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout) == {}
@@ -1448,7 +1449,7 @@ def test_powershell_hook_bootstrap_never_enters_installation_lifecycle(tmp_path:
     assert not result.stderr
 
 
-def test_powershell_51_stamp_succeeds(tmp_path: Path):
+def test_powershell_51_stamp_succeeds(tmp_path: Path) -> None:
     powershell = shutil.which("powershell.exe")
     if not powershell:
         pytest.skip("Windows PowerShell 5.1 is unavailable")

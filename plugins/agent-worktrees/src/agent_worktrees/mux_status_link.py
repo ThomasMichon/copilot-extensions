@@ -11,16 +11,26 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 import subprocess
 import sys
 import threading
 import time
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import TYPE_CHECKING, Any, Protocol
 
 from agent_procutil import no_window_kwargs, owned_process, spawn_sync_in_kill_on_close_job
 from work_coalescing_singleton import client as wcs_client
 from zdd import routing
+
+from . import control_plane_providers
+
+if TYPE_CHECKING:
+    from .mux_link import ManagedMuxCache
 
 KIND = "mux-status-v1"
 REQUEST_DEADLINE_S = 5.0
@@ -29,35 +39,114 @@ _TOKEN_FILENAME = "mux-daemon.token"
 _startup_after: dict[tuple[tuple[str, ...], str], float] = {}
 _startup_lock = threading.Lock()
 _now = time.monotonic
+_ManagerSelection = tuple[Path, control_plane_providers._ControlPlaneProviderManifest | None, str]
+_scan_selection: ContextVar[list[_ManagerSelection] | None] = ContextVar("mux_manager_scan_selection", default=None)
+_serving_selection: tuple[float, tuple[object, ...], _ManagerSelection] | None = None
+_SERVING_SELECTION_TTL = 15.0
 
 
-def _selected_manager():
-    from . import control_plane_providers, manager_launch_cli
+class _WorktreeIdResolver(Protocol):
+    def __call__(self, path: str, /, *, project: str) -> str | None: ...
+
+
+def _absolute_install_root(root: Path) -> bool:
+    return root.is_absolute() and root != Path(root.anchor)
+
+
+def _selected_manager(
+    root: Path,
+) -> tuple[control_plane_providers._ControlPlaneProviderManifest | None, str]:
+    from . import manager_launch_cli
 
     manifest, diagnostic = manager_launch_cli._control_plane_provider_selection(
         directory=control_plane_providers._machine_control_plane_providers_dir(),
+        allow_unavailable_application=True,
     )
-    if manifest is not None:
-        if manifest.provider != "worktree-manager":
-            return None, "selected-provider-does-not-own-manager-mux"
-        root = Path(manifest.provider_root)
-        if (
-            not root.is_absolute() or root == Path(root.anchor)
-            or not Path(manifest.command[0]).is_absolute()
-        ):
+    if (
+        manifest is None and diagnostic == "Selected control-plane provider 'worktree-manager' is not registered."
+        and not control_plane_providers._application_layout_selected() and _manager_endpoint(root) is not None
+    ):
+        return None, ""
+    if manifest is not None and manifest.provider != "worktree-manager":
+        return None, "selected-provider-does-not-own-manager-mux"
+    if not diagnostic and (
+        not _absolute_install_root(root)
+        or manifest is not None and not manifest.binding_unavailable and not Path(manifest.command[0]).is_absolute()
+    ):
+        return None, "selected-manager-identity-unavailable"
+    if manifest is not None and not manifest.layout_bound:
+        registered = Path(manifest.provider_root)
+        if not _absolute_install_root(registered):
+            return None, "selected-manager-identity-unavailable"
+        try:
+            if registered.resolve() != root.resolve():
+                return None, "selected-manager-root-conflict"
+        except (OSError, RuntimeError, ValueError):
             return None, "selected-manager-identity-unavailable"
     return manifest, diagnostic
 
 
 def _default_root() -> Path:
-    override = os.environ.get("WORKTREE_MANAGER_ROOT")
-    if override:
-        return Path(override)
-    manifest, _ = _selected_manager()
-    if manifest is not None:
-        return Path(manifest.provider_root)
-    home = Path(os.environ.get("USERPROFILE") or os.path.expanduser("~"))
-    return home / ".worktree-manager"
+    return control_plane_providers._registered_manager_root()
+
+
+@contextmanager
+def manager_mux_scan() -> Iterator[None]:
+    token = _scan_selection.set([])
+    try:
+        yield
+    finally:
+        _scan_selection.reset(token)
+
+
+def _selection_stamp(root: Path) -> tuple[object, ...] | None:
+    directory = control_plane_providers._machine_control_plane_providers_dir()
+    layout = control_plane_providers._manager_layout_root()
+    launcher = control_plane_providers._application_binstub_path()
+    entries: list[object] = [
+        root, layout, directory, os.environ.get("AGENT_WORKTREES_CONTROL_PLANE_PROVIDER"),
+    ]
+    try:
+        for path in (directory, root / "current-version", layout / "current-version", launcher,
+                     *sorted(directory.glob("*.json"))):
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                entries.append((path, None))
+                continue
+            if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+                return None
+            entries.append((path, info.st_dev, info.st_ino, info.st_mode, info.st_size,
+                            info.st_mtime_ns, info.st_ctime_ns))
+    except OSError:
+        return None
+    return tuple(entries)
+
+
+def _mux_selection() -> _ManagerSelection:
+    global _serving_selection
+    cached = _scan_selection.get()
+    if cached:
+        return cached[0]
+    root = _default_root()
+    stamp = (_selection_stamp(root)
+             if cached is not None and control_plane_providers._application_layout_selected() else None)
+    recent = _serving_selection
+    now = _now()
+    if stamp is not None and recent is not None and now < recent[0] and stamp == recent[1]:
+        result = recent[2]
+    else:
+        manifest, diagnostic = _selected_manager(root)
+        result = (root, manifest, diagnostic)
+        if stamp is not None:
+            _serving_selection = (
+                (now + _SERVING_SELECTION_TTL, stamp, result)
+                if manifest is not None and manifest.layout_bound and not manifest.binding_unavailable and not diagnostic
+                else None
+            )
+    if cached is not None:
+        cached.append(result)
+    return result
 
 
 def lock_path(root: Path | None = None) -> Path:
@@ -83,7 +172,7 @@ def load_control_token(root: Path | None = None) -> str | None:
     return None
 
 
-def read_lock_data(path: Path | None = None) -> dict | None:
+def read_lock_data(path: Path | None = None) -> dict[str, Any] | None:
     target = path if path is not None else lock_path()
     try:
         text = target.read_text(encoding="utf-8")
@@ -96,7 +185,7 @@ def read_lock_data(path: Path | None = None) -> dict | None:
     return data if isinstance(data, dict) else None
 
 
-def endpoint_from_rendezvous(data: dict | None) -> tuple[str, int, str] | None:
+def endpoint_from_rendezvous(data: dict[str, Any] | None) -> tuple[str, int, str] | None:
     if not isinstance(data, dict):
         return None
     endpoint = data.get("manager_mux_endpoint")
@@ -115,7 +204,7 @@ def endpoint_from_rendezvous(data: dict | None) -> tuple[str, int, str] | None:
     return host, port, token
 
 
-def status_push_key(payload: dict) -> str:
+def status_push_key(payload: dict[str, Any]) -> str:
     project = payload.get("project")
     worktree_id = payload.get("worktree_id")
     rendered_at = payload.get("rendered_at")
@@ -142,32 +231,39 @@ def status_push_key(payload: dict) -> str:
 
 
 def push_status_via_daemon(
-    payload: dict,
+    payload: dict[str, Any],
     *,
-    lock_data: dict | None = None,
+    lock_data: dict[str, Any] | None = None,
     request_deadline_s: float = REQUEST_DEADLINE_S,
-) -> dict:
+) -> dict[str, Any]:
+    root, _, diagnostic = _mux_selection()
+    if diagnostic:
+        return {"applied": False, "reason": diagnostic}
     return _push_via_daemon(
         KIND, status_push_key(payload), payload,
-        lock_data=lock_data, request_deadline_s=request_deadline_s,
+        root=root, lock_data=lock_data, request_deadline_s=request_deadline_s,
     )
 
 
-def push_discovery_via_daemon(payload: dict) -> dict | None:
+def push_discovery_via_daemon(payload: dict[str, Any]) -> dict[str, Any] | None:
     """Start only an already-selected Manager, on positive attributable demand."""
-    manifest, diagnostic = _selected_manager()
+    root, manifest, diagnostic = _mux_selection()
     if diagnostic:
         return {"applied": False, "reason": diagnostic}
-    root = Path(manifest.provider_root) if manifest is not None else _default_root()
-    override = os.environ.get("WORKTREE_MANAGER_ROOT")
-    if manifest is not None and override and Path(override).expanduser().resolve() != root.resolve():
-        return {"applied": False, "reason": "selected-manager-root-conflict"}
     if (
         manifest is None and _manager_endpoint(root) is None
         and not lock_path(root).exists() and not control_token_path(root).exists()
     ):
+        try:
+            (root / "current-version").lstat()
+        except FileNotFoundError:
+            pass
+        except OSError:
+            return {"applied": False, "reason": "selected-manager-identity-unavailable"}
+        else:
+            return {"applied": False, "reason": "selected-manager-registration-unavailable"}
         return None
-    if manifest is not None and not _endpoint_available(root):
+    if manifest is not None and not manifest.binding_unavailable and not _endpoint_available(root):
         if not (
             isinstance(payload.get("attached_clients"), int)
             and not isinstance(payload["attached_clients"], bool)
@@ -178,6 +274,9 @@ def push_discovery_via_daemon(payload: dict) -> dict | None:
             and payload["mux_session"] == "wt-" + payload["worktree_id"].replace(".", "_")
         ):
             return {"applied": False, "reason": "no-attributable-connected-demand"}
+        live, diagnostic = _selected_manager(root)
+        if diagnostic or live != manifest or _default_root() != root:
+            return {"applied": False, "reason": diagnostic or "selected-manager-binding-changed"}
         startup = _ensure_selected_manager(manifest, root)
         if not startup["applied"]:
             return startup
@@ -188,7 +287,11 @@ def push_discovery_via_daemon(payload: dict) -> dict | None:
     return result
 
 
-def _manager_endpoint(root: Path, lock_data: dict | None = None):
+def _manager_endpoint(
+    root: Path, lock_data: dict[str, Any] | None = None,
+) -> tuple[str, int, str] | None:
+    if not _absolute_install_root(root):
+        return None
     route = routing.read_active_endpoint(routing_dir(root))
     token = load_control_token(root)
     if route is not None and token is not None:
@@ -213,7 +316,9 @@ def _endpoint_available(root: Path) -> bool:
         wcs_client.release(host, port, token, client_id, timeout=1.0)
 
 
-def _invoke_manager_ensure(manifest, root: Path) -> bool:
+def _invoke_manager_ensure(
+    manifest: control_plane_providers._ControlPlaneProviderManifest, root: Path,
+) -> bool:
     from . import manager_launch_cli
 
     env = manager_launch_cli._launch_probe_env()
@@ -225,11 +330,13 @@ def _invoke_manager_ensure(manifest, root: Path) -> bool:
     if posix:
         owned_process._require_posix_execution_support()
     argv = [*manifest.command, "mux-daemon", "ensure"]
+    spawn_kwargs: dict[str, Any] = {**no_window_kwargs()}
+    if posix:
+        spawn_kwargs["start_new_session"] = True
     proc, job = spawn_sync_in_kill_on_close_job(
         argv, require_job=True,
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        cwd=str(root), env=env, **no_window_kwargs(),
-        **({"start_new_session": True} if posix else {}),
+        cwd=str(root), env=env, **spawn_kwargs,
     )
     try:
         if posix:
@@ -249,7 +356,9 @@ def _invoke_manager_ensure(manifest, root: Path) -> bool:
     return exit_code == 0
 
 
-def _ensure_selected_manager(manifest, root: Path) -> dict:
+def _ensure_selected_manager(
+    manifest: control_plane_providers._ControlPlaneProviderManifest, root: Path,
+) -> dict[str, Any]:
     key = (manifest.command, str(root))
     with _startup_lock:
         if _now() < _startup_after.get(key, 0.0):
@@ -269,12 +378,12 @@ def _ensure_selected_manager(manifest, root: Path) -> dict:
 def _push_via_daemon(
     kind: str,
     key: str,
-    payload: dict,
+    payload: dict[str, Any],
     *,
     root: Path | None = None,
-    lock_data: dict | None = None,
+    lock_data: dict[str, Any] | None = None,
     request_deadline_s: float = REQUEST_DEADLINE_S,
-) -> dict:
+) -> dict[str, Any]:
     endpoint = _manager_endpoint(root if root is not None else _default_root(), lock_data)
     if endpoint is None:
         return {"applied": False, "reason": "daemon-unavailable"}
@@ -299,7 +408,7 @@ def _push_via_daemon(
 
 def publish_managed_session_status(
     *,
-    managed_mux_cache,
+    managed_mux_cache: ManagedMuxCache | None,
     project: str | None,
     path: str,
     session_name: str,
@@ -308,10 +417,10 @@ def publish_managed_session_status(
     published: dict[tuple[str, str], str] | None,
     prefix: str,
     token: str,
-    resolve_worktree_id,
-    before_publish=None,
+    resolve_worktree_id: _WorktreeIdResolver,
+    before_publish: Callable[[], None] | None = None,
     request_deadline_s: float = REQUEST_DEADLINE_S,
-) -> dict | None:
+) -> dict[str, bool] | None:
     if managed_mux_cache is None or not project:
         return None
     resolved_worktree_id = worktree_id

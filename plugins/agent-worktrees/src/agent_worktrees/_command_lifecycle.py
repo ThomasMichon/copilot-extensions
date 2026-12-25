@@ -22,6 +22,24 @@ else:
 
 TICKET_ENV = "COPILOT_EXTENSIONS_COMMAND_LIFECYCLE"
 _CURRENT: contextvars.ContextVar[LifecycleLease | None] = contextvars.ContextVar("command_lifecycle", default=None)
+_PROFILE_AUTHORITIES: contextvars.ContextVar[tuple[Any, ...]] = contextvars.ContextVar(
+    "profile_publication_authorities", default=(),
+)
+
+
+@contextmanager
+def profile_publication_authority(
+    *, runtime_root: Path, plugin_id: str, authorize: Any,
+) -> Iterator[None]:
+    """Retain a profile consumer's live authorizer in this process only."""
+    if not runtime_root.is_absolute() or not plugin_id or not callable(authorize):
+        raise ValueError("Profile publication requires an absolute root, plugin and live authorizer.")
+    authority = (runtime_root.resolve(), plugin_id, authorize)
+    token = _PROFILE_AUTHORITIES.set((*_PROFILE_AUTHORITIES.get(), authority))
+    try:
+        yield
+    finally:
+        _PROFILE_AUTHORITIES.reset(token)
 
 
 class DeploymentPurpose(TypedDict):
@@ -57,7 +75,7 @@ def _publication(
     resolver = getattr(primitive, "resolve_runtime_deployment", None)
     root = Path(arguments["legacy_root"])
     if resolver is None:
-        if not os.path.lexists(root / "runtime-deployment.json"):
+        if not _PROFILE_AUTHORITIES.get() and not os.path.lexists(root / "runtime-deployment.json"):
             return
         raise binding.CommandOwnershipConflict(
             "Runtime deployment policy requires a capable installation helper."
@@ -72,6 +90,22 @@ def _publication(
     actual_root = result["runtimeRoot"] or result["legacy"]["root"]
     if Path(actual_root).resolve() != root.resolve():
         raise binding.CommandOwnershipConflict("Runtime deployment policy names another root.")
+    authorities = _PROFILE_AUTHORITIES.get()
+    if authorities:
+        if (
+            deployment["state"] != "valid" or deployment["managed"] is not False
+            or deployment["reason"] != "runtime-profile-consumer-required"
+            or any(
+                owner_root != root.resolve() or plugin_id != arguments["plugin_id"]
+                for owner_root, plugin_id, _authorize in authorities
+            )
+        ):
+            raise binding.CommandOwnershipConflict(
+                "Profile publication authority does not match this runtime deployment."
+            )
+        for _root, _plugin_id, authorize in authorities:
+            authorize()
+        return
     if deployment["allowPluginPublication"] is True or (
         purpose["origin"] == "management"
         and deployment["state"] == "valid"
@@ -112,6 +146,18 @@ def _owner(
     return {key: value for key, value in receipt.items() if key != "payloadRoot"}
 
 
+def _load_recovery_inventory(binding: Any, payload: Path) -> Any:
+    helper = payload / "scripts" / "installer_engine_uninstall.py"
+    name = "_command_recovery_inventory_" + hashlib.sha256(str(helper).encode("utf-8")).hexdigest()[:16]
+    spec = importlib.util.spec_from_file_location(name, helper)
+    if spec is None or spec.loader is None:
+        raise binding.CommandOwnershipConflict("Command recovery inventory is unavailable.")
+    inventory = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = inventory
+    spec.loader.exec_module(inventory)
+    return inventory
+
+
 def _recovery_commands(binding: Any, primitive: Any, arguments: dict[str, Any]) -> None:
     mode_arguments = arguments.get("mode_arguments") or {}
     _, home = primitive._current_environment(
@@ -121,32 +167,64 @@ def _recovery_commands(binding: Any, primitive: Any, arguments: dict[str, Any]) 
     directory = home / ".local" / "bin"
     if not os.path.lexists(directory):
         return
-    payload = Path(arguments["payload_root"])
-    helper = payload / "scripts" / "installer_engine_uninstall.py"
-    spec = importlib.util.spec_from_file_location("_command_recovery_inventory", helper)
-    if spec is None or spec.loader is None:
-        raise binding.CommandOwnershipConflict("Command recovery inventory is unavailable.")
-    inventory = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = inventory
-    spec.loader.exec_module(inventory)
-    declaration = payload / "scripts" / "uninstall-profile.json"
-    profile = inventory.profile_for(
-        payload, arguments["plugin_id"], declaration if os.path.lexists(declaration) else None,
+    source_payload = Path(arguments["payload_root"])
+    legacy_root = Path(arguments["legacy_root"])
+    plugin_id = arguments["plugin_id"]
+    installer_raw = arguments.get("installer_payload_root")
+    installer_payload = Path(installer_raw) if installer_raw is not None else None
+    primary_payload = (
+        installer_payload
+        if installer_payload is not None and os.path.lexists(installer_payload / "scripts" / "installer_engine_uninstall.py")
+        else source_payload
     )
-    inventory._plain(directory)
+    primary_inventory = _load_recovery_inventory(binding, primary_payload)
+    declaration = primary_payload / "scripts" / "uninstall-profile.json"
+    profile = primary_inventory.profile_for(
+        primary_payload, plugin_id, declaration if os.path.lexists(declaration) else None,
+    )
+    primary_inventory._plain(directory)
     contents = {}
     for name in profile.local_bin_entries:
         path = directory / name
         if os.path.lexists(path):
-            inventory._plain(path, file=True)
+            primary_inventory._plain(path, file=True)
             contents[name] = path.read_text(encoding="utf-8-sig")
     if not contents:
         return
-    _, owned = inventory._local_bindings(
-        payload, Path(arguments["legacy_root"]), profile, home=home,
-        deployment=incumbent_manifest(binding, primitive, arguments),
-    )
-    if set(owned) != contents.keys():
+    deployment = incumbent_manifest(binding, primitive, arguments)
+    owned: set[str] = set()
+    # Check both the incumbent source payload and (for promoted/staged runs) the
+    # executing installer payload so forward binstub template updates stay owned.
+    candidates: list[tuple[Path, dict[str, Any] | None]] = [(source_payload, deployment)]
+    if deployment:
+        candidates.append((source_payload, None))
+    if installer_payload is not None and installer_payload.resolve() != source_payload.resolve():
+        source_deployment = {"service": plugin_id, "source": {"path": str(source_payload)}}
+        candidates.append((installer_payload, source_deployment))
+        if deployment:
+            candidates.append((installer_payload, deployment))
+    for candidate_payload, candidate_deployment in candidates:
+        if owned >= contents.keys():
+            break
+        if not os.path.lexists(candidate_payload / "scripts" / "installer_engine_uninstall.py"):
+            continue
+        try:
+            inv = (
+                primary_inventory
+                if candidate_payload == primary_payload
+                else _load_recovery_inventory(binding, candidate_payload)
+            )
+            decl = candidate_payload / "scripts" / "uninstall-profile.json"
+            prof = inv.profile_for(
+                candidate_payload, plugin_id, decl if os.path.lexists(decl) else None,
+            )
+            _, matched = inv._local_bindings(
+                candidate_payload, legacy_root, prof, home=home, deployment=candidate_deployment,
+            )
+            owned.update(matched)
+        except Exception:
+            continue
+    if not (owned >= contents.keys()):
         raise binding.CommandOwnershipConflict(
             "Unrecognized global commands cannot be replaced without incumbent ownership."
         )
@@ -258,8 +336,12 @@ def borrowed_lease(
         raise ValueError("Runtime lifecycle operation must be publish or teardown.")
     current = _CURRENT.get()
     if current is not None:
-        if Path(arguments["legacy_root"]) != Path(current.arguments["legacy_root"]):
+        if (
+            not Path(arguments["legacy_root"]).is_absolute()
+            or not primitive.paths_equal(arguments["legacy_root"], current.arguments["legacy_root"])
+        ):
             raise binding.CommandOwnershipConflict("Runtime lifecycle root changed.")
+        arguments = {**arguments, "legacy_root": current.arguments["legacy_root"]}
         if _owner(binding, primitive, arguments, operation=operation) != current.owner:
             raise binding.CommandOwnershipConflict("Runtime lifecycle source changed.")
         current.assert_owned()
@@ -269,17 +351,22 @@ def borrowed_lease(
     if raw is None:
         return None
     ticket = json.loads(raw)
-    lock = _lock(primitive, arguments)
     if (
         not isinstance(ticket, dict)
         or set(ticket) != {"token", "pid", "host", "root", "owner"}
-        or ticket["root"] != str(Path(arguments["legacy_root"]))
-        or ticket["host"] != lock.host
+        or not isinstance(ticket["root"], str)
+        or not Path(ticket["root"]).is_absolute()
+        or not Path(arguments["legacy_root"]).is_absolute()
+        or not primitive.paths_equal(ticket["root"], arguments["legacy_root"])
         or type(ticket["pid"]) is not int
         or ticket["pid"] < 1
         or not isinstance(ticket["token"], str)
         or len(ticket["token"]) != 32
     ):
+        raise binding.CommandOwnershipConflict("Invalid runtime lifecycle ticket.")
+    arguments = {**arguments, "legacy_root": Path(ticket["root"])}
+    lock = _lock(primitive, arguments)
+    if ticket["host"] != lock.host:
         raise binding.CommandOwnershipConflict("Invalid runtime lifecycle ticket.")
     owner = _owner(binding, primitive, arguments, operation=operation)
     if ticket["owner"] != owner:
@@ -462,7 +549,8 @@ def run_lifecycle(
         stderr = sys.stderr if output is None else output
         job = None
         if timeout is not None and os.name == "nt":
-            child, job = _procutil(Path(arguments["payload_root"])).spawn_sync_in_kill_on_close_job(
+            proc_payload = Path(arguments.get("installer_payload_root") or arguments["payload_root"])
+            child, job = _procutil(proc_payload).spawn_sync_in_kill_on_close_job(
                 command, require_job=True, allow_breakaway=False,
                 env=environment, stdout=stdout, stderr=stderr, **no_window_kwargs(),
             )

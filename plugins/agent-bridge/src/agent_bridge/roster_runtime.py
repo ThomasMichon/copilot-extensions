@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import time
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Literal, cast
 
 from pydantic import TypeAdapter
 from zdd.private_protocol import PrivateIPCError, Refusal
@@ -30,7 +30,7 @@ class _Roster:
     entries: dict[str, _Entry]
 
 
-_ADAPTER = TypeAdapter(_Roster)
+_ADAPTER: TypeAdapter[_Roster] = TypeAdapter(_Roster)
 
 
 def _decode(payload: object, resolver: AgentResolver) -> _Roster:
@@ -89,7 +89,7 @@ def capture_roster(cache: AgentRosterCache, resolver: AgentResolver) -> dict[str
             "discovery_at": cache._discovery_ok_at, "entries": entries,
         }))
         _decode(payload, resolver)
-        return payload
+        return cast(dict[str, object], payload)
     except PrivateIPCError:
         raise
     except (TypeError, ValueError, AttributeError, RecursionError):
@@ -107,19 +107,29 @@ class FrozenRoster:
 
     resolver: AgentResolver = field(repr=False)
     _wire: bytes = field(repr=False)
+    _provider_refs: dict[str, object] = field(init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "_provider_refs", dict(self.resolver.namespace_resolvers))
 
     def private_payload(self) -> dict[str, object]:
+        providers = self.resolver.namespace_resolvers
+        if any(
+            providers.get(prefix) is not provider
+            for prefix, provider in self._provider_refs.items()
+        ):
+            raise PrivateIPCError(Refusal.AUTHORITY)
         payload = json.loads(self._wire)
         _decode(payload, self.resolver)
-        return payload
+        return cast(dict[str, object], payload)
 
     def ready(self) -> bool:
-        state = _decode(json.loads(self._wire), self.resolver)
+        state = _decode(self.private_payload(), self.resolver)
         return time.monotonic() - state.discovery_at <= state.freshness_seconds
 
     async def get_snapshot(self, *, force_refresh: bool = False) -> AgentRosterSnapshot:
         """Serve only still-fresh rows; a requested rescan stays visibly incomplete."""
-        state = _decode(json.loads(self._wire), self.resolver)
+        state = _decode(self.private_payload(), self.resolver)
         now = time.monotonic()
         rows = self.resolver.list_agents()
         incomplete = []

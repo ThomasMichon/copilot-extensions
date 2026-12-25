@@ -2,6 +2,7 @@
 
 import json
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -9,7 +10,9 @@ from agent_codespaces import bridge_receiving
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows PowerShell argv/stdin boundary")
-def test_selected_powershell_peer_preserves_literal_arguments_and_stdin(tmp_path, monkeypatch):
+def test_selected_powershell_peer_preserves_literal_arguments_and_stdin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     peer = tmp_path / "selected bridge.ps1"
     peer.write_text(
         r"""
@@ -37,8 +40,9 @@ exit 0
         encoding="utf-8",
     )
     monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
-    monkeypatch.setattr(bridge_receiving.worktrees, "validate_context", lambda: None)
-    monkeypatch.setattr(bridge_receiving.shutil, "which", lambda name: str(peer))
+    monkeypatch.setattr("agent_codespaces.bridge_receiving.worktrees.validate_context", lambda: None)
+    monkeypatch.setattr(bridge_receiving, "_powershell_shim", lambda: str(peer))
+    monkeypatch.setattr("agent_codespaces.bridge_receiving.shutil.which", lambda name: str(peer))
     bridge = bridge_receiving.BridgeReceiving()
     request = {"literal": 'spaces "quotes" $(not-a-command); ending\\'}
     command, payload = bridge.launch(request)
@@ -51,3 +55,30 @@ exit 0
     )
     assert result.returncode == 0
     assert json.loads(result.stdout) == {"arguments": ["literal", *arguments], "input": "private stdin"}
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows PATHEXT shim selection")
+def test_unmocked_path_selects_powershell_shim_beside_cmd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for name in ("agent-bridge.cmd", "agent-bridge.ps1"):
+        (tmp_path / name).write_text("", encoding="utf-8")
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setenv("PATHEXT", ".COM;.EXE;.BAT;.CMD")
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    monkeypatch.setattr("agent_codespaces.bridge_receiving.worktrees.validate_context", lambda: None)
+    selected: list[list[str]] = []
+
+    class Stop(Exception):
+        pass
+
+    def stop(
+        self: bridge_receiving.BridgeReceiving, arguments: list[str], payload: object = None,
+    ) -> dict[str, object]:
+        selected.append(self.prefix)
+        raise Stop
+
+    monkeypatch.setattr(bridge_receiving.BridgeReceiving, "request", stop)
+    with pytest.raises(Stop):
+        bridge_receiving.BridgeReceiving()
+    assert selected == [[str(tmp_path / "agent-bridge.ps1")]]

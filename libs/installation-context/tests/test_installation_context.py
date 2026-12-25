@@ -684,6 +684,19 @@ def test_resolves_installed_payload_and_only_computes_target_paths(
 
 
 @pytest.mark.skipif(POWERSHELL is None, reason="PowerShell is not installed")
+def test_powershell_resolves_inherited_isolated_copilot_home(tmp_path: Path) -> None:
+    copilot, payload, durable = _installed_layout(
+        tmp_path, {"source": "github", "repo": "example-org/example-marketplace.git"},
+    )
+    result = _run_ps(
+        "-Action", "resolve", "-PayloadRoot", payload, "-PluginId", "agent-example",
+        "-DurableHome", durable, env={"COPILOT_HOME": str(copilot)},
+    )
+    assert json.loads(result.stdout)["locator"]["copilotHome"] == str(copilot.resolve())
+    assert not durable.exists()
+
+
+@pytest.mark.skipif(POWERSHELL is None, reason="PowerShell is not installed")
 def test_conflicting_same_key_declarations_fail_closed(tmp_path: Path) -> None:
     copilot, payload, durable = _installed_layout(
         tmp_path,
@@ -707,6 +720,69 @@ def test_conflicting_same_key_declarations_fail_closed(tmp_path: Path) -> None:
     assert result.returncode != 0
     assert "Conflicting declarations" in result.stderr
     assert not durable.exists()
+
+
+@pytest.mark.skipif(POWERSHELL is None, reason="PowerShell is not installed")
+def test_verified_promoted_overlay_reconciles_in_powershell(tmp_path: Path) -> None:
+    key = "copilot-extensions"
+    copilot = tmp_path / "copilot"
+    durable = tmp_path / "durable"
+    payload = copilot / "installed-plugins" / key / "agent-worktrees"
+    payload.mkdir(parents=True)
+    authoritative = {"source": "github", "repo": "Example/copilot-extensions"}
+    _settings(copilot / "settings.json", key, authoritative)
+    project = tmp_path / "project"
+    _settings(project / ".github" / "copilot" / "settings.json", key, authoritative)
+    footprint = durable / "local-promoted-footprint"
+    persistent_mp = footprint / "marketplace"
+    persistent_mp.mkdir(parents=True)
+    (persistent_mp / ".github" / "plugin").mkdir(parents=True, exist_ok=True)
+    (persistent_mp / ".github" / "plugin" / "marketplace.json").write_text(
+        json.dumps({
+            "name": key,
+            "plugins": [{"name": "agent-worktrees", "source": "plugins/agent-worktrees"}],
+        }),
+        encoding="utf-8",
+    )
+    (persistent_mp / "plugins" / "agent-worktrees").mkdir(parents=True, exist_ok=True)
+    (persistent_mp / "plugins" / "agent-worktrees" / "plugin.json").write_text(
+        json.dumps({"name": "agent-worktrees"}),
+        encoding="utf-8",
+    )
+    (footprint / "promoted-footprint.json").write_text(
+        json.dumps({
+            "schema": "copilot-extensions.promoted-footprint",
+            "version": 1,
+            "kind": "local-promotion",
+            "source_commit": "a" * 40,
+            "source_tree": "b" * 40,
+            "marketplace_dir": "marketplace",
+            "persistent_marketplace_dir": "marketplace",
+        }),
+        encoding="utf-8",
+    )
+    (durable / "promoted-footprint-override.json").write_text(
+        json.dumps({
+            "schema": "copilot-extensions.promoted-footprint-override",
+            "version": 1,
+            "path": str(footprint),
+        }),
+        encoding="utf-8",
+    )
+    _settings(
+        project / ".github" / "copilot" / "settings.local.json",
+        key,
+        {"source": "directory", "path": persistent_mp.as_posix()},
+    )
+    resolved = json.loads(
+        _resolve(copilot, payload, durable, "-ProjectRoot", project).stdout
+    )
+    assert resolved["source"]["canonical"] == "github:example/copilot-extensions"
+
+    (durable / "promoted-footprint-override.json").unlink()
+    failed = _resolve(copilot, payload, durable, "-ProjectRoot", project, check=False)
+    assert failed.returncode != 0
+    assert "Conflicting declarations" in failed.stderr
 
 
 @pytest.mark.skipif(POWERSHELL is None, reason="PowerShell is not installed")

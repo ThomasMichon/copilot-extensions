@@ -31,6 +31,10 @@ lone dev box or against a designated coordinator host on a shared network:
 - ``AGENT_DISPATCH_PRODUCER_CAPABILITY_COMMAND`` -- preferred on-demand command
   that prints the current producer capability; the raw
   ``AGENT_DISPATCH_PRODUCER_CAPABILITY`` remains a fallback.
+- ``AGENT_DISPATCH_TOKEN_CACHE_TTL`` -- seconds a successful ``*_COMMAND``
+  credential fetch is reused from process memory (default 300; ``0`` re-runs
+  the command on every use). Failures are never cached, and a coordinator
+  ``401``/``403`` evicts the credentials the rejected request carried.
 - ``AGENT_DISPATCH_NO_AUTOSTART`` -- set to any value to disable the CLI's
   lazy on-demand coordinator start (a client command that finds no live local
   coordinator otherwise starts one detached, then proceeds).
@@ -68,8 +72,14 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
+from collections.abc import Callable
 
 from .install_paths import install_dir
+
+if TYPE_CHECKING:
+    from . import rendezvous
+    from .control_authority import ControlAuthority
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 9847
@@ -189,7 +199,9 @@ class Config:
     port: int = DEFAULT_PORT
     db_path: str = ""
     token: str | None = None
-    control_token: str | None = None
+    #: A raw value, or a :class:`~agent_dispatch.control_authority.ControlAuthority`
+    #: that resolves on demand (the serve path never fetches at startup).
+    control_token: str | ControlAuthority | None = None
     sweep_interval: float = DEFAULT_SWEEP_INTERVAL
     orphan_grace: float = DEFAULT_ORPHAN_GRACE
     handoff_fallback_enabled: bool = False
@@ -217,12 +229,12 @@ def resolve_control_token(
     (non-shared) control token, so a deployment can fetch it **on demand**
     from an external store (e.g. a credential/vault CLI) via
     ``<command_var>`` instead of persisting the raw secret in the
-    environment -- fetch, use, let go.
+    environment -- fetch, use, let go (a successful fetch is reused from
+    process memory only, for a bounded TTL; see :func:`run_token_command`).
 
     Deliberately **not** called from :func:`load_config` -- a command fetch
     can shell out (and even prompt interactively), so it must run only where
-    the token is actually needed (:func:`client_control_token`, and the
-    coordinator's own serve startup), never as a side effect of resolving
+    the token is actually needed (:func:`client_control_token`), never as a side effect of resolving
     unrelated config (host/port/db) a caller like ``client_url()`` only
     wants for addressing, which would otherwise run the fetch command
     redundantly on every default-path CLI invocation.
@@ -240,10 +252,10 @@ def load_config() -> Config:
     """Resolve the coordinator config from the environment.
 
     ``control_token`` here is the raw env value only (no command fetch) --
-    see :func:`resolve_control_token`'s docstring for why. Call sites that
-    actually need the token (coordinator serve startup) must resolve it
-    explicitly via :func:`resolve_control_token` rather than reading
-    ``Config.control_token``.
+    see :func:`resolve_control_token`'s docstring for why. The coordinator's
+    serve path wraps it in a
+    :class:`~agent_dispatch.control_authority.ControlAuthority`, which fetches
+    on demand per request and recovers once the fetch starts succeeding.
     """
     return Config(
         host=os.environ.get("AGENT_DISPATCH_HOST", DEFAULT_HOST),
@@ -318,10 +330,10 @@ def _discovered_wsl_port(default_port: int) -> int:
         except ValueError:
             pass
     for d in _windows_run_dirs():
-        ep = rendezvous.read_endpoint(d)
-        if ep is not None and ep.transport == "tcp":
+        found = rendezvous.read_endpoint(d)
+        if found is not None and found.transport == "tcp":
             try:
-                return ep.tcp_host_port[1]
+                return found.tcp_host_port[1]
             except ValueError:
                 continue
     return default_port
@@ -345,7 +357,7 @@ def _routing_url() -> str | None:
     return ep.base_url if ep is not None else None
 
 
-def _discover_local_endpoint():
+def _discover_local_endpoint() -> rendezvous.Endpoint | None:
     """The coordinator endpoint from the local discovery ladder, or ``None``.
 
     ``AGENT_DISPATCH_ENDPOINT`` override -> the local rendezvous file (this host's
@@ -420,7 +432,7 @@ def _health_responsive(base_url: str, *, timeout: float = 3.0, token: str | None
         request.add_header("Authorization", f"Bearer {token}")
     try:
         with urllib.request.urlopen(request, timeout=timeout) as resp:  # noqa: S310 -- fixed loopback host from our own routing table
-            return 200 <= resp.status < 300
+            return bool(200 <= resp.status < 300)
     except urllib.error.HTTPError:
         # Any HTTP status (401/403/...) proves a live process answered --
         # only connection-level failures below mean nothing is there.
@@ -430,7 +442,7 @@ def _health_responsive(base_url: str, *, timeout: float = 3.0, token: str | None
 
 
 def _discovered_endpoint_health_responsive(
-    endpoint, *, timeout: float = 3.0, token: str | None = None,
+    endpoint: rendezvous.Endpoint, *, timeout: float = 3.0, token: str | None = None,
 ) -> bool:
     """True if a discovered ``rendezvous.Endpoint`` answers ``/health``.
 
@@ -463,7 +475,36 @@ def _discovered_endpoint_health_responsive(
     return _health_responsive(f"http://{host}:{port}", token=token)
 
 
-def has_live_local_coordinator(*, token: str | None = None) -> bool:
+class CoordinatorStarting(ConnectionError):
+    """An identified incumbent has not yet begun serving requests."""
+
+
+def primary_responsive(probe: Callable[[], bool]) -> bool:
+    try:
+        return probe()
+    except CoordinatorStarting:
+        return False
+
+
+def _windows_application_discovery() -> bool:
+    from .install_paths import uses_application_install_dir
+
+    return os.name == "nt" and uses_application_install_dir(install_dir().resolve()) and not (
+        os.environ.get(ENDPOINT_ENV) or os.environ.get("AGENT_DISPATCH_PORT")
+    )
+
+
+def reconcile_route_error(
+    root: Path, *, recover_empty: bool = False, source_recovery_table: dict[str, object] | None = None,
+) -> str | None:
+    if not _windows_application_discovery():
+        return None
+    from .windows_application_endpoint import reconcile_route
+
+    return reconcile_route(root, run_dir(), recover_empty, source_recovery_table)
+
+
+def has_live_local_coordinator(*, token: str | None = None, client_observation: bool = True) -> bool:
     """True if a local coordinator is discoverable **and** answering its probe.
 
     Consults the zdd routing table first (authoritative on the host; it self-heals
@@ -496,6 +537,15 @@ def has_live_local_coordinator(*, token: str | None = None) -> bool:
     would 401 and be misclassified as dead (ThomasMichon/copilot-extensions#3066
     follow-up).
     """
+    if _windows_application_discovery():
+        from .windows_application_endpoint import selected_url
+
+        url = selected_url(routing_dir(), run_dir(), client_observation=client_observation, token=token or client_token())
+        if url is None:
+            return False
+        if not _health_responsive(url, token=token):
+            raise CoordinatorStarting(f"{url}: selected coordinator owns the listener but health is unavailable")
+        return True
     routed = _routing_url()
     if routed is not None:
         return _url_listening(routed) and _health_responsive(routed, token=token)
@@ -505,7 +555,7 @@ def has_live_local_coordinator(*, token: str | None = None) -> bool:
     )
 
 
-def client_url(*, local: bool = False) -> str:
+def client_url(*, local: bool = False, token: str | None = None) -> str:
     """The base URL the CLI should talk to.
 
     Resolution order:
@@ -518,14 +568,21 @@ def client_url(*, local: bool = False) -> str:
        default gateway for NAT; cached best-effort), taking the **port from the
        rendezvous file** (the Windows-side ``endpoint.json``) when present, else
        the fixed default.
-    3. Otherwise -- standalone Linux, the Windows host, **or (by default) a WSL
-       guest**, each owning its own per-environment coordinator -- the
-       **discovered** local endpoint (zdd routing table -> ``AGENT_DISPATCH_ENDPOINT``
-       -> rendezvous file), falling back to the fixed ``http://127.0.0.1:9847``.
+    3. A Windows application requires its verified native owner; other local
+       environments retain routing, rendezvous and fixed-port compatibility.
     """
     override = os.environ.get("AGENT_DISPATCH_URL")
     if override and not local:
         return override
+    if _windows_application_discovery():
+        from .windows_application_endpoint import OwnerUnresolved, selected_url
+
+        url = selected_url(routing_dir(), run_dir(), client_observation=True, token=token or client_token())
+        if url is None:
+            raise OwnerUnresolved(
+                "selected application active.json has no live coordinator; verify the Windows startup registration"
+            )
+        return url
     cfg = load_config()
     try:
         from .netinfo import is_wsl, resolve_wsl_client_url
@@ -610,7 +667,9 @@ def shared_token() -> str | None:
     ``AGENT_DISPATCH_SHARED_TOKEN_COMMAND`` is set, by running that command and
     using its stdout. The command indirection lets a deployment fetch the secret
     **on demand** from an external store (e.g. a credential/vault CLI) so it is
-    never persisted in the environment -- fetch, use, let go. Returns ``None``
+    never persisted in the environment -- fetch, use, let go (a successful fetch
+    is reused from process memory only, for at most
+    ``AGENT_DISPATCH_TOKEN_CACHE_TTL`` seconds). Returns ``None``
     when neither is set, or when the command fails or yields nothing.
     """
     direct = os.environ.get("AGENT_DISPATCH_SHARED_TOKEN")
@@ -657,26 +716,68 @@ def run_token_command(command: str) -> str | None:
     command, non-zero exit, timeout, empty output -- degrades to ``None`` so a
     missing/broken fetcher never crashes the CLI; the request then proceeds
     tokenless and fails loudly at the coordinator if a token was required.
+
+    A successful result is reused from process memory for a bounded TTL (see
+    :mod:`agent_dispatch.token_cache`) so a long-lived loop does not re-run
+    the command on every operation; failures are never cached.
+    """
+    from .token_cache import cached_fetch
+
+    return cached_fetch(command, lambda: run_token_command_detailed(command)[0])
+
+
+def run_token_command_detailed(command: str) -> tuple[str | None, str | None]:
+    """Like :func:`run_token_command` (always a fresh, uncached run), plus a
+    secret-free failure reason.
+
+    Returns ``(token, None)`` on success or ``(None, reason)`` where ``reason``
+    names only the failure class (exit code, timeout, empty output) -- never
+    the command's output, which may carry token material.
     """
     import shlex
     import subprocess
+    from agent_procutil import no_window_kwargs
 
     try:
         argv = shlex.split(command)
     except ValueError:
-        return None
+        return None, "unparseable command"
     if not argv:
-        return None
+        return None, "empty command"
     try:
         proc = subprocess.run(  # noqa: S603 -- fixed argv (shlex.split), no shell
-            argv, check=False, capture_output=True, text=True, timeout=30
+            argv,
+            stdin=subprocess.DEVNULL,
+            check=False,
+            capture_output=True,
+            timeout=30,
+            **no_window_kwargs(),
         )
-    except (OSError, subprocess.SubprocessError):
-        return None
+    except subprocess.TimeoutExpired:
+        return None, "timed out"
+    except (OSError, subprocess.SubprocessError) as exc:
+        return None, f"could not run ({type(exc).__name__})"
     if proc.returncode != 0:
-        return None
-    token = (proc.stdout or "").strip()
-    return token or None
+        return None, f"exited {proc.returncode}"
+    raw_stdout: bytes | str | None = proc.stdout
+    if isinstance(raw_stdout, bytes):
+        try:
+            decoded_stdout: str | None = raw_stdout.decode("utf-8")
+        except UnicodeDecodeError:
+            return None, "invalid UTF-8 output"
+    else:
+        decoded_stdout = raw_stdout
+    return token_from_output(proc.returncode, decoded_stdout)
+
+
+def token_from_output(returncode: int | None, stdout: str | None) -> tuple[str | None, str | None]:
+    """Map a finished fetch command to ``(token, None)`` or ``(None, reason)``."""
+    if returncode != 0:
+        return None, f"exited {returncode}"
+    token = (stdout or "").strip()
+    if not token:
+        return None, "produced no output"
+    return token, None
 
 
 # -- federation (relay-rendezvous directory + fenced-epoch lease) -------------

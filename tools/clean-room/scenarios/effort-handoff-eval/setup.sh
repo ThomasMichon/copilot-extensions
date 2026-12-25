@@ -68,21 +68,15 @@ for plugin in agent-worktrees agent-logger context-handoff efforts; do
     fi
 done
 
-guidance_probe="/home/operator/out/eval/guidance-probe.json"
-if COPILOT_PLUGIN_ROOT="$PAYLOAD_ROOT/context-handoff" \
-   bash "$PAYLOAD_ROOT/context-handoff/scripts/emit-guidance.sh" \
-   >"$guidance_probe" 2>"$CR_LOGDIR/context-guidance-probe.log" &&
-   python3 -c '
-import json, sys
-value = json.load(open(sys.argv[1], encoding="utf-8"))
-context = value.get("additionalContext", "")
-raise SystemExit(0 if context.startswith("[owner: context-handoff@") else 1)
-' "$guidance_probe"; then
-    pass "context-handoff guidance producer emitted its owner-marked kernel"
-else
-    jam "plugin-load" "context-handoff guidance producer did not emit its owner-marked kernel" \
-        "inspect context-guidance-probe.log"
-fi
+for rule in awareness handoff-fallback; do
+    path="$PAYLOAD_ROOT/context-handoff/rules/$rule.mdc"
+    if grep -qx 'alwaysApply: true' "$path" && grep -qF '[owner: context-handoff]' "$path"; then
+        pass "context-handoff $rule rule present; the decision probe checks model visibility"
+    else
+        jam "plugin-load" "context-handoff $rule rule missing or inactive" \
+            "inspect the selected plugin payload"
+    fi
+done
 
 phase 2 "seed active effort and compact baton"
 mkdir -p "$DEMO_REPO/.copilot-extensions/efforts"

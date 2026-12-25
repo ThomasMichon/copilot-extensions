@@ -39,6 +39,30 @@ and a string audit reason before any database access; it does not coerce IDs.
 Inspect reservation conclusion progress afterward; the existing supervisor
 claims a tokenized, expiring cleanup lease before executing the retry.
 
+### Read pending conclusions without claiming a retry
+
+`pending_workspace_conclusion(conn, machine=..., worktree=...)` in
+`agent_dispatch.pending_workspace_conclusion` reads the reservation owner’s
+`pending` conclusion markers in the caller's SQLite snapshot. A completed task,
+a settled process slot, a future retry time or a cleanup claim already in flight
+does not discharge that marker. The supervisor may still send a same-owner
+conclusion prompt for the recorded local body.
+
+The read uses a partial workspace index. It compares the reservation's route
+with the session-bound worker and indexed attachments for that task, session,
+and workspace. The creating host is a fallback, not proof against a retained
+worker on another host. Neither a local nor a fleet Bridge handle is a native session ID:
+the reservation's acquisition receipt or recorded agent identity must link
+them. Missing or conflicting links return `UNKNOWN`. Task prompts, results,
+and cards are not read.
+A matching host returns `MATCH`; missing or conflicting host evidence returns
+`UNKNOWN` unless a match is found. If more than 32 pending candidates for that
+tree or 32 matching attachment records per candidate would need examination,
+absence is not established. `CLEAR` is specific
+to pending work on this workspace; it says nothing about native-only work or
+other cleanup and execution gates. The read does not claim, validate, resume,
+or schedule a retry.
+
 ## Fences and retained evidence
 
 Recovery requires an already-recorded `release_requested` obligation, in addition
@@ -53,6 +77,19 @@ Submitted work is not completed work. Newer or ambiguous allocations, active
 exclusive ownership and unexpired cleanup claims reject recovery. Historical
 `exclusive_released: false` on a settled reservation is not an active fence,
 and `conversation_retired` is not evidence of process absence.
+
+For an ordinary local Bridge body, failed-attempt retirement does not retire
+its original conversation. While that conversation remains unretired and its
+task is non-terminal, the queue grants no housekeeping lease for its retained
+handle. The unchanged pending envelope keeps its original counters and history;
+a completed attempt can release allocation capacity after independently proved
+body absence without ending the conversation or deleting its Bridge turn rows.
+Cleanup checkpoint, lease validation and outcome publication recheck this
+custody under the existing queue transaction. Missing task evidence also holds.
+Terminal task or explicit conversation retirement still permits the existing
+host, allocation, wake and cleanup guards to decide; neither bypasses them.
+Other drivers retain their existing admission. This safeguard does not
+reconstruct a previously missing handle, reopen task policy or authorize resume.
 
 Only housekeeping retry eligibility, counters and due times are reset.
 Already-complete housekeeping components remain complete. Task lifecycle,

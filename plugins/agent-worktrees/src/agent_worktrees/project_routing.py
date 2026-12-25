@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 _NO_PROJECT_COMMANDS = {
+    "identity-github",
     "identity-vault",
     "dev-status",
     "dev-release",
+    "terminal",
     "--version",
     "-V",
     "--help",
@@ -24,6 +26,7 @@ _NO_PROJECT_COMMANDS = {
     "resource-relationship",
     "worktree-allocation",
     "reconcile-marketplaces",
+    "refresh-promoted-overlays",
     "prepare-plugin-payloads",
     "trust-repository-configuration",
     "launch-update",
@@ -69,6 +72,12 @@ _NO_PROJECT_COMMANDS = {
     "reconcile-binstubs",
     "register-project-entry",
     "activity-prune-worker",
+    "killswitch",
+    "killswitches",
+    "job",
+    "jobs",
+    "space",
+    "spaces",
 }
 
 
@@ -79,8 +88,13 @@ def _is_no_project_invocation(args_list: list[str]) -> bool:
     command = args_list[0]
     if command in _NO_PROJECT_COMMANDS or command.startswith("-"):
         return True
+    if command == "list" and "--all-projects" in args_list[1:]:
+        return True
     if args_list[:2] == ["worktree-allocation-receive", "capabilities"]:
         return True
+    if command == "deploy-lease":
+        sub = [arg for arg in args_list[1:] if not arg.startswith("-")]
+        return not sub or sub[0] == "status" or any(arg in {"-h", "--help"} for arg in args_list[1:])
     if command == "attribution-prepare" and "--comment-origin" in args_list[1:] and (
         "--capabilities" in args_list[1:] or all(
             any(arg == flag or arg.startswith(flag + "=") for arg in args_list[1:])
@@ -89,7 +103,7 @@ def _is_no_project_invocation(args_list: list[str]) -> bool:
     ):
         return True
     if command == "pr-watch" and len(args_list) > 1 and args_list[1] in (
-        "snapshot", "status", "threads", "diff", "deliver", "inventory", "population",
+        "snapshot", "snapshot-batch", "status", "threads", "diff", "deliver", "inventory", "population",
     ):
         return True
     if args_list[:2] == ["pr-watch", "checks"] and all(

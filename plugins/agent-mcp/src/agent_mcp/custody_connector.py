@@ -7,6 +7,7 @@ import hmac
 import json
 import math
 from pathlib import Path
+from typing import Any, cast
 
 from . import execution_context, incoming, ipc, sockio
 from .checkpoint import Binding
@@ -15,7 +16,9 @@ from .custody_wire import MAX_FRAME
 from .request_context import capture_context, supports_context
 
 
-def selection_signature(root, handle):
+def selection_signature(
+    root: str | Path, handle: str | Path,
+) -> tuple[str, tuple[int, int, int] | None]:
     """Observe the selected slot and publication identity without contacting it."""
     with (Path(root) / "current-version").open("r", encoding="utf-8-sig") as stream:
         generation = stream.read(1025).strip()
@@ -24,7 +27,7 @@ def selection_signature(root, handle):
     path = Path(handle) if ipc._HAS_AF_UNIX else ipc._endpoint_path(handle)
     try:
         info = path.lstat()
-        endpoint = (info.st_ino, info.st_mtime_ns, info.st_size)
+        endpoint: tuple[int, int, int] | None = (info.st_ino, info.st_mtime_ns, info.st_size)
     except FileNotFoundError:
         endpoint = None
     return generation, endpoint
@@ -37,7 +40,10 @@ class BackendConnector:
     an untrusted readiness reply. This connector never launches or repairs hosts.
     """
 
-    def __init__(self, handle, bridge, runtime_root, cfg, *, timeout=10):
+    def __init__(
+        self, handle: str | Path, bridge: str, runtime_root: str | Path,
+        cfg: Any, *, timeout: float = 10,
+    ) -> None:
         root = Path(runtime_root)
         if not root.is_absolute() or not root.is_dir():
             raise ValueError("backend installation root must be an existing absolute directory")
@@ -50,18 +56,18 @@ class BackendConnector:
         self.handle = sockio.absolute_handle(handle)
         self.bridge, self.root, self.cfg = bridge, root.resolve(), cfg
         self.timeout = timeout
-        self.generation = None
-        self.signature = None
+        self.generation: str | None = None
+        self.signature: tuple[str, tuple[int, int, int] | None] | None = None
         self.checkpoint_trace_bookkeeping = 0
         self.context = capture_context(bridge)
-        self._binding = Binding.issue()
-        self._identity = self._binding.identity(cfg)
+        self._binding: Any = cast(Any, Binding).issue()
+        self._identity: str = self._binding.identity(cfg)
 
-    def _context(self):
+    def _context(self) -> None:
         if not hmac.compare_digest(self._binding.identity(self.cfg), self._identity):
             raise execution_context.SharingUnavailable("custody caller execution context changed")
 
-    def _selected(self, reply):
+    def _selected(self, reply: dict[str, Any]) -> str:
         from .cutover import _require_selected
         from .source_serving import installation_matches
 
@@ -80,7 +86,10 @@ class BackendConnector:
         return generation
 
     @staticmethod
-    async def _exchange(reader, writer, token, request):
+    async def _exchange(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
+        token: str | None, request: dict[str, Any],
+    ) -> dict[str, Any]:
         if token is not None:
             request = {**request, "token": token}
         writer.write((json.dumps(request, allow_nan=False) + "\n").encode())
@@ -93,14 +102,14 @@ class BackendConnector:
             raise incoming.AdmissionRefused("backend admission reply must be an object")
         return reply
 
-    async def __call__(self, epoch):
+    async def __call__(self, epoch: int) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
         """Return owned streams after admission; no application has been accepted."""
         if type(epoch) is not int or not 0 < epoch <= MAX_SEQUENCE:
             raise ValueError("backend attachment requires a positive integer epoch")
         self._context()
         return await asyncio.wait_for(self._connect(epoch), self.timeout)
 
-    async def _connect(self, epoch):
+    async def _connect(self, epoch: int) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
         signature = selection_signature(self.root, self.handle)
         reader, writer, token = await ipc._connect(self.handle, limit=MAX_FRAME)
         try:
@@ -116,10 +125,12 @@ class BackendConnector:
                  "contract": CONTRACT, "generation": generation, "runtime_root": str(self.root),
                  "configuration_context": self.context, **fields},
             )
+            from .source_serving import installation_matches
+
             if (
                 ack.get("ok") is not True or not supports(ack.get("contract"))
                 or ack.get("generation") != generation
-                or ack.get("runtime_root") != str(self.root)
+                or not installation_matches(ack, self.root)
                 or type(ack.get("epoch")) is not int or ack["epoch"] != epoch
             ):
                 raise incoming.AdmissionRefused("backend attachment admission was not confirmed")

@@ -7,6 +7,7 @@ import select
 import signal
 import sys
 from pathlib import Path, PurePath
+from typing import Any
 
 
 def runtime_slot_paths(prefix: str | os.PathLike[str]) -> tuple[str, PurePath, PurePath] | None:
@@ -28,10 +29,12 @@ def path_identity(path: Path) -> tuple[str, str]:
     import ctypes
     from ctypes import wintypes
 
+    win_ctypes: Any = ctypes
+
     class FileId(ctypes.Structure):
         _fields_ = [("volume", ctypes.c_uint64), ("id", ctypes.c_ubyte * 16)]
 
-    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel = win_ctypes.WinDLL("kernel32", use_last_error=True)
     kernel.CreateFileW.argtypes = [
         wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
         wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
@@ -45,12 +48,14 @@ def path_identity(path: Path) -> tuple[str, str]:
     kernel.CloseHandle.restype = wintypes.BOOL
     handle = kernel.CreateFileW(str(path), 0, 7, None, 3, 0x02000000, None)
     if handle == ctypes.c_void_p(-1).value:
-        raise ctypes.WinError(ctypes.get_last_error())
+        raise win_ctypes.WinError(win_ctypes.get_last_error())
     try:
-        info = FileId()
-        if not kernel.GetFileInformationByHandleEx(handle, 18, ctypes.byref(info), ctypes.sizeof(info)):
-            raise ctypes.WinError(ctypes.get_last_error())
-        return str(info.volume), str(int.from_bytes(bytes(info.id), "little"))
+        file_info = FileId()
+        if not kernel.GetFileInformationByHandleEx(
+            handle, 18, ctypes.byref(file_info), ctypes.sizeof(file_info),
+        ):
+            raise win_ctypes.WinError(win_ctypes.get_last_error())
+        return str(file_info.volume), str(int.from_bytes(bytes(file_info.id), "little"))
     finally:
         kernel.CloseHandle(handle)
 
@@ -64,10 +69,12 @@ def delete_owned_file(path: Path, expected: tuple[str, str]) -> None:
     import ctypes
     from ctypes import wintypes
 
+    win_ctypes: Any = ctypes
+
     class FileId(ctypes.Structure):
         _fields_ = [("volume", ctypes.c_uint64), ("id", ctypes.c_ubyte * 16)]
 
-    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel = win_ctypes.WinDLL("kernel32", use_last_error=True)
     kernel.CreateFileW.argtypes = [
         wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
         wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
@@ -86,59 +93,86 @@ def delete_owned_file(path: Path, expected: tuple[str, str]) -> None:
     # Deny name replacement while checking and disposing the actual file.
     handle = kernel.CreateFileW(str(path), 0x10080, 3, None, 3, 0x00200000, None)
     if handle == ctypes.c_void_p(-1).value:
-        raise ctypes.WinError(ctypes.get_last_error())
+        raise win_ctypes.WinError(win_ctypes.get_last_error())
     try:
-        info = FileId()
-        if not kernel.GetFileInformationByHandleEx(handle, 18, ctypes.byref(info), ctypes.sizeof(info)):
-            raise ctypes.WinError(ctypes.get_last_error())
-        actual = str(info.volume), str(int.from_bytes(bytes(info.id), "little"))
+        file_info = FileId()
+        if not kernel.GetFileInformationByHandleEx(
+            handle, 18, ctypes.byref(file_info), ctypes.sizeof(file_info),
+        ):
+            raise win_ctypes.WinError(win_ctypes.get_last_error())
+        actual = str(file_info.volume), str(int.from_bytes(bytes(file_info.id), "little"))
         if actual != expected:
             raise OSError("daemon artifact identity changed")
         disposition = wintypes.BOOL(True)
         if not kernel.SetFileInformationByHandle(handle, 4, ctypes.byref(disposition), ctypes.sizeof(disposition)):
-            raise ctypes.WinError(ctypes.get_last_error())
+            raise win_ctypes.WinError(win_ctypes.get_last_error())
     finally:
         kernel.CloseHandle(handle)
 
 
-def _windows_handle(pid: int):
+def _windows_handle(pid: int) -> Any:
     from .daemon_broker import WindowsDaemonProcess
 
     return WindowsDaemonProcess(pid, ["daemon-instance"])
 
 
-def _windows_birth(handle) -> str:
+def _windows_birth(handle: Any) -> str:
     import ctypes
     from ctypes import wintypes
 
-    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    win_ctypes: Any = ctypes
+    kernel = win_ctypes.WinDLL("kernel32", use_last_error=True)
     kernel.GetProcessTimes.argtypes = [
         wintypes.HANDLE, *[ctypes.POINTER(wintypes.FILETIME)] * 4,
     ]
     kernel.GetProcessTimes.restype = wintypes.BOOL
     fields = [wintypes.FILETIME() for _ in range(4)]
     if not kernel.GetProcessTimes(handle, *(ctypes.byref(value) for value in fields)):
-        raise ctypes.WinError(ctypes.get_last_error())
+        raise win_ctypes.WinError(win_ctypes.get_last_error())
     created = fields[0]
     return f"windows:{(created.dwHighDateTime << 32) | created.dwLowDateTime}"
+
+
+def _windows_query_birth(pid: int, *, include_exited: bool = False) -> str:
+    """Read Windows process creation time using read-only limited-query access.
+
+    Requesting ``PROCESS_QUERY_LIMITED_INFORMATION`` (0x1000) avoids spurious
+    ``ERROR_ACCESS_DENIED`` when observing elevated processes or recycled PIDs.
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    win_ctypes: Any = ctypes
+    kernel = win_ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel.CloseHandle.restype = wintypes.BOOL
+    kernel.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    kernel.GetExitCodeProcess.restype = wintypes.BOOL
+    handle = kernel.OpenProcess(0x1000, False, pid)
+    if not handle:
+        error = win_ctypes.get_last_error()
+        if error in (87, 1168):
+            raise ProcessLookupError(pid) from None
+        raise win_ctypes.WinError(error)
+    try:
+        if not include_exited:
+            code = wintypes.DWORD()
+            if not kernel.GetExitCodeProcess(handle, ctypes.byref(code)):
+                raise win_ctypes.WinError(win_ctypes.get_last_error())
+            if code.value != 259:  # STILL_ACTIVE
+                raise ProcessLookupError(pid)
+        return _windows_birth(handle)
+    finally:
+        kernel.CloseHandle(handle)
 
 
 def birth_identity(pid: int, *, include_exited: bool = False) -> str:
     if type(pid) is not int or pid <= 0:
         raise ValueError("invalid daemon pid")
     if os.name == "nt":
-        try:
-            process = _windows_handle(pid)
-        except OSError as error:
-            if getattr(error, "winerror", None) in (87, 1168):
-                raise ProcessLookupError(pid) from None
-            raise
-        try:
-            if not include_exited and process.poll() is not None:
-                raise ProcessLookupError(pid)
-            return _windows_birth(process._handle)
-        finally:
-            process.close()
+        return _windows_query_birth(pid, include_exited=include_exited)
     if sys.platform.startswith("linux"):
         try:
             data = Path(f"/proc/{pid}/stat").read_text(encoding="ascii", errors="surrogateescape")
@@ -171,7 +205,7 @@ def birth_identity(pid: int, *, include_exited: bool = False) -> str:
     raise OSError("native daemon birth identity unsupported")
 
 
-def created_process_identity(process) -> tuple[int, str] | None:
+def created_process_identity(process: Any) -> tuple[int, str] | None:
     """Capture only a pinned Windows handle or an actual unreaped direct child."""
     pid = getattr(process, "pid", None)
     if type(pid) is not int or pid <= 0:
@@ -183,14 +217,20 @@ def created_process_identity(process) -> tuple[int, str] | None:
                 return None
             import ctypes
             from ctypes import wintypes
-            kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+
+            win_ctypes: Any = ctypes
+            kernel = win_ctypes.WinDLL("kernel32", use_last_error=True)
             kernel.GetProcessId.argtypes = [wintypes.HANDLE]
             kernel.GetProcessId.restype = wintypes.DWORD
             if kernel.GetProcessId(handle) != pid:
                 return None
             return pid, _windows_birth(handle)
         if hasattr(os, "waitid"):
-            os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+            posix_os: Any = os
+            posix_os.waitid(
+                posix_os.P_PID, pid,
+                posix_os.WEXITED | posix_os.WNOHANG | posix_os.WNOWAIT,
+            )
             return pid, birth_identity(pid, include_exited=True)
     except (OSError, RuntimeError, ValueError):
         return None
@@ -248,16 +288,19 @@ def retire_self() -> None:
     if os.name == "nt":
         import ctypes
 
-        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        win_ctypes: Any = ctypes
+        kernel = win_ctypes.WinDLL("kernel32", use_last_error=True)
         kernel.GetCurrentProcess.restype = ctypes.c_void_p
         kernel.TerminateProcess.argtypes = [ctypes.c_void_p, ctypes.c_uint]
         kernel.TerminateProcess(kernel.GetCurrentProcess(), 1)
     else:
         # A resident owning its original group can retire that whole group
         # without a PID-reuse race: the caller itself pins the group identity.
-        if os.getpgrp() == os.getpid():
-            os.killpg(os.getpgrp(), signal.SIGKILL)
+        posix_os: Any = os
+        posix_signal: Any = signal
+        if posix_os.getpgrp() == os.getpid():
+            posix_os.killpg(posix_os.getpgrp(), posix_signal.SIGKILL)
         else:
-            os.kill(os.getpid(), signal.SIGKILL)
+            os.kill(os.getpid(), posix_signal.SIGKILL)
     # The native call must not silently leave an expired instance executing.
     os._exit(1)

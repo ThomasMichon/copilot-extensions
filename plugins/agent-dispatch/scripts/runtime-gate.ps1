@@ -1,10 +1,33 @@
 $ErrorActionPreference = 'Stop'
+function Write-DispatchEntryError {
+    param([Nullable[long]]$Code, [string]$Cause)
+    try {
+        $evidenceScripts = if ((Split-Path -Leaf $PSScriptRoot) -ceq 'bin' -and $payloadRoot) {
+            Join-Path $payloadRoot 'scripts'
+        } else { $PSScriptRoot }
+        . (Join-Path $evidenceScripts 'command-errors\command-errors.ps1')
+        Write-CommandErrorEvidence -Command agent-dispatch -Source agent-dispatch-runtime-gate -Cause $Cause -ExitCode $Code
+    } catch {
+        try { [Console]::Error.WriteLine('command evidence unavailable (Dispatch entry); inspect command-error discovery') }
+        catch {}
+    }
+}
+function Exit-DispatchEntry {
+    param([int]$Code, [string]$Cause = 'runtime-selection-failed')
+    if ($Code -ne 0) { Write-DispatchEntryError $Code $Cause }
+    exit $Code
+}
+trap {
+    Write-DispatchEntryError $null explicit-error
+    break
+}
 $env:PYTHONUTF8 = '1'
 Remove-Item Env:PYTHONPATH -ErrorAction SilentlyContinue
 Remove-Item Env:PYTHONHOME -ErrorAction SilentlyContinue
 $OutputEncoding = [Console]::OutputEncoding = New-Object Text.UTF8Encoding($false)
 $forwardArgs = @($args)
 $configurationOnly = $false
+$readinessProbe = $false
 $skipValue = $false
 $valueOptions = @('--url', '--token', '--control-token',
     '--task-token', '--task-token-file', '--task-scope', '--task-url', '--task-worker')
@@ -17,6 +40,9 @@ foreach ($argument in $forwardArgs) {
         continue
     } elseif ($argument -ceq 'telemetry') {
         $configurationOnly = $true
+        break
+    } elseif ($argument -cin @('installer-readiness', 'invocation-contract')) {
+        $readinessProbe = $true
         break
     } else { break }
 }
@@ -35,7 +61,7 @@ if ($globalSurface) {
     if ($env:AGENT_DISPATCH_COMMAND_MODULE) {
         if ($env:AGENT_DISPATCH_COMMAND_MODULE -cnotin @('agent_dispatch', 'agent_dispatch.board_cli')) {
             [Console]::Error.WriteLine('[agent-dispatch] unsupported command module.')
-            exit 126
+            Exit-DispatchEntry 126 invalid-arguments
         }
         $module = $env:AGENT_DISPATCH_COMMAND_MODULE
     }
@@ -44,7 +70,7 @@ if ($globalSurface) {
     $ownRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
     if (-not $payloadRoot -or -not [string]::Equals($payloadRoot, $ownRoot, [StringComparison]::OrdinalIgnoreCase)) {
         [Console]::Error.WriteLine('[agent-dispatch] owning payload root is unavailable.')
-        exit 126
+        Exit-DispatchEntry 126 entrypoint-unavailable
     }
     $legacyRoot = if ($env:AGENT_DISPATCH_INSTALL_DIR) { $env:AGENT_DISPATCH_INSTALL_DIR } else {
         Join-Path $env:USERPROFILE '.agent-dispatch' # marketplace-isolation: allow legacy compatibility root
@@ -60,16 +86,16 @@ if ($globalSurface -and -not [IO.File]::Exists($resolver) -and $payloadRoot) {
 foreach ($support in @($helper, $resolverCapability)) {
     if (-not [IO.File]::Exists($support)) {
         [Console]::Error.WriteLine("[agent-dispatch] required runtime admission support is unavailable: $support")
-        exit 126
+        Exit-DispatchEntry 126 entrypoint-unavailable
     }
 }
 if (-not (Select-String -LiteralPath $resolverCapability -SimpleMatch '# Trace contract: normal/read-only/ready-v1' -Quiet)) {
     [Console]::Error.WriteLine('[agent-dispatch] read-only runtime resolver is unavailable; update the owning installation.')
-    exit 126
+    Exit-DispatchEntry 126 entrypoint-unavailable
 }
 function Stop-Context([string]$Reason) {
     [Console]::Error.WriteLine("[agent-dispatch] installation context blocks invocation: $Reason")
-    exit 126
+    Exit-DispatchEntry 126
 }
 function Read-Decision([hashtable]$Arguments) {
     $global:LASTEXITCODE = 1
@@ -121,66 +147,107 @@ function Resolve-Runtime([string]$TraceMode = 'ready') {
     $env:AGENT_RT_ROOT = $runtimeRoot
     if (-not [IO.File]::Exists($resolver)) { return $null }
     . $resolver -TraceMode $TraceMode
+    if ($env:AGENT_RT_ROOT) { $script:runtimeRoot = $env:AGENT_RT_ROOT }
     return $AgentRtPy
 }
 function Invoke-Runtime([string]$Python) {
+    try {
+        $supportRoot = Join-Path $PSScriptRoot '_bootstrap_python'
+        . (Join-Path $supportRoot 'bootstrap-uv.ps1')
+        $windowsCapture = [Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT
+        if ($windowsCapture) {
+            . (Join-Path $supportRoot 'bootstrap-capture.ps1')
+        } else {
+            . (Join-Path $supportRoot 'versioned_runtime_native.ps1')
+        }
+        $admissionBudget = Get-UvRuntimeAdmissionBudget
+        $capture = {
+            param([string]$FilePath, [string[]]$ArgList, [hashtable]$Environment)
+            if ($windowsCapture) {
+                return Invoke-BootstrapOwnedCapture -FilePath $FilePath -ArgList $ArgList `
+                    -Environment $Environment -TimeoutMilliseconds $admissionBudget.TimeoutMilliseconds `
+                    -CleanupMilliseconds $admissionBudget.CleanupMilliseconds
+            }
+            $diagnostic = ''
+            $output = Invoke-Hidden -FilePath $FilePath -ArgList $ArgList -Environment $Environment `
+                -InputText '' -ErrorOutput ([ref]$diagnostic) `
+                -TimeoutMilliseconds $admissionBudget.TimeoutMilliseconds `
+                -CleanupMilliseconds $admissionBudget.CleanupMilliseconds
+            [pscustomobject]@{
+                ExitCode = $LASTEXITCODE; Stdout = [string]$output; Stderr = $diagnostic
+            }
+        }
+        $selected = Resolve-UvRuntimePython -ExpectedPython $Python -InvokeCaptured $capture
+        if ($selected.Status -cne 'selected') {
+            throw 'Prepared UV prerequisites are unavailable; use explicit installation management.'
+        }
+        $Python = $selected.Python
+    } catch {
+        [Console]::Error.WriteLine("[agent-dispatch] application runtime admission failed: $($_.Exception.Message)")
+        Exit-DispatchEntry 126 python-unavailable
+    }
     $env:AGENT_DISPATCH_INSTALL_DIR = $runtimeRoot
     if ($context) { $env:COPILOT_EXTENSIONS_CONTEXT = $context } else {
         Remove-Item Env:COPILOT_EXTENSIONS_CONTEXT -ErrorAction SilentlyContinue
     }
-    $nativeArgs = $forwardArgs
+    $pythonOptions = @()
+    $nativeArgs = @('-m', $module) + $forwardArgs
+    if ($readinessProbe) {
+        $pythonOptions = @('-I', '-B', '-X', 'utf8')
+        $nativeArgs = @(
+            (Join-Path $payloadRoot 'scripts\versioned_runtime_probe.py'),
+            '--plugin', 'agent-dispatch', '--module', $module, '--'
+        ) + $forwardArgs
+    } else {
+        $evidenceScripts = if ($globalSurface -and $payloadRoot) { Join-Path $payloadRoot 'scripts' } else { $PSScriptRoot }
+        $entryArchive = Join-Path $evidenceScripts 'command-errors.pyz'
+        if (Test-Path -LiteralPath $entryArchive -PathType Leaf) {
+            $nativeArgs = @(
+                $entryArchive, 'run', 'agent-dispatch', 'agent-dispatch-runtime', $module, '--'
+            ) + $forwardArgs
+        } else {
+            [Console]::Error.WriteLine('[agent-dispatch] command evidence support unavailable; original command continues.')
+        }
+    }
     $argumentMode = Get-Variable PSNativeCommandArgumentPassing -ValueOnly -ErrorAction SilentlyContinue
+    if ($PSVersionTable.PSVersion -lt [version]'7.3') { $argumentMode = 'Legacy' }
     if (-not $argumentMode -or $argumentMode -eq 'Legacy') {
-        $nativeArgs = @($forwardArgs | ForEach-Object {
+        $nativeArgs = @($nativeArgs | ForEach-Object {
             '"' + [regex]::Replace([regex]::Replace([string]$_, '(\\*)"', '$1$1\"'), '(\\+)$', '$1$1') + '"'
         })
     }
     $previous = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
-    try { & $Python -m $module @nativeArgs } finally { $ErrorActionPreference = $previous }
-    exit $LASTEXITCODE
+    try { & $Python @pythonOptions @nativeArgs } finally { $ErrorActionPreference = $previous }
+    Exit-DispatchEntry $LASTEXITCODE native-command-failed
 }
 $python = if ($configurationOnly) { Resolve-Runtime read-only } else { Resolve-Runtime }
 if ($python) { Invoke-Runtime $python }
 if ($configurationOnly) {
     [Console]::Error.WriteLine('[agent-dispatch] runtime not provisioned (configuration-only; no self-provision).')
-    exit 1
+    Exit-DispatchEntry 1 python-unavailable
 }
 if ($env:AGENT_DISPATCH_NO_SELFPROVISION) {
     [Console]::Error.WriteLine('[agent-dispatch] runtime not provisioned (AGENT_DISPATCH_NO_SELFPROVISION set).')
-    exit 1
+    Exit-DispatchEntry 1 python-unavailable
 }
 function Assert-AutomaticRuntimeReconcile {
     $actionHelper = Join-Path $payloadRoot 'scripts\action_controls.py'
     $nativeHelper = Join-Path $payloadRoot 'scripts\versioned_runtime_native.ps1'
-    foreach ($support in @($actionHelper, $nativeHelper)) {
+    $bootstrapHelper = Join-Path $payloadRoot 'scripts\dispatch-bootstrap-python.ps1'
+    foreach ($support in @($actionHelper, $nativeHelper, $bootstrapHelper)) {
         if (-not [IO.File]::Exists($support)) {
             [Console]::Error.WriteLine("[agent-dispatch] automatic-runtime-reconcile prerequisite unavailable: $support")
             $script:ProvisionFailureCode = 126
-            exit 126
+            Exit-DispatchEntry 126 entrypoint-unavailable
         }
     }
     . $nativeHelper
-    $policyPython = $null
-    foreach ($candidate in @('python3', 'python', 'py')) {
-        $command = Get-Command $candidate -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-        if (-not $command -or $command.Source -match 'WindowsApps') { continue }
-        if ($candidate -eq 'py') {
-            $probeError = ''
-            $probe = Invoke-Hidden -FilePath $command.Source -ArgList @('-3', '-I', '-B', '-c', 'import sys; print(sys.executable)') -ErrorOutput ([ref]$probeError)
-            if ($LASTEXITCODE -ne 0) { continue }
-            $policyPython = $probe.Trim()
-        } else { $policyPython = $command.Source }
-        if ([IO.Path]::IsPathRooted($policyPython) -and [IO.File]::Exists($policyPython)) { break }
-        $policyPython = $null
-    }
-    if (-not $policyPython) {
-        [Console]::Error.WriteLine('[agent-dispatch] automatic-runtime-reconcile prerequisite unavailable: absolute Python interpreter is missing.')
-        $script:ProvisionFailureCode = 126
-        exit 126
-    }
+    . $bootstrapHelper
     $diagnostic = ''
     try {
+        $policyPython = Get-DispatchPreparedBootstrapPython -Root $runtimeRoot `
+            -ScriptsRoot (Join-Path $payloadRoot 'scripts')
         $policyRoots = @($runtimeRoot)
         $legacySelection = Get-Variable -Name legacyPolicyRoot -ValueOnly -ErrorAction SilentlyContinue
         $selectedContext = Get-Variable -Name context -ValueOnly -ErrorAction SilentlyContinue
@@ -220,9 +287,9 @@ function Assert-AutomaticRuntimeReconcile {
             if ($diagnostic) { [Console]::Error.Write($diagnostic) }
             if ($code -ne 0) {
                 [Console]::Error.WriteLine("[agent-dispatch] automatic-runtime-reconcile refused (exit $code): $response")
-                if ($code -eq 3) { $script:ProvisionFailureCode = 3; exit 3 }
+                if ($code -eq 3) { $script:ProvisionFailureCode = 3; Exit-DispatchEntry 3 bootstrap-failed }
                 $script:ProvisionFailureCode = 126
-                exit 126
+                Exit-DispatchEntry 126 bootstrap-failed
             }
             $decision = $response | ConvertFrom-Json -ErrorAction Stop
             if ($decision.ok -isnot [bool] -or -not $decision.ok) {
@@ -232,7 +299,7 @@ function Assert-AutomaticRuntimeReconcile {
     } catch {
         [Console]::Error.WriteLine("[agent-dispatch] automatic-runtime-reconcile policy check failed: $($_.Exception.Message)")
         $script:ProvisionFailureCode = 126
-        exit 126
+        Exit-DispatchEntry 126 bootstrap-failed
     }
 }
 $script:ColdRuntimeEffects = $false
@@ -257,12 +324,12 @@ function Assert-Publication {
         }
         if ($context) {
             [Console]::Error.WriteLine('[agent-dispatch] installation-cell first-use provisioning is unavailable; use explicit installation management for this context.')
-            $script:ProvisionFailureCode = 126; exit 126
+            $script:ProvisionFailureCode = 126; Exit-DispatchEntry 126 bootstrap-failed
         }
         $defaultRoot = Join-Path $resolution.environment.homeRealPath '.agent-dispatch'
         if (-not [string]::Equals($runtimeRoot, $defaultRoot, [StringComparison]::OrdinalIgnoreCase)) {
             [Console]::Error.WriteLine('[agent-dispatch] scoped first-use provisioning is unavailable; use explicit installation management for this root.')
-            $script:ProvisionFailureCode = 126; exit 126
+            $script:ProvisionFailureCode = 126; Exit-DispatchEntry 126 bootstrap-failed
         }
         $publicationArgs.Action = 'probe-legacy'
         $global:LASTEXITCODE = 3
@@ -277,7 +344,7 @@ function Assert-Publication {
             "[agent-dispatch] Runtime publication refused: $($_.Exception.Message) Use explicit installation management to install or repair this runtime."
         )
         $script:ProvisionFailureCode = 3
-        exit 3
+        Exit-DispatchEntry 3 bootstrap-failed
     }
 }
 Assert-Publication
@@ -300,14 +367,14 @@ function Select-ProvisionSource {
     }
     if ($sourcePresent -and -not $sourcePinned) {
         [Console]::Error.WriteLine('Selected source snapshot is unavailable; refusing a different provisioning source.')
-        $script:ProvisionFailureCode = 126; exit 126
+        $script:ProvisionFailureCode = 126; Exit-DispatchEntry 126 bootstrap-failed
     }
     if (-not $sourcePinned) {
         $sourceSlots = @(Get-ChildItem -LiteralPath (Join-Path $runtimeRoot 'versions') -Directory -ErrorAction SilentlyContinue |
             Where-Object { $_.Name -cmatch '[+.]source\.' })
         if ($sourceSlots.Count) {
             [Console]::Error.WriteLine('Source runtime recovery requires an exact source selector; refusing upstream provisioning.')
-            $script:ProvisionFailureCode = 126; exit 126
+            $script:ProvisionFailureCode = 126; Exit-DispatchEntry 126 bootstrap-failed
         }
     }
     $installer = if (($globalSurface -or $sourcePinned) -and $sourcePayload) {
@@ -317,7 +384,7 @@ function Select-ProvisionSource {
     } else { '' }
     if ($sourcePinned -and -not [IO.File]::Exists($installer)) {
         [Console]::Error.WriteLine('Selected source snapshot is unavailable; refusing a different provisioning source.')
-        $script:ProvisionFailureCode = 126; exit 126
+        $script:ProvisionFailureCode = 126; Exit-DispatchEntry 126 bootstrap-failed
     }
         return @{ SourcePinned = $sourcePinned; Installer = $installer }
 }
@@ -415,4 +482,4 @@ try {
 }
 if ($python) { Invoke-Runtime $python }
 [Console]::Error.WriteLine("[agent-dispatch] provisioning did not yield a runtime (rc=$rc); see the installer diagnostics above.")
-exit $rc
+Exit-DispatchEntry $rc bootstrap-failed

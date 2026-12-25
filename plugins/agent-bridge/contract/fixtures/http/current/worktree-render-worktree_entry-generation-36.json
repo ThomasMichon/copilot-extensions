@@ -7,6 +7,19 @@
     "source_git_blob": "ae794db6b2223ecee04abf4c0280875883c1314c",
     "source_sha256": "8c07a9783129cccd9ba2e19d7de84e89b4c4b9e49f8d0f4febb84be5bea5a68e"
   },
+  "additive_projection": {
+    "source_commit": "7684e5b1d789542e0a5ba5b0046a83d5bf7d36eb",
+    "rendered_row_basis": "Original captured fields plus optional cached workspace observations",
+    "fields": [
+      "kind",
+      "activity",
+      "activity_at",
+      "last_session_id",
+      "session_bound_live",
+      "session_lock_live",
+      "head_yielded"
+    ]
+  },
   "response": {
     "protocol_version": 36,
     "min_protocol_version": 1
@@ -73,6 +86,13 @@
     "live_intent_at": null,
     "live_intent_idle": false,
     "closure": null,
-    "bound_agent": null
+    "bound_agent": null,
+    "kind": null,
+    "activity": null,
+    "activity_at": null,
+    "last_session_id": null,
+    "session_bound_live": null,
+    "session_lock_live": null,
+    "head_yielded": null
   }
 }

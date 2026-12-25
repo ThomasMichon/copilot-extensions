@@ -62,6 +62,8 @@ def _validate(value: Any, nonce: str, child_pid: int) -> bool:
         return False
     if any(type(value.get(key)) is not bool for key in ("child_alive", "turn_in_flight")):
         return False
+    if type(value.get("turn_tracking_reliable", False)) is not bool:
+        return False
     if "last_child_frame_age_s" not in value:
         return False
     age = value["last_child_frame_age_s"]
@@ -102,9 +104,12 @@ async def probe(
             "host_pid", "host_generation", "child_pid", "child_alive", "turn_in_flight",
             "max_seq", "frontend_ack", "last_child_frame_age_s", "buffer_depth",
         )
+        snapshot = {key: value[key] for key in keys}
+        # Optional: an older Host omits it, so its idle evidence is unproven.
+        snapshot["turn_tracking_reliable"] = value.get("turn_tracking_reliable") is True
         return {
             "state": "responsive", "rtt_s": time.monotonic() - started,
-            "nonce": nonce, "snapshot": {key: value[key] for key in keys},
+            "nonce": nonce, "snapshot": snapshot,
         }
 
     try:

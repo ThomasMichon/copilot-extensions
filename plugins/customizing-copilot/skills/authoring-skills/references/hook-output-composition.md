@@ -55,12 +55,14 @@ Retain existing event/field composition and required policy decisions.
 
 ## Current reliable pattern
 
-Critical ambient session guidance uses two plugin-owned pieces; this does not
-replace circumstantial event-time evaluation or delivery:
+Use [plugin rules](plugin-rules.md) for static policy and an on-demand
+owner query for current facts. When a computed **launch record** is
+indispensable, use two plugin-owned pieces; this does not replace
+circumstantial event-time evaluation or delivery:
 
-1. A checked-in static instruction projection tells the agent where the exact
-   session's dynamic guidance file will appear and treats a missing file as a
-   no-op.
+1. An always-applied plugin rule (`rules/<topic>.mdc`) tells the agent where
+   the exact session's dynamic guidance file will appear and treats a missing
+   file as a no-op.
 2. An output-free `sessionStart` hook validates the runtime `sessionId`, writes
    only beneath that session's `instructions/<plugin>/` directory, and emits
    exactly `{}`.

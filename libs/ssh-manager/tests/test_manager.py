@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import subprocess
 import sys
 import time
-from unittest.mock import AsyncMock, patch
+from pathlib import Path
+from typing import cast
+from unittest.mock import ANY, AsyncMock, patch
 
 import pytest
 
@@ -20,7 +23,7 @@ from ssh_manager.platform import MultiplexMode, PlatformInfo
 
 
 @pytest.fixture
-def unix_platform(tmp_path):
+def unix_platform(tmp_path: Path) -> PlatformInfo:
     """A Unix-like platform with ControlMaster support."""
     return PlatformInfo(
         mode=MultiplexMode.CONTROL_MASTER,
@@ -30,7 +33,7 @@ def unix_platform(tmp_path):
 
 
 @pytest.fixture
-def win_platform(tmp_path):
+def win_platform(tmp_path: Path) -> PlatformInfo:
     """A Windows platform without ControlMaster."""
     return PlatformInfo(
         mode=MultiplexMode.DIRECT,
@@ -40,7 +43,7 @@ def win_platform(tmp_path):
 
 
 @pytest.fixture
-def source():
+def source() -> SSHProfileSource:
     """A basic SSH profile source."""
     return SSHProfileSource(host_alias="test-host")
 
@@ -48,32 +51,31 @@ def source():
 class TestCommandResult:
     """CommandResult dataclass tests."""
 
-    def test_ok_on_zero_exit(self):
+    def test_ok_on_zero_exit(self) -> None:
         r = CommandResult(stdout="hello", stderr="", exit_code=0)
         assert r.ok is True
 
-    def test_not_ok_on_nonzero_exit(self):
+    def test_not_ok_on_nonzero_exit(self) -> None:
         r = CommandResult(stdout="", stderr="error", exit_code=1)
         assert r.ok is False
 
-    def test_not_ok_on_timeout(self):
+    def test_not_ok_on_timeout(self) -> None:
         r = CommandResult(stdout="", stderr="", exit_code=0, timed_out=True)
         assert r.ok is False
 
-    def test_check_raises_on_failure(self):
+    def test_check_raises_on_failure(self) -> None:
         r = CommandResult(stdout="", stderr="bad", exit_code=1)
         with pytest.raises(Exception):
             r.check()
 
-    def test_check_raises_on_timeout(self):
+    def test_check_raises_on_timeout(self) -> None:
         r = CommandResult(stdout="", stderr="", exit_code=0, timed_out=True)
         with pytest.raises(TimeoutError):
             r.check()
 
 
 @pytest.mark.asyncio
-async def test_process_cleanup_bounds_windows_taskkill(monkeypatch):
-    import subprocess
+async def test_process_cleanup_bounds_windows_taskkill(monkeypatch: pytest.MonkeyPatch) -> None:
     from types import SimpleNamespace
     from unittest.mock import Mock
     import ssh_manager.manager as module
@@ -81,17 +83,17 @@ async def test_process_cleanup_bounds_windows_taskkill(monkeypatch):
 
     child = SimpleNamespace(pid=12345, returncode=None, kill=Mock())
 
-    async def wait():
+    async def wait() -> int:
         child.returncode = 1
         return 1
 
     child.wait = wait
     kill = Mock(side_effect=subprocess.TimeoutExpired("taskkill", 3))
     monkeypatch.setattr(process_module, "sys", SimpleNamespace(platform="win32"))
-    monkeypatch.setattr(process_module.subprocess, "CREATE_NO_WINDOW", 0, raising=False)
-    monkeypatch.setattr(module.subprocess, "run", kill)
+    monkeypatch.setattr(subprocess, "CREATE_NO_WINDOW", 0, raising=False)
+    monkeypatch.setattr(subprocess, "run", kill)
 
-    await module._terminate_process_tree(child)
+    await module._terminate_process_tree(cast(asyncio.subprocess.Process, child))
 
     assert kill.call_args.kwargs["timeout"] == 3.0
     child.kill.assert_called_once()
@@ -99,10 +101,11 @@ async def test_process_cleanup_bounds_windows_taskkill(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("redact", [False, True], ids=["default", "redacted"])
 @pytest.mark.parametrize("cancel_count", [1, 2])
 async def test_process_cleanup_finishes_reaping_before_propagating_cancellation(
-    monkeypatch, cancel_count,
-):
+    monkeypatch: pytest.MonkeyPatch, cancel_count: int, redact: bool,
+) -> None:
     from types import SimpleNamespace
     from unittest.mock import Mock
     import ssh_manager.manager as module
@@ -111,7 +114,7 @@ async def test_process_cleanup_finishes_reaping_before_propagating_cancellation(
     entered, release = asyncio.Event(), asyncio.Event()
     child = SimpleNamespace(pid=12345, returncode=None, kill=Mock())
 
-    async def wait():
+    async def wait() -> int:
         entered.set()
         await release.wait()
         child.returncode = 1
@@ -119,9 +122,11 @@ async def test_process_cleanup_finishes_reaping_before_propagating_cancellation(
 
     child.wait = wait
     monkeypatch.setattr(process_module, "sys", SimpleNamespace(platform="win32"))
-    monkeypatch.setattr(process_module.subprocess, "CREATE_NO_WINDOW", 0, raising=False)
-    monkeypatch.setattr(module.subprocess, "run", Mock())
-    cleanup = asyncio.create_task(module._terminate_process_tree(child))
+    monkeypatch.setattr(subprocess, "CREATE_NO_WINDOW", 0, raising=False)
+    monkeypatch.setattr(subprocess, "run", Mock())
+    cleanup = asyncio.create_task(module._terminate_process_tree(
+        cast(asyncio.subprocess.Process, child), redact=redact,
+    ))
     try:
         await asyncio.wait_for(entered.wait(), timeout=1)
         for _ in range(cancel_count):
@@ -137,11 +142,14 @@ async def test_process_cleanup_finishes_reaping_before_propagating_cancellation(
 
 @pytest.mark.asyncio
 @pytest.mark.skipif(sys.platform != "win32", reason="Native Windows Job ownership")
-async def test_taskkill_timeout_still_reaps_the_owned_native_process_tree(monkeypatch):
-    import subprocess
+async def test_taskkill_timeout_still_reaps_the_owned_native_process_tree(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert sys.platform == "win32"
     from unittest.mock import Mock
     from agent_procutil import spawn_in_kill_on_close_job
-    from agent_procutil.process_retirement import PinnedProcess, birth_identity
+    from agent_procutil._daemon_instance_identity import birth_identity
+    from agent_procutil.process_retirement import PinnedProcess
     import ssh_manager.manager as module
     from ssh_manager.proxy import _track_owner_job
 
@@ -158,16 +166,16 @@ async def test_taskkill_timeout_still_reaps_the_owned_native_process_tree(monkey
         stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
-        creationflags=subprocess.CREATE_NO_WINDOW,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW"),
     )
     descendant = None
     try:
-        assert job is not None
+        assert job is not None and root.stdout is not None
         _track_owner_job(root, job)
         pid = int(await asyncio.wait_for(root.stdout.readline(), timeout=5))
         descendant = PinnedProcess(pid, birth_identity(pid))
         monkeypatch.setattr(
-            module.subprocess, "run",
+            subprocess, "run",
             Mock(side_effect=subprocess.TimeoutExpired("taskkill", 3)),
         )
         started = time.monotonic()
@@ -191,8 +199,8 @@ async def test_taskkill_timeout_still_reaps_the_owned_native_process_tree(monkey
 
 @pytest.mark.asyncio
 async def test_command_cancellation_joins_registered_proxy_cleanup(
-    monkeypatch, win_platform, source,
-):
+    monkeypatch: pytest.MonkeyPatch, win_platform: PlatformInfo, source: SSHProfileSource,
+) -> None:
     from types import SimpleNamespace
     from unittest.mock import Mock
     from ssh_manager.process import register_process_cleanup, _CLEANUPS
@@ -203,16 +211,16 @@ async def test_command_cancellation_joins_registered_proxy_cleanup(
         communicate=AsyncMock(side_effect=asyncio.CancelledError),
     )
 
-    async def wait():
+    async def wait() -> int:
         child.returncode = 1
         return 1
 
-    async def close_proxy():
+    async def close_proxy() -> None:
         entered.set()
         await release.wait()
 
     child.wait = wait
-    register_process_cleanup(child, close_proxy)
+    register_process_cleanup(cast(asyncio.subprocess.Process, child), close_proxy)
     manager = ConnectionManager(platform=win_platform)
     await manager.ensure_connected("test-host", source)
     monkeypatch.setattr("ssh_manager.manager.create_ssh_subprocess", AsyncMock(return_value=child))
@@ -237,21 +245,21 @@ async def test_command_cancellation_joins_registered_proxy_cleanup(
 @pytest.mark.asyncio
 @pytest.mark.skipif(sys.platform != "win32", reason="Native Windows broker Job ownership")
 async def test_cancelled_command_joins_native_broker_and_root_teardown(
-    monkeypatch, win_platform, source,
-):
-    import subprocess
+    monkeypatch: pytest.MonkeyPatch, win_platform: PlatformInfo, source: SSHProfileSource,
+) -> None:
+    assert sys.platform == "win32"
     from unittest.mock import Mock
-    from agent_procutil import spawn_in_kill_on_close_job
+    from agent_procutil import JobHandle, spawn_in_kill_on_close_job
     from ssh_manager import proxy
     from ssh_manager.process import register_process_cleanup, _CLEANUPS
     import ssh_manager.manager as module
 
     script = "import time; print('ready',flush=True); time.sleep(30)"
     broker = proxy._ProxyBroker([sys.executable, "-c", script], None)
-    children = []
+    children: list[asyncio.subprocess.Process] = []
     spawn = broker._spawn_child
 
-    async def record_child():
+    async def record_child() -> tuple[asyncio.subprocess.Process, JobHandle | None]:
         child, handle = await spawn()
         children.append(child)
         return child, handle
@@ -259,7 +267,9 @@ async def test_cancelled_command_joins_native_broker_and_root_teardown(
     monkeypatch.setattr(broker, "_spawn_child", record_child)
     port = await broker.start()
     reader, writer = await asyncio.open_connection("127.0.0.1", port)
-    root = job = task = None
+    root: asyncio.subprocess.Process | None = None
+    job: JobHandle | None = None
+    task: asyncio.Task[object] | None = None
     try:
         writer.write(broker.capability.encode("ascii"))
         await writer.drain()
@@ -270,7 +280,7 @@ async def test_cancelled_command_joins_native_broker_and_root_teardown(
             sys.executable, "-c", "import time; time.sleep(30)",
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-            creationflags=subprocess.CREATE_NO_WINDOW,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW"),
         )
         proxy._track_owner_job(root, job)
         register_process_cleanup(root, broker.close)
@@ -278,13 +288,15 @@ async def test_cancelled_command_joins_native_broker_and_root_teardown(
         info = await manager.ensure_connected("test-host", source)
         monkeypatch.setattr(module, "create_ssh_subprocess", AsyncMock(return_value=root))
         monkeypatch.setattr(
-            module.subprocess, "run",
+            subprocess, "run",
             Mock(side_effect=subprocess.TimeoutExpired("taskkill", 3)),
         )
         task = asyncio.create_task(manager.exec_command("test-host", "true", timeout=30))
-        async with asyncio.timeout(2):
+        async def registered() -> None:
             while root not in info.child_processes:
                 await asyncio.sleep(0)
+
+        await asyncio.wait_for(registered(), timeout=2)
         started = time.monotonic()
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -313,7 +325,7 @@ class TestConnectionManagerDirect:
     """ConnectionManager tests for direct (Windows) mode."""
 
     @pytest.mark.asyncio
-    async def test_ensure_connected_direct_mode(self, win_platform, source):
+    async def test_ensure_connected_direct_mode(self, win_platform: PlatformInfo, source: SSHProfileSource) -> None:
         """Direct mode creates a connection entry without a master process."""
         manager = ConnectionManager(platform=win_platform)
         info = await manager.ensure_connected("test-host", source)
@@ -322,7 +334,7 @@ class TestConnectionManagerDirect:
         assert info.multiplexed is False
 
     @pytest.mark.asyncio
-    async def test_ensure_connected_is_idempotent(self, win_platform, source):
+    async def test_ensure_connected_is_idempotent(self, win_platform: PlatformInfo, source: SSHProfileSource) -> None:
         """Second call returns same connection."""
         manager = ConnectionManager(platform=win_platform)
         info1 = await manager.ensure_connected("test-host", source)
@@ -331,8 +343,8 @@ class TestConnectionManagerDirect:
 
     @pytest.mark.asyncio
     async def test_ensure_connected_offloads_blocking_config_fetch(
-        self, win_platform
-    ):
+        self, win_platform: PlatformInfo
+    ) -> None:
         """A blocking get_ssh_config() must not stall the event loop (#166).
 
         A CodespaceConfigSource's get_ssh_config() runs a synchronous
@@ -345,14 +357,17 @@ class TestConnectionManagerDirect:
         inner = SSHProfileSource(host_alias="test-host")
 
         class _BlockingSource:
-            def get_ssh_config(self):
+            def get_ssh_config(self) -> SSHConfig:
                 time.sleep(0.3)  # synchronous stall, like a cold-boot config fetch
                 return inner.get_ssh_config()
+
+            def refresh(self) -> SSHConfig:
+                return self.get_ssh_config()
 
         manager = ConnectionManager(platform=win_platform)
         ticks = 0
 
-        async def _ticker():
+        async def _ticker() -> None:
             nonlocal ticks
             while True:
                 ticks += 1
@@ -370,7 +385,7 @@ class TestConnectionManagerDirect:
         assert ticks >= 5
 
     @pytest.mark.asyncio
-    async def test_disconnect_removes_connection(self, win_platform, source):
+    async def test_disconnect_removes_connection(self, win_platform: PlatformInfo, source: SSHProfileSource) -> None:
         """After disconnect, the host is removed from connections."""
         manager = ConnectionManager(platform=win_platform)
         await manager.ensure_connected("test-host", source)
@@ -379,13 +394,13 @@ class TestConnectionManagerDirect:
         assert len(manager.list_connections()) == 0
 
     @pytest.mark.asyncio
-    async def test_disconnect_nonexistent_is_noop(self, win_platform):
+    async def test_disconnect_nonexistent_is_noop(self, win_platform: PlatformInfo) -> None:
         """Disconnecting a host that isn't connected should not raise."""
         manager = ConnectionManager(platform=win_platform)
         await manager.disconnect("no-such-host")
 
     @pytest.mark.asyncio
-    async def test_list_connections(self, win_platform):
+    async def test_list_connections(self, win_platform: PlatformInfo) -> None:
         """list_connections returns all active connections."""
         manager = ConnectionManager(platform=win_platform)
         s1 = SSHProfileSource(host_alias="host-a")
@@ -398,7 +413,7 @@ class TestConnectionManagerDirect:
         assert hosts == {"host-a", "host-b"}
 
     @pytest.mark.asyncio
-    async def test_disconnect_all(self, win_platform):
+    async def test_disconnect_all(self, win_platform: PlatformInfo) -> None:
         """disconnect_all removes everything."""
         manager = ConnectionManager(platform=win_platform)
         s1 = SSHProfileSource(host_alias="host-a")
@@ -413,7 +428,7 @@ class TestConnectionManagerIdentity:
     """Tests for connection identity matching."""
 
     @pytest.mark.asyncio
-    async def test_reconnects_on_identity_change(self, win_platform):
+    async def test_reconnects_on_identity_change(self, win_platform: PlatformInfo) -> None:
         """Changing user triggers reconnect."""
         manager = ConnectionManager(platform=win_platform)
         s1 = SSHProfileSource(host_alias="server", user="alice")
@@ -425,7 +440,7 @@ class TestConnectionManagerIdentity:
         assert info1.connection_identity != info2.connection_identity
 
     @pytest.mark.asyncio
-    async def test_reconnects_on_port_forward_change(self, win_platform, source):
+    async def test_reconnects_on_port_forward_change(self, win_platform: PlatformInfo, source: SSHProfileSource) -> None:
         """Changing port forwards triggers reconnect."""
         manager = ConnectionManager(platform=win_platform)
         await manager.ensure_connected("test-host", source, ["-R 9847:localhost:9847"])
@@ -434,8 +449,8 @@ class TestConnectionManagerIdentity:
 
     @pytest.mark.asyncio
     async def test_preserves_existing_forwards_for_shared_carrier(
-        self, win_platform, source
-    ):
+        self, win_platform: PlatformInfo, source: SSHProfileSource
+    ) -> None:
         manager = ConnectionManager(platform=win_platform)
         info1 = await manager.ensure_connected(
             "test-host", source, ["-R 9847:localhost:9847"]
@@ -452,8 +467,8 @@ class TestConnectionManagerIdentity:
 
     @pytest.mark.asyncio
     async def test_separate_carrier_namespace_survives_forwarded_connection(
-        self, unix_platform, source
-    ):
+        self, unix_platform: PlatformInfo, source: SSHProfileSource
+    ) -> None:
         manager = ConnectionManager(platform=unix_platform)
         master = AsyncMock()
         master.returncode = None
@@ -480,8 +495,8 @@ class TestConnectionManagerIdentity:
 
     @pytest.mark.asyncio
     async def test_direct_mode_splits_port_forward_into_tokens(
-        self, win_platform, source
-    ):
+        self, win_platform: PlatformInfo, source: SSHProfileSource
+    ) -> None:
         """Direct-mode forwards must be split into separate argv tokens.
 
         ``-R 9857:127.0.0.1:9857`` has to reach ssh as two args (``-R`` and the
@@ -506,21 +521,21 @@ class TestConnectionManagerExec:
     """Tests for exec_command and open_stdio_channel."""
 
     @pytest.mark.asyncio
-    async def test_exec_command_requires_connection(self, win_platform):
+    async def test_exec_command_requires_connection(self, win_platform: PlatformInfo) -> None:
         """exec_command raises if host is not connected."""
         manager = ConnectionManager(platform=win_platform)
         with pytest.raises(RuntimeError, match="No connection"):
             await manager.exec_command("no-host", "echo hello")
 
     @pytest.mark.asyncio
-    async def test_open_stdio_requires_connection(self, win_platform):
+    async def test_open_stdio_requires_connection(self, win_platform: PlatformInfo) -> None:
         """open_stdio_channel raises if host is not connected."""
         manager = ConnectionManager(platform=win_platform)
         with pytest.raises(RuntimeError, match="No connection"):
             await manager.open_stdio_channel("no-host", "bash")
 
     @pytest.mark.asyncio
-    async def test_open_stdio_uses_large_frame_limit(self, win_platform, source):
+    async def test_open_stdio_uses_large_frame_limit(self, win_platform: PlatformInfo, source: SSHProfileSource) -> None:
         """open_stdio_channel must raise the StreamReader frame limit.
 
         ACP session/update frames carrying a large tool result can exceed
@@ -543,7 +558,7 @@ class TestConnectionManagerExec:
         assert _STDIO_CHANNEL_LIMIT_BYTES > 65536
 
     @pytest.mark.asyncio
-    async def test_exec_command_builds_correct_args(self, win_platform, source):
+    async def test_exec_command_builds_correct_args(self, win_platform: PlatformInfo, source: SSHProfileSource) -> None:
         """Verify SSH args are constructed correctly for exec_command."""
         manager = ConnectionManager(platform=win_platform)
         await manager.ensure_connected("test-host", source)
@@ -568,7 +583,7 @@ class TestConnectionManagerExec:
         assert "BatchMode=yes" in call_args
 
     @pytest.mark.asyncio
-    async def test_disconnect_terminates_active_child_tree(self, win_platform, source):
+    async def test_disconnect_terminates_active_child_tree(self, win_platform: PlatformInfo, source: SSHProfileSource) -> None:
         """Disconnect must reap in-flight direct SSH children."""
         manager = ConnectionManager(platform=win_platform)
         info = await manager.ensure_connected("test-host", source)
@@ -583,13 +598,13 @@ class TestConnectionManagerExec:
         ) as terminate:
             await manager.disconnect("test-host")
 
-        terminate.assert_awaited_once_with(child)
+        terminate.assert_awaited_once_with(child, redact=ANY)
         assert child not in info.child_processes
 
     @pytest.mark.asyncio
     async def test_disconnect_reaps_timed_out_graceful_exit(
-        self, unix_platform, tmp_path
-    ):
+        self, unix_platform: PlatformInfo, tmp_path: Path
+    ) -> None:
         manager = ConnectionManager(platform=unix_platform)
         socket_path = tmp_path / "master.sock"
         socket_path.touch()
@@ -619,13 +634,13 @@ class TestConnectionManagerExec:
         ):
             await manager.disconnect("test-host")
 
-        terminate.assert_awaited_once_with(graceful)
+        terminate.assert_awaited_once_with(graceful, redact=ANY)
 
 
 class TestGetDefaultManager:
     """Tests for the convenience singleton."""
 
-    def test_returns_same_instance(self):
+    def test_returns_same_instance(self) -> None:
         # Reset for test isolation
         import ssh_manager.manager as mod
         mod._default_manager = None

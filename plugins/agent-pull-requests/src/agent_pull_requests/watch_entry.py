@@ -5,9 +5,11 @@ from __future__ import annotations
 from agent_procutil.daemon_instances import DaemonInstanceSpec, daemon_entrypoint
 from pathlib import Path
 
+import argparse
 import os
 import socket
 import sys
+from typing import Any
 from uuid import uuid4
 
 from agent_procutil import spawn_daemon
@@ -18,13 +20,15 @@ from zdd.cutover_lock import CutoverLock
 from .watch_control import WatchControlClient, WatchControlOwner, WatchControlServer
 from .watch_custody import endpoint_tuple
 from .watch_driver import WatchDriver
+from .watch_daemon import Fetch, NativeFetch
 from .watch_invocation import WatchInvocation
 from .watch_journal import WatchJournal, _regular_bytes, _target_selection, read_known_owner
 from .watch_runtime import WatchInstance
 from .watch_retirement import WatchRetirement
+from .watch_transition_active import preflight_watch_state
 
 
-def _client(invocation: WatchInvocation, document: dict, role: str) -> WatchControlClient:
+def _client(invocation: WatchInvocation, document: dict[str, Any], role: str) -> WatchControlClient:
     installation = invocation.fresh_installation()
     if document[role] is None or document["endpoints"][role] is None:
         raise PermissionError("watch owner discovery has no private endpoint custody")
@@ -55,10 +59,10 @@ def dial(invocation: WatchInvocation) -> tuple[str, int, str] | None:
             _require_selection(installation, withdrawal, withdrawn=True)
             from zdd import routing
 
-            require_withdrawn_route(
-                installation, routing.read_table(installation.run_root, strict=True),
-                probe_writer=True,
-            )
+            table = routing.read_table(installation.run_root, strict=True)
+            if table is None:
+                raise PermissionError("watch withdrawn route is unavailable")
+            require_withdrawn_route(installation, table, probe_writer=True)
         return None
     role = "predecessor" if document["phase"] == "rolled-back" else "successor"
     if document[role] is None:
@@ -81,24 +85,29 @@ def dial(invocation: WatchInvocation) -> tuple[str, int, str] | None:
 def _port() -> int:
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
-        return listener.getsockname()[1]
+        return int(listener.getsockname()[1])
 
 
-def call(invocation: WatchInvocation, kind: str, payload: dict, *, boot: bool) -> dict:
+def call(
+    invocation: WatchInvocation, kind: str, payload: dict[str, Any], *, boot: bool,
+) -> dict[str, Any]:
     endpoint = dial(invocation)
     if endpoint is None and boot:
         ensure(invocation)
         endpoint = dial(invocation)
     if endpoint is None:
         return {"error": "no committed installation-local watch owner"}
-    timeout = 27.0 if kind == "register" and payload.get("worktrees_command") else 5.0
+    timeout = (27.0 if kind in ("register", "qualify_target")
+               and payload.get("worktrees_command") else 5.0)
     try:
         return request(
             *endpoint, kind=kind, key=uuid4().hex, payload=payload,
             request_deadline_s=timeout, completion_timeout_s=timeout,
         )
     except DaemonUnavailable:
-        result = {"error": "installation-local watch request completion is unconfirmed"}
+        result: dict[str, Any] = {
+            "error": "installation-local watch request completion is unconfirmed",
+        }
         if kind == "register":
             result["ambiguous_registration"] = True
         elif kind == "unregister":
@@ -108,6 +117,7 @@ def call(invocation: WatchInvocation, kind: str, payload: dict, *, boot: bool) -
 
 def incumbent(
     invocation: WatchInvocation, guard: CutoverLock, *, timeout: float,
+    create_lease: bool = True,
 ) -> WatchControlClient | None:
     """Resolve terminal custody under the caller's whole-transaction guard."""
     guard.require_owned()
@@ -117,7 +127,7 @@ def incumbent(
 
         if _regular_bytes(installation.run_root / "active.json") is not None:
             raise PermissionError("watch native route has no attributable owner journal")
-        require_absent(installation)
+        require_absent(installation, create_lease=create_lease)
         return None
     document = read_known_owner(installation, environment={})
     from .watch_withdrawal import finish, read
@@ -155,7 +165,7 @@ def incumbent(
 def run_target(
     journal: WatchJournal, invocation: WatchInvocation, *, poll_interval: float, timeout: float,
 ) -> CutoverResult:
-    def spawn(port: int, instance_id: str):
+    def spawn(port: int, instance_id: str) -> Any:
         invocation.require_current()
         installation = invocation.fresh_installation()
         environment = dict(os.environ)
@@ -185,15 +195,35 @@ def run_target(
 
 def ensure(
     invocation: WatchInvocation, *, restart: bool = False,
+    if_running: bool = False,
     poll_interval: float = 30.0, timeout: float = 120.0,
 ) -> bool:
     """Ensure an owner is ready; report whether guarded discovery found one."""
     invocation.require_current()
     installation = invocation.fresh_installation()
+    from .master_cli import effective_master_config_path
+    from .watch_transition_fresh import bootstrap_fresh_isolated_root, has_pending_fresh_bootstrap
+
+    effective_master = effective_master_config_path(state_root=installation.state_root)
+    if not has_pending_fresh_bootstrap(installation.state_root, installation=installation):
+        preflight_watch_state(installation.state_root, installation=installation)
     with installation.transaction(timeout=timeout, environment={}) as guard:
         invocation.require_current()
-        owner = incumbent(invocation, guard, timeout=timeout)
+        if not if_running and not os.path.lexists(installation.run_root / "watch-owner-transaction.json"):
+            bootstrap_fresh_isolated_root(
+                installation.state_root, installation=installation, guard=guard,
+            )
+        preflight_watch_state(installation.state_root, installation=installation, guard=guard)
+        owner = incumbent(invocation, guard, timeout=timeout, create_lease=not if_running)
+        if owner is None and if_running:
+            return False
         if owner is not None and not restart and owner.instance.runtime == invocation.runtime:
+            incumbent_master = owner.health(timeout=timeout).get("masterConfig")
+            if incumbent_master != effective_master:
+                raise PermissionError(
+                    "running watch owner uses a different master configuration; "
+                    "run 'agent-pull-requests restart' or stop it first"
+                )
             return True
         manifest = _regular_bytes(installation.plugin_root / "deploy-manifest.json")
         if manifest is None:
@@ -227,13 +257,20 @@ def stop(invocation: WatchInvocation, *, timeout: float = 120.0) -> bool:
     "agent-pull-requests", source=__file__, purpose="production",
     runtime_root=lambda invocation, *args, **kwargs: invocation.runtime.runtime_root,
 )
-def serve_passive(invocation: WatchInvocation, args, *, fetch, native_fetch=None) -> int:
+def serve_passive(
+    invocation: WatchInvocation, args: argparse.Namespace, *, fetch: Fetch,
+    native_fetch: NativeFetch | None = None,
+    bound_fetch: Any = None,
+    master_config: str | None = None,
+) -> int:
     if not args.passive_instance or not 0 < args.port <= 65535:
         raise PermissionError("watch passive entry requires its reserved instance and port")
     owner = WatchControlOwner(
         invocation, fetch=fetch, poll_interval=args.poll_interval,
         instance_id=args.passive_instance,
         native_fetch=native_fetch,
+        bound_fetch=bound_fetch,
+        master_config=master_config,
     )
     writer = owner.writer
     with WatchRetirement(close_owner=lambda: writer.close(timeout=5.0)) as retirement:

@@ -11,10 +11,11 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 from .owner_membership_signal import MembershipSignal, commit as commit_membership
+from .event_write_queue import EventWriteQueue
 
 log = logging.getLogger("agent-bridge")
 
-SCHEMA_VERSION = 48
+SCHEMA_VERSION = 52
 
 # Post-base ``sessions`` columns ensured idempotently on every init, independent
 # of ``schema_version``. Version-gated ``ALTER TABLE ... ADD COLUMN`` migrations
@@ -170,6 +171,7 @@ CREATE INDEX IF NOT EXISTS idx_cold_outage_session ON cold_outages(session_id);
 CREATE TABLE IF NOT EXISTS workspace_embodiments (
     key_digest TEXT PRIMARY KEY,
     facts_digest TEXT NOT NULL,
+    normalized_facts_digest TEXT,
     state TEXT NOT NULL,
     worktree_json TEXT,
     session_id TEXT NOT NULL,
@@ -256,6 +258,7 @@ CREATE TABLE IF NOT EXISTS live_sessions (
     session_id TEXT PRIMARY KEY,
     machine TEXT,
     cwd TEXT,
+    canonical_cwd TEXT,
     worktree_id TEXT,
     repo TEXT,
     branch TEXT,
@@ -265,6 +268,7 @@ CREATE TABLE IF NOT EXISTS live_sessions (
     status TEXT NOT NULL DEFAULT 'live',
     turn_state TEXT,
     last_activity_at REAL,
+    last_turn_completed_at REAL,
     latest_progress TEXT,
     cli_mode INTEGER NOT NULL DEFAULT 0,
     venue TEXT,
@@ -278,6 +282,20 @@ CREATE TABLE IF NOT EXISTS live_session_aliases (
     target_session_id TEXT NOT NULL,
     created_at REAL NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS cli_placement_assignments (
+    session_id TEXT PRIMARY KEY,
+    worktree_id TEXT,
+    cwd TEXT,
+    canonical_cwd TEXT,
+    machine TEXT,
+    venue TEXT,
+    registered_at REAL,
+    updated_at REAL NOT NULL,
+    revision INTEGER NOT NULL DEFAULT 1
+);
+CREATE INDEX IF NOT EXISTS idx_cli_placement_assignments_wt
+    ON cli_placement_assignments(worktree_id);
 
 CREATE TABLE IF NOT EXISTS live_messages (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -344,13 +362,17 @@ class _CoreMixin:
         if not read_only:
             self._db_path.parent.mkdir(parents=True, exist_ok=True)
         self._write_lock = threading.Lock()
+        from .live_inbox_wakeup import LiveInboxWakeup
+        self.live_inbox_wakeup = LiveInboxWakeup()
         self._membership_signal = MembershipSignal()
         self._membership_bind_lock = threading.Lock()
         self._local = threading.local()
-        self._event_write_q: queue.Queue[_EventWriteItem | object] = queue.Queue()
+        self._event_write_q = EventWriteQueue()
         self._writer_state_lock = threading.Lock()
         self._writer_thread: threading.Thread | None = None
         self._writer_error: BaseException | None = None
+        self._local_machine: str | None = None
+        self._foreign_machine_keys: frozenset[str] = frozenset()
         self._read_only_file_id: tuple[int, int] | None = None
         if read_only:
             try:
@@ -366,6 +388,7 @@ class _CoreMixin:
                     )
                 from .runtime_custody import validate_schema
                 from .db_schema import validate_cold_recovery_schema, validate_exact_live_schema
+                from .db_session_schema import validate_workspace_creation_identity_schema
                 from .inbox_custody import validate_schema as validate_inbox_schema
                 from .inbox_consumer_schema import validate_schema as validate_consumer_schema
                 from .turn_custody_schema import validate_schema as validate_turn_schema
@@ -378,9 +401,11 @@ class _CoreMixin:
                 from .status_schema import validate_schema as validate_status_schema
                 from .dispatch_cli_origin import validate_schema as validate_cli_origin_schema
                 from .native_send_settlement_schema import validate_schema as validate_send_settlement
+                from .managed_message_schema import validate_schema as validate_managed_messages
 
                 validate_schema(self._get_conn())
                 validate_cold_recovery_schema(self._get_conn())
+                validate_workspace_creation_identity_schema(self._get_conn())
                 validate_inbox_schema(self._get_conn())
                 validate_consumer_schema(self._get_conn())
                 validate_turn_schema(self._get_conn())
@@ -394,6 +419,7 @@ class _CoreMixin:
                 validate_exact_live_schema(self._get_conn())
                 validate_cli_origin_schema(self._get_conn())
                 validate_send_settlement(self._get_conn())
+                validate_managed_messages(self._get_conn())
                 after = self._db_path.stat()
                 if (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino):
                     raise ValueError("Read-only database changed during preparation")
@@ -476,8 +502,8 @@ class _CoreMixin:
             raise RuntimeError("event writer thread did not stop")
         self._raise_writer_error()
 
-    def flush(self) -> None:
-        """Block until every previously queued event has been committed."""
+    def flush(self, *, session_id: str | None = None) -> None:
+        """Block until previously queued writes settle, optionally for one session."""
         if self._read_only:
             if self._event_write_q.unfinished_tasks:
                 raise PermissionError("Read-only database has unexpected queued writes")
@@ -485,11 +511,17 @@ class _CoreMixin:
         if threading.current_thread() is self._writer_thread:
             return
         self.start_writer()
-        self._event_write_q.join()
+        if session_id is None:
+            self._event_write_q.join()
+        else:
+            self._event_write_q.wait_for_session(session_id)
         self._raise_writer_error()
 
     def close(self) -> None:
         """Flush pending event writes, stop the writer, and close this thread's connection."""
+        wakeup = getattr(self, "live_inbox_wakeup", None)
+        if wakeup is not None:
+            wakeup.notify_all()
         membership = getattr(self, "_owner_membership_source", None)
         if membership is not None:
             try:
@@ -579,8 +611,7 @@ class _CoreMixin:
             self._record_writer_error(exc)
             log.exception("Failed to persist %d queued event(s)", len(batch))
         finally:
-            for _ in batch:
-                self._event_write_q.task_done()
+            self._event_write_q.finish_batch(batch)
 
     def _write_event_batch(self, batch: list[_EventWriteItem]) -> None:
         conn = self._get_conn()

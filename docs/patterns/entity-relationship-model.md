@@ -14,13 +14,11 @@ machine), agent-codespaces (codespace), agent-containers (container).
 The suite tracks ten **entity types**. Nine are durable and each has exactly
 one authoritative owner; the tenth (**agent**) is transient and has none.
 **session** is the one entity whose authoritative store splits by *kind*, not
-joint ownership: a bridge-hosted session (one agent-bridge drives) is owned by
-agent-bridge; a raw interactive-CLI session the Copilot CLI itself started
-(with no bridge involved) is tracked only in its own
-`~/.copilot/session-state/<id>/` directory, which agent-bridge's
-`live-sessions` registry additionally *represents* when that session is
-opened for observation — see rows 3-4 below for exactly which command answers
-which kind:
+joint ownership: a bridge-hosted ACP session is owned by agent-bridge; an
+interactive-CLI session started directly by Copilot CLI is tracked in its own
+`~/.copilot/session-state/<id>/` directory and represented in agent-bridge's
+unified conversation inventory (`agent-bridge list` / `agent-bridge show`) — see
+rows 3-4 below:
 
 | Entity | Owning plugin | What it is |
 |---|---|---|
@@ -68,8 +66,8 @@ commands are added, renamed, or filled in.
 |---|---|---|
 | 1 | Given a session id, what worktree is it assigned to? | `agent-worktrees session-lineage --session-id <id> --json` |
 | 2 | Given a worktree, enumerate all sessions ever assigned to it | `agent-worktrees list-sessions --worktree <id> --json` (machine-wide: `--all-projects`) |
-| 3 | Given a session id, what is its active bridge state (live? driving agent? observed/steered?) | For an **interactive-CLI (represented) session**: `agent-bridge live-sessions resolve --handle <session-id>` returns status, liveness, `turn_state`, and `latest_progress` (`live-sessions` registers only represented CLI sessions, not general bridge-hosted ACP sessions). For **any** bridge-hosted session (represented or not), `agent-bridge session-usage <session-id>` reports `status` (a liveness proxy: e.g. running/idle/completed) plus turn/context usage — but not `driven_by`/observed-or-steered detail, which is a `live-sessions`-only (represented-session) concept. |
-| 4 | Given a worktree, what is its active bridge state | For an interactive-CLI (represented) session on that worktree: `agent-bridge live-sessions resolve --handle <worktree-id>` (or `live-sessions list --worktree-id <id>`) — same represented-session-only scope as row 3. |
+| 3 | Given a session id, what is its active bridge state (live? driving agent? observed/steered?) | `agent-bridge show <session-id> --all-projects --json` inspects one exact conversation uniformly across both CLI and ACP sessions (status, hosting, control, `active`/`activity_reason`, `disposition.activity`, route, and `controller` when present). Use `agent-bridge list --active --all-projects --json` (or `--fleet`) to enumerate active conversations, `agent-bridge session-usage <session-id>` for context/turn usage stats, and `GET /api/v1/live-sessions/{id}` when representation-only registration fields (`turn_state`, `liveness`, full `latest_progress`) are needed. (`agent-bridge live-sessions` CLI listing/resolve is retired.) |
+| 4 | Given a worktree, what is its active bridge state | `agent-bridge show <worktree-id> --all-projects --json` (or `agent-bridge list --active --all-projects --json` / `list --active --fleet --json`) — resolves the worktree uniformly across CLI and ACP conversations. |
 | 5 | Given a task id, resolve its assigned worktree, session, and bridge state | **Composable for the live case, a genuine gap for the durable case.** `agent-dispatch show <task_id>`/`list` already **overlay** live-session status for a CLI-embodied task: it joins the task's owner worktree against agent-bridge's live-session registry and adds an `embodiment` block (`driven_by`, `status`, `turn_state`/`liveness`, heartbeat) — cross-machine too (resolves over the SSH mesh when the owner is a remote machine). See `agent-dispatch`'s own skill, § Inspect. That overlay is **absent by design** the moment the task's worktree is no longer live (best-effort/read-only) — resolving the session for *that* case is the same durable gap as the `—` row below (issue #3555), not a separate one. Tracked as [issue #3556](https://github.com/ThomasMichon/copilot-extensions/issues/3556) to decide whether a single command spanning both the live-overlay and durable-fallback cases is worth adding once #3555 lands. |
 | 6 | Given a session id, enumerate its conversation history and compute stats (turn count, token usage, `context_pct`, duration) | Intentional two-call composition (rule 4): `agent-bridge session-usage <session-id>` for stats; for an **ACP event-backed session**, separately use `agent-bridge read <session-id> --range A:B` (inclusive event IDs) or `--tail N` for cursor-neutral rendered history. Represented interactive-CLI reads return bounded result snapshots, not rendered conversation history. The [session-report decision](#session-report-composition) records the rationale and this limitation for [issue #3557](https://github.com/ThomasMichon/copilot-extensions/issues/3557). |
 | 7 | Given a worktree, identify its handoff chain | `agent-worktrees worktree-lineage --worktree <id> --json` (or `handoff-trace <worktree-id>`) |

@@ -3,6 +3,30 @@ requires = ["setuptools>=83.0.0"]
 build-backend = "setuptools.build_meta"
 
 [tool.uv]
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "readiness-isolation.json" },
+    { file = "setup.py" },
+    { file = "_standalone_runtime_build.py" },
+    { file = "packaged-assets.json" },
+    { file = "scripts/**/*.py" },
+    { file = "scripts/**/*.ps1" },
+    { file = "scripts/**/*.sh" },
+    { file = "scripts/**/*.cmd" },
+    { file = "scripts/**/*.conf" },
+    { file = "scripts/**/*.pyz" },
+    { file = "scripts/**/*.json" },
+    { file = "scripts/**/*.yaml" },
+    { file = "scripts/**/*.awk" },
+    { file = "scripts/**/*.cs" },
+    { file = "scripts/**/*.mjs" },
+    { file = "scripts/*python-version.txt" },
+    { file = "../../libs/versioned-runtime/standalone_build.py" },
+    { file = "../../libs/versioned-runtime/versioned_runtime*.py" },
+    { file = "src/agent_worktrees/**/*.json" },
+    { file = "src/agent_worktrees/**/*.py" },
+    { file = "src/agent_worktrees/**/*.sh" },
+]
 exclude-newer = "7 days"
 
 [project]
@@ -11,7 +35,7 @@ version = "1.5.5-dev285"
 description = "Worktree isolation system for concurrent Copilot CLI sessions"
 readme = "README.md"
 license = "MIT"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 authors = [
     { name = "Thomas Michon" }
 ]
@@ -20,6 +44,7 @@ dependencies = [
     "agent-configuration-layers",
     "pyyaml>=6.0.3",
     "packaging>=23",
+    "marko>=2.2.5,<3",
     "tomli>=2 ; python_version < '3.11'",
     "cryptography>=50.0.0 ; sys_platform != 'win32' or platform_machine != 'ARM64'",
     "agent-config-migrate",
@@ -35,12 +60,17 @@ dependencies = [
     "agent-machine-transport",
     "agent-worktree-identity",
     "agent-update-telemetry",
+    "agent-process-telemetry",
     "agent-update-driver",
     "agent-repository-policy",
     "agent-copilot-driver-core",
+    "agent-killswitch",
+    "agent-cli-core",
 ]
 
 [tool.uv.sources]
+agent-cli-core = { path = "../../libs/cli-core", editable = true }
+agent-killswitch = { path = "../../libs/killswitch", editable = true }
 agent-pr-filters = { path = "../../libs/pr-filters", editable = true }
 agent-copilot-driver-core = { path = "../../libs/copilot-driver-core", editable = true }
 agent-configuration-layers = { path = "../../libs/configuration-layers", editable = true }
@@ -121,6 +151,9 @@ agent-machine-transport = { path = "../../libs/machine-transport", editable = tr
 # local copy.
 agent-update-telemetry = { path = "../../libs/update-telemetry", editable = true }
 agent-update-driver = { path = "../../libs/update-driver", editable = true }
+# Optional, content-free consumer-telemetry command route for finite CLI
+# runs (module ``process_telemetry``); inert without the local admission file.
+agent-process-telemetry = { path = "../../libs/process-telemetry", editable = true }
 
 [project.scripts]
 agent-worktrees = "agent_worktrees.current_roster_entry:console_entry"
@@ -133,6 +166,8 @@ dev = [
     "pytest>=9.1.1",
     "pytest-xdist>=3.8,<4",
     "psutil>=6",
+    "setuptools>=83.0.0",
+    "wheel>=0.45.1",
     # Exercise the runtime's Python 3.10 TOML fallback on newer test interpreters too.
     "tomli>=2",
 ]
@@ -160,5 +195,8 @@ select = ["E", "F", "W", "I", "UP", "B", "RUF"]
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.data-files]
+"share/copilot-extensions/agent_worktrees" = ["readiness-isolation.json"]
+
 [tool.setuptools.package-data]
-agent_worktrees = ["pre_push.sh", "repository-authentication-v1.json", "new-admission-v1.json", "sync-progress-v1.json"]
+agent_worktrees = ["pre_push.sh", "repository-authentication-v1.json", "repos-gh-v1.json", "new-admission-v1.json", "sync-progress-v1.json", "metadata/*.json"]

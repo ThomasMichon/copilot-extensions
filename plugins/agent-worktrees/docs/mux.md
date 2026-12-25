@@ -3,8 +3,8 @@
 agent-worktrees runs your interactive Copilot sessions inside a **terminal
 multiplexer** — `tmux` on Linux/WSL, `psmux` on Windows. This page explains
 *why* that matters and *when* you want a muxed session versus a plain,
-non-muxed worktree. For the mechanics (status bar, per-session config, the
-opt-in keybinds) see [cli-reference.md § Status bar segment](cli-reference.md#status-bar-segment-tmux--psmux);
+non-muxed worktree. For the mechanics (status bar, scoped defaults and optional
+host-wide tuning) see [cli-reference.md § Status bar segment](cli-reference.md#status-bar-segment-tmux--psmux);
 for the launch surface see [The Worktree Picker](picker.md).
 
 ## Why a multiplexer
@@ -95,6 +95,47 @@ action-time native reader described below can establish stopped mux state.
 
 ### Preserve first when discovery is unavailable
 
+New installations and provider selection require PSMux 3.4.0 or newer; 3.4.0 is
+the preferred installer version. This does not revoke observation or attachment
+of existing 3.3.5 sessions. The native observation path below retains legacy
+registration support, and installation refuses provider replacement while any
+provider process is present or its absence is unconfirmed. In that state the
+installer instead puts the required version side by side under
+`%USERPROFILE%\.agent-worktrees\psmux\<version>\`, from the WinGet
+portable archive after it verifies the manifest SHA-256 and the binary file
+version. If that version directory already exists but is empty, damaged or
+holds another version, the installer leaves it unchanged and uses a new
+`<version>-r<id>` directory instead. It then moves the selected directory
+before older PSMux entries on the user PATH. The older provider keeps its live sessions, and a newer client can still
+list, capture and attach them. Legacy binaries without version metadata are not
+executed merely to discover their version while provider activity may be live.
+The in-place package upgrade still runs only after the live-session gate is
+satisfied; changing this source policy neither updates a running provider nor
+migrates its sessions.
+
+The canonical Windows creation owner checks the selected executable's native
+file-version resource before preparing a pane. An old or unknown version
+refuses new creation from that executable. When the PATH copy is old, the
+owner selects the newest side-by-side or WinGet package copy that passes the
+same 3.4.0 floor and puts its directory first on the new pane's PATH,
+including a PATH value that the launch plan sets for the pane; no
+fallback admits an older binary. If no copy passes, the refusal names the
+side-by-side update as the remedy. This read starts no provider process. An existing-session join returns before that check,
+so legacy reattachment does not acquire a new creation-version requirement.
+Manager checks the same passive metadata after the join decision and before
+selecting a creation owner, preserving that floor even with an older Core or
+the legacy creation path. Existing joins bypass both checks.
+Native qualification pins and its exact-version validator must agree; the
+workflow/validator consistency control checks both prerequisite release URLs.
+
+For an existing worktree, the interactive resolver carries a fresh positive mux
+observation as the boolean `mux_join_existing` launch-plan hint. Manager consumes
+it only to join that exact worktree's session, without starting observation or
+creation helpers again. An attachment failure exits without falling through to
+creation. Missing, false or non-boolean hints retain normal native observation;
+unknown presence never authorizes creation. This hint is not an absence proof,
+a persisted liveness cache or permission to replay a cold-start prompt.
+
 A missing listing is not proof of process death or a safe replacement target.
 PSMux can run registration cleanup on startup even for nominal reads such as
 `has-session`, `list-sessions` and version queries. Public reports
@@ -104,21 +145,23 @@ PSMux can run registration cleanup on startup even for nominal reads such as
 or subsequent orphan reaping. A successful but incomplete listing is another
 failure class ([psmux/psmux#809](https://github.com/psmux/psmux/issues/809)).
 
-The resident Worktrees mux enumeration and batched status reads therefore do
-not execute PSMux. They use the existing Driver owner's
-[finite native observation](../../../libs/copilot-driver-core/README.md#finite-psmux-observation),
-as do creation/check-or-join and Manager discovery/client refresh. Fresh
-authenticated session/pane replies establish presence and actual client rows
-supply counts. Missing rendezvous needs complete native server coverage to establish absence;
-partial, stale, refused or timed-out queries remain unknown, not an empty
-catalog. Independent worktree, Git and process facts can still publish.
-Authoritative batched status raises when any native row is unobserved, so
-reclaim cannot interpret an unavailable row's default `exists=False` as death.
-The separate display API preserves available rows alongside unknown ones.
+Worktrees activity and batched status cross-reference exact session names from
+the selected client's bounded `list-sessions` response. On Windows, the reader
+first uses the Driver's passive file-version check to select a PSMux 3.4.0 or
+newer client. It never executes a legacy or unknown client to qualify it.
+Blank rows (including a trailing empty row), malformed counts, duplicate
+sessions, diagnostics and failed queries remain unknown. Only the qualified
+client's explicit no-server response confirms an empty Windows catalog.
+This name-based observation does not require coverage of unrelated server
+processes and does not prove that a checkout is safe to remove.
+
+Creation/check-or-join, resident mux enumeration and Manager discovery/client
+refresh retain the Driver owner's
+[finite native observation](../../../libs/copilot-driver-core/README.md#finite-psmux-observation).
+Their missing-rendezvous and process-custody guards remain independent.
 Last-known mux presence retains its original timestamp when fresh observation
-fails; it is not refreshed into current proof. TMux retains bounded CLI
-observations, but malformed rows, duplicate sessions, diagnostics and failed
-fallback probes cannot establish absence.
+fails; it is not refreshed into current proof. Independent worktree, Git and
+process facts can still publish.
 
 Open can reattach to an observed live session without creating or reseeding
 it, and cold Open uses the same Driver check/create lease. Unknown presence
@@ -129,9 +172,17 @@ PSMux CLI fallback. Explicit foreground attach/create and provider writes still
 run PSMux and retain its startup-cleanup risk. This mitigation does not repair
 lost registrations or authorize provider restart, recovery or a host update.
 Fresh observations do not reactivate automatic pane discovery/status-bar
-repainting through the PSMux CLI. Worktrees publishes current roster facts;
-Manager's periodic status-option writes remain refused. Cached in-pane bar
-text is not fresh listing evidence.
+repainting through the PSMux CLI. The elected Worktrees monitor publishes its
+computed session options directly through Driver Core's native status transport,
+with native-incarnation fences and readback; Manager is optional. Fresh matching
+Manager mappings remain usable. Other connected native sessions require a unique
+canonical tracking record and a live pane at that record's exact worktree path,
+with at most two attribution probes per round-robin pass. Attributed paths feed
+the existing scheduled content refresher, not a second updater or the render
+path. Each completed path is projected to that pass's admitted native target
+immediately, before rotating attribution can outlive the content cache's TTL.
+An unavailable tracked directory skips only that candidate. Unknown or ambiguous
+targets receive no write. Cached in-pane bar text is not fresh listing evidence.
 Legacy `status-updater` entrypoints also skip PSMux rather than restarting that
 CLI polling loop when monitor registration is unavailable. Manager's warm
 Picker observes presence and incarnation natively; an unknown observation
@@ -166,8 +217,8 @@ and mux-live controls become unavailable along with the badge; preserved raw
 client counts and Git facts do not remain current control evidence. A fresh
 publication restores the normal controls.
 
-This mitigation retains automatic PSMux status-painting restrictions while
-restoring fresh listings and client-count refresh. It does **not** make explicit
+This mitigation retains the automatic PSMux CLI restrictions while
+restoring native status publication, fresh listings and client-count refresh. It does **not** make explicit
 creation, attachment, recovery or shutdown commands harmless, upgrade PSMux,
 repair a running server, or qualify another executable with the same protocol.
 Strict action-time Windows checks retain the bounded native reader, now
@@ -188,16 +239,165 @@ every live native server; the files are never removed or repaired.
 
 The reader has a five-second total budget, bounded registration/reply sizes
 and process counts. It never writes registrations, starts a server, repairs
-an orphan, attaches a client, paints status or sends pane input. An unreadable
-process, unsupported command-line mode, missing live-server registration,
-PID reuse, rename, duplicate names across namespaces, authentication failure,
-incomplete reply or changing inventory remains unknown.
+an orphan, attaches a client, paints status or sends pane input. A process
+that verifiably exits during the census (its PID no longer opens, or its exit
+code is observed) is absent. A process this token may not open, such as an
+elevated server observed by a medium-integrity monitor, cannot be classified
+as server or client, so it is kept as a possible server under its
+system-snapshot start time: authenticated registration coverage must still
+prove it, and an uncovered inaccessible process (including an elevated
+client) keeps the result unknown. Any other unreadable process, unsupported
+command-line mode, missing live-server registration, PID reuse, rename,
+duplicate names across namespaces, authentication failure, incomplete reply
+or changing inventory remains unknown; the error names the PID, the
+unreadable field and the Win32 error where one applies.
 `PSMUX_DATA_DIR` must be absolute when set; live
 servers whose registrations are outside that selected directory also prevent
 a complete result. This conservative action-time support does not re-enable
-periodic discovery or change cleanup authority. A silent failed PSMux CLI
+periodic PSMux CLI discovery or change cleanup authority. A silent failed PSMux CLI
 presence query still cannot authorize a cold replacement, and failed
 reachability does not make a mux-homed process reclaimable.
+
+### In-place PSMux replacement: preserve the running image name
+
+Prefer the normal side-by-side update above. The installer does **not** move
+live images: its native live/unknown-provider guard selects side-by-side
+installation, and in-place WinGet package replacement requires confirmed
+provider absence. Do not bypass that guard with `--uninstall-previous`,
+`--force`, a process stop, or an ad-hoc backup rename.
+
+An explicitly approved **in-place binary replacement** is a different
+operation from uninstalling/reinstalling the portable package. It must preserve
+the old running image as well as install the incoming binary. PSMux 3.4.0's
+`cleanup_stale_port_files` checks server image stems against
+`psmux`/`tmux`/`pmux`. Renaming a running `psmux.exe` to `psmux.old.exe`,
+`psmux-backup.exe`, or another stem can cause a subsequent client startup to
+delete that still-live server's port registration. Even a nominal CLI read can
+run that cleanup. Keeping a copy of the bytes elsewhere does not repair the
+running process's image identity.
+
+Use this flow only with the installation owner's approval and an incoming
+publication method that does not terminate existing providers:
+
+1. Exclude competing package updates through the existing owner. Inventory
+   the affected servers using native process/registration observation, not
+   `psmux -V` or `list-sessions`. Record each PID, native creation identity and
+   actual executable path, the existing registrations, and the incoming
+   release/version. Verify the incoming bytes through the normal source and
+   file-version checks before moving anything. Unknown ownership, unreadable
+   image paths or an unsupported updater stop this operation.
+2. Resolve a **non-disposable, installer-owned retention directory on the
+   same volume as the running image**. The standard layout is
+   `%USERPROFILE%\.agent-worktrees\psmux\retained\<version>-<pid>\psmux.exe`.
+   Create a fresh destination; never overwrite another retained generation.
+   If that root is on another volume, use an owner-approved durable location
+   on the image's volume or stay side by side. Do not substitute Temp, a test
+   fixture, an expiring scratch directory, or a copy/delete fallback.
+3. Revalidate the recorded native identities and paths immediately before
+   the move. Move each distinct running image **without changing its basename
+   from `psmux.exe`** into its retained directory. For example, with both paths
+   already resolved and qualified, use
+   `Move-Item -LiteralPath $runningImage -Destination $retainedImage -ErrorAction Stop`,
+   where `$retainedImage` ends in `\psmux.exe`, not `.old.exe` or `.bak`.
+   Several servers may share one image: retain it once and account for every
+   dependent PID. Preserve required companion files; if their coexistence
+   cannot be established, use the normal side-by-side flow instead.
+4. Re-read native image identity for those same PIDs and creation identities.
+   Every affected process must still be running from its intended retained
+   `psmux.exe` path. A successful file move alone is not proof. On a partial
+   or uncertain result, preserve the journal and inspect both paths rather
+   than repeating the move or starting a PSMux client.
+5. Publish the verified incoming binary at the original `psmux.exe` path
+   through the approved installation owner, without an uninstall/kill phase.
+   Read back its file version and the owner-selected client path. Keeping
+   the old process alive does not by itself prove the incoming selection.
+6. Verify preserved server registrations, native session/pane observations
+   and existing joins without creating or reseeding sessions. Record the
+   actual outcome and retained paths in the owner's upgrade journal. Keep
+   each retained image until all dependent processes have exited naturally
+   and its other owner references are released; age, an incoming version
+   check, or a completed installer is not deletion permission.
+
+**Recovery after an unsafe rename:** do not signal or kill the server, delete
+port files, or run another PSMux client to diagnose it. Pin the affected native
+PID/creation identity and the actual renamed image first. Under the same
+owner's exclusion, move that exact image on the same volume into a fresh,
+non-disposable retained directory **as `psmux.exe`**, then re-read the same
+process's image path and existing registrations. Do not overwrite an incoming
+`psmux.exe` to restore the name. An image already kept in Temp also needs a
+durable retained home, even when its basename is correct. If cleanup already
+removed registrations, fixing the filename does not recreate them or prove
+the sessions recoverable. Preserve the processes and evidence and ask the
+existing native owner whether supported registration recovery is available;
+report it as unavailable when it is not. Do not invent rows, restart the
+provider, or claim success.
+
+### Resident state-only status projection
+
+The elected monitor projects already-computed Worktrees state, not Git work.
+One completed native inventory batch supplies session membership, incarnation
+and attached-client counts for the pass; it does not probe each worktree with
+`has-session`. Unknown inventory is not an empty catalog, and a cached live
+mapping absent from the current batch does not authorize a status write.
+
+Each presentation batch reads each project's passive current-roster snapshot
+once. Current content-disposition closure descriptors take precedence over completed
+segment-cache values. Otherwise the monitor retains a completed segment or
+marks advisory/pending state explicitly; projection never invokes the
+compute-on-miss segment getter, Git classification or a refresh request.
+The normal TMux monitor path also uses this read-only segment view. Explicit
+status commands and the existing Git sweep, lifecycle and watcher owners retain
+their own refresh behavior.
+Managed live mux projects remain enrolled in that scheduled roster computation
+even without a Picker, list request or runtime demand. Passive roster reads do
+not enroll runtime demand or request refreshes. Path lookup uses one per-project index
+and refuses ambiguous paths; current CONVO descriptors retain their computed
+conversation turn count, while advisory roster counts stay suppressed.
+Path identity follows the segment cache's normalized real-path rule, including
+trailing separators and symlink aliases.
+
+Roster `ACTIVE` is a liveness disposition, not a content status. For observed
+mux worktrees in that state, the scheduled computation owner also refreshes the
+separate content-segment cache after releasing the roster observation ticket.
+The cache retains its existing TTL, invalidation and cleanup ownership.
+Every content observation rechecks lifecycle admission and governance; pending
+priority ends the batch rather than waiting under the shared lock. A stored
+empty project remains a known POSIX cache owner, avoiding repeated path scans
+without weakening cleanup fences.
+Presentation prefers completed fresh content bytes and never substitutes
+`ACTIVE` for DIRTY, WIP or CONVO. When an identified active roster row outlives
+the fresh content entry, the same cache owner can retain its last completed
+segment with an explicit `(stale)` marker. The marker applies to the whole
+retained string, including any historical counts. This presentation-only copy
+is bound to the project, normalized checkout path, worktree ID and creation
+nonce. Recreating the same ID at the same path with a different nonce refuses
+the predecessor's copy. The roster path must match the managed checkout path.
+Identity is captured from the actual rendered record together with its returned
+segment, not from an earlier alias lookup. Missing, mismatched or multiple
+renderer observations cannot populate this copy; ordinary fresh output is
+unchanged.
+An otherwise usable renderer record without a worktree ID cannot retain it.
+The copy survives ordinary expiry, invalidation and an in-flight observation,
+but never supplies
+fresh-cache, hook or action evidence. Missing or unsupported roster subjects,
+retained cleanup and a retiring owner cannot use it.
+No completed matching content still means pending; projection never triggers
+Git work to fill that gap. The content TTL, invalidation and refresh cadence
+remain unchanged.
+Registered standalone TMux paths also enter a separate content pass after the
+scheduled served-session projection, even when no adopted project or tracking
+record exists. This pass uses the same content cache and restores each
+captured project context under the existing lock, skipping work when lifecycle
+priority is pending. A cold read can remain pending for one pass; subsequent
+projection reads completed content without invoking Git.
+
+Native presentation runs before bulk roster collection. During that same
+owner's roster pass, moderated cooperative progress between record observations
+and serialization can project another batch without waiting for the whole
+project's Git roster. It creates no thread, daemon or second publisher, preserves
+the active project and observation/cleanup ownership, and skips publication
+when lifecycle priority is pending rather than waiting inside the roster lock.
+Publication duration does not consume an individual Git observation's deadline.
 
 For an affected host:
 
@@ -286,13 +486,41 @@ authorize recovery.
 `tmux` (Linux/WSL) and `psmux` (Windows) are different implementations of the
 **same** model — a named, detachable session with a status bar. The launcher
 (relocated to Worktree Manager's `bin/` in Phase 3b Sub-slice 2a Step 2)
-configures them **per session** (`set -t <session>`, never a global `-g`), so
-**neither agent-worktrees nor Worktree Manager owns or overwrites** your
-personal `~/.tmux.conf` / `~/.psmux.conf`, and ad-hoc mux sessions you start
-yourself are untouched. The few server-global settings it can't scope
-per-session (keystroke passthrough, `escape-time`) live in an **opt-in**
-`apply-mux-keybinds.{sh,ps1}` you run only if you want them.
+applies ordinary options to the named session. PSMux create/join also
+automatically sources passthrough and Companion bindings into that worktree's
+private server; server-global directives in that fragment do not target the
+other PSMux servers. Shared-server tmux key tuning is deliberately opt-in.
+Ordinary launch does not rewrite personal `~/.tmux.conf` / `~/.psmux.conf`.
+The separate `apply-mux-keybinds.{sh,ps1}` helpers default to persisting a
+managed block when explicitly invoked; the PowerShell helper additionally
+applies the fragment to every listed live server, including personal sessions.
+Legacy owned-file retirement retains its own lifecycle/approval boundary,
+not permission to remove unknown or edited personal files.
 Full detail: [cli-reference.md § Status bar segment](cli-reference.md#status-bar-segment-tmux--psmux).
+
+## PSMux wheel input
+
+The PowerShell helper and private-session passthrough fragment enable
+`mouse on` and `scroll-enter-copy-mode off`. PSMux handles wheel-up and
+wheel-down natively, outside the root key table; clearing that table does
+not require re-adding tmux's `WheelUpPane` / `WheelDownPane send-keys -M`
+bindings. PSMux does not implement those mouse-key bindings.
+
+The target and receiving application still determine delivery:
+
+- The reported [PSMux3.3.4 receiver](https://github.com/psmux/psmux/blob/v3.3.4/src/window_ops.rs#L923-L977)
+  forwards both directions to alternate-screen applications. A main-screen
+  application does not acquire mouse forwarding from a tmux-style binding.
+- [PSMux3.4.0's actual predicate](https://github.com/psmux/psmux/blob/v3.4.0/src/window_ops.rs#L396-L398)
+  also permits an application-attributed mouse protocol. Applications that
+  do not satisfy its gate retain native scrollback/copy-mode behavior; no
+  unconditional arrow-key or Enter translation is installed.
+
+These are source-supported capability boundaries, not a census of installed
+versions or a guarantee for every frontend. Successful `source-file` execution
+alone does not prove that an application received a wheel event. Ordinary
+tmux retains its supported mouse bindings. New-session version selection,
+older-session compatibility and runtime upgrades keep their existing owners.
 
 ## Troubleshooting: every mux session died at once
 

@@ -222,30 +222,101 @@ if (-not $env:COPILOT_PLUGIN_INSTALL_STAGED -or
                 # and log. The killed child's stage dir has a dead owner pid, so
                 # the next run's pid-guarded reap cleans it; its half-built slot
                 # has no completion marker, so it is tossed + rebuilt (retry).
-                # Deadline: <NAME>_INSTALL_DEADLINE_SEC, else
-                # COPILOT_PLUGIN_INSTALL_DEADLINE_SEC, else 480s; <=0 disables.
+                # The default bounds output inactivity, not a progressing build
+                # followed by cutover. Explicit deadline overrides retain their
+                # elapsed-time meaning; <=0 disables.
                 $__wdDeadline = 480
                 $__wdEnvVar = (($__selfStageName -replace '[^A-Za-z0-9]+', '_').ToUpper()) + '_INSTALL_DEADLINE_SEC'
                 $__wdRaw = [Environment]::GetEnvironmentVariable($__wdEnvVar)
                 if (-not $__wdRaw) { $__wdRaw = $env:COPILOT_PLUGIN_INSTALL_DEADLINE_SEC }
                 if ($__wdRaw) { [void][int]::TryParse([string]$__wdRaw, [ref]$__wdDeadline) }
+                $__wdExplicit = [bool]$__wdRaw
+                if (Get-Variable -Name 'InstallerWatchdogDefaultApplied' -ValueOnly -ErrorAction SilentlyContinue) {
+                    $__wdExplicit = $false
+                }
                 $__selfStageArgs = (@('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $__selfStagedEntry) + $__selfStageFwd |
                     ForEach-Object {
                         '"' + ([regex]::Replace(
                             [regex]::Replace([string]$_, '(\\*)"', '$1$1\"'), '(\\+)$', '$1$1'
                         )) + '"'
                     }) -join ' '
-                $__wdChild = Start-Process -FilePath $__selfStageExe -PassThru -NoNewWindow `
-                    -WorkingDirectory $env:USERPROFILE `
-                    -ArgumentList $__selfStageArgs
+                $__wdStart = New-Object System.Diagnostics.ProcessStartInfo
+                $__wdStart.FileName = $__selfStageExe
+                $__wdStart.Arguments = $__selfStageArgs
+                $__wdStart.WorkingDirectory = $env:USERPROFILE
+                $__wdStart.UseShellExecute = $false
+                $__wdStart.CreateNoWindow = $true
+                $__wdStart.RedirectStandardOutput = $true
+                $__wdStart.RedirectStandardError = $true
+                $__wdChild = [Diagnostics.Process]::Start($__wdStart)
                 # Windows PowerShell must retain the handle before waiting to preserve ExitCode.
                 $null = $__wdChild.Handle
-                if ($__wdDeadline -gt 0 -and -not $__wdChild.WaitForExit($__wdDeadline * 1000)) {
-                    try { & taskkill.exe /PID $__wdChild.Id /T /F 2>&1 | Out-Null } catch {}
-                    try { Stop-Process -Id $__wdChild.Id -Force -ErrorAction SilentlyContinue } catch {}
+                $__wdClock = [Diagnostics.Stopwatch]::StartNew()
+                $__wdLastOutput = 0L
+                $__wdRootExitAt = -1L
+                $__wdExpired = $false
+                $__wdFailure = $null
+                $__wdOutputCancel = New-Object System.Threading.CancellationTokenSource
+                $__wdPipes = @(
+                    @{ Stream = $__wdChild.StandardOutput.BaseStream; Sink = [Console]::OpenStandardOutput(); Buffer = (New-Object byte[] 8192); Read = $null; Write = $null; Done = $false },
+                    @{ Stream = $__wdChild.StandardError.BaseStream; Sink = [Console]::OpenStandardError(); Buffer = (New-Object byte[] 8192); Read = $null; Write = $null; Done = $false }
+                )
+                try {
+                    foreach ($__wdPipe in $__wdPipes) {
+                        $__wdPipe.Read = $__wdPipe.Stream.ReadAsync($__wdPipe.Buffer, 0, $__wdPipe.Buffer.Length)
+                    }
+                    while ($true) {
+                        foreach ($__wdPipe in $__wdPipes) {
+                            if ($__wdPipe.Write -and $__wdPipe.Write.IsCompleted) {
+                                $null = $__wdPipe.Write.GetAwaiter().GetResult()
+                                $__wdPipe.Write = $null
+                                $__wdLastOutput = $__wdClock.ElapsedMilliseconds
+                                $__wdPipe.Read = $__wdPipe.Stream.ReadAsync($__wdPipe.Buffer, 0, $__wdPipe.Buffer.Length)
+                            }
+                            if (-not $__wdPipe.Done -and -not $__wdPipe.Write -and $__wdPipe.Read.IsCompleted) {
+                                $__wdCount = $__wdPipe.Read.GetAwaiter().GetResult()
+                                if ($__wdCount -eq 0) {
+                                    $__wdPipe.Done = $true
+                                } else {
+                                    $__wdLastOutput = $__wdClock.ElapsedMilliseconds
+                                    $__wdPipe.Write = $__wdPipe.Sink.WriteAsync(
+                                        $__wdPipe.Buffer, 0, $__wdCount, $__wdOutputCancel.Token
+                                    )
+                                }
+                            }
+                        }
+                        if ($__wdChild.HasExited) {
+                            if ($__wdRootExitAt -lt 0) { $__wdRootExitAt = $__wdClock.ElapsedMilliseconds }
+                            # Descendants can retain inherited pipes after the installer has completed.
+                            if (($__wdPipes[0].Done -and $__wdPipes[1].Done) -or
+                                ($__wdClock.ElapsedMilliseconds - $__wdRootExitAt -ge 2000)) { break }
+                        } else {
+                            $__wdElapsed = $__wdClock.ElapsedMilliseconds
+                            if (-not $__wdExplicit) { $__wdElapsed -= $__wdLastOutput }
+                            if ($__wdDeadline -gt 0 -and $__wdElapsed -ge ([long]$__wdDeadline * 1000)) {
+                                $__wdExpired = $true
+                                break
+                            }
+                        }
+                        Start-Sleep -Milliseconds 20
+                    }
+                } catch {
+                    $__wdFailure = $_
+                } finally {
+                    if ($__wdExpired -or $__wdFailure) {
+                        try { & taskkill.exe /PID $__wdChild.Id /T /F 2>&1 | Out-Null } catch {}
+                        try { Stop-Process -Id $__wdChild.Id -Force -ErrorAction SilentlyContinue } catch {}
+                    }
+                    $__wdOutputCancel.Cancel()
+                    foreach ($__wdPipe in $__wdPipes) { $__wdPipe.Stream.Dispose() }
+                    $__wdOutputCancel.Dispose()
+                }
+                if ($__wdFailure) { throw $__wdFailure }
+                if ($__wdExpired) {
                     $__wdLog = Join-Path (Join-Path $env:USERPROFILE ".$__selfStageName") 'reconcile.err.log'
                     try {
-                        Add-Content -LiteralPath $__wdLog -Value ("[{0}] WATCHDOG-KILL {1}: install exceeded {2}s deadline (child pid {3}); killed tree. Slot lacks a completion marker -> will be tossed + retried. Stage: {4}" -f ((Get-Date).ToUniversalTime().ToString('s') + 'Z'), $__selfStageName, $__wdDeadline, $__wdChild.Id, $__selfStageDir)
+                        $__wdKind = if ($__wdExplicit) { 'elapsed-time' } else { 'output-inactivity' }
+                        Add-Content -LiteralPath $__wdLog -Value ("[{0}] WATCHDOG-KILL {1}: install exceeded {2}s {5} deadline (child pid {3}); killed tree. Inspect incoming readiness and selections before retrying. Stage: {4}" -f ((Get-Date).ToUniversalTime().ToString('s') + 'Z'), $__selfStageName, $__wdDeadline, $__wdChild.Id, $__selfStageDir, $__wdKind)
                     } catch {}
                     exit 124
                 }
@@ -315,6 +386,7 @@ function Write-Ok      { param([string]$Msg) Write-Host "  [OK]   $Msg" -Foregro
 function Write-Skip    { param([string]$Msg) Write-Host "  [SKIP] $Msg" -ForegroundColor Cyan }
 function Write-Fail    { param([string]$Msg) Write-Host "  [FAIL] $Msg" -ForegroundColor Red }
 function Write-Step    { param([string]$Msg) Write-Host "  ...    $Msg" -ForegroundColor DarkGray }
+function Write-Warn    { param([string]$Msg) [Console]::Error.WriteLine($Msg) }
 
 # -- Paths --------------------------------------------------------------
 
@@ -407,90 +479,89 @@ function Remove-ConsoleTrampolines {
 function Get-BootstrapPython {
     param([switch]$ExternalOnly)
     if ($WheelProfile) { return $WheelPython }
-    # Construction helpers share the native driver's 3.11 floor, not the
-    # package's 3.10 floor. External callers must run outside the slot.
-    $probe = @'
-import json,sys
-assert sys.version_info >= (3,11)
-print(json.dumps(sys._base_executable if sys.argv[1] == 'base' else sys.executable))
-'@
-    $mode = if ($ExternalOnly) { 'base' } else { 'executable' }
-    $resolve = {
-        param([string]$Candidate)
-        if (-not $Candidate -or $Candidate -match '[\\/]WindowsApps[\\/]') { return $null }
-        try {
-            $nativeError = ''
-            $output = Invoke-Hidden -FilePath $Candidate -ArgList @(
-                '-I', '-S', '-B', '-c', $probe, $mode
-            ) -ErrorOutput ([ref]$nativeError)
-            if ($LASTEXITCODE -eq 0) {
-                $selected = ($output | Out-String) | ConvertFrom-Json
-                if ($selected -and $selected -notmatch '[\\/]WindowsApps[\\/]' -and
-                    (Test-Path -LiteralPath $selected -PathType Leaf)) { return $selected }
-            }
-        } catch { }
-        return $null
-    }
-    foreach ($d in @($VenvDir, $LinkDir)) {
-        if ($ExternalOnly) { break }
-        if ($d) {
-            foreach ($rel in 'Scripts\python.exe', 'bin/python') {
-                $p = Join-Path $d $rel
-                if (Test-Path -LiteralPath $p -PathType Leaf) {
-                    $selected = & $resolve $p
-                    if ($selected) { return $selected }
-                }
-            }
-        }
-    }
     $preferred = Get-Variable McpBootstrapPython -Scope Script -ValueOnly -ErrorAction SilentlyContinue
-    $selected = & $resolve $preferred
-    if ($selected) { return $selected }
-    $candidates = @()
-    foreach ($name in 'python3', 'python') {
-        $candidates += @(Get-Command $name -All -CommandType Application -ErrorAction SilentlyContinue |
-            Where-Object { $_.Source -notmatch '[\\/]WindowsApps[\\/]' } |
-            ForEach-Object { $_.Source })
+    if ($preferred) { return $preferred }
+    if (-not $script:McpInstallerSelection) { Initialize-McpBootstrap -Operation Inspect }
+    return $script:McpInstallerSelection.Python
+}
+
+function Get-McpApplicationUv {
+    if ($WheelProfile) { return $WheelUv }
+    if ($script:McpInstallerSelection) { return $script:McpInstallerSelection.Uv }
+    $support = Get-McpInstallerSupport
+    . (Join-Path $support 'bootstrap-uv.ps1')
+    $capture = {
+        param([string]$FilePath, [string[]]$ArgList, [hashtable]$Environment)
+        $diagnostic = ''
+        $output = Invoke-Hidden -FilePath $FilePath -ArgList $ArgList -Environment $Environment `
+            -InputText '' -ErrorOutput ([ref]$diagnostic) -TimeoutMilliseconds 30000
+        [pscustomobject]@{ ExitCode = $LASTEXITCODE; Stdout = [string]$output; Stderr = $diagnostic }
     }
-    foreach ($launcher in @(Get-Command py -All -CommandType Application -ErrorAction SilentlyContinue |
-            Where-Object { $_.Source -notmatch '[\\/]WindowsApps[\\/]' })) {
-        try {
-            $nativeError = ''
-            $listed = Invoke-Hidden -FilePath $launcher.Source -ArgList @('-0p') -ErrorOutput ([ref]$nativeError)
-            $launcherMatches = @()
-            if ($LASTEXITCODE -eq 0) {
-                $launcherMatches = @([regex]::Matches("$listed", '(?m)((?:[A-Za-z]:[\\/]|\\\\).*python(?:[0-9.]*)?\.exe)"?\s*$'))
-            }
-            if ($launcherMatches.Count) {
-                foreach ($match in $launcherMatches) { $candidates += $match.Groups[1].Value }
+    $uv = Find-McpInstallerUv -InvokeCaptured $capture
+    if (-not $uv) { throw 'Prepared installer UV is unavailable' }
+    return $uv
+}
+
+function Ensure-UvIndex {
+    param([Parameter(Mandatory)][string]$UvCommand)
+    if ($env:UV_INDEX_URL -or $env:UV_DEFAULT_INDEX) { return }
+    $helper = Join-Path (Get-McpInstallerSupport) 'installer_pip_index.py'
+    if (-not (Test-Path -LiteralPath $helper -PathType Leaf)) {
+        throw 'The index reader is not prepared; use the owning source-preparation flow.'
+    }
+    $sitePrefix = ''
+    if ($env:VIRTUAL_ENV -and (Test-Path -LiteralPath (Join-Path $env:VIRTUAL_ENV 'pyvenv.cfg'))) {
+        $sitePrefix = $env:VIRTUAL_ENV
+    } elseif ($env:CONDA_PREFIX -and (Test-Path -LiteralPath (Join-Path $env:CONDA_PREFIX 'conda-meta') -PathType Container)) {
+        $sitePrefix = $env:CONDA_PREFIX
+    }
+    $arguments = @('-I', '-B', '-X', 'utf8', $helper, '--uv', $UvCommand, '--json')
+    if ($sitePrefix) { $arguments += @('--site-prefix', $sitePrefix) }
+    $diagnostic = ''
+    $output = Invoke-Hidden -FilePath (Get-BootstrapPython) -ArgList $arguments `
+        -InputText '' -ErrorOutput ([ref]$diagnostic)
+    if ($LASTEXITCODE -ne 0) { throw "Package index configuration reader failed: $diagnostic" }
+    $index = if ($output) { $output | ConvertFrom-Json } else { '' }
+    if ($index) {
+        $env:UV_DEFAULT_INDEX = $index
+        Write-Step 'uv index derived from pip config (governed-feed bridge)'
+    }
+}
+
+function New-McpApplicationVenv {
+    $support = Get-McpInstallerSupport
+    . (Join-Path $support 'bootstrap-uv.ps1')
+    $environment = Get-UvBootstrapEnvironment
+    $environment.UV_CONFIG_FILE = $null
+    $environment.UV_NO_CONFIG = '1'
+    $previous = @{}
+    try {
+        foreach ($name in $environment.Keys) {
+            $previous[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
+            if ($null -eq $environment[$name]) {
+                Remove-Item -LiteralPath "Env:\$name" -ErrorAction SilentlyContinue
             } else {
-                foreach ($version in '3.13', '3.12', '3.11', '3') {
-                    $exe = Invoke-Hidden -FilePath $launcher.Source -ArgList @(
-                        "-$version", '-I', '-S', '-B', '-c', 'import json,sys; print(json.dumps(sys.executable))'
-                    ) -ErrorOutput ([ref]$nativeError)
-                    if ($LASTEXITCODE -eq 0 -and $exe) { $candidates += ($exe | Out-String) | ConvertFrom-Json }
-                }
+                [Environment]::SetEnvironmentVariable($name, $environment[$name], 'Process')
             }
-        } catch { }
-    }
-    if ($env:OS -eq 'Windows_NT') {
-        $roots = @($env:ProgramFiles, ${env:ProgramFiles(x86)})
-        if ($env:LOCALAPPDATA) { $roots += Join-Path $env:LOCALAPPDATA 'Programs\Python' }
-        foreach ($root in $roots) {
-            if (-not $root) { continue }
-            $candidates += @(Get-ChildItem -LiteralPath $root -Filter 'Python3*' -Directory -ErrorAction SilentlyContinue |
-                Sort-Object Name -Descending |
-                ForEach-Object { Join-Path $_.FullName 'python.exe' })
+        }
+        return (New-SignedVenv -VenvDir $VenvDir -VenvPython $VenvPython -PythonVersion '3.12' `
+            -UvCommand $uvPath -RequireSignedBase ($env:OS -eq 'Windows_NT') -AllowExisting $true -WithoutPip)
+    } finally {
+        foreach ($name in $previous.Keys) {
+            if ($null -eq $previous[$name]) {
+                Remove-Item -LiteralPath "Env:\$name" -ErrorAction SilentlyContinue
+            } else {
+                [Environment]::SetEnvironmentVariable($name, $previous[$name], 'Process')
+            }
         }
     }
-    foreach ($candidate in @($candidates | Select-Object -Unique)) {
-        $selected = & $resolve $candidate
-        if ($selected) {
-            $script:McpBootstrapPython = $selected
-            return $selected
-        }
-    }
-    return $null
+}
+
+function Install-McpPackage {
+    param([string[]]$Arguments)
+    Invoke-Hidden -FilePath $VenvPython -ArgList (
+        @('-I', (Join-Path $PSScriptRoot 'installer_dependency_policy.py'), '--uv', $uvPath, '--', '--python', $VenvPython) + $Arguments
+    ) | Out-Null
 }
 
 function Get-PayloadHash {
@@ -710,6 +781,7 @@ function Invoke-Stamp {
         Get-ChildItem -LiteralPath $PluginDir -Force | Where-Object { $exclude -notcontains $_.Name } | ForEach-Object {
             Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $snapTmp $_.Name) -Recurse -Force
         }
+        Copy-McpBootstrapSupport -Snapshot $snapTmp
         if (Test-Path $snapDir) { Remove-Item $snapDir -Recurse -Force -ErrorAction SilentlyContinue }
         Move-Item -LiteralPath $snapTmp -Destination $snapDir -Force
     }
@@ -803,58 +875,41 @@ function Exit-InstallLock {
 
 function Get-FiniteUninstallPython {
     param([Parameter(Mandatory)][string]$InstallRoot)
-    $probe = @'
-import sys
-assert sys.version_info >= (3, 10)
-from pathlib import Path
-root = Path(sys.argv[1]).absolute()
-assert ".." not in root.parts
-roots = (root, root.resolve())
-paths = (sys.argv[2], sys.executable, sys.prefix, sys.base_prefix,
-         getattr(sys, "_base_executable", sys.executable))
-for value in paths:
-    path = Path(value).absolute()
-    for actual in (path, path.resolve(strict=True)):
-        assert all(not actual.is_relative_to(boundary) for boundary in roots)
-print(Path(sys.executable).resolve(strict=True))
-'@
-    $candidates = @()
-    foreach ($name in @('python3', 'python')) {
-        $candidates += @(Get-Command $name -All -CommandType Application -ErrorAction SilentlyContinue |
-            Where-Object { $_.Source -notmatch 'WindowsApps' } | ForEach-Object { $_.Source })
+    $support = Get-McpInstallerSupport
+    if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
+        . (Join-Path $support 'bootstrap-capture.ps1')
     }
-    foreach ($launcher in @(Get-Command py -All -CommandType Application -ErrorAction SilentlyContinue |
-            Where-Object { $_.Source -notmatch 'WindowsApps' })) {
-        try {
-            $nativeError = ''
-            $listed = Invoke-Hidden -FilePath $launcher.Source -ArgList @('-0p') -ErrorOutput ([ref]$nativeError)
-            if ($LASTEXITCODE -eq 0) {
-                foreach ($match in [regex]::Matches("$listed", '(?m)([A-Za-z]:[\\/].*python(?:[0-9.]*)?\.exe)"?\s*$')) {
-                    $candidates += $match.Groups[1].Value
-                }
-            }
-        } catch { }
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $budget = 30000
+    $capture = {
+        param([string]$FilePath, [string[]]$ArgList, [hashtable]$Environment)
+        $remaining = $budget - $clock.ElapsedMilliseconds
+        if ($remaining -le 1) { throw [TimeoutException]::new('WATCHDOG: uninstall bootstrap deadline.') }
+        $cleanup = [int][Math]::Min(3000, [Math]::Max(1, [Math]::Floor($remaining / 4)))
+        if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
+            return Invoke-BootstrapOwnedCapture -FilePath $FilePath -ArgList $ArgList `
+                -Environment $Environment -TimeoutMilliseconds ([int]$remaining) -CleanupMilliseconds $cleanup
+        }
+        $diagnostic = ''
+        $output = Invoke-Hidden -FilePath $FilePath -ArgList $ArgList -Environment $Environment `
+            -InputText '' -ErrorOutput ([ref]$diagnostic) `
+            -TimeoutMilliseconds ([int]$remaining) -CleanupMilliseconds $cleanup
+        [pscustomobject]@{ ExitCode = $LASTEXITCODE; Stdout = [string]$output; Stderr = $diagnostic }
     }
-    foreach ($candidate in @($candidates | Select-Object -Unique)) {
-        try {
-            $nativeError = ''
-            $selected = Invoke-Hidden -FilePath $candidate -ArgList @(
-                '-I', '-B', '-c', $probe, $InstallRoot, $candidate
-            ) -ErrorOutput ([ref]$nativeError)
-            if ($LASTEXITCODE -eq 0 -and $selected -and [IO.File]::Exists($selected.Trim())) {
-                return $selected.Trim()
-            }
-        } catch { }
-    }
-    return $null
+    return Resolve-NativeBootstrapPython -Action uninstall -Root $InstallRoot `
+        -BootstrapDirectory $support -InvokeCaptured $capture
 }
 
 $ScriptDir = $PSScriptRoot
 . (Join-Path $ScriptDir 'source-runtime.ps1')
+. (Join-Path $ScriptDir 'installer-bootstrap.ps1')
+$script:McpInstallerSelection = $null
 $UninstallPython = $null
 if ($Action -eq 'uninstall') {
     $UninstallPython = Get-FiniteUninstallPython -InstallRoot $InstallDir
-    if (-not $UninstallPython) { throw 'Uninstall requires an existing Python 3.10+ outside the runtime' }
+    if (-not $UninstallPython) {
+        throw 'Uninstall requires the prepared uv-managed bootstrap Python outside runtime and prefix closure; nothing removed'
+    }
     $nativeError = ''
     $status = Invoke-Hidden -FilePath $UninstallPython -ArgList @(
         '-I', '-B', (Join-Path $ScriptDir 'uninstall_runtime.py'), 'check',
@@ -863,6 +918,17 @@ if ($Action -eq 'uninstall') {
     if ($LASTEXITCODE -ne 0) { throw $nativeError }
     if ($status.Trim() -eq 'absent') { Write-Ok 'Legacy MCP runtime is already absent'; exit 0 }
 } else {
+    $driverPython = Get-Variable McpBootstrapPython -Scope Script -ValueOnly -ErrorAction SilentlyContinue
+    if (-not $WheelProfile -and -not $driverPython) {
+        if ($Action -in @('install', 'init', 'provision')) {
+            Initialize-McpBootstrap -Operation Prepare
+        } elseif ($Action -eq 'stamp' -and (
+            (Test-Path Env:\COPILOT_EXTENSIONS_RUNTIME_SOURCE_PIN) -or
+            (Get-Item -LiteralPath (Join-Path $PluginDir 'runtime-source.json') -Force -ErrorAction SilentlyContinue)
+        )) {
+            Initialize-McpBootstrap -Operation Inspect
+        }
+    }
     Initialize-SourceRuntime
     if ($WheelProfile) {
         Initialize-NativeWheelRuntime -Python $WheelPython -Profile $WheelProfile `
@@ -906,29 +972,8 @@ if (-not (Test-Path $PkgSrcDir)) {
     throw "Package source not found at $PkgSrcDir"
 }
 
-$hasWinget = $null -ne (Get-Command winget -ErrorAction SilentlyContinue)
-
-$pythonCmd = Get-BootstrapPython -ExternalOnly
-if (-not $pythonCmd) {
-    Write-Fail 'MCP setup requires an existing Python 3.11+ bootstrap interpreter'
-    Write-Host '  Install Python from https://python.org or via winget:' -ForegroundColor DarkGray
-    Write-Host '    winget install Python.Python.3.13' -ForegroundColor DarkGray
-    throw 'MCP setup requires an existing Python 3.11+ bootstrap interpreter'
-}
-Write-Ok "Python: $pythonCmd"
-
-# Check for uv -- install via winget if missing
-if (-not $WheelProfile -and -not (Get-Command uv -ErrorAction SilentlyContinue)) {
-    if ($hasWinget) {
-        Write-Step 'uv not found -- installing via winget...'
-        $prevEAP = $ErrorActionPreference
-        $ErrorActionPreference = 'Continue'
-        & winget install --id astral-sh.uv --accept-source-agreements --accept-package-agreements 2>&1 | Out-Null
-        $ErrorActionPreference = $prevEAP
-        $env:PATH = (Get-CopilotPersistentEnvironmentVariable -Name 'PATH' -Target 'Machine') + ';' + (Get-CopilotPersistentEnvironmentVariable -Name 'PATH' -Target 'User')
-        if (Get-Command uv -ErrorAction SilentlyContinue) { Write-Ok 'uv installed' }
-    }
-}
+$uvPath = Get-McpApplicationUv
+. (Join-Path (Get-McpInstallerSupport) 'installer-engine.ps1')
 
 # -- 1. Create directories ---------------------------------------------
 
@@ -943,46 +988,10 @@ Write-Ok "Directories: $InstallDir"
 
 [void](Invoke-VersionedSlotClean)
 if (-not $script:RuntimeConstructionReuse) {
+Ensure-UvIndex -UvCommand $uvPath
 if ($Force -or -not (Test-Path $VenvPython)) {
-    $prevEAP = $ErrorActionPreference
-    $ErrorActionPreference = 'Continue'
-    # Prefer a SAC-trusted signed base Python via `--copies` so the venv
-    # python.exe is signed (Smart App Control blocks the unsigned uv-managed
-    # python); then uv; then plain python -m venv.
-    $signedBase = $null
-    if ($env:OS -eq 'Windows_NT' -and (Get-Command py -ErrorAction SilentlyContinue)) {
-        foreach ($v in '3.13', '3.12', '3.11') {
-            $probeError = ''
-            $cand = (Invoke-Hidden -FilePath py -ArgList @("-$v", '-c', 'import sys;print(sys.executable)') -ErrorOutput ([ref]$probeError) | Out-String).Trim()
-            if ($LASTEXITCODE -eq 0 -and $cand -and (Test-Path $cand)) {
-                try { if ((Get-AuthenticodeSignature $cand).Status -eq 'Valid') { $signedBase = $cand; break } } catch {}
-            } elseif ($probeError) {
-                Write-Verbose $probeError
-            }
-        }
-    }
-    if ($signedBase -and (Test-Path $VenvPython)) {
-        try { if ((Get-AuthenticodeSignature $VenvPython).Status -ne 'Valid') { Remove-Item -Recurse -Force $VenvDir -ErrorAction Stop } } catch {}
-    }
-    if ($signedBase -and -not (Test-Path $VenvPython)) {
-        Invoke-Hidden -FilePath $signedBase -ArgList @('-m', 'venv', '--copies', $VenvDir) | Out-Null
-    }
-    if (-not (Test-Path $VenvPython)) {
-        if (Get-Command uv -ErrorAction SilentlyContinue) {
-            Write-Step 'Creating venv via uv...'
-            Invoke-VersionedSlotClean
-            Invoke-Hidden -FilePath uv -ArgList @('venv', $VenvDir, '--python', $pythonCmd, '--allow-existing') | Out-Null
-            if ($LASTEXITCODE -ne 0) {
-                Write-Step 'uv venv failed -- falling back to python -m venv'
-                Invoke-Hidden -FilePath $pythonCmd -ArgList @('-m', 'venv', $VenvDir) | Out-Null
-            }
-        } else {
-            Write-Step 'Creating venv via python -m venv...'
-            Invoke-Hidden -FilePath $pythonCmd -ArgList @('-m', 'venv', $VenvDir) | Out-Null
-        }
-    }
-    $ErrorActionPreference = $prevEAP
-    if (-not (Test-Path $VenvPython)) {
+    Write-Step 'Creating application venv via managed uv...'
+    if (-not (New-McpApplicationVenv) -or -not (Test-Path $VenvPython)) {
         Write-Fail "Venv creation failed -- $VenvPython not found"
         throw "Venv creation failed -- $VenvPython not found"
     }
@@ -999,42 +1008,10 @@ $ErrorActionPreference = 'Continue'
 # Pre-strip any locked console-script trampoline so uv can overwrite it (os err 5).
 Remove-ConsoleTrampolines -VenvDir $VenvDir
 
-# -- 2b. Preinstall workspace path deps (non-uv fallback) --------------
-# `agent-credential-relay`/`agent-procutil`/`agent-single-instance-lease`
-# are `uv`-editable canonical references (vendor-pointer-generalization
-# effort, Phase 1: no local copy in a dev checkout at all); `agent-zdd` is
-# a real local copy. These and the execution driver are workspace path deps, so
-# when `uv` is unavailable the fallback below (bare `python -m pip
-# install`) cannot resolve any of them without this explicit preinstall.
-foreach ($lib in @(
-    @{ Dir = 'credential-relay'; Pkg = 'agent-credential-relay' },
-    @{ Dir = 'agent-procutil'; Pkg = 'agent-procutil' },
-    @{ Dir = 'single-instance-lease'; Pkg = 'agent-single-instance-lease' },
-    @{ Dir = 'zdd'; Pkg = 'agent-zdd' },
-    @{ Dir = 'update-driver'; Pkg = 'agent-update-driver' }
-)) {
-    $libDir = Join-Path $PluginDir "libs\$($lib.Dir)"
-    if (-not (Test-Path (Join-Path $libDir 'pyproject.toml'))) {
-        $libDir = Join-Path $PluginDir "..\..\libs\$($lib.Dir)"
-    }
-    if (Test-Path (Join-Path $libDir 'pyproject.toml')) {
-        if (Get-Command uv -ErrorAction SilentlyContinue) {
-            Invoke-Hidden -FilePath $VenvPython -ArgList @('-I', (Join-Path $PSScriptRoot 'installer_dependency_policy.py'), '--uv', 'uv', '--', '--python', $VenvPython, '--reinstall-package', $lib.Pkg, $libDir, '--quiet') | Out-Null
-        } else {
-            Invoke-Hidden -FilePath $VenvPython -ArgList @('-I', (Join-Path $PSScriptRoot 'installer_dependency_policy.py'), '--uv', 'uv', '--', '--python', $VenvPython, '--quiet', $libDir) | Out-Null
-        }
-        if ($LASTEXITCODE -ne 0) {
-            Write-Fail "$($lib.Dir) library install failed"
-            throw "$($lib.Dir) library install failed (exit $LASTEXITCODE)"
-        }
-    }
-}
-
-if (Get-Command uv -ErrorAction SilentlyContinue) {
-    Invoke-Hidden -FilePath $VenvPython -ArgList @('-I', (Join-Path $PSScriptRoot 'installer_dependency_policy.py'), '--uv', 'uv', '--', '--python', $VenvPython, $PluginDir, '--quiet') | Out-Null
-} else {
-    Invoke-Hidden -FilePath $VenvPython -ArgList @('-I', (Join-Path $PSScriptRoot 'installer_dependency_policy.py'), '--uv', 'uv', '--', '--python', $VenvPython, '--quiet', $PluginDir) | Out-Null
-}
+# The single package install below resolves every vendored lib through
+# [tool.uv.sources]; each lib's [tool.uv] cache-keys rebuilds it when its
+# source changes, so no per-lib preinstall or cache bust is needed.
+Install-McpPackage -Arguments @($PluginDir, '--quiet')
 $pkgResult = $LASTEXITCODE
 $ErrorActionPreference = $prevEAP
 if ($pkgResult -ne 0) {
@@ -1138,8 +1115,8 @@ if ($env:COPILOT_EXTENSIONS_RUNTIME_SOURCE_PIN) {
         $env:COPILOT_EXTENSIONS_INSTALL_PROJECT_ROOT
     } else { (Get-Location).Path }
     $result = Invoke-Hidden -FilePath (Get-BootstrapPython) -ArgList @(
-        '-I', '-B', '-X', 'utf8', (Join-Path $sourceManifestPath 'scripts/command_binding.py'),
-        '--payload-root', $sourceManifestPath, '--source-payload-root', $sourceManifestPath,
+        '-I', '-B', '-X', 'utf8', (Join-Path $PluginDir 'scripts/command_binding.py'),
+        '--payload-root', $PluginDir, '--source-payload-root', $sourceManifestPath,
         '--plugin-id', 'agent-mcp', '--legacy-root', $InstallDir,
         '--project-root', $publicationProject, '--publish-legacy', '--write-manifest'
     ) -InputText ($manifest | ConvertTo-Json -Depth 8 -ErrorAction Stop)

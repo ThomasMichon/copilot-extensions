@@ -34,11 +34,29 @@ if [[ -n "${COPILOT_PLUGIN_ROOT:-}" && -f "$COPILOT_PLUGIN_ROOT/plugin.json" ]];
             "$COPILOT_PLUGIN_ROOT/plugin.json" | head -n 1
     )"
 fi
-if [[ -z "$producer_version" && -f "$HOME/.agent-worktrees/current-version" ]]; then
-    producer_version="$(tr -d ' \t\r\n' < "$HOME/.agent-worktrees/current-version")"
+_aw_root="${AGENT_RT_ROOT:-${AGENT_WORKTREES_ROOT:-}}"
+if [[ -z "$_aw_root" ]]; then
+    _aw_sel="$HOME/.copilot-extensions/install-footprint"
+    _aw_root="$HOME/.agent-worktrees" # footprint-path: allow legacy-default-root
+    if [[ -f "$_aw_sel" && ! -L "$_aw_sel" ]]; then
+        if printf 'new' | cmp -s - "$_aw_sel" 2>/dev/null \
+            || printf 'new\n' | cmp -s - "$_aw_sel" 2>/dev/null \
+            || printf 'new\r\n' | cmp -s - "$_aw_sel" 2>/dev/null; then
+            _aw_root="$HOME/.copilot-extensions/apps/agent-worktrees"
+        fi
+    fi
 fi
-_awresolve="$HOME/.agent-worktrees/bin/resolve-runtime.sh"
-[ -f "$_awresolve" ] && . "$_awresolve"
+if [[ -z "$producer_version" && -f "$_aw_root/current-version" ]]; then
+    producer_version="$(tr -d ' \t\r\n' < "$_aw_root/current-version")"
+fi
+_awresolve="$_aw_root/bin/resolve-runtime.sh"
+if [ -f "$_awresolve" ]; then
+    _aw_prev_rt="${AGENT_RT_ROOT-}"
+    _aw_had_rt="${AGENT_RT_ROOT+1}"
+    AGENT_RT_ROOT="$_aw_root"
+    . "$_awresolve"
+    if [ -n "$_aw_had_rt" ]; then AGENT_RT_ROOT="$_aw_prev_rt"; else unset AGENT_RT_ROOT; fi
+fi
 PYTHON="${AW_PY:-}"
 identity_python="$PYTHON"
 if [[ ! -x "$identity_python" ]]; then
@@ -81,7 +99,7 @@ except Exception:
 ' "$producer_version" 2>/dev/null || true
     )"
 fi
-context_dir="$HOME/.agent-worktrees/.session-context"
+context_dir="$_aw_root/.session-context"
 context_file="$context_dir/register-session-${launch_key:-none}"
 
 publish() {

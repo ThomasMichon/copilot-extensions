@@ -86,10 +86,51 @@ function Register-AwNativeSeedConsoleControl {
     return @{ Callback = $callback; Pointer = $pointer }
 }
 
+function Get-AwNativeSeedPhaseTimeout {
+    param([string[]]$Arguments)
+    if ($Arguments.Count -eq 1 -and $Arguments[0] -ceq '--describe-contract') { return 30000 }
+    $phase = ''
+    for ($index = 0; $index -lt $Arguments.Count; $index++) {
+        $argument = $Arguments[$index]
+        if ($argument -ceq '--') { break }
+        $parts = $argument -split '=', 2
+        if ($parts[0] -cne '--phase') { continue }
+        if ($parts.Count -eq 2) { $phase = $parts[1] }
+        elseif ($index + 1 -lt $Arguments.Count) { $phase = $Arguments[++$index] }
+        else { break }
+    }
+    # Cold Windows Python startup (e.g. ARM64 / Defender scan) and headed preparation
+    # (which copies the core and runs its own 15-second support probe) share a bounded
+    # 30-second budget for contract discovery and preparation.
+    if ($phase -ceq 'prepare') { return 30000 }
+    return 10000
+}
+
+function Write-AwNativeSeedPhaseDiagnostic {
+    param([string]$Message, [hashtable]$Diagnostics)
+    if ($null -ne $Diagnostics) { $Diagnostics['stderr'] = $Message }
+    if ($env:WORKTREE_SETUP_LOG) {
+        try { [IO.File]::AppendAllText($env:WORKTREE_SETUP_LOG, $Message) } catch {}
+    }
+    try { [Console]::Error.Write($Message) } catch {}
+}
+
+function Stop-AwNativeSeedPhaseProcess {
+    param([Diagnostics.Process]$Process)
+    $Process.Kill($true)
+    $null = $Process.WaitForExit(1000)
+}
+
 function Invoke-AwNativeSeedPhase {
     param([string]$Root, [string[]]$Arguments, [hashtable]$Runtime, [hashtable]$Environment, [hashtable]$Diagnostics)
+    if ($null -ne $Diagnostics) {
+        $Diagnostics.Remove('timed_out')
+        $Diagnostics.Remove('timeout_seconds')
+        $Diagnostics.Remove('timeout_kind')
+    }
     $runtime = if ($Runtime) { $Runtime } else { Get-AwNativeSeedRuntime $Root }
     if (-not $runtime) { return $null }
+    $timeoutMilliseconds = Get-AwNativeSeedPhaseTimeout -Arguments $Arguments
     $process = $null
     try {
         $info = [Diagnostics.ProcessStartInfo]::new($runtime.Python)
@@ -113,23 +154,34 @@ function Invoke-AwNativeSeedPhase {
         $process.StandardInput.Close()
         $stdout = $process.StandardOutput.ReadToEndAsync()
         $stderr = $process.StandardError.ReadToEndAsync()
-        if (-not $process.WaitForExit(10000)) {
-            $process.Kill($true)
-            $null = $process.WaitForExit(1000)
+        if (-not $process.WaitForExit($timeoutMilliseconds)) {
+            if ($null -ne $Diagnostics) {
+                $Diagnostics['timed_out'] = $true
+                $Diagnostics['timeout_seconds'] = $timeoutMilliseconds / 1000
+            }
+            Write-AwNativeSeedPhaseDiagnostic -Diagnostics $Diagnostics -Message (
+                "Native backend phase timed out after $($timeoutMilliseconds / 1000) seconds; " +
+                "handoff is unconfirmed; do not automatically retry.`n"
+            )
+            Stop-AwNativeSeedPhaseProcess -Process $process
             return $null
         }
         if (-not [Threading.Tasks.Task]::WaitAll(
             [Threading.Tasks.Task[]]@($stdout, $stderr), 1000
-        )) { return $null }
+        )) {
+            if ($null -ne $Diagnostics) {
+                $Diagnostics['timed_out'] = $true
+                $Diagnostics['timeout_kind'] = 'drain'
+            }
+            Write-AwNativeSeedPhaseDiagnostic -Diagnostics $Diagnostics -Message (
+                "Native backend phase output drain timed out; " +
+                "handoff is unconfirmed; do not automatically retry.`n"
+            )
+            return $null
+        }
         if ($process.ExitCode -ne 0) {
             $diagnostic = $stderr.GetAwaiter().GetResult()
-            if ($null -ne $Diagnostics) { $Diagnostics['stderr'] = $diagnostic }
-            [Console]::Error.Write($diagnostic)
-            if ($env:WORKTREE_SETUP_LOG) {
-                try {
-                    [IO.File]::AppendAllText($env:WORKTREE_SETUP_LOG, $diagnostic)
-                } catch {}
-            }
+            Write-AwNativeSeedPhaseDiagnostic -Message $diagnostic -Diagnostics $Diagnostics
             return $null
         }
         $raw = $stdout.GetAwaiter().GetResult()
@@ -182,13 +234,21 @@ function Invoke-AwNativeSeedPhase {
 }
 
 function Test-AwHeadedPreparation {
-    param([string]$Root, [hashtable]$Runtime)
-    if (-not $Runtime) { return $false }
+    param([string]$Root, [hashtable]$Runtime, [hashtable]$Diagnostics)
+    if (-not $Runtime) {
+        if ($null -ne $Diagnostics) { $Diagnostics['status'] = 'unsupported' }
+        return $false
+    }
     if (-not $script:AwNativeSeedContracts) { $script:AwNativeSeedContracts = @{} }
     $key = $Runtime.Python + '|' + $Runtime.Bootstrap
     if (-not $script:AwNativeSeedContracts.ContainsKey($key)) {
-        $contract = Invoke-AwNativeSeedPhase $Root @('--describe-contract') -Runtime $Runtime
-        $script:AwNativeSeedContracts[$key] = [bool](
+        $probeDiagnostics = if ($null -ne $Diagnostics) { $Diagnostics } else { @{} }
+        $contract = Invoke-AwNativeSeedPhase $Root @('--describe-contract') -Runtime $Runtime -Diagnostics $probeDiagnostics
+        if ($probeDiagnostics['timed_out'] -eq $true) {
+            $probeDiagnostics['status'] = 'timed_out'
+            return $false
+        }
+        $supported = [bool](
             $contract -and $contract.contract -ceq 'agent-worktrees.native-seed' -and
             ($contract.version -is [int] -or $contract.version -is [long]) -and $contract.version -eq 1 -and
             $contract.backend_preparation_modes -is [array] -and
@@ -196,8 +256,30 @@ function Test-AwHeadedPreparation {
             $contract.backend_preparation_modes -ccontains 'headed-live-owner-v1' -and
             $contract.backend_process_receipts -ccontains 'headed-native-child-v1'
         )
+        $script:AwNativeSeedContracts[$key] = $supported
+        $probeDiagnostics['status'] = if ($supported) { 'supported' } else { 'unsupported' }
+    } elseif ($null -ne $Diagnostics) {
+        $Diagnostics['status'] = if ($script:AwNativeSeedContracts[$key]) { 'supported' } else { 'unsupported' }
     }
     return $script:AwNativeSeedContracts[$key]
+}
+
+function Write-AwNativeSeedContractProbeTimeout {
+    param([hashtable]$Diagnostics)
+    $reason = if ($null -ne $Diagnostics -and $Diagnostics['timeout_kind'] -ceq 'drain') {
+        'Native backend contract probe output drain timed out'
+    } else {
+        $seconds = if ($null -ne $Diagnostics -and $null -ne $Diagnostics['timeout_seconds']) {
+            $Diagnostics['timeout_seconds']
+        } else {
+            (Get-AwNativeSeedPhaseTimeout -Arguments @('--describe-contract')) / 1000
+        }
+        "Native backend contract probe timed out after $seconds seconds"
+    }
+    Write-AwNativeSeedPhaseDiagnostic -Message (
+        "$reason; cannot determine headed preparation support; " +
+        "no backend started; do not automatically retry.`n"
+    )
 }
 
 function Read-AwAdmissionBytes {
@@ -405,7 +487,12 @@ function Invoke-AwNativeSeedBackend {
         if ($pair[1]) { $admissionArgs += @($pair[0], $pair[1]) }
     }
     $prepareArgs += $admissionArgs
-    $headedSupported = Test-AwHeadedPreparation $Root $runtime
+    $contractDiagnostics = @{}
+    $headedSupported = Test-AwHeadedPreparation $Root $runtime -Diagnostics $contractDiagnostics
+    if ($contractDiagnostics['timed_out'] -eq $true) {
+        Write-AwNativeSeedContractProbeTimeout -Diagnostics $contractDiagnostics
+        return 3
+    }
     if ($headedSupported) {
         $prepareArgs += @('--backend-mode', 'headed-live-owner-v1')
     }

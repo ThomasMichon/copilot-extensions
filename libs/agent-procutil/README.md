@@ -4,6 +4,29 @@ Shared **Windows-headless / detached / bounded-owned** process primitives for
 Copilot CLI plugins. One vendored helper keeps launch flags and finite child
 containment consistent instead of reimplementing them in each consumer.
 
+`managed_python.resolve_runtime_python(expected_python, uv=...)` is the
+Python-language counterpart of the native prepared-runtime UV selectors.
+The application selects its completed generation first; one caller-owned,
+ten-second offline UV lookup must return that exact environment. Omit `uv`
+to discover UV on PATH, or supply an absolute executable without fallback.
+Interpreter/project overrides are isolated from the lookup, while configured
+UV storage is retained. Missing preparation, a failed lookup or a different
+environment refuses before the application starts; this helper never installs,
+downloads, activates or repairs anything. Timeout/cleanup errors retain the
+existing finite process owner's custody and are not retried. The caller still
+owns application argv, windowless mapping, stdio and lifetime.
+
+`command_pipe.CommandPipe` adds a continuous binary stdin owner for the optional
+consumer-telemetry command route. It reuses atomic Windows caller-owned Job
+creation or the Linux private-session guardian and parent-lifetime pipe.
+Its producer-facing owner is an existing telemetry buffer, not a per-record
+process or a pipe-writer thread. Nonblocking writes have one aggregate record
+deadline; close retains exact custody until whole-tree settlement is confirmed.
+Unsupported pipe/custody primitives refuse optional export before writing data.
+Windows callers can omit child scope-name environment publication while keeping
+the native Job and inherited-handle restrictions. Existing launches retain their
+default publication and behavior.
+
 `spawn_sync_in_kill_on_close_job(..., require_job=True, allow_breakaway=False,
 on_suspended=callback)` optionally calls an in-process creation owner with the
 original Windows `Popen`, after required Job assignment and before resume.
@@ -13,6 +36,27 @@ observer admission. Refusal confirms owned Job/child settlement before raising;
 uncertain cleanup retains both on `OwnedCleanupError`. Unsupported custody
 refuses before creation. Omission preserves existing behavior and does not
 enable caller enrollment or an additional supervisor.
+
+`run_caller_owned` may borrow native `stdin_stream` and, with `capture=False`,
+`stdout_stream` file objects. Supply unbuffered binary streams
+(`open(..., buffering=0)`) or explicit native-descriptor adapters. Python
+buffered and text streams are refused before launch: duplicating their file
+descriptor cannot transfer unread input or pending output from their buffers.
+The primitive does not read or flush those buffers in the caller.
+The target's input reads and output writes then
+remain inside the same finite Job/process-group lifetime, including blocked
+pipes. The caller retains its streams; the primitive closes only its duplicated
+descriptors. Supplied text/byte input cannot be combined with borrowed stdin.
+Borrowed stdout has no captured result or capture-byte quota: the trusted
+producer must enforce its own response/encoding bound before writing. Its
+physical write still shares the absolute execution/cleanup budget.
+On Windows, an explicitly borrowed console stream keeps the caller's existing
+attached console; it does not allocate or hide a new console. File and pipe
+streams retain the no-window creation path. Both paths acquire the same
+creation-time Job and finite cleanup owner.
+The POSIX guardian keeps these descriptors separate from its private framing
+and lifetime pipe; neither is application input. Ordinary captured calls and
+their stream limits are unchanged.
 
 On Linux, `spawn_daemon` also separates a durable resident from its launching
 systemd unit's cleanup cgroup. It uses an independently named transient user
@@ -83,13 +127,42 @@ pipe never blocks the supervising thread. Its descriptor flags are unchanged.
 Successful drain and failure/cancellation both settle the relays and their
 reader/writer threads. A failed retirement must be retried and confirmed before
 capture can be marked finished. Delivery has a quiet allowance, not a total-output cap.
+Selecting regular-file `archive_fds`, or explicitly setting
+`presentation_best_effort=True` for an already-captured outer boundary, makes
+presentation optional. Readers retain archive and captured bytes independently
+of full presentation queues; `presentation_incomplete` reports abandoned
+delivery. `finish()` gives these relays at most 50 ms within its existing cleanup
+budget before retiring them. Safely refused or verifiably retired relay startup
+also marks presentation incomplete and continues capture without restarting the
+producer. Ambiguous creation, thread startup or retirement still raises with
+custody retained; strict presentation callers retain the original startup error.
+Callers that
+select neither option retain the delivery contract above.
 Legacy `on_output` callbacks share captured storage and run only through
 `deliver()` after `finish()` and producer settlement; they are no longer live
 stdio adapters. This helper does not create keepalive output
 or change the existing generic owned-process timeout policy.
-After retiring its writers, a POSIX caller may use `finish(stop_at_idle=True)`
+
+`SyncProcessOutput.wait(..., soft_timeout=<seconds>, deadline=<monotonic cap>)`
+optionally reports a quiet child without terminating it. Each new captured
+stdout/stderr byte resets this warning window, including partial lines.
+Warnings and activity observations do not count as child output. A warning is
+emitted once per quiet period; continued silence never renews the absolute cap.
+`owned_process.run_owned(..., timeout=<hard seconds>, soft_timeout=<soft seconds>)`
+exposes the same opt-in policy through its existing Windows Job or POSIX
+process-group owner. It requires captured output and a finite hard timeout.
+Existing terminating inactivity timeouts remain unchanged.
+Soft-only captured commands retain descendant output until EOF, bounded by the
+same hard deadline; root exit alone does not complete their capture. UTF-8
+decoding stays strict unless the caller explicitly selects an `errors` policy.
+Git selects replacement decoding for compatibility with its existing wrapper.
+After retiring its writers, a caller may use `finish(stop_at_idle=True)`
 to drain available bytes without waiting for EOF from an escaped daemon that
-retained an otherwise idle pipe. This never authorizes killing that daemon.
+retained an otherwise idle pipe. Windows readers use native pipe availability
+before bounded reads, so idle retirement joins the reader without changing
+descriptor flags or waiting for unrelated write handles to close. An idle pipe
+is never process-tree settlement evidence; the Windows installer first confirms
+its strict Job empty. This never authorizes killing an unrelated process.
 
 Importing the synchronous package and portable daemon registry does not load
 `ctypes` or a native library. Platform operations load their native bindings
@@ -139,6 +212,14 @@ sibling plugin. Error/message/stage/code/reason strings are selected, not opaque
 launch envelopes. Redaction handles known credential forms and supplied known
 values after control normalization; it is best-effort, not a guarantee about
 arbitrary third-party output.
+
+`agent_procutil.daemon_instances.prune_finished_instances(...)` provides
+bounded, fail-safe auto-pruning of finished production/finite-worker records,
+expired disposable test records, and aged orphaned `<id>.lock` sidecars
+(enforcing both `finished_ttl_seconds` and `max_retained_finished` in bounded
+`batch_limit` / `max_seconds` passes while strictly preserving live PIDs,
+running records, protected records, and active locks, and skipping individual
+corrupt records without aborting).
 
 ## Managed Python bytecode cache
 
@@ -213,6 +294,10 @@ access can reach independently granted children below a private directory,
 the provider additionally checks existing bytecode descendants' ownership and
 DACLs. This metadata-only admission stops at 256 entries or 50 ms between
 filesystem/security calls; exhaustion selects `-B` without changing the cache.
+Cache roots and metadata retain exact user ownership. Interpreter-created
+bytecode descendants may also use the current process's TokenOwner when that
+SID is already a trusted privileged writer; this handles elevated Windows
+launchers without admitting a foreign owner or relaxing any DACL check.
 Large Windows caches therefore currently lose reuse rather than bypass
 protection. POSIX private traversal needs no descendant walk.
 macOS additionally reads extended
@@ -370,6 +455,58 @@ prefix is still `pending`, even after its eligible retired leaves are gone;
 base/unknown bytecode is not claimed reclaimed. Repeated successful updates
 resume eligible work, not a promise to empty every historical prefix.
 
+### Qualified whole-prefix relief
+
+The separate `python_cache_prefixes.collect_prefixes` planner covers old
+`unsealed-<32 hex>` and `installed-<64 hex>` trees under one runtime root.
+It can reclaim base-interpreter bytecode as part of a complete prefix.
+It requires native process-reference proof **and** runtime-owner custody;
+it does not weaken the older source-qualified collector's refusal.
+
+The Windows observer binds process owners to creation identities, retains
+process handles, and reads interpreter arguments and environments with bounded
+native reads. It rechecks references before effects. Unknown owners, opaque
+relevant processes, a changed identity or exhausted observation budget hold the
+prefix. Observation never signals a process or requests elevation.
+
+The runtime owner holds construction, retention and selector guards for every
+associated slot. Selected, rollback, retained, live or still-present slots
+refuse reclamation. The content inventory requires ordinary, non-linked,
+bytecode-only entries. The seven-day grace period covers native namespace
+birth and the newest bytecode-file timestamp, not directory timestamps changed
+by cleanup. Automatic Windows leaf maintenance retains empty version-directory
+stubs, so it can still reclaim retired leaves under a live shared prefix
+without erasing the association needed for later whole-prefix collection.
+A private continuation
+records native prefix birth, slot association and the original content-age cutoff
+after admission, so a partially
+removed tree can resume without treating its own changed timestamps as new
+content. Fresh bytecode does not inherit that age exception. Each resumed effect obtains fresh reference and runtime proof; the
+continuation is not deletion authority.
+
+Normal runtime GC can start a Windows catch-up worker through the selected
+runtime's retention launcher and the existing finite-worker owner. A kernel
+maintenance guard serializes effects. One worker has a 30-minute aggregate
+deadline and 512-GiB removal cap; each pass has 30-second, 512-namespace,
+262,144-entry and 4-GiB caps. These are maximum work budgets, not a drain-time
+guarantee. A full held cycle stops. Cursor/progress state permits later passes
+to continue; a namespace too large for a whole inventory or removal budget
+remains held. No permanent reaper service or per-session detached shell is added.
+
+Cached observations distinguish measured, snapshot-eligible, held, removed and
+unmeasured bytes/prefixes, with reasons and observation age. An in-progress
+observation is not a claim that its worker is still alive. Ordinary diagnostics
+read bounded metadata, not the cache tree. Runtime GC reports the exact dry-run
+command during updates; maintenance failures do not veto runtime selection.
+Neither merge nor a dry run authorizes cleanup or installs a new runtime.
+
+The explicit Windows `tests/test_python_cache_volume.py` fixture records logical
+bytes, pass count, elapsed time and logical drain rate in JUnit suite properties.
+Run it through the plugin test owner with `--test-timeout 120` and a fresh
+`--junit-dir` owned by the task. This longer item budget applies only to the
+selected backlog fixture. Its process/runtime proofs are scoped controls; the
+rate is not a fleet performance guarantee or a host cleanup authorization.
+
 ## Windows bootstrap and shell admission
 
 ### Opt-in pre-resume observation admission
@@ -506,9 +643,16 @@ whole-desktop SDK self-profile, literal cases and verifier remain separate.
 compiled `native_daemon.ps1` launcher below remains a separate migration
 boundary. `native_owned.ps1` delegates finite process execution to the same
 original-shell-owned Python transport.
-Python is an existing harness prerequisite owned by machine provisioning;
+Setup may supply its existing absolute
+`COPILOT_EXTENSIONS_BOOTSTRAP_PYTHON` handoff when the helper starts. The
+adapter uses only that executable, with terminal validation/startup failures
+and no PATH fallback. The selected interpreter and original helper remain
+bound for that helper's lifetime; a different nonempty hint refuses before
+sending another request and does not replace or break live custody.
+Acquisition stays with setup, not this transport.
+Without that handoff, Python remains a legacy harness prerequisite:
 a cold plugin runtime does not authorize another Python download or a
-helper-owned interpreter installation. The PowerShell adapter checks PATH's
+helper-owned interpreter installation. The compatibility adapter checks PATH's
 `python` applications headlessly and selects the first compatible Python 3.10+.
 An unsupported earlier interpreter or WindowsApps alias does not hide a later
 compatible interpreter. A confirmed version refusal exits before receiving any
@@ -537,14 +681,45 @@ guard, native-handle, finite Job and fresh-process compatibility details.
 Portable facade/transaction controls and actual Windows process/desktop
 qualification remain distinct.
 
-Finite shell queries use `Invoke-DaemonInstanceRequest -Transient` with the
+Shell capability queries use `Invoke-DaemonInstanceRequest -Transient` with the
 private `run-query` operation. It borrows the existing transport and strict
 child-Job/capture owner, not a daemon or new supervisor. A dedicated helper
 state closes before the response returns and never replaces the shell's
 existing instance guard. Requests supply literal argv, cwd and an explicit
-environment, a target deadline of at most 30 seconds, and per-stream capture
-limits of at most 65536 bytes. Actual child-tree settlement is required;
+environment, a target deadline of at most 30 seconds (or explicit `null` for
+caller-cancellable launch admission without an execution deadline), and
+per-stream capture limits of at most 65536 bytes. A null deadline requires
+transient custody. Transient requests have independent helper state and monitors;
+they cannot block unrelated finite requests behind the shared-helper lock.
+Shared-helper requests remain serialized. Actual child-tree settlement is required;
 timeout, output overflow and unknown cleanup cannot become successful output.
+An unsupported interpreter still has a finite refusal grace: without an
+execution deadline, its exit and diagnostic EOF share three seconds.
+Unconfirmed diagnostic capture refuses selection rather than waiting forever
+or trying another interpreter.
+Before qualification, the shell retains the original `Process` instance and
+pins its creation handle. Pre-offer cancellation terminates and observes that
+original process rather than depending on stdin EOF or rediscovering a PID.
+Windows venv candidates are launched through their declared `pyvenv.cfg` base,
+with `__PYVENV_LAUNCHER__` preserving the selected venv identity. The pinned
+creation process is therefore the interpreter, not a separately surviving
+redirector; `selectedExecutable` retains selection while `StartInfo.FileName`
+records the actual image. Unusable venv metadata refuses selection rather than
+substituting another interpreter.
+Unconfirmed cleanup retains the original state in the exception's
+`Data['DaemonInstanceState']`; this is live cleanup custody, not a serializable
+diagnostic or permission to replay selection.
+Transport reads use fixed 4096-character buffers, not unbounded line or
+read-to-end tasks. Qualification stdout is capped at 1024 characters; later
+protocol lines retain their 524288-character frame bound. Helper stderr has a
+separate cumulative 65536-character cap. Protocol and process-exit waits drain
+diagnostics concurrently; exceeding either capture cap fails through the same
+owned cleanup path without echoing captured content. These transport limits
+are separate from the target query's byte budgets.
+The original helper's observed exit starts one three-second post-exit pipe
+grace, even for no-deadline requests. A still-open inherited pipe refuses the
+outcome without replay and retains unconfirmed capture custody for explicit
+settlement; it does not authorize signaling an unadmitted descendant by PID.
 The caller still owns applicability and capability interpretation. This
 operation does not authorize installation or target effects.
 
@@ -631,6 +806,12 @@ it does not infer abort custody from a nonzero process exit. See Windows'
 
 ### Daemon and finite-process entrypoints
 
+Python daemon admission ignores only `ERROR_FILE_NOT_FOUND` when opening a
+tracked cleanup Job: a destroyed Job cannot retain a child. It still pins and
+checks every existing Job before resume. Malformed scope metadata, access
+denial, other native query failures and retained membership remain errors.
+This does not clear the caller's scope environment or authorize a launch retry.
+
 The packaged `native_daemon.ps1` retains compiled process creation/control
 while its compiler-free replacement remains open. `native_owned.ps1` uses the
 existing shared Python atomic Job owner. Both require setup-provided Python
@@ -677,6 +858,18 @@ acknowledgement; only an explicit refusal or observed cleanup clears that
 uncertainty. `RetainedChild` preserves native custody after unconfirmed cleanup
 for an explicit bounded `Stop()` retry followed by `Dispose()`. Callers must
 consult their durable operation state rather than retrying installation.
+Failed native launches also retain their instance receipt. Only the original,
+authenticated launcher can cancel a positively refused creation or settle a
+child whose exact retained handle proves exit. `ReservationSettled` reports
+that tracking result separately from `CleanupConfirmed`; neither authorizes
+replay. After retiring a retained child, call
+`Complete-NativeDaemonFailedLaunch -Failure <exception>` before disposing its
+handle. A retained child's own receipt also supports `-Child <retained-child>`.
+An independent pinned `-ObservedProcess` is accepted only when its PID and
+birth match the original child. Generic reconciliation still holds a
+reservation with no PID; it never infers refused creation from missing data.
+The native type and helper advertise version-one failed-launch support before
+reservation, so a newer caller refuses an older helper before creating state.
 With `COPILOT_EXTENSIONS_TEST_CONTAINED=1`, the same handshake uses an ordinary
 windowless child and deliberately retains the caller's Job.
 
@@ -843,6 +1036,34 @@ add caller-death supervision: a dead caller is not settlement evidence.
 Descendants must remain in the inherited POSIX group; deliberate group/session
 escape is outside this contract, not a claimed whole-tree guarantee.
 
+`run_caller_owned(..., timeout=None, ...)` also supports foreground admission
+without an elapsed execution limit. Per-stream byte limits, caller-death
+custody, cancellation and confirmed cleanup remain enforced. An explicit
+aggregate `budget` still bounds execution and settlement; `None` does not
+override it. This opt-in does not change finite timeouts on existing callers.
+Only with explicit `timeout=None`, root exit is observed while pipes drain:
+a descendant retaining an inherited pipe cannot extend execution indefinitely.
+Windows retires and confirms the
+owned Job before joining its pipe workers. An exclusive POSIX owner retains
+the unreaped root through group retirement and confirmation, then drains
+available bytes. In the caller-owned POSIX supervisor, root exit drains
+available output without waiting for descendant EOF; publishing the completion
+frame lets the enclosing owner retire and confirm that same group before
+returning. Root output, nonzero exit codes and output-limit failures remain
+distinct from cleanup confirmation.
+Finite requests retain their original EOF-or-execution-deadline behavior,
+including descendant-produced output after root exit. For no-deadline requests
+with an aggregate budget, observing root exit switches draining and settlement
+to that budget's original cleanup deadline; crossing the execution cutoff
+during confirmed retirement does not turn a completed execution into a timeout.
+The cleanup deadline is never renewed or disabled.
+Borrowed parent scopes keep waiting for bounded pipe completion; only the
+actual completion-frame supervisor may hand off an idle inherited pipe at root
+exit. An exclusive owner reuses its confirmed group witness until root reap,
+without repeating the census. Recorded Windows pipe failures stop execution
+waiting even if retirement fails; unconfirmed cleanup retains the original
+process and Job.
+
 ### Aggregate execution and settlement budget
 
 `agent_procutil.owned_budget.OwnedExecutionBudget` is an optional additive
@@ -895,6 +1116,29 @@ unconfirmed and is not automatically repeated.
 Consumers must retain the error independently of exception translation and
 settle it before launching another attempt; this API never replays the child
 command or asserts that an interrupted mutation failed.
+
+`OwnedCleanupError.diagnostics` is an immutable creation-time snapshot.
+`error.diagnostics.public_fields()` returns schema `1` and only fixed scalar
+fields: `phase`, `native_error_kind` (`errno`, `winerror`, or `unknown`),
+`native_error_code` (an already-recorded integer or `null`), process/Job/output
+`*_settlement` (`confirmed`, `unconfirmed`, or `unknown`), reference-custody
+booleans `process_retained`, `job_retained`, `resources_retained`, and
+`cleanup_complete`. `unconfirmed` means an attempted confirmation failed, not
+proof that a resource remains live. Reference custody does not assert that a
+native handle is open. Missing evidence stays unknown; reading or rendering
+the snapshot performs no native query, cleanup, retry or custody transfer.
+The snapshot does not change after a subsequent cleanup retry.
+
+Windows bounded capture and failed startup record the failed cleanup phase,
+including Job retirement, process wait, pipe completion/join, stream closure
+and process-handle closure. Legacy/unannotated producers report `unknown`.
+Unknown phase/state values and nonnumeric codes are discarded. No exception
+message, chain, command, path, output, environment, resource object or handle
+is included. Consumers should render only `public_fields()`, not serialize
+the exception or its retained resources. Detect `diagnostics` on the actual
+exception to support older providers; absence means unavailable diagnostics,
+not confirmed settlement. Provider metadata alone does not establish that a
+consumer's error renderer adopted this contract or identify an earlier failure.
 
 POSIX retirement, group-confirmation and process-wait failures also retain a
 complete retry over the original unreaped leader and remaining streams/output.
@@ -987,7 +1231,11 @@ are retired before settlement; deliberately detached daemons belong to their
 own service lifecycle, not that settlement proof. An external restrictive Job
 still prevents escape. Contained tests suppress the exception. Ordinary tools
 continue to use strict `run_caller_owned()`; this is not a fallback or permission
-to detach bounded helpers, register tasks or elevate.
+to detach bounded helpers, register tasks or elevate. A trusted
+daemon-lifecycle protocol call, such as an external runtime driver that
+declares `owns_relay`, may pass bounded stdin through the optional
+`input_text`; containment of ordinary descendants and contained tests is
+unchanged.
 
 `agent_procutil.startup.StartupClock` separates receipt-time communication
 silence from a fixed startup lifetime. `StartupTimeouts` defaults to 30 seconds
@@ -1020,6 +1268,8 @@ leader until descendant cleanup finishes. Completion, timeout and cancellation
 share that cleanup boundary. Windows stdin writing has independent absolute
 deadline supervision; supervision and pipe-reader threads finish before return.
 Unsupported or lost custody fails visibly rather than signalling a reused ID.
+
+On POSIX, callable SIGINT/SIGTERM handlers are deferred through native child creation and process-group cleanup, then restored and replayed after custody is established or cleanup is confirmed. Ignored and default signal dispositions are not changed. A brief mask protects handler restoration only, never child creation, so the guard does not pass a blocked signal mask to children. An unconfirmed-cleanup error retains priority over a pending interrupt.
 
 An explicitly contained worker may call `require_contained_worker()` and launch
 nested peers with `inherit_process_group=True`. Kernel checks require Windows
@@ -1073,6 +1323,20 @@ The leader stays alive after its command exits so Bash cannot reap it before
 the group; the command's frame alone does not certify settlement. These
 helpers reserve FDs 5-8 and require non-interactive Bash with job control off.
 
+Without an exec handoff, `settle_native_owned_process <seconds>`
+closes the native lifetime writer, then waits for two empty Linux group
+observations within its deadline before reaping the original child. The
+existing guardian still performs all signalling from inside its own live
+group. The observer never signals a numeric group after Bash may have reaped
+the leader. Disappeared proc records, including successful empty reads after
+exit, are skipped; still-live unreadable or malformed records keep observation
+uncertain until the same deadline. Two complete empty observations with self
+visibility are required. Uncertainty or a nonempty deadline refuses settlement.
+`native_owned.sh --wait-group-settlement <group> <seconds>` exposes that same
+read-only observation for an exec successor whose Python custody admission
+failed. Neither observer is a replacement process owner or authority to adopt
+an arbitrary saved PID. Keep failure cleanup inside the caller's total budget.
+
 `native_daemon.sh` provides `start_native_daemon <script> <working-directory>
 <log> <arguments...>`, the Bash application frontend of the canonical
 POSIX daemon launch. It uses a new session with redirected stdio, closes
@@ -1080,7 +1344,14 @@ unrelated inherited descriptors and acknowledges the admitted application's
 actual process identity before executing the selected script. With
 `COPILOT_EXTENSIONS_TEST_CONTAINED=1`, it preserves the caller's group instead.
 `__native_daemon_pid` is only a live launch observation, never persisted
-application custody or a completion receipt. Neither helper supplies cgroup
+application custody or a completion receipt. The optional leading
+`--admission-deadline <seconds>` accepts an absolute Linux `/proc/uptime`
+deadline. It bounds the readiness handshake by the remaining caller budget,
+never more than the existing fifteen-second default. An expired deadline
+refuses before launch; expiry after launch closes only the admission channel,
+not the independently owned supervisor. Callers reserve their own response and
+channel-cleanup time and reconcile any unacknowledged launch through its owner.
+Neither helper supplies cgroup
 escape, an installation queue or macOS admission.
 `__native_daemon_wait_pid` separately identifies the launcher's direct,
 waitable child. A synchronous observer waits that child for the native exit
@@ -1090,6 +1361,36 @@ in that case. Installation callers still own their durable receipt/result and
 must not interpret either PID as request acceptance.
 
 ## Caller-owned interactive completion
+
+`native_capture.sh` supplies `capture_native_process <seconds> <argv...>` for a
+dedicated Linux/macOS pre-Python launcher, including the system Bash 3.2.
+Call it directly, not inside command substitution: it returns the command's
+status and places captured stdout in `__native_capture_output`. Stderr remains
+the caller's. FDs 5-9 and job control must be unused; EXIT/HUP/INT/TERM must
+have no active handlers. Inherited ignored signal dispositions are retained,
+including SIGINT for a background engine. The child protocol disables inherited
+errexit so failed lookups, EOF and timeout still reach their cleanup/status path.
+Setup installs cancellation protection before allocation, defers signals only
+until resource assignments are known, then honors them before guardian handoff.
+Once the child starts, its lifetime owner takes over settlement.
+The helper temporarily enables monitor mode to create a private process group;
+the application still execs in the original foreground launcher after capture.
+
+A finite in-group guardian holds the original group leader alive. Caller
+termination, lost lifetime writer or the admission deadline retires that same
+group, with a one-second TERM grace before KILL. Completed commands need no
+grace. Only the guardian sends terminating signals, to its own live group,
+never a saved numeric identity. Two absent-group kernel null-signal probes
+precede reaping and return; permission or unknown errors never count as absence.
+This needs neither a process-table scan nor a potentially privileged `ps` child.
+Unconfirmed settlement refuses with status 125 and never invokes the application.
+Its diagnostic distinguishes an unavailable group observation, a still-present
+group at the cleanup deadline and retained private files; none is success.
+Ordinary timeout returns 124; cancellation retains the conventional signal exit
+status. The guardian unlinks its private files before retiring, even when the
+caller dies after release. A pre-opened caller descriptor retains unread stdout
+without retaining a named file or cleanup marker. This is finite prerequisite capture, not daemon
+admission, session detachment or authority to retire an unrelated process.
 
 `interactive.run_interactive(argv, env=...)` runs a foreground command and
 returns its exit status. Use it after an
@@ -1227,8 +1528,14 @@ stdout and stderr drain concurrently, before buffering or strict UTF-8 decoding.
 Arguments containing NUL characters refuse before spawning on both platforms.
 The result is `subprocess.CompletedProcess`-compatible, with the original
 command's return code and separate, newline-normalized text streams. With
-`capture=False`, both streams are discarded and returned as `None`. No successful
-partial result, silent truncation or automatic retry is supplied.
+`capture=False`, both captured pipes are discarded and returned as `None`.
+Passing an optional `stdout_fd` (an open writable descriptor `> 2`) redirects
+the child's stdout directly to that borrowed descriptor instead of a captured
+pipe: it bypasses `max_stdout_bytes`, writes directly even when `capture=False`,
+and returns `result.stdout is None` while `stderr` retains its live
+`max_stderr_bytes` `OutputLimitExceeded` bound. The caller retains ownership of
+`stdout_fd` and must keep it open until `run_caller_owned` returns. No
+successful partial result, silent truncation or automatic retry is supplied.
 
 Windows creates the suspended target atomically in its strict non-breakaway Job
 using `PROC_THREAD_ATTRIBUTE_JOB_LIST`; caller death before resume therefore
@@ -1255,7 +1562,12 @@ errors remain explicit.
 Native POSIX caller-death execution uses Linux `pidfd_open` and readable `/proc`
 pidfd identity, or macOS `kqueue` process-exit events and `libproc` group census.
 Both require unreaped-child/default-SIGCHLD custody. Unsupported native API
-prerequisites refuse before target launch. macOS uses native `waitid(WNOWAIT)`
+prerequisites refuse before target launch. macOS capability admission queries
+the current process's native identity and confirms its membership in a bounded
+group listing, without inspecting unrelated processes in the inherited group.
+Missing or malformed self identity/membership refuses before spawn; this is
+separate from the strict owned-group census used for cleanup.
+macOS uses native `waitid(WNOWAIT)`
 even on Python versions that do not expose it; Linux retains its Python/native
 pidfd path. One finite
 helper owns its session/group before starting the target in that inherited
@@ -1366,6 +1678,11 @@ and `bind_instance`; cancel only a **positively refused** creation through
 `cancel_instance_reservation(..., creation_refused=True)`. Lost responses and
 uncertain cleanup retain the original record.
 
+On Windows, runtime and registry roots accept native DOS short-name aliases
+for the same plain directories. Name expansion does not follow junctions or
+symbolic links: redirected roots or ancestors and parent traversal remain
+refused before creation below them. This does not grant cleanup authority.
+
 An automatic executable provenance is never a library-file fallback. POSIX
 lookup uses the actual child environment's `PATH` (including its default when
 absent), resolving relative entries/paths against the child cwd. Multiple
@@ -1417,15 +1734,21 @@ mode permits independently admitted daemon breakaway. It does not change any
 caller Job's limits or let bounded descendants escape.
 One local lifecycle thread handles renewal/expiry per process.
 
+The optional [finite native bootstrap receiver](docs/native-bootstrap.md)
+preserves this inventory before an explicitly admitted Windows foundation has
+an interpreter. It is a bounded receiving protocol, not an automatic fallback,
+new launcher or consumer qualification.
+
 The default discovery root comes from the OS user's profile rather than an
 isolated `HOME`. Explicit test roots are supported. Schema 1 stores private,
 bounded `.instance` files containing `key<TAB>base64(UTF-8 value)` lines and
 per-instance `.lock` files. Windows uses the existing byte-lock offset
 `1 << 30`; Linux uses whole-file `flock`. Native birth tokens retain raw Windows
 creation FILETIME, Linux boot/namespace/start ticks, or Darwin start tuples.
-Windows path IDs use raw 64-bit volume/128-bit file identity consistently across
-Python versions. The registry stores no argv tails, credentials or environment
-dumps.
+Normal Windows path IDs use raw 64-bit volume/128-bit file identity consistently
+across Python versions. Explicit native-bootstrap records instead tag their
+paired NTFS volume-serial/file-index representation; no identity is silently
+truncated. The registry stores no argv tails, credentials or environment dumps.
 
 `cleanup_instance(receipt)` returns `InstanceCleanupResult(instance_id, status,
 reason, removed)`, with status `settled`, `held`, `live`, or `missing`. It never
@@ -1434,6 +1757,17 @@ paths, protected work and unknown launch outcomes hold. A guard may declare
 individual already-created lifecycle files using `add_artifact`; cleanup does
 not recursively delete runtime roots, source, installed code, undeclared logs,
 or retained evidence. Canonical lock files remain to prevent split custody.
+An optional absolute monotonic `deadline` bounds exact cleanup without a new
+timeout, and `runtime_root` limits it to the original registered runtime.
+Neither option adds termination authority. An application that has separately
+retired its original service can use `terminate=False` to settle only its
+registered lifecycle files; nonsettled results must remain explicit.
+For read-only discovery, `daemon_observation.publish_file_observation(receipt,
+name, path)` records an existing file's canonical locator only when the running
+record belongs to the current process. The bounded observation namespace neither
+changes `runtime_root` nor declares a lifecycle artifact, renews a lease or grants
+cleanup authority. `observe_instances` retains the ordinary inspection API and
+adds exact process-birth observations without signaling or cleanup.
 An existing code/config directory may be a borrowed, read-only metadata anchor,
 including a root-owned container payload. Recording its identity does not confer
 ownership or deletion authority. Registry entries and individually declared
@@ -1448,9 +1782,17 @@ access; it does not depend on a launcher's token default owner. Native Python
 and a Bash child can therefore share the same user-owned inventory even when
 their default owners differ. Existing entries are not reowned or migrated,
 current-token ownership admission is unchanged, and borrowed runtime anchors
-remain read-only metadata. File access/share/disposition, binary record bytes
+remain read-only metadata. Private creation, lock sharing, binary record bytes
 and noninheritance retain their existing behavior. Portable registry imports
 still load no native bindings; Windows descriptor types are initialized lazily.
+
+Read-only record and reconcile-cursor snapshots share read, write and delete
+access on Windows, without acquiring write or delete rights. Publication uses
+`FileRenameInfoEx` with replace-existing and POSIX semantics: an open snapshot
+keeps its old bytes while subsequent opens see the complete replacement.
+Unsupported atomic rename or denied delete sharing fails without unlink-first
+or in-place-write fallback. Ownership, no-indirection, file-identity and byte
+bounds remain enforced; lock entries keep their existing sharing policy.
 
 `reconcile_instances(registry_root=None, limit=128, max_seconds=5,
 terminate=False, runtime_root=None)` is an explicit backstop for **expired
@@ -1458,7 +1800,8 @@ disposable** instances and observed-exit finite control records. It never
 signals a live process by default: expired live instances remain held, including
 their supervisors. Explicit lifecycle owners may opt into `terminate=True`;
 that retains the existing identity, lease, protection and self-cleanup checks.
-Resident production and unexpired disposable records are preserved.
+Resident production records are preserved unless their own guard marked them
+`finished` (see below); unexpired disposable records are preserved.
 An optional absolute, unredirected `runtime_root` selects only records with that
 exact runtime anchor, not other installations or nested anchors. Cleanup checks
 the scope again under the instance lock before process queries or mutations.
@@ -1473,6 +1816,12 @@ Already-exited owned artifacts may be settled; live, protected, uncertain,
 foreign-runtime and resident-production records retain their existing holds.
 The additional finite-production control-record case requires observed native
 exit and never inherits disposable-artifact reclamation authority.
+A resident production record that its own guard marked `finished` is likewise
+collectable only as a control record: collection requires observed native exit
+(and a dead supervisor with settled descendants when supervised), never stops a
+process and never removes the resident's declared artifacts. Collection skips
+other resident states, including crash-stale `running` records, protected work and
+spawn failures. This bounds registry growth from clean resident restarts.
 Collectors resume lexicographically after the last visited canonical instance
 key and wrap at EOF, so protected, unexpired and held rows cannot permanently
 starve later entries. Count and whole-call time bounds still apply. The same
@@ -1494,9 +1843,11 @@ protocol. Linux supervision and cleanup use the shared standard-library Python
 implementation; the package is a pure Python wheel with no custom native
 executable or compiler build hook. Production shell admission still executes
 the application directly. Disposable shell supervision and reconciliation
-require Python 3.10 or newer, selected through the absolute
-`COPILOT_EXTENSIONS_DAEMON_PYTHON` when supplied, otherwise an owned `python3`
-resolved from the caller's PATH. They invoke the deterministic package/payload-local
+require Python 3.10 or newer through the caller's explicit absolute
+`COPILOT_EXTENSIONS_DAEMON_PYTHON` binding. Missing, empty or relative bindings
+refuse without discovering Python on PATH. The installer reconciliation
+producer supplies its prepared managed selection; this lower-level binding
+does not insert another resolver or process owner. They invoke the deterministic package/payload-local
 `daemon_instance_runtime.pyz` source archive with `-I -S -B`, so filesystem
 custody covers the complete import closure rather than just one entry script.
 The archive contains only canonical `.py` files, not bytecode or native code;
@@ -1581,7 +1932,8 @@ It composes the helpers above, so its flags never drift from them:
   venv imports. Opaque executable commands are not rewritten by `spawn_daemon`.
 - **Escapes caller cleanup.** On Windows, a resident durable daemon
   (`breakaway=True`, the default, outside contained test mode) starts through
-  the WMI durable launch: `Win32_Process.Create` runs a hidden no-Job bootstrap
+  the WMI durable launch: `Win32_Process.Create` runs a hidden bootstrap outside
+  the caller's Jobs
   with the explicit environment block, cwd and log destinations (WMI inherits
   nothing), which creates the daemon suspended, pins PID and creation time,
   hands a process handle back and resumes it. The daemon is in none of the
@@ -1598,6 +1950,7 @@ It composes the helpers above, so its flags never drift from them:
   raises `DaemonSpawnError` naming that cause. See
   `docs/patterns/windows-background-process-launch.md`.
   Finite workers keep native breakaway and start the Windows child suspended.
+  Both paths use the canonical cleanup-scope checks before admission.
   Canonical Job producers
   assign fresh `Local\ce-owned-job-<uuid>` names and propagate the complete
   semicolon-separated chain in `COPILOT_EXTENSIONS_OWNED_JOB_SCOPES`, including

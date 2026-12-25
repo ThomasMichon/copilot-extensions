@@ -1,8 +1,17 @@
 [build-system]
-requires = ["setuptools>=84.0.0"]
+requires = ["setuptools>=84.2.1"]
 build-backend = "setuptools.build_meta"
 
 [tool.uv]
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "readiness-isolation.json" },
+    { file = "src/agent_dispatch/**/*.exe" },
+    { file = "src/agent_dispatch/**/*.json" },
+    { file = "src/agent_dispatch/**/*.md" },
+    { file = "src/agent_dispatch/**/*.ps1" },
+    { file = "src/agent_dispatch/**/*.py" },
+]
 exclude-newer = "7 days"
 
 [project]
@@ -11,20 +20,25 @@ version = "0.1.2-dev205"
 description = "Portable agent task-queue + per-host coordinator: a single-writer SQLite work queue so agents coordinate without push latency or an account per agent."
 readme = "README.md"
 license = "MIT"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 authors = [
     { name = "Thomas Michon" }
 ]
 dependencies = [
+    "agent-cli-core",
+    "agent-killswitch",
     "agent-configuration-layers",
     "agent-repository-policy",
     "agent-update-driver",
     "agent-process-telemetry",
-    "fastapi>=0.141.1",
-    "uvicorn>=0.52.4",
-    "httpx>=0.27",
-    "packaging>=25.0",
-    "pyyaml>=6.0.3",
+    # fastapi>=0.166.0 avoids the fastapi==0.165.1 TypeError/HTTP 500 in
+    # fastapi/telemetry/_asgi.py:332 under opentelemetry-api>=1.46.0.
+    "fastapi>=0.166.0",
+    "opentelemetry-api>=1.44.0,<1.47.0",
+    "uvicorn>=0.56.0",
+    "httpx>=0.29.0",
+    "packaging>=26.4",
+    "pyyaml>=6.0.4",
     "agent-zdd",
     "agent-procutil",
     "agent-dropin-registry",
@@ -35,6 +49,8 @@ dependencies = [
 ]
 
 [tool.uv.sources]
+agent-cli-core = { path = "../../libs/cli-core", editable = true }
+agent-killswitch = { path = "../../libs/killswitch", editable = true }
 agent-configuration-layers = { path = "../../libs/configuration-layers", editable = true }
 agent-repository-policy = { path = "../../libs/repository-policy", editable = true }
 agent-update-driver = { path = "../../libs/update-driver", editable = true }
@@ -74,7 +90,8 @@ mcp = [
     "mcp>=2.1.1,<3",
 ]
 dev = [
-    "pytest>=9.1.1",
+    "pytest>=9.2.0",
+    "setuptools>=84.2.1",
     "mcp>=2.1.1,<3",
     "httpx2",
     "agent-dispatch[replay]",
@@ -83,13 +100,24 @@ dev = [
 [project.scripts]
 agent-dispatch = "agent_dispatch.__main__:main"
 
+[tool.copilot-extensions.application-sources]
+agent-pull-requests = "agent-pull-requests"
+
+[tool.copilot-extensions.application]
+setup = []
+start = ["__source-start"]
+callback_timeout_seconds = { start = 360 }
+
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.data-files]
+"share/copilot-extensions/agent_dispatch" = ["readiness-isolation.json"]
 
 [tool.setuptools.package-data]
 # Built-in named worker identities (agent_dispatch.worker_identities); must be
 # shipped in the wheel, not just present in an editable/dev checkout.
-agent_dispatch = ["identities/*.identity.md", "windows-scheduling.ps1", "hourly-reporting.json", "service_launchers/*.ps1"]
+agent_dispatch = ["identities/*.identity.md", "windows-scheduling.ps1", "hourly-reporting.json", "service_launchers/*.ps1", "service_launchers/*.exe", "metadata/*.json"]
 
 [tool.ruff]
 target-version = "py310"

@@ -3,6 +3,14 @@
 See the [configuration reference](docs/configuration.md) for native files,
 fields, precedence, source-relative provisioning and credential boundaries.
 
+The required-context runtime gate records native entry refusals through the
+packaged fixed-cause evidence owner. Ordinary module forwarding optionally uses
+the payload-local command-evidence archive on the same admitted interpreter;
+missing evidence assets leave the original dispatch available. Readiness keeps
+its isolated probe. Windows automatic application-entry traces and error reports
+use the existing writer; POSIX automatic reporting remains disabled. Evidence is
+local diagnostic metadata, not CodeSpace or backend acceptance.
+
 Wheel-application regular installation invokes the app-owned `__source-setup`
 and `__source-start` receivers. Setup contributes the plain schema-0
 `providers.d/agent-codespaces.standalone.json`, referencing the exact installed
@@ -52,8 +60,48 @@ attribution rather than falling back to legacy readiness. Ordinary legacy
 on-demand ensure keeps its compatibility behavior. Stage-only installation invokes
 neither callback; a staged environment is not installed/provider/serving readiness.
 
+The Linux systemd owner entry and its install-time configuration query use the
+installed `codespaces-owner.sh` binstub. Setup binds an absolute UV executable;
+each start resolves the completed current/LKG/newest runtime through the existing
+resolver and admits that exact interpreter through managed, no-download UV
+selection before application Python. Missing preparation refuses without
+provisioning or falling back to PATH Python/UV. The selector retains native
+caller/deadline custody, while successful exec preserves the owner PID, streams,
+arguments, installation root and `Restart=on-failure` idle-exit behavior.
+Unknown configuration still leaves the existing unit unchanged; explicit
+disablement keeps the existing removal behavior.
+
+Windows owner task publication, the install-time owner status query and selected
+owner startup use `bin/codespaces-owner.ps1`. Explicit setup binds UV and publishes
+the native selector/capture helpers. Ordinary invocation resolves only completed
+slots and performs managed, no-download admission before application Python,
+without consulting PATH Python or PATH UV. The task retains its limited,
+interactive logon and headless host; preserved/disabled scheduling intent still
+precedes publication and startup. Enabled scheduling can replace its recognized
+legacy CLI task action with the runtime-local entry; task-only retirement
+recognizes both owned action forms without stopping an owner. The installer uses
+the same entry to reach the existing selected-runtime ensure API and durable
+spawn owner, independently of task registration success. Argument, standard-stream,
+exit-status and runtime-root behavior is retained on both PowerShell hosts.
+
+These entries do not migrate ordinary legacy CLI dispatch, installation policy
+readers or selected-caller on-demand children, and do not establish installed-host
+adoption. This is the existing
+exact-runtime admission stage for legacy slots, not completion of the
+[project-owned launcher target](../../docs/install-contract.md#project-owned-managed-python):
+declared project/environment inputs and durable PATH UV exposure remain separate
+construction/launcher work.
+
 GitHub Codespaces lifecycle management, SSH transport, and credential relay
 for Copilot CLI.
+
+The POSIX session-start drift check reads its published version through the
+payload's native JSON reader, without starting Python/UV or preparing an
+interpreter. It preserves document bytes and trailing-linefeed version identity;
+malformed/NUL metadata refuses before the existing installation-driver handoff.
+First stamp, current selection, opt-out/pin/platform and acknowledgement checks
+are unchanged. PowerShell already reads this metadata natively.
+See the [inert bootstrap controls](tests/README.md#native-posix-drift-metadata).
 
 Default native `uninstall` removes only explicitly named runtime code and
 selectors. Operator configuration, databases, adoption/account bindings, locks,
@@ -65,8 +113,13 @@ receipts also refuse; uninstall does not stop the owner or close SSH masters.
 The canonical uninstall engine holds runtime, snapshot and redirect-publication
 custody throughout finite native cleanup. Persistent lease files alone are not
 busy and retain their inodes; actual conflicting owners refuse admission.
+Legacy removal and preview select the declared, already-prepared uv-managed
+bootstrap interpreter outside the removable runtime and its prefix closure.
+Missing uv, interpreter or bootstrap support refuses without acquiring Python
+or falling back to PATH Python, launcher registrations or the installed runtime.
 Every native mutating lifecycle action shares the install transaction inode;
-Bash uses an attached standard-library owner rather than depending on `flock`.
+for uninstall, Bash uses native `flock` when available, otherwise an attached
+standard-library owner running the same prepared selection.
 Existing native dry runs perform read-only admission and remove nothing.
 
 ## Overview
@@ -104,10 +157,15 @@ A copilot-extensions plugin that provides:
   visible), so the worktree's `agent-worktrees finalize` is gated until the box
   is safe. See [`docs/resource-obligations.md`](docs/resource-obligations.md) and
   the `borrowing-codespaces` skill.
-- **Session context map** -- a `sessionStart` hook injects a brief
-  `additionalContext` map of the repos delegated to CodeSpaces (derived from
-  `agent-worktrees related list`), so every session knows which repos have no
-  local checkout and must be worked via a CodeSpace
+- **Repository delegation on demand** -- scope `AGENT_WORKTREES_NO_SELFPROVISION=1`
+  to both discovery commands. From the managed caller use
+  `agent-worktrees related list --json --require-managed`, then
+  `agent-worktrees related resolve <name>` for the selected target. An
+  `agent-codespaces` delegate with preferred locus `codespace` means work
+  in the declared venue, not locally.
+  A missing or refused lookup is not an empty result. Current Worktrees
+  skips the startup map. Older launchers may still write a snapshot;
+  standalone emitters remain for compatibility, not routing authority.
 
 ### Relay-token file transactions
 
@@ -319,10 +377,16 @@ module execution checks the actual CLI entrypoint and its imports; a successful
 package import alone can accept a partial namespace package. Checkout files,
 `PYTHONPATH`, and user-site packages cannot mask missing runtime files.
 
-On Windows, a host with `uv` but no Python on `PATH` can bootstrap construction:
-the installer first asks `uv` for Python 3.11, then uses its normal managed-Python
-run path if necessary. It requires a successful concrete interpreter result
-before construction; failure does not authorize reuse of an incomplete slot.
+Explicit install, update, provision and dev prepare the canonical exact
+uv-managed installer helper before source identity or transaction fallback
+requires Python. Missing UV uses the native user-local prerequisite setup,
+without requiring Manager or an ambient Python. The shared provider isolates
+foreign Python selectors and returns an existing concrete interpreter under
+bounded native capture. Source-qualified stamp only inspects prepared
+prerequisites; status does not acquire them. Closed-wheel inputs retain their
+admitted Python/UV binding, and uninstall retains its distinct prepared-only
+outside-runtime/prefix selection. Application-environment construction and
+governed-feed discovery retain their existing installation owners.
 
 Normal install, update and first-use provisioning reuse a matching completed
 generation only after that launch check. An occupied but incomplete, malformed,
@@ -412,7 +476,7 @@ outcomes without another installer fallback. First stamp preserves native
 Windows snapshot versus POSIX payload-pointer behavior. Drift preserves the
 canonical config-derived Connection Owner reconciliation, including disabled
 and unknown configuration; no client-only service flag is introduced.
-Provider registration and exact-session guidance remain independent hooks.
+Bridge provider discovery and repository lookup are independent of setup.
 This migration does not cover primary/payload command publishers, selected
 snapshots, explicit installers or namespaced/custom-root bootstrap publication.
 
@@ -480,7 +544,21 @@ For launch-time credential extras, `credentials.feed_token_env` exports fresh
 relay-minted Azure bearer tokens into named env vars, and
 `credentials.identity_env` exports the host Azure-login identity string those
 tokens represent. Ordinary user principals export the short alias (UPN local
-part); other principal types keep the reported identity string.
+part); other principal types keep the reported identity string. Because a
+reused or resumed session outlives that launch-time bearer, the launch also
+puts a unique per-launch wrapper directory first on `PATH` for whichever of
+`rush`, `rushx`, `pnpm`, `npm`, `npx`, `yarn`, `nuget` and `dotnet` resolve at
+launch (absent tools stay absent, and later launches cannot remove an earlier
+session's wrappers). A wrapped invocation re-mints the named vars
+before running the real tool when the last mint in its process tree is older
+than `AGENT_CODESPACES_FEED_TOKEN_REFRESH_INTERVAL` seconds (default 300), so
+nested clients reuse a recent token. Minting is bounded by
+`AGENT_CODESPACES_FEED_TOKEN_REFRESH_TIMEOUT` seconds (default 10; a
+non-positive value uses the default); on failure or timeout the previous value
+is kept, and any partial helper output is discarded. If the `timeout` utility
+is unavailable,
+the wrapper skips re-minting and keeps the previous value rather than risking
+an unbounded wait.
 
 ### Installer reuse
 
@@ -863,20 +941,12 @@ discovery contract or integrating the private owner-wave foundation.
 
 ### Agent-bridge integration (automatic)
 
-Once agent-codespaces is installed, its sessionStart hook drops a
-namespace-provider manifest into `~/.agent-bridge/providers.d/`. agent-bridge
-discovers it there and registers the live `codespace:` namespace resolver, so
+Bridge discovers `references/bridge-provider.json` in the active plugin
+and registers the live `codespace:` namespace resolver on demand, so
 CodeSpaces are addressable as `codespace:<name>` (raw or friendly) — listed and
 resolved live, with no expiry, including newly-created ones. There is **no
 `bridge register` step**; installing the plugin is all that's needed.
-The manifest is versioned and attributes its plugin source/root. If its binstub
-or payload disappears, bridge leaves the namespace inactive, warns without
-breaking other providers, and reports exact cleanup through
-`agent-bridge doctor`.
-
-The current bridge integration is process-boundary first, not PATH/import
-coupled: the manifest carries the absolute agent-codespaces binstub, and
-agent-bridge invokes `namespace-*` commands to list/resolve targets. The
+Bridge invokes `namespace-*` commands to list/resolve targets. The
 credential-relay and Session Host helper paths similarly prefer CLI seams
 (`relay-profile`, `relay-launch-env`, `provision-command`) with in-process import
 fallbacks only when the bridge venv happens to vendor the package. This follows
@@ -1083,6 +1153,38 @@ agent-codespaces version repairs older installations that shadowed the Azure
 helper, restoring a preserved native helper when one exists and otherwise
 removing the stale relay wrapper.
 
+### Typed ADO observation credentials
+
+The provisioned `ado-auth-helper` has an optional machine-only
+`get-forge-credential` adapter. First run it through its selected absolute Node
+executable with `get-forge-credential --capabilities`. A supported response has
+schema `agent-codespaces.forge-credential-capabilities`, version 1 and
+`credential_versions: [1]`; an absent or older adapter is unsupported, not a
+reason to substitute a raw token response.
+
+For acquisition, pass `get-forge-credential --api-base <ADO-org-HTTPS-URL>
+--repository <project/repository>` as argv to that same wrapper. Its stdout is
+the secret-bearing `fleet-manager.forge-credential` version-1 JSON contract for
+an authorized native consumer, not a diagnostic to print or paste. Use this
+non-secret absolute command argv with Worktrees'
+`pr-watch snapshot --credential-command`, or its
+[typed source-push observation](../agent-worktrees/docs/pr-publication-checks.md#typed-ado-observation-alongside-source-push).
+No acquisition command or credential belongs in exported worker policy.
+
+The adapter uses the existing gated `get-azure-token` action for ADO's resource
+and preserves the host source's actual `expires_on` as `expires_at`.
+Authentication is explicitly Bearer from that action, permission is
+observe-only, and target metadata is bound to the explicit organization and
+repository. This describes the consumer binding, not token downscoping or an
+authorization grant. Existing relay-token and resource policy still applies.
+
+Missing/expired lifetime metadata, denial or relay loss fails without raw-token
+cache, VS Code helper or guest Azure CLI fallback. It never invents an expiry,
+classifies an arbitrary password as a PAT/Bearer token, changes an allowlist or
+performs a forge mutation. Existing Git helper and raw `get-access-token`
+behavior is unchanged. The typed adapter is optional; unsupported existing host
+sources must be repaired by their credential owner rather than weakened here.
+
 To avoid the failure mode where a missing/expired credential causes a CodeSpace
 `git fetch` to hang indefinitely on `git credential fill`:
 
@@ -1130,9 +1232,28 @@ any repo, so it is never committed.
 
 ## Development
 
+The focused `libs/payload-invocation/tests/test_codespaces_installer_construction.py`
+packet exercises raw/materialized default and development construction with a
+managed 3.10.20 helper independent of the 3.11.18 application. It retains reuse,
+missing-application refusal, poisoned ambient selectors and caller-environment
+restoration. POSIX feed controls compare discovery and actual installation
+configuration for caller/payload defaults and relative/absolute configuration.
+The existing shell-specific native jobs require applicable cases without skips;
+these isolated fixtures are not full-install or installed-host acceptance.
+
 ```bash
 cd plugins\agent-codespaces
 uv venv .venv
 uv pip install --python .venv\Scripts\python.exe -e ".[dev]"
 python ..\..\tools\run-plugin-tests.py agent-codespaces --guards
 ```
+
+## CLI Convergence (`agent-cli-core`)
+
+`agent-codespaces` supports `[DATA]` `--format {table,json,jsonl}` on query verbs
+(`list`, `pool`, `leases`, `in-use`, `doctor`), `[PROC]` `--dry-run` plans on
+lifecycle/lease mutations (`create`, `delete`, `finalize`, `borrow`, `release`,
+`stop`), `space`/`lease` noun-verb routing, `MIGRATION_MAP` `[CLI-RELEARN]`
+forwarding, and `$CE_JOB_ID` emergent artifact recording, gated behind
+KillSwitch GUID `9a4c7e18-3b52-4d81-8f26-6e1a0c9d3b74`.
+

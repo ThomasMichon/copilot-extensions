@@ -11,22 +11,28 @@ import socket
 import ssl
 import threading
 import time
-from contextlib import contextmanager
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, contextmanager
 from http.client import HTTPException
+from typing import Any
 from urllib.parse import quote, urlencode, urlsplit
 
 from .azure_observation_reads import MAX_RESPONSE_BYTES
-from .azure_owned_review import AdoReviewContext, NativeReviewResponse, ReviewContextUnavailable
+from .azure_owned_review import (
+    ADO_VERDICT_VOTES, AdoReviewContext, Document, NativeActionOutcome,
+    NativeReviewResponse, ReviewContextUnavailable,
+)
 
 
-def _unavailable():
+def _unavailable() -> ReviewContextUnavailable:
     return ReviewContextUnavailable("selected native review transport is unavailable")
 
 
 def ado_review_context_factory(
-    scope, *, review, credential_source, source, account, audience, checkpoint, review_check,
-    cafile=None,
-):
+    scope: Document, *, review: Any, credential_source: Callable[[], Any], source: str,
+    account: str, audience: str, checkpoint: Callable[[Any], None],
+    review_check: Callable[..., Any], cafile: str | None = None,
+) -> Callable[[], AbstractContextManager[AdoReviewContext]]:
     """Acquire once, then retain that exact material for every context from this factory.
 
     The trusted custodian supplies bounded acquisition and a current-owner check
@@ -59,7 +65,7 @@ def ado_review_context_factory(
     except (OSError, RuntimeError, ValueError):
         raise _unavailable() from None
 
-    def check():
+    def check() -> None:
         if (
             not isinstance(material, CredentialMaterial) or material.review != review
             or material.forge is not None
@@ -96,18 +102,18 @@ def ado_review_context_factory(
     }
 
     class NativeContext(AdoReviewContext):
-        def __init__(self):
+        def __init__(self) -> None:
             super().__init__(
                 scope, request=self._request, credential_binding=lambda: material,
                 checkpoint=check, review_check=review_check,
             )
-            self._selected = None
+            self._selected: tuple[Document, Document] | None = None
 
-        def check_review(self, operation: dict, action: dict, current: dict) -> None:
+        def check_review(self, operation: Document, action: Document, current: Document) -> None:
             self.require_review_permissions(current)
             super().check_review(operation, action, current)
 
-        def perform(self, operation, action):
+        def perform(self, operation: Document, action: Document) -> NativeActionOutcome:
             if (
                 self._selected is not None or action["kind"] not in review.actions
                 or operation.get("intent", {}).get("scope") != self.scope
@@ -121,7 +127,7 @@ def ado_review_context_factory(
             finally:
                 self._selected = None
 
-        def _write_matches(self, method, url, body):
+        def _write_matches(self, method: str, url: str, body: Document | None) -> bool:
             if self._selected is None:
                 return False
             operation, action = self._selected
@@ -148,12 +154,18 @@ def ado_review_context_factory(
                     route += f"/{action['comment_id']}"
                     verb = "PATCH"
                 return (method, url, body) == (verb, route + "?api-version=7.1", expected)
+            verdict = action["verdict"]
+            if verdict not in ADO_VERDICT_VOTES:
+                return False
             return (method, url, body) == (
                 "PUT", base + "/reviewers/" + quote(review.principal_id, safe="") + "?api-version=7.1",
-                {"vote": {"APPROVED": 10, "CHANGES_REQUESTED": -10}[action["verdict"]]},
+                {"vote": ADO_VERDICT_VOTES[verdict]},
             )
 
-        def _request(self, method, url, body, *, query, expected_binding, remaining):
+        def _request(
+            self, method: str, url: str, body: Document | None, *,
+            query: Document | None, expected_binding: object, remaining: float,
+        ) -> NativeReviewResponse:
             check()
             if expected_binding is not material:
                 raise _unavailable()
@@ -186,12 +198,15 @@ def ado_review_context_factory(
             route = target.path + "?" + target.query
             if query:
                 route += "&" + urlencode(query)
+            hostname = address.hostname
+            if not hostname:
+                raise _unavailable()
             connection = DeadlineHTTPSConnection(
-                address.hostname, address.port or 443, context=tls, deadline=deadline,
+                hostname, address.port or 443, context=tls, deadline=deadline,
             )
-            transport = None
+            transport: socket.socket | None = None
 
-            def expire():
+            def expire() -> None:
                 if transport is not None:
                     try:
                         transport.shutdown(socket.SHUT_RDWR)
@@ -205,6 +220,8 @@ def ado_review_context_factory(
                 transport = connection.sock
                 check()
                 if method != "GET":
+                    if self._selected is None or self.remaining is None:
+                        raise _unavailable()
                     operation, action = self._selected
                     remaining_before_dispatch = self.remaining
                     self.remaining = lambda: min(remaining_before_dispatch(), deadline - time.monotonic())
@@ -240,7 +257,7 @@ def ado_review_context_factory(
                 connection.close()
 
     @contextmanager
-    def factory():
+    def factory() -> Iterator[AdoReviewContext]:
         check()
         yield NativeContext()
         check()

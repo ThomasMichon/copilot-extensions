@@ -2,45 +2,101 @@
 from __future__ import annotations
 
 import os
+import hashlib
+import importlib.util
 import json
 import shutil
 import stat
+from collections.abc import Iterable
 from pathlib import Path
 
 import installer_engine_ref as ier
+import uv_editable_ref as uer
+
+
+def native_snapshot_plans(repo: Path) -> dict[Path, str]:
+    """Project existing asset and Invocation owners into inert cold-stamp data."""
+    outputs: dict[Path, str] = {}
+    for consumer in ier.native_adopter_dirs(repo):
+        installer = consumer / "scripts/install.sh"
+        if not installer.is_file() or "installer-source-assets.tsv" not in installer.read_text("utf-8"):
+            continue
+        rows = []
+        for source, target in derived_file_pairs(repo, repo, copied_consumer=(consumer, consumer)):
+            if (
+                source.suffix in {".py", ".sh", ".ps1"}
+                or source.name == "installer-instance-python-version.txt"
+            ):
+                rows.append(("copy", source.relative_to(repo).as_posix(), target.relative_to(consumer).as_posix()))
+        aliases = ier.NATIVE_SOURCE_ALIASES.get(consumer.relative_to(repo).as_posix(), {})
+        for name, canonical_name in aliases.items():
+            source = repo / "libs/installer-engine" / canonical_name
+            if problem := derived_path_problem(source, repo, required=True):
+                raise ValueError(problem)
+            rows.append(("copy", source.relative_to(repo).as_posix(), f"scripts/{name}"))
+        pending = [consumer]
+        libraries: set[Path] = set()
+        while pending:
+            current = pending.pop()
+            for entry in uer.read_uv_sources(current).values():
+                if not isinstance(entry, dict) or "path" not in entry:
+                    continue
+                raw_path = entry["path"]
+                if not isinstance(raw_path, str):
+                    raise ValueError("native source plan requires literal library paths")
+                library = Path(raw_path).name
+                source = current / raw_path
+                canonical = repo / "libs" / library
+                if (
+                    not uer.is_safe_lib_name(library)
+                    or uer._find_symlinked_ancestor(source, repo.resolve()) is not None
+                    or source.resolve() not in {canonical.resolve(), (current / "libs" / library).resolve()}
+                    or not canonical.is_dir()
+                ):
+                    raise ValueError("native source plan requires an owned canonical library reference")
+                source = canonical.resolve()
+                if source not in libraries:
+                    libraries.add(source)
+                    from materialize_main import _ignore
+
+                    directories = [source]
+                    while directories:
+                        directory = directories.pop()
+                        entries = sorted(directory.iterdir())
+                        ignored = _ignore(str(directory), [path.name for path in entries])
+                        for path in entries:
+                            if path.name in ignored:
+                                continue
+                            if path.is_symlink():
+                                raise ValueError("native source plan refuses nested library links")
+                            if path.is_dir():
+                                directories.append(path)
+                            elif path.is_file():
+                                relative = path.relative_to(repo).as_posix()
+                                rows.append(("copy", relative, relative))
+                            else:
+                                raise ValueError("native source plan requires ordinary library files")
+                    pending.append(source)
+        spec = importlib.util.spec_from_file_location(
+            "_native_snapshot_request",
+            Path(__file__).resolve().parents[1] / "libs/payload-invocation/bootstrap_python.py",
+        )
+        assert spec and spec.loader
+        bootstrap = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(bootstrap)
+        manifest = consumer / "payload-invocation.json"
+        for target, content in bootstrap.expected_files(manifest, json.loads(manifest.read_bytes())).items():
+            rows.append(("request", content.rstrip("\n"), target.relative_to(consumer).as_posix()))
+        if any("\t" in value or "\r" in value or "\n" in value for row in rows for value in row):
+            raise ValueError("native source plan fields must be single-line paths or requests")
+        outputs[consumer / "scripts/installer-source-assets.tsv"] = "".join(
+            "\t".join(row) + "\n" for row in sorted(rows)
+        )
+    return outputs
 
 
 def _find_symlinked_ancestor(path: Path, root: Path) -> Path | None:
-    root_a = root.absolute()
-    if (
-        path.is_absolute() and path.is_relative_to(root_a)
-        and ".." not in path.parts and ".." not in root_a.parts
-    ):
-        current = path
-        while True:
-            try:
-                info = current.lstat()
-            except FileNotFoundError:
-                pass
-            except OSError:
-                break
-            else:
-                if stat.S_ISLNK(info.st_mode):
-                    return current
-                if getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0):
-                    break
-            if current == root_a:
-                return None
-            current = current.parent
-    # Non-lexical paths and reparse points retain the resolved walk.
-    root_r = root.resolve()
-    current = path
-    while True:
-        if current.is_symlink():
-            return current
-        if current.resolve() == root_r or current.parent == current:
-            return None
-        current = current.parent
+    return uer._find_symlinked_ancestor(path, root)
 
 
 def derived_file_pairs(
@@ -81,10 +137,13 @@ def derived_file_pairs(
         consumers.setdefault(consumer, set()).update(ier.native_files(consumer, canonical_root))
     for plugin in ier.human_output_adopters(canonical_root, ier.ADOPTERS):
         consumer = canonical_root / "plugins" / plugin
-        declaration = ier.human_output_entrypoint(consumer).with_suffix(".human-output.json")
-        if declaration.exists() or declaration.is_symlink():
+        script = ier.human_output_entrypoint(consumer)
+        declaration = script.with_suffix(".human-output.json")
+        if declaration.exists() or declaration.is_symlink() or (
+            script.is_file() and ier.HUMAN_SOURCE_LINE in script.read_text(encoding="utf-8")
+        ):
             consumers.setdefault(consumer, set()).add(ier.HUMAN_HELPER)
-    pairs = []
+    pairs: list[tuple[Path, Path]] = []
     for consumer, names in sorted(consumers.items()):
         if copied_consumer is not None:
             if consumer != copied_consumer[0]:
@@ -93,7 +152,10 @@ def derived_file_pairs(
         else:
             destination = dest / consumer.relative_to(canonical_root)
         if consumer.is_dir() and destination.is_dir():
-            pairs.extend((canonical / name, destination / "scripts" / name) for name in sorted(names))
+            pairs.extend(
+                (ier.native_source(canonical, name), destination / "scripts" / name)
+                for name in sorted(names)
+            )
     return pairs
 
 
@@ -324,6 +386,7 @@ def materialize_ref_into(
             if any(line.startswith("SKIP") for line in refreshed):
                 return log
         support_assets = []
+        support_ready = False
         for name in support_names:
             source_asset = canonical.parent / name
             dest_asset = dest_engine.parent / name
@@ -339,8 +402,8 @@ def materialize_ref_into(
             for source_asset, dest_asset in support_assets:
                 if not dest_asset.exists():
                     shutil.copyfile(source_asset, dest_asset)
-            support_assets = None
-        if support_assets is not None:
+            support_ready = True
+        if not support_ready:
             continue
 
         try:
@@ -379,9 +442,14 @@ def materialize_ref_into(
 
 
 def validate_human_output_sources(
-    canonical_root: Path, *, consumers=None,
+    canonical_root: Path, *, consumers: Iterable[Path] | None = None,
 ) -> frozenset[Path]:
-    """Validate original declarations before any owner mutates a same-root tree."""
+    """Validate original declarations before any owner mutates a same-root tree.
+
+    Dev tracks no declaration; an entrypoint that sources the initializer is
+    declared by that line and materialization writes its bound declaration. A
+    present declaration (a materialized tree) must still match its preimage.
+    """
     if consumers is None:
         consumers = (
             canonical_root / "plugins" / name
@@ -391,10 +459,14 @@ def validate_human_output_sources(
     for consumer in consumers:
         script = ier.human_output_entrypoint(consumer)
         declaration = script.with_suffix(".human-output.json")
-        if not declaration.exists() and not declaration.is_symlink():
-            continue
         helper = script.parent / ier.HUMAN_HELPER
         canonical_helper = canonical_root / "libs" / "installer-engine" / ier.HUMAN_HELPER
+        if not declaration.exists() and not declaration.is_symlink():
+            # Dev tracks no declaration: an entrypoint that sources the initializer
+            # declares itself, and materialization writes the bound declaration.
+            if _sources_human_output(script, canonical_root, consumer, canonical_helper):
+                declared.add(consumer.resolve())
+            continue
         for path in (declaration, script, helper, canonical_helper):
             if _find_symlinked_ancestor(path, canonical_root) is not None:
                 raise ValueError(f"{path}: linked human-output source refused")
@@ -417,6 +489,27 @@ def validate_human_output_sources(
             raise ValueError(f"{script}: conflicting native human-output assets") from error
         declared.add(consumer.resolve())
     return frozenset(declared)
+
+
+def _sources_human_output(
+    script: Path, canonical_root: Path, consumer: Path, canonical_helper: Path,
+) -> bool:
+    """Whether an undeclared entrypoint sources the initializer; refuse a malformed one."""
+    if _find_symlinked_ancestor(script, canonical_root) is not None:
+        raise ValueError(f"{script}: linked human-output source refused")
+    if not script.is_file() or ier.HUMAN_SOURCE_LINE not in script.read_text(encoding="utf-8"):
+        return False
+    if _find_symlinked_ancestor(canonical_helper, canonical_root) is not None:
+        raise ValueError(f"{canonical_helper}: linked human-output source refused")
+    for path, root in ((script, consumer), (canonical_helper, canonical_root)):
+        if problem := derived_path_problem(path, root, required=True):
+            raise ValueError(problem)
+    try:
+        digest = hashlib.sha256(canonical_helper.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
+        ier.human_output_declaration(script, initializer_sha256=digest)
+    except (OSError, ValueError) as error:
+        raise ValueError(f"{script}: conflicting native human-output assets") from error
+    return True
 
 
 def _materialize_human_output_into(

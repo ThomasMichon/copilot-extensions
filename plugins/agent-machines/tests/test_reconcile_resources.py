@@ -8,27 +8,32 @@ the JSON payload carries a ``resources`` list.
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
+import shutil
+import subprocess
 import sys
+from typing import Any
 
 import pytest
 
 from agent_machines import reconcile as reconcile_module
 from agent_machines import resources as R
-from agent_machines.manifest import load_package
+from agent_machines import modules, runtime_repair
+from agent_machines.manifest import RequirementPackage, load_package
 from agent_machines.reconcile import plan, restore, restore_result_to_dict
-from agent_machines.surfaces import SurfaceResult
+from agent_machines.surfaces._common import SurfaceResult
 
 from ._helpers import base_package, write_package
 
 
-def _pkg(tmp_path: Path, name: str, resources: list[dict]):
+def _pkg(tmp_path: Path, name: str, resources: list[dict[str, Any]]) -> RequirementPackage:
     data = base_package(name=name, gate=["box-1"], resources=resources)
     path = write_package(tmp_path / name.replace("/", "_"), "pkg.yaml", data)
     return load_package(path, source_repo=name.split("/")[0])
 
 
-def test_plan_lists_resolved_resources(tmp_path):
+def test_plan_lists_resolved_resources(tmp_path: Path) -> None:
     pkg = _pkg(tmp_path, "acme/a", [
         {"type": "file", "id": "conf", "path": "$HOME/.psmux.conf",
          "strategy": "ensure-present", "content": "x\n"},
@@ -37,7 +42,7 @@ def test_plan_lists_resolved_resources(tmp_path):
     assert any(r["type"] == "file" and r["id"] == "conf" for r in p.resources)
 
 
-def test_restore_applies_file_resource(tmp_path, monkeypatch):
+def test_restore_applies_file_resource(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
     monkeypatch.setenv("HOME", str(tmp_path))
     pkg = _pkg(tmp_path, "acme/a", [
@@ -49,7 +54,7 @@ def test_restore_applies_file_resource(tmp_path, monkeypatch):
     assert (tmp_path / ".psmux.conf").read_text(encoding="utf-8") == "created\n"
 
 
-def test_restore_dry_run_does_not_apply(tmp_path):
+def test_restore_dry_run_does_not_apply(tmp_path: Path) -> None:
     pkg = _pkg(tmp_path, "acme/a", [
         {"type": "file", "id": "conf", "path": "$HOME/.psmux.conf",
          "strategy": "enforce", "content": "y\n"},
@@ -59,13 +64,13 @@ def test_restore_dry_run_does_not_apply(tmp_path):
     assert fr.dry_run and not (tmp_path / ".psmux.conf").exists()
 
 
-def test_only_selects_resource_and_skips_modules(tmp_path, monkeypatch):
+def test_only_selects_resource_and_skips_modules(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     # A module that would run on box-1; --only a resource id must skip it.
     called = {"module": False}
     monkeypatch.setattr(R, "apply_resources",
                         lambda *a, **k: [_stub_result()])
 
-    def _fake_run_modules(*a, **k):
+    def _fake_run_modules(*a: Any, **k: Any) -> list[modules.ModuleResult]:
         called["module"] = True
         return []
 
@@ -81,7 +86,7 @@ def test_only_selects_resource_and_skips_modules(tmp_path, monkeypatch):
     assert called["module"] is False  # module runner skipped for a resource-only --only
 
 
-def test_restore_json_includes_resources(tmp_path):
+def test_restore_json_includes_resources(tmp_path: Path) -> None:
     pkg = _pkg(tmp_path, "acme/a", [
         {"type": "file", "id": "conf", "path": "$HOME/.psmux.conf",
          "strategy": "ensure-present", "content": "z\n"},
@@ -92,10 +97,15 @@ def test_restore_json_includes_resources(tmp_path):
     assert payload["plan"]["resources"][0]["id"] == "conf"
 
 
-def test_maintenance_safe_restore_still_applies_manage_entries(tmp_path, monkeypatch):
+def test_maintenance_safe_restore_still_applies_manage_entries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     called: dict[str, object] = {}
 
-    def fake_apply_surfaces(resolved, *, home=None, dry_run=True, only=None):
+    def fake_apply_surfaces(
+        resolved: list[RequirementPackage], *, home: Path | None = None,
+        dry_run: bool = True, only: list[str] | None = None,
+    ) -> list[SurfaceResult]:
         called["packages"] = [pkg.name for pkg in resolved]
         return [
             SurfaceResult(
@@ -127,13 +137,17 @@ def test_maintenance_safe_restore_still_applies_manage_entries(tmp_path, monkeyp
     assert result.resource_results[0].status == "skipped"
 
 
-def test_maintenance_safe_restore_skips_modules_without_optin(tmp_path, monkeypatch):
+def test_maintenance_safe_restore_skips_modules_without_optin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Unreviewed repo-local commands remain outside blanket maintenance."""
     from agent_machines import modules as _modules
 
     executed: list[str] = []
 
-    def _fail_if_run(pkg, module, plat, dry_run):
+    def _fail_if_run(
+        pkg: RequirementPackage, module: dict[str, Any], plat: str, dry_run: bool,
+    ) -> modules.ModuleResult:
         executed.append(str(module.get("name")))
         raise AssertionError("a module without opt-in must never execute in maintenance")
 
@@ -172,10 +186,12 @@ def test_maintenance_safe_restore_skips_modules_without_optin(tmp_path, monkeypa
 
 @pytest.mark.parametrize("maintenance_safe", [False, True])
 @pytest.mark.parametrize("dry_run", [False, True])
-def test_restore_module_maintenance_selection(tmp_path, maintenance_safe, dry_run):
-    declarations = []
+def test_restore_module_maintenance_selection(
+    tmp_path: Path, maintenance_safe: bool, dry_run: bool,
+) -> None:
+    declarations: list[dict[str, Any]] = []
     for name, flag in [("omitted", None), ("disabled", False), ("enabled", True)]:
-        module = {
+        module: dict[str, Any] = {
             "name": name,
             "linux": {
                 "command": [sys.executable, "-c", "print('executed')"],
@@ -202,7 +218,7 @@ def test_restore_module_maintenance_selection(tmp_path, maintenance_safe, dry_ru
     assert by_name["disabled"].ran is (not maintenance_safe)
     assert by_name["no-preview"].ran is (not dry_run)
     if dry_run:
-        assert "dry_run_args" in by_name["no-preview"].skipped_reason
+        assert "dry_run_args" in (by_name["no-preview"].skipped_reason or "")
         assert "--preview" in by_name["enabled"].command
     assert result.ok
     assert all(item.dry_run is dry_run for item in result.module_results)
@@ -210,7 +226,9 @@ def test_restore_module_maintenance_selection(tmp_path, maintenance_safe, dry_ru
 
 
 @pytest.mark.parametrize("maintenance_safe", [False, True])
-def test_only_module_selection_precedes_execution(tmp_path, monkeypatch, maintenance_safe):
+def test_only_module_selection_precedes_execution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, maintenance_safe: bool,
+) -> None:
     from agent_machines import modules
 
     pkg = load_package(write_package(
@@ -221,9 +239,11 @@ def test_only_module_selection_precedes_execution(tmp_path, monkeypatch, mainten
             for name, flag in [("selected", False), ("unsafe", False), ("safe", True)]
         ]),
     ))
-    executed = []
+    executed: list[str] = []
 
-    def run(pkg, module, plat, dry_run):
+    def run(
+        pkg: RequirementPackage, module: dict[str, Any], plat: str, dry_run: bool,
+    ) -> modules.ModuleResult:
         executed.append(module["name"])
         return modules.ModuleResult(
             module["name"], pkg.source_repo, ran=True, dry_run=dry_run, returncode=0,
@@ -238,7 +258,7 @@ def test_only_module_selection_precedes_execution(tmp_path, monkeypatch, mainten
     assert [item.name for item in result.module_results] == ["selected"]
 
 
-def test_maintenance_safe_module_failure_propagates_and_continues(tmp_path):
+def test_maintenance_safe_module_failure_propagates_and_continues(tmp_path: Path) -> None:
     pkg = load_package(write_package(
         tmp_path / "example", "modules.yaml",
         base_package(manage={}, modules=[
@@ -256,7 +276,9 @@ def test_maintenance_safe_module_failure_propagates_and_continues(tmp_path):
     assert all(item.ran for item in result.module_results)
 
 
-def test_maintenance_safe_optin_does_not_bypass_conflicts(tmp_path, monkeypatch):
+def test_maintenance_safe_optin_does_not_bypass_conflicts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from agent_machines import modules
     from agent_machines.reconcile import RestoreValidationError
 
@@ -281,8 +303,9 @@ def test_maintenance_safe_optin_does_not_bypass_conflicts(tmp_path, monkeypatch)
                 dry_run=False, maintenance_safe=True)
 
 
-def test_runtime_spot_check_repairs_only_after_failed_readiness(tmp_path, monkeypatch):
-    monkeypatch.setattr(reconcile_module.shutil, "which", lambda binary: "pwsh" if binary == "pwsh" else None)
+def test_runtime_spot_check_repairs_only_after_failed_readiness(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     payload = tmp_path / ".copilot" / "installed-plugins" / "copilot-extensions" / "agent-machines"
     (payload / "scripts").mkdir(parents=True)
     (payload / "plugin.json").write_text(
@@ -290,14 +313,33 @@ def test_runtime_spot_check_repairs_only_after_failed_readiness(tmp_path, monkey
         encoding="utf-8",
     )
     (payload / "scripts" / "init.ps1").write_text("# noop\n", encoding="utf-8")
+    environment = {"AGENT_HOME": str(tmp_path)}
+    selection = runtime_repair.EngineSelection(["retained-engine"], tmp_path / "engine", environment)
+    monkeypatch.setattr(runtime_repair, "select_engine", lambda home: selection)
     state = {"healthy": False}
     calls: list[list[str]] = []
 
-    def runner(argv, *, timeout):
+    def runner(
+        argv: list[str], *, timeout: int, environment: dict[str, str] | None = None,
+    ) -> R.RunOutcome:
         calls.append(list(argv))
         if argv == ["agent-machines", "installer-readiness"]:
+            assert environment is None
             return R.RunOutcome(0, "", "") if state["healthy"] else R.RunOutcome(1, "", "broken")
-        if any(str(token).endswith("init.ps1") for token in argv):
+        assert environment == selection.environment
+        if argv == ["retained-engine", "update", "--inventory", "--json"]:
+            return R.RunOutcome(0, json.dumps({
+                "contract": 1, "execution_source": str(selection.root),
+                "automatic_update_capabilities": sorted(runtime_repair.REQUIRED_CAPABILITIES),
+                "project_controller_delegation": {
+                    "schema": runtime_repair.DELEGATION_SCHEMA, "version": 1,
+                    "isolated_runtime_phase": True,
+                },
+            }), "")
+        if argv == [
+            "retained-engine", "update", "--phase", "runtimes", "--plugin", "agent-machines",
+            "--force-runtime", "agent-machines", "--auto", "--no-manager",
+        ]:
             state["healthy"] = True
             return R.RunOutcome(0, "", "")
         raise AssertionError(argv)
@@ -309,7 +351,9 @@ def test_runtime_spot_check_repairs_only_after_failed_readiness(tmp_path, monkey
     assert repaired[0].action == "repair"
     assert calls == [
         ["agent-machines", "installer-readiness"],
-        ["pwsh", "-File", str(payload / "scripts" / "init.ps1")],
+        ["retained-engine", "update", "--inventory", "--json"],
+        ["retained-engine", "update", "--phase", "runtimes", "--plugin", "agent-machines",
+         "--force-runtime", "agent-machines", "--auto", "--no-manager"],
         ["agent-machines", "installer-readiness"],
     ]
 
@@ -326,7 +370,7 @@ def _stub_result() -> R.ResourceResult:
     return R.ResourceResult("file", "conf", changed=False, dry_run=True, action="none")
 
 
-def test_runtime_command_runner_resolves_pathext_shim(monkeypatch):
+def test_runtime_command_runner_resolves_pathext_shim(monkeypatch: pytest.MonkeyPatch) -> None:
     """Regression: `_runtime_command_runner`'s default (non-test-injected)
     subprocess call must resolve a bare plugin binstub name (a `.cmd` shim on
     Windows) the same way self_update.default_command_runner does, or the
@@ -334,20 +378,14 @@ def test_runtime_command_runner_resolves_pathext_shim(monkeypatch):
     machine despite the binstub genuinely being on PATH."""
     captured: dict[str, list[str]] = {}
 
-    def fake_which(name):
+    def fake_which(name: str) -> str | None:
         return f"C:\\Users\\owner_user\\.local\\bin\\{name}.cmd" if name == "agent-machines" else None
 
-    def fake_run(argv, **kwargs):
+    def fake_run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         captured["argv"] = argv
+        return subprocess.CompletedProcess(argv, 0, "", "")
 
-        class _Proc:
-            returncode = 0
-            stdout = ""
-            stderr = ""
-
-        return _Proc()
-
-    monkeypatch.setattr(reconcile_module.shutil, "which", fake_which)
-    monkeypatch.setattr(reconcile_module.subprocess, "run", fake_run)
+    monkeypatch.setattr(shutil, "which", fake_which)
+    monkeypatch.setattr(subprocess, "run", fake_run)
     reconcile_module._runtime_command_runner(["agent-machines", "installer-readiness"], timeout=60)
     assert captured["argv"][0] == "C:\\Users\\owner_user\\.local\\bin\\agent-machines.cmd"

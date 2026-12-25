@@ -229,21 +229,23 @@ function Invoke-UvPipInstallResilient {
     )
 
     $policyPython = $null
-    for ($i = 0; $i -lt $Arguments.Count - 1; $i++) {
-        if ($Arguments[$i] -eq '--python' -and (Test-Path -LiteralPath $Arguments[$i + 1] -PathType Leaf)) {
-            $policyPython = $Arguments[$i + 1]
+    for ($i = 0; $i -lt $Arguments.Count; $i++) {
+        if ($Arguments[$i] -ceq '--python') {
+            if ($i + 1 -lt $Arguments.Count) { $policyPython = $Arguments[$i + 1] }
+            break
+        }
+        if ($Arguments[$i] -clike '--python=*') {
+            $policyPython = $Arguments[$i].Substring(9)
             break
         }
     }
-    if (-not $policyPython) {
-        $candidate = Get-Command python3, python -CommandType Application -ErrorAction SilentlyContinue |
-            Where-Object { $_.Source -notmatch '\\WindowsApps\\' } | Select-Object -First 1
-        if ($candidate) { $policyPython = $candidate.Source }
-    }
-    if (-not $policyPython -or -not (Test-Path -LiteralPath $script:InstallerDependencyPolicy -PathType Leaf)) {
+    if (-not $policyPython -or -not [IO.Path]::IsPathRooted($policyPython) -or
+        -not (Split-Path -Path $policyPython -IsAbsolute) -or
+        -not (Test-Path -LiteralPath $policyPython -PathType Leaf) -or
+        -not (Test-Path -LiteralPath $script:InstallerDependencyPolicy -PathType Leaf)) {
         return [pscustomobject]@{
             ExitCode = 1
-            Output = 'dependency-seasoning: bootstrap Python or canonical policy helper is unavailable'
+            Output = 'dependency-seasoning: explicit absolute --python interpreter and canonical policy helper are required'
         }
     }
     $delays = @(3, 6, 10)
@@ -308,7 +310,7 @@ function Ensure-Uv {
         [Parameter(Mandatory)][string]$InstallRoot,
         [string]$ToolDirectory = 'tool',
         [bool]$AcquireIfMissing = $true,
-        [string]$BootstrapVersion = '0.12.6'
+        [string]$BootstrapVersion = '0.13.8'
     )
 
     $existing = Get-Command uv -CommandType Application -ErrorAction SilentlyContinue |
@@ -343,10 +345,10 @@ function Ensure-Uv {
     }
     if ($arch -eq 'AMD64') {
         $asset = 'uv-x86_64-pc-windows-msvc.zip'
-        $expectedSha256 = 'df7cb9f243eae1621400d4fcf5b1b3d90f20e264ece91b64deb3b0078abca6ef'
+        $expectedSha256 = '529e78a9cec6cd7e3e014f7ecd8bda0c113969d4ed0f2efeedb85c30943325b8'
     } elseif ($arch -eq 'ARM64') {
         $asset = 'uv-aarch64-pc-windows-msvc.zip'
-        $expectedSha256 = '6dda514fbbe3152d980758e0f6347116060114d7d24932fc0ea5d8063f8b253a'
+        $expectedSha256 = '59e6d919bed1f72035e622a7c930058f08a8931c4c78ceaf9f56e7fb74dd2c48'
     } else {
         Write-Fail "uv bootstrap does not support Windows architecture: $arch"
         return $null
@@ -418,36 +420,96 @@ function Ensure-Uv {
     return $uvPath
 }
 
+function Get-InstallerManagedSignedBasePython {
+    param(
+        [version]$MinimumVersion = [version]'3.10',
+        [string]$UvCommand = 'uv',
+        [string]$PythonVersion = ''
+    )
+    if ($env:OS -ne 'Windows_NT') { return $null }
+    if (-not $PythonVersion) { $PythonVersion = $MinimumVersion.ToString() }
+    if ($PythonVersion -match '^(?:cpython@)?([0-9]+\.[0-9]+(?:\.[0-9]+)?)$' -and
+        [version]$Matches[1] -lt $MinimumVersion) { return $null }
+    $result = Invoke-NativeCapture {
+        & $UvCommand python find --managed-python --no-project --system --no-python-downloads $PythonVersion
+    }
+    if ($result.ExitCode -ne 0) { return $null }
+    $candidate = ([string]$result.Output).Trim()
+    if ($candidate -and $candidate -notmatch '[\r\n\x00]' -and
+        [IO.Path]::IsPathRooted($candidate) -and (Test-Path -LiteralPath $candidate -PathType Leaf)) {
+        try {
+            if ((Get-AuthenticodeSignature $candidate).Status -eq 'Valid') {
+                return $candidate
+            }
+        } catch {}
+    }
+    return $null
+}
+
 function Get-SignedBasePython {
     param([version]$MinimumVersion = [version]'3.10')
     if ($env:OS -ne 'Windows_NT') { return $null }
+    $hostArch = [Environment]::GetEnvironmentVariable('PROCESSOR_ARCHITEW6432')
+    if (-not $hostArch) { $hostArch = [Environment]::GetEnvironmentVariable('PROCESSOR_ARCHITECTURE') }
+    $isArm64 = ($hostArch -eq 'ARM64')
+    $getPeArch = {
+        param([string]$Path)
+        $fs = $null
+        try {
+            $fs = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
+            $hdr = New-Object byte[] 64
+            if ($fs.Read($hdr, 0, 64) -lt 64 -or $hdr[0] -ne 0x4D -or $hdr[1] -ne 0x5A) { return '' }
+            $peOffset = [BitConverter]::ToInt32($hdr, 0x3C)
+            if ($peOffset -lt 0 -or $peOffset -gt ($fs.Length - 6)) { return '' }
+            [void]$fs.Seek($peOffset, [IO.SeekOrigin]::Begin)
+            $sig = New-Object byte[] 6
+            if ($fs.Read($sig, 0, 6) -lt 6 -or $sig[0] -ne 0x50 -or $sig[1] -ne 0x45 -or $sig[2] -ne 0 -or $sig[3] -ne 0) { return '' }
+            switch ([BitConverter]::ToUInt16($sig, 4)) {
+                0xAA64 { return 'ARM64' }
+                0x8664 { return 'AMD64' }
+                0x014C { return 'X86' }
+                default { return '' }
+            }
+        } catch { return '' } finally { if ($null -ne $fs) { $fs.Dispose() } }
+    }
     $cands = @()
     if (Get-Command py -ErrorAction SilentlyContinue) {
         foreach ($v in '3.13', '3.12', '3.11', '3.10') {
             if ([version]$v -lt $MinimumVersion) { continue }
-            $result = Invoke-NativeCapture { & py "-$v" -c 'import sys;print(sys.executable)' }
-            if ($result.ExitCode -eq 0 -and $result.Output) {
-                $cands += $result.Output
+            $selectors = if ($isArm64) { @("-$v-arm64", "-$v") } else { @("-$v") }
+            foreach ($sel in $selectors) {
+                $result = Invoke-NativeCapture { & py $sel -c 'import sys;print(sys.executable)' }
+                if ($result.ExitCode -eq 0 -and $result.Output) {
+                    $cands += $result.Output
+                }
             }
         }
     }
+    $emulatedFallback = $null
     foreach ($c in ($cands | Select-Object -Unique)) {
         if (Test-Path $c) {
             try {
                 if ((Get-AuthenticodeSignature $c).Status -eq 'Valid') {
+                    if ($isArm64) {
+                        $peArch = & $getPeArch $c
+                        if ($peArch -eq 'AMD64' -or $peArch -eq 'X86') {
+                            if (-not $emulatedFallback) { $emulatedFallback = $c }
+                            continue
+                        }
+                    }
                     return $c
                 }
             } catch {}
         }
     }
-    return $null
+    return $emulatedFallback
 }
 
 function New-SignedVenv {
     param(
         [Parameter(Mandatory)][string]$VenvDir,
         [Parameter(Mandatory)][string]$VenvPython,
-        [string]$PythonVersion = '3.10',
+        [string]$PythonVersion = '3.12',
         [string]$UvCommand = 'uv',
         [bool]$RequireSignedBase = $false,
         [bool]$AllowExisting = $true,
@@ -462,8 +524,8 @@ function New-SignedVenv {
         } else {
             'Valid'
         }
-        if ($sig -ne 'Valid' -and (Get-SignedBasePython -MinimumVersion $MinimumSignedBaseVersion)) {
-            Write-Step 'Existing venv python is unsigned (Smart App Control-incompatible) -- rebuilding from signed Python'
+        if ($sig -ne 'Valid' -and (Get-InstallerManagedSignedBasePython -MinimumVersion $MinimumSignedBaseVersion -UvCommand $UvCommand -PythonVersion $PythonVersion)) {
+            Write-Step 'Existing venv python is unsigned (Smart App Control-incompatible) -- rebuilding from signed managed Python'
             try { Remove-Item -Recurse -Force $VenvDir -ErrorAction Stop } catch {}
         } elseif (-not (Test-Path $cfgPath)) {
             Write-Warn "Existing venv python.exe present but pyvenv.cfg is missing at $cfgPath (shared interpreter race, #6852) -- rebuilding"
@@ -474,29 +536,113 @@ function New-SignedVenv {
         return $true
     }
 
-    $signedBase = Get-SignedBasePython -MinimumVersion $MinimumSignedBaseVersion
+    # A bare X.Y request resolves through uv's minor-version junction, which
+    # Windows refuses under RedirectionGuard and in service/SSH logon contexts
+    # (os error 448). Use the installed managed patch interpreter instead; when
+    # none is installed yet, keep X.Y and let uv acquire it.
+    $exactVersion = Resolve-UvManagedPatchVersion -PythonVersion $PythonVersion -UvCommand $UvCommand
+    if ($exactVersion) { $PythonVersion = $exactVersion }
+
+    $signedBase = Get-InstallerManagedSignedBasePython -MinimumVersion $MinimumSignedBaseVersion -UvCommand $UvCommand -PythonVersion $PythonVersion
     if ($signedBase) {
         $venvArguments = @('-m', 'venv', '--copies')
         if ($WithoutPip) { $venvArguments += '--without-pip' }
         & $signedBase @venvArguments $VenvDir 2>&1 | Out-Null
         if ((Test-Path $VenvPython) -and (Test-Path $cfgPath)) {
-            Write-Ok "Venv created from signed Python ($signedBase)"
+            Write-Ok "Venv created from signed managed Python ($signedBase)"
             return $true
         }
-        Write-Warn 'Signed-Python venv creation failed -- falling back to uv'
+        Write-Warn 'Signed managed-Python venv creation failed -- falling back to uv'
     } elseif ($RequireSignedBase) {
-        Write-Warn 'No signed system Python found -- using uv (unsigned). On Smart App Control machines, install python.org Python 3.10+ and re-run.'
+        Write-Warn 'No signed managed Python is prepared -- using uv-managed Python; operating-system execution policy still applies.'
     }
 
-    $arguments = @('--python', $PythonVersion)
+    $arguments = @('--python', $PythonVersion, '--managed-python')
     if ($AllowExisting) { $arguments += '--allow-existing' }
     $result = Invoke-UvVenvResilient -VenvDir $VenvDir -Arguments $arguments -UvCommand $UvCommand
-    if ($result.ExitCode -ne 0 -or -not (Test-Path $cfgPath)) {
-        $fallbackArgs = @()
-        if ($AllowExisting) { $fallbackArgs += '--allow-existing' }
-        $result = Invoke-UvVenvResilient -VenvDir $VenvDir -Arguments $fallbackArgs -UvCommand $UvCommand
+    $created = ($result.ExitCode -eq 0 -and (Test-Path $VenvPython) -and (Test-Path $cfgPath))
+    if (-not $created) {
+        $detail = 'Environment creation did not produce a usable interpreter and pyvenv.cfg.'
+        if (Test-IsUntrustedMountPointRefusal ([string]$result.Output)) {
+            $detail = 'Operating-system policy refused the managed interpreter (os error 448); prepare it from a supported logon context.'
+        } elseif ([string]$result.Output -match '(?i)no (?:managed )?(?:python|interpreter)|not found.*managed|requested Python unavailable') {
+            $detail = "Managed Python $PythonVersion is unavailable; run explicit prerequisite setup."
+        } elseif ([string]$result.Output -match '(?i)download|connect|certificate|network|request failed') {
+            $detail = 'Managed Python acquisition failed; check download connectivity and certificate trust.'
+        } elseif ([string]$result.Output -match '(?i)permission denied|access is denied|os error 5\b') {
+            $detail = 'Operating-system access policy refused environment creation; inspect the managed store and candidate permissions.'
+        }
+        Write-Warn "Managed venv construction failed (exit $($result.ExitCode)): $detail"
     }
-    return ((Test-Path $VenvPython) -and (Test-Path $cfgPath))
+    return $created
+}
+
+function Test-IsUntrustedMountPointRefusal {
+    param([string]$Text)
+    return ($Text -match '\(os error 448\)' -or $Text -match 'untrusted mount point')
+}
+
+function Resolve-UvManagedPatchVersion {
+    param(
+        [Parameter(Mandatory)][string]$PythonVersion,
+        [string]$UvCommand = 'uv'
+    )
+    if ($env:OS -ne 'Windows_NT') { return $null }
+    if ($PythonVersion -notmatch '^(?:cpython@)?([0-9]+)\.([0-9]+)$') { return $null }
+    $major = [int]$Matches[1]
+    $minorNumber = [int]$Matches[2]
+    # Ask uv itself for this minor's managed patch versions, then confirm each,
+    # highest first, through uv's own exact managed lookup, so the selection
+    # never depends on uv's on-disk directory naming. Installed patches are
+    # listed first, so a cold host makes no lookup. Installed discovery still
+    # probes the minor-version junction, so only when it fails or reports a
+    # refused link does the lookup fall back to uv's bundled download
+    # metadata, which touches no junction.
+    foreach ($filter in @('--only-installed', '--only-downloads')) {
+        $previousErrorAction = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            $items = @(& $UvCommand python list "$major.$minorNumber" --managed-python $filter --all-versions --output-format json 2>&1)
+            $listed = ($LASTEXITCODE -eq 0)
+        } catch {
+            $items = @($_)
+            $listed = $false
+        } finally {
+            $ErrorActionPreference = $previousErrorAction
+        }
+        # Parse stdout only (stderr arrives as error records); some uv wrappers
+        # still merge diagnostics into it, so keep only the JSON array.
+        [string[]]$lines = @($items | Where-Object { $_ -isnot [System.Management.Automation.ErrorRecord] } | ForEach-Object { "$_" })
+        $first = [array]::FindIndex($lines, [Predicate[string]]{ param($l) $l.TrimStart().StartsWith('[') })
+        $last = [array]::FindLastIndex($lines, [Predicate[string]]{ param($l) $l.TrimEnd().EndsWith(']') })
+        $entries = @()
+        if ($listed -and $first -ge 0 -and $last -ge $first) {
+            # Windows PowerShell 5.1 does not enumerate a parsed JSON array, so assign it first.
+            try {
+                $parsed = ConvertFrom-Json -InputObject ($lines[$first..$last] -join "`n") -ErrorAction Stop
+                $entries = @($parsed)
+            } catch {
+                $listed = $false
+            }
+        }
+        $patches = @(
+            foreach ($entry in $entries) {
+                if ($entry.implementation -ne 'cpython') { continue }
+                if ($entry.variant -and $entry.variant -ne 'default') { continue }
+                $parts = $entry.version_parts
+                if ($null -eq $parts -or [int]$parts.major -ne $major -or [int]$parts.minor -ne $minorNumber) { continue }
+                if ("$($entry.version)" -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') { continue }
+                [int]$parts.patch
+            }
+        ) | Sort-Object -Descending -Unique
+        foreach ($patch in $patches) {
+            $exact = "$major.$minorNumber.$patch"
+            $found = Invoke-NativeCapture { & $UvCommand python find --managed-python --no-project --system --no-python-downloads $exact }
+            if ($found.ExitCode -eq 0) { return $exact }
+        }
+        if ($listed -and -not (Test-IsUntrustedMountPointRefusal ($items | Out-String -Width 4096))) { return $null }
+    }
+    return $null
 }
 
 function Write-DeployManifest {
@@ -828,9 +974,16 @@ if (-not (Test-Path -LiteralPath `$_resolver -PathType Leaf) -or
 }
 function _Resolve-Py([string]`$TraceMode = 'ready') {
     `$AgentRtPy = `$null
-    if (Test-Path -LiteralPath `$_resolver) { `$env:AGENT_RT_ROOT = `$_root; . `$_resolver -TraceMode `$TraceMode }
+    if (Test-Path -LiteralPath `$_resolver) {
+        `$env:AGENT_RT_ROOT = `$_root
+        . `$_resolver -TraceMode `$TraceMode
+        if (`$AgentRtPy -and `$env:AGENT_RT_ROOT -and ('$commandLiteral' -ceq 'agent-vault')) {
+            `$env:AGENT_VAULT_HOME = `$env:AGENT_RT_ROOT
+        }
+    }
     return `$AgentRtPy
 }
+if ('$commandLiteral' -ceq 'agent-vault') { `$env:AGENT_VAULT_HOME = `$_root }
 `$_py = _Resolve-Py
 if (`$_py) { & `$_py -m $moduleLiteral @args; exit `$LASTEXITCODE }
 $earlyDispatcher

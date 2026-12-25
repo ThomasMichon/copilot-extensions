@@ -1,0 +1,6 @@
+---
+description: 'Discover private knowledge bindings'
+alwaysApply: true
+---
+
+Prefer `binding-knowledge` to attach a separate knowledge repository. Resolve the state home before storing durable work; don't assume the source checkout owns it.

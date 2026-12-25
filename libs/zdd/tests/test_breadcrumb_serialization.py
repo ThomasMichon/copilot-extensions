@@ -1,12 +1,14 @@
 """Overlapping installer/child writes retain one bound, crash-durable witness."""
 
 import json
-import os
 import subprocess
 import sys
 import threading
 import time
+from collections.abc import Iterator
 from contextlib import contextmanager
+from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -39,7 +41,8 @@ original_replace = (
 
 def pause_replace(source, target):
     if target == breadcrumb.breadcrumb_path(root):
-        (root / "paused").write_text("candidate temp is flushed", encoding="utf-8")
+        (root / "pending-name").write_text(source.name, encoding="utf-8")
+        (root / "paused").touch()
         wait_for("release")
     original_replace(source, target)
 
@@ -67,11 +70,13 @@ print("CHILD_SUCCESS", flush=True)
 
 
 @pytest.mark.parametrize("child_lock", ["default", "held"])
-def test_parent_waits_for_overlapping_child_registration(tmp_path, monkeypatch, child_lock):
+def test_parent_waits_for_overlapping_child_registration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, child_lock: str,
+) -> None:
     child = subprocess.Popen(
         [sys.executable, "-B", "-c", _REGISTER_CHILD, str(tmp_path), child_lock],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     thread = None
     try:
@@ -92,25 +97,25 @@ def test_parent_waits_for_overlapping_child_registration(tmp_path, monkeypatch, 
             assert child.poll() is None, "registrar exited before its write boundary"
             assert time.monotonic() < deadline, "registrar never reached flushed temp"
             time.sleep(0.01)
-        pending = tmp_path / "cutover.json.tmp"
+        pending = tmp_path / (tmp_path / "pending-name").read_text(encoding="utf-8")
         child_bytes = pending.read_bytes()
         staged = json.loads(child_bytes)
         assert staged["new_pid"] == candidate_pid
         assert staged["new_process_start_time"] == identity["birth"]
         attempted = threading.Event()
         finished = threading.Event()
-        outcomes = []
+        outcomes: list[dict[str, Any] | BaseException] = []
         file_lock = routing._file_routing_lock
 
         @contextmanager
-        def observe_lock(*args, **kwargs):
+        def observe_lock(*args: Any, **kwargs: Any) -> Iterator[None]:
             attempted.set()
             with file_lock(*args, **kwargs):
                 yield
 
         monkeypatch.setattr(routing, "_file_routing_lock", observe_lock)
 
-        def parent_phase():
+        def parent_phase() -> None:
             try:
                 outcomes.append(breadcrumb.write_breadcrumb(
                     tmp_path, state="flipped", self_retirement=True,

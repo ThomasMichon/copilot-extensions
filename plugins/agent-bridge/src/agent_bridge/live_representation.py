@@ -43,9 +43,11 @@ from bisect import bisect_right
 from collections import deque
 from functools import wraps
 from threading import Event, Lock
-from typing import Any
+from typing import Any, Concatenate, ParamSpec, TypeVar, cast
+from collections.abc import Callable
 
 from .events import EventLog, SseEvent
+from process_telemetry.emission import LEGACY
 from .live_turn_state import (
     derive_turn_state as derive_turn_state,
 )
@@ -56,6 +58,14 @@ from .live_turn_state import (
     subagent_id as subagent_id,
 )
 
+from .live_memory_bounds import (
+    MAX_REPRESENTED_EVENTS as _MAX_REPRESENTED_EVENTS,
+    bound_raw_input as _bound_raw_input,
+    bound_text as _text,
+    prune_store_orphans as _prune_store_orphans,
+    snapshot_store_prune_candidates as _snapshot_store_prune_candidates,
+)
+
 # Bound on the per-session set of ingested event ids used to dedup redelivery.
 # A session's live tail rarely revisits an id older than a few thousand events,
 # so a bounded FIFO caps memory without weakening the dedup in practice.
@@ -63,13 +73,6 @@ _SEEN_ID_CAP = 4096
 #: How long an ingest that raced an alias waits for that merge to finish copying
 #: before it decides whether its event was copied (``LiveEventStore._land``).
 LATE_APPEND_MERGE_WAIT = 5.0
-
-
-def _text(value: Any) -> str | None:
-    """Coerce a possibly-missing SDK text field to a non-empty str, or None."""
-    if isinstance(value, str) and value:
-        return value
-    return None
 
 
 # The body is literal (only attribute values are escaped), so it can itself
@@ -216,7 +219,7 @@ def translate_sdk_event(
                 "tool_call_id": tool_call_id,
                 "title": name,
                 "kind": name,
-                "raw_input": d.get("arguments"),
+                "raw_input": _bound_raw_input(d.get("arguments")),
             }),
         )]
 
@@ -226,26 +229,26 @@ def translate_sdk_event(
             return []
         success = bool(d.get("success"))
         status = "completed" if success else "failed"
-        content: list[str] = []
+        tool_content: list[str] = []
         result = d.get("result")
         if isinstance(result, dict):
             text = _text(result.get("detailedContent")) or _text(
                 result.get("content")
             )
             if text is not None:
-                content.append(text)
+                tool_content.append(text)
         if not success:
             err = d.get("error")
             if isinstance(err, dict):
                 msg = _text(err.get("message"))
                 if msg is not None:
-                    content.append(msg)
+                    tool_content.append(msg)
         return [(
             "tool_call_update",
             _out({
                 "tool_call_id": tool_call_id,
                 "status": status,
-                "content": content,
+                "content": tool_content,
                 "raw_output": None,
             }),
         )]
@@ -383,7 +386,7 @@ _MARKER_VALUE_MAX = 80
 
 
 def progress_from_events(
-    raw_events: list[dict], prior: dict | None, *, ts: float,
+    raw_events: list[dict[str, Any]], prior: dict[str, Any] | None, *, ts: float,
 ) -> dict[str, object] | None:
     """Fold a represented session's own milestone lines into its progress beat.
 
@@ -433,7 +436,7 @@ def progress_from_events(
             pr=(prior or {}).get("pr"), ts=ts,
         )
         if (prior or {}).get("markers"):
-            resumed["markers"] = dict(prior["markers"])
+            resumed["markers"] = dict(cast(dict[str, Any], prior)["markers"])
         return resumed
     merged = dict((prior or {}).get("markers") or {})
     for key, value in markers.items():
@@ -456,9 +459,15 @@ class MergePendingError(RuntimeError):
     the caller should retry rather than validate references against it."""
 
 
-def _store_operation(method):
+_P = ParamSpec("_P")
+_R = TypeVar("_R")
+
+
+def _store_operation(
+    method: Callable[Concatenate[LiveEventStore, _P], _R],
+) -> Callable[Concatenate[LiveEventStore, _P], _R]:
     @wraps(method)
-    def owned(self, *args, **kwargs):
+    def owned(self: LiveEventStore, *args: _P.args, **kwargs: _P.kwargs) -> _R:
         with self._operation_lock:
             self._operations += 1
         try:
@@ -466,7 +475,7 @@ def _store_operation(method):
         finally:
             with self._operation_lock:
                 self._operations -= 1
-    return owned
+    return cast("Callable[Concatenate[LiveEventStore, _P], _R]", owned)
 
 
 class LiveEventStore:
@@ -478,7 +487,8 @@ class LiveEventStore:
     path; ``EventLog`` itself guards appends and SSE reads internally.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, telemetry_legacy: bool = True) -> None:
+        self._telemetry_legacy = telemetry_legacy
         self._logs: dict[str, EventLog] = {}
         # Per-session dedup of already-ingested SDK event ids (the set gives O(1)
         # membership; the deque bounds it FIFO). Guarded by ``_lock``.
@@ -488,6 +498,9 @@ class LiveEventStore:
         # can skip an SDK event both registrations already logged.
         self._sdk_events: dict[str, dict[str, list[int]]] = {}
         self._merged_history: dict[str, tuple[str, dict[int, int]]] = {}
+        # Monotonic per-key touch generation incremented on create/reuse/alias
+        # so async orphan pruning never drops a concurrently registered/revived key.
+        self._key_gen: dict[str, int] = {}
         # Merges still copying events into a surviving log (keyed by its id()):
         # until each is done, that log's merge map is incomplete (``snapshot``).
         self._merging: dict[int, list[Event]] = {}
@@ -532,13 +545,16 @@ class LiveEventStore:
     ) -> EventLog:
         """Return (creating if needed) the represented log for ``session_id``."""
         with self._lock:
+            self._key_gen[session_id] = self._key_gen.get(session_id, 0) + 1
             log = self._logs.get(session_id)
             if log is None:
                 log = EventLog(
                     session_id=session_id,
                     worktree_id=worktree_id,
                     telemetry_source="represented",
-                )  # db=None -> in-memory only
+                    max_events=_MAX_REPRESENTED_EVENTS,
+                )  # db=None -> bounded in-memory tail only
+                log.bind_consumer_telemetry(LEGACY if self._telemetry_legacy else None)
                 self._logs[session_id] = log
             elif worktree_id is not None:
                 log.set_telemetry_identity(worktree_id=worktree_id)
@@ -582,7 +598,9 @@ class LiveEventStore:
                 dropped = order.popleft()
                 seen.discard(dropped)
                 old_sdk.pop(dropped, None)
+            self._key_gen[old_id] = self._key_gen.get(old_id, 0) + 1
             for key in rebind:
+                self._key_gen[key] = self._key_gen.get(key, 0) + 1
                 self._logs[key] = old
                 self._seen_ids[key] = seen
                 self._seen_order[key] = order
@@ -647,24 +665,41 @@ class LiveEventStore:
             log = self._logs.get(session_id)
             return [k for k, v in self._logs.items() if log is not None and v is log]
 
+    def _drop_locked(self, session_id: str) -> bool:
+        log = self._logs.pop(session_id, None)
+        self._key_gen.pop(session_id, None)
+        self._seen_ids.pop(session_id, None)
+        self._seen_order.pop(session_id, None)
+        self._sdk_events.pop(session_id, None)
+        if log is not None and not any(v is log for v in self._logs.values()):
+            # The discarded continuity and every log merged into it,
+            # transitively (C -> B -> A): none can be retargeted any more.
+            gone = {log.continuity_id}
+            while extra := {k for k, (c, _) in self._merged_history.items()
+                            if c in gone and k not in gone}:
+                gone |= extra
+            for key in [k for k, (c, _) in self._merged_history.items() if k in gone or c in gone]:
+                del self._merged_history[key]
+        return log is not None
+
     @_store_operation
     def drop(self, session_id: str) -> None:
         """Forget a session's represented log (on deregister) to free memory;
         once no alias still serves that log, its merge mappings go too."""
         with self._lock:
-            log = self._logs.pop(session_id, None)
-            self._seen_ids.pop(session_id, None)
-            self._seen_order.pop(session_id, None)
-            self._sdk_events.pop(session_id, None)
-            if log is not None and not any(v is log for v in self._logs.values()):
-                # The discarded continuity and every log merged into it,
-                # transitively (C -> B -> A): none can be retargeted any more.
-                gone = {log.continuity_id}
-                while extra := {k for k, (c, _) in self._merged_history.items()
-                                if c in gone and k not in gone}:
-                    gone |= extra
-                for key in [k for k, (c, _) in self._merged_history.items() if k in gone or c in gone]:
-                    del self._merged_history[key]
+            self._drop_locked(session_id)
+
+    def snapshot_prune_candidates(self) -> dict[str, tuple[EventLog, int]]:
+        return _snapshot_store_prune_candidates(self)
+
+    @_store_operation
+    def prune_orphans(
+        self,
+        active_session_ids: set[str],
+        *,
+        candidates: dict[str, tuple[EventLog, int]] | None = None,
+    ) -> int:
+        return _prune_store_orphans(self, active_session_ids, candidates=candidates)
 
     def _mark_seen(self, session_id: str, event_id: str) -> bool:
         """Record ``event_id`` for ``session_id``; return True if it is new.
@@ -774,7 +809,7 @@ class LiveEventStore:
 TurnReply = dict[str, Any]
 
 
-class MergedIds(dict):
+class MergedIds(dict[int, int]):
     """A merged-away log's id map (its id -> the merged log's id), complete when
     published and never changed after, with a prefix-max index over its sorted
     ids so :func:`merged_cursor` bisects instead of scanning the whole map on
@@ -825,7 +860,7 @@ class MergeFollowingLog:
     def _follow(self, cursor: int) -> tuple[EventLog, int]:
         original = cursor
         pending = self._moved is not None and cursor == self._moved[0]
-        if pending:
+        if pending and self._moved is not None:
             cursor = self._moved[1]  # not advanced since the last merge: already in self._log's numbering
         current = self._store.get(self._session_id) or self._log
         if current is not self._log:
@@ -840,15 +875,17 @@ class MergeFollowingLog:
             cursor = self._moved[1]
         return current, cursor
 
-    async def wait_for_events_snapshot(self, cursor: int, *, timeout: float):
+    async def wait_for_events_snapshot(
+        self, cursor: int, *, timeout: float,
+    ) -> tuple[str | None, list[SseEvent]]:
         log, cursor = self._follow(cursor)
         return await log.wait_for_events_snapshot(cursor, timeout=timeout)
 
-    async def wait_for_events(self, cursor: int, *, timeout: float):
+    async def wait_for_events(self, cursor: int, *, timeout: float) -> list[SseEvent]:
         log, cursor = self._follow(cursor)
         return await log.wait_for_events(cursor, timeout=timeout)
 
-    def __getattr__(self, name: str):
+    def __getattr__(self, name: str) -> Any:
         return getattr(self._store.get(self._session_id) or self._log, name)
 
     @property
@@ -920,7 +957,7 @@ async def await_turn_reply(
         # the cursor translated to each merged numbering, before waiting again.
         while log.merged_into is not None:
             merged_log = log.merged_into[0]
-            cursor = translate_merged_cursor(log, merged_log, cursor)
+            cursor = cast(int, translate_merged_cursor(log, merged_log, cursor))
             log = merged_log
         remaining = deadline - time.monotonic()
         if remaining <= 0:

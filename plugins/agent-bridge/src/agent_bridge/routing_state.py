@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import logging
+import re
 import socket
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, Callable
+
+if TYPE_CHECKING:
+    from zdd.routing import Endpoint
 
 
 class ForwardedRouteRefused(RuntimeError):
@@ -70,7 +74,7 @@ def forwarded_route_base_url(
     clients never fall back to the configured/default local daemon port.
     """
     active = active_route(config_dir)
-    if not active_route_is_forward(active):
+    if active is None or not active_route_is_forward(active):
         return None
     try:
         port = int(active["port"])
@@ -84,6 +88,190 @@ def forwarded_route_base_url(
     return f"http://{format_authority(host, port)}"
 
 
+#: Per-attempt bound for a forwarded route's ``/health`` probe. Some loopback
+#: stacks (e.g. mirrored VM networking) hang a connect to an unbound port
+#: instead of refusing it, so the timeout covers the connect as well.
+FORWARD_PROBE_TIMEOUT_S = 2.0
+#: A forward record younger than this may still be coming up (the venue
+#: launcher writes ``active.json`` before its tunnel answers), so a daemon
+#: start defers to the supervisor instead of taking the route over.
+FORWARD_STALE_GRACE_S = 120.0
+
+FORWARD_LIVE = "live"
+FORWARD_PENDING = "pending"
+FORWARD_STALE = "stale"
+
+
+#: Upper bound on a ``/health`` response body read through a forward.
+FORWARD_PROBE_MAX_BYTES = 64 * 1024
+
+
+def _http_get_within(
+    host: str, port: int, path: str, deadline: float, max_bytes: int
+) -> tuple[int, bytes]:
+    """One HTTP/1.0 GET whose connect, headers and body all finish by ``deadline``.
+
+    Per-operation socket timeouts alone would let a peer that trickles bytes
+    keep the request alive indefinitely, so every wait is clamped to the time
+    left and the response is capped at ``max_bytes``.
+    """
+    import time
+
+    def remaining() -> float:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("deadline exceeded")
+        return left
+
+    with socket.create_connection((host, port), timeout=remaining()) as sock:
+        sock.settimeout(remaining())
+        sock.sendall(
+            f"GET {path} HTTP/1.0\r\nHost: {host}\r\nAccept: application/json\r\n"
+            "Connection: close\r\n\r\n".encode("ascii")
+        )
+        buf = bytearray()
+        while True:
+            sock.settimeout(remaining())
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            buf += chunk
+            if len(buf) > max_bytes:
+                raise ValueError("response too large")
+    head, sep, body = bytes(buf).partition(b"\r\n\r\n")
+    match = re.match(rb"HTTP/\d(?:\.\d)? (\d{3})", head)
+    if not sep or match is None:
+        raise ValueError("malformed HTTP response")
+    return int(match.group(1)), body
+
+
+def probe_forwarded_route(
+    active: dict[str, Any] | None,
+    *,
+    timeout: float = FORWARD_PROBE_TIMEOUT_S,
+) -> str | None:
+    """``None`` when a ready agent-bridge answers ``GET /health`` through the forward.
+
+    Otherwise a short reason. A bare TCP accept is not enough: a tunnel
+    endpoint can accept while nothing answers behind it, and an unrelated
+    service or an unready (passive) bridge must not count as the host bridge.
+    ``timeout`` bounds the whole exchange, not each socket operation.
+    """
+    import json
+    import time
+
+    try:
+        port = int((active or {})["port"])
+    except (KeyError, TypeError, ValueError):
+        return "forward has no usable port"
+    host = _client_host((active or {}).get("bind"))
+    try:
+        status, raw = _http_get_within(
+            host, port, "/health", time.monotonic() + timeout, FORWARD_PROBE_MAX_BYTES
+        )
+    except (OSError, ValueError) as exc:
+        return f"{host}:{port} did not answer /health ({type(exc).__name__})"
+    if status != 200:
+        return f"{host}:{port} answered /health with HTTP {status}"
+    try:
+        body = json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeError):
+        return f"{host}:{port} /health is not JSON"
+    if not isinstance(body, dict) or body.get("service") != "agent-bridge":
+        return f"{host}:{port} /health is not an agent-bridge"
+    if body.get("status") != "ok" or body.get("ready") is not True:
+        return f"{host}:{port} agent-bridge is not ready"
+    return None
+
+
+def assess_forwarded_route(
+    config_dir: str | Path,
+    active: dict[str, Any] | None = None,
+    *,
+    attempts: int = 3,
+    interval: float = 1.0,
+    grace: float = FORWARD_STALE_GRACE_S,
+    probe: Callable[[dict[str, Any] | None], str | None] | None = None,
+    sleep: Callable[[float], None] | None = None,
+    now: Callable[[], float] | None = None,
+) -> tuple[str, str]:
+    """Classify a forwarded ``active`` route as live, pending or stale.
+
+    A forward record carries no owner identity, so liveness is the only proof
+    it still routes anywhere. ``stale`` means the forward failed every probe
+    and its record is older than ``grace``: nothing will answer through it, so
+    a local daemon may take the route over (a relaunched venue rewrites the
+    forward, and that daemon then retires to it).
+    """
+    import time
+
+    if active is None:
+        active = active_route(config_dir)
+    reason = "forward did not answer"
+    for attempt in range(max(1, attempts)):
+        if attempt:
+            (sleep or time.sleep)(interval)
+        failure = (probe or probe_forwarded_route)(active)
+        if failure is None:
+            return FORWARD_LIVE, ""
+        reason = failure
+    try:
+        from zdd.routing import routing_table_path
+
+        age = (now or time.time)() - routing_table_path(config_dir).stat().st_mtime
+    except OSError:
+        age = None
+    if age is not None and age < grace:
+        return FORWARD_PENDING, f"{reason}; record is {age:.0f}s old (grace {grace:.0f}s)"
+    return FORWARD_STALE, reason
+
+
+#: Where a reclaimed stale forward's routing table is kept for diagnosis.
+STALE_FORWARD_SUFFIX = ".stale-forward"
+
+
+def set_aside_stale_forward(
+    config_dir: str | Path,
+    expected_active: dict[str, Any],
+    *,
+    lock_timeout: float = 5.0,
+    grace: float = FORWARD_STALE_GRACE_S,
+    now: Callable[[], float] | None = None,
+) -> bool:
+    """Move a stale forward's ``active.json`` aside so a local daemon can publish.
+
+    Runs under zdd's routing lock and only when ``active`` is still a forward,
+    still equals the record the caller assessed, and the table is still older than ``grace``
+    (a relaunched venue may have just rewritten it, possibly with identical
+    contents, so the freshness check is repeated under the lock). The forward is never demoted to ``previous``: it has no daemon
+    identity, so predecessor retirement must not treat it as a local daemon.
+    The whole table, including legacy ``{"port": N}`` rows that native
+    validation rejects, is preserved beside it with ``STALE_FORWARD_SUFFIX``.
+    """
+    import os
+    import time
+
+    from zdd import routing
+
+    path = routing.routing_table_path(config_dir)
+    try:
+        with routing.routing_lock(config_dir, deadline=time.monotonic() + lock_timeout):
+            table = routing.read_table(config_dir, strict=True)
+            if not isinstance(table, dict):
+                return False
+            active = table.get("active")
+            if not isinstance(active, dict) or not active_route_is_forward(active):
+                return False
+            if active != expected_active:
+                return False
+            if (now or time.time)() - path.stat().st_mtime < grace:
+                return False
+            os.replace(path, path.with_name(path.name + STALE_FORWARD_SUFFIX))
+    except (OSError, ValueError):
+        return False
+    return True
+
+
 def publish_daemon_route_unless_forwarded(
     config_dir: str | Path,
     *,
@@ -91,21 +279,23 @@ def publish_daemon_route_unless_forwarded(
     port: int,
     pid: int,
     version: str | None,
-):
+) -> tuple[Endpoint, Endpoint | None]:
     """Publish a local daemon route unless active.json is a venue forward.
 
     The forwarded-route refusal runs under zdd's routing lock immediately before
     publication, closing the race between a direct service start's early
-    snapshot guard and its actual startup publication.
+    snapshot guard and its actual startup publication. A stale forward is set
+    aside by the start path (``set_aside_stale_forward``) before the daemon
+    launches, so any forward seen here was written since and is refused.
     """
     from zdd import routing
 
-    def refuse_forward(active: dict | None) -> str | None:
+    def refuse_forward(active: dict[str, Any] | None) -> str | None:
         if active_route_is_forward(active):
             return "active route is a venue-forwarded host bridge"
         from .source_build import is_source_build_version
 
-        if is_source_build_version(version):
+        if version is not None and is_source_build_version(version):
             from .install_paths import install_dir
             from .source_start import _check_selection
 

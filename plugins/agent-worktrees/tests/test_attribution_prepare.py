@@ -6,11 +6,12 @@ import argparse
 from types import SimpleNamespace
 from pathlib import Path
 import json
+from typing import Any
 
 import pytest
 
 from agent_worktrees import attribution_prepare_cli as cli
-from agent_worktrees import tracking
+from agent_worktrees import config as cfg, git_ops, root_chain, tracking
 from agent_worktrees.providers import attribution
 from agent_worktrees.worktree_machine_identity import WorktreeMachineIdentity
 
@@ -20,7 +21,9 @@ pytestmark = [
 ]
 
 
-def fixture(mode="codename", source="built-in", explicit=False):
+def fixture(
+    mode: str | bool = "codename", source: str = "built-in", explicit: bool = False,
+) -> tuple[tracking.WorktreeRecord, Any]:
     record = tracking.parse_record_data({
         "worktree_id": "private-tree", "branch": "worktree/private-tree", "repo": "fixture",
         "machine": "private-machine", "platform": "linux",
@@ -36,8 +39,8 @@ def fixture(mode="codename", source="built-in", explicit=False):
 
 @pytest.mark.parametrize("registration", ["ordinary", "alias", "duplicate"])
 def test_explicit_comment_producer_resolves_actual_record_without_ambient_cwd(
-    monkeypatch, tmp_path, registration,
-):
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, registration: str,
+) -> None:
     root = tmp_path / "source"
     root.mkdir()
     nested = root / "nested"
@@ -63,7 +66,7 @@ def test_explicit_comment_producer_resolves_actual_record_without_ambient_cwd(
         }), encoding="utf-8")
     _, config = fixture()
     config.repo_name = "fixture"
-    monkeypatch.setattr(cli.cfg, "project_dir", lambda name=None: state)
+    monkeypatch.setattr(cfg, "project_dir", lambda name=None: state)
     monkeypatch.chdir(tmp_path)
     if registration == "duplicate":
         with pytest.raises(ValueError, match="ambiguous"):
@@ -77,7 +80,7 @@ def test_explicit_comment_producer_resolves_actual_record_without_ambient_cwd(
 
 
 @pytest.mark.parametrize("tag", ["physical-host", "custom-guest"])
-def test_tuple_tag_privacy_covers_both_physical_and_execution_names(tag):
+def test_tuple_tag_privacy_covers_both_physical_and_execution_names(tag: str) -> None:
     record, config = fixture()
     record.machine, record.platform = "physical-host", "wsl"
     record.machine_identity = WorktreeMachineIdentity("physical-host", "wsl", "custom-guest")
@@ -85,15 +88,17 @@ def test_tuple_tag_privacy_covers_both_physical_and_execution_names(tag):
         cli.prepare("", record, config, head="", tag=tag)
 
 
-def test_external_body_uses_existing_root_identity_builder(monkeypatch):
+def test_external_body_uses_existing_root_identity_builder(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     record, config = fixture()
-    calls = []
+    calls: list[tuple[str, object, object, str]] = []
 
-    def marker(name, actual, settings, head):
+    def marker(name: str, actual: object, settings: object, head: str) -> str:
         calls.append((name, actual, settings, head))
         return attribution.build_codename_marker(name, root="curious-toolbox", identity="opaque-token")
 
-    monkeypatch.setattr(cli.root_chain, "build_codename_marker_with_root", marker)
+    monkeypatch.setattr(root_chain, "build_codename_marker_with_root", marker)
     result = cli.prepare("Authored body\n<!-- agent-worktrees:source machine=stale -->",
                          record, config, head="head", tag="control-harness")
     assert calls == [("bolted-circuit", record, config, "head")]
@@ -105,7 +110,7 @@ def test_external_body_uses_existing_root_identity_builder(monkeypatch):
 
 
 @pytest.mark.parametrize("mode,omit", [(False, False), ("codename", True)])
-def test_optout_strips_stale_marker_and_does_not_emit_tag(mode, omit):
+def test_optout_strips_stale_marker_and_does_not_emit_tag(mode: str | bool, omit: bool) -> None:
     record, config = fixture(mode)
     result = cli.prepare("Body\n<!-- agent-worktrees:source machine=old -->",
                          record, config, head="", omit=omit, tag="control-harness")
@@ -113,24 +118,24 @@ def test_optout_strips_stale_marker_and_does_not_emit_tag(mode, omit):
 
 
 @pytest.mark.parametrize("source,explicit", [("unknown", True), ("custom", False)])
-def test_unreviewed_codename_is_never_downgraded_to_raw(source, explicit):
+def test_unreviewed_codename_is_never_downgraded_to_raw(source: str, explicit: bool) -> None:
     record, config = fixture(source=source, explicit=explicit)
     with pytest.raises(ValueError, match="provenance"):
         cli.prepare("", record, config, head="")
 
 
 @pytest.mark.parametrize("tag", ["private-machine", "private-tree", "line\nbreak", "<!--raw-->"])
-def test_invalid_or_private_tag_is_refused(tag):
+def test_invalid_or_private_tag_is_refused(tag: str) -> None:
     record, config = fixture()
     with pytest.raises(ValueError, match="tag"):
         cli.prepare("", record, config, head="", tag=tag)
 
 
-def test_explicit_raw_mode_preserves_existing_contract():
+def test_explicit_raw_mode_preserves_existing_contract() -> None:
     record, config = fixture(True)
     record.sessions = [
-        SimpleNamespace(session_id="fixture-live", ended_at=None),
-        SimpleNamespace(session_id="fixture-ended", ended_at="past"),
+        tracking.SessionEntry(session_id="fixture-live", started_at="past", ended_at=None),
+        tracking.SessionEntry(session_id="fixture-ended", started_at="past", ended_at="past"),
     ]
     result = cli.prepare("", record, config, head="abc")
     assert attribution.parse_marker(result["marker"]) == {
@@ -138,15 +143,14 @@ def test_explicit_raw_mode_preserves_existing_contract():
         "session": "fixture-live", "head": "abc",
     }
     record.sessions[0].ended_at = "past"
-    assert attribution.parse_marker(cli.prepare("", record, config, head="abc")["marker"])[
-        "session"
-    ] == "fixture-ended"
+    marker = attribution.parse_marker(cli.prepare("", record, config, head="abc")["marker"])
+    assert marker is not None and marker["session"] == "fixture-ended"
 
 
-def test_empty_tagged_body_has_no_leading_blank_lines(monkeypatch):
+def test_empty_tagged_body_has_no_leading_blank_lines(monkeypatch: pytest.MonkeyPatch) -> None:
     record, config = fixture()
     monkeypatch.setattr(
-        cli.root_chain, "build_codename_marker_with_root",
+        root_chain, "build_codename_marker_with_root",
         lambda *args: attribution.build_codename_marker("bolted-circuit"),
     )
     assert cli.prepare("", record, config, head="", tag="control-harness")["body"].startswith(
@@ -154,7 +158,7 @@ def test_empty_tagged_body_has_no_leading_blank_lines(monkeypatch):
     )
 
 
-def test_real_lazy_dispatch_exposes_provider_neutral_command(tmp_path):
+def test_real_lazy_dispatch_exposes_provider_neutral_command(tmp_path: Path) -> None:
     import os
     import subprocess
     import sys
@@ -173,28 +177,30 @@ def test_real_lazy_dispatch_exposes_provider_neutral_command(tmp_path):
     assert "--tag" in result.stdout
 
 
-def test_cli_error_is_explicit_and_tag_output_is_not_discarded(monkeypatch, capfd):
+def test_cli_error_is_explicit_and_tag_output_is_not_discarded(
+    monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str],
+) -> None:
     import argparse
 
     record, config = fixture()
     config.repo_name = "fixture"
-    monkeypatch.setattr(cli.cfg, "load_config", lambda path: config)
-    monkeypatch.setattr(cli.cfg, "tracking_dir", lambda name: Path("fixture"))
-    monkeypatch.setattr(cli.tracking, "find_worktree_id_by_cwd", lambda *args, **kwargs: "fixture")
-    monkeypatch.setattr(cli.tracking, "load_record_by_id", lambda *args, **kwargs: None)
+    monkeypatch.setattr(cfg, "load_config", lambda path: config)
+    monkeypatch.setattr(cfg, "tracking_dir", lambda name: Path("fixture"))
+    monkeypatch.setattr(tracking, "find_worktree_id_by_cwd", lambda *args, **kwargs: "fixture")
+    monkeypatch.setattr(tracking, "load_record_by_id", lambda *args, **kwargs: None)
     args = argparse.Namespace(config=None, body_file=None, tag="control-harness",
                               omit_source=False, json=True)
     assert cli.cmd_attribution_prepare(args) == 1
     assert "managed source worktree" in capfd.readouterr().out
-    monkeypatch.setattr(cli.tracking, "load_record_by_id", lambda *args, **kwargs: record)
-    def git(*args, **kwargs):
+    monkeypatch.setattr(tracking, "load_record_by_id", lambda *args, **kwargs: record)
+    def git(*args: object, **kwargs: object) -> SimpleNamespace:
         assert kwargs["cwd"] == str(Path(record.worktree_path).resolve())
         assert kwargs["isolated_repository"] is True
         return SimpleNamespace(stdout="head")
 
-    monkeypatch.setattr(cli.git_ops, "git", git)
+    monkeypatch.setattr(git_ops, "git", git)
     monkeypatch.setattr(
-        cli.root_chain, "build_codename_marker_with_root",
+        root_chain, "build_codename_marker_with_root",
         lambda *args: attribution.build_codename_marker("bolted-circuit"),
     )
     args.json = False
@@ -203,7 +209,9 @@ def test_cli_error_is_explicit_and_tag_output_is_not_discarded(monkeypatch, capf
     assert "Attribution: control-harness" in text and "codename=bolted-circuit" in text
 
 
-def test_nested_repository_head_does_not_replace_source_head(monkeypatch, tmp_path, capfd):
+def test_nested_repository_head_does_not_replace_source_head(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capfd: pytest.CaptureFixture[str],
+) -> None:
     import argparse
     import subprocess
 
@@ -226,13 +234,14 @@ def test_nested_repository_head_does_not_replace_source_head(monkeypatch, tmp_pa
     record.worktree_path = str(source)
     monkeypatch.chdir(nested)
     monkeypatch.setenv("GIT_DIR", str(nested / ".git"))
-    monkeypatch.setattr(cli.cfg, "load_config", lambda path: config)
-    monkeypatch.setattr(cli.cfg, "tracking_dir", lambda name: tmp_path)
-    monkeypatch.setattr(cli.tracking, "find_worktree_id_by_cwd", lambda *args, **kwargs: "fixture")
-    monkeypatch.setattr(cli.tracking, "load_record_by_id", lambda *args, **kwargs: record)
+    monkeypatch.setattr(cfg, "load_config", lambda path: config)
+    monkeypatch.setattr(cfg, "tracking_dir", lambda name: tmp_path)
+    monkeypatch.setattr(tracking, "find_worktree_id_by_cwd", lambda *args, **kwargs: "fixture")
+    monkeypatch.setattr(tracking, "load_record_by_id", lambda *args, **kwargs: record)
     args = argparse.Namespace(config=None, body_file=None, tag=None, omit_source=False, json=False)
     assert cli.cmd_attribution_prepare(args) == 0
-    assert attribution.parse_marker(capfd.readouterr().out)["head"] == heads[0]
+    marker = attribution.parse_marker(capfd.readouterr().out)
+    assert marker is not None and marker["head"] == heads[0]
     assert heads[0] != heads[1]
 
 
@@ -242,7 +251,9 @@ def test_nested_repository_head_does_not_replace_source_head(monkeypatch, tmp_pa
     (True, "public", "public", False),
     (True, "internal", "internal", True),
 ])
-def test_comment_origin_is_distinct_compact_and_public_safe(mode, visibility, privacy, raw):
+def test_comment_origin_is_distinct_compact_and_public_safe(
+    mode: str | bool, visibility: str, privacy: str, raw: bool,
+) -> None:
     record, config = fixture(mode, explicit=True)
     result = cli.prepare_comment_origin(record, config, visibility=visibility)
     assert result == {
@@ -257,7 +268,7 @@ def test_comment_origin_is_distinct_compact_and_public_safe(mode, visibility, pr
     assert record.codename == "bolted-circuit"
 
 
-def test_anonymous_comment_origin_never_invents_or_exposes_identity():
+def test_anonymous_comment_origin_never_invents_or_exposes_identity() -> None:
     record, config = fixture(False)
     record.codename = None
     for visibility in ("public", "internal"):
@@ -266,7 +277,7 @@ def test_anonymous_comment_origin_never_invents_or_exposes_identity():
         assert "private-tree" not in str(result)
 
 
-def test_raw_private_optin_does_not_authorize_custom_codename_on_public_comment():
+def test_raw_private_optin_does_not_authorize_custom_codename_on_public_comment() -> None:
     record, config = fixture(True, source="custom", explicit=True)
     with pytest.raises(ValueError, match="provenance"):
         cli.prepare_comment_origin(record, config)
@@ -278,13 +289,15 @@ def test_raw_private_optin_does_not_authorize_custom_codename_on_public_comment(
 
 
 @pytest.mark.parametrize("source,explicit", [("unknown", True), ("custom", False)])
-def test_comment_origin_refuses_unqualified_codename_without_raw_fallback(source, explicit):
+def test_comment_origin_refuses_unqualified_codename_without_raw_fallback(
+    source: str, explicit: bool,
+) -> None:
     record, config = fixture(source=source, explicit=explicit)
     with pytest.raises(ValueError, match="provenance"):
         cli.prepare_comment_origin(record, config)
 
 
-def test_comment_origin_rejects_unsafe_raw_stamp_without_echoing_it():
+def test_comment_origin_rejects_unsafe_raw_stamp_without_echoing_it() -> None:
     record, config = fixture(True)
     record.worktree_id = "private/path\ninjected"
     with pytest.raises(ValueError, match="stamp is not supported") as failure:
@@ -293,22 +306,24 @@ def test_comment_origin_rejects_unsafe_raw_stamp_without_echoing_it():
     assert cli.prepare_comment_origin(record, config)["origin"] == {"codename": "bolted-circuit"}
 
 
-def test_real_comment_origin_handler_uses_owner_record_without_git_vault_or_provider(monkeypatch, capfd):
+def test_real_comment_origin_handler_uses_owner_record_without_git_vault_or_provider(
+    monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str],
+) -> None:
     import argparse
     import json
 
     record, config = fixture(True)
     config.repo_name = "fixture"
-    monkeypatch.setattr(cli.cfg, "load_config", lambda path: config)
-    monkeypatch.setattr(cli.cfg, "tracking_dir", lambda name: Path("fixture"))
-    monkeypatch.setattr(cli.tracking, "find_worktree_id_by_cwd", lambda *args, **kwargs: "fixture")
-    monkeypatch.setattr(cli.tracking, "load_record_by_id", lambda *args, **kwargs: record)
+    monkeypatch.setattr(cfg, "load_config", lambda path: config)
+    monkeypatch.setattr(cfg, "tracking_dir", lambda name: Path("fixture"))
+    monkeypatch.setattr(tracking, "find_worktree_id_by_cwd", lambda *args, **kwargs: "fixture")
+    monkeypatch.setattr(tracking, "load_record_by_id", lambda *args, **kwargs: record)
 
-    def forbidden(*args, **kwargs):
+    def forbidden(*args: object, **kwargs: object) -> None:
         raise AssertionError("compact comment origin must not acquire head, lineage or identity keys")
 
-    monkeypatch.setattr(cli.git_ops, "git", forbidden)
-    monkeypatch.setattr(cli.root_chain, "build_codename_marker_with_root", forbidden)
+    monkeypatch.setattr(git_ops, "git", forbidden)
+    monkeypatch.setattr(root_chain, "build_codename_marker_with_root", forbidden)
     args = argparse.Namespace(config=None, body_file=None, tag=None, omit_source=False,
                               json=True, comment_origin=True, visibility=None)
     assert cli.cmd_attribution_prepare(args) == 0
@@ -323,7 +338,9 @@ def test_real_comment_origin_handler_uses_owner_record_without_git_vault_or_prov
     assert "requires comment-origin" in capfd.readouterr().out
 
 
-def test_real_lazy_dispatch_declares_comment_mode_and_rejects_abbreviated_flag(tmp_path):
+def test_real_lazy_dispatch_declares_comment_mode_and_rejects_abbreviated_flag(
+    tmp_path: Path,
+) -> None:
     import os
     import subprocess
     import sys
@@ -360,17 +377,17 @@ def test_actual_comment_origin_composes_through_independent_profile_owner(
 
     record, config = fixture(True)
     config.repo_name = "fixture"
-    monkeypatch.setattr(cli.cfg, "load_config", lambda path: config)
-    monkeypatch.setattr(cli.cfg, "tracking_dir", lambda name: Path("fixture"))
-    monkeypatch.setattr(cli.tracking, "find_worktree_id_by_cwd", lambda *args, **kwargs: "fixture")
-    monkeypatch.setattr(cli.tracking, "load_record_by_id", lambda *args, **kwargs: record)
+    monkeypatch.setattr(cfg, "load_config", lambda path: config)
+    monkeypatch.setattr(cfg, "tracking_dir", lambda name: Path("fixture"))
+    monkeypatch.setattr(tracking, "find_worktree_id_by_cwd", lambda *args, **kwargs: "fixture")
+    monkeypatch.setattr(tracking, "load_record_by_id", lambda *args, **kwargs: record)
     args = argparse.Namespace(config=None, body_file=None, tag=None, omit_source=False,
                               json=True, comment_origin=True, visibility=None)
     assert cli.cmd_attribution_prepare(args) == 0
     origin = json.loads(capfd.readouterr().out)
     repo = tmp_path / "target"
-    (repo / ".github").mkdir(parents=True)
-    (repo / ".github" / "ai-attribution.json").write_text(json.dumps({
+    (repo / ".copilot-extensions" / "ai-attribution").mkdir(parents=True)
+    (repo / ".copilot-extensions" / "ai-attribution" / "config.json").write_text(json.dumps({
         "version": 1, "rules": [{"header": "[Selected profile] "}],
     }))
     payload = {
@@ -453,7 +470,7 @@ def test_explicit_origin_parser_uses_exact_owner_not_cwd(
             pytest.skip("directory alias creation unavailable")
     state = tmp_path / "project"
     (state / "worktrees").mkdir(parents=True)
-    record = {
+    record: dict[str, object] = {
         "worktree_id": "selected", "branch": "worktree/selected", "repo": "fixture",
         "machine": "fixture-machine", "platform": "linux", "worktree_path": str(selected),
         "codename": "bolted-circuit",
@@ -473,11 +490,14 @@ def test_explicit_origin_parser_uses_exact_owner_not_cwd(
         path.unlink()
     _, config = fixture()
     config.repo_name = "fixture"
-    configs = []
-    monkeypatch.setattr(
-        cli.cfg, "load_config", lambda path, *, project: configs.append((path, project)) or config,
-    )
-    monkeypatch.setattr(cli.cfg, "project_dir", lambda name=None: state)
+    configs: list[tuple[object, object]] = []
+
+    def load_config(path: object, *, project: object) -> Any:
+        configs.append((path, project))
+        return config
+
+    monkeypatch.setattr(cfg, "load_config", load_config)
+    monkeypatch.setattr(cfg, "project_dir", lambda name=None: state)
     monkeypatch.chdir(tmp_path)
 
     def forbidden(*args: object, **kwargs: object) -> None:
@@ -485,9 +505,9 @@ def test_explicit_origin_parser_uses_exact_owner_not_cwd(
 
     from agent_worktrees import __main__ as native
 
-    monkeypatch.setattr(cli.tracking, "find_worktree_id_by_cwd", forbidden)
-    monkeypatch.setattr(cli.tracking, "save_record", forbidden)
-    monkeypatch.setattr(cli.git_ops, "git", forbidden)
+    monkeypatch.setattr(tracking, "find_worktree_id_by_cwd", forbidden)
+    monkeypatch.setattr(tracking, "save_record", forbidden)
+    monkeypatch.setattr(git_ops, "git", forbidden)
     monkeypatch.setattr(native, "_resolve_active_project", forbidden)
     requested = nested if registration == "nested" else Path("source") if registration == "relative" else root
     argv = [
@@ -531,8 +551,8 @@ def test_new_origin_modes_reject_ambiguous_or_ambient_inputs_before_resolution(
     def forbidden(*args: object, **kwargs: object) -> None:
         raise AssertionError("invalid origin selection must refuse before owner reads")
 
-    monkeypatch.setattr(cli.cfg, "load_config", forbidden)
-    monkeypatch.setattr(cli.tracking, "find_worktree_id_by_cwd", forbidden)
+    monkeypatch.setattr(cfg, "load_config", forbidden)
+    monkeypatch.setattr(tracking, "find_worktree_id_by_cwd", forbidden)
     assert cli.cmd_attribution_prepare(_comment_args(*argv, "--json")) == 1
     assert "error" in json.loads(capfd.readouterr().out)
 
@@ -565,13 +585,18 @@ def test_explicit_origin_uses_real_unnamed_config_without_ambient_project(
     }), encoding="utf-8")
     monkeypatch.setenv("AGENT_HOME", str(home))
     active = "unrelated" if ambient == "active" else None
-    monkeypatch.setattr(cli.cfg, "_ACTIVE_PROJECT", active)
+    monkeypatch.setattr(cfg, "_ACTIVE_PROJECT", active)
     global_config = home / "global.yaml"
     if ambient == "global":
         global_config.write_text('{"repo_name":"unrelated"}', encoding="utf-8")
-    monkeypatch.setattr(cli.cfg, "global_config_path", lambda: global_config)
-    projects = []
-    monkeypatch.setattr(cli.cfg, "project_dir", lambda name=None: projects.append(name) or state)
+    monkeypatch.setattr(cfg, "global_config_path", lambda: global_config)
+    projects: list[str | None] = []
+
+    def project_dir(name: str | None = None) -> Path:
+        projects.append(name)
+        return state
+
+    monkeypatch.setattr(cfg, "project_dir", project_dir)
     monkeypatch.chdir(tmp_path)
     assert cli.cmd_attribution_prepare(_comment_args(
         "--comment-origin", "--source-root", str(root), "--config", str(config_path), "--json",
@@ -582,7 +607,7 @@ def test_explicit_origin_uses_real_unnamed_config_without_ambient_project(
         assert "fixture" in projects
     else:
         assert "error" in result and "origin" not in result
-    assert cli.cfg.active_project() == active
+    assert cfg.active_project() == active
 
 
 def test_unresolved_selected_project_cannot_borrow_another_privacy_policy(
@@ -612,10 +637,10 @@ def test_unresolved_selected_project_cannot_borrow_another_privacy_policy(
         },
     }), encoding="utf-8")
     monkeypatch.setenv("AGENT_HOME", str(home))
-    monkeypatch.setattr(cli.cfg, "_ACTIVE_PROJECT", None)
-    monkeypatch.setattr(cli.cfg, "global_config_path", lambda: home / "absent-global.yaml")
-    monkeypatch.setattr(cli.cfg, "_resolve_anchor_from_registry", lambda *args: "")
-    monkeypatch.setattr(cli.cfg, "project_dir", lambda name=None: state)
+    monkeypatch.setattr(cfg, "_ACTIVE_PROJECT", None)
+    monkeypatch.setattr(cfg, "global_config_path", lambda: home / "absent-global.yaml")
+    monkeypatch.setattr(cfg, "_resolve_anchor_from_registry", lambda *args: "")
+    monkeypatch.setattr(cfg, "project_dir", lambda name=None: state)
     monkeypatch.chdir(tmp_path)
     assert cli.cmd_attribution_prepare(_comment_args(
         "--comment-origin", "--source-root", str(root), "--config", str(config_path), "--json",
@@ -651,9 +676,9 @@ def test_selected_privacy_read_failure_cannot_restore_default_attribution(
         "repos": {"producer": {"anchor": str(root)}},
     }), encoding="utf-8")
     monkeypatch.setenv("AGENT_HOME", str(home))
-    monkeypatch.setattr(cli.cfg, "_ACTIVE_PROJECT", None)
-    monkeypatch.setattr(cli.cfg, "global_config_path", lambda: home / "absent-global.yaml")
-    monkeypatch.setattr(cli.cfg, "project_dir", lambda name=None: state)
+    monkeypatch.setattr(cfg, "_ACTIVE_PROJECT", None)
+    monkeypatch.setattr(cfg, "global_config_path", lambda: home / "absent-global.yaml")
+    monkeypatch.setattr(cfg, "project_dir", lambda name=None: state)
     monkeypatch.chdir(tmp_path)
     args = _comment_args(
         "--comment-origin", "--source-root", str(root), "--config", str(config_path), "--json",
@@ -665,7 +690,7 @@ def test_selected_privacy_read_failure_cannot_restore_default_attribution(
     else:
         original_open = builtins.open
 
-        def unavailable(file, *args, **kwargs):
+        def unavailable(file: Any, *args: Any, **kwargs: Any) -> Any:
             if file == policy_path:
                 raise PermissionError("selected policy unavailable")
             return original_open(file, *args, **kwargs)
@@ -722,9 +747,9 @@ def test_actual_origin_policy_ignores_foreign_git_repository_selectors(
     monkeypatch.setenv("AGENT_HOME", str(home))
     monkeypatch.setenv(selector, str(other / ".git"))
     monkeypatch.setenv("GIT_WORK_TREE", str(other))
-    monkeypatch.setattr(cli.cfg, "_ACTIVE_PROJECT", None)
-    monkeypatch.setattr(cli.cfg, "global_config_path", lambda: home / "absent-global.yaml")
-    monkeypatch.setattr(cli.cfg, "project_dir", lambda name=None: state)
+    monkeypatch.setattr(cfg, "_ACTIVE_PROJECT", None)
+    monkeypatch.setattr(cfg, "global_config_path", lambda: home / "absent-global.yaml")
+    monkeypatch.setattr(cfg, "project_dir", lambda name=None: state)
     monkeypatch.chdir(tmp_path)
     assert cli.cmd_attribution_prepare(_comment_args(
         "--comment-origin", "--source-root", str(root), "--config", str(config_path), "--json",

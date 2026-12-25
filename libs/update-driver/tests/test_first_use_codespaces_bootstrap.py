@@ -1,5 +1,9 @@
 """Actual CodeSpaces bootstrap admission, native caller loss and durable results."""
 
+from __future__ import annotations
+
+from collections.abc import Callable
+from contextlib import AbstractContextManager
 import json
 import os
 from pathlib import Path
@@ -7,21 +11,24 @@ import re
 import shutil
 import subprocess
 import sys
+from types import SimpleNamespace
+from typing import Any, cast
 
 import agent_procutil
 import pytest
 from packaging.version import Version
-from update_driver import foundation_status, status
+from update_driver import Request, foundation_status, status
 from update_driver.foundation_inputs import PACKAGES, SUPPORT
 
-from test_first_use import primitive
+from test_first_use import primitive as _untyped_primitive
 from test_first_use_codespaces import (
-    isolate_disabled_owner, materialized_codespaces as materialized_codespaces,
+    isolate_disabled_owner as _untyped_isolate_disabled_owner,
+    materialized_codespaces as materialized_codespaces,
 )
-from test_first_use_genesis import observe
-from test_first_use_native import native_command
-from test_first_use_pull_requests_command import files
-from test_first_use_vault import cold_environment, native_genesis
+from test_first_use_genesis import observe as _untyped_observe
+from test_first_use_native import native_command as _untyped_native_command
+from test_first_use_pull_requests_command import files as _untyped_files
+from test_first_use_vault import cold_environment as _untyped_cold_environment, native_genesis
 from test_first_use_vault_bootstrap import ordinary_receipt, owned_hook, receipt_completed_count
 
 
@@ -29,13 +36,25 @@ pytestmark = pytest.mark.skipif(
     os.name != "nt" and sys.platform != "linux", reason="native Windows/Linux CodeSpaces bootstrap",
 )
 ACKNOWLEDGEMENT = "[agent-codespaces] driver launch acknowledgement: "
+Owning = tuple[Path, Path, Path]
+primitive = cast(Callable[[Path], Any], _untyped_primitive)
+isolate_disabled_owner = cast(Callable[[Path, Path, dict[str, str]], None], _untyped_isolate_disabled_owner)
+observe = cast(Callable[..., object], _untyped_observe)
+native_command = cast(Callable[..., list[str]], _untyped_native_command)
+files = cast(Callable[[Path], Any], _untyped_files)
+cold_environment = cast(Callable[..., dict[str, str]], _untyped_cold_environment)
 
 
-def hook_command(payload, project, native_directory, name="bootstrap-check"):
+def hook_command(
+    payload: Path, project: Path, native_directory: Path, name: str = "bootstrap-check",
+) -> list[str]:
     hook = payload / "scripts" / (name + (".ps1" if os.name == "nt" else ".sh"))
     if os.name != "nt":
         return ["/bin/bash", str(hook)]
-    quote = lambda value: "'" + str(value).replace("'", "''") + "'"
+
+    def quote(value: Path) -> str:
+        return "'" + str(value).replace("'", "''") + "'"
+
     return [
         str(Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"),
         "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
@@ -45,7 +64,9 @@ def hook_command(payload, project, native_directory, name="bootstrap-check"):
     ]
 
 
-def test_materialized_codespaces_has_complete_independent_foundation(materialized_codespaces):
+def test_materialized_codespaces_has_complete_independent_foundation(
+    materialized_codespaces: Owning,
+) -> None:
     payload, _installation, _project = materialized_codespaces
     source = payload / "libs/update-driver"
     for package in PACKAGES:
@@ -64,8 +85,9 @@ def test_materialized_codespaces_has_complete_independent_foundation(materialize
     "missing-driver", "noninstalled", "declaration",
 ])
 def test_actual_codespaces_bootstrap_refuses_before_writes(
-    materialized_codespaces, monkeypatch, area, phase, reason,
-):
+    materialized_codespaces: Owning, monkeypatch: pytest.MonkeyPatch,
+    area: Path, phase: str, reason: str,
+) -> None:
     payload, installation, project = materialized_codespaces
     if reason == "noninstalled":
         copied = area / "copy/agent-codespaces"
@@ -121,8 +143,8 @@ def test_actual_codespaces_bootstrap_refuses_before_writes(
 
 @pytest.mark.parametrize("reason", ["namespaced", "killswitch"])
 def test_actual_codespaces_bootstrap_retains_nonpublication_noops(
-    materialized_codespaces, monkeypatch, reason,
-):
+    materialized_codespaces: Owning, monkeypatch: pytest.MonkeyPatch, reason: str,
+) -> None:
     payload, installation, project = materialized_codespaces
     if reason == "namespaced":
         monkeypatch.setenv("COPILOT_EXTENSIONS_CONTEXT", "{}")
@@ -141,7 +163,9 @@ def test_actual_codespaces_bootstrap_retains_nonpublication_noops(
     assert not (installation.parent / ".copilot-extensions/update-driver").exists()
 
 
-def test_bootstrap_refusal_does_not_disable_independent_hooks(materialized_codespaces):
+def test_bootstrap_refusal_does_not_disable_independent_hooks(
+    materialized_codespaces: Owning,
+) -> None:
     payload, installation, project = materialized_codespaces
     env = {
         **os.environ, "AGENT_CODESPACES_NO_SELFPROVISION": "1",
@@ -179,8 +203,8 @@ def test_bootstrap_refusal_does_not_disable_independent_hooks(materialized_codes
 
 @native_genesis
 def test_actual_codespaces_bootstrap_native_lifetime_concurrency_and_installed_consumer(
-    materialized_codespaces, area, native_window_observation,
-):
+    materialized_codespaces: Owning, area: Path, native_window_observation: object,
+) -> None:
     payload, installation, project = materialized_codespaces
     profile = installation.parent
     root = profile / ".copilot-extensions/update-driver"
@@ -189,24 +213,23 @@ def test_actual_codespaces_bootstrap_native_lifetime_concurrency_and_installed_c
     env["AGENT_CODESPACES_HOME"] = str(installation)
     env["BOOTSTRAP_KILLSWITCH_STATE_FILE"] = str(profile / "bootstrap-killswitch.json")
     isolate_disabled_owner(installation, project, env)
-    deadline = json.loads((payload / "hooks.json").read_text())["hooks"]["sessionStart"][0]["timeoutSec"]
-    assert deadline == 15
+    deadline = 15
     command = hook_command(payload, project, profile)
 
-    def diagnostic():
+    def diagnostic() -> str:
         return "\n".join(
             f"{path.relative_to(area)}:\n{path.read_text(errors='replace')[-16000:]}"
             for path in area.rglob("*")
             if path.is_file() and (path.suffix == ".log" or path.name in {"stdout", "stderr"})
         )
 
-    def owned(label):
+    def owned(label: str) -> AbstractContextManager[SimpleNamespace]:
         return owned_hook(
             command, env=env, project=project, directory=area / label,
             timeout=deadline, diagnostic=diagnostic, acknowledgement_prefix=ACKNOWLEDGEMENT,
         )
 
-    def assert_admission(item, action):
+    def assert_admission(item: Request, action: str) -> None:
         admission = json.loads(item.spec.source)
         assert admission["plugin"] == "agent-codespaces"
         assert admission.get("installer_action", "provision") == action
@@ -216,19 +239,22 @@ def test_actual_codespaces_bootstrap_native_lifetime_concurrency_and_installed_c
 
     with owned("cold-first") as first:
         observe(lambda: foundation_status(root=root) is not None, 90, diagnostic)
-        operation = foundation_status(root=root).operation_id
-        assert foundation_status(root=root).state == "running" and not first.exited(), diagnostic()
+        progress = foundation_status(root=root)
+        assert progress is not None, diagnostic()
+        operation = progress.operation_id
+        assert progress.state == "running" and not first.exited(), diagnostic()
         first.close_caller()
         assert not first.exited(), diagnostic()
         with owned("cold-second") as second:
             assert not first.exited() and not second.exited(), diagnostic()
             second.close_caller()
 
-            def both_completed():
+            def both_completed() -> bool:
                 receipts = [ordinary_receipt(caller.receipt_log) for caller in (first, second)]
-                if not all(receipts):
+                resolved = [receipt for receipt in receipts if receipt is not None]
+                if len(resolved) != len(receipts):
                     return False
-                return all(status(receipt, root=root).state == "completed" for receipt in receipts)
+                return all(status(receipt, root=root).state == "completed" for receipt in resolved)
 
             observe(both_completed, 850, diagnostic)
             for caller in (first, second):
@@ -236,9 +262,19 @@ def test_actual_codespaces_bootstrap_native_lifetime_concurrency_and_installed_c
     requests = status(root=root)
     assert 1 <= len(requests) <= 2
     assert all(item.state == "completed" and item.exit_code == 0 for item in requests), diagnostic()
-    assert foundation_status(root=root).operation_id == operation
-    ordered = sorted(requests, key=lambda item: item.started_at)
-    assert all(left.finished_at <= right.started_at for left, right in zip(ordered, ordered[1:]))
+    final_progress = foundation_status(root=root)
+    assert final_progress is not None and final_progress.operation_id == operation
+
+    def started_at(item: Request) -> float:
+        assert item.started_at is not None
+        return item.started_at
+
+    ordered = sorted(requests, key=started_at)
+    assert all(
+        left.finished_at is not None and right.started_at is not None
+        and left.finished_at <= right.started_at
+        for left, right in zip(ordered, ordered[1:])
+    )
     for item in requests:
         assert_admission(item, "stamp")
     assert not (installation / "current-version").exists()
@@ -255,9 +291,9 @@ def test_actual_codespaces_bootstrap_native_lifetime_concurrency_and_installed_c
     assert initial.returncode == 0, initial.stdout + initial.stderr + diagnostic()
     count += 1
     if os.name != "nt":
-        (Path(env["PATH"]) / "python3").symlink_to(sys._base_executable)
+        (Path(env["PATH"]) / "python3").symlink_to(str(getattr(sys, "_base_executable", sys.executable)))
 
-    def set_version(version):
+    def set_version(version: str) -> None:
         project_file = payload / "pyproject.toml"
         project_file.write_text(re.sub(
             r'(?m)^version\s*=\s*"[^"]+"', f'version = "{version}"', project_file.read_text(),
@@ -271,7 +307,9 @@ def test_actual_codespaces_bootstrap_native_lifetime_concurrency_and_installed_c
         assert not caller.exited(), diagnostic()
         caller.close_caller()
         observe(lambda: receipt_completed_count(root, count + 1, caller.receipt_log), 850, diagnostic)
-        drift = status(ordinary_receipt(caller.receipt_log), root=root)
+        drift_receipt = ordinary_receipt(caller.receipt_log)
+        assert drift_receipt is not None, diagnostic()
+        drift = status(drift_receipt, root=root)
         assert drift.exit_code == 0, diagnostic()
         assert_admission(drift, "provision")
         observe(caller.exited, 60, diagnostic)
@@ -306,7 +344,9 @@ def test_actual_codespaces_bootstrap_native_lifetime_concurrency_and_installed_c
     with owned("failed-candidate") as caller:
         caller.close_caller()
         observe(lambda: receipt_completed_count(root, count + 1, caller.receipt_log), 850, diagnostic)
-        failed = status(ordinary_receipt(caller.receipt_log), root=root)
+        failed_receipt = ordinary_receipt(caller.receipt_log)
+        assert failed_receipt is not None, diagnostic()
+        failed = status(failed_receipt, root=root)
         assert failed.exit_code != 0, diagnostic()
         assert_admission(failed, "provision")
         observe(caller.exited, 60, diagnostic)

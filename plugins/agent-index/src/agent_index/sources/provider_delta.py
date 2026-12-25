@@ -15,7 +15,8 @@ acquisition process's actual effective scope, not a stale cached scope. Changed,
 missing or invalid echoes refuse acquisition without another probe or fallback.
 File entries use the existing required fields and optional metadata object.
 Neither a current cursor nor a partial response authorizes tombstones. This
-contract does not advertise acquisition hints. Providers retain legacy syntax
+Optional hint capabilities are defined in :mod:`agent_index.sources.provider_hints`.
+Providers retain legacy syntax
 through the consumer upgrade and provider rollback window; retirement requires
 a separate contract revision.
 
@@ -33,6 +34,9 @@ in :mod:`agent_index.sources.provider_snapshot`. It never changes legacy forms.
 Optional ``acquisition_page_versions`` uses the same declaration rules for
 ordinary delta pages on the existing changed-discovery verb; its parser lives
 in :mod:`agent_index.sources.provider_acquisition`.
+Optional ``change_hints_versions`` and ``hint_acquisition_page_versions`` use
+the same array rules for complete flat hints and separately negotiated hinted
+pages. Hint v1 requires delta v1; hinted pages additionally require hint v1.
 
 Example additive metadata (``commit`` retains its legacy meaning)::
 
@@ -82,6 +86,8 @@ class DeltaDeclaration:
     target: str
     snapshot_versions: tuple[int, ...] = ()
     acquisition_page_versions: tuple[int, ...] = ()
+    change_hints_versions: tuple[int, ...] = ()
+    hint_acquisition_page_versions: tuple[int, ...] = ()
 
     @property
     def available(self) -> bool:
@@ -94,6 +100,14 @@ class DeltaDeclaration:
     @property
     def acquisition_page_available(self) -> bool:
         return self.available and 1 in self.acquisition_page_versions
+
+    @property
+    def change_hints_available(self) -> bool:
+        return self.available and 1 in self.change_hints_versions
+
+    @property
+    def hint_acquisition_page_available(self) -> bool:
+        return self.change_hints_available and 1 in self.hint_acquisition_page_versions
 
 
 def _optional_versions(raw: dict[str, Any], field: str) -> tuple[int, ...]:
@@ -148,6 +162,8 @@ def parse_declaration(data: dict[str, Any], requested: str) -> DeltaDeclaration 
         tuple(versions), family, account, target,
         _optional_versions(raw, "snapshot_versions"),
         _optional_versions(raw, "acquisition_page_versions"),
+        _optional_versions(raw, "change_hints_versions"),
+        _optional_versions(raw, "hint_acquisition_page_versions"),
     )
 
 

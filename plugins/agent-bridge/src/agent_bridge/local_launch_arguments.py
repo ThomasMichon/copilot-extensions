@@ -8,7 +8,7 @@ from pathlib import Path, PureWindowsPath
 
 NATIVE_VALUE_OPTIONS = {
     "-i", "--interactive", "-p", "--prompt", "--model", "--reasoning-effort",
-    "--context", "--auto-tier", "--agent", "-n", "--name", "--session-id",
+    "--fusion-tier", "--context", "--auto-tier", "--agent", "-n", "--name", "--session-id",
     "--log-dir", "--extension-sdk-path", "--log-level", "--stream", "--output-format",
     "--add-dir", "--attachment", "--disable-mcp-server", "--add-github-mcp-toolset",
     "--add-github-mcp-tool", "--plugin-dir", "--additional-mcp-config", "--mcp-github-auth",
@@ -19,7 +19,6 @@ NATIVE_VALUE_OPTIONS = {
 
 def _worktrees_setup_script() -> Path:
     from . import _peer_launch, session_lifecycle_cli
-    from .install_paths import uses_legacy_install_dir
 
     own_root = session_lifecycle_cli._agent_bridge_owner_root()
     context = session_lifecycle_cli._agent_bridge_installation_context()
@@ -30,9 +29,10 @@ def _worktrees_setup_script() -> Path:
             raise _peer_launch.ContextRefused(f"agent-bridge installation context refused: {exc}") from exc
         root = Path(owner["cellRoot"]) / "plugins" / "agent-worktrees"
     else:
-        if not uses_legacy_install_dir(own_root):
+        peer = session_lifecycle_cli._native_worktrees_peer(own_root)
+        if peer is None:
             raise _peer_launch.ContextRefused("non-legacy bridge requires an installation context")
-        root = Path.home() / ".agent-worktrees"  # marketplace-isolation: allow legacy-compatibility
+        root = peer
     return root / "scripts" / "default-setup.ps1"
 
 
@@ -153,6 +153,24 @@ def _owned_setup_index(command: list[str], record_path: str | None) -> int | Non
     return None
 
 
+def _has_acp_and_fusion_tier_conflict(arguments: list[str]) -> bool:
+    """True when *arguments* (before ``--``) combine ``--acp`` and ``--fusion-tier`` as options."""
+    has_acp = False
+    has_fusion_tier = False
+    index = 0
+    while index < len(arguments) and arguments[index] != "--":
+        token = arguments[index]
+        if token == "--acp":
+            has_acp = True
+        elif token == "--fusion-tier" or token.startswith("--fusion-tier="):
+            has_fusion_tier = True
+        if has_acp and has_fusion_tier:
+            return True
+        takes_value = token in NATIVE_VALUE_OPTIONS or token == "-C"
+        index += 2 if takes_value and index + 1 < len(arguments) else 1
+    return False
+
+
 def _insert_native_options(native: list[str], arguments: list[str]) -> list[str]:
     index = 0
     while index < len(native) and native[index] != "--":
@@ -160,7 +178,14 @@ def _insert_native_options(native: list[str], arguments: list[str]) -> list[str]
         if takes_value and index + 1 >= len(native):
             raise RuntimeError(f"Invalid worktree native argument envelope: {native[index]} requires a value")
         index += 2 if takes_value else 1
-    return [*native[:index], *arguments, *native[index:]]
+    assembled = [*native[:index], *arguments, *native[index:]]
+    if _has_acp_and_fusion_tier_conflict(assembled):
+        raise RuntimeError(
+            "Incompatible '--fusion-tier' option cannot be used with '--acp'; "
+            "remove explicit '--fusion-tier' from caller arguments or launch profile/template, "
+            "or update agent-worktrees"
+        )
+    return assembled
 
 
 def append_local_launch_arguments(

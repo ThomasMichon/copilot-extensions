@@ -8,21 +8,41 @@ version = "0.1.0-dev1"
 description = "Optional bounded diagnostic emission through existing callable sinks"
 readme = "README.md"
 license = "MIT"
-requires-python = ">=3.10"
-dependencies = []
+requires-python = ">=3.11"
+dependencies = ["agent-configuration-layers"]
 
 [project.optional-dependencies]
+command = ["agent-procutil"]
+command-errors = ["agent-procutil", "agent-single-instance-lease"]
 otlp = [
-    "opentelemetry-sdk>=1.45.1,<2",
-    "opentelemetry-exporter-otlp-proto-common>=1.45.1,<2",
-    "opentelemetry-proto>=1.45.1,<2",
+    # Keep OpenTelemetry below 1.46.0 until FastAPI fixes
+    # fastapi/telemetry/_asgi.py:332 get_logger() signature compatibility.
+    "opentelemetry-api>=1.45.1,<1.46.0",
+    "opentelemetry-sdk>=1.45.1,<1.46.0",
+    "opentelemetry-exporter-otlp-proto-common>=1.45.1,<1.46.0",
+    "opentelemetry-proto>=1.45.1,<1.46.0",
 ]
 
 [tool.uv]
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "src/process_telemetry/**/*.ps1" },
+    { file = "src/process_telemetry/**/*.py" },
+    { file = "src/process_telemetry/**/*.sh" },
+    { file = "src/process_telemetry/**/*.tsv" },
+]
 exclude-newer = "7 days"
+
+[tool.uv.sources]
+agent-procutil = { path = "../agent-procutil", editable = true }
+agent-configuration-layers = { path = "../configuration-layers", editable = true }
+agent-single-instance-lease = { path = "../single-instance-lease", editable = true }
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+process_telemetry = ["native/*.sh", "native/*.ps1", "native/*.tsv"]
 
 [tool.ruff]
 target-version = "py310"

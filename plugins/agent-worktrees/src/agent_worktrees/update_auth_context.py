@@ -10,8 +10,9 @@ import os
 import re
 import subprocess
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
+from typing import Any, cast
 
 from . import output, update_auth as auth, update_auth_sources as sources, update_events
 
@@ -43,6 +44,9 @@ def describe(report: auth.AuthReport) -> None:
     for item in report.results:
         account = f" as {item.expected_account}" if item.expected_account else ""
         output.info(f"{item.source.id}{account}: {item.status} ({item.duration_ms} ms)")
+        if item.diagnostics is not None and item.status not in ("ok", "anonymous"):
+            keys = ("reason", "caller_context", "helper_selected", "owner_reachability", "protected_cache")
+            output.info("  " + " ".join(f"{key}={item.diagnostics[key]}" for key in keys))
         if item.fix:
             output.warn(f"fix {item.source.id}: {item.fix}")
 
@@ -91,7 +95,7 @@ class Session:
             self.anchor_reports[source.cwd], self.anchor_overlays[source.cwd] = report, overlay
         self.anchors_prepared = True
 
-    def _prepare_report(self, selected: list[auth.Source], *, required: bool = True):
+    def _prepare_report(self, selected: list[auth.Source], *, required: bool = True) -> tuple[auth.AuthReport, auth.RunOverlay | None]:
         if selected:
             update_events.enter("auth_report")
         report = auth.report(selected)
@@ -105,7 +109,7 @@ class Session:
             update_events.auth_result(summary, applied=False, available=available)
         return report, overlay
 
-    def record_use(self, report: auth.AuthReport, overlay: auth.RunOverlay, *, required: bool):
+    def record_use(self, report: auth.AuthReport, overlay: auth.RunOverlay, *, required: bool) -> None:
         for item in report.results:
             key = (item.source.id, item.source.url, item.source.cwd)
             if item.source.id in overlay.applies_to and key not in self.used:
@@ -126,7 +130,7 @@ class Session:
 
 
 @contextlib.contextmanager
-def session():
+def session() -> Iterator[Session | None]:
     value = None if mode() == "off" else Session()
     token = _current.set(value)
     try:
@@ -154,9 +158,9 @@ def marketplace_auth_enabled(context: Path | None, marketplace: str) -> bool:
 
 
 def run_acquisition(
-    runner, *args, context: Path | None = None, repository: bool = False,
-    marketplace: str | None = None, **kwargs,
-):
+    runner: Callable[..., Any], *args: Any, context: Path | None = None, repository: bool = False,
+    marketplace: str | None = None, **kwargs: Any,
+) -> Any:
     """Observe a launched child, not environment preparation or a failed spawn."""
     from .installer_run import InstallerActivityError, InstallerCleanupError, InstallerLaunchError
 
@@ -183,12 +187,14 @@ def run_acquisition(
                     from plugin_resolve.plugin_auth import plugin_management_environment
 
                     base = kwargs.get("env")
+                    raw_timeout = kwargs.get("timeout")
+                    timeout_s = float(raw_timeout) if raw_timeout is not None else 10.0
                     kwargs["env"] = plugin_management_environment(
                         definition, os.environ if base is None else base, cwd,
-                        timeout=kwargs.get("timeout") if kwargs.get("timeout") is not None else 10,
+                        timeout=timeout_s,
                     )
-                    if kwargs.get("timeout") is not None:
-                        remaining = kwargs["timeout"] - (time.monotonic() - started)
+                    if raw_timeout is not None:
+                        remaining = timeout_s - (time.monotonic() - started)
                         if remaining <= 0:
                             raise TimeoutError("Plugin management authentication deadline expired")
                         kwargs["timeout"] = remaining
@@ -197,16 +203,16 @@ def run_acquisition(
                 "Plugin management authentication preparation failed before launch"
             ) from None
 
-    def used():
+    def used() -> None:
         if value is not None and report is not None and overlay is not None:
             value.record_use(report, overlay, required=required)
 
-    def redact(value):
-        if marketplace is not None and isinstance(value, (str, bytes)):
+    def redact(item: Any) -> Any:
+        if marketplace is not None and isinstance(item, (str, bytes)):
             from plugin_resolve.plugin_auth import redact_plugin_credentials
 
-            return redact_plugin_credentials(value, kwargs.get("env") or {})
-        return value
+            return redact_plugin_credentials(item, kwargs.get("env") or {})
+        return item
 
     try:
         result = runner(*args, **kwargs)
@@ -281,7 +287,7 @@ def anchor_failure(anchor: str, error: str) -> None:
 
 
 @contextlib.contextmanager
-def repository_scope(anchor: Path):
+def repository_scope(anchor: Path) -> Iterator[None]:
     """Isolate anchor operations independently of HTTPS auth management."""
     value = _current.get()
     overlay = None
@@ -331,19 +337,37 @@ def _cleanup_context(args: argparse.Namespace) -> Path:
     return Path(explicit) if explicit is not None else (_marketplace_context() or Path.cwd())
 
 
-def run_update(args: argparse.Namespace, steps) -> int:
+def _decoupled_application_update(args: argparse.Namespace) -> bool:
+    raw = getattr(args, "runtime_sources", None)
+    if raw is None:
+        return False
+    from .update_runtime_application import uses_decoupled_applications
+    from .update_runtime_source import parse_sources
+
+    try:
+        parsed = parse_sources(raw)
+    except (OSError, ValueError):
+        return False
+    return uses_decoupled_applications(parsed)
+
+
+def run_update(args: argparse.Namespace, steps: Callable[[argparse.Namespace], int]) -> int:
     with session() as value:
         if value is not None and getattr(args, "target", None) is None:
             phase = getattr(args, "phase", None)
             if phase == "anchors":
                 value.prepare_anchors()
             elif phase in (None, "payloads") and not getattr(args, "plugin", None):
-                value.prepare(
-                    _marketplace_context(), include_anchors=(
-                        phase is None and not getattr(args, "no_anchor_sync", False)
-                    ),
-                )
-        rc = steps(args)
+                if _decoupled_application_update(args):
+                    if phase is None and not getattr(args, "no_anchor_sync", False):
+                        value.prepare_anchors()
+                else:
+                    value.prepare(
+                        _marketplace_context(), include_anchors=(
+                            phase is None and not getattr(args, "no_anchor_sync", False)
+                        ),
+                    )
+        rc = int(steps(args))
         results = [
             item for report in (
                 *getattr(value, "reports", {}).values(),
@@ -357,7 +381,7 @@ def run_update(args: argparse.Namespace, steps) -> int:
         return rc
 
 
-def _cleanup_offer(cwd: Path) -> dict:
+def _cleanup_offer(cwd: Path) -> dict[str, Any]:
     from . import update_auth_cleanup
 
     offer = update_auth_cleanup.offer(cwd)
@@ -427,9 +451,9 @@ def cmd_report(args: argparse.Namespace) -> int:
                 except Exception:
                     cleanup_result["status"] = "verification_failed"
         else:
-            cleanup_result = update_auth_cleanup.apply(cwd, digest, report, recheck)
+            cleanup_result = update_auth_cleanup.apply(cwd, str(digest or ""), report, recheck)
         if "report" in cleanup_result:
-            payload = dict(cleanup_result["report"])
+            payload = dict(cast(Mapping[str, Any], cleanup_result["report"]))
         payload["cleanup"] = cleanup_result
     elif getattr(args, "auth_cleanup", False) or any(
         item.status not in {"ok", "anonymous"} for item in report.results
@@ -450,14 +474,17 @@ def cmd_report(args: argparse.Namespace) -> int:
         print(json.dumps(payload))
     else:
         describe(report)
-        offer = payload.get("cleanup_offer", {})
+        offer_obj = payload.get("cleanup_offer")
+        offer = offer_obj if isinstance(offer_obj, dict) else {}
         if offer.get("status") == "offered":
-            output.info(offer["plan"]["diff"])
-            output.info("Apply with --auth-report --apply-auth-cleanup " + offer["plan"]["plan_sha256"])
+            plan_obj = offer.get("plan")
+            if isinstance(plan_obj, dict):
+                output.info(str(plan_obj["diff"]))
+                output.info("Apply with --auth-report --apply-auth-cleanup " + str(plan_obj["plan_sha256"]))
         if cleanup_result:
-            output.info("Auth cleanup: " + cleanup_result["status"])
+            output.info("Auth cleanup: " + str(cleanup_result["status"]))
             if cleanup_result.get("backup_path"):
-                output.info("Rollback receipt: " + cleanup_result["backup_path"])
+                output.info("Rollback receipt: " + str(cleanup_result["backup_path"]))
             if cleanup_result.get("plan"):
                 output.info(json.dumps(cleanup_result["plan"]))
     if cleanup_result and cleanup_result["status"] not in {

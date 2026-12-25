@@ -1,30 +1,59 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from contextlib import contextmanager, nullcontext
+from contextlib import AbstractContextManager, contextmanager, nullcontext
+from collections.abc import Callable, Iterable, Iterator
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 import threading
 import time
 from types import SimpleNamespace
+from typing import Any, Protocol
 import zipfile
 
 from packaging.markers import default_environment
+from packaging.tags import Tag, sys_tags
+from packaging.version import Version
 import pytest
 
 import runtime_profile_policy as planner
 import runtime_source_lock as locks
+import installer_dependency_policy as dependencies
+from installer_dependency_policy import RetainedUVInstall
+from packaging.utils import parse_wheel_filename
 from runtime_profile import ProfileError
-from test_installer_dependency_policy import offline_environment, source_project
+from runtime_profile_policy import InstallationProfilePlan
+from runtime_source_lock import SourceLockCandidate, SourceWheelPin
+from versioned_runtime_source import SourceIdentity
+from test_installer_dependency_policy import (
+    offline_environment as _offline_environment, source_project as _source_project,
+)
 from test_runtime_profile_policy_plan import adopter as adopter
+from test_runtime_profile_policy import _Adopter
+
+Adopter = _Adopter
+Source = tuple[Path, SourceIdentity]
+Target = dict[str, Any]
+offline_environment: Callable[[Path], dict[str, str]] = _offline_environment
 
 
-def _selected_identity(payload):
+class SourceProject(Protocol):
+    def __call__(
+        self, path: Path, name: str = "fixture-source", sources: str = "",
+        dependencies: str = "", module_code: str | None = None,
+    ) -> Path: ...
+
+
+source_project: SourceProject = _source_project
+
+
+def _selected_identity(payload: Path) -> Source:
     from versioned_runtime_source import SOURCE_FILE, SourceIdentity, assembly_hash, runtime_version
 
     digest = assembly_hash(payload)
@@ -37,7 +66,7 @@ def _selected_identity(payload):
 
 
 @pytest.fixture
-def source(tmp_path):
+def source(tmp_path: Path) -> Source:
     payload = source_project(tmp_path / "payload")
     manifest = payload / "pyproject.toml"
     manifest.write_text(manifest.read_text().replace('version="1.0"', 'version="1.0.0"'), encoding="utf-8")
@@ -46,11 +75,11 @@ def source(tmp_path):
 
 
 @pytest.fixture
-def target():
+def target() -> Target:
     return {"environment": default_environment(), "tags": ["py3-none-any"], "device": "cpu"}
 
 
-def plan(adopter):
+def plan(adopter: Adopter) -> InstallationProfilePlan:
     return planner.plan_installation_profile(
         installation=adopter[1], release_index=None, repository="example/plugins",
         signer_digest="", source_digest="", source_ref="", release={}, artifact=None,
@@ -58,8 +87,11 @@ def plan(adopter):
     )
 
 
-def candidate(adopter, source, target, tmp_path, *, wheel_witness=False, **changes):
-    arguments = dict(
+def candidate(
+    adopter: Adopter, source: Source, target: Target, tmp_path: Path, *,
+    wheel_witness: bool = False, **changes: Any,
+) -> AbstractContextManager[SourceLockCandidate]:
+    arguments: dict[str, Any] = dict(
         payload=source[0], expected_source=source[1], target=target, component="fixture",
         uv="uv", python=Path(sys.executable), max_lock_bytes=4096,
         deadline=time.monotonic() + 60, env=offline_environment(tmp_path),
@@ -70,8 +102,9 @@ def candidate(adopter, source, target, tmp_path, *, wheel_witness=False, **chang
 
 @pytest.mark.parametrize("failure", ["timeout", "success"])
 def test_expired_outer_source_transaction_preserves_active_timeout_and_diagnostics(
-    adopter, source, target, tmp_path, monkeypatch, failure,
-):
+    adopter: Adopter, source: Source, target: Target, tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch, failure: str,
+) -> None:
     import installer_wheel_inputs as inputs
 
     deadline = time.monotonic() + 60
@@ -86,15 +119,20 @@ def test_expired_outer_source_transaction_preserves_active_timeout_and_diagnosti
                 raise timeout
     if failure == "timeout":
         assert observed.value is timeout
+        assert isinstance(observed.value, subprocess.TimeoutExpired)
         assert observed.value.output == b"output" and observed.value.stderr == b"diagnostics"
 
 
-@pytest.mark.parametrize("wheel_witness", [False, True])
+@pytest.mark.parametrize("wheel_witness,capture_diagnostics", [(False, False), (True, False), (True, True)])
 def test_native_source_lock_binds_real_owner_plan_selected_source_and_empty_closure(
-    adopter, source, target, tmp_path, wheel_witness,
-):
+    adopter: Adopter, source: Source, target: Target, tmp_path: Path,
+    wheel_witness: bool, capture_diagnostics: bool, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     # This source has no third-party requirements; an empty third-party lock is real.
-    with candidate(adopter, source, target, tmp_path, wheel_witness=wheel_witness) as selected:
+    with candidate(
+        adopter, source, target, tmp_path, wheel_witness=wheel_witness,
+        **({"max_diagnostic_bytes": 65536} if capture_diagnostics else {}),
+    ) as selected:
         record = selected.record()
         assert record["source"] == source[1].document()
         assert record["trigger"] == "release-index-unavailable"
@@ -107,11 +145,24 @@ def test_native_source_lock_binds_real_owner_plan_selected_source_and_empty_clos
         assert selected.lock_id == "sha256:" + hashlib.sha256(selected.canonical).hexdigest()
         if wheel_witness:
             assert record["files"] == []
+            assert selected.native_lock is not None
             assert record["native_lock_sha256"] == "sha256:" + hashlib.sha256(selected.native_lock).hexdigest()
         else:
             assert selected.native_lock is None
         assert selected.payload != source[0]
         assert (selected.payload / "pyproject.toml").is_file()
+        scans = []
+        actual_fingerprint = locks.runtime.fingerprint_source
+
+        def fingerprint(paths: Iterable[Path], **kwargs: Any) -> str:
+            scans.append(tuple(paths))
+            assert callable(kwargs["on_progress"])
+            return actual_fingerprint(scans[-1], **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(locks.runtime, "fingerprint_source", fingerprint)
+            selected.verify(deadline=time.monotonic() + 10)
+        assert len(scans) == 1
         record["source"]["source_commit"] = "c" * 40
         target["device"] = "changed-after-selection"
         assert selected.record()["source"]["source_commit"] == "a" * 40
@@ -120,11 +171,71 @@ def test_native_source_lock_binds_real_owner_plan_selected_source_and_empty_clos
     assert not retained.exists()
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows native interpreter path limit")
+@pytest.mark.timeout(60)
+def test_source_configuration_launches_a_real_long_path_interpreter(
+    adopter: Adopter, source: Source, target: Target, tmp_path: Path,
+) -> None:
+    import venv
+    from build_toolchain_lock import _query_marker_environment
+
+    root = tmp_path
+    while len(str(root / "Scripts" / "python.exe")) <= 280:
+        root /= "interpreter-" + "x" * 30
+    venv.EnvBuilder(with_pip=False).create(locks.dependencies._native_retained_path(root))
+    python = root / "Scripts" / "python.exe"
+    assert _query_marker_environment(python, deadline=time.monotonic() + 10) == target["environment"]
+    with candidate(adopter, source, target, tmp_path, python=python) as selected:
+        assert selected.record()["target"] == target
+        assert selected.record()["source"] == source[1].document()
+
+
+@pytest.mark.parametrize("changed", ["origin", "retained", "custody"])
+def test_source_owner_delegation_keeps_fresh_origin_retention_and_custody_checks(
+    adopter: Adopter, source: Source, target: Target, tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch, changed: str,
+) -> None:
+    from versioned_runtime_source import SourceIdentityError
+
+    actual_source = locks._source
+    active = True
+
+    def verify(payload: Path, identity: SourceIdentity) -> None:
+        assert payload == source[0] and identity == source[1]
+        if not active:
+            raise ProfileError("fixture source owner custody closed")
+        actual_source(payload, identity)
+
+    message = {
+        "origin": "bytes do not match the source identity",
+        "retained": "retained source differs",
+        "custody": "source owner custody closed",
+    }[changed]
+    with pytest.raises(SourceIdentityError if changed == "origin" else ProfileError, match=message):
+        with candidate(adopter, source, target, tmp_path, source_verifier=verify) as selected:
+            monkeypatch.setattr(
+                locks, "_source",
+                lambda *args: pytest.fail("delegated origin was independently rehashed"),
+            )
+            selected.verify(deadline=time.monotonic() + 10)
+            if changed == "custody":
+                active = False
+            else:
+                root = source[0] if changed == "origin" else selected.payload
+                manifest = root / "pyproject.toml"
+                manifest.write_text(manifest.read_text() + "\n# changed after selection\n")
+            selected.verify(deadline=time.monotonic() + 10)
+
+
 @pytest.mark.parametrize("as_extra", [False, True])
-@pytest.mark.parametrize("wheel_witness,multiple", [(False, False), (True, False), (True, True)])
+@pytest.mark.parametrize("wheel_witness,multiple,capture_diagnostics", [
+    (False, False, False), (True, False, False), (True, True, False), (True, True, True),
+])
 def test_native_source_lock_binds_nonempty_dated_feed_output(
-    adopter, source, target, tmp_path, as_extra, wheel_witness, multiple,
-):
+    adopter: Adopter, source: Source, target: Target, tmp_path: Path,
+    as_extra: bool, wheel_witness: bool, multiple: bool, capture_diagnostics: bool,
+    *, as_provider: bool = False,
+) -> None:
     filename = "fixture_registry-1.0-py3-none-any.whl"
     archive = io.BytesIO()
     with zipfile.ZipFile(archive, "w") as wheel:
@@ -135,28 +246,40 @@ def test_native_source_lock_binds_nonempty_dated_feed_output(
     content = archive.getvalue()
     digest = hashlib.sha256(content).hexdigest()
     filenames = [filename, "fixture_registry-1.0-py2.py3-none-any.whl"] if multiple else [filename]
+    files = dict.fromkeys(filenames, content)
+    if capture_diagnostics:
+        native_tag = str(next(sys_tags()))
+        native_filename = filename.replace("py3-none-any", native_tag)
+        native_archive = io.BytesIO()
+        with zipfile.ZipFile(native_archive, "w") as wheel:
+            wheel.writestr(prefix + "METADATA", "Metadata-Version: 2.1\nName: fixture-registry\nVersion: 1.0\n")
+            wheel.writestr(prefix + "WHEEL", "Wheel-Version: 1.0\nRoot-Is-Purelib: false\nTag: " + native_tag + "\n")
+            wheel.writestr(prefix + "RECORD", "")
+        files[native_filename] = native_archive.getvalue()
+        filename, digest = native_filename, hashlib.sha256(files[native_filename]).hexdigest()
+        target["tags"].insert(0, native_tag)
 
     class Index(BaseHTTPRequestHandler):
-        def log_message(self, *args):
+        def log_message(self, format: str, *args: object) -> None:
             pass
 
-        def do_GET(self):
+        def do_GET(self) -> None:
             self.respond(head=False)
 
-        def do_HEAD(self):
+        def do_HEAD(self) -> None:
             self.respond(head=True)
 
-        def respond(self, *, head):
+        def respond(self, *, head: bool) -> None:
             if self.path.rstrip("/") == "/simple/fixture-registry":
                 body = json.dumps({
                     "meta": {"api-version": "1.2"}, "name": "fixture-registry",
                     "files": [{"filename": name, "url": "/files/" + name,
-                               "hashes": {"sha256": digest}, "upload-time": "2000-01-01T00:00:00Z"}
-                              for name in filenames],
+                               "hashes": {"sha256": hashlib.sha256(data).hexdigest()},
+                               "upload-time": "2000-01-01T00:00:00Z"} for name, data in files.items()],
                 }).encode()
                 kind = "application/vnd.pypi.simple.v1+json"
-            elif self.path in {"/files/" + name for name in filenames}:
-                body, kind = content, "application/octet-stream"
+            elif self.path.removeprefix("/files/") in files:
+                body, kind = files[self.path.removeprefix("/files/")], "application/octet-stream"
             else:
                 self.send_error(404)
                 return
@@ -169,10 +292,22 @@ def test_native_source_lock_binds_nonempty_dated_feed_output(
 
     manifest = source[0] / "pyproject.toml"
     text = manifest.read_text()
-    if as_extra:
+    if as_provider:
+        import installer_provider_roots
+
+        installer_provider_roots.persist(
+            Path(plan(adopter).policy()["owner"]["runtimeRoot"]), ["fixture-registry"],
+        )
+    elif as_extra:
         text += '\n[project.optional-dependencies]\nfeature=["fixture-registry>=1"]\n'
     else:
         text = text.replace("dependencies=[]", 'dependencies=["fixture-registry>=1"]')
+    if capture_diagnostics:
+        helper = source_project(source[0] / "libs" / "helper", name="fixture-helper")
+        text = text.replace("dependencies=[", 'dependencies=["fixture-helper", ', 1)
+        text += '\n[tool.uv.sources]\nfixture-helper={path="libs/helper"}\n'
+        for path in (source[0], helper):
+            (path / "fixture_backend.py").write_text("raise RuntimeError('metadata backend must not execute')\n")
     manifest.write_text(text)
     selected_source = _selected_identity(source[0])
     server = ThreadingHTTPServer(("127.0.0.1", 0), Index)
@@ -187,41 +322,74 @@ def test_native_source_lock_binds_nonempty_dated_feed_output(
     )
     environment["UV_CONFIG_FILE"] = str(configuration)
     try:
-        with (pytest.raises(ProfileError, match="one exact wheel") if multiple else nullcontext()), candidate(
-            adopter, selected_source, target, tmp_path, env=environment,
-            extras=("feature",) if as_extra else (), wheel_witness=wheel_witness,
-        ) as selected:
-            assert selected.record()["pins"] == [
-                {"name": "fixture-registry", "version": "1.0", "hashes": ["sha256:" + digest]},
-            ]
-            assert b"fixture-registry==1.0" in selected.requirements
-            assert selected.record()["source"] == selected_source[1].document()
-            assert selected.record()["extras"] == (["feature"] if as_extra else [])
-            if wheel_witness:
-                assert selected.record()["files"] == [{
-                    "name": "fixture-registry", "version": "1.0", "filename": filename,
-                    "sha256": "sha256:" + digest,
+        for _ in range(2 if capture_diagnostics else 1):
+            with (
+                pytest.raises(ProfileError, match="one exact wheel")
+                if multiple and not capture_diagnostics else nullcontext()
+            ), candidate(
+                adopter, selected_source, target, tmp_path, env=environment,
+                extras=("feature",) if as_extra else (), wheel_witness=wheel_witness,
+                **({"max_diagnostic_bytes": 65536} if capture_diagnostics else {}),
+            ) as selected:
+                assert selected.record()["pins"] == [
+                    {"name": "fixture-registry", "version": "1.0", "hashes": ["sha256:" + digest]},
+                ]
+                assert b"fixture-registry==1.0" in selected.requirements
+                assert selected.record()["source"] == selected_source[1].document()
+                assert selected.record()["extras"] == (["feature"] if as_extra else [])
+                if as_provider:
+                    assert selected.record()["provider_roots"] == ["fixture-registry"]
+                if wheel_witness:
+                    assert selected.record()["files"] == [{
+                        "name": "fixture-registry", "version": "1.0", "filename": filename,
+                        "sha256": "sha256:" + digest,
                 }]
-                assert filename.encode() in selected.native_lock
-                assert b"127.0.0.1" not in selected.canonical
-                assert b"127.0.0.1" not in selected.requirements
+                    assert selected.native_lock is not None
+                    assert filename.encode() in selected.native_lock
+                    assert b"127.0.0.1" not in selected.canonical
+                    assert b"127.0.0.1" not in selected.requirements
     finally:
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
 
 
+def test_source_reconstruction_resolves_persistent_provider_through_existing_feed(
+    adopter: Adopter, source: Source, target: Target, tmp_path: Path,
+) -> None:
+    test_native_source_lock_binds_nonempty_dated_feed_output(
+        adopter, source, target, tmp_path, as_extra=False, wheel_witness=True,
+        multiple=False, capture_diagnostics=False, as_provider=True,
+    )
+
+
+def test_source_reconstruction_refuses_changed_provider_desire(
+    adopter: Adopter, source: Source, target: Target, tmp_path: Path,
+) -> None:
+    import installer_provider_roots
+
+    root = Path(plan(adopter).policy()["owner"]["runtimeRoot"])
+    with pytest.raises(ProfileError, match="provider roots changed"):
+        with candidate(adopter, source, target, tmp_path) as selected:
+            installer_provider_roots.persist(root, ["example-provider"])
+            selected.verify(deadline=time.monotonic() + 10)
+
+
 @pytest.mark.parametrize("field,value", [
     ("source_commit", "c" * 40), ("source_tree", "c" * 40),
     ("assembly_hash", "c" * 64), ("runtime_version", "different"),
 ])
-def test_independently_selected_source_cannot_be_replaced(adopter, source, target, tmp_path, field, value):
+def test_independently_selected_source_cannot_be_replaced(
+    adopter: Adopter, source: Source, target: Target, tmp_path: Path, field: str, value: str,
+) -> None:
     with pytest.raises((ProfileError, ValueError), match="source"):
         with candidate(adopter, source, target, tmp_path, expected_source=replace(source[1], **{field: value})):
             pytest.fail("unselected source reached a candidate")
 
 
-def test_source_integrity_failure_is_not_an_availability_fallback(adopter, source, target, tmp_path):
+def test_source_integrity_failure_is_not_an_availability_fallback(
+    adopter: Adopter, source: Source, target: Target, tmp_path: Path,
+) -> None:
     (source[0] / "fixture_backend.py").write_text("changed")
     with pytest.raises(ValueError, match="bytes"):
         with candidate(adopter, source, target, tmp_path):
@@ -229,22 +397,23 @@ def test_source_integrity_failure_is_not_an_availability_fallback(adopter, sourc
 
 
 def test_transient_source_change_cannot_be_labeled_with_restored_origin(
-    adopter, source, target, tmp_path, monkeypatch,
-):
-    actual = locks.dependencies.retain_uv_source_compile
+    adopter: Adopter, source: Source, target: Target, tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    actual = dependencies.retain_uv_source_compile
     backend = source[0] / "fixture_backend.py"
     original = backend.read_bytes()
     snapshots = []
 
     @contextmanager
-    def changed(uv, arguments, **options):
+    def changed(uv: str, arguments: list[str], **options: Any) -> Iterator[RetainedUVInstall]:
         backend.write_bytes(original + b"\nTRANSIENT = True\n")
         with actual(uv, arguments, **options) as transaction:
             snapshots.append(transaction.sources[source[0]])
             backend.write_bytes(original)
             yield transaction
 
-    monkeypatch.setattr(locks.dependencies, "retain_uv_source_compile", changed)
+    monkeypatch.setattr(dependencies, "retain_uv_source_compile", changed)
     with pytest.raises(ProfileError, match="retained source differs"):
         with candidate(adopter, source, target, tmp_path):
             pytest.fail("restored origin mislabeled a changed retained snapshot")
@@ -252,33 +421,40 @@ def test_transient_source_change_cannot_be_labeled_with_restored_origin(
     assert snapshots and all(not path.exists() for path in snapshots)
 
 
-def test_missing_retained_source_coverage_refuses(adopter, source, target, tmp_path, monkeypatch):
-    actual = locks.dependencies.retain_uv_source_compile
+def test_missing_retained_source_coverage_refuses(
+    adopter: Adopter, source: Source, target: Target, tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    actual = dependencies.retain_uv_source_compile
 
     @contextmanager
-    def incomplete(uv, arguments, **options):
+    def incomplete(uv: str, arguments: list[str], **options: Any) -> Iterator[RetainedUVInstall]:
         with actual(uv, arguments, **options) as transaction:
             transaction.source_hashes.pop(source[0] / "fixture_backend.py")
             yield transaction
 
-    monkeypatch.setattr(locks.dependencies, "retain_uv_source_compile", incomplete)
+    monkeypatch.setattr(dependencies, "retain_uv_source_compile", incomplete)
     with pytest.raises(ProfileError, match="cover"):
         with candidate(adopter, source, target, tmp_path):
             pytest.fail("incomplete retained inventory reached compilation")
 
 
-def test_retained_source_mutation_during_consumption_refuses(adopter, source, target, tmp_path):
+def test_retained_source_mutation_during_consumption_refuses(
+    adopter: Adopter, source: Source, target: Target, tmp_path: Path,
+) -> None:
     with pytest.raises(ProfileError, match="during candidate consumption"):
         with candidate(adopter, source, target, tmp_path) as selected:
             retained = selected.payload
             (retained / "fixture_backend.py").write_text("changed", encoding="utf-8")
+            with pytest.raises(ProfileError, match="retained source differs"):
+                selected.verify(deadline=time.monotonic() + 10)
     assert not retained.exists()
 
 
 @pytest.mark.parametrize("override", ["environment", "configuration", "universal"])
 def test_native_platform_override_cannot_hide_an_applicable_dependency(
-    adopter, source, target, tmp_path, override,
-):
+    adopter: Adopter, source: Source, target: Target, tmp_path: Path, override: str,
+) -> None:
     manifest = source[0] / "pyproject.toml"
     requirement = "fixture-unavailable==1.0; sys_platform == " + repr(sys.platform)
     manifest.write_text(manifest.read_text().replace("dependencies=[]", "dependencies=[" + json.dumps(requirement) + "]"))
@@ -292,38 +468,43 @@ def test_native_platform_override_cannot_hide_an_applicable_dependency(
         value = "universal=true" if override == "universal" else "python-platform=" + json.dumps(other_platform)
         configuration.write_text("[pip]\n" + value + "\n")
         environment["UV_CONFIG_FILE"] = str(configuration)
-    with pytest.raises(locks.dependencies.DependencyPolicyError, match="selected target"):
+    with pytest.raises(dependencies.DependencyPolicyError, match="selected target"):
         with candidate(adopter, selected_source, target, tmp_path, env=environment):
             pytest.fail("cross-platform resolution omitted an applicable dependency")
 
 
 def test_source_deadline_reaches_settings_probe_during_context_entry(
-    adopter, source, target, tmp_path, monkeypatch,
-):
+    adopter: Adopter, source: Source, target: Target, tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     actual = subprocess.run
     timeouts = []
 
-    def run(command, **options):
+    def run(command: list[str], **options: Any) -> subprocess.CompletedProcess[Any]:
         if "--show-settings" in command:
             timeouts.append(options["timeout"])
             raise subprocess.TimeoutExpired(command, options["timeout"])
         return actual(command, **options)
 
     monkeypatch.setattr(locks.subprocess, "run", run)
-    with pytest.raises(locks.dependencies.DependencyPolicyError, match="timed out"):
+    with pytest.raises(dependencies.DependencyPolicyError, match="timed out"):
         with candidate(adopter, source, target, tmp_path, deadline=time.monotonic() + 5):
             pytest.fail("expired preflight reached resolution")
     assert len(timeouts) == 1 and 0 < timeouts[0] <= 5
 
 
-def test_target_must_match_actual_selected_interpreter(adopter, source, target, tmp_path):
+def test_target_must_match_actual_selected_interpreter(
+    adopter: Adopter, source: Source, target: Target, tmp_path: Path,
+) -> None:
     target["environment"]["platform_machine"] = "unavailable-target"
     with pytest.raises(ProfileError, match="interpreter"):
         with candidate(adopter, source, target, tmp_path):
             pytest.fail("wrong target reached resolution")
 
 
-def test_source_candidate_preserves_declared_extras_and_refuses_unknown_ones(adopter, source, target, tmp_path):
+def test_source_candidate_preserves_declared_extras_and_refuses_unknown_ones(
+    adopter: Adopter, source: Source, target: Target, tmp_path: Path,
+) -> None:
     with pytest.raises(ProfileError, match="undeclared extra"):
         with candidate(adopter, source, target, tmp_path, extras=("missing",)):
             pytest.fail("unknown capability silently became base")
@@ -345,19 +526,22 @@ def test_source_candidate_preserves_declared_extras_and_refuses_unknown_ones(ado
     b"fixture==1.0 --hash=sha512:" + b"a" * 64,
     b"fixture==1.0 --hash=sha256:" + b"a" * 64 + b"\nFixture==2.0 --hash=sha256:" + b"b" * 64,
 ])
-def test_candidate_output_must_be_exact_applicable_and_hashed(content):
+def test_candidate_output_must_be_exact_applicable_and_hashed(content: bytes) -> None:
     with pytest.raises(ProfileError):
         locks._pins(content, default_environment(), time.monotonic() + 10)
 
 
-def test_exact_candidate_pins_are_frozen_without_claiming_wheel_admission():
-    content = b"fixture==1.0 \\\n --hash=sha256:" + b"a" * 64 + b"\n"
+def test_exact_candidate_pins_are_frozen_without_claiming_wheel_admission() -> None:
+    content = (
+        b"# Exact native compiler output\nfixture==1.0 \\\n --hash=sha256:" + b"a" * 64
+        + b"\n\n# The following packages were excluded from the output:\n# fixture-source\n"
+    )
     assert locks._pins(content, default_environment(), time.monotonic() + 10) == [
         {"name": "fixture", "version": "1.0", "hashes": ["sha256:" + "a" * 64]},
     ]
 
 
-def _native_wheel_lock(**package_changes):
+def _native_wheel_lock(**package_changes: Any) -> dict[str, Any]:
     package = {
         "name": "fixture", "version": "1.0",
         "wheels": [{"url": "https://example.invalid/files/fixture-1.0-py3-none-any.whl",
@@ -366,7 +550,7 @@ def _native_wheel_lock(**package_changes):
     return package
 
 
-def _wheel_pins(packages, target, **options):
+def _wheel_pins(packages: list[dict[str, Any]], target: Target, **options: Any) -> list[SourceWheelPin]:
     # JSON shapes feed the real TOML parser without inventing a second lock format.
     prefix = 'lock-version = "1.0"\ncreated-by = "uv"\nrequires-python = ">=3"\n'
     lines = [prefix]
@@ -383,18 +567,19 @@ def _wheel_pins(packages, target, **options):
             else:
                 lines.append(key + "=" + json.dumps(value))
     content = "\n".join(lines).encode()
-    assert locks.dependencies._toml_parser().loads(content.decode())
+    toml_parser: Callable[[], locks._TomlParser] = dependencies._toml_parser
+    assert toml_parser().loads(content.decode())
     return locks._wheel_pins(content, target, time.monotonic() + 10, **options)
 
 
-def test_native_exact_witness_carries_actual_filename_without_admitting_url(target):
+def test_native_exact_witness_carries_actual_filename_without_admitting_url(target: Target) -> None:
     assert _wheel_pins([_native_wheel_lock()], target) == [{
         "name": "fixture", "version": "1.0", "filename": "fixture-1.0-py3-none-any.whl",
         "sha256": "sha256:" + "a" * 64,
     }]
 
 
-def test_native_local_witness_requires_the_exact_held_wheel(target, tmp_path):
+def test_native_local_witness_requires_the_exact_held_wheel(target: Target, tmp_path: Path) -> None:
     filename = "fixture-1.0-py3-none-any.whl"
     held = tmp_path / filename
     held.write_bytes(b"held")
@@ -413,7 +598,9 @@ def test_native_local_witness_requires_the_exact_held_wheel(target, tmp_path):
             _wheel_pins([package], target, local_wheels={filename: held})
 
 
-def test_native_witness_canonicalizes_duplicate_tag_alternatives_before_parsing(target, monkeypatch):
+def test_native_witness_canonicalizes_duplicate_tag_alternatives_before_parsing(
+    target: Target, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     import runtime_profile
 
     filename = "fixture-1.0-" + "-".join(
@@ -421,10 +608,10 @@ def test_native_witness_canonicalizes_duplicate_tag_alternatives_before_parsing(
     ) + ".whl"
     package = _native_wheel_lock()
     package["wheels"][0]["url"] = "https://example.invalid/" + filename
-    actual = runtime_profile.parse_wheel_filename
+    actual = parse_wheel_filename
     parsed = []
 
-    def bounded_parse(name):
+    def bounded_parse(name: str) -> tuple[str, Version, tuple[()] | tuple[int, str], frozenset[Tag]]:
         assert name == "fixture-1.0-py3-none-any.whl"
         parsed.append(name)
         return actual(name)
@@ -438,7 +625,7 @@ def test_native_witness_canonicalizes_duplicate_tag_alternatives_before_parsing(
     "ambiguous", "source-only", "foreign-name", "foreign-version", "foreign-tag",
     "invalid-hash", "duplicate", "path", "encoded-path", "non-wheel", "marker", "unlocked",
 ])
-def test_native_witness_refuses_ambiguity_or_unsupported_records(target, kind):
+def test_native_witness_refuses_ambiguity_or_unsupported_records(target: Target, kind: str) -> None:
     package = _native_wheel_lock()
     packages = [package]
     if kind == "ambiguous":
@@ -470,21 +657,21 @@ def test_native_witness_refuses_ambiguity_or_unsupported_records(target, kind):
     b"", b"\xff", b"lock-version = true", b'lock-version = "1.0"\nlock-version = "1.0"',
     b'lock-version = "1.0"\ncreated-by = "uv"\nrequires-python = ">=399"',
 ])
-def test_native_witness_refuses_malformed_or_incompatible_documents(content, target):
+def test_native_witness_refuses_malformed_or_incompatible_documents(content: bytes, target: Target) -> None:
     with pytest.raises(ProfileError):
         locks._wheel_pins(content, target, time.monotonic() + 10)
 
 
 def test_native_source_only_third_party_is_refused_without_backend_execution(
-    adopter, source, target, tmp_path,
-):
+    adopter: Adopter, source: Source, target: Target, tmp_path: Path,
+) -> None:
     calls = []
 
     class Index(BaseHTTPRequestHandler):
-        def log_message(self, *args):
+        def log_message(self, format: str, *args: object) -> None:
             pass
 
-        def do_GET(self):
+        def do_GET(self) -> None:
             calls.append(self.path)
             if self.path.rstrip("/") != "/simple/fixture-registry":
                 self.send_error(500, "source archive must not be requested")
@@ -529,13 +716,14 @@ def test_native_source_only_third_party_is_refused_without_backend_execution(
 
 @pytest.mark.parametrize("failure", ["nonzero", "timeout", "cancel", "oversize", "source-change"])
 def test_failed_export_releases_retained_inputs_without_a_candidate(
-    adopter, source, target, tmp_path, monkeypatch, failure,
-):
+    adopter: Adopter, source: Source, target: Target, tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch, failure: str,
+) -> None:
     actual = subprocess.run
     retained = []
     outputs = []
 
-    def run(command, **options):
+    def run(command: list[str], **options: Any) -> subprocess.CompletedProcess[Any]:
         if command[1:3] != ["pip", "compile"] or "--show-settings" in command:
             return actual(command, **options)
         retained.append(Path(options["cwd"]))
@@ -559,11 +747,14 @@ def test_failed_export_releases_retained_inputs_without_a_candidate(
     assert outputs and all(not path.parent.exists() for path in outputs)
 
 
-def test_lock_byte_budget_is_inclusive(adopter, source, target, tmp_path, monkeypatch):
+def test_lock_byte_budget_is_inclusive(
+    adopter: Adopter, source: Source, target: Target, tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     actual = subprocess.run
     content = b"fixture==1.0 --hash=sha256:" + b"a" * 64 + b"\n"
 
-    def run(command, **options):
+    def run(command: list[str], **options: Any) -> subprocess.CompletedProcess[Any]:
         if command[1:3] != ["pip", "compile"] or "--show-settings" in command:
             return actual(command, **options)
         Path(command[command.index("--output-file") + 1]).write_bytes(content)
@@ -584,15 +775,18 @@ def test_lock_byte_budget_is_inclusive(adopter, source, target, tmp_path, monkey
     {"component": "../foreign"}, {"python": Path("python")}, {"expected_source": None},
 ])
 def test_invalid_source_lock_selection_refuses_before_children(
-    adopter, source, target, tmp_path, monkeypatch, selection,
-):
+    adopter: Adopter, source: Source, target: Target, tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch, selection: dict[str, Any],
+) -> None:
     monkeypatch.setattr(locks.subprocess, "run", lambda *args, **options: pytest.fail("invalid selection ran a child"))
     with pytest.raises(ProfileError):
         with candidate(adopter, source, target, tmp_path, **selection):
             pytest.fail("invalid selection returned a candidate")
 
 
-def test_source_mode_requires_existing_authority_request(adopter, source, target, tmp_path):
+def test_source_mode_requires_existing_authority_request(
+    adopter: Adopter, source: Source, target: Target, tmp_path: Path,
+) -> None:
     requested = replace(plan(adopter), source_trigger=None)
     with pytest.raises(ProfileError, match="authority"):
         with locks.retain_source_lock(

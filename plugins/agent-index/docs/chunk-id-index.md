@@ -52,6 +52,10 @@ They are **not** certified bounded merely because their returned row count is
 small. No ordinary-round migration, legacy writer adoption, model backfill,
 retention policy or automatic consolidation is supplied by this API.
 
+For complete raw file and registered-model observations, use the additive
+[raw file-point helper](file-projection.md). It requires these prepared indices
+and an explicit same-path candidate/retained-ID budget; it changes no defaults.
+
 ## Ingestion preparation and explicit consolidation
 
 [Ordinary source publication](prepared-application.md) creates missing point/file
@@ -252,6 +256,13 @@ path database, all configured model clients, a positive integer `row_budget`
 and the pair writer's explicitly budgeted `after_store` preparation callback.
 Prepared canonical indices remain a prerequisite; the helper never hides a
 corpus-wide preparation step.
+
+Optional readiness callbacks retain caller-owned engine lifecycle.
+`before_embed()` keeps its zero-argument calling convention;
+`before_model_embed(model_id)` receives only a model with missing pairs,
+before that model's embedding batch. A covered replay invokes neither hook.
+Callback exceptions propagate without acknowledging the unfinished offset;
+existing writer uncertainty and repair rules still apply.
 
 Backfill intent lives in the existing path database, initialized with the
 `PendingCrawls` owner. It binds the accepted source/account configuration and

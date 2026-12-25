@@ -9,9 +9,9 @@ candidates from the resolution helpers in sibling ``_*`` modules
 strategies, ``_project_roots`` for registered-project verification, and
 ``_remote_identity`` for Git-remote normalization).
 
-The small ``_git`` subprocess helper (plus ``_clean_git_env`` and its
-module-level ``_GIT_WHICH_CACHE``) stays resident **here**, in this module,
-rather than moving out with ``_verified_project_roots`` to ``_project_roots``:
+The small ``_git`` subprocess helper (plus ``_clean_git_env``) stays resident here,
+rather than moving out with its callers. Executable discovery uses the shared
+positive-only ``plugin_resolve.git`` cache. The subprocess seam stays here:
 this repo's own test suite monkeypatches it directly on this module object
 (``monkeypatch.setattr(resolver, "_git", ...)``, plus ``resolver.shutil`` and
 ``resolver.subprocess``) to simulate Git failures. Moving the function itself
@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import os
 import shutil as shutil
+import stat
 import subprocess as subprocess
 from collections import defaultdict
 from collections.abc import Iterable, Mapping
@@ -142,15 +143,13 @@ def _clean_git_env() -> dict[str, str]:
     return env
 
 
-_GIT_WHICH_CACHE: dict[str, str | None] = {}
-
-
 def _git_executable() -> str | None:
-    # picker-performance-and-responsiveness Phase 4: cached -- PATH can't
-    # change mid-process, but a cold boot calls this ~17-18 times.
-    if "git" not in _GIT_WHICH_CACHE:
-        _GIT_WHICH_CACHE["git"] = shutil.which("git")
-    return _GIT_WHICH_CACHE["git"]
+    from plugin_resolve.git import resolve_git
+
+    try:
+        return resolve_git()
+    except OSError:
+        return None
 
 
 def _git(root: Path, *args: str) -> str:
@@ -199,25 +198,58 @@ def _local_candidates(
             raise
 
 
+def _default_worktrees_home(user_home: Path) -> Path:
+    """Select the suite registry under ``install-footprint=new``, else legacy ``~/.agent-worktrees``."""
+    selector = user_home / ".copilot-extensions" / "install-footprint"
+    try:
+        info = selector.lstat()
+        if (
+            stat.S_ISREG(info.st_mode)
+            and not (getattr(info, "st_file_attributes", 0) & 0x400)
+            and info.st_size <= 64
+        ):
+            if selector.read_bytes() in (b"new", b"new\n", b"new\r\n"):
+                return user_home / ".copilot-extensions" / "registry"
+    except OSError:
+        pass
+    return user_home / ".agent-worktrees"  # marketplace-isolation: allow registry
+
+
 def resolve_active_plugins(
     *,
     home: str | Path | None = None,
+    copilot_home: str | Path | None = None,
+    worktrees_home: str | Path | None = None,
     include_projects: bool = True,
     plugin_names: tuple[str, ...] | None = None,
     project_root: Path | None = None,
     concurrent_roots: bool = False,
+    max_settings_bytes: int | None = None,
 ) -> ActivationReport:
     """Resolve sources with tri-state authority; optionally restrict to global.
 
+    Home selects the user registry root; copilot_home can select separate CLI state,
+    and worktrees_home can select a migrated or standalone Worktrees registry root.
+    Neither selection is inferred from COPILOT_HOME in the process environment.
     Global-only callers do not inspect registered projects or their overrides.
     Named callers resolve only those plugins, retaining marketplace ambiguity checks.
     An explicit project root resolves that checkout instead of scanning the registry.
     Opt-in root overlap joins at most four independent reads before merging results
     in source order, retaining the same per-call marketplace snapshot.
+    A byte limit bounds each global and project settings document, including
+    reads from files that grow after the initial stat.
     """
     user_home = Path(home).expanduser() if home is not None else Path.home()
-    copilot_home = user_home / ".copilot"
-    agent_worktrees_home = user_home / ".agent-worktrees"  # marketplace-isolation: allow registry
+    copilot_home = (
+        # Absolute once, so later reads do not depend on the process directory.
+        Path(copilot_home).expanduser().absolute() if copilot_home is not None
+        else user_home / ".copilot"
+    )
+    agent_worktrees_home = (
+        Path(worktrees_home).expanduser()
+        if worktrees_home is not None
+        else _default_worktrees_home(user_home)
+    )
     registry_findings: list[Finding] = []
     scopes: dict[str, set[str]] = defaultdict(set)
     local_roots: dict[str, set[Path]] = defaultdict(set)
@@ -227,7 +259,9 @@ def resolve_active_plugins(
     memo = MarketplaceMemo.concurrent() if concurrent_roots else MarketplaceMemo()
     selected_names = frozenset(plugin_names) if plugin_names is not None else None
 
-    global_settings = _user_settings(copilot_home, plugin_names=plugin_names)
+    global_settings = _user_settings(
+        copilot_home, plugin_names=plugin_names, max_bytes=max_settings_bytes,
+    )
     registry_findings.extend(global_settings.findings)
     global_sources = [
         source for source in global_settings.settings.enabled_sources()
@@ -257,7 +291,9 @@ def resolve_active_plugins(
         settings_authorities.append(projects_authority)
     if project_roots:
         for project, root in project_roots:
-            project_settings = _read_settings(root, SETTINGS_RELS, plugin_names=plugin_names)
+            project_settings = _read_settings(
+                root, SETTINGS_RELS, plugin_names=plugin_names, max_bytes=max_settings_bytes,
+            )
             settings_authorities.append(project_settings.authority)
             registry_findings.extend(project_settings.findings)
             if project_root is not None:

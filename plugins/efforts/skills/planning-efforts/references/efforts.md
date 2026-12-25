@@ -56,7 +56,7 @@ efforts/
 ```
 
 - **Slug:** kebab-case, descriptive.
-- **Keep the README a lean map (budget ~40 KB).** Agents re-enter the
+- **Keep the README a lean map (hard target `<= 150 lines`).** Agents re-enter the
   `README.md` after every new context window, resumption and merge, so its size
   is paid again each time. Keep each Plan item to one line (state, summary, link
   to detail) and journal PR-by-PR history rather than growing a checkbox. When a
@@ -65,7 +65,7 @@ efforts/
   (`<effort-folder>/<phase>.md`) read only when working that phase. Link out
   *and* back; no orphan sub-docs.
 - **Journal in dated files early.** The Journal is append-only, so it is the
-  one section that grows without bound. Once the inline Journal passes ~100
+  one section that grows without bound. Once the inline Journal passes ~30
   lines, move entries to dated files `<effort-folder>/journal/<YYYY>/MM.DD
   <title>.md`, one per day (or per notable entry), mirroring the archive's date
   scheme. Leave the README Journal section (or `journal.md`) as a **thin
@@ -218,7 +218,7 @@ separation is what lets one plugin serve many repos and many executor plugins.
 2. **Plan** — fill in Context, Plan, and Validation Plan. File sub-issues for
    discrete tracked work and link them. Once the README declares the exact
    participant table label and Plan heading, a managed worktree may bind with
-   `<agent-worktrees catalog argv[0]> effort-focus bind <repo-relative README>
+   `agent-worktrees effort-focus bind <repo-relative README>
    --participant <declared> --slice <declared>`. A missing command/untracked
    worktree degrades to the standalone lifecycle. A validation refusal means the
    declaration is absent or mismatched: correct the real plan or remain unbound;
@@ -243,7 +243,7 @@ separation is what lets one plugin serve many repos and many executor plugins.
    propose-before-you-do: PR the not-yet-done plan first, make the external
    changes after it clears, then report completion as a separate delta.
    A resumed managed worktree first inspects
-   `<agent-worktrees catalog argv[0]> effort-focus show --json` and binds its
+   `agent-worktrees effort-focus show --json` and binds its
    declared slice if necessary. An open binding derives the existing
    worktree `follow_up` cleanup gate and effort summary; it is not a second
    responsibility flag. Context handoff while bound links the effort README and
@@ -260,11 +260,11 @@ separation is what lets one plugin serve many repos and many executor plugins.
    by-repo dated archive path, write a closing Journal entry, update the active
    index, promote durable truth, and land that archive change through the repo's
    review/merge gate. Then release the still-bound managed worktree with
-   `<agent-worktrees catalog argv[0]> effort-focus release --completed`; silent
+   `agent-worktrees effort-focus release --completed`; silent
    release is refused and the command verifies `Status: Done` plus every
    resolved Plan/Validation Plan checkbox at either the active or standard dated
    archive path. If responsibility moves instead, use
-   `<agent-worktrees catalog argv[0]> effort-focus release --transfer "<tracked
+   `agent-worktrees effort-focus release --transfer "<tracked
    objective>"`.
 
 ### Worktree-local active focus

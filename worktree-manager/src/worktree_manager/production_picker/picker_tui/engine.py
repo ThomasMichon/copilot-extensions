@@ -16,11 +16,12 @@ from __future__ import annotations
 
 import threading
 import time
+from typing import Any
 
-from textual import events
-from textual.app import App, ComposeResult
-from textual.binding import Binding
-from textual.widget import Widget
+from textual import events  # type: ignore[import-not-found]
+from textual.app import App, ComposeResult  # type: ignore[import-not-found]
+from textual.binding import Binding  # type: ignore[import-not-found]
+from textual.widget import Widget  # type: ignore[import-not-found]
 
 from .engine_action_confirm import ActionConfirmScreen
 from .engine_dialogs import (
@@ -95,9 +96,18 @@ from .engine_worker_actions import PickerScreenWorkerActionsMixin
 from .engine_worktree_actions import PickerScreenWorktreeActionsMixin
 from .create_action_screen import CreateActionScreen  # noqa: F401 -- re-export for tests
 from .listview import ListView
+from .omnibox_client import OmniboxResult  # noqa: F401 -- re-export for tests
+from .omnibox_dispatch import PickerScreenOmniboxMixin
+from .omnibox_screen import OmniboxScreen  # noqa: F401 -- re-export for tests
+from .worktree_steer_client import WorktreeSteerRecord  # noqa: F401 -- re-export for tests
+from .worktree_steer_dispatch import PickerScreenWorktreeSteerMixin, SteerWorktreesView
+from .worktree_steer_screen import (  # noqa: F401 -- re-export for tests
+    WorktreeSteerAction,
+    WorktreeSteerScreen,
+)
 from .selection import ListSelection
 from ... import picker_review
-from .steering import (
+from .steering import (  # type: ignore[attr-defined]
     PivotCardScreen,
     PivotFormScreen,
     ResetConfirmScreen,  # noqa: F401 -- re-export for tests
@@ -127,6 +137,8 @@ __all__ = [
     "MAINT_GROUP_ORDER",
     "MaintMenuScreen",
     "MsgViewScreen",
+    "OmniboxResult",
+    "OmniboxScreen",
     "PAD",
     "PIVOT_PLACEMENT",
     "POLL_SECS",
@@ -148,6 +160,9 @@ __all__ = [
     "TasksView",
     "VERSION",
     "VRow",
+    "WorktreeSteerAction",
+    "WorktreeSteerRecord",
+    "WorktreeSteerScreen",
     "WorktreesView",
     "WtDetailsScreen",
     "_AutoExpandTextArea",
@@ -183,7 +198,9 @@ __all__ = [
 from .engine_configuration import PickerConfigurationMixin
 
 
-class PickerScreen(
+class PickerScreen(  # type: ignore[misc]
+    PickerScreenWorktreeSteerMixin,
+    PickerScreenOmniboxMixin,
     PickerConfigurationMixin,
     PickerScreenPivotsMixin,
     PickerScreenLoadingMixin,
@@ -197,10 +214,11 @@ class PickerScreen(
     PickerScreenSessionsActionsMixin,
     PickerScreenWorkerActionsMixin,
     PickerScreenPivotActionsMixin,
-    Widget,
+    Widget,  # type: ignore[misc]
 ):
     can_focus = True
     BINDINGS = [
+        Binding("ctrl+p", "open_omnibox", "omnibox", show=False),
         Binding("ctrl+shift+h", "launch_history", "launch history", show=False),
         Binding("ctrl+shift+r", "recover_forms", "retained responses", show=False),
         Binding("ctrl+shift+right", "pivot_next", "next pivot", show=False),
@@ -209,6 +227,7 @@ class PickerScreen(
         Binding("ctrl+left", "machine_prev", "prev machine", show=False),
     ]
     BINDING_KEYS = frozenset({
+        "ctrl+p",
         "ctrl+shift+h",
         "ctrl+shift+r",
         "ctrl+shift+right", "ctrl+shift+left", "ctrl+right", "ctrl+left",
@@ -224,11 +243,11 @@ class PickerScreen(
 
     def __init__(
         self,
-        source,
-        live=False,
-        mock_mode=None,
-        after_first_refresh=None,
-    ):
+        source: Any,
+        live: bool = False,
+        mock_mode: Any = None,
+        after_first_refresh: Any = None,
+    ) -> None:
         super().__init__()
         # NF5 (#88): the native compose tree is the *sole display path* -- the
         # env toggle and the render() fallback are retired. ``render()`` survives
@@ -276,12 +295,16 @@ class PickerScreen(
         # constructs a ``PickerScreen`` + ``setup_sync_for_tests()`` without
         # ever mounting (no ``on_mount`` -> ``_setup_skeleton`` run) still
         # finds a well-formed value in ``status_text()``/the 'o' key.
-        self._orphans: list[dict] = []
+        self._orphans: list[dict[str, Any]] = []
         # ``None`` (never polled), not ``0.0``: a bare monotonic-time
         # comparison against a real elapsed reading would wrongly treat the
         # very first poll as "already fresh" on a just-booted host/container
         # whose monotonic clock hasn't yet reached ``_ORPHAN_POLL_SECS``.
-        self._orphans_checked_at: float | None = None
+        self._orphans_checked_at: Any = None
+        # Pending worktree-level "slow chat" steering cards polled off-thread
+        # from agent-dispatch's /worktree-steers endpoint (worktree_steer_dispatch.py).
+        self._worktree_steers: list[WorktreeSteerRecord] = []
+        self._worktree_steer_local_drafts: dict[tuple[str, str, str, str], dict[str, Any]] = {}
         # Per-refresh render caches (#169): in the NF compose tree every segment
         # widget (title / pivots / chrome / machine / buttons / footer) renders
         # from this one screen's derived frame in the SAME paint pass. Without a
@@ -292,9 +315,9 @@ class PickerScreen(
         # in one pass share a single build while any state change rebuilds once;
         # ``refresh()`` also busts them as a belt-and-suspenders for the
         # interactive path.
-        self._frame_cache = None   # (render_sig, segments-dict)
-        self._split_cache = None   # ((render_sig, use_sel), (chrome, data))
-        self._chrome_cache = None  # ((render_sig, use_sel), chrome-only vrows)
+        self._frame_cache: Any = None   # (render_sig, segments-dict)
+        self._split_cache: Any = None   # ((render_sig, use_sel), (chrome, data))
+        self._chrome_cache: Any = None  # ((render_sig, use_sel), chrome-only vrows)
         # Held-arrow flood guard (dotfiles#948 follow-up): a cursor move only
         # needs the native OptionList to repaint its own highlight (instant); the
         # sel-dependent CHROME (topbar/footer) is refreshed by the render tick,
@@ -331,7 +354,7 @@ class PickerScreen(
         # multi-select state (wt_sel / wt_anchor) + its dispatch/range behaviour
         # stay on PickerScreen (shared with the focus machinery), read from the
         # component via ``self._eng``.
-        self.worktrees_view = WorktreesView(self)
+        self.worktrees_view = SteerWorktreesView(self)
         self.htab = 0                 # index into self.pivots (built-ins + registered)
         # Cross-plugin pivot registry (Worktrees/Maintenance/Profiles + any
         # pivot a sibling plugin contributed via a manifest). Built here so the
@@ -344,7 +367,7 @@ class PickerScreen(
         # ⚙ Configuration menu is a native Textual ModalScreen now (#88 F4):
         # no self.cfgmenu / cfgmenu_idx state attrs -- see CfgMenuScreen and
         # _open_cfgmenu. (The overlay left the manual registry entirely.)
-        self._pivot_runtimes = {}     # pivot name -> RegisteredPivotRuntime (lazy)
+        self._pivot_runtimes: dict[str, Any] = {}     # pivot name -> RegisteredPivotRuntime (lazy)
         self._mkey_map = None         # machines.yaml display-name -> registry-key map (lazy/prewarmed)
         self._mkey_map_inflight = False  # guards against duplicate concurrent prewarms
         self._last_pivot_poll = 0.0   # registered-pivot repoll gate (#staleness)
@@ -359,11 +382,11 @@ class PickerScreen(
         # Per-worktree action menu is a native Textual ModalScreen now (#88 F4):
         # no self.submenu / submenu_idx state attrs -- see SubMenuScreen and
         # _open_submenu. (The overlay left the manual registry entirely.)
-        self.msgview = None           # recent-messages viewer overlay (#session-viewer)
+        self.msgview: Any = None           # recent-messages viewer overlay (#session-viewer)
         self._msgview_lock = threading.Lock()
-        self.sessionsview = None      # Sessions sub-menu overlay (#3307 Phase 7)
+        self.sessionsview: Any = None      # Sessions sub-menu overlay (#3307 Phase 7)
         self._sessionsview_lock = threading.Lock()
-        self._provider_loader = None
+        self._provider_loader: Any = None
         self._provider_loader_lock = threading.Lock()
         self._provider_cancelled = False
         # Clean/Sync scope + New-worktree options are native ModalScreens now
@@ -372,17 +395,17 @@ class PickerScreen(
         # Maintenance multi-select (#1345) lives on ``self.maintenance_view``
         # now (#88 F5 slice 5b); the engine reaches it via a @property shim.
         self.wt_sel = ListSelection()      # Worktrees list multi-select (#2228 2b)
-        self.wt_anchor = None         # Worktrees range-select anchor index (#2258 P3)
+        self.wt_anchor: Any = None         # Worktrees range-select anchor index (#2258 P3)
         self.list_view = ListView()   # Worktrees filter/sort state (#2228 Phase 4)
         self.cmd_mode = False          # composing "/" command-bar text (#2228 Phase 4)
         self.last_l = 0               # remembered Worktrees list focus (Tab memory, #2258 P3)
-        self._wt_reconcile_after = None  # live: (m,e) targets whose reload must
+        self._wt_reconcile_after: Any = None  # live: (m,e) targets whose reload must
                                          # settle before reconciling wt_sel (#2258 P3-7)
         # Maintenance actions menu is a native Textual ModalScreen now (#88 F4):
         # no self.maint_menu / maint_menu_idx state attrs -- see MaintMenuScreen
         # and _open_maint_menu. (The overlay left the manual registry entirely.)
-        self.progress = None          # cleanup/sync progress sub-dialog
-        self.executor = None          # real maintenance executor
+        self.progress: Any = None          # cleanup/sync progress sub-dialog
+        self.executor: Any = None          # real maintenance executor
         # Real cleanup/sync ops are the DEFAULT: the Maintenance actions
         # actually mutate worktrees (local in-process + remote over SSH), so a
         # Sync/Cleanup the operator runs takes effect (issue #1420). The mock
@@ -391,7 +414,7 @@ class PickerScreen(
         # never triggered implicitly. See _resolve_mock_mode: entered via
         # `picker mock`, AGENT_WORKTREES_PICKER_MOCK=1, or the deprecated
         # AGENT_WORKTREES_PICKER_REAL_OPS=0.
-        self.mock_mode = picker_review.active() or _resolve_mock_mode(mock_mode)
+        self.mock_mode = picker_review.active() or _resolve_mock_mode(mock_mode)  # type: ignore[no-untyped-call]
         self.real_ops = not self.mock_mode
         self.last_pr = 0              # remembered Profiles grid row (Tab in/out)
         self.btn_idx = 0              # active button within the current group
@@ -405,128 +428,128 @@ class PickerScreen(
         # Busy indicator for the always-async control plane: while a background
         # action (``_run_bg``) is in flight, the footer shows the shared animated
         # spinner + this label instead of a static line (see ``footer``/``_tick``).
-        self._busy_label = None
+        self._busy_label: Any = None
         # The cross-plugin verb map backing the OPEN worktree Actions menu; its
         # dispatch reads this so a live in-place verb refine stays consistent.
-        self._wt_submenu_ext = {}
-        self.data = []
-        self.machines = []
-        self.source_tabs = []
+        self._wt_submenu_ext: dict[str, Any] = {}
+        self.data: list[Any] = []
+        self.machines: list[Any] = []
+        self.source_tabs: list[Any] = []
         self.pulse = 0
         self.frame = 0
         self.t0 = 0.0
-        self.load_delay = {}
-        self._frame_health = None
-        self._source_local = None
+        self.load_delay: dict[Any, Any] = {}
+        self._frame_health: Any = None
+        self._source_local: Any = None
         self._source_repo_branch = ("", "")
         self._after_first_refresh_callback = after_first_refresh
         # Injected data source (local / SSH / fixture). ``live`` enables the
         # async per-machine loader the source supplies via ``make_loader()``.
         self.src = source
         self.live = live
-        self.loader = None            # async loader (live/multi-machine only)
+        self.loader: Any = None            # async loader (live/multi-machine only)
 
     @property
-    def maint_sel(self):
+    def maint_sel(self) -> Any:
         return self.maintenance_view.maint_sel
 
     @maint_sel.setter
-    def maint_sel(self, value):
+    def maint_sel(self, value: Any) -> None:
         self.maintenance_view.maint_sel = value
 
     @property
-    def grid(self):
+    def grid(self) -> Any:
         return self.profiles_view.grid
 
     @grid.setter
-    def grid(self, value):
+    def grid(self, value: Any) -> None:
         self.profiles_view.grid = value
 
     @property
-    def applied(self):
+    def applied(self) -> Any:
         return self.profiles_view.applied
 
     @applied.setter
-    def applied(self, value):
+    def applied(self, value: Any) -> None:
         self.profiles_view.applied = value
 
     @property
-    def pcol(self):
+    def pcol(self) -> Any:
         return self.profiles_view.pcol
 
     @pcol.setter
-    def pcol(self, value):
+    def pcol(self, value: Any) -> None:
         self.profiles_view.pcol = value
 
     @property
-    def targets(self):
+    def targets(self) -> Any:
         return self.profiles_view.targets
 
     @targets.setter
-    def targets(self, value):
+    def targets(self, value: Any) -> None:
         self.profiles_view.targets = value
 
     @property
-    def host_cols(self):
+    def host_cols(self) -> Any:
         return self.profiles_view.host_cols
 
     @host_cols.setter
-    def host_cols(self, value):
+    def host_cols(self, value: Any) -> None:
         self.profiles_view.host_cols = value
 
     @property
-    def _prof_unavailable(self):
+    def _prof_unavailable(self) -> Any:
         return self.profiles_view._prof_unavailable
 
     @_prof_unavailable.setter
-    def _prof_unavailable(self, value):
+    def _prof_unavailable(self, value: Any) -> None:
         self.profiles_view._prof_unavailable = value
 
     @property
-    def _prof_load(self):
+    def _prof_load(self) -> Any:
         return self.profiles_view._prof_load
 
     @_prof_load.setter
-    def _prof_load(self, value):
+    def _prof_load(self, value: Any) -> None:
         self.profiles_view._prof_load = value
 
     @property
-    def _prof_apply(self):
+    def _prof_apply(self) -> Any:
         return self.profiles_view._prof_apply
 
     @_prof_apply.setter
-    def _prof_apply(self, value):
+    def _prof_apply(self, value: Any) -> None:
         self.profiles_view._prof_apply = value
 
     @property
-    def _prof_loading(self):
+    def _prof_loading(self) -> Any:
         return self.profiles_view._prof_loading
 
     @_prof_loading.setter
-    def _prof_loading(self, value):
+    def _prof_loading(self, value: Any) -> None:
         self.profiles_view._prof_loading = value
 
     @property
-    def _prof_loaded(self):
+    def _prof_loaded(self) -> Any:
         return self.profiles_view._prof_loaded
 
     @_prof_loaded.setter
-    def _prof_loaded(self, value):
+    def _prof_loaded(self, value: Any) -> None:
         self.profiles_view._prof_loaded = value
 
-    def action_pivot_next(self):
-        self._switch_pivot(1)
+    def action_pivot_next(self) -> None:
+        self._switch_pivot(1)  # type: ignore[no-untyped-call]
         self.refresh()
-    def action_pivot_prev(self):
-        self._switch_pivot(-1)
+    def action_pivot_prev(self) -> None:
+        self._switch_pivot(-1)  # type: ignore[no-untyped-call]
         self.refresh()
-    def action_machine_next(self):
-        self._rotate_machine(1)
+    def action_machine_next(self) -> None:
+        self._rotate_machine(1)  # type: ignore[no-untyped-call]
         self.refresh()
-    def action_machine_prev(self):
-        self._rotate_machine(-1)
+    def action_machine_prev(self) -> None:
+        self._rotate_machine(-1)  # type: ignore[no-untyped-call]
         self.refresh()
-    def on_key(self, event):
+    def on_key(self, event: Any) -> None:
         key = event.key
         # Truly-global shortcuts are owned by Textual BINDINGS (#88 F3): let them
         # bubble to the framework's binding system (do NOT stop the event) so the
@@ -546,7 +569,11 @@ class PickerScreen(
         self.refresh()
 
 
-class PickerApp(App):
+class PickerApp(App):  # type: ignore[misc]
+    ENABLE_COMMAND_PALETTE = False
+    BINDINGS = [
+        Binding("ctrl+p", "open_omnibox", "omnibox", show=False, priority=True),
+    ]
     CSS = """
     Screen { background: $surface; }
     PendingBindingScreen { width: 100%; height: 100%; padding: 1 2; }
@@ -596,15 +623,15 @@ class PickerApp(App):
 
     def __init__(
         self,
-        source,
-        live=False,
-        mock_mode=None,
-        after_first_refresh=None,
-        prepare=None,
-        project_label="project",
-        lifetime_cancelled=None,
-        front_door=False,
-    ):
+        source: Any,
+        live: bool = False,
+        mock_mode: Any = None,
+        after_first_refresh: Any = None,
+        prepare: Any = None,
+        project_label: str = "project",
+        lifetime_cancelled: Any = None,
+        front_door: bool = False,
+    ) -> None:
         super().__init__()
         self._source = source
         self._live = live
@@ -614,17 +641,17 @@ class PickerApp(App):
         self._project_label = project_label
         self._lifetime_cancelled = lifetime_cancelled
         self._front_door = front_door
-        self.binding_error = None
-        self.result = None            # set by the screen on a launch decision
+        self.binding_error: Any = None
+        self.result: Any = None            # set by the screen on a launch decision
         # Idle-liveness self-exit (copilot-extensions#2761 follow-up) -- see
         # `_idle_timeout_secs` for the full rationale. Tracked in monotonic
         # time so a system clock change never produces a spurious timeout.
         self._last_input_activity = time.monotonic()
-        self._idle_check_timer = None
+        self._idle_check_timer: Any = None
 
     def compose(self) -> ComposeResult:
         if self._prepare is not None:
-            yield PendingBindingScreen(self._prepare, self._project_label)
+            yield PendingBindingScreen(self._prepare, self._project_label)  # type: ignore[no-untyped-call]
             return
         yield PickerScreen(
             self._source,
@@ -644,12 +671,12 @@ class PickerApp(App):
             self._idle_check_timer = self.set_interval(
                 check_interval, self._check_idle_timeout)
 
-    def _check_owner_lifetime(self):
+    def _check_owner_lifetime(self) -> None:
         if self._lifetime_cancelled():
             self.result = None
             self.exit()
 
-    def install_binding(self, binding):
+    def install_binding(self, binding: Any) -> None:
         self._last_input_activity = time.monotonic()
         self._source, self._live = binding.source, binding.live
         self.query_one(PendingBindingScreen).remove()
@@ -660,23 +687,23 @@ class PickerApp(App):
             after_first_refresh=self._after_first_refresh,
         ))
 
-    def install_setup(self, state):
+    def install_setup(self, state: Any) -> None:
         from .setup_home import SetupHome
 
         self.query_one(PendingBindingScreen).remove()
-        self.screen.mount(SetupHome(state))
+        self.screen.mount(SetupHome(state))  # type: ignore[no-untyped-call]
 
-    def reload_setup(self, project=None):
+    def reload_setup(self, project: Any = None) -> None:
         from .setup_home import SetupHome
 
         self.binding_error = None
         self.query_one(SetupHome).remove()
-        self.screen.mount(PendingBindingScreen(
+        self.screen.mount(PendingBindingScreen(  # type: ignore[no-untyped-call]
             lambda: self._prepare(project_override=project, auto_open=False),
             project or "Setup / Doctor",
         ))
 
-    async def on_event(self, event) -> None:
+    async def on_event(self, event: Any) -> None:
         # Only a real input event counts as activity -- the background
         # poll/render timers elsewhere in this module fire continuously and
         # must never reset the idle clock, or this check would never fire.
@@ -700,3 +727,11 @@ class PickerApp(App):
         # No launch decision was made -- self.result stays None, exactly like
         # the user confirming "quit" on QuitConfirmScreen with no selection.
         self.exit()
+
+    def action_open_omnibox(self) -> None:
+        """Open the Universal Prompt Omnibox from the mounted PickerScreen."""
+        try:
+            picker = self.query_one(PickerScreen)
+        except Exception:
+            return
+        picker.action_open_omnibox()

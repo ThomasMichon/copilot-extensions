@@ -12,17 +12,19 @@ import logging
 import time
 from contextlib import nullcontext
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from importlib import import_module
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
-import pyarrow as pa
 
-from .source_layout import SourceLayoutError, source_read, source_write
+from .source_layout import PointScope, SourceDomain, SourceLayoutError, source_read, source_write
 
 if TYPE_CHECKING:
     from agent_index.chunking.base import Chunk
 
 logger = logging.getLogger(__name__)
+pa = import_module("pyarrow")
 
 
 @dataclass(frozen=True)
@@ -42,14 +44,16 @@ class VectorTable:
         dim: Embedding dimension for this model.
     """
 
-    def __init__(self, db, *, table_name: str, dim: int = 768,
-                 source_domain=None, content_table: str = "chunks") -> None:
+    def __init__(self, db: Any, *, table_name: str, dim: int = 768,
+                 source_domain: SourceDomain | None = None, content_table: str = "chunks",
+                 model_id: str | None = None) -> None:
         self._db = db
         self._table_name = table_name
         self._dim = dim
         self._table = None
         self._source_domain = source_domain
         self._content_table = content_table
+        self._model_id = model_id
         self._schema = pa.schema([
             pa.field("chunk_id", pa.string()),
             pa.field("vector", pa.list_(pa.float32(), dim)),
@@ -67,7 +71,7 @@ class VectorTable:
     def table_name(self) -> str:
         return self._table_name
 
-    def _get_or_create_table(self):
+    def _get_or_create_table(self) -> Any:
         if self._table is not None:
             if self._source_domain is not None:
                 self._table.checkout_latest()
@@ -86,7 +90,7 @@ class VectorTable:
     # -- write ---------------------------------------------------------------
 
     def upsert(
-        self, chunks: list[Chunk], vectors: np.ndarray, *,
+        self, chunks: list[Chunk], vectors: np.ndarray[Any, Any], *,
         bounded_provenance: bool = False, bounded_input: bool = False,
     ) -> int:
         """Insert or update vectors by chunk_id.
@@ -101,7 +105,7 @@ class VectorTable:
         """
         if not (bounded_provenance or bounded_input):
             return self._upsert(chunks, vectors)
-        from .chunk_id_index import ChunkIdIndexPreparationRequired
+        from .scalar_index import ScalarIndexPreparationRequired as ChunkIdIndexPreparationRequired
         from .content_store import ContentStore
         from .source_projection import projection_records
 
@@ -111,12 +115,12 @@ class VectorTable:
                 "Bounded vector provenance requires a participating source store",
             )
         self._validate(chunks, vectors)
-        if not chunks:
-            return 0
         if len({chunk.chunk_id for chunk in chunks}) != len(chunks):
             raise ValueError("Bounded vector provenance requires unique chunk IDs")
         content = ContentStore(domain.path, table_name=self._content_table)
         with domain.read(self._db):
+            if not chunks:
+                return 0
             projection_records(
                 self._db, self._content_table, chunks, bounded_content=content,
                 require_current_input=bounded_input,
@@ -134,19 +138,107 @@ class VectorTable:
                 return self._write_vectors(chunks, vectors, canonical=canonical)
         raise refusal
 
+    def preflight_point_upsert(
+        self, chunks: list[Chunk], vectors: np.ndarray[Any, Any], *,
+        point_scope: PointScope | None,
+    ) -> dict[str, dict[str, Any]]:
+        """Read current canonical input only; never authorize or execute a point write."""
+        canonical, _ = self._point_upsert_input(chunks, vectors, point_scope=point_scope)
+        return canonical
+
+    def upsert_point(
+        self, chunks: list[Chunk], vectors: np.ndarray[Any, Any], *,
+        point_scope: PointScope | None,
+    ) -> int:
+        """Write selected vectors inside an already-owned, exact point writer.
+
+        This native effect does not retain applied-version or model coverage,
+        maintain indices, publish checkpoints, or complete acquired work.
+        """
+        domain = self._source_domain
+        if domain is None or point_scope is None or not domain.writing:
+            raise SourceLayoutError("Point vector mutation requires the owning source writer and scope")
+        with domain._write(self._db, point_scope=point_scope):
+            binding = domain.receipt().get("point_models")
+            if (binding is None or self._model_id is None or type(self._dim) is not int
+                    or binding["content_table"] != self._content_table
+                    or binding["models"].get(self._model_id) != {
+                        "table_name": self._table_name, "dim": self._dim,
+                    }):
+                raise SourceLayoutError("Point vector mutation differs from its retained model binding")
+            canonical, table = self._point_upsert_input(chunks, vectors, point_scope=point_scope)
+            if not chunks:
+                return 0
+            return self._write_vectors(chunks, vectors, canonical=canonical, table=table)
+
+    def _point_upsert_input(
+        self, chunks: list[Chunk], vectors: np.ndarray[Any, Any], *,
+        point_scope: PointScope | None,
+    ) -> tuple[dict[str, dict[str, Any]], Any]:
+        from .content_store import ContentStore
+        from .source_projection import projection_records
+
+        domain = self._source_domain
+        if point_scope is None or domain is None or not domain.writing:
+            raise SourceLayoutError("Point vector preflight requires the owning source writer and scope")
+        with domain.read(self._db, point_scope=point_scope):
+            if any(chunk.source != point_scope[1] for chunk in chunks):
+                raise SourceLayoutError("Vector input is outside its selected family")
+            self._validate(chunks, vectors)
+            if len({chunk.chunk_id for chunk in chunks}) != len(chunks):
+                raise ValueError("Point vector preflight requires unique chunk IDs")
+            canonical_table, vector_table = self._require_point_binding(reserve_segment=bool(chunks))
+            content = ContentStore(
+                domain.path, table_name=self._content_table, point_scope=point_scope,
+            )
+            content._table = canonical_table
+            canonical = projection_records(
+                self._db, self._content_table, chunks, bounded_content=content,
+                require_current_input=True, point_scope=point_scope,
+            )
+            return canonical, vector_table
+
+    def _require_point_binding(self, *, reserve_segment: bool) -> tuple[Any, Any]:
+        from .content_store import _CONTENT_SCHEMA
+        from .scalar_index import MAX_SEGMENTS, ScalarIndexPreparationRequired, inspect_index, require_budget
+
+        domain = self._source_domain
+        assert domain is not None
+        for db in (self._db, getattr(domain._local, "db", None)):
+            uri = getattr(db, "uri", None)
+            if not isinstance(uri, (str, Path)) or Path(uri).resolve() != domain.path.resolve():
+                raise SourceLayoutError("Point vector connection differs from its owning source writer")
+        names = {self._table_name, self._content_table}
+        if (len(names) != 2 or not names <= set(self._db.list_tables().tables)
+                or not names <= domain.receipt()["versions"].keys()):
+            raise SourceLayoutError("Point vectors require distinct prepared content and vector tables")
+        canonical = self._db.open_table(self._content_table)
+        vector = self._db.open_table(self._table_name)
+        if (not canonical.schema.equals(_CONTENT_SCHEMA)
+                or not vector.schema.equals(self._schema)):
+            raise SourceLayoutError("Point vector content or model schema is incompatible")
+        state, _ = inspect_index(vector, column="chunk_id")
+        if not state.prepared:
+            raise ScalarIndexPreparationRequired("Point vectors require a prepared chunk-ID index")
+        require_budget(state, 0)
+        if reserve_segment and state.segments >= MAX_SEGMENTS:
+            raise ScalarIndexPreparationRequired("Point vector preflight needs a reserved index segment")
+        return canonical, vector
+
     @source_write
-    def _upsert(self, chunks: list[Chunk], vectors: np.ndarray) -> int:
+    def _upsert(self, chunks: list[Chunk], vectors: np.ndarray[Any, Any]) -> int:
         self._validate(chunks, vectors)
         return self._write_vectors(chunks, vectors)
 
     def _write_vectors(
-        self, chunks: list[Chunk], vectors: np.ndarray,
-        *, canonical: dict[str, dict[str, object]] | None = None,
+        self, chunks: list[Chunk], vectors: np.ndarray[Any, Any],
+        *, canonical: dict[str, dict[str, object]] | None = None, table: Any = None,
     ) -> int:
-        table = self._get_or_create_table()
+        if table is None:
+            table = self._get_or_create_table()
         now = time.time()
 
-        records = [
+        records: list[dict[str, Any]] = [
             {
                 "chunk_id": chunk.chunk_id,
                 "vector": vec.tolist(),
@@ -188,11 +280,23 @@ class VectorTable:
         """Remove vectors for specific chunk IDs."""
         if not chunk_ids:
             return
+        if self._table is None:
+            page_token = None
+            while True:
+                listing = self._db.list_tables(page_token=page_token)
+                if self._table_name in listing.tables:
+                    break
+                page_token = listing.page_token
+                if not page_token:
+                    return
         table = self._get_or_create_table()
+        id_list = ", ".join(f"'{cid}'" for cid in chunk_ids)
+        predicate = f"chunk_id IN ({id_list})"
+        if table.count_rows(predicate) == 0:
+            return
         if self._source_domain is not None:
             self._source_domain.effect(f"vector-delete:{self._table_name}")
-        id_list = ", ".join(f"'{cid}'" for cid in chunk_ids)
-        table.delete(f"chunk_id IN ({id_list})")
+        table.delete(predicate)
 
     @source_write
     def delete_stale(self, *, before: float) -> int:
@@ -210,7 +314,7 @@ class VectorTable:
                     "Deleted %d stale vectors from %s",
                     removed, self._table_name,
                 )
-            return removed
+            return cast(int, removed)
         except Exception:
             if self._source_domain is not None:
                 raise
@@ -221,10 +325,11 @@ class VectorTable:
     @source_read
     def search(
         self,
-        vector: np.ndarray,
+        vector: np.ndarray[Any, Any],
         *,
         limit: int = 10,
         chunk_ids: list[str] | None = None,
+        strict: bool = False,
     ) -> list[VectorHit]:
         """Cosine-similarity search. Returns (chunk_id, score) hits.
 
@@ -250,6 +355,8 @@ class VectorTable:
         try:
             results = query.to_list()
         except Exception:
+            if strict:
+                raise
             return []
 
         return [
@@ -261,7 +368,7 @@ class VectorTable:
         ]
 
     @source_read
-    def get_vector(self, chunk_id: str) -> np.ndarray | None:
+    def get_vector(self, chunk_id: str) -> np.ndarray[Any, Any] | None:
         """Return the stored embedding for *chunk_id*, or None if absent.
 
         Used by similarity ("find similar") flows that compare an already
@@ -291,20 +398,39 @@ class VectorTable:
     @source_read
     def get_vectors(
         self, chunk_ids: list[str], *, strict: bool = False, bounded: bool = False,
-    ) -> dict[str, np.ndarray]:
+    ) -> dict[str, np.ndarray[Any, Any]]:
         """Batch-read stored embeddings for *chunk_ids* present in this table.
 
         Returns ``{chunk_id: vector}`` for the ids that exist here; ids absent
         from this table (e.g. chunks routed to the other model) are simply
         omitted, which is how item pooling stays inside one embedding space.
         """
+        return self._get_vectors(chunk_ids, strict=strict, bounded=bounded)
+
+    def get_point_vectors(
+        self, chunk_ids: list[str], *, point_scope: PointScope,
+    ) -> dict[str, np.ndarray[Any, Any]]:
+        """Read explicitly selected component vectors through prepared point indices."""
+        if self._source_domain is None or point_scope is None:
+            raise SourceLayoutError("Point vectors require a selected source domain")
+        with self._source_domain.read(self._db, point_scope=point_scope):
+            return self._get_vectors(
+                chunk_ids, strict=True, bounded=True, point_scope=point_scope,
+            )
+
+    def _get_vectors(
+        self, chunk_ids: list[str], *, strict: bool, bounded: bool,
+        point_scope: PointScope | None = None,
+    ) -> dict[str, np.ndarray[Any, Any]]:
         if not chunk_ids:
             return {}
         strict = strict or bounded
         if bounded:
             from .chunk_id_index import indexed_chunk_rows
 
-            rows = indexed_chunk_rows(self, chunk_ids, columns=["chunk_id", "vector"])
+            rows = indexed_chunk_rows(
+                self, chunk_ids, columns=["chunk_id", "vector"], point_scope=point_scope,
+            )
         else:
             table = self._get_or_create_table()
             id_list = ", ".join(f"'{cid}'" for cid in chunk_ids)
@@ -321,7 +447,7 @@ class VectorTable:
                     raise
                 logger.warning("Vector batch read failed", exc_info=True)
                 return {}
-        out: dict[str, np.ndarray] = {}
+        out: dict[str, np.ndarray[Any, Any]] = {}
         for r in rows:
             vec = r.get("vector")
             if vec is None:
@@ -334,6 +460,44 @@ class VectorTable:
             if arr.shape == (self._dim,):
                 out[r["chunk_id"]] = arr
         return out
+
+    #: Peak multi-chunk vectors retained in memory during streaming centroid pooling.
+    _MAX_PENDING_VECTORS = 4096
+
+    @source_read
+    def pool_item_centroids(
+        self,
+        chunk_to_item: dict[str, tuple[int, int, float]],
+        *,
+        strict: bool = False,
+        max_pending_vectors: int = _MAX_PENDING_VECTORS,
+        _peak_observer: list[int] | None = None,
+    ) -> dict[int, np.ndarray[Any, Any]]:
+        """Stream stored vectors once and pool per-item L2-normalized centroids.
+
+        Replaces per-item ``get_vectors`` N+1 queries during offline clustering
+        while preserving canonical chunk line-order float32 reduction and
+        enforcing a hard ``max_pending_vectors`` RAM cap via temporary spill.
+        """
+        from .centroid_pooling import stream_pool_item_centroids
+
+        if not chunk_to_item:
+            return {}
+        table = self._get_or_create_table()
+        try:
+            return stream_pool_item_centroids(
+                table,
+                self._dim,
+                chunk_to_item,
+                strict=strict,
+                max_pending_vectors=max_pending_vectors,
+                peak_observer=_peak_observer,
+            )
+        except Exception:
+            if strict:
+                raise
+            logger.warning("Bulk vector pooling scan failed", exc_info=True)
+            return {}
 
     # -- maintenance ---------------------------------------------------------
 
@@ -396,13 +560,13 @@ class VectorTable:
         """Number of vectors in this table."""
         table = self._get_or_create_table()
         try:
-            return table.count_rows()
+            return cast(int, table.count_rows())
         except Exception:
             return 0
 
     # -- validation ----------------------------------------------------------
 
-    def _validate(self, chunks: list[Chunk], vectors: np.ndarray) -> None:
+    def _validate(self, chunks: list[Chunk], vectors: np.ndarray[Any, Any]) -> None:
         if len(chunks) != vectors.shape[0]:
             raise ValueError(
                 f"Chunk count ({len(chunks)}) != vector rows ({vectors.shape[0]})"

@@ -15,6 +15,7 @@ import tempfile
 import threading
 import time
 from types import SimpleNamespace
+from typing import Any, Callable, cast
 import uuid
 
 import pytest
@@ -22,8 +23,13 @@ import pytest
 WRAPPER = Path(__file__).resolve().parents[1] / "bin" / "pane-wrapper.ps1"
 LAUNCHER = WRAPPER.with_name("pane-launch.ps1")
 HELPERS = WRAPPER.with_name("pane-args.ps1")
-PWSH = shutil.which("pwsh")
+PWSH = shutil.which("pwsh") or ""
 pytestmark = pytest.mark.skipif(not PWSH, reason="PowerShell 7 is required")
+
+
+def _trace_helper(source: str) -> str:
+    start = source.index("function Write-RetainedLaunchTrace {")
+    return source[start:source.index("\n}\n", start) + 3]
 
 
 def _test_env(tmp_path: Path) -> dict[str, str]:
@@ -50,7 +56,9 @@ def _test_env(tmp_path: Path) -> dict[str, str]:
 
 
 @pytest.mark.parametrize("key", ["TMUX", "TMUX_PANE", "PSMUX_SESSION", "PSMUX_TARGET_SESSION"])
-def test_native_pane_fixture_drops_parent_mux_session(tmp_path, monkeypatch, key):
+def test_native_pane_fixture_drops_parent_mux_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, key: str,
+) -> None:
     monkeypatch.setenv(key, "unrelated-parent-pane")
     env = _test_env(tmp_path)
     assert key not in env
@@ -87,27 +95,27 @@ def _powershell_producer(
         [PWSH, "-NoProfile", "-File", str(script), str(wrapper), str(payload),
          str(tmp_path / "runtime")],
         capture_output=True, text=True, encoding="utf-8", timeout=timeout, env=_test_env(tmp_path),
-        **({"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}),
+        creationflags=int(getattr(subprocess, "CREATE_NO_WINDOW", 0)),
     )
     assert result.returncode == 0, result.stderr
     assert not result.stderr
-    return json.loads(result.stdout)
+    return cast(list[str], json.loads(result.stdout))
 
 
 def _run(
     manifest: Path, env: dict[str, str], *, receipt: Path | None = None,
     launcher: Path = LAUNCHER,
-) -> subprocess.CompletedProcess:
+) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [PWSH, "-NoProfile", "-NoLogo", "-File", str(launcher),
          "-Manifest", str(manifest), *(["-Receipt", str(receipt)] if receipt else [])],
         capture_output=True, text=True, encoding="utf-8", timeout=15, env=env,
-        **({"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}),
+        creationflags=int(getattr(subprocess, "CREATE_NO_WINDOW", 0)),
     )
 
 
 @pytest.mark.parametrize("launch_owned", [False, True])
-def test_manifest_round_trip_and_fresh_retry(tmp_path, launch_owned):
+def test_manifest_round_trip_and_fresh_retry(tmp_path: Path, launch_owned: bool) -> None:
     # This contract ends at wrapper argv; real wrapper/child custody has its own lane.
     wrapper = tmp_path / WRAPPER.name
     wrapper.write_text(
@@ -156,7 +164,9 @@ def test_manifest_round_trip_and_fresh_retry(tmp_path, launch_owned):
             receipt.unlink(missing_ok=True)
 
 
-def _run_launch_plan_parser(tmp_path, plan_json, shell):
+def _run_launch_plan_parser(
+    tmp_path: Path, plan_json: str, shell: str,
+) -> subprocess.CompletedProcess[str]:
     source = (WRAPPER.parent / "launch-session.ps1").read_text("utf-8")
     start = source.index('$plan = ($jsonOutput -join "`n")')
     end = source.index("\nif ($plan.action -eq 'exec') {", start)
@@ -171,6 +181,7 @@ def _run_launch_plan_parser(tmp_path, plan_json, shell):
         "'Microsoft.PowerShell.Utility', 'Microsoft.PowerShell.Utility.psd1')) "
         "-ErrorAction Stop\n"
         "$jsonOutput=@([IO.File]::ReadAllText($args[0]))\n"
+        + _trace_helper(source) + "\n"
         + source[start:end]
         + "\nConvertTo-Json -InputObject @($plan.cmd) -Compress\n",
         encoding="utf-8",
@@ -178,13 +189,15 @@ def _run_launch_plan_parser(tmp_path, plan_json, shell):
     return subprocess.run(
         [shell, "-NoProfile", "-File", str(script), str(payload)],
         capture_output=True, text=True, encoding="utf-8", timeout=15, env=_test_env(tmp_path),
-        **({"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}),
+        creationflags=int(getattr(subprocess, "CREATE_NO_WINDOW", 0)),
     )
 
 
 @pytest.mark.parametrize("nested", [False, True])
 @pytest.mark.parametrize("shell", [PWSH, shutil.which("powershell")])
-def test_launch_plan_preserves_string_argv_before_manifest_creation(tmp_path, nested, shell):
+def test_launch_plan_preserves_string_argv_before_manifest_creation(
+    tmp_path: Path, nested: bool, shell: str | None,
+) -> None:
     if not shell:
         pytest.skip("Windows PowerShell 5.1 is unavailable")
     expected = [
@@ -207,7 +220,9 @@ def test_launch_plan_preserves_string_argv_before_manifest_creation(tmp_path, ne
     (["program", None], "Launch command contains a non-string argument."),
     (["program", 42], "Launch command contains a non-string argument."),
 ])
-def test_launch_plan_parser_rejects_non_string_argv(tmp_path, nested, shell, command, message):
+def test_launch_plan_parser_rejects_non_string_argv(
+    tmp_path: Path, nested: bool, shell: str | None, command: object, message: str,
+) -> None:
     if not shell:
         pytest.skip("Windows PowerShell 5.1 is unavailable")
     plan = {"action": "exec", "cmd": command}
@@ -222,14 +237,14 @@ def test_launch_plan_parser_rejects_non_string_argv(tmp_path, nested, shell, com
     '{"action":"exec","cmd":["first"],"cmd":["last"]}',
     '{"launch":{"action":"exec","cmd":["first"]},"launch":{"action":"exec","cmd":["last"]}}',
 ])
-def test_launch_plan_parser_preserves_last_duplicate_property(tmp_path, plan_json):
+def test_launch_plan_parser_preserves_last_duplicate_property(tmp_path: Path, plan_json: str) -> None:
     result = _run_launch_plan_parser(tmp_path, plan_json, PWSH)
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout) == ["last"]
 
 
 @pytest.mark.parametrize("content", ['{}', '[]', 'null', '["ok",null]', '[1]', '{'])
-def test_bad_manifest_fails_before_child_execution(tmp_path, content):
+def test_bad_manifest_fails_before_child_execution(tmp_path: Path, content: str) -> None:
     manifest = tmp_path / "bad.json"
     manifest.write_text(content, encoding="utf-8")
     result = _run(manifest, _test_env(tmp_path))
@@ -237,13 +252,13 @@ def test_bad_manifest_fails_before_child_execution(tmp_path, content):
     assert "Could not consume pane argument handoff" in result.stderr
 
 
-def test_missing_manifest_fails_loudly(tmp_path):
+def test_missing_manifest_fails_loudly(tmp_path: Path) -> None:
     result = _run(tmp_path / "missing.json", _test_env(tmp_path))
     assert result.returncode == 3
     assert "Could not consume pane argument handoff" in result.stderr
 
 
-def test_missing_manifest_publishes_a_sanitized_rejection_receipt(tmp_path):
+def test_missing_manifest_publishes_a_sanitized_rejection_receipt(tmp_path: Path) -> None:
     manifest = tmp_path / "missing.json"
     receipt = Path(str(manifest) + ".receipt.json")
     result = _run(manifest, _test_env(tmp_path), receipt=receipt)
@@ -261,7 +276,7 @@ def test_missing_manifest_publishes_a_sanitized_rejection_receipt(tmp_path):
     ("{", "manifest-json"),
     ('{"version":1,"wrapper":"missing","argv":["private-argument"]}', "wrapper-path"),
 ])
-def test_rejected_manifest_receipt_is_sanitized(tmp_path, content, stage):
+def test_rejected_manifest_receipt_is_sanitized(tmp_path: Path, content: str, stage: str) -> None:
     manifest = tmp_path / "rejected.json"
     receipt = Path(str(manifest) + ".receipt.json")
     manifest.write_text(content, encoding="utf-8")
@@ -274,7 +289,7 @@ def test_rejected_manifest_receipt_is_sanitized(tmp_path, content, stage):
     assert not manifest.exists()
 
 
-def test_foreign_receipt_path_is_rejected_before_consumption(tmp_path):
+def test_foreign_receipt_path_is_rejected_before_consumption(tmp_path: Path) -> None:
     manifest = tmp_path / "manifest.json"
     manifest.write_text("{}")
     receipt = tmp_path / "unrelated.json"
@@ -285,7 +300,7 @@ def test_foreign_receipt_path_is_rejected_before_consumption(tmp_path):
     assert manifest.exists()
 
 
-def _parent_receipt_waiter(tmp_path, *, short_timeout=False):
+def _parent_receipt_waiter(tmp_path: Path, *, short_timeout: bool = False) -> Path:
     source = (WRAPPER.parent / "launch-session.ps1").read_text("utf-8")
     helpers = HELPERS.read_text("utf-8")
     marker = source.index("            # Cold nested PowerShell startup")
@@ -307,6 +322,7 @@ def _parent_receipt_waiter(tmp_path, *, short_timeout=False):
         "function Write-AwMuxFailure { [IO.File]::AppendAllText($env:TEST_LOG,\"failure`n\") }\n"
         "function Stop-AwOwnedPsmuxSession { [IO.File]::AppendAllText($env:TEST_LOG,\"stop`n\") }\n"
         + helpers
+        + "\n" + _trace_helper(source)
         + "\n[IO.File]::WriteAllText($env:TEST_READY,'waiting')\n"
         + wait,
         encoding="utf-8",
@@ -315,7 +331,9 @@ def _parent_receipt_waiter(tmp_path, *, short_timeout=False):
 
 
 @pytest.mark.parametrize("receipt_content", [None, '{"status":"consumed"}'])
-def test_parent_requires_valid_receipt_and_logs_before_owned_cleanup(tmp_path, receipt_content):
+def test_parent_requires_valid_receipt_and_logs_before_owned_cleanup(
+    tmp_path: Path, receipt_content: str | None,
+) -> None:
     manifest = tmp_path / "parent.json"
     # A vanished manifest alone must never be mistaken for acknowledgment.
     if receipt_content:
@@ -329,7 +347,7 @@ def test_parent_requires_valid_receipt_and_logs_before_owned_cleanup(tmp_path, r
         [PWSH, "-NoProfile", "-File", str(_parent_receipt_waiter(tmp_path, short_timeout=True)),
          str(manifest)],
         capture_output=True, text=True, timeout=15, env=env,
-        **({"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}),
+        creationflags=int(getattr(subprocess, "CREATE_NO_WINDOW", 0)),
     )
     assert result.returncode == 3
     assert log.read_text().splitlines() == ["diagnostic", "failure", "stop"]
@@ -340,7 +358,7 @@ def test_parent_requires_valid_receipt_and_logs_before_owned_cleanup(tmp_path, r
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows exclusive token handoff cleanup")
-def test_locked_token_cleanup_does_not_mask_pane_startup_failure(tmp_path):
+def test_locked_token_cleanup_does_not_mask_pane_startup_failure(tmp_path: Path) -> None:
     manifest = tmp_path / "parent.json"
     Path(str(manifest) + ".receipt.json").write_text('{"status":"consumed"}')
     token = tmp_path / "protected-token"
@@ -354,7 +372,7 @@ def test_locked_token_cleanup_does_not_mask_pane_startup_failure(tmp_path):
         [PWSH, "-NoProfile", "-File", str(_parent_receipt_waiter(tmp_path, short_timeout=True)),
          str(manifest)],
         capture_output=True, text=True, timeout=15, env=env,
-        creationflags=subprocess.CREATE_NO_WINDOW,
+        creationflags=int(getattr(subprocess, "CREATE_NO_WINDOW", 0)),
     )
     assert result.returncode == 3
     assert "Pane argument handoff failed" in result.stderr
@@ -362,7 +380,7 @@ def test_locked_token_cleanup_does_not_mask_pane_startup_failure(tmp_path):
     assert token.exists()
 
 
-def test_parent_accepts_real_consumer_startup_beyond_old_five_second_window(tmp_path):
+def test_parent_accepts_real_consumer_startup_beyond_old_five_second_window(tmp_path: Path) -> None:
     wrapper = tmp_path / "no-op.ps1"
     wrapper.write_text("exit 0\n")
     manifest = tmp_path / "delayed.json"
@@ -381,7 +399,7 @@ def test_parent_accepts_real_consumer_startup_beyond_old_five_second_window(tmp_
     parent = subprocess.Popen(
         [PWSH, "-NoProfile", "-File", str(_parent_receipt_waiter(tmp_path)), str(manifest)],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
-        **({"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}),
+        creationflags=int(getattr(subprocess, "CREATE_NO_WINDOW", 0)),
     )
     try:
         deadline = time.monotonic() + 10
@@ -393,7 +411,7 @@ def test_parent_accepts_real_consumer_startup_beyond_old_five_second_window(tmp_
             [PWSH, "-NoProfile", "-File", str(delayed), "-Manifest", str(manifest),
              "-Receipt", str(receipt)],
             capture_output=True, text=True, timeout=20, env=env,
-            **({"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}),
+            creationflags=int(getattr(subprocess, "CREATE_NO_WINDOW", 0)),
         )
         assert consumer.returncode == 0, consumer.stderr
         _stdout, stderr = parent.communicate(timeout=10)
@@ -407,7 +425,7 @@ def test_parent_accepts_real_consumer_startup_beyond_old_five_second_window(tmp_
         parent.communicate(timeout=10)
 
 
-def test_custom_wrapper_preserves_argv_and_exit_code(tmp_path):
+def test_custom_wrapper_preserves_argv_and_exit_code(tmp_path: Path) -> None:
     wrapper = tmp_path / "custom wrapper.ps1"
     output = tmp_path / "custom-args.json"
     wrapper.write_text(
@@ -428,7 +446,7 @@ def test_custom_wrapper_preserves_argv_and_exit_code(tmp_path):
     assert not manifest.exists()
 
 
-def test_custom_wrapper_failure_is_not_success_shaped(tmp_path):
+def test_custom_wrapper_failure_is_not_success_shaped(tmp_path: Path) -> None:
     wrapper = tmp_path / "broken.ps1"
     wrapper.write_text("throw 'synthetic failure'\n", encoding="utf-8")
     manifest = tmp_path / "broken.json"
@@ -442,7 +460,7 @@ def test_custom_wrapper_failure_is_not_success_shaped(tmp_path):
     assert not manifest.exists()
 
 
-def test_concurrent_manifest_consumers_execute_once(tmp_path):
+def test_concurrent_manifest_consumers_execute_once(tmp_path: Path) -> None:
     wrapper = tmp_path / "once.ps1"
     output = tmp_path / "executions.txt"
     wrapper.write_text("[IO.File]::AppendAllText($args[0], \"once`n\")\n", encoding="utf-8")
@@ -463,7 +481,7 @@ def test_concurrent_manifest_consumers_execute_once(tmp_path):
     first = subprocess.Popen(
         [PWSH, "-NoProfile", "-File", str(held_launcher), "-Manifest", str(manifest)],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
-        **({"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}),
+        creationflags=int(getattr(subprocess, "CREATE_NO_WINDOW", 0)),
     )
     try:
         deadline = time.monotonic() + 10
@@ -486,7 +504,7 @@ def test_concurrent_manifest_consumers_execute_once(tmp_path):
 
 
 @pytest.mark.parametrize("argv", [[], None, [1], ["ok", None], "not an array"])
-def test_invalid_manifest_argv_is_rejected(tmp_path, argv):
+def test_invalid_manifest_argv_is_rejected(tmp_path: Path, argv: object) -> None:
     manifest = tmp_path / "invalid-argv.json"
     manifest.write_text(
         json.dumps({"version": 1, "wrapper": str(WRAPPER), "argv": argv}), encoding="utf-8",
@@ -497,13 +515,13 @@ def test_invalid_manifest_argv_is_rejected(tmp_path, argv):
 
 
 @pytest.mark.parametrize("startup", ["none", "consumed", "unconsumed"])
-def test_launcher_retry_regenerates_consumed_manifest(tmp_path, startup):
+def test_launcher_retry_regenerates_consumed_manifest(tmp_path: Path, startup: str) -> None:
     shutil.copy2(HELPERS, tmp_path / HELPERS.name)
     command = []
     if startup != "none":
         from test_pane_startup import _copied_setup
 
-        shell = _copied_setup(tmp_path)
+        shell = cast(Callable[[Path], Path], _copied_setup)(tmp_path)
         command = [PWSH, "-NoProfile", "-NoLogo", "-File", str(shell / "default-setup.ps1"),
                    "", "two words", "--allow-all"]
     command_file = tmp_path / "command.json"
@@ -554,6 +572,7 @@ def test_launcher_retry_regenerates_consumed_manifest(tmp_path, startup):
         "$script:stops=0\nfunction Stop-AwOwnedPsmuxSession { $script:stops++ }\n"
         "function Read-AwMuxRetryChoice { $false }\n"
         + source[helper_start:helper_end] + "\n"
+        + _trace_helper(source) + "\n"
         + source[start:end]
         + "\n[pscustomobject]@{attempts=$totalCreateAttempts; stops=$script:stops;"
         " code=$newSessionExit; error=$newSessionError} | ConvertTo-Json -Compress\n",
@@ -566,7 +585,7 @@ def test_launcher_retry_regenerates_consumed_manifest(tmp_path, startup):
         capture_output=True, text=True, timeout=15,
         env=dict(_test_env(tmp_path), TEST_LOG=str(log), TEST_STARTUP=startup,
                  TEST_STARTUP_LOG=str(tmp_path / "startup-attempts.txt")),
-        **({"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}),
+        creationflags=int(getattr(subprocess, "CREATE_NO_WINDOW", 0)),
     )
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout) == {
@@ -583,13 +602,15 @@ def test_launcher_retry_regenerates_consumed_manifest(tmp_path, startup):
 
 
 @pytest.mark.parametrize("startup", [False, True])
-def test_manifest_write_failure_keeps_original_error_through_retry_cleanup(tmp_path, startup):
+def test_manifest_write_failure_keeps_original_error_through_retry_cleanup(
+    tmp_path: Path, startup: bool,
+) -> None:
     shutil.copy2(HELPERS, tmp_path / HELPERS.name)
     command = []
     if startup:
         from test_pane_startup import _copied_setup
 
-        shell = _copied_setup(tmp_path)
+        shell = cast(Callable[[Path], Path], _copied_setup)(tmp_path)
         command = [PWSH, "-NoProfile", "-NoLogo", "-File", str(shell / "default-setup.ps1")]
     command_file = tmp_path / "command.json"
     command_file.write_text(json.dumps(command), encoding="utf-8")
@@ -611,6 +632,7 @@ def test_manifest_write_failure_keeps_original_error_through_retry_cleanup(tmp_p
         "function Assert-AwColdResume {}\nfunction Write-SetupLog {}\n"
         "function Write-SetupStatus {}\nfunction Read-AwMuxRetryChoice { $false }\n"
         "$script:stops=0\nfunction Stop-AwOwnedPsmuxSession { $script:stops++ }\n"
+        + _trace_helper(source) + "\n"
         + retry
         + "\n[pscustomobject]@{attempts=$totalCreateAttempts; stops=$script:stops;"
         "code=$newSessionExit; error=$newSessionError} | ConvertTo-Json -Compress\n",
@@ -620,7 +642,7 @@ def test_manifest_write_failure_keeps_original_error_through_retry_cleanup(tmp_p
         [PWSH, "-NoProfile", "-File", str(script), str(WRAPPER), str(tmp_path),
          str(command_file)],
         capture_output=True, text=True, timeout=15, env=_test_env(tmp_path),
-        **({"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}),
+        creationflags=int(getattr(subprocess, "CREATE_NO_WINDOW", 0)),
     )
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout) == {
@@ -633,7 +655,7 @@ def test_manifest_write_failure_keeps_original_error_through_retry_cleanup(tmp_p
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows file sharing contract")
-def test_launcher_locked_cleanup_logs_and_preserves_failure_path(tmp_path):
+def test_launcher_locked_cleanup_logs_and_preserves_failure_path(tmp_path: Path) -> None:
     helpers = HELPERS.read_text("utf-8")
     script = tmp_path / "locked-cleanup.ps1"
     script.write_text(
@@ -654,7 +676,7 @@ def test_launcher_locked_cleanup_logs_and_preserves_failure_path(tmp_path):
     result = subprocess.run(
         [PWSH, "-NoProfile", "-File", str(script), str(manifest)],
         capture_output=True, text=True, timeout=15, env=_test_env(tmp_path),
-        creationflags=subprocess.CREATE_NO_WINDOW,
+        creationflags=int(getattr(subprocess, "CREATE_NO_WINDOW", 0)),
     )
     assert result.returncode == 0, result.stderr
     state = json.loads(result.stdout)
@@ -667,7 +689,7 @@ def test_launcher_locked_cleanup_logs_and_preserves_failure_path(tmp_path):
     os.name != "nt" or os.environ.get("PSMUX_FILE_LAUNCH_E2E") != "1",
     reason="opt-in real Windows PSMux consumer check",
 )
-def test_real_psmux_direct_child_control(tmp_path):
+def test_real_psmux_direct_child_control(tmp_path: Path) -> None:
     psmux = os.environ.get("PSMUX_TEST_BIN") or shutil.which("psmux")
     if not psmux:
         pytest.skip("PSMux is required")
@@ -678,21 +700,21 @@ def test_real_psmux_direct_child_control(tmp_path):
             [psmux, "new-session", "-d", "-s", name, "-c", str(tmp_path),
              "pwsh.exe", "-NoProfile", "-NoLogo", "-Command", "Start-Sleep -Seconds 20"],
             capture_output=True, text=True, encoding="utf-8", timeout=15,
-            env=env, cwd=env["USERPROFILE"], creationflags=subprocess.CREATE_NO_WINDOW,
+            env=env, cwd=env["USERPROFILE"], creationflags=int(getattr(subprocess, "CREATE_NO_WINDOW", 0)),
         )
         assert result.returncode == 0, result.stderr
         time.sleep(2)
         live = subprocess.run(
             [psmux, "has-session", "-t", name],
             capture_output=True, text=True, timeout=5,
-            env=env, cwd=env["USERPROFILE"], creationflags=subprocess.CREATE_NO_WINDOW,
+            env=env, cwd=env["USERPROFILE"], creationflags=int(getattr(subprocess, "CREATE_NO_WINDOW", 0)),
         )
         assert live.returncode == 0, live.stderr
     finally:
         subprocess.run(
             [psmux, "kill-session", "-t", name],
             capture_output=True, text=True, timeout=10,
-            env=env, cwd=env["USERPROFILE"], creationflags=subprocess.CREATE_NO_WINDOW,
+            env=env, cwd=env["USERPROFILE"], creationflags=int(getattr(subprocess, "CREATE_NO_WINDOW", 0)),
         )
 
 
@@ -702,7 +724,9 @@ def test_real_psmux_direct_child_control(tmp_path):
 )
 @pytest.mark.timeout(180)
 @pytest.mark.parametrize("producer", ["powershell", "python"])
-def test_real_psmux_file_launch_two_cycles(tmp_path, producer, monkeypatch):
+def test_real_psmux_file_launch_two_cycles(
+    tmp_path: Path, producer: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     root = WRAPPER.parents[2]
     # This opt-in cross-plugin fixture supplies AW; standalone Manager does not.
     monkeypatch.syspath_prepend(str(root / "libs" / "repository-policy" / "src"))
@@ -734,12 +758,14 @@ def test_real_psmux_file_launch_two_cycles(tmp_path, producer, monkeypatch):
         "_ProcessEntry", "_kernel32", "_user32", "_process_snapshot",
         "_window_snapshot", "_foreground_state", "_creation_time", "_descendants",
     }
-    definitions = [
+    definitions: list[ast.stmt] = [
         node for node in ast.parse(observer_path.read_text("utf-8")).body
         if isinstance(node, (ast.ClassDef, ast.FunctionDef)) and node.name in observer_names
     ]
-    assert {node.name for node in definitions} == observer_names
-    observer = {
+    assert {
+        node.name for node in definitions if isinstance(node, (ast.ClassDef, ast.FunctionDef))
+    } == observer_names
+    observer: dict[str, Any] = {
         "ctypes": ctypes, "wintypes": wintypes,
         "m": SimpleNamespace(locks=locks),
     }
@@ -750,7 +776,7 @@ def test_real_psmux_file_launch_two_cycles(tmp_path, producer, monkeypatch):
     foreground: set[int] = set()
     stop = threading.Event()
 
-    def observe():
+    def observe() -> None:
         while not stop.is_set():
             processes = observer["_process_snapshot"]()
             for root in roots.copy():
@@ -782,7 +808,10 @@ def test_real_psmux_file_launch_two_cycles(tmp_path, producer, monkeypatch):
     assert not leaked, f"owned descendants leaked: {leaked}"
 
 
-def _exercise_psmux_cycles(tmp_path, producer, psmux, folder, wrapper, child, expected, roots, observer):
+def _exercise_psmux_cycles(
+    tmp_path: Path, producer: str, psmux: str, folder: Path, wrapper: Path,
+    child: Path, expected: list[str], roots: set[int], observer: dict[str, Any],
+) -> None:
     from agent_worktrees import locks
 
     env = _test_env(tmp_path)
@@ -821,7 +850,7 @@ def _exercise_psmux_cycles(tmp_path, producer, psmux, folder, wrapper, child, ex
                  *command],
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
                 env=env, cwd=env["USERPROFILE"],
-                creationflags=subprocess.CREATE_NO_WINDOW,
+                creationflags=int(getattr(subprocess, "CREATE_NO_WINDOW", 0)),
             )
             roots.add(process.pid)
             try:
@@ -836,7 +865,7 @@ def _exercise_psmux_cycles(tmp_path, producer, psmux, folder, wrapper, child, ex
             pane = subprocess.run(
                 [psmux, "display-message", "-p", "-t", name, "#{pane_pid}"],
                 capture_output=True, text=True, timeout=5,
-                env=env, cwd=env["USERPROFILE"], creationflags=subprocess.CREATE_NO_WINDOW,
+                env=env, cwd=env["USERPROFILE"], creationflags=int(getattr(subprocess, "CREATE_NO_WINDOW", 0)),
             )
             assert pane.returncode == 0 and pane.stdout.strip().isdigit(), pane.stderr
             pane_pid = int(pane.stdout.strip())
@@ -860,7 +889,7 @@ def _exercise_psmux_cycles(tmp_path, producer, psmux, folder, wrapper, child, ex
                 diagnostic = subprocess.run(
                     [psmux, "capture-pane", "-p", "-t", name],
                     capture_output=True, text=True, encoding="utf-8", timeout=5,
-                    env=env, cwd=env["USERPROFILE"], creationflags=subprocess.CREATE_NO_WINDOW,
+                    env=env, cwd=env["USERPROFILE"], creationflags=int(getattr(subprocess, "CREATE_NO_WINDOW", 0)),
                 )
                 pytest.fail(
                     f"manifest_pending={manifest.exists()}; "
@@ -879,7 +908,7 @@ def _exercise_psmux_cycles(tmp_path, producer, psmux, folder, wrapper, child, ex
             stopped = subprocess.run(
                 [psmux, "kill-session", "-t", name],
                 capture_output=True, text=True, timeout=10, env=env, cwd=env["USERPROFILE"],
-                creationflags=subprocess.CREATE_NO_WINDOW,
+                creationflags=int(getattr(subprocess, "CREATE_NO_WINDOW", 0)),
             )
             assert stopped.returncode == 0, stopped.stderr
             if pane_owner is not None:

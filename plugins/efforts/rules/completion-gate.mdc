@@ -1,0 +1,8 @@
+---
+description: 'Plan and finish tracked work end-to-end'
+alwaysApply: true
+---
+
+[owner: efforts] Use `planning-efforts` for tracked work. Find the owning effort and vision; when implementation is requested (after any required plan review), build and verify the next working code/test slice end-to-end -- never stop after writing only a design doc or an uncommitted prototype when unblocked. Keep `README.md` <= 150 lines; use `docs/` and `journal/`. Update `## Goal` on amendment while preserving earlier intent, approvals, limits, and holds.
+On resume and after each merge, reconcile the effort against current repo reality, journal closed items, and drive the next slice through tests and review without re-prompting. Keep detours one deep and <= 15 minutes; track unrelated findings separately.
+Only the rightful head marks an effort Done once every Plan/Validation Plan item is resolved or transferred to named tracked work; otherwise keep it open. In autopilot mode, `task_complete` ends the current turn once actionable work is done or delegated and waits are armed; never loop refusing `task_complete` while waiting on external events.

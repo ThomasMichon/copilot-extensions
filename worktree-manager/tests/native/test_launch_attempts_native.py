@@ -6,11 +6,13 @@ import asyncio
 import json
 import math
 import os
+from pathlib import Path
 import shutil
 import sqlite3
 import subprocess
 import sys
 import time
+from typing import Any
 from uuid import uuid4
 
 import pytest
@@ -51,7 +53,7 @@ print(json.dumps({"attempt_id": detail["attempt_id"], "exact_input": True,
 """
 
 
-def _run(script: str, *args: str) -> subprocess.CompletedProcess:
+def _run(script: str, *args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [sys.executable, "-c", script, *args],
         capture_output=True, text=True, encoding="utf-8", timeout=20,
@@ -59,7 +61,7 @@ def _run(script: str, *args: str) -> subprocess.CompletedProcess:
     )
 
 
-def test_committed_intent_survives_abrupt_process_exit_and_separate_reader(tmp_path):
+def test_committed_intent_survives_abrupt_process_exit_and_separate_reader(tmp_path: Path) -> None:
     attempt_id = uuid4().hex
     result = _run(_WRITER, str(tmp_path), attempt_id, "after-commit")
     assert result.returncode == 71, result.stderr
@@ -70,7 +72,7 @@ def test_committed_intent_survives_abrupt_process_exit_and_separate_reader(tmp_p
     }
 
 
-def test_crash_between_intent_and_first_event_does_not_leave_partial_confirmation(tmp_path):
+def test_crash_between_intent_and_first_event_does_not_leave_partial_confirmation(tmp_path: Path) -> None:
     attempt_id = uuid4().hex
     result = _run(_WRITER, str(tmp_path), attempt_id, "before-first-event")
     assert result.returncode == 71, result.stderr
@@ -83,7 +85,9 @@ def test_crash_between_intent_and_first_event_does_not_leave_partial_confirmatio
 
 
 @pytest.mark.parametrize("boundary", ["resolve", "launch"])
-def test_manager_crash_leaves_boundary_evidence_without_invented_completion(tmp_path, boundary):
+def test_manager_crash_leaves_boundary_evidence_without_invented_completion(
+    tmp_path: Path, boundary: str,
+) -> None:
     attempt_id = uuid4().hex
     result = _run(_WRITER, str(tmp_path), attempt_id, "after-commit")
     assert result.returncode == 71, result.stderr
@@ -129,8 +133,8 @@ print(json.dumps({"phases": [e["phase"] for e in detail["events"]],
 
 @pytest.mark.parametrize("boundary", ["before-first-event", "after-commit"])
 def test_v1_upgrade_crash_retains_original_and_never_leaves_partial_unknown_intent(
-    tmp_path, boundary,
-):
+    tmp_path: Path, boundary: str,
+) -> None:
     store = journal.LaunchAttempts(tmp_path)
     original_id, upgrade_id = uuid4().hex, uuid4().hex
     store.record_intent(
@@ -220,7 +224,9 @@ print(json.dumps({"exact_input": True, "launch_effect": False}))
 
 
 @pytest.mark.parametrize("boundary", ["before-save", "after-save-before-dismiss"])
-def test_native_ui_crash_boundary_never_replays_or_dismisses_early(tmp_path, boundary):
+def test_native_ui_crash_boundary_never_replays_or_dismisses_early(
+    tmp_path: Path, boundary: str,
+) -> None:
     attempt_id = uuid4().hex
     result = _run(_UI_WRITER, str(tmp_path), attempt_id, boundary)
     assert result.returncode == 72, result.stderr
@@ -234,9 +240,9 @@ def test_native_ui_crash_boundary_never_replays_or_dismisses_early(tmp_path, bou
 
 
 def test_native_confirmation_handler_acknowledges_before_slow_storage(
-    tmp_path, monkeypatch, capsys,
-):
-    from textual.app import App
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    from textual.app import App  # type: ignore[import-not-found]
     from worktree_manager.production_picker import context
     from types import SimpleNamespace
     from worktree_manager.production_picker.picker_tui.engine_dialogs import SubMenuScreen
@@ -245,14 +251,14 @@ def test_native_confirmation_handler_acknowledges_before_slow_storage(
     context.set_project("example")
     record = journal.LaunchAttempts.record_intent
 
-    def slow(store, attempt_id, **intent):
+    def slow(store: journal.LaunchAttempts, attempt_id: str, **intent: Any) -> None:
         time.sleep(0.2)
         record(store, attempt_id, **intent)
 
     monkeypatch.setattr(journal.LaunchAttempts, "record_intent", slow)
-    samples = []
+    samples: list[float] = []
 
-    async def run():
+    async def run() -> None:
         app = App()
         async with app.run_test() as pilot:
             for _ in range(20):
@@ -266,16 +272,18 @@ def test_native_confirmation_handler_acknowledges_before_slow_storage(
                 dialog = SubMenuScreen(
                     {"is_local": True, "raw": {"id": "native-worktree"}}, ["Resume"], engine=engine,
                 )
-                completed = []
+                completed: list[object] = []
                 app.push_screen(dialog, completed.append)
                 await pilot.pause()
                 start = time.perf_counter_ns()
                 dialog.on_option_list_option_selected(SimpleNamespace(option_index=0))
                 samples.append((time.perf_counter_ns() - start) / 1_000_000)
                 assert completed == [] and dialog.is_mounted
-                async with asyncio.timeout(10):
-                    while not completed:
-                        await pilot.pause(0.01)
+                deadline = time.monotonic() + 10.0
+                while not completed:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("confirmation worker did not complete within 10s")
+                    await pilot.pause(0.01)
                 assert completed == [("Resume", False, False, "")]
 
     try:
@@ -297,7 +305,7 @@ def test_native_confirmation_handler_acknowledges_before_slow_storage(
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Native Windows DACL contract")
-def test_journal_and_database_have_protected_owner_system_acls(tmp_path):
+def test_journal_and_database_have_protected_owner_system_acls(tmp_path: Path) -> None:
     shell = shutil.which("pwsh") or shutil.which("powershell")
     if shell is None:
         pytest.skip("PowerShell is unavailable for native DACL inspection")
@@ -315,9 +323,13 @@ def test_journal_and_database_have_protected_owner_system_acls(tmp_path):
         "foreach($path in $paths){"
         "$acl=Get-Acl -LiteralPath $path;"
         "if(-not $acl.AreAccessRulesProtected){throw 'Unprotected DACL'};"
+        "$userSid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value;"
+        "$ownerSid=$acl.GetOwner([Security.Principal.SecurityIdentifier]).Value;"
+        "if($ownerSid -ne $userSid){throw 'Unexpected owner SID'};"
         "$sids=@($acl.Access | ForEach-Object {"
         "$_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value});"
-        "if(($sids | Sort-Object -Unique) -join ',' -ne 'S-1-3-4,S-1-5-18'){"
+        "$expected=(@($userSid,'S-1-5-18') | Sort-Object -Unique) -join ',';"
+        "if(($sids | Sort-Object -Unique) -join ',' -ne $expected){"
         "throw 'Unexpected DACL principal'}};"
         "Write-Output 'owner-system-only'"
     )
@@ -329,9 +341,11 @@ def test_journal_and_database_have_protected_owner_system_acls(tmp_path):
     assert result.stdout.strip() == "owner-system-only"
 
 
-def test_native_commit_latency_samples_are_complete_and_reported(tmp_path, capsys):
+def test_native_commit_latency_samples_are_complete_and_reported(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
     store = journal.LaunchAttempts(tmp_path)
-    samples = []
+    samples: list[float] = []
     for index in range(101):
         start = time.perf_counter_ns()
         store.record_intent(
@@ -356,8 +370,8 @@ def test_native_commit_latency_samples_are_complete_and_reported(tmp_path, capsy
 
 
 def test_manager_observation_chain_latency_is_measured_without_engine_or_launch_work(
-    tmp_path, monkeypatch, capsys,
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
     from worktree_manager import __main__ as main, engine_client, launch_observations, launcher
     from worktree_manager.picker_app import LaunchRequest
 

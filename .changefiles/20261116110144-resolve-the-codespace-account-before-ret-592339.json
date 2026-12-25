@@ -1,5 +1,5 @@
 {
-  "comment": "Resolve the CodeSpace account before retiring a persisted remote Session Host.",
+  "comment": "Leave a named CodeSpace Session Host stop pending when recorded target identity or account access cannot be verified.",
   "changes": [
     {
       "plugin": "agent-bridge",

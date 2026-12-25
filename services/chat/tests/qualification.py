@@ -4,6 +4,33 @@ import hashlib
 import json
 import os
 from collections import Counter
+from collections.abc import Iterable, Mapping, Sequence
+from typing import Any, Protocol
+
+
+class ExecutionReport(Protocol):
+    @property
+    def nodeid(self) -> str: ...
+
+    @property
+    def when(self) -> str: ...
+
+    @property
+    def outcome(self) -> str: ...
+
+
+class FailureReport(Protocol):
+    @property
+    def failed(self) -> bool: ...
+
+    @property
+    def nodeid(self) -> str: ...
+
+    @property
+    def when(self) -> str: ...
+
+    @property
+    def longreprtext(self) -> str: ...
 
 
 FAMILIES = {
@@ -199,6 +226,15 @@ test_membership_is_exact_and_full_retains_every_parameter
 test_membership_refuses_missing_unassigned_or_duplicate_nodes
 test_artifact_helper_preserves_cwd_stdin_and_environment
 """,
+    "test_chat_cli_convergence.py": """
+test_chat_cli_convergence_dry_run_key_read_ndjson_relearn_and_killswitch
+test_chat_standalone_killswitch_yaml_parity
+test_chat_formatted_read_stream_accepts_large_pages
+test_chat_view_and_scan_formatting_preserves_recent_and_pagination
+test_chat_members_formatting_preserves_pagination
+test_chat_table_escapes_terminal_controls_preserving_jsonl
+test_chat_artifact_ref_scopes_by_transport_identity
+""",
 }
 
 FULL_ONLY = {
@@ -240,7 +276,7 @@ PARAMETER_COUNTS.update({
     "test_catalog.py::test_catalog_includes_the_workspace_module_in_its_verified_closure": 3,
     "test_catalog.py::test_catalog_includes_collaboration_in_its_verified_closure": 3,
     "test_catalog.py::test_catalog_refuses_unusable_installed_evidence": 17,
-    "test_catalog.py::test_catalog_refuses_changed_construction_resources": 16,
+    "test_catalog.py::test_catalog_refuses_changed_construction_resources": 17,
     "test_cli.py::test_cli_dispatch_preserves_exact_client_controls": 9,
     "test_cli.py::test_http_failures_are_not_retried_or_redirected": 4,
     "test_cli.py::test_http_total_deadline_releases_viewer_lock_despite_continuing_traffic": 2,
@@ -253,7 +289,7 @@ PARAMETER_COUNTS.update({
     "test_client.py::test_malformed_success_objects_do_not_confirm_an_operation": 6,
     "test_client.py::test_scan_validates_body_free_returned_only_progress_without_reading": 4,
     "test_distribution.py::test_installed_catalog_worker_preserves_isolation": 2,
-    "test_setup_distribution.py::test_independent_sdist_refuses_missing_construction_input": 6,
+    "test_setup_distribution.py::test_independent_sdist_refuses_missing_construction_input": 7,
     "test_distribution.py::test_source_independent_wheel": 2,
     "test_hosting.py::test_absolute_ingress_deadline_retires_slow_input_and_releases_admission": 2,
     "test_hosting.py::test_configuration_refuses_without_echoing_values": 7,
@@ -281,7 +317,7 @@ PARAMETER_COUNTS.update({
 })
 
 
-def membership(nodes):
+def membership(nodes: Sequence[str]) -> dict[str, str]:
     """Refuse missing/new families and duplicate nodes instead of silently omitting work."""
     if len(nodes) != len(set(nodes)):
         raise ValueError("duplicate Chat qualification nodes")
@@ -296,13 +332,15 @@ def membership(nodes):
     return {node: EXPECTED[node.split("[", 1)[0]] for node in sorted(nodes)}
 
 
-def membership_digest(mapping):
+def membership_digest(mapping: Mapping[str, str]) -> str:
     return hashlib.sha256(
         json.dumps(mapping, sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()
 
 
-def execution_summary(mapping, profile, reports):
+def execution_summary(
+    mapping: Mapping[str, str], profile: str, reports: Iterable[ExecutionReport],
+) -> dict[str, Any]:
     if profile not in {"acceptance", "full"}:
         raise ValueError("unknown Chat qualification lane")
     expected = {

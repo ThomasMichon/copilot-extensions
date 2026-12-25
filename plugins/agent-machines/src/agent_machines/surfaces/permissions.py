@@ -21,6 +21,7 @@ now; a future worktree picks the grant up at its next restore. Secret files
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Any
 
@@ -43,8 +44,9 @@ def apply(
     home: Path | None = None,
     dry_run: bool = True,
 ) -> SurfaceResult:
+    explicit_home = home is not None
     home = home or copilot_home()
-    user_home = home.parent
+    user_home = home.parent if explicit_home else Path(os.path.expanduser("~"))
     path = home / PERMISSIONS_FILE
     live = read_json(path)
     live_locations = live.get("locations") or {}

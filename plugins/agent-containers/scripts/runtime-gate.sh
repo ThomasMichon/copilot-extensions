@@ -1,13 +1,49 @@
 #!/usr/bin/env bash
 set -euo pipefail
+entry_fail() {
+    local code="$1" cause="${2:-runtime-selection-failed}"
+    local evidence="${BASH_SOURCE[0]%/*}/command-errors/command-errors.sh"
+    if [[ -f "$evidence" ]] && . "$evidence" &&
+        declare -F command_error_write >/dev/null &&
+        command_error_write agent-containers agent-containers-runtime-gate "$cause" "$code"; then
+        :
+    else
+        printf '%s\n' 'command evidence unavailable (Containers entry); inspect command-error discovery' >&2
+    fi
+    exit "$code"
+}
+entry_unhandled() {
+    local code="$1"
+    [[ $- != *e* ]] || entry_fail "$code" explicit-error
+}
+trap 'entry_unhandled "$?"' ERR
 
 export PYTHONUTF8=1
 unset PYTHONPATH PYTHONHOME
+# Launch-plan contract: v1
+# A namespace poller may request this, then replay the reported launch while
+# every reported admission input is unchanged; never inherit the request.
+LAUNCH_PLAN="${COPILOT_EXTENSIONS_LAUNCH_PLAN:-}"
+unset COPILOT_EXTENSIONS_LAUNCH_PLAN
+LAUNCH_PLAN_EMITTER='import json,os,sys
+a=sys.argv[1:];n=int(a[1]);s=a[2:2+n];m=int(a[2+n]);v=a[3+n:3+n+m]
+e={k:x for k,x in os.environ.items() if k not in ("COPILOT_EXTENSIONS_BOOT_TRACE_SHIM_START_MS","__PYVENV_LAUNCHER__")}
+sys.stdout.write(json.dumps({"contract":"copilot-extensions.launch-plan/v1","runtimeRoot":a[0],"checks":[s]+([v] if v else []),"argv":a[3+n+m:],"cwd":os.getcwd(),"environment":e}))'
+
+READINESS_PROBE=0
+for ARGUMENT in "$@"; do
+    case "$ARGUMENT" in
+        --v|--ve|--ver|--verb|--verbo|--verbos|--verbose) ;;
+        -v*) [[ "$ARGUMENT" =~ ^-v+$ ]] || break ;;
+        installer-readiness|invocation-contract) READINESS_PROBE=1; break ;;
+        *) break ;;
+    esac
+done
 
 PAYLOAD_ROOT="${AGENT_CONTAINERS_PAYLOAD_ROOT:-}"
 [[ "$PAYLOAD_ROOT" == /* && -d "$PAYLOAD_ROOT" ]] || {
     printf '[agent-containers] owning payload root is unavailable.\n' >&2
-    exit 126
+    entry_fail 126 entrypoint-unavailable
 }
 
 SCRIPT_DIR="$PAYLOAD_ROOT/scripts"
@@ -48,18 +84,61 @@ legacy_invocation_allowed() {
 }
 
 resolve_runtime() {
+    local result
     AGENT_RT_PY=""
     AGENT_RT_ROOT="$RUNTIME_ROOT"
     export AGENT_RT_ROOT
     local AGENT_RT_RESOLVE_TRACE_MODE="${1:-ready}"
+    # Bash 3.2 does not reliably extend the caller's conditional through source.
+    set +e
     # shellcheck source=/dev/null
-    if ! . "$RUNTIME_RESOLVER"; then
+    . "$RUNTIME_RESOLVER"
+    result=$?
+    set -e
+    if [[ "$result" -eq 0 && -n "${AGENT_RT_ROOT:-}" ]]; then
+        RUNTIME_ROOT="$AGENT_RT_ROOT"
+    fi
+    if [[ "$result" -ne 0 ]]; then
         printf '[agent-containers] runtime resolver failed; update the owning installation.\n' >&2
-        exit 126
+        entry_fail 126
     fi
 }
 
+admit_runtime_python() (
+    local expected="$1" provider="$SCRIPT_DIR/_bootstrap_python/bootstrap-uv.sh"
+    local capture="$SCRIPT_DIR/native_capture.sh" uv
+    # Admission owns these descriptors only in its subshell, not the application.
+    exec 5>&- 6>&- 7>&- 8>&- 9>&-
+    if [[ ! -f "$capture" ]]; then
+        capture="$PAYLOAD_ROOT/../../libs/agent-procutil/src/agent_procutil/native_capture.sh"
+    fi
+    if [[ ! -f "$provider" || ! -f "$capture" ]]; then
+        printf '%s\n' '[agent-containers] application runtime admission support is unavailable; use explicit setup.' >&2
+        entry_fail 126 entrypoint-unavailable
+    fi
+    uv="$(command -v uv)" || {
+        printf '%s\n' '[agent-containers] uv is unavailable; prepare the command prerequisites through explicit setup.' >&2
+        entry_fail 126 uv-unavailable
+    }
+    . "$capture"
+    if ! capture_native_process 10 "$BASH" -c \
+        '. "$1"; resolve_uv_runtime_python "$2" "$3"' \
+        containers-runtime-admission "$provider" "$expected" "$uv"; then
+        printf '%s\n' '[agent-containers] application runtime admission failed; use explicit setup.' >&2
+        entry_fail 126
+    fi
+    printf '%s\n' "$__native_capture_output"
+)
+
+launch_runtime() {
+    [[ "$LAUNCH_PLAN" == v1 ]] || exec "$@"
+    exec "$1" -I -S -c "$LAUNCH_PLAN_EMITTER" "$RUNTIME_ROOT" \
+        "${#STATUS_ARGS[@]}" "${STATUS_ARGS[@]}" \
+        "${#VALIDATE_ARGS[@]}" ${VALIDATE_ARGS[@]+"${VALIDATE_ARGS[@]}"} "$@"
+}
+
 run_runtime() {
+    AGENT_RT_PY="$(admit_runtime_python "$AGENT_RT_PY")" || exit 126
     export AGENT_CONTAINERS_HOME="$RUNTIME_ROOT"
     export AGENT_CONTAINERS_STATE_DIR="$RUNTIME_ROOT"
     export AGENT_CONTAINERS_PAYLOAD_ROOT="$PAYLOAD_ROOT"
@@ -68,21 +147,31 @@ run_runtime() {
     else
         unset COPILOT_EXTENSIONS_CONTEXT
     fi
+    if [[ "$READINESS_PROBE" == 1 ]]; then
+        exec "$AGENT_RT_PY" -I -B -X utf8 "$SCRIPT_DIR/versioned_runtime_probe.py" \
+            --plugin agent-containers --module agent_containers -- "$@"
+    fi
+    if [[ -f "$SCRIPT_DIR/command-errors.pyz" ]]; then
+        launch_runtime "$AGENT_RT_PY" "$SCRIPT_DIR/command-errors.pyz" run \
+            agent-containers agent-containers-runtime agent_containers -- "$@"
+    fi
+    printf '%s\n' '[agent-containers] command evidence support unavailable; original command continues.' >&2
     exec "$AGENT_RT_PY" -m agent_containers "$@"
 }
 
 [[ -f "$MODE_RUNNER" && -f "$JSON_QUERY" && -f "$RUNTIME_RESOLVER" &&
    -f "$INSTALLER" ]] || {
     printf '[agent-containers] installation-context runtime support is unavailable.\n' >&2
-    exit 126
+    entry_fail 126 entrypoint-unavailable
 }
 grep -Fq '# Trace contract: normal/read-only/ready-v1' "$RUNTIME_RESOLVER" || {
     printf '[agent-containers] read-only runtime resolver is unavailable; update the owning installation.\n' >&2
-    exit 126
+    entry_fail 126 entrypoint-unavailable
 }
 
 RUNTIME_ROOT="$LEGACY_ROOT"
 CONTEXT=""
+VALIDATE_ARGS=()
 STATUS_ARGS=(
     status
     --payload-root "$PAYLOAD_ROOT"
@@ -104,7 +193,7 @@ set -e
 if [[ "$RESOLUTION_RC" -ne 0 ]]; then
     printf '[agent-containers] installation context could not be resolved: %s\n' \
         "$RESOLUTION" >&2
-    exit 126
+    entry_fail 126
 fi
 
 RESOLUTION_STATUS="$(json_get "$RESOLUTION" "$(json_path status)" 2>/dev/null || true)"
@@ -115,7 +204,7 @@ INSTALL_GENERATION="$(json_get "$RESOLUTION" "$(json_path installGeneration)" 2>
 if legacy_invocation_allowed "$RESOLUTION"; then
     if [[ -n "${COPILOT_EXTENSIONS_CONTEXT:-}" ]]; then
         printf '[agent-containers] requested installation context is not active.\n' >&2
-        exit 126
+        entry_fail 126
     fi
 elif [[ ( "$RESOLUTION_STATUS" == ready &&
           "$RESOLUTION_REASON" == namespaced-active ) ||
@@ -125,21 +214,22 @@ elif [[ ( "$RESOLUTION_STATUS" == ready &&
     CONTEXT="$(json_get "$RESOLUTION" "$(json_path context)" 2>/dev/null || true)"
     if [[ -z "$RUNTIME_ROOT" || -z "$CONTEXT" ]]; then
         printf '[agent-containers] active installation context is incomplete.\n' >&2
-        exit 126
+        entry_fail 126
     fi
     VALIDATION_DURABLE_HOME="$CONTEXT"
     for _part in 1 2 3 4 5; do
         VALIDATION_DURABLE_HOME="$(dirname -- "$VALIDATION_DURABLE_HOME")"
     done
-    VALIDATION="$(
-        bash "$MODE_RUNNER" validate \
-            --context "$CONTEXT" \
-            --durable-home "$VALIDATION_DURABLE_HOME" \
-            --expected-plugin-id agent-containers \
-            --expected-payload-root "$PAYLOAD_ROOT"
-    )" || {
+    VALIDATE_ARGS=(
+        validate
+        --context "$CONTEXT"
+        --durable-home "$VALIDATION_DURABLE_HOME"
+        --expected-plugin-id agent-containers
+        --expected-payload-root "$PAYLOAD_ROOT"
+    )
+    VALIDATION="$(bash "$MODE_RUNNER" "${VALIDATE_ARGS[@]}")" || {
         printf '[agent-containers] installation context validation failed.\n' >&2
-        exit 126
+        entry_fail 126
     }
     VALIDATED_INSTALL_GENERATION="$(
         json_get "$VALIDATION" "$(json_path generation)" 2>/dev/null || true
@@ -147,12 +237,12 @@ elif [[ ( "$RESOLUTION_STATUS" == ready &&
     [[ "$VALIDATED_INSTALL_GENERATION" == "$INSTALL_GENERATION" &&
        "$(json_get "$VALIDATION" "$(json_path pluginRoot)")" == "$RUNTIME_ROOT" ]] || {
         printf '[agent-containers] installation context generation does not match governance.\n' >&2
-        exit 126
+        entry_fail 126
     }
 else
     printf '[agent-containers] installation context blocks invocation: status=%s reason=%s.\n' \
         "${RESOLUTION_STATUS:-invalid}" "${RESOLUTION_REASON:-invalid}" >&2
-    exit 126
+    entry_fail 126
 fi
 
 if [[ -z "$CONTEXT" ]]; then
@@ -160,7 +250,7 @@ if [[ -z "$CONTEXT" ]]; then
 fi
 [[ "$RUNTIME_ROOT" == /* ]] || {
     printf '[agent-containers] installation context is missing the canonical runtime root.\n' >&2
-    exit 126
+    entry_fail 126
 }
 
 resolve_runtime
@@ -170,7 +260,7 @@ fi
 
 if [[ -n "${AGENT_CONTAINERS_NO_SELFPROVISION:-}" ]]; then
     printf '[agent-containers] runtime not provisioned (AGENT_CONTAINERS_NO_SELFPROVISION set).\n' >&2
-    exit 1
+    entry_fail 1 python-unavailable
 fi
 
 assert_runtime_publication() {
@@ -191,7 +281,7 @@ assert_runtime_publication() {
           "$(json_get "$probe" "$root_path")" != "$RUNTIME_ROOT" ||
           "$(json_get "$probe" "$(json_path deployment path)")" != "$RUNTIME_ROOT/runtime-deployment.json" ]]; then
         printf '[agent-containers] Runtime publication refused: %s Use explicit installation management to install or repair this runtime.\n' "$probe" >&2
-        exit 3
+        entry_fail 3
     fi
     if [[ -n "$CONTEXT" ]]; then
         if [[ "$(json_get "$probe" status)" != ready &&
@@ -200,12 +290,12 @@ assert_runtime_publication() {
               "$(json_get "$probe" context)" != "$CONTEXT" ||
               "$(json_get "$probe" installGeneration)" != "$INSTALL_GENERATION" ]]; then
             printf '[agent-containers] Runtime publication refused: %s Decision no longer admits the validated installation context.\n' "$probe" >&2
-            exit 3
+            entry_fail 3
         fi
     else
         if ! legacy_invocation_allowed "$probe"; then
             printf '[agent-containers] Runtime publication refused: %s Use explicit installation management to migrate this runtime.\n' "$probe" >&2
-            exit 3
+            entry_fail 3
         fi
         probe="$(bash "$MODE_RUNNER" probe-legacy --payload-root "$PAYLOAD_ROOT" \
             --plugin-id agent-containers --legacy-root "$RUNTIME_ROOT")" || rc=$?
@@ -215,7 +305,7 @@ assert_runtime_publication() {
               "$(json_get "$probe" "$(json_path legacy root)")" != "$RUNTIME_ROOT" ]] ||
            ! legacy_invocation_allowed "$probe"; then
             printf '[agent-containers] Runtime publication refused: %s Use explicit installation management to install or repair this runtime.\n' "$probe" >&2
-            exit 3
+            entry_fail 3
         fi
     fi
 }
@@ -268,7 +358,7 @@ else
             if [[ "$_reap_waits" -ge 30 ]]; then
                 printf '[agent-containers] provisioning reaper mutex is unavailable: %s; retry or repair it through explicit installation management.\n' \
                     "$_reap_mutex" >&2
-                exit 126
+                entry_fail 126 bootstrap-failed
             fi
             _reap_waits=$((_reap_waits + 1))
             sleep 1
@@ -314,7 +404,7 @@ if [[ "$PROVISION_EXIT" -ne 0 ]]; then
     printf 'failed rc=%s %s\n' "$PROVISION_EXIT" "$(date -u +%FT%TZ 2>/dev/null)" > "$STATUS_PATH" 2>/dev/null || true
     printf '[agent-containers] provisioning FAILED. See the log above; retry, or run: bash "%s" provision --install-dir "%s"\n' \
         "$INSTALLER" "$RUNTIME_ROOT" >&2
-    exit "$PROVISION_EXIT"
+    entry_fail "$PROVISION_EXIT" bootstrap-failed
 fi
 
 resolve_runtime
@@ -326,4 +416,4 @@ if [[ -n "$AGENT_RT_PY" ]]; then
 fi
 printf 'failed rc=1 %s\n' "$(date -u +%FT%TZ 2>/dev/null)" > "$STATUS_PATH" 2>/dev/null || true
 printf '[agent-containers] provisioning completed without a resolvable runtime.\n' >&2
-exit 1
+entry_fail 1 bootstrap-failed

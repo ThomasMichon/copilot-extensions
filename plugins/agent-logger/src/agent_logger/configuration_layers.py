@@ -4,23 +4,29 @@ from __future__ import annotations
 
 import json
 import os
-import sys
 from pathlib import Path
+from typing import Any
 
 from configuration_context import context_from_owner, delivered_context, read_owner_context
-from configuration_layers import compose
+from configuration_context.footprint import (
+    application_root, retained_runtime_sdk, same_owner, worktrees_runtime_root,
+)
+from configuration_layers import Layer, LayerOwner, compose
 
-from . import _peer_launch
+from . import _peer_launch as _peer_launch
 
 
-def _legacy_owner_prefix():
+def _legacy_owner_prefix() -> list[str]:
     from configuration_context import ready_owner_prefix
 
     from .repo_trust import _default_repos_yaml_root
 
-    bootstrap = Path(sys.prefix) / ".runtime-bootstrap" / "versioned_runtime.py"
-    if bootstrap.is_file() and not bootstrap.is_symlink():
+    application = application_root("agent-logger", origin=__file__)
+    bootstrap = retained_runtime_sdk()
+    if bootstrap is not None:
         path = bootstrap
+    elif application is not None:
+        return []
     else:
         payload = Path(__file__).resolve().parents[2]
         manifest = payload / "plugin.json"
@@ -31,13 +37,18 @@ def _legacy_owner_prefix():
         path = payload / "scripts" / "versioned_runtime.py"
         if not path.is_file() or path.is_symlink():
             return []
+    from configuration_context.readiness import qualify_resolver
+
+    qualify_resolver(path, "agent-logger", "agent_logger")
     sdk = _peer_launch._load_primitive(path, "_logger_configuration_versioned_runtime")
-    return ready_owner_prefix(
-        _default_repos_yaml_root().absolute(), "agent_worktrees", resolver=sdk.resolve_python,
+    runtime = (
+        worktrees_runtime_root(application) if application is not None
+        else _default_repos_yaml_root().absolute()
     )
+    return ready_owner_prefix(runtime, "agent_worktrees", resolver=sdk.resolve_python)
 
 
-def worktrees_owner_command(home: Path) -> tuple[list[str], dict[str, str] | None, dict | None]:
+def worktrees_owner_command(home: Path) -> tuple[list[str], dict[str, str] | None, dict[str, Any] | None]:
     """Select the existing optional native owner boundary without provisioning."""
     raw = os.environ.get("COPILOT_EXTENSIONS_CONTEXT", "").strip()
     if not raw and (
@@ -46,7 +57,7 @@ def worktrees_owner_command(home: Path) -> tuple[list[str], dict[str, str] | Non
     ):
         raw = str(home / "install.json")
     own = _peer_launch.validate_owner("agent-logger", home, raw) if raw else None
-    if raw:
+    if own is not None:
         receipt = Path(own["cellRoot"]) / "plugins" / "agent-worktrees" / "install.json"
         prefix = _peer_launch.launch_prefix(
             "agent-logger", Path(own["pluginRoot"]), raw, "agent-worktrees",
@@ -58,11 +69,12 @@ def worktrees_owner_command(home: Path) -> tuple[list[str], dict[str, str] | Non
         from .repo_trust import _default_repos_yaml_root
 
         environment = _peer_launch.legacy_peer_environment(dict(os.environ))
-        environment["AGENT_HOME"] = str(_default_repos_yaml_root().parent)
+        if application_root("agent-logger", origin=__file__) is None:
+            environment["AGENT_HOME"] = str(_default_repos_yaml_root().parent)
     return prefix, environment, own
 
 
-def _owner_report(root: Path, home: Path):
+def _owner_report(root: Path, home: Path) -> dict[str, Any] | None:
     prefix, environment, own = worktrees_owner_command(home)
     report = delivered_context(repository_root=root)
     if report is not None:
@@ -74,15 +86,12 @@ def _owner_report(root: Path, home: Path):
         context = context_from_owner(fresh)
         if own is not None and context["installation_cell"] != str(own["cellRoot"]):
             raise ValueError("configuration owner belongs to another installation cell")
-        if report is not None and (
-            context["repository_id"] != context_from_owner(report)["repository_id"]
-            or context["installation_cell"] != context_from_owner(report)["installation_cell"]
-        ):
+        if report is not None and not same_owner(context, context_from_owner(report)):
             raise ValueError("configuration projection differs from the current owner")
     return fresh
 
 
-def _organization_file(root: Path):
+def _organization_file(root: Path) -> Path | None:
     from .config import REPO_CONFIG_FILENAMES
     from .repo_trust import has_symlink_ancestor
 
@@ -93,7 +102,10 @@ def _organization_file(root: Path):
     return None
 
 
-def load_organization_layers(root, base_path, base_data, machine_data, home):
+def load_organization_layers(
+    root: Path, base_path: Path | None, base_data: dict[str, Any],
+    machine_data: dict[str, Any], home: Path,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, LayerOwner]]:
     from .config import DEFAULTS, _deep_merge, _load_repo_config
     from .repo_trust import repo_config_is_trusted
 
@@ -105,7 +117,7 @@ def load_organization_layers(root, base_path, base_data, machine_data, home):
     repository_id = context["repository_id"]
     machine = context["execution_machine"]
     cell = context["installation_cell"]
-    layers = [{"id": "defaults", "tier": "defaults", "origin": "defaults", "values": DEFAULTS}]
+    layers: list[Layer] = [{"id": "defaults", "tier": "defaults", "origin": "defaults", "values": DEFAULTS}]
     if base_path is not None:
         layers.append({
             "id": "repository", "tier": "repository", "origin": "base",
@@ -147,7 +159,9 @@ def load_organization_layers(root, base_path, base_data, machine_data, home):
     return result["values"], repository_data, result["provenance"]
 
 
-def validate_organization_local_path(data, repo_data, previous_path):
+def validate_organization_local_path(
+    data: dict[str, Any], repo_data: dict[str, Any], previous_path: str | None,
+) -> None:
     """Retain the deferred native-path guard for the effective organization value.
 
     Every sync_path consumer reads this value. Raise for the local target;
@@ -166,10 +180,13 @@ def validate_organization_local_path(data, repo_data, previous_path):
             data["sync"]["targets"]["local"]["path"] = previous_path
 
 
-def acquire_organization_preferences(data, root, path, machine_data, home, *, include_repo):
+def acquire_organization_preferences(
+    data: dict[str, Any], root: Path | None, path: Path | None,
+    machine_data: dict[str, Any], home: Path, *, include_repo: bool,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, LayerOwner]]:
     from .config import DEFAULTS, _deep_merge, _load_repo_config
 
-    repo_data = {}
+    repo_data: dict[str, Any] = {}
     if path is not None:
         repo_data = _load_repo_config(path)
         data = _deep_merge(_deep_merge(DEFAULTS, repo_data), machine_data)

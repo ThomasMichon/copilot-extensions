@@ -21,13 +21,18 @@
         "tools/typecheck_catalog_views.py",
         "tools/typecheck_bootstrap_views.py",
         "tools/typecheck_new_code.py",
+        "tools/typecheck_programs.py",
         "tools/cache_directory_paths.py",
         "tools/test_typecheck.py",
+        "tools/test_typecheck_programs.py",
+        "tools/promotion_unit_tests/test_typecheck.py",
         "tools/promotion_unit_tests/test_typecheck_catalog.py",
+        "tools/promotion_unit_tests/test_typecheck_emitted.py",
         "tools/promotion_unit_tests/test_typecheck_new_code.py"
       ],
       "exclude": [],
-      "level": "strict"
+      "level": "strict",
+      "requirements": "tools/typecheck-yaml-requirements.txt"
     },
     {
       "name": "devcontainer",
@@ -51,6 +56,12 @@
       "name": "fleet-manager",
       "include": [
         "fleet-manager"
+      ],
+      "import_roots": [
+        "tools",
+        "worktree-manager/scripts",
+        "libs/installer-engine",
+        "libs/versioned-runtime"
       ],
       "exclude": [],
       "level": "pending",
@@ -154,6 +165,15 @@
       "level": "strict"
     },
     {
+      "name": "lib-gateway-entra",
+      "include": [
+        "libs/gateway-entra"
+      ],
+      "exclude": [],
+      "level": "strict",
+      "requirements": "tools/typecheck-service-ssh-requirements.txt"
+    },
+    {
       "name": "lib-installation-context",
       "include": [
         "libs/installation-context"
@@ -204,8 +224,11 @@
         "libs/payload-invocation/bootstrap_python.py",
         "libs/payload-invocation/command_binding.py",
         "libs/payload-invocation/command_lifecycle.py",
+        "libs/payload-invocation/command_evidence.py",
         "libs/payload-invocation/generate.py",
-        "libs/payload-invocation/runtime_admission.py"
+        "libs/payload-invocation/native_consumers.py",
+        "libs/payload-invocation/runtime_admission.py",
+        "libs/payload-invocation/template_rendering.py"
       ],
       "exclude": [],
       "level": "pending",
@@ -348,6 +371,7 @@
     },
     {
       "name": "lib-versioned-runtime",
+      "requirements": "tools/typecheck-build-requirements.txt",
       "include": [
         "libs/versioned-runtime"
       ],
@@ -361,6 +385,22 @@
       "name": "lib-work-coalescing-singleton",
       "include": [
         "libs/work-coalescing-singleton"
+      ],
+      "exclude": [],
+      "level": "strict"
+    },
+    {
+      "name": "lib-killswitch",
+      "include": [
+        "libs/killswitch"
+      ],
+      "exclude": [],
+      "level": "strict"
+    },
+    {
+      "name": "lib-cli-core",
+      "include": [
+        "libs/cli-core"
       ],
       "exclude": [],
       "level": "strict"
@@ -393,6 +433,7 @@
     },
     {
       "name": "lib-copilot-driver-core",
+      "requirements": "tools/typecheck-driver-requirements.txt",
       "include": [
         "libs/copilot-driver-core"
       ],
@@ -406,16 +447,27 @@
       ],
       "exclude": [],
       "level": "pending",
-      "requirements": "tools/typecheck-service-index-requirements.txt",
-      "import_roots": ["tools"]
+      "requirements": "tools/typecheck-bridge-requirements.txt",
+      "import_roots": [
+        "tools",
+        "plugins/agent-remote-driver/tests/native",
+        "plugins/agent-remote-driver/tests",
+        "libs/cli-core/src",
+        "libs/killswitch/src"
+      ]
     },
     {
       "name": "agent-codespaces",
+      "requirements": "tools/typecheck-build-requirements.txt",
       "include": [
         "plugins/agent-codespaces"
       ],
       "exclude": [],
-      "level": "pending"
+      "level": "pending",
+      "import_roots": [
+        "libs/cli-core/src",
+        "libs/killswitch/src"
+      ]
     },
     {
       "name": "agent-conduct-guidance",
@@ -423,15 +475,23 @@
         "plugins/agent-conduct-guidance"
       ],
       "exclude": [],
-      "level": "pending"
+      "level": "pending",
+      "import_roots": [
+        "plugins/customizing-copilot/skills/reviewing-customizations/scripts"
+      ]
     },
     {
       "name": "agent-containers",
+      "requirements": "tools/typecheck-build-requirements.txt",
       "include": [
         "plugins/agent-containers"
       ],
       "exclude": [],
-      "level": "pending"
+      "level": "pending",
+      "import_roots": [
+        "libs/cli-core/src",
+        "libs/killswitch/src"
+      ]
     },
     {
       "name": "agent-dispatch",
@@ -440,7 +500,11 @@
       ],
       "exclude": [],
       "level": "pending",
-      "requirements": "tools/typecheck-service-index-requirements.txt"
+      "requirements": "tools/typecheck-dispatch-requirements.txt",
+      "import_roots": [
+        "libs/cli-core/src",
+        "libs/killswitch/src"
+      ]
     },
     {
       "name": "agent-index",
@@ -457,7 +521,8 @@
         "plugins/agent-logger"
       ],
       "exclude": [],
-      "level": "pending"
+      "level": "pending",
+      "requirements": "tools/typecheck-yaml-requirements.txt"
     },
     {
       "name": "agent-machines",
@@ -465,7 +530,12 @@
         "plugins/agent-machines"
       ],
       "exclude": [],
-      "level": "pending"
+      "level": "pending",
+      "requirements": "tools/typecheck-machines-requirements.txt",
+      "import_roots": [
+        "libs/cli-core/src",
+        "libs/killswitch/src"
+      ]
     },
     {
       "name": "agent-mcp",
@@ -473,18 +543,30 @@
         "plugins/agent-mcp"
       ],
       "exclude": [],
-      "level": "pending"
+      "level": "pending",
+      "requirements": "tools/typecheck-yaml-requirements.txt"
     },
     {
       "name": "agent-pull-requests",
+      "import_roots": [
+        "plugins/ai-attribution/scripts",
+        "fleet-manager/tests",
+        "libs/cli-core/src",
+        "libs/killswitch/src",
+        "libs/process-telemetry/src",
+        "tools"
+      ],
       "include": [
         "plugins/agent-pull-requests"
       ],
       "exclude": [],
-      "level": "pending"
+      "level": "pending",
+      "requirements": "tools/typecheck-service-ssh-requirements.txt"
     },
     {
       "name": "agent-remote-driver",
+      "requirements": "tools/typecheck-driver-requirements.txt",
+      "import_roots": ["tools"],
       "include": [
         "plugins/agent-remote-driver"
       ],
@@ -504,17 +586,40 @@
       "include": [
         "plugins/agent-ssh"
       ],
+      "import_roots": [
+        "tools",
+        "libs/cli-core/src",
+        "libs/killswitch/src"
+      ],
       "exclude": [],
-      "level": "pending"
+      "level": "pending",
+      "requirements": "tools/typecheck-runner-requirements.txt"
     },
     {
       "name": "agent-vault",
+      "python_version": "3.11",
       "include": [
         "plugins/agent-vault"
       ],
       "import_roots": [
         "fleet-manager/tests",
-        "plugins/agent-vault/tests"
+        "tools",
+        "plugins/agent-vault",
+        "plugins/agent-vault/scripts",
+        "libs/agent-procutil/src",
+        "libs/single-instance-lease/src",
+        "libs/zdd/src"
+      ],
+      "program_roots": [
+        {
+          "root": "plugins/agent-vault",
+          "import_roots": [
+            "plugins/agent-vault/tests",
+            "plugins/agent-vault/scripts",
+            "plugins/agent-vault/src",
+            "plugins/agent-vault/scripts/configuration-layers/src"
+          ]
+        }
       ],
       "exclude": [],
       "level": "pending",
@@ -522,11 +627,77 @@
     },
     {
       "name": "agent-worktrees",
+      "requirements": "tools/typecheck-worktrees-requirements.txt",
       "include": [
         "plugins/agent-worktrees"
       ],
+      "exclude": [
+        "plugins/agent-worktrees/scripts/_runtime_admission"
+      ],
+      "level": "pending",
+      "import_roots": [
+        "plugins/agent-worktrees/scripts/_runtime_admission/tools",
+        "plugins/agent-worktrees/scripts/_runtime_admission/worktree-manager/src",
+        "plugins/agent-worktrees/scripts/_runtime_admission/libs/agent-procutil/src",
+        "plugins/agent-worktrees/scripts/_runtime_admission/libs/installation-context",
+        "plugins/agent-worktrees/scripts/_runtime_admission/libs/installer-engine",
+        "plugins/agent-worktrees/scripts/_runtime_admission/libs/plugin-resolve/src",
+        "plugins/agent-worktrees/scripts/_runtime_admission/libs/single-instance-lease/src",
+        "plugins/agent-worktrees/scripts/_runtime_admission/libs/update-driver/src",
+        "plugins/agent-worktrees/scripts/_runtime_admission/libs/update-telemetry/src",
+        "plugins/agent-worktrees/scripts/_runtime_admission/libs/versioned-runtime",
+        "plugins/agent-worktrees/scripts/_runtime_admission/libs/zdd/src",
+        "plugins/agent-worktrees",
+        "plugins/agent-worktrees/tests",
+        "plugins/agent-worktrees/tests/native",
+        "worktree-manager/tests",
+        "libs/killswitch/src",
+        "libs/cli-core/src",
+        "tools"
+      ]
+    },
+    {
+      "name": "agent-worktrees-admission-toolkit",
+      "include": [
+        "plugins/agent-worktrees/scripts/_runtime_admission"
+      ],
+      "program_roots": [
+        {
+          "root": "plugins/agent-worktrees/scripts/_runtime_admission",
+          "import_roots": [
+            "plugins/agent-worktrees/scripts/_runtime_admission/tools",
+            "plugins/agent-worktrees/scripts/_runtime_admission/worktree-manager/src",
+            "plugins/agent-worktrees/scripts/_runtime_admission/libs/agent-procutil/src",
+            "plugins/agent-worktrees/scripts/_runtime_admission/libs/installation-context",
+            "plugins/agent-worktrees/scripts/_runtime_admission/libs/installer-engine",
+            "plugins/agent-worktrees/scripts/_runtime_admission/libs/plugin-resolve/src",
+            "plugins/agent-worktrees/scripts/_runtime_admission/libs/single-instance-lease/src",
+            "plugins/agent-worktrees/scripts/_runtime_admission/libs/update-driver/src",
+            "plugins/agent-worktrees/scripts/_runtime_admission/libs/update-telemetry/src",
+            "plugins/agent-worktrees/scripts/_runtime_admission/libs/versioned-runtime",
+            "plugins/agent-worktrees/scripts/_runtime_admission/libs/zdd/src"
+          ]
+        }
+      ],
       "exclude": [],
-      "level": "pending"
+      "level": "pending",
+      "requirements": "tools/typecheck-worktrees-requirements.txt",
+      "additional_python_versions": [
+        "3.11"
+      ],
+      "import_roots": [
+        "plugins/agent-worktrees/scripts/_runtime_admission/tools",
+        "plugins/agent-worktrees/scripts/_runtime_admission/worktree-manager/src",
+        "plugins/agent-worktrees/scripts/_runtime_admission/libs/agent-procutil/src",
+        "plugins/agent-worktrees/scripts/_runtime_admission/libs/installation-context",
+        "plugins/agent-worktrees/scripts/_runtime_admission/libs/installer-engine",
+        "plugins/agent-worktrees/scripts/_runtime_admission/libs/plugin-resolve/src",
+        "plugins/agent-worktrees/scripts/_runtime_admission/libs/single-instance-lease/src",
+        "plugins/agent-worktrees/scripts/_runtime_admission/libs/update-driver/src",
+        "plugins/agent-worktrees/scripts/_runtime_admission/libs/update-telemetry/src",
+        "plugins/agent-worktrees/scripts/_runtime_admission/libs/versioned-runtime",
+        "plugins/agent-worktrees/scripts/_runtime_admission/libs/zdd/src"
+      ]
     },
     {
       "name": "ai-attribution",
@@ -537,14 +708,6 @@
       "level": "strict"
     },
     {
-      "name": "budget-guidance",
-      "include": [
-        "plugins/budget-guidance"
-      ],
-      "exclude": [],
-      "level": "pending"
-    },
-    {
       "name": "context-handoff",
       "include": [
         "plugins/context-handoff"
@@ -553,15 +716,15 @@
       "level": "strict"
     },
     {
-      "name": "copilot-extensions-harness",
+      "name": "copilot-extensions-maintainer",
       "include": [
-        "plugins/copilot-extensions-harness"
+        "plugins/copilot-extensions-maintainer"
       ],
       "exclude": [],
       "level": "pending",
       "import_roots": [
         "tools",
-        "plugins/copilot-extensions-harness/scripts",
+        "plugins/copilot-extensions-maintainer/scripts",
         "plugins/customizing-copilot/skills/reviewing-customizations/scripts",
         "libs/agent-procutil/src"
       ]
@@ -596,7 +759,14 @@
         "services/chat"
       ],
       "exclude": [],
-      "level": "pending"
+      "level": "pending",
+      "requirements": "tools/typecheck-service-chat-requirements.txt",
+      "import_roots": [
+        "services/chat/tests",
+        "libs/agent-procutil/tests",
+        "libs/versioned-runtime",
+        "tools"
+      ]
     },
     {
       "name": "service-dispatch",
@@ -661,13 +831,16 @@
     {
       "name": "repository-tools",
       "include": [
-        "tools"
+        "tools",
+        "install/new-footprint"
       ],
       "import_roots": [
+        "plugins/harness-knowledge/skills/binding-knowledge/scripts",
         "tools",
         "libs/installer-engine",
         "libs/versioned-runtime",
-        "worktree-manager/tests"
+        "worktree-manager/tests",
+        "libs/installation-context/tests"
       ],
       "exclude": [
         "tools/typecheck.py",
@@ -675,11 +848,195 @@
         "tools/typecheck_catalog_views.py",
         "tools/typecheck_bootstrap_views.py",
         "tools/typecheck_new_code.py",
+        "tools/typecheck_programs.py",
         "tools/cache_directory_paths.py",
         "tools/test_typecheck.py",
+        "tools/test_typecheck_programs.py",
+        "tools/promotion_unit_tests/test_typecheck.py",
         "tools/promotion_unit_tests/test_typecheck_catalog.py",
+        "tools/promotion_unit_tests/test_typecheck_emitted.py",
         "tools/promotion_unit_tests/test_typecheck_new_code.py"
       ],
+      "level": "pending",
+      "requirements": "tools/typecheck-tools-requirements.txt"
+    },
+    {
+      "name": "worktree-manager-application",
+      "include": [
+        "apps/worktree-manager"
+      ],
+      "exclude": [],
+      "level": "pending",
+      "requirements": "tools/typecheck-runner-requirements.txt"
+    },
+    {
+      "name": "fleet-manager-application",
+      "include": [
+        "apps/fleet-manager"
+      ],
+      "exclude": [],
+      "level": "pending",
+      "requirements": "tools/typecheck-runner-requirements.txt"
+    },
+    {
+      "name": "agent-chat-service-application",
+      "include": [
+        "apps/agent-chat-service"
+      ],
+      "exclude": [],
+      "level": "pending",
+      "requirements": "tools/typecheck-runner-requirements.txt"
+    },
+    {
+      "name": "agent-pull-requests-service-application",
+      "include": [
+        "apps/agent-pull-requests-service"
+      ],
+      "exclude": [],
+      "level": "pending",
+      "requirements": "tools/typecheck-runner-requirements.txt"
+    },
+    {
+      "name": "agent-dispatch-service-application",
+      "include": [
+        "apps/agent-dispatch-service"
+      ],
+      "exclude": [],
+      "level": "pending",
+      "requirements": "tools/typecheck-runner-requirements.txt"
+    },
+    {
+      "name": "agent-ssh-service-application",
+      "include": [
+        "apps/agent-ssh-service"
+      ],
+      "exclude": [],
+      "level": "pending",
+      "requirements": "tools/typecheck-runner-requirements.txt"
+    },
+    {
+      "name": "agent-index-service-application",
+      "include": [
+        "apps/agent-index-service"
+      ],
+      "exclude": [],
+      "level": "pending",
+      "requirements": "tools/typecheck-runner-requirements.txt"
+    },
+    {
+      "name": "agent-bridge-application",
+      "include": [
+        "apps/agent-bridge"
+      ],
+      "exclude": [],
+      "level": "pending",
+      "requirements": "tools/typecheck-runner-requirements.txt"
+    },
+    {
+      "name": "agent-codespaces-application",
+      "include": [
+        "apps/agent-codespaces"
+      ],
+      "exclude": [],
+      "level": "pending",
+      "requirements": "tools/typecheck-runner-requirements.txt"
+    },
+    {
+      "name": "agent-containers-application",
+      "include": [
+        "apps/agent-containers"
+      ],
+      "exclude": [],
+      "level": "pending",
+      "requirements": "tools/typecheck-runner-requirements.txt"
+    },
+    {
+      "name": "agent-dispatch-application",
+      "include": [
+        "apps/agent-dispatch"
+      ],
+      "exclude": [],
+      "level": "pending",
+      "requirements": "tools/typecheck-runner-requirements.txt"
+    },
+    {
+      "name": "agent-index-application",
+      "include": [
+        "apps/agent-index"
+      ],
+      "exclude": [],
+      "level": "pending",
+      "requirements": "tools/typecheck-runner-requirements.txt"
+    },
+    {
+      "name": "agent-logger-application",
+      "include": [
+        "apps/agent-logger"
+      ],
+      "exclude": [],
+      "level": "pending",
+      "requirements": "tools/typecheck-runner-requirements.txt"
+    },
+    {
+      "name": "agent-machines-application",
+      "include": [
+        "apps/agent-machines"
+      ],
+      "exclude": [],
+      "level": "pending",
+      "requirements": "tools/typecheck-runner-requirements.txt"
+    },
+    {
+      "name": "agent-mcp-application",
+      "include": [
+        "apps/agent-mcp"
+      ],
+      "exclude": [],
+      "level": "pending",
+      "requirements": "tools/typecheck-runner-requirements.txt"
+    },
+    {
+      "name": "agent-pull-requests-application",
+      "include": [
+        "apps/agent-pull-requests"
+      ],
+      "exclude": [],
+      "level": "pending",
+      "requirements": "tools/typecheck-runner-requirements.txt"
+    },
+    {
+      "name": "agent-remote-driver-application",
+      "include": [
+        "apps/agent-remote-driver"
+      ],
+      "exclude": [],
+      "level": "pending",
+      "requirements": "tools/typecheck-runner-requirements.txt"
+    },
+    {
+      "name": "agent-ssh-application",
+      "include": [
+        "apps/agent-ssh"
+      ],
+      "exclude": [],
+      "level": "pending",
+      "requirements": "tools/typecheck-runner-requirements.txt"
+    },
+    {
+      "name": "agent-vault-application",
+      "include": [
+        "apps/agent-vault"
+      ],
+      "exclude": [],
+      "level": "pending",
+      "requirements": "tools/typecheck-runner-requirements.txt"
+    },
+    {
+      "name": "agent-worktrees-application",
+      "include": [
+        "apps/agent-worktrees"
+      ],
+      "exclude": [],
       "level": "pending",
       "requirements": "tools/typecheck-runner-requirements.txt"
     },
@@ -689,7 +1046,17 @@
         "worktree-manager"
       ],
       "exclude": [],
-      "level": "pending"
+      "level": "pending",
+      "import_roots": [
+        "tools",
+        "libs/installer-engine",
+        "libs/killswitch/src",
+        "libs/versioned-runtime",
+        "worktree-manager/tests",
+        "worktree-manager/tests/production_picker",
+        "worktree-manager/tests/native"
+      ],
+      "requirements": "tools/typecheck-manager-requirements.txt"
     }
   ]
 }

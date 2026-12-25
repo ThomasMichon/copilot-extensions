@@ -17,6 +17,7 @@ from __future__ import annotations
 import os
 import platform
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from dropin_registry import Finding, ScanAuthority
@@ -101,6 +102,11 @@ def _verified_project_roots(
     plat = _platform_key()
     roots: list[tuple[str, Path]] = []
     registry_indeterminate = False
+    # Collect cold-miss candidates while preserving deterministic sorted order.
+    # Each entry in `ordered` is either ("hit", name, canonical, inputs) or
+    # ("probe", name, canonical, expected_identity, inputs).
+    ordered: list[tuple[str, str, Path, str | None, str | None]] = []
+    git_executable = _resolver._git_executable()
     for raw_name in sorted(projects, key=str):
         project = projects[raw_name]
         if not isinstance(raw_name, str) or not isinstance(project, dict):
@@ -168,29 +174,56 @@ def _verified_project_roots(
             continue
         expected_identity = normalize_remote(expected_remote)
         inputs = (
-            identity_inputs(canonical, expected_identity, _resolver._git_executable())
+            identity_inputs(canonical, expected_identity, git_executable)
             if expected_identity is not None else None
         )
         key = str(canonical)
         if inputs is not None and previous.get(key) == inputs:
+            ordered.append(("hit", name, canonical, expected_identity, inputs))
+            continue
+        ordered.append(("probe", name, canonical, expected_identity, inputs))
+
+    def _probe_one(
+        item: tuple[str, str, Path, str | None, str | None],
+    ) -> tuple[str, Path, str | None, str | None, Path | None, str | None, BaseException | None]:
+        _, name, canonical, expected_identity, inputs = item
+        try:
+            top = git_root(canonical, _resolver._git, _same_file)
+            actual_remote = _resolver._git(canonical, "remote", "get-url", "origin")
+            return name, canonical, expected_identity, inputs, top, actual_remote, None
+        except (subprocess.CalledProcessError, OSError, subprocess.TimeoutExpired) as exc:
+            return name, canonical, expected_identity, inputs, None, None, exc
+
+    probe_items = [item for item in ordered if item[0] == "probe"]
+    probed: dict[tuple[str, Path], tuple[Path | None, str | None, BaseException | None]] = {}
+    if len(probe_items) > 1:
+        with ThreadPoolExecutor(max_workers=min(4, len(probe_items))) as pool:
+            for name, canonical, _exp, _inp, top, actual_remote, probe_error in pool.map(_probe_one, probe_items):
+                probed[(name, canonical)] = (top, actual_remote, probe_error)
+    elif len(probe_items) == 1:
+        name, canonical, _exp, _inp, top, actual_remote, probe_error = _probe_one(probe_items[0])
+        probed[(name, canonical)] = (top, actual_remote, probe_error)
+
+    for kind, name, canonical, expected_identity, inputs in ordered:
+        key = str(canonical)
+        if kind == "hit":
+            assert inputs is not None
             verified[key] = inputs
             roots.append((name, canonical))
             continue
-        try:
-            top = git_root(canonical, _resolver._git, _same_file)  # a bare anchor counts as its own root
-            actual_remote = _resolver._git(canonical, "remote", "get-url", "origin")
-        except subprocess.CalledProcessError as exc:
+        top, actual_remote, probe_error = probed[(name, canonical)]
+        if isinstance(probe_error, subprocess.CalledProcessError):
             findings.append(
                 _finding(
                     repos_path,
                     "identity-mismatch",
                     target=str(canonical),
                     owner=name,
-                    detail=str(exc),
+                    detail=str(probe_error),
                 )
             )
             continue
-        except (OSError, subprocess.TimeoutExpired) as exc:
+        if probe_error is not None:
             findings.append(
                 _finding(
                     repos_path,
@@ -198,11 +231,12 @@ def _verified_project_roots(
                     status="indeterminate",
                     target=str(canonical),
                     owner=name,
-                    detail=str(exc),
+                    detail=str(probe_error),
                 )
             )
             registry_indeterminate = True
             continue
+        assert top is not None and actual_remote is not None
         actual_identity = normalize_remote(actual_remote)
         if actual_identity is None or expected_identity is None:
             findings.append(

@@ -2,12 +2,63 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
 import os
 from pathlib import Path
 
 
+OWNER_SECURITY_INFORMATION = 0x00000001
 DACL_SECURITY_INFORMATION = 0x00000004
 PROTECTED_DACL_SECURITY_INFORMATION = 0x80000000
+
+
+@lru_cache(maxsize=1)
+def _windows_token_user_sid() -> str:
+    import ctypes
+    from ctypes import wintypes
+    import sys
+
+    if sys.platform != "win32":
+        return ""
+
+    class _SidAttr(ctypes.Structure):
+        _fields_ = [("sid", wintypes.LPVOID), ("attributes", wintypes.DWORD)]
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    advapi = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel.LocalFree.argtypes = [wintypes.LPVOID]
+    kernel.LocalFree.restype = wintypes.LPVOID
+    advapi.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+    advapi.OpenProcessToken.restype = wintypes.BOOL
+    advapi.GetTokenInformation.argtypes = [
+        wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD),
+    ]
+    advapi.GetTokenInformation.restype = wintypes.BOOL
+    advapi.ConvertSidToStringSidW.argtypes = [wintypes.LPVOID, ctypes.POINTER(wintypes.LPWSTR)]
+    advapi.ConvertSidToStringSidW.restype = wintypes.BOOL
+
+    token, text = wintypes.HANDLE(), wintypes.LPWSTR()
+    if not advapi.OpenProcessToken(kernel.GetCurrentProcess(), 8, ctypes.byref(token)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        needed = wintypes.DWORD()
+        advapi.GetTokenInformation(token, 1, None, 0, ctypes.byref(needed))
+        if not needed.value:
+            raise ctypes.WinError(ctypes.get_last_error())
+        buf = ctypes.create_string_buffer(needed.value)
+        if not advapi.GetTokenInformation(token, 1, buf, needed, ctypes.byref(needed)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        user_ptr = ctypes.cast(buf, ctypes.POINTER(_SidAttr)).contents.sid
+        if not advapi.ConvertSidToStringSidW(user_ptr, ctypes.byref(text)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            return text.value or ""
+        finally:
+            kernel.LocalFree(ctypes.cast(text, wintypes.LPVOID))
+    finally:
+        kernel.CloseHandle(token)
 
 
 def reject_links(path: Path) -> None:
@@ -36,8 +87,10 @@ def _private_metadata(path: Path, *, directory: bool) -> os.stat_result:
 
 
 def protect(path: Path, *, directory: bool = False) -> None:
+    import sys
+
     _private_metadata(path, directory=directory)
-    if os.name != "nt":
+    if sys.platform != "win32":
         path.chmod(0o700 if directory else 0o600)
         return
     import ctypes
@@ -55,17 +108,75 @@ def protect(path: Path, *, directory: bool = False) -> None:
     kernel.LocalFree.argtypes = [wintypes.LPVOID]
     kernel.LocalFree.restype = wintypes.LPVOID
     descriptor = wintypes.LPVOID()
-    # Protected DACL: owner and SYSTEM only; child journals inherit protection.
+    # Pin both Owner and explicit allow ACE to TokenUser (not OW) so S4U tasks
+    # whose TokenOwner defaults to BUILTIN\Administrators never lock out TokenUser.
+    sid = _windows_token_user_sid()
     inheritance = "OICI" if directory else ""
-    sddl = f"D:P(A;{inheritance};FA;;;OW)(A;{inheritance};FA;;;SY)"
+    sddl = f"O:{sid}D:P(A;{inheritance};FA;;;{sid})(A;{inheritance};FA;;;SY)"
     if not convert(sddl, 1, ctypes.byref(descriptor), None):
         raise ctypes.WinError(ctypes.get_last_error())
     try:
-        security_information = DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION
-        if not apply(str(path), security_information, descriptor):
-            raise ctypes.WinError(ctypes.get_last_error())
+        owner_dacl_info = (
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION
+        )
+        if not apply(str(path), owner_dacl_info, descriptor):
+            if ctypes.get_last_error() != 5:
+                raise ctypes.WinError(ctypes.get_last_error())
+            # Grant TokenUser full access (including WRITE_OWNER) first, then retry
+            # pinning Owner=TokenUser; fail closed if ownership still cannot be pinned.
+            if not apply(
+                str(path), DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, descriptor,
+            ):
+                raise ctypes.WinError(ctypes.get_last_error())
+            if not apply(str(path), OWNER_SECURITY_INFORMATION, descriptor):
+                raise ctypes.WinError(ctypes.get_last_error())
     finally:
         kernel.LocalFree(descriptor)
+
+
+def _verify_windows_sddl(
+    raw: str, sid: str, *, directory: bool, allow_inherited: bool,
+) -> None:
+    """Validate Windows owner and protected/inherited private DACL SDDL."""
+    import re
+
+    dacl_pos = raw.find("D:")
+    if not raw.startswith("O:") or dacl_pos < 2:
+        raise OSError("Private storage requires TokenUser ownership and a protected DACL.")
+    owner_sid = raw[2:dacl_pos]
+    for marker in ("G:", "S:"):
+        marker_pos = owner_sid.find(marker)
+        if marker_pos >= 0:
+            owner_sid = owner_sid[:marker_pos]
+    dacl_sddl = raw[dacl_pos:]
+    sacl_pos = dacl_sddl.find("S:")
+    if sacl_pos >= 0:
+        dacl_sddl = dacl_sddl[:sacl_pos]
+
+    inheritance = "OICI" if directory else ""
+    system = f"(A;{inheritance};FA;;;SY)"
+    if owner_sid == sid:
+        for principal in (sid, "OW"):
+            owner_ace = f"(A;{inheritance};FA;;;{principal})"
+            if dacl_sddl in {"D:P" + owner_ace + system, "D:P" + system + owner_ace}:
+                return
+    if allow_inherited and not directory:
+        # SQLite sidecars inherit the already-verified private parent's ACEs.
+        # Under S4U, SQLite-created sidecars may carry Owner=BUILTIN\Administrators
+        # (BA / S-1-5-32-544); admit them ONLY when the inherited DACL grants
+        # explicit TokenUser + SYSTEM access (never OW-only).
+        escaped_sid = re.escape(sid)
+        match = re.fullmatch(
+            rf"D:(?:P|AI|AR)*((?:\(A;(?:ID)?;FA;;;(?:{escaped_sid}|OW|SY)\)){{2}})",
+            dacl_sddl,
+        )
+        if match:
+            trustees = set(re.findall(rf";;;({escaped_sid}|OW|SY)\)", match[1]))
+            if owner_sid == sid and trustees in ({sid, "SY"}, {"OW", "SY"}):
+                return
+            if owner_sid in {"BA", "S-1-5-32-544"} and trustees == {sid, "SY"}:
+                return
+    raise OSError("Private storage requires a protected owner/SYSTEM DACL.")
 
 
 def verify_private(
@@ -73,9 +184,10 @@ def verify_private(
 ) -> None:
     """Read-only verification for private evidence readers, never ACL repair."""
     import stat
+    import sys
 
     metadata = _private_metadata(path, directory=directory)
-    if os.name != "nt":
+    if sys.platform != "win32":
         expected = 0o700 if directory else 0o600
         if metadata.st_uid != os.geteuid() or stat.S_IMODE(metadata.st_mode) != expected:
             raise OSError("Private storage requires owner-only permissions.")
@@ -91,14 +203,13 @@ def verify_private(
         ctypes.POINTER(wintypes.DWORD),
     ]
     get_security.restype = wintypes.BOOL
+    info_flags = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION
     needed = wintypes.DWORD()
-    get_security(str(path), DACL_SECURITY_INFORMATION, None, 0, ctypes.byref(needed))
+    get_security(str(path), info_flags, None, 0, ctypes.byref(needed))
     if not needed.value:
         raise ctypes.WinError(ctypes.get_last_error())
     descriptor = ctypes.create_string_buffer(needed.value)
-    if not get_security(
-        str(path), DACL_SECURITY_INFORMATION, descriptor, needed, ctypes.byref(needed),
-    ):
+    if not get_security(str(path), info_flags, descriptor, needed, ctypes.byref(needed)):
         raise ctypes.WinError(ctypes.get_last_error())
     convert = advapi.ConvertSecurityDescriptorToStringSecurityDescriptorW
     convert.argtypes = [
@@ -109,23 +220,12 @@ def verify_private(
     kernel.LocalFree.argtypes = [wintypes.LPVOID]
     kernel.LocalFree.restype = wintypes.LPVOID
     text = wintypes.LPWSTR()
-    if not convert(descriptor, 1, DACL_SECURITY_INFORMATION, ctypes.byref(text), None):
+    if not convert(descriptor, 1, info_flags, ctypes.byref(text), None):
         raise ctypes.WinError(ctypes.get_last_error())
     try:
-        inheritance = "OICI" if directory else ""
-        owner = f"(A;{inheritance};FA;;;OW)"
-        system = f"(A;{inheritance};FA;;;SY)"
-        if text.value in {"D:P" + owner + system, "D:P" + system + owner}:
-            return
-        if allow_inherited and not directory:
-            import re
-
-            # SQLite sidecars inherit the already-verified private parent's ACEs.
-            match = re.fullmatch(
-                r"D:(?:P|AI|AR)*((?:\(A;(?:ID)?;FA;;;(?:OW|SY)\)){2})", text.value or "",
-            )
-            if match and set(re.findall(r";;;(OW|SY)\)", match[1])) == {"OW", "SY"}:
-                return
-        raise OSError("Private storage requires a protected owner/SYSTEM DACL.")
+        _verify_windows_sddl(
+            text.value or "", _windows_token_user_sid(),
+            directory=directory, allow_inherited=allow_inherited,
+        )
     finally:
         kernel.LocalFree(text)

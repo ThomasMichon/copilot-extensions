@@ -21,17 +21,21 @@ import time
 from collections import Counter
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import TYPE_CHECKING, Any
+from importlib import import_module
+from typing import TYPE_CHECKING, Any, cast
 
-import pyarrow as pa
 from agent_procutil import no_window_kwargs as no_window_kwargs
+from agent_procutil.owned_process import OwnedCleanupError
 
-from agent_index.store.content_fts_worker import _ContentFtsWorkerMixin, fts_retryable
+from agent_index.store.content_fts_worker import (
+    FtsRuntimeAdmissionError, _ContentFtsWorkerMixin, fts_retryable,
+)
 from agent_index.store.content_item_reads import _ContentItemReadsMixin
 from agent_index.store.content_snapshot import _ContentSnapshotMixin
 from agent_index.store.lance_connection import connect_content_store
 from agent_index.store.repo_filter import _like_pattern, _sql_str, path_glob_sql, repo_filter_sql
 from agent_index.store.source_layout import (
+    PointScope,
     SourceLayoutError,
     domain_for,
     source_fts_read,
@@ -44,6 +48,7 @@ if TYPE_CHECKING:
 
     from agent_index.chunking.base import Chunk
 
+pa = import_module("pyarrow")
 logger = logging.getLogger(__name__)
 
 
@@ -99,7 +104,7 @@ class ChunkRecord:
     metadata: dict[str, Any] = field(default_factory=dict)
 
 
-def _decode_metadata(raw: object) -> dict:
+def _decode_metadata(raw: object) -> dict[str, Any]:
     """Safely decode a JSON metadata string to a dict."""
     if not raw or not isinstance(raw, str):
         return {}
@@ -122,25 +127,27 @@ class ContentStore(_ContentFtsWorkerMixin, _ContentItemReadsMixin, _ContentSnaps
         db_path: str | Path,
         *,
         table_name: str = "chunks",
+        point_scope: PointScope | None = None,
     ) -> None:
-        self._source_domain = domain_for(db_path)
+        self._source_domain = domain_for(db_path, point_scope=point_scope)
         self._db = connect_content_store(db_path, source_aware=self._source_domain is not None)
-        self._db_path = str(db_path)
+        self._db_path = str(self._db.uri)
         self._table_name = table_name
         self._table = None
         self._fts_available = False
         self._fts_dirty = False
         self._fts_lock = threading.Lock()
+        self._fts_admission_lock = threading.RLock()
         # Persistent-failure backoff state (#1818). Guarded by ``_fts_lock``.
         self._fts_consecutive_failures = 0
         self._fts_next_retry_at = 0.0  # time.monotonic() gate; 0 = due now
 
     @property
-    def db(self):
+    def db(self) -> Any:
         """Expose the LanceDB connection for VectorTable instances."""
         return self._db
 
-    def _get_or_create_table(self):
+    def _get_or_create_table(self) -> Any:
         if self._table is not None:
             if self._source_domain is not None:
                 self._table.checkout_latest()
@@ -159,7 +166,7 @@ class ContentStore(_ContentFtsWorkerMixin, _ContentItemReadsMixin, _ContentSnaps
         self._table = table
         return self._table
 
-    def _migrate_table(self, table) -> None:
+    def _migrate_table(self, table: Any) -> None:
         """Add columns introduced after a table was first created.
 
         Tables created before the ``metadata`` column existed lack it, so an
@@ -178,6 +185,12 @@ class ContentStore(_ContentFtsWorkerMixin, _ContentItemReadsMixin, _ContentSnaps
             )
 
     # -- write ---------------------------------------------------------------
+
+    def upsert_point(self, chunks: list[Chunk], *, point_scope: PointScope | None) -> int:
+        """Write selected native content; caller owns ordering, coverage and publication."""
+        from .point_content import upsert_point_content
+
+        return upsert_point_content(self, chunks, point_scope=point_scope)
 
     @source_write
     def upsert(self, chunks: list[Chunk], *, skip_identical: bool = False) -> int:
@@ -229,24 +242,25 @@ class ContentStore(_ContentFtsWorkerMixin, _ContentItemReadsMixin, _ContentSnaps
         return len(records)
 
     @source_write
-    def delete_by_source(self, source: str) -> None:
+    def delete_by_source(self, source: str) -> int | None:
         """Remove all chunks from a specific source (prefix-matching)."""
         if self._source_domain is not None:
             from .source_projection import delete_canonical
 
-            return delete_canonical(self, (
+            return cast(int, delete_canonical(self, (
                 f"(source = '{_sql_str(source)}' OR "
                 f"source LIKE '{_like_pattern(source)}:%' ESCAPE '\\')"
-            ))
+            )))
         table = self._get_or_create_table()
         try:
             table.delete(f"source = '{source}' OR source LIKE '{source}:%'")
             logger.info("Deleted content for source: %s", source)
         except Exception:
             logger.debug("No content to delete for source: %s", source)
+        return None
 
     @source_write
-    def delete_by_source_exact(self, source: str) -> None:
+    def delete_by_source_exact(self, source: str) -> int | None:
         """Remove chunks for an EXACT source value (no prefix matching).
 
         Unlike :meth:`delete_by_source`, this only deletes rows whose
@@ -257,13 +271,14 @@ class ContentStore(_ContentFtsWorkerMixin, _ContentItemReadsMixin, _ContentSnaps
         if self._source_domain is not None:
             from .source_projection import delete_canonical
 
-            return delete_canonical(self, f"source = '{_sql_str(source)}'")
+            return cast(int, delete_canonical(self, f"source = '{_sql_str(source)}'"))
         table = self._get_or_create_table()
         try:
             table.delete(f"source = '{_sql_str(source)}'")
             logger.info("Deleted content for exact source: %s", source)
         except Exception:
             logger.debug("No content to delete for exact source: %s", source)
+        return None
 
     @source_read
     def get_chunk_ids_by_source_exact(self, source: str) -> list[str]:
@@ -314,9 +329,9 @@ class ContentStore(_ContentFtsWorkerMixin, _ContentItemReadsMixin, _ContentSnaps
         if self._source_domain is not None:
             from .source_projection import delete_canonical
 
-            return delete_canonical(self, (
+            return cast("list[str]", delete_canonical(self, (
                 f"source = '{_sql_str(source)}' AND file_path = '{_sql_str(file_path)}'"
-            ), return_ids=True)
+            ), return_ids=True))
         table = self._get_or_create_table()
         # Query chunk_ids before deleting so callers can clean up vector tables
         chunk_ids = self.get_chunk_ids_by_file(source, file_path)
@@ -345,10 +360,10 @@ class ContentStore(_ContentFtsWorkerMixin, _ContentItemReadsMixin, _ContentSnaps
         if self._source_domain is not None:
             from .source_projection import delete_canonical
 
-            return delete_canonical(self, (
+            return cast(int, delete_canonical(self, (
                 f"(source = '{_sql_str(source)}' OR "
                 f"source LIKE '{_like_pattern(source)}:%' ESCAPE '\\') AND indexed_at < {before}"
-            ))
+            )))
         table = self._get_or_create_table()
         try:
             initial = table.count_rows()
@@ -362,7 +377,7 @@ class ContentStore(_ContentFtsWorkerMixin, _ContentItemReadsMixin, _ContentSnaps
                 logger.info(
                     "Deleted %d stale chunks for source %s", removed, source
                 )
-            return removed
+            return cast(int, removed)
         except Exception:
             return 0
 
@@ -400,10 +415,10 @@ class ContentStore(_ContentFtsWorkerMixin, _ContentItemReadsMixin, _ContentSnaps
         if self._source_domain is not None:
             from .source_projection import delete_canonical
 
-            return delete_canonical(self, (
+            return cast(int, delete_canonical(self, (
                 f"source = '{_sql_str(source)}' AND file_path = '{_sql_str(file_path)}' "
                 f"AND indexed_at < {before}"
-            ))
+            )))
         table = self._get_or_create_table()
         predicate = (
             f"source = '{_sql_str(source)}' AND file_path = '{_sql_str(file_path)}' "
@@ -412,7 +427,7 @@ class ContentStore(_ContentFtsWorkerMixin, _ContentItemReadsMixin, _ContentSnaps
         removed = table.count_rows(predicate)
         if removed:
             table.delete(predicate)
-        return removed
+        return cast(int, removed)
 
     # -- maintenance ---------------------------------------------------------
 
@@ -472,7 +487,7 @@ class ContentStore(_ContentFtsWorkerMixin, _ContentItemReadsMixin, _ContentSnaps
 
     @source_read
     def get_by_ids(
-        self, chunk_ids: list[str], *, bounded: bool = False,
+        self, chunk_ids: list[str], *, bounded: bool = False, strict: bool = False,
     ) -> dict[str, ChunkRecord]:
         """Hydrate IDs; bounded mode requires a prepared participating source store."""
         if not chunk_ids:
@@ -492,7 +507,7 @@ class ContentStore(_ContentFtsWorkerMixin, _ContentItemReadsMixin, _ContentSnaps
                     .to_list()
                 )
             except Exception:
-                if self._source_domain is not None:
+                if strict or self._source_domain is not None:
                     raise
                 return {}
 
@@ -571,9 +586,20 @@ class ContentStore(_ContentFtsWorkerMixin, _ContentItemReadsMixin, _ContentSnaps
             metadata=_decode_metadata(first.get("metadata")),
         )
 
-    @source_write
     def ensure_fts_index(self, *, max_retries: int = 5) -> bool:
         """Create or rebuild the BM25 full-text index on content.
+
+        Admit the runtime before dirtying a source receipt. Existing source
+        exclusion keeps the coverage decision current through the writer.
+        """
+        domain = self._source_domain
+        operation = domain.operation(self.db) if domain is not None else contextlib.nullcontext()
+        with operation, self._prepared_fts_runtime():
+            return self._ensure_fts_index(max_retries=max_retries)
+
+    @source_write
+    def _ensure_fts_index(self, *, max_retries: int) -> bool:
+        """Run an admitted rebuild under the existing source and FTS locks.
 
         Serialized via a threading lock to prevent concurrent
         ``CreateIndex`` commit conflicts.  On failure, the previous
@@ -623,17 +649,21 @@ class ContentStore(_ContentFtsWorkerMixin, _ContentItemReadsMixin, _ContentSnaps
             raw = getattr(index, "index_type", None) or getattr(index, "type", None)
         return str(raw or "").upper()
 
-    def _durable_fts_index_exists(self, table) -> bool:
-        """Best-effort check of LanceDB metadata for an existing content FTS index."""
+    def _durable_fts_index_exists(self, table: Any, *, strict: bool = False) -> bool:
+        """Check LanceDB metadata for an existing content FTS index."""
         try:
             list_indices = table.list_indices
         except AttributeError:
+            if strict:
+                raise
             logger.debug("LanceDB table does not expose list_indices()")
             return False
 
         try:
             indices = list_indices()
         except Exception:
+            if strict:
+                raise
             logger.debug("Failed to check for a durable FTS index", exc_info=True)
             return False
 
@@ -740,6 +770,8 @@ class ContentStore(_ContentFtsWorkerMixin, _ContentItemReadsMixin, _ContentSnaps
                     _mark_rebuilt(via_full=full, reason=full_reason)
                     return FtsBuildOutcome.SUCCESS
                 except Exception as e:
+                    if isinstance(e, (OwnedCleanupError, FtsRuntimeAdmissionError)):
+                        raise
                     if self._source_domain is not None and isinstance(e, OSError):
                         raise
                     last_err = e
@@ -770,6 +802,8 @@ class ContentStore(_ContentFtsWorkerMixin, _ContentItemReadsMixin, _ContentSnaps
                     _mark_rebuilt(via_full=True, reason=reason)
                     return FtsBuildOutcome.SUCCESS
                 except Exception as full_err:
+                    if isinstance(full_err, (OwnedCleanupError, FtsRuntimeAdmissionError)):
+                        raise
                     if self._source_domain is not None and isinstance(full_err, OSError):
                         raise
                     last_err = full_err
@@ -837,6 +871,12 @@ class ContentStore(_ContentFtsWorkerMixin, _ContentItemReadsMixin, _ContentSnaps
     def fts_available(self) -> bool:
         return self._fts_available
 
+    def probe_existing_fts(self) -> bool:
+        """Check legacy durable metadata without creating or rebuilding an index."""
+        if self._table_name not in self._db.list_tables().tables:
+            return False
+        return self._durable_fts_index_exists(self._db.open_table(self._table_name), strict=True)
+
     @source_fts_read
     def fts_search(
         self,
@@ -847,9 +887,10 @@ class ContentStore(_ContentFtsWorkerMixin, _ContentItemReadsMixin, _ContentSnaps
         language: str | None = None,
         file_path_glob: str | None = None,
         repo: str | None = None,
+        strict: bool = False,
     ) -> list[tuple[str, float]]:
         """BM25 full-text search. Returns (chunk_id, bm25_score) pairs."""
-        if not self.fts_available:
+        if not self.fts_available and not (strict and self.probe_existing_fts()):
             return []
 
         sanitized = sanitize_fts_query(query)
@@ -878,6 +919,8 @@ class ContentStore(_ContentFtsWorkerMixin, _ContentItemReadsMixin, _ContentSnaps
 
             results = fts_query.to_list()
         except Exception:
+            if strict:
+                raise
             logger.debug("FTS search failed", exc_info=True)
             return []
 

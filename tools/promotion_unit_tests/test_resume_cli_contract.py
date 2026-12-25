@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import http.client
 import importlib.util
 import io
 import json
+import os
 import socket
+import subprocess
 import sys
 from collections.abc import Callable
+from contextlib import redirect_stdout
 from dataclasses import dataclass
 from pathlib import Path
 from types import CodeType, ModuleType, SimpleNamespace
@@ -65,6 +69,8 @@ def source_code() -> Callable[[Path], CodeType]:
 def boundary(
     monkeypatch: pytest.MonkeyPatch, source_code: Callable[[Path], CodeType],
 ) -> ResumeBoundary:
+    monkeypatch.delenv("AGENT_BRIDGE_LEGACY_RESUME", raising=False)
+
     def module(name: str, **attributes: Any) -> ModuleType:
         value = ModuleType(name)
         value.__dict__.update(attributes)
@@ -154,7 +160,10 @@ def boundary(
     discovered: list[bool] = []
 
     def get_client(**kwargs: Any) -> Any:
-        assert not kwargs or kwargs == {"ensure": False}
+        assert kwargs in (
+            {}, {"ensure": True}, {"propagate_errors": True},
+            {"ensure": False}, {"ensure": False, "propagate_errors": True},
+        )
         discovered.append(True)
         return client
 
@@ -166,12 +175,328 @@ def boundary(
         _startup_request_timeout=lambda **kwargs: 17.0,
         _add_stream_args=lambda parser: None,
         _cmd_session_status=service._cmd_session_status,
+        _sender_repo=lambda: "example",
     )
     monkeypatch.setattr(package, "__main__", core, raising=False)
     return ResumeBoundary(
         lifecycle, service, resume, contracts, client, errors,
         calls, response, health, failures, discovered,
     )
+
+
+@pytest.fixture
+def bridge_resume(
+    boundary: ResumeBoundary, monkeypatch: pytest.MonkeyPatch,
+) -> dict[str, Any]:
+    module = ModuleType(f"{PACKAGE}.remote_errors")
+    module.__dict__["RemoteBridgeError"] = RuntimeError
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    boundary.health.update(
+        protocol_version=52, capabilities={"bridge_inventory": 3, "worktree_exact_resume": 1},
+    )
+    report: dict[str, Any] = {
+        "version": 1, "complete": True, "sources": {},
+        "bridges": [{
+            "handle": "worktree-123", "worktree_id": "worktree-123",
+            "session_id": "native-123", "managed_session_id": "owned-123",
+            "status": "dormant", "control": "unavailable",
+        }],
+    }
+
+    def request(method: str, path: str, *args: Any, **kwargs: Any) -> Any:
+        boundary.calls.append((method, path, {**kwargs, "body": args}))
+        if method == "GET":
+            if path == "/health":
+                return boundary.health.copy()
+            assert path == "/api/v1/bridges"
+            expanded = (kwargs.get("params") or {}).get("include_retained_managed") == "true"
+            result = {key: value for key, value in report.items() if key != "_retained_bridges"}
+            if expanded and "_retained_bridges" in report:
+                result["bridges"] = report["_retained_bridges"]
+            return {**result, "identity_version": 3 if expanded else 2}
+        assert path.endswith("/exact")
+        if boundary.failures:
+            raise boundary.failures.pop(0)
+        return boundary.response.copy()
+
+    monkeypatch.setattr(boundary.client, "_request", request)
+    for name in ("resume_session", "resume_worktree", "list_agents"):
+        monkeypatch.setattr(boundary.client, name, unavailable)
+    return report
+
+
+@pytest.mark.parametrize("cli", [False, True], ids=["acp", "cli"])
+@pytest.mark.parametrize("target", ["worktree", "native", "managed", "singleton"])
+def test_bridge_resume_pins_the_selected_native_without_legacy_fallback(
+    boundary: ResumeBoundary, bridge_resume: dict[str, Any], capsys: Any,
+    cli: bool, target: str,
+) -> None:
+    row = bridge_resume["bridges"][0]
+    if target == "singleton":
+        row.update(handle="example@anchor", worktree_id="example@anchor")
+        boundary.response["worktree_id"] = "example@anchor"
+    if cli:
+        boundary.response.update(mode="cli", session_id="native-123")
+    identity = {
+        "worktree": "worktree-123", "native": "native-123",
+        "managed": "owned-123", "singleton": "example@anchor",
+    }[target]
+    boundary.invoke("--json", "resume", identity, "--bridge", *(["--cli"] if cli else []))
+    assert json.loads(capsys.readouterr().out) == {**boundary.response, "verb": "loaded"}
+    effects = [call for call in boundary.calls if call[0] == "POST"]
+    assert len(effects) == 1
+    assert effects[0][1] == (
+        f"/api/v1/worktrees/{'example%40anchor' if target == 'singleton' else 'worktree-123'}"
+        f"/resume/{'cli' if cli else 'acp'}/exact"
+    )
+    assert effects[0][2]["body"] == ({"native_session_id": "native-123"},)
+    assert effects[0][2]["allow_retry"] is False
+    assert effects[0][2]["request_timeout"] == 17.0
+    assert effects[0][2]["_endpoint"] == "http://example.invalid"
+    selection = next(call for call in boundary.calls if call[1] == "/api/v1/bridges")
+    assert selection[2]["params"] == {"project": "example", "local_only": "true"}
+
+
+def test_bridge_worktree_selector_and_explicit_scope_reach_common_owner(
+    boundary: ResumeBoundary, bridge_resume: dict[str, Any], capsys: Any,
+) -> None:
+    boundary.invoke(
+        "--json", "resume", "--worktree-id", "worktree-123", "--bridge",
+        "--all-projects", "--machine", "machine-a", "--namespace", "container:example",
+    )
+    assert json.loads(capsys.readouterr().out)["worktree_id"] == "worktree-123"
+    selection = next(call for call in boundary.calls if call[1] == "/api/v1/bridges")
+    assert selection[2]["params"] == {
+        "machine": "machine-a", "namespace": "container:example", "local_only": "true",
+    }
+
+
+@pytest.mark.parametrize("options", [
+    ["--force"], ["--reclaim"], ["--worktree-writer-file", "unread.json"],
+    ["--retained-recovery-file", "-"],
+], ids=["force", "reclaim", "writer", "recovery"])
+def test_bridge_resume_rejects_specialized_inputs_before_file_or_client_io(
+    boundary: ResumeBoundary, monkeypatch: pytest.MonkeyPatch, options: list[str],
+) -> None:
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(read=unavailable))
+    with pytest.raises(SystemExit) as refused:
+        boundary.invoke("resume", "worktree-123", "--bridge", *options)
+    assert refused.value.code == 2
+    assert boundary.discovered == [] and boundary.calls == []
+
+
+@pytest.mark.parametrize("options", [
+    ["--all-projects"], ["--machine", "machine-a"], ["--namespace", "container:example"],
+], ids=["all-projects", "machine", "namespace"])
+def test_legacy_resume_cannot_silently_ignore_bridge_scope(
+    boundary: ResumeBoundary, options: list[str],
+) -> None:
+    with pytest.raises(SystemExit) as refused:
+        boundary.invoke("resume", "worktree-123", "--legacy-selector", *options)
+    assert refused.value.code == 2
+    assert boundary.discovered == [] and boundary.calls == []
+
+
+@pytest.mark.parametrize("fault", ["absent", "ambiguous", "incomplete", "standalone", "no-native"])
+def test_bridge_resume_unavailable_selection_has_no_lifecycle_effect(
+    boundary: ResumeBoundary, bridge_resume: dict[str, Any], capsys: Any, fault: str,
+) -> None:
+    if fault in {"absent", "incomplete"}:
+        bridge_resume["bridges"] = []
+        bridge_resume["complete"] = fault != "incomplete"
+    elif fault == "ambiguous":
+        bridge_resume["_retained_bridges"] = [
+            *bridge_resume["bridges"],
+            {
+                **bridge_resume["bridges"][0], "project": "another-project",
+                "managed_session_id": "another-owner", "session_id": "another-native",
+            },
+        ]
+    else:
+        bridge_resume["bridges"][0]["worktree_id" if fault == "standalone" else "session_id"] = None
+    with pytest.raises(SystemExit) as refused:
+        boundary.invoke("--json", "resume", "worktree-123", "--bridge")
+    assert refused.value.code == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result["reason"] == {
+        "absent": "bridge_not_found", "ambiguous": "ambiguous_bridge_selector",
+        "incomplete": "bridge_inventory_incomplete", "standalone": "bridge_resume_unavailable",
+        "no-native": "bridge_resume_unavailable",
+    }[fault]
+    assert all(call[0] == "GET" for call in boundary.calls)
+    if fault in {"absent", "incomplete"}:
+        assert any(
+            call[1] == "/api/v1/bridges"
+            and call[2]["params"].get("include_retained_managed") == "true"
+            for call in boundary.calls
+        )
+        boundary.health["capabilities"]["bridge_inventory"] = 2
+        boundary.calls.clear()
+        with pytest.raises(SystemExit) as prior:
+            boundary.invoke("--json", "resume", "worktree-123", "--bridge")
+        assert prior.value.code == 1
+        assert json.loads(capsys.readouterr().out)["reason"] == "bridge_resume_unavailable"
+        assert all(call[0] == "GET" for call in boundary.calls)
+        assert not any(
+            (call[2].get("params") or {}).get("include_retained_managed") == "true"
+            for call in boundary.calls
+        )
+
+
+@pytest.mark.parametrize("capability", [None, False, 0, "1"])
+def test_bridge_resume_prior_provider_refuses_before_mutation(
+    boundary: ResumeBoundary, bridge_resume: dict[str, Any], capsys: Any, capability: Any,
+) -> None:
+    boundary.health["capabilities"]["worktree_exact_resume"] = capability
+    with pytest.raises(SystemExit) as refused:
+        boundary.invoke("--json", "resume", "worktree-123", "--bridge")
+    assert refused.value.code == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result["reason"] == "bridge_resume_unavailable"
+    assert "required capability worktree_exact_resume" in result["error"]
+    assert all(call[0] == "GET" for call in boundary.calls)
+
+
+@pytest.mark.parametrize("fault", ["head-changed", "rollback", "connection", "invalid-native"])
+def test_bridge_resume_retains_original_identity_after_refusal_or_unknown(
+    boundary: ResumeBoundary, bridge_resume: dict[str, Any], capsys: Any, fault: str,
+) -> None:
+    if fault == "invalid-native":
+        boundary.response["acp_session_id"] = "other"
+    elif fault == "connection":
+        boundary.failures.append(boundary.errors.BridgeConnectionError("response lost"))
+    else:
+        boundary.failures.append(boundary.errors.BridgeClientError(
+            409 if fault == "head-changed" else 404,
+            {"reason": "native_identity_changed" if fault == "head-changed" else "route_rolled_back"},
+        ))
+    with pytest.raises(SystemExit) as refused:
+        boundary.invoke("--json", "resume", "worktree-123", "--bridge")
+    assert refused.value.code == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result["worktree_id"] == "worktree-123" and result["native_session_id"] == "native-123"
+    assert result["reason"] == {
+        "head-changed": "native_identity_changed", "rollback": "route_rolled_back",
+        "connection": "native_resume_unconfirmed", "invalid-native": "native_resume_unconfirmed",
+    }[fault]
+    assert len([call for call in boundary.calls if call[0] == "POST"]) == 1
+
+
+@pytest.mark.parametrize("stage", [1, 3], ids=["selection", "exact-resume"])
+def test_bridge_resume_health_deadline_remains_structured_without_post_or_retry(
+    boundary: ResumeBoundary, bridge_resume: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch, capsys: Any, stage: int,
+) -> None:
+    deadline = importlib.import_module(f"{PACKAGE}.client_read_budget").ReadDeadlineExpired
+    original = boundary.client._request
+    health_checks = 0
+
+    def request(method: str, path: str, *args: Any, **kwargs: Any) -> Any:
+        nonlocal health_checks
+        if path == "/health":
+            health_checks += 1
+            if health_checks == stage:
+                raise deadline("health negotiation deadline expired")
+        return original(method, path, *args, **kwargs)
+
+    monkeypatch.setattr(boundary.client, "_request", request)
+    with pytest.raises(SystemExit) as refused:
+        boundary.invoke("--json", "resume", "worktree-123", "--bridge")
+    assert refused.value.code == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result["reason"] == "bridge_resume_unavailable"
+    assert result["requested_target"] == "worktree-123"
+    assert "health negotiation deadline expired" in result["error"]
+    if stage == 3:
+        assert result["worktree_id"] == "worktree-123"
+        assert result["native_session_id"] == "native-123"
+    assert health_checks == stage
+    assert all(call[0] == "GET" for call in boundary.calls)
+
+
+@pytest.mark.parametrize("stage", ["health", "inventory", "exact-health"])
+@pytest.mark.parametrize("fault", ["timeout", "truncated"])
+def test_bridge_resume_real_response_read_failure_is_json_without_resume_or_retry(
+    boundary: ResumeBoundary, bridge_resume: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch, capsys: Any, stage: str, fault: str,
+) -> None:
+    path = ROOT / "plugins/agent-bridge/src/agent_bridge/__main__.py"
+    node = next(
+        node for node in ast.parse(path.read_bytes()).body
+        if isinstance(node, ast.FunctionDef) and node.name == "_get_client"
+    )
+    scope: dict[str, Any] = {
+        "__package__": PACKAGE, "BridgeClient": boundary.errors.BridgeClient,
+        "_ensure_daemon": lambda: True,
+    }
+    exec(compile(ast.Module(body=[node], type_ignores=[]), str(path), "exec"), scope)
+    monkeypatch.setattr(sys.modules[f"{PACKAGE}.__main__"], "_get_client", scope["_get_client"])
+    monkeypatch.setattr(
+        boundary.errors.BridgeClient, "from_config",
+        classmethod(lambda cls: boundary.client),
+    )
+    requests: list[tuple[str, str]] = []
+    failed_reads = 0
+    health_checks = 0
+
+    def urlopen(request: Any, *, timeout: float) -> io.BytesIO:
+        nonlocal health_checks
+        inventory = "/api/v1/bridges" in request.full_url
+        if not inventory:
+            health_checks += 1
+        requests.append((request.get_method(), request.full_url))
+        assert request.get_method() == "GET"
+        value = {
+            **bridge_resume,
+            "identity_version": 3 if "include_retained_managed=true" in request.full_url else 2,
+        } if inventory else boundary.health
+        stalled = (
+            stage == "health" and health_checks == 1
+            or stage == "inventory" and inventory
+            or stage == "exact-health" and not inventory and health_checks == 4
+        )
+
+        class Response(io.BytesIO):
+            status = 200
+
+            def read(self, size: Any = -1) -> bytes:
+                nonlocal failed_reads
+                if stalled:
+                    failed_reads += 1
+                    if fault == "timeout":
+                        raise TimeoutError("response body timed out")
+                    raise http.client.IncompleteRead(b"partial", 12)
+                return super().read(size)
+
+        return Response(json.dumps(value).encode())
+
+    monkeypatch.setattr(boundary.errors.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(
+        boundary.errors.urllib.request, "build_opener",
+        lambda *args, **kwargs: SimpleNamespace(open=urlopen),
+    )
+    monkeypatch.setattr(
+        boundary.client, "_request",
+        boundary.errors.BridgeClient._request.__get__(boundary.client),
+    )
+    with pytest.raises(SystemExit) as refused:
+        boundary.invoke("--json", "resume", "worktree-123", "--bridge")
+    assert refused.value.code == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result["reason"] == "bridge_resume_unavailable"
+    assert result["requested_target"] == "worktree-123"
+    expected_error = (
+        "protocol check" if fault == "timeout" and stage == "exact-health"
+        else "response body timed out" if fault == "timeout" else "IncompleteRead"
+    )
+    assert expected_error in result["error"]
+    if stage == "exact-health":
+        assert result["native_session_id"] == "native-123"
+        assert result["worktree_id"] == "worktree-123"
+    else:
+        assert "native_session_id" not in result
+    assert failed_reads == 1
+    assert len(requests) == {"health": 1, "inventory": 3, "exact-health": 6}[stage]
 
 
 @pytest.mark.parametrize("cli", [False, True], ids=["acp", "cli"])
@@ -183,7 +508,7 @@ def test_exact_selector_uses_only_the_actual_worktree_route(
         boundary.response.update(
             session_id="native-123", mode="cli", status="starting", read_only=True,
         )
-    args = ["--json", "resume", "--worktree-id", "worktree-123", "--strict"]
+    args = ["--json", "resume", "--legacy-selector", "--worktree-id", "worktree-123", "--strict"]
     args += ["--cli"] if cli else []
     args += ["--force"] if force else []
     boundary.invoke(*args)
@@ -242,7 +567,7 @@ def test_exact_refusal_never_selects_an_alternative_or_replays(
         status, {"reason": "owner_refused", "detail": "synthetic refusal"},
     ))
     with pytest.raises(SystemExit) as raised:
-        boundary.invoke("--json", "resume", "--worktree-id", "worktree-123", "--strict")
+        boundary.invoke("--json", "resume", "--legacy-selector", "--worktree-id", "worktree-123", "--strict")
     assert raised.value.code == 1
     result = json.loads(capsys.readouterr().out)
     assert result["reason"] == "owner_refused"
@@ -263,7 +588,7 @@ def test_unproven_response_is_unknown_not_replaced(
 ) -> None:
     boundary.response.update(change)
     with pytest.raises(SystemExit) as raised:
-        boundary.invoke("--json", "resume", "--worktree-id", "worktree-123")
+        boundary.invoke("--json", "resume", "--legacy-selector", "--worktree-id", "worktree-123")
     assert raised.value.code == 1
     result = json.loads(capsys.readouterr().out)
     assert result["reason"] == "resume_response_unconfirmed"
@@ -276,7 +601,7 @@ def test_connection_loss_is_unconfirmed_and_never_replayed(
 ) -> None:
     boundary.failures.append(boundary.errors.BridgeConnectionError("response lost"))
     with pytest.raises(SystemExit):
-        boundary.invoke("--json", "resume", "--worktree-id", "worktree-123")
+        boundary.invoke("--json", "resume", "--legacy-selector", "--worktree-id", "worktree-123")
     result = json.loads(capsys.readouterr().out)
     assert result["reason"] == "resume_outcome_unknown"
     assert "may have started" in result["error"]
@@ -292,7 +617,7 @@ def test_unsupported_daemon_refuses_before_effect(
     assert "exact-worktree-target" in capsys.readouterr().out
     assert boundary.calls == []
     with pytest.raises(SystemExit):
-        boundary.invoke("--json", "resume", "--worktree-id", "worktree-123")
+        boundary.invoke("--json", "resume", "--legacy-selector", "--worktree-id", "worktree-123")
     assert "cannot preserve an authoritative native head" in capsys.readouterr().out
     assert all(method == "GET" for method, _, _ in boundary.calls)
 
@@ -312,7 +637,7 @@ def test_resume_requires_shared_protocol_range(
     assert boundary.client.daemon_supports(40) is supported
     if supported:
         boundary.client.assert_client_supported()
-        boundary.invoke("--json", "resume", "--worktree-id", "worktree-123")
+        boundary.invoke("--json", "resume", "--legacy-selector", "--worktree-id", "worktree-123")
         assert json.loads(capsys.readouterr().out)["worktree_id"] == "worktree-123"
         assert len([call for call in boundary.calls if call[0] == "POST"]) == 1
     else:
@@ -320,7 +645,7 @@ def test_resume_requires_shared_protocol_range(
             boundary.client.assert_client_supported()
         assert raised.value.status == 426
         with pytest.raises(SystemExit):
-            boundary.invoke("--json", "resume", "--worktree-id", "worktree-123")
+            boundary.invoke("--json", "resume", "--legacy-selector", "--worktree-id", "worktree-123")
         assert "error" in json.loads(capsys.readouterr().out)
         assert all(method == "GET" for method, _, _ in boundary.calls)
 
@@ -369,7 +694,7 @@ def test_hosting_fence_survives_exact_selection_without_effect_retry(
         boundary.health["capabilities"] = {}
     with pytest.raises(SystemExit):
         boundary.invoke(
-            "--json", "resume", "--worktree-id", "worktree-123",
+            "--json", "resume", "--legacy-selector", "--worktree-id", "worktree-123",
             "--require-agent-hosting", "--strict",
         )
     assert "error" in json.loads(capsys.readouterr().out)
@@ -380,7 +705,7 @@ def test_hosting_fence_survives_exact_selection_without_effect_retry(
 def test_legacy_positional_owned_session_still_wins(
     boundary: ResumeBoundary, capsys: Any,
 ) -> None:
-    boundary.invoke("--json", "resume", "alias")
+    boundary.invoke("--json", "resume", "--legacy-selector", "alias")
     assert boundary.calls == [(
         "POST", "/api/v1/sessions/alias/resume", {"request_timeout": 17.0},
     )]
@@ -396,7 +721,7 @@ def test_legacy_positional_singleton_still_canonicalizes(
     )
     monkeypatch.setattr(boundary.client, "list_agents", lambda: [])
     boundary.failures.append(boundary.errors.BridgeClientError(404, "not owned"))
-    boundary.invoke("--json", "resume", "example")
+    boundary.invoke("--json", "resume", "--legacy-selector", "example")
     effects = [call for call in boundary.calls if call[0] == "POST"]
     assert [call[1] for call in effects] == [
         "/api/v1/sessions/example/resume", "/api/v1/worktrees/example@anchor/resume/acp",
@@ -424,6 +749,9 @@ def test_executing_cli_disclosure_matches_actual_parser(
     assert json.loads(capsys.readouterr().out) == {
         "schema": "agent-bridge.cli-contracts", "version": 1,
         "contracts": {
+            "agent-bridge.potential-targets": {
+                "version": 1, "capabilities": ["passive-placement-inventory"],
+            },
             "agent-bridge.send": {
                 "version": 1, "capabilities": ["native-send-settlement"],
             },
@@ -436,11 +764,14 @@ def test_executing_cli_disclosure_matches_actual_parser(
             "agent-bridge.status": {
                 "version": 1, "capabilities": [
                     "health-json", "exact-session-worktree-writer", "retained-native-recovery",
+                    "exact-session-absence",
                 ],
             },
             "agent-bridge.resume": {
                 "version": 1, "capabilities": [
                     "exact-worktree-target", "keyed-worktree-writer", "retained-native-recovery",
+                    "exact-bridge-workspace-resume",
+                    "bridge-workspace-resume-default",
                 ],
             },
             "bridge-session-current-requests-v1": {
@@ -453,7 +784,7 @@ def test_executing_cli_disclosure_matches_actual_parser(
     }
     assert boundary.calls == []
     assert boundary.discovered == []
-    boundary.invoke("--json", "resume", "--worktree-id", "worktree-123")
+    boundary.invoke("--json", "resume", "--legacy-selector", "--worktree-id", "worktree-123")
     assert json.loads(capsys.readouterr().out)["worktree_id"] == "worktree-123"
 
 
@@ -478,6 +809,26 @@ def test_human_health_output_keeps_legacy_format(boundary: ResumeBoundary, capsy
         "[OK] agent-bridge is running -- agent-bridge (http://example.invalid)\n"
     )
     assert boundary.calls == [("GET", "/health", {})]
+
+
+@pytest.mark.parametrize("status", [404, 409, 503])
+def test_full_json_status_distinguishes_absence_from_other_failures(
+    boundary: ResumeBoundary, capsys: Any, status: int,
+) -> None:
+    boundary.failures.append(boundary.errors.BridgeClientError(status, "unavailable"))
+    with pytest.raises(SystemExit) as error:
+        boundary.invoke("--json", "status", "owned-123", "--full")
+    assert error.value.code == 1
+    captured = capsys.readouterr()
+    if status == 404:
+        assert json.loads(captured.out) == {
+            "outcome": "refused_unavailable", "reason": "native_session_unavailable",
+            "target": "owned-123",
+        }
+        assert not captured.err
+    else:
+        assert not captured.out and captured.err
+    assert boundary.calls == [("GET", "/api/v1/sessions/owned-123", {})]
 
 
 def test_health_json_keeps_legacy_provider_support_unknown(
@@ -562,7 +913,7 @@ def test_non_object_response_is_not_success(
 
     monkeypatch.setattr(boundary.client, "_request", request)
     with pytest.raises(SystemExit):
-        boundary.invoke("--json", "resume", "--worktree-id", "worktree-123")
+        boundary.invoke("--json", "resume", "--legacy-selector", "--worktree-id", "worktree-123")
     assert json.loads(capsys.readouterr().out)["reason"] == "resume_response_unconfirmed"
     assert len([call for call in boundary.calls if call[0] == "POST"]) == 1
 
@@ -572,7 +923,7 @@ def test_cli_response_cannot_substitute_an_escrow_identity(
 ) -> None:
     boundary.response["mode"] = "cli"
     with pytest.raises(SystemExit):
-        boundary.invoke("--json", "resume", "--worktree-id", "worktree-123", "--cli")
+        boundary.invoke("--json", "resume", "--legacy-selector", "--worktree-id", "worktree-123", "--cli")
     assert json.loads(capsys.readouterr().out)["reason"] == "resume_response_unconfirmed"
     assert len([call for call in boundary.calls if call[0] == "POST"]) == 1
 
@@ -581,7 +932,7 @@ def test_exact_hosting_success_keeps_the_receivers_capability_fence(
     boundary: ResumeBoundary, capsys: Any,
 ) -> None:
     boundary.invoke(
-        "--json", "resume", "--worktree-id", "worktree-123", "--require-agent-hosting",
+        "--json", "resume", "--legacy-selector", "--worktree-id", "worktree-123", "--require-agent-hosting",
     )
     assert json.loads(capsys.readouterr().out) == {**boundary.response, "verb": "loaded"}
     assert len([call for call in boundary.calls if call[0] == "POST"]) == 1
@@ -654,7 +1005,7 @@ def test_truncated_http_body_is_unconfirmed_without_replay(
         boundary.client, "_request",
         boundary.errors.BridgeClient._request.__get__(boundary.client),
     )
-    args = ["--json", "resume", "--worktree-id", "worktree-123", "--strict"]
+    args = ["--json", "resume", "--legacy-selector", "--worktree-id", "worktree-123", "--strict"]
     args += ["--require-agent-hosting"] if hosting else []
     with pytest.raises(SystemExit) as raised:
         boundary.invoke(*args)
@@ -668,3 +1019,224 @@ def test_truncated_http_body_is_unconfirmed_without_replay(
     assert [url for method, url in requests if method == "POST"] == [
         "http://example.invalid/api/v1/worktrees/worktree-123/resume/acp?strict=true",
     ]
+
+
+@pytest.mark.parametrize("cli", [False, True], ids=["acp", "cli"])
+@pytest.mark.parametrize("target", ["worktree-123", "native-123", "owned-123"])
+def test_plain_resume_defaults_to_the_exact_selected_conversation(
+    boundary: ResumeBoundary, bridge_resume: dict[str, Any], capsys: Any,
+    cli: bool, target: str,
+) -> None:
+    if cli:
+        boundary.response.update(session_id="native-123", mode="cli")
+    boundary.invoke("--json", "resume", target, *(["--cli"] if cli else []))
+    assert json.loads(capsys.readouterr().out) == {**boundary.response, "verb": "loaded"}
+    assert [path for method, path, _ in boundary.calls if method == "POST"] == [
+        f"/api/v1/worktrees/worktree-123/resume/{'cli' if cli else 'acp'}/exact",
+    ]
+
+
+def test_plain_resume_scope_does_not_need_the_explicit_bridge_alias(
+    boundary: ResumeBoundary, bridge_resume: dict[str, Any], capsys: Any,
+) -> None:
+    boundary.invoke("--json", "resume", "native-123", "--all-projects")
+    assert json.loads(capsys.readouterr().out)["acp_session_id"] == "native-123"
+    assert [call[2]["params"] for call in boundary.calls if call[1] == "/api/v1/bridges"] == [
+        {"local_only": "true"},
+        {"local_only": "true", "include_retained_managed": "true"},
+    ]
+
+
+def test_force_keeps_its_original_resume_contract_without_common_selection(
+    boundary: ResumeBoundary, capsys: Any,
+) -> None:
+    boundary.invoke("--json", "resume", "--worktree-id", "worktree-123", "--force")
+    assert json.loads(capsys.readouterr().out)["verb"] == "took over"
+    assert [path for method, path, _ in boundary.calls if method == "POST"] == [
+        "/api/v1/worktrees/worktree-123/resume/acp",
+    ]
+
+
+def test_resume_selector_choices_are_exclusive_before_discovery(
+    boundary: ResumeBoundary,
+) -> None:
+    with pytest.raises(SystemExit) as raised:
+        boundary.invoke("resume", "native-123", "--bridge", "--legacy-selector")
+    assert raised.value.code == 2
+    assert boundary.discovered == []
+
+
+@pytest.mark.parametrize("capability", ["bridge_inventory", "worktree_exact_resume"])
+def test_plain_resume_refuses_prior_providers_without_legacy_retry(
+    boundary: ResumeBoundary, bridge_resume: dict[str, Any], capsys: Any, capability: str,
+) -> None:
+    boundary.health["capabilities"].pop(capability)
+    with pytest.raises(SystemExit) as raised:
+        boundary.invoke("--json", "resume", "native-123")
+    assert raised.value.code == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result["requested_target"] == "native-123"
+    assert result["error"]
+    assert all(method == "GET" for method, _, _ in boundary.calls)
+
+
+def test_retained_resume_environment_preserves_the_original_session_owner(
+    boundary: ResumeBoundary, monkeypatch: pytest.MonkeyPatch, capsys: Any,
+) -> None:
+    monkeypatch.setenv("AGENT_BRIDGE_LEGACY_RESUME", "1")
+    boundary.invoke("--json", "resume", "alias")
+    assert json.loads(capsys.readouterr().out)["verb"] == "resumed"
+    assert boundary.calls == [(
+        "POST", "/api/v1/sessions/alias/resume", {"request_timeout": 17.0},
+    )]
+
+
+def test_explicit_bridge_resume_overrides_the_retained_caller_environment(
+    boundary: ResumeBoundary, bridge_resume: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch, capsys: Any,
+) -> None:
+    monkeypatch.setenv("AGENT_BRIDGE_LEGACY_RESUME", "1")
+    boundary.invoke("--json", "resume", "native-123", "--bridge")
+    assert json.loads(capsys.readouterr().out)["acp_session_id"] == "native-123"
+    assert [path for method, path, _ in boundary.calls if method == "POST"] == [
+        "/api/v1/worktrees/worktree-123/resume/acp/exact",
+    ]
+
+
+def test_restricted_stopped_provider_resume_crosses_the_real_selector_without_workspace(
+    boundary: ResumeBoundary, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = ROOT / "plugins/agent-dispatch/src/agent_dispatch"
+    monkeypatch.setenv("AGENT_BRIDGE_LEGACY_RESUME", "parent-value")
+    boundary.response.update(worktree_id=None, target_dir=None, status="stopped")
+    monkeypatch.setattr(
+        sys.modules[f"{PACKAGE}.__main__"], "_caller_id_for", lambda args: None, raising=False,
+    )
+    request = boundary.client._request
+
+    def receive(method: str, path: str, *args: Any, **kwargs: Any) -> Any:
+        if method == "POST":
+            boundary.response["status"] = "idle"
+        return request(method, path, *args, **kwargs)
+
+    monkeypatch.setattr(boundary.client, "_request", receive)
+    invocations: list[tuple[list[str], str | None]] = []
+
+    def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        choice = (kwargs.get("env") or {}).get("AGENT_BRIDGE_LEGACY_RESUME")
+        invocations.append((argv, choice))
+        assert kwargs["timeout"] == 180
+        output = io.StringIO()
+        code = 0
+        with monkeypatch.context() as child, redirect_stdout(output):
+            if choice is not None:
+                child.setenv("AGENT_BRIDGE_LEGACY_RESUME", choice)
+            try:
+                boundary.invoke(*argv[1:])
+            except SystemExit as error:
+                code = error.code if isinstance(error.code, int) else 1
+        return subprocess.CompletedProcess(argv, code, output.getvalue(), "")
+
+    path = root / "restricted_spawn.py"
+    tree = ast.parse(path.read_bytes(), str(path))
+    functions: list[ast.stmt] = [
+        node for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name in {"_run", "_resume_unprompted"}
+    ]
+    assert len(functions) == 2
+    namespace: dict[str, Any] = {
+        "__name__": f"{PACKAGE}.restricted_spawn", "__package__": PACKAGE,
+        "subprocess": SimpleNamespace(run=run, SubprocessError=subprocess.SubprocessError),
+        "no_window_kwargs": lambda: {}, "BridgeUnavailable": RuntimeError,
+        "_json_result": lambda result: json.loads(result.stdout),
+    }
+    future = [
+        node for node in tree.body if isinstance(node, ast.ImportFrom) and node.module == "__future__"
+    ]
+    exec(compile(ast.Module(body=[*future, *functions], type_ignores=[]), str(path), "exec"), namespace)
+    namespace["_resume_unprompted"](["synthetic-bridge"], {"session_id": "owned-123"})
+    assert invocations == [
+        (["synthetic-bridge", "--json", "status", "owned-123"], None),
+        (["synthetic-bridge", "--json", "resume", "owned-123", "--strict"], None),
+    ]
+    assert [path for method, path, _ in boundary.calls if method == "POST"] == [
+        "/api/v1/sessions/owned-123/resume",
+    ]
+    assert all(path != "/api/v1/bridges" for _, path, _ in boundary.calls)
+    assert os.environ["AGENT_BRIDGE_LEGACY_RESUME"] == "parent-value"
+
+
+def test_singleton_create_recovery_hint_uses_the_real_legacy_profile_selector(
+    boundary: ResumeBoundary, monkeypatch: pytest.MonkeyPatch, capsys: Any,
+) -> None:
+    monkeypatch.setattr(
+        boundary.resume, "find_singleton_repo",
+        lambda value: SimpleNamespace(name="example") if value == "example" else None,
+    )
+    monkeypatch.setattr(
+        boundary.client, "list_agents",
+        lambda: [{"name": "worker-profile", "project": "example"}],
+    )
+    match = lambda target, agents: ["worker-profile"]
+    monkeypatch.setattr(sys.modules[f"{PACKAGE}.__main__"], "_match_agents", match)
+    with pytest.raises(SystemExit):
+        boundary.resume.reject_singleton_create(
+            client=boundary.client, target="worker-profile", match_agents=match,
+        )
+    line = next(
+        line for line in capsys.readouterr().err.splitlines() if "Resume the current head:" in line
+    )
+    argv = line.split("Resume the current head:", 1)[1].strip().split()
+    boundary.response["worktree_id"] = "example@anchor"
+    boundary.failures.append(boundary.errors.BridgeClientError(404, "not owned"))
+    boundary.invoke("--json", *argv[1:])
+    assert json.loads(capsys.readouterr().out)["worktree_id"] == "example@anchor"
+    assert [path for method, path, _ in boundary.calls if method == "POST"] == [
+        "/api/v1/sessions/worker-profile/resume",
+        "/api/v1/worktrees/example@anchor/resume/acp",
+    ]
+
+
+@pytest.mark.parametrize("worktree,options", [
+    (False, ["--strict"]),
+    (True, ["--require-agent-hosting"]),
+    (True, ["--strict", "--require-agent-hosting"]),
+], ids=["strict-session", "hosting-worktree", "strict-hosting-worktree"])
+def test_prior_retained_resume_inputs_keep_the_original_owner_without_new_environment(
+    boundary: ResumeBoundary, capsys: Any, worktree: bool, options: list[str],
+) -> None:
+    target = ["--worktree-id", "worktree-123"] if worktree else ["owned-123"]
+    boundary.invoke("--json", "resume", *target, *options)
+    assert json.loads(capsys.readouterr().out)["acp_session_id"] == "native-123"
+    assert [path for method, path, _ in boundary.calls if method == "POST"] == [
+        "/api/v1/worktrees/worktree-123/resume/acp" if worktree
+        else "/api/v1/sessions/owned-123/resume",
+    ]
+    assert all(path != "/api/v1/bridges" for _, path, _ in boundary.calls)
+
+
+@pytest.mark.parametrize("option", ["--strict", "--require-agent-hosting"])
+def test_explicit_bridge_selection_keeps_compatible_retained_options(
+    boundary: ResumeBoundary, bridge_resume: dict[str, Any], capsys: Any, option: str,
+) -> None:
+    boundary.health["capabilities"]["repository_agent_hosting"] = 1
+    boundary.invoke("--json", "resume", "native-123", "--bridge", option)
+    assert json.loads(capsys.readouterr().out)["acp_session_id"] == "native-123"
+    assert [path for method, path, _ in boundary.calls if method == "POST"] == [
+        "/api/v1/worktrees/worktree-123/resume/acp/exact",
+    ]
+
+
+def test_prior_hosting_fenced_positional_worktree_resume_preserves_original_fallback(
+    boundary: ResumeBoundary, monkeypatch: pytest.MonkeyPatch, capsys: Any,
+) -> None:
+    monkeypatch.setattr(boundary.resume, "find_singleton_repo", lambda target: None)
+    monkeypatch.setattr(boundary.client, "list_agents", lambda: [])
+    boundary.failures.append(boundary.errors.BridgeClientError(404, "not owned"))
+    boundary.invoke("--json", "resume", "worktree-123", "--require-agent-hosting")
+    assert json.loads(capsys.readouterr().out)["worktree_id"] == "worktree-123"
+    assert [path for method, path, _ in boundary.calls if method == "POST"] == [
+        "/api/v1/sessions/worktree-123/resume",
+        "/api/v1/worktrees/worktree-123/resume/acp",
+    ]
+    assert all(path != "/api/v1/bridges" for _, path, _ in boundary.calls)

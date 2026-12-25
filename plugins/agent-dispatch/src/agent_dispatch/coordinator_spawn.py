@@ -1,23 +1,30 @@
-"""Coordinator spawn-reservation and routing-assignment routes."""
+"""Coordinator spawn-reservation routes."""
 
 from __future__ import annotations
 
 from dataclasses import asdict
+from collections.abc import Callable, Iterable
 import logging
 import sqlite3
 import subprocess
-from typing import Literal
+from typing import Any, Literal, cast
 
-from fastapi import Depends, FastAPI, HTTPException, Request, Response
+from fastapi import Body, Depends, FastAPI, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, FiniteFloat, Field
 
+from .control_authority import ControlTokenLike
+from .coordinator_routing_retired import register_retired_routing_routes
 from .events import EventBus
-from .queue import RoutingAssignment, SpawnReservation, TaskError, TaskQueue
-from .queue_records import WorkerAdmissionInhibited
+from .queue import TaskQueue
+from .queue_placement_audit import record_placement_decision as _record_placement
+from .queue_records import SpawnReservation, TaskError, WorkerAdmissionInhibited
 from .queue_pool_placement import (
     ConfiguredPoolPlacementRequired, POOL_PLACEMENT_PROTOCOL, POOL_PLACEMENT_VERSION,
     pool_placement_contract,
 )
+
+
+Json = dict[str, Any]
 
 
 class ReserveSpawnBody(BaseModel):
@@ -49,48 +56,13 @@ class PoolPlacementBody(BaseModel):
     startup_timeout: FiniteFloat = Field(default=600, gt=0)
 
 
-class RoutingAssignmentBody(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    purpose: str
-    selected_model: str
-    eligibility_state: str
-    selection_reason: str
-    execution_surface: str
-    decision_ref: str
-    parent_assignment_id: str | None = None
-    containment_profile_ref: str | None = None
-    trial_ref: str | None = None
-    coordinator_session_ref: str | None = None
-
-
-class RoutingTransitionBody(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    event_type: str
-    actor_role: str
-    terminal_disposition: str | None = None
-    reason_code: str | None = None
-    worker_session_ref: str | None = None
-
-
-class RoutingBillingRefBody(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    event_id: str
-    provider: str
-    provider_billing_event_ref: str
-    actor_role: str
-    occurred_at: FiniteFloat | None = None
-
-
 class RecordSpawnBody(BaseModel):
     session_handle: str | None = None
     worktree: str | None = None
-    session_info: dict | None = None
+    session_info: Json | None = None
     startup_complete: bool | None = Field(default=None, strict=True)
     startup_revision: int | None = Field(default=None, ge=1, strict=True)
-    ordinary_redrive: dict | None = None
+    ordinary_redrive: Json | None = None
 
 class FenceSpawnStartupBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -101,6 +73,7 @@ class FenceSpawnStartupBody(BaseModel):
 class ClaimSpawnCoolingBody(FenceSpawnStartupBody):
     session_handle: str = Field(min_length=1)
     state: str
+    body_gone: bool = False
 
 
 class RecordSpawnWorktreeBody(BaseModel):
@@ -114,13 +87,14 @@ class RecordSpawnWorktreeBody(BaseModel):
     allocation_project: str | None = None
     worktree_path: str | None = None
     creation_nonce: str | None = Field(default=None, min_length=1)
-    worktree_writer_requirement: dict | None = None
+    pool_creation_nonce: str | None = Field(default=None, min_length=1)
+    worktree_writer_requirement: Json | None = None
 
 
 class RecordSpawnAllocationBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     project: str = Field(min_length=1)
-    worktree_writer_requirement: dict | None = None
+    worktree_writer_requirement: Json | None = None
     cohort_transport: Literal["baseline", "cohort-v1"] | None = None
 
 
@@ -221,7 +195,9 @@ class FenceHistoryBody(BaseModel):
     expected_preview: str | None = None
 
 
-def _reservation_dict(res: SpawnReservation) -> dict:
+def _reservation_dict(res: SpawnReservation | None) -> Json:
+    if res is None:
+        raise HTTPException(404, detail="no such reservation")
     return asdict(res)
 
 
@@ -229,7 +205,7 @@ def register_spawn_routes(
     app: FastAPI,
     queue: TaskQueue,
     bus: EventBus,
-    control_token: str | None = None,
+    control_token: ControlTokenLike = None,
     *,
     restricted_ingress_authenticated: bool = False,
 ) -> None:
@@ -242,13 +218,13 @@ def register_spawn_routes(
         logging.getLogger("agent-dispatch").warning("%s: %s", event, detail)
     control_auth = _make_control_auth(control_token, rejected)
     from .coordinator_cleanup_recovery import register as register_cleanup_recovery
-    register_cleanup_recovery(app, queue, bus, control_auth)
+    cast(Callable[..., None], register_cleanup_recovery)(app, queue, bus, control_auth)
 
     @app.post(
         "/spawn-reservations/tasks/{task_id}/authorize-fresh",
         dependencies=[Depends(control_auth)],
     )
-    def authorize_fresh(task_id: str, body: AuthorizeFreshBody) -> dict:
+    def authorize_fresh(task_id: str, body: AuthorizeFreshBody) -> Json:
         try:
             from .acquisition_receipts import verify_recovery_bridge
             verify_recovery_bridge()
@@ -259,7 +235,7 @@ def register_spawn_routes(
             raise HTTPException(503, detail="recovery bridge readiness unavailable") from exc
 
     @app.post("/spawn-reservations/history/fence", dependencies=[Depends(control_auth)])
-    def fence_history(body: FenceHistoryBody) -> dict:
+    def fence_history(body: FenceHistoryBody) -> Json:
         try:
             if body.apply:
                 from .acquisition_receipts import verify_recovery_bridge
@@ -271,7 +247,7 @@ def register_spawn_routes(
             raise HTTPException(503, detail="recovery bridge readiness unavailable") from exc
 
     @app.post("/spawn-reservations/history/adopt", dependencies=[Depends(control_auth)])
-    def adopt_legacy_capacity(body: AdoptLegacyCapacityBody) -> dict:
+    def adopt_legacy_capacity(body: AdoptLegacyCapacityBody) -> Json:
         try:
             return queue.adopt_legacy_capacity(**body.model_dump())
         except TaskError as exc:
@@ -281,20 +257,12 @@ def register_spawn_routes(
         if queue.get(task_id) is None:
             raise HTTPException(status_code=404, detail="no such task")
 
-    def _reservation_guard(op) -> dict:
+    def _reservation_guard(op: Callable[[], SpawnReservation]) -> Json:
         try:
             return _reservation_dict(op())
         except TaskError as exc:
             msg = str(exc)
             status = 404 if msg.startswith("no such reservation") else 409
-            raise HTTPException(status_code=status, detail=msg) from exc
-
-    def _routing_guard(op) -> tuple[RoutingAssignment, bool]:
-        try:
-            return op()
-        except TaskError as exc:
-            msg = str(exc)
-            status = 404 if msg.startswith("no such") else 409
             raise HTTPException(status_code=status, detail=msg) from exc
 
     pool_control = _make_control_auth(
@@ -307,17 +275,17 @@ def register_spawn_routes(
     register_pool_startup(app, queue, bus, pool_control)
 
     @app.get("/pool-placements/contract", dependencies=[Depends(pool_control)])
-    def placement_contract() -> dict:
+    def placement_contract() -> Json:
         return pool_placement_contract()
 
     @app.get("/tasks/{task_id}/pool-start/contract")
-    def task_start_contract(task_id: str) -> dict:
+    def task_start_contract(task_id: str) -> Json:
         if queue.get(task_id) is None:
             raise HTTPException(status_code=404, detail="no such task")
         return {"pool_placement": pool_placement_contract()}
 
     @app.post("/pool-placements", dependencies=[Depends(pool_control)])
-    def place_pool_task(body: PoolPlacementBody, request: Request) -> dict:
+    def place_pool_task(body: PoolPlacementBody, request: Request) -> Json:
         gate = request.app.state.drain_gate
         with gate.track_claim():
             if gate.draining:
@@ -349,7 +317,7 @@ def register_spawn_routes(
 
     @app.post("/spawn-reservations")
     @app.post("/spawn-reservations/revisions")
-    def reserve_spawn(body: ReserveSpawnBody, request: Request) -> dict:
+    def reserve_spawn(body: ReserveSpawnBody, request: Request) -> Json:
         if request.url.path.endswith("/revisions") and body.allocation_revision is None:
             raise HTTPException(status_code=422, detail="explicit allocation revision is required")
         _require_task(body.task_id)
@@ -375,10 +343,11 @@ def register_spawn_routes(
         if reserved and task and task.source == "ci-repair":
             # CI bodies launch inside the trusted coordinator, never the
             # caller-selected supervisor factory. Return no launch permission.
+            from .ci_launch_observation import ObservationConflict, ObservationDeferred
             from .ci_repair_spawn import make_ci_repair_spawn
             from .coordinator_execution_sender import CoordinatorExecutionSender
-            sender = CoordinatorExecutionSender(queue, task, reservation, incarnation)
-            registration = queue.get_registration(task.origin_ref)
+            registration = queue.get_registration(task.origin_ref) if task.origin_ref else None
+            sender = CoordinatorExecutionSender(queue, task, reservation, incarnation, registration)
             spec = registration.spec if registration else {}
             try:
                 if not registration or registration.status != "active":
@@ -390,6 +359,16 @@ def register_spawn_routes(
                     execution_sender=sender,
                 )
                 ok, handle = spawn(asdict(task))
+            except ObservationConflict as exc:
+                deferred = isinstance(exc, ObservationDeferred)
+                return {
+                    "reserved": False,
+                    "reservation": _reservation_dict(queue.get_reservation(reservation.key)),
+                    "coordinator_launch": {
+                        "ok": False, "retryable": deferred, "error": str(exc),
+                        **({"outcome": "deferred"} if deferred else {}),
+                    },
+                }
             except (TaskError, ValueError, KeyError, OSError) as exc:
                 ok, handle = False, {"error": str(exc)}
             if ok:
@@ -460,96 +439,16 @@ def register_spawn_routes(
             bus.publish({"type": "spawn.reserved", "reservation": result})
         return {"reserved": reserved, "reservation": result}
 
-    @app.post("/spawn-reservations/{key}/routing-assignment")
-    def record_routing_assignment(key: str, body: RoutingAssignmentBody) -> dict:
-        assignment, created = _routing_guard(
-            lambda: queue.record_routing_assignment(key, body.model_dump())
-        )
-        result = asdict(assignment)
-        if created:
-            bus.publish({"type": "routing.assigned", "assignment": result})
-        return {"created": created, "assignment": result}
-
-    @app.post("/routing-assignments/{assignment_id}/transition")
-    def transition_routing_assignment(
-        assignment_id: str,
-        body: RoutingTransitionBody,
-    ) -> dict:
-        assignment, changed = _routing_guard(
-            lambda: queue.transition_routing_assignment(
-                assignment_id,
-                body.event_type,
-                body.actor_role,
-                terminal_disposition=body.terminal_disposition,
-                reason_code=body.reason_code,
-                worker_session_ref=body.worker_session_ref,
-            )
-        )
-        result = asdict(assignment)
-        if changed:
-            bus.publish({"type": "routing.transitioned", "assignment": result})
-        return {"changed": changed, "assignment": result}
-
-    @app.post("/routing-assignments/{assignment_id}/billing-ref")
-    def record_routing_billing_ref(
-        assignment_id: str,
-        body: RoutingBillingRefBody,
-    ) -> dict:
-        try:
-            created = queue.record_routing_billing_ref(
-                assignment_id,
-                body.event_id,
-                body.provider,
-                body.provider_billing_event_ref,
-                body.actor_role,
-                occurred_at=body.occurred_at,
-            )
-        except TaskError as exc:
-            msg = str(exc)
-            status = 404 if msg.startswith("no such") else 409
-            raise HTTPException(status_code=status, detail=msg) from exc
-        if created:
-            bus.publish({
-                "type": "routing.billing_linked",
-                "assignment_id": assignment_id,
-                "event_id": body.event_id,
-            })
-        return {"created": created, "assignment_id": assignment_id}
-
-    @app.get("/routing-assignments")
-    def list_routing_assignments(
-        task_id: str | None = None,
-        limit: int = 100,
-    ) -> list[dict]:
-        return [
-            asdict(assignment)
-            for assignment in queue.list_routing_assignments(
-                task_id=task_id,
-                limit=limit,
-            )
-        ]
-
-    @app.get("/routing-assignments/{assignment_id}/events")
-    def get_routing_assignment_events(assignment_id: str) -> list[dict]:
-        try:
-            return queue.routing_assignment_events(assignment_id)
-        except TaskError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-
-    @app.get("/routing-assignments/{assignment_id}")
-    def get_routing_assignment(assignment_id: str) -> dict:
-        assignment = queue.get_routing_assignment(assignment_id)
-        if assignment is None:
-            raise HTTPException(status_code=404, detail="no such routing assignment")
-        return asdict(assignment)
+    register_retired_routing_routes(app)
 
     @app.post("/spawn-reservations/{key}/spawned")
-    def record_spawn(key: str, body: RecordSpawnBody) -> dict:
+    def record_spawn(key: str, body: RecordSpawnBody) -> Json:
         if body.ordinary_redrive is not None and body.session_info is not None:
             raise HTTPException(status_code=409, detail="redrive cannot replace original startup evidence")
-        if body.session_info is not None:
+        session_info = body.session_info
+        if session_info is not None:
             from .ordinary_bridge import record_session_info
-            _reservation_guard(lambda: record_session_info(queue, key, body.session_info))
+            _reservation_guard(lambda: record_session_info(queue, key, session_info))
         reservation = queue.get_reservation(key)
         task = queue.get(reservation.task_id) if reservation else None
         if task and task.source == "ci-repair":
@@ -570,8 +469,20 @@ def register_spawn_routes(
         bus.publish({"type": "spawn.spawned", "reservation": result})
         return result
 
+    @app.post("/spawn-reservations/{key}/placement-decision")
+    def record_placement_decision(key: str, body: dict[str, Any] = Body(...)) -> Json:
+        try:
+            result = _record_placement(queue, key, body)
+        except TaskError as exc:
+            msg = str(exc)
+            raise HTTPException(status_code=404 if msg.startswith("no such reservation") else 422,
+                                detail=msg) from exc
+        if result["recorded"]:
+            bus.publish({"type": "spawn.placement_decision", **result})
+        return result
+
     @app.post("/spawn-reservations/{key}/startup-fence")
-    def fence_spawn_startup(key: str, body: FenceSpawnStartupBody) -> dict:
+    def fence_spawn_startup(key: str, body: FenceSpawnStartupBody) -> Json:
         result = _reservation_guard(
             lambda: queue.fence_spawn_startup(key, startup_revision=body.startup_revision)
         )
@@ -579,10 +490,10 @@ def register_spawn_routes(
         return result
 
     @app.post("/spawn-reservations/{key}/claim-cooling")
-    def claim_spawn_cooling(key: str, body: ClaimSpawnCoolingBody) -> dict:
+    def claim_spawn_cooling(key: str, body: ClaimSpawnCoolingBody) -> Json:
         result = _reservation_guard(lambda: queue.claim_spawn_cooling(
             key, startup_revision=body.startup_revision,
-            session_handle=body.session_handle, state=body.state,
+            session_handle=body.session_handle, state=body.state, body_gone=body.body_gone,
         ))
         bus.publish({"type": "spawn.cooling_claimed", "reservation": result})
         return result
@@ -594,7 +505,7 @@ def register_spawn_routes(
         app, queue, bus, control_token, authenticated_ingress=restricted_ingress_authenticated,
     )
     @app.post("/spawn-reservations/{key}/allocation")
-    def record_spawn_allocation(key: str, body: RecordSpawnAllocationBody) -> dict:
+    def record_spawn_allocation(key: str, body: RecordSpawnAllocationBody) -> Json:
         result = _reservation_guard(lambda: queue.record_spawn_allocation(
             key, body.project, worktree_writer_requirement=body.worktree_writer_requirement,
             cohort_transport=body.cohort_transport,
@@ -603,7 +514,14 @@ def register_spawn_routes(
         return result
 
     @app.post("/spawn-reservations/{key}/worktree")
-    def record_spawn_worktree(key: str, body: RecordSpawnWorktreeBody) -> dict:
+    def record_spawn_worktree(key: str, body: RecordSpawnWorktreeBody) -> Json:
+        optional: Json = {}
+        if body.creation_nonce is not None:
+            optional["creation_nonce"] = body.creation_nonce
+        if body.pool_creation_nonce is not None:
+            optional["pool_creation_nonce"] = body.pool_creation_nonce
+        if body.worktree_writer_requirement is not None:
+            optional["worktree_writer_requirement"] = body.worktree_writer_requirement
         result = _reservation_guard(
             lambda: queue.record_spawn_worktree(
                 key,
@@ -614,16 +532,14 @@ def register_spawn_routes(
                 driver=body.driver,
                 allocation_project=body.allocation_project,
                 worktree_path=body.worktree_path,
-                **({"creation_nonce": body.creation_nonce} if body.creation_nonce is not None else {}),
-                **({"worktree_writer_requirement": body.worktree_writer_requirement}
-                   if body.worktree_writer_requirement is not None else {}),
+                **optional,
             )
         )
         bus.publish({"type": "spawn.worktree_recorded", "reservation": result})
         return result
 
     @app.post("/spawn-reservations/{key}/release")
-    def request_spawn_release(key: str, body: RequestSpawnReleaseBody) -> dict:
+    def request_spawn_release(key: str, body: RequestSpawnReleaseBody) -> Json:
         result = _reservation_guard(
             lambda: queue.request_spawn_release(key, **body.model_dump())
         )
@@ -631,21 +547,32 @@ def register_spawn_routes(
         return result
 
     @app.post("/spawn-reservations/{key}/retire")
-    def retire_spawn(key: str, body: RetireSpawnBody) -> dict:
-        result = _reservation_guard(
-            lambda: queue.retire_spawn(
+    def retire_spawn(key: str, body: RetireSpawnBody) -> Json:
+        abandoned: list[Any] = []
+
+        def retire() -> SpawnReservation:
+            reservation, task = queue.retire_spawn_outcome(
                 key,
                 exact_absence=body.exact_absence,
                 detail=body.detail,
                 conclusion_state=body.conclusion_state,
                 conclusion_detail=body.conclusion_detail,
             )
-        )
+            if task is not None:
+                abandoned.append(task)
+            return reservation
+
+        result = _reservation_guard(retire)
         bus.publish({"type": "spawn.retired", "reservation": result})
+        if abandoned:
+            from .coordinator_relevance import publish_task_transition
+            from .queue_common import CompletionOutcome
+
+            publish_task_transition(queue, bus, CompletionOutcome(abandoned[0], "task.abandoned"))
         return result
 
     @app.post("/spawn-reservations/{key}/fail")
-    def fail_spawn(key: str, body: FailSpawnBody) -> dict:
+    def fail_spawn(key: str, body: FailSpawnBody) -> Json:
         result = _reservation_guard(
             lambda: queue.fail_spawn(
                 key,
@@ -662,7 +589,7 @@ def register_spawn_routes(
         return result
 
     @app.post("/spawn-reservations/{key}/defer")
-    def defer_spawn(key: str, body: DeferSpawnBody) -> dict:
+    def defer_spawn(key: str, body: DeferSpawnBody) -> Json:
         result = _reservation_guard(lambda: queue.defer_spawn(
             key, detail=body.detail,
             **({"expected_generation": body.expected_generation}
@@ -673,7 +600,7 @@ def register_spawn_routes(
         return result
 
     @app.post("/spawn-reservations/{key}/cold")
-    def record_cold(key: str, body: RecordColdBody = RecordColdBody()) -> dict:
+    def record_cold(key: str, body: RecordColdBody = RecordColdBody()) -> Json:
         result = _reservation_guard(
             lambda: queue.record_cold(
                 key, release_exclusive=body.release_exclusive,
@@ -685,7 +612,7 @@ def register_spawn_routes(
         return result
 
     @app.post("/spawn-reservations/{key}/settle")
-    def settle_spawn(key: str, body: ReservationDetailBody) -> dict:
+    def settle_spawn(key: str, body: ReservationDetailBody) -> Json:
         result = _reservation_guard(
             lambda: queue.settle_spawn(
                 key,
@@ -700,7 +627,7 @@ def register_spawn_routes(
         return result
 
     @app.post("/spawn-reservations/{key}/conclusion")
-    def record_spawn_conclusion(key: str, body: RecordConclusionBody) -> dict:
+    def record_spawn_conclusion(key: str, body: RecordConclusionBody) -> Json:
         if not body.conclusion_state or body.conclusion_detail is None:
             raise HTTPException(
                 status_code=400,
@@ -720,7 +647,7 @@ def register_spawn_routes(
         return result
 
     @app.post("/spawn-reservations/{key}/conclusion/claim")
-    def claim_spawn_conclusion_retry(key: str, body: ClaimConclusionBody | None = None) -> dict:
+    def claim_spawn_conclusion_retry(key: str, body: ClaimConclusionBody | None = None) -> Json:
         body = body if body is not None else ClaimConclusionBody()
         try:
             reservation, claimed, claim_token = (
@@ -739,7 +666,7 @@ def register_spawn_routes(
         return result
 
     @app.post("/spawn-reservations/{key}/conclusion/rearm-claim-held")
-    def rearm_claim_held_conclusion(key: str, body: RearmClaimHeldConclusionBody) -> dict:
+    def rearm_claim_held_conclusion(key: str, body: RearmClaimHeldConclusionBody) -> Json:
         result = _reservation_guard(
             lambda: queue.rearm_claim_held_conclusion(
                 key,
@@ -754,7 +681,7 @@ def register_spawn_routes(
     def validate_spawn_conclusion_claim(
         key: str,
         body: ValidateConclusionClaimBody,
-    ) -> dict:
+    ) -> Json:
         result = _reservation_guard(
             lambda: queue.validate_spawn_conclusion_claim(
                 key,
@@ -765,7 +692,7 @@ def register_spawn_routes(
         return result
 
     @app.post("/spawn-reservations/tasks/{task_id}/rearm")
-    def rearm_spawn(task_id: str, body: RearmSpawnBody) -> dict:
+    def rearm_spawn(task_id: str, body: RearmSpawnBody) -> Json:
         try:
             result = queue.rearm_spawn(
                 task_id,
@@ -797,7 +724,7 @@ def register_spawn_routes(
         task_status: str | None = None,
         latest_only: bool = False,
         limit: int = 200,
-    ) -> list[dict]:
+    ) -> list[Json]:
         instance = None
         if any(value is not None for value in (pool_registration_id, pool_machine, pool_env)):
             from .pool_instances import PoolDefinitionError, pool_instance_identity
@@ -822,7 +749,7 @@ def register_spawn_routes(
             response.headers["X-Dispatch-Pool-Accountability"] = "pool-accountable/v1"
         return [
             {**_reservation_dict(r), **({"pool_accountable": True} if pool_accountable else {})}
-            for r in queue.list_reservations(
+            for r in cast(Iterable[SpawnReservation], queue.list_reservations(
                 task_id=task_id,
                 state=states,
                 repo=repo,
@@ -835,11 +762,11 @@ def register_spawn_routes(
                 task_status=task_statuses,
                 latest_only=latest_only,
                 limit=limit,
-            )
+            ))
         ]
 
     @app.get("/spawn-reservations/{key}")
-    def get_reservation(key: str) -> dict:
+    def get_reservation(key: str) -> Json:
         reservation = queue.get_reservation(key)
         if reservation is None:
             raise HTTPException(status_code=404, detail="no such reservation")

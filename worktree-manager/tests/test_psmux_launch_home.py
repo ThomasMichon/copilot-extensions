@@ -1,5 +1,7 @@
 """Execute the shipped creation boundary without starting a real mux."""
 
+from __future__ import annotations
+
 import ast
 import json
 import os
@@ -7,15 +9,21 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+from typing import cast
 
 import pytest
 
 
 SOURCE = Path(__file__).resolve().parents[1] / "bin" / "launch-session.ps1"
-PWSH = shutil.which("pwsh")
+PWSH = shutil.which("pwsh") or ""
 
 
-def _creation_source():
+def _trace_helper(source: str) -> str:
+    start = source.index("function Write-RetainedLaunchTrace {")
+    return source[start:source.index("\n}\n", start) + 3]
+
+
+def _creation_source() -> tuple[str, str]:
     source = SOURCE.read_text("utf-8")
     start = source.index("                try {\n", source.index("$savedAuth = $null"))
     end = source.index("\n                    $newSessionExit", start)
@@ -35,21 +43,21 @@ def _creation_source():
         "& $script:AwPsmuxBin @CommandArgs\n"
         "Set-Variable -Name LASTEXITCODE -Value $LASTEXITCODE -Scope 1\n}\n"
     )
-    return helper, source[start + len("                try {\n"):end]
+    return helper + "\n" + _trace_helper(source), source[start + len("                try {\n"):end]
 
 
-def _native_driver_source():
+def _native_driver_source() -> str:
     native = SOURCE.parents[1] / "tests" / "native" / "test_psmux_home_directory.py"
     tree = ast.parse(native.read_text("utf-8"))
     driver = next(node.value for node in tree.body if isinstance(node, ast.Assign)
                   and any(isinstance(target, ast.Name) and target.id == "DRIVER"
                           for target in node.targets))
-    return ast.literal_eval(driver)
+    return cast(str, ast.literal_eval(driver))
 
 
 @pytest.mark.skipif(os.name != "nt" or not PWSH, reason="Native Windows PowerShell")
 @pytest.mark.parametrize("exit_code", [0, 17])
-def test_native_creation_uses_home_and_restores_caller(tmp_path, exit_code):
+def test_native_creation_uses_home_and_restores_caller(tmp_path: Path, exit_code: int) -> None:
     home = tmp_path / "home with spaces"
     caller = tmp_path / "caller checkout"
     worktree = tmp_path / "selected pane worktree"
@@ -89,7 +97,7 @@ def test_native_creation_uses_home_and_restores_caller(tmp_path, exit_code):
     result = subprocess.run(
         [PWSH, "-NoProfile", "-File", str(script), str(command), str(worktree)],
         cwd=caller, env=env, capture_output=True, text=True, timeout=20,
-        creationflags=subprocess.CREATE_NO_WINDOW,
+        creationflags=int(getattr(subprocess, "CREATE_NO_WINDOW", 0)),
     )
     assert result.returncode == 0, result.stdout + result.stderr
     observed = json.loads(captured.read_text("utf-8"))
@@ -103,7 +111,7 @@ def test_native_creation_uses_home_and_restores_caller(tmp_path, exit_code):
     assert restored["code"] == exit_code
 
 
-def test_manager_creation_uses_the_home_scoped_boundary():
+def test_manager_creation_uses_the_home_scoped_boundary() -> None:
     helper, creation = _creation_source()
     assert "Push-Location -LiteralPath $HOME" in helper
     assert "finally" in helper and "Pop-Location" in helper
@@ -111,18 +119,20 @@ def test_manager_creation_uses_the_home_scoped_boundary():
     assert "$plan.work_dir" in creation
 
 
-def _core_helpers():
+def _core_helpers() -> str:
     source = SOURCE.read_text("utf-8")
     helpers = []
     for name in ("Invoke-AwMuxCoreProcess", "Resolve-AwMuxCore", "Invoke-AwMuxCoreCreation"):
         start = source.index("function " + name + " {")
         helpers.append(source[start:source.index("\n}\n", start) + 3])
-    return "\n".join(helpers)
+    return "\n".join(helpers) + "\n" + _trace_helper(source)
 
 
 @pytest.mark.skipif(not PWSH, reason="PowerShell is required")
 @pytest.mark.parametrize("outcome", ["created", "joined", "rejected", "unknown", "lost"])
-def test_core_creation_uses_literal_process_contract_without_legacy_retry(tmp_path, outcome):
+def test_core_creation_uses_literal_process_contract_without_legacy_retry(
+    tmp_path: Path, outcome: str,
+) -> None:
     provider = tmp_path / "finite provider.py"
     captured = tmp_path / "request.json"
     provider.write_text(
@@ -159,7 +169,7 @@ def test_core_creation_uses_literal_process_contract_without_legacy_retry(tmp_pa
         [PWSH, "-NoProfile", "-File", str(script),
          sys.executable, str(provider), str(tmp_path)],
         capture_output=True, text=True, timeout=20,
-        **({"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}),
+        creationflags=int(getattr(subprocess, "CREATE_NO_WINDOW", 0)),
     )
     assert result.returncode == 0, result.stdout + result.stderr
     observed = json.loads(result.stdout)
@@ -179,7 +189,7 @@ def test_core_creation_uses_literal_process_contract_without_legacy_retry(tmp_pa
 
 @pytest.mark.skipif(not PWSH, reason="PowerShell is required")
 @pytest.mark.parametrize("declaration", ["missing", "unsupported"])
-def test_old_provider_is_selected_before_creation(tmp_path, declaration):
+def test_old_provider_is_selected_before_creation(tmp_path: Path, declaration: str) -> None:
     script = tmp_path / "select.ps1"
     script.write_text(
         "$ErrorActionPreference='Stop'\n" + _core_helpers() + "\n"
@@ -193,13 +203,13 @@ def test_old_provider_is_selected_before_creation(tmp_path, declaration):
     result = subprocess.run(
         [PWSH, "-NoProfile", "-File", str(script)],
         capture_output=True, text=True, timeout=15,
-        **({"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}),
+        creationflags=int(getattr(subprocess, "CREATE_NO_WINDOW", 0)),
     )
     assert result.returncode == 0, result.stdout + result.stderr
 
 
 @pytest.mark.skipif(not PWSH, reason="PowerShell is required")
-def test_published_creation_failure_preserves_handoffs_and_does_not_retry(tmp_path):
+def test_published_creation_failure_preserves_handoffs_and_does_not_retry(tmp_path: Path) -> None:
     source = SOURCE.read_text("utf-8")
     start = source.index("            $creationUncertain = $newSessionExit")
     end = source.index("\n        }\n\n        if (-not $creationUncertain", start)
@@ -231,7 +241,8 @@ def test_published_creation_failure_preserves_handoffs_and_does_not_retry(tmp_pa
         "function Write-AwMuxFailure {\n"
         "param($Reason,$ExitCode,$Fields)\n"
         "ConvertTo-Json -Compress @{attempts=$totalCreateAttempts;fields=$Fields}\n}\n"
-        "for($attempt=1;$attempt -le $maxCreateAttempts;$attempt++){\n"
+        + _trace_helper(source) + "\n"
+        + "for($attempt=1;$attempt -le $maxCreateAttempts;$attempt++){\n"
         "$totalCreateAttempts++\n" + attempt_tail + "\n}\n"
         + retry_tail + "\n" + failure_tail,
         encoding="utf-8",
@@ -240,7 +251,7 @@ def test_published_creation_failure_preserves_handoffs_and_does_not_retry(tmp_pa
         [PWSH, "-NoProfile", "-File", str(script),
          str(manifest), str(receipt), str(token), str(tmp_path), str(startup)],
         capture_output=True, text=True, timeout=15,
-        **({"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}),
+        creationflags=int(getattr(subprocess, "CREATE_NO_WINDOW", 0)),
     )
     assert result.returncode == 17, result.stdout + result.stderr
     assert all(path.read_text("utf-8") == "retained" for path in (manifest, receipt, token, startup))
@@ -252,7 +263,7 @@ def test_published_creation_failure_preserves_handoffs_and_does_not_retry(tmp_pa
 
 @pytest.mark.skipif(os.name != "nt" or not PWSH, reason="Native Windows PowerShell")
 @pytest.mark.parametrize("failure", ["missing-executable", "missing-home"])
-def test_creation_refusal_restores_caller_without_a_fallback(tmp_path, failure):
+def test_creation_refusal_restores_caller_without_a_fallback(tmp_path: Path, failure: str) -> None:
     home = tmp_path / "home"
     caller = tmp_path / "caller checkout"
     caller.mkdir()
@@ -276,7 +287,7 @@ def test_creation_refusal_restores_caller_without_a_fallback(tmp_path, failure):
          str(tmp_path / "missing-psmux.exe"), str(caller)],
         cwd=caller, capture_output=True, text=True, timeout=20,
         env=dict(os.environ, HOME=str(home), USERPROFILE=str(home)),
-        creationflags=subprocess.CREATE_NO_WINDOW,
+        creationflags=int(getattr(subprocess, "CREATE_NO_WINDOW", 0)),
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert json.loads(result.stdout) == {"cwd": str(caller), "refused": True}
@@ -284,7 +295,7 @@ def test_creation_refusal_restores_caller_without_a_fallback(tmp_path, failure):
 
 @pytest.mark.skipif(not PWSH, reason="PowerShell is required")
 @pytest.mark.parametrize("selector", ["launcher", "native"])
-def test_cleanup_refuses_older_children_of_reused_parent_pids(tmp_path, selector):
+def test_cleanup_refuses_older_children_of_reused_parent_pids(tmp_path: Path, selector: str) -> None:
     if selector == "launcher":
         source = SOURCE.read_text("utf-8")
         start = source.index("        $depth = @{}", source.index(
@@ -327,7 +338,7 @@ def test_cleanup_refuses_older_children_of_reused_parent_pids(tmp_path, selector
     result = subprocess.run(
         [PWSH, "-NoProfile", "-File", str(script), str(payload)],
         capture_output=True, text=True, timeout=15,
-        **({"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}),
+        creationflags=int(getattr(subprocess, "CREATE_NO_WINDOW", 0)),
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert set(json.loads(result.stdout)) == {100, 201, 202, 205}
@@ -337,7 +348,7 @@ def test_cleanup_refuses_older_children_of_reused_parent_pids(tmp_path, selector
 @pytest.mark.parametrize("scenario", [
     "qualified", "birth-mismatch", "pre-existing", "foreign-namespace", "already-exited",
 ])
-def test_native_cleanup_verifies_targets_before_signaling(tmp_path, scenario):
+def test_native_cleanup_verifies_targets_before_signaling(tmp_path: Path, scenario: str) -> None:
     source = _native_driver_source()
     start = source.index("function Stop-OwnedTestMux {")
     end = source.index("\n}\n", start) + 3
@@ -406,7 +417,7 @@ ConvertTo-Json -Compress @{signals=@($script:Signals);
     result = subprocess.run(
         [PWSH, "-NoProfile", "-File", str(script), scenario],
         capture_output=True, text=True, timeout=15,
-        **({"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}),
+        creationflags=int(getattr(subprocess, "CREATE_NO_WINDOW", 0)),
     )
     assert result.returncode == 0, result.stdout + result.stderr
     observed = json.loads(result.stdout)

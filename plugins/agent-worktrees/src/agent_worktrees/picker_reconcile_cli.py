@@ -5,12 +5,13 @@ from __future__ import annotations
 import argparse
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 from . import config as cfg, pr_ops, reclaim, sessions, tracking
 from . import output
 
 
-def add_parsers(sub) -> None:
+def add_parsers(sub: Any) -> None:
     parser = sub.add_parser(
         "picker-reconcile-local",
         help="Run the Group C local reconcile-and-stamp sweep as one JSON batch",
@@ -34,7 +35,7 @@ def add_parsers(sub) -> None:
 _HINT_TTL_SECS = 600
 
 
-def _fresh_bound_live_hint(rec) -> bool | None:
+def _fresh_bound_live_hint(rec: Any) -> bool | None:
     live = getattr(rec, "bound_live", None)
     if live is None:
         return None
@@ -51,7 +52,7 @@ def _fresh_bound_live_hint(rec) -> bool | None:
     return bool(live)
 
 
-def _fresh_mux_live_hint(rec) -> bool | None:
+def _fresh_mux_live_hint(rec: Any) -> bool | None:
     """The record's cached mux-liveness, iff still fresh; else ``None``.
 
     Mirrors :func:`_fresh_bound_live_hint` for the separate ``mux_live``/
@@ -76,13 +77,13 @@ def _fresh_mux_live_hint(rec) -> bool | None:
 
 
 def _picker_reconcile_local_row(
-    rec,
+    rec: Any,
     *,
     lock_live: bool,
     stale_pids: list[int],
     bound_visible: bool,
-    mux_info,
-) -> dict:
+    mux_info: Any,
+) -> dict[str, object]:
     row: dict[str, object] = {"id": rec.worktree_id}
     if rec.prs:
         active = rec.active_pr()
@@ -103,7 +104,7 @@ def _picker_reconcile_local_row(
     return row
 
 
-def build_payload(*, worktree_ids: list[str] | None = None) -> dict:
+def build_payload(*, worktree_ids: list[str] | None = None) -> dict[str, Any]:
     requested_ids = [str(wid).strip() for wid in (worktree_ids or []) if str(wid).strip()]
     requested_set = set(requested_ids)
     tracking_path = cfg.tracking_dir()
@@ -136,13 +137,16 @@ def build_payload(*, worktree_ids: list[str] | None = None) -> dict:
     pr_terminal_count = 0
     if config is not None:
         from . import pr_reconcile
-        for rec in reconcilable:
-            try:
-                changed = pr_reconcile.reconcile_pr_state(rec, config, best_effort=True)
-            except Exception:
-                continue
-            if changed:
-                pr_terminal_count += 1
+        from .pr_ado_read_binding import remote_snapshots
+
+        with remote_snapshots():
+            for rec in reconcilable:
+                try:
+                    changed = pr_reconcile.reconcile_pr_state(rec, config, best_effort=True)
+                except Exception:
+                    continue
+                if changed:
+                    pr_terminal_count += 1
 
     pathful_records = [
         rec for rec in records if rec.worktree_path and Path(rec.worktree_path).exists()
@@ -176,6 +180,7 @@ def build_payload(*, worktree_ids: list[str] | None = None) -> dict:
     skip_bound_scan = bool(requested_set) and all(
         _fresh_bound_live_hint(rec) is True for rec in records
     )
+    live_ids: set[Any]
     if skip_bound_scan:
         bound = []
         bound_scan_ok = True
@@ -216,7 +221,7 @@ def build_payload(*, worktree_ids: list[str] | None = None) -> dict:
             elif rec.mux_live is True:
                 tracking.stamp_mux_live(rec.worktree_id, False, sync=True)
 
-    rows: list[dict] = []
+    rows: list[dict[str, object]] = []
     for rec in records:
         try:
             lock_live, stale_pids = sessions.worktree_session_lock_state(rec)

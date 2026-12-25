@@ -160,4 +160,9 @@ def run_task_worker(args: argparse.Namespace, worker: TaskWorker) -> int:
             raise DispatchError(404, "task has no resolvable payload")
         print(response["payload"])
         return 0
-    return core._emit(response)
+    raw_fmt = getattr(args, "out_format", None)
+    if raw_fmt is not None:
+        from .cli_convergence import emit_formatted
+
+        return emit_formatted(response, raw_fmt=raw_fmt, default_emit=core._emit)
+    return int(core._emit(response))

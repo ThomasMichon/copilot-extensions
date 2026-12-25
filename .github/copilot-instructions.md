@@ -34,7 +34,7 @@ pyproject.toml}`. Shared libraries live under `libs/`.
 
 ## General standards — code quality
 
-- **Python 3.10+**; type hints encouraged; docstrings for public functions.
+- **Python 3.11+**; type hints encouraged; docstrings for public functions.
 - **Linter: ruff.** Changed Python should at minimum be clean on the high-signal
   **`F` (pyflakes)** and **`E9` (syntax)** rule groups — unused imports/variables,
   undefined names, and syntax errors. The repo carries pre-existing style debt.
@@ -95,6 +95,13 @@ These repo-specific rules must be followed by any change:
   `#(...)` that shells out). The bar reads only precomputed values; a detached
   watcher computes segments off the render path. Regressions here cause severe
   input latency and are covered by guard tests.
+
+- **No same-PR hash pins.** A PR must never need to commit a hash of files in
+  its own tree for checks to pass. Bind evidence to commit SHAs and use
+  `git diff` or Git object IDs to find changes; systems that must lock in
+  hashes do so from a post-merge workflow, and a mismatch only triggers a
+  refresh. Flag new pins or extensions of existing ones. See CONTRIBUTING.md
+  "No same-PR hash pins".
 
 ## Full details
 

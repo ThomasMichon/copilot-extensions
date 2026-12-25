@@ -2,10 +2,6 @@
 
 from __future__ import annotations
 
-# Declare the real imported helper's type without hiding its admission decorator.
-daemon_entrypoint: Callable[..., Callable[[_Entry], _Entry]]
-from agent_procutil.daemon_instances import daemon_entrypoint
-
 import asyncio
 import json
 import logging
@@ -16,20 +12,30 @@ import time
 import uuid
 from pathlib import Path
 from types import FrameType
-from typing import Any, Callable, TypeVar
+from typing import Any, TypedDict
 
 from agent_pull_requests.watch_service import WatchService
 from agent_pull_requests.watch_replay_store import ReplayStore
 from agent_pull_requests.workspace_operations import WorkspaceOperations
+from agent_procutil.daemon_instances import daemon_entrypoint
 from fleet_manager.credential_references import load_service_credentials
 from fleet_manager.gateway_service_handler import RequestDisconnected
 
 from .config import HostConfig, WorkspaceConfig
 from .local_config import LocalHostConfig
+from .readiness import ready as ready
 
 ServiceConfig = HostConfig | LocalHostConfig
 
-_Entry = TypeVar("_Entry", bound=Callable[..., object])
+class _NativeReadSelection(TypedDict, total=False):
+    native_read_concurrency: int
+    native_read_burst_limit: int
+    native_read_pacing_seconds: float
+
+
+class _StaleRemindersSelection(TypedDict, total=False):
+    stale_reminders: dict[str, Any]
+
 
 class UnsettledService:
     """Retain this exact writer and its recoverable work until close succeeds."""
@@ -102,37 +108,16 @@ def _publish(path: Path, status: dict[str, Any]) -> bool:
         temporary.unlink(missing_ok=True)
 
 
-def ready(path: Path, *, now: float | None = None) -> bool:
-    """Read a bounded-age local observation, never an activation/ownership receipt."""
-    try:
-        if not path.is_absolute() or path.is_symlink():
-            return False
-        with path.open("rb") as stream:
-            raw = stream.read(4097)
-        if len(raw) > 4096:
-            return False
-        from agent_pull_requests.watch_replay_store import json_object
-
-        value = json_object(raw)
-        instant = time.time() if now is None else now
-        return bool(
-            value.get("schema") == "agent-pull-requests.service-status"
-            and type(value.get("version")) is int and value["version"] == 1
-            and value.get("ready") is True
-            and type(value.get("observed_at")) is int
-            and type(value.get("expires_at")) is int
-            and value["observed_at"] <= instant < value["expires_at"]
-            and 0 < value["expires_at"] - value["observed_at"] <= 3
-        )
-    except (OSError, ValueError, UnicodeError, RecursionError):
-        return False
-
-
 async def run(config: ServiceConfig, *, stop: asyncio.Event | None = None) -> None:
     """Start only while the caller has not already withdrawn the request."""
     if stop is not None and stop.is_set():
         return
-    await _run_service(config, stop=stop)
+    if isinstance(config, LocalHostConfig) and config.reviewer_actions:
+        from .read_logging import reviewer_reads
+        with reviewer_reads():
+            await _run_service(config, stop=stop)
+    else:
+        await _run_service(config, stop=stop)
 
 
 async def _workspace_operations(
@@ -213,7 +198,23 @@ async def _serve(config: ServiceConfig, scope: LaunchScope, stop: asyncio.Event)
             "reports": config.reports.readers(config.operation_seconds),
             "response_limit": config.reports.response_bytes,
         }
+    if isinstance(config, HostConfig) and config.workspaces and config.workspaces.retained_active_reviews:
+        from .terminal import active_review_core
+        from agent_pull_requests.workspace_retained_review import RESPONSE_BYTES
+        active_review_core()
+        report_options["response_limit"] = max(report_options.get("response_limit", 0), RESPONSE_BYTES)
     if isinstance(config, LocalHostConfig):
+        native_options: _NativeReadSelection = {}
+        if config.native_read_concurrency is not None:
+            native_options["native_read_concurrency"] = config.native_read_concurrency
+        if config.native_read_burst_limit is not None:
+            native_options["native_read_burst_limit"] = config.native_read_burst_limit
+        if config.native_read_pacing_seconds is not None:
+            native_options["native_read_pacing_seconds"] = config.native_read_pacing_seconds
+        stale_options: _StaleRemindersSelection = (
+            {"stale_reminders": config.repositories.stale_reminders_map}
+            if config.repositories.stale_reminders else {}
+        )
         service = WatchService(
             store, fleet=None, gateway=None, slot=None,
             bindings=config.bindings, observations=config.observations,
@@ -221,6 +222,12 @@ async def _serve(config: ServiceConfig, scope: LaunchScope, stop: asyncio.Event)
             authority=scope.deadline, checkpoint=scope.check, interval=config.interval,
             local_socket=config.repositories.socket_path, local_peers=config.repositories.peers,
             operation_seconds=config.operation_seconds,
+            **({
+                "filter_definitions": config.repositories.definitions,
+                "filter_sponsors": config.repositories.sponsors,
+            } if config.filtered else {}),
+            **stale_options,
+            **native_options,
         )
     else:
         credentials = load_service_credentials(
@@ -249,6 +256,43 @@ async def _serve(config: ServiceConfig, scope: LaunchScope, stop: asyncio.Event)
                 })
             await asyncio.sleep(1)
 
+    master_server: Any = None
+    master_thread: threading.Thread | None = None
+    if isinstance(config, LocalHostConfig) and config.http_master is not None:
+        from .http_master import HttpMasterServer, LocalSocketReader
+        from .local_client import LocalClient
+
+        if hasattr(os, "getuid"):
+            serving_uid = os.getuid()
+            peer_principals = {uid: principal for uid, principal in config.repositories.peers}
+            serving_principal = peer_principals.get(serving_uid)
+            if serving_principal is None:
+                raise ValueError(
+                    f"http_master serving uid {serving_uid} is not an admitted local repository peer"
+                )
+            principal_targets = {
+                b.target for b in config.repositories.bindings if b.principal == serving_principal
+            }
+            missing_targets = [t for t in config.http_master.targets if t not in principal_targets]
+            if missing_targets:
+                raise ValueError(
+                    f"http_master serving principal {serving_principal!r} lacks binding(s) for: "
+                    f"{', '.join(missing_targets)}"
+                )
+        master_cfg = config.http_master.build(namespace=config.namespace)
+        sock_path = config.repositories.socket_path
+        ns = config.namespace
+        master_server = HttpMasterServer(
+            master_cfg,
+            lambda target: LocalSocketReader(LocalClient(sock_path, ns, target)),
+        )
+        master_thread = threading.Thread(
+            target=master_server.serve_forever,
+            name="agent-pull-requests-http-master",
+            daemon=True,
+        )
+        master_thread.start()
+
     observer = asyncio.create_task(observe())
     owner = asyncio.create_task(service.run(stop, drain_timeout=config.drain_timeout))
     try:
@@ -259,14 +303,24 @@ async def _serve(config: ServiceConfig, scope: LaunchScope, stop: asyncio.Event)
     finally:
         scope.stopping.set()
         stop.set()
+        master_settled = True
 
         async def settle() -> None:
+            nonlocal master_settled
             try:
-                await asyncio.gather(owner, return_exceptions=True)
-                await UnsettledService(service, config.drain_timeout).settle()
+                if master_server is not None:
+                    master_settled = bool(await asyncio.to_thread(master_server.close))
+                if master_thread is not None:
+                    await asyncio.to_thread(master_thread.join, 5.0)
             finally:
-                observer.cancel()
-                await asyncio.gather(observer, return_exceptions=True)
+                try:
+                    await asyncio.gather(owner, return_exceptions=True)
+                    await UnsettledService(service, config.drain_timeout).settle()
+                finally:
+                    observer.cancel()
+                    await asyncio.gather(observer, return_exceptions=True)
 
         # Task completion can be a bounded-drain failure, not writer settlement.
         await _join_settlement(asyncio.create_task(settle()))
+        if not master_settled:
+            raise RuntimeError("http_master failed to settle cleanly before shutdown timeout")

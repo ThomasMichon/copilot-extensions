@@ -10,8 +10,9 @@ selected authentic release and preserved operator configuration**, not factory
 reset or a custom layout. The
 [authoritative replacement contract](install-contract.md#authoritative-replacement-and-completion)
 owns success and preservation. The
-[architecture adoption boundary](architecture.md#replacement-lifecycle-target-and-current-adoption)
-and [application migration guide](patterns/fast-application-install-and-cutover.md)
+[architecture adoption boundary](architecture.md#replacement-lifecycle-target-and-current-adoption),
+[application migration guide](patterns/fast-application-install-and-cutover.md),
+and [legacy-to-new machine migration runbook](footprint-migration.md)
 distinguish that target from current implementation; this inventory does not
 claim that all installers already realize it.
 
@@ -37,6 +38,12 @@ version equality, a recent payload, or the presence of a slot is not proof that
 current commands or a running service use it. Do not sort source-qualified
 generation hashes to guess a selection.
 
+**Single-footprint ownership invariants:** apps within the same footprint are
+tracked together; `*.d/` contributions (such as `registrar.d/`) must have
+owners within the same footprint rather than loose sources outside the suite;
+and harness-side contributions go through `repos.yaml` registrations rather
+than loose external `*.d/` drop-ins.
+
 ## Footprint inventory by owner and variant
 
 Paths below are **layout examples**, not lookup instructions or an exhaustive
@@ -47,9 +54,12 @@ historical, or unknown; unknown is not disposable.
 
 | Artifact family | Existing variants and canonical owner | Repair/preservation boundary |
 |-----------------|---------------------------------------|------------------------------|
-| Plugin payload | Copilot's installed marketplace payload, or an explicitly selected directory source; `plugin.json`, skills/hooks/extensions, `payload-invocation.json` and generated `bin/` commands | Restore authentic delivery through its owner. Never modify package code or templates in the installed copy. An installed payload alone does not activate a service. |
-| Legacy runtime root | Resolved `~/.agent-<name>/` examples in [architecture](architecture.md#install-topology--marketplace-to-local-paths); `versions/<generation>/`, `current-version`, deployment/completion records, plus component-owned state | Replace software through canonical construction/publication; preserve configuration, databases and live resources co-located under the root. Never erase the whole root. |
-| Explicit installation cell | Eligible core `agent-*` implementations only: source-neutral `~/.copilot-extensions/marketplaces/<marketplace-id>/plugins/<plugin-id>/` with installation, versions/snapshots, state/run/log ownership | [Cell pattern](patterns/marketplace-installation-cells.md) and [install contract](install-contract.md#core-agent-service-installation-cell-contract) own receipts and supported adoption. Do not enable cells to fill an inventory, merge their state with legacy roots, or make downstream harnesses reconstruct cell internals. |
+| New application footprint (primary) | `~/.copilot-extensions/apps/<app>/` (selected when `~/.copilot-extensions/install-footprint` contains `new`): `versions/<slot>/.venv/`, `current-version`, durable `state/` outside slots, suite registry under `~/.copilot-extensions/registry/` (`config.yaml`, `repos.yaml`, `projects.yaml`, `footprint.json`), `maintenance.json`, `footprint-migration/`, `killswitches.yaml`, shared in-place `~/.agent-worktrees/control-plane-providers.d/` & `accounts.yaml`, plus legacy forwarding shims (`~/.<app>/bin/resolve-runtime.{ps1,sh}`) on migrated hosts | [New-footprint onboarding](new-footprint-bootstrap.md) and [footprint migration](footprint-migration.md) own layout and cutover. Replace software through canonical slot publication (`<repo> update` / `worktree-manager update`); preserve `state/`, configuration, live Copilot sessions, and SSH. Never delete `~/.copilot-extensions/` wholesale. |
+| Promoted install-source (official `main` or local constant-target) | Official promoted `main` releases (`.github/release-pipeline-state.json` + GitHub Release wheels, plus Manager-owned local promoted mirror `~/.copilot-extensions/main-marketplace` + `main-marketplace-state.json` + `.main-marketplace.rw.lock` on `selector=new`) or machine-local constant-target promoted footprint (`<root>/{apps,wheels,source,marketplace,install-source.json,promoted-footprint.json}`) built by `tools/local_promoted_footprint.py`; selected by `--promoted-footprint` > `COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT` > active deploy lease > `~/.copilot-extensions/promoted-footprint-override.json` > `~/.copilot-extensions/main-marketplace` (on `selector=new`). Rollback backups live in sibling `<parent>/.<output>.backups/`, protected by `<parent>/.<output>.rw.lock`, with `.local-promotion-in-progress.json` fail-closed recovery and legacy `generations/<id>` compatibility. | Raw source checkouts (`dev`, PR branches, `.changefiles/`) are never valid install-sources. Recover an interrupted local promotion by re-running `tools/local_promoted_footprint.py` or `--restore <backup-dir> --output <root>` (or re-running `worktree-manager update` to self-heal an interrupted `main-marketplace` mirror); prune excess backups, retired generations, and orphaned staging via `--prune-only` (honoring footprint and live-session leases). Never delete an active backup or remove `.local-promotion-in-progress.json` without restoring a valid target. |
+| Pure-schema marketplace overlay | Untracked, git-excluded `<checkout>/.github/copilot/settings.local.json` pointing `extraKnownMarketplaces.copilot-extensions` to the active local promotion footprint (`~/.copilot-extensions/main-marketplace` for direct `main` sourcing on `selector=new`, or `<root>/marketplace` under an explicit local-promotion override/lease; `source: "directory"`), with external provenance in `~/.copilot-extensions/agent-worktrees/promoted-footprint-overlays.json` | Repaired dynamically on worktree launch/resume, `compose-plugins`, `worktree_sync`, `bind-session`, background `SessionStart`, fresh onboarding, `footprint migrate`, and `worktree-manager update`; sweep or retire on demand via `agent-worktrees refresh-promoted-overlays --json` (covers registered projects, `worktree`/`knowledge`-class repos, and all live `git worktree list` checkouts). Zero non-Copilot keys in `settings.local.json` and zero non-Copilot files under `~/.copilot/`. Never commit `settings.local.json` or hand-edit committed `.github/copilot/settings.json` for a machine-local override. |
+| Plugin payload | Local directory marketplace payload from the active local promotion footprint (`~/.copilot-extensions/main-marketplace` or `<root>/marketplace` on `selector=new`), or Copilot's installed global marketplace payload on `legacy`; `plugin.json`, skills/hooks/extensions, `payload-invocation.json` and generated `bin/` commands | Restore authentic delivery through its owner. Never modify package code or templates in the installed copy. An installed payload alone does not activate a service. |
+| Legacy runtime root (compatibility) | Resolved `~/.agent-<name>/` and `~/.worktree-manager/` when `~/.copilot-extensions/install-footprint` is unset or `legacy` ([architecture](architecture.md#install-topology--marketplace-to-local-paths)); `versions/<generation>/`, `current-version`, deployment/completion records, plus component-owned state | Supported during fleet migration via legacy `worktree-manager/bootstrap.{sh,ps1}` and `<repo> update`. Replace software through canonical construction/publication; preserve configuration, databases and live resources co-located under the root. Never erase the whole root; migrate via `worktree-manager footprint migrate`. |
+| Historical installation cell (retired paradigm) | Historical `~/.copilot-extensions/marketplaces/<marketplace-id>/plugins/<plugin-id>/` roots where previously activated | Retired for new adoption ([COMPATIBILITY.md](COMPATIBILITY.md#2-explicitly-retired-paradigms-do-not-extend-or-re-introduce)); [cell pattern](patterns/marketplace-installation-cells.md) documents historical readers only. Do not enable cells to fill an inventory or merge their state with active roots. |
 | Python environment | Historical flat slot: Windows `Scripts/python.exe`, POSIX `bin/python`; application slot: nested `.venv/` plus complete locked project, associated wheels/resources and app-local install/launch entries | [Application owner](install-contract.md#local-wheel-applications) chooses the variant and profile. Rebuild a damaged immutable slot canonically; do not pip-install or edit code inside a completed generation. Separate durable/heavy companion environments retain their own explicit lifecycle. |
 | Commands and generated launch assets | Attributable payload-local shims; legacy user management wrappers; project commands; Windows `.ps1` and `.cmd` siblings; standalone app front doors and slot-local launchers | [Binstub contract](install-contract.md#binstub-format-windows) and [application generator](../libs/installer-engine/runtime_application_binstubs.py) own formatting/selection. Recompare and regenerate the addressed artifact from authentic templates with resolved inputs. Preserve foreign commands and unrelated intentional customizations; do not invent a shadow launcher. |
 | Central service and registration | Per-owner routes, instance records and platform supervision; Windows tasks or user-mode lifecycle where supported, POSIX user units; filesystem provider contributions | Use the selected component's [lifecycle owner](patterns/service-lifecycle-supervision.md). Repair owned registration/launch targets; retire only proven obsolete central generations/registrations. Task or interpreter name alone is not ownership. |
@@ -65,7 +75,26 @@ record before deciding anything is obsolete. A base interpreter path or two
 
 Optional/unconfigured services stay inactive. A complete inventory reports
 them as not applicable; it does not provision Vault, Index hosting, Manager
-maintenance or another capability merely to make every row green.
+maintenance or another capability merely to make every row green. Release
+preparation selects host-role dependencies only on explicit opt-in
+(`--index-host` for `agent-index`, `--chat-host` for `chat-service`);
+neither flag writes configuration, supplies credentials or starts a host.
+
+### Adopted Manager package identity
+
+The normal Worktrees update reader accepts both legacy Manager package payloads
+and the canonical `uv-application-copilot-extensions-worktree-manager` project.
+For an application, the wrapper name alone is insufficient: the exact Manager
+dependency, its associated wheel's package/version and source-profile digest,
+the canonical binding hash/profile lock, and the application component/source
+association must agree. Source defaults
+come from the validated wheel's `worktree_manager/source_config.py` without
+importing or executing it; explicit Manager source configuration retains
+precedence. Admission retains those input bytes for its existing change checks.
+
+This layout recognition neither proves installed health nor authorizes repair,
+selection or service changes. Wrong-package or inconsistent evidence remains
+an explicit refusal. It adds no second whole-portfolio construction check.
 
 ## Installer-equivalent repair
 
@@ -109,6 +138,10 @@ implemented or field-qualified.
 
 | Observed failure | Owning subtask | Expected canonical artifact/result | Required verification |
 |------------------|----------------|------------------------------------|-----------------------|
+| Interrupted local promotion (`.local-promotion-in-progress.json` present) or bad promoted candidate | `tools/local_promoted_footprint.py` promotion / `--restore` owner | Valid constant-target `<root>` with intact `promoted-footprint.json` and `apps/`, `wheels/`, `source/`, `marketplace/` | Re-run promotion or `--restore <backup-dir> --output <root>`, then run `<repo> update` and `python3 tools/runtime_smoke_test.py` |
+| Stale, missing, or retired local marketplace overlay (`settings.local.json`) | `agent-worktrees refresh-promoted-overlays` | Pure-schema git-excluded `<checkout>/.github/copilot/settings.local.json` aligned with active override (or retired when override is removed) and updated `~/.copilot-extensions/agent-worktrees/promoted-footprint-overlays.json` | Run `agent-worktrees refresh-promoted-overlays --json`; confirm zero errors, zero non-Copilot keys, and `git status` remains clean |
+| Disk growth from old local-promotion rollback backups, retired generations, or orphaned staging dirs | `tools/local_promoted_footprint.py --prune-only` | Excess unprotected backups, unreferenced retired legacy generations, and orphaned `.<output>.{staging,backup}-*` removed while preserving active, last-known-good, and leased targets | Run `--prune-only --output <root>` (with `--protect-backup` / `--retain-backups` / `--protect-generation` as needed); confirm protected slots and active sessions remain intact |
+| Commands or Manager resolve the wrong footprint after migration | Footprint selector (`~/.copilot-extensions/install-footprint`), shell env, and legacy forwarding shims | Selector matches intended footprint (`new` or `legacy`), stale `WORKTREE_MANAGER_ROOT` / `WORKTREE_MANAGER_ENGINE_ARGV` cleared, and `~/.<app>/bin/resolve-runtime.{ps1,sh}` points to active `apps/<app>` slot on migrated hosts | Verify `worktree-manager --version`, `agent-worktrees --version`, and `python3 tools/runtime_smoke_test.py --json` |
 | Selected runtime differs from payload/request, or a slot is incomplete | Runtime/source-profile construction and publication | Admitted complete physical slot and applicable selected-generation records | Check source/profile and completion through the owner; invoke the selected command; prove required incoming serving generation |
 | Missing, shadowed or damaged command/launch asset | Owning binstub/template generator | Canonical platform siblings targeting the resolved installation/current slot | Check exact generated target and attribution, argument/exit forwarding through a harmless consumer; PATH evidence is supplementary |
 | Older Manager lacks a maintenance setter | Manager's configuration writer/schema | Only the intended `[maintenance] automatic` boolean changes in resolved `config.toml` | Preserve unrelated bytes under its configuration lock/recomparison; verify the intended TOML boolean is present, strict `load_config(resolved_root)` succeeds and `.maintenance.automatic` matches the requested choice; separately check actual consumer admission |

@@ -1,0 +1,9 @@
+{
+  "comment": "Log bounded CLI namespace provider stderr tails on failure and warn on incomplete namespaces in agent-bridge agents",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}

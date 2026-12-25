@@ -9,6 +9,22 @@ import subprocess
 import sys
 
 
+def _windows_shell_path(value: Path | str) -> str:
+    """Strip Windows extended-length prefixes that PowerShell 5.1 refuses to dot-source."""
+    text = str(value)
+    if text[:8].upper() in ("\\\\?\\UNC\\", "\\\\?\\UNC/"):
+        return "\\\\" + text[8:]
+    if (
+        len(text) >= 7
+        and text.startswith("\\\\?\\")
+        and text[4].isalpha()
+        and text[5] == ":"
+        and text[6] in ("\\", "/")
+    ):
+        return text[4:]
+    return text
+
+
 def reconcile_installer_instances(
     helper_root: Path, *, registry_root: Path | None = None, runtime_root: Path | None = None,
 ) -> bool:
@@ -24,24 +40,24 @@ def reconcile_installer_instances(
     try:
         adapter_root = Path(__file__).resolve().parent
         if os.name == "nt":
-            shell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+            powershell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
             helper = adapter_root / "installer-instance-reconcile.ps1"
-            def quote(value: object) -> str:
-                return "'" + str(value).replace("'", "''") + "'"
+            def quote(value: Path | str) -> str:
+                return "'" + _windows_shell_path(value).replace("'", "''") + "'"
             command = (
                 f". {quote(helper)}; Invoke-InstallerInstanceReconcile "
                 f"-HelperRoot {quote(helper_root)} -RuntimeRoot {quote(runtime_root)}"
             )
             if registry_root is not None:
                 command += f" -RegistryRoot {quote(registry_root)}"
-            argv = [str(shell), "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command]
+            argv = [str(powershell), "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command]
         else:
-            shell = shutil.which("bash")
-            if shell is None:
+            bash = shutil.which("bash")
+            if bash is None:
                 raise RuntimeError("Native installer reconciliation requires Bash")
             helper = adapter_root / "installer-instance-reconcile.sh"
             argv = [
-                shell, "-c", '. "$1"; reconcile_installer_instances "$2" "$3" "$4"',
+                bash, "-c", '. "$1"; reconcile_installer_instances "$2" "$3" "$4"',
                 "installer-instance-reconcile", str(helper), str(helper_root),
                 str(registry_root) if registry_root is not None else "",
                 str(runtime_root),
@@ -51,7 +67,7 @@ def reconcile_installer_instances(
         result = subprocess.run(
             argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
             timeout=15, check=False,
-            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
         )
         if result.returncode:
             raise RuntimeError("Native installer reconciliation failed")

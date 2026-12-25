@@ -1,6 +1,21 @@
 # Agent Bridge -- Architecture
 
+For an automated job, start with [Bridge in the task lifecycle](../../../docs/agent-lifecycle/bridge.md).
+The [review snapshots](../../../docs/agent-lifecycle/review-snapshots.md) show
+the Bridge control ID, native conversation ID and first turn separately.
+
 ## Service Design
+
+Payload-local foreground commands retain the installation-context and completed
+generation resolver, then admit that exact interpreter through the shared
+prepared-only UV selector before application entry. Missing UV, selector or
+finite capture support refuses with setup guidance and existing command-error
+evidence; it does not acquire prerequisites or enter first-use provisioning.
+Passive observation and configuration-only telemetry keep their no-provision
+policy. Readiness retains isolated, no-bytecode execution, and ordinary
+commands retain argv, native stdin, PowerShell object input, streams and exit
+status. This command admission does not select a new generation or change the
+separate service-launch and installer owners.
 
 Agent Bridge runs as a persistent HTTP service on a loopback port. By default
 it binds an **OS-assigned ephemeral** port and advertises the actual port
@@ -244,8 +259,9 @@ read/event contract and return structured results instead of CLI preambles. It
 does not import Agent Dispatch, copy session state, or maintain a second event
 log.
 
-The caller supplies a required stable `caller_id`; no anonymous/default cursor
-is used for remote subscriptions. Actual event IDs, names, payloads, and
+A controlled remote subscription requires a stable `caller_id`; no
+anonymous/default cursor is used for it (read-only observers are described
+under remote interactive ACP sessions). Actual event IDs, names, payloads, and
 timestamps are forwarded unchanged. The local proxy acknowledges the hosting
 Bridge only after its own authenticated API/CLI consumer accepts delivery, so a
 carrier reconnect reopens from the durable hosting cursor. A replacement local
@@ -275,6 +291,11 @@ The token is generated on first run and stored in `~/.agent-bridge/auth.yaml`.
 
 ### Worktree discovery
 
+`GET /api/v1/targets` combines managed sessions, registered Hosts, live CLI
+registrations and discovered worktrees. Listing a workspace does not start
+Copilot or create a session row. [Target inventory](target-inventory.md)
+describes the separate metadata import and its current caller coverage.
+
 `GET /api/v1/worktrees?render=true` (HTTP protocol 37) reads Agent Bridge's
 published in-memory projection of Worktree Manager's existing list/DB/cache
 owner. It does not run a foreground fleet crawl, SSH, Git, session-history
@@ -282,7 +303,12 @@ scan, or mux probe. Cold and stale reads schedule one owned refresh and return
 promptly; the rendering target is under two wall seconds including
 serialization. Existing group/row and in-memory Bridge session linkage shapes
 are preserved. Unversioned cold requests still await the first unclassified
-crawl, preserving old clients' inventory semantics.
+crawl, preserving old clients' inventory semantics. Ordinary non-render
+listings, including the target inventory behind `agent-bridge list`, also
+schedule that same owned refresh when a source is stale or failed, without
+waiting for it. They share its single-flight holder, freshness window and
+retry spacing below, so repeated listings never start overlapping source
+reads. Restored (captured) caches never schedule one.
 
 The additive `discovery` envelope distinguishes freshness (`fresh`, `stale`,
 `unknown`, `unavailable`), completeness (`complete`, `incomplete`, `unknown`),
@@ -342,6 +368,36 @@ refresh rather than claiming the wall goal was met. Legacy direct enumeration
 still uses its existing `--fresh` bypass. No new resident refresh API or
 termination authority is introduced.
 
+Multi-source discovery crawls bound in-flight source reads per crawl
+(`MAX_CRAWL_CONCURRENCY = 4`). Fleet and local-only crawls share a slot for
+each configured source. The slot spans the source read and its fallbacks,
+not the entire fleet batch, so unrelated slow sources do not delay local
+reads. Queued work holds no fan-out permit while waiting on its source slot
+and rechecks shutdown and publication epoch before starting.
+
+Each source also applies wall-overrun circuit admission (`ReaderAdmission`,
+separate from the cutover snapshot wire schema).
+Only actual native execution timeouts (`worktree_owner_timeout`) count as wall
+overruns; generic errors and cancellation do not. Two consecutive native
+overruns open a 60-second admission cooldown during which the source fails fast
+with `source-circuit-open` without launching a native read, preserves its last
+good rows, and does not trigger 10-second `needs_refresh()` retry churn on
+healthy peers. After 60 seconds, one bounded recovery probe is admitted; only a
+non-degraded native read closes the circuit, while a failed or passive-fallback
+probe reopens the full 60-second cooldown. Exact-ID worktree probes and native
+execution timeouts remain unchanged.
+
+On Windows, passive Worktrees inventory uses the existing caller-owned
+process boundary. Discovery and archived inventory share one slot per local
+project. Returning rows or a native timeout requires confirmed settlement
+of the original Job and its captured streams; cancelling a caller cannot
+release the worker early. Archived reads of one project queue within the
+request's existing shared deadline before taking a fan-out permit.
+Unconfirmed cleanup suppresses replacement and
+completed-cache capture. A later read can retry cleanup of the same retained
+receipt, without launching a replacement on that attempt. This does not
+change POSIX inventory, exact action probes, or termination targets.
+
 ### Session Management
 
 ```
@@ -371,7 +427,66 @@ GET    /api/v1/remote/{host}/live-sessions/{id}
 GET    /api/v1/remote/{host}/sessions/{id}/events
 POST   /api/v1/remote/events             # Multiplex several remote subscriptions
 POST   /api/v1/remote/{host}/sessions/{id}/cursor
+GET    /api/v1/remote/{host}/sessions/{id}/cursor          # remote_acp_interactive: read-only cursor
+GET    /api/v1/remote/{host}/sessions/{id}/events/range    # Range read, reassembled from frame-bounded chunks
+POST   /api/v1/remote/{host}/sessions/{id}/turns           # Direct turn/queue proxy (not retried)
+POST   /api/v1/remote/{host}/sessions/{id}/interrupt
+GET    /api/v1/remote/{host}/sessions/{id}/queue
+DELETE /api/v1/remote/{host}/sessions/{id}/queue[/{queue_id}]
+GET    /api/v1/remote/{host}/sessions/{id}/attention/current
+POST   /api/v1/remote/{host}/sessions/{id}/ask-user
+POST   /api/v1/remote/{host}/sessions/{id}/permission
 ```
+
+**Remote interactive ACP sessions.** The local daemon advertises the
+`remote_acp_interactive` health capability and proxies the routes above over
+the SSH carrier as operation version 2 (`session.*` operations in
+`remote_acp_interactive.py`); `/status` and `/events` without `caller_id` use
+the read-only variants. Mixed versions fail closed before anything is sent: an
+older far router answers `501 unsupported_operation`, and the far side gates
+each versioned daemon endpoint on its `/health` protocol (`?before=` paging
+23, `attention/current` 29, request-scoped `ask-user` 38, turn `no_resume` 25,
+turn `expected_native_session_id` 33) with `426`. Page and range responses are
+trimmed to one carrier frame (1 MiB) on the far side's worker thread: a page
+keeps its newest tail with `has_more: true`; a range asks the far daemon for at
+most 1000 events and about one frame of bytes per chunk (`?limit=&max_bytes=`,
+answered with `has_more`, so each far row is read once) and returns
+`truncated`/`next_start`, which the local
+daemon follows (at most 64 chunks) to return the local `{session_id, events}`
+shape; the pending queue is chunked the same way into `{session_id, pending}`,
+continuing after the last returned item's id (`after_id`) in the far queue's
+exact returned order; if that anchor item disappears between chunks the read
+fails with `409 queue_changed` (retry); a single
+item larger than a frame is `413`.
+`?before=` cannot be
+combined with `?after=` (`422`), and the default page limit is 200.
+
+Mutating routes (`turns`, `interrupt`, `queue` deletes, `ask-user`,
+`permission`) are one framed, non-retried carrier attempt. A request over the
+frame limit is refused before sending (`413 carrier_frame_limit_exceeded`); a
+timeout or carrier/daemon failure after sending is
+`remote_operation_outcome_unknown` (`504`/`503`, `reconnectable: false`), so
+inspect remote state before retrying. `POST .../turns` mirrors local
+`POST /sessions/{id}/turns` admission (`queue`, `caller_id`, `no_resume`,
+`expected_native_session_id`; a native-bound prompt cannot be queued, `409`).
+It is not keyed; exactly-once admission uses `POST .../native-prompt` or
+`POST .../live-sessions/{id}/messages`.
+
+A read-only `/events` stream (no `caller_id`) is an uncontrolled observer: it
+does not own or advance a cursor, so it sends no `X-Agent-Bridge-Cursor`
+header, only `X-Agent-Bridge-Continuity`. The far side checks the session and
+`continuity_id` and opens the event stream before acknowledging, so a missing
+session is a plain `404` (or `409 cursor_invalidated`) rather than a `200`
+stream. Each durable event carries its id as the carrier position, so a carrier
+reconnect resumes after the last delivered event. On every daemon, opening or
+reconnecting the far stream checks continuity through the carrier's `/cursor`
+check (`409 cursor_invalidated`); the explicit log-head check
+(`409 replay_gap`) runs on far-side reconnect only. Updated
+daemons also fence an uninterrupted live stream by that `continuity_id`, so a
+live event-log rebuild ends it with `cursor_invalidated`; older pre-change
+daemons have only the open/reconnect checks. The
+id-less terminal `session_status` is forwarded as `event: session_status` and
+ends the stream.
 
 **Session controls.** A mode change (`POST .../mode`, protocol version 19,
 `LIVE_SESSION_MODE_PROTOCOL_VERSION`) is queued as a `control:*` row in the
@@ -484,8 +599,9 @@ events and the bridge records exactly what it did before. Set
 `AGENT_BRIDGE_SUBAGENT_EVENTS=0` on the daemon to stop requesting the feed.
 
 The `/remote` endpoints are authenticated local proxy surfaces. Clients name a
-topology host and exact hosting-Bridge session, never SSH arguments. Each remote
-event caller must provide a distinct stable `caller_id`; response headers expose
+topology host and exact hosting-Bridge session, never SSH arguments. Each
+controlled or multiplexed remote event caller must provide a distinct stable
+`caller_id` (a read-only `/events` observer omits it); response headers expose
 the accepted cursor and event-log continuity, and cursor acknowledgements carry
 that continuity back. `bridge_control` SSE events have no durable event ID and
 request full reconciliation after cursor invalidation or a replay gap.
@@ -502,7 +618,12 @@ control envelope instead of changing the aggregate response shape.
 
 ```
 GET    /health                           # Service health (no auth); includes aggregate ssh_carriers health/counts, never payloads or SSH details
+GET    /health?probe=liveness            # Constant liveness body for the serving watchdog; no slot, carrier or writer observation
 ```
+
+A passive-started instance also reports `sessions_loaded` and, while unloaded,
+`sessions_load_reason` in the full `/health` body; readiness never depends on
+them. See [Ownership-gated session load](#5-ownership-gated-session-load-passive-instance).
 
 ### Admin / Deployment
 
@@ -511,7 +632,7 @@ POST   /api/v1/drain                     # Open the drain gate; wait for busy se
 POST   /api/v1/undrain                   # Release the drain gate (cutover rollback)
 POST   /api/v1/shutdown                  # Clean daemon shutdown (releases this generation's session-host claims, then retires its own routing-table entry)
 POST   /api/v1/relay/adopt               # Bind/adopt the provider-configured credential relay on this daemon
-POST   /api/v1/session-hosts/reattach    # Retry the session-host claim + reattach scan on demand (post-cutover, once the old generation is confirmed exited)
+POST   /api/v1/session-hosts/reattach    # Run the session-host claim + reattach scan on demand; on a passive instance, trigger or join its ownership-gated session load (503 sessions_loading until owned)
 POST   /api/v1/gc                        # Prune aged terminal/disconnected sessions
 ```
 
@@ -523,17 +644,21 @@ satisfy required-graceful rollout.
 
 ### Session States
 
-```
-STARTING --> IDLE <--> RUNNING --> STOPPED --> ENDED
-                                     |
-                                     +--> ENDED
-```
+The [hosted-session status](../src/agent_bridge/session_status.py) has eight
+names. A fresh object starts as `created`; normal creation first **persists**
+`starting`. ACP `session/new` returns the native conversation ID before a user
+turn. A ready session is `idle`; an admitted turn moves it to `running` and
+settlement normally returns it to `idle`.
 
-- **STARTING** -- subprocess launching
-- **IDLE** -- waiting for prompts
-- **RUNNING** -- processing a turn
-- **STOPPED** -- paused, state preserved
-- **ENDED** -- cleanup complete
+| Observation | Interpretation |
+|---|---|
+| `stopped` | Bridge retains resumable metadata. The Session Host and child may still be alive. Reattaching to a surviving Host does not load the conversation in a new process. |
+| `failed` | A lifecycle operation failed. The status alone does not establish that the native process exited. |
+| `stopping`, `ended` | `stopping` is declared, not a required intermediate write. A successful end normally removes the control row; it does not settle a Dispatch reservation or remove a checkout. |
+
+Operations enforce their own guards. The [transition diagram and operation table](../../../docs/agent-lifecycle/bridge.md#what-can-happen-to-a-hosted-session)
+describe them. Live CLI registration and foreground-turn state are separate
+from the hosted-session status.
 
 These runtime states are not the complete caller-facing delegation model.
 Logical delegate identity, caller attachment, transport liveness, and
@@ -600,7 +725,7 @@ for the compatibility, cwd and acceptance boundaries.
 | `stamp` | Fast first-install path: snapshot the payload and write the self-provisioning binstub; defers venv/service work to first use. |
 | `provision` | First-use path invoked by the binstub when no runtime slot exists; equivalent to a full install from the stamped snapshot. When a runtime already exists, it reconciles only the Windows scheduled task without rebuilding the slot or restarting the daemon. A never-ran S4U task automatically enters the self-elevating repair path; routine `update` never rewrites it. |
 | `install` | Full deploy: versioned venv slot, package/libs, binstub, service, manifest |
-| `update` | Build/verify a new versioned slot, activate it, then perform installer-driven graceful cutover when a daemon is live; falls back to drain/stop/start on failure. |
+| `update` | Build/verify a new versioned slot, activate it, then use the ordinary cutover owner and confirm serving readiness; failed activation returns failure without a shell stop/start fallback. |
 | `start` | Start the service (`--passive` for a cutover spare -- see below) |
 | `stop` | Stop the service |
 | `status` | Show service status |
@@ -669,6 +794,22 @@ updates rarely — in practice never — touch it:
   rewrites the marker (and, if its content changed, the supervisor file) — both
   plain-file writes that need no elevation. The task's action/trigger/principal
   are byte-identical across every deploy.
+- **The startup script admits its addressed runtime through prepared UV.**
+  Install/update atomically refresh the script and co-deploy the canonical
+  PowerShell selector and native captured-process support, including on
+  content-current updates with an existing task. The setup-selected UV
+  executable is bound independently of Task Scheduler's PATH; ordinary start
+  performs no acquisition. Closed-wheel publication honors its explicit
+  `-WheelUv` rather than discovering another UV on PATH.
+  Current/LKG/newest routing, `-ResolveOnly` and the
+  live-PID early return are retained. Selection precedes the cache query and
+  worker launch. The exact executable is passed to the selector without changing
+  the caller's or worker's PATH.
+  The existing `Start-Process` PID, working directory, logs and Bridge
+  configuration environment remain authoritative. `-NoService` and task-only
+  scheduling/provisioning do not republish the prepared startup binding.
+  Task-only registration reuses the retained launcher; a missing launcher
+  requires ordinary install/update preparation before registering a task.
 - **`update` never rewrites an existing task.** The routine update path calls
   `Ensure-ScheduledTask`, which *creates* the task only when it is **absent**
   (first install / after a manual removal, in the default non-elevated
@@ -747,6 +888,7 @@ not the transport Bridge uses internally or a replacement for durable TCP ACKs.
 
 - **Idle / stopped sessions survive transparently.** Session metadata, turns,
   events, and host connection data are persisted to SQLite/host state. On startup
+  (for a passive cutover instance, once it owns session maintenance)
   the daemon reattaches to compatible surviving Session Hosts; otherwise it can
   lazily resume from persisted Copilot state. An explicit `stop` marks the
   session dormant so startup/heartbeat recovery leaves it alone until an
@@ -758,17 +900,20 @@ not the transport Bridge uses internally or a replacement for durable TCP ACKs.
   under the other authenticated GitHub accounts. All lookup commands share a
   30-second budget. Unavailable or unverifiable venues remain untouched; a later
   Available result permits recovery. Healthy attached sessions need no check.
-- **Explicit CodeSpace Host retirement resolves its account again.** Persisted
-  SSH endpoints do not store credentials. Remote retirement uses the existing
-  account-aware CodeSpace transport instead of dialing the saved ProxyCommand
-  under ambient authentication. An unverified account or unconfirmed process
-  exit retains the session reservation and conversation for recovery. Legacy
-  descriptors without a CodeSpace identity retain their captured SSH path;
-  malformed explicit identities cannot fall back to it.
 - **Background reconnect is bounded.** Heartbeat-driven reconnect retries back
   off exponentially up to five minutes. An idle, unwatched session that keeps
   failing background recovery is parked dormant instead of hammering an
   unreachable target forever; an explicit `resume` or later `send` wakes it.
+- **An idle daemon's heartbeat stays in memory.** The heartbeat still ticks
+  every 15 seconds so reattach and wedge reconciliation keep their latency for
+  any active work. When no session is RUNNING, holds a client, or has a retained
+  non-terminal Session Host record, its maintenance steps are provable no-ops,
+  so the tick skips them along with their governance rechecks. Owned cold
+  recovery then repeats every 60 seconds after its last full pass instead of on
+  every tick; the transition that makes cold recovery ready still runs a pass
+  immediately. While idle, retrying a retained outage (a refused resume, or one
+  whose background recovery was just re-enabled) therefore waits up to 60
+  seconds rather than 15.
 - **Active turns are preserved across frontend restarts when the Session Host
   survives.** A streaming `send`/`read`/`wait` reconnects through the routing
   table and resumes from the caller's acked delivery cursor. If a host is
@@ -886,19 +1031,83 @@ of returning 503 forever.
 the installer invokes during `update`/activation when a live daemon exists. It
 runs a reversible cutover (`zdd.cutover.CutoverOrchestrator`):
 
+Ordinary deployment first takes native cutover authority, reconciles a dead
+active row to its live serving fallback, and only then captures the exact
+predecessor. That authority is borrowed by the orchestrator through publication
+and retirement; a dead advertised endpoint cannot hide the actual serving peer.
+A previous row without an active native owner never falls back to legacy drain
+or shutdown. Its original endpoint is reported as unconfirmed cleanup, and
+post-cutover Host reattachment is withheld without native predecessor-exit proof.
+
 1. pick a free port and spawn the new daemon `--passive` (no self-route, no
    relay);
 2. wait until it is healthy;
 3. **flip the routing table** -> new `active`, old demoted to `previous`;
-4. **drain** the old daemon (busy-oracle wait, optional `--force`);
-5. **-- commit point --** shut the old daemon down (`POST /api/v1/shutdown`:
-   releases every session-host claim this generation holds, then a clean
-   exit; it `clear_if_owner`s only its own route entry -- see
+4. verify the incoming daemon again, independently of predecessor drain;
+5. **-- commit point --** attempt bounded central-only retirement: observe
+   self-retirement for five seconds, then terminate only the
+   identity-pinned predecessor if it is still the exact demoted central owner.
+   The route lease serializes the final check and force signal with publication.
+   Successor health is checked again after the wait, under that lease before
+   the signal. Incoming readiness loss remains a failure rather than a successful
+   cleanup result.
+   No Session Host, session child, transport descendant or process group is
+   targeted. The separate required-graceful path's `POST /api/v1/shutdown` releases this generation's
+   session-host claims and `clear_if_owner`s only its own route entry -- see
    [Session-host generation handoff](#4-session-host-generation-handoff-claimreleaserecover)
    below);
 6. best-effort: adopt the credential relay (ephemeral) on the new daemon, and
-   retry the session-host claim scan (`POST /api/v1/session-hosts/reattach`)
-   now that the old generation is confirmed gone.
+   request its session-host claim scan (`POST /api/v1/session-hosts/reattach`)
+   now that the old generation is confirmed gone. On the new daemon this
+   triggers or joins the same ownership-gated session load its heartbeat runs
+   (see [Ownership-gated session load](#5-ownership-gated-session-load-passive-instance)),
+   so the load happens even when this request fails. The optional scan request has
+   a five-second client timeout and no automatic retry; an unknown later server
+   completion does not block or replay the central cutover.
+
+No unfenced HTTP shutdown is sent to the predecessor: such a request could stop
+a reselected active daemon or complete after its client times out. The only
+forced signal is identity-pinned and serialized with routing publication.
+Unconfirmed predecessor cleanup is reported separately from successful incoming
+readiness; it does not restore the incumbent or trigger a legacy process-tree
+reap. Missing native identity, changed routing or unsupported native pinning
+leaves cleanup unconfirmed rather than falling back to numeric-PID signaling.
+Explicit required-graceful/serving reconciliation and conditional repair keep
+their existing graceful-only contracts; they do not opt into this fallback.
+Ordinary no-drain deployment explicitly disables writer-owned reconciliation
+without weakening exact-predecessor fencing. Its recovery witness records that
+no predecessor drain was requested, so an interrupted deploy can use normal
+`--recover`/retry without an unavailable writer-recovery handler or an unfenced
+undrain request. The legacy `old` control target is null and exact observation
+is retained separately, so a prior recovery reader also cannot undrain the
+untouched peer. Stateful and conditional recovery defaults remain unchanged.
+
+The selected installed-generation startup uses the same exact-central fallback
+after a one-second self-retirement observation instead of waiting indefinitely.
+Once exit is confirmed, it adopts the singleton credential relay before joining
+even the initial Host recovery task, so a slow remote Host does not defer the
+relay bind. If the single bounded control attempt is unconfirmed, the existing
+post-publication task retains native exit observation without another control
+attempt or an incoming readiness gate. A later exit reaches the same
+ownership-checked relay-adoption path; route reselection cancels that continuation.
+Neither path restarts or reloads the surviving sessions.
+
+Relay activation snapshots the frontend's exact active route before credential
+source preparation. After that awaited work, the native routing lease revalidates
+the same owner and spans listener activation plus relay-port publication.
+Reselection or shutdown discards the prepared activation; failed publication
+closes the newly started listener before releasing the lease. Source discovery
+does not hold the routing lease.
+
+Activation uses strict relay-port publication: file-write failure propagates
+without installing the new in-process port, so the new listener is stopped and
+adoption stays unconfirmed. Legacy publication callers retain best-effort mode.
+
+Bridge starts this listener with port reclamation disabled. An occupied fixed
+port remains unavailable; relay startup cannot evict an unconfirmed predecessor
+or its descendants as a side effect of binding. Before promotion, passive
+readiness still registers provider-backed HTTP credential sources and defers
+only the TCP listener, including for embedded callers retaining relay enablement.
 
 Any failure **before** the commit point rolls back: re-publish the old endpoint
 as active, undrain the old daemon, and terminate the freshly spawned passive. If
@@ -937,14 +1146,16 @@ over it:
   across a restart. A newly-spawned host is registered with this
   generation's ownership already stamped -- it never looks "unclaimed" to
   another generation while this one is actively driving it.
-- **A passive cutover instance never reattaches at all.** Reattaching means
-  ATTACHing to the Session Host's socket, and the host's own connection
-  handler unconditionally displaces whatever front already holds it -- so a
-  still-passive daemon reattaching would disconnect the truly active old
-  generation before any cutover gate ever ran. The startup reattach scan
-  (`reattach_session_hosts()`) therefore only runs for a normally-starting
-  (non-passive) daemon; a passive instance's own claim/reattach work is
-  deferred entirely to the post-cutover retry below.
+- **A passive cutover instance never reattaches while it is passive.**
+  Reattaching means ATTACHing to the Session Host's socket, and the host's own
+  connection handler unconditionally displaces whatever front already holds
+  it -- so a still-passive daemon reattaching would disconnect the truly
+  active old generation before any cutover gate ever ran. The startup
+  reattach scan (`reattach_session_hosts()`) therefore runs at startup only
+  for a normally-starting (non-passive) daemon; a passive instance runs the
+  same claim/reattach scan as part of its
+  [ownership-gated session load](#5-ownership-gated-session-load-passive-instance),
+  once the routing table names it active and the old generation has exited.
 - **Claim** -- `reattach_session_hosts()` calls `HostIndex.claim(session_id,
   generation=...)` for every live record before adopting it: a record still
   claimed by a *live* other generation is left alone (not stolen); one whose
@@ -954,11 +1165,14 @@ over it:
   generation holds (`HostIndex.release_all`), only once a server handle to
   actually shut down exists, before triggering the clean exit -- the
   outgoing generation's own initiative, never blocking on the new
-  generation.
-- **Retry** -- `agent-bridge deploy` calls the newly-active daemon's
+  generation. It first cancels and waits for any in-flight passive session
+  load, so a load's reattach cannot claim a Host after the release.
+- **Trigger** -- whichever comes first runs the newly-active daemon's
+  claim+reattach scan, through one shared single-flight load: its heartbeat
+  observing ownership, or `agent-bridge deploy` calling
   `POST /api/v1/session-hosts/reattach` once the old generation is
-  *confirmed* exited, running the claim+reattach scan for the first time on
-  this (now-active) generation.
+  *confirmed* exited. The endpoint waits for that load and returns the
+  number of sessions reattached.
 - `HostIndex`'s own mutating methods (`register`/`claim`/`release_all`/...)
   hold a short-lived cross-process file lock and **reload the latest
   on-disk state before applying a change** -- the old and new generations
@@ -976,11 +1190,79 @@ independent health watchdog treats a sustained Windows failure as terminal
 after a short bounded grace, schedules a detached replacement from the same
 versioned runtime with the original `start` flags, and then hard-exits the
 wedged frontend to release the singleton lock. Session Hosts remain independent
-and the replacement frontend reattaches them from the durable ledger; recovery
-does not wait for a later CLI command to notice the dead endpoint.
+and the replacement frontend reattaches them from the durable ledger; when the
+replacement is scheduled, recovery does not wait for a later CLI command to
+notice the dead endpoint. If scheduling fails, the frontend keeps serving and
+the watchdog retries after a doubling wait (capped at 300s), resetting the wait
+and decline count after any healthy probe. After four consecutive declines with
+no healthy probe it hard-exits without a replacement, and recovery then waits
+for a later ensure.
+The watchdog's probe requests `/health?probe=liveness`. It still crosses the
+listener, accept loop, middleware and event loop, so listener loss and loop
+stalls fail it exactly as before, but it skips the full response's slot,
+carrier and worktree-writer observations and does not wait on the default
+thread pool. The 5-second Windows cadence therefore costs one loopback request
+per tick instead of a full filesystem observation (720 per hour).
 The delayed Windows helper runs the module in its already-admitted process,
 preserving its native PID and instance custody; Windows CRT `exec` would create
 a different PID carrying stale admission metadata. POSIX retains `exec`.
+
+### 5. Ownership-gated session load (passive instance)
+
+A passive cutover instance loads no session state at startup. The ordinary
+cold-start load marks sessions left running as stopped, interrupts their open
+turns and appends restart events, so it must never run against sessions the
+still-serving predecessor owns. The passive instance therefore starts
+**unloaded** and loads exactly once, after it owns session maintenance
+(`deferred_cold_start.py`):
+
+- **Ownership** -- the routing table's `active` endpoint is this process (pid,
+  port and process start time all match), and there is either no `previous`
+  entry or the previous endpoint's original process has exited
+  (`zdd.process_exit.observe_original_exit`). Any routing read failure counts
+  as not owned. The bridge never loads while the predecessor is alive and
+  never force-loads.
+- **Triggers** -- the heartbeat loop checks ownership every second while the
+  instance is unloaded, and the deploy's `POST /api/v1/session-hosts/reattach`
+  call (step 6 above) runs the same check. Both share one single-flight load.
+- **Load** -- the cold start a non-passive start runs: rehydrate and startup GC
+  in a worker thread (so `/health` and the refusals below keep answering),
+  publish the session table on the event loop, then the ordinary Session Host
+  claim + reattach and cold recovery. A failed attempt leaves the instance
+  unloaded and retries after a back-off (2 s, doubling to 30 s). A retry
+  restores each session from the status it had before the first attempt, so
+  the result matches a single successful load. Shutdown (`POST
+  /api/v1/shutdown` and lifespan teardown) cancels an in-flight load and waits
+  for its worker before releasing Host claims; a reattach request during
+  shutdown gets a 503.
+- **Refusals while unloaded** -- session-scoped HTTP and SSE requests get HTTP
+  503 with the drain error detail, `"code": "sessions_loading"` and
+  `Retry-After: 1`. A WebSocket handshake gets the same 503 as a denial
+  response, or close code 1013 with a `sessions_loading:` reason when the
+  server cannot send denial responses. Authentication runs first: a missing or
+  invalid token still gets the ordinary terminal 401/403 (WebSocket: close
+  1008), never the retryable refusal. Health, docs/UI, agents, machines,
+  execution context, status, drain/undrain, shutdown, relay adoption, Session
+  Host reattach and `GET /api/v1/worktrees` stay available; the worktree
+  listing marks bridge sessions unavailable (`sessions_not_loaded`) and the
+  response `incomplete`.
+- **Health** -- readiness does not depend on sessions, so the cutover health
+  gate and routing flip proceed while unloaded. A passive-started instance
+  adds `sessions_loaded` to `/health` and, while unloaded,
+  `sessions_load_reason` (for example `predecessor still running`).
+  Non-passive health is unchanged. If ownership is not reached within 300 s,
+  the reason says so and the bridge logs one warning; it keeps waiting.
+- **Clients** -- `BridgeClient` retries a `sessions_loading` 503 for up to
+  300 s, honouring `Retry-After` and following the active routing endpoint; an
+  ordinary drain 503 keeps the 30 s restart grace. SSE follow/feed reconnects
+  through the gap. `acp-connect` retries the WebSocket attach on a
+  `sessions_loading` refusal within the same window (back-off 0.5 s to 2 s);
+  each connect plus handshake is bounded at 30 s, and a 503 counts as loading
+  only when its body completes within 64 KiB and 5 s. Any other refusal stays
+  terminal.
+
+Non-passive and `independent_source` starts load and reattach at startup as
+before.
 
 ### Installer wiring (both platforms)
 
@@ -992,9 +1274,18 @@ running and the new versioned slot differs from the active slot:
 - Atomically activate the new slot (`current-version` / stable `venv` link).
 - Invoke the internal `agent-bridge deploy` seam to start the new daemon
   passive, flip the routing table, drain the old daemon, and retire it.
-- If cutover cannot run or fails, fall back to drain/stop/start. The drain grace
-  is controlled by `AGENT_BRIDGE_DRAIN_TIMEOUT` (120s default on the classic
-  path; 300s default for the deploy seam).
+- A selected ordinary cutover retains the lifecycle owner's recovery and
+  bounded-retirement behavior; a healthy predecessor is not a new prerequisite.
+  The shell adds neither implicit force nor the opt-in strict predecessor gate.
+  Its following read-only probe must confirm current local serving readiness
+  and expected HTTP protocol version (older predecessors remain cutover-eligible
+  across protocol skew). Failure returns
+  nonzero without fallback stop/start, garbage collection or a completed-update
+  summary; installed runtime selection may already have changed. The drain grace
+  is controlled by `AGENT_BRIDGE_DRAIN_TIMEOUT` (300s default for the POSIX deploy
+  seam). Non-cutover classic and cold-start update paths likewise propagate
+  startup failures and confirm current local serving activation when they start
+  a local daemon.
 
 `AGENT_BRIDGE_ZERO_DOWNTIME` is still accepted by installers for compatibility
 but no longer enables a separate mode.
@@ -1002,7 +1293,7 @@ but no longer enables a separate mode.
 **Redeploying the daemon that hosts your own driving session — prefer a detached
 installer.** A Session Host lets the Copilot child survive a frontend restart,
 but the installer is still changing the service that carries its own control
-path and may fall back to classic drain/stop/start. For manual updates from a
+path. For manual updates from a
 bridge-hosted agent, run the installer detached and read progress from a logfile:
 
 ```bash
@@ -1041,6 +1332,265 @@ frontend cannot speak a surviving host's protocol, version-mux leaves that host
 running until its child stops (or until an opt-in stale-host reap bound fires)
 rather than killing the child mid-turn.
 
+### Hosted transport custody
+
+`hosted_transport_launch.py` retires a locally hosted command transport (an
+unelevated local `spawn_command` provider) under one model.
+
+Placement rule: a Session Host runs on the machine of the agent it hosts, with
+that agent's privilege, and never runs `ssh`. Mesh SSH and CodeSpace targets
+reach their agent through a Host on the target machine, and an elevated agent
+runs under an elevated Session Host that the bridge connects to directly. A
+Host never starts an SSH client, and an elevated agent never runs as the child
+of an unelevated Host.
+
+Current state: CodeSpace and trusted-container targets already start through a
+far-side Host, and unelevated local provider commands start under a local
+Session Host; relaunching one on resume or resync still uses a bridge-owned
+process. A provider command that runs an SSH client is refused rather than
+hosted. Mesh SSH sessions and elevated sessions still run as
+bridge-owned processes, so they do not yet survive a bridge restart. Their
+far-side and elevated Host launches are pending slices in the
+[Tier 1 local hosting plan](../../../efforts/active/installation-independent-sessions/tier-1-local-hosting.md).
+
+- **One identity source.** The launcher pins the Host's and the direct child's
+  start tokens at the process-creation boundary and carries them through
+  `PinnedSpawnedHost`, the index record and the cleanup ledger. A later `/proc` read
+  never becomes authoritative. A token that could not be pinned is `None`, and
+  that process is never signalled.
+- **The owner stops its tree.** The frontend sends one `SIGTERM` to the pinned
+  Host only, through a pidfd or verified Windows handle (or, when a pidfd is
+  unavailable, a token recheck and a single-PID signal). It never signals the
+  child, descendants or a numeric process group, and never escalates to
+  `SIGKILL`. The Host's own `SIGTERM` handler stops its process group and
+  child within a bounded wait; on Windows the kill-on-close job ends the tree.
+- **Tri-state outcomes.** Each member is confirmed gone, awaiting confirmation
+  after a signal, or pending (refused, failed, denied or unreadable). Only
+  confirmed-gone releases anything.
+- **Write-ahead obligation.** A per-launch cleanup-pending entry, keyed by
+  session and launch nonce, is written under an inter-process lease before any
+  signal. Relaunch is refused while an entry is unsettled; an unreadable or
+  busy ledger counts as unsettled. A failed launch's reap also marks an index
+  record that still names the launch `retiring` through the launch fence
+  before signalling. If that marker cannot be committed (unreadable index, busy
+  lock or superseded record), nothing is signalled and the launch stays held
+  for a retry. A failed hosted start (ACP initialization error or timeout)
+  rolls back through this same reap, never through the legacy Host
+  `terminate`, so the Host is stopped only after its intent is durable. A
+  start that fails before its index record exists has only the cleanup hold as
+  durable intent: if the hold cannot be written (write failure or busy
+  ledger), its Host is not signalled and the launch stays pending. The
+  bridge then keeps that launch's custody for the session in memory, and the
+  next launch of the session first retries its reap and is refused until
+  every member is confirmed gone, so an empty ledger never admits a second
+  launch beside it. A bridge exit in that double-failure window drops the
+  in-memory custody, and that is a residual limitation. The Host runs with
+  the `acp` lifetime policy, which never self-reaps on a lost frontend, and no
+  sweep finds a Host that has no index record. That Host and its child keep
+  running until they are stopped manually.
+- **Conditional retirement.** Only a confirmed-gone launch retires its index
+  record, off the event loop, and only when the record still holds the same
+  launch nonce, Host PID and pinned token. An unreadable index retires nothing.
+- **Cancellation.** A cancelled spawn keeps awaiting the launch until its result
+  is retained, so a retained Host can always be reaped. A cancelled reap joins
+  its worker (marker, hold, signal and settlement) before re-raising, so the
+  caller's launch lock is never released while that worker can still write a
+  hold or signal the Host; its outcome is retained for the retry.
+- **Connection close.** After a reap records its intent, it closes the
+  connector's ACP streams and Host socket (never with `TERMINATE`) and the
+  Host's forwards, even when retirement is deferred, so a cancelled or failed
+  start never keeps the connection open. Closing the connection does not stop
+  the Host (the `acp` lifetime policy has no disconnect reap); the retained
+  custody, the cleanup hold or the `retiring` record drives the stop.
+- **Index reaps use the same stop.** Every teardown that reaps an indexed
+  hosted launch through the launch fence (end, idle reap, recovery, monitoring,
+  reattach and the liveness settle) uses this owner stop, never the pinned
+  `SIGKILL` used for other local launches. The `retiring` marker keeps the
+  record until every member is confirmed gone. The stop admits the cleanup
+  ledger (thread lock, inter-process lease and a disk flush) and waits for
+  exit, so it never runs on the event loop: there it is refused before any
+  marker, hold or signal. A launch-bound reap waits the exit grace in its
+  worker thread. A background pass (startup reattach, the stranded-Host sweep,
+  finishing interrupted retirements) schedules the reap as a task that takes
+  the session's launch lock, re-checks that the record still names the same
+  launch and reaps through that worker thread; the session counts as busy to
+  other passes until it finishes, and a relaunch waits for it. A retry that
+  re-sends the one `SIGTERM` (which a stopping Host ignores) observes once
+  without the grace; the next pass confirms a slower stop.
+- **A dead Host is not a gone launch.** Its child (or a sudo-wrapped tree)
+  can survive a Host crash, and the record is then its only custody. No path
+  drops a hosted record on its Host's death or on a failed attach alone: the
+  dead-Host prune schedules the custody reap, a failed reattach reaps under
+  its launch lock, and a far-side absent verdict never retires a local hosted
+  record. The reap holds every pinned member and keeps the `retiring` record,
+  refusing relaunch, until each is confirmed gone.
+- **A failed attach is not a dead launch either.** A reattach that fails
+  (connection error or ACP initialization timeout) or a far-side absent
+  verdict reaps a hosted launch only when its Host's exit is independently
+  confirmed (PID and pinned start token) or the record is already `retiring`.
+  Otherwise nothing is signalled and the record is kept for a later reattach
+  or sweep, so a transient reconnect failure never stops live work.
+- **An unreadable process is unknown, not dead.** `pid_alive` reads a denied
+  or failed process query as dead on Windows, so a liveness verdict alone
+  never authorizes a hosted reap. The dead-Host prune, the stopped-child
+  verdict of both startup recovery and the stranded sweep, settling a dead
+  child and a resume's liveness check first require `hosted_reap_authorized`
+  (checked in a worker thread): a committed `retiring` record or positive
+  pinned exit evidence for the Host or child. Otherwise the record is neither
+  marked `retiring` nor signalled, and a resume raises recovery-pending
+  instead of spawning a duplicate. `_reap_unless_busy` requires that evidence
+  by default, so a new caller fails closed. Only policy stops opt out: the
+  age-based force reap and an orphan with no adoptable session.
+- **Launch.** `hosted_transport_prepare.py` resolves a command target's argv,
+  environment and working directory (plain, sudo-wrapped or the elevated
+  relay) without spawning it. The child starts in the bridge's working
+  directory, as a directly owned child did, so relative script and config
+  paths resolve unchanged; the Host's state directory is separate. It refuses shapes it cannot host: remote ACP
+  endpoints, far-side venues, SSH targets until their hosted auth-hook plan
+  exists, and unknown target types. The child runs under this custody, with
+  `AGENT_BRIDGE_SESSION_ID` in its environment. Its stderr goes to the Host's
+  bounded log; on child exit the client is notified at once and the log tail
+  is read in a worker thread afterwards, so slow storage never stalls the
+  relay. Start and resume do not route
+  through it yet.
+
+Residual limits: a descendant that leaves the Host's process group, or breaks
+away from the Windows job, is invisible to the owner stop; a Host built before
+the owner stop dies by the default `SIGTERM` action and its child follows
+through parent-death signalling or stdin EOF; an orphaned descendant that
+ignores the group `SIGTERM` can outlive the Host's stop, because the frontend
+confirms only the pinned Host and child; on macOS the token recheck and signal
+are not atomic.
+
+### Session Host launch fence
+
+A Session Host launch owns more than its `HostIndex` record: target and
+lattice locks, the launch-pending marker, the forward and relay supervisors and
+the recovery holds are all keyed by session id. A decision taken about an old
+launch must therefore never land on a replacement. Rather than re-checking after
+every await, `session_host_launch_fence.py` makes that interleaving impossible
+with five rules:
+
+1. **Per-session serialization.** Every launch-bound operation -- stop and end
+   (including CodeSpace claim release), cold drain and its settlement, forward
+   ensure/refresh, reattach, liveness reap, recovery outcomes and relaunch --
+   holds the session's `SessionLaunchLock` (`session_launch_lock.py`,
+   `session._lifecycle_lock`) for its whole duration, awaits included. Every
+   path that indexes a launch for the session holds it too, so in one bridge no
+   replacement can be indexed during another operation's await. Nested calls
+   reuse the caller's hold (`launch_lock_scope`). Lock order: turn start,
+   session launch lock, CodeSpace ownership, then the index mutation lock. The
+   index lock is synchronous and is never held across an await. Background
+   passes that reap (the stranded-Host sweep, the startup reattach pass) run on
+   the event loop and skip a session whose lock is busy, so the operation
+   holding it decides; each busy check and its synchronous reap have no await
+   between them, so no operation of this bridge can start in between. A
+   locally hosted transport's reap is the exception: it is scheduled off-loop
+   under the launch lock and re-checks its record there (see Hosted transport
+   custody). A
+   recovery outcome re-checks, under the lock, that its session is still
+   current and not ended, and that no other operation has held the lock since
+   its inspection began (the lock's `generation` epoch), before it registers or
+   releases anything; a stale outcome is dropped whole.
+2. **One commit-time compare-and-set.** Another bridge replaces a launch only by
+   adopting its claim from a proven-dead owner generation. Each operation
+   commits its durable mutation once, through `_fence_launch`
+   (`HostIndex.fenced_launch`): under the index's cross-process lock it re-reads
+   the file (never the cached `HostIndex.get()`) and compares launch identity
+   (session id, nonce, PIDs, creation time, boundary) and owner generation with
+   the record the operation captured before its first await.
+3. **Fail closed on absence.** A missing index file in an existing host root,
+   an unexpected envelope or an undecodable row for the session is unknown,
+   never "no launch". A row whose embedded session id differs from its key is
+   undecodable for both sessions: it is never re-keyed or trusted by either.
+   So is a row with a field of the wrong type (a boolean is not an integer), a
+   negative or out-of-range pid or port, a non-finite creation time (or one
+   too large for a float) or a mistyped process-identity, signalling or
+   `retiring` entry in `extra`; absent fields keep their legacy defaults and a
+   zero port stays valid. Row decoding is total, and an index JSON cannot parse
+   (an oversized integer literal, too-deep nesting) is unreadable, not a crash.
+   Only provisioning a first launch may create the index.
+   An absent root is the one proof of "no launch", because every writer
+   creates the root and its index together: a strict read reports it empty
+   without creating anything, and a fence expecting no launch seeds it as its
+   creator (`HostIndex.provision_root`) before taking the lock. A flush writes
+   undecodable rows back unchanged. Every resume, on every path, first reads
+   its session's row strictly from the file (`HostIndex.admit`), before it may
+   reattach or respawn, so an unreadable row reports pending instead of
+   reading as "no launch".
+4. **Side effects bound to captured identity.** A reap never removes the
+   lattice bridge lock: it is keyed by session id alone and its file can be
+   replaced between any check and an unlink, so removal could delete a
+   replacement's lock. A retained stale lock is harmless, because every reader
+   proves liveness (pid alive and still carrying the recorded start-time
+   token). A local process
+   is signalled only while its pid still carries the recorded start-time token,
+   and counts as exited only when that is proven: the pid is gone, reaped as a
+   zombie, or now carries a different token. A record without a token (a
+   legacy launch) is signalled by pid and must then be proven gone by pid
+   liveness; it never drops out of the exit check. A process whose identity
+   cannot be observed (no start-time source, a refused signal) is alive, never
+   exited. The signal and exit wait (up to 0.5 s) of a launch-bound operation
+   (end, idle stop, resume, a dead child's settle) run in a worker thread while
+   the operation keeps the session lock, so they block only that session; a
+   cancelled operation keeps the lock until the worker finishes. The worker is
+   a bare executor future, not a Task, so a shutdown that cancels every Task
+   (`asyncio.run`) cannot make it look finished while its thread still runs.
+   A background pass's reap waits on the event loop instead (at most 0.5 s,
+   typically one 20 ms poll), so its busy check stays atomic with the reap.
+   A hosted transport is stopped only through its Host (see "Hosted transport
+   custody") and writes no bridge lock. A launch-bound operation waits up to
+   the Host's exit grace in its worker thread; a background pass, or a retry
+   of a `retiring` record, observes the Host stop once without waiting and
+   leaves a slower stop to the next pass; on the event loop a busy cleanup
+   ledger defers the stop instead of waiting for it.
+   A launch's target locks and launch-pending marker are released only inside
+   its own admitted retirement, never before the compare-and-set and never by
+   session id alone. A background far-side reap keeps the record, marked
+   `retiring`, until its stop is confirmed, then retires exactly that record
+   under the session lock and a fresh fence. The retained record blocks any
+   replacement launch meanwhile, so the targets it releases are its own; a
+   retirement another operation finished first is not released again. Before
+   each stop, whether the heartbeat or a resume finishes it (including one
+   another writer marked), the forward and relays this daemon still holds for
+   the launch are detached by object identity and killed, outside the index
+   lock and before its targets are released. Only handles installed while a
+   strict read shows that launch's own `retiring` row are taken, so a
+   replacement's handles are never touched.
+5. **Durable intent before irreversible effects.** A local reap first commits a
+   `retiring` marker on the record, then signals, and retires the record only
+   once exit is confirmed. A record already marked `retiring` (a retry) is
+   re-admitted against fresh durable state before any signal. A remote reap
+   commits the same marker and retires the record only once the far-side stop
+   is confirmed. Once committed, the marker is final: the index's commit-time
+   fence refuses any replacement that clears it and any removal (a recovery
+   finding no authority, a prune, a sweep or an explicit end) unless the
+   committer passes `confirmed_stop` after verifying that launch's exit, on a
+   commit fenced to that launch's identity (never a removal by session id). A
+   refused removal keeps the record and its target reservation and is logged
+   once per launch. The stranded-Host sweep and startup recovery finish an
+   interrupted retirement before anything else; resume (with or without an ACP
+   session id, recreation included) never reattaches to or respawns beside a
+   `retiring` record, and stays pending while its exit (for a remote record,
+   its far-side stop) is unproven or another launch was indexed during that
+   stop. The admitted retirement of a local
+   launch also clears its session's recovery holds, which no remote recovery
+   could ever clear, and a retired local launch is never held afresh. A
+   failure before signalling changes nothing; a failure after it, or an exit
+   that cannot be proven, is reported as signalled, and the marked record
+   keeps the cleanup obligation for the next recovery pass.
+
+A lock timeout, an unreadable index, a failed flush or a different launch raises
+`LaunchFencePendingError` (a `RemoteHostRecoveryPendingError`). The session, its
+record, its handles and its target ownership are left as they are, and the
+launch indexed now is never adopted. A refusal is never an ordinary failed
+attach: reattach re-raises it, so resume fails instead of starting another
+child beside the retained record, startup recovery holds the record, and the
+liveness pass leaves it pending without counting it toward dormancy. Under the
+fence, handles are only detached
+(a pure in-memory swap); process and relay teardown, including relay cleanup's
+`/proc` scans, runs after the index lock is released.
+
 ### CodeSpace launch gate
 
 Before a Session Host spawns on a CodeSpace (a fresh start, or a respawn on
@@ -1063,9 +1613,14 @@ spawn (a resync, or a resume without a Session Host),
 advertised as HTTP generation 26 (`codespace_launch_policy`).
 
 Codespace admission and teardown run finite claim/release provider commands
-off the serving loop, using the existing contained process runner and 30-second
-provider deadline. Relay launch-environment resolution uses the same boundary
-and the same 30-second deadline, both on fresh start and cold recovery. These calls
+off the serving loop, using the existing contained process runner with a
+30-second claim deadline and a 90-second release deadline (accommodating
+multi-step durable return coordination on Windows; both the legacy
+`DELETE /api/v1/sessions/{id}` client budget and the daemon shutdown watchdog
+grace are at least 180 seconds so cold host shutdown or rollback plus claim
+release settle within one request). Relay
+launch-environment resolution uses the same boundary with its unchanged 30-second
+deadline, both on fresh start and cold recovery. These calls
 prefer the active registered provider command, preserving its installation
 context; `PATH` is the legacy fallback.
 
@@ -1093,6 +1648,190 @@ Relay-provider absence, timeout, failure or malformed
 output stops authenticated preparation explicitly; successful existing
 `{"prelude": "", "port": null}` output still represents relay opt-out. The
 provider CLI syntax, JSON fields and watchdog grace are unchanged.
+
+### Far-side Session Host stop without bridge signals
+
+The bridge never signals a CodeSpace or container process. To stop a far-side
+Session Host (a failed launch, cold recovery of a stopped or asymmetric
+record, or a reaping stop), it runs the one-shot `remote_stop.py` command over
+the existing transport. That command attaches to the launch's own Host with
+the launch nonce and asks it to `TERMINATE`; the Host force-kills its child
+and that child's descendants itself. The command carries only the nonce's
+SHA-256, never the nonce.
+
+For a named CodeSpace, the stop uses the account recorded in its endpoint or
+verifies access to that exact CodeSpace before dialing. Unresolved access or
+a malformed recorded name leaves the stop unconfirmed without starting SSH.
+Older endpoints with neither a CodeSpace name nor a bound account still use
+their stored SSH configuration. The descriptor never stores credentials.
+
+The far side then verifies read-only. It checks the authority file's session
+and nonce, the boot id, and the Host and child start ticks. It then needs two
+consecutive complete scans of `/proc` that find no live member of the Host's
+launch session and the same exited members, within a bounded number of quick
+scans. A process that vanishes between a scan's listing and its read makes
+that scan partial, because it may have forked a member the listing missed.
+So does a pid read back as a process that started no earlier than the
+listing: its start time (clock ticks since boot) is not below the
+`CLOCK_BOOTTIME` tick taken just before the listing, so the listed process may
+have exited and its pid been reused. A missing boot clock is unreadable
+evidence.
+A zombie counts as exited only when its `/proc/<pid>/task` lists no other
+thread: a thread-group leader that called `pthread_exit()` is a zombie while
+its other threads still run. An unreadable task list is unreadable evidence.
+Every `gone` -- an empty census, a reused Host pid or a changed boot id --
+counts only when `/proc` is the observer's own, complete process view. A
+`/proc` mount with `hidepid` (other than `0`/`off`) omits other users'
+processes, so a member that changed its uid would be missed. Any such mount
+at `/proc` keeps the stop pending, whoever observes it: the kernel's
+exemptions depend on capabilities and on user-namespace id mappings that the
+far side cannot verify, and `/proc/self/mountinfo` lists mounts in creation
+order rather than stacking order. Any mount over a `/proc/<pid>` path, a
+mount at `/proc` or over the boot id's path that is not `proc` exposing that
+same path (its mountinfo root is the covered path, `/` for `/proc`), or a
+`/proc` from another pid namespace (`NSpid` is not just the observer's own
+pid) is unreadable evidence. A live Host is still asked to stop whatever the
+view.
+Only a confirmed-empty launch reports `gone`, which lets the bridge drop that
+exact record or abort the launch. Every other outcome is unconfirmed: a
+refused attach, a Host that does not exit, a survivor, a census that does not
+settle, a `/proc` view that may hide processes, a different or unreadable
+authority, an unreadable `/proc`, or malformed output. Launch abort, cold recovery and an explicit or idle stop
+await the verdict; unless it is `gone` they keep the record and the target's
+ownership and refuse a relaunch as pending.
+
+A background reaping stop also keeps the record (`session_host_retirement.py`).
+That is every far-side reap that does not await the verdict, for example a
+stranded-host sweep, a recovery, reattach or liveness reap, or startup's reap
+of a record with no adoptable session. Under the launch fence the reap marks the
+record `retiring`, then runs the stop in the background. It retires the record only on
+`gone`, by the same compare-and-set, and releases the session's container and
+CodeSpace locks only when no other launch is indexed. Before each stop, from
+the heartbeat, a resume finishing the retirement, an idle reap
+(`stop_session(..., reap_host=True)`), or an explicit `end_session`, it reads
+the record strictly from the durable index, not this daemon's cache: a
+re-adoption of the same far-side Host by any writer cancels the stop, with no
+teardown or retirement (a resume then stays pending and the next one
+reattaches), and an unreadable index leaves the attempt pending. A recovered
+record keeps its launch's nonce, PIDs and creation time, so both the stop and
+the index's commit-time fence treat the same launch without the `retiring`
+marker as re-adopted, and the fence refuses any replacement that clears a
+committed marker. The fence also refuses to delete a `retiring` record without
+a verified stop. A recovery
+that finds no authority file has not proved exit, so if another writer marks
+the launch during that inspection, the record and its target locks stay for
+the retirement. A pending, failed or
+unschedulable stop leaves the record as an outstanding retirement. The
+heartbeat retries it under the session's launch lock with bounded backoff: six
+attempts per launch and daemon, 30 s apart at first and doubling. This includes
+orphan records and a record a restarted daemon finds already `retiring`. Each
+attempt can wake a stopped CodeSpace, so an exhausted launch is marked: a later
+sweep cannot reset its count. The record stays as the cleanup obligation for an
+explicit end or the next daemon. Recovery never adopts or rebuilds a `retiring`
+launch, but it keeps the launch's venue reserved: the container or CodeSpace
+target lock is held whenever a durable row is `retiring` and its stop is
+unconfirmed. The launch fence takes it before committing the marker (so a
+startup reap of an unmarked orphan reserves the venue before its stop is
+scheduled), and again when a commit is refused by a row that is `retiring`, so
+a recovery that raced another writer's marker keeps the lock it reclaimed. A
+restarted daemon re-acquires the lock of each `retiring` record before
+admission opens. Reattach, remote recovery, the interrupted-retirement pass
+(run at startup and by the stranded-host sweep), each retry attempt and a
+resume finishing the retirement re-acquire it too, all without adopting the
+launch. The predecessor's lock names a dead PID, so without this
+another session or a local CLI could take the venue while the old Host's stop
+is unconfirmed. Only the confirmed stop, or a refusal proving that a different
+launch replaced the record, releases it. A lock a live competitor already holds
+is not taken over; the refusal is logged once per launch and the stop still
+runs. Mesh SSH targets take no target lock.
+
+A failed launch also retires its authority file. The file is renamed
+atomically to a private name and removed only if it still names this session
+and nonce; a raced replacement is linked back. Records that lack a nonce or an
+absolute state path get an absence-only check, which never stops a live Host;
+recovery declares such a Host dead only when that check reports `gone`.
+A process that leaves the launch session (`setsid` or daemonizing) is outside
+this custody.
+
+### Recorded mesh SSH Session Host endpoints
+
+A machine-mesh SSH Session Host is recorded in the host index with an endpoint
+of kind `ssh`, built from the effect-free blocks in
+`session_host/ssh_transport.py`, `ssh_destination.py` and `ssh_probe.py`.
+Session start does not launch one yet. This section covers how a restarted
+bridge treats such a record.
+
+- **Either marker makes it mesh.** A mesh launch records `ssh` as both the
+  record's boundary and its endpoint kind. Attach, stop, relay rebuild and
+  reattach logging all use one classifier, `is_mesh_ssh`: a record is mesh
+  when either marker is `ssh`. Classification comes before any shortcut, so a
+  `local` boundary or an empty endpoint never skips the mesh checks. A record
+  whose markers disagree is not one the bridge writes:
+  - The host index and inventory readers keep such a stored row as
+    undecodable storage. Admission for its session reports `read`, so resume
+    refuses rather than spawning, and no local path dials its port or signals
+    its pids.
+  - `checked_mesh_endpoint` refuses an in-memory record like it as
+    inconclusive, like a malformed endpoint.
+- **Checked before reuse.** The index stores endpoints unvalidated. Before
+  the bridge builds or refreshes a Host's `-L` forward or its credential
+  relays, or asks the Host to stop, from a mesh record, `validate_mesh_endpoint`
+  (`session_host/ssh_endpoint.py`) checks every field:
+  - ports are integers in range, and a `bool` is not an integer;
+  - the remote directory is an absolute, normalized POSIX path;
+  - the host alias is an SSH profile name: ASCII letters, digits, `.`, `_`
+    and `-`, starting with a letter or digit, so it has no `@`, `:`, `%`,
+    `/`, whitespace or leading `-`;
+  - each recorded relay spec has the `<port>:127.0.0.1:<port>` form.
+- **Profile names only.** Every ssh command the bridge runs for a far-side
+  Session Host targets only the profile alias, as in `ssh borealis`. That
+  covers its control master and multiplexed commands, the `-L`/`-R`
+  forwards, the relay supervisors and the remote stop. Each runs
+  `ssh ... <alias>`, never `user@alias` and never with `-l`, `-p` or `-F`. The
+  profile's own SSH config decides the user, port and host. The Session Host
+  itself runs no ssh.
+  `MeshSshTransport` takes only the alias, and its profile source must return
+  nothing beyond it (plus the `ssh -G` view). The checked copy of a record
+  carries no login user, port or config file. A record written before the
+  login user was pinned may carry `ssh.user` and `ssh.port`; each must equal
+  the recorded destination and is then ignored. A recorded config file is
+  refused.
+- **One source for the machine.** The recorded `ssh_destination` (host name,
+  port, login user and machine id) decides which machine is reached.
+  - The endpoint may not carry a host name, identity file or proxy command.
+  - `ssh.extra_options` must be exactly the pins derived from the destination
+    (`HostName`, `Port`, `User`, and `HostKeyAlias` when recorded), with no
+    second spelling of any keyword. A record written before the `User` pin
+    existed may omit it. OpenSSH matches keywords case-insensitively and
+    keeps the first value, so a second spelling could steer the forward
+    elsewhere. The `-o` pins precede the profile, so they win over it.
+  - Pinned values may not contain `%` or `$`, which OpenSSH could expand into
+    another value.
+  - The forward and relays are built from the checked copy, so they carry the
+    derived pins rather than a stored copy.
+- **Inconclusive, never dead.** A malformed endpoint, or one whose markers
+  disagree, raises `SshEndpointError`, which is both a `ValueError` and a `ConnectionError`. Its
+  message names the field, never the value. The attach fails, or the stop is
+  unconfirmed, before any `ssh` runs, and the record and its target ownership
+  stay. Startup recovery keeps a
+  remote record with version-2 authority after a failed attach; it prunes a
+  failed attach only for local or pre-version-2 records.
+- **Value-free diagnostics.** An ssh error can carry the destination and raw
+  stderr. Forwards, relays and relay serving probes rebuilt from an `ssh`
+  endpoint opt in to ssh-manager's `redact_diagnostics` policy (see
+  `libs/ssh-manager/README.md`). So do the ssh-manager `ConnectionManager`
+  calls behind a mesh record: the launch transport's `ensure_connected` and
+  `exec_command`, and the stop path's private manager, which is built with
+  the policy whenever either marker classifies the record as mesh. The
+  manager's own connect, retry, command and teardown records then show
+  `<redacted>` and skip the dial log. A mesh serving probe logs a cleanup
+  failure by its type only, and a strict probe fails with a value-free
+  `RedactedSSHConnectionError` that has no chained cause. The bridge's own
+  forward, relay-start, reattach and stop-retirement warnings for a mesh
+  record name the stage and exception type, without a traceback. The forward
+  warning names the boundary from a closed vocabulary (`local`, `codespace`,
+  `container`, `ssh` or `unrecognized`), never the recorded value. CodeSpace
+  and container endpoints keep their tracebacks.
 
 ## Ordinary native startup admission receipts
 
@@ -1155,6 +1894,10 @@ or discarded attempt history instead retain an explicit unknown hold through
 the external process-exit boundary, never a false compatibility/finished claim.
 
 - **Sessions:** SQLite database at `~/.agent-bridge/sessions.db` (WAL mode)
+- **Execution:** the Session Host index links Bridge session IDs to Host state
+  files and process identities. A represented CLI instead registers in
+  `live_sessions`; it need not have an owned `sessions` row. See the
+  [storage map](../../../docs/agent-lifecycle/bridge.md#where-bridge-stores-each-fact).
 - **Config:** YAML at `~/.agent-bridge/config.yaml`
 - **Auth:** Bearer token at `~/.agent-bridge/auth.yaml`
 - **Routing table:** `~/.agent-bridge/active.json` -- the client-facing
@@ -1191,6 +1934,8 @@ provider manifests are skipped with a warning, and a foreign standard
 `providers.d` root is rejected as an install mismatch, so a bad sibling or
 cross-cell mix-up never breaks daemon startup. The built-in `admin:` resolver
 is registered in-process.
+
+When a CLI namespace provider has no in-process fallback, session start reports failures to run the provider, unexpected exit statuses, and malformed or non-object resolution JSON as HTTP 409, with a reason that omits provider output and command arguments.
 
 `namespace-resolve` may return a versioned, provider-owned `venue` object.
 Agent-bridge preserves that object unchanged in the `SpawnTarget` and durable

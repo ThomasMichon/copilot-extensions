@@ -5,6 +5,21 @@ behaviors `resilient-safety-boundary`, `ambient-delivery-fails-open`).
 
 ## Problem
 
+**First decide whether anything needs to be written.** For current facts
+prefer a compact static rule naming a scoped, read-only owner command.
+For example, `agent-worktrees get execution-identity` reports configured
+identity, not live connectivity; `agent-worktrees related resolve <name>`
+answers where one project belongs. Do not run every command on every turn.
+Expose source, scope, freshness and unavailable states without mutation,
+provisioning, secrets or a startup network dependency.
+
+Use this file-based pattern only when a later lookup cannot recover the
+launch fact or an existing machine reader depends on the record. Trace
+consumers before removal: `worktree-changed.mjs` reads a selected binding,
+not just a command name. Compare fresh, resumed, disabled, untrusted and
+missing-PATH paths. Preserve registration, ownership and recovery separately
+from the choice to show explanatory prose. No new aggregation service.
+
 `sessionStart` `additionalContext` aggregation across multiple hooks is
 **empirically unreliable** in current Copilot CLI releases. This is a distinct,
 harder failure than the
@@ -60,24 +75,47 @@ performed only a file-write side effect. Across repeated runs:
 
 ## Standard approach
 
-Prefer **file-based delivery the agent is instructed to read** over
+For those remaining records prefer **file-based delivery** over
 **hook-emitted `additionalContext` the host must aggregate**. This inverts
 which side does the unreliable work: composition across independent hooks is
 where delivery is observed to fail; a single agent-initiated file read,
 directed by an always-loaded static instruction, is observed to succeed.
 
-### 1. Static half: a checked-in pointer projection
+### 1. Static half: a plugin-rule pointer
 
-Every plugin that needs to deliver per-session dynamic guidance ships an
-ordinary static fail-safe projection through the existing declarative
-projection mechanism (`instruction-projections.json` +
-`customizing-copilot:reviewing-customizations` sync/scan). The projected
-file's entire body is a minimal, literal,
-non-interpolated pointer:
+Start with the capability, not the location of a catalog. Each plugin names
+its own expected PATH commands and purpose or an on-demand skill in a short
+always-applied rule. This is a discovery hint, not an availability check.
+Use the exact-session selection when provided. For example, distinguish
+`agent-worktrees related list` (repositories), `agent-machines plan`
+(desired state), `agent-bridge list --fleet` (live inventory and coverage)
+and `agent-dispatch list` (queued work). Do not copy that roster into every
+plugin. See [rule conventions](../../plugins/customizing-copilot/skills/authoring-skills/references/plugin-rules.md).
+
+Plugins whose only session-start output is a static command catalog (for
+example `agent-bridge`, `agent-containers`, `agent-logger`, `agent-machines`,
+`agent-mcp`, `agent-pull-requests`, and `agent-vault`) do **not** register
+their own per-plugin `write-session-guidance` `sessionStart` hook. Instead,
+they ship a static `rules/session-guidance.mdc` plugin rule referencing
+`instructions/<plugin>/session-guidance.instructions.md` and the consolidated
+session launcher directory `.local/bin/<cmd>` (with `PATH` fallback). A single
+`agent-worktrees` `sessionStart` pass (`session_catalog_consolidator.py`)
+materializes `.local/bin/` launchers and a consolidated command index.
+Default PATH-first mode skips the seven individual static catalog files;
+the rollback path can still emit them. A pointer is not proof of a write.
+
+Every plugin that needs an indispensable exact-session record ships an
+ordinary static fail-safe pointer as a plugin rule, `rules/<topic>.mdc` with
+`alwaysApply: true`, which the host loads whenever the plugin is enabled (see
+`plugins/customizing-copilot/skills/authoring-skills/references/plugin-rules.md`).
+Static instruction projection into consumer checkouts is retired; plugin rules
+are the only static plugin-owned policy surface. The rule's entire body is a
+minimal, literal, non-interpolated pointer:
 
 ```markdown
 ---
-applyTo: "**"
+description: Points the agent at this plugin's session-scoped guidance file.
+alwaysApply: true
 ---
 
 Read `instructions/<plugin>/<topic>.instructions.md` in this session's
@@ -94,8 +132,23 @@ blocker.
 
 ### 2. Dynamic half: a session-folder file, written as a side effect
 
-The plugin's `sessionStart` hook computes the dynamic content and writes it as
-a **pure side effect** -- never through `additionalContext` -- to:
+In `copilot-extensions`, `agent-worktrees` owns the single `sessionStart`
+hook across the marketplace (`session_catalog_consolidator.py` +
+`session_dynamic_guidance.py`), keeping `agent-worktrees` session guidance
+within a 16 KiB budget (with graceful trailing-prose trim preserving the
+command catalog, machine context, and launch marker). Dynamic sibling plugins
+(`agent-dispatch`, `agent-index` and `ai-attribution`) retain their
+plugin-owned `scripts/write_session_guidance.py` writers without registering
+separate per-plugin `sessionStart` hooks in `hooks.json`. During managed
+sessions, `session_dynamic_guidance.py` runs enabled sibling writers
+concurrently into launch-private staging directories under an absolute
+deadline (`COPILOT_EXTENSIONS_GUIDANCE_DEADLINE`), caches eligible
+repo-scoped index output (`agent-index`),
+keeps live-state writers (`agent-dispatch`, `ai-attribution`) outside the outer cache, and publishes validated output
+under the shared guidance lock after verifying launch ownership.
+
+Each writer computes the dynamic content and writes it as a **pure side
+effect** -- never through `additionalContext` -- to:
 
 ```text
 ~/.copilot/session-state/<sessionId>/instructions/<plugin>/<topic>.instructions.md
@@ -110,12 +163,14 @@ using the `sessionId` supplied in the hook's own stdin payload. The write:
 - is contained beneath the exact session's `session-state` root -- no
   symlink/reparse escape, no path outside `instructions/<plugin>/`;
 - uses the plugin's own topic-scoped subpath so two plugins never collide;
-- overwrites deterministically on every `sessionStart` invocation (fresh or
-  resume), so the content reflects the current live state rather than a stale
-  snapshot from an earlier launch;
-- stays within a bounded size (recommend the same 4 KiB per-file guidance as
-  the static projection budget) -- this is a targeted per-session fact sheet,
-  not a spill dump.
+- overwrites deterministically on each `sessionStart` invocation (fresh or
+  resume) — using either a fresh live computation (for live-state plugins such
+  as `agent-dispatch`, `ai-attribution`)
+  or an input-keyed TTL cache hit keyed on `(plugin, version, cwd)` (for
+  stable repo-scoped `agent-index`, bypassing cache on explicit refresh) — so the
+  session file stays accurate without launching redundant cold subprocesses;
+- stays within a bounded size (recommend at most 4 KiB per file) -- this is a
+  targeted per-session fact sheet, not a spill dump.
 
 The hook emits exactly `{}`. The static pointer plus the agent's own file read
 is the delivery path. Direct plugin-owned `additionalContext` is activated only
@@ -136,19 +191,15 @@ be reviewed or diffed as checked-in guidance.
 
 The rule: the session-folder file carries **only** the values that had to be
 computed this session -- resolved paths, current bindings, a live command's
-`argv`, a config-derived summary. Everything else -- what a field means, why
-it's bounded/curated rather than exhaustive, and which live commands to run
-for the complete picture -- is a second, ordinary static projection (its own
-`instructions/<topic>.instructions.md` template plus an
-`instruction-projections.json` entry), checked in and reviewed like any other
-static fail-safe. Both files load independently and automatically; there is no
-ordering dependency between them, and either can be absent without breaking
-the other.
+`argv`, a config-derived summary. Keep only a necessary decision cue in
+the static rule. Route detailed field meanings to reference and the
+procedure to a skill. The rule loads independently; a successful write
+does not establish that an agent read the file.
 
 `agent-worktrees` is the reference example: its session-folder file carries
 only the current checkout's `Checkout:`/`State:`/`Related:` facts (resolved
 this session, by reading config and walking the related-repo registry); the
-static, checked-in `worktree-context-guide.instructions.md` explains what
+static `rules/worktree-context-guide.mdc` plugin rule explains what
 those fields mean, that `Related:` is a deliberately bounded/curated subset,
 and which `agent-worktrees` commands to run live for the complete picture.
 None of that explainer text is regenerated per session.
@@ -177,15 +228,18 @@ first, not a delivery-mechanism failure.
 
 ### 4. Current and future dynamic convergence
 
-The current reliable delivery path is the checked-in static pointer plus the
-exact-session guidance file above. A custom aggregation, rendezvous, cache, or
-spill authority is not part of this pattern and must not be recreated beside
-the host. Native host-composed `additionalContext` is the only future dynamic
-convergence path: it may become preferred after upstream behavior is proven at
-the supported version floor, but no current guidance may depend on its arrival.
-Until then, every plugin delivering guidance a harness depends on must implement
-the static-pointer plus session-folder-file pattern and emit no model context
-from its writer hook.
+The current reliable delivery path is the static plugin-rule pointer plus the
+exact-session guidance file above. A competing delivery channel, custom
+rendezvous, or spill authority is not part of this pattern and must not be
+recreated beside the host (bounded input-keyed disk caching of stable
+repo/machine-scoped plugin outputs inside the consolidated runner is a
+compute optimization for writing that exact session file, not a second
+delivery channel). Native host-composed `additionalContext` is the only future
+dynamic convergence path: it may become preferred after upstream behavior is
+proven at the supported version floor, but no current guidance may depend on
+its arrival. Until then, every plugin delivering guidance a harness depends on
+must implement the plugin-rule pointer plus session-folder-file pattern and
+emit no model context from its writer hook.
 
 ## Rationale
 
@@ -193,39 +247,33 @@ Moving delivery from host-mediated hook-output composition (observed unreliable)
 to agent-initiated, statically-instructed file reads (observed reliable)
 sidesteps the exact mechanism that is failing, without waiting on an upstream
 runtime fix. It also composes cleanly with existing `applyTo`-scoped instruction
-file support and the projection sync/scan tooling, so no new distribution or
+file support and plugin rules, so no new distribution or
 review mechanism is needed -- only a documented content convention.
 
 ## Exemplars
 
-- [`agent-worktrees`](../../plugins/agent-worktrees/) projects
-  `instructions/session-guidance.instructions.md` and writes the matching
+- [`agent-worktrees`](../../plugins/agent-worktrees/) ships the plugin rule
+  `rules/session-guidance.mdc` and writes the matching
   session-scoped file from its payload-local `sessionStart` hook client. The
   session-folder file combines the attributable command catalog with the
   current worktree/topology facts (`Checkout:`/`State:`/`Related:`); the
-  static, checked-in `instructions/worktree-context-guide.instructions.md`
-  (its own separate projection) carries the field-meaning explainer and the
+  static `rules/worktree-context-guide.mdc` plugin rule (loaded with the
+  plugin) carries the field-meaning explainer and the
   live commands to run for the complete picture -- see §2a above.
-- Runtime command plugins such as
-  [`agent-bridge`](../../plugins/agent-bridge/),
-  [`agent-codespaces`](../../plugins/agent-codespaces/),
-  [`agent-containers`](../../plugins/agent-containers/),
-  [`agent-dispatch`](../../plugins/agent-dispatch/),
-  [`agent-index`](../../plugins/agent-index/),
-  [`agent-logger`](../../plugins/agent-logger/),
-  [`agent-machines`](../../plugins/agent-machines/),
-  [`agent-mcp`](../../plugins/agent-mcp/),
-  [`agent-ssh`](../../plugins/agent-ssh/), and
-  [`agent-vault`](../../plugins/agent-vault/) use a side-effect-only writer
-  hook backed by a portable `write_session_guidance.py`. Each invokes only its
-  own emitters and writes only its own session-scoped file.
-- [`ai-attribution`](../../plugins/ai-attribution/) and
-  [`context-handoff`](../../plugins/context-handoff/) use the same writer shape
-  for repository-aware publication policy and the continuity contract.
+- [`ai-attribution`](../../plugins/ai-attribution/) supplies a writer for
+  repository-aware publication policy via the consolidated pass.
+- [`agent-codespaces`](../../plugins/agent-codespaces/) and
+  [`agent-ssh`](../../plugins/agent-ssh/) use on-demand managed related
+  lookup and local profile inspection. Their standalone writers remain
+  compatible with earlier launchers; no current startup pass invokes them.
+  Missing evidence is not permission to assume a local route or empty fleet.
+- [`context-handoff`](../../plugins/context-handoff/) uses native rules for
+  continuity. Its live monitor and stored transfer records are independent
+  of those rules; neither requires a generated copy of the instructions.
 - Static-only plugins such as
   [`agent-conduct-guidance`](../../plugins/agent-conduct-guidance/) and
   [`copilot-extensions-harness`](../../plugins/copilot-extensions-harness/)
-  project reviewed fallback policy without a dynamic writer.
+  ship static policy as `rules/*.mdc` plugin rules without a dynamic writer.
 
 ## See Also
 
@@ -235,6 +283,5 @@ review mechanism is needed -- only a documented content convention.
   -- which content belongs in this mechanism's dynamic half versus a repo's
   root `AGENTS.md` visitor contract.
 - [`worktree-scoped-dynamic-guidance.md`](worktree-scoped-dynamic-guidance.md)
-  -- the sibling pattern for content this one's §2a rule excludes: large or
-  worktree-stable projected instruction bodies, refreshed at worktree
-  create/resume rather than every session start.
+  -- the retired worktree-scoped projection and the cleanup of copies it left
+  behind; static content this pattern excludes now ships as plugin rules.

@@ -4,7 +4,6 @@ from __future__ import annotations
 import ast
 import sys
 import argparse
-import hashlib
 from importlib.util import module_from_spec, spec_from_file_location
 import json
 import os
@@ -33,35 +32,36 @@ _PROVISION_MODES = {"snapshot", "direct"}
 _INSTALLATION_CONTEXT_MODES = {"legacy", "required"}
 
 
+def _template_rendering() -> Any:
+    spec = spec_from_file_location("_payload_template_rendering", Path(__file__).with_name("template_rendering.py"))
+    assert spec and spec.loader
+    module = module_from_spec(spec)
+    previous_bytecode = sys.dont_write_bytecode
+    try:
+        sys.dont_write_bytecode = True
+        spec.loader.exec_module(module)
+    finally:
+        sys.dont_write_bytecode = previous_bytecode
+    return module
+
+
 def _eligible_core_runtime_plugins(canonical_root: Path | None = None) -> set[str]:
     canonical_root = canonical_root or REPO
     marketplace_path = canonical_root / ".github" / "plugin" / "marketplace.json"
     try:
         marketplace = json.loads(marketplace_path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise ValueError(
-            f"{marketplace_path}: cannot load canonical marketplace roster: {exc}"
-        ) from exc
-    if not isinstance(marketplace, dict) or not isinstance(
-        marketplace.get("plugins"), list
-    ):
-        raise ValueError(
-            f"{marketplace_path}: canonical marketplace roster is invalid"
-        )
+        raise ValueError(f"{marketplace_path}: cannot load canonical marketplace roster: {exc}") from exc
+    if not isinstance(marketplace, dict) or not isinstance(marketplace.get("plugins"), list):
+        raise ValueError(f"{marketplace_path}: canonical marketplace roster is invalid")
     eligible: set[str] = set()
     for entry in marketplace["plugins"]:
         if not isinstance(entry, dict):
             continue
-        name = entry.get("name")
-        source = entry.get("source")
-        if (
-            not isinstance(name, str)
-            or not _PLUGIN.fullmatch(name)
-            or not isinstance(source, str)
-        ):
+        name, source = entry.get("name"), entry.get("source")
+        if not isinstance(name, str) or not _PLUGIN.fullmatch(name) or not isinstance(source, str):
             continue
-        plugin_root = canonical_root / source
-        if (plugin_root / "pyproject.toml").is_file():
+        if (canonical_root / source / "pyproject.toml").is_file():
             eligible.add(name)
     return eligible
 
@@ -69,11 +69,7 @@ def _eligible_core_runtime_plugins(canonical_root: Path | None = None) -> set[st
 def _load_command(path: Path, value: object, *, label: str) -> dict[str, str]:
     if not isinstance(value, dict):
         raise ValueError(f"{path}: invalid {label}: {value!r}")
-    checks = {
-        "command": _COMMAND,
-        "module": _MODULE,
-        "purpose": _PURPOSE,
-    }
+    checks = {"command": _COMMAND, "module": _MODULE, "purpose": _PURPOSE}
     command: dict[str, str] = {}
     for field, pattern in checks.items():
         field_value = value.get(field)
@@ -263,6 +259,10 @@ def load_manifest(path: Path, *, canonical_root: Path | None = None) -> dict[str
     catalog_binding = data.setdefault("catalogBinding", False)
     if not isinstance(catalog_binding, bool):
         raise ValueError(f"{path}: catalogBinding must be a boolean")
+    protected_connectivity = data.setdefault("protectedConnectivity", False)
+    if not isinstance(protected_connectivity, bool):
+        raise ValueError(f"{path}: protectedConnectivity must be a boolean")
+    data["application"] = None if protected_connectivity else _template_rendering().load_application(path)
     in_process_catalog = data.setdefault("inProcessCatalog", False)
     if not isinstance(in_process_catalog, bool):
         raise ValueError(f"{path}: inProcessCatalog must be a boolean")
@@ -274,6 +274,18 @@ def load_manifest(path: Path, *, canonical_root: Path | None = None) -> dict[str
     runtime_admission = data.setdefault("runtimeAdmissionToolkit", False)
     if not isinstance(runtime_admission, bool):
         raise ValueError(f"{path}: runtimeAdmissionToolkit must be a boolean")
+    python_launcher = data.setdefault("pythonLauncher", "direct")
+    if python_launcher not in ("direct", "uv"):
+        raise ValueError(f"{path}: pythonLauncher must be direct or uv")
+    if python_launcher == "uv" and (
+        "bootstrapPython" not in data or any(normalized_dispatcher.values())
+    ):
+        raise ValueError(f"{path}: uv Python launch requires a bootstrap declaration and simple shims")
+    bootstrap_launcher = data.setdefault("bootstrapLauncher", "direct")
+    if bootstrap_launcher not in ("direct", "uv"):
+        raise ValueError(f"{path}: bootstrapLauncher must be direct or uv")
+    if bootstrap_launcher == "uv" and "bootstrapPython" not in data:
+        raise ValueError(f"{path}: uv bootstrap launch requires a bootstrap declaration")
     if runtime_admission and installation_context != "required":
         raise ValueError(f"{path}: runtimeAdmissionToolkit requires installation context")
     if installer_lifecycle and (
@@ -427,8 +439,10 @@ def render(
         "    assert flight_spec and flight_spec.loader\n"
         "    flight_module = importlib.util.module_from_spec(flight_spec)\n"
         "    flight_spec.loader.exec_module(flight_module)\n"
+        "    _agent_home = os.environ.get('AGENT_HOME', '').strip()\n"
+        "    _runtime_home = Path(_agent_home) if _agent_home and os.path.isabs(_agent_home) else Path.home()\n"
         "    runtime_status = flight_module.runtime_installation_status(\n"
-        f"        catalog.get('binding'), Path.home() / '{data['runtimeRoot']}'\n"
+        f"        catalog.get('binding'), _runtime_home / '{data['runtimeRoot']}'\n"
         "    )\n"
         "except (ImportError, OSError, ValueError, AssertionError):\n"
         "    pass\n"
@@ -460,22 +474,10 @@ def render(
         "PROVISION_POWERSHELL": provision_powershell,
         "CATALOG_GATE_POSIX": (
             f'catalog_gate="$self_root/{data["catalogGate"]}"\n'
-            'if ! "$py" -E -X utf8 "$catalog_gate" --check --cwd "$PWD"; then\n'
+            'if ! "$py" -B -E -X utf8 "$catalog_gate" --check --cwd "$PWD"; then\n'
             "    printf '%s\\n' '{}'\n"
             "    exit 0\n"
             "fi\n"
-            if data["catalogGate"]
-            else ""
-        ),
-        "CATALOG_GATE_POWERSHELL": (
-            "$catalogGate = Join-Path $selfRoot "
-            f"'{str(data['catalogGate']).replace('/', chr(92))}'\n"
-            "$python = Get-Command python -ErrorAction SilentlyContinue\n"
-            "if (-not $python) { $python = Get-Command py -ErrorAction SilentlyContinue }\n"
-            "if (-not $python) { Write-Output '{}'; exit 0 }\n"
-            "& $python.Source -E -X utf8 $catalogGate --check "
-            "--cwd (Get-Location).Path *> $null\n"
-            "if ($LASTEXITCODE -ne 0) { Write-Output '{}'; exit 0 }\n"
             if data["catalogGate"]
             else ""
         ),
@@ -491,8 +493,10 @@ def render(
             "assert spec and spec.loader\n"
             "binding_module = importlib.util.module_from_spec(spec)\n"
             "spec.loader.exec_module(binding_module)\n"
+            "_agent_home = os.environ.get('AGENT_HOME', '').strip()\n"
+            "_runtime_home = Path(_agent_home) if _agent_home and os.path.isabs(_agent_home) else Path.home()\n"
             "catalog['binding'] = binding_module.binding_for_payload(\n"
-            f"    root, '{data['plugin']}', Path.home() / '{data['runtimeRoot']}'\n"
+            f"    root, '{data['plugin']}', _runtime_home / '{data['runtimeRoot']}'\n"
             ")\n"
             if data["catalogBinding"] else ""
         ),
@@ -514,7 +518,8 @@ def render(
             if data["catalogBinding"]
             else (
                 "$runtimeStatus = 'Backend installation: could not be verified. No setup or service startup was attempted.'\n"
-                f"$flightRoot = Join-Path $env:USERPROFILE '{data['runtimeRoot']}'\n"
+                "$flightHome = if ($env:AGENT_HOME -and $env:AGENT_HOME -match '^(?:[A-Za-z]:[\\\\/]|[\\\\/]{2}[^\\\\/]+[\\\\/][^\\\\/]+(?:[\\\\/]|$))') { $env:AGENT_HOME } else { $env:USERPROFILE }\n"
+                f"$flightRoot = Join-Path $flightHome '{data['runtimeRoot']}'\n"
                 "$flightResolver = Join-Path $selfRoot 'scripts\\resolve-runtime.ps1'\n"
                 "if ($env:COPILOT_EXTENSIONS_CONTEXT) {\n"
                 "    $runtimeStatus = 'Backend installation: could not be verified for this installation context. No setup was attempted.'\n"
@@ -537,13 +542,14 @@ def render(
         ),
         "CATALOG_FLIGHT_POSIX_SHELL": (
             'runtime_status="$(\n'
+            '    case "${AGENT_HOME:-}" in /*) _flight_home="$AGENT_HOME" ;; *) _flight_home="$HOME" ;; esac\n'
             '    if [ -n "${COPILOT_EXTENSIONS_CONTEXT:-}" ]; then\n'
             "        printf '%s' 'Backend installation: could not be verified for this installation context. No setup was attempted.'\n"
-            f'    elif [ ! -e "$HOME/{data["runtimeRoot"]}" ]; then\n'
+            f'    elif [ ! -e "$_flight_home/{data["runtimeRoot"]}" ]; then\n'
             "        printf '%s' 'Backend installation: not installed. Explicit package setup is required.'\n"
             '    elif [ -f "$self_root/scripts/resolve-runtime.sh" ]; then\n'
             "        set +e\n"
-            f'        AGENT_RT_ROOT="$HOME/{data["runtimeRoot"]}"\n'
+            f'        AGENT_RT_ROOT="$_flight_home/{data["runtimeRoot"]}"\n'
             "        AGENT_RT_RESOLVE_TRACE_MODE=read-only\n"
             '        AGENT_RT_PY=""\n'
             '        . "$self_root/scripts/resolve-runtime.sh"\n'
@@ -572,7 +578,13 @@ def render(
             "$bindingPython = $null\n"
             "$bindingJson = $null\n"
             "$bindingHelper = Join-Path $selfRoot 'scripts\\command_binding.py'\n"
-            f"$legacyRoot = Join-Path $env:USERPROFILE '{data['runtimeRoot']}'\n"
+            "$legacyHome = if ($env:AGENT_HOME -and $env:AGENT_HOME -match '^(?:[A-Za-z]:[\\\\/]|[\\\\/]{2}[^\\\\/]+[\\\\/][^\\\\/]+(?:[\\\\/]|$))') { $env:AGENT_HOME } else { $env:USERPROFILE }\n"
+            f"$legacyRoot = Join-Path $legacyHome '{data['runtimeRoot']}'\n"
+            "$managedBootstrap = Test-Path -LiteralPath (Join-Path $selfRoot 'scripts\\bootstrap-python-launcher.txt')\n"
+            "if ($managedBootstrap) {\n"
+            "    try { $bindingPython = & (Join-Path $selfRoot 'scripts\\_bootstrap_python\\select.ps1') }\n"
+            "    catch { [Console]::Error.WriteLine($_) }\n"
+            "}\n"
             "$bindingBootstrap = 'import os,runpy,sys,time; "
             "sys.exit(124) if sys.version_info < (3,11) else None; "
             f"print(''::boot-trace:: plugin={data['plugin']} phase=catalog-python-start t='' "
@@ -580,8 +592,9 @@ def render(
             "if os.environ.get(''COPILOT_EXTENSIONS_BOOT_TRACE'') else None; "
             "print(sys.executable,flush=True); sys.argv=sys.argv[1:]; "
             "runpy.run_path(sys.argv[0],run_name=''__main__'')'\n"
-            "$bindingLauncher = Get-Command py -CommandType Application -ErrorAction SilentlyContinue "
-            "| Select-Object -First 1\n"
+            "$bindingLauncher = if (-not $managedBootstrap) {\n"
+            "    Get-Command py -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1\n"
+            "} else { $null }\n"
             "Write-CatalogBindingTrace 'catalog-launcher-discovered'\n"
             "if ($bindingLauncher) {\n"
             "    Write-CatalogBindingTrace 'catalog-launcher-start'\n"
@@ -597,7 +610,7 @@ def render(
             "        $bindingJson = ($candidate | Select-Object -Skip 1) -join \"`n\"\n"
             "    }\n"
             "}\n"
-            "if (-not $bindingPython) {\n"
+            "if (-not $bindingPython -and -not $managedBootstrap) {\n"
             "    foreach ($name in @('python3', 'python')) {\n"
             "        $candidate = Get-Command $name -CommandType Application -ErrorAction SilentlyContinue "
             "| Where-Object { $_.Source -notmatch '[\\\\/]WindowsApps[\\\\/]' } | Select-Object -First 1\n"
@@ -751,19 +764,12 @@ def render(
             separators=(",", ":"),
         ),
     }
-    rendered = template
-    for key, value in values.items():
-        rendered = rendered.replace(f"@@{key}@@", value)
-    digest_placeholder = "@@CATALOG_FILE_SHA256@@"
-    if digest_placeholder in rendered:
-        unsigned = rendered.replace(digest_placeholder, "")
-        rendered = rendered.replace(
-            digest_placeholder,
-            hashlib.sha256(unsigned.encode("utf-8")).hexdigest(),
-        )
-    remaining = sorted(set(re.findall(r"@@[A-Z_]+@@", rendered)))
-    if remaining:
-        raise ValueError(f"unresolved template fields: {', '.join(remaining)}")
+    launcher = _template_rendering()
+    values.update(launcher.app_route_values(data))
+    rendered: str = launcher.render(
+        template, values, data["pythonLauncher"] == "uv",
+        bootstrap_uv=data["bootstrapLauncher"] == "uv", catalog_gate=str(data["catalogGate"]),
+    )
     return rendered
 
 
@@ -791,7 +797,8 @@ def expected_files(manifest: Path, *, canonical_root: Path | None = None) -> dic
         spec.loader.exec_module(toolkit)
     finally:
         sys.dont_write_bytecode = previous_bytecode
-    generated: dict[Path, str | bytes] = toolkit.bootstrap_files(manifest, data)
+    generated: dict[Path, str | bytes] = toolkit.bootstrap_files(manifest, data, canonical_root=root)
+    generated.update(toolkit.command_evidence_files(manifest, canonical_root=root))
     commands = data["commands"]
     assert isinstance(commands, list)
     for command in commands:

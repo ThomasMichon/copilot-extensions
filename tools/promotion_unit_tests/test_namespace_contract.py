@@ -7,10 +7,11 @@ import importlib.util
 import json
 import sys
 from collections.abc import Callable, Coroutine
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
-from typing import Any, TypeVar
+from typing import Any, TypeVar, cast
 
 import pytest
 
@@ -23,7 +24,7 @@ def complete_inline(coroutine: Coroutine[Any, Any, T]) -> T:
     try:
         coroutine.send(None)
     except StopIteration as result:
-        return result.value
+        return cast(T, result.value)
     finally:
         coroutine.close()
     raise AssertionError("namespace unit attempted to suspend or start an actor")
@@ -71,7 +72,7 @@ def contract(monkeypatch: pytest.MonkeyPatch, capsys: Any) -> NamespaceContract:
     procutil = module("agent_procutil", __path__=[], no_window_flags=unavailable)
     module("agent_procutil.metrics", CpuObservation=object)
     module("plugin_resolve", __path__=[])
-    module("plugin_resolve.reflection", selection_spec=unavailable)
+    module("plugin_resolve.reflection", selection_spec=unavailable, selection_cli_args=unavailable)
     config = SimpleNamespace(fleets={}, image_prefixes=[])
     configuration = module(
         f"{provider}.config",
@@ -89,7 +90,7 @@ def contract(monkeypatch: pytest.MonkeyPatch, capsys: Any) -> NamespaceContract:
     ):
         setattr(configuration, f"{label}_LABEL", f"synthetic.{label.lower()}")
     for child, names in {
-        "_invoke": ["payload_command_argv"],
+        "_invoke": ["current_provider_argv", "current_provider_environment", "payload_command_argv"],
         "inference": ["NativeInferenceConfig"],
         "private_state": [
             "enforce_mode", "fsync_directory", "private_file_lock", "strict_posix_modes",
@@ -121,8 +122,11 @@ def contract(monkeypatch: pytest.MonkeyPatch, capsys: Any) -> NamespaceContract:
     load(provider, "resolver", "agent-containers")
     for child in ("hosting_policy", "copilot_process_auth"):
         module(f"{provider}.{child}")
+    # The opt-in consumer-telemetry wrapper is inert without a policy; keep it so.
+    module(f"{provider}.consumer_telemetry", instrument=lambda entry: entry)
     for child, names in {
         "claim_provider_cli": ["add_claim_provider_parsers"],
+        "driver_cli": ["add_runtime_proxy_parser"],
         "rescue_capture_cli": ["add_rescue_capture_parser"],
         "dispatch_projection": ["add_exec_subparser", "add_subparsers"],
         "copilot_login": ["add_copilot_login_subparser"],
@@ -134,11 +138,19 @@ def contract(monkeypatch: pytest.MonkeyPatch, capsys: Any) -> NamespaceContract:
         module(f"{provider}.{child}", **dict.fromkeys(names, lambda parser: None))
     module(f"{provider}.application_provider",
            add_install_parsers=lambda parser, **_kwargs: None)
+    load(provider, "stage_ref", "agent-containers")
     cli = load(provider, "__main__", "agent-containers")
 
     common = load(bridge, "agent_registry_common", "agent-bridge")
     load(bridge, "reader_admission", "agent-bridge")
+    load(bridge, "ssh_command_guard", "agent-bridge")
     module(f"{bridge}.transport", PluginRef=object, SpawnTarget=object)
+    module(f"{bridge}.reader_command", OwnedReaderCommand=object)
+    module(
+        f"{bridge}.namespace_launch_plan",
+        NamespaceLaunchPlanner=lambda: SimpleNamespace(),
+        ObservedRun=object,
+    )
     module(
         f"{bridge}.reader_observation",
         ReaderCpuObservation=lambda prefix: SimpleNamespace(),
@@ -170,6 +182,156 @@ def contract(monkeypatch: pytest.MonkeyPatch, capsys: Any) -> NamespaceContract:
         inventory, config, leases, holds, calls, wire, lifecycle, reader,
         consumer.NamespaceListIncomplete,
     )
+
+
+@pytest.mark.parametrize(
+    ("outcome", "detail"),
+    [
+        pytest.param("missing", "executable is unavailable", id="missing"),
+        pytest.param("timeout", "timed out during resolution", id="timeout"),
+        pytest.param("launch", "could not execute resolution", id="launch"),
+        pytest.param("exit", "exited with status 7 during resolution", id="exit"),
+        pytest.param("malformed", "returned malformed resolution JSON", id="malformed"),
+        pytest.param("non-object", "returned a non-object resolution", id="non-object"),
+    ],
+)
+def test_bridge_namespace_resolution_failure_is_classified(
+    contract: NamespaceContract, monkeypatch: pytest.MonkeyPatch, outcome: str, detail: str,
+) -> None:
+    consumer = sys.modules[type(contract.reader).__module__]
+    package = consumer.__package__
+    fleet = ModuleType(f"{package}.container_fleet_context")
+    compatibility = ModuleType(f"{package}.agent_registry")
+
+    async def provider_arguments(command: list[str], namespace: str, argv: list[str]) -> list[str]:
+        assert command == ["/synthetic/provider"] and namespace == "container"
+        return argv
+
+    fleet.__dict__.update(
+        provider_arguments=provider_arguments,
+        check_provider_arguments=lambda arguments, returncode, stderr: None,
+    )
+    compatibility.__dict__.update(_NS_NOT_FOUND_EXIT=3, _NS_BAD_STATE_EXIT=4)
+    monkeypatch.setitem(sys.modules, fleet.__name__, fleet)
+    monkeypatch.setitem(sys.modules, compatibility.__name__, compatibility)
+    monkeypatch.setattr(consumer, "no_window_flags", lambda: 0)
+    if outcome == "missing":
+        monkeypatch.setattr(consumer.shutil, "which", lambda command: None)
+    calls: list[list[str]] = []
+
+    def run(command: list[str], **_kwargs: Any) -> Any:
+        calls.append(command[1:])
+        if outcome == "timeout":
+            raise consumer.subprocess.TimeoutExpired(command, 90, stderr="private diagnostic")
+        if outcome == "launch":
+            raise PermissionError("private diagnostic")
+        returncode, stdout = {
+            "exit": (7, ""),
+            "malformed": (0, "private output"),
+            "non-object": (0, "[]"),
+        }[outcome]
+        return consumer.subprocess.CompletedProcess(command, returncode, stdout, "private diagnostic")
+
+    monkeypatch.setattr(consumer.subprocess, "run", run)
+    resolver = consumer.CliNamespaceResolver("container", "synthetic-provider")
+    with pytest.raises(RuntimeError) as failure:
+        complete_inline(resolver.resolve("sample-target"))
+    assert str(failure.value) == f"CLI namespace provider {detail}"
+    assert calls == ([] if outcome == "missing" else [["namespace-resolve", "sample-target"]])
+
+
+@pytest.mark.parametrize("delivered", [True, False], ids=["delivered", "refused"])
+def test_stage_ref_cli_delivery_receipt(
+    contract: NamespaceContract, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str], delivered: bool,
+) -> None:
+    provider = "promotion_namespace_provider"
+    configuration = sys.modules[f"{provider}.config"]
+    stage_ref = sys.modules[f"{provider}.stage_ref"]
+    cli = sys.modules[f"{provider}.__main__"]
+    spool = Path("synthetic-staging")
+    source = Path("synthetic-input")
+    path = "/home/worker/.agent-containers-ref-example/input"
+    digest = "a" * 64
+
+    monkeypatch.setattr(configuration, "STATE_DIR", spool, raising=False)
+    monkeypatch.setattr(configuration, "ensure_state_dir", lambda: None, raising=False)
+    monkeypatch.setattr(stage_ref, "TemporaryDirectory", lambda **kwargs: nullcontext(spool))
+
+    def snapshot(file: Path, destination: Path) -> tuple[int, str]:
+        assert (file, destination) == (source, spool / "input")
+        return 12, digest
+
+    runtime = "driver:example/example@0123456789abcdef"
+
+    def stage(
+        name: str, effort: str, instance: str, runtime_id: str, staged: Path,
+        size: int, sha256: str,
+    ) -> str:
+        assert (name, effort, instance, runtime_id) == ("example-1", "task", "instance-1", runtime)
+        assert (staged, size, sha256) == (spool / "input", 12, digest)
+        if not delivered:
+            raise RuntimeError("Reference readback did not match")
+        return path
+
+    monkeypatch.setattr(stage_ref, "_snapshot", snapshot)
+    monkeypatch.setattr(stage_ref, "_stage", stage)
+    result = cli.main([
+        "stage-ref", "example-1", "--effort", "task", "--expected-instance", "instance-1",
+        "--expected-runtime", runtime, "--file", str(source), "--json",
+    ])
+    output = capsys.readouterr()
+
+    if delivered:
+        assert result == 0 and not output.err
+        assert json.loads(output.out) == {
+            "schema_version": 1, "container": "example-1", "instance_id": "instance-1",
+            "path": path, "size": 12, "sha256": digest,
+        }
+    else:
+        assert result == 1 and not output.out
+        assert output.err == "ERROR: Reference readback did not match\n"
+
+
+@pytest.mark.parametrize(
+    "support", [True, False, None, "omitted"],
+    ids=["supported", "unsupported", "unknown", "legacy"],
+)
+def test_nullable_capability_survives_namespace_wire(
+    contract: NamespaceContract, monkeypatch: pytest.MonkeyPatch,
+    support: bool | None | str,
+) -> None:
+    row: dict[str, Any] = {"name": "example"}
+    if support != "omitted":
+        row["supports_worktrees"] = support
+
+    async def output(*_args: Any, **_kwargs: Any) -> tuple[int, str, str]:
+        return 0, json.dumps([row]), ""
+
+    monkeypatch.setattr(contract.reader, "_run", output)
+    agents = complete_inline(contract.reader._enumerate_once(timeout=2.5, ttl=12.0))
+    expected = None if support == "omitted" else support
+    assert agents[0].supports_worktrees is expected
+    common = sys.modules["promotion_namespace_consumer.agent_registry_common"]
+    assert common.AgentConfig(name="example", supports_worktrees=expected).supports_worktrees is expected
+
+
+@pytest.mark.parametrize(
+    "invalid", [0, 1, "true", "false", [], {}],
+    ids=["zero", "one", "true-string", "false-string", "list", "mapping"],
+)
+def test_invalid_capability_is_incomplete_not_supported(
+    contract: NamespaceContract, monkeypatch: pytest.MonkeyPatch, invalid: Any,
+) -> None:
+    async def output(*_args: Any, **_kwargs: Any) -> tuple[int, str, str]:
+        return 0, json.dumps([{"name": "example", "supports_worktrees": invalid}]), ""
+
+    monkeypatch.setattr(contract.reader, "_run", output)
+    with pytest.raises(contract.incomplete):
+        complete_inline(contract.reader._enumerate_once(timeout=2.5, ttl=12.0))
+    common = sys.modules["promotion_namespace_consumer.agent_registry_common"]
+    with pytest.raises(ValueError, match="supports_worktrees"):
+        common.AgentConfig(name="example", supports_worktrees=invalid)
 
 
 @pytest.mark.parametrize(

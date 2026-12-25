@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
@@ -11,9 +12,14 @@ import os
 import sys
 from pathlib import Path
 from types import ModuleType
+from typing import Any, TypeVar, cast
 
-
-_STATE_ROOT_REQUEST = ContextVar("_state_root_registry_request", default=None)
+_Context = dict[str, Any]
+_RequestKey = tuple[str | None, ...]
+_Result = TypeVar("_Result")
+_STATE_ROOT_REQUEST: ContextVar[tuple[_RequestKey, _Context | None] | None] = ContextVar(
+    "_state_root_registry_request", default=None,
+)
 _REQUEST_ENV = (
     "COPILOT_EXTENSIONS_CONTEXT",
     "AGENT_WORKTREES_PAYLOAD_ROOT",
@@ -29,11 +35,11 @@ class StateRootRequestRefused(ValueError):
     """A request's selected installation binding could not be preserved."""
 
 
-def _request_key() -> tuple:
+def _request_key() -> _RequestKey:
     return tuple(os.environ.get(name) for name in _REQUEST_ENV)
 
 
-def _request_context() -> dict | None:
+def _request_context() -> _Context | None:
     request = _STATE_ROOT_REQUEST.get()
     if request is None:
         return None
@@ -43,14 +49,14 @@ def _request_context() -> dict | None:
     return context
 
 
-def _fresh_context() -> dict:
-    return _helper().resolve_registry_context(
+def _fresh_context() -> _Context:
+    return cast(_Context, _helper().resolve_registry_context(
         payload_root=_payload_root(),
         environment=os.environ,
-    )
+    ))
 
 
-def _validated_request_context() -> dict:
+def _validated_request_context() -> _Context:
     try:
         return _fresh_context()
     except (OSError, ValueError, ImportError) as exc:
@@ -58,7 +64,7 @@ def _validated_request_context() -> dict:
 
 
 @contextmanager
-def _state_root_request_scope():
+def _state_root_request_scope() -> Iterator[None]:
     """Share one canonical binding only inside a guarded synchronous read."""
     if _STATE_ROOT_REQUEST.get() is not None:
         _request_context()
@@ -149,24 +155,30 @@ def _helper() -> ModuleType:
 
 def registry_root(legacy_root: Path | None = None) -> Path:
     """Return the only root authorized to hold config/projects/repos YAML."""
+    from . import app_footprint
+
+    app = app_footprint.current()
+    if app is not None:
+        return app.registry
     legacy = legacy_root or _legacy_root()
     context = _request_context()
     if not os.environ.get("COPILOT_EXTENSIONS_CONTEXT", "").strip():
         return legacy
     if context is not None:
         return Path(context["pluginRoot"])
-    return _helper().resolve_registry_root(
+    return cast(Path, _helper().resolve_registry_root(
         legacy_root=legacy,
         payload_root=_payload_root(),
         environment=os.environ,
-    )
+    ))
 
 
-def installation_context() -> dict | None:
+def installation_context() -> _Context | None:
     """Report this original decision, not complete acquisition by its helper."""
     from dropin_registry import ScanAuthority
 
     from . import config_acquisition as acquisition
+    from .acquisition_report import observe
 
     try:
         context = _request_context()
@@ -187,7 +199,7 @@ def installation_context() -> dict | None:
             "installation-context-unavailable", type(error).__name__,
         )
         raise
-    acquisition.observe(
+    observe(
         acquisition.current_observations(), "installation-context", "installation-context", ScanAuthority.COMPLETE,
     )
     return context
@@ -196,7 +208,7 @@ def installation_context() -> dict | None:
 _INSTALLATION_CONTEXT_OWNER = installation_context
 
 
-def installation_context_call(callback):
+def installation_context_call(callback: Callable[[], _Result]) -> _Result:
     """Keep the selected callback opaque when it is not the original owner."""
     from . import config_acquisition as acquisition
 

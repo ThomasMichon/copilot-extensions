@@ -199,6 +199,7 @@ def register_prepared(
     environment: Mapping[str, str] | None = None,
     prepared_context: dict[str, Any] | None = None,
     omitted_sources: frozenset[str] | set[str] = frozenset(),
+    promoted_origins: Mapping[str, tuple[dict[str, Any] | None, dict[str, Any]]] | None = None,
 ) -> dict[str, str]:
     """Merge only unclaimed or unchanged owned keys; return effective directories.
 
@@ -219,7 +220,21 @@ def register_prepared(
             raise ValueError("Linked registration files are not operation-owned")
         data = _settings_document(path)
         receipt = strict_json(receipt_path)
-        operator = _operator_settings(repo, receipt)
+        authored_operator = _operator_settings(repo, receipt)
+        operator = authored_operator
+        promoted_marketplaces: dict[str, dict[str, Any]] = {}
+        if promoted_origins:
+            for mp_name, (expected_authored, promoted_def) in promoted_origins.items():
+                fresh_authored = authored_operator.marketplaces.get(mp_name)
+                if fresh_authored != expected_authored:
+                    raise ValueError(
+                        f"Target-native local marketplace origin changed during preparation: {mp_name}"
+                    )
+                promoted_marketplaces[mp_name] = promoted_def
+            operator = RepoPluginSettings(
+                enabled=dict(authored_operator.enabled),
+                marketplaces={**authored_operator.marketplaces, **promoted_marketplaces},
+            )
         plugins = data.setdefault("enabledPlugins", {})
         marketplaces = data.setdefault("extraKnownMarketplaces", {})
         operator_marketplaces = dict(marketplaces)
@@ -379,7 +394,12 @@ def register_prepared(
                 isinstance(current, dict)
                 and current.get("source", {}).get("source") in REMOTE_MARKETPLACE_SOURCE_KINDS
             )
-            if native_remote and marketplace not in owned_marketplaces and details.get("marketplace") != current:
+            if (
+                native_remote
+                and marketplace not in owned_marketplaces
+                and not (promoted_marketplaces and marketplace in promoted_marketplaces)
+                and details.get("marketplace") != current
+            ):
                 raise ValueError(f"Explicit target-native remote origin was not prepared: {marketplace}")
             if marketplace not in reconciled_marketplaces:
                 if remote is not None:
@@ -391,13 +411,25 @@ def register_prepared(
                         })
                 elif marketplace in origins and current != prior_marketplaces.get(marketplace):
                     origin_active[marketplace] = False
-                operator_local = local_marketplace_path(marketplace, operator, repo_dir=repo)
+                authored_local = local_marketplace_path(marketplace, authored_operator, repo_dir=repo)
                 native_reference = (
-                    reference is not None and authority is not None
-                    and operator_local is not None
-                    and operator_local.resolve() == root
+                    reference is not None
+                    and authored_operator.marketplaces.get(marketplace) is not None
+                    and authored_local is not None
+                    and authored_local.resolve() == root
                 )
-                if (current is None and not native_reference) or marketplace in owned_marketplaces:
+                if (
+                    (current is None and not native_reference)
+                    or marketplace in owned_marketplaces
+                    or (marketplace in promoted_marketplaces and not native_reference)
+                ):
+                    if (
+                        marketplace in promoted_marketplaces
+                        and current is not None
+                        and marketplace not in owned_marketplaces
+                    ):
+                        origins[marketplace] = current
+                        origin_active[marketplace] = True
                     marketplaces[marketplace] = definition
                     owned_marketplaces[marketplace] = definition
                 reconciled_marketplaces.add(marketplace)
@@ -428,16 +460,42 @@ def register_prepared(
                 reference_marketplaces.pop(marketplace, None)
         for source in omitted_sources:
             _name, marketplace = split_source(source)
-            if marketplace in owned_marketplaces and marketplace in operator.marketplaces:
+            if (
+                marketplace in owned_marketplaces
+                and marketplace in authored_operator.marketplaces
+                and marketplace not in reconciled_marketplaces
+                and marketplace not in promoted_marketplaces
+            ):
                 marketplaces.pop(marketplace, None)
                 owned_marketplaces.pop(marketplace, None)
                 reference_marketplaces.pop(marketplace, None)
                 origins.pop(marketplace, None)
                 origin_active.pop(marketplace, None)
             inventory_sources.pop(source, None)
+        for marketplace, promoted_def in promoted_marketplaces.items():
+            if marketplace in reconciled_marketplaces:
+                continue
+            current = operator_marketplaces.get(marketplace)
+            promoted_root = local_marketplace_path(
+                marketplace, RepoPluginSettings(marketplaces={marketplace: promoted_def}), repo_dir=repo,
+            )
+            authored_local = local_marketplace_path(marketplace, authored_operator, repo_dir=repo)
+            native_reference = (
+                promoted_root is not None
+                and authored_operator.marketplaces.get(marketplace) is not None
+                and authored_local is not None
+                and authored_local.resolve() == promoted_root.resolve()
+            )
+            if not native_reference or marketplace in owned_marketplaces:
+                if current is not None and marketplace not in owned_marketplaces:
+                    origins[marketplace] = current
+                    origin_active[marketplace] = True
+                marketplaces[marketplace] = promoted_def
+                owned_marketplaces[marketplace] = promoted_def
+                reference_marketplaces[marketplace] = promoted_def
         effective = RepoPluginSettings(
-            enabled={**operator.enabled, **plugins},
-            marketplaces={**operator.marketplaces, **marketplaces},
+            enabled={**authored_operator.enabled, **plugins},
+            marketplaces={**authored_operator.marketplaces, **marketplaces},
         )
         resolved = {}
         for source in effective.enabled_sources():

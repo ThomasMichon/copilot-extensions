@@ -23,6 +23,8 @@
 # Exit 0 -> killswitch ACTIVE; caller must skip its own reconcile.
 # Exit 1 -> killswitch INACTIVE, or state file missing/unreadable/malformed.
 #           Fails OPEN to "inactive" deliberately (see .sh header).
+# Both early read guards are native; neither needs Python or prepared uv.
+# Bash mutations use the shared prepared uv selector; this controller stays native.
 #
 # Secondary usage -- direct operator/agent control:
 #   bootstrap-killswitch-guard.ps1 on "<reason>"
@@ -74,8 +76,13 @@ function Resolve-StateFilePath {
 $StateFile = $env:BOOTSTRAP_KILLSWITCH_STATE_FILE
 $LegacyStateFile = $null
 if (-not $StateFile) {
-  $StateFile = Join-Path $HOME ".copilot-extensions\killSwitches\bootstrap-killswitch.json"
-  $LegacyStateFile = Join-Path $HOME ".copilot-extensions\bootstrap-killswitch.json"
+  $DurableRoot = if ($env:COPILOT_EXTENSIONS_DURABLE_HOME -and $env:COPILOT_EXTENSIONS_DURABLE_HOME -match '^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+(?:[\\/]|$))') {
+    $env:COPILOT_EXTENSIONS_DURABLE_HOME
+  } else {
+    Join-Path $HOME ".copilot-extensions"
+  }
+  $StateFile = Join-Path $DurableRoot "killSwitches\bootstrap-killswitch.json"
+  $LegacyStateFile = Join-Path $DurableRoot "bootstrap-killswitch.json"
 }
 $StateFile = Resolve-StateFilePath $StateFile
 if ($LegacyStateFile) { $LegacyStateFile = Resolve-StateFilePath $LegacyStateFile }
@@ -106,7 +113,9 @@ function Get-LiveReconcilingPlugins {
   # limitations.
   $found = @()
   $scanRoot = $env:BOOTSTRAP_KILLSWITCH_RECONCILE_SCAN_ROOT
-  if (-not $scanRoot) { $scanRoot = $HOME }
+  if (-not $scanRoot) {
+    $scanRoot = if ($env:AGENT_HOME -and $env:AGENT_HOME -match '^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+(?:[\\/]|$))') { $env:AGENT_HOME } else { $HOME }
+  }
   $pattern = Join-Path (Join-Path $scanRoot ".*") "reconcile.lock"
   foreach ($lock in (Get-ChildItem -Path $pattern -Force -ErrorAction SilentlyContinue)) {
     try {

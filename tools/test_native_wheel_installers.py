@@ -6,10 +6,16 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
-import tomllib
+from agent_procutil import no_window_kwargs
+
+if sys.version_info >= (3, 11):
+    import tomllib
+else:
+    import tomli as tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -17,7 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 @pytest.mark.skipif(os.name != "nt", reason="native PowerShell installer arguments")
 @pytest.mark.parametrize("plugin,entry,action", [
     (name, "install.ps1", "update") for name in (
-        "budget-guidance", "agent-ssh", "agent-bridge", "agent-codespaces",
+        "agent-ssh", "agent-bridge", "agent-codespaces",
         "agent-dispatch", "agent-vault", "agent-index", "agent-pull-requests",
         "agent-logger", "agent-worktrees",
     )
@@ -25,7 +31,9 @@ ROOT = Path(__file__).resolve().parents[1]
     (name, "init.ps1", "install")
     for name in ("agent-containers", "agent-machines", "agent-mcp")
 ])
-def test_incomplete_wheel_input_refuses_before_native_effects(tmp_path, plugin, entry, action):
+def test_incomplete_wheel_input_refuses_before_native_effects(
+    tmp_path: Path, plugin: str, entry: str, action: str,
+) -> None:
     shell = shutil.which("powershell.exe")
     if shell is None:
         pytest.skip("native PowerShell unavailable")
@@ -45,7 +53,7 @@ def test_incomplete_wheel_input_refuses_before_native_effects(tmp_path, plugin, 
          "-Action", action, "-InstallDir", str(runtime),
          "-WheelProfile", str(tmp_path / "not-selected.json")],
         cwd=home, env=environment, capture_output=True, text=True,
-        timeout=20, creationflags=subprocess.CREATE_NO_WINDOW, check=False,
+        timeout=20, check=False, **no_window_kwargs(),
     )
     assert result.returncode != 0
     assert "Closed wheels require" in result.stderr
@@ -55,19 +63,24 @@ def test_incomplete_wheel_input_refuses_before_native_effects(tmp_path, plugin, 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows native bootstrap readiness")
 @pytest.mark.parametrize("plugin", [
-    "agent-ssh", "budget-guidance", "agent-bridge", "agent-codespaces",
+    "agent-ssh", "agent-bridge", "agent-codespaces",
     "agent-dispatch", "agent-logger", "agent-pull-requests",
 ])
-def test_native_bootstrap_validates_evidence_but_keeps_ordinary_presence(tmp_path, monkeypatch, plugin):
+def test_native_bootstrap_validates_evidence_but_keeps_ordinary_presence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, plugin: str,
+) -> None:
     assert_native_bootstrap(tmp_path, monkeypatch, plugin)
 
 
-def assert_native_bootstrap(tmp_path, monkeypatch, plugin):
+def assert_native_bootstrap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, plugin: str, *,
+    shell: str | None = None, powershell: bool = False,
+) -> None:
     monkeypatch.syspath_prepend(str(ROOT / "libs" / "versioned-runtime"))
     monkeypatch.syspath_prepend(str(ROOT / "libs" / "installer-engine"))
     import install_source
 
-    host = shutil.which("powershell.exe")
+    host = shell or shutil.which("powershell.exe")
     assert host
     payload, home = tmp_path / "payload", tmp_path / "home"
     shutil.copytree(
@@ -87,7 +100,7 @@ def assert_native_bootstrap(tmp_path, monkeypatch, plugin):
     ).encode()).hexdigest()
     native_version = version + ".profile." + lock[7:23]
     root = home / ("." + plugin)
-    publication_guard = plugin in {"budget-guidance", "agent-dispatch"}
+    publication_guard = plugin == "agent-dispatch"
     if publication_guard:
         publication = payload / "scripts" / "installation-context" / "plugin-publication-probe.ps1"
         publication.write_text(
@@ -106,9 +119,11 @@ def assert_native_bootstrap(tmp_path, monkeypatch, plugin):
     for fault in (None, "completion", "binding", "ordinary", "different-generation", "same-version-rollback"):
         generation = version if fault in {"ordinary", "same-version-rollback"} else native_version
         slot = root / "versions" / generation
-        python = slot / "Scripts" / "python.exe"
+        python = slot / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
         python.parent.mkdir(parents=True, exist_ok=True)
         python.touch()
+        if os.name != "nt":
+            python.chmod(0o755)
         marker = slot / ".install-complete.json"
         if marker.exists():
             marker.unlink()
@@ -126,14 +141,17 @@ def assert_native_bootstrap(tmp_path, monkeypatch, plugin):
         (root / "current-version").write_text(generation)
         manifest_generation = native_version if fault == "same-version-rollback" else generation
         (root / "deploy-manifest.json").write_text(json.dumps({
+            "service": plugin, "bootstrap_python": sys.executable,
             "runtime_version": "0.0.0" if fault == "different-generation" else manifest_generation,
             "source": {"version": version, "plugin": plugin, "path": str(payload), "content_hash": "b" * 64},
         }))
         result = subprocess.run(
-            [host, "-NoProfile", "-NonInteractive", "-File",
-             str(payload / "scripts" / "bootstrap-check.ps1")],
+            ([host, "-NoProfile", "-NonInteractive", "-File",
+              str(payload / "scripts" / "bootstrap-check.ps1")] if os.name == "nt" or powershell else
+             [host, str(payload / "scripts" / "bootstrap-check.sh")]),
             cwd=home, env=environment, capture_output=True, text=True,
-            timeout=30, creationflags=subprocess.CREATE_NO_WINDOW, check=False,
+            timeout=30, check=False,
+            **no_window_kwargs(),
         )
         invalid = fault in {"completion", "binding", "different-generation", "same-version-rollback"}
         expected = 3 if invalid and publication_guard else 0

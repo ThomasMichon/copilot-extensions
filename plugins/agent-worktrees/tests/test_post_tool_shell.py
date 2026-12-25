@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import importlib.util
+from importlib.machinery import ModuleSpec
+from collections.abc import Callable, Iterator
 import io
 import json
 import os
@@ -11,27 +13,74 @@ import sys
 import threading
 import time
 from pathlib import Path
+from types import ModuleType
+from typing import TYPE_CHECKING, Any, TypedDict, cast
 
 import pytest
+
+from machine_transport import detect_platform
+from agent_worktrees.record_io import load_record_uncached
+from agent_worktrees.status_segment_cache import _StatusSegmentCache
+from agent_worktrees.tracking_session_registry import register_session
+
+if TYPE_CHECKING:
+    from agent_worktrees.worktrees_runtime import WorktreesRuntime
+
+
+@pytest.fixture(autouse=True)
+def _clear_copilot_home(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("COPILOT_HOME", raising=False)
+
+
+class PreparedReadEvent(TypedDict):
+    env: dict[str, str]
+    harness: Path
+    payload: dict[str, Any]
+    facts: Path
+    row: dict[str, Any]
+    record_heads: dict[str, dict[str, Any]]
+    runtime: WorktreesRuntime
+    session: Path
+    registry: Path
+    home: Path
+    tracking_path: Path
+    sidecar: Path
+    context: Path | None
+    selected: Any
+    payload_root: Path
+
+
+class _RecordingCache(_StatusSegmentCache):
+    def __init__(self, observed: list[str], *, allow_all: bool = True) -> None:
+        super().__init__()
+        self.observed = observed
+        self.allow_all = allow_all
+
+    def invalidate(self, path: str | None) -> None:
+        assert path is not None
+        self.observed.append(path)
+
+    def invalidate_all(self) -> None:
+        assert self.allow_all, "known paths must retain target scope"
+        self.observed.append("all")
 
 PLUGIN = Path(__file__).resolve().parents[1]
 SCRIPT = PLUGIN / "scripts" / "post-tool-hook.ps1"
 
 
 @pytest.fixture
-def admitted_protocol_script(tmp_path):
+def admitted_protocol_script(tmp_path: Path) -> Path:
     scripts = tmp_path / "protocol-scripts"
     scripts.mkdir()
-    for name in ("post-tool-hook.ps1", "hook_client.py"):
+    for name in ("post-tool-hook.ps1", "hook_client.py", "managed-session.ps1", "hook-facts.ps1"):
         shutil.copyfile(PLUGIN / "scripts" / name, scripts / name)
-    (scripts / "managed-session.ps1").write_text(
-        "function Test-ManagedWorktreesSession { return $true }\n", encoding="utf-8"
-    )
+    with (scripts / "managed-session.ps1").open("a", encoding="utf-8") as output:
+        output.write("\nfunction Test-PreparedManagedWorktreesSession { return $false }\n")
     return scripts / "post-tool-hook.ps1"
 
 
 @pytest.mark.guard
-def test_post_hook_uses_same_shell_and_installs_the_client():
+def test_post_hook_uses_same_shell_and_installs_the_client() -> None:
     hooks = json.loads((PLUGIN / "hooks.json").read_text(encoding="utf-8"))
     command = hooks["hooks"]["postToolUse"][0]["powershell"]
     assert ". $s; Invoke-PostToolHook -Raw $raw" in command
@@ -39,7 +88,8 @@ def test_post_hook_uses_same_shell_and_installs_the_client():
     assert "OpenStandardInput()" in command
     assert "$OutputEncoding = $utf8" in command
     assert "post-tool-hook.ps1" in command
-    assert "$raw | & $py $fallback postToolUse" in command
+    assert "hook_client.py" not in command
+    assert "Get-Command" not in command
     for name in ("install.ps1", "install.sh"):
         assert "post-tool-hook.ps1" in (PLUGIN / "scripts" / name).read_text(
             encoding="utf-8"
@@ -50,7 +100,7 @@ def test_post_hook_uses_same_shell_and_installs_the_client():
 
 
 @pytest.mark.guard
-def test_local_advisory_fallback_does_not_retry_daemon(monkeypatch):
+def test_local_advisory_fallback_does_not_retry_daemon(monkeypatch: pytest.MonkeyPatch) -> None:
     spec = importlib.util.spec_from_file_location(
         "post_tool_python_client", PLUGIN / "scripts" / "hook_client.py"
     )
@@ -60,10 +110,12 @@ def test_local_advisory_fallback_does_not_retry_daemon(monkeypatch):
     spec.loader.exec_module(module)
     monkeypatch.setattr(module, "_managed_session_admitted", lambda payload: True)
     calls = []
-    monkeypatch.setattr(
-        module, "_fallback_post",
-        lambda payload, home: calls.append(payload) or {"additionalContext": "local"},
-    )
+
+    def fallback(payload: dict[str, Any], home: Path) -> dict[str, str]:
+        calls.append(payload)
+        return {"additionalContext": "local"}
+
+    monkeypatch.setattr(module, "_fallback_post", fallback)
     monkeypatch.setattr(
         module, "_request",
         lambda *args: pytest.fail("local advisory fallback must not resend"),
@@ -77,19 +129,21 @@ def test_local_advisory_fallback_does_not_retry_daemon(monkeypatch):
 
 
 @pytest.fixture
-def post_client(monkeypatch):
+def post_client(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> ModuleType:
     spec = importlib.util.spec_from_file_location(
         "post_tool_fallback_client", PLUGIN / "scripts" / "hook_client.py"
     )
+    assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     monkeypatch.setenv("AGENT_WORKTREES_NUDGE", "on")
     monkeypatch.setenv("AGENT_WORKTREES_NUDGE_CALLS", "2")
     monkeypatch.setenv("AGENT_WORKTREES_NUDGE_MINUTES", "999")
+    monkeypatch.setenv("AGENT_HOME", str(tmp_path))
     return module
 
 
-def _post_record(home, name):
+def _post_record(home: Path, name: str) -> tuple[Path, Path]:
     records = home / ".project" / "worktrees"
     records.mkdir(parents=True, exist_ok=True)
     root = home / name
@@ -103,8 +157,8 @@ def _post_record(home, name):
 
 
 def test_post_fallback_shares_lookup_but_not_across_callbacks(
-    post_client, monkeypatch, tmp_path,
-):
+    post_client: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
     root, record = _post_record(tmp_path, "worktree-a")
     payload = {"cwd": str(root), "toolName": "view"}
     scans = []
@@ -112,12 +166,12 @@ def test_post_fallback_shares_lookup_but_not_across_callbacks(
     original_glob = Path.glob
     original_spec = importlib.util.spec_from_file_location
 
-    def glob(path, pattern):
+    def glob(path: Path, pattern: str) -> Iterator[Path]:
         if path == tmp_path:
             scans.append(pattern)
         return original_glob(path, pattern)
 
-    def spec(name, location, *args, **kwargs):
+    def spec(name: str, location: str | Path, *args: Any, **kwargs: Any) -> ModuleSpec | None:
         if Path(location).name == "nudge_status.py":
             loads.append(location)
         return original_spec(name, location, *args, **kwargs)
@@ -137,10 +191,26 @@ def test_post_fallback_shares_lookup_but_not_across_callbacks(
     assert not (tmp_path / ".agent-worktrees" / "nudge-state" / "worktree-a.json").exists()
 
 
+def test_contextual_post_fallback_never_updates_legacy_tracking(
+    post_client: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    legacy, selected = tmp_path / "legacy", tmp_path / "selected"
+    legacy_root, legacy_record = _post_record(legacy, "same-name")
+    _, selected_record = _post_record(selected, "same-name")
+    before = [path.read_bytes() for path in (legacy_record, selected_record)]
+    monkeypatch.setenv("COPILOT_EXTENSIONS_CONTEXT", str(selected / "installation.json"))
+    result = post_client._fallback_post({"cwd": str(legacy_root), "toolName": "view"}, legacy)
+    assert "no legacy fallback" in result["_stderr"]
+    assert "additionalContext" not in result
+    assert [path.read_bytes() for path in (legacy_record, selected_record)] == before
+    assert not (legacy / ".agent-worktrees").exists()
+    assert not (selected / ".agent-worktrees").exists()
+
+
 @pytest.mark.parametrize("distinct_cwd", [False, True])
 def test_post_fallback_empty_result_is_fresh_and_cwd_scoped(
-    post_client, monkeypatch, tmp_path, distinct_cwd,
-):
+    post_client: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, distinct_cwd: bool,
+) -> None:
     status_root = tmp_path / "worktree-a"
     binding_root = tmp_path / "worktree-b" if distinct_cwd else status_root
     payload = {"cwd": str(status_root), "workingDirectory": str(binding_root)}
@@ -148,7 +218,7 @@ def test_post_fallback_empty_result_is_fresh_and_cwd_scoped(
     lookup = status._find_tracking_yaml
     calls = []
 
-    def find(cwd, home):
+    def find(cwd: str, home: Path) -> Any:
         calls.append(cwd)
         return lookup(cwd, home)
 
@@ -163,15 +233,15 @@ def test_post_fallback_empty_result_is_fresh_and_cwd_scoped(
 
 
 def test_post_fallback_preserves_late_notice_and_independent_failure(
-    post_client, monkeypatch, tmp_path,
-):
+    post_client: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
     root, _record = _post_record(tmp_path, "worktree-a")
     payload = {"cwd": str(root)}
     status = post_client._load_sibling("nudge_status.py")
     lookup = status._find_tracking_yaml
     calls = []
 
-    def find(cwd, home):
+    def find(cwd: str, home: Path) -> Any:
         calls.append(cwd)
         if len(calls) == 1:
             raise OSError("transient lookup failure")
@@ -180,21 +250,16 @@ def test_post_fallback_preserves_late_notice_and_independent_failure(
     monkeypatch.setattr(status, "_find_tracking_yaml", find)
     assert "bind-session" in post_client._fallback_post(payload, tmp_path)["additionalContext"]
     assert len(calls) == 2
-    monkeypatch.setattr(status, "_late_guidance_notice", lambda *args: "late guidance")
-    monkeypatch.setenv("AGENT_WORKTREES_NUDGE", "off")
-    calls.clear()
-    monkeypatch.setattr(status, "_find_tracking_yaml", lookup)
-    assert post_client._fallback_post(payload, tmp_path) == {"additionalContext": "late guidance"}
 
 
 def test_post_fallback_retries_failure_swallowed_by_tracking_resolver(
-    post_client, monkeypatch, tmp_path,
-):
+    post_client: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
     root, _record = _post_record(tmp_path, "worktree-a")
     resolve = Path.resolve
     attempts = []
 
-    def transient(path, *args, **kwargs):
+    def transient(path: Path, *args: Any, **kwargs: Any) -> Path:
         if path == root:
             attempts.append(path)
             if len(attempts) == 1:
@@ -210,8 +275,8 @@ def test_post_fallback_retries_failure_swallowed_by_tracking_resolver(
 
 @pytest.mark.parametrize("status_missing", [False, True])
 def test_post_fallback_default_cwd_and_missing_status_helper(
-    post_client, monkeypatch, tmp_path, status_missing,
-):
+    post_client: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, status_missing: bool,
+) -> None:
     root, _record = _post_record(tmp_path, "worktree-a")
     monkeypatch.chdir(root)
     if status_missing:
@@ -230,7 +295,7 @@ def test_post_fallback_default_cwd_and_missing_status_helper(
 @pytest.mark.portfolio_tier("T2")
 @pytest.mark.effect("process")
 @pytest.mark.effect("filesystem")
-def test_real_python_post_fallback_preserves_accounting_and_binding(tmp_path):
+def test_real_python_post_fallback_preserves_accounting_and_binding(tmp_path: Path) -> None:
     from agent_procutil import no_window_kwargs
 
     root, record = _post_record(tmp_path, "worktree-a")
@@ -253,10 +318,11 @@ def test_real_python_post_fallback_preserves_accounting_and_binding(tmp_path):
         AGENT_WORKTREES_NUDGE_MINUTES="999",
     )
     env.pop("COPILOT_EXTENSIONS_CONTEXT", None)
+    env.pop("AGENT_WORKTREES_POST_TOOL_IMPLEMENTATION", None)
     payload = json.dumps({"sessionId": "post-fixture", "cwd": str(root), "toolName": "view"})
 
-    def invoke():
-        result = subprocess.run(
+    def invoke() -> str:
+        result: subprocess.CompletedProcess[str] = subprocess.run(
             [sys.executable, str(PLUGIN / "scripts" / "hook_client.py"),
              "postToolUse", "--local-fallback"],
             input=payload, text=True, capture_output=True, env=env, timeout=10,
@@ -281,13 +347,19 @@ def test_real_python_post_fallback_preserves_accounting_and_binding(tmp_path):
 @pytest.mark.skipif(os.name != "nt", reason="Native Windows prepared membership")
 @pytest.mark.parametrize("shell", ["pwsh", "powershell.exe"])
 @pytest.mark.parametrize("event_case", [
-    "mutation", "late-watch", "oversized-mutation", "oversized-late-watch",
+    "mutation", "oversized-mutation",
     "batch-unknown", "batch-malformed", "batch-empty", "batch-too-many", "batch-call-cwd",
 ])
-def test_registered_post_hook_reuses_original_prepared_membership(tmp_path, monkeypatch, shell, event_case):
+def test_registered_post_hook_reuses_original_prepared_membership(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shell: str, event_case: str) -> None:
     from agent_procutil import no_window_kwargs
     from agent_worktrees.hook_ipc import HookIpcServer
-    from test_managed_session import environment, fixture_project, load
+    from test_managed_session import (
+        environment as shared_environment, fixture_project as shared_project, load as shared_load,
+    )
+
+    environment = cast(Callable[[Path, Path], dict[str, str]], shared_environment)
+    fixture_project = cast(Callable[[Path], tuple[Path, Path]], shared_project)
+    load = cast(Callable[[str], ModuleType], shared_load)
 
     executable = shutil.which(shell)
     if not executable:
@@ -297,12 +369,12 @@ def test_registered_post_hook_reuses_original_prepared_membership(tmp_path, monk
     anchor, registry = fixture_project(tmp_path)
     session = tmp_path / ".copilot" / "session-state" / "prepared"
     session.mkdir(parents=True)
-    payload = {
+    payload: dict[str, Any] = {
         "sessionId": "prepared", "cwd": str(anchor),
         "toolName": "edit" if event_case.endswith("mutation") else "view",
     }
     if event_case.startswith("batch-"):
-        calls = [{"name": "edit", "args": {"path": "one"}}]
+        calls: list[dict[str, Any] | None] = [{"name": "edit", "args": {"path": "one"}}]
         if event_case == "batch-unknown":
             calls.append({"name": "unknown", "args": {"command": "git status"}})
         elif event_case == "batch-malformed":
@@ -314,8 +386,6 @@ def test_registered_post_hook_reuses_original_prepared_membership(tmp_path, monk
         elif event_case == "batch-call-cwd":
             calls.append({"name": "view", "cwd": "other"})
         payload["toolCalls"] = calls
-    if event_case.endswith("late-watch"):
-        (session / "local-guidance-watch.json").write_text("{}")
     oversized = event_case.startswith("oversized-")
     if oversized:
         payload["toolResult"] = "x" * 1100000
@@ -343,7 +413,7 @@ def test_registered_post_hook_reuses_original_prepared_membership(tmp_path, monk
     )
     seen = []
 
-    def decide(kind, event, deadline):
+    def decide(kind: str, event: dict[str, Any], deadline: float | None) -> dict[str, Any]:
         seen.append((kind, event))
         return {"additionalContext": "prepared resident"}
 
@@ -366,28 +436,44 @@ def test_registered_post_hook_reuses_original_prepared_membership(tmp_path, monk
             )
             assert result.returncode == 0, result.stderr
             assert not result.stderr
-            if event_case in {"mutation", "late-watch"}:
+            if event_case == "mutation":
                 assert result.stdout == ""
-                if event_case == "late-watch":
-                    assert (session / "local-guidance-watch.json").read_text() == "{}"
             else:
                 assert json.loads(result.stdout) == {"additionalContext": "prepared resident"}
-        expected_payload = {**payload, "_agentWorktrees": {"environment": forwarded}}
-        expected = [] if event_case in {"mutation", "late-watch"} else [("postToolUse", expected_payload)] * 2
+        policy_switches = dict.fromkeys((
+            "AGENT_WORKTREES_STATELESS_GUARD", "CROSS_REPO_GUARD", "CROSS_REPO_GUARD_MODE",
+            "ANCHOR_WRITE_GUARD", "ANCHOR_WRITE_GUARD_MODE", "PR_SUPERSEDE_GUARD",
+            "PR_SUPERSEDE_GUARD_MODE",
+        ))
+        expected_payload = {
+            **payload, "_agentWorktrees": {
+                "nativePolicy": 1, "environment": {**policy_switches, **forwarded},
+            },
+        }
+        expected_payload.pop("toolResult", None)
+        expected = [] if event_case == "mutation" else [("postToolUse", expected_payload)] * 2
         assert seen == expected
     finally:
         server.close()
 
 
 @pytest.fixture
-def prepared_read_event(tmp_path, monkeypatch, monkeypatch_config, request):
+def prepared_read_event(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, monkeypatch_config: object, request: pytest.FixtureRequest) -> Iterator[PreparedReadEvent]:
     from agent_worktrees import (
         __main__ as main, config as cfg, config_authority, handoff_diagnostics, sessions, tracking,
     )
     from agent_worktrees.hook_facts_publication import HookFactsPublisher
     from agent_worktrees.worktrees_runtime import WorktreesRuntime
-    from test_managed_session import environment, fixture_linked_worktree, fixture_project, load
+    from test_managed_session import (
+        environment as shared_environment, fixture_linked_worktree as shared_linked,
+        fixture_project as shared_project, load as shared_load,
+    )
     from test_session_worktree_binding import _save_record
+
+    environment = cast(Callable[[Path, Path], dict[str, str]], shared_environment)
+    fixture_project = cast(Callable[[Path], tuple[Path, Path]], shared_project)
+    fixture_linked_worktree = cast(Callable[[Path, Path], tuple[Path, Path]], shared_linked)
+    load = cast(Callable[[str], ModuleType], shared_load)
 
     monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
     anchor, registry = fixture_project(tmp_path)
@@ -437,7 +523,7 @@ def prepared_read_event(tmp_path, monkeypatch, monkeypatch_config, request):
         anchor=str(anchor), worktree_root=str(workspace.parent),
     )
 
-    def receiving_config(name, **kwargs):
+    def receiving_config(name: str, **kwargs: Any) -> cfg.Config:
         return receiving if name == "example" else previous_config(name, **kwargs)
 
     monkeypatch.setattr(cfg, "load_project_config", receiving_config)
@@ -454,19 +540,22 @@ def prepared_read_event(tmp_path, monkeypatch, monkeypatch_config, request):
     monkeypatch.setattr(sessions, "_session_state_dir", lambda: session_root)
     _save_record(records, "worktree", str(workspace))
     path = records / "worktree.yaml"
-    record = tracking._load_record_uncached(path)
+    record = load_record_uncached(path)
     record.repo = "example"
-    record.platform = cfg.detect_platform()
+    record.platform = detect_platform()
     record.creation_nonce = "read-incarnation"
     record.status_note_at = "2026-11-05T20:00:00.123+05:30"
     tracking.save_record(record, path)
-    tracking.register_session("worktree", "prepared")
-    record = tracking._load_record_uncached(path)
+    register_session("worktree", "prepared")
+    record = load_record_uncached(path)
     binding = handoff_diagnostics.stamp_session_state_worktree_binding(
         "prepared", "worktree", worktree_dir="not-a-locator", worktree_record=record,
     )
-    assert binding["hookFacts"]["projectRoot"] == str(project)
-    assert binding["hookFacts"]["workspace"] == str(workspace)
+    assert binding is not None
+    locator = binding["hookFacts"]
+    assert isinstance(locator, dict)
+    assert locator["projectRoot"] == str(project)
+    assert locator["workspace"] == str(workspace)
     row = main._worktree_to_dict(record, current_only=True)
     assert "record_head_session" not in row
     record_heads = {
@@ -550,7 +639,7 @@ def prepared_read_event(tmp_path, monkeypatch, monkeypatch_config, request):
         )
     env.pop("AGENT_WORKTREES_NUDGE", None)
     try:
-        fixture = dict(
+        fixture: PreparedReadEvent = dict(
             env=env, harness=harness, payload=payload, facts=fact_path,
             row=row, record_heads=record_heads, runtime=runtime, session=session, registry=registry,
             home=tmp_path, tracking_path=path,
@@ -560,6 +649,137 @@ def prepared_read_event(tmp_path, monkeypatch, monkeypatch_config, request):
         yield fixture
     finally:
         runtime.shutdown()
+
+
+def _instrument_prepared_sender(source: str, *, routing_clock: bool=False) -> str:
+    start = source.index("function Send-PostToolReadDemand")
+    end = source.index("function Get-PostToolRuntimeRoot", start)
+    sender = source[start:end]
+    if routing_clock:
+        # Isolate routing from host latency; cold-process controls retain the real clock.
+        clock = "$clock = [Diagnostics.Stopwatch]::StartNew()"
+        assert sender.count(clock) == 1
+        sender = sender.replace(clock, "$clock = [pscustomobject]@{ ElapsedMilliseconds = 0 }")
+    allocation = "$client = [Net.Sockets.TcpClient]::new([Net.Sockets.AddressFamily]::InterNetwork)"
+    connect = "$connect = $client.ConnectAsync([Net.IPAddress]::Loopback, $port)"
+    connect_wait = "if ($remaining -le 0 -or -not $connect.Wait($remaining)) { return }"
+    write = "$write = $client.GetStream().WriteAsync($bytes, 0, $bytes.Length)"
+    for original, replacement in (
+        ("$client = $null", "$script:senderDiagnostic = @{ phase = 'entered' }; $client = $null"),
+        (
+            allocation,
+            "$script:senderDiagnostic.phase = 'allocating'\n" + allocation + "\n"
+            "$script:senderDiagnostic.phase = 'allocated'\n"
+            "$script:senderDiagnostic.allocation_ms = $clock.ElapsedMilliseconds",
+        ),
+        (
+            connect,
+            "$script:senderDiagnostic.phase = 'connecting'\n" + connect,
+        ),
+        (
+            connect_wait,
+            connect_wait + "\n"
+            "$script:senderDiagnostic.phase = 'connected'\n"
+            "$script:senderDiagnostic.connected_ms = $clock.ElapsedMilliseconds",
+        ),
+        (
+            write,
+            "$script:senderDiagnostic.phase = 'writing'\n" + write,
+        ),
+        (
+            "$null = $write.Wait($remaining)",
+            "$script:senderDiagnostic.write_complete = "
+            "$write.Wait($remaining)\n"
+            "$script:senderDiagnostic.phase = 'write-returned'",
+        ),
+        (
+            "} catch {} finally {",
+            "} catch {\n"
+            " $script:senderDiagnostic.error_type = $_.Exception.GetType().FullName\n"
+            " $script:senderDiagnostic.error_hresult = $_.Exception.HResult\n"
+            "} finally {\n"
+            " if ($null -ne $clock) { $script:senderDiagnostic.elapsed_ms = $clock.ElapsedMilliseconds }",
+        ),
+    ):
+        assert sender.count(original) == 1, original
+        sender = sender.replace(original, replacement)
+    return source[:start] + sender + source[end:]
+
+
+def _trace_prepared_sender(fixture: PreparedReadEvent) -> None:
+    path = fixture["payload_root"] / "scripts" / "hook-facts.ps1"
+    path.write_text(
+        _instrument_prepared_sender(path.read_text(encoding="utf-8"), routing_clock=True),
+        encoding="utf-8",
+    )
+    harness = fixture["harness"]
+    source = harness.read_text(encoding="utf-8")
+    terminal = "InvariantCulture)); exit 0"
+    assert source.count(terminal) == 1
+    harness.write_text(source.replace(terminal, (
+        "InvariantCulture));\n"
+        "[Console]::Error.WriteLine('sender_diagnostics=' + "
+        "(ConvertTo-Json -Compress -InputObject $script:senderDiagnostic)); exit 0"
+    )), encoding="utf-8")
+
+
+@pytest.mark.portfolio_tier("T2")
+@pytest.mark.effect("process")
+@pytest.mark.effect("filesystem")
+@pytest.mark.effect("network")
+@pytest.mark.parametrize("shell", ["pwsh", "powershell.exe"])
+def test_registered_prepared_cell_post_tool_routing_clock_preserves_real_owner_delivery(
+    tmp_path: Path, shell: str,
+) -> None:
+    from agent_procutil import no_window_kwargs
+    from agent_worktrees.hook_ipc import HookIpcServer
+
+    executable = shutil.which(shell)
+    if not executable:
+        pytest.skip(f"{shell} is unavailable")
+    notices = []
+    received = threading.Event()
+
+    class Server(HookIpcServer):
+        def _on_read_demand(self, request: dict[str, Any]) -> None:
+            super()._on_read_demand(request)
+            notices.append(request)
+            received.set()
+
+    server = Server(
+        lambda *args: pytest.fail("read demand must not request synchronous policy"),
+        read_demand_admitted=lambda: True,
+    )
+    server.start()
+    try:
+        discovery = server.rendezvous()
+        source = _instrument_prepared_sender(
+            (PLUGIN / "scripts" / "hook-facts.ps1").read_text(encoding="utf-8"),
+            routing_clock=True,
+        )
+        managed = str(PLUGIN / "scripts" / "managed-session.ps1").replace("'", "''")
+        script = tmp_path / "routing-clock.ps1"
+        script.write_text(
+            f". '{managed}'\n" + source + "\nSend-PostToolReadDemand -Discovery @{\n"
+            "hook_capabilities = @('read-hook-demand-v1'); hook_transport = 'tcp'\n"
+            + "\n".join(
+                f"{key} = '{discovery[key]}'"
+                for key in ("hook_generation", "hook_endpoint", "hook_token")
+            )
+            + "\n}\nConvertTo-Json -Compress -InputObject $script:senderDiagnostic\n",
+            encoding="utf-8",
+        )
+        result = subprocess.run(
+            [executable, "-NoProfile", "-NonInteractive", "-File", str(script)],
+            text=True, capture_output=True, timeout=10, **no_window_kwargs(),
+        )
+        assert result.returncode == 0, result.stderr
+        assert received.wait(2), result.stdout
+        assert len(notices) == 1 and notices[0]["kind"] == "readHookDemand"
+        assert server.has_recent_hook_demand()
+        assert json.loads(result.stdout)["write_complete"] is True
+    finally:
+        server.close()
 
 
 @pytest.mark.portfolio_tier("T2")
@@ -575,15 +795,14 @@ def prepared_read_event(tmp_path, monkeypatch, monkeypatch_config, request):
     "old-provider", "wrong-generation", "closed", "foreign-marketplace",
     "foreign-receipt", "foreign-root", "legacy-discovery", "missing-row",
     "changed-receipt", "changed-payload", "unadmitted", "old-membership",
-    "live-nudge-off", "late-guidance",
+    "live-nudge-off",
 ])
 def test_registered_prepared_cell_post_tool_uses_selected_original_owners(
-    prepared_read_event, monkeypatch, shell, case,
-):
-    from types import SimpleNamespace
+    prepared_read_event: PreparedReadEvent, monkeypatch: pytest.MonkeyPatch, shell: str, case: str,
+) -> None:
 
     from agent_procutil import no_window_kwargs
-    from agent_worktrees import __main__ as main, local_cache_worker
+    from agent_worktrees import __main__ as main
     from agent_worktrees.hook_ipc import HookIpcServer
 
     executable = shutil.which(shell)
@@ -610,28 +829,31 @@ def test_registered_prepared_cell_post_tool_uses_selected_original_owners(
             + harness,
             encoding="utf-8",
         )
-    invalidated, notices, synchronous = [], [], []
+    _trace_prepared_sender(fixture)
+    invalidated: list[str] = []
+    notices, synchronous, connections = [], [], []
     received, release = threading.Event(), threading.Event()
-    policy = main._ResidentHookPolicy(main._load_hook_client_module())
+    policy = main._ResidentHookPolicy(cast(Callable[[], ModuleType], main._load_hook_client_module)())
     target = str(fixture["home"] / "changed")
-    cache = SimpleNamespace(
-        invalidate=lambda path: invalidated.append(path),
-        invalidate_all=lambda: invalidated.append("all"),
-    )
+    cache = _RecordingCache(invalidated)
 
     class Server(HookIpcServer):
-        def _on_read_demand(self, request):
+        def _on_request_accepted(self) -> None:
+            super()._on_request_accepted()
+            connections.append(time.monotonic())
+
+        def _on_read_demand(self, request: dict[str, Any]) -> None:
             super()._on_read_demand(request)
             notices.append(request)
             received.set()
 
-        def _on_native_mutation(self, request):
+        def _on_native_mutation(self, request: dict[str, Any]) -> None:
             super()._on_native_mutation(request)
             notices.append(request)
             received.set()
 
     class NoReply(socketserver.BaseRequestHandler):
-        def handle(self):
+        def handle(self) -> None:
             self.request.settimeout(2)
             raw = b""
             while not raw.endswith(b"\n") and len(raw) < 65536:
@@ -643,8 +865,12 @@ def test_registered_prepared_cell_post_tool_uses_selected_original_owners(
             received.set()
             assert release.wait(10)
 
+    def synchronous_request(*args: Any) -> dict[str, Any]:
+        synchronous.append(args)
+        return {}
+
     server = Server(
-        lambda *args: synchronous.append(args) or {},
+        synchronous_request,
         read_demand_admitted=lambda: True,
         native_mutation_decide=lambda kind, payload, deadline: main._resident_hook_decision(
             kind, payload, deadline=deadline, policy=policy, segment_cache=cache,
@@ -683,6 +909,7 @@ def test_registered_prepared_cell_post_tool_uses_selected_original_owners(
             fixture["facts"].unlink()
         elif case in {"changed-receipt", "changed-payload"}:
             changed = fixture["context"] if case == "changed-receipt" else fixture["payload_root"] / "plugin.json"
+            assert changed is not None
             before = changed.stat()
             changed.write_bytes(changed.read_bytes().replace(b"{", b"[", 1))
             os.utime(changed, ns=(before.st_atime_ns, before.st_mtime_ns))
@@ -695,24 +922,7 @@ def test_registered_prepared_cell_post_tool_uses_selected_original_owners(
             marker.write_text(json.dumps(value))
         elif case == "live-nudge-off":
             fixture["env"]["AGENT_WORKTREES_NUDGE"] = "off"
-        elif case == "late-guidance":
-            monkeypatch.setenv("USERPROFILE", str(fixture["home"]))
-            monkeypatch.setattr(Path, "home", lambda: fixture["home"])
-            root = Path(fixture["payload"]["cwd"])
-            local_cache_worker.watch_completion(root, "prepared", initial_revision="a" * 32, started_at=1)
-            watch = json.loads((fixture["session"] / "local-guidance-watch.json").read_text())
-            metadata = Path(watch["metadata"])
-            metadata.mkdir(parents=True, exist_ok=True)
-            (metadata / "request.json").write_text(json.dumps({
-                "version": 1, "root": str(root), "phase": "done", "completed_at": 2,
-                "result": {"status": "ready", "restart_required": True, "publication_revision": "b" * 32},
-            }))
-            (metadata / "publication.json").write_text(json.dumps({
-                "version": 1, "root": str(root), "revision": "b" * 32,
-            }))
         payload = {**fixture["payload"], "toolResult": "must-not-be-sent"}
-        if case in {"changed-receipt", "changed-payload", "unadmitted", "old-membership"}:
-            fixture["env"]["EXPECTED_PYTHON_LOOKUPS"] = "1"
         if case == "native":
             payload.update(toolName="multi_edit", toolArgs={"edits": [{"path": target}]})
         elif case in {"batch", "mixed-targets", "mixed-write"}:
@@ -737,13 +947,16 @@ def test_registered_prepared_cell_post_tool_uses_selected_original_owners(
             env=fixture["env"], **no_window_kwargs(),
         )
         assert result.returncode == 0, result.stderr
+        if case in {"changed-receipt", "changed-payload", "unadmitted", "old-membership"}:
+            warning = (
+                "agent-worktrees postToolUse: selected native resident unavailable; "
+                "advisory/accounting completion is unconfirmed; no local fallback or retry was run\n"
+            )
+            assert result.stderr.startswith(warning), result.stderr
+            result.stderr = result.stderr.removeprefix(warning)
         assert result.stderr.startswith("entry_seconds="), result.stderr
         print(f"{shell}/cell/{case}: {result.stderr.strip()}")
-        if case == "late-guidance":
-            assert "Restart/new context" in json.loads(result.stdout)["additionalContext"]
-            assert not (fixture["session"] / "local-guidance-watch.json").exists()
-        else:
-            assert result.stdout == ""
+        assert result.stdout == ""
         no_send = case.startswith("foreign-") or case in {
             "legacy-discovery", "missing-discovery", "old-provider", "changed-receipt",
             "changed-payload", "unadmitted", "old-membership",
@@ -754,7 +967,10 @@ def test_registered_prepared_cell_post_tool_uses_selected_original_owners(
             received.wait(2)
             assert not server.has_recent_hook_demand()
         else:
-            assert received.wait(2), "selected original IPC owner received no notification"
+            assert received.wait(2), (
+                "selected original IPC owner received no notification",
+                {"sender": result.stderr, "accepted_connections": len(connections)},
+            )
             assert len(notices) == 1
             expected_kind = {
                 "native": "nativeToolMutation", "batch": "nativeToolBatchMutation",
@@ -773,7 +989,7 @@ def test_registered_prepared_cell_post_tool_uses_selected_original_owners(
         assert synchronous == [], "prepared events must never request synchronous policy or advice"
         no_counter = case.startswith("foreign-") or case in {
             "legacy-discovery", "missing-discovery", "missing-row", "changed-receipt",
-            "changed-payload", "unadmitted", "old-membership", "live-nudge-off", "late-guidance",
+            "changed-payload", "unadmitted", "old-membership", "live-nudge-off",
         }
         assert fixture["sidecar"].exists() is not no_counter
         if not no_counter:
@@ -784,6 +1000,7 @@ def test_registered_prepared_cell_post_tool_uses_selected_original_owners(
         if stalled is not None:
             stalled.shutdown()
             stalled.server_close()
+            assert stalled_thread is not None
             stalled_thread.join(timeout=2)
             assert not stalled_thread.is_alive()
         server.close()
@@ -792,10 +1009,64 @@ def test_registered_prepared_cell_post_tool_uses_selected_original_owners(
 @pytest.mark.portfolio_tier("T2")
 @pytest.mark.effect("process")
 @pytest.mark.effect("filesystem")
+@pytest.mark.skipif(os.name != "nt", reason="Native post-tool membership work count")
+@pytest.mark.parametrize("prepared_read_event", ["legacy", "cell"], indirect=True)
+@pytest.mark.parametrize("shell", ["pwsh", "powershell.exe"])
+def test_registered_prepared_cell_post_tool_validates_membership_once(
+    prepared_read_event: PreparedReadEvent, shell: str,
+) -> None:
+    from agent_procutil import no_window_kwargs
+
+    executable = shutil.which(shell)
+    assert executable, f"Required membership-count shell {shell} is unavailable"
+    fixture = prepared_read_event
+    scripts = fixture["payload_root"] / "scripts"
+    original = PLUGIN / "scripts" / "managed-session.ps1"
+    managed = original.read_text(encoding="utf-8")
+    start = managed.index("function Test-PreparedManagedWorktreesSession {")
+    first_statement = managed.index("    $stream =", start)
+    counted = scripts / "counted-managed-session.ps1"
+    counted.write_text(
+        managed[:first_statement] + "    $script:preparedAdmissionCalls++\n"
+        + managed[first_statement:],
+        encoding="utf-8",
+    )
+    wrapper = scripts / "managed-session.ps1"
+    source = str(original).replace("'", "''")
+    assert source in wrapper.read_text(encoding="utf-8")
+    wrapper.write_text(
+        wrapper.read_text(encoding="utf-8").replace(source, str(counted).replace("'", "''")),
+        encoding="utf-8",
+    )
+    harness = fixture["harness"].read_text(encoding="utf-8")
+    terminal = "[Console]::Error.WriteLine('entry_seconds='"
+    assert harness.count(terminal) == 1
+    fixture["harness"].write_text(
+        "$script:preparedAdmissionCalls=0\n" + harness.replace(
+            terminal,
+            "if ($script:preparedAdmissionCalls -ne 1) {\n"
+            " throw ('prepared admission count=' + $script:preparedAdmissionCalls)\n"
+            "}\n" + terminal,
+        ),
+        encoding="utf-8",
+    )
+    result = subprocess.run(
+        [executable, "-NoProfile", "-NonInteractive", "-File", str(fixture["harness"])],
+        input=json.dumps(fixture["payload"]), text=True, capture_output=True, timeout=10,
+        env=fixture["env"], **no_window_kwargs(),
+    )
+    assert result.returncode == 0, result.stderr
+    assert not result.stdout and result.stderr.startswith("entry_seconds="), result.stderr
+    assert json.loads(fixture["sidecar"].read_text())["count"] == 1
+
+
+@pytest.mark.portfolio_tier("T2")
+@pytest.mark.effect("process")
+@pytest.mark.effect("filesystem")
 @pytest.mark.skipif(os.name != "nt", reason="Native post-tool relative source compatibility")
 @pytest.mark.parametrize("shell", ["pwsh", "powershell.exe"])
 @pytest.mark.parametrize("path_kind", ["relative", "drive-relative", "root-relative"])
-def test_registered_post_tool_preserves_relative_source_location(prepared_read_event, shell, path_kind):
+def test_registered_post_tool_preserves_relative_source_location(prepared_read_event: PreparedReadEvent, shell: str, path_kind: str) -> None:
     from agent_procutil import no_window_kwargs
 
     executable = shutil.which(shell)
@@ -833,7 +1104,7 @@ def test_registered_post_tool_preserves_relative_source_location(prepared_read_e
 @pytest.mark.skipif(os.name != "nt", reason="Native post-tool missing/non-file entry compatibility")
 @pytest.mark.parametrize("shell", ["pwsh", "powershell.exe"])
 @pytest.mark.parametrize("case", ["missing", "directory"])
-def test_registered_post_tool_entry_fallback_preserves_original_boundary(tmp_path, shell, case):
+def test_registered_post_tool_entry_fallback_preserves_original_boundary(tmp_path: Path, shell: str, case: str) -> None:
     from agent_procutil import no_window_kwargs
 
     executable = shutil.which(shell)
@@ -875,12 +1146,11 @@ def test_registered_post_tool_entry_fallback_preserves_original_boundary(tmp_pat
         },
         **no_window_kwargs(),
     )
-    if case == "directory":
-        assert result.returncode != 0 and not result.stdout
-        assert "unexpected fallback selection" not in result.stderr
-    else:
-        assert result.returncode == 0, result.stderr
-        assert result.stdout.strip() == "original-fallback" and not result.stderr
+    assert result.returncode == 0, result.stderr
+    assert not result.stdout
+    assert "native hook unavailable" in result.stderr
+    assert "original-fallback" not in result.stdout
+    assert "unexpected fallback selection" not in result.stderr
 
 
 @pytest.mark.portfolio_tier("T2")
@@ -888,7 +1158,7 @@ def test_registered_post_tool_entry_fallback_preserves_original_boundary(tmp_pat
 @pytest.mark.effect("filesystem")
 @pytest.mark.skipif(os.name != "nt", reason="Native post-tool fallback cwd compatibility")
 @pytest.mark.parametrize("shell", ["pwsh", "powershell.exe"])
-def test_post_tool_fallback_repairs_cwd_before_original_admission(tmp_path, shell):
+def test_post_tool_unavailable_keeps_cwd_without_compatibility_admission(tmp_path: Path, shell: str) -> None:
     from agent_procutil import no_window_kwargs
 
     executable = shutil.which(shell)
@@ -898,10 +1168,8 @@ def test_post_tool_fallback_repairs_cwd_before_original_admission(tmp_path, shel
     scripts.mkdir()
     shutil.copyfile(SCRIPT, scripts / SCRIPT.name)
     (scripts / "managed-session.ps1").write_text(
-        "function Test-ManagedWorktreesSession {\n"
-        " if ((Get-Location).Path -cne $env:USERPROFILE -or\n"
-        "     [IO.Directory]::GetCurrentDirectory() -cne $env:USERPROFILE) { throw 'cwd not repaired' }\n"
-        " [IO.File]::WriteAllText((Join-Path $env:USERPROFILE 'admission-checked'), 'checked')\n"
+        "function Test-PreparedManagedWorktreesSession {\n"
+        " [IO.File]::WriteAllText((Join-Path $env:USERPROFILE 'admission-checked'), (Get-Location).Path)\n"
         " return $false\n}\n",
         encoding="utf-8",
     )
@@ -915,7 +1183,8 @@ def test_post_tool_fallback_repairs_cwd_before_original_admission(tmp_path, shel
         env={**os.environ, "USERPROFILE": str(tmp_path)}, **no_window_kwargs(),
     )
     assert result.returncode == 0, result.stderr
-    assert (tmp_path / "admission-checked").read_text() == "checked"
+    assert Path((tmp_path / "admission-checked").read_text()) == unrelated
+    assert "unconfirmed" in result.stderr
 
 
 @pytest.mark.portfolio_tier("T2")
@@ -924,7 +1193,7 @@ def test_post_tool_fallback_repairs_cwd_before_original_admission(tmp_path, shel
 @pytest.mark.skipif(os.name != "nt", reason="Native prepared runtime-root compatibility")
 @pytest.mark.parametrize("shell", ["pwsh", "powershell.exe"])
 @pytest.mark.parametrize("case", ["canonical", "dot", "missing", "missing-dot", "linked-dot", "layout"])
-def test_prepared_runtime_root_preserves_literal_context_guards(tmp_path, shell, case):
+def test_prepared_runtime_root_preserves_literal_context_guards(tmp_path: Path, shell: str, case: str) -> None:
     from agent_procutil import no_window_kwargs
 
     executable = shutil.which(shell)
@@ -987,10 +1256,15 @@ ConvertTo-Json -Compress -InputObject @{ old = $old; prepared = $prepared }
 @pytest.mark.portfolio_tier("T2")
 @pytest.mark.effect("process")
 @pytest.mark.effect("filesystem")
-@pytest.mark.skipif(os.name != "nt", reason="Native Windows sender deadline arithmetic")
 @pytest.mark.parametrize("shell", ["pwsh", "powershell.exe"])
-@pytest.mark.parametrize("allocation_ms", [60, 110])
-def test_post_tool_send_debits_allocation_and_connect_from_one_budget(tmp_path, shell, allocation_ms):
+@pytest.mark.parametrize(
+    "allocation_ms,connect_setup_ms,stream_setup_ms,write_setup_ms",
+    [(60, 0, 0, 0), (110, 0, 0, 0), (60, 10, 5, 5),
+     (60, 40, 0, 0), (60, 0, 25, 0), (60, 0, 0, 25)],
+)
+def test_post_tool_send_debits_allocation_and_connect_from_one_budget(
+    tmp_path: Path, shell: str, allocation_ms: int, connect_setup_ms: int, stream_setup_ms: int, write_setup_ms: int,
+) -> None:
     from agent_procutil import no_window_kwargs
 
     executable = shutil.which(shell)
@@ -998,7 +1272,7 @@ def test_post_tool_send_debits_allocation_and_connect_from_one_budget(tmp_path, 
         if os.environ.get("AGENT_WORKTREES_REQUIRE_NATIVE_MEMBERSHIP") == "1":
             pytest.fail(f"Required native membership shell {shell} is unavailable")
         pytest.skip(f"{shell} is unavailable")
-    source = (PLUGIN / "scripts" / "hook-facts.ps1").read_text(encoding="utf-8")
+    source = _instrument_prepared_sender((PLUGIN / "scripts" / "hook-facts.ps1").read_text(encoding="utf-8"))
     start = source.index("function Send-PostToolReadDemand")
     end = source.index("function Get-PostToolRuntimeRoot", start)
     sender = source[start:end]
@@ -1024,7 +1298,7 @@ $script:connectTask = [pscustomobject]@{}
 $script:connectTask | Add-Member ScriptMethod Wait {
     param($remaining)
     $script:connectWaits.Add($remaining)
-    $script:clock.ElapsedMilliseconds = 75
+    $script:clock.ElapsedMilliseconds += 15
     return $true
 }
 $script:writeTask = [pscustomobject]@{}
@@ -1036,15 +1310,20 @@ $script:writeTask | Add-Member ScriptMethod Wait {
 $script:stream = [pscustomobject]@{}
 $script:stream | Add-Member ScriptMethod WriteAsync {
     param($bytes, $offset, $count)
+    $script:clock.ElapsedMilliseconds += [int]$env:WRITE_SETUP_MS
     $script:wire = [Text.Encoding]::UTF8.GetString($bytes, $offset, $count)
     return $script:writeTask
 }
 $script:client = [pscustomobject]@{}
 $script:client | Add-Member ScriptMethod ConnectAsync {
     param($address, $port)
+    $script:clock.ElapsedMilliseconds += [int]$env:CONNECT_SETUP_MS
     return $script:connectTask
 }
-$script:client | Add-Member ScriptMethod GetStream { return $script:stream }
+$script:client | Add-Member ScriptMethod GetStream {
+    $script:clock.ElapsedMilliseconds += [int]$env:STREAM_SETUP_MS
+    return $script:stream
+}
 $script:client | Add-Member ScriptMethod Dispose { $script:disposed++ }
 Send-PostToolReadDemand -Discovery @{
     hook_capabilities = @('read-hook-demand-v1'); hook_transport = 'tcp'
@@ -1053,24 +1332,40 @@ Send-PostToolReadDemand -Discovery @{
 }
 ConvertTo-Json -Compress -InputObject @{
     connect = @($script:connectWaits); write = @($script:writeWaits)
-    wire = $script:wire; disposed = $script:disposed
+    wire = $script:wire; disposed = $script:disposed; diagnostic = $script:senderDiagnostic
 }
 """, encoding="utf-8")
     result = subprocess.run(
         [executable, "-NoProfile", "-NonInteractive", "-File", str(script)],
         text=True, capture_output=True, timeout=10,
-        env={**os.environ, "ALLOCATION_MS": str(allocation_ms)}, **no_window_kwargs(),
+        env={
+            **os.environ, "ALLOCATION_MS": str(allocation_ms),
+            "CONNECT_SETUP_MS": str(connect_setup_ms), "STREAM_SETUP_MS": str(stream_setup_ms),
+            "WRITE_SETUP_MS": str(write_setup_ms),
+        }, **no_window_kwargs(),
     )
     assert result.returncode == 0, result.stderr
     value = json.loads(result.stdout)
     assert value["disposed"] == 1
-    if allocation_ms == 60:
-        assert value["connect"] == [40]
-        assert value["write"] == [25]
+    connect_started = allocation_ms < 100
+    connect_ready_ms = allocation_ms + connect_setup_ms
+    connect_waited = connect_started and connect_ready_ms < 100
+    connected_ms = connect_ready_ms + (15 if connect_waited else 0)
+    write_started = connect_waited and connected_ms < 100
+    write_ready_ms = connected_ms + (stream_setup_ms + write_setup_ms if write_started else 0)
+    write_waited = write_started and write_ready_ms < 100
+    assert value["connect"] == ([100 - connect_ready_ms] if connect_waited else [])
+    assert value["write"] == ([100 - write_ready_ms] if write_waited else [])
+    if write_started:
         assert json.loads(value["wire"])["kind"] == "readHookDemand"
     else:
-        assert value["connect"] == value["write"] == []
         assert value["wire"] is None
+    assert value["diagnostic"]["allocation_ms"] == allocation_ms
+    assert value["diagnostic"]["elapsed_ms"] == write_ready_ms
+    if connect_waited:
+        assert value["diagnostic"]["connected_ms"] == connected_ms
+    if write_waited:
+        assert value["diagnostic"]["write_complete"] is True
 
 
 @pytest.mark.portfolio_tier("T2")
@@ -1082,8 +1377,8 @@ ConvertTo-Json -Compress -InputObject @{
 @pytest.mark.parametrize("shell", ["pwsh", "powershell.exe"])
 @pytest.mark.parametrize("sample_group", range(4))
 def test_registered_prepared_cell_post_tool_cold_process_tail(
-    prepared_read_event, shell, sample_group, capsys,
-):
+    prepared_read_event: PreparedReadEvent, shell: str, sample_group: int, capsys: pytest.CaptureFixture[str],
+) -> None:
     from agent_procutil import no_window_kwargs
     from agent_worktrees.hook_ipc import HookIpcServer
 
@@ -1098,7 +1393,7 @@ def test_registered_prepared_cell_post_tool_cold_process_tail(
     received = threading.Event()
 
     class Server(HookIpcServer):
-        def _on_read_demand(self, request):
+        def _on_read_demand(self, request: dict[str, Any]) -> None:
             super()._on_read_demand(request)
             notices.append(request)
             received.set()
@@ -1150,7 +1445,7 @@ def test_registered_prepared_cell_post_tool_cold_process_tail(
 @pytest.mark.parametrize("prepared_read_event", ["cell"], indirect=True)
 @pytest.mark.parametrize("shell", ["pwsh", "powershell.exe"])
 @pytest.mark.parametrize("sample_group", range(2))
-def test_prepared_post_entry_baseline_comparison(prepared_read_event, shell, sample_group, capsys):
+def test_prepared_post_entry_baseline_comparison(prepared_read_event: PreparedReadEvent, shell: str, sample_group: int, capsys: pytest.CaptureFixture[str]) -> None:
     from agent_procutil import no_window_kwargs
     from agent_worktrees.hook_ipc import HookIpcServer
 
@@ -1169,8 +1464,8 @@ def test_prepared_post_entry_baseline_comparison(prepared_read_event, shell, sam
     harness = fixture["harness"].read_text(encoding="utf-8")
     assert harness.count(command.removesuffix("exit 0")) == 1
 
-    def baseline_file(relative):
-        result = subprocess.run(
+    def baseline_file(relative: str) -> bytes:
+        result: subprocess.CompletedProcess[bytes] = subprocess.run(
             [git, "-C", str(repository), "show", f"{revision}:{relative}"],
             capture_output=True, timeout=10, **no_window_kwargs(),
         )
@@ -1191,7 +1486,7 @@ def test_prepared_post_entry_baseline_comparison(prepared_read_event, shell, sam
     received = threading.Event()
 
     class Server(HookIpcServer):
-        def _on_read_demand(self, request):
+        def _on_read_demand(self, request: dict[str, Any]) -> None:
             super()._on_read_demand(request)
             notices.append(request)
             received.set()
@@ -1251,7 +1546,7 @@ def test_prepared_post_entry_baseline_comparison(prepared_read_event, shell, sam
 @pytest.mark.parametrize(("shell", "old_engine"), [
     ("pwsh", False), ("pwsh", True), ("powershell.exe", False),
 ])
-def test_prepared_json_engine_retains_shell_semantics(tmp_path, shell, old_engine):
+def test_prepared_json_engine_retains_shell_semantics(tmp_path: Path, shell: str, old_engine: bool) -> None:
     depth_count = 2 if shell == "pwsh" else 1
     from agent_procutil import no_window_kwargs
 
@@ -1349,7 +1644,7 @@ if ($script:preparedJsonFallbackCalls -ne $script:expectedFallbackCalls) {
 @pytest.mark.parametrize("prepared_read_event", ["cell"], indirect=True)
 @pytest.mark.parametrize("shell", ["pwsh", "powershell.exe"])
 @pytest.mark.parametrize("mode", ["startup", "registered", "stages"])
-def test_prepared_post_entry_stage_profile(prepared_read_event, shell, mode, capsys):
+def test_prepared_post_entry_stage_profile(prepared_read_event: PreparedReadEvent, shell: str, mode: str, capsys: pytest.CaptureFixture[str]) -> None:
     from agent_procutil import no_window_kwargs
     from agent_worktrees.hook_ipc import HookIpcServer
 
@@ -1360,7 +1655,7 @@ def test_prepared_post_entry_stage_profile(prepared_read_event, shell, mode, cap
     scripts = fixture["payload_root"] / "scripts"
     fixture["env"]["AGENT_WORKTREES_NUDGE_CALLS"] = "1000"
 
-    def instrument(text, name, first_statement):
+    def instrument(text: str, name: str, first_statement: str) -> str:
         start = text.index(f"function {name} {{")
         end = text.find("\nfunction ", start + 1)
         end = len(text) if end < 0 else end
@@ -1389,7 +1684,7 @@ def test_prepared_post_entry_stage_profile(prepared_read_event, shell, mode, cap
             + suffix + section[closing:] + text[end:]
         )
 
-    def instrument_load(text, statement, name):
+    def instrument_load(text: str, statement: str, name: str) -> str:
         assert text.count(statement) == 1
         return text.replace(
             statement,
@@ -1484,7 +1779,7 @@ try {
     received = threading.Event()
 
     class Server(HookIpcServer):
-        def _on_read_demand(self, request):
+        def _on_read_demand(self, request: dict[str, Any]) -> None:
             super()._on_read_demand(request)
             notices.append(request)
             received.set()
@@ -1544,7 +1839,7 @@ try {
     "current", "old-provider", "wrong-generation", "closed", "revoked",
     "missing-discovery", "missing-row", "unadmitted", "no-reply",
 ])
-def test_registered_read_demand_is_send_only(prepared_read_event, shell, case):
+def test_registered_read_demand_is_send_only(prepared_read_event: PreparedReadEvent, shell: str, case: str) -> None:
     from agent_procutil import no_window_kwargs
     from agent_worktrees.hook_ipc import HookIpcServer
 
@@ -1556,13 +1851,13 @@ def test_registered_read_demand_is_send_only(prepared_read_event, shell, case):
     received, release = threading.Event(), threading.Event()
 
     class Server(HookIpcServer):
-        def _on_read_demand(self, request):
+        def _on_read_demand(self, request: dict[str, Any]) -> None:
             notices.append(request)
             super()._on_read_demand(request)
             received.set()
 
     class NoReply(socketserver.BaseRequestHandler):
-        def handle(self):
+        def handle(self) -> None:
             self.request.settimeout(2)
             raw = b""
             while not raw.endswith(b"\n") and len(raw) < 2048:
@@ -1574,7 +1869,11 @@ def test_registered_read_demand_is_send_only(prepared_read_event, shell, case):
             received.set()
             assert release.wait(10), "test did not release its non-replying peer"
 
-    server = Server(lambda *args: calls.append(args) or {}, read_demand_admitted=lambda: case != "revoked")
+    def synchronous_request(*args: Any) -> dict[str, Any]:
+        calls.append(args)
+        return {}
+
+    server = Server(synchronous_request, read_demand_admitted=lambda: case != "revoked")
     server.start()
     stalled = None
     stalled_thread = None
@@ -1626,6 +1925,7 @@ def test_registered_read_demand_is_send_only(prepared_read_event, shell, case):
         if stalled is not None:
             stalled.shutdown()
             stalled.server_close()
+            assert stalled_thread is not None
             stalled_thread.join(timeout=2)
             assert not stalled_thread.is_alive()
         server.close()
@@ -1660,8 +1960,7 @@ def test_registered_read_demand_is_send_only(prepared_read_event, shell, case):
     "mixed-old-provider", "mixed-wrong-generation", "mixed-closed",
     "mixed-missing-discovery", "mixed-oversized", "mixed-no-reply",
 ])
-def test_registered_native_mutation_is_send_only(prepared_read_event, shell, case):
-    from types import SimpleNamespace
+def test_registered_native_mutation_is_send_only(prepared_read_event: PreparedReadEvent, shell: str, case: str) -> None:
 
     from agent_procutil import no_window_kwargs
     from agent_worktrees import __main__ as main
@@ -1676,18 +1975,15 @@ def test_registered_native_mutation_is_send_only(prepared_read_event, shell, cas
     shell_event = case.startswith("shell-")
     case = case.removeprefix("mixed-") if mixed else case.removeprefix("batch-") if batch else case.removeprefix("shell-")
     paths = [str(fixture["home"] / name) for name in ("one", "two")]
-    policy = main._ResidentHookPolicy(main._load_hook_client_module())
-    invalidated = []
-    cache = SimpleNamespace(
-        invalidate=lambda path: invalidated.append(path),
-        invalidate_all=lambda: invalidated.append("all") if shell_event or mixed else pytest.fail("known paths must retain target scope"),
-    )
+    policy = main._ResidentHookPolicy(cast(Callable[[], ModuleType], main._load_hook_client_module)())
+    invalidated: list[str] = []
+    cache = _RecordingCache(invalidated, allow_all=shell_event or mixed)
     received, release = threading.Event(), threading.Event()
     notices = []
     callback_errors = []
 
     class Server(HookIpcServer):
-        def _on_native_mutation(self, request):
+        def _on_native_mutation(self, request: dict[str, Any]) -> None:
             notices.append(request)
             try:
                 super()._on_native_mutation(request)
@@ -1698,7 +1994,7 @@ def test_registered_native_mutation_is_send_only(prepared_read_event, shell, cas
                 received.set()
 
     class NoReply(socketserver.BaseRequestHandler):
-        def handle(self):
+        def handle(self) -> None:
             self.request.settimeout(2)
             raw = b""
             while not raw.endswith(b"\n") and len(raw) < 65536:
@@ -1743,14 +2039,16 @@ def test_registered_native_mutation_is_send_only(prepared_read_event, shell, cas
         path.write_text(json.dumps(discovery), encoding="utf-8")
         if case == "missing-discovery":
             path.unlink()
-        args = {"edits": [{"path": item} for item in paths]}
+        args: dict[str, Any] = {"edits": [{"path": item} for item in paths]}
         tool = "multi_edit"
         if case == "patch":
             tool = "apply_patch"
             args = {"input": f"*** Update File: {paths[0]}\n*** Move to: {paths[1]}\n"}
         elif case == "oversized":
             args["content"] = "x" * 65536
-        payload = {**fixture["payload"], "toolName": tool, "toolArgs": args, "toolResult": "not transmitted"}
+        payload: dict[str, Any] = {
+            **fixture["payload"], "toolName": tool, "toolArgs": args, "toolResult": "not transmitted",
+        }
         if batch:
             payload.pop("toolName")
             payload.pop("toolArgs")
@@ -1766,11 +2064,14 @@ def test_registered_native_mutation_is_send_only(prepared_read_event, shell, cas
             elif case == "shell-metadata":
                 payload["toolName"] = "powershell"
             if mixed:
+                shell_arguments: str | dict[str, Any] = (
+                    {"command": ["unknown"]} if case == "unknown-args" else
+                    '{"command":"git -c core.quotepath=false pull --ff-only"}' if case == "write" else
+                    {"command": "git --no-pager status --short"}
+                )
                 payload["toolCalls"].append({
                     "name": "powershell",
-                    "args": {"command": ["unknown"]} if case == "unknown-args" else
-                        '{"command":"git -c core.quotepath=false pull --ff-only"}' if case == "write" else
-                        {"command": "git --no-pager status --short"},
+                    "args": shell_arguments,
                 })
         elif case == "structured":
             payload["workingDirectory"] = payload["cwd"]
@@ -1891,506 +2192,10 @@ def test_registered_native_mutation_is_send_only(prepared_read_event, shell, cas
         if stalled is not None:
             stalled.shutdown()
             stalled.server_close()
+            assert stalled_thread is not None
             stalled_thread.join(timeout=2)
             assert not stalled_thread.is_alive()
         server.close()
-
-
-@pytest.mark.portfolio_tier("T2")
-@pytest.mark.effect("process")
-@pytest.mark.effect("filesystem")
-@pytest.mark.skipif(os.name != "nt", reason="Native Windows shell read consumer")
-@pytest.mark.parametrize("shell", ["pwsh", "powershell.exe"])
-@pytest.mark.parametrize("case", [
-    "changed-partial", "failed", "later-publication", "missing-row", "missing-locator", "root-prefix",
-])
-def test_registered_late_guidance_needs_no_python_or_resident(prepared_read_event, monkeypatch, shell, case):
-    from agent_procutil import no_window_kwargs
-    from agent_worktrees import local_cache_worker
-
-    fixture = prepared_read_event
-    executable = shutil.which(shell)
-    if not executable:
-        pytest.skip(f"{shell} is unavailable")
-    root = Path(fixture["payload"]["cwd"])
-    monkeypatch.setenv("USERPROFILE", str(fixture["home"]))
-    monkeypatch.setattr(Path, "home", lambda: fixture["home"])
-    local_cache_worker.watch_completion(root, "prepared", initial_revision="a" * 32, started_at=1)
-    watch_path = fixture["session"] / "local-guidance-watch.json"
-    watch = json.loads(watch_path.read_text())
-    if case == "root-prefix":
-        root = Path(root.anchor)
-        watch["root"] = str(root)
-        watch_path.write_text(json.dumps(watch))
-    metadata = Path(watch["metadata"])
-    metadata.mkdir(parents=True, exist_ok=True)
-    status = "partial" if case == "changed-partial" else "failed" if case == "failed" else "ready"
-    result = {
-        "status": status, "restart_required": case != "later-publication",
-        "publication_revision": "a" * 32 if case == "later-publication" else "b" * 32,
-    }
-    (metadata / "request.json").write_text(json.dumps({
-        "version": 1, "root": str(root), "phase": "done", "completed_at": 2, "result": result,
-    }))
-    (metadata / "publication.json").write_text(json.dumps({
-        "version": 1, "root": str(root), "revision": "b" * 32,
-    }))
-    fixture["env"]["AGENT_WORKTREES_NUDGE"] = "off"
-    if case == "missing-row":
-        fixture["facts"].unlink()
-    elif case == "missing-locator":
-        binding_path = fixture["session"] / "worktree-binding.json"
-        binding = json.loads(binding_path.read_text())
-        binding.pop("hookFacts")
-        binding_path.write_text(json.dumps(binding))
-    else:
-        heads = {"worktree": {**fixture["record_heads"]["worktree"], "head_session": None}}
-        fixture["runtime"].publish(
-            "example", [fixture["row"]], observed_at=2, record_heads=heads,
-        )
-
-    def invoke():
-        response = subprocess.run(
-            [executable, "-NoProfile", "-NonInteractive", "-File", str(fixture["harness"])],
-            input=json.dumps(fixture["payload"]), text=True, capture_output=True, timeout=10,
-            env=fixture["env"], **no_window_kwargs(),
-        )
-        assert response.returncode == 0, response.stderr
-        assert response.stderr.startswith("entry_seconds="), response.stderr
-        return json.loads(response.stdout) if response.stdout else {}
-
-    notice = invoke()["additionalContext"]
-    assert "Restart/new context is required" in notice
-    assert "not proof of model admission" in notice
-    assert ("bind-session" in notice) is (case not in {"missing-row", "missing-locator"})
-    if case == "changed-partial":
-        assert "partially refreshed" in notice and "Retain reviewed fallback" in notice
-    elif case == "failed":
-        assert "failed" in notice and "repair" in notice
-    elif case == "later-publication":
-        assert "reprepare" in notice
-    assert not watch_path.exists()
-    assert not fixture["sidecar"].exists()
-    assert invoke() == {}
-
-
-@pytest.mark.portfolio_tier("T2")
-@pytest.mark.effect("process")
-@pytest.mark.effect("filesystem")
-@pytest.mark.skipif(os.name != "nt", reason="Native Windows late-guidance consumer")
-@pytest.mark.parametrize("shell", ["pwsh", "powershell.exe"])
-@pytest.mark.parametrize("case", ["live", "absent", "invalid-owner", "old-result", "oversized-request"])
-def test_registered_late_guidance_retains_pending_and_unknown_watch(
-    prepared_read_event, monkeypatch, shell, case,
-):
-    from agent_procutil import no_window_kwargs
-    from agent_worktrees import local_cache_worker
-
-    fixture = prepared_read_event
-    executable = shutil.which(shell)
-    if not executable:
-        pytest.skip(f"{shell} is unavailable")
-    root = Path(fixture["payload"]["cwd"])
-    monkeypatch.setattr(Path, "home", lambda: fixture["home"])
-    local_cache_worker.watch_completion(root, "prepared", initial_revision="a" * 32, started_at=2)
-    path = fixture["session"] / "local-guidance-watch.json"
-    original = path.read_bytes()
-    metadata = Path(json.loads(original)["metadata"])
-    metadata.mkdir(parents=True, exist_ok=True)
-    owner = {"pid": os.getpid(), "start_time": "unknown-but-live"}
-    if case == "absent":
-        # A waited native child is absent, not a guessed unused PID.
-        with subprocess.Popen(
-            [sys.executable, "-c", "pass"], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            **no_window_kwargs(),
-        ) as child:
-            child.communicate(timeout=10)
-            assert child.returncode == 0
-            owner["pid"] = child.pid
-    elif case == "invalid-owner":
-        owner["pid"] = True
-    state = {"version": 1, "root": str(root), "phase": "running", "owner": owner}
-    if case == "old-result":
-        state.update(phase="done", completed_at=1, result={"status": "ready"})
-    request_path = metadata / "request.json"
-    request_path.write_text(json.dumps(state))
-    if case == "oversized-request":
-        request_path.write_text('{"padding":"' + "x" * 262144 + '"}')
-    response = subprocess.run(
-        [executable, "-NoProfile", "-NonInteractive", "-File", str(fixture["harness"])],
-        input=json.dumps(fixture["payload"]), text=True, capture_output=True, timeout=10,
-        env=fixture["env"], **no_window_kwargs(),
-    )
-    assert response.returncode == 0, response.stderr
-    assert response.stderr.startswith("entry_seconds="), response.stderr
-    actual = json.loads(response.stdout) if response.stdout else {}
-    if case == "absent":
-        assert "failed" in actual["additionalContext"]
-        assert not path.exists()
-        assert not fixture["sidecar"].exists()
-    else:
-        assert actual == {}
-        assert path.read_bytes() == original
-        assert json.loads(fixture["sidecar"].read_text())["count"] == 1
-
-
-@pytest.mark.portfolio_tier("T2")
-@pytest.mark.effect("process")
-@pytest.mark.effect("filesystem")
-@pytest.mark.skipif(os.name != "nt", reason="Native Windows late-guidance parity")
-@pytest.mark.parametrize("shell", ["pwsh", "powershell.exe"])
-@pytest.mark.parametrize("status", ["ready", "partial", "skipped", "timeout"])
-def test_shell_late_guidance_unchanged_matches_original_consumer(
-    prepared_read_event, monkeypatch, shell, status,
-):
-    from agent_procutil import no_window_kwargs
-    from agent_worktrees import local_cache_worker
-    from test_nudge_status import nudge
-
-    fixture = prepared_read_event
-    executable = shutil.which(shell)
-    if not executable:
-        pytest.skip(f"{shell} is unavailable")
-    root = Path(fixture["payload"]["cwd"])
-    monkeypatch.setattr(Path, "home", lambda: fixture["home"])
-    local_cache_worker.watch_completion(root, "prepared", initial_revision="a" * 32, started_at=1)
-    path = fixture["session"] / "local-guidance-watch.json"
-    snapshot = path.read_bytes()
-    metadata = Path(json.loads(snapshot)["metadata"])
-    metadata.mkdir(parents=True, exist_ok=True)
-    (metadata / "request.json").write_text(json.dumps({
-        "version": 1, "root": str(root), "phase": "done", "completed_at": 2,
-        "result": {"status": status, "publication_revision": "a" * 32},
-    }))
-    expected = nudge._late_guidance_notice(fixture["payload"], fixture["home"])
-    assert expected and not path.exists()
-    path.write_bytes(snapshot)
-    fixture["env"]["AGENT_WORKTREES_NUDGE"] = "off"
-    response = subprocess.run(
-        [executable, "-NoProfile", "-NonInteractive", "-File", str(fixture["harness"])],
-        input=json.dumps(fixture["payload"]), text=True, capture_output=True, timeout=10,
-        env=fixture["env"], **no_window_kwargs(),
-    )
-    assert response.returncode == 0, response.stderr
-    assert response.stderr.startswith("entry_seconds="), response.stderr
-    assert json.loads(response.stdout) == {"additionalContext": expected}
-    assert not path.exists()
-    assert not fixture["sidecar"].exists()
-
-
-@pytest.mark.portfolio_tier("T2")
-@pytest.mark.effect("process")
-@pytest.mark.effect("filesystem")
-@pytest.mark.skipif(os.name != "nt", reason="Native competing Windows watch consumers")
-@pytest.mark.parametrize("shell", ["pwsh", "powershell.exe"])
-@pytest.mark.parametrize("second_owner", ["shell", "python"])
-def test_registered_late_guidance_has_one_competing_consumer(
-    prepared_read_event, monkeypatch, shell, second_owner,
-):
-    from agent_procutil import no_window_kwargs
-    from agent_worktrees import local_cache_worker
-
-    fixture = prepared_read_event
-    executable = shutil.which(shell)
-    if not executable:
-        pytest.skip(f"{shell} is unavailable")
-    root = Path(fixture["payload"]["cwd"])
-    monkeypatch.setattr(Path, "home", lambda: fixture["home"])
-    local_cache_worker.watch_completion(root, "prepared", started_at=1)
-    watch_path = fixture["session"] / "local-guidance-watch.json"
-    metadata = Path(json.loads(watch_path.read_text())["metadata"])
-    metadata.mkdir(parents=True, exist_ok=True)
-    (metadata / "request.json").write_text(json.dumps({
-        "version": 1, "root": str(root), "phase": "done", "completed_at": 2,
-        "result": {"status": "partial"},
-    }))
-    scripts = fixture["harness"].parent / "payload" / "scripts"
-    with (scripts / "hook-facts.ps1").open("a", encoding="utf-8") as stream:
-        stream.write("""
-$script:originalWatchConsumer = ${function:Remove-PostToolLateWatch}
-function Remove-PostToolLateWatch {
-    param([string]$Path, [string]$Snapshot)
-    [IO.File]::WriteAllText(
-        [IO.Path]::Combine($env:LATE_TEST_CONTROL, $env:LATE_TEST_ROLE), 'ready')
-    $clock = [Diagnostics.Stopwatch]::StartNew()
-    while (-not [IO.File]::Exists([IO.Path]::Combine($env:LATE_TEST_CONTROL, 'go'))) {
-        if ($clock.Elapsed.TotalSeconds -ge 6) { throw 'watch rendezvous timed out' }
-        [Threading.Thread]::Sleep(5)
-    }
-    & $script:originalWatchConsumer $Path $Snapshot
-}
-""")
-    driver = fixture["home"] / "competing-watch.py"
-    driver.write_text("""
-import importlib.util, json, os, sys, time
-from pathlib import Path
-spec = importlib.util.spec_from_file_location("competing_nudge", sys.argv[1])
-nudge = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(nudge)
-original = nudge._consume_late_watch
-def consume(path, snapshot):
-    control = Path(os.environ["LATE_TEST_CONTROL"])
-    (control / os.environ["LATE_TEST_ROLE"]).write_text("ready")
-    end = time.monotonic() + 6
-    while not (control / "go").exists():
-        if time.monotonic() >= end:
-            raise RuntimeError("watch rendezvous timed out")
-        time.sleep(0.005)
-    return original(path, snapshot)
-nudge._consume_late_watch = consume
-notice = nudge._late_guidance_notice(json.load(sys.stdin), Path(sys.argv[2]))
-print(json.dumps({"additionalContext": notice} if notice else {}))
-""", encoding="utf-8")
-    control = fixture["home"] / "watch-control"
-    control.mkdir()
-    fixture["harness"].write_text(
-        "[IO.File]::WriteAllText([IO.Path]::Combine("
-        "$env:LATE_TEST_CONTROL, $env:LATE_TEST_ROLE + '-started'), 'ready')\n"
-        + fixture["harness"].read_text(encoding="utf-8"),
-        encoding="utf-8",
-    )
-    with driver.open("r+", encoding="utf-8") as stream:
-        body = stream.read()
-        stream.seek(0)
-        stream.write(
-            "import os\nfrom pathlib import Path\n"
-            "(Path(os.environ['LATE_TEST_CONTROL']) / "
-            "(os.environ['LATE_TEST_ROLE'] + '-started')).write_text('ready')\n"
-            + body
-        )
-    processes = []
-    deadlines = {}
-    try:
-        for role in ("first", "second"):
-            env = dict(
-                fixture["env"], LATE_TEST_CONTROL=str(control), LATE_TEST_ROLE=role,
-                AGENT_WORKTREES_NUDGE="off",
-            )
-            command = [executable, "-NoProfile", "-NonInteractive", "-File", str(fixture["harness"])]
-            if role == "second" and second_owner == "python":
-                command = [
-                    sys.executable, str(driver), str(PLUGIN / "scripts" / "nudge_status.py"),
-                    str(fixture["home"]),
-                ]
-            process = subprocess.Popen(
-                command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                text=True, env=env, **no_window_kwargs(),
-            )
-            processes.append(process)
-            deadlines[process.pid] = time.monotonic() + 10
-        for suffix in ("-started", ""):
-            end = min(time.monotonic() + 6, *deadlines.values())
-            while not all((control / (role + suffix)).exists() for role in ("first", "second")):
-                if time.monotonic() >= end or any(process.poll() is not None for process in processes):
-                    diagnostics = []
-                    for role, process in zip(("first", "second"), processes):
-                        code = process.poll()
-                        if code is None:
-                            process.kill()
-                        stdout, stderr = process.communicate(timeout=10)
-                        diagnostics.append({
-                            "role": role, "ready": (control / (role + suffix)).exists(),
-                            "exit_before_cleanup": code, "stdout": stdout, "stderr": stderr,
-                        })
-                    pytest.fail(f"watch rendezvous stage {suffix or 'evaluated'}: {diagnostics}")
-                time.sleep(0.005)
-            if suffix:
-                for process in processes:
-                    process.stdin.write(json.dumps(fixture["payload"]))
-                    process.stdin.close()
-                    process.stdin = None
-        (control / "go").write_text("go")
-        notices = []
-        for process in processes:
-            stdout, stderr = process.communicate(timeout=max(0.01, deadlines[process.pid] - time.monotonic()))
-            assert process.returncode == 0, stderr
-            assert not stderr or stderr.startswith("entry_seconds="), stderr
-            notices.append(json.loads(stdout) if stdout else {})
-        assert sum("additionalContext" in notice for notice in notices) == 1, notices
-        assert "incomplete" in next(notice["additionalContext"] for notice in notices if notice)
-        assert not watch_path.exists()
-        assert not list(watch_path.parent.glob("local-guidance-watch.json.consuming-*"))
-        assert not fixture["sidecar"].exists()
-    finally:
-        for process in processes:
-            if process.poll() is None:
-                process.kill()
-                process.communicate(timeout=10)
-
-
-@pytest.mark.skipif(os.name != "nt", reason="Windows rename must not overwrite a newer watch")
-@pytest.mark.parametrize("newer_during_restore", [False, True])
-def test_python_late_watch_claim_preserves_replacement(tmp_path, monkeypatch, newer_during_restore):
-    from test_nudge_status import nudge
-
-    path = tmp_path / "local-guidance-watch.json"
-    original = b'{"version":1,"started_at":1}'
-    replacement = b'{"version":1,"started_at":2}'
-    newest = b'{"version":1,"started_at":3}'
-    path.write_bytes(original)
-    rename = Path.rename
-
-    def replace_before_claim(source, target):
-        if source == path:
-            path.write_bytes(replacement)
-        elif target == path and newer_during_restore:
-            path.write_bytes(newest)
-        return rename(source, target)
-
-    monkeypatch.setattr(Path, "rename", replace_before_claim)
-    assert not nudge._consume_late_watch(path, original)
-    assert path.read_bytes() == (newest if newer_during_restore else replacement)
-    assert not list(tmp_path.glob("local-guidance-watch.json.consuming-*"))
-
-
-@pytest.mark.portfolio_tier("T2")
-@pytest.mark.effect("process")
-@pytest.mark.effect("filesystem")
-@pytest.mark.skipif(os.name != "nt", reason="Native Windows watch replacement")
-@pytest.mark.parametrize("shell", ["pwsh", "powershell.exe"])
-@pytest.mark.parametrize("newer_during_restore", [False, True])
-def test_shell_late_watch_claim_preserves_replacement(tmp_path, shell, newer_during_restore):
-    from agent_procutil import no_window_kwargs
-
-    executable = shutil.which(shell)
-    if not executable:
-        pytest.skip(f"{shell} is unavailable")
-    watch = tmp_path / "local-guidance-watch.json"
-    watch.write_text('{"version":1,"started_at":2}', encoding="utf-8")
-    script = """
-. $env:TEST_MANAGED_SCRIPT
-. $env:TEST_FACTS_SCRIPT
-$script:originalRead = ${function:Read-PostToolBoundedJson}
-function Read-PostToolBoundedJson {
-    param([string]$Path, [int]$Limit, [ref]$Snapshot)
-    if ($env:TEST_REPLACE -eq 'yes') {
-        [IO.File]::WriteAllText($env:TEST_WATCH, '{"version":1,"started_at":3}')
-    }
-    & $script:originalRead $Path $Limit $Snapshot
-}
-$consumed = Remove-PostToolLateWatch $env:TEST_WATCH '{"version":1,"started_at":1}'
-[Console]::Write((ConvertTo-Json -InputObject @{ consumed = $consumed } -Compress))
-"""
-    response = subprocess.run(
-        [executable, "-NoProfile", "-NonInteractive", "-Command", script],
-        capture_output=True, text=True, timeout=10,
-        env=dict(
-            os.environ, TEST_MANAGED_SCRIPT=str(PLUGIN / "scripts" / "managed-session.ps1"),
-            TEST_FACTS_SCRIPT=str(PLUGIN / "scripts" / "hook-facts.ps1"),
-            TEST_WATCH=str(watch), TEST_REPLACE="yes" if newer_during_restore else "no",
-        ), **no_window_kwargs(),
-    )
-    assert response.returncode == 0, response.stderr
-    assert not response.stderr
-    assert json.loads(response.stdout) == {"consumed": False}
-    assert json.loads(watch.read_text())["started_at"] == (3 if newer_during_restore else 2)
-    assert not list(tmp_path.glob("local-guidance-watch.json.consuming-*"))
-
-
-@pytest.mark.portfolio_tier("T2")
-@pytest.mark.effect("process")
-@pytest.mark.effect("filesystem")
-@pytest.mark.skipif(os.name != "nt", reason="Native overlapping stale watch transactions")
-@pytest.mark.parametrize("shell", ["pwsh", "powershell.exe"])
-@pytest.mark.parametrize("second_owner", ["shell", "python"])
-def test_overlapping_stale_claims_preserve_latest_publication(tmp_path, shell, second_owner):
-    from agent_procutil import no_window_kwargs
-
-    executable = shutil.which(shell)
-    if not executable:
-        pytest.skip(f"{shell} is unavailable")
-    watch = tmp_path / "local-guidance-watch.json"
-    watch.write_text('{"started_at":2}', encoding="utf-8")
-    shell_driver = tmp_path / "stale-watch.ps1"
-    shell_driver.write_text("""
-. $env:TEST_MANAGED_SCRIPT
-. $env:TEST_FACTS_SCRIPT
-$script:originalRead = ${function:Read-PostToolBoundedJson}
-function Read-PostToolBoundedJson {
-    param([string]$Path, [int]$Limit, [ref]$Snapshot)
-    $control = $env:TEST_CONTROL
-    [IO.File]::WriteAllText([IO.Path]::Combine($control, $env:TEST_ROLE + '-claimed'), 'ready')
-    $clock = [Diagnostics.Stopwatch]::StartNew()
-    while (-not [IO.File]::Exists([IO.Path]::Combine($control, $env:TEST_ROLE + '-go'))) {
-        if ($clock.Elapsed.TotalSeconds -ge 6) { throw 'stale claim rendezvous timed out' }
-        [Threading.Thread]::Sleep(5)
-    }
-    & $script:originalRead $Path $Limit $Snapshot
-}
-$consumed = Remove-PostToolLateWatch $env:TEST_WATCH $env:TEST_SNAPSHOT
-[Console]::Write((ConvertTo-Json -InputObject @{ consumed = $consumed } -Compress))
-""", encoding="utf-8")
-    python_driver = tmp_path / "stale-watch.py"
-    python_driver.write_text("""
-import importlib.util, json, os, sys, time
-from pathlib import Path
-spec = importlib.util.spec_from_file_location("stale_nudge", sys.argv[1])
-nudge = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(nudge)
-watch = Path(os.environ["TEST_WATCH"])
-control = Path(os.environ["TEST_CONTROL"])
-role = os.environ["TEST_ROLE"]
-rename = Path.rename
-def paused_rename(source, target):
-    result = rename(source, target)
-    if source == watch:
-        (control / (role + "-claimed")).write_text("ready")
-        end = time.monotonic() + 6
-        while not (control / (role + "-go")).exists():
-            if time.monotonic() >= end:
-                raise RuntimeError("stale claim rendezvous timed out")
-            time.sleep(0.005)
-    return result
-Path.rename = paused_rename
-print(json.dumps({"consumed": nudge._consume_late_watch(
-    watch, os.environ["TEST_SNAPSHOT"].encode("utf-8"))}))
-""", encoding="utf-8")
-    processes = []
-
-    def start(role, snapshot):
-        command = [executable, "-NoProfile", "-NonInteractive", "-File", str(shell_driver)]
-        if role == "second" and second_owner == "python":
-            command = [sys.executable, str(python_driver), str(PLUGIN / "scripts" / "nudge_status.py")]
-        process = subprocess.Popen(
-            command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-            env=dict(
-                os.environ, TEST_MANAGED_SCRIPT=str(PLUGIN / "scripts" / "managed-session.ps1"),
-                TEST_FACTS_SCRIPT=str(PLUGIN / "scripts" / "hook-facts.ps1"),
-                TEST_WATCH=str(watch), TEST_CONTROL=str(tmp_path), TEST_ROLE=role, TEST_SNAPSHOT=snapshot,
-            ), **no_window_kwargs(),
-        )
-        processes.append(process)
-        return process
-
-    def wait_for(predicate):
-        end = time.monotonic() + 6
-        while not predicate():
-            assert time.monotonic() < end, "stale claim control did not reach its boundary"
-            time.sleep(0.005)
-
-    def finish(process):
-        stdout, stderr = process.communicate(timeout=10)
-        assert process.returncode == 0, stderr
-        assert not stderr
-        assert json.loads(stdout) == {"consumed": False}
-
-    try:
-        first = start("first", '{"started_at":1}')
-        wait_for(lambda: (tmp_path / "first-claimed").exists())
-        watch.write_text('{"started_at":3}', encoding="utf-8")
-        second = start("second", '{"started_at":2}')
-        wait_for(lambda: second.poll() is not None or (tmp_path / "second-claimed").exists())
-        (tmp_path / "first-go").write_text("go")
-        finish(first)
-        (tmp_path / "second-go").write_text("go")
-        finish(second)
-        assert json.loads(watch.read_text()) == {"started_at": 3}
-        assert not list(tmp_path.glob("local-guidance-watch.json.consuming-*"))
-    finally:
-        for process in processes:
-            if process.poll() is None:
-                process.kill()
-                process.communicate(timeout=10)
 
 
 @pytest.mark.portfolio_tier("T2")
@@ -2404,7 +2209,7 @@ print(json.dumps({"consumed": nudge._consume_late_watch(
     "wrong-workspace", "missing-discovery", "legacy-facts", "malformed-facts",
     "agenda-expected", "agenda-off", "agenda-present", "agenda-disabled",
 ])
-def test_registered_read_event_needs_no_python_or_resident(prepared_read_event, shell, case):
+def test_registered_read_event_needs_no_python_or_resident(prepared_read_event: PreparedReadEvent, shell: str, case: str) -> None:
     from agent_procutil import no_window_kwargs
 
     executable = shutil.which(shell)
@@ -2415,7 +2220,7 @@ def test_registered_read_event_needs_no_python_or_resident(prepared_read_event, 
     session, registry = fixture["session"], fixture["registry"]
     sidecar = fixture["sidecar"]
 
-    def invoke(tool="view"):
+    def invoke(tool: str="view") -> dict[str, Any]:
         event = {**payload, "toolName": tool}
         started = time.monotonic()
         result = subprocess.run(
@@ -2444,10 +2249,10 @@ def test_registered_read_event_needs_no_python_or_resident(prepared_read_event, 
         assert "2 tool call(s)" in text
         assert invoke() == {}
         assert json.loads(sidecar.read_text())["count"] == 1
-        record = tracking._load_record_uncached(fixture["tracking_path"])
+        record = load_record_uncached(fixture["tracking_path"])
         record.status_note_at = "2026-11-05T20:01:00.123+05:30"
         tracking.save_record(record, fixture["tracking_path"])
-        saved = tracking._load_record_uncached(fixture["tracking_path"])
+        saved = load_record_uncached(fixture["tracking_path"])
         row = {**fixture["row"], "status_note_at": saved.status_note_at}
         fixture["runtime"].publish(
             "example", [row], observed_at=2, record_heads=fixture["record_heads"],
@@ -2571,8 +2376,8 @@ def test_registered_read_event_needs_no_python_or_resident(prepared_read_event, 
 @pytest.mark.parametrize("shell", ["pwsh", "powershell.exe"])
 @pytest.mark.parametrize("second_owner", ["shell", "python"])
 def test_overlapping_read_and_edit_share_counter_transaction(
-    prepared_read_event, shell, second_owner,
-):
+    prepared_read_event: PreparedReadEvent, shell: str, second_owner: str,
+) -> None:
     from agent_procutil import no_window_kwargs
 
     executable = shutil.which(shell)
@@ -2582,7 +2387,8 @@ def test_overlapping_read_and_edit_share_counter_transaction(
     home = fixture["home"]
     first_ready, second_ready, release = [home / name for name in ("first-ready", "second-ready", "release")]
     support = fixture["harness"].parent / "payload" / "scripts" / "hook-facts.ps1"
-    quote = lambda path: str(path).replace("'", "''")
+    def quote(path: Path) -> str:
+        return str(path).replace("'", "''")
     with support.open("a", encoding="utf-8") as stream:
         stream.write(
             "\n$script:CounterRead = ${function:Read-PostToolBoundedJson}\n"
@@ -2603,18 +2409,19 @@ def test_overlapping_read_and_edit_share_counter_transaction(
     env = {**fixture["env"], "AGENT_WORKTREES_NUDGE_CALLS": "999"}
     children = []
 
-    def start(command, role):
+    def start(command: list[str], role: str) -> subprocess.Popen[str]:
         child = subprocess.Popen(
             command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True, env={**env, "COUNTER_TEST_ROLE": role}, **no_window_kwargs(),
         )
         children.append(child)
+        assert child.stdin is not None
         child.stdin.write(json.dumps(fixture["payload"]))
         child.stdin.close()
         child.stdin = None
         return child
 
-    def wait_for(path):
+    def wait_for(path: Path) -> None:
         until = time.monotonic() + 5
         while not path.exists():
             assert time.monotonic() < until, f"barrier not reached: {path.name}"
@@ -2642,7 +2449,7 @@ def test_overlapping_read_and_edit_share_counter_transaction(
         assert not stdout
         assert not fixture["sidecar"].exists()
         release.write_text("continue")
-        def finish(child):
+        def finish(child: subprocess.Popen[str]) -> None:
             stdout, stderr = child.communicate(timeout=10)
             assert child.returncode == 0, (stdout, stderr)
             assert not stdout
@@ -2666,7 +2473,7 @@ def test_overlapping_read_and_edit_share_counter_transaction(
     os.environ.get("AGENT_WORKTREES_SHELL_HOOK_INTEGRATION") != "1",
     reason="explicit native shell/daemon integration",
 )
-def test_real_powershell_roundtrip_and_validation_without_cli_children(tmp_path, admitted_protocol_script):
+def test_real_powershell_roundtrip_and_validation_without_cli_children(tmp_path: Path, admitted_protocol_script: Path) -> None:
     from agent_procutil import no_window_kwargs
     from agent_worktrees.hook_ipc import HookIpcServer
 
@@ -2675,7 +2482,10 @@ def test_real_powershell_roundtrip_and_validation_without_cli_children(tmp_path,
     if shell is None:
         pytest.skip("PowerShell unavailable in explicit integration venue")
     seen = []
-    def decide(kind, payload, deadline):
+    def decide(kind: str, payload: dict[str, Any], deadline: float | None) -> dict[str, Any]:
+        assert payload.pop("_agentWorktrees")["nativePolicy"] == 1
+        assert payload.pop("sessionId") == "post-fixture"
+        assert payload.pop("cwd") == str(tmp_path)
         seen.append((kind, payload))
         if payload.get("toolName") == "empty":
             return {}
@@ -2716,22 +2526,16 @@ def test_real_powershell_roundtrip_and_validation_without_cli_children(tmp_path,
             "$bad.hook_endpoint='example.invalid:80'\n"
             "if ($null -ne (Invoke-ResidentPostTool $bad '{}')) { throw 'remote endpoint accepted' }\n"
             "function Invoke-ResidentPostTool { return $null }\n"
-            "function Get-Command { [pscustomobject]@{Source='Invoke-FakePython'} }\n"
-            "function Invoke-FakePython {\n"
-            "  if ($args[-1] -ne '--local-fallback') { throw 'request would be resent' }\n"
-            "  [Console]::Out.Write('local-fallback')\n"
-            "}\n"
             "Invoke-PostToolHook -Raw '{\"toolName\":\"view\"}'\n"
             "$env:COPILOT_EXTENSIONS_CONTEXT='selected-cell'\n"
-            "function Invoke-FakePython {\n"
-            "  if ($args[-1] -ne 'postToolUse') { throw 'cell bypassed validated client' }\n"
-            "  [Console]::Out.Write('cell-client')\n"
-            "}\n"
             "Invoke-PostToolHook -Raw '{\"toolName\":\"view\"}'\n",
             encoding="utf-8",
         )
         env = os.environ.copy()
         env["USERPROFILE"] = str(tmp_path)
+        env["AGENT_HOME"] = str(tmp_path)
+        env["COPILOT_AGENT_SESSION_ID"] = "post-fixture"
+        env["COPILOT_PROJECT_DIR"] = str(tmp_path)
         env.pop("COPILOT_EXTENSIONS_CONTEXT", None)
         result = subprocess.run(
             [shell, "-NoProfile", "-NonInteractive", "-File", str(harness)],
@@ -2739,11 +2543,10 @@ def test_real_powershell_roundtrip_and_validation_without_cli_children(tmp_path,
             **no_window_kwargs(),
         )
         assert result.returncode == 0, result.stderr
-        assert result.stderr == ""
+        assert result.stderr.count("completion is unconfirmed") == 2
         assert result.stdout == (
             '{"additionalContext":"resident"}'
             '{"additionalContext":"resident"}'
-            'local-fallbackcell-client'
         )
         assert seen == [
             ("postToolUse", {"toolName": "view"}),
@@ -2754,10 +2557,8 @@ def test_real_powershell_roundtrip_and_validation_without_cli_children(tmp_path,
         bin_dir = root / "bin"
         bin_dir.mkdir()
         shutil.copyfile(SCRIPT, bin_dir / SCRIPT.name)
-        shutil.copyfile(
-            admitted_protocol_script.parent / "managed-session.ps1",
-            bin_dir / "managed-session.ps1",
-        )
+        for name in ("managed-session.ps1", "hook-facts.ps1"):
+            shutil.copyfile(admitted_protocol_script.parent / name, bin_dir / name)
         command = json.loads((PLUGIN / "hooks.json").read_text(encoding="utf-8"))[
             "hooks"
         ]["postToolUse"][0]["powershell"]
@@ -2797,8 +2598,8 @@ def test_real_powershell_roundtrip_and_validation_without_cli_children(tmp_path,
             **no_window_kwargs(),
         )
         assert fallback_result.returncode == 0, fallback_result.stderr
-        assert fallback_result.stderr == ""
-        assert json.loads(fallback_result.stdout) == payload
+        assert "native hook unavailable" in fallback_result.stderr
+        assert fallback_result.stdout == ""
     finally:
         server.close()
 
@@ -2811,7 +2612,7 @@ def test_real_powershell_roundtrip_and_validation_without_cli_children(tmp_path,
     os.environ.get("AGENT_WORKTREES_SHELL_HOOK_INTEGRATION") != "1",
     reason="explicit native shell/daemon integration",
 )
-def test_real_shell_json_values_and_legacy_metadata_compatibility(tmp_path, admitted_protocol_script):
+def test_real_shell_json_values_and_legacy_metadata_compatibility(tmp_path: Path, admitted_protocol_script: Path) -> None:
     from agent_procutil import no_window_kwargs
     from agent_worktrees.hook_ipc import HookIpcServer
 
@@ -2838,7 +2639,10 @@ def test_real_shell_json_values_and_legacy_metadata_compatibility(tmp_path, admi
     ]
     seen = []
 
-    def decide(kind, payload, deadline):
+    def decide(kind: str, payload: dict[str, Any], deadline: float | None) -> dict[str, Any]:
+        assert payload.pop("_agentWorktrees")["nativePolicy"] == 1
+        assert payload.pop("sessionId") == "post-fixture"
+        assert payload.pop("cwd") == str(tmp_path)
         seen.append((kind, payload))
         return payload
 
@@ -2854,6 +2658,9 @@ def test_real_shell_json_values_and_legacy_metadata_compatibility(tmp_path, admi
         escaped = str(admitted_protocol_script).replace("'", "''")
         env = os.environ.copy()
         env["USERPROFILE"] = str(tmp_path)
+        env["AGENT_HOME"] = str(tmp_path)
+        env["COPILOT_AGENT_SESSION_ID"] = "post-fixture"
+        env["COPILOT_PROJECT_DIR"] = str(tmp_path)
         env.pop("COPILOT_EXTENSIONS_CONTEXT", None)
         reference_harness = tmp_path / "legacy-json.ps1"
         expected_requests = []
@@ -2907,7 +2714,7 @@ def test_real_shell_json_values_and_legacy_metadata_compatibility(tmp_path, admi
     os.environ.get("AGENT_WORKTREES_SHELL_HOOK_INTEGRATION") != "1",
     reason="explicit native shell/daemon integration",
 )
-def test_real_shell_rejects_invalid_or_unbounded_responses(tmp_path, admitted_protocol_script):
+def test_real_shell_rejects_invalid_or_unbounded_responses(tmp_path: Path, admitted_protocol_script: Path) -> None:
     from agent_procutil import no_window_kwargs
 
     shell = shutil.which(os.environ.get("AGENT_WORKTREES_TEST_SHELL", "pwsh"))
@@ -2918,17 +2725,18 @@ def test_real_shell_rejects_invalid_or_unbounded_responses(tmp_path, admitted_pr
     requests = []
 
     class Handler(socketserver.StreamRequestHandler):
-        def handle(self):
+        def handle(self) -> None:
             request = json.loads(self.rfile.readline())
             mode = request["payload"]["mode"]
             requests.append(mode)
+            capabilities = b'"capabilities":["native-tool-policy-v1"],'
             responses = {
-                "version": b'{"version":2,"result":{}}\n',
-                "fallback": b'{"version":1,"fallback":true}\n',
-                "shape": b'{"version":1,"result":[]}\n',
-                "malformed": b'{"version":1,"result":{bad}}\n',
+                "version": b'{"version":2,' + capabilities + b'"result":{}}\n',
+                "fallback": b'{"version":1,' + capabilities + b'"fallback":true}\n',
+                "shape": b'{"version":1,' + capabilities + b'"result":[]}\n',
+                "malformed": b'{"version":1,' + capabilities + b'"result":{bad}}\n',
                 "oversized": b"x" * 65536 + b"\n",
-                "unterminated": b'{"version":1,"result":{}}',
+                "unterminated": b'{"version":1,' + capabilities + b'"result":{}}',
             }
             if mode == "timeout":
                 time.sleep(0.8)
@@ -2947,11 +2755,14 @@ def test_real_shell_rejects_invalid_or_unbounded_responses(tmp_path, admitted_pr
             "hook_transport": "tcp",
             "hook_endpoint": f"127.0.0.1:{server.server_address[1]}",
             "hook_token": "fixture",
+            "hook_generation": "fixture-generation",
+            "hook_capabilities": ["native-tool-policy-v1"],
         }), encoding="utf-8")
         escaped = str(admitted_protocol_script).replace("'", "''")
         harness.write_text(
             f". '{escaped}'\n"
-            f"$endpoint=@{{hook_transport='tcp';hook_endpoint='127.0.0.1:{server.server_address[1]}';hook_token='fixture'}}\n"
+            f"$endpoint=@{{hook_transport='tcp';hook_endpoint='127.0.0.1:{server.server_address[1]}';"
+            "hook_token='fixture';hook_generation='fixture-generation';hook_capabilities=@('native-tool-policy-v1')}\n"
             "foreach($mode in @('version','fallback','shape','oversized','unterminated')) {\n"
             "  $payload=ConvertTo-Json @{mode=$mode} -Compress\n"
             "  if($null -ne (Invoke-ResidentPostTool $endpoint $payload)){throw \"$mode accepted\"}\n"
@@ -2959,11 +2770,7 @@ def test_real_shell_rejects_invalid_or_unbounded_responses(tmp_path, admitted_pr
             "$timer=[Diagnostics.Stopwatch]::StartNew()\n"
             "try { $null=Invoke-ResidentPostTool $endpoint '{\"mode\":\"timeout\"}' } catch [IO.IOException] {}\n"
             "if($timer.Elapsed.TotalSeconds -gt 2){throw 'unbounded response wait'}\n"
-            "function Get-Command { [pscustomobject]@{Source='Invoke-FakePython'} }\n"
-            "function Invoke-FakePython {\n"
-            "  if ($args[-1] -ne '--local-fallback') { throw 'request would be resent' }\n"
-            "  [Console]::Out.Write('local-fallback')\n"
-            "}\n"
+            "function Get-Command { throw 'Python fallback requested' }\n"
             "Invoke-PostToolHook -Raw '{\"mode\":\"malformed\"}'\n"
             "$endpoint.installReceipt='another-cell'\n"
             "if($null -ne (Invoke-ResidentPostTool $endpoint '{}')){throw 'foreign cell accepted'}\n",
@@ -2971,15 +2778,16 @@ def test_real_shell_rejects_invalid_or_unbounded_responses(tmp_path, admitted_pr
         )
         env = os.environ.copy()
         env["USERPROFILE"] = str(tmp_path)
+        env["AGENT_HOME"] = str(tmp_path)
         env.pop("COPILOT_EXTENSIONS_CONTEXT", None)
         result = subprocess.run(
             [shell, "-NoProfile", "-NonInteractive", "-File", str(harness)],
             capture_output=True, text=True, env=env, timeout=15, **no_window_kwargs(),
         )
         assert result.returncode == 0, result.stderr
-        assert result.stdout == "local-fallback"
+        assert result.stdout == ""
         assert result.stderr == (
-            "agent-worktrees postToolUse: resident request unavailable; using local advisory fallback\n"
+            "agent-worktrees postToolUse: selected native resident unavailable; advisory/accounting completion is unconfirmed; no local fallback or retry was run\n"
         )
         assert requests.count("malformed") == 1
     finally:
@@ -2991,7 +2799,8 @@ def test_real_shell_rejects_invalid_or_unbounded_responses(tmp_path, admitted_pr
 @pytest.mark.portfolio_tier("T2")
 @pytest.mark.effect("process")
 @pytest.mark.effect("filesystem")
-def test_prepared_agenda_helpers_mirror_python_policy_lane_and_window(tmp_path):
+@pytest.mark.parametrize("layout", ["legacy", "current"])
+def test_prepared_agenda_helpers_mirror_python_policy_lane_and_window(tmp_path: Path, layout: str) -> None:
     from agent_procutil import no_window_kwargs
     from test_nudge_status import nudge
 
@@ -3017,7 +2826,7 @@ Probe 'off'
 Probe 'wrong-version'
 [IO.File]::WriteAllText([IO.Path]::Combine($env:TEST_STATE, 'wt.agenda-policy.json'), '{"version":1,"policy":"expected","written_at":1}')
 Probe 'expected'
-$descriptor = [IO.Path]::Combine($env:TEST_PROJECT, 'worktree-state', 'wt')
+$descriptor = $env:TEST_DESCRIPTOR_HOME
 [void][IO.Directory]::CreateDirectory($descriptor)
 [IO.File]::WriteAllText([IO.Path]::Combine($descriptor, 'descriptor.json'), '{"placements":[{"domain":"other"},{"domain":"agendas"}]}')
 Probe 'managed-placement'
@@ -3042,6 +2851,10 @@ $ticks += Update-PostToolAgendaWindow $env:TEST_STATE 'wt' 300.0
         os.environ, TEST_FACTS_SCRIPT=str(PLUGIN / "scripts" / "hook-facts.ps1"),
         TEST_MANAGED_SCRIPT=str(PLUGIN / "scripts" / "managed-session.ps1"),
         TEST_STATE=str(state), TEST_PROJECT=str(project), TEST_WORKSPACE=str(workspace),
+        TEST_DESCRIPTOR_HOME=str(
+            project / "worktree-state" / "wt" if layout == "legacy"
+            else project / "worktrees" / "wt" / "worktree-data"
+        ),
     )
     env.pop("AGENT_WORKTREES_AGENDA_NUDGE", None)
     response = subprocess.run(

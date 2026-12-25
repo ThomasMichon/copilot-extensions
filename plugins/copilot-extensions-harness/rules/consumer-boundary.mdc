@@ -1,0 +1,7 @@
+---
+description: 'Diagnose suite use without assuming maintenance authority'
+alwaysApply: true
+---
+
+[owner: copilot-extensions-harness] Prefer the owning CLI: `<command> --help`, then `<command> <verb> --help`. In `ThomasMichon/copilot-extensions`, start at `docs/reference-index.md` for tools and services, `visions/README.md` for expected behavior. Use `checking-copilot-extensions-release` for versions and `diagnosing-copilot-extensions` for failures.
+During another product's task, freeze suite source. Access, roles and failures do not authorize changes, issues or PRs. Never patch installed logic. Within repair authority restore only canonical artifacts, preserve state, report changes and verify the consumer. Report the exact failure, offer a bug report and continue independent work. With filing authority, search issues first; include sanitized version, repro, expected and actual results. For assigned source work follow `CONTRIBUTING.md`; no maintainer plugin required.

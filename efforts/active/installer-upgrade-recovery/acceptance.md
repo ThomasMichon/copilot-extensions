@@ -38,11 +38,37 @@ generic gap with no existing tracker; retain the existing tracker otherwise.
 | U16 - Canonical bound-knowledge discovery | Existing canonical external-state registration lacks an authored self-entry, or authored topology assigns that same name stale remote routing; actual related readers and briefing producers omit the binding or select ordinary editing. | Actual bare/linked native list/resolve, aligned-only policy, complete consumer markers and exact topology/configuration preservation. Refuse synthesized writer/upsert/scaffolder writes, including existing-key and force cases. Discovery is not pair readiness or permission to edit an anchor. | Bounded #1419 K3/K5 source #10956 merges as `27af49e7ea` after current-head review and required CI. Exact-source hosted `42204493016` qualifies Linux 22 discovery +159 consumers and Windows 22 +151 with eight explicit Bash-only skips covered on Linux; both native modes and former CLI timeout cases pass on both platforms at unchanged limits. Normal release #10991 admits containing Dev `8073d6b937`, publishes Main `f921808d22` and Worktrees `1.24.504-dev1`; fifteen defining bodies match exactly. K1 retrofit/feasibility, K2 overlay, actual K4 write/cleanup, full receiving lifecycle and this parent remain open. No installed result or rollout is credited. |
 | U17 - Native registration inspection | A setup caller must select one registered project and its exposure from canonical and legacy adoption records before registration effects; the old reverse lookup selects the first match and hides read errors. | Compose existing native readers into one versioned read-only CLI contract. Return the exact unique identity/policy or a genuinely unclaimed fresh default; refuse ambiguity, inconsistent roots, collisions and malformed/unknown acquisition. Prove real parser/process behavior and exact no-mutation preservation. | Bounded #10996 under #10377, source handle `dusty-contraption`; plan #10997 merged `3ca033f946`. Combined source `8c79b42dec` independently qualifies 39 Linux/39 Windows in `42269611394`, with exact source pins, identical complete downloaded sets and zero skips/errors. Full `42269629159` passes all 252 capture and 252 independent-verification cases inside the original 240-second POSIX caller bound, plus all original 115 and three locator controls, 118 total. Every incoming case and group/item/resource limit remains. The native publication owner verifies 3,074 preimages and materializes all 140 actual outputs; every byte matches, checker passes 2 contracts/1,051 fixtures and HTTP-51 is untouched. Earlier 0055/245 and other captures retain their actual source attribution. Final metadata-only `e6715eb2d9` passes required CI `42272970981` and exact-head Approved review; both threads resolve. #11003 merges as `82bbc54186`. Containing promotion `42275291989` explicitly admits that source and succeeds; #11071 merges generated candidate `565db90d18` to Main `3a9a766662` at 19:14:41 UTC. The published `python-artifacts-82bbc541865e6f5e79d065201dd19190e603dac4` assets and exact released reader blob are verified; Worktrees is `1.24.510-dev1`. Source/release are delivered, not installed or running. Windows historical-seed performance remains an explicit owned follow-up before finalization; writer/routing owners, caller/cold-entry and installed acceptance stay separate. |
 
-| U18 - Incoming registration inspection bootstrap | A new payload's ordinary command still selects an older, unsupported or broken runtime, while setup needs the U17 identity/policy before effects. | Compose the existing frozen-input constructor and owned child boundary to execute the version-1 reader independently; no alternate registry parser, builder, fabricated installation receipt or active publication. Qualify actual incoming construction, prior-state preservation, fresh/alias/refusal, repeat and cleanup. | Bounded #11083 under #10377; U17 remains delivered. Caller migration, installed recovery and ordinary routing/writer owners stay separate. |
+| U18 - Incoming registration inspection bootstrap | A new payload's ordinary command still selects an older, unsupported or broken runtime, while setup needs the U17 identity/policy before effects. | Compose the existing frozen-input constructor and owned child boundary to execute the version-1 reader independently; no alternate registry parser, builder, fabricated installation receipt or active publication. Qualify actual incoming construction, prior-state preservation, fresh/alias/refusal, repeat and cleanup. | Bounded #11083 is completed by source #11136, exact-source native `42297364665` (53 controls per Linux and Windows) and verified containing release #11182. Those results remain historical. After #13155, the actual complete prepared-Source/application Windows consumer passes first/repeat at `4687fa4dbea21256711ef3363adfe23386a4a2e3` in 149.407/137.718 seconds with original limits, product-state/input preservation and cleanup. Other prepared-consumer platforms, failed cold preparation, historical-seed performance, caller adoption and installed recovery remain explicit in the Plan; ordinary routing/writer owners stay separate. U17 remains delivered. |
 
 These are candidate families, not assertions that each needs a new defect or
 issue. Each implementation unit must identify a
 specific failing boundary, supported contract and unconflicted owner.
+
+## U13617 - Retained legacy supervisor
+
+The [complete planned case](legacy-supervisor-upgrade.md) joins the existing
+ordinary-update recovery objective, not the optional source-only capture
+subcase below. All seven P13617/V13617/G13617 technical checks remain
+unchecked in the ROOT. The existing selected-case controls still apply at
+their actual scope; no implementation or native operation is appointed.
+
+| Before-state | Required outcome and distinct evidence | Existing coordination |
+|---|---|---|
+| An incoming Windows Dispatch coordinator is healthy, but post-install reconciliation encounters a retained legacy master without completed-cycle support or an acceptable prepared record. | Supported owner-controlled transition OR actionable prerequisite, actual legacy/current native and cycle evidence, protected workers/accepted operations, truthful full-update and immediate-repeat results. Keep the separately reported coordinator-only preservation result and optional capture independent; old support cannot veto authoritative incoming replacement. | #13617 under #10377; existing Dispatch supervisor, installer, completed-cycle, worker, native-process and capture/restoration owners. No fabricated preparation, duplicate master, process action or claim release follows from planning. |
+
+## Finite source-only capture subcase
+
+U6-13667 is an optional capture/validation subcase of the existing
+source/platform coordination, NOT a selected whole-update recovery case.
+Its complete finite acceptance is P13667-1/P13667-2/V13667/G13667 at the
+owning retained-capture boundary. It does not require the latest public
+update entry, an installed consumer or whole-update recovery to pass first.
+Those broader controls remain unchanged for the parent and its existing
+selected cases, and cannot be claimed from this finite source result.
+
+| Source-only subcase | Reported before-state | Required finite evidence | Existing coordination |
+|---|---|---|---|
+| U6-13667 - Retained-capture Windows spelling | Optional Dispatch retained capture compares a forward-slash manifest `venv` with a native backslash slot spelling. | Resolve [P13667/V13667/G13667](retained-capture-path-identity.md): same admitted completed directory, positive capture AND validation, different/indirect/incomplete negatives and every existing identity check. | Existing capture/restoration, installer, source, fixture/native and resource owners under #10377; no live-manifest rewrite, supervisor stop, incoming veto or master-cycle completion claim. |
 
 ## L5820 - Whole installer and resident-companion lifecycle
 
@@ -73,6 +99,11 @@ No updater, live companion operation, resource release or custody transfer
 is authorized by this documentary intake.
 
 ## Required controls for a selected case
+
+These controls remain unchanged for the parent and its other selected cases.
+The explicitly source-only U6-13667 subcase above retains its own finite
+capture/validation acceptance; it neither inherits these whole-update
+prerequisites nor supplies their missing parent evidence.
 
 | Control | Observable postcondition |
 |---|---|

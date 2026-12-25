@@ -3,9 +3,8 @@
 This file is read by GitHub Copilot code review specifically (this repo's
 The review job in `.github/workflows/workflow-lockdown-guard.yml` requests it,
 non-blocking, on
-every PR targeting `dev` authored by a Maintainer (see CONTRIBUTING.md's
-"Contribution flow" for why the automatic request is Maintainer-only, not
-"any invited collaborator") — see CONTRIBUTING.md's "Contribution flow" for
+every PR targeting `dev` authored by an invited collaborator (a Maintainer or
+Contributor; outsiders get no automatic request) — see CONTRIBUTING.md's "Contribution flow" for
 why the ruleset-native `copilot_code_review` auto-review rule was removed
 instead of used;
 `main`'s ruleset never requests Copilot review at all, since only the
@@ -108,16 +107,88 @@ specifically when reviewing a pull request, not a replacement for them.
   Trust authorized agents' reasonable decisions within their delegated scope.
   Before requesting additional hardening, identify a concrete threat or failure,
   its boundary and impact, and why the proposed check is worth its complexity,
-  latency, recovery and interoperability cost. Hypothetical equally privileged
-  hostile local peers alone do not justify blocking legitimate communication.
-  Cheap revision identifiers, integrity hashes and ownership receipts remain
-  useful for stale work, corruption and wrong-target actions; do not escalate
-  routine authorized IPC into exact-hash/exact-head attestation or proof chains
-  without a specific need simpler checks cannot meet. Continue to flag actual
-  authorization, consent, privacy, destructive/data-loss, stale-process,
+  latency, CPU, lock-contention, recovery, and interoperability cost.
+  Hypothetical equally privileged hostile local peers alone do not justify
+  blocking legitimate communication. Cheap revision identifiers, integrity
+  hashes and ownership receipts remain useful for stale work, corruption and
+  wrong-target actions; do not escalate routine authorized IPC into
+  exact-hash/exact-head attestation or proof chains without a specific need
+  simpler checks cannot meet. **Do not request extra per-call re-checks,
+  uncached filesystem or Git re-scans, extra subprocess wrappers, or wider lock
+  holds unless a concrete failure boundary requires them and cheaper caching,
+  invalidation, or short critical sections cannot satisfy it.** Continue to flag
+  actual authorization, consent, privacy, destructive/data-loss, stale-process,
   wrong-owner, corruption/race and test-correctness defects. This lens does not
   waive existing safeguards, binding invariants, or review/release/CI gates,
   and does not require public execution artifacts.
+- **No distributed positive-proof or cross-network atomicity demands.**
+  Multi-part networked boundaries (local daemons, SSH transports, remote
+  Session Hosts, containers, CodeSpaces, peer bridges) cannot guarantee
+  zero-window cross-boundary atomicity, and demanding distributed
+  "positive-proof" protocols, remote proof-of-death censuses, or multi-step
+  cross-machine fences trades working reliability for fragility and permanent
+  lockouts. Anti-retry safety belongs to **caller-supplied deduplication /
+  idempotency keys** plus **receiver tolerance for parallel and duplicate
+  requests** (converging concurrent creates/ensures on the existing target,
+  deduplicating matching keys while queueing distinct concurrent submissions,
+  and keeping stop/reattach idempotent), paired with **live rediscovery from
+  target registration state**
+  rather than fail-closed "pending forever" locks when a peer is unreachable.
+  Do **not** block a PR for theoretical cross-network race windows, absence of
+  distributed proof-of-death or negative-absence chains, or non-atomic
+  multi-hop teardown when dedup keys, duplicate tolerance, and rediscovery
+  handle retries safely. Continue to flag missing dedup-key handling on
+  retriable mutating APIs, local state corruption, broken PID-identity checks
+  on local kill paths, and real authorization or secret-exposure defects.
+  Distinguish a normative guidance or vision amendment from runtime adoption,
+  and evaluate follow-up simplification PRs against the updated vision rather
+  than re-enforcing retired positive-proof custody mechanisms.
+- **`agent-bridge` and `agent-dispatch` `core_v2` state-machine invariants.**
+  Whenever a PR touches `plugins/agent-bridge/src/agent_bridge/core_v2/`,
+  `plugins/agent-bridge/src/agent_bridge/session_activity.py`,
+  `plugins/agent-bridge/src/agent_bridge/routes/sessions.py`, or
+  `plugins/agent-dispatch/src/agent_dispatch/core_v2/`, review it directly
+  against [`docs/patterns/state-machine-coordination.md`](docs/patterns/state-machine-coordination.md):
+  - **Turn-idle is never quiescence:** flag any code that equates
+    `status == "idle"` with parkability/idle-reaping, bypasses any of the 8
+    async obligation classes (`reattach_pending`, `adopted_turn`,
+    `active_background_tasks`, `active_background_shells`, `active_schedules`,
+    `active_subscriptions`, `pending_queue`, `pending_interaction`), uses
+    `force=true` on a conditional/speculative park path, or drops HTTP `409`
+    (`BridgeSessionBusyError`) restoration back to `STARTED`.
+  - **Single state ownership:** flag direct `._state` mutations outside
+    `core_v2/actor.py` and `core_v2/actor_lifecycle.py`, raw SQL
+    `UPDATE tasks SET ... status = ...` outside `TaskStoreV2` store modules,
+    or startup reattach paths that clobber a durable `RUNNING` session row to
+    `IDLE` before Host confirmation (`turn_in_flight=False` and
+    `turn_tracking_reliable=True`).
+  - **State-gated sends & resume ordering:** flag sending directly into a
+    `stopped`/`stopping` session without explicit resume rejection or racing a
+    resume against an in-flight stop.
+  - **Boundary isolation:** flag cross-plugin internal imports between
+    `agent_bridge` and `agent_dispatch` `core_v2` or any re-introduction of
+    retired custody/fencing modules (`spawn_reservation_machine`,
+    `supervisor_startup_fence`, `bridge_native_settlement`,
+    `acquisition_receipts`).
+  - **Release-gate coverage:** when a state transition, quiescence obligation,
+    or coupling rule changes, require matching updates to the promotion-gated
+    invariant tests in `tools/promotion_unit_tests/`.
+- **CLI surface discipline, retired paradigms, and KillSwitch GUID revertibility.**
+  Apply [`docs/INVARIANTS.md`](docs/INVARIANTS.md) and
+  [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md):
+  - **No unapproved flat CLI or daemon sprawl:** flag PRs that expose internal
+    daemon/IPC/UI helpers as new top-level `agent-*` subcommands, mix
+    interactive `[TTY]` flows into headless `[DATA]`/`[PROC]` commands without
+    refusing when `COPILOT_AGENT_SESSION_ID` is set, omit `--dry-run` on new
+    consequential mutating verbs, or introduce stdin-blocking shell guards.
+  - **Do not re-enforce retired paradigms:** never ask a contributor to add
+    `installation-cells` provenance hashing, plugin runtime self-provisioning,
+    `live-sessions` registrations, `effort-agendas` cursors, CLI `--expected-*-nonce`
+    flags, or mechanical 1,000-line `_core()` reverse-import module splits.
+  - **Honor GUID-gated incremental revertibility:** when a runtime behavior
+    change wraps new logic in `if not killswitch.tripped("<guid>"): ... else: <old>`,
+    verify the `else:` branch preserves the prior behavior cleanly and the GUID
+    is registered for post-bake cleanup.
 - **Lead with the highest-signal miss: the changefile requirement.** For any
   changed plugin *payload* in a PR targeting `dev`, verify a pending
   changefile names it (`python tools/changefile.py add --plugin <name>
@@ -154,13 +225,116 @@ specifically when reviewing a pull request, not a replacement for them.
   Require path gating, a focused smoke contract, and a scheduled/manual
   exhaustive lane. Do not recommend pooling where real process boundaries
   are the behavior under test.
+- **GitHub Actions workflow efficiency (`.github/workflows/*.yml`).** Apply
+  `docs/patterns/github-actions-workflows.md` whenever a PR adds or edits a
+  workflow. Treat throughput and queue-starvation regressions under GitHub's
+  20-job / 5-macOS concurrency ceiling as **Medium/High (blocking)** findings:
+  - **No broad catch-all PR triggers for non-required suites:** flag any new or
+    widened `pull_request` workflow that omits `paths:` or matches whole-tree
+    catch-all globs (`plugins/**`, `libs/**`, `services/**`,
+    `worktree-manager/**`, `fleet-manager/**`, `**`) outside the core required
+    `ci.yml` / `pr-signal.yml` workflows. Specialized and integration suites
+    must scope `pull_request.paths` tightly to their own harness/surface files
+    and rely on daily `schedule` + `workflow_dispatch` for full-roster runs
+    (`CONTRIBUTING.md` "Test Portfolio Discipline").
+  - **Concurrency, caching, and PR timeouts:** flag missing `concurrency:`
+    cancellation on PR or `pr/**` push workflows, path-filtered `pr/**` push
+    triggers (use `pull_request` so rebases do not fire on merged `dev`
+    commits), `astral-sh/setup-uv` steps on PR workflows missing explicit
+    `enable-cache: true` (or an explicit justified `enable-cache: false` for
+    cold-cache tests), and PR jobs with literal `timeout-minutes > 60`.
+  - **VM consolidation & hops:** flag multi-plugin job fan-out without
+    changed-files gating, separate VMs for fast self-test/selection steps that
+    belong on an existing same-OS job, >4 macOS jobs, unnecessary serial
+    `needs:` hops within the same trust/environment boundary, and over-broad
+    `workflow_run` or frequent (<6h) schedules. Do not recommend weakening a
+    security or privilege boundary to save a hop.
 - **Performance impact.** For launch, hook, callback, repeated-scan or
   process-producing changes, apply CONTRIBUTING.md's Performance impact
   contract and `docs/patterns/performance-measurement.md`. Check actual blocking
   work and evidence reuse, not just resident counts or watchdog limits.
-  Instrumentation must not introduce synchronous export or per-event children.
+  Instrumentation must not introduce synchronous export or per-event children,
+  except for the performance pattern's explicitly bounded standalone
+  command-error persistence boundary. Verify every condition of that exception;
+  it never permits recurring reporters or an extra helper on success.
   Missing native measurements are not a passing budget; do not require private
   execution artifacts or add effectful matrices to required unit-only CI.
+- **Performance- and reliability-critical hooks, daemons, and extensions
+  (`hooks.json`, background loops, and `extension.mjs`).** Whenever a PR adds
+  or modifies a `hooks.json` entry, a hook script, a polling/reconciliation loop,
+  a state lock, or an `extensions/**/extension.mjs` module, apply
+  `docs/patterns/hook-architecture.md`,
+  `docs/patterns/cold-spawn-latency-budget.md`, and
+  `docs/patterns/performance-measurement.md` as a high-priority review pathway
+  and actively reject slowness added in the name of "safety":
+  - **`sessionStart` consolidation & storm prevention:** flag new
+    `bootstrap-check`, version-check, or installer-launching hooks; flag
+    per-session `register-*` drop-in hooks where cached on-demand active-plugin
+    discovery applies; flag `sessionStart` writers whose output is static (route
+    to a plugin rule, `rules/<topic>.mdc` with `alwaysApply: true`); and
+    challenge any new per-plugin `sessionStart` entry
+    rather than integrating into `agent-worktrees`' single consolidated pass.
+  - **`preToolUse`, `postToolUse`, and `sessionEnd` hot paths:** require a
+    tight `matcher` kept in sync with handled tool names; flag synchronous
+    Python, `uv`, network, or `git` history spawns on tool invocations (except
+    an allowlisted `binstub-runtime` policy call bounded per
+    `docs/patterns/hook-architecture.md#allowed-exceptions`); flag `sessionEnd`
+    work that risks exceeding the host's 1.5 s shutdown budget; require bounded
+    timeouts, minimal I/O, and fast degraded responses (`{}` or no-op) when a
+    backing daemon or published file is missing or busy.
+  - **Aggressive / coarse shared-data lock holds:** flag any shared-state,
+    record, or SQLite critical-section lock held across subprocess spawns,
+    `git` commands, network I/O, or directory walks. Shared-data locks guard
+    short state transitions only (snapshot under lock, compute lock-free,
+    commit atomically or with CAS) so background reconciliation cannot starve
+    hot-path hooks into `state-lock-busy` blindness or timeouts. Preserve
+    dedicated singleton, cutover, and installation ownership leases (per
+    `docs/patterns/graceful-daemon-cutover.md`) that serialize lifecycle
+    transitions without blocking hot-path readers.
+  - **Defensive uncached refreshes & backoff-free polling:** flag polling loops
+    or repeated handlers that re-walk directories, re-resolve plugin/slot paths
+    (`realpath`/`stat`), re-read drop-in registries, or re-run `git` checks
+    (such as `git cherry` on stale worktrees) on every tick without TTL +
+    mtime/generation caching and failure/timeout backoff. Flag unthrottled
+    retry logging or unbounded SQLite projection churn when a target repeatedly
+    fails.
+  - **Multi-hop process wrappers & unbatched N-per-item spawns:** flag hot or
+    polling paths that shell through multi-process wrapper chains
+    (`cmd.exe` -> `conhost.exe` -> `pwsh.exe` -> Python) or spawn one CLI
+    subprocess per repository, worktree, or provider instead of batching into
+    one cached/published map read, using warm local IPC, or invoking the
+    selected runtime directly. On Windows, short-lived process churn also
+    amplifies endpoint-security scanning CPU across the whole host.
+  - **`extension.mjs` readiness and isolation:** flag synchronous filesystem
+    walks, subprocess spawns, scheduler probes, or network calls executed before
+    `joinSession` / `ready` completes; flag unguarded exceptions or unbounded
+    awaited work inside hook callbacks; require clean teardown on shutdown or
+    opt-out.
+  - **Cross-platform parity:** confirm matching `bash` and Windows PowerShell
+    5.1 behavior for declarative hooks.
+- **Plugin rules and static ambient guidance.** Apply CONTRIBUTING.md's
+  "Static ambient guidance (plugin rules)" and
+  `plugins/customizing-copilot/skills/authoring-skills/references/plugin-rules.md`.
+  Flag any reintroduced static instruction projection (instruction templates,
+  projection declarations, checked-in selectors or fallback copies) and any
+  `sessionStart` writer that carries static plugin-owned standing policy
+  without computed content; flag the same
+  policy shipped in both a rule and another channel. For any
+  `plugins/*/rules/*.mdc` change, flag a missing string `description`, a
+  non-boolean or non-canonical `alwaysApply`, a rule meant as standing policy
+  with `alwaysApply: false` or only `globs` (it stays disabled until a user
+  enables it), Markdown links in the body, a non-`.mdc` file expected to load,
+  or a rename that silently changes the `<plugin>:<stem>` id.
+- **No same-PR hash pins.** Apply CONTRIBUTING.md's "No same-PR hash pins
+  (repository invariant)". Flag a change that introduces, or newly extends, a
+  check requiring contributors to commit hashes of files in the PR's own tree
+  (source digests in manifests, digest headers, fixture or footprint pins).
+  Suggest binding to commit SHAs with `git diff`/Git object IDs, or recording
+  hashes from a post-merge workflow whose mismatch only triggers a refresh.
+  Updating an entry that an exception tracked in
+  `efforts/2026/12/13 conflict-free-submissions/README.md` already requires is not
+  a violation; external-input digests, CI-output digests and Git object IDs
+  are allowed.
 - **Unattended Windows validation.** Require the focused automated launch,
   result, deadline and cleanup controls described in CONTRIBUTING.md.
   Desktop/window/focus observation is opportunistic on an already active console
@@ -282,6 +456,19 @@ specifically when reviewing a pull request, not a replacement for them.
   a review comment citing itself as authority is the same circular-reference
   problem as a Wikipedia article sourcing only itself, and a review thread
   is not guaranteed to stay inspectable.
+- **Agent-reviewed repository — never request human review or human
+  verification.** This repository is reviewed exclusively by automated agents
+  (GitHub Copilot code review and, for non-Maintainer Contributor PRs, a
+  Maintainer agent) — **never by a human**. Do **not** ask for human review,
+  human verification, or manual inspection in inline comments or in overview
+  prose (including `### 🔵 Needs a closer look` banners such as *"a human
+  reviewer should verify..."*, *"human review is needed..."*, or *"warrants
+  human review"*). Every contributor and downstream agent must be able to
+  rely on automated review and automated tests to reach merge without a human
+  in the loop: if a real defect or missing automated test exists, post a
+  concrete, actionable inline finding that an agent can fix or verify; if
+  zero blocking Medium/High findings remain, render `Approve` rather than
+  deferring to a human reviewer.
 - **Render `Approve` when ready — for either author type.** Copilot code
   review can only ever submit `Approve` or `Comment` (there is no
   `Request changes` capability in Copilot code review at all — see

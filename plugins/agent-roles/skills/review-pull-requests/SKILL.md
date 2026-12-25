@@ -54,6 +54,8 @@ Read [setup and adapters](references/setup-and-adapters.md),
 [throughput and loop discipline](references/throughput-and-loops.md) when
 performing the corresponding steps below. These references specialize this procedure, not the owners'
 ambient policies.
+Use the [synthetic failure scenarios](assets/scenarios.json) for the charter's
+offline walkthrough; they do not qualify model behavior or live adapters.
 
 ## 1. Capture scope and original authority
 
@@ -81,6 +83,10 @@ under that repository's existing planning convention. Capture:
   complete terminal census and settlement of the charter's obligations.
 - Acting identities, reviewer rubric, coordinator/author roles, adapter
   selections, repository-specific review/merge policy and escalation route.
+- Optional [declared Maintainer mode](references/maintainer-mode.md): authoritative
+  roles/CODEOWNER coverage, advisory peer posture and coordinator-owned normal
+  landing for authors without merge permission. This is explicit adoption,
+  not an unconditional policy for all reviewers.
 - Optional author nudges and cooldown/limit, existing observation cadence and
   owner-charter refresh cadence **only if explicitly requested**.
 - Loop discipline: re-review triggers, per-PR round cap and time budget,
@@ -118,6 +124,10 @@ findings/replies, holds/consent uncertainty, watchers/cursors and observed
 terminal outcomes. Session SQL alone does not survive new-owner handoff.
 Refresh a complete, paginated live forge census; partial/failed enumeration is
 unknown or a lower bound, never an empty queue.
+In adopted Maintainer mode, include peer Maintainer authors and reevaluate
+actual qualified current coverage and review blocks on every sweep, not merely
+whether this actor reviewed before. Follow the mode reference for exclusions,
+CODEOWNER duties and source-assessment versus native-review validity.
 
 ## 4. Assign independent lanes and retain context
 
@@ -162,6 +172,9 @@ revision and intent, then verify authoritative readback and current state.
 Fresh reads and commit pinning do not make a read-then-write sequence atomic;
 retain historical effects and reassess on movement. Supplement partial reads
 with complete evidence and preserve every actual owner-required safeguard.
+Apply the Maintainer-mode current-authority and clean-rebase rules when adopted:
+retained source judgment does not by itself satisfy a current native vote or
+an explicit newer-head re-review request.
 
 Retain exact original receipts and unknown provider effect IDs as null;
 reconcile an uncertain post before retry. Verify actual official, non-dismissed
@@ -176,10 +189,15 @@ full gate for invalid lineage, uncertain coverage or escalation. Compatible
 official retained-head authority may avoid duplicate reviews only when the
 target's actual policy permits it.
 
-Start a round only on a qualifying trigger: a new head, author input, an
-overlapping base change or a relevant check/policy change. **Never republish an
-identical verdict on an unchanged head without new input**; a timer, watch
-renewal, unrelated merge or restart is not new input. Cap rounds without new
+Start a round only on a qualifying trigger: a substantive head change by any
+contributor or author input (reply, edit, reopen or explicit re-review
+request). A proven clean rebase carries the standing verdict forward; target
+advance never blocks it, and uncertain equivalence or dependency impact gets
+the justified delta or full gate. CI results and other PRs are not review
+inputs; required checks are a separate merge gate. A charter may opt in to
+overlapping base changes or check/policy changes as triggers. **Never republish an identical
+verdict on an unchanged head without new input**; a timer, watch renewal,
+unrelated merge or restart is not new input. Cap rounds without new
 author input per PR, then report the loop once and stop. A watch timeout is a
 normal no-change result: after the charter's unchanged-window count, back off
 to the backstop cadence instead of renewing at a fixed short cadence. Apply

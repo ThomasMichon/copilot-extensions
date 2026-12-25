@@ -188,9 +188,38 @@ function Get-DispatchSchedulingPolicy {
     return Read-DispatchInstallationPolicy -Root $InstallDir -Config $config
 }
 
+function Get-DispatchWindowsTaskLogonType {
+    $policyPath = if ($env:COPILOT_EXTENSIONS_WINDOWS_TASK_POLICY) {
+        $env:COPILOT_EXTENSIONS_WINDOWS_TASK_POLICY.Trim()
+    } elseif ($env:USERPROFILE) {
+        Join-Path (Join-Path $env:USERPROFILE '.copilot-extensions') 'windows-task-policy.json'
+    } else {
+        ''
+    }
+    if (-not $policyPath -or -not (Test-Path -LiteralPath $policyPath)) {
+        return $null
+    }
+    Assert-DispatchOrdinaryPath $policyPath
+    $item = Get-Item -LiteralPath $policyPath -Force -ErrorAction Stop
+    if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $item.Length -gt 16384) {
+        throw 'Windows task policy must be a bounded ordinary file'
+    }
+    $doc = [IO.File]::ReadAllText($item.FullName) | ConvertFrom-Json -ErrorAction Stop
+    if ($doc.schema -cne 'copilot-extensions.windows-task-policy' -or
+        $doc.version -ne 1 -or
+        ($doc.version -isnot [int] -and $doc.version -isnot [long])) {
+        throw 'Unsupported windows-task-policy document'
+    }
+    $val = ([string]$doc.logon_type).Trim().ToLowerInvariant()
+    if ($val -ceq 's4u') { return 'S4U' }
+    if ($val -ceq 'interactive') { return 'Interactive' }
+    throw "Unsupported windows-task-policy logon_type: $($doc.logon_type)"
+}
+
 function Register-DispatchExistingLauncherTasks {
     param([string]$Root, [string]$Coordinator, [string]$Supervisor, $Policy)
     if ($Policy.windows_scheduled_task -ne 'enabled') { throw 'Scheduled activation requires enabled intent' }
+    $taskLogon = Get-DispatchWindowsTaskLogonType
     foreach ($name in @($Coordinator, $Supervisor)) {
         $allowed = if ($name -eq $Coordinator) { $Policy.start_coordinator } else { $Policy.start_supervisor }
         if (-not $allowed) { continue }
@@ -209,11 +238,21 @@ function Register-DispatchExistingLauncherTasks {
         }
         $nativeAction = New-ScheduledTaskAction -Execute 'conhost.exe' -WorkingDirectory $Root `
             -Argument "--headless powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$launcher`""
-        $trigger = New-ScheduledTaskTrigger -AtLogOn
         $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
             -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
-        $principal = New-ScheduledTaskPrincipal -UserId ([Security.Principal.WindowsIdentity]::GetCurrent().Name) `
-            -LogonType Interactive -RunLevel Limited
+        $currentUser = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+        if ($taskLogon -ceq 'S4U') {
+            $trigger = @(
+                (New-ScheduledTaskTrigger -AtStartup),
+                (New-ScheduledTaskTrigger -AtLogOn)
+            )
+            $principal = New-ScheduledTaskPrincipal -UserId $currentUser `
+                -LogonType S4U -RunLevel Limited
+        } else {
+            $trigger = New-ScheduledTaskTrigger -AtLogOn
+            $principal = New-ScheduledTaskPrincipal -UserId $currentUser `
+                -LogonType Interactive -RunLevel Limited
+        }
         Register-ScheduledTask -TaskName $name -TaskPath '\' -Action $nativeAction -Trigger $trigger `
             -Settings $settings -Principal $principal -ErrorAction Stop | Out-Null
         $registered = Get-DispatchNativeTask $name -Required

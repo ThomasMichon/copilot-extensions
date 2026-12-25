@@ -76,6 +76,88 @@ param(
     [string]$WheelUv
 )
 
+$script:InstallerDiagnosticFallbackOutputs = @()
+$script:InstallerDiagnosticFallbackNativeFailed = $false
+$script:InstallerDiagnosticFallbackNativeSource = [IO.Path]::Combine($PSScriptRoot, 'installer-diagnostics-native.cs')
+function Initialize-InstallerDiagnosticFallbackOutputs {
+    if ($script:InstallerDiagnosticFallbackNativeFailed) { return $false }
+    try {
+        if (-not ('InstallerDiagnosticsPipeV1' -as [type])) {
+            Add-Type -TypeDefinition ([IO.File]::ReadAllText($script:InstallerDiagnosticFallbackNativeSource))
+        }
+        if ($script:InstallerDiagnosticFallbackOutputs.Count -eq 0) {
+            $script:InstallerDiagnosticFallbackOutputs = @(
+                [InstallerDiagnosticOutput]::new(-11, [Console]::Out),
+                [InstallerDiagnosticOutput]::new(-12, [Console]::Error)
+            )
+        }
+        return $true
+    } catch {
+        $script:InstallerDiagnosticFallbackNativeFailed = $true
+        $env:COPILOT_EXTENSIONS_DIAGNOSTICS_PRESENTATION_MISSING = '1'
+        return $false
+    }
+}
+function Write-InstallerDiagnostic { param($Message) }
+function Complete-InstallerDiagnostics { param($ExitCode) }
+function New-InstallerDiagnosticCapture { return $null }
+function Save-InstallerDiagnosticCapture { param($Capture) }
+function Wait-InstallerDiagnosticChild { param($Process, $Capture, $Seconds) return $Process.WaitForExit($Seconds * 1000) }
+function Receive-InstallerDiagnosticCapture { param($Process, $Capture, [switch]$Final) return 0 }
+function Reset-InstallerDiagnosticPresentationOutputs {
+    $script:InstallerDiagnosticFallbackOutputs = @()
+    return (Initialize-InstallerDiagnosticFallbackOutputs)
+}
+function Write-InstallerDiagnosticPresentation {
+    param([string]$Message, [switch]$ErrorChannel)
+    if ([string]::IsNullOrEmpty($Message)) { return }
+    $redirected = if ($ErrorChannel) { [Console]::IsErrorRedirected } else { [Console]::IsOutputRedirected }
+    if (-not $redirected) {
+        try {
+            $destination = if ($ErrorChannel) { [Console]::Error } else { [Console]::Out }
+            $destination.Write($Message)
+            $destination.Flush()
+        } catch { $env:COPILOT_EXTENSIONS_DIAGNOSTICS_PRESENTATION_MISSING = '1' }
+        return
+    }
+    if (-not (Initialize-InstallerDiagnosticFallbackOutputs)) { return }
+    $index = if ($ErrorChannel) { 1 } else { 0 }
+    $output = $script:InstallerDiagnosticFallbackOutputs[$index]
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    for ($offset = 0; $offset -lt $Message.Length; $offset += 8192) {
+        if ($clock.ElapsedMilliseconds -ge 50) {
+            $output.Disable('presentation-deadline')
+            break
+        }
+        $count = [Math]::Min(8192, $Message.Length - $offset)
+        $characters = $Message.Substring($offset, $count).ToCharArray()
+        $output.Add($characters, $characters.Length, $false)
+        do {
+            $output.Pump()
+            if ($output.Pending -eq 0 -or $output.Loss) { break }
+            if ($clock.ElapsedMilliseconds -ge 50) {
+                $output.Disable('presentation-deadline')
+                break
+            }
+            Start-Sleep -Milliseconds 1
+        } while ($true)
+        if ($output.Loss) { break }
+    }
+    if ($output.Loss) { $env:COPILOT_EXTENSIONS_DIAGNOSTICS_PRESENTATION_MISSING = '1' }
+}
+$script:InstallerDiagnosticPipeReady = $false
+try {
+    . (Join-Path $PSScriptRoot 'installer-diagnostics.ps1')
+    Initialize-InstallerDiagnostics 'agent-worktrees'
+} catch {
+    $env:COPILOT_EXTENSIONS_DIAGNOSTICS_MISSING = '1'
+    Write-InstallerDiagnosticPresentation ('WARNING: installer diagnostics unavailable; continuing with missing diagnostics.' + [Environment]::NewLine) -ErrorChannel
+}
+trap {
+    Write-InstallerDiagnostic $_.Exception.Message
+    break
+}
+
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
@@ -112,7 +194,8 @@ if ($RuntimeOnly -and (
 }
 
 # Keep native staging and the updater on the same declared installation budget.
-if (-not $env:AGENT_WORKTREES_INSTALL_DEADLINE_SEC -and -not $env:COPILOT_PLUGIN_INSTALL_DEADLINE_SEC) { $env:AGENT_WORKTREES_INSTALL_DEADLINE_SEC = '900' }
+$script:InstallerWatchdogDefaultApplied = $false
+if (-not $env:AGENT_WORKTREES_INSTALL_DEADLINE_SEC -and -not $env:COPILOT_PLUGIN_INSTALL_DEADLINE_SEC) { $env:AGENT_WORKTREES_INSTALL_DEADLINE_SEC = '900'; $script:InstallerWatchdogDefaultApplied = $true }
 if ($InstallSource -and $Action -notin @('install', 'update', 'provision', 'repair')) {
     throw '-InstallSource selects only installation, update, provisioning or independent repair.'
 }
@@ -130,6 +213,15 @@ function Resolve-InstallerProjectName {
         }
     }
     return $Name
+}
+
+if ($env:COPILOT_EXTENSIONS_HUMAN_UTF8 -eq '1') {
+    [void](Reset-InstallerDiagnosticPresentationOutputs)
+}
+
+if ($env:COPILOT_EXTENSIONS_HUMAN_UTF8 -eq '1' -and
+    $env:COPILOT_EXTENSIONS_DIAGNOSTICS_MISSING -eq '0') {
+    Write-InstallerDiagnosticPresentation ("Installer diagnostics: $env:COPILOT_EXTENSIONS_DIAGNOSTICS_DIRECTORY" + [Environment]::NewLine) -ErrorChannel
 }
 
 # === install-contract:v4 payload-copy -- keep byte-identical across plugins ===
@@ -340,6 +432,23 @@ print(json.dumps(sys.executable, ensure_ascii=True))
         if (-not $admissionPython) {
             throw "The supplied bootstrap Python must be a working $admissionRequirement executable outside removable uninstall content."
         }
+    } elseif (Test-Path -LiteralPath (Join-Path $admissionPayload 'scripts\bootstrap-python-launcher.txt')) {
+        $selector = Join-Path $admissionPayload 'scripts\_bootstrap_python\select.ps1'
+        if (-not (Test-Path -LiteralPath $selector -PathType Leaf)) {
+            throw 'The declared command bootstrap selector is unavailable; update the owning payload.'
+        }
+        # An installer is an installation-authority context: unlike ordinary
+        # commands it may prepare the declared managed Python, so a host whose
+        # payload first declares it does not fail with managed-python-not-prepared.
+        $selectedBootstrap = @(if ($Action -in @('uninstall', 'status', 'start', 'stop')) {
+            & $selector
+        } else {
+            & $selector -Operation Prepare -TimeoutMilliseconds 600000
+        }) | Where-Object { $_ } | Select-Object -Last 1
+        $admissionPython = & $probeAdmissionPython -Candidate $selectedBootstrap
+        if (-not $admissionPython) {
+            throw "The declared uv-managed bootstrap Python must be a working $admissionRequirement executable outside removable uninstall content."
+        }
     }
     $admissionLauncher = if (-not $admissionPython -and $Action -ne 'uninstall') {
         Get-Command py -CommandType Application -ErrorAction SilentlyContinue |
@@ -452,7 +561,10 @@ print(json.dumps(sys.executable, ensure_ascii=True))
         } finally {
             $ErrorActionPreference = $driverPreviousErrorAction
         }
-        if (-not $driverParticipant -or $driverExitCode -ne 0) { exit $driverExitCode }
+        if (-not $driverParticipant -or $driverExitCode -ne 0) {
+            Complete-InstallerDiagnostics $driverExitCode
+            exit $driverExitCode
+        }
     }
     if (-not $ContextualInstall) {
         $admissionArgs = @(
@@ -466,7 +578,11 @@ print(json.dumps(sys.executable, ensure_ascii=True))
         if ($env:COPILOT_EXTENSIONS_COMMAND_LIFECYCLE) {
             & $invokeAdmissionPython -Candidate $admissionPython -StreamOutput -Arguments (
                 $admissionArgs + @('--check-lifecycle', '--lifecycle-operation', $admissionOperation))
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if ($LASTEXITCODE -ne 0) {
+                $admissionExit = $LASTEXITCODE
+                Complete-InstallerDiagnostics $admissionExit
+                exit $admissionExit
+            }
         } else {
             $admissionForward = @()
             foreach ($key in $PSBoundParameters.Keys) {
@@ -494,6 +610,7 @@ print(json.dumps(sys.executable, ensure_ascii=True))
             } finally {
                 $ErrorActionPreference = $admissionPreviousErrorAction
             }
+            Complete-InstallerDiagnostics $admissionExitCode
             exit $admissionExitCode
         }
     }
@@ -568,7 +685,7 @@ if ($ContextualInstall) {
         }
         $nativeError = ''
         $document = Invoke-Hidden -FilePath $BootstrapPython -ArgList $nativeArguments -ErrorOutput ([ref]$nativeError)
-        if ($nativeError) { [Console]::Error.Write($nativeError) }
+        if ($nativeError) { Write-InstallerDiagnosticPresentation $nativeError -ErrorChannel }
         if (-not [string]::IsNullOrEmpty($document)) { return $document }
     }
     $contextDurableHome = $contextPath
@@ -838,6 +955,7 @@ if ($ContextualInstall) {
             '-File',
             $contextStagedEntry
         ) + $contextForward
+        $contextCapture = New-InstallerDiagnosticCapture -Piped
         $contextStart = [Diagnostics.ProcessStartInfo]::new()
         $contextStart.FileName = $hostExe
         if ($contextStart.PSObject.Properties.Name -contains 'ArgumentList') {
@@ -859,11 +977,20 @@ if ($ContextualInstall) {
             Write-Error 'Context installer child could not be started.'
             exit 1
         }
-        $contextStdout = $contextChild.StandardOutput.ReadToEndAsync()
-        $contextStderr = $contextChild.StandardError.ReadToEndAsync()
+        $null = $contextChild.Handle
+        $contextFallbackStdout = $null
+        $contextFallbackStderr = $null
+        if (-not $script:InstallerDiagnosticPipeReady) {
+            # Preserve the existing producer contract when logging is unavailable.
+            # Start both drains together, but never await descendant EOF.
+            $contextFallbackStdout = $contextChild.StandardOutput.ReadToEndAsync()
+            $contextFallbackStderr = $contextChild.StandardError.ReadToEndAsync()
+        }
+        $contextWaitSeconds = if ($contextDeadline -gt 0) { $contextDeadline } else { 10 }
+        $contextExited = Wait-InstallerDiagnosticChild $contextChild $contextCapture $contextWaitSeconds
         if (
             $contextDeadline -gt 0 -and
-            -not $contextChild.WaitForExit($contextDeadline * 1000)
+            -not $contextExited
         ) {
             try {
                 & taskkill.exe /PID $contextChild.Id /T /F 2>&1 | Out-Null
@@ -889,20 +1016,22 @@ if ($ContextualInstall) {
             $contextExitCode = 124
         } else {
             if ($contextDeadline -le 0) {
-                if (-not $contextChild.WaitForExit(10000)) {
+                if (-not $contextExited) {
                     throw "Context installer child teardown is unsettled; retaining stage: $contextStage"
-                }
-                if (-not [Threading.Tasks.Task]::WaitAll(
-                    [Threading.Tasks.Task[]]@($contextStdout, $contextStderr), 10000
-                )) {
-                    throw "Context installer output is unsettled; retaining stage: $contextStage"
                 }
             }
             $contextExitCode = $contextChild.ExitCode
         }
         $contextChild.WaitForExit()
-        [Console]::Out.Write($contextStdout.GetAwaiter().GetResult())
-        [Console]::Error.Write($contextStderr.GetAwaiter().GetResult())
+        $null = Receive-InstallerDiagnosticCapture $contextChild $contextCapture -Final
+        Save-InstallerDiagnosticCapture $contextCapture
+        if ($contextFallbackStdout -and $contextFallbackStdout.IsCompleted) {
+            try { Write-InstallerDiagnosticPresentation ($contextFallbackStdout.GetAwaiter().GetResult()) } catch {}
+        }
+        if ($contextFallbackStderr -and $contextFallbackStderr.IsCompleted) {
+            try { Write-InstallerDiagnosticPresentation ($contextFallbackStderr.GetAwaiter().GetResult()) -ErrorChannel } catch {}
+        }
+        Complete-InstallerDiagnostics $contextExitCode
         Remove-Item -LiteralPath $contextStage -Recurse -Force -ErrorAction SilentlyContinue
         exit $contextExitCode
     }
@@ -1041,30 +1170,101 @@ if (-not $env:COPILOT_PLUGIN_INSTALL_STAGED -or
                 # and log. The killed child's stage dir has a dead owner pid, so
                 # the next run's pid-guarded reap cleans it; its half-built slot
                 # has no completion marker, so it is tossed + rebuilt (retry).
-                # Deadline: <NAME>_INSTALL_DEADLINE_SEC, else
-                # COPILOT_PLUGIN_INSTALL_DEADLINE_SEC, else 480s; <=0 disables.
+                # The default bounds output inactivity, not a progressing build
+                # followed by cutover. Explicit deadline overrides retain their
+                # elapsed-time meaning; <=0 disables.
                 $__wdDeadline = 480
                 $__wdEnvVar = (($__selfStageName -replace '[^A-Za-z0-9]+', '_').ToUpper()) + '_INSTALL_DEADLINE_SEC'
                 $__wdRaw = [Environment]::GetEnvironmentVariable($__wdEnvVar)
                 if (-not $__wdRaw) { $__wdRaw = $env:COPILOT_PLUGIN_INSTALL_DEADLINE_SEC }
                 if ($__wdRaw) { [void][int]::TryParse([string]$__wdRaw, [ref]$__wdDeadline) }
+                $__wdExplicit = [bool]$__wdRaw
+                if (Get-Variable -Name 'InstallerWatchdogDefaultApplied' -ValueOnly -ErrorAction SilentlyContinue) {
+                    $__wdExplicit = $false
+                }
                 $__selfStageArgs = (@('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $__selfStagedEntry) + $__selfStageFwd |
                     ForEach-Object {
                         '"' + ([regex]::Replace(
                             [regex]::Replace([string]$_, '(\\*)"', '$1$1\"'), '(\\+)$', '$1$1'
                         )) + '"'
                     }) -join ' '
-                $__wdChild = Start-Process -FilePath $__selfStageExe -PassThru -NoNewWindow `
-                    -WorkingDirectory $env:USERPROFILE `
-                    -ArgumentList $__selfStageArgs
+                $__wdStart = New-Object System.Diagnostics.ProcessStartInfo
+                $__wdStart.FileName = $__selfStageExe
+                $__wdStart.Arguments = $__selfStageArgs
+                $__wdStart.WorkingDirectory = $env:USERPROFILE
+                $__wdStart.UseShellExecute = $false
+                $__wdStart.CreateNoWindow = $true
+                $__wdStart.RedirectStandardOutput = $true
+                $__wdStart.RedirectStandardError = $true
+                $__wdChild = [Diagnostics.Process]::Start($__wdStart)
                 # Windows PowerShell must retain the handle before waiting to preserve ExitCode.
                 $null = $__wdChild.Handle
-                if ($__wdDeadline -gt 0 -and -not $__wdChild.WaitForExit($__wdDeadline * 1000)) {
-                    try { & taskkill.exe /PID $__wdChild.Id /T /F 2>&1 | Out-Null } catch {}
-                    try { Stop-Process -Id $__wdChild.Id -Force -ErrorAction SilentlyContinue } catch {}
+                $__wdClock = [Diagnostics.Stopwatch]::StartNew()
+                $__wdLastOutput = 0L
+                $__wdRootExitAt = -1L
+                $__wdExpired = $false
+                $__wdFailure = $null
+                $__wdOutputCancel = New-Object System.Threading.CancellationTokenSource
+                $__wdPipes = @(
+                    @{ Stream = $__wdChild.StandardOutput.BaseStream; Sink = [Console]::OpenStandardOutput(); Buffer = (New-Object byte[] 8192); Read = $null; Write = $null; Done = $false },
+                    @{ Stream = $__wdChild.StandardError.BaseStream; Sink = [Console]::OpenStandardError(); Buffer = (New-Object byte[] 8192); Read = $null; Write = $null; Done = $false }
+                )
+                try {
+                    foreach ($__wdPipe in $__wdPipes) {
+                        $__wdPipe.Read = $__wdPipe.Stream.ReadAsync($__wdPipe.Buffer, 0, $__wdPipe.Buffer.Length)
+                    }
+                    while ($true) {
+                        foreach ($__wdPipe in $__wdPipes) {
+                            if ($__wdPipe.Write -and $__wdPipe.Write.IsCompleted) {
+                                $null = $__wdPipe.Write.GetAwaiter().GetResult()
+                                $__wdPipe.Write = $null
+                                $__wdLastOutput = $__wdClock.ElapsedMilliseconds
+                                $__wdPipe.Read = $__wdPipe.Stream.ReadAsync($__wdPipe.Buffer, 0, $__wdPipe.Buffer.Length)
+                            }
+                            if (-not $__wdPipe.Done -and -not $__wdPipe.Write -and $__wdPipe.Read.IsCompleted) {
+                                $__wdCount = $__wdPipe.Read.GetAwaiter().GetResult()
+                                if ($__wdCount -eq 0) {
+                                    $__wdPipe.Done = $true
+                                } else {
+                                    $__wdLastOutput = $__wdClock.ElapsedMilliseconds
+                                    $__wdPipe.Write = $__wdPipe.Sink.WriteAsync(
+                                        $__wdPipe.Buffer, 0, $__wdCount, $__wdOutputCancel.Token
+                                    )
+                                }
+                            }
+                        }
+                        if ($__wdChild.HasExited) {
+                            if ($__wdRootExitAt -lt 0) { $__wdRootExitAt = $__wdClock.ElapsedMilliseconds }
+                            # Descendants can retain inherited pipes after the installer has completed.
+                            if (($__wdPipes[0].Done -and $__wdPipes[1].Done) -or
+                                ($__wdClock.ElapsedMilliseconds - $__wdRootExitAt -ge 2000)) { break }
+                        } else {
+                            $__wdElapsed = $__wdClock.ElapsedMilliseconds
+                            if (-not $__wdExplicit) { $__wdElapsed -= $__wdLastOutput }
+                            if ($__wdDeadline -gt 0 -and $__wdElapsed -ge ([long]$__wdDeadline * 1000)) {
+                                $__wdExpired = $true
+                                break
+                            }
+                        }
+                        Start-Sleep -Milliseconds 20
+                    }
+                } catch {
+                    $__wdFailure = $_
+                } finally {
+                    if ($__wdExpired -or $__wdFailure) {
+                        try { & taskkill.exe /PID $__wdChild.Id /T /F 2>&1 | Out-Null } catch {}
+                        try { Stop-Process -Id $__wdChild.Id -Force -ErrorAction SilentlyContinue } catch {}
+                    }
+                    $__wdOutputCancel.Cancel()
+                    foreach ($__wdPipe in $__wdPipes) { $__wdPipe.Stream.Dispose() }
+                    $__wdOutputCancel.Dispose()
+                }
+                if ($__wdFailure) { throw $__wdFailure }
+                if ($__wdExpired) {
                     $__wdLog = Join-Path (Join-Path $env:USERPROFILE ".$__selfStageName") 'reconcile.err.log'
                     try {
-                        Add-Content -LiteralPath $__wdLog -Value ("[{0}] WATCHDOG-KILL {1}: install exceeded {2}s deadline (child pid {3}); killed tree. Slot lacks a completion marker -> will be tossed + retried. Stage: {4}" -f ((Get-Date).ToUniversalTime().ToString('s') + 'Z'), $__selfStageName, $__wdDeadline, $__wdChild.Id, $__selfStageDir)
+                        $__wdKind = if ($__wdExplicit) { 'elapsed-time' } else { 'output-inactivity' }
+                        Add-Content -LiteralPath $__wdLog -Value ("[{0}] WATCHDOG-KILL {1}: install exceeded {2}s {5} deadline (child pid {3}); killed tree. Inspect incoming readiness and selections before retrying. Stage: {4}" -f ((Get-Date).ToUniversalTime().ToString('s') + 'Z'), $__selfStageName, $__wdDeadline, $__wdChild.Id, $__selfStageDir, $__wdKind)
                     } catch {}
                     exit 124
                 }
@@ -1322,7 +1522,10 @@ function Invoke-VersionedActivateInner {
     $prev = $null
     try {
         $savedRtRoot = $env:AGENT_RT_ROOT
+        $savedRtFollow = $env:AGENT_RT_FOLLOW
         $env:AGENT_RT_ROOT = $InstallDir
+        # Probe this root's own slot, never a migrated footprint it follows.
+        $env:AGENT_RT_FOLLOW = '0'
         $resolverSrc = Join-Path $ScriptDir 'resolve-runtime.ps1'
         if (Test-Path -LiteralPath $resolverSrc) {
             . $resolverSrc
@@ -1336,6 +1539,7 @@ function Invoke-VersionedActivateInner {
         Write-ServiceWarn "Could not resolve pre-activation runtime slot: $($_.Exception.Message)"
     } finally {
         $env:AGENT_RT_ROOT = $savedRtRoot
+        $env:AGENT_RT_FOLLOW = $savedRtFollow
     }
     if (-not (Invoke-VersionedMarkComplete)) { return $false }
     # Touch the just-superseded slot's mtime IMMEDIATELY after resolving it,
@@ -1833,7 +2037,8 @@ function Resolve-CopilotCommand {
 
 function Get-BootstrapPython {
     <# A python to run the stdlib-only versioned_runtime.py helper (#935).
-       Prefers the freshly-built slot venv python ($VenvDir, present at
+       An explicit prepared interpreter excludes discovery fallbacks.
+       Otherwise prefers the freshly-built slot venv python ($VenvDir, present at
        mark-complete before the link is swapped), then the active link's
        python, then a real base python via the `py` launcher -- avoiding the
        Windows Store 'python' alias stub. Returns $null if none.
@@ -1856,6 +2061,39 @@ function Get-BootstrapPython {
        either fallback could still resolve straight back into $VenvDir and
        defeat the whole exclusion. #>
     param([switch]$ExcludeVenvDir, [switch]$ExcludeRuntimeRoot)
+    $prepared = Get-Variable -Name BootstrapPython -ValueOnly -ErrorAction SilentlyContinue
+    if ($prepared) {
+        if (-not [IO.Path]::IsPathRooted($prepared) -or
+            [IO.Path]::GetPathRoot($prepared) -match '^(?:[/\\]|[A-Za-z]:)$' -or
+            -not [IO.File]::Exists($prepared)) {
+            throw 'The prepared bootstrap Python must be an existing absolute executable.'
+        }
+        $excludedRoot = if ($ExcludeRuntimeRoot) { $InstallDir } elseif ($ExcludeVenvDir) { $VenvDir } else { '' }
+        $probe = @'
+import json,sys
+from pathlib import Path
+assert sys.version_info >= (3, 11), 'Prepared bootstrap Python requires 3.11+'
+if sys.argv[2]:
+    boundary = Path(sys.argv[2]).resolve()
+    for value in (sys.argv[1], sys.executable, sys.prefix, sys.base_prefix,
+                  getattr(sys, '_base_executable', sys.executable)):
+        assert not Path(value).resolve().is_relative_to(boundary), 'Prepared bootstrap Python is inside the excluded runtime'
+print(json.dumps(str(Path(sys.executable).resolve())))
+'@
+        $probeError = ''
+        $selected = Invoke-Hidden -FilePath $prepared -ArgList @(
+            '-I', '-S', '-B', '-X', 'utf8', '-c', $probe, $prepared, [string]$excludedRoot
+        ) -ErrorOutput ([ref]$probeError)
+        if ($LASTEXITCODE -ne 0) {
+            throw "Prepared bootstrap Python failed qualification (exit ${LASTEXITCODE}): $selected$probeError"
+        }
+        $resolved = $selected | ConvertFrom-Json -ErrorAction Stop
+        if ($resolved -isnot [string] -or -not [IO.Path]::IsPathRooted($resolved) -or
+            -not [IO.File]::Exists($resolved)) {
+            throw 'Prepared bootstrap Python returned an invalid executable.'
+        }
+        return $resolved
+    }
     $dirs = if ($ExcludeRuntimeRoot) { @() } elseif ($ExcludeVenvDir) { @($LinkDir) } else { @($VenvDir, $LinkDir) }
     foreach ($d in $dirs) {
         if (-not $d) { continue }
@@ -2534,7 +2772,6 @@ finally:
 function Invoke-VenvPackageInstall {
     param(
         [Parameter(Mandatory)][string]$VenvPython,
-        [Parameter(Mandatory)][string]$PkgName,
         [Parameter(Mandatory)][string]$PkgDir
     )
     $uvPath = Get-ApplicationPath -Name @('uv')
@@ -2548,7 +2785,7 @@ function Invoke-VenvPackageInstall {
     return Invoke-NativeCapture {
         & $VenvPython -I (Join-Path $PSScriptRoot 'installer_dependency_policy.py') `
             --uv $uvPath -- --python $VenvPython `
-            --reinstall-package $PkgName "$PkgDir" --quiet
+            "$PkgDir" --quiet
     }
 }
 
@@ -2608,155 +2845,6 @@ function Deploy-Package {
     Get-ChildItem (Join-Path $scriptsDir 'agent-worktrees.exe.old-*') -ErrorAction SilentlyContinue |
         ForEach-Object { Remove-Item $_.FullName -Force -ErrorAction SilentlyContinue }
 
-    # Vendored config-schema-migration lib (agent-config-migrate / module
-    # config_migrate). Install it first so the package dependency resolves from
-    # the local path on every deploy. Plugin-vendored (marketplace/release
-    # layout) or, when absent, the monorepo's own canonical `libs/config-migrate`
-    # (git-checkout/dev layout, where this is a `uv`-editable canonical
-    # reference with no per-plugin copy -- vendor-pointer-generalization
-    # effort, Phase 1). Needed even when `uv` is available, since the
-    # `Invoke-VenvPackageInstall` fallback to bare `python -m pip` (used when
-    # `uv` is absent) does not honor `[tool.uv.sources]` at all.
-    $cfgMigrateDir = Join-Path $PluginDir 'libs\config-migrate'
-    if (-not (Test-Path (Join-Path $cfgMigrateDir 'pyproject.toml'))) {
-        $cfgMigrateDir = Join-Path $PluginDir '..\..\libs\config-migrate'
-    }
-    if (Test-Path (Join-Path $cfgMigrateDir 'pyproject.toml')) {
-        $libRes = Invoke-VenvPackageInstall -VenvPython $VenvPython -PkgName 'agent-config-migrate' -PkgDir $cfgMigrateDir
-        if ($libRes.ExitCode -ne 0) {
-            Write-ServiceErr "config-migrate library install failed (exit $($libRes.ExitCode))"
-            if ($libRes.Output.Trim()) { Write-ServiceErr ("install: " + $libRes.Output.Trim()) }
-            $ErrorActionPreference = $prevEAP
-            return $false
-        }
-    }
-
-    # Vendored plugin-resolution lib (agent-plugin-resolve / module
-    # plugin_resolve). Plugin-vendored (marketplace/release layout) or, when
-    # absent, the monorepo's own canonical `libs/plugin-resolve` (git-checkout/
-    # dev layout, uv-editable canonical reference -- vendor-pointer-
-    # generalization effort, Phase 1). Needed even when `uv` is available,
-    # since the `Invoke-VenvPackageInstall` fallback to bare `python -m pip`
-    # (used when `uv` is absent) does not honor `[tool.uv.sources]` at all.
-    $pluginResolveDir = Join-Path $PluginDir 'libs\plugin-resolve'
-    if (-not (Test-Path (Join-Path $pluginResolveDir 'pyproject.toml'))) {
-        $pluginResolveDir = Join-Path $PluginDir '..\..\libs\plugin-resolve'
-    }
-    if (Test-Path (Join-Path $pluginResolveDir 'pyproject.toml')) {
-        $libRes = Invoke-VenvPackageInstall -VenvPython $VenvPython -PkgName 'agent-plugin-resolve' -PkgDir $pluginResolveDir
-        if ($libRes.ExitCode -ne 0) {
-            Write-ServiceErr "plugin-resolve library install failed (exit $($libRes.ExitCode))"
-            if ($libRes.Output.Trim()) { Write-ServiceErr ("install: " + $libRes.Output.Trim()) }
-            $ErrorActionPreference = $prevEAP
-            return $false
-        }
-    }
-
-    # Vendored plugin contribution registry lib (agent-dropin-registry /
-    # module dropin_registry). Same dev/release-layout fallback as
-    # config-migrate/plugin-resolve above (vendor-pointer-generalization
-    # effort, Phase 1).
-    $dropinRegistryDir = Join-Path $PluginDir 'libs\dropin-registry'
-    if (-not (Test-Path (Join-Path $dropinRegistryDir 'pyproject.toml'))) {
-        $dropinRegistryDir = Join-Path $PluginDir '..\..\libs\dropin-registry'
-    }
-    if (Test-Path (Join-Path $dropinRegistryDir 'pyproject.toml')) {
-        $libRes = Invoke-VenvPackageInstall -VenvPython $VenvPython -PkgName 'agent-dropin-registry' -PkgDir $dropinRegistryDir
-        if ($libRes.ExitCode -ne 0) {
-            Write-ServiceErr "dropin-registry library install failed (exit $($libRes.ExitCode))"
-            if ($libRes.Output.Trim()) { Write-ServiceErr ("install: " + $libRes.Output.Trim()) }
-            $ErrorActionPreference = $prevEAP
-            return $false
-        }
-    }
-
-    # Vendored plugin activation/inventory lib (agent-plugin-activation /
-    # module plugin_activation). Installed AFTER dropin-registry and
-    # plugin-resolve above: it imports both at module load time, so its own
-    # install step must come after theirs (mirrors agent-logger's own
-    # install-order guard). Same dev/release-layout fallback (vendor-pointer-
-    # generalization effort, Phase 1).
-    $pluginActivationDir = Join-Path $PluginDir 'libs\plugin-activation'
-    if (-not (Test-Path (Join-Path $pluginActivationDir 'pyproject.toml'))) {
-        $pluginActivationDir = Join-Path $PluginDir '..\..\libs\plugin-activation'
-    }
-    if (Test-Path (Join-Path $pluginActivationDir 'pyproject.toml')) {
-        $libRes = Invoke-VenvPackageInstall -VenvPython $VenvPython -PkgName 'agent-plugin-activation' -PkgDir $pluginActivationDir
-        if ($libRes.ExitCode -ne 0) {
-            Write-ServiceErr "plugin-activation library install failed (exit $($libRes.ExitCode))"
-            if ($libRes.Output.Trim()) { Write-ServiceErr ("install: " + $libRes.Output.Trim()) }
-            $ErrorActionPreference = $prevEAP
-            return $false
-        }
-    }
-
-    # Vendored zero-downtime cutover lib (agent-zdd / module zdd). Install it
-    # before the main package so the bare `python -m pip` fallback path (used
-    # when `uv` is absent and therefore ignoring `[tool.uv.sources]`) never
-    # tries to resolve this unpublished dependency from the package index.
-    $zddDir = Join-Path $PluginDir 'libs\zdd'
-    if (Test-Path (Join-Path $zddDir 'pyproject.toml')) {
-        $libRes = Invoke-VenvPackageInstall -VenvPython $VenvPython -PkgName 'agent-zdd' -PkgDir $zddDir
-        if ($libRes.ExitCode -ne 0) {
-            Write-ServiceErr "zdd library install failed (exit $($libRes.ExitCode))"
-            if ($libRes.Output.Trim()) { Write-ServiceErr ("install: " + $libRes.Output.Trim()) }
-            $ErrorActionPreference = $prevEAP
-            return $false
-        }
-    }
-
-    # Vendored remote-login-shell lib (agent-remote-login-shell / module
-    # remote_login_shell, copilot-extensions#5207). Same dev/release-layout
-    # fallback as dropin-registry above.
-    $remoteLoginShellDir = Join-Path $PluginDir 'libs\remote-login-shell'
-    if (-not (Test-Path (Join-Path $remoteLoginShellDir 'pyproject.toml'))) {
-        $remoteLoginShellDir = Join-Path $PluginDir '..\..\libs\remote-login-shell'
-    }
-    if (Test-Path (Join-Path $remoteLoginShellDir 'pyproject.toml')) {
-        $libRes = Invoke-VenvPackageInstall -VenvPython $VenvPython -PkgName 'agent-remote-login-shell' -PkgDir $remoteLoginShellDir
-        if ($libRes.ExitCode -ne 0) {
-            Write-ServiceErr "remote-login-shell library install failed (exit $($libRes.ExitCode))"
-            if ($libRes.Output.Trim()) { Write-ServiceErr ("install: " + $libRes.Output.Trim()) }
-            $ErrorActionPreference = $prevEAP
-            return $false
-        }
-    }
-
-    # Vendored machine-transport lib (agent-machine-transport / module
-    # machine_transport). Same dev/release-layout fallback as
-    # remote-login-shell above -- installed after it since machine-transport
-    # itself depends on remote-login-shell.
-    $machineTransportDir = Join-Path $PluginDir 'libs\machine-transport'
-    if (-not (Test-Path (Join-Path $machineTransportDir 'pyproject.toml'))) {
-        $machineTransportDir = Join-Path $PluginDir '..\..\libs\machine-transport'
-    }
-    if (Test-Path (Join-Path $machineTransportDir 'pyproject.toml')) {
-        $libRes = Invoke-VenvPackageInstall -VenvPython $VenvPython -PkgName 'agent-machine-transport' -PkgDir $machineTransportDir
-        if ($libRes.ExitCode -ne 0) {
-            Write-ServiceErr "machine-transport library install failed (exit $($libRes.ExitCode))"
-            if ($libRes.Output.Trim()) { Write-ServiceErr ("install: " + $libRes.Output.Trim()) }
-            $ErrorActionPreference = $prevEAP
-            return $false
-        }
-    }
-
-    # Vendored update-telemetry lib (agent-update-telemetry / module
-    # update_telemetry). Same dev/release-layout fallback as machine-transport
-    # above; stdlib-only, so it has no ordering constraint of its own.
-    $updateTelemetryDir = Join-Path $PluginDir 'libs\update-telemetry'
-    if (-not (Test-Path (Join-Path $updateTelemetryDir 'pyproject.toml'))) {
-        $updateTelemetryDir = Join-Path $PluginDir '..\..\libs\update-telemetry'
-    }
-    if (Test-Path (Join-Path $updateTelemetryDir 'pyproject.toml')) {
-        $libRes = Invoke-VenvPackageInstall -VenvPython $VenvPython -PkgName 'agent-update-telemetry' -PkgDir $updateTelemetryDir
-        if ($libRes.ExitCode -ne 0) {
-            Write-ServiceErr "update-telemetry library install failed (exit $($libRes.ExitCode))"
-            if ($libRes.Output.Trim()) { Write-ServiceErr ("install: " + $libRes.Output.Trim()) }
-            $ErrorActionPreference = $prevEAP
-            return $false
-        }
-    }
-
     # Shared PR filter semantics must resolve locally, never from an index.
     $prFiltersDir = Join-Path $PluginDir 'libs\pr-filters'
     if (-not (Test-Path (Join-Path $prFiltersDir 'pyproject.toml'))) {
@@ -2767,14 +2855,11 @@ function Deploy-Package {
         $ErrorActionPreference = $prevEAP
         return $false
     }
-    $libRes = Invoke-VenvPackageInstall -VenvPython $VenvPython -PkgName 'agent-pr-filters' -PkgDir $prFiltersDir
-    if ($libRes.ExitCode -ne 0) {
-        Write-ServiceErr "pr-filters library install failed (exit $($libRes.ExitCode))"
-        $ErrorActionPreference = $prevEAP
-        return $false
-    }
 
-    $installRes = Invoke-VenvPackageInstall -VenvPython $VenvPython -PkgName 'agent-worktrees' -PkgDir $PluginDir
+    # One transaction installs agent-worktrees and every vendored lib (resolved
+    # through [tool.uv.sources]); each lib's [tool.uv] cache-keys makes uv
+    # rebuild it whenever its source changes, even without a version bump.
+    $installRes = Invoke-VenvPackageInstall -VenvPython $VenvPython -PkgDir $PluginDir
     $rc = $installRes.ExitCode
     $ErrorActionPreference = $prevEAP
     if ($rc -ne 0) {
@@ -2858,17 +2943,44 @@ function Get-SignedBasePython {
        `python`/`python3` on PATH -- skipping the WindowsApps App Execution
        Alias, which is a 0-byte reparse stub, not a real interpreter. Each
        candidate is verified to be a real interpreter >=3.11 before its
-       signature is checked. #>
+       signature is checked. On ARM64 Windows, native ARM64 signed interpreters
+       are preferred over x64/x86 emulated ones. #>
+    $hostArch = [Environment]::GetEnvironmentVariable('PROCESSOR_ARCHITEW6432')
+    if (-not $hostArch) { $hostArch = [Environment]::GetEnvironmentVariable('PROCESSOR_ARCHITECTURE') }
+    $isArm64 = ($hostArch -eq 'ARM64')
+    $getPeArch = {
+        param([string]$Path)
+        $fs = $null
+        try {
+            $fs = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
+            $hdr = New-Object byte[] 64
+            if ($fs.Read($hdr, 0, 64) -lt 64 -or $hdr[0] -ne 0x4D -or $hdr[1] -ne 0x5A) { return '' }
+            $peOffset = [BitConverter]::ToInt32($hdr, 0x3C)
+            if ($peOffset -lt 0 -or $peOffset -gt ($fs.Length - 6)) { return '' }
+            [void]$fs.Seek($peOffset, [IO.SeekOrigin]::Begin)
+            $sig = New-Object byte[] 6
+            if ($fs.Read($sig, 0, 6) -lt 6 -or $sig[0] -ne 0x50 -or $sig[1] -ne 0x45 -or $sig[2] -ne 0 -or $sig[3] -ne 0) { return '' }
+            switch ([BitConverter]::ToUInt16($sig, 4)) {
+                0xAA64 { return 'ARM64' }
+                0x8664 { return 'AMD64' }
+                0x014C { return 'X86' }
+                default { return '' }
+            }
+        } catch { return '' } finally { if ($null -ne $fs) { $fs.Dispose() } }
+    }
     $cands = @()
 
-    # 1. py launcher (when present) -- newest first.
+    # 1. py launcher (when present) -- newest first; native ARM64 tag first on ARM64 hosts.
     if (Get-Command py -ErrorAction SilentlyContinue) {
         foreach ($v in '3.13', '3.12', '3.11') {
-            $result = Invoke-NativeCapture {
-                & py "-$v" -c 'import sys;print(sys.executable)'
-            }
-            if ($result.ExitCode -eq 0 -and $result.Output) {
-                $cands += $result.Output
+            $selectors = if ($isArm64) { @("-$v-arm64", "-$v") } else { @("-$v") }
+            foreach ($sel in $selectors) {
+                $result = Invoke-NativeCapture {
+                    & py $sel -c 'import sys;print(sys.executable)'
+                }
+                if ($result.ExitCode -eq 0 -and $result.Output) {
+                    $cands += $result.Output
+                }
             }
         }
     }
@@ -2892,6 +3004,7 @@ function Get-SignedBasePython {
             ForEach-Object { $cands += $_.Path }
     }
 
+    $emulatedFallback = $null
     foreach ($c in ($cands | Select-Object -Unique)) {
         if (-not (Test-Path $c)) { continue }
         # Must be a real interpreter >= 3.11 ...
@@ -2903,10 +3016,19 @@ function Get-SignedBasePython {
         if ([int]$Matches[1] -lt 3 -or ([int]$Matches[1] -eq 3 -and [int]$Matches[2] -lt 11)) { continue }
         # ... and SAC-trusted (Authenticode Valid).
         try {
-            if ((Get-AuthenticodeSignature $c).Status -eq 'Valid') { return $c }
+            if ((Get-AuthenticodeSignature $c).Status -eq 'Valid') {
+                if ($isArm64) {
+                    $peArch = & $getPeArch $c
+                    if ($peArch -eq 'AMD64' -or $peArch -eq 'X86') {
+                        if (-not $emulatedFallback) { $emulatedFallback = $c }
+                        continue
+                    }
+                }
+                return $c
+            }
         } catch {}
     }
-    return $null
+    return $emulatedFallback
 }
 
 function Invoke-UvVenvWithRetry {
@@ -2926,7 +3048,7 @@ function Invoke-UvVenvWithRetry {
     $transientPattern = 'Access is denied|failed to persist temporary file'
     $uvResult = $null
     for ($i = 0; $i -lt 3; $i++) {
-        $args_ = @('venv', $VenvDir, '--python', '3.11', '--allow-existing')
+        $args_ = @('venv', $VenvDir, '--python', '3.12', '--allow-existing')
         $uvResult = Invoke-NativeCapture { & uv @args_ }
         if ($uvResult.ExitCode -ne 0) {
             # Fallback: try without version constraint
@@ -3126,7 +3248,9 @@ function Deploy-VenvAndPackage {
 }
 
 function Deploy-PythonRuntime {
-    $base = if ($WheelProfile) { $WheelPython } else { Get-SignedBasePython }
+    $base = if ($WheelProfile) { $WheelPython } elseif ($BootstrapPython) {
+        Get-BootstrapPython -ExcludeVenvDir
+    } else { Get-SignedBasePython }
     if (-not $base) { $base = Get-BootstrapPython -ExcludeVenvDir }
     if (-not $base) {
         throw 'The Python-owned installer requires a base Python 3.11+ outside the target slot.'
@@ -3169,9 +3293,36 @@ function Deploy-PythonRuntime {
             '--payload', $originPayload, '--uv', $uvPath, '--base-python', $base,
             '--result', $resultPath, '--expected-source-identity', $sourcePin) + $modeArgs
         $detail = Invoke-Hidden -FilePath $base -ArgList $arguments -StreamErrorOutput
-        if ($detail) { Write-Host $detail }
-        if ($LASTEXITCODE -eq 2) { exit 2 }
-        if ($LASTEXITCODE -ne 0) { throw "Python runtime lifecycle failed (exit $LASTEXITCODE)." }
+        $runtimeExitCode = $LASTEXITCODE
+        if ($detail) { Write-InstallerDiagnosticPresentation ($detail + [Environment]::NewLine) }
+        if ($runtimeExitCode -eq 2) { exit 2 }
+        if ($runtimeExitCode -ne 0) {
+            $failureDetail = ''
+            if ($runtimeExitCode -eq 1) {
+                try {
+                    $failedJson = Get-Content -LiteralPath $resultPath -Raw -Encoding UTF8 -ErrorAction Stop
+                    if (-not $failedJson.TrimStart().StartsWith('{')) {
+                        throw 'Lifecycle refusal result must be a JSON object'
+                    }
+                    $failedResult = $failedJson | ConvertFrom-Json -ErrorAction Stop
+                    $refusal = $failedResult.installation_refused
+                    $fields = @($refusal.PSObject.Properties.Name)
+                    if (@($failedResult.PSObject.Properties.Name) -ccontains 'runtime_version' -and
+                        $failedResult.runtime_version -is [string] -and $failedResult.runtime_version -and
+                        $fields.Count -eq 4 -and @($fields | Where-Object {
+                            $_ -cnotin @('version','settled','publication_committed','error')
+                        }).Count -eq 0 -and
+                        ($refusal.version -is [int] -or $refusal.version -is [long]) -and $refusal.version -eq 1 -and
+                        $refusal.settled -is [bool] -and $refusal.settled -eq $true -and
+                        $refusal.publication_committed -is [bool] -and
+                        $refusal.error -is [string] -and -not [string]::IsNullOrWhiteSpace($refusal.error)) {
+                        $committed = $refusal.publication_committed.ToString().ToLowerInvariant()
+                        $failureDetail = " $($refusal.error) (publication_committed=$committed)."
+                    }
+                } catch { }
+            }
+            throw "Python runtime lifecycle failed (exit $runtimeExitCode).$failureDetail"
+        }
         $result = Get-Content -LiteralPath $resultPath -Raw | ConvertFrom-Json
         if (-not $result.runtime_version -or -not $result.runtime_python) {
             throw 'Python runtime lifecycle returned an incomplete result.'
@@ -3237,7 +3388,7 @@ function Deploy-Wrappers {
     if (-not (Deploy-RuntimeResolvers)) { return $false }
 
     # Deploy hook scripts, including the consolidated pre/post client and its fallback modules.
-    foreach ($script in @('versioned_runtime.py', 'versioned_runtime_leases.py', 'versioned_runtime_construction.py', 'versioned_runtime_source.py', 'versioned_runtime_readiness.py', 'versioned_runtime_publication.py', 'killswitch_mutation.py', 'session-conduct.ps1', 'session-conduct.sh', 'session-machine.ps1', 'session-machine.sh', 'bootstrap-killswitch-guard.ps1', 'bootstrap-killswitch-guard.sh', 'bootstrap-check.ps1', 'bootstrap-check.sh', 'project-hooks.ps1', 'project-hooks.sh', 'register-nudge.ps1', 'register-nudge.sh', 'register-session.ps1', 'register-session.sh', 'deregister-session.ps1', 'deregister-session.sh', 'anchor-hygiene-check.ps1', 'anchor-hygiene-check.sh', 'provision-check.ps1', 'provision-check.sh', 'statelessness_guard.py', 'guarded_anchor_map.py', 'cross_repo_guard.py', 'anchor_shell_parser.py', 'anchor_write_guard.py', 'pr_supersede_guard.py', 'registry_root.py', 'nudge_status.py', 'bind_nudge.py', 'hook_runtime.py', 'hook_process_identity.py', 'hook_pre_relevance.py', 'hook_pre_policy.py', 'hook_policy_process.py', 'hook_lifecycle_runtime.py', 'native_source_context.py', 'pretool_killswitch.py', 'hook_client.py', 'managed_session.py', 'tool_call_forms.py', 'managed-session.ps1', 'managed-session.sh', 'execution_platform.py', 'managed_project_identity.py', 'remote_identity.py', 'hook-read-policy.json', 'versioned_runtime_native.ps1', 'pre-tool-hook.ps1', 'post-tool-hook.ps1', 'hook-facts.ps1', 'terminal_probe.py', 'bind-nudge.sh', 'bind-nudge.ps1')) {
+    foreach ($script in @('hook_resident_selection.py', 'resident-handover.ps1', 'resident-handover.sh', 'versioned_runtime.py', 'versioned_runtime_leases.py', 'versioned_runtime_construction.py', 'versioned_runtime_source.py', 'versioned_runtime_readiness.py', 'versioned_runtime_publication.py', 'killswitch_mutation.py', 'session-conduct.ps1', 'session-conduct.sh', 'session-machine.ps1', 'session-machine.sh', 'bootstrap-killswitch-json-query.awk', 'bootstrap-killswitch-uv.sh', 'bootstrap-killswitch-python-version.txt', 'bootstrap-killswitch-guard.ps1', 'bootstrap-killswitch-guard.sh', 'bootstrap-check.ps1', 'bootstrap-check.sh', 'project-hooks.ps1', 'project-hooks.sh', 'register-nudge.ps1', 'register-nudge.sh', 'register-session.ps1', 'register-session.sh', 'deregister-session.ps1', 'deregister-session.sh', 'footprint-paths.ps1', 'anchor-hygiene-check.ps1', 'anchor-hygiene-check.sh', 'provision-check.ps1', 'provision-check.sh', 'statelessness_guard.py', 'guarded_anchor_map.py', 'cross_repo_guard.py', 'posix_heredoc_parser.py', 'anchor_shell_parser.py', 'anchor_registry.py', 'anchor_write_guard.py', 'pr_supersede_guard.py', 'registry_root.py', 'nudge_status.py', 'bind_nudge.py', 'hook_runtime.py', 'hook_process_identity.py', 'hook_pre_relevance.py', 'hook_pre_policy.py', 'hook_policy_process.py', 'hook_lifecycle_runtime.py', 'hook_native_tool.py', 'hook_telemetry.py', 'native_source_context.py', 'pretool_killswitch.py', 'hook_client.py', 'path_first_guidance.py', 'session_catalog_consolidator.py', 'session_dynamic_guidance.py', 'managed_session.py', 'tool_call_forms.py', 'managed-session.ps1', 'managed-session.sh', 'execution_platform.py', 'managed_project_identity.py', 'remote_identity.py', 'hook-read-policy.json', 'versioned_runtime_native.ps1', 'pre-tool-hook.ps1', 'post-tool-hook.ps1', 'hook-facts.ps1', 'terminal_probe.py', 'bind-nudge.sh', 'bind-nudge.ps1')) {
         $src = Join-Path $ScriptDir $script
         if ($script -eq 'native_source_context.py') {
             $src = Join-Path $PluginDir "src/agent_worktrees/$script"
@@ -3308,6 +3459,19 @@ function Deploy-RuntimeResolvers {
         $dst = Join-Path $BinDir $resolver
         Publish-RuntimeFile $src $dst
         Write-ServiceOk "Runtime resolver: $resolver"
+    }
+    $terminalHostSrc = Join-Path $PluginDir 'bin\terminal-launch.ps1'
+    if (Test-Path -LiteralPath $terminalHostSrc -PathType Leaf) {
+        Publish-RuntimeFile $terminalHostSrc (Join-Path $BinDir 'terminal-launch.ps1')
+        $scriptsDest = Join-Path $InstallDir 'scripts'
+        Ensure-InstallDir $scriptsDest
+        foreach ($dep in @('daemon_instances.ps1', 'daemon_instance_runtime.pyz')) {
+            $depSrc = Join-Path $ScriptDir $dep
+            if (Test-Path -LiteralPath $depSrc -PathType Leaf) {
+                Publish-RuntimeFile $depSrc (Join-Path $scriptsDest $dep)
+            }
+        }
+        Write-ServiceOk 'Runtime terminal host: terminal-launch.ps1'
     }
     return $true
 }
@@ -3536,10 +3700,12 @@ function Ensure-PsmuxSshSafe {
        piped/NoProfile pwsh. (Same reparse-shim wall the WinGet uv.exe install
        hits.)
 
-       Fix: select the newest compatible REAL binary, remove
-       every stale marlocarlo.psmux package directory from User and process
-       PATH, and put that directory first. This does not mutate the package or
-       its server, so it remains safe while existing sessions are live. #>
+       Fix: select the newest compatible REAL binary from the WinGet packages
+       or the agent-worktrees side-by-side root, remove every stale
+       marlocarlo.psmux package and side-by-side version directory from User
+       and process PATH, and put that directory first. This does not mutate
+       any package or server, so it remains safe while existing sessions are
+       live. #>
     $packageRoot = Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Packages'
     $helper = Join-Path $PSScriptRoot 'psmux-path.ps1'
     if (-not (Test-Path -LiteralPath $helper)) {
@@ -3547,20 +3713,22 @@ function Ensure-PsmuxSshSafe {
         return
     }
     . $helper
+    $sideBySideRoot = Get-AwPsmuxSideBySideRoot
     $selected = Find-AwCompatiblePsmuxPackageBinary `
-        -PackageRoot $packageRoot
+        -PackageRoot $packageRoot -SideBySideRoot $sideBySideRoot
     if (-not $selected) {
-        Write-ServiceWarn "psmux: no compatible WinGet package binary was found; User PATH was not changed"
+        Write-ServiceWarn "psmux: no compatible WinGet package or side-by-side binary was found; User PATH was not changed"
         return
     }
 
     $userPath = Get-CopilotPersistentEnvironmentVariable -Name 'Path' -Target 'User'
     if (-not $userPath) { $userPath = '' }
     $repair = Repair-AwPsmuxPath -SelectedDirectory $selected.Directory `
-        -UserPath $userPath -ProcessPath $env:Path -PackageRoot $packageRoot
+        -UserPath $userPath -ProcessPath $env:Path -PackageRoot $packageRoot `
+        -SideBySideRoot $sideBySideRoot
     if ($repair.UserChanged) {
         Set-CopilotPersistentEnvironmentVariable -Name 'Path' -Value $repair.UserPath -Target 'User'
-        Write-ServiceChanged "psmux: selected compatible $($selected.Version) package binary and removed stale package dirs from User PATH (SSH-safe): $($selected.Directory)"
+        Write-ServiceChanged "psmux: selected compatible $($selected.Version) binary and removed stale psmux dirs from User PATH (SSH-safe): $($selected.Directory)"
     }
     $env:Path = $repair.ProcessPath
 
@@ -3612,7 +3780,8 @@ function Resolve-AwPsmuxBin {
        if (Test-Path -LiteralPath $helper) {
            . $helper
            $desired = Find-AwCompatiblePsmuxPackageBinary `
-               -PackageRoot (Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Packages')
+               -PackageRoot (Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Packages') `
+               -SideBySideRoot (Get-AwPsmuxSideBySideRoot)
            if ($desired) { return $desired.Path }
        }
        $src = $Cmd.Source
@@ -3629,16 +3798,39 @@ function Resolve-AwPsmuxBin {
 }
 
 function Ensure-Psmux {
-    <# Ensure a compatible psmux version. Versions 3.3.5 and 3.3.7+ are
-       accepted; 3.3.6 is blocked. Missing or incompatible versions are
+    <# Ensure psmux 3.4.0 or newer for new launches. Legacy providers remain
+       observable while their sessions are live. Missing or incompatible versions are
        installed/upgraded to the preferred version. The
        installer deliberately does not own the machine's winget pin -- an
        adopting machine-state package may pin an exact validated version.
        Replacement happens only when no live sessions exist, because refreshing
        the portable package
-       tears down the running psmux server and every attached session. #>
-    $installVersion = '3.3.8'
+       tears down the running psmux server and every attached session. While
+       provider activity is live or unknown, the required version is installed
+       side by side under the agent-worktrees psmux root instead; the older
+       provider keeps serving its sessions and new sessions use the newer
+       client (see visions/installer/README.md#authoritative-runtime-replacement). #>
+    $installVersion = '3.4.0'
+    $helper = Join-Path $PSScriptRoot 'psmux-path.ps1'
+    if (-not (Test-Path -LiteralPath $helper)) {
+        Write-ServiceWarn "psmux compatibility cannot be validated because the helper is missing -- not replacing it"
+        return
+    }
+    . $helper
+    if (-not (Get-Command Get-AwPsmuxBinaryVersion -ErrorAction SilentlyContinue) -or
+        -not (Get-Command Test-AwPsmuxVersionCompatible -ErrorAction SilentlyContinue) -or
+        -not (Get-Command Get-AwPsmuxSessionState -ErrorAction SilentlyContinue) -or
+        -not (Get-Command Install-AwPsmuxSideBySide -ErrorAction SilentlyContinue)) {
+        Write-ServiceWarn "psmux compatibility cannot be validated because the helper is unavailable -- not replacing it"
+        return
+    }
     if (-not (Get-Command psmux -ErrorAction SilentlyContinue)) {
+        $sessionState = Get-AwPsmuxSessionState -Path 'psmux.exe'
+        if (-not $sessionState.Known -or $sessionState.Sessions.Count -gt 0) {
+            Install-AwPsmuxSideBySideForUpdate -Version $installVersion `
+                -Reason "psmux is unavailable on PATH, but provider activity is present or unknown -- not replacing the package"
+            return
+        }
         Write-Host "  Installing psmux $installVersion (terminal multiplexer)..."
         & winget install --id marlocarlo.psmux --version $installVersion --exact `
             --accept-source-agreements --accept-package-agreements 2>&1 | Out-Null
@@ -3651,33 +3843,27 @@ function Ensure-Psmux {
         return
     }
     $muxBin = Resolve-AwPsmuxBin (Get-Command psmux -ErrorAction SilentlyContinue)
-    $helper = Join-Path $PSScriptRoot 'psmux-path.ps1'
-    if (-not (Test-Path -LiteralPath $helper)) {
-        Write-ServiceWarn "psmux compatibility cannot be validated because the helper is missing -- not replacing it"
-        return
-    }
-    . $helper
-    if (-not (Get-Command Get-AwPsmuxBinaryVersion -ErrorAction SilentlyContinue) -or
-        -not (Get-Command Test-AwPsmuxVersionCompatible -ErrorAction SilentlyContinue)) {
-        Write-ServiceWarn "psmux compatibility cannot be validated because the helper is unavailable -- not replacing it"
-        return
-    }
     $psmuxVer = Get-AwPsmuxBinaryVersion -Path $muxBin
     $psmuxDisplay = if ($psmuxVer) { $psmuxVer } else { '<unknown>' }
     $compatible = Test-AwPsmuxVersionCompatible -Version $psmuxVer
     if (-not $compatible) {
         $sessionState = Get-AwPsmuxSessionState -Path $muxBin
         if (-not $sessionState.Known) {
-            Write-ServiceWarn "psmux $psmuxDisplay is incompatible, but live-session state could not be determined -- not replacing it. Re-run 'update' after confirming all psmux sessions are closed."
+            Install-AwPsmuxSideBySideForUpdate -Version $installVersion `
+                -Reason "psmux $psmuxDisplay is incompatible, but live-session state could not be determined -- not replacing it"
+            return
         } elseif ($sessionState.Sessions.Count -gt 0) {
-            Write-ServiceWarn "psmux $psmuxDisplay is incompatible. $($sessionState.Sessions.Count) live session(s) present -- not replacing it now (that would kill them). Close all worktree sessions and re-run 'update' to upgrade."
+            Install-AwPsmuxSideBySideForUpdate -Version $installVersion `
+                -Reason "psmux $psmuxDisplay is incompatible. $($sessionState.Sessions.Count) live session(s) present -- not replacing it now (that would kill them)"
+            return
         } else {
             Write-ServiceChanged "psmux $psmuxDisplay is incompatible -- refreshing the portable package"
             & winget install --id marlocarlo.psmux --version $installVersion --exact `
                 --uninstall-previous --force --accept-source-agreements `
                 --accept-package-agreements 2>&1 | Out-Null
             $selected = Find-AwCompatiblePsmuxPackageBinary `
-                -PackageRoot (Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Packages')
+                -PackageRoot (Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Packages') `
+                -SideBySideRoot (Get-AwPsmuxSideBySideRoot)
             if ($selected) {
                 Write-ServiceOk "psmux upgraded to compatible version $($selected.Version)"
             } else {
@@ -3686,6 +3872,25 @@ function Ensure-Psmux {
         }
     } else {
         Write-ServiceOk "psmux available ($psmuxDisplay; compatible)"
+    }
+    Ensure-PsmuxSshSafe
+}
+
+function Install-AwPsmuxSideBySideForUpdate {
+    <# Live or unknown provider activity blocks package replacement. Install
+       the required version beside the old one, then select it on PATH. The
+       old provider and its sessions are not stopped or changed. #>
+    param(
+        [Parameter(Mandatory)][string]$Version,
+        [Parameter(Mandatory)][string]$Reason
+    )
+    $root = Get-AwPsmuxSideBySideRoot
+    Write-ServiceChanged "$Reason; installing psmux $Version side by side under $root"
+    $result = Install-AwPsmuxSideBySide -Version $Version -Root $root
+    if ($result.Status -in @('installed', 'present')) {
+        Write-ServiceOk "psmux $($result.Version) is available side by side at $($result.Directory); existing sessions were not changed"
+    } else {
+        Write-ServiceWarn "psmux side-by-side install did not complete: $($result.Message). Existing sessions were not changed; new sessions stay blocked until a compatible psmux is available."
     }
     Ensure-PsmuxSshSafe
 }
@@ -4559,7 +4764,7 @@ switch ($Action) {
         }
 
         # Optional: psmux terminal multiplexer for session persistence. New
-        # installs use 3.3.8; existing compatible versions remain supported.
+        # installs use 3.4.0; live legacy providers are never replaced here.
         # See Ensure-Psmux (shared with 'update' so existing boxes self-heal).
         if (-not $ContextualInstall) {
             Ensure-Psmux
@@ -5014,3 +5219,5 @@ switch ($Action) {
         Stop-RuntimeConstruction
     }
 }
+
+Complete-InstallerDiagnostics 0

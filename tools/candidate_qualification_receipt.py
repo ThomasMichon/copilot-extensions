@@ -8,6 +8,7 @@ import json
 from pathlib import Path, PurePosixPath
 import re
 import stat
+from typing import Any
 import zipfile
 
 from promotion_unit_contract import (
@@ -86,14 +87,14 @@ def regular_bytes(root: Path, name: str, *, max_bytes: int = MAX_PACKET_FILE_BYT
     return raw
 
 
-def load_manifest(source_root: Path, name: str) -> tuple[dict, str]:
+def load_manifest(source_root: Path, name: str) -> tuple[dict[str, Any], str]:
     if not isinstance(name, str) or not name.endswith(".json"):
         raise UnitQualificationError("the admitted unit manifest must name a JSON file")
     raw = regular_bytes(source_root, name)
     return admit_manifest(decode_json(raw)), hashlib.sha256(raw).hexdigest()
 
 
-def input_equivalence(source_root: Path, candidate_root: Path, manifest: dict) -> str:
+def input_equivalence(source_root: Path, candidate_root: Path, manifest: dict[str, Any]) -> str:
     sources = manifest["sources"]
     if len({name.casefold() for name in sources}) != len(sources):
         raise UnitQualificationError("unit input paths have case-equivalent aliases")
@@ -106,9 +107,9 @@ def input_equivalence(source_root: Path, candidate_root: Path, manifest: dict) -
 
 
 def packet_binding(
-    directory: Path, *, source_sha: str, manifest: dict, source_root: Path,
+    directory: Path, *, source_sha: str, manifest: dict[str, Any], source_root: Path,
     development_root: Path | None = None,
-) -> dict:
+) -> dict[str, Any]:
     try:
         from promotion_unit_packet import verify_packet
     except ModuleNotFoundError as exc:
@@ -117,12 +118,10 @@ def packet_binding(
         name: regular_bytes(directory, name, max_bytes=MAX_UNIT_EVIDENCE_FILE_BYTES)
         for name in PACKET_FILES
     }
-    arguments = dict(
-        expected_source_sha=source_sha, expected_manifest=manifest, source_root=source_root,
+    verified = verify_packet(
+        directory, expected_source_sha=source_sha, expected_manifest=manifest, source_root=source_root,
+        development_root=development_root,
     )
-    if development_root is not None:
-        arguments["development_root"] = development_root
-    verified = verify_packet(directory, **arguments)
     fields = {
         "profile", "source_sha", "manifest_sha256", "manifest_file_sha256",
         "proof_sha256", "coverage_sha256", "packet_sha256", "manifest", "proof",
@@ -173,8 +172,9 @@ def artifact_identity(artifact_id: object, artifact_digest: object) -> None:
 def producer_binding(
     *, repository: str, run_id: int, attempt: int, control_sha: str,
     artifact_id: int, artifact_digest: str,
-    workflow: object, run: object, jobs: list[dict], artifact: object,
-) -> dict:
+    workflow: object, run: object, jobs: list[dict[str, Any]], artifact: object,
+    max_archive_bytes: int = MAX_ARCHIVE_BYTES,
+) -> dict[str, Any]:
     artifact_identity(artifact_id, artifact_digest)
     if (
         not isinstance(workflow, dict) or not _positive(workflow.get("id"))
@@ -219,7 +219,7 @@ def producer_binding(
         or artifact.get("name") != UNIT_ARTIFACT or artifact.get("expired") is not False
         or artifact.get("digest") != artifact_digest
         or type(artifact.get("size_in_bytes")) is not int
-        or not 0 < artifact["size_in_bytes"] <= MAX_ARCHIVE_BYTES
+        or not 0 < artifact["size_in_bytes"] <= max_archive_bytes
         or not isinstance(artifact.get("workflow_run"), dict)
     ):
         raise UnitQualificationError("unit artifact provider metadata is unavailable or conflicting")
@@ -243,9 +243,13 @@ def producer_binding(
     }
 
 
-def verify_archive(raw: bytes, *, expected_digest: str, expected_size: int, packet_files: dict) -> None:
+def verify_archive(
+    raw: bytes, *, expected_digest: str, expected_size: int, packet_files: dict[str, str],
+    max_member_bytes: int = MAX_UNIT_EVIDENCE_FILE_BYTES, max_packet_bytes: int = MAX_PACKET_BYTES,
+) -> None:
+    """Admit the hosted packet archive; derived packets pass their own larger bounds."""
     if (
-        not isinstance(raw, bytes) or len(raw) != expected_size or len(raw) > MAX_ARCHIVE_BYTES
+        not isinstance(raw, bytes) or len(raw) != expected_size or len(raw) > max_packet_bytes + 64 * 1024
         or "sha256:" + hashlib.sha256(raw).hexdigest() != expected_digest
         or not isinstance(packet_files, dict) or set(packet_files) != set(PACKET_FILES)
     ):
@@ -255,8 +259,8 @@ def verify_archive(raw: bytes, *, expected_digest: str, expected_size: int, pack
             members = archive.infolist()
             if (
                 len(members) != len(PACKET_FILES) or {member.filename for member in members} != set(PACKET_FILES)
-                or sum(member.file_size for member in members) > MAX_PACKET_BYTES
-                or any(member.file_size > MAX_UNIT_EVIDENCE_FILE_BYTES or member.is_dir() or member.flag_bits & 1
+                or sum(member.file_size for member in members) > max_packet_bytes
+                or any(member.file_size > max_member_bytes or member.is_dir() or member.flag_bits & 1
                        or stat.S_ISLNK(member.external_attr >> 16) for member in members)
             ):
                 raise UnitQualificationError("unit artifact archive has an unexpected member inventory")

@@ -63,6 +63,10 @@ class HostConfig:
     fleet_policy: Path | None = None
     installation_id: str | None = None
 
+    @property
+    def requires_provider_sources(self) -> bool:
+        return any(source.get("type") == "provider" for source in self.sources)
+
     def core_environment(self) -> dict[str, str]:
         inline = {"role": "host", "corpus": {"sources": list(self.sources)}}
         encoded = base64.urlsafe_b64encode(json.dumps(inline).encode("utf-8")).decode("ascii")
@@ -108,9 +112,16 @@ def _source(value: Any, index: int) -> dict[str, Any]:
     label = f"sources[{index}]"
     raw = _mapping(value, label, {"name", "type", "path", "ref", "auth", "trust_domain", "remote"})
     name = _text(raw.get("name"), f"{label}.name")
+    if raw.get("type") == "provider":
+        _mapping(raw, label, {"name", "type"})
+        if name == "all":
+            raise ConfigurationError(f"{label}.name: all is reserved for unfiltered indexing")
+        return {"name": name, "type": "provider"}
     kind = _text(raw.get("type", name.split(":", 1)[0]), f"{label}.type")
     if kind not in {"git", "github"} or name.split(":", 1)[0] != kind:
-        raise ConfigurationError(f"{label}: supported source types are git and github")
+        raise ConfigurationError(
+            f"{label}: supported source types are git, github and explicit type: provider"
+        )
     result: dict[str, Any] = {"name": name, "type": kind}
     if kind == "git":
         result["_repo_path"] = str(_path(raw.get("path"), f"{label}.path"))

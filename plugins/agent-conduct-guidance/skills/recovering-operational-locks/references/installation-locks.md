@@ -54,3 +54,25 @@ retrying. If only the backup exists, preserve it and retry the legitimate
 operation; do not recreate the old stale lock. If both exist, inspect the new
 original as a potentially live successor. Neither a receipt nor quarantine proves
 that the interrupted update's payload/runtime cutover is coherent.
+
+## New-footprint and promoted-footprint guards
+
+On machines using the unified application footprint
+(`~/.copilot-extensions/apps/<app>/`, selected by
+`~/.copilot-extensions/install-footprint` = `new`) or a local constant-target
+promoted footprint (`tools/local_promoted_footprint.py`), distinguish these
+operational guards from legacy installation-context directory locks:
+
+| Guard / artifact | Owner & meaning | Safe recovery boundary |
+|---|---|---|
+| `<parent>/.<output>.rw.lock` | Kernel-backed shared-read / exclusive-write footprint lease coordinating active readers, installers, promotions, and `--prune-only`. | Persistent lock file — **never delete it**. The kernel releases the lock when the holding process exits or the machine reboots. |
+| `<output>/.local-promotion-in-progress.json` | Fail-closed marker written while mirroring a new constant-target promoted footprint into `<output>`. | **Never delete blindly** to silence an error. Recover through `tools/local_promoted_footprint.py` (fresh promotion or `--restore <backup-dir> --output <output>`), which restores a verified target and clears the marker atomically. |
+| `.cleanup-pending.<staged>` | Boot-ID-aware cleanup guard protecting staged promotion or rollback-recovery directories. | Handled automatically by `tools/local_promoted_footprint.py` (`promote` and `--prune-only`); never wildcard-delete sibling `.<output>.*` directories while a promotion is active or `.local-promotion-in-progress.json` exists. |
+| Live-session generation leases (PID-backed) | Protect retired legacy `generations/<id>` directories referenced by running Copilot sessions. | Verified automatically by `tools/local_promoted_footprint.py --prune-only`. Never delete a generation referenced by a live session. |
+| `~/.copilot-extensions/maintenance.json` | Per-machine maintenance / migration standby notice (`status: "active"` with `ownerSessionId`, `summary`, `startedAt`). | Inspect owner first (`worktree-manager footprint migrate --status` if a migration owns it); never clear another active session's hold without confirmed owner inactivity and explicit authorization. |
+| `~/.copilot-extensions/footprint-migration/<id>/` | Detached legacy-to-new migration runner journal and rollback state. | Inspect with `worktree-manager footprint migrate --status`; never interrupt a running migration or delete journals while rollback may still be needed. |
+
+Note: multi-marketplace installation cells (`~/.copilot-extensions/marketplaces/<id>/`)
+are retired for new adoption (`docs/COMPATIBILITY.md`); the `lock-inspect` /
+`lock-repair` recipe above remains available for legacy roots and historical
+cell installations.

@@ -9,8 +9,8 @@ SCRIPT = Path(__file__).resolve().parent / "check-marketplace-isolation.py"
 REPO = SCRIPT.parent.parent
 
 _spec = importlib.util.spec_from_file_location("check_marketplace_isolation", SCRIPT)
-cmi = importlib.util.module_from_spec(_spec)
 assert _spec and _spec.loader
+cmi = importlib.util.module_from_spec(_spec)
 sys.modules[_spec.name] = cmi
 _spec.loader.exec_module(cmi)
 
@@ -67,41 +67,6 @@ def test_inventory_categories(tmp_path: Path) -> None:
             "Run `agent-example status` before continuing.\n",
         ),
         root,
-    ) == ["bare-agent-command"]
-    assert _categories(
-        _write(
-            root,
-            "plugins/example/skills/example/SKILL.md",
-            "> ```bash\n"
-            "> agent-worktrees knowledge compose-plugins\n"
-            "> ```\n",
-        ),
-        root,
-    ) == ["bare-agent-command"]
-    assert _categories(
-        _write(
-            root,
-            "plugins/example/skills/example/SKILL.md",
-            "Run `agent-example verify\n<name>` before continuing.\n",
-        ),
-        root,
-    ) == ["bare-agent-command"]
-    assert _categories(
-        _write(
-            root,
-            "plugins/example/skills/example/SKILL.md",
-            "```\nagent-example verify\n<name>\n```\n",
-        ),
-        root,
-    ) == ["bare-agent-command"]
-    assert _categories(
-        _write(
-            root,
-            "plugins/example/skills/example/SKILL.md",
-            "Run `agent-example verify\n<name>` before continuing. "
-            "<!-- marketplace-isolation: allow legacy-management -->\n",
-        ),
-        root,
     ) == []
 
     _write(
@@ -116,31 +81,7 @@ def test_inventory_categories(tmp_path: Path) -> None:
             "Run `session-sync run --prune` now.\n",
         ),
         root,
-    ) == ["bare-agent-command"]
-    assert _categories(
-        _write(
-            root,
-            "plugins/example/skills/example/SKILL.md",
-            "session-sync run --prune\n",
-        ),
-        root,
-    ) == ["bare-agent-command"]
-    assert _categories(
-        _write(
-            root,
-            "plugins/example/skills/example/SKILL.md",
-            "Session-sync is machine-local.\n",
-        ),
-        root,
     ) == []
-    assert _categories(
-        _write(
-            root,
-            "plugins/example/skills/example/SKILL.md",
-            "- session-sync run --prune\n",
-        ),
-        root,
-    ) == ["bare-agent-command"]
     assert _categories(
         _write(
             root,
@@ -180,15 +121,6 @@ def test_inventory_categories(tmp_path: Path) -> None:
     assert _categories(
         _write(
             root,
-            "plugins/example/skills/example/SKILL.md",
-            "`agent-bridge\n"
-            "live-sessions progress --handle example`\n",
-        ),
-        root,
-    ) == ["bare-agent-command"]
-    assert _categories(
-        _write(
-            root,
             "plugins/example/src/example/runtime.js",
             "function launch(cmd) { return spawn(cmd, []); }\n"
             "launch(\n"
@@ -199,36 +131,23 @@ def test_inventory_categories(tmp_path: Path) -> None:
     ) == ["path-sibling-launch"]
 
 
-def test_payload_catalog_adopter_capabilities_avoid_bare_global_commands() -> None:
-    patterns = cmi._command_patterns(REPO)
-    for plugin in (
-        "agent-bridge",
-        "agent-codespaces",
-        "agent-containers",
-        "agent-dispatch",
-        "agent-logger",
-        "agent-machines",
-        "agent-mcp",
-        "agent-ssh",
-        "agent-vault",
-        "agent-worktrees",
-        "context-handoff",
-        "copilot-extensions-harness",
-        "customizing-copilot",
-        "efforts",
-        "harness-knowledge",
-        "visions",
-        "wsl-setup",
-    ):
-        findings = [
-            finding
-            for surface in ("skills", "agents")
-            if (REPO / "plugins" / plugin / surface).is_dir()
-            for capability in (REPO / "plugins" / plugin / surface).rglob("*.md")
-            for finding in cmi._scan_file(capability, REPO, patterns)
-            if finding.category == "bare-agent-command"
-        ]
-        assert findings == [], plugin
+def test_capabilities_use_path_first_commands_without_catalog_argv0_placeholders() -> None:
+    import re
+
+    placeholder_re = re.compile(
+        r"<[^>\n]{0,80}?(?:catalog[^>\n]{0,40}?argv\[0\]|argv\[0\]\s+from\s+caller)>"
+    )
+    offenders: list[str] = []
+    for surface in ("skills", "agents", "rules"):
+        for path in (REPO / "plugins").glob(f"*/{surface}/**/*"):
+            if not path.is_file() or path.suffix.lower() not in {".md", ".mdc"}:
+                continue
+            rel = path.relative_to(REPO).as_posix()
+            if rel.startswith("plugins/agent-index/"):
+                continue
+            if placeholder_re.search(path.read_text(encoding="utf-8")):
+                offenders.append(rel)
+    assert offenders == []
 
 
 def test_payload_manifest_command_is_a_declaration_not_a_path_launch(

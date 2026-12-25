@@ -1,0 +1,9 @@
+{
+  "comment": "Record Manager launcher ownership across independently loaded application runtimes without relaxing physical file identity checks.",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}

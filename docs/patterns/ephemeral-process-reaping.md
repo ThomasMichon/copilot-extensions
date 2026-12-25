@@ -92,6 +92,14 @@ not arrive:
    Checkout cleanup likewise defers when a live process holds a cwd beneath
    the checkout; cwd containment is evidence of use, not process ownership.
    It must not kill a mux session or unrelated process to make removal succeed.
+6. **Bound finished control records, sidecar locks, and diagnostic archives
+   automatically.** Reaping a process is only half of process hygiene: every
+   daemon or process manager that creates per-instance records, lock sidecars,
+   or rotated structured logs must also run automatic bounded pruning
+   (completion, startup, and periodic TTL- and count-capped GC that preserves
+   live PIDs and active locks, plus corrupt-archive isolation) so finished
+   metadata cannot accumulate indefinitely across weeks of operation. See
+   [service-lifecycle-supervision](service-lifecycle-supervision.md).
 
 ## Rationale
 

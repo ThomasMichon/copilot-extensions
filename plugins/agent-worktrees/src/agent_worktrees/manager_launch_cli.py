@@ -14,14 +14,20 @@ import json
 import os
 import platform
 import re
-import subprocess
+import shutil
+import signal
+import subprocess as subprocess
 import sys
+import threading
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from types import ModuleType
+from typing import Any, Literal, ParamSpec, TypeVar, cast
 
 from . import config as cfg, output
 from . import control_plane_providers as _cpp
+from . import terminal_launch as _terminal_launch
 from .update_events import bounded
 
 _WORKTREE_MANAGER_BIN = "worktree-manager"
@@ -50,7 +56,11 @@ _parse_control_plane_provider_manifest = _cpp._parse_control_plane_provider_mani
 _discover_control_plane_provider_manifests = _cpp._discover_control_plane_provider_manifests
 
 
-def _core():
+_P = ParamSpec("_P")
+_T = TypeVar("_T")
+
+
+def _core() -> ModuleType:
     # Local import: avoids a module-load-time cycle with front_door_cli
     # (which imports this module to re-export its names) -- same seam
     # control_plane_providers.py's own lazy imports already preserve.
@@ -59,10 +69,10 @@ def _core():
     return core
 
 
-def _core_helper(name: str, local):
+def _core_helper(name: str, local: Callable[_P, _T]) -> Callable[_P, _T]:
     candidate = vars(_core()).get(name)
     if callable(candidate) and candidate is not local:
-        return candidate
+        return cast(Callable[_P, _T], candidate)
     return local
 
 
@@ -72,7 +82,7 @@ def _select_control_plane_provider_manifest() -> _ControlPlaneProviderManifest |
 
 
 def _control_plane_provider_selection(
-    *, directory: Path | None = None,
+    *, directory: Path | None = None, allow_unavailable_application: bool = False,
 ) -> tuple[_ControlPlaneProviderManifest | None, str]:
     # Preserve the upstream selection result; recovery also binds the standalone
     # machine registry explicitly, as the Terminal-profile consumer already does.
@@ -81,15 +91,31 @@ def _control_plane_provider_selection(
         _discover_control_plane_provider_manifests,
     )
     manifests = discover(directory=directory) if directory is not None else discover()
+
+    def unavailable(manifest: _ControlPlaneProviderManifest) -> bool:
+        return bool(getattr(manifest, "binding_unavailable", False)) and not (
+            allow_unavailable_application and manifest.layout_bound and _cpp._application_layout_selected()
+        )
+
     selected = os.environ.get(_CONTROL_PLANE_PROVIDER_ENV, "").strip()
     if selected:
         manifest = manifests.get(selected)
+        if (
+            manifest is None and allow_unavailable_application and selected == _WORKTREE_MANAGER_BIN
+            and _cpp._application_layout_selected()
+        ):
+            return None, ""
         diagnostic = "" if manifest is not None else (
             f"Selected control-plane provider {bounded(selected, 120)!r} is not registered."
         )
+        if manifest is not None and unavailable(manifest):
+            return None, "Selected Worktree Manager application binstub is unavailable."
         return manifest, diagnostic
     if len(manifests) == 1:
-        return next(iter(manifests.values())), ""
+        manifest = next(iter(manifests.values()))
+        if unavailable(manifest):
+            return None, "Selected Worktree Manager application binstub is unavailable."
+        return manifest, ""
     if manifests:
         return None, (
             "Multiple control-plane providers are registered; set "
@@ -114,12 +140,28 @@ def _worktree_manager_path() -> str | None:
     return manifest.command[0] if manifest is not None else None
 
 
+def _windows_powershell_host() -> str:
+    """PowerShell host the launch-session.cmd shim picks: pwsh on PATH, else Windows PowerShell."""
+    return shutil.which("pwsh") or os.path.join(
+        os.environ.get("SystemRoot", r"C:\Windows"),
+        "System32", "WindowsPowerShell", "v1.0", "powershell.exe",
+    )
+
+
 def _launch_probe_env() -> dict[str, str]:
     """Subprocess env for Manager/launch probes."""
     env = {**os.environ, "PYTHONUTF8": "1"}
     env.pop("PYTHONHOME", None)
     env.pop("UV_INTERNAL__PYTHONHOME", None)
     return env
+
+
+def _bind_application_command_environment(command: list[str], env: dict[str, str]) -> None:
+    if (
+        command and Path(command[0]) == _cpp._application_binstub_path()
+        and _cpp._application_layout_selected()
+    ):
+        env[_WORKTREE_MANAGER_ROOT_ENV] = str(_cpp._registered_manager_root())
 
 
 def _safe_probe_diagnostic(
@@ -164,49 +206,72 @@ def _probe_worktree_manager_version(
     command: list[str],
     *,
     attempts: int = 2,
-    timeout: float = 20.0,
+    timeout: float | None = 20.0,
 ) -> tuple[tuple[int, int, int, int] | None, subprocess.CompletedProcess[str] | None]:
-    """Run a fast ``--version`` probe and parse a comparable version tuple.
+    """Keep recovery probes finite; foreground entry explicitly opts out."""
+    from agent_procutil.owned_process import OwnedCleanupError
 
-    Retries on a bare timeout only -- never on a genuine spawn failure (a
-    missing/non-executable binstub, which another attempt cannot fix). A cold
-    ``uv run`` resync (e.g. right after a self-update, or under heavy
-    concurrent load from other worktree/session activity on the same
-    machine) has been observed to take several seconds on its own, well
-    within an installed Manager's legitimate startup budget -- treating one
-    slow probe as conclusively "unusable" was too quick to call a real,
-    working install uninstalled/broken (the loud reinstall-from-scratch
-    guidance) when it was really just transient load.
-    """
-    probe_attempts = max(1, attempts)
+    if timeout is None:
+        from agent_procutil.owned_process import require_caller_owned_support
+
+        try:
+            require_caller_owned_support()
+        except (OSError, RuntimeError) as error:
+            _report_manager_probe_failure(
+                "Control-plane --version probe requires unavailable caller-owned process support.",
+                str(error),
+            )
+            return None, None
+    probe_attempts = 1 if timeout is None else max(1, attempts)
     timeout_detail: str | bytes = ""
     for _attempt in range(probe_attempts):
         try:
-            proc = subprocess.run(
-                command,
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-                env=_launch_probe_env(),
+            environment = _launch_probe_env()
+            probe_command = list(command)
+            _bind_application_command_environment(probe_command, environment)
+            if os.name == "nt" and probe_command[0].lower().endswith((".cmd", ".bat")):
+                probe_command = _terminal_launch._batch_probe_command(probe_command, environment)
+            if timeout is None:
+                from agent_procutil.owned_process import run_caller_owned
+
+                proc = run_caller_owned(
+                    probe_command, env=environment, timeout=None,
+                    max_stdout_bytes=4096, max_stderr_bytes=4096,
+                )
+            else:
+                proc = subprocess.run(
+                    probe_command, capture_output=True, text=True, timeout=timeout,
+                    env=environment,
+                )
+        except OwnedCleanupError:
+            raise
+        except UnicodeError as error:
+            detail = error.object if isinstance(error, UnicodeDecodeError) else str(error)
+            _report_manager_probe_failure(
+                "Control-plane --version probe output could not be decoded.", detail,
             )
+            return None, None
         except subprocess.TimeoutExpired as error:
             timeout_detail = (
                 _safe_probe_diagnostic(error.stderr or "")
                 or _safe_probe_diagnostic(error.stdout or "")
                 or timeout_detail
             )
+            if timeout is None:
+                _report_manager_probe_failure(
+                    "Control-plane --version command reported a timeout.", timeout_detail,
+                )
+                return None, None
             continue
-        except (OSError, subprocess.SubprocessError) as error:
+        except (OSError, subprocess.SubprocessError, _terminal_launch._UnsafeBatchArguments) as error:
             _report_manager_probe_failure(
-                "Control-plane --version probe could not start.", str(error),
+                "Control-plane --version probe could not start or complete.", str(error),
             )
             return None, None
         if proc.returncode != 0:
             return None, proc
-        version = _parse_comparable_version(proc.stdout or "")
-        if version is None:
-            return None, proc
-        return version, proc
+        return _parse_comparable_version(proc.stdout or ""), proc
+    assert timeout is not None
     _report_manager_probe_failure(
         f"Control-plane --version probe timed out after {probe_attempts} attempts "
         f"({timeout:g}s each).",
@@ -222,18 +287,20 @@ class _ManagerHealth:
     diagnostic: str = ""
 
 
-def _worktree_manager_health() -> _ManagerHealth:
+def _worktree_manager_health(*, foreground: bool = False) -> _ManagerHealth:
     """Distinguish first-run absence from a selected provider's failed probe."""
     manifest, selection_error = _control_plane_provider_selection()
     if selection_error:
         return _ManagerHealth("failed", diagnostic=selection_error)
     if manifest is None:
         return _ManagerHealth("absent")
-    version, proc = _core_helper(
+    probe = _core_helper(
         "_probe_worktree_manager_version", _probe_worktree_manager_version
-    )([*manifest.command, "--version"])
+    )
+    command = [*manifest.command, "--version"]
+    version, proc = probe(command, timeout=None) if foreground else probe(command)
     if proc is None:
-        reason = "its --version health check could not complete (could not start or timed out)"
+        reason = "its --version health check could not complete"
     elif proc.returncode != 0:
         reason = f"its --version health check failed (exit {proc.returncode})"
     elif version is None:
@@ -272,8 +339,7 @@ def _usable_worktree_manager() -> tuple[str, ...] | None:
 
 
 def _worktree_manager_root() -> Path:
-    configured = os.environ.get(_WORKTREE_MANAGER_ROOT_ENV, "").strip()
-    return Path(configured).expanduser() if configured else Path.home() / ".worktree-manager"
+    return _cpp._registered_manager_root()
 
 
 def _current_version_slot(root: Path) -> Path | None:
@@ -281,13 +347,11 @@ def _current_version_slot(root: Path) -> Path | None:
         version = (root / "current-version").read_text(encoding="utf-8").strip()
     except OSError:
         return None
-    if not version:
+    if not version or version in (".", "..") or any(char in version for char in ("/", "\\", "\0")):
         return None
     versions_dir = (root / "versions").resolve()
     slot = (versions_dir / version).resolve()
-    try:
-        slot.relative_to(versions_dir)
-    except ValueError:
+    if slot.parent != versions_dir:
         return None
     return slot
 
@@ -384,7 +448,7 @@ def _agent_worktrees_launch_command(project: str | None) -> list[str]:
 
 def _resolve_direct_launch_plan(
     project: str | None, passthrough: list[str]
-) -> tuple[dict[str, object], str | None]:
+) -> tuple[dict[str, Any], str | None]:
     """Resolve the same launch plan the mux launchers consume, but in Python."""
     resolve_args = _agent_worktrees_launch_command(project)
     resolve_args += ["resolve", "--no-mux", *passthrough]
@@ -411,7 +475,165 @@ def _resolve_direct_launch_plan(
     return plan, project
 
 
-def _wait_for_launch_child(proc: subprocess.Popen) -> int:
+def cmd_launch(argv: list[str]) -> int:
+    """Default action: exec into launch-session.sh with passthrough args.
+
+    Consumes ``--no-update``, ``--no-mux``, and ``--verbose`` and propagates
+    them as environment variables so launch-session.sh can read them.
+    """
+    _terminal_launch.validate_or_exit()
+    core = _core()
+    env_set: Callable[[str, str], None] = core._env_set
+    watchdog_callback: Callable[[], None] = core._fire_launch_resolution_watchdog
+    resolution_timeout: float = core._LAUNCH_RESOLUTION_TIMEOUT_SECS
+    passthrough: list[str] = []
+    for arg in argv:
+        if arg == "--no-update":
+            env_set("WORKTREE_NO_UPDATE", "1")
+        elif arg == "--no-mux":
+            env_set("WORKTREE_NO_MUX", "1")
+        elif arg == "--verbose":
+            env_set("WORKTREE_VERBOSE", "1")
+        else:
+            passthrough.append(arg)
+
+    # Bounds the resolution below (never the handoff itself, which cancels
+    # this before blocking on the child/session -- see the docstring above).
+    # The `finally` is the safety net: cancel unconditionally on EVERY exit
+    # path (normal return, sys.exit, or an unexpected exception raised
+    # anywhere below) -- an explicit .cancel() at a specific handoff point is
+    # a documentation aid, never the only thing standing between a failure
+    # here and a real, unmocked timer left armed in the background.
+    _watchdog = threading.Timer(
+        resolution_timeout, watchdog_callback
+    )
+    _watchdog.daemon = True
+    _watchdog.start()
+    try:
+        launch_project = cfg.active_project()
+        launcher_args = (
+            ["--project", launch_project, *passthrough] if launch_project else passthrough
+        )
+
+        # Resolve launch support from the same validated runtime root that
+        # entered this Python process. An explicit cell must never fall back
+        # to legacy.
+        from . import registry_paths
+
+        context = registry_paths.installation_context()
+        inst_dir = (
+            Path(context["pluginRoot"])
+            if context is not None
+            else cfg.install_dir()
+        )
+        if context is not None:
+            env_set("AGENT_WORKTREES_LAUNCH_RUNTIME_ROOT", str(inst_dir))
+            try:
+                env_set(
+                    "AGENT_WORKTREES_LAUNCH_RECOVERY_ANCHOR",
+                    cfg.load_config(project=launch_project).default_repo.anchor,
+                )
+            except (OSError, RuntimeError, ValueError):
+                os.environ.pop("AGENT_WORKTREES_LAUNCH_RECOVERY_ANCHOR", None)
+        detect_platform: Callable[[], str] = getattr(cfg, "detect_platform")
+        plat = detect_platform()
+        legacy_name = "launch-session.cmd" if plat == "windows" else "launch-session.sh"
+        # Phase 3b Sub-slice 2a Step 2 cutover complete (efforts/active/
+        # worktree-manager-control-plane/phase-3b-mux-relocation.md): the
+        # relocated Worktree Manager path has been live on real hardware for
+        # months (multiple self-updated versions observed), so the in-plugin
+        # launch-session/pane-wrapper rollback tier is retired along with the
+        # files themselves. agent-worktrees never re-derives a mux launcher of
+        # its own; the ONLY tiers are the relocated Worktree Manager launcher
+        # (a "bring your own mux" controller today, generalized later per the
+        # session-hosting vision) and the direct, non-mux fallback below.
+        candidate = _core_helper(
+            "_usable_worktree_manager_launcher_dir", _usable_worktree_manager_launcher_dir,
+        )()
+        launch_bin = candidate if candidate is not None and (candidate / legacy_name).exists() else None
+        if launch_bin is None:
+            output.warn(
+                "No launch-session script found (neither the relocated "
+                "Worktree Manager launcher nor the in-plugin fallback); "
+                "launching Copilot directly without mux."
+            )
+            return _core_helper(
+                "_run_direct_launch_fallback", _run_direct_launch_fallback,
+            )(
+                launch_project, passthrough, on_handoff=_watchdog.cancel,
+            )
+
+        if plat == "windows":
+            launch_script = launch_bin / "launch-session.cmd"
+        else:
+            launch_script = launch_bin / "launch-session.sh"
+
+        if plat == "windows":
+            # Launch shapes on Windows (copilot-extensions #102 -- launcher
+            # depth):
+            #   * ACP / --stdio: start `launch-session.ps1` directly with the same
+            #     host and flags the .cmd uses (pwsh, else Windows PowerShell;
+            #     -NoProfile -NoLogo -ExecutionPolicy Bypass -File) and the same
+            #     PYTHONHOME clearing. The .cmd only forwarded `%*` to that command;
+            #     it never touched stdin, and Popen inherits the same std handles,
+            #     so the JSON-RPC channel is unchanged. Going through cmd.exe
+            #     capped argv at its 8191-char command-line limit ("The command line
+            #     is too long." with ~118 --plugin-dir args); CreateProcess allows
+            #     32767.
+            #   * Interactive: hand off straight to `pwsh -File launch-session.ps1`,
+            #     dropping the cmd.exe shim entirely -- one fewer resident process
+            #     per worktree session. The .cmd's only extra job (native recovery
+            #     when the venv is broken) is unreachable here anyway: reaching
+            #     cmd_launch means Python already ran, so the venv is healthy.
+            #   * No sibling .ps1 deployed: fall back to the cmd.exe -> .cmd shim.
+            is_stdio = "--stdio" in passthrough or "--acp" in passthrough
+            ps1 = launch_script.with_name("launch-session.ps1")
+            launch_env: dict[str, str] | None = None
+            if not ps1.exists():
+                argv = ["cmd.exe", "/c", str(launch_script), *launcher_args]
+            elif is_stdio:
+                argv = [
+                    _windows_powershell_host(),
+                    "-NoProfile", "-NoLogo", "-ExecutionPolicy", "Bypass",
+                    "-File", str(ps1), *launcher_args,
+                ]
+                launch_env = {k: v for k, v in os.environ.items() if k.upper() != "PYTHONHOME"}
+            else:
+                argv = ["pwsh.exe", "-NoProfile", "-NoLogo", "-File", str(ps1), *launcher_args]
+            # Popen + wait (never os.exec on Windows, which has no true exec and
+            # would detach the child from the console): hold the console and catch
+            # KeyboardInterrupt (Ctrl+C) so the child (launch-session.ps1) can finish
+            # its try/finally handoff check + post-exit finalization instead of being
+            # killed mid-cleanup.
+            proc = subprocess.Popen(argv, env=launch_env)
+            _watchdog.cancel()  # resolution is done -- the wait below is expected
+            try:
+                rc = proc.wait()
+            except KeyboardInterrupt:
+                # Ctrl+C was sent to the entire console process group.
+                # The child (pwsh -> copilot, or cmd.exe -> pwsh -> copilot in
+                # stdio mode) received it too. Wait for the child to finish its
+                # cleanup (handoff check, post-exit finalization) rather than
+                # killing it.
+                try:
+                    rc = proc.wait(timeout=30)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    rc = 130  # 128 + SIGINT(2)
+            sys.exit(rc)
+        else:
+            os.execvp("bash", ["bash", str(launch_script), *launcher_args])
+        return 1  # unreachable -- os.execvp replaces process
+    finally:
+        _watchdog.cancel()
+
+
+
+def _wait_for_launch_child(
+    proc: subprocess.Popen[bytes], *, on_handoff: Callable[[], None] | None = None,
+) -> int:
+    if on_handoff is not None:
+        on_handoff()
     try:
         return proc.wait()
     except KeyboardInterrupt:
@@ -433,7 +655,10 @@ def _run_post_exit_for_direct_launch(project: str | None, worktree_id: str) -> N
         )
 
 
-def _run_direct_launch_fallback(project: str | None, passthrough: list[str]) -> int:
+def _run_direct_launch_fallback(
+    project: str | None, passthrough: list[str], *,
+    on_handoff: Callable[[], None] | None = None,
+) -> int:
     """Launch Copilot directly from the resolved plan when mux support is absent."""
     while True:
         plan, project = _resolve_direct_launch_plan(project, passthrough)
@@ -454,8 +679,22 @@ def _run_direct_launch_fallback(project: str | None, passthrough: list[str]) -> 
             if not isinstance(ssh_alias, str) or not isinstance(remote_cmd, str):
                 output.err("Remote launch plan is missing ssh handoff details.")
                 return 1
-            proc = subprocess.Popen(["ssh", "-t", ssh_alias, remote_cmd])  # headless-guard: allow interactive SSH in caller's console
-            return _wait_for_launch_child(proc)
+            argv = ["ssh", "-t", ssh_alias, remote_cmd]
+            if os.name != "nt":
+                if on_handoff is not None:
+                    on_handoff()
+                previous = {}
+                try:
+                    for name in ("SIGPIPE", "SIGXFZ", "SIGXFSZ"):
+                        signum = getattr(signal, name, None)
+                        if signum is not None:
+                            previous[signum] = signal.signal(signum, signal.SIG_DFL)
+                    os.execvp(argv[0], argv)
+                finally:
+                    for signum, handler in previous.items():
+                        signal.signal(signum, handler)
+            proc = subprocess.Popen(argv)  # headless-guard: allow interactive SSH in caller's console
+            return _wait_for_launch_child(proc, on_handoff=on_handoff)
         if action != "exec":
             output.err(f"Unknown launch action: {action}")
             return 1
@@ -476,7 +715,7 @@ def _run_direct_launch_fallback(project: str | None, passthrough: list[str]) -> 
         child_env.pop("WORKTREE_ID", None)
         child_env.pop("WORKTREE_PROJECT", None)
         proc = subprocess.Popen(cmd, cwd=work_dir, env=child_env)
-        rc = _wait_for_launch_child(proc)
+        rc = _wait_for_launch_child(proc, on_handoff=on_handoff)
         worktree_id = plan.get("worktree_id")
         if isinstance(worktree_id, str) and worktree_id and plan.get("post_exit"):
             _run_post_exit_for_direct_launch(project, worktree_id)
@@ -484,7 +723,11 @@ def _run_direct_launch_fallback(project: str | None, passthrough: list[str]) -> 
 
 
 def _exec_worktree_manager(
-    mgr: str | tuple[str, ...] | list[str], project: str | None, *, subcommand: list[str] | None = None
+    mgr: str | tuple[str, ...] | list[str],
+    project: str | None,
+    *,
+    subcommand: list[str] | None = None,
+    force_tty: bool = False,
 ) -> int:
     """Hand an invocation off to the Worktree Manager (the seam).
 
@@ -516,7 +759,16 @@ def _exec_worktree_manager(
     Picker invocation; only processes that never opted out of this job stay
     tied to it.
     """
-    argv = [mgr] if isinstance(mgr, str) else list(mgr)
+    prefix = [mgr] if isinstance(mgr, str) else list(mgr)
+    if project and subcommand in (["update"], ["update", "--no-project-controller"]):
+        from .manager_recovery import prepare_project_manager_release
+
+        try:
+            prepare_project_manager_release(tuple(prefix), project)
+        except (OSError, RuntimeError, ValueError) as error:
+            output.err(str(error))
+            return 1
+    argv = list(prefix)
     if subcommand:
         argv += list(subcommand)
     if project:
@@ -525,6 +777,7 @@ def _exec_worktree_manager(
         **os.environ,
         _WORKTREE_MANAGER_ENGINE_ARGV_ENV: json.dumps(_agent_worktrees_launch_command(None)),
     }
+    _bind_application_command_environment(prefix, env)
     if subcommand and subcommand[0] == "update":
         from update_driver import participant_environment
 
@@ -533,9 +786,15 @@ def _exec_worktree_manager(
         from .terminal_launch import select_receiver
         from agent_procutil import spawn_sync_in_kill_on_close_job
 
-        prefix = [mgr] if isinstance(mgr, str) else list(mgr)
-        selected, env = select_receiver(prefix, env)
+        selected, env = select_receiver(prefix, env, timeout=10 if subcommand else None)
         argv = [*selected, *argv[len(prefix):]]
+        if force_tty and not subcommand:
+            from . import cli_relearn
+
+            if cli_relearn.manager_supports_force_tty(
+                selected, fallback_prefix=prefix, environ=env
+            ):
+                argv.append("--force-tty")
         proc, job_handle = spawn_sync_in_kill_on_close_job(argv, env=env)
         try:
             try:
@@ -558,6 +817,11 @@ def _exec_worktree_manager(
                 except (ProcessLookupError, OSError):
                     pass
         sys.exit(rc)
+    if force_tty and not subcommand:
+        from . import cli_relearn
+
+        if cli_relearn.manager_supports_force_tty(prefix, environ=env):
+            argv.append("--force-tty")
     os.execvpe(argv[0], argv, env)
     return 1
 
@@ -636,7 +900,8 @@ def cmd_noninteractive_bare() -> int:
         file=sys.stderr,
     )
     print(file=sys.stderr)
-    rc = _core().cmd_worktree_dispatch(["list"])
+    dispatch: Callable[[list[str]], int] = _core().cmd_worktree_dispatch
+    rc = dispatch(["list"])
     print(file=sys.stderr)
     print(
         f"Manage it with: {project} worktree <create|status|push|finalize|cleanup>",
@@ -657,7 +922,8 @@ def cmd_headless_bare() -> int:
         file=sys.stderr,
     )
     print(file=sys.stderr)
-    rc = _core().cmd_worktree_dispatch(["list"])
+    dispatch: Callable[[list[str]], int] = _core().cmd_worktree_dispatch
+    rc = dispatch(["list"])
     print(file=sys.stderr)
     print(
         f"Manage it with: {project} worktree <create|status|push|finalize|cleanup>",
@@ -666,10 +932,16 @@ def cmd_headless_bare() -> int:
     return rc
 
 
-def dispatch_bare_invocation(has_project: bool) -> int:
+def dispatch_bare_invocation(
+    has_project: bool,
+    *,
+    force_tty: bool = False,
+    guard_agent_session: bool = False,
+) -> int:
     """Handle the bare no-args front door."""
     # Local import: cmd_help_unrouted stays in front_door_cli (part A); this
     # module is part B. See this module's own docstring for the split.
+    from . import cli_relearn
     from . import front_door_cli as _fdc
 
     is_noninteractive = _core_helper("_is_noninteractive_invocation", _is_noninteractive_invocation)
@@ -690,9 +962,20 @@ def dispatch_bare_invocation(has_project: bool) -> int:
     if has_project:
         if is_headless():
             return headless_bare()
-    health = manager_health()
+    if guard_agent_session:
+        guarded = cli_relearn.guard_agent_interactive_launch(force_tty=force_tty)
+        if guarded is not None:
+            return guarded
+    health = (
+        manager_health(foreground=True)
+        if manager_health is _worktree_manager_health else manager_health()
+    )
     project = cfg.active_project() if has_project else None
     if health.command:
+        if force_tty and cli_relearn.accepts_kwarg(exec_worktree_manager, "force_tty"):
+            return cast(Callable[..., int], exec_worktree_manager)(
+                health.command, project, force_tty=True
+            )
         return exec_worktree_manager(health.command, project)
     if health.diagnostic:
         with output.stdout_to_stderr():
@@ -700,7 +983,8 @@ def dispatch_bare_invocation(has_project: bool) -> int:
     if bundled_picker_available():
         if has_project:
             output.warn("Launching the bundled picker.")
-            return _core().cmd_launch([])
+            launch: Callable[[list[str]], int] = _core().cmd_launch
+            return launch([])
         rc = help_unrouted()
     else:
         rc = manager_install_trigger(project)

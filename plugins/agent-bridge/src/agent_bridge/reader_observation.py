@@ -7,19 +7,20 @@ import logging
 import re
 import subprocess
 import time
+from collections.abc import Mapping
 from concurrent.futures import Future
-from typing import TypeVar
+from typing import Any, TypeVar
 
 from agent_procutil.metrics import (
     CpuIssue,
     CpuObservation,
     OwnedProcessCpuSampler,
     ProcessIdentity,
-    SampleAccounting,
 )
+from agent_procutil.metrics_accounting import SampleAccounting
 
-from .reader_command import OwnedReaderCommand
 from .reader_collector import CollectorLedger, CollectorSource
+from .reader_command import OwnedReaderCommand
 from .telemetry import emit
 
 log = logging.getLogger("agent-bridge")
@@ -174,9 +175,20 @@ class ReaderCpuObservation:
             self._sample_holder = None
             return observation, None
 
-    async def run(self, cmd: list[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+    async def run(
+        self,
+        cmd: list[str],
+        *,
+        timeout: float,
+        env: Mapping[str, str] | None = None,
+        cwd: str | None = None,
+    ) -> subprocess.CompletedProcess[str]:
         owned = OwnedReaderCommand()
-        command = asyncio.create_task(asyncio.to_thread(owned.run, cmd, timeout=timeout))
+        if env is None and cwd is None:
+            launch = asyncio.to_thread(owned.run, cmd, timeout=timeout)
+        else:
+            launch = asyncio.to_thread(owned.run, cmd, timeout=timeout, env=env, cwd=cwd)
+        command = asyncio.create_task(launch)
         command.add_done_callback(lambda task: _consume_task_failure(task, "command"))
         receipt = asyncio.wrap_future(owned.receipt)
         root: ProcessIdentity | None = None
@@ -184,7 +196,8 @@ class ReaderCpuObservation:
         issue: CpuIssue | None = None
         sampler: OwnedProcessCpuSampler | None = None
         try:
-            await asyncio.wait({command, receipt}, return_when=asyncio.FIRST_COMPLETED)
+            pending: set[asyncio.Future[Any]] = {command, receipt}
+            await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
             if receipt.done():
                 root = receipt.result()
             if root is not None:

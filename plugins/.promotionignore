@@ -1,0 +1,4 @@
+# Plugin test suites. Installs, hooks, extensions and runtimes never read
+# them; CI runs them from Dev (scheduled plugin-test workflows check out dev)
+# and no promotion candidate unit executes their modules.
+/*/tests

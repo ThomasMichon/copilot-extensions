@@ -28,7 +28,7 @@ import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, cast
 
 from . import _worktrees, mesh, mesh_refresh
 
@@ -65,7 +65,7 @@ class Driver:
         return f"{self.plugin}:{self.module}"
 
 
-def make_result(state: str, detail: str, auth_requests: list | None = None) -> dict[str, Any]:
+def make_result(state: str, detail: str, auth_requests: list[Any] | None = None) -> dict[str, Any]:
     return {
         "schema": RESULT_SCHEMA,
         "version": RESULT_VERSION,
@@ -76,7 +76,7 @@ def make_result(state: str, detail: str, auth_requests: list | None = None) -> d
 
 
 def exit_code(result: dict[str, Any]) -> int:
-    return STATE_EXIT.get(result.get("state"), 1)
+    return STATE_EXIT.get(cast(str, result.get("state")), 1)
 
 
 # --- topology ---------------------------------------------------------------
@@ -133,7 +133,7 @@ def load_machines(path: Path) -> dict[str, Any]:
         doc = mesh._load(path, strict=True)
     except (OSError, ValueError, UnicodeError) as exc:
         raise DriverError(str(exc)) from exc
-    return doc["machines"]
+    return cast(dict[str, Any], doc["machines"])
 
 
 def select_local_machine(
@@ -165,7 +165,19 @@ def select_local_machine(
 # --- module discovery -------------------------------------------------------
 
 
-def _git_toplevel(cwd: Path) -> Path | None:
+def _git_toplevel(cwd: Path, *, deadline: float | None = None) -> Path | None:
+    """Resolve a checkout or its materialized bare anchor without foreign selectors."""
+    import time
+
+    def _git_timeout() -> float:
+        if deadline is None:
+            return 10.0
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired(["git"], 0.0)
+        return min(10.0, remaining)
+
+    environment = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
     try:
         from agent_procutil import no_window_kwargs
 
@@ -174,18 +186,42 @@ def _git_toplevel(cwd: Path) -> Path | None:
             capture_output=True,
             text=True,
             check=False,
-            timeout=10,
+            timeout=_git_timeout(),
             stdin=subprocess.DEVNULL,
             # Inherited GIT_DIR/GIT_WORK_TREE would override -C and select
             # another repository's marketplaces.
-            env={key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")},
+            env=environment,
             **no_window_kwargs(),
         )
-    except (OSError, subprocess.TimeoutExpired):
+        if done.returncode == 0 and done.stdout.strip():
+            return Path(done.stdout.strip())
+        # Managed bare anchors can retain project files beside .git. They
+        # have no Git work tree, but their own trusted settings still apply.
+        bare = subprocess.run(
+            ["git", "-C", str(cwd), "rev-parse", "--is-bare-repository", "--absolute-git-dir"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=_git_timeout(),
+            stdin=subprocess.DEVNULL,
+            env=environment,
+            **no_window_kwargs(),
+        )
+    except subprocess.TimeoutExpired:
+        if deadline is not None and time.monotonic() >= deadline:
+            raise
         return None
-    if done.returncode != 0 or not done.stdout.strip():
+    except OSError:
         return None
-    return Path(done.stdout.strip())
+    fields = bare.stdout.strip().splitlines()
+    if bare.returncode != 0 or len(fields) != 2 or fields[0] != "true":
+        return None
+    git_dir = Path(fields[1]).resolve()
+    root = git_dir.parent
+    selected = cwd.resolve()
+    if git_dir.name != ".git" or not _within(selected, root) or _within(selected, git_dir):
+        return None
+    return root
 
 
 def _read_json(path: Path) -> Any:
@@ -350,34 +386,57 @@ def _payload_root() -> Path | None:
         return None
 
 
+def _fleet_manager_module_path(driver: Driver) -> Path | None:
+    """Resolve packaged Gateway SSH driver modules shipped by ``fleet-manager``."""
+    module_name: str | None = None
+    if driver.plugin == "fleet-manager":
+        module_name = driver.module
+    elif driver.plugin == "gateway-ssh" and driver.module == "topology":
+        module_name = "topology"
+    if module_name is None:
+        return None
+    try:
+        from fleet_manager.gateway_ssh import driver_module_path
+    except ImportError:
+        return None
+    return driver_module_path(module_name)
+
+
 def find_module(
     driver: Driver,
     cwd: Path,
     *,
     home: Path | None = None,
     payload_root: Callable[[], Path | None] = _payload_root,
+    deadline: float | None = None,
 ) -> Path:
     """Locate ``<plugin-root>/transports/<module>/module.yaml``.
 
-    Tiers are searched in order (agent-ssh payload, calling repo's directory
-    marketplaces, installed plugins); the first tier with any hit wins and
-    must contain exactly one distinct match. Repository marketplaces are
-    consulted only when Copilot trusts the checkout (``trustedFolders``),
-    and marketplace/installed candidates must be effectively enabled
-    (``enabledPlugins`` in repo local, repo, then user settings, else the
-    installed inventory record).
+    Tiers are searched in order (agent-ssh payload, installed fleet-manager
+    package for ``fleet-manager:*``, calling repo's directory marketplaces,
+    installed plugins, then compatibility alias ``gateway-ssh:topology`` in
+    installed ``fleet-manager`` when no explicit ``gateway-ssh`` plugin is
+    disabled); the first tier with any hit wins and must contain exactly one
+    distinct match. Repository marketplaces are consulted only when Copilot
+    trusts the checkout (``trustedFolders``), and marketplace/installed
+    candidates must be effectively enabled (``enabledPlugins`` in repo local,
+    repo, then user settings, else the installed inventory record).
     """
     tiers: list[list[Path]] = []
     if driver.plugin == "agent-ssh":
         root = payload_root()
         tiers.append([root] if root is not None else [])
-    repo_root = _git_toplevel(cwd)
-    trusted = bool(repo_root) and repository_trusted(repo_root, home)
+    if driver.plugin == "fleet-manager":
+        packaged = _fleet_manager_module_path(driver)
+        if packaged is not None:
+            tiers.append([packaged.parents[2]])
+    repo_root = _git_toplevel(cwd, deadline=deadline) if deadline is not None else _git_toplevel(cwd)
+    trusted = repo_root is not None and repository_trusted(repo_root, home)
     untrusted_repo = bool(repo_root) and not trusted
-    activation = _Activation(home, _repo_settings(repo_root) if trusted else (None, None))
+    activation = _Activation(home, _repo_settings(repo_root) if trusted and repo_root is not None else (None, None))
     disabled: list[str] = []
     directory: list[Path] = []
-    if trusted:
+    if trusted and repo_root is not None:
         for market, root in _directory_marketplace_roots(repo_root, driver.plugin):
             identity = f"{driver.plugin}@{market}"
             if activation.explicit(identity) is True:
@@ -393,6 +452,10 @@ def find_module(
         elif (root / "transports" / driver.module / "module.yaml").is_file():
             disabled.append(identity)
     tiers.append(installed)
+    if driver.plugin == "gateway-ssh" and driver.module == "topology" and not disabled:
+        compat = _fleet_manager_module_path(driver)
+        if compat is not None:
+            tiers.append([compat.parents[2]])
     for roots in tiers:
         hits: list[Path] = []
         for root in roots:
@@ -634,7 +697,9 @@ def bounded_runner(argv: list[str], *, timeout: float, cwd: str) -> Any:
     )
 
 
-def run_entrypoint(inv: Invocation, *, runner=bounded_runner, windows: bool | None = None) -> dict[str, Any]:
+def run_entrypoint(
+    inv: Invocation, *, runner: Callable[..., Any] = bounded_runner, windows: bool | None = None,
+) -> dict[str, Any]:
     is_windows = os.name == "nt" if windows is None else windows
     args = ["--machine", inv.machine, "--machines", str(inv.machines_file)]
     if inv.apply:
@@ -666,17 +731,20 @@ def run_entrypoint(inv: Invocation, *, runner=bounded_runner, windows: bool | No
     return result
 
 
-def _stderr_target() -> Any:
+def _stderr_target() -> int:
     for stream in (sys.stderr, sys.__stderr__):
+        if stream is None:
+            continue
         try:
-            return stream.fileno()
+            return cast(int, stream.fileno())
         except (AttributeError, ValueError, OSError):
             continue
     return subprocess.DEVNULL
 
 
 def run_auth_command(
-    command: list[str], module_dir: Path, *, runner=subprocess.run, windows: bool | None = None
+    command: list[str], module_dir: Path, *, runner: Callable[..., Any] = subprocess.run,
+    windows: bool | None = None,
 ) -> int:
     """Run an operator auth command attached to the console.
 
@@ -688,7 +756,7 @@ def run_auth_command(
     try:
         head = resolve_auth_executable(command[0], module_dir, windows=is_windows)
         argv = script_argv(head, command[1:], windows=is_windows)
-        return runner(argv, check=False, cwd=str(module_dir), stdout=_stderr_target()).returncode
+        return cast(int, runner(argv, check=False, cwd=str(module_dir), stdout=_stderr_target()).returncode)
     except DriverError as exc:
         print(f"[FAIL] {exc}", file=sys.stderr)
         return 126
@@ -718,7 +786,7 @@ class Request:
 def run(
     req: Request,
     *,
-    runner=bounded_runner,
+    runner: Callable[..., Any] = bounded_runner,
     auth_runner: Callable[[list[str]], int] | None = None,
     hostname: str | None = None,
     console: Callable[[], bool] = _console_attached,

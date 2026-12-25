@@ -15,6 +15,7 @@ _procutil = sys.modules[__package__]
 async def spawn_in_kill_on_close_job(
     *args: str,
     require_job: bool = False,
+    low_integrity: bool = False,
     **kwargs: Any,
 ) -> tuple[asyncio.subprocess.Process, JobHandle | None]:
     """Spawn a child already contained by a kill-on-close Job Object.
@@ -31,7 +32,22 @@ async def spawn_in_kill_on_close_job(
     With ``require_job=True``, failure kills and settles the suspended child
     before raising, without ever resuming it. Off Windows this is
     a plain ``asyncio.create_subprocess_exec`` call returning ``(process, None)``.
+
+    With ``low_integrity=True`` (Windows only), the child is created atomically
+    inside a non-breakaway ``KILL_ON_JOB_CLOSE`` Job using a privilege-reduced
+    Low Mandatory Level (``S-1-16-4096``) restricted duplicate of the caller's
+    primary token (without ``SANDBOX_INERT``). On non-Windows platforms
+    ``low_integrity=True`` fails closed with ``NotImplementedError`` instead of
+    silently spawning at normal integrity.
     """
+    if type(low_integrity) is not bool:
+        raise ValueError("low_integrity must be a boolean")
+    if low_integrity:
+        if not _procutil._is_windows():
+            raise NotImplementedError("low_integrity spawn is only supported on Windows")
+        from . import _windows_low_integrity
+
+        return await _windows_low_integrity.spawn_async(*args, **kwargs)
     if not _procutil._is_windows():
         process = await _procutil.asyncio.create_subprocess_exec(*args, **kwargs)
         return process, None

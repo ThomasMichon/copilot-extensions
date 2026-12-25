@@ -2,15 +2,52 @@
 
 from __future__ import annotations
 
+import dataclasses
 import time
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
 
-from .models import SessionStatus
+from agent_killswitch import tripped
+
+from .pending_stop import is_pending, retry_pending_stops
+from .session_host.host_index import is_retiring, launch_identity
+from .session_host.host_record import is_unreapable
+from .session_host_launch_fence import LaunchFencePendingError
 from .session_manager import SessionBusyError, log
+from .session_status import SessionStatus
+
+if TYPE_CHECKING:
+    from .session_manager import Session, SessionManager
+
+# Trips the Session Host reaping added for leaked Hosts (ACP disconnect reap,
+# dormant STOPPED Host reap, 0-turn orphan end); read live on every decision.
+SESSION_HOST_REAPING_KILLSWITCH_GUID = "61e30431-d330-42a0-8daa-5d3b6833718e"
+
+
+def session_host_reaping_tripped() -> bool:
+    """Whether the Session Host reaping KillSwitch restores the prior behavior."""
+    return tripped(SESSION_HOST_REAPING_KILLSWITCH_GUID)
 
 
 class _SessionMonitoringMixin:
     """Session monitoring, heartbeat, and reap sweeps."""
+
+    async def _persist_unreapable(self, session_id: str, rec: Any) -> Any:
+        """Mark ``rec``'s launch unreapable on the Host index; the marked record.
+
+        Raises (:class:`LaunchFencePendingError`) when the mark cannot be committed,
+        so a caller keeps the client that identifies the launch's surviving work.
+        """
+        self = cast("SessionManager", self)
+        if rec is None or is_unreapable(rec):
+            return rec
+        marked = dataclasses.replace(rec, extra={**rec.extra, "unreapable": True})
+        await self._fence_launch_off_loop(session_id, rec, replacement=marked)
+        return marked
+
+    def _host_marked_unreapable(self, session_id: str) -> bool:
+        """Whether the session's indexed launch is marked never to be reaped."""
+        self = cast("SessionManager", self)
+        return self._host_index is not None and is_unreapable(self._host_index.get(session_id))
 
     async def recover_disconnected_hosts(self) -> int:
         """In-session liveness-driven reattach for host-backed sessions (P1).
@@ -26,6 +63,7 @@ class _SessionMonitoringMixin:
         availability check on each pass, including venues skipped at startup.
         Returns the count reattached.
         """
+        self = cast("SessionManager", self)
         if self._host_index is None:
             return 0
         from .session_host.version_mux import HostDisposition, plan_host
@@ -82,13 +120,22 @@ class _SessionMonitoringMixin:
             # already holds the lock.
             if session._lifecycle_lock.locked():
                 continue
-            if await self._reattach_or_note_failure(
-                rec, session, keep=keep,
-                codespace_availability=codespace_availability, now=now,
-            ):
+            try:
+                reattached = await self._reattach_or_note_failure(
+                    rec, session, keep=keep,
+                    codespace_availability=codespace_availability, now=now,
+                )
+            except LaunchFencePendingError as exc:
+                # A refused reap of a child found dead is no failed attach: the
+                # launch keeps its record for a later pass, uncounted toward
+                # dormancy or backoff.
+                log.warning("Session %s Host reap is pending: %s", rec.session_id, exc)
+                continue
+            if reattached:
                 recovered += 1
         if recovered:
             log.info("Recovered %d disconnected host-backed session(s)", recovered)
+        await retry_pending_stops(self)
         return recovered
 
     async def reconcile_wedged_running(self, now: float | None = None) -> int:
@@ -128,11 +175,14 @@ class _SessionMonitoringMixin:
         per-session isolated; a single failure never stalls the sweep. Returns the
         count reconciled (resynced + interrupted).
         """
+        self = cast("SessionManager", self)
         now = now if now is not None else time.time()
         healed = 0
         for sid, session in list(self._sessions.items()):
             if session.status != SessionStatus.RUNNING:
                 continue
+            if self._host_index is not None and is_pending(self._host_index.get(sid)):
+                continue  # an unconfirmed stop owns it; never resync over it
             liveness = session.liveness_state(now)
             if liveness not in ("stalled", "disconnected"):
                 continue
@@ -215,6 +265,7 @@ class _SessionMonitoringMixin:
         are still pinned. Empty (the common case) unless a breaking host-layer
         change has left older hosts running.
         """
+        self = cast("SessionManager", self)
         if self._host_index is None:
             return []
         from .session_host.version_mux import is_compatible
@@ -233,13 +284,19 @@ class _SessionMonitoringMixin:
         one may outlive the configured ``session_host_stale_reap_seconds`` sprawl
         bound. This re-evaluates every live host and reaps those whose disposition
         is REAP_STOPPED or FORCE_REAP -- never touching a compatible host or a
-        stranded host still within the bound. Returns the count reaped.
+        stranded host still within the bound. Runs synchronously on the event
+        loop: a session whose launch lock is held is left to its in-flight
+        operation, and each busy sample and its reap have no await between
+        them (a local reap's exit wait blocks the loop for at most 0.5 s).
+        Returns the count reaped.
         """
+        self = cast("SessionManager", self)
         if self._host_index is None:
             return 0
         from .session_host.version_mux import HostDisposition, plan_host
 
         self._prune_dead_hosts()
+        self._finish_interrupted_retirements()
         now = time.time()
         reaped = 0
         for rec in self._live_host_records():
@@ -251,8 +308,14 @@ class _SessionMonitoringMixin:
             )
             if plan.disposition in (HostDisposition.REAP_STOPPED,
                                     HostDisposition.FORCE_REAP):
-                self._reap_host_record(rec, plan.reason)
-                reaped += 1
+                # REAP_STOPPED is a child-liveness verdict, which reads an
+                # unqueryable process as stopped: a hosted launch then needs
+                # positive exit evidence. FORCE_REAP is the age bound's policy.
+                if self._reap_unless_busy(
+                    rec, plan.reason,
+                    require_exit=plan.disposition is not HostDisposition.FORCE_REAP,
+                ):
+                    reaped += 1
         return reaped
 
     # -- Subscriber tracking + idle reaper (#1826) ----------------------------
@@ -264,6 +327,7 @@ class _SessionMonitoringMixin:
         the session is being watched. Paired with ``remove_subscriber`` in the
         SSE stream's teardown. No-op for an unknown session.
         """
+        self = cast("SessionManager", self)
         sid = self._resolve_ref(session_id) or session_id
         s = self._sessions.get(sid)
         if s is not None:
@@ -276,6 +340,7 @@ class _SessionMonitoringMixin:
         idle-reaper TTL clock starts from the moment it became unwatched (not
         from the last turn).
         """
+        self = cast("SessionManager", self)
         sid = self._resolve_ref(session_id) or session_id
         s = self._sessions.get(sid)
         if s is not None:
@@ -283,24 +348,61 @@ class _SessionMonitoringMixin:
             if s.subscriber_count == 0:
                 s.touch()
 
+    def _is_protected_zero_turn(self, session: Session) -> bool:
+        """Whether a 0-turn session resumes by reattaching its live Host.
+
+        A native-owner resume, a retained workspace allocation or a provider
+        embodiment has no conversation to ``load_session`` yet but must keep
+        its Host, so the idle reaper never ends it or reaps that Host.
+        """
+        self = cast("SessionManager", self)
+        from .acquisition_contract import AcquisitionRefused
+        from .owned_workspace import retains_allocation
+        from .session_resume import _NATIVE_OWNER_CALLER_PREFIX
+
+        worktree_id = session.target.worktree_id
+        if (
+            worktree_id is not None
+            and session.caller_id == _NATIVE_OWNER_CALLER_PREFIX + worktree_id
+        ):
+            return True
+        try:
+            if retains_allocation(session):
+                return True
+        except AcquisitionRefused:
+            return True  # another session's allocation is never ours to tear down
+        return bool(self._db.execute_read(
+            "SELECT 1 FROM provider_embodiments WHERE session_id=? LIMIT 1",
+            (session.session_id,),
+        ))
+
     async def sweep_idle_sessions(self, *, now: float | None = None) -> int:
-        """Stop idle, unwatched sessions past the reap TTL (#1826).
+        """Free idle, unwatched sessions past the reap TTL (#1826).
 
         The bridge owns session process lifetime: a session that is IDLE (agent
         at its own stop -- never mid-turn), has ZERO active subscribers, holds no
-        active background sub-agents, **has run at least one turn** (so it has a
-        persisted ACP conversation a fresh child can ``load_session``), is **not
-        backed by a live remote Session Host** (whose far-side child's activity
-        the frontend cannot see -- dotfiles#1633), and has been idle+unwatched at
-        least ``idle_reap_ttl_seconds`` is **stopped with its host child reaped**
-        -- freeing the Copilot process while leaving the session resumable (fresh
-        child + ``load_session`` replay). This is what lets a front (Neuron
-        Forge) merely connect/disconnect and never reap for resource reasons.
+        active background sub-agents, is **not backed by a live remote Session
+        Host** (whose far-side child's activity the frontend cannot see --
+        dotfiles#1633), and has been idle+unwatched at least
+        ``idle_reap_ttl_seconds`` is freed. One that **has run at least one
+        turn** is **stopped with its host child reaped**, staying resumable
+        (fresh child + ``load_session`` replay). A 0-turn one has no conversation
+        to replay, so unless it is protected (see ``_is_protected_zero_turn``) or
+        has queued prompts it is an orphan and is **ended**. This is what lets a
+        front (Neuron Forge) merely connect/disconnect and never reap for
+        resource reasons.
+        A dormant STOPPED session (a plain stop, not a redeploy detach) whose
+        local Session Host outlived it past the same TTL has that Host reaped,
+        so a stop that left its process tree behind cannot leak it forever.
         Returns the count reaped. No-op unless enabled + Session-Host mode.
         """
+        self = cast("SessionManager", self)
         ttl = self._idle_reap_ttl_seconds
         if not ttl or ttl <= 0:
             return 0
+        from .acquisition_launch_owner import session_association
+        from .runtime_custody import RuntimeCustodyError
+
         now = now if now is not None else time.time()
         # Sessions fronted by a live REMOTE host must not be idle-reaped on LOCAL
         # idle/unwatched signals: a codespace/ssh child can be mid remote
@@ -309,29 +411,127 @@ class _SessionMonitoringMixin:
         # freed while the session read idle+unwatched -- dotfiles#1633). Local
         # hosts keep the reaper (their pid + status are locally authoritative).
         remote_host_sids = self._live_remote_host_sessions()
+        live_local_hosts = {
+            r.session_id: r for r in self._live_host_records()
+            if getattr(r, "boundary", "local") == "local"
+        }
+
+        def dormant_stopped(s: Session, rec: Any) -> bool:
+            # Nothing can drive, watch or reattach this session; resume starts a
+            # fresh child with load_session, or none is owed (unprotected 0-turn).
+            return (
+                not session_host_reaping_tripped()
+                and self._sessions.get(s.session_id) is s
+                and s.status == SessionStatus.STOPPED
+                and not s.background_recovery_enabled
+                and s.client is None
+                and s.subscriber_count == 0
+                and not s.has_active_background_tasks
+                and (s.turn_count > 0 or not self._is_protected_zero_turn(s))
+                and now - s.updated_at >= ttl
+                and not s._turn_start_lock.locked()
+                and s._native_turn_transport is None
+                and not is_retiring(rec) and not is_pending(rec) and not is_unreapable(rec)
+                and not self._db.retained_recovery_held(s.session_id)
+                and session_association(self, s) is None
+            )
+
+        def zero_turn_orphan(s: Session) -> bool:
+            # An idle, unwatched, unprotected local 0-turn session: nothing a fresh
+            # child could load_session, so it is ended rather than stopped.
+            if session_host_reaping_tripped():
+                return False
+            sid = s.session_id
+            rec = cast(Any, self._host_index).get(sid) if self._host_index is not None else None
+            local = (
+                getattr(rec, "boundary", "local") == "local" if rec is not None
+                else s.target.type == "local" and not s.target.codespace
+                and not s.target.container
+            )
+            return (
+                self._sessions.get(sid) is s
+                and s.target.type != "remote-acp"
+                and s.status == SessionStatus.IDLE
+                and s.turn_count <= 0
+                and s.subscriber_count == 0
+                and not s.has_active_background_tasks
+                and now - s.updated_at >= ttl
+                and local and sid not in remote_host_sids
+                and not is_unreapable(rec)
+                and self._host_reapable(s)
+                and not self._is_protected_zero_turn(s)
+                and not self._db.retained_recovery_held(sid)
+                and self._db.count_pending_prompts(sid) == 0
+            )
+
         reaped = 0
         for sid, s in list(self._sessions.items()):
+            if s.status == SessionStatus.STOPPED:
+                rec = live_local_hosts.get(sid)
+                if (
+                    rec is None or s._lifecycle_lock.locked()
+                    or self._launch_lock_busy(sid) or not dormant_stopped(s, rec)
+                ):
+                    continue
+                try:
+                    async with s._lifecycle_lock:
+                        current = cast(Any, self._host_index).get(sid)
+                        if (
+                            current is None or launch_identity(current) != launch_identity(rec)
+                            or not dormant_stopped(s, current)
+                            or not await self._reap_if_current(current, "dormant stopped reap")
+                        ):
+                            continue
+                except Exception:
+                    log.warning("Dormant reap of session %s failed", sid, exc_info=True)
+                    continue
+                reaped += 1
+                log.info(
+                    "Reaped dormant stopped session %s (%s) Session Host: stopped+unwatched "
+                    "%.0fs >= %.0fs TTL -- child freed, session resumable",
+                    sid, s.name, now - s.updated_at, ttl,
+                )
+                continue
             if s.target.type == "remote-acp":
                 continue
             if s.status != SessionStatus.IDLE:
                 continue
             if s.subscriber_count > 0:
                 continue
-            if s.has_active_background_tasks:
+            from .session_activity import evaluate_session_quiescence
+
+            if not evaluate_session_quiescence(s, self).quiescent:
                 continue
             if sid in remote_host_sids:
-                continue
-            if s.turn_count <= 0:
-                # A 0-turn session has no persisted ACP conversation, so a fresh
-                # child cannot load_session it -- reaping it to STOPPED would
-                # leave it unresumable (validated live: resume -> "session not
-                # found"). Only reap sessions with resumable state; leave empties
-                # to the existing 0-turn worktree cleanup.
                 continue
             idle_for = now - s.updated_at
             if idle_for < ttl:
                 continue
             if not self._host_reapable(s):
+                continue
+            if s.turn_count <= 0:
+                # Nothing a fresh child could load_session: stopping would leave an
+                # unresumable row, so end the orphan. end_session_if_idle and
+                # end_session re-check it under the turn and lifecycle locks.
+                if (
+                    not zero_turn_orphan(s)
+                    or s._lifecycle_lock.locked() or s._turn_start_lock.locked()
+                ):
+                    continue
+                try:
+                    await self.end_session_if_idle(
+                        sid, extra_busy_check=lambda: not zero_turn_orphan(s),
+                    )
+                except (SessionBusyError, ValueError, KeyError, RuntimeCustodyError):
+                    continue
+                except Exception:
+                    log.warning("Idle end of 0-turn session %s failed", sid, exc_info=True)
+                    continue
+                reaped += 1
+                log.info(
+                    "Idle-ended 0-turn session %s (%s): idle+unwatched %.0fs >= %.0fs TTL",
+                    sid, s.name, idle_for, ttl,
+                )
                 continue
             try:
                 async with s._turn_start_lock:
@@ -367,6 +567,7 @@ class _SessionMonitoringMixin:
         ``last_output_at`` means the agent stalled while the channel is up. In
         memory only; cheap (a process poll per session). Returns the count beat.
         """
+        self = cast("SessionManager", self)
         now = now if now is not None else time.time()
         beat = 0
         for s in list(self._sessions.values()):

@@ -1,5 +1,8 @@
 """Standalone Manager adapter over the canonical Python installer engine."""
 # copilot-extensions:bootstrap-uv=1
+# copilot-extensions:toolchain-config=1
+# copilot-extensions:toolchain-context=1
+# copilot-extensions:toolchain-bootstrap-only=1
 
 from __future__ import annotations
 
@@ -36,15 +39,20 @@ from runtime_install_environment import (  # noqa: E402
     installation_child_options as _installation_child_options,
     windows_console_stream as _windows_console_stream,
 )
+from runtime_install_inputs import reuse_application_for_update, settle_repair_publication, validate_update_request as _validate_update_request  # noqa: E402
 from runtime_install_selection import (  # noqa: E402
     _source_profile_reuse,
+    admit_repair_engine_source as _admit_repair_engine_source,
     base_python as base_python,
     prepared_manager_inputs as prepared_manager_inputs,
+    require_legacy_repair_target as _require_legacy_repair_target,
     selection_workspace as _selection_workspace,
     selector_text as _selector_text,
     source_digest,
     selected_version as _selected_version,
     source_install_selection as source_install_selection,
+    stage_application as stage_application,
+    verify_stage_readiness as verify_stage_readiness,
 )
 engine = installer_engine
 _source_digest = source_digest
@@ -52,7 +60,6 @@ _bootstrap_hold_path = bootstrap_hold_path
 if TYPE_CHECKING:
     from runtime_install_environment import ApplicationOptions, StageOptions
     from update_driver.participant import BorrowedCustody
-    from worktree_manager.self_install import SelfInstallResult
 
 
 @contextmanager
@@ -179,68 +186,30 @@ def candidate(
             yield ready
 
 
-def stage_application(root: Path, slot: Path, version: str, unchanged: Callable[[], None]) -> SelfInstallResult:
-    """Prove readiness while the caller retains qualified application inputs."""
-    from worktree_manager.runtime_stage import probe
-    from worktree_manager.self_install import SelfInstallResult
-
-    probe(root)
-    unchanged()
-    return SelfInstallResult(
-        version=version, action="staged", root=str(root), slot=str(slot), marker=slot.name,
-    )
-
-
-def verify_stage_readiness(
-    root: Path, ready: engine.ReadyCandidate, *,
-    wheel_inputs: WheelInstallInputs | WheelReuseInputs | None = None, timeout: float = 60,
-) -> None:
-    """Probe the installed app under the candidate's existing retained custody."""
-    root = root.resolve()
-    if ready.slot.parent != root / "versions":
-        raise RuntimeError("Manager staging candidate belongs to another installation")
-    python = runtime.slot_python(root, ready.slot.name)
-    if python is None:
-        raise RuntimeError("Manager staging candidate has no interpreter")
-    inputs = engine.FrozenInputs(
-        ready.frozen_plugin, engine._package_roots(ready.frozen_plugin), ready.payload_hash,
-        wheel_inputs=wheel_inputs,
-    )
-    result = engine._child(
-        [
-            str(python), "-I", "-S", "-B", "-X", "utf8",
-            str(ready.slot / ".runtime-bootstrap" / "runtime_launcher.py"),
-            "-m", "worktree_manager.runtime_stage", "--root", str(root),
-        ],
-        inputs=inputs, descriptor=ready.descriptor, timeout=timeout,
-        cwd=root, candidate=ready.slot, environment=_installation_child_options().get("env"),
-    )
-    record = json.loads(result.stdout)
-    if (
-        not isinstance(record, dict) or type(record.get("version")) is not int
-        or record.get("ready") is not True or record != {
-            "schema": "copilot-extensions.manager-stage-readiness", "version": 1,
-            "generation": ready.slot.name, "ready": True,
-        }
-    ):
-        raise RuntimeError("Manager staging candidate returned no exact readiness result")
-
-
 def activate(root: Path, version: str, *, expected: str | None, after_publish: Callable[[], None] | None = None,
-             before_publish: Callable[[], None] | None = None, forward_only: Callable[[], bool] | None = None) -> None:
+             before_publish: Callable[[], None] | None = None, forward_only: Callable[[], bool] | None = None,
+             reconcile_selection: Callable[[], None] | None = None,
+             bind_selection: Callable[[Path], None] | None = None, selection_owner: ExitStack | None = None,
+             release_selection: Callable[[], bool] | None = None,
+             on_unsettled: Callable[[], None] | None = None) -> None:
     """Publish under custody; acknowledged incoming startup is forward-only."""
     runtime._validate_dev_previous_version(version)
     root = root.resolve()
     publication = runtime._runtime_component("versioned_runtime_publication")
     targets = [root / "current-version", root / "last-known-good"]
     with runtime._publication_lease(root):
+        pre_recovery = publication.state_path(targets[0])
+        initial = _selector_text(publication.CopyPublication._bytes(targets[0], pre_recovery)) if pre_recovery else None
+        if reconcile_selection is not None:
+            reconcile_selection()
         baseline = {path: publication.state_path(path) for path in targets}
         contents = {
             path: publication.CopyPublication._bytes(path, before)
             for path, before in baseline.items() if before is not None
         }
         selected = _selector_text(contents.get(targets[0], b""))
-        if selected not in (expected, version):
+        reconciled = reconcile_selection is not None and baseline[targets[0]] != pre_recovery and initial == expected
+        if selected not in (expected, version) and not reconciled:
             raise RuntimeError("Manager selection changed during construction")
     # Cleanup takes retention before publication. Acquire in that same order,
     # then compare both snapshots under publication to close the unlocked gap.
@@ -261,7 +230,8 @@ def activate(root: Path, version: str, *, expected: str | None, after_publish: C
             inputs = root / ".installer-inputs"
             inputs.mkdir(exist_ok=True)
             cancelled = None
-            with _selection_workspace(inputs) as workspace:
+            with ExitStack() as selection:
+                workspace = selection.enter_context(_selection_workspace(inputs, can_release=release_selection))
                 bindings = []
                 for index, path in enumerate(targets):
                     before = baseline[path]
@@ -276,6 +246,8 @@ def activate(root: Path, version: str, *, expected: str | None, after_publish: C
                                      before.digest if before else ""])
                 context = workspace / "context.json"
                 publication.create_context(context, root, bindings)
+                if bind_selection is not None:
+                    bind_selection(context)
                 receipts: list[Path] = []
                 digest = hashlib.sha256((version + "\n").encode()).hexdigest()
                 declared = [[str(path), digest] for path in targets]
@@ -319,8 +291,18 @@ def activate(root: Path, version: str, *, expected: str | None, after_publish: C
                             cancelled = cancelled or error
                             continue
                         if not committed:
-                            _settle(recover)
+                            try:
+                                if on_unsettled is None:
+                                    _settle(recover)
+                                else:
+                                    recover()
+                            except BaseException:
+                                if on_unsettled is not None:
+                                    on_unsettled()
+                                raise
                         raise
+                if selection_owner is not None:
+                    selection_owner.push(selection.pop_all().__exit__)
             if cancelled is not None:
                 raise cancelled
 
@@ -340,9 +322,10 @@ def _activate_after_bootstrap_update(
     python = runtime.slot_python(root, slot.name)
     if python is None:
         raise RuntimeError("Constructed Manager has no activation interpreter")
+    native: Callable[[Path], str] = getattr(engine, "_native_retained_path")
     command = [
-        str(python), "-I", "-S", "-B", "-X", "utf8",
-        str(slot / ".runtime-bootstrap" / "runtime_launcher.py"),
+        native(python), "-I", "-S", "-B", "-X", "utf8",
+        native(slot / ".runtime-bootstrap" / "runtime_launcher.py"),
         "-m", "worktree_manager.bootstrap_activation", "--root", str(root),
     ]
     if start_if_missing:
@@ -351,6 +334,7 @@ def _activate_after_bootstrap_update(
         command, executable=command[0], stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         text=True, encoding="utf-8",
+        cwd=slot.anchor if os.name == "nt" else None,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW") if os.name == "nt" else 0,
         **_installation_child_options(),
     )
@@ -484,16 +468,6 @@ def adopt_broker(root: Path, slot: Path) -> None:
         custody.assert_owned()
 
 
-def _validate_update_request(args: argparse.Namespace) -> None:
-    expected = getattr(args, "admitted_source", None)
-    if expected is not None:
-        from worktree_manager.update_driver_cli import _source_key, _update_context_directory
-
-        if _source_key() != expected:
-            raise RuntimeError("Manager source changed after submission; submit a new request")
-        _update_context_directory(os.environ)
-
-
 def _automatic_bootstrap_refusal(args: argparse.Namespace) -> str | None:
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
     if command[:1] != ["update"]:
@@ -531,7 +505,9 @@ def _automatic_bootstrap_inhibited(args: argparse.Namespace) -> bool:
 
 def _foreground_install(args: argparse.Namespace, driver: ModuleType) -> Path | int:
     """Explicit bootstrap owns the existing finite driver, not a spawn fallback."""
-    from worktree_manager.update_driver_cli import _CONTEXT_KEYS, parse_options, request_context
+    from worktree_manager.update_driver_cli import (
+        _runner_context_keys, parse_options, installation_request_context as request_context,
+    )
 
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
     repair = False
@@ -574,16 +550,17 @@ def _foreground_install(args: argparse.Namespace, driver: ModuleType) -> Path | 
     if automatic:
         identity.append("--auto")
     caller = str(Path.cwd().resolve())
+    context = {**request_context(), "WORKTREE_MANAGER_ROOT": str(args.root.resolve())}
     request = driver.enqueue(
         driver.RequestSpec(
             "manager-bootstrap", tuple(identity), project=str(args.root.resolve()),
             cwd=caller, source=digest,
-            context=tuple({**request_context(), "WORKTREE_MANAGER_ROOT": str(args.root.resolve())}.items()),
+            context=tuple(context.items()),
             repair=repair,
             killswitch_path=_bootstrap_hold_path(),
         ),
         runner=driver.TrustedRunner(
-            tuple(arguments), caller, context_keys=(*_CONTEXT_KEYS, BOOTSTRAP_PYTHON),
+            tuple(arguments), caller, context_keys=_runner_context_keys(context),
         ),
     )
     driver.drain()
@@ -624,14 +601,12 @@ def _foreground_install(args: argparse.Namespace, driver: ModuleType) -> Path | 
 
 def _uninstall(args: argparse.Namespace) -> int:
     from runtime_uninstall import submit_uninstall
-
     return submit_uninstall(args, _execution_driver, _installation_custody, _source_digest)
 
 
 def _install(args: argparse.Namespace) -> Path | int:
     if getattr(args, "wheel_profile", None) is not None:
         from install_source import wheel_inputs, wheel_selection
-
         with wheel_inputs(
             args.wheel_profile, args.wheel_directory, expected_profile_sha256=args.wheel_profile_sha256,
         ) as wheels:
@@ -652,19 +627,14 @@ def _install_payload(
 ) -> Path | int:
     _validate_update_request(args)
     reconcile = not args.skip_instance_reconcile
+    if args.source_digest is not None and _source_digest(args.payload) != args.source_digest:
+        raise RuntimeError("Manager installation source changed after driver admission")
     if args.repair_update:
         from update_entry import validate_manager_ownership
 
-        prior_commands = validate_manager_ownership(args.root, args.payload)
-    if args.source_digest is not None and _source_digest(args.payload) != args.source_digest:
-        raise RuntimeError("Manager installation source changed after driver admission")
-
-    def before_publish() -> None:
-        if args.source_digest is not None and _source_digest(args.payload) != args.source_digest:
-            raise RuntimeError("Manager installation source changed during construction")
-        if args.repair_update:
-            validate_manager_ownership(args.root, args.payload, expected=prior_commands)
-        _validate_update_request(args)
+        if application is None and native_wheel_inputs is None and (selected_app := reuse_application_for_update(args)):
+            return selected_app
+        _, prior_repair_engine = _admit_repair_engine_source(args.payload)
 
     with ExitStack() as source_custody:
         install_payload = args.payload
@@ -678,24 +648,43 @@ def _install_payload(
         ):
             from source_acquisition import manager_payload
 
+            acquisition_options: dict[str, Any] = {}
+            if getattr(args, "bootstrap_uv", None) is not None:
+                acquisition_options["uv"] = args.bootstrap_uv
+            if args.repair_update:
+                acquisition_options["prefer_release"] = False
             try:
                 install_payload, prepared_options = source_custody.enter_context(
-                    manager_payload(
-                        args.payload, args.root,
-                        **({"uv": args.bootstrap_uv} if getattr(args, "bootstrap_uv", None) is not None else {}),
-                    ),
+                    manager_payload(args.payload, args.root, **acquisition_options),
                 )
             except (OSError, ValueError, RuntimeError, ImportError) as error:
                 print(f"Manager source acquisition refused: {error}", file=sys.stderr)
                 return 1
             options.update(prepared_options)
+        command_options = {"prepared_application": options["application"]} if options["application"] is not None else {}
+        if args.repair_update:
+            settle_repair_publication(args, application=options["application"])
+        prior_commands = (
+            validate_manager_ownership(args.root, args.payload, **command_options) if args.repair_update else None
+        )
+
+        def before_publish() -> dict[Path, bytes | None] | None:
+            if args.source_digest is not None and _source_digest(args.payload) != args.source_digest:
+                raise RuntimeError("Manager installation source changed during construction")
+            _validate_update_request(args)
+            if args.repair_update:
+                _admit_repair_engine_source(args.payload, expected=prior_repair_engine)
+                return validate_manager_ownership(args.root, args.payload, expected=prior_commands, **command_options)
+            return None
+
         return _install_selected_payload(
             args, install_payload, before_publish=before_publish, reconcile=reconcile, **options,
         )
 
 
 def _install_selected_payload(
-    args: argparse.Namespace, install_payload: Path, *, before_publish: Callable[[], None], reconcile: bool,
+    args: argparse.Namespace, install_payload: Path, *,
+    before_publish: Callable[[], dict[Path, bytes | None] | None], reconcile: bool,
     wheel_inputs: WheelInstallInputs | WheelReuseInputs | None, local_packages: tuple[str, ...] | None,
     application: Path | None, native_wheel_inputs: WheelInstallInputs | None,
 ) -> Path | int:
@@ -706,6 +695,8 @@ def _install_selected_payload(
         evidence = json.loads(args.recover_adopted.read_text(encoding="utf-8"))
         if evidence.get("root") != str(args.root.resolve()):
             raise RuntimeError("Recovery adoption names another Manager root")
+        if application is None:
+            _require_legacy_repair_target(args.root)
         from worktree_manager.self_install_payload import _copy_payload
 
         candidate_options: ApplicationOptions = {"application": application} if application is not None else {}
@@ -743,6 +734,15 @@ def _install_selected_payload(
             if process.returncode:
                 return process.returncode
     else:
+        raw_repair = application is None and getattr(args, "repair_update", False)
+        if raw_repair:
+            _require_legacy_repair_target(args.root)
+
+        def verify_before_publish() -> dict[Path, bytes | None] | None:
+            if raw_repair:
+                _require_legacy_repair_target(args.root)
+            return before_publish()
+
         source_options: dict[str, Any] = (
             {"_wheel_inputs": wheel_inputs, "_local_packages": local_packages}
             if wheel_inputs is not None else {}
@@ -760,7 +760,7 @@ def _install_selected_payload(
         stage_options: StageOptions = {"stage_only": True} if staged else {}
         result = self_install(
             install_payload, root=args.root, dry_run=False,
-            _before_publish=before_publish,
+            _before_publish=verify_before_publish,
             _after_activate=None if staged else lambda slot: _activate_after_bootstrap_update(args.root, slot),
             _transactional_activation=not staged,
             _reconcile_instances=reconcile,
@@ -789,8 +789,8 @@ def _finish(args: argparse.Namespace, slot: Path | int, command: list[str]) -> i
             "root": str(args.root.resolve()), "source": args.source_digest, "slot": str(slot),
         }), flush=True)
         return 0
-    if args.repair_update:
-        command = ["update", "--repair-engine", str(args.payload.parent), *command[1:]]
+    if args.repair_update and not getattr(args, "selected_application_update", False):
+        command = ["update", "--repair-engine", str(_admit_repair_engine_source(args.payload)[0]), *command[1:]]
     python = runtime.slot_python(args.root, slot.name)
     if python is None:
         raise RuntimeError("Constructed Manager has no interpreter")
@@ -827,6 +827,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--stage", dest="stage_only", action="store_true")
     parser.add_argument("--recover-adopted", type=Path)
     parser.add_argument("--describe-recovery", action="store_true")
+    parser.add_argument("--advisory-evidence", action="store_true")
     parser.add_argument("--repair-update", action="store_true")
     parser.add_argument("--recover-for-repair", action="store_true")
     parser.add_argument("--uninstall", action="store_true")
@@ -844,7 +845,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--describe-source-inputs", action="store_true")
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
-    from runtime_install_inputs import admit_bootstrap_uv, admit_native_wheels, describe_source_inputs
+    if args.advisory_evidence and not args.describe_recovery:
+        parser.error("--advisory-evidence requires --describe-recovery")
+    from runtime_install_inputs import (
+        admit_bootstrap_uv, admit_native_wheels, describe_source_inputs, installation_command,
+    )
     admit_bootstrap_uv(args, parser)
     admit_native_wheels(args, parser)
     if describe_source_inputs(args, parser):
@@ -903,33 +908,29 @@ def main(argv: list[str] | None = None) -> int:
     if args.json:
         parser.error("--json requires --recover-for-repair")
     if args.describe_recovery:
-        print(json.dumps({
+        descriptor = {
             "schema": "copilot-extensions.manager-recovery-entry", "version": 1,
             "provider": "worktree-manager",
-        }))
+        }
+        if args.advisory_evidence:
+            descriptor["advisory_evidence"] = 1
+        print(json.dumps(descriptor))
         return 0
-    if args.root is None:
-        parser.error("--root is required for installation")
-    command = args.command[1:] if args.command[:1] == ["--"] else args.command
-    if args.install_only and (command or args.source_digest is None):
-        parser.error("Installation participant requires a source digest and no application command")
-    if args.update_participant and (
-        args.install_only or command[:1] != ["update"] or args.source_digest is None
-        or args.recover_adopted is not None
-    ):
-        parser.error("Update participant requires a source digest and one update command")
-    if args.skip_instance_reconcile and not args.install_only:
-        parser.error("Instance reconciliation policy requires an installation participant")
-    if args.source_digest is not None and (
-        not (args.install_only or args.update_participant)
-        or re.fullmatch("[0-9a-f]{64}", args.source_digest) is None
-    ):
-        parser.error("Source digest requires an installation participant and a SHA-256")
-    if args.repair_update and not args.install_only and command[:1] != ["update"]:
-        parser.error("Bootstrap repair is only valid for update")
+    command = installation_command(args, parser)
     os.environ.pop("__PYVENV_LAUNCHER__", None)
     os.environ["WORKTREE_MANAGER_ROOT"] = str(args.root.resolve())
     sys.path.insert(0, str(SCRIPTS.parent / "src"))
+    if command[:1] == ["setup"] and "--toolchain-only" in command[1:]:
+        from worktree_manager.setup_arguments import parse
+        from worktree_manager.toolchain_config import configure_setup
+
+        try:
+            setup = parse(command[1:])
+        except SystemExit as error:
+            return error.code if isinstance(error.code, int) else (0 if error.code is None else 1)
+        return configure_setup(
+            root=args.root.resolve(), apply=setup.apply, configuration_only=setup.toolchain_only,
+        )
     if not args.install_only:
         args.skip_instance_reconcile = bool(command and command[:1] not in (["update"], ["self-install"]))
     driver = _execution_driver(SCRIPTS.parent)
@@ -957,6 +958,9 @@ def main(argv: list[str] | None = None) -> int:
     if refusal is not None:
         print(refusal, file=sys.stderr)
         return 3
+    from worktree_manager.toolchain_config import configure_selected
+
+    configure_selected(root=args.root.resolve(), apply=True)
     if os.name == "nt" or command[:1] == ["update"]:
         with _installation_custody() as custody, _bootstrap_python_environment():
             if custody is None:

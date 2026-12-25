@@ -6,8 +6,7 @@ Subcommands:
   gateway-profile Emit named peer routes through an existing Gateway SSH alias.
   explore        Introspect a reachable SSH target (repos, runtimes, agents).
   mesh-status    Render the calling repo's SSH machine mesh from machines.yaml.
-  refresh-mesh   Re-discover live tunnel ids, re-emit the profile, and verify
-                 reachability to every machines.yaml dtssh alias.
+  refresh-mesh   Refresh legacy dtssh or an explicitly supplied direct registry.
   setup          Plan/apply the local machine's SSH driver setup (ssh.driver).
   status         Report the local machine's SSH driver status (read-only).
   verify         Probe machine-name SSH reachability using the active profile.
@@ -19,12 +18,17 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import threading
+from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
+from typing import cast
 
 from . import fragment_registry, host_restore, ssh_profile
 from . import explore as explore_mod
 from . import mesh as mesh_mod
 from . import mesh_refresh as mesh_refresh_mod
+from . import probe as probe_mod
 from .probe import probe_alias
 
 
@@ -41,6 +45,12 @@ def _cmd_driver(args: argparse.Namespace) -> int:
             module=args.module,
         )
     )
+    raw_fmt = getattr(args, "out_format", None)
+    if raw_fmt is not None:
+        from .cli_convergence import emit_driver_result_payload
+
+        emit_driver_result_payload(result, raw_fmt=raw_fmt)
+        return driver.exit_code(result)
     if args.json:
         print(json.dumps(result, indent=2))
     else:
@@ -49,10 +59,15 @@ def _cmd_driver(args: argparse.Namespace) -> int:
 
 
 def _cmd_emit_profile(args: argparse.Namespace) -> int:
-    cfg = ssh_profile.load_file(args.config)
-    module = ssh_profile.load_file(args.module)
-    if not isinstance(cfg, dict) or not isinstance(module, dict):
-        print("[FAIL] registry and module roots must be mappings", file=sys.stderr)
+    if not ssh_profile.valid_write_mode(args):
+        print("[FAIL] targeted predecessor checks apply only to targeted writes", file=sys.stderr)
+        return 2
+    try:
+        cfg = ssh_profile.load_file(args.config)
+        resolved_module, stamped_module = ssh_profile.resolve_module_arg(args.module)
+        module = ssh_profile.load_file(resolved_module)
+    except (OSError, ValueError) as exc:
+        print(f"[FAIL] invalid profile sources: {exc}", file=sys.stderr)
         return 2
     module_name = module.get("module")
     if not isinstance(module_name, str) or not ssh_profile.is_valid_transport(module_name):
@@ -72,7 +87,7 @@ def _cmd_emit_profile(args: argparse.Namespace) -> int:
                     cfg,
                     module,
                     registry_path=args.config.resolve(strict=True),
-                    module_path=args.module.resolve(strict=True),
+                    module_path=stamped_module,
                 )
             )
             return 0
@@ -83,7 +98,9 @@ def _cmd_emit_profile(args: argparse.Namespace) -> int:
             config_d=args.config_d,
             ssh_config=args.ssh_config,
             registry_path=args.config.resolve(strict=True),
-            module_path=args.module.resolve(strict=True),
+            module_path=stamped_module,
+            target=args.target,
+            previous_registry=args.previous_registry,
         )
     except (OSError, KeyError, TypeError, ValueError) as exc:
         print(f"[FAIL] cannot render managed SSH fragment: {exc}", file=sys.stderr)
@@ -93,21 +110,67 @@ def _cmd_emit_profile(args: argparse.Namespace) -> int:
     return 0
 
 
+_VERIFY_MAX_WORKERS = 16
+
+
 def _cmd_verify(args: argparse.Namespace) -> int:
     if not args.names:
         print("agent-ssh verify: at least one host name is required", file=sys.stderr)
         return 2
     report = fragment_registry.FragmentRegistry(args.config_d).refresh()
+    names: list[str] = list(args.names)
+    permitted: list[bool] = [report.permits_probe(name) for name in names]
+    probe_indices = [idx for idx, ok in enumerate(permitted) if ok]
+    probe_results: dict[int, bool] = {}
+    if len(probe_indices) == 1:
+        idx = probe_indices[0]
+        probe_results[idx] = bool(probe_alias(names[idx], args.timeout))
+    elif len(probe_indices) > 1:
+        worker_count = min(len(probe_indices), _VERIFY_MAX_WORKERS)
+        use_async_batch = probe_alias is probe_mod.probe_alias and probe_mod.supports_async_batch()
+        if use_async_batch:
+            ordered = probe_mod.probe_aliases(
+                [names[idx] for idx in probe_indices],
+                args.timeout,
+                max_workers=worker_count,
+            )
+            for idx, reachable in zip(probe_indices, ordered, strict=True):
+                probe_results[idx] = bool(reachable)
+        else:
+            cancel_event = threading.Event()
+
+            def _run_probe(alias: str) -> bool:
+                if cancel_event.is_set():
+                    return False
+                return bool(probe_alias(alias, args.timeout))
+
+            pool = ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix="ssh-verify")
+            interrupted = False
+            try:
+                futures: list[tuple[int, Future[bool]]] = [
+                    (idx, pool.submit(_run_probe, names[idx]))
+                    for idx in probe_indices
+                ]
+                for idx, future in futures:
+                    probe_results[idx] = future.result()
+            except BaseException:
+                interrupted = True
+                cancel_event.set()
+                pool.shutdown(wait=False, cancel_futures=True)
+                raise
+            finally:
+                if not interrupted:
+                    pool.shutdown(wait=True)
     rc = 0
-    for name in args.names:
-        if not report.permits_probe(name):
+    for idx, name in enumerate(names):
+        if not permitted[idx]:
             print(
                 f"[FAIL] {name} is not permitted by current managed-profile evidence; "
                 "run `agent-ssh doctor`"
             )
             rc = 1
             continue
-        if probe_alias(name, args.timeout):
+        if probe_results[idx]:
             print(f"[OK]   {name} reachable")
         else:
             print(f"[FAIL] {name} unreachable")
@@ -116,6 +179,8 @@ def _cmd_verify(args: argparse.Namespace) -> int:
 
 
 def _cmd_fleet_targets(args: argparse.Namespace) -> int:
+    import yaml
+
     from . import fleet
 
     try:
@@ -129,13 +194,14 @@ def _cmd_fleet_targets(args: argparse.Namespace) -> int:
     except (OSError, UnicodeError, ValueError, TypeError, KeyError) as exc:
         print(f"[FAIL] cannot describe static fleet targets: {exc}", file=sys.stderr)
         return 2
-    except fleet.yaml.YAMLError:
+    except yaml.YAMLError:
         print("[FAIL] cannot describe static fleet targets: invalid source YAML", file=sys.stderr)
         return 2
     return 0
 
 
 def _cmd_explore(args: argparse.Namespace) -> int:
+    raw_fmt = getattr(args, "out_format", None)
     report = fragment_registry.FragmentRegistry(args.config_d).refresh()
     if not report.permits_probe(args.target):
         result = explore_mod.ExploreResult(
@@ -146,12 +212,28 @@ def _cmd_explore(args: argparse.Namespace) -> int:
                 "run `agent-ssh doctor`"
             ),
         )
+        if raw_fmt is not None:
+            from .cli_convergence import emit_formatted_payload
+
+            emit_formatted_payload(
+                result.to_dict(), raw_fmt=raw_fmt, columns=("target", "reachable", "error")
+            )
+            return 1
         if args.json:
             print(json.dumps(result.to_dict(), indent=2))
         else:
             print(explore_mod.format_report(result))
         return 1
     result = explore_mod.explore(args.target, timeout=args.timeout)
+    if raw_fmt is not None:
+        from .cli_convergence import emit_formatted_payload
+
+        emit_formatted_payload(
+            result.to_dict(),
+            raw_fmt=raw_fmt,
+            columns=("target", "reachable", "os", "repos", "error"),
+        )
+        return 0 if result.reachable else 1
     if args.json:
         print(json.dumps(result.to_dict(), indent=2))
     else:
@@ -160,6 +242,7 @@ def _cmd_explore(args: argparse.Namespace) -> int:
 
 
 def _cmd_mesh_status(args: argparse.Namespace) -> int:
+    raw_fmt = getattr(args, "out_format", None)
     fragment_registry.FragmentRegistry(args.config_d).refresh()
     path = args.path
     try:
@@ -171,19 +254,39 @@ def _cmd_mesh_status(args: argparse.Namespace) -> int:
             )
     except (OSError, UnicodeError, ValueError) as exc:
         msg = f"cannot load mesh source: {exc}"
-        if args.json:
+        if args.json or raw_fmt == "json":
             print(json.dumps({"error": msg, "source": str(path) if path is not None else ""}))
         else:
             print(f"agent-ssh mesh-status: {msg}", file=sys.stderr)
         return 1
     if path is None:
         msg = "no machines.yaml found for this repo"
+        if raw_fmt is not None:
+            from .cli_convergence import emit_formatted_payload
+
+            emit_formatted_payload(
+                {"project": "", "source": "", "machines": []},
+                raw_fmt=raw_fmt,
+                list_key="machines",
+                columns=("key", "role", "hostname", "ssh_ready"),
+            )
+            return 0
         if args.json:
             print(json.dumps({"project": "", "source": "", "machines": []}))
         elif args.summary:
             print(msg)
         else:
             print(f"agent-ssh mesh-status: {msg}")
+        return 0
+    if raw_fmt is not None:
+        from .cli_convergence import emit_formatted_payload
+
+        emit_formatted_payload(
+            mesh.to_dict(),
+            raw_fmt=raw_fmt,
+            list_key="machines",
+            columns=("key", "role", "hostname", "ssh_ready"),
+        )
         return 0
     if args.json:
         print(json.dumps(mesh.to_dict(), indent=2))
@@ -195,6 +298,13 @@ def _cmd_mesh_status(args: argparse.Namespace) -> int:
 
 
 def _cmd_refresh_mesh(args: argparse.Namespace) -> int:
+    if args.direct_registry is not None:
+        from .direct_refresh import run
+
+        return run(args)
+    if args.apply or args.ssh_config is not None:
+        print("[FAIL] --apply and --ssh-config require --direct-registry", file=sys.stderr)
+        return 2
     result = mesh_refresh_mod.refresh_mesh(
         machines_yaml=args.path,
         config_d=args.config_d,
@@ -211,8 +321,22 @@ def _cmd_refresh_mesh(args: argparse.Namespace) -> int:
 
 
 def _cmd_doctor(args: argparse.Namespace) -> int:
+    raw_fmt = getattr(args, "out_format", None)
     report = fragment_registry.scan_fragment_registry(args.config_d)
     shadow_findings = fragment_registry.find_shadowed_aliases(report, args.ssh_config)
+    if raw_fmt is not None:
+        from .cli_convergence import emit_formatted_payload
+
+        doc_payload = fragment_registry.doctor_payload(
+            report, args.config_d, ssh_config=args.ssh_config
+        )
+        emit_formatted_payload(
+            doc_payload,
+            raw_fmt=raw_fmt,
+            list_key="findings",
+            columns=("status", "reason", "entry", "detail", "remedy"),
+        )
+        return 1 if (report.findings or shadow_findings) else 0
     if args.json:
         print(
             json.dumps(
@@ -305,10 +429,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Emit a managed SSH config.d fragment from a transport module and registry.",
     )
     emit.add_argument("config", type=Path, help="Normalized machine registry (YAML/JSON).")
-    emit.add_argument("--module", type=Path, required=True, help="Transport module.yaml recipe.")
+    emit.add_argument(
+        "--module",
+        type=str,
+        required=True,
+        help="Transport module.yaml recipe path or durable built-in ref (builtin:<transport>).",
+    )
     emit.add_argument("--config-d", type=Path, default=None, help="Override ~/.ssh/config.d.")
     emit.add_argument("--ssh-config", type=Path, default=None, help="Override ~/.ssh/config.")
     emit.add_argument("--print", action="store_true", help="Print the fragment; do not write.")
+    ssh_profile.add_guarded_write_options(emit)
     emit.set_defaults(func=_cmd_emit_profile)
 
     fleet = sub.add_parser(
@@ -331,6 +461,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     verify.add_argument("names", nargs="*", help="Host aliases to probe.")
     verify.set_defaults(func=_cmd_verify)
+
+    from .health_observation import add_parser as add_observation_parser
+
+    add_observation_parser(sub)
 
     explore = sub.add_parser(
         "explore",
@@ -379,14 +513,24 @@ def build_parser() -> argparse.ArgumentParser:
 
     refresh_mesh = sub.add_parser(
         "refresh-mesh",
-        help="Re-discover live dtssh tunnel ids, re-emit the managed SSH profile, "
-        "and verify reachability to every machines.yaml dtssh alias.",
+        help="Refresh discovered dtssh routes or preview an explicit direct registry.",
     )
-    refresh_mesh.add_argument(
+    mesh_source = refresh_mesh.add_mutually_exclusive_group()
+    mesh_source.add_argument(
         "--path",
         type=Path,
         default=None,
         help="Path to a machines.yaml (default: resolve from the current repo).",
+    )
+    mesh_source.add_argument(
+        "--direct-registry", type=Path,
+        help="Durable normalized direct registry for the current client; preview by default.",
+    )
+    refresh_mesh.add_argument(
+        "--apply", action="store_true", help="Publish the selected direct client fragment.",
+    )
+    refresh_mesh.add_argument(
+        "--ssh-config", type=Path, help="Override the root SSH config for direct publication.",
     )
     refresh_mesh.add_argument(
         "--config-d", type=Path, default=None, help="Override ~/.ssh/config.d."
@@ -458,11 +602,17 @@ def build_parser() -> argparse.ArgumentParser:
 
     from .gateway_provider import add_parser as add_gateway_provider_parser
 
-    add_gateway_provider_parser(sub)
+    cast(
+        "Callable[[argparse._SubParsersAction[argparse.ArgumentParser]], None]",
+        add_gateway_provider_parser,
+    )(sub)
 
     from .gateway_authorization import add_parser as add_gateway_authorization_parser
 
-    add_gateway_authorization_parser(sub)
+    cast(
+        "Callable[[argparse._SubParsersAction[argparse.ArgumentParser]], None]",
+        add_gateway_authorization_parser,
+    )(sub)
 
     from .copilot_plugins import target_repo
     target_repo_parser = sub.add_parser(
@@ -476,6 +626,22 @@ def build_parser() -> argparse.ArgumentParser:
 
     add_copilot_subparser(sub)
     add_forward_keeper_subparser(sub)
+
+    from . import driver_dependencies
+
+    dependencies = sub.add_parser(
+        "driver-dependencies", help="Plan or converge selected fleet driver runtime prerequisites.",
+    )
+    dependencies.add_argument(
+        "--project-root", type=Path, action="append",
+        help="Repository context; repeat to maintain all active repositories.",
+    )
+    dependencies.add_argument("--machines", type=Path)
+    dependencies.add_argument("--apply", action="store_true")
+    dependencies.add_argument("--budget-seconds", type=float, default=None,
+                              help="Total end-to-end maintenance budget in seconds (1..7200).")
+    dependencies.add_argument("--json", action="store_true")
+    dependencies.set_defaults(func=driver_dependencies.command)
 
     for verb, summary in (
         ("setup", "Plan or apply the local machine's SSH driver setup (machines.yaml ssh.driver)."),
@@ -496,10 +662,18 @@ def build_parser() -> argparse.ArgumentParser:
         driver_parser.set_defaults(func=_cmd_driver)
 
     sub.add_parser("version", help="Show version")
+    from .cli_convergence import augment_ssh_parser
+
+    augment_ssh_parser(sub)
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
+    if (sys.argv[1:] if argv is None else argv) == ["emit-profile", "--describe-contract"]:
+        return ssh_profile.describe_contract()
+    from .cli_convergence import maybe_handle_dry_run, rewrite_legacy_argv
+
+    argv = rewrite_legacy_argv(argv)
     parser = build_parser()
     args = parser.parse_args(argv)
     if args.version or args.command == "version":
@@ -507,10 +681,13 @@ def main(argv: list[str] | None = None) -> int:
 
         print(f"agent-ssh {__version__}")
         return 0
+    dry_rc = maybe_handle_dry_run(args)
+    if dry_rc is not None:
+        return dry_rc
     if not hasattr(args, "func"):
         parser.print_help()
         return 1
-    return args.func(args)
+    return cast(Callable[[argparse.Namespace], int], args.func)(args)
 
 
 if __name__ == "__main__":

@@ -8,14 +8,17 @@ summary: Local-to-WSL reach — bridge the SSH last hop through wsl.exe interop 
 # `wsl.exe` **interop** channel (a plain stdio pipe): a process launched via
 # `wsl.exe` reaches WSL's own loopback fine. So the SSH last hop is bridged
 # through interop instead of TCP --
-#     wsl.exe -d <distro> -u <user> exec nc 127.0.0.1 <port>
+#     wsl.exe -d <distro> -u <user> exec nc -N 127.0.0.1 <port>
 # -- which delivers the WSL sshd banner cleanly on stdout (WSL/GSA notices go to
-# stderr). This is a LOCAL transport: `wsl.exe` runs on the same Windows box, so
-# it reaches only that machine's WSL, and only while an interactive Windows
-# session is up (a keepalive pins WSL up). No inbound port, no WSL egress, no
-# ProxyJump/localhostForwarding required. {distro} is a wsl-transport registry
-# field (schema/config.schema.json); WSL needs `nc` (netcat-openbsd) installed.
-proxy_command: "wsl.exe -d {distro} -u {user} exec nc 127.0.0.1 {port}"
+# stderr). `-N` (OpenBSD netcat) shuts down the TCP socket on stdin EOF so an
+# exited or terminated Windows ssh.exe does not leave orphaned cmd.exe -> wsl.exe
+# -> nc trees wedged indefinitely. This is a LOCAL transport: `wsl.exe` runs on
+# the same Windows box, so it reaches only that machine's WSL, and only while an
+# interactive Windows session is up (a keepalive pins WSL up). No inbound port,
+# no WSL egress, no ProxyJump/localhostForwarding required. {distro} is a
+# wsl-transport registry field (schema/config.schema.json); WSL needs `nc`
+# (netcat-openbsd) installed.
+proxy_command: "wsl.exe -d {distro} -u {user} exec nc -N 127.0.0.1 {port}"
 proxy_binary_default: wsl.exe
 produces:
   ssh_profile: true

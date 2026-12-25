@@ -22,12 +22,56 @@ Public trackers: [#44](https://github.com/ThomasMichon/copilot-extensions/issues
 (supervisor) · [#49](https://github.com/ThomasMichon/copilot-extensions/issues/49)
 (fleet dispatch).
 
-This note is the design of record for turning a **queued task** into **exactly
+This note is the design of record for turning a **queued execution task** into **exactly
 one host-side embody autopilot session**, durably and idempotently. It realizes
 the [agent-fabric](../../../visions/agent-fabric/README.md) vision's
 **delegation layer** — specifically `delegate-and-hand-off` (work is delegated to
 a spun-off agent with a shared record) and `recover-not-lose` (an interrupted
 spawn is reconciled, never silently double-run or lost).
+
+## Ownership records versus execution requests
+
+Task creation accepts `execution_mode`, independent of category, labels and
+lifecycle status:
+
+| Mode | Allocation behavior |
+|------|---------------------|
+| `coordination` | Ownership bookkeeping; manual claim/start/progress/closeout remain available, but no worker, workspace, session, placement, reservation or slot can be allocated |
+| `delegated` | Explicit execution request; existing producer, routing, pool, review and capacity gates still apply |
+| `legacy` (omitted default) | Preserve established callers and stored records; not a claim that historical intent was audited |
+
+Use `create "Work lane" --execution-mode coordination --claim --dedup-key
+"topic:example"` when an existing agent is taking responsibility, rather than
+requesting another worker. A coordination task remains non-allocating through
+yield, release, requeue, owner loss and store reopen. Another existing agent can
+manually claim it; neither a pool label nor becoming queued promotes it to
+execution. Existing-owner continuation is not generic worker allocation.
+
+The mode is immutable. Explicit-mode creates cannot deduplicate onto a record
+with different intent; unchanged legacy callers can still receive an existing
+record, whose actual mode remains authoritative. No existing records are
+blanket-classified from their labels, categories or status. Authorize a separate
+execution request when that is genuinely wanted.
+
+`GET /health` advertises `task_execution_intent: 1`. The client checks that
+running-provider capability before sending a non-legacy mode; unsupported peers
+refuse before creation, never retry without the guarantee. Omitted/default mode
+retains the old wire shape. An old CLI rejects the new flag instead of silently
+ignoring it. On database rollback, retained row-scoped SQLite triggers prevent
+older reservation and handoff-fallback writers from allocating coordination
+records or rewriting their intent. Older supervisors may report a refusal until
+upgraded; do not remove the fences or reinterpret that refusal as an execution
+request. Satellite intake also excludes coordination records before selecting
+work or charging active capacity. Upgrade an enabled satellite intake before
+using this mode for its machine-targeted work; a pre-contract satellite that
+launches directly without either store admission path is outside the supported
+mixed-version/rollback boundary.
+
+An upgraded intake also refuses direct launch when an older coordinator omits
+`execution_mode` from a task projection, reporting
+`execution_intent_unavailable`. Missing intent is not evidence that a retained
+coordination record is legacy execution. Explicit `legacy` projections from a
+capable coordinator remain eligible, preserving old stored tasks after upgrade.
 
 ## Coordinator, supervisor daemon and worker lanes
 
@@ -74,8 +118,9 @@ identity is fabricated at claim time. `STARTED` requires an affirmative current
 worker request matching the retained workspace, execution machine, native
 identity and task generation. Recording a spawn or delivering a prompt leaves
 the task `CLAIMED`. See [pool placement](pool-placement.md) for the supported
-API and compatibility boundary. Existing lane callers have not been switched
-to this operation; this source support is not an installed allocation guarantee.
+API and compatibility boundary. A configured worker lane can select this path
+when pool allocation is enabled. That opt-in is not automatic migration of
+legacy lanes or a guarantee about a particular installation.
 
 The installer manages the coordinator and supervisor daemon as separate local
 services. Coordinator cutover deliberately leaves the supervisor running;
@@ -122,6 +167,14 @@ missing-plugin installation. The
 and [Bridge local launch owner](../../agent-bridge/src/agent_bridge/transport.py)
 define those separate behaviors.
 
+Repository resources share one 25-second registry-resolution deadline across
+distinct repository roots in an operation; each child lookup receives only the
+remaining time. The ordinary startup agent-to-project lookup allows 18 seconds
+for the Bridge CLI, including module loading. Explicit caller limits and the
+full-registry fallback retain their own budgets. These lookup limits are
+separate from an emitter's configured command timeout, which starts after
+resource resolution, and from workspace creation or worker acceptance limits.
+
 Task events, spawn reservations and Bridge creation/acquisition journals retain
 different parts of the sequence. They are not a complete diagnostic transcript
 of every scheduling decision, child process or failed allocation. Default
@@ -143,29 +196,18 @@ does not establish their availability in a particular deployed runtime.
 
 ## Assignment lifecycle: current versus target
 
-The [explicit pool claim/start provider and callers](pool-claim-start.md)
-support atomic allocator claims and current-worker acceptance separately from
-the ordinary lane. They do not automatically migrate the supervisor described
-below or implement its selected retry policy.
+The [worker-lane cycle](../src/agent_dispatch/supervisor_cycle.py) supports two
+startup orders:
 
-The [pool-owned startup vision](../../../visions/plugins/agent-dispatch/README.md#pool-owned-assignment-startup)
-changes the intended meaning of supervised `CLAIMED`. It is not the behavior
-of the current reservation and worker-claim operations:
+| Boundary | Legacy reservation-first path | Configured-pool path |
+|---|---|---|
+| Before launch | Reserve a queued task; the worker claims it later. | Select an eligible pool instance with capacity. Commit the task's `claimed` state, reservation and assignment together. The worker and native ID can still be unknown. |
+| After launch | A worker holds the claim and calls `start`. | The worker checks the assignment and calls `start` with its workspace identity, native ID and current generation. |
+| Recovery | Admission checks due time, earlier attempts and unresolved effects. | Startup attempts and decision nudges belong to the selected assignment. Exhaustion can requeue the task with a cooldown without freeing its earlier reservation. |
 
-| Boundary | Current implementation | Target, not yet implemented |
-|----------|------------------------|-----------------------------|
-| Pool selection | Each lane sweeps its own candidates and capacity; no universal ordered all-pool sweep | The allocator selects the first priority-ordered matching machine/environment instance with capacity, or waits for the task's retained instance |
-| Spawn reservation | `reserve_spawn` reserves a queued, unowned task separately from its execution claim | `QUEUED -> CLAIMED` commits pool binding, reservation creation/reuse and occupied capacity atomically |
-| Worker identity | `claim_one` requires a worker identity; the embodied worker claims later | Initial placement needs no worktree/native identity; startup attaches the actual identities afterward |
-| `STARTED` | A later worker-owned transition | Startup has succeeded and the worker has explicitly accepted and begun the assignment |
-| Retry eligibility | Supervisor selection, transactional `claim_one` and fresh queued `reserve_spawn` admission check task `not_before` | Every new selection/reservation/claim enforces the applicable retry decision, including any future scoped policy |
-
-These are source-level statements, not evidence about a particular installed
-runtime. The relevant owners are `Supervisor._eligible`,
-`QueueClaimQueriesMixin.claim_one` and
-`SpawnReservationMixin.reserve_spawn`. Existing startup revisions,
-workspace allocation identity and effect-custody checks remain separate
-correctness constraints; the target must compose them, not replace them.
+On the configured path an eligible cold worker waiting to resume gets a
+freed slot before fresh work in the same pool. See [pool wake order](../../../docs/agent-lifecycle/pool-wake-order.md)
+for the corresponding task and reservation values.
 
 Fresh queued reservations refuse with `TaskError` (HTTP 409) before the stored
 `not_before`, admit exactly at that deadline, and never change the scheduled
@@ -173,22 +215,11 @@ timestamp. Existing active/exclusive reservations still return `reserved=false`
 as custody evidence without admitting another spawn. Suspended re-embodiment
 retains its existing owned-workspace path; it is not new queued admission.
 
-The [assignment/startup repair amendment](../../../efforts/active/agent-dispatch-monitor-and-confirmed-state/assignment-startup-amendment.md)
-owns the target transition ordering, decline closeout, retry-policy choices,
-compatibility sequence and validation matrix. It retains bounded startup
-attempts under the selected pool, periodic decision nudges through existing
-supervision, and return to `QUEUED` on exhaustion without prematurely freeing
-capacity or replaying unresolved effects. Its selected startup/decision budgets,
-task-wide cooldown sequence and successful-`STARTED` counter resets are
-**implementation-pending policy**, not current provider behavior. There is no new retry
-timer or pool-owned `CLAIMED` transition in the due-time admission fix, and
-source support does not establish installed adoption.
-The amendment's [pool scope and ordering](../../../efforts/active/agent-dispatch-monitor-and-confirmed-state/assignment-startup-amendment.md#selected-pool-scope-and-ordering)
-also remain implementation-pending: the current raw registration view does not
-carry the complete effective pool definitions required by atomic placement.
-The registrar's [pool-instance definitions](pool-instances.md) preserve priority
-and effective filters in-process; they do not yet publish or enforce that
-placement contract.
+[Pool publication](pool-publication.md) supplies the catalog used by placement;
+[pool claim and start](pool-claim-start.md) describes the caller opt-in,
+budgets, worker acceptance and recovery. The [assignment/startup amendment](../../../efforts/active/agent-dispatch-monitor-and-confirmed-state/assignment-startup-amendment.md)
+is the design and validation plan, not evidence that an installation has
+enabled the complete flow.
 
 ## Retained startup and process capacity
 
@@ -409,8 +440,6 @@ atomic-under-concurrency guarantee with no new locking. HTTP surface:
 
 ```
 POST /spawn-reservations               {task_id, reserved_by} -> {reserved, reservation}
-POST /spawn-reservations/{key}/routing-assignment {purpose, selected_model, eligibility_state, selection_reason, execution_surface, decision_ref, ...}
-POST /routing-assignments/{assignment_id}/transition {event_type, actor_role, ...}
 POST /spawn-reservations/{key}/worktree {worktree, ownership, creating_host, driver}
 POST /spawn-reservations/{key}/spawned  {session_handle, worktree, startup_complete?, startup_revision?}
 POST /spawn-reservations/{key}/startup-fence {startup_revision}
@@ -442,32 +471,41 @@ Conclusion calls include `claimant_machine` only when explicitly supplied.
 An unbound legacy claim remains a bodyless POST; a host-bound supervisor sends
 its resolved identity through claim, validation, and outcome publication.
 
-### Routing assignment provenance
+### Retired routing-assignment provenance (deprecated)
 
-A caller may attach one immutable routing assignment to the reservation key
-after reserving and before launch:
+The routing-assignment contract (`routing-assignment-provenance/v1`) is
+retired. It was deprecated on 2026-12-08. Its sunset date is 2027-03-08.
+Until then, the coordinator keeps these routes as compatibility no-ops for
+older installed clients:
 
 ```text
-POST /spawn-reservations/{key}/routing-assignment
-POST /routing-assignments/{id}/transition
-POST /routing-assignments/{id}/billing-ref
-GET  /routing-assignments/{id}
-GET  /routing-assignments/{id}/events
-GET  /routing-assignments?task_id=<id>&limit=<n>
+POST /spawn-reservations/{key}/routing-assignment -> {created: false, assignment: null, retired: true, deprecation}
+POST /routing-assignments/{id}/transition         -> {changed: false, assignment: null, retired: true, deprecation}
+POST /routing-assignments/{id}/billing-ref        -> {created: false, assignment_id, retired: true, deprecation}
+GET  /routing-assignments?task_id=<id>&limit=<n>  -> []
+GET  /routing-assignments/{id}/events             -> []
+GET  /routing-assignments/{id}                    -> {assignment_id, retired: true, deprecation}
 ```
 
-The assignment ID is the reservation key
-`dispatch-task:<task_id>:<attempt>`. Repeating an identical assignment is
-idempotent; changing its immutable routing facts is rejected. Lifecycle events
-are append-only and terminal transition is compare-and-set. Retry or repair
-work receives a new assignment linked through `parent_assignment_id` rather
-than rewriting the original attempt.
+- Each response is a 200 with `Deprecation` (RFC 9745) and `Sunset`
+  (RFC 8594) headers. The `deprecation` object names the contract, the dates
+  and the migration.
+- The routes still validate the earlier request bodies. Unknown or missing
+  fields return 422.
+- The routes store nothing and publish no `routing.*` events. List and event
+  reads return empty lists. A single-assignment read returns only the retired
+  marker. No response claims that a record exists.
+- `DispatchClient` no longer has the routing-assignment methods. A current
+  client never calls these routes, so it also works with an earlier
+  coordinator.
+- Fresh databases do not get the routing tables. An upgraded database keeps
+  its existing tables and rows unchanged. A rolled-back coordinator creates
+  any missing tables and reads its earlier rows again.
 
-The optional provider billing-event reference is opaque and unique per provider.
-Agent-dispatch stores no monetary value and no raw prompt/source content.
-Existing reservations with no routing assignment remain valid and readable;
-candidate admission and container enforcement are a separate follow-up
-boundary.
+**Consumer migration:** stop calling these routes. There is no replacement.
+Remove the compatibility routes (`coordinator_routing_retired.py`) only after
+the sunset date and after the supported rollback window closes. That removal is
+a breaking contract change and needs its own changefile.
 
 ### How `create --spawn` uses it (the bug fix)
 
@@ -656,7 +694,8 @@ agent-dispatch supervise daemon-status [--machine M] [--env E]
 ```
 
 - **`register`** writes a durable **registration** row (kind ∈
-  `supervised-lane | schedule | emitter | evaluator`, plus a `spec` — the config
+  `supervised-lane | placed-supervised-lane | schedule | emitter | evaluator`,
+  plus a `spec` — the config
   the unit's runtime consumes — scoped to a `machine`+`env`) and **emits the
   handle**; it does *not* start the loop. The id is the caller's `--id` or a value
   **derived deterministically** from `(kind, machine, env, spec)`, so
@@ -921,6 +960,13 @@ shapes the spawned agent's behavior. `--charter` is supported for a fully
 headless lane only today — `agent-worktrees embody` has no charter-binding flag
 yet, so pairing `--charter` with `--embody-backend cli`/`script` (or any
 `--cli-label`/`--script-label`) is refused up front.
+
+`task-worker` is a historical fallback address, not a built-in pool or a worker
+required by ownership claims. Installations must select a real registered venue
+for their deliberate execution jobs; do not register a catch-all body merely to
+silence the warning. Reconcile an obsolete lane with its producer, existing work
+and owner/drain conditions before disabling it. A general-purpose execution pool
+remains positive opt-in and must not consume every coordination record.
 
 > **Preflight (fail-loud, best-effort).** At loop startup a headless lane checks
 > that its `--headless-agent` is actually registered with agent-bridge on the host
@@ -1314,22 +1360,144 @@ Three properties define it:
   on the supervisor's (origin's) coordinator, so at-most-once is **fleet-wide**,
   not per-pool-host. Only the *body* runs remotely; it drives the origin task's
   lifecycle (`claim`/`start`/`progress`/`complete`) **back to the origin over the
-  existing bidirectional SSH mesh** — `ssh <origin> agent-dispatch <verb> …`,
+  existing bidirectional SSH mesh** — `ssh -n <origin> agent-dispatch <verb> …`
+  (`-n` so a headless body's open stdin cannot hang the call),
   under a supervisor-assigned **synthetic owner** (the body's own worktree can't
-  identify it to the origin). This introduces **no new network bind** on the
+  identify it to the origin). Because `ssh <origin>` would resolve the origin's
+  machine identity, the body passes `--machine <pool-host>` on `claim` and
+  `yield`, so pins, `machine:` selectors and `--exclude-self machine` apply to
+  the host that runs the work. This introduces **no new network bind** on the
   origin: its control API never leaves loopback. The body runs **detached** on the
   pool host, so an SSH blip after launch never kills a running job.
 - **Liveness-gated selection.** A pool host is a candidate only when it is
   reachable over SSH **and** has `agent-worktrees` (a single cheap
-  `command -v agent-worktrees` probe, cached briefly) — or, in **headless-fleet**
-  mode, `agent-bridge` (the binary a headless body embodies through). The first
-  live candidate by policy (config order; a task's `target_machine`, if in the
-  pool, is tried first) is chosen.
+  `command -v agent-worktrees` probe inside a POSIX-only `case` construct,
+  cached briefly) — or, in **headless-fleet**
+  mode, `agent-bridge` (the binary a headless body embodies through). A probe
+  counts only when it exits 0 **and** prints the resolved path. A bare
+  `command -v` is not proof of a POSIX shell, because PowerShell resolves
+  `command` to `Get-Command`; PowerShell and `cmd.exe` both reject the `case`
+  construct. The headless probe
+  also tries `where.exe agent-bridge` within the same timeout, so a Windows
+  OpenSSH host qualifies; the CLI-embody probe stays POSIX-only because its
+  remote command is a POSIX shell line. An unpinned task takes the first live
+  pool host in config order. A task pinned to a `target_machine` runs **only**
+  on that pool host (matched case-insensitively, like the claim): an asleep
+  pinned host defers the task, and a pin outside the pool has no fleet
+  candidate, because a body on any other host could not claim it. Selection
+  also skips a host named by a `machine:` entry in the task's `excludes` and,
+  when `requires` names `machine:` entries, any host they do not name (exact
+  token match, as in the claim). A headless body on a Windows OpenSSH host needs
+  the local Agent Bridge carrier: the SSH fallback sends a POSIX command line, so
+  it uses the same probe to classify the host's login shell and refuses a host
+  that resolves `agent-bridge` only through `where.exe` (a `cmd.exe` or
+  PowerShell shell) instead of sending a command that shell would split.
 - **Defer, don't fail, when the pool is asleep.** `FleetSpawner.can_spawn` is wired
   as the supervisor's **`capacity_gate`** — an optional pre-reservation check
   (default no-op → the local path is unchanged). When no host is live, the task is
   skipped for the cycle **without a reservation**, so an all-asleep pool never
   burns spawn attempts toward the dead-letter bound.
+
+### Optional placement ordering (`fleet.placement_provider`)
+
+A fleet lane can let an external provider order a **managed** subset of its
+pool each cycle. The lane declares only a provider name and the managed hosts:
+
+```yaml
+fleet:
+  pool: [devbox-1, linux-cde, devbox-2]
+  origin: orchestrator
+  placement_provider: {name: devbox, hosts: [devbox-1, devbox-2]}
+```
+
+`hosts` must be a non-empty, duplicate-free subset of `fleet.pool`; other pool
+hosts are **unmanaged**. Both render paths (`to_supervise_args` and the daemon's
+registration spec) emit `supervise --placement-provider '<json>'`.
+
+The declaration never names what runs. The supervisor host looks `name` up in
+its own trusted file, `placement-providers.json` in the agent-dispatch install
+directory (`AGENT_DISPATCH_PLACEMENT_PROVIDERS` overrides the path):
+
+```json
+{"providers": {"devbox": {"argv": ["python", "/opt/order.py"], "timeout_seconds": 10}}}
+```
+
+Each entry has exactly `argv` (non-empty strings) and `timeout_seconds`
+(0 < t <= 300). The timeout is the whole-call budget, including process-tree
+cleanup. An unknown name, a missing or invalid entry, or invalid `hosts`
+refuses the lane at registration or startup; nothing runs.
+
+**Protocol (version 1).** stdin is `{"version": 1, "candidates": [...]}` with
+the full managed host set; stdout must be `{"version": 1, "ordered": [...]}`,
+a duplicate-free ordered subset of the candidates. A managed host that is not
+in `ordered` takes no work this cycle. An optional `"scores": {host: number}`
+map (known candidates, finite numbers) is recorded for audit only; it never
+changes the order.
+
+**Ordering.** Before liveness and before any reservation, unmanaged hosts keep
+their configured positions and the managed positions are refilled in provider
+order. Pool `[W1, CDE, W2]` with `ordered: [W2, W1]` tries `[W2, CDE, W1]`.
+
+- **At most one call per lane per cycle**, made lazily for the full managed set
+  and reused for every task in that cycle. There is no background sampler and no
+  cross-cycle cache. Each lane runs in its own supervise process, so a slow
+  provider slows only its own lane.
+- **Failure** (start error, nonzero exit, timeout, bad JSON or version, unknown
+  or duplicate ids) disables only the managed hosts for that cycle; unmanaged
+  hosts stay eligible. When no eligible host remains, the task defers without a
+  reservation or spent attempt and retries next cycle.
+- **Hard pins.** A pin to an unmanaged host never calls the provider. A pin to a
+  managed host uses this cycle's single result: it starts only when the host is
+  in `ordered` and live; otherwise it defers and never moves to another host.
+- **Audit.** A reserved placement can append one task event whose note starts
+  with `fleet placement: ` followed by JSON: `decision_id`, `reservation`,
+  `candidates_sent`, `provider_ordered` (and `provider_scores` /
+  `provider_error`), `task_candidates`, `merged_order`, liveness `probes`,
+  `selected`, `selected_provider_rank`, `spawn_ok` and `skipped` (each
+  higher-ranked host passed over, with `excluded_by_task`, `not_live` or
+  `not_reached`). Read it with `agent-dispatch events <task-id>`.
+- **Audit delivery is best-effort diagnostics.** After the reservation's
+  bookkeeping settles, the supervisor submits the decision to a bounded
+  (32 records), single-writer, nonblocking outbox. One background thread posts
+  it to the coordinator with a 2-second request timeout, so the sink never
+  delays the cycle or spawn settlement. A decision can be missing from the task
+  events, and is not retried, when:
+  - the outbox is full: the new record is dropped;
+  - a transport error occurs (unreachable coordinator, timeout): the writer
+    backs off for 60 seconds, and records submitted or dequeued during the
+    backoff are dropped;
+  - the coordinator does not support the route (404 `Not Found` or 405): the
+    outbox is disabled for the rest of the supervisor process, and every later
+    record is dropped;
+  - the coordinator refuses one record for another reason (for example 422, or
+    404 for an unknown reservation): only that record is lost;
+  - the supervisor shuts down: shutdown does not wait for the writer, so
+    records still queued can be lost.
+
+  Records omitted by the queue (full, disabled or in backoff) are counted
+  in-process in `dropped` (with `submitted` and `delivered`) and logged at
+  debug level; a failed delivery attempt is logged as a warning. These counts
+  are not exported as metrics. A missing `fleet placement:` event therefore
+  does not mean that the placement did not happen: the reservation's own
+  bookkeeping stays authoritative.
+- A lane without `placement_provider` never calls a provider and behaves as
+  before. The legacy environment-variable lane path does not support it.
+
+**Adoption and rollback (mixed versions).** A placement lane registers under
+its own kind, `placed-supervised-lane`, not `supervised-lane`. The registration
+validator requires `fleet.placement_provider` for that kind and refuses it on
+any other kind, so the requirement cannot be stored or run as an ordinary lane.
+A supervisor daemon or coordinator that predates placement treats the kind as
+unknown: the coordinator refuses to store it, and the daemon logs
+`skipping registration` and launches nothing. Such a lane stays down instead of
+running without its provider. Its declaration also fails on an older parser,
+which rejects the unknown `fleet` key.
+
+Upgrade every supervisor host and its coordinator first, then add
+`placement_provider` to declarations. Before a rollback, remove
+`placement_provider` (the lane returns to `supervised-lane`), or accept that the
+placement lane stays down until the upgrade returns. Direct registrations use
+`supervise register --kind placed-supervised-lane --spec '<json>'`.
 
 ### Headless-fleet body (`--headless`) — the reliable remote embodiment
 
@@ -1363,7 +1531,8 @@ released (`recover_gone`) so the next cycle re-embodies it — resuming from the
 task's `progress_log`. As always, an `unknown` probe (ssh/bridge unreachable,
 lagging reconcile) is never treated as death, so recovery cannot double-spawn a
 live body. `--headless-agent AGENT` names the headless spawn profile
-(default `task-worker`).
+(default `task-worker`); on a fleet lane, `@host` targets the agent named after
+each selected pool host.
 
 For local headless bodies, a settled ACP turn is an implicit suspension
 boundary. The supervisor publishes `IDLE`, suspends the task, and uses

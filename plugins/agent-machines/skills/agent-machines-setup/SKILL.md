@@ -28,9 +28,9 @@ description: >
 > **Before you start — readiness (self-provisioning, no agent-worktrees required).**
 > The runtime can run standalone. Discovery uses agent-worktrees registries when
 > they exist, but missing registries just mean "no packages discovered." In an
-> agent session, invoke the exact `argv` from the agent-machines session command
-> catalog; the payload-local command provisions the runtime on first use. Do not
-> search `PATH` or substitute a same-named command from another payload.
+> agent session, invoke `agent-machines` directly on `PATH` (`~/.local/bin`, or
+> `.local/bin/agent-machines` in the session folder when `PATH` was not inherited);
+> the command provisions the runtime on first use.
 >
 > Outside an agent session, stamp a management binstub from an explicitly chosen
 > payload; the first command then builds the venv on demand.
@@ -51,23 +51,29 @@ description: >
 
 ## Install / update the runtime
 
-`agent-machines` is a runtime CLI (a venv plus a `~/.local/bin/agent-machines` <!-- marketplace-isolation: allow deployed-runtime-diagnostics -->
-binstub; on Windows the executable shim is `agent-machines.cmd`). The
-session-start hook reconciles the runtime only; it never runs machine-state
-`restore`. To (re)deploy the runtime from the source folder after a payload
-update:
+`agent-machines` is a runtime CLI (no daemon, no `sessionStart` hook) with a
+`~/.local/bin/agent-machines` binstub (on Windows, `.ps1` primary + `.cmd`
+fallback). <!-- marketplace-isolation: allow deployed-runtime-diagnostics -->
+
+- **Managed new-footprint host (`~/.copilot-extensions/apps/agent-machines/`):**
+  deployed and updated from a promoted footprint via
+  `install/new-footprint/bootstrap.{sh,ps1}` and `<repo> update` /
+  `worktree-manager update` (never from a raw `dev` checkout). Existing legacy
+  hosts migrate via `worktree-manager footprint migrate`.
+- **Legacy / standalone host (`~/.agent-machines/`):** to (re)deploy the
+  runtime explicitly from an installed payload or promoted source folder:
 
 ```
-# from the plugin's source dir (marketplace install path or a local checkout)
 scripts\init.ps1         # Windows
 scripts/init.sh          # Linux / WSL / macOS
 ```
 
+Reconciling the runtime never runs machine-state `restore` automatically.
+
 Verify:
 
 ```
-<catalog argv[0]> version                    # inside an agent session
-<management-binstub-path> version            # outside a session
+agent-machines version                    # inside or outside an agent session
 ```
 
 ## Author a requirement package
@@ -107,9 +113,10 @@ guest topology is diagnosed while retaining the qualified identity.
 based on the caller's environment. SSH transport aliases are independent.
 Multi-machine packages belong in `all/` with an explicit `gate`.
 Use a package-local `per-machine` block for partial overrides; files do not merge
-across folders. Legacy `.agent-machines/` and `.github/machine-state/` are
-consulted only when `.copilot-extensions/agent-machines/` is absent, so migrate
-all of a repo's packages atomically.
+across folders. Legacy `.agent-machines/` is consulted only when
+`.copilot-extensions/agent-machines/` is absent, so migrate all of a repo's
+packages atomically. The retired `.github/machine-state/` directory is never
+read; run `agent-machines migrate --repo <name>` to move it.
 
 Minimal shape:
 
@@ -146,8 +153,9 @@ package.
 several repos compose by union. Within `enabledPlugins`, a declared `false` is
 an authoritative per-plugin tombstone while `true` remains additive and
 preserves an operator opt-out. Tombstones require `schema_version: 2`, so older
-exact-v1 runtimes reject the package before applying it. Do not explicitly disable bootstrap-critical
-plugins (`agent-worktrees`, `agent-machines`); if a package manages
+exact-v1 runtimes reject the package before applying it. A user-global `false` for the bootstrap-critical
+plugins (`agent-worktrees`, `agent-machines`) is an advisory, not an error;
+enable them per repository in `.github/copilot/settings.json`. If a package manages
 `extraKnownMarketplaces`, include the bootstrap-critical `copilot-extensions`
 marketplace or the validator errors.
 
@@ -228,10 +236,10 @@ manage:
 is dry-run-first, reports exact removals, and preserves unrelated settings.
 Never use `exclude` for this purpose (`exclude` prevents secret capture) or
 `prune` (garbage collection). Validation rejects value/removal conflicts and
-protects `agent-worktrees`, `agent-machines`, and every declared bootstrap-floor
-plugin.
+protects every declared bootstrap-floor plugin. Removing the user-global
+enablement of `agent-worktrees` or `agent-machines` is only an advisory.
 
-Run `<catalog argv[0]> validate` after authoring to catch conflicts.
+Run `agent-machines validate` after authoring to catch conflicts.
 
 ## Enable a regular unattended maintenance schedule (self-update watchdog)
 
@@ -243,8 +251,9 @@ Run `<catalog argv[0]> validate` after authoring to catch conflicts.
 > where that config lives, in order:
 >
 > 1. **A bound knowledge/control repo**, if one is registered (check
->    `~/.agent-worktrees/config.yaml` / a project's own `config.yaml` for
->    `knowledge_repo`, or ask the operator). Author the package there, under
+>    `~/.copilot-extensions/registry/config.yaml` on the new footprint, or
+>    legacy `~/.agent-worktrees/config.yaml` / a project's own `config.yaml`,
+>    for `knowledge_repo`, or ask the operator). Author the package there, under
 >    its own `.copilot-extensions/agent-machines/all/` (fleet-wide) or
 >    `machines/<machine>/` (this machine only) -- see *Author a requirement
 >    package*.
@@ -302,10 +311,10 @@ Then register the actual OS scheduling (one-time, interactive, may require
 elevation):
 
 ```
-<catalog argv[0]> self-update install    # registers Scheduled Tasks for opted-in tiers
-<catalog argv[0]> self-update status     # shows opt-in + registration state
-<catalog argv[0]> self-update run --tier watchdog   # manual/on-demand invocation
-<catalog argv[0]> self-update uninstall  # removes registered tasks
+agent-machines self-update install    # registers Scheduled Tasks for opted-in tiers
+agent-machines self-update status     # shows opt-in + registration state
+agent-machines self-update run --tier watchdog   # manual/on-demand invocation
+agent-machines self-update uninstall  # removes registered tasks
 ```
 
 `install` resolves the declared config first and only attempts registration
@@ -318,15 +327,15 @@ schema and conflict-resolution rules.
 
 ## Diagnose and migrate package layout
 
-Run `<catalog argv[0]> doctor` to inspect every adopted repo for canonical,
+Run `agent-machines doctor` to inspect every adopted repo for canonical,
 legacy, mixed, malformed, unavailable, or absent package layouts. Use
 `--repo <name-or-path>` to scope it and `--json` for structured output.
 
 For a legacy-only repo:
 
 ```
-<catalog argv[0]> migrate --repo <name-or-path>          # dry-run
-<catalog argv[0]> migrate --repo <name-or-path> --apply  # move files
+agent-machines migrate --repo <name-or-path>          # dry-run
+agent-machines migrate --repo <name-or-path> --apply  # move files
 ```
 
 Migration preserves package bytes and gates, placing YAML in

@@ -2,15 +2,15 @@
   "evidence_family": "http52-shared-asgi-v1",
   "shared_operation_evidence": {
     "path": "plugins/agent-bridge/contract/fixtures/http/current/http52-owner-membership.json",
-    "sha256": "0c1b60e159c41929ca7e3b0fa5ad67631b9fa8674600ef0cc5f0c88c97a9c2ae"
+    "sha256": "57c33f34a427b58e2d2832cae530f4104f57293056836c800885b93a61b682d6"
   },
   "scope": "shared named ASGI portfolio, not an independent capture",
   "captured_from": {
-    "commit": "ea027c101ae0786d05bb1fe7742647c5b6cbaf5d",
+    "commit": "e1857617f2581808e95450c10d8e1d97f99494e4",
     "plugin_version": "0.4.1-dev3",
     "protocol_generation": 52,
     "source_path": "plugins/agent-bridge/src/agent_bridge/live_message_enqueue.py",
-    "source_git_blob": "5c12e6d4f1e9c60e91c80f3877d49240db072776",
-    "source_sha256": "37ce1c3579f45f4ea9bd32bdcfb8d5f2286e636e763e5318b7c42c6d5bc2ac16"
+    "source_git_blob": "b225f29fcba075f65b02c3f342c4b239bca9430a",
+    "source_sha256": "507a2b389a8f4c49456a905eb78ed249745949db7a67fc9701aa062afaf9cbda"
   }
 }

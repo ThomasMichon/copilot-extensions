@@ -19,15 +19,17 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import stat
+import sys
+from collections.abc import Callable
 from pathlib import Path, PureWindowsPath
+from typing import Any
 
 from standalone_consumers import STANDALONE_CONSUMERS
 
-try:  # tomllib is stdlib on 3.11+; tomli backports it for this repo's
-    # 3.10 support floor -- see worktree_manager.source_config's own
-    # identical fallback for the established pattern.
-    import tomllib
-except ModuleNotFoundError:  # pragma: no cover - exercised only on 3.10
+if sys.version_info >= (3, 11):
+    import tomllib as tomllib
+else:
     import tomli as tomllib
 
 REPO = Path(__file__).resolve().parent.parent
@@ -37,6 +39,117 @@ LIBS_DIR = REPO / "libs"
 # Consumer trees that sit outside plugins/ but still reference shared libs
 # the same way, shared with release and vendored-source validators.
 _EXTRA_CONSUMER_DIRS = STANDALONE_CONSUMERS
+
+# Legacy service directory aliases whose paired app/plugin uses the full domain ID.
+SERVICE_DOMAIN_ALIASES: dict[str, str] = {
+    "pr": "pull-requests",
+}
+
+_DOMAIN_IDENTIFIER_RE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+
+
+def service_domain_for_name(service_name: str) -> str:
+    """Map a ``services/<name>`` directory name to its canonical domain ID."""
+    return SERVICE_DOMAIN_ALIASES.get(service_name, service_name)
+
+
+def domain_for_package(identifier: str) -> str:
+    """Map a plugin/package/domain name to its bare domain ID."""
+    bare = identifier.removeprefix("agent-")
+    return SERVICE_DOMAIN_ALIASES.get(bare, bare)
+
+
+def resolve_canonical_source_relative(
+    source_consumer_dir: Path,
+    canonical_root_r: Path,
+    *,
+    name: str,
+    raw_path: str,
+    lib: str,
+) -> tuple[Path, bool]:
+    """Return ``(canonical_relative, check_source_ancestors)`` for a uv source ref.
+
+    Every consumer may reference shared libraries under ``libs/<lib>``.
+    Under dual layout, a service wrapper at ``services/<service>`` may also
+    embed its own paired domain package from either ``apps/<domain>`` (new
+    layout) or ``plugins/agent-<domain>`` (legacy layout), rejecting any
+    other consumer, alias, or cross-domain path fail-closed.
+    """
+    source_abs = source_consumer_dir.absolute()
+    if (
+        source_abs.parent == canonical_root_r / "services"
+        and is_safe_lib_name(source_abs.name)
+    ):
+        domain = service_domain_for_name(source_abs.name)
+        expected_pkg = f"agent-{domain}"
+        if name == expected_pkg:
+            if lib == domain and raw_path == f"../../apps/{domain}":
+                return Path("apps") / domain, True
+            if lib == expected_pkg and raw_path == f"../../plugins/{expected_pkg}":
+                return Path("plugins") / expected_pkg, True
+    return Path("libs") / lib, False
+
+
+def _is_link_or_reparse_point(path: Path) -> bool:
+    """True when ``path`` is a POSIX symlink or Windows junction/reparse point."""
+    if path.is_symlink():
+        return True
+    try:
+        info = path.lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 123:
+            normalized = Path(os.path.normpath(str(path)))
+            if normalized != path:
+                return _is_link_or_reparse_point(normalized)
+            return False
+        raise
+    return (
+        stat.S_ISLNK(info.st_mode)
+        or bool(getattr(info, "st_file_attributes", 0) & 0x400)
+    )
+
+
+def resolve_dual_layout_consumer(
+    root: Path, identifier: str, *, skip_published_apps: bool = False,
+) -> Path | None:
+    """Locate a runtime consumer under ``root`` preferring ``apps/<domain>`` over ``plugins/<name>``."""
+    if not isinstance(identifier, str) or not _DOMAIN_IDENTIFIER_RE.fullmatch(identifier):
+        return None
+    if _is_link_or_reparse_point(root):
+        return None
+    if identifier == "worktree-manager":
+        candidate = root / "worktree-manager"
+        return (
+            candidate
+            if not _is_link_or_reparse_point(candidate) and (candidate / "pyproject.toml").is_file()
+            else None
+        )
+    domain = domain_for_package(identifier)
+    legacy_name = identifier if identifier.startswith("agent-") else f"agent-{domain}"
+    candidates: list[Path] = []
+    for rel in (
+        Path("apps") / domain,
+        Path("apps") / identifier,
+        Path("plugins") / identifier,
+        Path("plugins") / legacy_name,
+    ):
+        candidate = root / rel
+        if candidate not in candidates:
+            candidates.append(candidate)
+    apps_dir = root / "apps"
+    for candidate in candidates:
+        if _is_link_or_reparse_point(candidate) or _is_link_or_reparse_point(candidate.parent):
+            continue
+        if skip_published_apps and candidate.parent == apps_dir:
+            published_marker = candidate / "runtime-source.json"
+            if published_marker.exists() or published_marker.is_symlink():
+                continue
+        manifest = candidate / "pyproject.toml"
+        if not _is_link_or_reparse_point(manifest) and manifest.is_file():
+            return candidate
+    return None
 
 _UV_SOURCES_HEADER_RE = re.compile(r'^\[tool\.uv\.sources\]\s*$', re.MULTILINE)
 _TABLE_HEADER_RE = re.compile(r'^\[', re.MULTILINE)
@@ -124,22 +237,32 @@ def is_retained_flat_ref(consumer_dir: Path, name: str, canonical: Path) -> bool
 
 
 def iter_consumer_dirs() -> list[tuple[str, Path]]:
-    """``(consumer name, consumer dir)`` for every ``plugins/*`` plugin and
-    every extra top-level consumer tree (``_EXTRA_CONSUMER_DIRS``) that has
-    a ``pyproject.toml``."""
+    """``(consumer name, consumer dir)`` for every ``plugins/*``, ``apps/*``,
+    ``services/*``, and extra top-level consumer tree (``_EXTRA_CONSUMER_DIRS``)
+    that has a ``pyproject.toml``."""
     out: list[tuple[str, Path]] = []
+    seen: set[Path] = set()
     if PLUGINS_DIR.is_dir():
         for plugin in sorted(PLUGINS_DIR.iterdir()):
             if (plugin / "pyproject.toml").is_file():
                 out.append((plugin.name, plugin))
+                seen.add(plugin)
+    for tier in ("apps", "services"):
+        tier_dir = REPO / tier
+        if tier_dir.is_dir():
+            for entry in sorted(tier_dir.iterdir()):
+                if entry not in seen and (entry / "pyproject.toml").is_file():
+                    out.append((f"{tier}/{entry.name}", entry))
+                    seen.add(entry)
     for extra in _EXTRA_CONSUMER_DIRS:
         consumer_dir = REPO / extra
-        if (consumer_dir / "pyproject.toml").is_file():
+        if consumer_dir not in seen and (consumer_dir / "pyproject.toml").is_file():
             out.append((extra, consumer_dir))
+            seen.add(consumer_dir)
     return out
 
 
-def _read_pyproject(consumer_dir: Path) -> dict:
+def _read_pyproject(consumer_dir: Path) -> dict[str, Any]:
     pyproject = consumer_dir / "pyproject.toml"
     if pyproject.is_symlink() or not pyproject.is_file():
         return {}
@@ -149,7 +272,9 @@ def _read_pyproject(consumer_dir: Path) -> dict:
         raise ManifestUnreadable(f"{pyproject}: could not read/parse: {exc}") from exc
 
 
-def read_uv_sources(consumer_dir: Path, *, data: dict | None = None) -> dict:
+def read_uv_sources(
+    consumer_dir: Path, *, data: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Read declared sources, refusing unreadable or malformed manifests."""
     pyproject = consumer_dir / "pyproject.toml"
     if data is None:
@@ -166,7 +291,7 @@ def read_uv_sources(consumer_dir: Path, *, data: dict | None = None) -> dict:
     return sources
 
 
-def _direct_local_requirements(data: dict) -> list[str]:
+def _direct_local_requirements(data: dict[str, Any]) -> list[str]:
     project = data.get("project", {})
     build = data.get("build-system", {})
     if not isinstance(project, dict) or not isinstance(build, dict):
@@ -304,7 +429,7 @@ def materialized_local_source_problems(consumer_dir: Path) -> list[str]:
 
 
 def find_uv_editable_refs(
-    consumer_dir: Path, *, data: dict | None = None, resolve_symlinks: bool = True,
+    consumer_dir: Path, *, data: dict[str, Any] | None = None, resolve_symlinks: bool = True,
 ) -> list[tuple[str, str, str, bool]]:
     """Every ``[tool.uv.sources]`` entry in ``consumer_dir/pyproject.toml``
     whose ``path`` escapes ``consumer_dir``'s own root -- the `uv`-editable
@@ -331,7 +456,9 @@ def find_uv_editable_refs(
     checks for directly via ``.is_symlink()``)."""
     pyproject = consumer_dir / "pyproject.toml"
     sources = read_uv_sources(consumer_dir, data=data)
-    resolve = Path.resolve if resolve_symlinks else lambda path: Path(os.path.abspath(path))
+    def resolve(path: Path) -> Path:
+        return path.resolve() if resolve_symlinks else Path(os.path.abspath(path))
+
     consumer_root = resolve(consumer_dir)
     out: list[tuple[str, str, str, bool]] = []
     for name, entry in sources.items():
@@ -354,39 +481,32 @@ def find_uv_editable_refs(
 
 
 def _find_symlinked_ancestor(path: Path, root: Path) -> Path | None:
-    """The first symlink among ``path`` itself and every ancestor directory
-    up to and including ``root`` -- mirrors ``sync-vendored-libs.py``'s and
-    ``materialize_main.py``'s own copies (kept separate for the same
-    hyphenated-filename reason those two already duplicate small helpers
-    between themselves). Used to catch a canonical ``libs/<lib>`` that IS a
-    symlink even when its resolved target happens to equal the referenced
-    path's own resolved target -- comparing only resolved paths would
-    accept that case instead of rejecting the symlink outright, the same
-    real-directory invariant ``convert_to_uv_editable()`` already enforces
-    on the dev-time conversion side."""
-    root_r = root.absolute()
-    current = path.absolute()
+    """The first symlink or Windows junction/reparse point among ``path`` and its ancestors up to ``root``."""
+    root_a = root.absolute()
+    if (
+        path.is_absolute() and path.is_relative_to(root_a)
+        and ".." not in path.parts and ".." not in root_a.parts
+    ):
+        current = path
+        while True:
+            if _is_link_or_reparse_point(current):
+                return current
+            if current == root_a or current.parent == current:
+                return None
+            current = current.parent
+    root_r = root.resolve()
+    current = path
     while True:
-        if current.is_symlink():
+        if _is_link_or_reparse_point(current):
             return current
-        if current == root_r or current.parent == current:
+        if current.resolve() == root_r or current.parent == current:
             return None
         current = current.parent
 
 
 def _find_symlink(tree: Path, *, skip_test_runs: bool = True) -> str | None:
-    """The first path (relative to ``tree``, or ``"."`` when ``tree``
-    itself is the symlink) under ``tree`` that is a symlink, or ``None`` if
-    none is found. Shared with the promotion materializers.
-    ``_find_symlinked_ancestor()`` above only catches
-    ``libs/<lib>`` and its ANCESTORS being a symlink -- a symlink NESTED
-    somewhere below it (e.g. ``libs/<lib>/src/foo.py -> /external/file``)
-    is a distinct hazard this catches: the live `uv`-editable reference
-    would expose that nested link directly on `dev`, and a byte comparison
-    (``lib_tree_matches()``) would silently follow it too. Unfiltered build
-    consumers set ``skip_test_runs=False``; filtered copies and hashes omit
-    that subtree before consuming any of its files."""
-    if tree.is_symlink():
+    """First relative path under ``tree`` (or ``"."``) that is a symlink or reparse point, or ``None``."""
+    if _is_link_or_reparse_point(tree):
         return "."
     if not tree.is_dir():
         return None
@@ -398,40 +518,34 @@ def _find_symlink(tree: Path, *, skip_test_runs: bool = True) -> str | None:
                 for entry in entries:
                     if skip_test_runs and entry.name == ".test-runs":
                         continue
-                    if entry.is_symlink():
-                        links.append(Path(entry.path).relative_to(tree))
+                    entry_path = Path(entry.path)
+                    if entry.is_symlink() or _is_link_or_reparse_point(entry_path):
+                        links.append(entry_path.relative_to(tree))
                     elif entry.is_dir(follow_symlinks=False):
-                        pending.append(Path(entry.path))
+                        pending.append(entry_path)
         return str(min(links)) if links else None
     except OSError:
         pass  # Preserve pathlib's existing scan-error handling.
-    for entry in sorted(tree.rglob("*")):
-        if skip_test_runs and ".test-runs" in entry.relative_to(tree).parts:
+    for fallback in sorted(tree.rglob("*")):
+        if skip_test_runs and ".test-runs" in fallback.relative_to(tree).parts:
             continue
-        if entry.is_symlink():
-            return str(entry.relative_to(tree))
+        if _is_link_or_reparse_point(fallback):
+            return str(fallback.relative_to(tree))
     return None
 
 
 def uv_editable_problems(consumer: str, consumer_dir: Path, *, repo: Path | None = None) -> list[str]:
-    """Validity problems in ``consumer``'s `uv`-editable canonical-reference
-    entries: a missing ``editable = true`` (would silently resolve to a
-    frozen, non-live copy on `dev` -- the exact hazard the second course
-    correction exists to avoid), a referenced canonical ``libs/<lib>`` that
-    does not exist, or one that IS a symlink (accepting a symlinked
-    canonical lib root would let it point at an external tree instead of a
-    real directory). A symlinked ``consumer_dir/pyproject.toml`` itself is
-    an explicit problem, not silently "no references to validate" --
-    ``find_uv_editable_refs()`` returns ``[]`` for one (fails closed on
-    read), which would otherwise make a symlinked manifest look identical
-    to a consumer with no `uv`-editable references at all, invisibly
-    skipping validation (and letting promotion leave the symlink -- and
-    whatever unresolved external source entry it hides -- in the
-    snapshot)."""
+    """Validity problems in ``consumer``'s `uv`-editable canonical-reference entries.
+
+    Uses the exact same canonical dual-layout resolver as ``materialize_main.py``
+    so shared ``libs/<lib>`` references and paired ``services/<service>`` ->
+    ``apps/<domain>`` / ``plugins/agent-<domain>`` references (including
+    ``services/pr`` and ``services/pull-requests``) validate identically.
+    """
     root = REPO if repo is None else repo
-    libraries = LIBS_DIR if repo is None else root / "libs"
+    root_r = root.resolve()
     pyproject = consumer_dir / "pyproject.toml"
-    if pyproject.is_symlink():
+    if _is_link_or_reparse_point(pyproject):
         return [
             f"{consumer}: pyproject.toml is a symlink -- refusing to trust "
             "it for uv-editable canonical-reference validation (could hide "
@@ -452,14 +566,27 @@ def uv_editable_problems(consumer: str, consumer_dir: Path, *, repo: Path | None
                 "separator) -- refusing"
             )
             continue
-        if not editable and not is_retained_flat_ref(consumer_dir, name, libraries / lib):
+        canonical_relative, check_source_ancestors = resolve_canonical_source_relative(
+            consumer_dir, root_r, name=name, raw_path=raw_path, lib=lib,
+        )
+        canonical_rel_posix = canonical_relative.as_posix()
+        canonical_unresolved = root_r / canonical_relative
+        if not editable and not is_retained_flat_ref(consumer_dir, name, canonical_unresolved):
             problems.append(
                 f"{consumer}: {name} references {raw_path} outside its own "
                 "root but is missing editable = true (would resolve to a "
                 "frozen, non-live copy)"
             )
-        canonical_unresolved = libraries / lib
-        bad_ancestor = _find_symlinked_ancestor(canonical_unresolved, root)
+        if check_source_ancestors:
+            bad_source = _find_symlinked_ancestor(consumer_dir, root_r)
+            if bad_source is not None:
+                problems.append(
+                    f"{consumer}: {name} references {raw_path}, but "
+                    f"{bad_source} is a symlink -- refusing (a paired service "
+                    "consumer path must be a real directory)"
+                )
+                continue
+        bad_ancestor = _find_symlinked_ancestor(canonical_unresolved, root_r)
         canonical = (consumer_dir / raw_path).resolve()
         if bad_ancestor is not None:
             problems.append(
@@ -475,31 +602,22 @@ def uv_editable_problems(consumer: str, consumer_dir: Path, *, repo: Path | None
         elif canonical_unresolved.resolve() != canonical:
             problems.append(
                 f"{consumer}: {name} references {raw_path} (resolved "
-                f"{canonical}) which is not libs/{lib}"
+                f"{canonical}) which is not {canonical_rel_posix}"
             )
         elif not has_canonical_python_sources(canonical):
-            # `--check` must not treat an existing-but-incomplete
-            # libs/<lib> as valid. Explicit flat py-modules are also a
-            # supported setuptools layout; an undeclared/missing module is not.
             problems.append(
                 f"{consumer}: {name} references {raw_path} (resolved "
-                f"{canonical}), but libs/{lib}/src does not exist"
+                f"{canonical}), but {canonical_rel_posix}/src does not exist"
             )
-        elif not (canonical / "pyproject.toml").is_file():
+        elif not (canonical / "pyproject.toml").is_file() or _is_link_or_reparse_point(canonical / "pyproject.toml"):
             problems.append(
                 f"{consumer}: {name} references {raw_path} (resolved "
-                f"{canonical}), but libs/{lib}/pyproject.toml is missing"
+                f"{canonical}), but {canonical_rel_posix}/pyproject.toml is missing"
             )
         else:
-            # A symlink NESTED somewhere below canonical (e.g.
-            # libs/<lib>/src/foo.py -> /external/file) is a distinct
-            # hazard from libs/<lib> itself (or an ancestor) being a
-            # symlink -- the live `uv`-editable reference exposes it
-            # directly on `dev`, and it's never caught by the ancestor-
-            # only check above.
             nested = _find_symlink(canonical)
             if nested is not None:
-                where = f"libs/{lib}" if nested == "." else f"libs/{lib}/{nested}"
+                where = canonical_rel_posix if nested == "." else f"{canonical_rel_posix}/{nested}"
                 problems.append(
                     f"{consumer}: {name} references {raw_path}, but "
                     f"{where} is a symlink -- refusing (a canonical lib "
@@ -598,6 +716,14 @@ def rewrite_uv_source_to_editable(pyproject_path: Path, lib: str, relpath: str) 
     pyproject_path.write_text(text[:start] + new_table_text + text[end:], encoding="utf-8")
 
 
+def materialization_ignored_names(names: list[str]) -> set[str]:
+    """Keep copying, native plans and canonical-tree comparison on one filter."""
+    return {name for name in names if name in {
+        ".git", ".venv", "__pycache__", ".pytest_cache", ".ruff_cache", ".test-runs",
+        "build", "dist", "uv.lock",
+    } or name.endswith((".pyc", ".pyo", ".egg-info"))}
+
+
 def _file_hashes(root: Path) -> dict[str, str]:
     """Relative-path -> sha256 for every real file anywhere under ``root``
     (recursively), ignoring only generated/ephemeral artifacts
@@ -615,21 +741,13 @@ def _file_hashes(root: Path) -> dict[str, str]:
     *located* under a directory named e.g. ``build`` would have every
     file's ``.parts`` match that ancestor name too, silently emptying the
     whole result and making any two trees compare as falsely equal."""
-    ignored_dirs = {".git", ".venv", "__pycache__", ".pytest_cache", ".ruff_cache", ".test-runs", "build", "dist"}
     out: dict[str, str] = {}
     if not root.is_dir():
         return out
     for f in root.rglob("*"):
-        if ".test-runs" in f.relative_to(root).parts:
+        if materialization_ignored_names(list(f.relative_to(root).parts)):
             continue
         if not f.is_file():
-            continue
-        rel_parts = set(f.relative_to(root).parts)
-        if (
-            ignored_dirs & rel_parts
-            or any(part.endswith(".egg-info") for part in rel_parts)
-            or f.suffix in (".pyc", ".pyo")
-        ):
             continue
         out[f.relative_to(root).as_posix()] = hashlib.sha256(f.read_bytes()).hexdigest()
     return out
@@ -654,10 +772,10 @@ def convert_to_uv_editable(
     *,
     repo: Path,
     libs_dir: Path,
-    consumer_dir_of,
-    find_symlinked_ancestor,
-    remove_path,
-    is_pointer_copy,
+    consumer_dir_of: Callable[[str], Path],
+    find_symlinked_ancestor: Callable[[Path, Path], Path | None],
+    remove_path: Callable[[Path], None],
+    is_pointer_copy: Callable[[Path], bool],
 ) -> tuple[Path, str]:
     """Convert ``<consumer's own dir>/libs/<lib>`` into the `uv`-editable
     canonical-reference form (vendor-pointer-generalization effort, Phase

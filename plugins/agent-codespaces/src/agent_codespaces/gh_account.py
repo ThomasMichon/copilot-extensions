@@ -31,11 +31,13 @@ import os
 import shutil
 import subprocess
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 
 from agent_procutil import no_window_flags
 
 from . import worktrees
+from ._peer_launch import ContextRefused
 
 log = logging.getLogger("agent-codespaces")
 
@@ -51,6 +53,22 @@ class AccountInventory:
     owners: dict[str, str | None] = field(default_factory=dict)
     unmapped_owner_fallback: bool = False
     default_account: str | None = None
+
+    def remapped_owner_target(self, name: str) -> str | None:
+        """Mapped login when ``name`` is a repo owner (e.g. org) routed to another login."""
+        if not name:
+            return None
+        key = name.casefold()
+        if any(login.casefold() == key for login in self.accounts):
+            return None
+        mapped = self.owners.get(key)
+        if mapped and mapped.casefold() != key:
+            return mapped
+        return None
+
+    def is_remapped_owner(self, name: str) -> bool:
+        """True when ``name`` is a mapped repo owner routed to a different login."""
+        return self.remapped_owner_target(name) is not None
 
     def account_for(self, target: str) -> str | None:
         key = target.casefold() if "/" in target else target
@@ -115,6 +133,61 @@ def token_for_account(login: str | None, *, fresh: bool = False) -> str | None:
     return _token_for_account(login)
 
 
+def _isolated_gh_env() -> dict[str, str]:
+    environment = {
+        key: value for key, value in os.environ.items()
+        if key.upper() not in {
+            "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN",
+            "GH_DEBUG", "GH_FORCE_TTY",
+        }
+    }
+    environment.update(GH_HOST="github.com", GH_PROMPT_DISABLED="1")
+    return environment
+
+
+def is_account_confirmed_unauthenticated(login: str | None) -> bool:
+    """True only when ``login`` is affirmatively absent from all local auth stores.
+
+    Timeouts, subprocess launch errors, missing ``gh``, provider-backed tokens,
+    or ambient env tokens return ``False`` (unknown or authenticated, never
+    confirmed absent).
+    """
+    if not login:
+        return False
+    try:
+        from .picker_auth import credential_token
+
+        if credential_token(login) is not None:
+            return False
+    except Exception:
+        return False
+    ambient = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+    if ambient:
+        try:
+            from .allocation import _environment_context
+
+            ambient_login, _ = _environment_context(ambient, timeout=5)
+        except Exception:
+            return False
+        if ambient_login.casefold() == login.casefold():
+            return False
+    if shutil.which("gh") is None:
+        return False
+    try:
+        result = subprocess.run(
+            ["gh", "auth", "token", "--hostname", "github.com", "--user", login],
+            capture_output=True, text=True, timeout=5,
+            creationflags=_creation_flags(),
+            env=_isolated_gh_env(),
+        )
+    except Exception:
+        return False
+    if result.returncode == 0 and result.stdout.strip():
+        return False
+    combined = f"{result.stdout}\n{result.stderr}".lower()
+    return "no oauth token found" in combined or "not logged in" in combined
+
+
 @functools.lru_cache(maxsize=64)
 def _token_for_account(login: str | None) -> str | None:
     """Mint a GitHub.com token for ``login``, independent of ambient ``GH_HOST``.
@@ -124,20 +197,12 @@ def _token_for_account(login: str | None) -> str | None:
     """
     if not login or shutil.which("gh") is None:
         return None
-    environment = {
-        key: value for key, value in os.environ.items()
-        if key.upper() not in {
-            "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN",
-            "GH_DEBUG", "GH_FORCE_TTY",
-        }
-    }
-    environment.update(GH_HOST="github.com", GH_PROMPT_DISABLED="1")
     try:
         result = subprocess.run(
             ["gh", "auth", "token", "--hostname", "github.com", "--user", login],
             capture_output=True, text=True, timeout=10,
             creationflags=_creation_flags(),
-            env=environment,
+            env=_isolated_gh_env(),
         )
     except Exception:
         return None
@@ -146,7 +211,7 @@ def _token_for_account(login: str | None) -> str | None:
     return result.stdout.strip() or None
 
 
-def env_for_account(login: str | None, base: dict | None = None) -> dict:
+def env_for_account(login: str | None, base: Mapping[str, str] | None = None) -> dict[str, str]:
     """Return an env dict authenticating ``gh`` as ``login``.
 
     A copy of ``base`` (default ``os.environ``) with ``GH_TOKEN`` set to the
@@ -173,7 +238,7 @@ def env_for_account(login: str | None, base: dict | None = None) -> dict:
     return env
 
 
-def env_for_repo(slug: str | None, base: dict | None = None) -> dict:
+def env_for_repo(slug: str | None, base: Mapping[str, str] | None = None) -> dict[str, str]:
     """Return an env dict authenticating ``gh`` as the account for ``slug``."""
     return env_for_account(account_for_repo(slug), base)
 
@@ -234,7 +299,7 @@ def credential_account_for_codespace(name: str) -> str | None:
         from .lifecycle import account_for_codespace
 
         account = account_for_codespace(name)
-    except worktrees.ContextRefused:
+    except ContextRefused:
         raise
     except Exception:
         account = None
@@ -314,22 +379,53 @@ def account_inventory() -> AccountInventory:
     return _account_inventory()
 
 
+_LOOKUP_TIMEOUT_SECONDS = 10
+# The full resolution snapshot routinely takes 7-10s on a loaded host; a
+# timeout there fails every CodeSpace lookup, so give it real headroom.
+_SNAPSHOT_TIMEOUT_SECONDS = 30
+
+
 def _lookup(*args: str, strict: bool = False) -> subprocess.CompletedProcess[str] | None:
+    from . import consumer_telemetry as ct
+
     explicit = worktrees.explicit_context()
+    timeout = _SNAPSHOT_TIMEOUT_SECONDS if strict else _LOOKUP_TIMEOUT_SECONDS
+    started = ct.clock()
     try:
         if explicit:
-            return worktrees.run(*args, timeout=10)
-        aw = _agent_worktrees_bin()
-        if not aw:
-            return None
-        return subprocess.run(
-            [aw, *args], capture_output=True, text=True, timeout=10,
-            creationflags=_creation_flags(),
-        )
+            result = worktrees.run(*args, timeout=timeout)
+        else:
+            aw = _agent_worktrees_bin()
+            if not aw:
+                return None
+            result = subprocess.run(
+                [aw, *args], capture_output=True, text=True, timeout=timeout,
+                creationflags=_creation_flags(),
+            )
+        if strict and getattr(result, "returncode", 1) != 0:
+            ct.note(
+                "account_resolution", "failure", "account_unresolved",
+                started=started, limit_ms=timeout * 1000,
+            )
+        return result
+    except ContextRefused as exc:
+        # The same-cell adapter wraps its own spawn failure or timeout; observe
+        # the underlying cause, then let the refusal propagate unchanged.
+        if strict:
+            ct.note("account_resolution", *(
+                ("timeout", "snapshot_timeout")
+                if isinstance(exc.__cause__, subprocess.TimeoutExpired)
+                else ("failure", "account_unresolved")
+            ), started=started, limit_ms=timeout * 1000)
+        raise
     except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
         if strict:
+            ct.note("account_resolution", *(
+                ("timeout", "snapshot_timeout") if isinstance(exc, subprocess.TimeoutExpired)
+                else ("failure", "account_unresolved")
+            ), started=started, limit_ms=timeout * 1000)
             if isinstance(exc, subprocess.TimeoutExpired):
-                reason = "invocation timed out after 10 seconds"
+                reason = f"invocation timed out after {exc.timeout:g} seconds"
             elif isinstance(exc, UnicodeError):
                 reason = "output decoding failed"
             elif isinstance(exc, OSError):
@@ -340,7 +436,7 @@ def _lookup(*args: str, strict: bool = False) -> subprocess.CompletedProcess[str
                 f"agent-worktrees account resolution snapshot is unavailable: {reason}",
             ) from exc
         if explicit:
-            raise worktrees.ContextRefused(
+            raise ContextRefused(
                 "Same-cell worktrees account lookup is unavailable",
             ) from exc
         return None
@@ -360,6 +456,9 @@ def _mapped_accounts() -> tuple[str, ...]:
 
 
 def _account_inventory() -> AccountInventory:
+    from . import consumer_telemetry as ct
+
+    started = ct.clock()
     result = _lookup("repos", "account", "list", "--json", "--with-resolutions", strict=True)
     if result is None:
         return AccountInventory()
@@ -368,6 +467,21 @@ def _account_inventory() -> AccountInventory:
             "agent-worktrees could not read its account resolution snapshot "
             f"(exit status {result.returncode})",
         )
+    # A zero exit is resolved only once the snapshot itself validates.
+    limit_ms = _SNAPSHOT_TIMEOUT_SECONDS * 1000
+    try:
+        inventory = _parse_account_inventory(result)
+    except AccountInventoryError:
+        ct.note(
+            "account_resolution", "failure", "account_unresolved",
+            started=started, limit_ms=limit_ms,
+        )
+        raise
+    ct.note("account_resolution", "success", "none", started=started, limit_ms=limit_ms)
+    return inventory
+
+
+def _parse_account_inventory(result: subprocess.CompletedProcess[str]) -> AccountInventory:
     try:
         data = json.loads(result.stdout)
     except (ValueError, TypeError) as exc:

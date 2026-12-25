@@ -15,6 +15,87 @@ agent-remote-driver --support-json
 agent-remote-driver --cwd <execution-workspace> --state-file <private-state-file> -- copilot --acp --stdio
 ```
 
+The built application's ordinary installer also installs and globally enables
+the small connector, preserving an explicit existing opt-out. The native CLI
+loads local marketplace plugins by reference, so the installer retains immutable
+connector generations outside retireable application slots. A foreign
+marketplace binding refuses rather than being redirected.
+
+The selected application starts one user-mode Driver service. It inventories
+and relays independently owned Session Hosts; it does not own their conversations.
+No Worktrees, Manager, Dispatch or Bridge runtime is required on that target.
+Its explicit commands are:
+
+```powershell
+agent-remote-driver service --support-json
+agent-remote-driver service status
+agent-remote-driver service ensure
+agent-remote-driver service stop --instance-id <instance-id-from-status>
+```
+
+`status` is read-only. `ensure` reuses a healthy selected owner and can recover
+after confirmed process exit. Partial startup or unknown process identity holds
+the original attempt instead of launching a replacement. Output omits private
+endpoint capabilities. The executing numbered runtime supplies the installation
+root; a conflicting explicit root is refused.
+
+`stop` requires the original instance ID returned by `status` and uses its
+canonical native process registration, not a PID-only signal. A replacement,
+duplicate or unresolved owner is not stopped. Stopping this front door disconnects
+its relays but does not stop independently owned Session Hosts or their Copilot
+children. It does not disable the connector: a later explicit `ensure` or new
+connector startup can start the service again. Native pinned retirement currently
+requires Windows or Linux; other platforms refuse without signaling. Stopped
+instance records remain available to their canonical artifact-cleanup owner.
+Each Host launched through the installed application holds its own canonical
+runtime retention lease until it exits, independently of this service. Stopping
+the service therefore cannot make a live Host's code eligible for reclamation.
+Explicit staging remains usable without claiming completed installation.
+The installed launcher's explicit uninstall route runs under isolated managed
+base Python, before target-venv launch or runtime retention:
+
+```powershell
+agent-remote-driver uninstall --workspace <new-external-workspace> --instance-id <instance-id-from-status>
+```
+
+The workspace must be an absolute ordinary path outside the installation, with
+an existing parent. It retains original controls, profile wheels and transaction
+evidence; do not overwrite or discard it after a partial or uncertain outcome.
+After slot removal, a settled retry uses that same workspace and external Python:
+`<base-python> -I -B <workspace>/packet/install.py uninstall --workspace <workspace> --instance-id <original-instance-id>`.
+Legacy runtime removal is not a substitute for this numbered application's
+ownership contract. Service-removal custody keeps the existing
+start lock through exact native retirement, canonical original-instance artifact
+settlement and its caller's withdrawal. Unknown or nonsettled cleanup blocks that
+caller without a retry or a sweep of other services. New service endpoint files
+live directly in the already constructed bootstrap directory; original-layout
+observations remain readable without inventing directory-cleanup receipts.
+Connector withdrawal disables native live discovery, unregisters only its owned
+marketplace and retains connector files for already-running clients. The external
+removal coordinator composes these owners with the installer's retained packet
+and original publication/cleanup receipts. Its journal records original native
+identity and intent before effects. Service or connector intent without a settled
+record holds as uncertain and is never replayed. Known settled phases use their
+original evidence, while service-start and connector-activation custody span
+filesystem withdrawal and reclamation. Independent Host references still refuse
+reclamation, including finished registrations whose artifact owner has not yet
+settled. That owner uses its original canonical receipt; removal does not sweep
+or take over another Host. The reference check repeats inside exclusive runtime
+custody before deletion. Uninstall retains connector generations and user state;
+it does not terminate independent Hosts to force reclamation. Missing original
+service evidence, changed selection or malformed saved snapshots refuse before
+new effects. It cannot retrofit removal receipts onto older completed slots.
+
+For this installed connector, extension startup performs one bounded ensure
+through its installer-published binding and canonical retained-runtime launcher.
+It does not search PATH, download packages, reinstall the plugin or retry an
+uncertain launch. A connector installed by itself, without that application
+binding, keeps its existing SDK behavior and does not provision a service.
+Application installation and plugin activation therefore remain distinct.
+The source packet and its production caller-Job qualification are described in
+[the test guide](../../TESTING.md); contained functional checks do not prove
+survival after all caller Jobs close.
+
 The executing entrypoint advertises its support; package versions are not
 capability evidence. This headless entrypoint supports TCP frames and optional
 [`acp.v1`](docs/session-host-websocket.md) WebSocket access to that same broker
@@ -77,8 +158,8 @@ are unchanged, and reading readiness cannot thaw a frozen controller.
 Local launches export the core into their retained runtime directory
 and execute it with a physical base interpreter, independently of the caller's
 venv. The same core can export a compact receiving zipapp without Bridge,
-Worktrees or Manager. The application uses the existing wheel/application-project
-build owner; it does not introduce a global service or start on plugin enablement.
+Worktrees or Manager. The application uses the existing wheel/application-project build owner.
+Plugin enablement alone does not install its application runtime.
 
 Original keyed Bridge launches use a private, launch-scoped live admission
 channel. The retained Host asks its original caller to recheck the same operation
@@ -162,6 +243,10 @@ vision's **remote-driver extension** concept: agent-bridge's own
 for driving one end-to-end. This plugin is the floor capability underneath
 that: "can this session be driven at all," decoupled from any one
 coordination layer's daemon or protocol.
+
+The tool-free global extension joins without registering a permission handler.
+It does not request that elevated SDK capability or automatically approve tool
+permissions; ordinary native authorization retains its existing owner.
 
 ## What it does (and how to use it)
 
@@ -493,10 +578,47 @@ directory this process can create and write to.
 ## What's in this plugin
 
 - [`extensions/agent-remote-driver/extension.mjs`](extensions/agent-remote-driver/extension.mjs) --
-  the SDK-coupled glue: joins the session, writes/removes/refreshes the
-  discovery descriptor, sweeps fleet-wide stale descriptors at startup, and
-  forwards events to the driver server under the hot-potato discipline (no
-  blocking work on the CLI's own event loop).
+  the SDK namespace adapter, supplying one `joinSession` operation to the
+  activation owner without requesting tools or a permission handler.
+- [`extensions/agent-remote-driver/driver-extension.mjs`](extensions/agent-remote-driver/driver-extension.mjs) --
+  the activation owner: ensures the selected service, sweeps stale descriptors,
+  invokes the supplied join once, then publishes discovery and forwards events
+  under the hot-potato discipline. The join operation can return Core's already
+  joined registration/delivery connector instead of resuming the SDK again.
+  Existing launches still use their independent Driver and Bridge entrypoints.
+  An explicitly selected portable `driver-native-v1` launch instead uses the
+  Core's staged connector and common headed adapter; this floor facade validates
+  its original support root and remains passive without creating another SDK
+  client, listener or service ensure. The optional portable preference defaults
+  off and does not retire installed extensions.
+  The separate explicit `driver-global-v1` contract makes this globally enabled
+  entrypoint the actual sole SDK connector instead: it supplies Core's existing
+  hooks and `/peer` through one join and binds the same native object to the
+  headed adapter, without activating a staged extension. The selected global
+  generation advertises support in `native-connector.json`; missing support
+  refuses before native creation. Module root, live identity/PID, session/CWD
+  and competing-sender checks remain mandatory. A failed join or lost binding
+  never falls back or reconnects. Ordinary receiving does not select this
+  optional contract automatically.
+  The ordinary Driver application also rechecks an explicit global selection
+  against the native CLI's actual `COPILOT_HOME`, normalized once (with `~`
+  and relative paths expanded), before host dispatch. It
+  requires complete activation evidence and one clean globally enabled Driver
+  source. It also applies the containing checkout of the selection's launch
+  directory: that checkout's `.github/copilot` enablement overrides and its
+  merged marketplace declarations must still select the same Driver root. The
+  launch directory is resolved first, so a symlinked subdirectory still finds
+  its real checkout. A launch directory outside any Git checkout applies no
+  project settings. When no settings declare the Driver's marketplace, the
+  resolver's verified installed root stands. It does not scan other registered
+  projects. Disabled, ambiguous or uncertain settings, a checkout marketplace
+  override that moves or breaks the source, a relative original plugin root, a
+  missing launch directory,
+  settings that change between its two reads and a changed selected generation
+  refuse without starting the host. This check does not enable a plugin,
+  install a generation or add global prerequisites to ordinary and
+  `driver-native-v1` launches. The standalone pre-uv receiver does not gain
+  this application-side check.
 - [`extensions/agent-remote-driver/driver-server.mjs`](extensions/agent-remote-driver/driver-server.mjs) --
   the dependency-free HTTP server (health/events/send/steer/abort, with a
   bounded `MAX_SSE_CLIENTS`), decoupled from the SDK so it is directly
@@ -526,6 +648,26 @@ directory this process can create and write to.
 - [`bin/list-sessions.mjs`](bin/list-sessions.mjs) -- the one aggregation CLI
   a fleet controller should use instead of its own directory scan + probes.
 - [`tests/`](tests/) -- `node --test` coverage for all of the above.
+
+Standalone CLI failures have [private command error evidence](docs/command-error-evidence.md)
+in prepared payloads. The optional error-status metadata does not change control
+ownership, partial-effect or no-replay semantics.
+
+### Testing the global connector
+
+The optional `driver-global-v1` controls require the selected global
+generation's contract declaration before launch, reject legacy or missing
+support, and preserve the original admission command without adding a staged
+connector argument. The Node packet exercises global and staged entrypoints
+through their shared activation owner, including failed joins, activation
+cleanup, incomplete global resources, module/PID mismatch and competing
+senders. `test_sdk_compat.py` imports the materialized global entrypoint
+against a synthetic SDK and loopback Host. `test_packaged_connector.py` builds
+an sdist, removes its construction tree, builds the wheel from that sdist and
+executes the wheel's global entrypoint; positive and wrong-PID controls
+require exactly one SDK join and no fallback. These are explicit integration
+controls, not additions to the required unit-only packet. They do not qualify
+real CLI lifecycle or installed adoption.
 
 ## Troubleshooting, contributing & issues
 

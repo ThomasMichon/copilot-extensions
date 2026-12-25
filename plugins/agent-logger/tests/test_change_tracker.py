@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Iterator
 from pathlib import Path
+
+import pytest
 
 from agent_logger.sync.change_tracker import (
     ChangeTracker,
@@ -56,6 +59,73 @@ def test_compute_signature_ignores_excluded_roots(tmp_path: Path) -> None:
     (node_modules / "new.js").write_text("new", encoding="utf-8")
     after = compute_signature(sess, excluded_roots=(node_modules,))
     assert before == after
+
+
+def test_compute_signature_ignores_relative_excluded_roots(tmp_path: Path) -> None:
+    """``discover_session_tree_detritus`` returns session-relative roots (e.g.
+    ``Path('files/.../node_modules')``); ``compute_signature`` must prune them
+    without descending into the excluded subtree."""
+    sess = _make_session(tmp_path, "abc-123")
+    node_modules = sess / "files" / "tool-output" / "proj" / "node_modules"
+    node_modules.mkdir(parents=True)
+    (node_modules / "pkg.js").write_text("v1", encoding="utf-8")
+
+    rel_root = Path("files/tool-output/proj/node_modules")
+    before = compute_signature(sess, excluded_roots=(rel_root,))
+    (node_modules / "pkg.js").write_text("v2-longer", encoding="utf-8")
+    (node_modules / "new.js").write_text("new", encoding="utf-8")
+    after = compute_signature(sess, excluded_roots=(rel_root,))
+    assert before == after
+
+
+def test_compute_signature_prunes_excluded_directories_without_opening_them(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``compute_signature`` must prune excluded directories in-place so
+    ``os.walk`` never opens or descends into excluded detritus subtrees."""
+    import os
+
+    sess = _make_session(tmp_path, "abc-123")
+    excluded = sess / "files" / "proj" / "node_modules"
+    nested = excluded / "deep" / "pkg"
+    nested.mkdir(parents=True)
+    (nested / "index.js").write_text("x", encoding="utf-8")
+
+    visited: list[Path] = []
+    real_walk = os.walk
+
+    def spy_walk(
+        top: str | os.PathLike[str],
+    ) -> Iterator[tuple[str, list[str], list[str]]]:
+        for dirpath, dirnames, filenames in real_walk(top):
+            visited.append(Path(dirpath))
+            yield dirpath, dirnames, filenames
+
+    monkeypatch.setattr(os, "walk", spy_walk)
+    compute_signature(sess, excluded_roots=(Path("files/proj/node_modules"),))
+
+    assert sess in visited
+    assert excluded not in visited
+    assert nested not in visited
+
+
+def test_change_tracker_ignores_churn_inside_detected_detritus(tmp_path: Path) -> None:
+    """End-to-end: mutating files inside a detected venv/node_modules subtree
+    must not mark the session changed in ChangeTracker."""
+    source = tmp_path / "copilot"
+    sess = _make_session(source, "abc-123")
+    venv = sess / "files" / "probe-venv"
+    venv.mkdir(parents=True)
+    (venv / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+    (venv / "site.py").write_text("v1", encoding="utf-8")
+
+    tracker = ChangeTracker(tmp_path / "state.db")
+    tracker.record(source, ["abc-123"])
+    assert tracker.changed_sessions(source) == set()
+
+    (venv / "site.py").write_text("v2-modified", encoding="utf-8")
+    (venv / "extra.py").write_text("added", encoding="utf-8")
+    assert tracker.changed_sessions(source) == set()
 
 
 def test_compute_signature_without_excluded_roots_still_sees_the_change(
@@ -224,15 +294,15 @@ def test_should_full_sync_false_right_after_marking(tmp_path: Path) -> None:
     assert tracker.should_full_sync(24) is False
 
 
-def test_should_full_sync_true_once_interval_elapses(tmp_path: Path, monkeypatch) -> None:
-    from agent_logger.sync import change_tracker as mod
-
+def test_should_full_sync_true_once_interval_elapses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     tracker = ChangeTracker(tmp_path / "state.db")
     now = time.time()
-    monkeypatch.setattr(mod.time, "time", lambda: now)
+    monkeypatch.setattr(time, "time", lambda: now)
     tracker.mark_full_sync()
     assert tracker.should_full_sync(1) is False
-    monkeypatch.setattr(mod.time, "time", lambda: now + 3601)
+    monkeypatch.setattr(time, "time", lambda: now + 3601)
     assert tracker.should_full_sync(1) is True
 
 

@@ -28,7 +28,8 @@ It does not add a requirement package or change ordinary source-tier selection.
 | Repository `.copilot-extensions/agent-machines/machines/<logical-id>/*.yaml` | Packages for the admitted execution identity/topology aliases. |
 | Repository `marketplaces/<marketplace-id>/all` and `machines/<logical-id>` beneath the same namespace | Explicit installation-marketplace package source, not another marketplace's authority. |
 | User `~/.agent-machines/config/all` and `config/machines/<logical-id>` | Independently authored machine-local packages. |
-| Legacy repository `.agent-machines` and `.github/machine-state` | Native compatibility fallback; canonical source selection wins rather than mixing duplicate filenames. |
+| Legacy repository `.agent-machines` | Native compatibility fallback; canonical source selection wins rather than mixing duplicate filenames. |
+| Retired repository `.github/machine-state` | Never read. `doctor` reports it as an error; `migrate` moves its files to `all/`. |
 
 `candidate_repos`, `_bound_supplement`, `resolve_registered_repo` and
 `project_scope_repos` resolve adopted projects plus required registered
@@ -151,7 +152,7 @@ configuration ordering does not grant apply/install/service/auth authority.
 | `manage` | Mapping from managed key to specification object, default empty. |
 | `aliases` | Optional native alias mapping, default empty. |
 | `per-machine` / `per_machine` | Alternative spelling of one machine-keyed manage overlay; declaring both fails. Default empty/null. Case-insensitive duplicate keys and multiple matching aliases fail. |
-| `bootstrap-floor` / `bootstrap_floor` | Native bootstrap-floor mapping, default empty; critical core plugins/marketplaces cannot be removed. |
+| `bootstrap-floor` / `bootstrap_floor` | Native bootstrap-floor mapping, default empty; declared floor plugins and the critical marketplace cannot be removed. A user-global `false` for `agent-worktrees`/`agent-machines` is only an advisory. |
 | `exclude` | Native secret/capture exclusion list, default empty. |
 | `modules`, `resources` | Ordered declaration lists, default empty; independently validated desired-state inputs. |
 
@@ -196,7 +197,7 @@ to `manifest.py`'s `KNOWN_RESOURCE_TYPES`/`REQUIRED_FIELDS` and
 
 | Type | Identity/field families |
 |---|---|
-| `package` | Required `id`, `manager`; optional `version`, `state` (`present`), `pin`, `process_guard.names` nonempty process-name list. |
+| `package` | Required `id`, `manager`; optional `version`, `state` (`present`), `pin`, `process_guard.names` nonempty process-name list, `source` (`path` or `git`+`ref`; `uv-tool`/`pipx` only). |
 | `file` | Required `path`; optional `id` (path), `format` (`text`/`json`), `content`, `strategy` (`enforce`), managed-block `block`/`begin`/`end` and `state`. |
 | `registry` | Required `path`; value name/data/type (`String`, `ExpandString`, `MultiString`, `DWord`, `QWord`, `Binary`), state/strategy. |
 | `feature` | Required `id`, `manager` (`windows-optional-feature`, `windows-capability`, `linux-systemd`); state. |

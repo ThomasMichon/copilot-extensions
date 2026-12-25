@@ -20,7 +20,11 @@ from .base import ProviderError, PRScope, PullResult, run_cli
 from .pr_source import azure_source, pull_payload, source_object, source_text
 
 if TYPE_CHECKING:
-    from ..pr_contract import PRDiff, PRSnapshot, ThreadsResult
+    from ..pr_bar import Snapshot
+    from ..pr_contract import (
+        PRDiff, PRSnapshot, RepoPolicy, Review, ReviewNudgeResult, ThreadsResult,
+    )
+    from ..pr_observation_config import ObservationConfig
 
 #: Canonical consent marker Azure DevOps emits in a snapshot's ``labels`` when
 #: the PR has native auto-complete set. A repo on this provider binds
@@ -149,53 +153,32 @@ class AzureDevOpsProvider:
                 result.metadata.setdefault("actions", {})["draft"] = draft_confirmation(result.draft)
         return result
 
-    def update_pull_metadata(self, repo, number, **kwargs):
+    def update_pull_metadata(self, repo: str, number: int, **kwargs: Any) -> dict[str, Any]:
         """Verify author metadata on an existing PR, preserving partial outcomes."""
         from ..pr_metadata_azure import update
 
         return update(self, repo, number, **kwargs)
 
-    def observe_branch(self, repo, branch, *, api_base="", token=None):
+    def observe_branch(
+        self, repo: str, branch: str, *, api_base: str = "", token: str | None = None,
+        credential_source: Any = None,
+    ) -> dict[str, str]:
         """Read an exact authoritative remote branch tip, never local Git state."""
-        import re
-        from urllib.parse import quote
+        from .azure_branch_observation import observe
 
-        if not api_base:
-            raise ProviderError("Azure DevOps branch observation needs the org URL")
-        project, name = self._split_repo(repo)
-        branch = branch.removeprefix("refs/heads/")
-        if (not branch or branch.startswith("refs/")
-                or any(ord(char) < 33 for char in branch)):
-            raise ProviderError("Branch observation needs a nonempty branch name")
-        auth, error = self._auth_header(token)
-        if error:
-            raise ProviderError(error)
-        url = (f"{api_base.rstrip('/')}/{quote(project, safe='')}/_apis/git/repositories/"
-               f"{quote(name, safe='')}/refs?filter={quote('heads/' + branch, safe='')}"
-               "&api-version=7.1")
-        status, body = self._rest_call("GET", url, auth)
-        if status != 200:
-            raise ProviderError(f"ADO branch observation returned HTTP {status}")
-        try:
-            data = json.loads(body)
-            values = data["value"]
-            if not isinstance(values, list) or any(not isinstance(row, dict) for row in values):
-                raise ValueError("malformed refs")
-            matches = [row for row in values if row.get("name") == "refs/heads/" + branch]
-            sha = matches[0].get("objectId", "") if len(matches) == 1 else ""
-            if not isinstance(sha, str) or not re.fullmatch(r"[a-fA-F0-9]{40}", sha) or sha == "0" * 40:
-                raise ValueError("missing exact branch tip")
-        except (ValueError, KeyError, TypeError) as exc:
-            raise ProviderError("ADO branch observation did not return one exact valid branch tip") from exc
-        return {"head_sha": sha.lower(), "repository": repo, "branch": branch}
+        return observe(self, repo, branch, api_base=api_base, token=token,
+                       credential_source=credential_source)
 
     @staticmethod
-    def _web_url(org: str, project: str, repo: str, number) -> str:
+    def _web_url(org: str, project: str, repo: str, number: object) -> str:
         if number is None:
             return ""
         return f"{org.rstrip('/')}/{project}/_git/{repo}/pullrequest/{number}"
 
-    def _publication_labels_request(self, method, repo, number, api_base, token, payload=None):
+    def _publication_labels_request(
+        self, method: str, repo: str, number: int, api_base: str, token: str | None,
+        payload: str | None = None,
+    ) -> Any:
         from urllib.parse import quote
 
         if not api_base:
@@ -211,7 +194,9 @@ class AzureDevOpsProvider:
             raise ProviderError(f"Publication labels {method} returned HTTP {status}")
         return json.loads(body or "{}")
 
-    def get_publication_labels(self, repo, number, *, api_base="", token=None):
+    def get_publication_labels(
+        self, repo: str, number: int, *, api_base: str = "", token: str | None = None,
+    ) -> tuple[str, ...]:
         data = self._publication_labels_request("GET", repo, number, api_base, token)
         items = data.get("value") if isinstance(data, dict) else None
         if not isinstance(items, list) or any(
@@ -219,7 +204,10 @@ class AzureDevOpsProvider:
             raise ProviderError("Malformed publication-label response")
         return tuple(item["name"] for item in items)
 
-    def add_publication_labels(self, repo, number, labels, *, api_base="", token=None):
+    def add_publication_labels(
+        self, repo: str, number: int, labels: tuple[str, ...], *, api_base: str = "",
+        token: str | None = None,
+    ) -> None:
         for label in labels:
             self._publication_labels_request(
                 "POST", repo, number, api_base, token, json.dumps({"name": label}),
@@ -347,24 +335,25 @@ class AzureDevOpsProvider:
         _ = (repo, number, api_base, token, title, wip_title_prefixes)
         return "mark_ready is not supported for azure-devops provider"
 
-    def resolve_selected_thread(self, repo: str, number: int, thread: int, **kwargs: Any) -> dict:
+    def resolve_selected_thread(self, repo: str, number: int, thread: int, **kwargs: Any) -> dict[str, Any]:
         """Close one fingerprint-pinned native thread; never use the bulk resolver."""
         from .azure_thread_resolution import resolve
         return resolve(self, repo, number, thread, **kwargs)
 
-    def reopen_selected_thread(self, repo: str, number: int, thread: int, **kwargs: Any) -> dict:
+    def reopen_selected_thread(self, repo: str, number: int, thread: int, **kwargs: Any) -> dict[str, Any]:
         """Reopen one fingerprint-pinned native thread through the same status owner."""
         from .azure_thread_resolution import resolve
         return resolve(self, repo, number, thread, reopening=True, **kwargs)
 
     def ready_pull(self, repo: str, number: int, *, api_base: str = "",
-                   token: str | None = None) -> dict:
+                   token: str | None = None) -> dict[str, Any]:
         """Perform the optional explicit-target draft-only author transition."""
         from .azure_readiness import ready
         return ready(self, repo, number, api_base=api_base, token=token)
 
     def get_snapshot(
-        self, repo: str, number: int, *, api_base: str = "", token: str | None = None
+        self, repo: str, number: int, *, api_base: str = "", token: str | None = None,
+        verify_target: bool = False,
     ) -> PRSnapshot:
         """Build a :class:`PRSnapshot` from ``az repos pr show``.
 
@@ -398,6 +387,12 @@ class AzureDevOpsProvider:
             data = json.loads(proc.stdout or "{}")
         except json.JSONDecodeError as exc:
             raise ProviderError(f"az returned non-JSON PR payload: {exc}") from exc
+        if verify_target:
+            from .azure_target import require_target
+
+            # ``az repos pr show`` reads by organization and number alone: a
+            # URL-derived slug is proven by this same response.
+            require_target(data, *self._split_repo(repo))
 
         status = str(data.get("status", "active")).lower()
         merged = status == "completed"
@@ -443,20 +438,39 @@ class AzureDevOpsProvider:
         )
 
     def get_configured_snapshot(
-        self, repo, number, *, api_base="", token=None, observation=None, credential_source=None,
-    ):
+        self, repo: str, number: int, *, api_base: str = "", token: str | None = None,
+        observation: ObservationConfig | None = None, credential_source: Any = None,
+        verify_target: bool = False,
+    ) -> PRSnapshot:
         from .azure_observation import get_snapshot
-        return get_snapshot(
-            self, repo, number, api_base=api_base, token=token, observation=observation,
-            credential_source=credential_source,
-        )
 
-    def get_thread_report(self, repo, number, *, api_base="", token=None):
+        # Native observation validates the target in its own response; with it
+        # disabled, the plain snapshot proves the target from its one read.
+        if verify_target and observation is not None and not observation.enabled:
+            if credential_source is not None:
+                raise ProviderError("Renewable credentials require native ADO observation to be enabled")
+            return self.get_snapshot(repo, number, api_base=api_base, token=token, verify_target=True)
+        options: dict[str, Any] = {}
+        if verify_target:
+            from .azure_target import strict_reader_factory
+
+            # The native read's own response, held to the same strict target
+            # parsing as the plain snapshot; no extra request.
+            options["reader_factory"] = strict_reader_factory(*self._split_repo(repo))
+        snapshot: PRSnapshot = get_snapshot(
+            self, repo, number, api_base=api_base, token=token, observation=observation,
+            credential_source=credential_source, **options,
+        )
+        return snapshot
+
+    def get_thread_report(
+        self, repo: str, number: int, *, api_base: str = "", token: str | None = None,
+    ) -> Any:
         from .azure_discussions import get_report
-        return get_report(self, repo, number, api_base=api_base, token=token)
+        return get_report(self, repo, number, api_base=api_base, token=token)  # type: ignore[no-untyped-call]
 
     @staticmethod
-    def _reviews_from_show(data: dict) -> tuple:
+    def _reviews_from_show(data: dict[str, Any]) -> tuple[Review, ...]:
         """Map ``az repos pr show`` reviewer votes onto contract ``Review``s."""
         from ..pr_contract import Review
 
@@ -554,7 +568,7 @@ class AzureDevOpsProvider:
     def request_review(
         self, repo: str, number: int, *, reviewer: str = "", api_base: str = "",
         token: str | None = None,
-    ):
+    ) -> ReviewNudgeResult:
         """Not implemented: no automated PR-reviewer bot mapped for ADO today."""
         from .base import _unsupported_review_request
         _ = (repo, number, api_base, token)
@@ -574,7 +588,7 @@ class AzureDevOpsProvider:
     def get_repo_policy(
         self, repo: str, *, default_branch: str = "", api_base: str = "",
         token: str | None = None,
-    ):
+    ) -> RepoPolicy:
         """Not implemented: adopt-time settings research is GitHub-only today."""
         from .base import _unsupported_repo_policy
         _ = (repo, default_branch, api_base, token)
@@ -758,7 +772,9 @@ class AzureDevOpsProvider:
             status = 0
         return status, body
 
-    def get_bar_snapshot(self, repo: str, number: int, *, api_base: str = "", token: str | None = None):
+    def get_bar_snapshot(
+        self, repo: str, number: int, *, api_base: str = "", token: str | None = None,
+    ) -> Snapshot:
         from ..pr_bar import unsupported  # no merge-bar read here yet: every clause is unknown
         return unsupported(repo, number, self.name)
 
@@ -798,6 +814,7 @@ class AzureDevOpsProvider:
                 )
                 for c in t.get("comments", [])
                 if isinstance(c, dict)
+                and c.get("commentType") != 3
                 and str(c.get("commentType", "")).lower() != "system"
                 and str(c.get("content", "")).strip()
             )
@@ -905,7 +922,7 @@ class AzureDevOpsProvider:
 
     def submit_review(
         self, repo: str, number: int, *, event: str, body: str = "",
-        api_base: str = "", token: str | None = None,
+        api_base: str = "", token: str | None = None, expected_head: str = "",
     ) -> str:
         """Publish a review verdict: ``az repos pr set-vote`` for the vote
         (``APPROVED``/``CHANGES_REQUESTED``), plus ``body`` as a comment
@@ -918,6 +935,18 @@ class AzureDevOpsProvider:
                 f"azure-devops: unknown review event {event!r} (expected one "
                 "of 'APPROVED', 'CHANGES_REQUESTED', 'COMMENTED')."
             )
+        if expected_head.strip():
+            if not api_base:
+                return "Azure DevOps provider needs the org URL (api_base)."
+            snap = self.get_snapshot(
+                repo, number, api_base=api_base, token=token, verify_target=True,
+            )
+            live_head = (snap.head_sha or "").strip() if snap is not None else ""
+            if not live_head or live_head.casefold() != expected_head.strip().casefold():
+                return (
+                    f"azure-devops: PR {repo}#{number} head moved: expected "
+                    f"{expected_head.strip()!r}, observed {live_head!r}; refusing review submission."
+                )
         if body:
             comment_err = self.post_comment(
                 repo, number, body, api_base=api_base, token=token

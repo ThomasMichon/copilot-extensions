@@ -29,6 +29,7 @@ from . import fleet_update as _fleet_update
 from . import fleet_update_state as _fleet_update_state
 from . import modules as _modules
 from . import resources as _resources
+from . import runtime_repair as _runtime_repair
 from . import self_update as _self_update
 from . import self_update_state as _self_update_state
 from . import validator as _validator
@@ -38,9 +39,10 @@ from .authority import (
     sort_decisions,
 )
 from .discover import current_platform
+from .maintenance_sources import is_user_source
 from .manifest import RequirementPackage, resolve_for_machine
-from .surfaces import SurfaceResult, apply_surfaces, collect_contributions
-from .surfaces._common import merge_enforce
+from .surfaces import apply_surfaces, collect_contributions
+from .surfaces._common import SurfaceResult, merge_enforce
 
 
 @dataclass
@@ -91,6 +93,9 @@ def _repo_paths(resolved: list[RequirementPackage]) -> dict[str, Path]:
 
 
 def _runtime_payload_root(home: Path) -> Path:
+    override = os.environ.get("COPILOT_HOME", "").strip()
+    if override and os.path.isabs(override) and home == Path.home():
+        return Path(override) / "installed-plugins" / "copilot-extensions"
     return home / ".copilot" / "installed-plugins" / "copilot-extensions"
 
 
@@ -109,7 +114,13 @@ def _clean_runtime_environment() -> dict[str, str]:
     return env
 
 
-def _runtime_command_runner(argv: list[str], *, timeout: int) -> _resources.RunOutcome:
+def _runtime_command_runner(
+    argv: list[str], *, timeout: int, environment: dict[str, str] | None = None,
+) -> _resources.RunOutcome:
+    if environment is not None:
+        return _runtime_repair.run_command(
+            argv, environment=environment, timeout=timeout,
+        )
     # Same PATHEXT-resolution fix as self_update.default_command_runner: a
     # bare plugin binstub name (e.g. "agent-machines") is really a `.cmd`
     # shim on Windows, and CreateProcess (shell=False) does not search
@@ -131,24 +142,6 @@ def _runtime_command_runner(argv: list[str], *, timeout: int) -> _resources.RunO
     return _resources.RunOutcome(proc.returncode, proc.stdout or "", proc.stderr or "")
 
 
-def _repair_runtime_command(payload_root: Path, plat: str) -> list[str] | None:
-    scripts = payload_root / "scripts"
-    if plat == "windows":
-        shell = shutil.which("pwsh") or shutil.which("powershell")
-        if not shell:
-            return None
-        for name, has_update in (("install.ps1", True), ("init.ps1", False)):
-            script = scripts / name
-            if script.is_file():
-                return [shell, "-File", str(script)] + (["update"] if has_update else [])
-        return None
-    for name, has_update in (("install.sh", True), ("init.sh", False)):
-        script = scripts / name
-        if script.is_file():
-            return ["bash", str(script)] + (["update"] if has_update else [])
-    return None
-
-
 def _runtime_check_command(name: str, payload: dict[str, Any]) -> list[str]:
     return [name, "installer-readiness"] if payload.get("installerReadiness") else [name, "version"]
 
@@ -166,7 +159,8 @@ def runtime_spot_check_results(
     home: Path,
     plat: str,
     dry_run: bool,
-    runner=_runtime_command_runner,
+    runner: _runtime_repair.CommandRunner = _runtime_command_runner,
+    project: str | None = None,
 ) -> list[_resources.ResourceResult]:
     """Spot-check installed runtime plugins during maintenance-safe restores.
 
@@ -174,7 +168,7 @@ def runtime_spot_check_results(
     runtime plugin's own `installer-readiness` CLI (falling back to `version` only when
     the manifest exposes no readiness contract) instead of importing the broader
     installation-cell planner here. The maintenance-safe restore path stays self-contained,
-    while still deferring every repair to the owning plugin's existing install/init script.
+    while routing repairs through the selected Engine's existing automatic executor.
     """
     payload_root = _runtime_payload_root(home)
     if not payload_root.is_dir():
@@ -194,12 +188,12 @@ def runtime_spot_check_results(
         ):
             continue
         check_cmd = _runtime_check_command(name, payload)
-        repair_cmd = _repair_runtime_command(plugin_dir, plat)
         try:
             check = runner(check_cmd, timeout=_RUNTIME_CHECK_TIMEOUT)
             healthy = check.returncode == 0
             check_error: Exception | None = None
-        except (OSError, subprocess.SubprocessError) as exc:
+        except (OSError, RuntimeError, UnicodeError, subprocess.SubprocessError) as exc:
+            _runtime_repair.settle_transport_cleanup(exc)
             check = None
             healthy = False
             check_error = exc
@@ -216,7 +210,11 @@ def runtime_spot_check_results(
                 )
             )
             continue
-        if repair_cmd is None:
+        try:
+            selection = _runtime_repair.select_engine(home)
+            repair_cmd = _runtime_repair.repair_command(selection, name, runner=runner, project=project)
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+            _runtime_repair.settle_transport_cleanup(exc)
             detail = _runtime_detail(check, check_error)
             results.append(
                 _resources.ResourceResult(
@@ -226,7 +224,7 @@ def runtime_spot_check_results(
                     dry_run,
                     "error",
                     detail=(
-                        "runtime readiness failed and no install/init script was found"
+                        f"runtime readiness failed; automatic repair refused: {exc}"
                         + (f": {detail}" if detail else "")
                     ),
                     commands=[check_cmd],
@@ -250,7 +248,19 @@ def runtime_spot_check_results(
                 )
             )
             continue
-        repair = runner(repair_cmd, timeout=_resources.DEFAULT_TIMEOUT)
+        try:
+            repair = runner(
+                repair_cmd, timeout=_resources.DEFAULT_TIMEOUT,
+                environment=selection.environment,
+            )
+        except (OSError, RuntimeError, UnicodeError, subprocess.SubprocessError) as exc:
+            _runtime_repair.settle_transport_cleanup(exc)
+            results.append(_resources.ResourceResult(
+                "runtime-spot-check", name, True, False, "error",
+                detail=f"automatic runtime repair outcome unconfirmed: {exc}",
+                commands=[check_cmd, repair_cmd],
+            ))
+            continue
         if repair.returncode != 0:
             results.append(
                 _resources.ResourceResult(
@@ -270,7 +280,8 @@ def runtime_spot_check_results(
         try:
             post = runner(check_cmd, timeout=_RUNTIME_CHECK_TIMEOUT)
             post_error: Exception | None = None
-        except (OSError, subprocess.SubprocessError) as exc:
+        except (OSError, RuntimeError, UnicodeError, subprocess.SubprocessError) as exc:
+            _runtime_repair.settle_transport_cleanup(exc)
             post = None
             post_error = exc
         if post is None or post.returncode != 0:
@@ -478,12 +489,13 @@ def plan(
         for pkg, mod in _modules.resolve_modules(resolved, machine, plat)
     ]
     resolved_resources, _ = _resources.resolve_resources(resolved, machine, plat)
-    resource_list = []
+    resource_list: list[dict[str, Any]] = []
     for res in resolved_resources:
-        entry = {
+        summary = res.summary()
+        entry: dict[str, Any] = {
             "type": res.type,
             "id": res.id,
-            "summary": res.summary(),
+            "summary": summary,
             "contributors": res.contributors,
             "contributor_details": res.contributor_details,
             "authority_decisions": res.authority_decisions,
@@ -492,14 +504,14 @@ def plan(
             observed = _self_update_state.observed_plan_fields(res.id)
             entry["observed"] = observed
             entry["summary"] = _self_update.format_plan_summary(
-                entry["summary"],
+                summary,
                 observed,
             )
         if res.type == "fleet-update":
             observed = _fleet_update_state.observed_plan_fields(res.id)
             entry["observed"] = observed
             entry["summary"] = _fleet_update.format_plan_summary(
-                entry["summary"],
+                summary,
                 observed,
             )
         resource_list.append(entry)
@@ -594,7 +606,19 @@ class RestoreResult:
 
     @property
     def ok(self) -> bool:
-        return all(r.ok for r in self.resource_results) and all(r.ok for r in self.module_results)
+        return all(
+            r.ok and not (r.type == "runtime-spot-check" and r.status == "deferred")
+            for r in self.resource_results
+        ) and all(r.ok for r in self.module_results)
+
+    @property
+    def deferred(self) -> bool:
+        return (
+            any(r.type == "runtime-spot-check" and r.status == "deferred"
+                for r in self.resource_results)
+            and all(r.ok for r in self.resource_results)
+            and all(r.ok for r in self.module_results)
+        )
 
 
 class RestoreValidationError(RuntimeError):
@@ -655,7 +679,13 @@ def restore(
         )
         if maintenance_safe and resource_types is None:
             resource_results.extend(
-                runtime_spot_check_results(home=home_path, plat=plat, dry_run=dry_run)
+                runtime_spot_check_results(
+                    home=home_path, plat=plat, dry_run=dry_run,
+                    project=next((
+                        name for name in sorted(ctx.repo_paths)
+                        if name and not is_user_source(name, ctx.repo_paths[name], home_path)
+                    ), None),
+                )
             )
         resource_results.extend(
             _resources.apply_resources(
@@ -729,4 +759,5 @@ def restore_result_to_dict(result: RestoreResult) -> dict[str, Any]:
         "modules": [dataclasses.asdict(m) for m in result.module_results],
         "authority_decisions": result.plan.authority_decisions,
         "ok": result.ok,
+        "deferred": result.deferred,
     }

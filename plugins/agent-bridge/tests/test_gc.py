@@ -6,6 +6,8 @@ import time
 import asyncio
 import json
 import sqlite3
+from pathlib import Path
+from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
@@ -31,7 +33,9 @@ def _mk(db: Database, sid: str, status: str, updated_at: float) -> None:
 class TestDbGcPrimitives:
     @pytest.mark.parametrize("query", ["retained", "eligible"])
     @pytest.mark.parametrize("pending", [False, True])
-    def test_retention_query_work_scales_with_history(self, tmp_db, query, pending):
+    def test_retention_query_work_scales_with_history(
+        self, tmp_db: Database, query: str, pending: bool,
+    ) -> None:
         from agent_bridge.acquisition_store import AcquisitionStore
 
         AcquisitionStore(tmp_db)
@@ -73,7 +77,7 @@ class TestDbGcPrimitives:
                 )
             work = 0
 
-            def progress():
+            def progress() -> int:
                 nonlocal work
                 work += 1
                 return 0
@@ -96,7 +100,9 @@ class TestDbGcPrimitives:
         assert counts[1] < 6 * max(counts[0], 1), counts
 
     @pytest.mark.parametrize("state", ["preparing", "unknown"])
-    def test_successor_recovery_journal_retains_original_handle(self, tmp_db, tmp_path, state):
+    def test_successor_recovery_journal_retains_original_handle(
+        self, tmp_db: Database, tmp_path: Path, state: str,
+    ) -> None:
         from agent_bridge import creation_writer_schema
         from agent_bridge.creation_worktree_writer import JOURNAL_KEY
         from agent_bridge.transport import SpawnTarget
@@ -105,7 +111,7 @@ class TestDbGcPrimitives:
         now = time.time()
         manager = SessionManager(tmp_db, retention=RetentionConfig(vacuum=False))
         for sid in ("predecessor", "successor", "unrelated"):
-            _mk(tmp_db, sid, "stopped", now - 10 * 86400)
+            _mk(tmp_db, sid, "ended", now - 10 * 86400)
         for sid, key in (("successor", "original-key"), ("unrelated", "other-key")):
             target = SpawnTarget(
                 type="local", project="fixture", worktree_id="shared-worktree",
@@ -128,7 +134,7 @@ class TestDbGcPrimitives:
         assert tmp_db.execute_read(
             "SELECT sql FROM sqlite_master WHERE name='creation_recovery_session_retained'"
         )[0]["sql"] == original_guard
-        assert tmp_db.gc_eligible_session_ids(["stopped"], now) == ["unrelated"]
+        assert tmp_db.gc_eligible_session_ids(["ended"], now) == ["unrelated"]
         with pytest.raises(sqlite3.IntegrityError, match="retained"):
             tmp_db.execute_write("DELETE FROM sessions WHERE id='successor'")
         assert manager.gc(now=now)["pruned"] == ["unrelated"]
@@ -147,8 +153,8 @@ class TestDbGcPrimitives:
         "preparing", "invoking", "unknown", "complete", "not-started", "malformed", "gate-only",
     ])
     def test_retained_recovery_survives_selection_deletion_startup_and_periodic_gc(
-        self, tmp_db, status, state,
-    ):
+        self, tmp_db: Database, status: str, state: str,
+    ) -> None:
         from agent_bridge.models import RetainedRecoveryRequest
         from agent_bridge.runtime_custody import RuntimeCustodyError
 
@@ -198,7 +204,9 @@ class TestDbGcPrimitives:
     @pytest.mark.parametrize("malformed", [
         "missing-request", "extra-field", "invalid-request", "different-operation",
     ])
-    def test_malformed_terminal_recovery_retains_original_and_successor(self, tmp_db, state, malformed):
+    def test_malformed_terminal_recovery_retains_original_and_successor(
+        self, tmp_db: Database, state: str, malformed: str,
+    ) -> None:
         from agent_bridge.acquisition_contract import AcquisitionRefused
         from agent_bridge.creation_worktree_writer import JOURNAL_KEY
         from agent_bridge.models import RetainedRecoveryRequest
@@ -210,7 +218,7 @@ class TestDbGcPrimitives:
             operation_id="original", journal_key=key, native_session_id="original-native",
             head_revision=1, bridge_installation="fixture-installation",
         ).model_dump()
-        operation = {"request": request, "state": state}
+        operation: dict[str, Any] = {"request": request, "state": state}
         if malformed == "missing-request":
             del operation["request"]
         elif malformed == "extra-field":
@@ -240,7 +248,9 @@ class TestDbGcPrimitives:
             with pytest.raises(sqlite3.IntegrityError, match="retained"):
                 tmp_db.execute_write("DELETE FROM sessions WHERE id=?", (sid,))
 
-    def test_existing_v44_database_prepares_retained_recovery_without_rewriting_guards(self, tmp_db):
+    def test_existing_v44_database_prepares_retained_recovery_without_rewriting_guards(
+        self, tmp_db: Database,
+    ) -> None:
         from agent_bridge import creation_writer_schema
         from agent_bridge.db_core import SCHEMA_VERSION
 
@@ -253,8 +263,10 @@ class TestDbGcPrimitives:
                 )
             }
             for name in creation_writer_schema.TRIGGERS:
-                if name.startswith("creation_recovery_"):
+                if name.startswith(("creation_recovery_", "metadata_")):
                     conn.execute(f"DROP TRIGGER {name}")
+            conn.execute(f"DROP INDEX {creation_writer_schema.ADOPTION_INDEX}")
+            conn.execute("ALTER TABLE workspace_embodiments DROP COLUMN creation_adoption_json")
             conn.execute("ALTER TABLE workspace_embodiments DROP COLUMN creation_recoveries_json")
             conn.execute("UPDATE schema_version SET version=44")
             from legacy_inbox_schema import restore_prior_inbox_guards
@@ -409,3 +421,75 @@ class TestManagerGc:
         assert "old" in res["pruned"]
         assert res["vacuumed"] is True
         assert tmp_db.db_size_info()["freelist_count"] == 0
+
+    def test_retains_pre_upgrade_unnamed_direct_local_session_across_gc_and_restart(
+        self, tmp_db: Database, tmp_path: Path,
+    ) -> None:
+        from agent_bridge.placement_admission import PlacementAdmissionError, norm_path
+        from agent_bridge.transport import SpawnTarget
+
+        now = time.time()
+        old = now - 10 * 86400
+        work_dir = tmp_path / "legacy-direct"
+        work_dir.mkdir()
+        legacy_target = SpawnTarget(type="local", cwd=str(work_dir), explicit_cwd=False)
+        tmp_db.execute_write(
+            "INSERT INTO sessions "
+            "(id, name, agent_name, target_dir, target_type, target_json, config_json, "
+            "status, created_at, updated_at) "
+            "VALUES (?, ?, NULL, ?, 'local', ?, NULL, 'stopped', ?, ?)",
+            ("legacy-http", "legacy-http", str(work_dir), legacy_target.to_json(), old, old),
+        )
+        # Also verify a legacy local row with NULL target_json and a real checkout target_dir is retained.
+        null_dir = tmp_path / "legacy-null-target-json"
+        null_dir.mkdir()
+        tmp_db.execute_write(
+            "INSERT INTO sessions "
+            "(id, name, agent_name, target_dir, target_type, target_json, config_json, "
+            "status, created_at, updated_at) "
+            "VALUES (?, ?, NULL, ?, 'local', NULL, NULL, 'stopped', ?, ?)",
+            ("legacy-null-json", "legacy-null-json", str(null_dir), old, old),
+        )
+
+        eligible = tmp_db.gc_eligible_session_ids(["stopped", "ended"], now)
+        assert "legacy-http" not in eligible
+        assert "legacy-null-json" not in eligible
+        mgr = SessionManager(tmp_db, retention=RetentionConfig(max_age_hours=168.0, vacuum=False))
+        pruned = mgr.gc(now=now)["pruned"]
+        assert "legacy-http" not in pruned
+        assert "legacy-null-json" not in pruned
+        assert tmp_db.get_session("legacy-http") is not None
+        assert tmp_db.get_session("legacy-null-json") is not None
+        from agent_bridge.placement_admission import check_placement_before_start
+
+        with pytest.raises(PlacementAdmissionError) as null_exc:
+            check_placement_before_start(
+                mgr,
+                SpawnTarget(type="local", cwd=str(null_dir), explicit_cwd=True),
+            )
+        assert null_exc.value.code == "placement_assigned"
+        assert null_exc.value.detail()["existing_session_id"] == "legacy-null-json"
+
+        restarted = SessionManager(
+            tmp_db, retention=RetentionConfig(max_age_hours=168.0, vacuum=False),
+        )
+        assert restarted.get_session("legacy-http") is not None
+        assert "legacy-http" not in restarted.gc(now=now)["pruned"]
+
+        # Assignment stays held until explicit end, blocking duplicate creation at that directory.
+        with pytest.raises(PlacementAdmissionError) as blocked:
+            tmp_db.create_session(
+                "dup-direct", "dup-direct", None, str(work_dir), "local", "starting", now,
+                target_json=SpawnTarget(type="local", cwd=str(work_dir), explicit_cwd=True).to_json(),
+                placement_explicit_dir=norm_path(str(work_dir)),
+            )
+        assert blocked.value.code == "placement_assigned"
+
+        # Explicit end releases retention so GC can prune the old ended row.
+        tmp_db.execute_write(
+            "UPDATE sessions SET status='ended', updated_at=? WHERE id='legacy-http'", (old,),
+        )
+        assert "legacy-http" in tmp_db.gc_eligible_session_ids(["stopped", "ended"], now)
+        assert "legacy-http" in restarted.gc(now=now)["pruned"]
+        assert tmp_db.get_session("legacy-http") is None
+

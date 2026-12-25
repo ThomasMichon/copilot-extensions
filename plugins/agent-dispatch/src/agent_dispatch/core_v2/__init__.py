@@ -1,0 +1,113 @@
+"""Simplified internal task store and keyed supervisor primitives for ``agent-dispatch``."""
+
+from __future__ import annotations
+
+from .bridge_adapter import (
+    BridgeAdapterError,
+    BridgeDeliveryTerminalError,
+    BridgePreAdmissionError,
+    BridgeSessionNotFoundError,
+    HttpKeyedBridgeClient,
+    build_authorization_header,
+    resolve_bridge_config_dir,
+)
+from .bridge_sync import (
+    enqueue_core_v2_inbox_and_wake,
+    format_closeout_inbox_body,
+    format_steer_inbox_body,
+    is_core_v2_managed_task,
+)
+from .lane_runner import (
+    can_run_local_headless_lane_v2,
+    format_lane_launch_prompt,
+    run_local_headless_lane_v2,
+)
+from .runtime import (
+    CORE_V2_ENV,
+    core_v2_enabled_from_env,
+    create_supervisor_v2,
+    run_supervisor_v2_loop,
+)
+from .store import (
+    ACTIVE_DEDUP_STATUSES,
+    CONCLUDED_STATUSES,
+    HELD_STATUSES,
+    TERMINAL_STATUSES,
+    AttachmentV2,
+    CloseoutOutcome,
+    CreateTaskOutcome,
+    DedupConflictError,
+    IdempotencyConflictError,
+    InboxEntryV2,
+    LeaseOwnershipError,
+    TaskEventV2,
+    TaskRecordV2,
+    TaskStatusV2,
+    TaskStoreError,
+    TaskStoreV2,
+    WakeOrUpdateOutcome,
+)
+from .supervisor import (
+    BridgeSessionRef,
+    BridgeSessionStatus,
+    CycleReport,
+    KeyedBridgeClient,
+    SupervisorV2,
+    WorkspaceAuthority,
+    park_dedup_key_for,
+    session_dedup_key_for,
+    stop_dedup_key_for,
+)
+from .worktree_adapter import (
+    WorkspaceAdapterError,
+    WorktreesWorkspaceAuthority,
+)
+
+__all__ = [
+    "ACTIVE_DEDUP_STATUSES",
+    "CONCLUDED_STATUSES",
+    "CORE_V2_ENV",
+    "HELD_STATUSES",
+    "TERMINAL_STATUSES",
+    "AttachmentV2",
+    "BridgeAdapterError",
+    "BridgeDeliveryTerminalError",
+    "BridgePreAdmissionError",
+    "BridgeSessionNotFoundError",
+    "BridgeSessionRef",
+    "BridgeSessionStatus",
+    "CloseoutOutcome",
+    "CreateTaskOutcome",
+    "CycleReport",
+    "DedupConflictError",
+    "HttpKeyedBridgeClient",
+    "IdempotencyConflictError",
+    "InboxEntryV2",
+    "KeyedBridgeClient",
+    "LeaseOwnershipError",
+    "SupervisorV2",
+    "TaskEventV2",
+    "TaskRecordV2",
+    "TaskStatusV2",
+    "TaskStoreError",
+    "TaskStoreV2",
+    "WakeOrUpdateOutcome",
+    "WorkspaceAdapterError",
+    "WorkspaceAuthority",
+    "WorktreesWorkspaceAuthority",
+    "build_authorization_header",
+    "can_run_local_headless_lane_v2",
+    "core_v2_enabled_from_env",
+    "create_supervisor_v2",
+    "enqueue_core_v2_inbox_and_wake",
+    "format_closeout_inbox_body",
+    "format_lane_launch_prompt",
+    "format_steer_inbox_body",
+    "is_core_v2_managed_task",
+    "park_dedup_key_for",
+    "resolve_bridge_config_dir",
+    "run_local_headless_lane_v2",
+    "run_supervisor_v2_loop",
+    "session_dedup_key_for",
+    "stop_dedup_key_for",
+]

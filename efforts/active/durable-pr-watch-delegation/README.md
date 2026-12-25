@@ -27,12 +27,84 @@ and production writer/merge cutover; it does not replace the broader Guiding
 Intent or any original, refined or inherited Plan/Validation outcome.
 This effort remains Active under its existing integration and domain owners.
 
-The [M1 source evidence map](repository-cache-events-m1.md#source-evidence-map)
-separates the standalone synthetic vertical from still-open release,
-installed/running and authorized real-target qualification. Completing that
-source slice does not complete M1 or this effort. The reviewed source stages
-1–4 have landed; the combined Plan and Validation items below remain open
-because they also require the separate live qualification.
+For subscriber callback context, the operator selected a map of subscription
+IDs to callback commands, each retaining its own cwd, with an explicit state
+contract version that incompatible engines refuse without changing the data.
+Do not assign singleton slots. The [callback-context amendment](subscriber-callback-context.md#operator-direction)
+preserves the verbatim direction and the required historical-reader transition
+protection; take the revised design through normal review and CI before
+enabling context-bearing state writes.
+The operator further directed:
+
+> an older engine must recognize that it is older and NOT restart. Also make the shared state file support state-per-version for anything that risks overwrite, so versions cannot clobber each other.
+
+Continue the version-aware design through normal review. This is source/design
+scope only, not installation, service-stop or rollout authority; the
+[amendment](subscriber-callback-context.md#version-aware-restart-and-per-version-state-amendment)
+retains the complete direction and realization/validation obligations.
+
+For historical POSIX roots, the operator accepted the proposed one-time
+migration boot boundary as a source-design requirement: seal the historical
+lock path, retain legacy state as the sole authority, and wait for the next
+actual host boot before importing its final snapshot or activating isolated
+per-version state. Windows may avoid that wait only after its no-delete-sharing
+guard is qualified. The [physical-transition decision](subscriber-callback-context.md#physical-transition-feasibility-and-accepted-migration-choice)
+preserves the complete question/answer and remaining review/validation gates.
+This accepts no reboot, installation, service stop, migration or rollout.
+
+The requested read-only extension is a reviewer-perspective status/current-PR/
+priority-next-action feed backed by PR activity, subscribable through SSE or
+WebSockets. The [reviewer-action feed contract](reviewer-action-feeds.md),
+coordinated by #12947, preserves existing observation/attention owners and
+defines inert round-robin/Dispatch consumers plus observational comparison.
+It adds no consumer activation or production-write authority, and does not
+replace M1 or the full retained parent acceptance.
+
+The [M1 evidence map](repository-cache-events-m1.md#source-evidence-map)
+separates the standalone synthetic vertical from release, installed/running
+and authorized real-target qualification. The reviewed source stages 1–4 have
+landed. The [GitHub installed-running lane](journal/2026/11.18%20GitHub%20shadow%20qualification.md)
+passes on an isolated Linux installation, including real continuing events,
+ACK and restart. The separately owned
+[Gitea installed-running lane](journal/2026/11.18%20Gitea%20shadow%20qualification.md)
+also passes with actual later entry, reconnect and explicit ACK. Together with
+the source vertical these meet bounded M1 acceptance, not the broader Goal,
+Guiding Intent or retained parent Plan/Validation.
+
+### Delegation driver's completion charter
+
+- **Kind:** completion; a finite implementation and qualification assignment,
+  not an indefinitely running review service.
+- **Root goal (agent-stated, public-safe):** Deliver the durable, independently
+  operable PR service in Guiding Intent, with reliable selected-provider
+  observation and owned subscriptions. Its ADO consumer prerequisite includes
+  reliable MCP initialization and diff/source acquisition, demonstrated by
+  real posted reviews from the separately authorized review owner. The M1
+  milestone above remains the current integration exit, not a replacement for
+  the broader goal or inherited outcomes.
+- **Original direction:** The accepted filter model is recorded in
+  [driver-aware filters](filter-subscriptions.md). The implementation go-ahead
+  was, verbatim, "Great, that sounds good. Build it" (2026-11-12).
+- **Acceptance:** Resolve the existing Plan and Validation Plan, including
+  source review/CI, final-source lifecycle and clean teardown, M1 release and
+  installed/running qualification, and separately authorized real-consumer
+  evidence. Source publication, cache reads and a passing child PR alone do
+  not meet these criteria.
+- **Finalization criterion:** The canonical effort is explicitly Done, every
+  Plan/Validation item is resolved or transferred to a named tracked objective,
+  owned PRs are terminal, and resource obligations have been settled or
+  accepted by their rightful owners through the normal guarded flow.
+- **Now:** The filtered-population source and synthetic qualification are
+  complete through #12200, including the bounded Windows registry snapshot
+  prerequisite. Promotion #13048 includes that source, and the separately
+  authorized GitHub M1 installed-running lane passes. The complementary Gitea
+  evidence above completes bounded M1 acceptance while retaining each
+  operational owner and every broader outcome.
+- **Return:** Continue filtered-ADO and consumer-owned acceptance under this
+  same effort within their separate authority and existing holds. The GitHub
+  repository-local trial is not live filtered-ADO or posted-review proof.
+  Existing MCP follow-through, domain custody, operational holds and separate
+  spending, deployment, credential and retained-resource authority remain.
 
 ## Guiding Intent
 
@@ -63,6 +135,44 @@ native/fleet switch alone does not deliver this service intake model.
 | M1 plan steward | Bounded repository-cache/event contract, independent review and source reconciliation only | Source creaky-lever; planning claim #11779 |
 
 ## Coordination
+
+The proposed #13487 tracking refinement retains the original finite
+existing-owner terminal-reader transition in its already-reviewed T3 home.
+Preserve the current transition driver, writer/reader/cache/ReplayStore,
+native and resource custodians, all actual holds and every broader parent
+gate. Bootstrap and metadata-only adoption do not qualify populated generation
+or active-native-watch transition. Normal reviewed complete domain/intake
+delivery and current applicable source/receiver/custody readback precede a
+separate administrative source judgment; no claim expiry, generic ACK,
+implementation appointment, service stop or installed migration follows.
+
+The proposed finite #11711 terminal-mapping result lane below stays with this
+existing PR-service process/workspace, observer/store and terminal-retirement
+owner. It does not duplicate the forge client, move a workspace, take over
+the current M1/callback/consumer priorities or reopen earned source milestones.
+Preserve actual uncertain-effect custody, original standalone bounds and all
+incumbent source/provider/native/resource obligations. Ordinary reviewed
+complete P11711/V11711/G11711 and continuing Journal delivery, followed by
+permitted current source/ROOT/custody readback, precedes a separate tracking
+judgment; keep #11711 OPEN during proposal. No generic ACK, receipt PR,
+whole-M1/provider/native prerequisite, effectful retry or owner transfer is added.
+
+### MCP startup prerequisite follow-through
+
+The existing integration driver retains concurrent MCP bridge startup diagnosis
+and source-fix ownership under #11786, alongside the filtered-population work,
+not as a pause or replacement for it. Earlier root fix #11795 is merged;
+reconcile its current source/selection and fresh owner-reported failures before
+duplicating a fix or replaying a historical failed request. Source fixes retain
+focused tests, normal independent review, required CI and role-scoped merge.
+Deployment, installed-plugin changes, rollout, shared-service restart,
+credentials, spending and retained-resource custody need their existing
+separate authority. The affected consumer owner receives the qualified fix
+availability before removing a workaround.
+
+Remaining work may be taken over only after the prior owner's change is merged
+and its worktree is actually finalized. Otherwise coordinate with or reawaken
+that existing owner rather than waiting indefinitely or replacing it silently.
 
 The [M1 cache/event contract](repository-cache-events-m1.md) under #11779
 sequences the first integrated milestone within #6007, not a second campaign.
@@ -150,6 +260,46 @@ The PR-perspectives steward may realize a reviewed, finite inert domain slice;
 existing source reservations, provider, workspace, Dispatch and operational
 custody remain unchanged. No production review, merge or deployment is granted.
 
+### Subscriber callback context and truthful legacy outcomes
+
+The delegation driver receives the finite #5947 callback-contract lane through
+this existing PR-watch programme. The PR-watch registry/delivery owner retains
+subscription state, expiry and notification semantics; existing subprocess
+owners retain bounded child execution, and consumer/source/resource owners
+retain their effects and claims. This is proposed additive acceptance tracking,
+not implementation assignment, live subscription migration or custody transfer.
+
+Preserve #6019's delivered outage-independent expiry and acknowledged delivery
+credit. Legacy one-attempt best-effort delivery and acknowledged durable
+pending/retry/replay remain distinct supported contracts.
+
+Existing M1 stage-5 released/installed/running/read-only-shadow qualification,
+integration custody and operational holds remain with their current owners.
+This finite lane neither clears those conditions nor turns them into a new
+whole-parent native, installation or fleet prerequisite for callback source work.
+Resolve concrete overlaps through ordinary review and existing coordination,
+without a new generic owner-ACK ceremony.
+
+Keep #5947 OPEN until its own full WC1-WC4/WCV1-WCV4 acceptance is resolved,
+as recorded when it received #6723. This proposal and merging twelve unchecked
+rows do not resolve that currently published source-specific condition.
+
+This proposes a prospective refinement of the administrative tracking wording
+introduced by this campaign's #6723 intake. It revises no independent owner,
+operator, resource or operational condition. After normal review explicitly
+accepts this refinement, it must first be explicitly reflected in #5947 while
+that issue remains OPEN. Its complete unfinished WC1-WC4/WCV1-WCV4 union may
+then remain planned here under the same actual owners, without requiring the
+old tracking identity to remain open until implementation. All twelve
+technical rows remain unchecked; #6723 retirement is NOT completion of either
+callback feature.
+
+Only after accepted refinement and that source reflection, actual complete
+receiving, current whole-ROOT and complete source/discussion/unchanged-custody
+readback permit a later, separate administrative supersession judgment.
+Neither proposal, review nor merge automatically closes #5947, transfers
+custody or releases a hold. No generic owner-ACK requirement is introduced.
+
 ## Context
 
 The delegation implementation was split out of #5701 after review identified
@@ -182,6 +332,14 @@ existing PR-watch service; it does not introduce a parallel watch owner,
 fleet controller or credential issuer.
 
 ## Request
+
+The callback-state direction is preserved verbatim in
+[subscriber-callback-context.md#operator-direction](subscriber-callback-context.md#operator-direction).
+It selects a versioned per-subscription command/cwd map, not a restriction to
+governed owners or a singleton-slot allocation. The subsequent
+[restart/per-version amendment](subscriber-callback-context.md#version-aware-restart-and-per-version-state-amendment)
+adds older-engine no-restart and shared per-version overwrite protection.
+Operational authority and the parent's other acceptance gates remain unchanged.
 
 The selected first milestone's verbatim public-safe Request and separately
 labelled recommendations are in [repository-cache-events-m1.md#request](repository-cache-events-m1.md#request).
@@ -302,6 +460,19 @@ details, not additional operator quotations or live deployment authority.
 
 ## Plan
 
+### Prime-time readiness ladder _(agent-recommended)_
+
+- [ ] Drive the [prime-time readiness ladder](prime-time-readiness.md)
+  bottom-up: pass each layer at its stated exit tier before higher layers rely
+  on it. It orders existing items and closes none of them.
+
+### Reviewer-perspective status and action feeds
+
+- [ ] Review and deliver the [activity-backed action-feed extension](reviewer-action-feeds.md)
+  under #12947, beginning with the actual cache-backed reviewer read, then
+  streaming transport, inert consumer contract and independent comparison.
+  Preserve every original M1/Author/Reviewer/provider and operational gate.
+
 ### Driver-aware filter definitions and owned population demand
 
 The accepted generic expansion is specified in
@@ -311,13 +482,15 @@ its implementation or authorizing production activation.
 
 - [x] Review and land the filter/subscription contract before implementing it
   (#12161; approved current head and green required CI).
-- [ ] Deliver the linked expression, driver, demand/storage and actual
-  service/client slices with their complete validation plan; source completion
-  does not close the parent service/fleet or live-provider acceptance.
+- [x] Deliver the linked expression, driver, demand/storage and actual
+  service/client slices with their finite source validation plan (#12166,
+  #12184, #12200). The [source completion record](journal/2026/11.17%20Filtered%20source%20completion.md)
+  distinguishes hosted qualification from final-head compatibility checks;
+  parent service/fleet, installed and live-provider acceptance remain open.
 
 ### First integrated repository cache and event milestone
 
-- [ ] Deliver [M1's serial standalone discovery/projection/query/subscription stages](repository-cache-events-m1.md#serial-implementation-roster), then separately qualify authorized read-only live shadow; retain all broader outcomes.
+- [x] Deliver [M1's serial standalone discovery/projection/query/subscription stages](repository-cache-events-m1.md#serial-implementation-roster), then separately qualify authorized read-only live shadow; both separately owned real-target lanes pass, while all broader outcomes and operational ownership remain.
 
 ### Author/Reviewer service perspectives
 
@@ -394,6 +567,9 @@ No remote source mutation, merge evidence, claim settlement or finalization is i
 - [ ] Complete P1 normalized candidate/conversation/cursor and inert attention
   foundation, then P2 existing-owner central intake, bounded journal and
   terminal tombstone recovery.
+  The optional [native GitHub snapshot-batch proposal](native-github-snapshot-batches.md)
+  under #14306 reduces repeated acquisition work through the existing provider
+  and observer; source, caller migration and serving acceptance remain separate.
   The first finite source leaf is the
   [inert attention projection](../../../plugins/agent-pull-requests/docs/attention.md);
   merged in #10390. It does not close normalized acquisition, durable cursors
@@ -600,6 +776,11 @@ No remote source mutation, merge evidence, claim settlement or finalization is i
 - [ ] Complete P6 optional policy-gated automation, thin presentation and staged
   legacy retirement only after compatibility and consumer-dependency proof.
 
+#### Finite existing-owner retained-reader transition - #13487
+
+- [ ] **P13487:** Complete the [original finite retained-volume transition](retained-terminal-reader-transition.md), preserving its existing owner, explicit stopped-service selection, writer lease, adoption transactions and all original state/unknown-effect custody.
+- [ ] **V13487:** Qualify the [existing interruption/retry, concurrent-owner and rollback controls](retained-terminal-reader-transition.md#serial-delivery-and-acceptance), retaining current narrower source credit and unchecked positive populated/native-active acceptance without substituting whole-parent completion.
+
 ### Governed watch-owner cutover prerequisite
 
 _Agent-recommended design and validation, explicitly selected for review._
@@ -638,6 +819,189 @@ _Agent-recommended implementation requirements._
 - [x] Recover pending deliveries across daemon restart and supported cutover. Guard acknowledgement against unregister/re-register races so an old delivery cannot remove a newer registration.
 - [x] Validate notification specifications and timeout inputs explicitly. Report delivery failures and pending retry state without logging credentials.
 - [x] Land and verify the notification-contract PR before enabling dispatch delegation.
+
+### Subscriber callback context and truthful legacy outcomes from #5947
+
+[The subscriber-context contract](subscriber-callback-context.md), reviewed in
+#13228, specifies concrete wire, saved-state and rollback boundaries for
+P5947-3/4. The subsequent operator-selected map/version amendment cleared
+review in #13277 after an unsafe historical inline reader was reproduced.
+The first version-aware read/final-write refusal baseline landed in #13295
+while retaining legacy-list writes. Historical executor transition protection,
+map/cwd support and consumer acceptance remain open; source publication does
+not establish installed adoption. The subsequent operator direction adds
+older-engine restart refusal and per-version state protection; its revised
+design cleared review in #13310. Implementation and transition qualification,
+not another design-approval request, follow that accepted direction. The
+[present-only receiver groundwork](journal/2026/11.18%20Per-version%20receiver%20groundwork.md)
+landed in #13320 with epoch-aware admission, strict registry validation and
+opaque-partition preservation. Physical
+historical-writer isolation and recoverable migration remain prerequisites to
+publishing versioned state or enabling context registrations.
+The [physical transition design](subscriber-state-transition.md), reviewed in
+#13493, adds the operator-accepted POSIX boot boundary and Windows
+sealing/recovery requirements. Runtime realization follows that accepted
+design. Its native open-handle experiment is not complete transition or
+historical-install proof.
+The receiver slice merged in #13508 observes fixed transition paths and the
+phase header through shared storage, preserving absent-transition legacy behavior and
+refusing every present or orphaned transition before legacy reads/writes.
+The internal preparation slice, merged in #13520, validates binding and original
+descriptor custody, drains without releasing the writer and records only
+`prepared`, with a retained original-inode pin, same-inode recovery and
+final-publication guards. Preparation rejection closes admission, permanently
+retains guarded native/storage checks and fences unattempted queued callbacks;
+unsafe repair requires strict readoption. Readoption moves the retained queue,
+history, fence and concurrency limits only after old workers settle. Only
+authorized activation/resumption unfences it; preparation refuses publication
+until retained legacy work has drained. Startup refusal and guard removal
+share the final admission boundary. It is not connected to ordinary CLI/control
+entry. The internal Linux source slice, merged in #13594, adds journaled atomic-exchange
+sealing and topology-based recovery under that same custody, without importing
+or activating state. The Windows source slice merged in #13608 adds private
+staging, normal original-lease release, no-replace sealing and topology-based
+recovery; raced historical files remain retained blockers, never another lease.
+Contained Windows current-controller abrupt-exit recovery, merged in #13612, covers six
+transition boundaries without import or effects. The contained Windows packet
+merged in #13615 and extended in #13618
+also covers delayed opens, gap creation and cold legacy-home `serve`/`restart`
+refusal from three development snapshots and three promoted payloads with their
+bundled historical dependencies. Native Linux
+exchange/interruption, released historical installations, governed entry and
+complete supported-window qualification,
+boot-boundary qualification and authority
+selection remain open; no
+map/cwd capability or isolated subscription publisher is activated.
+The
+[domain/controller amendment](subscriber-state-transition.md#execution-domain-evidence-and-current-controller-recovery-amendment)
+reviewed in #13624
+separates immutable transition origin from current executor admission and
+requires native same-domain continuity before comparing boots. It proposes a
+versioned recovery adapter, not weaker binding checks or delivered boot/import
+support. The installation-owner prerequisite merged in #13634 validates full
+retained installation scope under fresh current admission and native transaction
+custody without requiring the historical payload. It does not authenticate
+caller-supplied provenance or adapt a transition journal. The internal
+[prepared-only adapter](subscriber-state-transition.md#prepared-only-version-2-receiver)
+merged in #13639 and preserves complete origin under freshly admitted current
+native custody.
+It does not adapt sealed records, select state authority or enable ordinary
+entry. The unwired native-domain/boot API merged in #13654 under the existing
+boot-evidence owner, with a Windows VM Generation Counter source and strict
+version-1 observations. Actor-free source proof is not native qualification;
+Linux/WSL and macOS still have no implemented continuity provider.
+The [Windows sealed receiver](subscriber-state-transition.md#windows-sealed-version-2-receiver)
+merged in #13662, preserving complete immutable origin and separately admitted
+current control under the qualified inner barrier lease. Actor-free and
+contained Windows receiver cases pass; this is not final import or ordinary
+entry. The [prepared-origin phase-progression receiver](subscriber-state-transition.md#windows-sealed-version-2-receiver)
+merged in #13668: an actual prepared origin stays unchanged while its v2
+envelope records the qualified sealed phase. Native current-controller
+publication and cold retry pass without the historical executable.
+The [Windows v2 sealing writer](subscriber-state-transition.md#windows-version-2-sealing-writer)
+merged in #13674, sharing the existing physical owner and preserving origin
+through staging, both moves and final publication. Metadata preflight, actual
+native interruption recovery and later-controller recovery pass without the
+old executable. POSIX v2 sealing/epoch recovery, native domain/boot
+qualification, final import/authority selection, ordinary entry and every
+remaining gate still follow under the existing source-only authority.
+The follow-on contained Windows historical-source and abrupt-controller-exit
+packet merged in #13681 and exercises both journal versions: 42 cases pass with
+one Linux-specific skip, preserving original evidence and legacy sole authority. This is not
+complete released-install qualification or native domain/boot proof.
+
+#6019 already delivered outage-independent expiry and the acknowledged-delivery
+foundation. Preserve that positive credit; the unchecked rows below retain
+whole-contract acceptance and residual work, not a claim that the repaired
+outage-expiry defect remains unfixed.
+
+#### Direct callback Plan
+
+The [expiry persistence packet](journal/2026/11.20%20Expiry%20persistence%20qualification.md)
+adds pure per-subscriber deadline/terminal controls and actual
+legacy/acknowledged expiry publication failure controls. Its 133-case combined
+packet merged in #13684 and passes; whole-outcome reconciliation below remains
+open, including sustained outage/recovery with other subscribers and ordinary
+synchronous waits.
+The same packet now records focused residual controls for both contracts'
+shared-poller recovery with known/unknown baselines and the separate ordinary
+synchronous-wait consumer. Local behavior checks pass; normal review, required
+CI (including strict typing) and whole-outcome reconciliation remain.
+
+- [ ] **P5947-1:** Preserve expiry independently of successful provider fetch,
+  subscriber-specific filters/deadlines, legitimate terminal transitions,
+  unknown-baseline handling and ordinary synchronous waits. Keep removal and
+  outcomes under existing registry/persistence ownership, with no duplicate
+  terminal outcomes or departed pollers. Persist expiry removal/outcome before
+  scheduling notifications. Definite write failure prevents scheduling;
+  uncertain durability after replacement follows the existing owner's recovery
+  path without adding legacy replay. Do not reopen #6019's delivered repair.
+- [x] **P5947-2:** Expose bounded, honest, inspectable failure/unknown outcomes
+  for failed or indeterminate attempts on the retained legacy callback path.
+  Successful callback completion remains a positive control, not a required
+  failure/unknown result or proof of consumer acknowledgement.
+  Generation or attempt is not delivery
+  acknowledgement. Preserve its one-attempt best-effort wire compatibility:
+  no reliable-legacy-delivery promise or forced migration. Preserve the
+  distinct acknowledged contract's durable pending failures, retry with bounded
+  backoff rather than an attempt-count cap, immutable event identity and replay
+  semantics. Attempt count alone must not discard a pending acknowledged event.
+- [ ] **P5947-3:** Capture each registering caller's working directory, durably
+  retain it with that subscription and execute its callback with that explicit
+  cwd. Define the fallback/refusal when the directory no longer exists.
+  Daemon state cwd is not subscriber context; subscribers cannot inherit
+  whichever caller started the daemon.
+- [ ] **P5947-4:** Negotiate the cwd extension through the actual owner health
+  capability before sending new fields to a strict existing acknowledged
+  owner. Use a documented, tested legacy baseline only when its semantics
+  suffice; otherwise report required subscriber cwd as unsupported before
+  registration, rather than silently dropping it. Preserve strict old-owner
+  parsing, legacy compatibility,
+  acknowledgement/replay identity, bounded owned-child lifetime and
+  secret-free persistence. Put the interim absolute-callback-path requirement
+  in callback registration documentation; an attributable executable alone
+  does not resolve a relative callback script.
+  Preserve saved-subscription and pending-delivery compatibility across the
+  supported upgrade/rollback window, not only registration negotiation. A prior
+  owner must restore the retained contract correctly, or the transition must
+  refuse before durable-state mutation or effects, preserving the original
+  state and pending event. Do not silently drop cwd, discard pending delivery
+  or relabel a supported rollback as unsupported.
+
+#### Local callback Validation
+
+- [ ] **V5947-1:** Cover sustained provider outage, recovery, unknown baseline,
+  unchanged/terminal precedence, filters and deadlines. Verify exactly one
+  terminal outcome, correct poller retirement and preserved ordinary
+  synchronous waits. Verify persistence precedes scheduling, definite write
+  failure prevents notification scheduling, and uncertain post-replacement
+  durability follows the existing owner path without introducing legacy replay.
+  Subscription deadlines never expire resource/worktree claims.
+- [x] **V5947-2:** Through the actual delivery owner, exercise applicable legacy
+  success, exception, nonzero and timeout cases. Use successful callback
+  completion as a positive control; require honest inspectable failure/unknown
+  results for failed or indeterminate attempts, not successful ones. Preserve
+  the one-attempt best-effort wire without fabricated acknowledgement.
+  Verify acknowledged failures remain durably pending/retryable with original
+  event/replay identity and bounded backoff, not discarded at an attempt-count
+  ceiling.
+- [ ] **V5947-3:** Use separate subscribers with caller-relative callback paths
+  and different registration directories while the daemon uses its state cwd.
+  Cover persistence/restart, missing directories and the selected
+  fallback/refusal. Assert each callback's actual cwd, not only schema acceptance.
+- [ ] **V5947-4:** Cover actual new/old owner capability negotiation, strict
+  unknown-field rejection, legacy/acknowledged compatibility, original replay
+  identity, bounded child cleanup and secret-free durable metadata. Cover
+  the sufficient documented legacy-baseline positive control and reject a
+  required unsupported subscriber cwd before registration without silently
+  dropping the field. Verify the interim registration-documentation warning.
+  Persist new-owner subscriptions with cwd and pending acknowledged delivery,
+  then exercise prior-owner restore across the supported rollback window.
+  Verify preserved context and original pending event/replay identity, or an
+  explicit pre-effect transition refusal that leaves the original state intact.
+  Registration success alone is not rollback/restore qualification.
+  Preserve finite source/consumer qualification and existing operational holds; add no
+  native-all-host, installed-rollout or fleet prerequisite.
 
 ### Fleet-hosted PR service expansion
 
@@ -755,6 +1119,44 @@ _Operator-required scope; agent-recommended implementation and validation._
 - [ ] Prove standalone/container lifecycle, restart and upgrade continuity,
   account/fleet isolation, observation sharing, disconnection recovery and the
   real client/Gateway/service path before treating fleet deployment as complete.
+
+### Finite original terminal-mapping load result from #11711
+
+Agent-recommended reliability receiving at the existing PR-service owner.
+
+- [ ] **P11711-1:** Retain the intermittent original standalone-process case
+  `services/pr/tests/test_installed_process.py::test_installed_host_process_register_observe_reconnect_restart_and_ack[True-False-False-False-True-True]`:
+  after `workspace-close` registration, synthetic PR abandonment and the next
+  evidence snapshot, terminal `workspace load` returned
+  `workspace_input_or_result_unavailable` / `workspace_unavailable`.
+  Two later unchanged complete runs, including the reported 168-pass run,
+  are intermittent evidence, not deterministic reproduction or a proved cause.
+- [ ] **P11711-2:** Qualify the observer/store-lock versus terminal-retirement
+  interaction and make the fixture's ORIGINAL operation deterministic OR fix
+  the underlying owner if an admitted original load can lose its result.
+  Preserve actual process/TLS boundaries, exact operation/result identity,
+  terminal assertions and uncertain-effect custody; do not hide unavailable
+  results by replaying `load`, `sync` or allocation or by weakening assertions.
+- [ ] **P11711-3:** Use the existing isolated standalone fixture and original
+  bounded preparation/execution path, retaining the reported 180-second
+  runner boundary and truthful unavailable outcomes. Keep this independent
+  of the optional report path, which was not established as causal. Choose
+  the smallest demonstrated fixture OR owner correction without a new
+  lifecycle harness, shared-service experiment or production request.
+
+#### Local Validation for #11711
+
+- [ ] **V11711-1:** Exercise meaningful observer/store-lock/terminal-retirement
+  interleavings through the actual process/TLS fixture and its original single
+  operation. Include an admitted result-loss/unavailable control; verify exact
+  result identity, preserved terminal assertions and custody without effectful
+  retry. A helper-only or unrelated report-path pass is not this qualification.
+- [ ] **V11711-2:** Validate the named terminal-mapping case and relevant
+  standalone packet at an attributable source, preserving original bounds,
+  assertions and exact cleanup. Separate historical unchanged green runs,
+  newly controlled failure/positive evidence and unresolved intermittent
+  behavior; a later merge or repeated green run alone is not a causal repair.
+  Planned receiving runs no fixture or live load/sync/allocation request.
 
 ### PR-service offline image inputs
 
@@ -1140,6 +1542,37 @@ or silently expanding a bounded source claim.
 
 ## Validation Plan
 
+- [ ] **Readiness ladder:** Each [ladder](prime-time-readiness.md) layer has
+  recorded evidence at its own exit tier; source, release, installed and live
+  evidence are never promoted across tiers, and a regressed layer reopens.
+- [ ] **G13487:** Resolve P13487/V13487 and continuing Coordination against
+  the complete original transition and applicable existing T3 child clauses.
+  Preserve namespace/service identity, cache bytes, registrations/events/ACKs,
+  unknown recovery, actual reader/writer exclusion, old-reader/layout/capacity
+  refusal and original finite bounds. Bootstrap/metadata-only source does not
+  qualify the unchecked positive generation/native-active outcomes; source
+  acceptance, full T3, provider/installed and whole-parent gates stay distinct.
+
+- [ ] **G11711:** Resolve every P11711/V11711 and continuing Coordination
+  clause at its original standalone process/TLS and bounded-operation tier:
+  actual interleaving qualification, deterministic original operation OR
+  cause-preserving owner correction, exact result/terminal assertions and
+  no effectful replay. Preserve historical partial credit and all existing
+  source/workspace/provider/resource owners. Planned consolidation is not a
+  fixed intermittent defect, broader service acceptance or custody release.
+
+- [x] Qualify the finite [filtered-population source controls](filter-subscriptions.md#validation-plan):
+  hosted run 44001919435 passes both disposable platforms at its recorded source;
+  later source-preserving rebase compatibility and final-head review/required CI
+  pass before #12200 merges. See the [qualification record](journal/2026/11.17%20Filtered%20source%20completion.md).
+  Promotion #13048 separately includes this source; synthetic
+  native/foreground/client evidence does not establish installed/running,
+  live-provider or review-consumer acceptance.
+
+- [ ] Resolve the [reviewer-action feed validation](reviewer-action-feeds.md#validation-plan)
+  under #12947, keeping actual cache/client/stream behavior, inert consumer
+  controls and separately authorized provider/operational proof distinct.
+
 - [x] Deliver the finite [native local source-reconciliation controls](native-source-reconciliation.md#compatibility-delivery-and-qualification)
   after reviewed contract #11754. All five finite source-control rows pass
   (229 coupled Worktrees and 123 frontend cases, five existing platform skips);
@@ -1148,7 +1581,7 @@ or silently expanding a bounded source claim.
   required check. Legacy source behavior and broader
   installed/provider/HTTP/resource/effort acceptance remain independent.
 
-- [ ] Prove [M1's synthetic foreground/client/persistence/subscriber vertical and separate released/installed/running qualification](repository-cache-events-m1.md#validation-and-acceptance); neither fixtures nor a healthy empty host close M1 or this effort.
+- [x] Prove [M1's synthetic foreground/client/persistence/subscriber vertical and separate released/installed/running qualification](repository-cache-events-m1.md#validation-and-acceptance); separately owned real GitHub and Gitea lanes pass. This bounded M1 result does not close the full effort or its other Plan/Validation outcomes.
 
 - [x] Qualify the finite source [selected native reopening refinement](native-thread-resolution.md#reopening-source-controls-after-review)
   after independent contract review (#11741): exact resolved-to-active transition,
@@ -1501,6 +1934,43 @@ All items below are **agent-recommended** acceptance checks.
   retaining original holders, exact actual conditions and #7778's
   nonblocking-consultation rule before separately supported tracker disposition.
 
+### Subscriber callback contract - global acceptance
+
+- [ ] **G5947-1:** Resolve P5947-1/V5947-1 through the existing registry/
+  persistence and delivery owners: preserve credited #6019 outage-independent
+  expiry, filters/deadlines, unknown baseline, recovery, unchanged/terminal
+  precedence, ordinary waits, exactly one terminal outcome and correct poller
+  retirement. Verify persistence before scheduling, definite write-failure
+  refusal and existing-owner handling of uncertain replacement durability
+  without legacy replay. Subscription expiry cannot release resource/worktree claims.
+- [x] **G5947-2:** Resolve P5947-2/V5947-2 through actual legacy and acknowledged
+  delivery consumers. Successful legacy callback completion is a positive
+  control, not a required failure/unknown outcome or consumer acknowledgement.
+  Applicable exception, nonzero, timeout or indeterminate attempts must expose
+  bounded truthful failure/unknown evidence without fabricated acknowledgement
+  or guaranteed delivery; preserve one-attempt best-effort compatibility.
+  Acknowledged failures remain durably pending/retryable with immutable
+  original event/replay identity and bounded backoff, not an attempt-count cap
+  that discards the event.
+- [ ] **G5947-3:** Resolve P5947-3/V5947-3 through persisted subscriptions and
+  actual callback execution: independent registration directories,
+  caller-relative paths, daemon-neutral cwd, restart and missing-directory
+  fallback/refusal. Schema acceptance or executable attribution alone is
+  insufficient.
+- [ ] **G5947-4:** Resolve P5947-4/V5947-4 through actual owner health negotiation
+  and strict old/new peers, preserving legacy wire behavior, acknowledged
+  identity, bounded owned-child cleanup and secret-free metadata. Verify
+  sufficient documented legacy-baseline use versus required-cwd refusal before
+  registration, without silent field dropping. Retain the interim absolute-path
+  warning in registration documentation, current domain/resource owners, real M1
+  stage-5 custody/qualification conditions and operational holds without adding
+  a generic ACK or whole-parent native/installed/fleet gate to this finite lane.
+  Separately qualify new-writer/prior-reader saved-state restore and pending
+  delivery across the supported rollback window: preserve cwd and original
+  event identity, or refuse the transition before mutation/effects with the
+  original state retained. No silent context loss, pending-event discard or
+  unsupported relabeling substitutes for that acceptance.
+
 ## Proposal
 
 Reliable delivery is a prerequisite, not an optional follow-up. The watch
@@ -1518,6 +1988,129 @@ callback an implicit credential store.
 
 ## Journal
 
+### 2026-12-10 - L4-L7 promotion, fresh-root callback qualification, and caller-context default flip
+
+- Promoted the L4-L7 PR-domain source series to `main` (`agent-pull-requests`
+  `0.9.11-dev2`, `agent-worktrees` `1.37.8-dev1`, `agent-dispatch` `0.25.5-dev1`),
+  including staged atomic no-replace fresh-root watch bootstrap (#16103),
+  arbitrary-CWD `--claimant-dir` native CLI operations (#16060, #16063, #16067,
+  #16070, #16077, #16084, #16092), candidate-fenced GitHub/Gitea feedback and
+  three-provider `--confirm`-gated close (#16079, #16089, #16090), and atomic
+  `steering_revision` hold-CAS in Dispatch (#16099 / #16106).
+- Completed installed Linux qualification on `agent-pull-requests 0.9.11-dev2`:
+  - **Fresh-root callback context (L7):** auto-bootstrapped
+    `fresh-directory-barrier` (`0700`) with `activeStateVersion: 2` /
+    `engineGeneration: 2` and no `watch-subscriptions.json`, registering two
+    distinct caller working directories across `legacy_callback_cwd/v1` and
+    `acknowledged_notifications/v1`, surviving `agent-pull-requests restart`,
+    and executing relative callback scripts in their exact caller directories
+    before clean `stop`.
+  - **Arbitrary-CWD native front door (L6) & live feedback (L4/L5):** verified
+    `status`, `author-capabilities`, `associations --live`, `close` pre-dispatch
+    `--confirm` refusal, candidate-fenced `comment` (stale-head refusal,
+    confirmed readback, zero-duplicate replay, and payload conflict refusal on
+    both Gitea and GitHub #16122), candidate-fenced `review --event COMMENTED`
+    (stale-head refusal, confirmed readback, and zero-duplicate replay on
+    GitHub #16122), and `merge --consent` / `--dry-run` from outside a
+    repository checkout with `--claimant-dir` across GitHub and Gitea (live
+    Gitea `review` and live ADO workspace review remain open).
+- Merged #16120 flipping `watch subscribe --notify-context` default to `caller`
+  while preserving `legacy` for unmigrated `--continuous` native callers.
+- **Remaining open boundaries:** historical POSIX-root boot-boundary migration,
+  native Windows host qualification, live ADO provider/workspace qualification
+  (no active owned ADO test repository available on the Linux qualification
+  host; zero cross-provider credit taken), HTTP-backed CLI parity before legacy
+  command deprecation, and parent effort completion remain open.
+
+### 2026-11-24 - Prime-time readiness ladder
+
+- [Layered plan with intermediate validation](journal/2026/11.24%20Prime-time%20readiness%20ladder.md).
+  Plan-only; no item or gate closes.
+
+### 2026-11-21 - Bounded native-read concurrency
+
+- [Optional existing-owner concurrency selection and remaining qualification](journal/2026/11.21%20Native%20read%20concurrency.md).
+  Full parent acceptance remains open.
+
+### 2026-11-21 - Bounded native inventory page sizing
+
+[Receiver-first page-size source and focused controls](journal/2026/11.21%20Native%20inventory%20page%20sizing.md)
+preserve existing capture/request limits and legacy defaults; caller selection,
+release, installed qualification and the full parent remain separate.
+
+- [2026-11-20 - Expiry persistence qualification](journal/2026/11.20%20Expiry%20persistence%20qualification.md)
+- [2026-11-20 - Windows version-2 sealing](journal/2026/11.20%20Windows%20version-2%20sealing.md)
+- [2026-11-20 - Prepared-origin phase progression](journal/2026/11.20%20Prepared-origin%20phase%20progression.md)
+- [2026-11-20 - Finite retained-reader tracking proposed](../backlog-reconciliation/journal/2026/11.20-path-attribution-and-retained-transitions.md)
+- [2026-11-20 - Windows sealed receiver](journal/2026/11.20%20Windows%20sealed%20receiver.md)
+- [2026-11-20 - Native domain/boot source prerequisite](journal/2026/11.20%20Native%20domain%20boot%20source.md)
+- [2026-11-20 - Windows abrupt-controller qualification](journal/2026/11.20%20Windows%20abrupt-controller%20qualification.md)
+- **2026-11-20 - Proposed finite M1 source-claim acknowledgment.** The
+  [current campaign reconciliation](../backlog-reconciliation/journal/2026/11.20-source-claim-and-credential-generation-receiving.md)
+  maps #11783's complete four-stage source/synthetic request to
+  #11790/#11838/#11866/#11897 and this owner's current accepted GitHub AND
+  Gitea Stage-5 records. The historical source-exit journal correctly kept
+  #11783 OPEN while Stage 5 was unqualified; the current M1 contract now
+  checks every acceptance row and explicitly accepts the combined milestone.
+  That actual changed evidence supports a proposed acknowledged `COMPLETED`
+  source-claim judgment after normal publication and final source checks,
+  not a waiver of a still-unmet owner condition or a duplicate fold.
+  #6007 and every broader outcome, operational hold and resource custodian
+  remain; #12159's filter scope and #13574's separately claimed observer
+  correction are not absorbed. No native run, service stop, credential,
+  deployment or source-resource transfer is authorized by this capture.
+- **2026-11-20 - Proposed finite original-load reliability receiving.** The
+  complete qualified #11711 original is retained directly with the existing
+  PR-service process/workspace owner, local/global Validation and continuing
+  Coordination. All six technical rows remain unchecked. The
+  [campaign record](../backlog-reconciliation/journal/2026/11.20-provider-observation-and-terminal-load-receiving.md)
+  distinguishes intermittent green history from causal qualification and
+  preserves actual uncertain-effect custody. No load/sync/allocation replay,
+  process fixture, provider, runtime or resource operation occurred.
+- [2026-11-19 - Historical physical transition design](journal/2026/11.19%20Historical%20physical%20transition%20design.md)
+- [2026-11-19 - Reviewed retained terminal-reader transition and focused source qualification](journal/2026/11.19%20Retained%20terminal%20reader%20transition.md)
+- [2026-11-18 - Present-only per-version receiver groundwork](journal/2026/11.18%20Per-version%20receiver%20groundwork.md)
+- [2026-11-18 - Version-aware watch-state refusal baseline](journal/2026/11.18%20Watch%20state%20contract%20baseline.md)
+- **2026-11-18 - Versioned per-subscription map design reviewed.** #13277
+  captures the operator-selected command/cwd map and explicit contract-version
+  refusal without singleton-slot assignment. Current-head Copilot approval,
+  required CI and managed merge passed. Next: expand version-aware state
+  refusal and existing owner/activation protection before enabling map writes
+  or caller defaults. The unsafe inline-reader family remains a transition
+  gate; no runtime, installation or consumer acceptance is credited.
+  P/V/G5947-3/4 and the broader parent remain open.
+- [2026-11-18 - Released Gitea shadow and combined M1 qualification](journal/2026/11.18%20Gitea%20shadow%20qualification.md)
+- **2026-11-18 - Subscriber callback context contract reviewed.** #13228
+  specifies actual-owner cwd negotiation, separate best-effort/ACK semantics,
+  complete versioned subscription state and pre-effect rollback refusal.
+  Current documentation now states the absolute executable AND script/file
+  requirement. Required CI and current-head Copilot approval passed; all real
+  child qualification remains in opt-in lanes. Next: expand the provider
+  without migrating caller defaults. P/V/G5947-3/4 and the parent remain open;
+  no runtime, installation, provider or resource effect is credited.
+- **2026-11-18 - Native Gitea metadata contract proposed.** Continuing the
+  bounded #10923 source-preservation work after GitHub source #13199;
+  [Gitea title/body contract](native-gitea-metadata.md) retains the existing
+  target/account/provider/frontend owners and adds explicit native draft/WIP
+  preservation qualification. This is review-first planning, not delivered
+  Gitea metadata support, installation or live mutation. Full A4-A5 and all
+  other parent Plan/Validation gates remain open.
+- [2026-11-18 - Bounded legacy callback outcome visibility qualified](journal/2026/11.18%20Legacy%20callback%20outcomes.md)
+- [2026-11-18 - Released GitHub shadow and continuing events qualified](journal/2026/11.18%20GitHub%20shadow%20qualification.md)
+- **2026-11-17 - Complete subscriber callback receiving proposed.** Added
+  unchecked P5947-1..4/V5947-1..4/actual global G5947-1..4 and continuing
+  Coordination in this existing shared PR-watch subscription domain.
+  Preserve credited #6019, legacy one-attempt versus acknowledged durable
+  delivery, subscriber cwd and actual owner capability/compatibility, with
+  unchanged M1 integration/domain/resource custody. #5947's published full-
+  acceptance OPEN condition remains until an explicitly accepted prospective
+  tracking refinement is reflected in that still-OPEN source. Planned-row
+  delivery alone does not resolve it. Actual reviewed whole receiving and
+  current whole source/ROOT/custody readback still precede any separate
+  administrative judgment. No implementation,
+  native operation, source disposition or resource transfer was performed.
+- [2026-11-17 - Filtered source completion; parent acceptance retained](journal/2026/11.17%20Filtered%20source%20completion.md)
+- [2026-11-16 - Reviewer-action feed contract reviewed](journal/2026/11.16%20Reviewer%20action%20feed%20contract.md)
 - [2026-11-09 - First integrated cache/event milestone selected](journal/2026/11.09%20Repository%20cache%20events%20milestone.md)
 - [2026-11-09 - Selected native thread-resolution source implementation](journal/2026/11.09%20Selected%20native%20resolution%20implementation.md)
 - [2026-11-09 - Selected native reopening source implementation](journal/2026/11.09%20Selected%20native%20reopening%20implementation.md)

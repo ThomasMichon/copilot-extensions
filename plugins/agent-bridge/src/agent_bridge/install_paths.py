@@ -12,6 +12,12 @@ CONFIG_DIR_ENV = "AGENT_BRIDGE_CONFIG_DIR"
 LEGACY_INSTALL_DIRNAME = ".agent-bridge"  # marketplace-isolation: allow legacy-compatibility
 ELEVATED_SUBDIR = "elevated"
 SCOPED_SERVICE_HASH_LENGTH = 12
+LEGACY_DEFAULT_PORT = 9280
+
+
+def default_port() -> int:
+    """Legacy client-fallback port when no active routing table exists."""
+    return LEGACY_DEFAULT_PORT
 
 
 def normalized_path(path: Path) -> str:
@@ -38,8 +44,12 @@ def install_dir() -> Path:
     prefix = Path(sys.prefix).resolve()
     layout = runtime_slot_paths(prefix)
     if (
-        layout is not None and is_source_build_version(layout[0])
+        layout is not None
         and Path(__file__).resolve().is_relative_to(prefix)
+        and (
+            is_source_build_version(layout[0])
+            or (prefix.name == ".venv" and uses_application_install_dir(Path(layout[2])))
+        )
     ):
         return Path(layout[2])
 
@@ -64,6 +74,27 @@ def uses_legacy_install_dir(path: Path | None = None) -> bool:
     """Whether ``path`` resolves to the historic machine-global install root."""
     candidate = install_dir() if path is None else path
     return normalized_path(candidate) == normalized_path(legacy_install_dir())
+
+
+def uses_application_install_dir(path: Path | None = None) -> bool:
+    """Whether ``path`` resolves to a standalone application-footprint root."""
+    candidate = (install_dir() if path is None else path).expanduser()
+    return (
+        candidate.is_absolute()
+        and candidate.name == "agent-bridge"
+        and candidate.parent.name == "apps"
+        and candidate.parent.parent != candidate.parent
+    )
+
+
+def worktrees_registry_dir(path: Path | None = None) -> Path:
+    """The Worktrees registry directory paired with this installation."""
+    from agent_procutil.footprint import registry_root
+
+    candidate = (install_dir() if path is None else path).expanduser()
+    if uses_application_install_dir(candidate):
+        return candidate.parent.parent / "registry"
+    return registry_root(respect_env=False)
 
 
 def installation_suffix(path: Path | None = None) -> str:

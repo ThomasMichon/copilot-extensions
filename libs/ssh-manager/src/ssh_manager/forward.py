@@ -31,7 +31,8 @@ import socket
 
 from .config_sources import SSHConfig
 from .process import terminate_ssh_process_tree
-from .proxy import create_ssh_subprocess, ssh_process_env
+from .proxy import create_ssh_subprocess, redaction_kwargs, ssh_process_env
+from .redaction import RedactedSSHConnectionError, await_task, redacted_body, redacted_exit
 
 log = logging.getLogger("ssh-manager.forward")
 
@@ -50,6 +51,16 @@ def pick_free_local_port() -> int:
         return int(s.getsockname()[1])
     finally:
         s.close()
+
+
+_NO_CONTROL_MASTER = (
+    "-o", "ControlMaster=no",
+    "-o", "ControlPath=none",
+    "-o", "ControlPersist=no",
+)
+_FORWARD_DECIDED_OPTIONS = frozenset(
+    {"controlmaster", "controlpath", "controlpersist", "exitonforwardfailure"},
+)
 
 
 def build_forward_ssh_args(
@@ -100,6 +111,15 @@ def build_forward_ssh_args(
         "-o", "ServerAliveInterval=30",
         "-o", "ServerAliveCountMax=3",
         "-o", "BatchMode=yes",
+        # Never multiplexed: a user's ``ControlMaster auto`` in ssh_config would
+        # otherwise make this process a master (or a client of someone else's)
+        # and tie the forward's lifetime to a shared socket. Per ssh_config(5),
+        # "for each parameter, the first obtained value will be used", and
+        # command-line ``-o`` options are obtained before any configuration
+        # file (``-F`` included), so these leading values win. Caller-supplied
+        # control/mux options (``config.extra_options`` and ``extra_options``)
+        # are filtered out below, so no later ``-o`` can contradict them.
+        *_NO_CONTROL_MASTER,
         "-T",  # no PTY
         "-N",  # no remote command -- forward only
     ]
@@ -114,18 +134,10 @@ def build_forward_ssh_args(
     if exit_on_forward_failure is None:
         exit_on_forward_failure = local_port is not None and not reverse_forwards
     args += ["-o", f"ExitOnForwardFailure={'yes' if exit_on_forward_failure else 'no'}"]
-    for key, val in config.extra_options.items():
-        # ControlMaster machinery must not leak in: a dedicated forward is not
-        # multiplexed over the shared master (that master may not exist on
-        # Windows, and reusing it would tie the forward's lifetime to it).
-        if key.lower() in ("controlmaster", "controlpath", "controlpersist"):
+    for key, val in [*config.extra_options.items(), *(extra_options or {}).items()]:
+        # Control and per-shape forward options are decided above.
+        if key.lower() in _FORWARD_DECIDED_OPTIONS:
             continue
-        if key.lower() == "exitonforwardfailure":
-            continue  # decided above, per forward shape
-        args += ["-o", f"{key}={val}"]
-    for key, val in (extra_options or {}).items():
-        if key.lower() == "exitonforwardfailure":
-            continue  # decided above, per forward shape
         args += ["-o", f"{key}={val}"]
     if local_port is not None:
         args += ["-L", f"127.0.0.1:{local_port}:{remote_host}:{remote_port}"]
@@ -175,6 +187,12 @@ def build_remote_exec_args(
         "-o", "ServerAliveInterval=30",
         "-o", "ServerAliveCountMax=3",
         "-o", "BatchMode=yes",
+        # Never multiplexed: a user's ``ControlMaster auto`` in ssh_config would
+        # otherwise route this one-shot exec through a shared ControlMaster.
+        # Command-line ``-o`` options precede any config file (``-F`` included),
+        # and ``config.extra_options`` filters out control/mux keys below, so
+        # these leading values win.
+        *_NO_CONTROL_MASTER,
         "-t" if pty else "-T",
     ]
     for key, val in config.extra_options.items():
@@ -203,6 +221,11 @@ class LocalForward:
     tears the process down. ``refresh()`` (cancel + re-establish, reusing the
     same local port when possible) is the ``refresh_endpoint()`` primitive the
     reattach driver calls after a transport drop.
+
+    ``redact_diagnostics`` (default off) keeps its log records and every
+    exception leaving ``establish``/``refresh``/``cancel`` value-free: no ssh
+    argv, destination, remote host or stderr, only attempt counts and
+    local/remote ports (see :mod:`ssh_manager.redaction`).
     """
 
     def __init__(
@@ -216,8 +239,10 @@ class LocalForward:
         extra_options: dict[str, str] | None = None,
         ready_timeout: float = 40.0,
         connect_probe_interval: float = 0.25,
+        redact_diagnostics: bool = False,
     ) -> None:
         self._config = config
+        self._redact = bool(redact_diagnostics)
         self._remote_port = int(remote_port)
         self._remote_host = remote_host
         self._reverse_forwards = list(reverse_forwards or [])
@@ -232,6 +257,7 @@ class LocalForward:
     def is_alive(self) -> bool:
         return self._proc is not None and self._proc.returncode is None
 
+    @redacted_exit("local forward establish")
     async def establish(self) -> int:
         """Spawn the forward and wait until the local port accepts. Returns it.
 
@@ -250,7 +276,7 @@ class LocalForward:
                 extra_options=self._extra_options,
             )
             log.debug("Establishing local forward (attempt %d): %s",
-                      attempt, " ".join(args))
+                      attempt, "<redacted>" if self._redact else " ".join(args))
             proc = await create_ssh_subprocess(
                 *args,
                 config=self._config,
@@ -258,14 +284,16 @@ class LocalForward:
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                **redaction_kwargs(self._redact),
             )
             self._proc = proc
             self.local_port = port
             try:
                 ready = await self._wait_ready(proc, port)
                 if ready:
-                    log.info("Local forward up: 127.0.0.1:%d -> %s:%d",
-                             port, self._remote_host, self._remote_port)
+                    log.info("Local forward up: 127.0.0.1:%d -> %s:%d", port,
+                             "<redacted>" if self._redact else self._remote_host,
+                             self._remote_port)
                     return port
                 # Failed -- collect stderr, tear down, maybe retry a fresh port.
                 last_err = await self._drain_stderr(proc)
@@ -273,19 +301,33 @@ class LocalForward:
                 # Cancellation (or any error) while waiting must not leak the
                 # ssh child; shield the kill so it survives the cancel, and only
                 # clear our handle if it still points at this proc.
-                await asyncio.shield(self._kill(proc))
+                await await_task(
+                    self._redact, "local forward teardown",
+                    asyncio.ensure_future(redacted_body(
+                        self._redact, "local forward teardown", lambda: self._kill(proc),
+                    )), log,
+                )
                 if self._proc is proc:
                     self._proc = None
                 raise
             await self._kill(proc)
             if self._proc is proc:
                 self._proc = None
+        if self._redact:
+            raise RedactedSSHConnectionError(
+                "local forward establish", "ConnectionError",
+                detail=(
+                    f"local forward to remote port {self._remote_port} did not come up "
+                    f"({'ssh error output withheld' if last_err else 'timeout'})"
+                ),
+            )
         raise ConnectionError(
             f"local forward to {self._config.ssh_target} "
             f"({self._remote_host}:{self._remote_port}) did not come up: "
             f"{last_err or 'timeout'}"
         )
 
+    @redacted_exit("local forward refresh")
     async def refresh(self) -> int:
         """Re-establish the forward after a transport drop (``refresh_endpoint``).
 
@@ -300,6 +342,7 @@ class LocalForward:
             self._fixed_local_port = self.local_port
         return await self.establish()
 
+    @redacted_exit("local forward cancel")
     async def cancel(self) -> None:
         """Tear down the forward process (idempotent)."""
         if self._proc is not None:

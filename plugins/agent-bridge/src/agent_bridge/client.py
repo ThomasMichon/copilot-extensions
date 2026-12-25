@@ -13,8 +13,7 @@ import urllib.parse
 import urllib.request
 from typing import TYPE_CHECKING, Any, Iterator, cast
 
-import yaml
-
+from .client_config import read_yaml_mapping_fast as _read_yaml_mapping_fast
 from .client_session_start import SessionStartClientMixin
 from .client_answers import AnswerClientMixin
 from .client_prompt import PromptClientMixin
@@ -26,6 +25,7 @@ from .client_worktree_restart import WorktreeRestartMixin
 from .client_worktrees import InventoryClientMixin
 from .client_status import StatusClientMixin
 from .remote_timeouts import REMOTE_CARRIER_STARTUP_TIMEOUT
+from .sessions_loading import LoadingRetry, error_detail
 if TYPE_CHECKING:
     from collections.abc import Callable
 DEFAULT_RESTART_GRACE = 30.0
@@ -185,16 +185,9 @@ class BridgeClient(StatusClientMixin, PromptClientMixin, AnswerClientMixin, Sess
         self._session_settle_grace = min(
             self._connect_grace, requested_settle_grace
         )
-        # Optional live re-resolver: on a connection rejection, re-read
-        # the routing table (listener-verified) to follow a coordinator that
-        # moved to a new dynamic port during a zero-downtime cutover, instead of
-        # hammering the remembered-but-dead port. ``None`` (e.g. an explicit-URL
-        # or directly-constructed client) disables re-resolution -- behavior is
-        # then exactly the old memoized-endpoint retry.
+        # Optional live re-resolver: follows dynamic-port cutovers via active.json.
         self._reresolve = reresolve
-        # Memoized (protocol_version, min_protocol_version) the daemon advertises
-        # on /health. Cached for this client's (short) lifetime -- a CLI
-        # invocation dials one daemon -- so repeated capability gates cost one GET.
+        # Memoized (protocol_version, min_protocol_version) from /health.
         self._daemon_proto: tuple[int, int] | None = None
 
     def _mark_connected(self) -> None:
@@ -206,36 +199,33 @@ class BridgeClient(StatusClientMixin, PromptClientMixin, AnswerClientMixin, Sess
 
     @classmethod
     def from_config(cls) -> BridgeClient:
-        """Build a client from the active agent-bridge config and auth files.
+        """Build a client from the active agent-bridge config and auth files."""
+        from .install_paths import default_port as _default_port, effective_config_dir
 
-        Fails clearly if the auth token is missing (unlike the server
-        path which auto-generates one).
-        """
-        from .config import config_dir
-        from .models import default_port
-
-        # Load config
+        loaded_cfg = sys.modules.get("agent_bridge.config")
+        config_dir = getattr(loaded_cfg, "config_dir", effective_config_dir) if loaded_cfg else effective_config_dir
+        loaded_mod = sys.modules.get("agent_bridge.models")
+        default_port = getattr(loaded_mod, "default_port", _default_port) if loaded_mod else _default_port
         cfg_path = config_dir() / "config.yaml"
-        port = default_port()
-        bind = "127.0.0.1"
+        port, bind, data, dynamic_port = default_port(), "127.0.0.1", {}, False
         if cfg_path.exists():
             try:
-                data = yaml.safe_load(cfg_path.read_text()) or {}
-                # Port 0 is the dynamic sentinel (#694): treat as unset so the
-                # fallback stays default_port(); the routing table resolves the
-                # real (ephemeral) port below.
-                port = data.get("port") or port
+                data = _read_yaml_mapping_fast(cfg_path)
+                raw_port = data.get("port")
+                dynamic_port = (
+                    raw_port is not None
+                    and not isinstance(raw_port, bool)
+                    and str(raw_port).strip() == "0"
+                )
+                port = 0 if dynamic_port else (raw_port or port)
                 bind = data.get("bind", bind)
             except Exception:
-                pass
-
-        # Normalize bind address for client connections
+                data = {}
         if bind in ("0.0.0.0", ""):
             bind = "127.0.0.1"
         elif bind == "::":
             bind = "::1"
-
-        base_url = f"http://{bind}:{port}"
+        base_url = "" if dynamic_port else f"http://{bind}:{port}"
         explicit = os.environ.get("AGENT_BRIDGE_BASE_URL")
         reresolve: "Callable[[], str | None] | None" = None
         if explicit:
@@ -297,7 +287,7 @@ class BridgeClient(StatusClientMixin, PromptClientMixin, AnswerClientMixin, Sess
             sys.exit(1)
 
         try:
-            auth_data = yaml.safe_load(auth_path.read_text()) or {}
+            auth_data = _read_yaml_mapping_fast(auth_path)
             token = auth_data.get("token")
             if not token:
                 raise ValueError("Empty token")
@@ -324,8 +314,15 @@ class BridgeClient(StatusClientMixin, PromptClientMixin, AnswerClientMixin, Sess
         _endpoint: str | None = None,
     ) -> dict[str, Any] | None:
         """Make an authenticated HTTP request. Returns parsed JSON or None for 204."""
+        from .client_read_budget import ReadDeadlineExpired, open_response, remaining
         from .startup_observation import current
 
+        left = remaining()
+        if left is not None:
+            request_timeout = min(
+                self._timeout if request_timeout is None else request_timeout, left,
+            )
+            allow_retry = False
         observation = current()
         if method == "GET" and observation is not None and not observation.clock.ready:
             observation.check()
@@ -374,6 +371,17 @@ class BridgeClient(StatusClientMixin, PromptClientMixin, AnswerClientMixin, Sess
             req = _build_request()
             return True
 
+        if _endpoint is not None:
+            if not _endpoint:
+                raise BridgeConnectionError(
+                    "No live dynamic agent-bridge endpoint is active in active.json "
+                    "(config.yaml sets port: 0; start it with `agent-bridge service start`)"
+                )
+        elif not self._base and not _follow_active_endpoint():
+            raise BridgeConnectionError(
+                "No live dynamic agent-bridge endpoint is active in active.json "
+                "(config.yaml sets port: 0; start it with `agent-bridge service start`)"
+            )
         req = _build_request()
 
         import time as _time
@@ -384,10 +392,11 @@ class BridgeClient(StatusClientMixin, PromptClientMixin, AnswerClientMixin, Sess
         readiness_deadline: float | None = None
         drain_deadline: float | None = None
         drain_replacement_used = False
+        loading = LoadingRetry(self._connect_grace)
         backoff = 0.25
         while True:
             try:
-                with urllib.request.urlopen(req, timeout=sock_timeout) as resp:
+                with open_response(req, timeout=sock_timeout) as resp:
                     self._mark_connected()
                     if resp.status == 204:
                         return None
@@ -397,10 +406,20 @@ class BridgeClient(StatusClientMixin, PromptClientMixin, AnswerClientMixin, Sess
                 # ended even when this particular resource is unavailable.
                 self._mark_connected()
                 try:
-                    detail = json.loads(exc.read().decode()).get("detail", str(exc))
+                    detail, sessions_loading = error_detail(exc)
+                except ReadDeadlineExpired:
+                    raise
                 except Exception:
-                    detail = str(exc)
-                detail_text = str(detail).lower()
+                    remaining()
+                    detail, sessions_loading = str(exc), False
+                finally:
+                    exc.close()
+                if allow_retry and exc.code == 503 and sessions_loading:
+                    _follow_active_endpoint()
+                    if (delay := loading.next_delay(exc.headers)) is not None:
+                        _time.sleep(delay)
+                        continue
+                detail_text = "" if sessions_loading else str(detail).lower()
                 if allow_retry and exc.code == 503 and any(
                     w in detail_text for w in ("initializing", "merging")
                 ):
@@ -538,12 +557,12 @@ class BridgeClient(StatusClientMixin, PromptClientMixin, AnswerClientMixin, Sess
         request_timeout: float | None = None,
         stream_factory: Callable[[Any], SseStream] = SseStream,
     ) -> SseStream:
-        """Stream SSE through the selected parser (the legacy parser by default).
-
-        Raises ``BridgeConnectionError`` if the service is unreachable so the
-        streaming engine can reconnect (rather than killing the process). A
-        successful connection resets outage state; stream retry remains caller-owned.
-        """
+        """Stream SSE through the selected parser (the legacy parser by default)."""
+        if not self._base and not self.refresh_endpoint():
+            raise BridgeConnectionError(
+                "No live dynamic agent-bridge endpoint is active in active.json "
+                "(config.yaml sets port: 0; start it with `agent-bridge service start`)"
+            )
         url = f"{self._base}{path}"
         if params:
             qs = "&".join(f"{k}={v}" for k, v in params.items() if v is not None)
@@ -564,9 +583,11 @@ class BridgeClient(StatusClientMixin, PromptClientMixin, AnswerClientMixin, Sess
         except urllib.error.HTTPError as exc:
             self._mark_connected()
             try:
-                detail = json.loads(exc.read().decode()).get("detail", str(exc))
+                detail, sessions_loading = error_detail(exc)
             except Exception:
-                detail = str(exc)
+                detail, sessions_loading = str(exc), False
+            if sessions_loading:  # reconnectable: the successor is loading sessions
+                raise BridgeConnectionError(f"agent-bridge at {self._base}: {detail}") from exc
             raise BridgeClientError(exc.code, detail) from exc
         except urllib.error.URLError as exc:
             raise BridgeConnectionError(
@@ -778,6 +799,7 @@ class BridgeClient(StatusClientMixin, PromptClientMixin, AnswerClientMixin, Sess
         idempotency_key: str | None = None,
         expected_session_id: str | None = None,
         plugin_readiness: dict[str, Any] | None = None,
+        exact_session: bool = False,
     ) -> dict[str, Any]:
         """POST /api/v1/live-sessions/{id}/messages -- deliver into a live session.
 
@@ -788,51 +810,14 @@ class BridgeClient(StatusClientMixin, PromptClientMixin, AnswerClientMixin, Sess
         up to ``wait_timeout`` while the receiver processes the message, so the
         client read timeout is widened to cover it.
         """
-        payload: dict[str, Any] = {"sender": sender, "body": body}
-        if reply_to:
-            payload["reply_to"] = reply_to
-        if kind and kind != "prompt":
-            payload["kind"] = kind
-        if delivery and delivery != "steer":
-            payload["delivery"] = delivery
-        if idempotency_key:
-            payload["idempotency_key"] = idempotency_key
-        if expected_session_id:
-            payload["expected_session_id"] = expected_session_id
-        request = self._request
-        request_timeout = None
-        if plugin_readiness is not None:
-            from .client_protocol_floor import protocol_floored_request
-            from .protocol import PLUGIN_READINESS_PROTOCOL_VERSION
+        from .client_live_send import send_live_message
 
-            request = protocol_floored_request(self, PLUGIN_READINESS_PROTOCOL_VERSION)
-            payload["plugin_readiness"] = plugin_readiness
-            request_timeout = float(plugin_readiness.get("timeout_seconds", 120)) + 15
-        if wait:
-            from .client_protocol_floor import protocol_floored_request
-            from .live_message_models import validate_live_reply_timeout
-            from .protocol import LIVE_MESSAGE_RECEIPT_PROTOCOL_VERSION
-
-            try:
-                seconds = validate_live_reply_timeout(wait_timeout)
-            except ValueError as exc:
-                raise BridgeClientError(422, f"wait_timeout {exc}") from exc
-            self._require_live_message_receipts()
-            request = protocol_floored_request(
-                self, max(LIVE_MESSAGE_RECEIPT_PROTOCOL_VERSION,
-                          PLUGIN_READINESS_PROTOCOL_VERSION if plugin_readiness is not None else 0),
-            )
-            payload["wait"] = True
-            if wait_timeout is not None:
-                payload["wait_timeout"] = seconds
-            # Give the HTTP read a margin beyond the server-side reply wait.
-            request_timeout = seconds + 15.0 + (
-                float(plugin_readiness.get("timeout_seconds", 120)) if plugin_readiness is not None else 0
-            )
-        return request(
-            "POST", f"/api/v1/live-sessions/{session_id}/messages", payload,
-            request_timeout=request_timeout,
-        ) or {}
+        return send_live_message(
+            self, session_id, sender=sender, body=body, reply_to=reply_to, kind=kind,
+            delivery=delivery, wait=wait, wait_timeout=wait_timeout,
+            idempotency_key=idempotency_key, expected_session_id=expected_session_id,
+            plugin_readiness=plugin_readiness, exact_session=exact_session,
+        )
 
     def get_session_usage(self, session_id: str) -> dict[str, Any]:
         """GET /api/v1/sessions/{id}/usage"""
@@ -871,20 +856,15 @@ class BridgeClient(StatusClientMixin, PromptClientMixin, AnswerClientMixin, Sess
         position: str | None = None,
         max_items: int | None = None,
         max_text_chars: int | None = None,
+        require_native_identity: bool = False,
     ) -> dict[str, Any]:
         """GET /api/v1/sessions/{ref}/result after a protocol capability gate."""
-        self._require_result_snapshots()
-        params: dict[str, Any] = {}
-        if position:
-            params["position"] = position
-        if max_items is not None:
-            params["max_items"] = max_items
-        if max_text_chars is not None:
-            params["max_text_chars"] = max_text_chars
-        return self._request(
-            "GET", f"/api/v1/sessions/{session_ref}/result",
-            params=params or None,
-        ) or {}
+        from .client_result_snapshots import owned_snapshot
+
+        return owned_snapshot(
+            self, session_ref, position=position, max_items=max_items,
+            max_text_chars=max_text_chars, require_native_identity=require_native_identity,
+        )
 
     def expand_result_ref(
         self, session_ref: str, ref: str
@@ -1054,6 +1034,17 @@ class BridgeClient(StatusClientMixin, PromptClientMixin, AnswerClientMixin, Sess
             or {}
         )
 
+    def resume_worktree_exact(
+        self, worktree_id: str, native_session_id: str, *,
+        mode: str = "acp", request_timeout: float | None = None,
+    ) -> dict[str, Any]:
+        """Resume only the selected native conversation, without retry or fallback."""
+        from .client_worktree_exact_resume import resume
+
+        return resume(
+            self, worktree_id, native_session_id, mode=mode, request_timeout=request_timeout,
+        )
+
     def end_session(
         self,
         session_id: str,
@@ -1083,11 +1074,7 @@ class BridgeClient(StatusClientMixin, PromptClientMixin, AnswerClientMixin, Sess
             params["force"] = "true"
         if if_idle:
             params["if_idle"] = "true"
-        self._request(
-            "DELETE",
-            f"/api/v1/sessions/{session_id}",
-            params=params or None,
-        )
+        self._request("DELETE", f"/api/v1/sessions/{session_id}", params=params or None, request_timeout=max(self._timeout, 180))
 
     def handoff_session(
         self, session_id: str, *, reason: str | None = None, seed: bool = True
@@ -1296,6 +1283,20 @@ class BridgeClient(StatusClientMixin, PromptClientMixin, AnswerClientMixin, Sess
             params={"caller_id": caller_id},
         ) or {}
 
+    def get_remote_result_snapshot(
+        self, host: str, *, session_id: str, native_session_id: str, represented: bool,
+        position: str | None = None, max_items: int | None = None,
+        max_text_chars: int | None = None,
+    ) -> dict[str, Any]:
+        """Read one exact native result through a capability-selected HTTP owner."""
+        from .client_remote_observation import remote_snapshot
+
+        return remote_snapshot(
+            self, host, session_id=session_id, native_session_id=native_session_id,
+            represented=represented, position=position, max_items=max_items,
+            max_text_chars=max_text_chars,
+        )
+
     def create_remote_session(
         self,
         host: str,
@@ -1388,7 +1389,7 @@ class BridgeClient(StatusClientMixin, PromptClientMixin, AnswerClientMixin, Sess
         reply_to: str | None = None,
         wait: bool = False,
         wait_timeout: float = 120.0,
-        qualified_peer: bool = False,
+        qualified_peer: bool = False, reply_to_auto: bool = False,
     ) -> dict[str, Any]:
         """Deliver to a represented remote session through the carrier."""
         if wait:
@@ -1429,9 +1430,9 @@ class BridgeClient(StatusClientMixin, PromptClientMixin, AnswerClientMixin, Sess
                 "idempotency_key": idempotency_key,
                 "timeout": timeout,
                 "reply_to": reply_to,
-                "wait": wait,
-                "wait_timeout": wait_timeout if wait else 120.0,
+                "wait": wait, "wait_timeout": wait_timeout if wait else 120.0,
                 **({"qualified_peer": True} if qualified_peer else {}),
+                **({"reply_to_auto": True} if reply_to_auto else {}),
             },
             request_timeout=REMOTE_CARRIER_STARTUP_TIMEOUT + timeout + 15.0,
         ) or {}

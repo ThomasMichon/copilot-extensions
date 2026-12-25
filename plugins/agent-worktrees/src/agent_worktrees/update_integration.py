@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import os
 import time
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Any, cast
 
 from . import installer, output, picker_profiles_cli, update_events
 
@@ -32,8 +33,10 @@ def prune_stale_pivots() -> None:
         update_events.record("prune", "pivots", f"pivot prune failed: {exc}", required=False)
         return
     try:
-        report = pivot_registry.scan_pivot_registry(materialize=False)
-        pruned = pivot_registry.prune_stale_entries(report, apply=True)
+        scan = cast(Any, pivot_registry.scan_pivot_registry)
+        prune = cast(Any, pivot_registry.prune_stale_entries)
+        report = scan(materialize=False)
+        pruned = prune(report, apply=True)
     except Exception as exc:
         output.warn(f"Pivot prune skipped: {exc}")
         update_events.record("prune", "pivots", f"pivot prune failed: {exc}", required=False)
@@ -48,8 +51,22 @@ def prune_stale_pivots() -> None:
         )
 
 
+def _binstub_payload(payload: Path, environment: Mapping[str, str]) -> Path:
+    """Keep incumbent legacy project-command ownership across promoted overrides."""
+    if environment.get("COPILOT_EXTENSIONS_CONTEXT") is not None:
+        return payload
+    try:
+        from ._promoted_payload import incumbent_legacy_owner
+    except ImportError:
+        return payload
+    with _selected_payload(payload, environment):
+        runtime_root = installer.install_dir()
+    incumbent = incumbent_legacy_owner("agent-worktrees", payload, runtime_root)
+    return incumbent if incumbent is not None else payload
+
+
 @contextmanager
-def _selected_payload(payload: Path, environment: Mapping[str, str]):
+def _selected_payload(payload: Path, environment: Mapping[str, str]) -> Iterator[None]:
     values = {
         "AGENT_WORKTREES_PAYLOAD_ROOT": str(payload),
         "COPILOT_EXTENSIONS_CONTEXT": environment.get("COPILOT_EXTENSIONS_CONTEXT"),
@@ -70,7 +87,7 @@ def _selected_payload(payload: Path, environment: Mapping[str, str]):
                 os.environ[key] = value
 
 
-def run_selected(payload: Path, platform_name: str, *, controller_args=None) -> bool:
+def run_selected(payload: Path, platform_name: str, *, controller_args: Any = None) -> bool:
     from . import reconcile
     from .project_update_controller import _CONTROLLER_OWNS_MANAGER
 
@@ -98,7 +115,7 @@ def finish(
     if type(manager_owned_by_controller) is not bool:
         raise ValueError("Manager ownership must be explicit")
 
-    def verify_selection(selection) -> None:
+    def verify_selection(selection: Any) -> None:
         selection.verify()
         selected = manager_launch_cli._worktree_manager_root().expanduser()
         if (
@@ -113,6 +130,7 @@ def finish(
     recovery_started = time.monotonic()
     selection = None
     controller_root = None
+    recovery: dict[str, str]
     try:
         # The installer also covers an old running updater during self-upgrade.
         with _selected_payload(payload, environment):
@@ -147,7 +165,7 @@ def finish(
     started = time.monotonic()
     current = True
     try:
-        with _selected_payload(payload, environment):
+        with _selected_payload(_binstub_payload(payload, environment), environment):
             result = installer.reconcile_binstubs()
         if not isinstance(result, dict):
             raise ValueError("Project command reconciliation returned an invalid result")
@@ -175,9 +193,12 @@ def finish(
         started = time.monotonic()
         with _selected_payload(payload, environment):
             if manager_owned_by_controller:
+                assert selection is not None
                 profiles_current = picker_profiles_cli._refresh_terminal_profiles(
                     manager=selection.selected, verify=lambda: verify_selection(selection),
                 )
+            elif isinstance(recovery, manager_recovery.RecoveryResult) and recovery.adoption is not None:
+                profiles_current = picker_profiles_cli._refresh_terminal_profiles(adoption=recovery.adoption)
             else:
                 profiles_current = picker_profiles_cli._refresh_terminal_profiles()
         update_events.record(
@@ -193,4 +214,31 @@ def finish(
             output.err(f"Adopted Manager changed during integration: {error}")
             update_events.record("binstubs", "manager-adoption", f"failed: {error}")
             return False
+    overlay_started = time.monotonic()
+    try:
+        from . import promoted_footprint_overlay
+
+        with _selected_payload(payload, environment):
+            overlay_report = promoted_footprint_overlay.refresh_managed_overlays()
+        if overlay_report["errors"]:
+            detail = "; ".join(
+                f"{item['checkout']}: {item['error']}" for item in overlay_report["errors"][:3]
+            )
+            output.warn(f"Promoted-footprint overlay refresh had errors: {detail}")
+            update_events.record(
+                "binstubs", "promoted-overlays", f"partial: {detail}",
+                started=overlay_started, required=False,
+            )
+        elif overlay_report["override_active"] or overlay_report["changed"]:
+            update_events.record(
+                "binstubs", "promoted-overlays",
+                f"OK ({overlay_report['processed']} checked, {overlay_report['changed']} updated)",
+                started=overlay_started, required=False,
+            )
+    except Exception as error:
+        output.warn(f"Promoted-footprint overlay refresh skipped: {error}")
+        update_events.record(
+            "binstubs", "promoted-overlays", f"failed: {error}",
+            started=overlay_started, required=False,
+        )
     return current

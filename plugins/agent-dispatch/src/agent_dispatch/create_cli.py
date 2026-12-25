@@ -4,15 +4,19 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import subprocess
 import sys
 import uuid
+from types import ModuleType
+from typing import Any, cast
 
 from .client import DispatchClient, DispatchError
 from .loop_commands import _resolve_cli_module
 
 
-def _core():
-    return _resolve_cli_module()
+def _core() -> ModuleType:
+    return cast(ModuleType, _resolve_cli_module())
 
 
 _REPO_UNRESOLVED = (
@@ -23,6 +27,20 @@ _REPO_UNRESOLVED = (
 
 
 def _cmd_create(args: argparse.Namespace) -> int:
+    if getattr(args, "idem_key", None) is not None:
+        from .cli_convergence import run_keyed_or_tracked_create
+
+        return run_keyed_or_tracked_create(args, _core(), _cmd_create_unkeyed)
+    return _cmd_create_unkeyed(args)
+
+
+def _cmd_create_unkeyed(args: argparse.Namespace) -> int:
+    if (
+        getattr(args, "execution_mode", "legacy") == "coordination"
+        and getattr(args, "spawn", False)
+    ):
+        print("agent-dispatch create: coordination tasks cannot use --spawn", file=sys.stderr)
+        return 2
     repo = _core()._scope_repo(args)
     if not repo:
         print(_core()._REPO_UNRESOLVED, file=sys.stderr)
@@ -42,7 +60,7 @@ def _cmd_create(args: argparse.Namespace) -> int:
                 400, "an explicit task authority cannot switch to another machine's queue; "
                 "enqueue with --target-machine and let that machine's supervisor acquire it",
             )
-        return _core()._dispatch_cross_machine(args, repo)
+        return cast(int, _core()._dispatch_cross_machine(args, repo))
     payload_inline = args.payload_inline
     if args.remote_create_envelope:
         if args.payload_file or args.payload_inline is not None:
@@ -131,10 +149,14 @@ def _cmd_create(args: argparse.Namespace) -> int:
             return 2
         labels.extend(criteria)
     with _core()._client(args) as c:
+        before_rpc = getattr(args, "_before_create_rpc", None)
+        if callable(before_rpc):
+            before_rpc()
         task = c.create(
             args.title,
             repo=repo,
             category=getattr(args, "category", "work"),
+            execution_mode=getattr(args, "execution_mode", "legacy"),
             prompt=args.prompt,
             proposed=args.proposed,
             requires=args.require or [],
@@ -165,18 +187,27 @@ def _cmd_create(args: argparse.Namespace) -> int:
             done_criteria=args.done_criteria,
             not_before=args.not_before,
             claim_as=claim_as,
+            creation_intent=getattr(args, "_creation_intent", None),
         )
-    from .client_authority import qualify_task
+        create_disposition = getattr(c, "last_create_disposition", None)
+        from .client_authority import qualify_task
 
-    task = qualify_task(args, task)
+        task = qualify_task(args, task)
+        on_created = getattr(args, "_on_task_created", None)
+        if callable(on_created):
+            task = cast(dict[str, Any], on_created(task, create_disposition, c))
+        elif getattr(args, "idem_key", None) is None and os.environ.get("CE_JOB_ID", "").strip():
+            from .cli_convergence import record_created_task_artifact
+
+            record_created_task_artifact(str(repo), task)
     if claim_as is not None:
         # Signal whether THIS call won the create-and-claim (mine now) or lost the
         # dedup race (the subject was already taken by someone else).
         won = task.get("owner") == claim_as and task.get("status") == "claimed"
-        return _core()._emit(_core()._enrich({**task, "claimed_by_me": won}))
+        return cast(int, _core()._emit(_core()._enrich({**task, "claimed_by_me": won})))
     if args.spawn and not args.proposed:
         _core()._spawn_worker_for(args, task)
-    return _core()._emit(_core()._enrich(task))
+    return cast(int, _core()._emit(_core()._enrich(task)))
 
 def _cmd_producer_fence(args: argparse.Namespace) -> int:
     """Inspect or atomically hand create authority to a producer generation."""
@@ -190,16 +221,16 @@ def _cmd_producer_fence(args: argparse.Namespace) -> int:
         return 2
     with _core()._client(args) as c:
         if args.producer_fence_command == "status":
-            return _core()._emit(c.producer_scope_status(repo, args.source))
+            return cast(int, _core()._emit(c.producer_scope_status(repo, args.source)))
         if args.producer_fence_command == "handoff":
-            return _core()._emit(
+            return cast(int, _core()._emit(
                 c.handoff_producer_scope(
                     repo,
                     args.source,
                     producer_id=args.producer_id,
                     expected_generation=args.expected_generation,
                     required_label=args.required_label,
-                )
+                ))
             )
     return 2
 
@@ -219,7 +250,7 @@ def _cmd_propose(args: argparse.Namespace) -> int:
         )
         return 2
     args.proposed = True
-    return _core()._cmd_create(args)
+    return cast(int, _core()._cmd_create(args))
 
 def _read_payload_file(path: str) -> str:
     """Read a payload file, or stdin when ``path`` is ``-``."""
@@ -262,7 +293,7 @@ def _dispatch_cross_machine(args: argparse.Namespace, repo: str) -> int:
         return result.returncode
     return 0
 
-def _spawn_worker_for(args: argparse.Namespace, task: dict) -> None:
+def _spawn_worker_for(args: argparse.Namespace, task: dict[str, Any]) -> None:
     """Reserve the spawn atomically, then spawn a worker **exactly once**.
 
     The spawn is gated on an **atomic spawn reservation** taken from the
@@ -274,6 +305,7 @@ def _spawn_worker_for(args: argparse.Namespace, task: dict) -> None:
     be taken (one already exists), this returns without spawning.
     """
     task_id = task["id"]
+    args._spawn_phase_settled = False
     reserved_by = f"cli:{uuid.uuid4().hex[:8]}"
     # Resolve (and validate) the worker's coordinator routing BEFORE reserving,
     # so an invalid raw --url target fails loud without leaking a reservation.
@@ -304,6 +336,7 @@ def _spawn_worker_for(args: argparse.Namespace, task: dict) -> None:
             raise SystemExit(1) from exc
         return
     if not resp.get("reserved"):
+        args._spawn_phase_settled = True
         res = resp.get("reservation", {})
         print(
             f"agent-dispatch: --spawn skipped -- task {task_id} already has an "
@@ -359,11 +392,15 @@ def _spawn_worker_for(args: argparse.Namespace, task: dict) -> None:
         if isinstance(exc, SpawnPreparationPending):
             with _core()._client(args) as c:
                 deferred = defer_pending_creation(c, key, exc)
+        if not deferred:
+            args._spawn_phase_settled = True
         action = "allocation pending; replay retained creation key" if deferred else "workspace retained for repair"
         print(f"agent-dispatch: {action}: {exc}", file=sys.stderr)
         return
     except (DispatchError, embody.EmbodyUnavailable, bridge.BridgeUnavailable) as exc:
-        if prepared is None or ownership != "created":
+        if prepared is not None and ownership == "created":
+            args._spawn_phase_settled = True
+        else:
             try:
                 with _core()._client(args) as c:
                     c.fail_spawn(key, detail=f"worktree create failed: {exc}")
@@ -413,6 +450,7 @@ def _spawn_worker_for(args: argparse.Namespace, task: dict) -> None:
                         startup_complete=True,
                         startup_revision=reservation.get("startup_revision"),
                     )
+                    args._spawn_phase_settled = True
     except DispatchError:
         # Best-effort bookkeeping -- the spawn itself already ran and was
         # reported; a coordinator hiccup here must not crash `create`.
@@ -501,7 +539,7 @@ def _release_failed_created_spawn(
     )
 
 
-def _embody_handle(result) -> dict[str, str | None]:
+def _embody_handle(result: subprocess.CompletedProcess[str]) -> dict[str, str | None]:
     """Best-effort extract the session/worktree handle from ``embody --json``."""
     from . import embody
 
@@ -531,7 +569,10 @@ def _spawn_route(args: argparse.Namespace) -> str:
     authority = client_authority(args)
     return {"central": " --shared", "local": " --local"}.get(authority, "")
 
-def _spawn_ordinary_worker(args, task, reservation, client, *, route: str) -> None:
+def _spawn_ordinary_worker(
+    args: argparse.Namespace, task: dict[str, Any], reservation: dict[str, Any],
+    client: DispatchClient, *, route: str,
+) -> None:
     from . import bridge, ordinary_bridge
     key = reservation["key"]
     published = False
@@ -545,6 +586,7 @@ def _spawn_ordinary_worker(args, task, reservation, client, *, route: str) -> No
             raise SystemExit(1)
         result, _, handle = spawned
         if handle.get("retained"):
+            args._spawn_phase_settled = True
             print(f"agent-dispatch: reservation {key} retained for explicit repair: {result.stderr}", file=sys.stderr)
         elif handle.get("deferred"):
             client.defer_spawn(key, detail=result.stderr)
@@ -557,6 +599,7 @@ def _spawn_ordinary_worker(args, task, reservation, client, *, route: str) -> No
                                 session_info=handle["session_info"], startup_complete=True,
                                 startup_revision=reservation.get("startup_revision"))
             published = True
+            args._spawn_phase_settled = True
             if not args.run_async:
                 observation = ordinary_bridge.observe(handle)
                 if observation.returncode:
@@ -572,7 +615,9 @@ def _spawn_ordinary_worker(args, task, reservation, client, *, route: str) -> No
         raise SystemExit(1) from exc
 
 
-def _do_spawn(args: argparse.Namespace, task: dict, *, route: str = ""):
+def _do_spawn(
+    args: argparse.Namespace, task: dict[str, Any], *, route: str = "",
+) -> tuple[subprocess.CompletedProcess[str], str, dict[str, Any]] | None:
     """Launch a worker for a task (best effort); return ``(result, via, handle)``.
 
     Both explicit CLI ``embody`` and default ACP ``bridge`` acquire through
@@ -630,7 +675,7 @@ def _do_spawn(args: argparse.Namespace, task: dict, *, route: str = ""):
         },
     )
 
-def _report_spawn_result(result, task_id: str, via: str) -> None:
+def _report_spawn_result(result: subprocess.CompletedProcess[str], task_id: str, via: str) -> None:
     """Print a warning if a best-effort spawn subprocess reported failure."""
     if result.returncode != 0:
         print(
@@ -721,6 +766,11 @@ def _create_args_parent() -> argparse.ArgumentParser:
     )
     cp.add_argument("--source")
     cp.add_argument("--category", choices=("work", "maintenance"), default="work")
+    cp.add_argument(
+        "--execution-mode", choices=("legacy", "coordination", "delegated"), default="legacy",
+        help="coordination records ownership without worker allocation; delegated requests execution; "
+        "legacy preserves existing caller behavior (default)",
+    )
     cp.add_argument("--origin-ref")
     cp.add_argument("--evaluator-ref")
     cp.add_argument(
@@ -803,9 +853,18 @@ def _create_args_parent() -> argparse.ArgumentParser:
         action="store_true",
         help="with --spawn, don't wait for the worker (fire-and-forget)",
     )
+    from .cli_convergence import add_dry_run_flag
+
+    cp.add_argument(
+        "--key",
+        dest="idem_key",
+        default=None,
+        help="[PROC] scoped idempotency key (sets --dedup-key and validates parameter match)",
+    )
+    add_dry_run_flag(cp)
     return cp
 
-def register_create_commands(sub) -> None:
+def register_create_commands(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     create_parent = _create_args_parent()
     p = sub.add_parser(
         "create",

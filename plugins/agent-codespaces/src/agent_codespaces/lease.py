@@ -12,10 +12,11 @@ import sys
 import threading
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from typing import Any, TypeVar, cast
 
 from agent_procutil import no_window_flags
 from ssh_manager.locks import pid_alive
@@ -35,6 +36,12 @@ _DEPLOY_HOLDS_FILE = RUNTIME_DIR / "deploy-holds.json"
 DEFAULT_TTL = 24 * 3600.0
 DEPLOY_HOLD_TTL = 15 * 60.0
 _RECORD_HEARTBEAT_INTERVAL = 30.0
+_Fn = TypeVar("_Fn", bound=Callable[..., Any])
+
+
+def _serialized(position: int = 0) -> Callable[[_Fn], _Fn]:
+    """Typed view of :func:`serialize_claim`, which preserves the signature."""
+    return cast(Callable[[_Fn], _Fn], serialize_claim(position))
 
 
 @dataclass
@@ -106,10 +113,11 @@ def _lease_lock(timeout: float = 10.0, poll: float = 0.05) -> Iterator[None]:
                 os.O_CREAT | os.O_EXCL | os.O_WRONLY,
                 0o600,
             )
-            try:
-                os.fchmod(fd, 0o600)
-            except (AttributeError, OSError):
-                pass
+            if sys.platform != "win32":
+                try:
+                    os.fchmod(fd, 0o600)
+                except OSError:
+                    pass
             os.write(fd, owner_token.encode("ascii"))
             os.fsync(fd)
             break
@@ -164,7 +172,9 @@ def _write_leases(leases: dict[str, Lease]) -> None:
     write_leases(leases, pending_returns())
 
 
-def _read_records(path, record_type, *, fail_closed: bool = False):
+def _read_records(
+    path: Path, record_type: type[Any], *, fail_closed: bool = False,
+) -> dict[str, Any]:
     if not path.exists():
         return {}
     try:
@@ -182,7 +192,7 @@ def _read_records(path, record_type, *, fail_closed: bool = False):
                 f"{path.name} does not contain a provider admission mapping"
             )
         return {}
-    records = {}
+    records: dict[str, Any] = {}
     for key, rec in (raw or {}).items():
         if path == LEASE_FILE and record_type is Lease:
             from .claim_return import RETURN_KEY, validate_pending
@@ -201,14 +211,14 @@ def _read_records(path, record_type, *, fail_closed: bool = False):
     return records
 
 
-def _write_records(path, records) -> None:
+def _write_records(path: Path, records: dict[str, Any]) -> None:
     _write_private_json(
         path,
         {key: asdict(value) for key, value in records.items()},
     )
 
 
-def _write_private_json(path: Path, payload: dict) -> None:
+def _write_private_json(path: Path, payload: dict[str, Any]) -> None:
     """Atomically publish owner-only coordination JSON."""
     ensure_runtime_dir()
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -231,7 +241,7 @@ def _write_private_json(path: Path, payload: dict) -> None:
             temporary.unlink()
 
 
-def _record_live(record, ttl: float) -> bool:
+def _record_live(record: Any, ttl: float) -> bool:
     expires_at = getattr(record, "expires_at", None)
     if expires_at is not None and time.time() >= expires_at:
         return False
@@ -249,7 +259,7 @@ def _record_live(record, ttl: float) -> bool:
     return pid_alive(record.pid)
 
 
-def _read_live_records(path, record_type, ttl: float):
+def _read_live_records(path: Path, record_type: type[Any], ttl: float) -> dict[str, Any]:
     records = _read_records(path, record_type, fail_closed=True)
     try:
         live = {
@@ -267,8 +277,8 @@ def _read_live_records(path, record_type, ttl: float):
 
 
 def _heartbeat_record(
-    path,
-    record_type,
+    path: Path,
+    record_type: type[Any],
     key: str,
     token: str,
     ttl: float,
@@ -290,7 +300,7 @@ def _heartbeat_record(
 
 def _cleanup_record_silent(
     path: Path,
-    record_type,
+    record_type: type[Any],
     ttl: float,
     key: str,
     token: str,
@@ -351,7 +361,7 @@ def list_leases(ttl: float = DEFAULT_TTL, prune: bool = True) -> list[Lease]:
         return list(leases.values())
 
 
-@serialize_claim(1)
+@_serialized(1)
 def borrow(
     effort: str,
     codespace: str,
@@ -424,30 +434,76 @@ def release(target: str, ttl: float = DEFAULT_TTL) -> bool:
     return bool(released) and all(released)
 
 
-@serialize_claim()
+@_serialized()
 def heartbeat(codespace: str, ttl: float = DEFAULT_TTL) -> bool:
     """Refresh the local heartbeat and best-effort renew any L2 token."""
     with _lease_lock():
         leases = _prune(_read_leases(), ttl)
-        lease = leases.get(codespace)
-        if not lease:
+        held = leases.get(codespace)
+        if not held:
             return False
-        token = lease.lease_token
+        token = held.lease_token
     new_token = ""
     if token:
         res = coordination.renew(codespace, token)
         if res.ok:
             new_token = res.token
     with _lease_lock():
-        leases = _prune(_read_leases(), ttl)
-        lease = leases.get(codespace)
-        if not lease:
+        # Read unpruned records on writeback so a slow L2 renewal that rotated
+        # the shared fencing token is never dropped when crossing the local TTL.
+        leases = _read_leases()
+        current = leases.get(codespace)
+        if not current:
             return False
-        lease.heartbeat_at = time.time()
+        if token and current.lease_token != token:
+            return False
+        current.heartbeat_at = time.time()
         if new_token:
-            lease.lease_token = new_token
+            current.lease_token = new_token
         _write_leases(leases)
         return True
+
+
+def mirror_disposition(codespace: str, disposition: str) -> bool:
+    """Mirror ``disposition`` onto the shared L2 lease and persist its new token.
+
+    ``lease renew`` rotates the fencing token, so the rotated token is written
+    back (only if the local token is still the one renewed) for a later
+    ``release_claim`` to match the shared record. Best-effort: never raises.
+    """
+    from .claim_return import pending_returns
+
+    try:
+        peek = _read_leases().get(codespace) if LEASE_FILE.exists() else None
+        if not (peek and peek.lease_token):
+            return False
+        with claim_guard(codespace):
+            with _lease_lock():
+                held = None if codespace in pending_returns() else (
+                    _prune(_read_leases(), DEFAULT_TTL).get(codespace)
+                )
+                token = held.lease_token if held else ""
+            if not token:
+                return False
+            res = coordination.renew(
+                codespace, token, ttl=None, disposition=disposition, bookkeeping=True,
+            )
+            if not res.ok:
+                return False
+            if res.token and res.token != token:
+                with _lease_lock():
+                    leases = _read_leases()
+                    current = leases.get(codespace)
+                    if (
+                        codespace not in pending_returns()
+                        and current is not None and current.lease_token == token
+                    ):
+                        current.lease_token = res.token
+                        _write_leases(leases)
+            return True
+    except (OSError, RuntimeError) as error:
+        log.debug("Disposition mirror for %s degraded: %s", codespace, error)
+        return False
 
 
 def get_lease(codespace: str, ttl: float = DEFAULT_TTL) -> Lease | None:
@@ -469,7 +525,7 @@ def get_deploy_hold(codespace: str) -> DeployHold | None:
         return holds.get(codespace)
 
 
-def deploy_hold_status(codespace: str) -> dict:
+def deploy_hold_status(codespace: str) -> dict[str, Any]:
     """Return observable hold state without weakening strict admission reads."""
     try:
         hold = get_deploy_hold(codespace)
@@ -789,7 +845,7 @@ def sweep_dead(
         return released
 
 
-@serialize_claim()
+@_serialized()
 def claim(
     codespace: str,
     owner: str,

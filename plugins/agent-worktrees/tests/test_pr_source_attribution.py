@@ -2,17 +2,24 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+from typing import Any, Literal
+
+import pytest
+
 from pr_test_helpers import _git
 from pr_workflow_setup import PRWorkflowSetup
 
 from agent_worktrees import config as cfg
 from agent_worktrees import pr_ops, tracking
 
+PRRepo = tuple[cfg.Config, str, Path, Path]
+
 
 class TestPRSourceAttribution(PRWorkflowSetup):
     def test_push_changes_refreshes_marker_and_preserves_body(
-        self, pr_repo, monkeypatch
-    ):
+        self, pr_repo: PRRepo, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
         import dataclasses
 
         from agent_worktrees import finalize as fin
@@ -42,6 +49,7 @@ class TestPRSourceAttribution(PRWorkflowSetup):
         )
         assert associated["success"], associated
         record = tracking.load_record(cfg.tracking_dir() / f"{wid}.yaml")
+        assert record.pr is not None
         assert (record.pr.repo, record.pr.number, record.pr.provider) == (
             "example/project", 42, "gitea",
         )
@@ -51,8 +59,9 @@ class TestPRSourceAttribution(PRWorkflowSetup):
 
         class FakeProvider:
             def publish_source_marker(
-                self, repo, number, marker, *, api_base="", token=None
-            ):
+                self, repo: str, number: int, marker: str, *,
+                api_base: str = "", token: str | None = None,
+            ) -> str:
                 captured["marker"] = marker
                 publishes["count"] += 1
                 return ""
@@ -78,6 +87,7 @@ class TestPRSourceAttribution(PRWorkflowSetup):
         assert fields["head"] == _git("rev-parse", "HEAD", cwd=wt_path)
         assert "old-head" not in captured["marker"]
         refreshed = tracking.load_record(cfg.tracking_dir() / f"{wid}.yaml")
+        assert refreshed.pr is not None
         assert refreshed.pr.attribution_head == fields["head"]
         assert pr_ops.refresh_source_attribution(
             wid,
@@ -101,8 +111,9 @@ class TestPRSourceAttribution(PRWorkflowSetup):
 
 
     def test_refresh_source_attribution_codename_mode_encrypts_raw_fields(
-        self, pr_repo, monkeypatch, keyed_identity_payload,
-    ):
+        self, pr_repo: PRRepo, monkeypatch: pytest.MonkeyPatch,
+        keyed_identity_payload: dict[str, Any],
+    ) -> None:
         """Refresh publishes identity through the cipher, never as plaintext fields."""
         import dataclasses
 
@@ -134,8 +145,9 @@ class TestPRSourceAttribution(PRWorkflowSetup):
 
         class FakeProvider:
             def publish_source_marker(
-                self, repo, number, marker, *, api_base="", token=None
-            ):
+                self, repo: str, number: int, marker: str, *,
+                api_base: str = "", token: str | None = None,
+            ) -> str:
                 captured["marker"] = marker
                 return ""
 
@@ -154,7 +166,8 @@ class TestPRSourceAttribution(PRWorkflowSetup):
 
         assert error == ""
         fields = attribution.parse_marker(captured["marker"])
-        assert fields["codename"] == "harbor-lattice"
+        assert fields is not None
+        assert fields["codename"] == "harbor-lattice-aaaa"
         assert set(fields) == {"codename", "enc"}
         assert keyed_identity_payload["worktree_id"] == wid
         assert keyed_identity_payload["machine"] == record.machine
@@ -162,8 +175,8 @@ class TestPRSourceAttribution(PRWorkflowSetup):
 
 
     def test_refresh_source_attribution_codename_mode_skips_without_codename(
-        self, pr_repo, monkeypatch,
-    ):
+        self, pr_repo: PRRepo, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
         """No assigned codename -> skip the refresh publish entirely, never
         downgrade to the raw marker."""
         import dataclasses
@@ -189,8 +202,9 @@ class TestPRSourceAttribution(PRWorkflowSetup):
 
         class FakeProvider:
             def publish_source_marker(
-                self, repo, number, marker, *, api_base="", token=None
-            ):
+                self, repo: str, number: int, marker: str, *,
+                api_base: str = "", token: str | None = None,
+            ) -> str:
                 publishes["count"] += 1
                 return ""
 
@@ -208,8 +222,8 @@ class TestPRSourceAttribution(PRWorkflowSetup):
 
 
     def test_refresh_source_attribution_codename_mode_skips_for_malformed_codename(
-        self, pr_repo, monkeypatch,
-    ):
+        self, pr_repo: PRRepo, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
         """A tampered/corrupted codename must never be interpolated into
         the refreshed marker as-is -- skip publishing instead."""
         import dataclasses
@@ -235,8 +249,9 @@ class TestPRSourceAttribution(PRWorkflowSetup):
 
         class FakeProvider:
             def publish_source_marker(
-                self, repo, number, marker, *, api_base="", token=None
-            ):
+                self, repo: str, number: int, marker: str, *,
+                api_base: str = "", token: str | None = None,
+            ) -> str:
                 publishes["count"] += 1
                 return ""
 
@@ -254,8 +269,8 @@ class TestPRSourceAttribution(PRWorkflowSetup):
 
 
     def test_refresh_source_attribution_codename_mode_provenance_gating(
-        self, pr_repo, monkeypatch,
-    ):
+        self, pr_repo: PRRepo, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
         """codename-attribution-by-default: the refresh path must apply the
         SAME provenance gating as the initial create-pr publish (round-17
         finding -- prior to this effort only one of the two paths checked
@@ -265,7 +280,7 @@ class TestPRSourceAttribution(PRWorkflowSetup):
         config, wid, _wt_path, _ = pr_repo
         repo = config.repos["ext"]
 
-        def _config_with(source_attribution_configured: bool):
+        def _config_with(source_attribution_configured: bool) -> cfg.Config:
             return dataclasses.replace(
                 config,
                 repos={
@@ -283,7 +298,7 @@ class TestPRSourceAttribution(PRWorkflowSetup):
 
         _pr_counter = {"n": 0}
 
-        def _refresh(codename_source, *, source_attribution_configured):
+        def _refresh(codename_source: str | None, *, source_attribution_configured: bool) -> int:
             _pr_counter["n"] += 1
             # A distinct SYNTHETIC worktree id per scenario -- each call
             # simulates an INDEPENDENT worktree/PR from scratch. Reusing
@@ -312,8 +327,9 @@ class TestPRSourceAttribution(PRWorkflowSetup):
 
             class FakeProvider:
                 def publish_source_marker(
-                    self, repo, number, marker, *, api_base="", token=None
-                ):
+                    self, repo: str, number: int, marker: str, *,
+                    api_base: str = "", token: str | None = None,
+                ) -> str:
                     publishes["count"] += 1
                     return ""
 
@@ -358,8 +374,8 @@ class TestPRSourceAttribution(PRWorkflowSetup):
 
 
     def test_refresh_source_attribution_freezes_before_metadata_validation(
-        self, pr_repo,
-    ):
+        self, pr_repo: PRRepo,
+    ) -> None:
         # PR #3037 review finding: the freeze-on-first-touch must run
         # BEFORE the number/repo metadata-validation early return too, not
         # only before the live-config guard -- a legacy PR with missing
@@ -389,8 +405,8 @@ class TestPRSourceAttribution(PRWorkflowSetup):
 
 
     def test_refresh_source_attribution_legacy_freeze_runs_before_live_config_guard(
-        self, pr_repo, monkeypatch,
-    ):
+        self, pr_repo: PRRepo, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
         # round-37 finding: the freeze-on-first-touch must run BEFORE any
         # early return that depends on live config -- a legacy PR (no
         # attribution_mode stored) touched while source_attribution is
@@ -404,7 +420,7 @@ class TestPRSourceAttribution(PRWorkflowSetup):
         config, wid, _wt_path, _ = pr_repo
         repo = config.repos["ext"]
 
-        def _config_with(source_attribution):
+        def _config_with(source_attribution: bool | Literal["codename"]) -> cfg.Config:
             return dataclasses.replace(
                 config,
                 repos={
@@ -429,8 +445,9 @@ class TestPRSourceAttribution(PRWorkflowSetup):
 
         class FakeProvider:
             def publish_source_marker(
-                self, repo, number, marker, *, api_base="", token=None
-            ):
+                self, repo: str, number: int, marker: str, *,
+                api_base: str = "", token: str | None = None,
+            ) -> str:
                 publishes["count"] += 1
                 return ""
 
@@ -463,8 +480,8 @@ class TestPRSourceAttribution(PRWorkflowSetup):
 
 
     def test_frozen_codename_marker_survives_config_flipping_to_false(
-        self, pr_repo, monkeypatch,
-    ):
+        self, pr_repo: PRRepo, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
         # Validation Plan (round-26/27 findings): the REVERSE direction of
         # the test above -- a PR frozen under "codename" (built-in
         # provenance, so it publishes) must KEEP publishing on later
@@ -476,7 +493,7 @@ class TestPRSourceAttribution(PRWorkflowSetup):
         config, wid, _wt_path, _ = pr_repo
         repo = config.repos["ext"]
 
-        def _config_with(source_attribution):
+        def _config_with(source_attribution: bool | Literal["codename"]) -> cfg.Config:
             return dataclasses.replace(
                 config,
                 repos={
@@ -503,8 +520,9 @@ class TestPRSourceAttribution(PRWorkflowSetup):
 
         class FakeProvider:
             def publish_source_marker(
-                self, repo, number, marker, *, api_base="", token=None
-            ):
+                self, repo: str, number: int, marker: str, *,
+                api_base: str = "", token: str | None = None,
+            ) -> str:
                 publishes.append(marker)
                 return ""
 
@@ -541,8 +559,8 @@ class TestPRSourceAttribution(PRWorkflowSetup):
 
 
     def test_explicit_config_addition_does_not_unsuppress_a_frozen_custom_source(
-        self, pr_repo, monkeypatch,
-    ):
+        self, pr_repo: PRRepo, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
         # Validation Plan (round-27 finding): a PR opened under an
         # IMPLICIT "codename" default against a "custom"-sourced record is
         # correctly suppressed at open (round-22 gate: an implicit default
@@ -556,7 +574,7 @@ class TestPRSourceAttribution(PRWorkflowSetup):
         config, wid, _wt_path, _ = pr_repo
         repo = config.repos["ext"]
 
-        def _config_with(*, configured: bool):
+        def _config_with(*, configured: bool) -> cfg.Config:
             return dataclasses.replace(
                 config,
                 repos={
@@ -584,8 +602,9 @@ class TestPRSourceAttribution(PRWorkflowSetup):
 
         class FakeProvider:
             def publish_source_marker(
-                self, repo, number, marker, *, api_base="", token=None
-            ):
+                self, repo: str, number: int, marker: str, *,
+                api_base: str = "", token: str | None = None,
+            ) -> str:
                 publishes.append(marker)
                 return ""
 
@@ -620,8 +639,8 @@ class TestPRSourceAttribution(PRWorkflowSetup):
 
 
     def test_finish_auto_open_rerun_always_invokes_refresh_regardless_of_live_config(
-        self, pr_repo, monkeypatch,
-    ):
+        self, pr_repo: PRRepo, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
         # round-38 finding: the CALLER GATE deciding whether to invoke
         # refresh_source_attribution at all must not itself branch on live
         # config -- a PR frozen under "true" whose live config later flips
@@ -640,13 +659,13 @@ class TestPRSourceAttribution(PRWorkflowSetup):
         calls = {"count": 0}
         real_refresh = pr_ops.refresh_source_attribution
 
-        def _spy(*a, **k):
+        def _spy(*a: Any, **k: Any) -> str:
             calls["count"] += 1
             return real_refresh(*a, **k)
 
         monkeypatch.setattr(pr_ops, "refresh_source_attribution", _spy)
 
-        result: dict = {}
+        result: dict[str, Any] = {}
         # Live config now says False -- the caller gate must NOT skip the
         # call just because this snapshot says publication is off.
         import dataclasses
@@ -698,6 +717,7 @@ class TestPRSourceAttribution(PRWorkflowSetup):
         assert _git("rev-parse", f"worktree/{wid}", cwd=wt_path) == \
             _git("rev-parse", "origin/feature/add-feature-aaaa", cwd=wt_path)
         rec = tracking.load_record(cfg.tracking_dir() / f"{wid}.yaml")
+        assert rec.pr is not None
         assert rec.pr.head_sha == _git("rev-parse", f"worktree/{wid}", cwd=wt_path)
         assert rec.pr.state == "open"
 

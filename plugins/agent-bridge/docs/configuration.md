@@ -78,6 +78,34 @@ topology path inheritance may point to admitted knowledge state; it does **not**
 itself graft repository preferences. `config adopt` writes only the user
 profile and does not modify repositories or create a knowledge binding.
 
+### Worktree capability in the agent catalog
+
+An ordinary entry in the selected `agents_config` JSON may declare
+`"supports_worktrees": true`, `false` or `null`. Namespace providers may
+declare the same nullable field in their existing list rows. Only booleans
+and null are valid; strings and numbers are not coerced. Omission means
+unknown, including topology-derived agents without an explicit declaration.
+Project, root, transport, spawnability and discovery flags do not imply it.
+
+The ordinary/namespace list, roster cache and applicable detail response
+publish that declaration as `supports_worktrees`. Remote ACP catalog entries
+publish false because Bridge's remote start operation does not accept a
+local worktree allocation/identity. This describes Bridge's operation, not
+the remote service's unrelated internal capabilities.
+
+This is passive metadata, not readiness, reachability, permission or a new
+dispatch gate. Reads do not resolve or launch a target to establish support.
+Names, aliases, selection and operation-side admission retain their existing
+behavior; an unknown declaration does not hide an agent or trigger repair.
+
+Older HTTP responses omit the field; consumers must treat missing/null as
+unknown, never unsupported. Existing HTTP clients can ignore the additive
+response key. Expand Bridge namespace readers before a provider starts
+emitting this optional list field: older strict namespace-row constructors
+do not accept unknown keys. Existing providers may continue omitting it.
+No HTTP support-floor change, new handshake, automatic provider migration
+or installed rollout is implied.
+
 ### Ordinary spawn-default layers
 
 For an admitted installed Worktrees owner, Bridge now reads the canonical
@@ -128,7 +156,8 @@ All defaults/types below come from `ServiceConfig` and its nested models:
 | `timeouts.codespace_boot`, `.ssh_connect`, `.session_start`, `.session_new`, `.command`, `.session_host_ready` | Numeric seconds `300`, `120`, `240`, `1200`, `1800`, `90`. |
 | `retention.enabled`, `.max_age_hours`, `.statuses`, `.vacuum`, `.vacuum_min_free_mb`, `.sweep_interval_hours` | true, numeric `168`, list `ended/failed/stopped`, true, numeric `128`, numeric `12`. Live sessions remain protected by native GC admission. |
 | `worktree_discovery_interval` | Numeric seconds `0` (on-demand). |
-| `agent_roster_cache_interval` | Finite numeric seconds `12`, minimum `1`. |
+| `agent_roster_cache_interval` | Finite numeric seconds `60`, minimum `1`; background roster rescan cadence while readers are active. |
+| `agent_roster_cache_idle_interval` | Finite numeric seconds `300`; rescan cadence after 5 minutes without a roster reader; a reader that no sweep has serviced yet keeps the active cadence. A value not above `agent_roster_cache_interval` disables idle backoff. The published freshness bound stays three active intervals; a reader after it waits briefly for a fresh scan. Provider discovery is reconciled on its own age bound, not on every tick: the loop wakes in time to finish a sweep already in progress (one namespace-resolver timeout plus a 2-second margin) and a discovery pass (up to the roster watchdog timeout, 60 seconds with the defaults) before discovery would cross the freshness bound (about every 110 seconds with the defaults; every tick when the bound is shorter than that reserve). |
 | `idle_shutdown_seconds` | Integer `0` (disabled). |
 | `enable_credential_relay` | Boolean true; service startup, not configuration reading, owns relay activation. |
 | `session_host_stale_reap_seconds` | Integer `0` (age bound disabled). |

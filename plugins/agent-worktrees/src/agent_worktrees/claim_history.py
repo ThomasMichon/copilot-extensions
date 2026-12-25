@@ -106,11 +106,13 @@ recorded, each one truthfully after its own save succeeded" rather than
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 from . import config as cfg
 from . import handoff_trace
@@ -144,6 +146,56 @@ def history_path() -> Path:
     durable ownership record; this ledger is never pruned.
     """
     return cfg.install_dir() / "logs" / "claim-history.jsonl"
+
+
+def _append_entry(
+    *,
+    kind: str,
+    ref: str,
+    worktree_id: str,
+    machine: str,
+    event: str,
+    session_id: str | None = None,
+    note: str = "",
+    project: str | None = None,
+    extra: dict[str, object] | None = None,
+    raise_on_error: bool = False,
+) -> None:
+    if session_id is None:
+        session_id = current_session_id()
+    try:
+        path = history_path()
+        lock_path = path.with_suffix(path.suffix + ".lock")
+        entry: dict[str, object] = {
+            "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "kind": kind,
+            "ref": ref,
+            "worktree_id": worktree_id,
+            "machine": machine,
+            "session_id": session_id,
+            "event": event,
+        }
+        if note:
+            entry["note"] = note
+        if extra:
+            entry.update(extra)
+        resolved_project = project or current_project_name()
+        if resolved_project:
+            entry["project"] = resolved_project
+        line = json.dumps(entry, ensure_ascii=True)
+        with handoff_trace._append_lock(lock_path):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if not path.exists():
+                _rotate_ledger_id_sidecar()
+            with open(path, "a", encoding="utf-8") as handle:
+                handle.write(line + "\n")
+    except Exception as exc:
+        global _write_failures
+        _write_failures += 1
+        log.debug("claim_history.record_event(%r, ref=%r) failed to write: %s",
+                  event, ref, exc)
+        if raise_on_error:
+            raise
 
 
 def record_event(
@@ -182,56 +234,116 @@ def record_event(
     """
     if kind not in SUPPORTED_KINDS:
         return
-    if session_id is None:
-        session_id = current_session_id()
+    _append_entry(
+        kind=kind,
+        ref=ref,
+        worktree_id=worktree_id,
+        machine=machine,
+        event=event,
+        session_id=session_id,
+        note=note,
+        project=project,
+    )
+
+
+def _finalized_marker_path(ref: str) -> Path:
+    """O(1) per-ref marker directory beside the claim-history ledger."""
+    digest = hashlib.sha256(ref.encode("utf-8")).hexdigest()
+    return history_path().parent / "worktree-finalized" / f"{digest}.json"
+
+
+def record_worktree_finalized(
+    ref: str,
+    *,
+    worktree_id: str,
+    machine: str,
+    project: str | None = None,
+    session_id: str | None = None,
+    worktree_path: str | None = None,
+    branch: str | None = None,
+) -> None:
+    """Persist durable local proof that a child worktree completed finalization.
+
+    Writes the O(1) per-ref invalidation marker BEFORE appending to the
+    append-only ledger so no ``finalized`` entry exists without a marker that
+    reactivation/recreation can check in O(1) without scanning the ledger.
+    Includes the child's actual ``worktree_path`` and ``branch`` so the sweep
+    can verify checkout absence even if the checkout lived outside
+    ``worktree_root`` or used a non-canonical/detached branch.
+    """
+    if not ref:
+        return
+    marker = _finalized_marker_path(ref)
     try:
-        path = history_path()
-        lock_path = path.with_suffix(path.suffix + ".lock")
-        entry: dict[str, object] = {
-            "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-            "kind": kind,
-            "ref": ref,
-            "worktree_id": worktree_id,
-            "machine": machine,
-            "session_id": session_id,
-            "event": event,
-        }
-        if note:
-            entry["note"] = note
-        # Durable project attribution (worktree-claims-transitive-finalization
-        # Phase 3b's remote-mirroring item): a worktree's own tracking
-        # record is NOT a durable proxy for "which project this event
-        # belongs to" -- it can be retired/deleted (reaped) long after the
-        # event itself was recorded, at which point a consumer that only
-        # ever derives ownership from CURRENTLY-LIVE tracking records would
-        # misattribute or permanently drop it. Stamping the project here,
-        # once, at write time, survives that independent of tracking
-        # records' own lifecycle. Best-effort: an unresolvable project
-        # (e.g. no config loaded yet, and no explicit ``project`` passed)
-        # leaves the field absent rather than blocking the write.
-        resolved_project = project or current_project_name()
-        if resolved_project:
-            entry["project"] = resolved_project
-        line = json.dumps(entry, ensure_ascii=True)
-        with handoff_trace._append_lock(lock_path):
-            path.parent.mkdir(parents=True, exist_ok=True)
-            if not path.exists():
-                # A freshly created (or recreated-after-deletion) ledger
-                # can never safely reuse a prior incarnation's mirror
-                # identity sidecar: its own seq numbering restarts at 0,
-                # which would collide with whatever that stale identity
-                # already mirrored (and silently suppress the real new
-                # event, or hide it as a false duplicate on display).
-                # Rotated under this SAME lock so it can never race a
-                # concurrent sync sweep's own identity read/mint.
-                _rotate_ledger_id_sidecar()
-            with open(path, "a", encoding="utf-8") as handle:
-                handle.write(line + "\n")
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text(
+            json.dumps(
+                {
+                    "ref": ref,
+                    "worktree_id": worktree_id,
+                    "machine": machine,
+                    "project": project or "",
+                    "worktree_path": worktree_path or "",
+                    "branch": branch or "",
+                },
+                ensure_ascii=True,
+            ),
+            encoding="utf-8",
+        )
     except Exception as exc:
         global _write_failures
         _write_failures += 1
-        log.debug("claim_history.record_event(%r, ref=%r) failed to write: %s",
-                  event, ref, exc)
+        log.debug("claim_history.record_worktree_finalized(%r) marker write failed: %s", ref, exc)
+        return
+    extra: dict[str, object] = {}
+    if worktree_path:
+        extra["worktree_path"] = worktree_path
+    if branch:
+        extra["branch"] = branch
+    _append_entry(
+        kind="worktree",
+        ref=ref,
+        worktree_id=worktree_id,
+        machine=machine,
+        event="finalized",
+        session_id=session_id,
+        note="finalized",
+        project=project,
+        extra=extra or None,
+    )
+
+
+def invalidate_worktree_finalized(
+    ref: str,
+    *,
+    worktree_id: str,
+    machine: str,
+    project: str | None = None,
+    session_id: str | None = None,
+) -> None:
+    """Durably invalidate prior child-finalization proof in O(1) before reuse.
+
+    Checks only the per-ref marker (never scanning the machine-wide ledger
+    under record locks). Raises on write/unlink failure so reactivation or
+    recreation never admits reuse while leaving a stale ``finalized`` proof.
+    """
+    if not ref:
+        return
+    marker = _finalized_marker_path(ref)
+    if not marker.exists():
+        return
+    _append_entry(
+        kind="worktree",
+        ref=ref,
+        worktree_id=worktree_id,
+        machine=machine,
+        event="reactivated",
+        session_id=session_id,
+        note="reactivated",
+        project=project,
+        raise_on_error=True,
+    )
+    marker.unlink(missing_ok=True)
 
 
 def _ledger_id_sidecar_path() -> Path:
@@ -281,7 +393,7 @@ def current_project_name() -> str | None:
 
 
 def record_claim_released(
-    claim, *, worktree_id: str, machine: str, note: str = "", project: str | None = None,
+    claim: Any, *, worktree_id: str, machine: str, note: str = "", project: str | None = None,
 ) -> None:
     """Convenience: record_event("released") for a duck-typed claim object
     (``.kind``/``.ref``) -- shrinks a batch-release call site (e.g.
@@ -330,14 +442,14 @@ def current_session_id() -> str | None:
     return os.environ.get("COPILOT_AGENT_SESSION_ID") or None
 
 
-def history_for_ref(ref: str) -> list[dict]:
+def history_for_ref(ref: str) -> list[dict[str, Any]]:
     """Return every recorded event for ``ref``, oldest first.
 
     Never raises -- a missing file, an unreadable file, or an unparseable
     line is simply skipped/absent rather than surfaced as an error.
     """
     path = history_path()
-    out: list[dict] = []
+    out: list[dict[str, Any]] = []
     if not path.exists():
         return out
     try:

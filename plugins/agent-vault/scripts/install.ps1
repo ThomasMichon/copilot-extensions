@@ -288,30 +288,101 @@ if (-not $env:COPILOT_PLUGIN_INSTALL_STAGED -or
                 # and log. The killed child's stage dir has a dead owner pid, so
                 # the next run's pid-guarded reap cleans it; its half-built slot
                 # has no completion marker, so it is tossed + rebuilt (retry).
-                # Deadline: <NAME>_INSTALL_DEADLINE_SEC, else
-                # COPILOT_PLUGIN_INSTALL_DEADLINE_SEC, else 480s; <=0 disables.
+                # The default bounds output inactivity, not a progressing build
+                # followed by cutover. Explicit deadline overrides retain their
+                # elapsed-time meaning; <=0 disables.
                 $__wdDeadline = 480
                 $__wdEnvVar = (($__selfStageName -replace '[^A-Za-z0-9]+', '_').ToUpper()) + '_INSTALL_DEADLINE_SEC'
                 $__wdRaw = [Environment]::GetEnvironmentVariable($__wdEnvVar)
                 if (-not $__wdRaw) { $__wdRaw = $env:COPILOT_PLUGIN_INSTALL_DEADLINE_SEC }
                 if ($__wdRaw) { [void][int]::TryParse([string]$__wdRaw, [ref]$__wdDeadline) }
+                $__wdExplicit = [bool]$__wdRaw
+                if (Get-Variable -Name 'InstallerWatchdogDefaultApplied' -ValueOnly -ErrorAction SilentlyContinue) {
+                    $__wdExplicit = $false
+                }
                 $__selfStageArgs = (@('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $__selfStagedEntry) + $__selfStageFwd |
                     ForEach-Object {
                         '"' + ([regex]::Replace(
                             [regex]::Replace([string]$_, '(\\*)"', '$1$1\"'), '(\\+)$', '$1$1'
                         )) + '"'
                     }) -join ' '
-                $__wdChild = Start-Process -FilePath $__selfStageExe -PassThru -NoNewWindow `
-                    -WorkingDirectory $env:USERPROFILE `
-                    -ArgumentList $__selfStageArgs
+                $__wdStart = New-Object System.Diagnostics.ProcessStartInfo
+                $__wdStart.FileName = $__selfStageExe
+                $__wdStart.Arguments = $__selfStageArgs
+                $__wdStart.WorkingDirectory = $env:USERPROFILE
+                $__wdStart.UseShellExecute = $false
+                $__wdStart.CreateNoWindow = $true
+                $__wdStart.RedirectStandardOutput = $true
+                $__wdStart.RedirectStandardError = $true
+                $__wdChild = [Diagnostics.Process]::Start($__wdStart)
                 # Windows PowerShell must retain the handle before waiting to preserve ExitCode.
                 $null = $__wdChild.Handle
-                if ($__wdDeadline -gt 0 -and -not $__wdChild.WaitForExit($__wdDeadline * 1000)) {
-                    try { & taskkill.exe /PID $__wdChild.Id /T /F 2>&1 | Out-Null } catch {}
-                    try { Stop-Process -Id $__wdChild.Id -Force -ErrorAction SilentlyContinue } catch {}
+                $__wdClock = [Diagnostics.Stopwatch]::StartNew()
+                $__wdLastOutput = 0L
+                $__wdRootExitAt = -1L
+                $__wdExpired = $false
+                $__wdFailure = $null
+                $__wdOutputCancel = New-Object System.Threading.CancellationTokenSource
+                $__wdPipes = @(
+                    @{ Stream = $__wdChild.StandardOutput.BaseStream; Sink = [Console]::OpenStandardOutput(); Buffer = (New-Object byte[] 8192); Read = $null; Write = $null; Done = $false },
+                    @{ Stream = $__wdChild.StandardError.BaseStream; Sink = [Console]::OpenStandardError(); Buffer = (New-Object byte[] 8192); Read = $null; Write = $null; Done = $false }
+                )
+                try {
+                    foreach ($__wdPipe in $__wdPipes) {
+                        $__wdPipe.Read = $__wdPipe.Stream.ReadAsync($__wdPipe.Buffer, 0, $__wdPipe.Buffer.Length)
+                    }
+                    while ($true) {
+                        foreach ($__wdPipe in $__wdPipes) {
+                            if ($__wdPipe.Write -and $__wdPipe.Write.IsCompleted) {
+                                $null = $__wdPipe.Write.GetAwaiter().GetResult()
+                                $__wdPipe.Write = $null
+                                $__wdLastOutput = $__wdClock.ElapsedMilliseconds
+                                $__wdPipe.Read = $__wdPipe.Stream.ReadAsync($__wdPipe.Buffer, 0, $__wdPipe.Buffer.Length)
+                            }
+                            if (-not $__wdPipe.Done -and -not $__wdPipe.Write -and $__wdPipe.Read.IsCompleted) {
+                                $__wdCount = $__wdPipe.Read.GetAwaiter().GetResult()
+                                if ($__wdCount -eq 0) {
+                                    $__wdPipe.Done = $true
+                                } else {
+                                    $__wdLastOutput = $__wdClock.ElapsedMilliseconds
+                                    $__wdPipe.Write = $__wdPipe.Sink.WriteAsync(
+                                        $__wdPipe.Buffer, 0, $__wdCount, $__wdOutputCancel.Token
+                                    )
+                                }
+                            }
+                        }
+                        if ($__wdChild.HasExited) {
+                            if ($__wdRootExitAt -lt 0) { $__wdRootExitAt = $__wdClock.ElapsedMilliseconds }
+                            # Descendants can retain inherited pipes after the installer has completed.
+                            if (($__wdPipes[0].Done -and $__wdPipes[1].Done) -or
+                                ($__wdClock.ElapsedMilliseconds - $__wdRootExitAt -ge 2000)) { break }
+                        } else {
+                            $__wdElapsed = $__wdClock.ElapsedMilliseconds
+                            if (-not $__wdExplicit) { $__wdElapsed -= $__wdLastOutput }
+                            if ($__wdDeadline -gt 0 -and $__wdElapsed -ge ([long]$__wdDeadline * 1000)) {
+                                $__wdExpired = $true
+                                break
+                            }
+                        }
+                        Start-Sleep -Milliseconds 20
+                    }
+                } catch {
+                    $__wdFailure = $_
+                } finally {
+                    if ($__wdExpired -or $__wdFailure) {
+                        try { & taskkill.exe /PID $__wdChild.Id /T /F 2>&1 | Out-Null } catch {}
+                        try { Stop-Process -Id $__wdChild.Id -Force -ErrorAction SilentlyContinue } catch {}
+                    }
+                    $__wdOutputCancel.Cancel()
+                    foreach ($__wdPipe in $__wdPipes) { $__wdPipe.Stream.Dispose() }
+                    $__wdOutputCancel.Dispose()
+                }
+                if ($__wdFailure) { throw $__wdFailure }
+                if ($__wdExpired) {
                     $__wdLog = Join-Path (Join-Path $env:USERPROFILE ".$__selfStageName") 'reconcile.err.log'
                     try {
-                        Add-Content -LiteralPath $__wdLog -Value ("[{0}] WATCHDOG-KILL {1}: install exceeded {2}s deadline (child pid {3}); killed tree. Slot lacks a completion marker -> will be tossed + retried. Stage: {4}" -f ((Get-Date).ToUniversalTime().ToString('s') + 'Z'), $__selfStageName, $__wdDeadline, $__wdChild.Id, $__selfStageDir)
+                        $__wdKind = if ($__wdExplicit) { 'elapsed-time' } else { 'output-inactivity' }
+                        Add-Content -LiteralPath $__wdLog -Value ("[{0}] WATCHDOG-KILL {1}: install exceeded {2}s {5} deadline (child pid {3}); killed tree. Inspect incoming readiness and selections before retrying. Stage: {4}" -f ((Get-Date).ToUniversalTime().ToString('s') + 'Z'), $__selfStageName, $__wdDeadline, $__wdChild.Id, $__selfStageDir, $__wdKind)
                     } catch {}
                     exit 124
                 }
@@ -542,81 +613,26 @@ function Invoke-VersionedGc {
 }
 # === end install-contract:v3 versioned-venv helpers ===
 
-function Test-UvConfiguredIndex {
-    $configPaths = if ($env:UV_CONFIG_FILE) {
-        @($env:UV_CONFIG_FILE)
-    } else {
-        $paths = @()
-        $roaming = [Environment]::GetFolderPath('ApplicationData')
-        if ($roaming) {
-            $paths += Join-Path $roaming 'uv\uv.toml'
-        }
-        if ($env:PROGRAMDATA) {
-            $paths += Join-Path $env:PROGRAMDATA 'uv\uv.toml'
-        }
-        $paths
-    }
-    foreach ($configPath in $configPaths) {
-        if (-not $configPath -or -not (Test-Path -LiteralPath $configPath)) { continue }
-        $inIndex = $false
-        foreach ($line in Get-Content -LiteralPath $configPath) {
-            $value = ($line -replace '\s+#.*$', '').Trim()
-            if ($value -match '^index-url\s*=') { return $true }
-            if ($value -match '^\[\[index\]\]$') {
-                $inIndex = $true
-                continue
-            }
-            if ($value -match '^\[') { $inIndex = $false }
-            if ($inIndex -and $value -match '^default\s*=\s*true$') {
-                return $true
-            }
-        }
-    }
-    return $false
-}
-
 function Ensure-UvIndex {
-    if ($env:UV_DEFAULT_INDEX -or $env:UV_INDEX_URL -or (Test-UvConfiguredIndex)) { return }
-    $idx = ''
-    $prevEAP = $ErrorActionPreference
-    $ErrorActionPreference = 'Continue'
-    try {
-        if (Get-Command pip -CommandType Application -ErrorAction SilentlyContinue) {
-            $out = & pip config get global.index-url 2>$null
-            if ($LASTEXITCODE -eq 0) { $idx = ($out | Out-String).Trim() }
-        }
-        if (-not $idx) {
-            if (Get-Command py -CommandType Application -ErrorAction SilentlyContinue) {
-                $out = & py -3 -m pip config get global.index-url 2>$null
-                if ($LASTEXITCODE -eq 0) { $idx = ($out | Out-String).Trim() }
-            } elseif (Get-Command python -CommandType Application -ErrorAction SilentlyContinue) {
-                $out = & python -m pip config get global.index-url 2>$null
-                if ($LASTEXITCODE -eq 0) { $idx = ($out | Out-String).Trim() }
-            }
-        }
-    } finally {
-        $ErrorActionPreference = $prevEAP
+    param([Parameter(Mandatory)][string]$UvCommand)
+    if ($env:UV_DEFAULT_INDEX -or $env:UV_INDEX_URL) { return }
+    $helper = Join-Path (Split-Path -Parent $script:InstallerDependencyPolicy) 'installer_pip_index.py'
+    if (-not (Test-Path -LiteralPath $helper -PathType Leaf)) {
+        throw 'The index reader is not prepared; use the owning source-preparation flow.'
     }
-    if (-not $idx) {
-        $configPaths = @($env:PIP_CONFIG_FILE)
-        $roaming = [Environment]::GetFolderPath('ApplicationData')
-        if ($roaming) {
-            $configPaths += Join-Path $roaming 'pip\pip.ini'
-        }
-        if ($env:PROGRAMDATA) {
-            $configPaths += Join-Path $env:PROGRAMDATA 'pip\pip.ini'
-        }
-        foreach ($configPath in $configPaths) {
-            if (-not $configPath -or -not (Test-Path -LiteralPath $configPath)) { continue }
-            $match = Select-String -LiteralPath $configPath `
-                -Pattern '^\s*index-url\s*=\s*(\S+)\s*$' |
-                Select-Object -First 1
-            if ($match) {
-                $idx = $match.Matches[0].Groups[1].Value
-                break
-            }
-        }
+    $python = Get-BootstrapPython
+    if (-not $python) { throw 'The index reader requires prepared uv-managed bootstrap Python' }
+    $sitePrefix = ''
+    if ($env:VIRTUAL_ENV -and (Test-Path -LiteralPath (Join-Path $env:VIRTUAL_ENV 'pyvenv.cfg'))) {
+        $sitePrefix = $env:VIRTUAL_ENV
+    } elseif ($env:CONDA_PREFIX -and (Test-Path -LiteralPath (Join-Path $env:CONDA_PREFIX 'conda-meta') -PathType Container)) {
+        $sitePrefix = $env:CONDA_PREFIX
     }
+    $readerArguments = @('-I', '-B', '-X', 'utf8', $helper, '--uv', $UvCommand, '--json')
+    if ($sitePrefix) { $readerArguments += @('--site-prefix', $sitePrefix) }
+    $result = Invoke-NativeCapture { & $python @readerArguments }
+    if ($result.ExitCode -ne 0) { throw "Package index configuration reader failed: $($result.Output)" }
+    $idx = if ($result.Output) { $result.Output | ConvertFrom-Json } else { '' }
     if ($idx) {
         $env:UV_DEFAULT_INDEX = $idx
         Write-Step 'uv index derived from pip config (governed-feed bridge)'
@@ -631,8 +647,9 @@ function Ensure-UvIndex {
 # same place.
 # === install-contract:v4 marker/toss helpers (#935) ===
 function Test-VaultRuntimeProfilePresent {
+    param([string]$Name = 'runtime-profile.json')
     try {
-        [void][IO.File]::GetAttributes((Join-Path $InstallDir 'runtime-profile.json'))
+        [void][IO.File]::GetAttributes((Join-Path $InstallDir $Name))
         return $true
     } catch [IO.FileNotFoundException] {
         return $false
@@ -644,18 +661,7 @@ function Test-VaultRuntimeProfilePresent {
 function Get-BootstrapPython {
     if ($WheelProfile) { return $WheelPython }
     if ($script:RuntimeProfilePython) { return $script:RuntimeProfilePython }
-    <# Construction supervision must run outside the candidate being built.
-       Probe a native launcher, then real PATH interpreters (not Store aliases). #>
-    $launcher = Get-Command py -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($launcher -and $launcher.Source -notmatch '\.(cmd|bat)$') {
-        $exe = (Invoke-Hidden -FilePath $launcher.Source -ArgList @('-3', '-c', 'import sys; print(sys.executable)') | Out-String).Trim()
-        if ($LASTEXITCODE -eq 0 -and $exe -and (Test-Path $exe)) { return $exe }
-    }
-    foreach ($cand in 'python3', 'python') {
-        $c = Get-Command $cand -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($c -and $c.Source -notmatch 'WindowsApps') { return $c.Source }
-    }
-    return $null
+    return Resolve-NativeBootstrapPython -Action $Action -Root $InstallDir
 }
 
 function Get-VaultWheelProfile {
@@ -716,6 +722,11 @@ function Invoke-VersionedSlotClean {
     $vr = Join-Path $PSScriptRoot 'versioned_runtime.py'
     $py = Get-BootstrapPython
     if (-not $py) { throw 'Construction requires a bootstrap Python interpreter' }
+    if (-not $WheelProfile -and (Test-VaultRuntimeProfilePresent -Name 'runtime-provider-roots.json')) {
+        [void](Invoke-Hidden -FilePath $py -ArgList @('-I', '-B',
+            (Join-Path $ScriptDir 'runtime_profile.py'), '--root', $InstallDir, 'require-inputs'))
+        if ($LASTEXITCODE -ne 0) { throw 'Selected runtime providers require a complete native wheel profile' }
+    }
     if (-not (Get-Command Start-RuntimeConstruction -ErrorAction SilentlyContinue)) {
         $helpers = (Invoke-Hidden -FilePath $py -ArgList @('-I', $vr, '--root', $InstallDir, 'construction-shell', '--shell', 'ps1') | Out-String)
         if ($LASTEXITCODE -ne 0) { throw 'Canonical construction adapter is unavailable' }
@@ -845,19 +856,7 @@ function Invoke-DowngradeGuard {
 }
 
 function Resolve-PythonCommand {
-    foreach ($candidate in @('python', 'python3', 'py')) {
-        $found = Get-Command $candidate -ErrorAction SilentlyContinue
-        if ($found) {
-            $prevEAP = $ErrorActionPreference
-            $ErrorActionPreference = 'Continue'
-            try {
-                $testOut = & $found.Source --version 2>&1
-                if ($LASTEXITCODE -eq 0 -and $testOut -match 'Python') { return $found.Source }
-            } catch { }
-            $ErrorActionPreference = $prevEAP
-        }
-    }
-    return $null
+    return Get-BootstrapPython
 }
 
 function Test-KeePassXCCli {
@@ -915,7 +914,7 @@ function Materialize-SnapshotLibs {
             continue
         }
         Remove-Item -LiteralPath $destination -Recurse -Force -ErrorAction SilentlyContinue
-        Copy-Item -LiteralPath $source -Destination $destination -Recurse -Force
+        Copy-InstallerStageDirectory -Source $source -Destination $destination
     }
 }
 
@@ -950,7 +949,11 @@ function Copy-VaultSnapshotInputs {
     [void][IO.Directory]::CreateDirectory($Destination)
     $exclude = @('.git', '__pycache__', '.venv', 'node_modules', 'build', 'dist', '.pytest_cache', '.mypy_cache', 'tests', 'snapshot-provenance.json')
     Get-ChildItem -LiteralPath $PluginDir -Force | Where-Object { $exclude -notcontains $_.Name } | ForEach-Object {
-        Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $Destination $_.Name) -Recurse -Force
+        if ($_.PSIsContainer) {
+            Copy-InstallerStageDirectory -Source $_.FullName -Destination (Join-Path $Destination $_.Name)
+        } else {
+            Copy-InstallSnapshotItem -Source $_.FullName -Destination (Join-Path $Destination $_.Name)
+        }
     }
     Materialize-SnapshotLibs -SnapshotDir $Destination
     Materialize-SnapshotInstallerEngine -SnapshotDir $Destination
@@ -1027,17 +1030,17 @@ function Install-Runtime {
 
     $pythonCmd = if ($WheelProfile) { $WheelPython } else { Resolve-PythonCommand }
     if (-not $pythonCmd) {
-        Write-Fail 'Python not found on PATH (need 3.10+)'
+        Write-Fail 'Prepared uv-managed bootstrap Python is unavailable; run prerequisite setup'
         exit 1
     }
     Write-Ok "Python: $pythonCmd"
 
-    if (-not $WheelProfile) { Ensure-UvIndex }
     $uvPath = if ($WheelProfile) { $WheelUv } else { Ensure-Uv -InstallRoot $InstallDir }
     if (-not $uvPath) {
         Write-Fail 'uv is required but could not be resolved or acquired'
         exit 1
     }
+    if (-not $WheelProfile) { Ensure-UvIndex -UvCommand $uvPath }
     if ($script:RuntimeProfile) { $env:AGENT_VAULT_INSTALL_UV = $uvPath }
 
     foreach ($dir in @($InstallDir, $LocalBin)) {
@@ -1067,7 +1070,7 @@ function Install-Runtime {
     }
 
     Invoke-VersionedSlotClean
-    if (-not (New-SignedVenv -VenvDir $VenvDir -VenvPython $VenvPython -PythonVersion '3.10' -UvCommand $uvPath -RequireSignedBase ($env:OS -eq 'Windows_NT') -AllowExisting $true -WithoutPip)) {
+    if (-not (New-SignedVenv -VenvDir $VenvDir -VenvPython $VenvPython -PythonVersion '3.12' -UvCommand $uvPath -RequireSignedBase ($env:OS -eq 'Windows_NT') -AllowExisting $true -WithoutPip)) {
         Write-Fail "Failed to create venv at $VenvDir"
         exit 1
     }
@@ -1085,24 +1088,17 @@ function Install-Runtime {
     # canonical-on-dev / materialized-on-release reference and the other
     # `uv`-editable canonical references (`agent-procutil`,
     # `agent-single-instance-lease`: vendor-pointer-generalization effort,
-    # Phase 1) -- needs an explicit pre-install here: `uv` resolves
-    # `[tool.uv.sources]` fine when installing the main package directly,
-    # but the non-uv (bare `pip install`) fallback below ignores that
-    # table entirely.
+    # Phase 1) -- is resolved by `uv` through `[tool.uv.sources]` in the
+    # single package install below, but the non-uv (bare `pip install`)
+    # fallback ignores that table entirely, so it alone pre-installs them.
     foreach ($lib in @('configuration-layers', 'zdd', 'agent-procutil', 'single-instance-lease')) {
         $libDir = Join-Path $PluginDir "libs\$lib"
         if (-not (Test-Path (Join-Path $libDir 'pyproject.toml'))) {
             $libDir = Join-Path $PluginDir "..\..\libs\$lib"
         }
-        if (Test-Path (Join-Path $libDir 'pyproject.toml')) {
-            if (Get-Command uv -ErrorAction SilentlyContinue) {
-                $libResult = Invoke-UvPipInstallResilient -UvCommand 'uv' -Arguments @('--python', $VenvPython, "$libDir", '--quiet')
-                $libOut = $libResult.Output
-                $libExit = $libResult.ExitCode
-            } else {
-                $libOut = & $VenvPython -I (Join-Path $PSScriptRoot 'installer_dependency_policy.py') --uv uv -- --python $VenvPython --quiet "$libDir" 2>&1
-                $libExit = $LASTEXITCODE
-            }
+        if ((Test-Path (Join-Path $libDir 'pyproject.toml')) -and -not (Get-Command uv -ErrorAction SilentlyContinue)) {
+            $libOut = & $VenvPython -I (Join-Path $PSScriptRoot 'installer_dependency_policy.py') --uv uv -- --python $VenvPython --quiet "$libDir" 2>&1
+            $libExit = $LASTEXITCODE
             if ($libExit -ne 0) {
                 $ErrorActionPreference = $prevEAP
                 Write-Fail "$lib library install failed"
@@ -1246,6 +1242,139 @@ function Get-SchedulingPolicyTask {
     }
 }
 
+function Assert-VaultTaskPrincipal {
+    param($Task, [string]$OwnerSid)
+    try {
+        $user = [string]$Task.Principal.UserId
+        $sid = if ($user -match '^S-1-') {
+            [Security.Principal.SecurityIdentifier]::new($user)
+        } else {
+            [Security.Principal.NTAccount]::new($user).Translate([Security.Principal.SecurityIdentifier])
+        }
+        if ($sid.Value -ceq $OwnerSid) { return }
+    } catch {}
+    throw 'Refusing Vault scheduled task: its registered user is not the current Vault owner'
+}
+
+function Test-LegacyVaultTask {
+    param($Task)
+    if (@($Task.Actions).Count -ne 1) { return $false }
+    $taskAction = @($Task.Actions)[0]
+    if (-not $taskAction.PSObject.Properties['Execute'] -or
+        -not $taskAction.PSObject.Properties['Arguments']) { return $false }
+    $executable = [string]$taskAction.Execute
+    $arguments = [string]$taskAction.Arguments
+    if ((Split-Path -Leaf $executable) -ieq 'conhost.exe') {
+        if ($arguments -notmatch '^\s*--headless\s+(?:"(?<exe>[^"]+)"|(?<exe>\S+))\s+(?<arguments>.*)$') {
+            return $false
+        }
+        $executable = $Matches.exe
+        $arguments = $Matches.arguments
+    }
+    $root = [regex]::Escape(([IO.Path]::GetFullPath($InstallDir).TrimEnd('\') + '\'))
+    if ($arguments -match '^\s*-m\s+agent_vault\.service(?:\s+--(?:foreground|persistent))*\s*$') {
+        return $executable -match ("^$root(?:versions\\[^\\/]+\\(?:\.venv\\)?|\.venv\\)Scripts\\pythonw?\.exe$")
+    }
+    $shellLeaf = Split-Path -Leaf $executable
+    if ($shellLeaf -ine 'powershell.exe' -and $shellLeaf -ine 'pwsh.exe') {
+        return $false
+    }
+    if ($arguments -notmatch '(?i)^\s*(?:-(?:NoProfile|NonInteractive|NoLogo)\s+|-(?:ExecutionPolicy|WindowStyle)\s+\S+\s+)*-Command\s+(?:"(?<body>[^"]+)"|''(?<body>[^'']+)'')\s*$') {
+        return $false
+    }
+    $body = $Matches.body.Trim()
+    $launcherEscaped = [regex]::Escape([IO.Path]::GetFullPath($TaskLauncher))
+    return $body -match (
+        "(?i)^(?:\`$env:AGENT_VAULT_(?:BIND_)?PORT\s*=\s*(?:'\d+'|\d+)\s*;\s*)?" +
+        "&\s+'$launcherEscaped'" +
+        "(?:\s+(?:\*>>|>>)\s+'$root(?:(?!\.\.)[^'])*')?" +
+        "(?:\s*;\s*exit\s+\`$LASTEXITCODE)?\s*$"
+    )
+}
+
+function Get-VaultServiceConfiguration {
+    param([string]$Python, [string]$Project)
+    $previousRoot = [Environment]::GetEnvironmentVariable('AGENT_RT_ROOT', 'Process')
+    $previousHome = [Environment]::GetEnvironmentVariable('AGENT_VAULT_HOME', 'Process')
+    try {
+        $env:AGENT_RT_ROOT = $InstallDir
+        $env:AGENT_VAULT_HOME = $InstallDir
+        $json = & $Python -I -B -c `
+            'import json,sys; from agent_vault.configuration import service_configuration_snapshot; print(json.dumps(service_configuration_snapshot(sys.argv[1]),ensure_ascii=True))' `
+            $Project
+    } finally {
+        [Environment]::SetEnvironmentVariable('AGENT_RT_ROOT', $previousRoot, 'Process')
+        [Environment]::SetEnvironmentVariable('AGENT_VAULT_HOME', $previousHome, 'Process')
+    }
+    if ($LASTEXITCODE -ne 0 -or -not $json) {
+        throw 'Vault service configuration context could not be captured'
+    }
+    $snapshot = ([string]$json) | ConvertFrom-Json -ErrorAction Stop
+    if ($snapshot -isnot [pscustomobject] -or
+        $snapshot.root -isnot [string] -or [string]::IsNullOrWhiteSpace($snapshot.root) -or
+        $snapshot.config -isnot [string] -or [string]::IsNullOrWhiteSpace($snapshot.config)) {
+        throw 'Vault service configuration snapshot is malformed'
+    }
+    if ($snapshot.PSObject.Properties['native_default_owner'] -and
+        ($snapshot.native_default_owner -isnot [string] -or
+        $snapshot.native_default_owner -cnotin @('0', '1'))) {
+        throw 'Vault native default-owner selection is malformed'
+    }
+    return $snapshot
+}
+
+function Publish-RuntimeHelperFile {
+    [CmdletBinding(DefaultParameterSetName='Source')]
+    param(
+        [Parameter(Mandatory, Position=0, ParameterSetName='Source')][string]$Source,
+        [Parameter(Mandatory, ParameterSetName='Content')][string]$Content,
+        [Parameter(Mandatory, Position=1)][string]$Destination
+    )
+    $invalid = [IO.FileAttributes]::Directory -bor [IO.FileAttributes]::ReparsePoint
+    if ($PSCmdlet.ParameterSetName -eq 'Source' -and
+        ([IO.File]::GetAttributes($Source) -band $invalid) -ne 0) {
+        throw "Runtime helper source must be an ordinary file: $Source"
+    }
+    if (Test-Path -LiteralPath $Destination) {
+        if (([IO.File]::GetAttributes($Destination) -band $invalid) -ne 0) {
+            throw "Runtime helper destination must be an ordinary file: $Destination"
+        }
+        if ($PSCmdlet.ParameterSetName -eq 'Content' -and
+            [IO.File]::ReadAllText($Destination) -ceq $Content) { return }
+        if ($PSCmdlet.ParameterSetName -eq 'Source' -and
+            [Convert]::ToBase64String([IO.File]::ReadAllBytes($Destination)) -ceq
+                [Convert]::ToBase64String([IO.File]::ReadAllBytes($Source))) { return }
+    }
+    $temporary = Join-Path (Split-Path -Parent $Destination) (
+        '.' + (Split-Path -Leaf $Destination) + '.' + [Guid]::NewGuid().ToString('N'))
+    $created = $false
+    try {
+        if ($PSCmdlet.ParameterSetName -eq 'Source') {
+            [IO.File]::Copy($Source, $temporary, $false)
+            $created = $true
+        } else {
+            $stream = [IO.File]::Open($temporary, [IO.FileMode]::CreateNew,
+                [IO.FileAccess]::Write, [IO.FileShare]::None)
+            $created = $true
+            try {
+                $bytes = [Text.UTF8Encoding]::new($true).GetPreamble() +
+                    [Text.UTF8Encoding]::new($true).GetBytes($Content)
+                $stream.Write($bytes, 0, $bytes.Length)
+            } finally { $stream.Dispose() }
+        }
+        if (Test-Path -LiteralPath $Destination) {
+            if (([IO.File]::GetAttributes($Destination) -band $invalid) -ne 0) {
+                throw "Runtime helper destination must be an ordinary file: $Destination"
+            }
+            [IO.File]::Replace($temporary, $Destination, [NullString]::Value)
+        } else {
+            [IO.File]::Move($temporary, $Destination)
+        }
+    } finally {
+        if ($created -and [IO.File]::Exists($temporary)) { [IO.File]::Delete($temporary) }
+    }
+}
+
 function Register-AgentVaultTask {
     if ($NoService -and $Action -ne 'schedule') {
         Write-Skip 'agent-vault service skipped (-NoService): this host is a client only'
@@ -1253,22 +1382,31 @@ function Register-AgentVaultTask {
     }
     $policy = Get-WindowsScheduledTaskPolicy
     $existing = Get-SchedulingPolicyTask -Policy $policy
+    $disabled = $existing -and $existing.State -eq 'Disabled'
+    $legacy = $existing -and (Test-LegacyVaultTask -Task $existing)
+    if ($policy -eq 'enabled') {
+        $ownerSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        if ($existing -and -not $disabled) {
+            Assert-VaultTaskPrincipal -Task $existing -OwnerSid $ownerSid
+        }
+    }
     if ($policy -eq 'absent') {
         if ($existing) {
-            Assert-OwnedVaultTask -Task $existing
-            if ($existing.State -eq 'Disabled') {
+            if (-not $legacy) { Assert-OwnedVaultTask -Task $existing }
+            if ($disabled -and $Action -eq 'schedule') {
                 throw 'Disabled Vault task retains a startup hold; clear that intent explicitly before task retirement'
             }
             Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction Stop
+            $existing = $null
         }
         Write-Ok 'Vault scheduling absent; service and state preserved'
         if ($Action -eq 'schedule') { return }
     }
     if ($existing) {
-        if ($policy -eq 'enabled') { Assert-OwnedVaultTask -Task $existing }
-        if ($existing.State -eq 'Disabled') {
-            Write-Skip 'Vault scheduled task is disabled; startup hold preserved'
-            return
+        if ($policy -eq 'enabled' -and -not $legacy) { Assert-OwnedVaultTask -Task $existing }
+        if ($disabled) {
+            Write-Skip 'Vault scheduled task autostart remains disabled'
+            if ($Action -eq 'schedule') { return }
         }
     }
     if ($Action -eq 'schedule' -and $policy -eq 'preserve') { return }
@@ -1301,6 +1439,13 @@ function Register-AgentVaultTask {
     if ($policy -eq 'enabled' -and -not (Get-Command Register-ScheduledTask -ErrorAction SilentlyContinue)) {
         throw 'Vault scheduling explicitly enabled but ScheduledTasks module unavailable'
     }
+    $launcherItem = $null
+    try { $launcherItem = Get-Item -LiteralPath $TaskLauncher -Force -ErrorAction Stop }
+    catch [System.Management.Automation.ItemNotFoundException] {}
+    if ($launcherItem -and ($launcherItem.PSIsContainer -or
+        ($launcherItem.Attributes -band [IO.FileAttributes]::ReparsePoint))) {
+        throw 'Vault service launcher destination is a directory or link'
+    }
 
     # #1836: the launcher itself resolves the active slot via the canonical
     # marker chain (uniform-runtime-resolution, #765; the SAME resolve-runtime.ps1
@@ -1314,42 +1459,108 @@ function Register-AgentVaultTask {
     $configurationProject = if ($env:COPILOT_EXTENSIONS_INSTALL_PROJECT_ROOT) {
         $env:COPILOT_EXTENSIONS_INSTALL_PROJECT_ROOT
     } else { (Get-Location).ProviderPath }
-    $serviceConfigurationJson = & $LinkPython -I -B -c `
-        'import json,sys; from agent_vault.configuration import service_configuration_snapshot; print(json.dumps(service_configuration_snapshot(sys.argv[1]),ensure_ascii=True))' `
-        $configurationProject
-    if ($LASTEXITCODE -ne 0 -or -not $serviceConfigurationJson) {
-        throw 'Vault service configuration context could not be captured'
-    }
-    $serviceConfiguration = ([string]$serviceConfigurationJson) | ConvertFrom-Json -ErrorAction Stop
+    $serviceConfiguration = Get-VaultServiceConfiguration -Python $LinkPython -Project $configurationProject
     $serviceConfigurationRoot = [string]$serviceConfiguration.root
     $serviceConfigurationPath = [string]$serviceConfiguration.config
+    $nativeDefaultDirective = ''
+    if ($serviceConfiguration.PSObject.Properties['native_default_owner'] -and
+        $serviceConfiguration.native_default_owner -ceq '1') {
+        $nativeDefaultDirective = @'
+& $_py -I -B -c "from agent_vault.invocation import invocation_contract; import sys; sys.exit(0 if 'native-default-owner-v1' in invocation_contract()['capabilities'] else 1)"
+if ($LASTEXITCODE -ne 0) { throw 'Selected Vault runtime cannot retain its native default owner' }
+$_serviceArguments += '--native-default-owner'
+'@
+    }
     $portDirective = if ($installationId) {
         "`$env:AGENT_VAULT_PORT = '0'"
     } else {
         "Remove-Item Env:AGENT_VAULT_PORT -ErrorAction SilentlyContinue"
     }
-    [System.IO.File]::WriteAllText($TaskLauncher, @"
+    $uv = if ($WheelProfile) { $WheelUv } else {
+        Ensure-Uv -InstallRoot $InstallDir -AcquireIfMissing $false
+    }
+    if (-not $uv -or -not [IO.Path]::IsPathRooted($uv) -or -not [IO.File]::Exists($uv) -or
+        $uv -match '[\r\n\x00]' -or $uv -match '[\\/]WindowsApps[\\/]') {
+        throw 'Vault service publication requires the prepared uv application.'
+    }
+    $binDir = Join-Path $InstallDir 'bin'
+    New-Item -ItemType Directory -Path $binDir -Force -ErrorAction Stop | Out-Null
+    foreach ($helper in @('bootstrap-uv.ps1', 'bootstrap-capture.ps1', 'bootstrap-capture.exe')) {
+        Publish-RuntimeHelperFile -Source (Join-Path $PSScriptRoot $helper) `
+            -Destination (Join-Path $binDir $helper)
+    }
+    $launcherBody = @"
+`$ErrorActionPreference = 'Stop'
 `$env:PYTHONUTF8 = '1'
-`$env:AGENT_VAULT_HOME = '$($InstallDir -replace "'","''")'
-`$env:AGENT_VAULT_RUN_DIR = '$($RunDir -replace "'","''")'
-`$env:AGENT_VAULT_CORE_RUN_DIR = '$((Join-Path $InstallDir 'core') -replace "'","''")'
-`$env:AGENT_VAULT_CACHE_DIR = '$((Join-Path $InstallDir 'cache') -replace "'","''")'
-`$env:AGENT_VAULT_SOCKET = '$($SocketPath -replace "'","''")'
-`$env:AGENT_VAULT_PIPE = '$($PipePath -replace "'","''")'
-`$env:AGENT_VAULT_PID = '$($PidFile -replace "'","''")'
-`$env:AGENT_VAULT_LOG = '$($LogFile -replace "'","''")'
-`$env:AGENT_VAULT_TASK_NAME = '$($TaskName -replace "'","''")'
-`$env:AGENT_VAULT_INSTALLATION_ID = '$($installationId -replace "'","''")'
-`$env:AGENT_VAULT_CONFIG = '$($serviceConfigurationPath -replace "'","''")'
-$portDirective
 `$_root = '$($InstallDir -replace "'","''")'
 `$_resolver = Join-Path `$_root 'bin\resolve-runtime.ps1'
 `$_py = `$null
-if (Test-Path -LiteralPath `$_resolver) { `$env:AGENT_RT_ROOT = `$_root; . `$_resolver; `$_py = `$AgentRtPy }
-if (-not (`$_py -and (Test-Path -LiteralPath `$_py))) { `$_py = '$($LinkPython -replace "'","''")' }
+`$_appRoot = `$_root
+if (Test-Path -LiteralPath `$_resolver) {
+    `$env:AGENT_RT_ROOT = `$_root
+    . `$_resolver
+    `$_py = `$AgentRtPy
+    if (`$_py -and `$env:AGENT_RT_ROOT) { `$_appRoot = `$env:AGENT_RT_ROOT }
+    if (-not (`$_py -and (Test-Path -LiteralPath `$_py))) {
+        throw 'Selected Vault runtime is unavailable; use explicit installation management.'
+    }
+} else {
+    `$_py = '$($LinkPython -replace "'","''")'
+    `$_appRoot = `$_root
+}
+`$_redirected = -not [string]::Equals(`$_appRoot.TrimEnd('\', '/'), `$_root.TrimEnd('\', '/'), [StringComparison]::OrdinalIgnoreCase)
+if (`$_redirected) {
+    `$_runDir = Join-Path `$_appRoot 'run'
+    `$_logDir = Join-Path `$_appRoot 'logs'
+    New-Item -ItemType Directory -Force -Path `$_runDir, `$_logDir | Out-Null
+    `$env:AGENT_VAULT_HOME = `$_appRoot
+    `$env:AGENT_VAULT_RUN_DIR = `$_runDir
+    `$env:AGENT_VAULT_CORE_RUN_DIR = Join-Path `$_appRoot 'core'
+    `$env:AGENT_VAULT_CACHE_DIR = Join-Path `$_appRoot 'cache'
+    `$env:AGENT_VAULT_SOCKET = Join-Path `$_runDir 'agent-vault.sock'
+    `$env:AGENT_VAULT_PIPE = '\\.\pipe\agent-vault'
+    `$env:AGENT_VAULT_PID = Join-Path `$_runDir 'agent-vault-service.pid'
+    `$env:AGENT_VAULT_LOG = Join-Path `$_logDir 'agent-vault-service.log'
+    Remove-Item Env:AGENT_VAULT_INSTALLATION_ID -ErrorAction SilentlyContinue
+} else {
+    `$env:AGENT_VAULT_HOME = '$($InstallDir -replace "'","''")'
+    `$env:AGENT_VAULT_RUN_DIR = '$($RunDir -replace "'","''")'
+    `$env:AGENT_VAULT_CORE_RUN_DIR = '$((Join-Path $InstallDir 'core') -replace "'","''")'
+    `$env:AGENT_VAULT_CACHE_DIR = '$((Join-Path $InstallDir 'cache') -replace "'","''")'
+    `$env:AGENT_VAULT_SOCKET = '$($SocketPath -replace "'","''")'
+    `$env:AGENT_VAULT_PIPE = '$($PipePath -replace "'","''")'
+    `$env:AGENT_VAULT_PID = '$($PidFile -replace "'","''")'
+    `$env:AGENT_VAULT_LOG = '$($LogFile -replace "'","''")'
+    `$env:AGENT_VAULT_INSTALLATION_ID = '$($installationId -replace "'","''")'
+}
+`$env:AGENT_VAULT_CONFIG = '$($serviceConfigurationPath -replace "'","''")'
+`$_configRoot = '$($serviceConfigurationRoot -replace "'","''")'
+`$env:AGENT_VAULT_TASK_NAME = '$($TaskName -replace "'","''")'
+$portDirective
+Remove-Item Env:AGENT_VAULT_BIND_PORT -ErrorAction SilentlyContinue
+`$_preparedUv = '$($uv -replace "'","''")'
+if (-not [IO.File]::Exists(`$_preparedUv)) {
+    throw 'Vault service requires prepared UV prerequisites; use explicit installation management.'
+}
+. (Join-Path `$_root 'bin\bootstrap-capture.ps1')
+. (Join-Path `$_root 'bin\bootstrap-uv.ps1')
+`$_admissionBudget = Get-UvRuntimeAdmissionBudget
+`$_invoke = {
+    param([string]`$FilePath, [string[]]`$ArgList, [hashtable]`$Environment)
+    Invoke-BootstrapOwnedCapture -FilePath `$FilePath -ArgList `$ArgList ``
+        -Environment `$Environment -TimeoutMilliseconds `$_admissionBudget.TimeoutMilliseconds ``
+        -CleanupMilliseconds `$_admissionBudget.CleanupMilliseconds
+}
+`$_selection = Resolve-UvRuntimePython -ExpectedPython `$_py -UvPath `$_preparedUv -InvokeCaptured `$_invoke
+if (`$_selection.Status -cne 'selected') {
+    throw 'Vault service requires prepared UV prerequisites; use explicit installation management.'
+}
+`$_py = `$_selection.Python
+Remove-Item Env:PYTHONPATH -ErrorAction SilentlyContinue
+Remove-Item Env:PYTHONHOME -ErrorAction SilentlyContinue
 `$_cacheArguments = @('-B')
 try {
-    `$_selectedCache = & `$_py -I -B -X utf8 -c "import json,sys; from agent_procutil.python_cache import POLICY_VERSION,policy_arguments; print(json.dumps(policy_arguments(sys.argv[1],runtime=sys.executable) if POLICY_VERSION==2 else ['-B']))" `$_root 2>`$null
+    `$_selectedCache = & `$_py -I -B -X utf8 -c "import json,sys; from agent_procutil.python_cache import POLICY_VERSION,policy_arguments; print(json.dumps(policy_arguments(sys.argv[1],runtime=sys.executable) if POLICY_VERSION==2 else ['-B']))" `$_appRoot 2>`$null
     if (`$LASTEXITCODE -eq 0 -and @(`$_selectedCache).Count -eq 1) {
         `$_candidate = ConvertFrom-Json -InputObject ([string]`$_selectedCache)
         if (`$_candidate.Count -eq 2 -and `$_candidate[0] -ceq '-X' -and
@@ -1362,59 +1573,109 @@ try {
 if (`$LASTEXITCODE -ne 0) { throw 'Vault service argument capability could not be read' }
 `$_serviceArguments = @('--foreground', '--persistent')
 if (([string]`$_supportsContext).Trim() -ceq '1') {
-    `$_serviceArguments += @('--configuration-root', '$($serviceConfigurationRoot -replace "'","''")')
+    `$_serviceArguments += @('--configuration-root', `$_configRoot)
 }
+$nativeDefaultDirective
+`$ErrorActionPreference = 'Continue'
 & `$_py @_cacheArguments -m agent_vault.service @_serviceArguments @args
 `$_exitCode = `$LASTEXITCODE
 exit `$_exitCode
-"@, [Text.UTF8Encoding]::new($true))
+"@
+    Publish-RuntimeHelperFile -Content $launcherBody -Destination $TaskLauncher
+    if ($existing -and $legacy) {
+        $currentAction = New-ScheduledTaskAction `
+            -Execute 'conhost.exe' `
+            -Argument "--headless powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$TaskLauncher`"" `
+            -WorkingDirectory $InstallDir
+        Set-ScheduledTask -TaskName $TaskName -Action $currentAction -ErrorAction Stop | Out-Null
+        $existing = Get-SchedulingPolicyTask -Policy $policy
+        if ($disabled -and (-not $existing -or $existing.State -ne 'Disabled')) {
+            throw 'Vault task action changed its disabled autostart state'
+        }
+        Write-Ok 'Vault task now resolves the selected runtime; autostart policy preserved'
+    }
     if ($policy -eq 'enabled') {
         $desiredTaskAction = New-ScheduledTaskAction `
             -Execute 'conhost.exe' `
             -Argument "--headless powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$TaskLauncher`"" `
             -WorkingDirectory $InstallDir
-        $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
+        # Vault is a cache custodian, not a headless client of the machine's S4U policy.
+        $vaultLogonType = 'Interactive'
+        $trigger = New-ScheduledTaskTrigger -AtLogOn -User $ownerSid
         $trigger.Delay = 'PT15S'
+        $principal = New-ScheduledTaskPrincipal -UserId $ownerSid -LogonType Interactive -RunLevel Limited
         $settings = New-ScheduledTaskSettingsSet `
             -AllowStartIfOnBatteries `
             -DontStopIfGoingOnBatteries `
             -StartWhenAvailable `
             -ExecutionTimeLimit ([TimeSpan]::Zero) `
-            -MultipleInstances IgnoreNew `
+            -MultipleInstances Parallel `
             -RestartCount 3 `
             -RestartInterval (New-TimeSpan -Minutes 1)
 
-        # Register-ONCE model (#1836): update the stable launcher above on every
-        # runtime cutover; change the task definition only on an explicit opt-in.
+        # Preserve holds and matching registrations; converge enabled tasks to the cache owner.
         $existing = Get-SchedulingPolicyTask -Policy $policy
         if ($existing) {
-            $existingAction = $existing.Actions | Select-Object -First 1
-            $matchesDesired = $existingAction -and
-                $existingAction.Execute -eq $desiredTaskAction.Execute -and
-                $existingAction.Arguments -eq $desiredTaskAction.Arguments -and
-                $existingAction.WorkingDirectory -eq $desiredTaskAction.WorkingDirectory
-            if ($matchesDesired) {
-                Write-Ok "Scheduled task already correct ($TaskName, at logon, 15s delay) -- left registered as-is"
+            if ($disabled) {
+                Write-Ok "Scheduled task is disabled ($TaskName) -- startup hold preserved; skipping mode migration"
             } else {
-                Set-ScheduledTask -TaskName $TaskName -Action $desiredTaskAction -Trigger $trigger -Settings $settings | Out-Null
-                Write-Ok "Scheduled task updated ($TaskName, at logon, 15s delay)"
+                Assert-VaultTaskPrincipal -Task $existing -OwnerSid $ownerSid
+                $existingAction = $existing.Actions | Select-Object -First 1
+                $principalCurrent = $existing.Principal -and
+                    "$($existing.Principal.LogonType)" -eq $vaultLogonType -and
+                    "$($existing.Principal.RunLevel)" -eq 'Limited'
+                $settingsCurrent = $existing.Settings -and "$($existing.Settings.MultipleInstances)" -eq 'Parallel'
+                $matchesDesired = $existingAction -and
+                    $existingAction.Execute -eq $desiredTaskAction.Execute -and
+                    $existingAction.Arguments -eq $desiredTaskAction.Arguments -and
+                    $existingAction.WorkingDirectory -eq $desiredTaskAction.WorkingDirectory -and
+                    $principalCurrent -and $settingsCurrent
+                if ($matchesDesired) {
+                    Write-Ok "Scheduled task already correct ($TaskName) -- left registered as-is"
+                } elseif (-not $principalCurrent) {
+                    try {
+                        Register-ScheduledTask -TaskName $TaskName `
+                            -Action $desiredTaskAction -Trigger $trigger -Settings $settings -Principal $principal `
+                            -Description 'agent-vault -- local KeePassXC-backed secret store.' -Force -ErrorAction Stop | Out-Null
+                        Write-Ok "Scheduled task updated ($TaskName, LogonType=$vaultLogonType, 15s delay)"
+                    } catch {
+                        throw 'Cannot update the AgentVault task to the interactive logon principal; existing registration was not started.'
+                    }
+                } else {
+                    if ($settingsCurrent) {
+                        Set-ScheduledTask -TaskName $TaskName -Action $desiredTaskAction -ErrorAction Stop | Out-Null
+                    } else {
+                        Set-ScheduledTask -TaskName $TaskName -Action $desiredTaskAction -Settings $settings -ErrorAction Stop | Out-Null
+                    }
+                    Write-Ok "Scheduled task updated ($TaskName, at logon, 15s delay)"
+                }
             }
         } else {
             Register-ScheduledTask -TaskName $TaskName `
-                -Action $desiredTaskAction -Trigger $trigger -Settings $settings `
-                -Description 'agent-vault -- local KeePassXC-backed secret store.' | Out-Null
+                -Action $desiredTaskAction -Trigger $trigger -Settings $settings -Principal $principal `
+                -Description 'agent-vault -- local KeePassXC-backed secret store.' -ErrorAction Stop | Out-Null
             Write-Ok "Scheduled task registered ($TaskName, at logon, 15s delay)"
         }
 
-        if ($Action -ne 'schedule') {
-            Start-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+        if ($Action -ne 'schedule' -and -not $disabled) {
+            $startTask = Get-SchedulingPolicyTask -Policy $policy
+            if (-not $startTask) { throw 'Vault scheduled task disappeared before activation' }
+            if ($startTask.State -ne 'Disabled') {
+                Assert-VaultTaskPrincipal -Task $startTask -OwnerSid $ownerSid
+                Assert-OwnedVaultTask -Task $startTask
+                if ("$($startTask.Principal.LogonType)" -ne $vaultLogonType -or
+                    "$($startTask.Principal.RunLevel)" -ne 'Limited' -or
+                    "$($startTask.Settings.MultipleInstances)" -ne 'Parallel') {
+                    throw 'Vault scheduled task no longer has the limited interactive launch policy'
+                }
+                Start-ScheduledTask -InputObject $startTask -ErrorAction SilentlyContinue
+            }
         }
     }
     if ($Action -eq 'schedule') { return }
 
-    # IgnoreNew may leave the predecessor's task running. The selected owner
-    # starts its successor independently and verifies its generation, not merely
-    # the continued health of whichever daemon still serves the old endpoint.
+    # The task may launch a successor alongside its predecessor. The generation
+    # and credential-work leases, not Task Scheduler, own serving exclusivity.
     if (Test-Path $LinkPython) {
         $prevEAP = $ErrorActionPreference
         $ErrorActionPreference = 'Continue'
@@ -1480,23 +1741,6 @@ function Invoke-Update {
 }
 
 function Invoke-Start {
-    $task = if (Get-Command Get-ScheduledTask -ErrorAction SilentlyContinue) {
-        Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
-    }
-    if ($task) {
-        if ($task.State -eq 'Disabled') {
-            throw 'Vault scheduled task is disabled; refusing direct-start fallback'
-        }
-        Start-ScheduledTask -TaskName $TaskName
-        Write-Ok 'agent-vault service started (Scheduled Task)'
-        return
-    }
-    # #1836: `start` must not depend on a registered Scheduled Task (a
-    # client-only -NoService host, or the ScheduledTasks module being
-    # unavailable, must still be able to start the daemon). Converge on the
-    # SAME idempotent, health-gated user-mode ensure path the CLI's own
-    # `agent-vault start` uses (cmd_start -> ensure_service/start_service in
-    # cli.py) -- no PowerShell-side process-spawning logic duplicated here.
     $startPython = Get-ActiveVaultPython
     if (-not $startPython -or -not (Test-Path -LiteralPath $startPython)) {
         Write-Fail "agent-vault runtime not installed -- run: install.ps1 -Action install"
@@ -1505,15 +1749,47 @@ function Invoke-Start {
     $project = if ($env:COPILOT_EXTENSIONS_INSTALL_PROJECT_ROOT) {
         $env:COPILOT_EXTENSIONS_INSTALL_PROJECT_ROOT
     } else { (Get-Location).ProviderPath }
+    $serviceConfiguration = Get-VaultServiceConfiguration -Python $startPython -Project $project
+    $serviceArguments = @('--ensure-selected', '--configuration-root', [string]$serviceConfiguration.root)
+    if ($serviceConfiguration.PSObject.Properties['native_default_owner'] -and
+        $serviceConfiguration.native_default_owner -ceq '1') {
+        $serviceArguments += '--native-default-owner'
+    }
     $previousDirectory = [IO.Directory]::GetCurrentDirectory()
     $previousPreference = $ErrorActionPreference
+    $startEnvironment = @{
+        AGENT_RT_ROOT = $InstallDir
+        AGENT_VAULT_HOME = $InstallDir
+        AGENT_VAULT_RUN_DIR = $RunDir
+        AGENT_VAULT_CORE_RUN_DIR = (Join-Path $InstallDir 'core')
+        AGENT_VAULT_CACHE_DIR = (Join-Path $InstallDir 'cache')
+        AGENT_VAULT_SOCKET = $SocketPath
+        AGENT_VAULT_PIPE = $PipePath
+        AGENT_VAULT_PID = $PidFile
+        AGENT_VAULT_LOG = $LogFile
+        AGENT_VAULT_CONFIG = [string]$serviceConfiguration.config
+        AGENT_VAULT_TASK_NAME = $TaskName
+        AGENT_VAULT_INSTALLATION_ID = $(if ($installationId) { $installationId } else { $null })
+        AGENT_VAULT_PORT = $(if ($installationId) { '0' } else { $null })
+    }
+    $previousEnvironment = @{}
+    foreach ($name in $startEnvironment.Keys) {
+        $previousEnvironment[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
+    }
     Push-Location -LiteralPath $project
     try {
+        foreach ($name in $startEnvironment.Keys) {
+            [Environment]::SetEnvironmentVariable($name, $startEnvironment[$name], 'Process')
+        }
         [IO.Directory]::SetCurrentDirectory($project)
         $ErrorActionPreference = 'Continue'
-        & $startPython -m agent_vault start
+        & $startPython -I -B -m agent_vault.service @serviceArguments
         $code = $LASTEXITCODE
+        if ($code -eq 0) { Write-Ok 'Vault selected service generation is ready' }
     } finally {
+        foreach ($name in $previousEnvironment.Keys) {
+            [Environment]::SetEnvironmentVariable($name, $previousEnvironment[$name], 'Process')
+        }
         $ErrorActionPreference = $previousPreference
         Pop-Location
         [IO.Directory]::SetCurrentDirectory($previousDirectory)
@@ -2053,6 +2329,12 @@ try {
         $LinkPython = $VenvPython
     }
     if ($Action -in @('install', 'update', 'provision', 'stamp')) { Assert-SourceRuntime }
+    if (-not $WheelProfile -and $Action -in @('install', 'update', 'provision', 'stamp') -and
+        (Test-VaultRuntimeProfilePresent -Name 'runtime-provider-roots.json')) {
+        [void](Invoke-Hidden -FilePath (Get-BootstrapPython) -ArgList @('-I', '-B',
+            (Join-Path $ScriptDir 'runtime_profile.py'), '--root', $InstallDir, 'require-inputs'))
+        if ($LASTEXITCODE -ne 0) { throw 'Selected runtime providers require a complete native wheel profile' }
+    }
     if ($Action -in @('install', 'update', 'provision') -and -not $DryRun) {
         . (Join-Path $PSScriptRoot 'installer-instance-reconcile.ps1')
         Invoke-InstallerInstanceReconcile -HelperRoot $PSScriptRoot -RuntimeRoot $InstallDir

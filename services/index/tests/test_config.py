@@ -76,6 +76,57 @@ def test_defaults_and_environment(config_data: dict[str, Any], tmp_path: Path) -
     assert not config.home.exists()
 
 
+def test_provider_source_projects_without_builtin_path_or_auth(
+    config_data: dict[str, Any], tmp_path: Path,
+) -> None:
+    import base64
+    import json
+
+    declaration = {"name": "example:documents", "type": "provider"}
+    config_data["sources"] = [declaration]
+    selected = parse_config(config_data, tmp_path / "host.yaml")
+    assert selected.requires_provider_sources
+    projected = json.loads(base64.urlsafe_b64decode(
+        selected.core_environment()["AGENT_INDEX_CONFIG_DATA_B64"],
+    ))
+    assert projected["corpus"]["sources"] == [declaration]
+    assert selected.sources == (declaration,)
+    assert not selected.home.exists()
+
+
+@pytest.mark.parametrize("field", [
+    "path", "ref", "remote", "auth", "trust_domain", "_repo_path", "unknown",
+])
+def test_provider_source_refuses_irrelevant_fields(
+    config_data: dict[str, Any], tmp_path: Path, field: str,
+) -> None:
+    config_data["sources"] = [{
+        "name": "example:documents", "type": "provider", field: "not-accepted",
+    }]
+    with pytest.raises(ConfigurationError, match="unknown keys"):
+        parse_config(config_data, tmp_path / "host.yaml")
+
+
+def test_provider_type_is_not_inferred_from_its_name(
+    config_data: dict[str, Any], tmp_path: Path,
+) -> None:
+    config_data["sources"] = [{"name": "provider:documents"}]
+    with pytest.raises(ConfigurationError, match="explicit type: provider"):
+        parse_config(config_data, tmp_path / "host.yaml")
+
+
+def test_provider_source_cannot_claim_unfiltered_task_sentinel(
+    config_data: dict[str, Any], tmp_path: Path,
+) -> None:
+    config_data["sources"] = [{"name": "all", "type": "provider"}]
+    with pytest.raises(ConfigurationError, match="reserved for unfiltered indexing"):
+        parse_config(config_data, tmp_path / "host.yaml")
+    config_data["sources"] = [{"name": "all:documents", "type": "provider"}]
+    selected = parse_config(config_data, tmp_path / "host.yaml")
+    assert selected.sources == ({"name": "all:documents", "type": "provider"},)
+    assert not selected.home.exists()
+
+
 def test_explicit_installation_identity_is_projected_without_ambient_spoof(config_data: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("AGENT_INDEX_INSTALLATION_ID", "ambient-spoof")
     unspecified = parse_config(config_data, tmp_path / "host.yaml")

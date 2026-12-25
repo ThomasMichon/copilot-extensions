@@ -14,6 +14,9 @@ Identify the original allowed effects: discovery, static review, comments,
 official verdict, author notification and any specific normal merge backup.
 Review authority is not authoring, consent, resource transfer or merge authority.
 Bind each effect to its owner and repository policy.
+For explicitly adopted [Maintainer mode](maintainer-mode.md), capture the role/
+CODEOWNER and peer-posture sources and the coordinator's authorized completion
+responsibility; do not infer them from a permission name or bot review.
 
 When the operator requests a charter-refresh cadence, name one existing owner
 and reuse its authorized cadence. Do not add another timer or refresh loop.
@@ -28,8 +31,8 @@ install a service solely to satisfy this skill.
 For adopted Worktrees, its catalog command exposes:
 
 ```text
-<agent-worktrees catalog argv[0]> --project <registered-project> get pr-profile
-<agent-worktrees catalog argv[0]> --project <registered-project> get pr-provider
+agent-worktrees --project <registered-project> get pr-profile
+agent-worktrees --project <registered-project> get pr-provider
 ```
 
 These query the selected project's resolved configuration; they are not a
@@ -38,9 +41,9 @@ as well. Foreign PR observations use an explicit registered target from the
 responsible caller's managed worktree, not another author's checkout:
 
 ```text
-<agent-worktrees catalog argv[0]> pr-watch snapshot <owner/repo> <PR> --json
-<agent-worktrees catalog argv[0]> pr-watch cursor <owner/repo> <PR>
-<agent-worktrees catalog argv[0]> pr-watch wait <owner/repo> <PR> --since <returned-cursor> --until approved,commented,changes_requested --timeout 600 --json
+agent-worktrees pr-watch snapshot <owner/repo> <PR> --json
+agent-worktrees pr-watch cursor <owner/repo> <PR>
+agent-worktrees pr-watch wait <owner/repo> <PR> --since <returned-cursor> --until approved,commented,changes_requested --timeout 600 --json
 ```
 
 The wait is a bounded example, not a universal latency or retry default.
@@ -52,7 +55,7 @@ A single snapshot does not promise complete discussion/policy acquisition.
 For an already adopted Dispatch task adapter, inspect the existing recipe:
 
 ```text
-<agent-dispatch catalog argv[0]> recipes describe reviewer
+agent-dispatch recipes describe reviewer
 ```
 
 `land=author` leaves updates and landing with the author and suspends the
@@ -90,8 +93,8 @@ Use this bounded read-only resolution pass before filling the charter:
    harness context, use `agent-worktrees:resolving-state-home`:
 
    ```text
-   <agent-worktrees catalog argv[0]> state-root --json
-   <agent-worktrees catalog argv[0]> state-root --pair --json
+   agent-worktrees state-root --json
+   agent-worktrees state-root --pair --json
    ```
 
    Inspect the reported binding and knowledge sibling, not a guessed sibling
@@ -106,11 +109,11 @@ Use this bounded read-only resolution pass before filling the charter:
    repository declarations:
 
    ```text
-   <agent-dispatch catalog argv[0]> registrar list
-   <agent-dispatch catalog argv[0]> registrar doctor --json
-   <agent-dispatch catalog argv[0]> registrar discover-repo <resolved-declaration-repository-root>
-   <agent-dispatch catalog argv[0]> identities list --repo-root <defining-supplier-root>
-   <agent-dispatch catalog argv[0]> identities show <selected-name> --repo-root <defining-supplier-root>
+   agent-dispatch registrar list
+   agent-dispatch registrar doctor --json
+   agent-dispatch registrar discover-repo <resolved-declaration-repository-root>
+   agent-dispatch identities list --repo-root <defining-supplier-root>
+   agent-dispatch identities show <selected-name> --repo-root <defining-supplier-root>
    ```
 
    Use `doctor`'s attributed active declarations and findings to distinguish
@@ -139,13 +142,10 @@ Use this bounded read-only resolution pass before filling the charter:
    and selected agent/skill locations, not a broad filesystem or transcript
    scrape. Use `customizing-copilot:authoring-skills` for instruction/skill
    surfaces and `customizing-copilot:reviewing-customizations` for declared
-   plugin sources and instruction-source selection. For a projected source,
-   follow that owner's `resolve-source` procedure from the loaded skill base,
-   using enabled declarations and safe paths to select the applicable managed
-   copy before the offline reviewed fallback. This does not authenticate
-   instruction content. Read the full selected body unless it is already
-   directly visible in context; selection/copying alone does not prove model
-   admission or authorize effects.
+   plugin sources. Enabled plugins' static policy loads as plugin rules, and
+   computed facts arrive as exact-session guidance files. Read the full
+   applicable body unless it is already directly visible in context; loading
+   a file alone does not prove model admission or authorize effects.
 
 Record in the existing setup contract each role's selected owner/adapter,
 source location and revision/provenance where available, applicable scope,
@@ -194,6 +194,45 @@ authorized escalation. Name a missing adapter owner/operation and remaining
 proof. Do not ship service repair, queue surgery, new messaging/state services
 or a parallel scheduler as an adaptation.
 
+## Diagnose the failed boundary, not the whole role
+
+Separate source merge, package installation, runtime activation and current
+consumer-qualified health. A coordinator heartbeat does not prove that the
+selected discovery or publisher is running; a stale queue does not prove an
+empty forge population. A prior successful manual review proves historical
+capability, not current liveness. An absent process alone is not an
+authentication outage. Record which operation, actor/scope and observation
+actually support the diagnosis; unknown health stays unknown.
+
+Classify each attempted operation before deciding whether to retry:
+
+- **Local request assembly failed before provider invocation:** correct the
+  caller input within existing authority and make one bounded corrected
+  attempt. This does not require a new permission ceremony or service repair.
+  If invocation may have occurred, preserve the unknown effect and reconcile
+  it first rather than assuming this is a pre-invocation failure.
+- **Provider authentication, configuration, access or transport failure:**
+  stop the affected operation and retain its exact failed boundary and evidence,
+  including provider errors embedded in an exit-zero response. Do not retry
+  unchanged on a timer or blanket-block unrelated working operation families.
+  A later attempt needs genuinely changed evidence or corrected caller input,
+  a stated bound and the selected owner's safeguards. Preserve the original
+  failure, clocks, attempt budget and unknown effects; no credential bypass or
+  implied repair authority.
+- **Healthy empty success:** claim an empty population only after a successful,
+  complete scoped enumeration with no provider error. Empty/unknown capture,
+  partial pages or a success footer alone never establish an empty source.
+
+When activation or repair is separately held, preserve that hold and route one
+concrete blocker through the existing escalation owner: condition, evidence,
+impact, next owner, resumption condition and default path. An unanswered approval
+form is not approval; a revisit or default cannot clear the hold. Repeated
+unchanged healthy-coordinator/zero-lane observations are not progress or service
+coverage. If authorized and supported, manual review can continue for unattempted
+eligible retained candidates without the absent loop or optional API. Preserve
+their eligibility, source validity, deduplication and original failure budgets;
+manual operation is not a workaround for the failed boundary or held effect.
+
 ## Merge policy mapping
 
 | Repository flow | Required handling |
@@ -210,6 +249,9 @@ required checks, thread resolution, mergeability, draft and holds separately.
 Negative/ambiguous evidence remains blocking where required. Only confirmed
 policy-compatible retained authority can avoid a redundant review; it never
 authorizes a new stale-candidate post.
+Retained source assessment and current native review authority are separate:
+apply the adopted mode's clean-rebase/current-authority procedure, including
+first official review on a requested newer head when required.
 
 Do not copy an adopter's timing, labels, exceptions or human roster. Approval
 is not consent; absence of a configured consent requirement is not permission.

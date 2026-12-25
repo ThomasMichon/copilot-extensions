@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
-ARGUMENTS = (
+import argparse
+from typing import Any
+
+ARGUMENTS: tuple[tuple[str, dict[str, Any]], ...] = (
     ("--json", {"action": "store_true", "help": "JSON output mode (stdout is JSON only)"}),
     ("--current", {"action": "store_true",
                    "help": "Read the resident current-roster contract; never scan or recompute in the caller."}),
@@ -36,10 +39,31 @@ ARGUMENTS = (
                    "help": "Before listing one --worktree-id, repair its missing session registry and refresh bound/mux liveness"}),
     ("--glance", {"action": "store_true",
                   "help": "Compact, agent-digestible summary of active worktrees."}),
+    ("--all-projects", {"action": "store_true",
+                        "help": "Enumerate worktrees across all registered worktree-class repositories in one pass"}),
+    ("--agent-bound", {"action": "store_true",
+                       "help": "Keep only agent-bound worktrees (with a head session: bound-here or handed-off)"}),
+    ("--headless", {"action": "store_true",
+                    "help": "Keep only non-agent-bound (owned/driven/headless) worktrees without a head session"}),
+    ("--not-active", {"action": "store_true",
+                      "help": "Exclude worktrees whose closure/display state is ACTIVE"}),
+    ("--not-final", {"action": "store_true",
+                     "help": "Exclude worktrees whose closure state is FINAL"}),
+    ("--sort", {"default": None, "choices": ["oldest", "newest"],
+                "help": "Order rows by started_at ('oldest' or 'newest')"}),
 )
 
+INVENTORY_FLAGS = frozenset({
+    "--all-projects",
+    "--agent-bound",
+    "--headless",
+    "--not-active",
+    "--not-final",
+    "--sort",
+})
 
-def add_parsers(sub) -> None:
+
+def add_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     parser = sub.add_parser("list", help="List worktrees from tracking records")
     for flag, options in ARGUMENTS:
         parser.add_argument(flag, **options)

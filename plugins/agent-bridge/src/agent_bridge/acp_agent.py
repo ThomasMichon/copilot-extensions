@@ -18,20 +18,21 @@ from __future__ import annotations
 import asyncio
 import logging
 from contextlib import asynccontextmanager
-from typing import Any
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from typing import Any, Literal, cast
+
+from typing_extensions import TypedDict
 
 from acp import (
     PROTOCOL_VERSION,
     Agent,
     RequestError,
-    start_tool_call,
-    update_agent_message_text,
-    update_agent_thought_text,
-    update_tool_call,
 )
 from acp.agent.connection import AgentSideConnection
 from acp.schema import (
     AgentCapabilities,
+    AgentMessageChunk,
+    AgentThoughtChunk,
     AllowedOutcome,
     AudioContentBlock,
     ClientCapabilities,
@@ -54,6 +55,8 @@ from acp.schema import (
     SessionListCapabilities,
     SessionResumeCapabilities,
     TextContentBlock,
+    ToolCallProgress,
+    ToolCallStart,
     ToolCallUpdate,
     UsageUpdate,
 )
@@ -61,12 +64,35 @@ from acp.schema import (
 from . import __version__
 from .agent_registry import AgentResolver
 from .events import SseEvent
-from .models import SessionStatus
+from .session_status import SessionStatus
 from .session_manager import Session, SessionManager
+from .session_monitoring import session_host_reaping_tripped
+from .session_host.host_record import is_unreapable
 from .transport import SpawnTarget
 from .privileged_plugins import PrivilegedContext
 
 log = logging.getLogger("agent-bridge")
+
+_StopReason = Literal["end_turn", "max_tokens", "max_turn_requests", "refusal", "cancelled"]
+_ContentBlock = (
+    TextContentBlock | ImageContentBlock | AudioContentBlock
+    | ResourceContentBlock | EmbeddedResourceContentBlock
+)
+_PermissionCallback = Callable[
+    [str, list[PermissionOption], ToolCallUpdate], Awaitable[RequestPermissionResponse],
+]
+
+
+class _SessionContext(TypedDict, total=False):
+    caller_id: str | None
+    caller_session_id: str | None
+    caller_owner_ref: str | None
+    copilot_args: list[str]
+    env_overrides: dict[str, str]
+    mcp_servers: list[dict[str, Any]] | None
+    model: str | None
+    effort: str | None
+
 
 # Valid ACP stop reasons
 _VALID_STOP_REASONS = frozenset({
@@ -83,29 +109,27 @@ _singleton_slot_locks: dict[str, asyncio.Lock] = {}
 _singleton_slot_locks_guard = asyncio.Lock()
 
 
-def _normalize_stop_reason(reason: str | None) -> str:
+def _normalize_stop_reason(reason: str | None) -> _StopReason:
     """Clamp stop reason to ACP-valid values."""
     if reason and reason in _VALID_STOP_REASONS:
-        return reason
+        return cast(_StopReason, reason)
     return "end_turn"
 
 
-def _extract_text(
-    prompt: list[
-        TextContentBlock
-        | ImageContentBlock
-        | AudioContentBlock
-        | ResourceContentBlock
-        | EmbeddedResourceContentBlock
-    ],
-) -> str:
+def _canonical_session_id(session_id: str, session: Any) -> str:
+    """The bridge id of ``session``, which a caller may have named by its native ACP id."""
+    raw = getattr(session, "session_id", None)
+    return raw if isinstance(raw, str) and raw else session_id
+
+
+def _extract_text(prompt: Sequence[_ContentBlock]) -> str:
     """Concatenate text content blocks from an ACP prompt."""
     parts = []
     for block in prompt:
         if isinstance(block, TextContentBlock):
             parts.append(block.text)
     if not parts:
-        raise RequestError.invalid_params("Prompt must contain at least one text block")
+        raise RequestError.invalid_params({"reason": "Prompt must contain at least one text block"})
     return "".join(parts)
 
 
@@ -121,22 +145,30 @@ def _event_to_acp_update(event: SseEvent) -> Any | None:
     if etype == "agent_message":
         text = data.get("text", "")
         if text:
-            return update_agent_message_text(text)
+            return AgentMessageChunk(
+                session_update="agent_message_chunk",
+                content=TextContentBlock(type="text", text=text),
+            )
 
     elif etype == "agent_thought":
         text = data.get("text", "")
         if text:
-            return update_agent_thought_text(text)
+            return AgentThoughtChunk(
+                session_update="agent_thought_chunk",
+                content=TextContentBlock(type="text", text=text),
+            )
 
     elif etype == "tool_call_start":
-        return start_tool_call(
+        return ToolCallStart(
+            session_update="tool_call",
             tool_call_id=data.get("tool_call_id", ""),
             title=data.get("title", ""),
             kind=data.get("kind"),
         )
 
     elif etype == "tool_call_update":
-        return update_tool_call(
+        return ToolCallProgress(
+            session_update="tool_call_update",
             tool_call_id=data.get("tool_call_id", ""),
             status=data.get("status"),
         )
@@ -149,16 +181,13 @@ def _event_to_acp_update(event: SseEvent) -> Any | None:
             session_update="usage_update",
             size=ctx_size,
             used=ctx_used,
-            input_tokens=data.get("input_tokens"),
-            output_tokens=data.get("output_tokens"),
-            model=data.get("model"),
         )
 
     return None
 
 
 @asynccontextmanager
-async def _hold_singleton_slot_lock(slot_key: str):
+async def _hold_singleton_slot_lock(slot_key: str) -> AsyncIterator[None]:
     """Acquire a per-slot lock and prune it once it goes fully idle."""
     async with _singleton_slot_locks_guard:
         lock = _singleton_slot_locks.get(slot_key)
@@ -209,6 +238,14 @@ class BridgeAgent(Agent):
         self._conn: AgentSideConnection | None = None
         self._owned_sessions: set[str] = set()
         self._adopted_sessions: set[str] = set()
+        # Sessions this connection observes, counted as live subscribers so the
+        # idle reaper never frees a session an ACP client is still connected to.
+        self._subscribed_sessions: set[str] = set()
+        # Each id a caller named a subscribed session by -> its canonical bridge id.
+        self._subscribed_aliases: dict[str, str] = {}
+        # Per session, the cancels this connection sent: a prompt whose
+        # admission one of them refused reports ``cancelled``.
+        self._cancels: dict[str, int] = {}
 
     def on_connect(self, conn: Any) -> None:
         """Called by the SDK when the upstream connection is established."""
@@ -258,7 +295,9 @@ class BridgeAgent(Agent):
         # (e.g. /acp/session/<id>) rather than spawning a new downstream agent.
         if self._adopt_session_id:
             if context is not None:
-                raise RequestError.invalid_params("Privileged preparation cannot adopt an existing session")
+                raise RequestError.invalid_params(
+                    {"reason": "Privileged preparation cannot adopt an existing session"},
+                )
             return await self._adopt_existing(
                 self._adopt_session_id, role="guest",
             )
@@ -281,27 +320,36 @@ class BridgeAgent(Agent):
 
     async def prompt(
         self,
-        prompt: list[
-            TextContentBlock
-            | ImageContentBlock
-            | AudioContentBlock
-            | ResourceContentBlock
-            | EmbeddedResourceContentBlock
-        ],
-        session_id: str,
+        session_id: str | list[_ContentBlock],
+        prompt: list[_ContentBlock] | str,
         message_id: str | None = None,
         **kwargs: Any,
     ) -> PromptResponse:
+        # Preserve direct callers using Bridge's previous positional argument order.
+        if isinstance(session_id, list) and isinstance(prompt, str):
+            session_id, prompt = prompt, session_id
+        if not isinstance(session_id, str) or isinstance(prompt, str):
+            raise RequestError.invalid_params({"reason": "Prompt requires a session ID and content blocks"})
         text = _extract_text(prompt)
         session = self._sm.get_session(session_id)
         if not session:
-            raise RequestError.invalid_params(f"Session '{session_id}' not found")
+            raise RequestError.invalid_params({"reason": f"Session '{session_id}' not found"})
 
         # Capture cursor BEFORE submitting so we don't miss early events
         cursor = session.event_log.latest_id if session.event_log else 0
 
         # Submit prompt (returns immediately, runs in background)
-        await self._sm.submit_prompt(session_id, text)
+        from .turn_admission import TeardownRacedError
+
+        cancels = self._cancels.get(session_id, 0)
+        try:
+            await self._sm.submit_prompt(session_id, text)
+        except TeardownRacedError:
+            if self._cancels.get(session_id, 0) == cancels:
+                raise
+            # This connection cancelled the turn while it was being admitted
+            # (an implicit resume, say): ACP answers that prompt ``cancelled``.
+            return PromptResponse(stop_reason="cancelled")
 
         # Stream events until turn completes
         stop_reason = await self._forward_events(session, session_id, cursor)
@@ -310,13 +358,23 @@ class BridgeAgent(Agent):
 
     async def cancel(self, session_id: str, **kwargs: Any) -> None:
         session = self._sm.get_session(session_id)
-        if session and session.client:
-            await session.client.cancel_prompt()
+        if session:
+            from .turn_admission import drop_unsent_turn, teardown_fence
+
+            # Fenced for every session, so an admission still awaiting (an
+            # implicit resume with no client yet) is refused; only the cancel
+            # RPC needs a client. Fenced until written, so a turn admitted
+            # meanwhile is not cancelled.
+            self._cancels[session_id] = self._cancels.get(session_id, 0) + 1
+            with teardown_fence(session):
+                drop_unsent_turn(session)
+                if (client := session.client) is not None:
+                    await client.cancel_prompt(force=True)
 
     async def list_sessions(
         self,
-        cursor: str | None = None,
         cwd: str | None = None,
+        cursor: str | None = None,
         additional_directories: list[str] | None = None,
         **kwargs: Any,
     ) -> ListSessionsResponse:
@@ -330,7 +388,7 @@ class BridgeAgent(Agent):
             sessions=[
                 SessionInfo(
                     session_id=s.session_id,
-                    cwd=s.target.cwd,
+                    cwd=s.target.cwd or "",
                     title=s.name,
                 )
                 for s in sessions
@@ -341,8 +399,8 @@ class BridgeAgent(Agent):
         self,
         cwd: str,
         session_id: str,
-        additional_directories: list[str] | None = None,
         mcp_servers: list[Any] | None = None,
+        additional_directories: list[str] | None = None,
         **kwargs: Any,
     ) -> LoadSessionResponse | None:
         from .privileged_plugins import preference_options, read_context, receipt, require_bound_session
@@ -350,7 +408,8 @@ class BridgeAgent(Agent):
         context = read_context(kwargs, self._default_agent)
         session = self._sm.get_session(session_id)
         if not session:
-            raise RequestError.invalid_params(f"Session '{session_id}' not found")
+            raise RequestError.invalid_params({"reason": f"Session '{session_id}' not found"})
+        canonical_id = _canonical_session_id(session_id, session)  # before a resume rotates ids
         if context is not None:
             require_bound_session(session, context)
             if session.status != SessionStatus.STOPPED:
@@ -366,7 +425,7 @@ class BridgeAgent(Agent):
                 session_id, permission_callback=permission_cb,
                 allow_recreate=context is None,
             )
-        self._track_session(session_id)
+        self._track_session(session_id, canonical_id=canonical_id)
         if context is not None:
             return LoadSessionResponse(
                 field_meta=receipt(session, context),
@@ -376,8 +435,8 @@ class BridgeAgent(Agent):
 
     async def resume_session(
         self,
-        cwd: str,
         session_id: str,
+        cwd: str,
         additional_directories: list[str] | None = None,
         mcp_servers: list[Any] | None = None,
         **kwargs: Any,
@@ -385,10 +444,11 @@ class BridgeAgent(Agent):
         from .privileged_plugins import META_KEY
 
         if META_KEY in kwargs:
-            raise RequestError.invalid_params("Privileged context requires session/load")
+            raise RequestError.invalid_params({"reason": "Privileged context requires session/load"})
         session = self._sm.get_session(session_id)
         if not session:
-            raise RequestError.invalid_params(f"Session '{session_id}' not found")
+            raise RequestError.invalid_params({"reason": f"Session '{session_id}' not found"})
+        canonical_id = _canonical_session_id(session_id, session)
         if session.status == SessionStatus.STOPPED:
             permission_cb = self._make_permission_callback()
             # See load_session: cold-recreate rather than 500 a resumable
@@ -397,24 +457,33 @@ class BridgeAgent(Agent):
                 session_id, permission_callback=permission_cb,
                 allow_recreate=True,
             )
-        self._track_session(session_id)
+        self._track_session(session_id, canonical_id=canonical_id)
         return ResumeSessionResponse()
 
     async def close_session(self, session_id: str, **kwargs: Any) -> CloseSessionResponse | None:
-        await self._sm.end_session(session_id)
-        self._owned_sessions.discard(session_id)
-        self._adopted_sessions.discard(session_id)
+        # A native ACP id may have rotated since it was subscribed: end by the
+        # canonical id. A refused end keeps this connection's state for a retry.
+        target_id = self._subscribed_aliases.get(session_id, session_id)
+        await self._sm.end_session(target_id)
+        for sid in (session_id, target_id):
+            self._owned_sessions.discard(sid)
+            self._adopted_sessions.discard(sid)
+        self._unsubscribe_session(session_id)
         return CloseSessionResponse()
 
     # -- Unsupported methods -------------------------------------------------
 
-    async def fork_session(self, cwd: str, session_id: str, **kwargs: Any) -> Any:
+    async def fork_session(
+        self, session_id: str, cwd: str,
+        additional_directories: list[str] | None = None,
+        mcp_servers: list[Any] | None = None, **kwargs: Any,
+    ) -> Any:
         raise RequestError.method_not_found("session/fork")
 
     async def set_config_option(self, config_id: str, session_id: str, value: Any, **kwargs: Any) -> Any:
         raise RequestError.method_not_found("session/setConfigOption")
 
-    async def set_session_mode(self, mode_id: str, session_id: str, **kwargs: Any) -> Any:
+    async def set_session_mode(self, session_id: str, mode_id: str, **kwargs: Any) -> Any:
         raise RequestError.method_not_found("session/setMode")
 
     async def set_session_model(self, model_id: str, session_id: str, **kwargs: Any) -> Any:
@@ -431,7 +500,7 @@ class BridgeAgent(Agent):
 
     # -- Internal helpers ----------------------------------------------------
 
-    def _track_session(self, session_id: str) -> None:
+    def _track_session(self, session_id: str, *, canonical_id: str | None = None) -> None:
         """Record a session this connection observes.
 
         In adopt mode the session is pre-existing and must never be stopped on
@@ -442,12 +511,38 @@ class BridgeAgent(Agent):
             self._adopted_sessions.add(session_id)
         else:
             self._owned_sessions.add(session_id)
+        self._subscribe_session(session_id, canonical_id=canonical_id)
+
+    def _subscribe_session(self, session_id: str, *, canonical_id: str | None = None) -> None:
+        """Count this connection once as a live subscriber of the session.
+
+        The subscription is held on the canonical bridge id, so a native ACP id
+        that a cold recreation rotates can never leak it.
+        """
+        cid = canonical_id or _canonical_session_id(session_id, self._sm.get_session(session_id))
+        self._subscribed_aliases[session_id] = cid
+        add = getattr(self._sm, "add_subscriber", None)
+        if cid not in self._subscribed_sessions and callable(add):
+            add(cid)
+            self._subscribed_sessions.add(cid)
+
+    def _unsubscribe_session(self, session_id: str) -> None:
+        """Drop this connection's subscription named by ``session_id``, if any."""
+        cid = self._subscribed_aliases.pop(session_id, session_id)
+        for alias in [a for a, c in self._subscribed_aliases.items() if c == cid]:
+            del self._subscribed_aliases[alias]
+        if cid not in self._subscribed_sessions:
+            return
+        self._subscribed_sessions.discard(cid)
+        remove = getattr(self._sm, "remove_subscriber", None)
+        if callable(remove):
+            remove(cid)
 
     def _session_response(self, session_id: str, *, role: str) -> NewSessionResponse:
         """Build a session/new response with the bridge's owner/guest hint."""
         return NewSessionResponse(
             session_id=session_id,
-            _meta={_SESSION_ROLE_META_KEY: {"role": role}},
+            field_meta={_SESSION_ROLE_META_KEY: {"role": role}},
         )
 
     async def _start_owned_session(
@@ -455,12 +550,9 @@ class BridgeAgent(Agent):
     ) -> NewSessionResponse:
         """Start a fresh owned bridge session for this connection."""
         permission_cb = self._make_permission_callback()
-
-        session = await self._sm.start_session(
-            target,
-            agent_name=agent_name,
-            permission_callback=permission_cb,
-            **({
+        context_options: _SessionContext = {}
+        if context is not None:
+            context_options = {
                 "caller_id": context.caller_id,
                 "caller_session_id": context.caller_session_id,
                 "caller_owner_ref": context.caller_owner_ref,
@@ -469,15 +561,28 @@ class BridgeAgent(Agent):
                 "mcp_servers": context.mcp_servers,
                 "model": context.model,
                 "effort": context.effort,
-            } if context is not None else {}),
-        )
+            }
+
+        from .placement_admission import PlacementAdmissionError
+
+        try:
+            session = await self._sm.start_session(
+                target,
+                agent_name=agent_name,
+                permission_callback=permission_cb,
+                placement_guarded=target.type == "local",
+                **context_options,
+            )
+        except PlacementAdmissionError as exc:
+            raise RequestError.invalid_params(exc.detail()) from exc
 
         if session.status == SessionStatus.FAILED:
             raise RequestError.internal_error(
-                f"Failed to start session for agent '{agent_name}'"
+                {"reason": f"Failed to start session for agent '{agent_name}'"},
             )
 
         self._owned_sessions.add(session.session_id)
+        self._subscribe_session(session.session_id, canonical_id=session.session_id)
         log.info(
             "Upstream new_session -> bridge session %s (agent=%s)",
             session.session_id, agent_name,
@@ -523,8 +628,9 @@ class BridgeAgent(Agent):
         session = self._sm.get_session(session_id)
         if not session:
             raise RequestError.invalid_params(
-                f"Session '{session_id}' not found"
+                {"reason": f"Session '{session_id}' not found"},
             )
+        canonical_id = _canonical_session_id(session_id, session)
         if session.status == SessionStatus.STOPPED:
             # See load_session: cold-recreate rather than 500 a resumable
             # session on adopt (dotfiles#1610).
@@ -533,6 +639,7 @@ class BridgeAgent(Agent):
                 allow_recreate=True,
             )
         self._adopted_sessions.add(session_id)
+        self._subscribe_session(session_id, canonical_id=canonical_id)
         log.info(
             "Upstream new_session -> adopted existing bridge session %s",
             session_id,
@@ -544,9 +651,9 @@ class BridgeAgent(Agent):
         if agent_name and self._resolver:
             return await self._resolver.resolve_async(agent_name)
         # Fallback: local agent with upstream cwd
-        return SpawnTarget(type="local", cwd=cwd)
+        return SpawnTarget(type="local", cwd=cwd, explicit_cwd=bool(cwd))
 
-    def _make_permission_callback(self):
+    def _make_permission_callback(self) -> _PermissionCallback:
         """Create a permission callback that forwards to upstream client."""
         conn = self._conn
 
@@ -618,30 +725,94 @@ class BridgeAgent(Agent):
                 # Task done but no turn_complete -- something went wrong
                 return "end_turn"
 
-    async def cleanup(self) -> None:
-        """Stop all owned sessions on disconnect.
+    def _should_reap_host_on_cleanup(self, session_id: str, session: Any) -> bool:
+        """Whether a cleanup stop should also free the session's local Session Host.
 
+        Nothing reattaches a disconnected caller's stopped session, so a local
+        Host left behind would hold its process tree forever; the session stays
+        resumable from its persisted conversation. A remote Host keeps the plain
+        stop, and so does a protected 0-turn session that resumes by reattaching,
+        a session whose Host was adopted with a turn this bridge did not start,
+        and a ``core_v2`` session that is unattached or reattached after a restart
+        (its background sub-agents from before the restart are unknown). The
+        Session Host reaping KillSwitch restores the plain stop for every session.
+        """
+        if session_host_reaping_tripped():
+            return False
+        if getattr(session, "turn_count", 0) <= 0:
+            is_protected = getattr(self._sm, "_is_protected_zero_turn", None)
+            if callable(is_protected) and is_protected(session) is True:
+                return False
+        client = getattr(session, "client", None)
+        if getattr(client, "adopted_hosted_turn", False) is True:
+            return False
+        canonical_id = _canonical_session_id(session_id, session)
+        venue_id = getattr(session, "venue_id", None)
+        if isinstance(venue_id, str):
+            if not venue_id.startswith("local") or client is None:
+                return False
+            adopted = getattr(self._sm, "_adopted_hosts", None)
+            if isinstance(adopted, set) and canonical_id in adopted:
+                return False
+            get_actor = getattr(getattr(self._sm, "_engine", None), "get_actor", None)
+            actor = get_actor(canonical_id) if callable(get_actor) else None
+            return actor is not None and getattr(actor, "reattached_host", False) is not True
+        host_index = getattr(self._sm, "_host_index", None)
+        rec = host_index.get(canonical_id) if host_index is not None else None
+        if rec is None or is_unreapable(rec):
+            return False  # no launch, or one that may still run unknown work
+        return getattr(rec, "boundary", "local") == "local"
+
+    async def cleanup(self, *, preserve_hosts: bool | Callable[[], bool] = False) -> None:
+        """Stop all owned sessions on disconnect, reaping their local Session Hosts.
+
+        A daemon stop or drain (``preserve_hosts``, re-read before each stop, or
+        a draining manager) instead detaches like the shutdown path: Hosts and
+        turns survive for the successor frontend to reattach.
         A session still hosting active background sub-agents is deliberately
         left running (SessionBusyError): the owning caller disconnecting must
         not kill a PR daemon or another agent session that work is waiting on.
         It stays adopted by the bridge and can be reattached later.
+        Every subscription this connection held is released at the end.
         """
         from .session_manager import SessionBusyError
 
-        for sid in list(self._owned_sessions):
-            session = self._sm.get_session(sid)
-            if session and session.status in (
-                SessionStatus.RUNNING, SessionStatus.IDLE, SessionStatus.STARTING,
-            ):
+        try:
+            seen: set[str] = set()
+            for owned_id in list(self._owned_sessions):
+                # A native ACP id may have rotated since: stop by the bridge id.
+                sid = self._subscribed_aliases.get(owned_id, owned_id)
+                if sid in seen:
+                    continue
+                seen.add(sid)
+                session = self._sm.get_session(sid)
+                if not session or session.status not in (
+                    SessionStatus.RUNNING, SessionStatus.IDLE, SessionStatus.STARTING,
+                ):
+                    continue
+                preserve = bool(
+                    preserve_hosts() if callable(preserve_hosts) else preserve_hosts
+                ) or bool(getattr(self._sm, "is_draining", False))
+                cancel_turn = bool(getattr(self._sm, "cancel_turns_on_redeploy", False))
                 try:
-                    await self._sm.stop_session(sid)
+                    if preserve:
+                        await self._sm.stop_session(
+                            sid, cancel_turn=cancel_turn, allow_background_recovery=True,
+                            reap_host=False,
+                        )
+                    else:
+                        await self._sm.stop_session(
+                            sid, reap_host=self._should_reap_host_on_cleanup(sid, session),
+                        )
                     log.info("Stopped owned session %s on cleanup", sid)
                 except SessionBusyError:
                     log.info(
                         "Owned session %s has active background tasks -- left "
                         "running on cleanup", sid,
                     )
-                    continue
                 except Exception:
                     log.warning("Failed to stop session %s on cleanup", sid, exc_info=True)
-        self._owned_sessions.clear()
+        finally:
+            self._owned_sessions.clear()
+            for sid in list(self._subscribed_sessions):
+                self._unsubscribe_session(sid)

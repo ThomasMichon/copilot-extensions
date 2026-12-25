@@ -21,11 +21,12 @@ project could silently mis-scope.
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
-from . import activity, tracking, tracking_write
+from . import activity, tracking, tracking_claims, tracking_write
 
 
-def _follow_up_to_dict(item: tracking.FollowUpRecord) -> dict:
+def _follow_up_to_dict(item: tracking_claims.FollowUpRecord) -> dict[str, Any]:
     return {
         "id": item.id,
         "summary": item.summary,
@@ -39,7 +40,7 @@ def _follow_up_to_dict(item: tracking.FollowUpRecord) -> dict:
     }
 
 
-def apply_follow_up_add(args: dict) -> dict:
+def apply_follow_up_add(args: dict[str, Any]) -> dict[str, Any]:
     """Registered as the ``follow_up_add`` verb. Mirrors the former
     ``follow_ups_cli._follow_ups_add`` transaction exactly: raises no
     exception of its own -- an owner-frozen rejection (``ValueError`` from
@@ -49,7 +50,7 @@ def apply_follow_up_add(args: dict) -> dict:
     yaml_path = Path(args["yaml_path"])
     summary = args["summary"]
     refs = [
-        tracking.FollowUpRef(kind=r["kind"], ref=r["ref"]) for r in args.get("refs") or []
+        tracking_claims.FollowUpRef(kind=r["kind"], ref=r["ref"]) for r in args.get("refs") or []
     ]
 
     with tracking._RecordLock(yaml_path, require_sidecar=True):
@@ -73,7 +74,7 @@ def apply_follow_up_add(args: dict) -> dict:
     return {"ok": True, "follow_up": _follow_up_to_dict(item), "reopened": reopened}
 
 
-def apply_follow_up_resolve(args: dict) -> dict:
+def apply_follow_up_resolve(args: dict[str, Any]) -> dict[str, Any]:
     """Registered as the ``follow_up_resolve`` verb."""
     worktree_id = args["worktree_id"]
     yaml_path = Path(args["yaml_path"])
@@ -102,7 +103,7 @@ def apply_follow_up_resolve(args: dict) -> dict:
     return {"ok": True, "follow_up": _follow_up_to_dict(item)}
 
 
-def apply_follow_up_dismiss(args: dict) -> dict:
+def apply_follow_up_dismiss(args: dict[str, Any]) -> dict[str, Any]:
     """Registered as the ``follow_up_dismiss`` verb."""
     worktree_id = args["worktree_id"]
     yaml_path = Path(args["yaml_path"])
@@ -133,7 +134,7 @@ def _settle_legacy_follow_up(
     *,
     result_ref: str | None = None,
     reason: str | None = None,
-) -> dict:
+) -> dict[str, Any]:
     """Settle only the boolean obligation, under the caller's record lock."""
     dismissed = reason is not None
     evidence = reason if dismissed else result_ref
@@ -160,7 +161,7 @@ def _settle_legacy_follow_up(
             "requires its own owner reconciliation, not reuse of earlier evidence",
         }
     now = tracking._now_iso()
-    item = tracking.FollowUpRecord(
+    item = tracking_claims.FollowUpRecord(
         id="legacy",
         summary="Legacy boolean follow-up",
         state="open",
@@ -178,15 +179,18 @@ def _settle_legacy_follow_up(
     # Full-record writers preserve the boolean with this existing revision.
     record.effort_revision += 1
     tracking.save_record(record, yaml_path)
+    extra_log: dict[str, Any] = (
+        {"reason": item.reason} if dismissed else {"result_ref": item.result_ref}
+    )
     activity.log_event(
         "follow_up_dismissed" if dismissed else "follow_up_resolved",
         worktree_id=record.worktree_id,
         follow_up_id=item.id,
-        **({"reason": item.reason} if dismissed else {"result_ref": item.result_ref}),
+        **extra_log,
     )
     return {"ok": True, "follow_up": _follow_up_to_dict(item)}
 
 
-tracking_write.register_verb("follow_up_add", apply_follow_up_add)
+tracking_write.register_verb("follow_up_add", apply_follow_up_add, version=2)
 tracking_write.register_verb("follow_up_resolve", apply_follow_up_resolve, version=2)
 tracking_write.register_verb("follow_up_dismiss", apply_follow_up_dismiss, version=2)

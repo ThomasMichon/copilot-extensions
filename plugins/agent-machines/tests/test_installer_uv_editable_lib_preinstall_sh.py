@@ -22,7 +22,7 @@ pytestmark = pytest.mark.guard
 LIB_ORDER = [
     "dropin-registry", "plugin-resolve", "agent-procutil",
     "remote-login-shell", "machine-transport", "installation-context",
-    "installer-readiness", "plugin-activation",
+    "installer-readiness", "cli-core", "killswitch", "plugin-activation",
 ]
 
 
@@ -67,10 +67,9 @@ venv_python_stub() {{
        "$7" == --python && "$8" == "$VENV_PYTHON" ]] ||
         _fail 'Preinstall bypassed canonical dependency policy'
     if [[ "$HAVE_UV" == 1 ]]; then
-        [[ "$#" == 26 && "$9" == --reinstall-package &&
-           "${{25}}" == "$PLUGIN_DIR" && "${{26}}" == --quiet ]] ||
-            _fail 'Root transaction lost workspace refresh inputs'
-        printf 'ROOT_INSTALL:%s\\n' "${{25}}"
+        [[ "$#" == 10 && "$9" == "$PLUGIN_DIR" && "${{10}}" == --quiet ]] ||
+            _fail 'Root transaction must install the plugin closure without cache busts'
+        printf 'ROOT_INSTALL:%s\\n' "$9"
         return
     else
         [[ "$#" == 10 && "$9" == --quiet ]] || _fail 'Invalid policy arguments'
@@ -102,7 +101,7 @@ def _make_libs(root: Path) -> None:
         (lib_dir / "pyproject.toml").write_text("[project]\n", encoding="utf-8")
 
 
-def test_preinstall_loop_preserves_canonical_policy_for_pip_fallback():
+def test_preinstall_loop_preserves_canonical_policy_for_pip_fallback() -> None:
     loop = _extract_loop()
     assert loop.count(
         '"$VENV_PYTHON" -I -B "$SCRIPT_DIR/installer_dependency_policy.py" '
@@ -114,7 +113,7 @@ def test_preinstall_loop_preserves_canonical_policy_for_pip_fallback():
 @pytest.mark.parametrize("have_uv", [True, False])
 def test_preinstall_loop_resolves_plugin_local_copy_and_orders_correctly(
     have_uv: bool, tmp_path: Path
-):
+) -> None:
     bash = shutil.which("bash")
     if os.name == "nt" or not bash:
         pytest.skip("native POSIX bash is unavailable")
@@ -135,7 +134,7 @@ def test_preinstall_loop_resolves_plugin_local_copy_and_orders_correctly(
         assert not installs
         assert proc.stdout.count("ROOT_INSTALL:") == 1
         return
-    assert len(installs) == 8
+    assert len(installs) == 10
     order = [Path(p).name for p in installs]
     assert order == LIB_ORDER
     assert order.index("plugin-activation") > order.index("dropin-registry")
@@ -147,7 +146,7 @@ def test_preinstall_loop_resolves_plugin_local_copy_and_orders_correctly(
 @pytest.mark.parametrize("have_uv", [True, False])
 def test_preinstall_loop_falls_back_to_repo_root_canonical_when_absent(
     have_uv: bool, tmp_path: Path
-):
+) -> None:
     bash = shutil.which("bash")
     if os.name == "nt" or not bash:
         pytest.skip("native POSIX bash is unavailable")
@@ -170,14 +169,14 @@ def test_preinstall_loop_falls_back_to_repo_root_canonical_when_absent(
         assert not installs
         assert proc.stdout.count("ROOT_INSTALL:") == 1
         return
-    assert len(installs) == 8
+    assert len(installs) == 10
     assert [Path(p).name for p in installs] == LIB_ORDER
     for resolved in installs:
         assert os.path.realpath(resolved).startswith(os.path.realpath(str(canonical)))
 
 
 @pytest.mark.parametrize("have_uv", [True, False])
-def test_source_preinstall_refuses_canonical_fallback(have_uv: bool, tmp_path: Path):
+def test_source_preinstall_refuses_canonical_fallback(have_uv: bool, tmp_path: Path) -> None:
     bash = shutil.which("bash")
     if os.name == "nt" or not bash:
         pytest.skip("native POSIX bash is unavailable")

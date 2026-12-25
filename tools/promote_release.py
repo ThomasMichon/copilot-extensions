@@ -44,20 +44,23 @@ import os
 import subprocess
 import sys
 import tempfile
-import types
 from pathlib import Path
+from typing import Any, cast
+from promotion_versions import prepare_versions, seed_versions
 from promotion_candidate import (
     CandidateIdentityError, candidate_clock, candidate_environment, format_promotion_message,
     push_candidate,
 )
 from promotion_source_archive import (
-    changefile_existed_at as _changefile_existed_at,
-    git_environment,
+    changefile_existed_at as changefile_existed_at,
+    git_environment as git_environment,
     git_text,
     git_timeout_options,
     is_ancestor,
-    main_version_inputs as _main_version_inputs,
+    main_version_inputs as main_version_inputs,
 )
+_main_version_inputs = main_version_inputs
+_changefile_existed_at = changefile_existed_at
 
 REPO = Path(__file__).resolve().parent.parent
 
@@ -102,8 +105,8 @@ def _is_ancestor(ancestor: str, descendant: str, *, cwd: Path | None = None) -> 
     return is_ancestor(cwd or REPO, ancestor, descendant)
 
 
-def _load_module(path: Path, name: str) -> types.ModuleType:
-    spec = importlib.util.spec_from_file_location(name, path)
+def _load_module(path: Path, name: str) -> Any:
+    spec = importlib.util.spec_from_file_location(name, path)  # type: Any
     module = importlib.util.module_from_spec(spec)
     assert spec.loader is not None
     spec.loader.exec_module(module)
@@ -134,7 +137,7 @@ def remove_scratch_worktree(scratch: Path, *, repo: Path = REPO) -> None:
     _git(["worktree", "remove", "--force", str(scratch)], cwd=repo, check=False)
 
 
-def _seed_versions_from_main(scratch: Path, main_head: str, *, acc, repo: Path) -> None:
+def _seed_versions_from_main(scratch: Path, main_head: str, *, acc: Any, repo: Path) -> None:
     """Overwrite every plugin's version-bearing surfaces in the scratch tree
     with whatever ``main`` last actually shipped for it, BEFORE any new bump
     is computed.
@@ -154,112 +157,16 @@ def _seed_versions_from_main(scratch: Path, main_head: str, *, acc, repo: Path) 
     plugins on `main` back to their pre-bump versions this exact way (e.g.
     agent-bridge 0.4.1-dev1 -> 0.4.0-dev551) -- that fix was necessary but
     not sufficient on its own; this seed step is the other required half."""
-    plugins_dir = scratch / "plugins"
-    seed_result: dict[str, tuple[str, str]] = {}
-    plugin_dirs = (
-        [path for path in sorted(plugins_dir.iterdir()) if path.is_dir()]
-        if plugins_dir.is_dir() else []
-    )
-    consumers = acc.iter_standalone_consumer_names() + acc.iter_library_consumer_names()
-    metadata = _main_version_inputs(repo, main_head, [
-        *(f"plugins/{path.name}/plugin.json" for path in plugin_dirs),
-        *(f"{consumer}/pyproject.toml" for consumer in consumers),
-    ])
-    for plugin_dir in plugin_dirs:
-        plugin = plugin_dir.name
-        main_pj_raw = metadata.get(f"plugins/{plugin}/plugin.json", "").strip()
-        if not main_pj_raw:
-            continue  # never shipped on main yet -- dev's own literal stands as-is
-        try:
-            main_version = json.loads(main_pj_raw)["version"]
-        except (json.JSONDecodeError, KeyError):
-            continue
-        dev_version = acc.read_plugin_json_version(plugin)
-        if dev_version is None or dev_version == main_version:
-            continue
-        seed_result[plugin] = (dev_version, main_version)
-    # A standalone, out-of-plugin consumer (e.g. `worktree-manager`) ships
-    # its own `pyproject.toml` [project].version instead of a plugin.json --
-    # it needs the exact same main-is-truth seeding, or a promotion round
-    # with no new changefile for it would regress it back to dev's stale
-    # literal (or repeat an already-shipped bump) the same way an
-    # un-seeded plugin would (PR #4514 review).
-    parser = getattr(acc, "_project_version_from_text", None)
-    for consumer in consumers:
-        main_version = (
-            parser(metadata.get(f"{consumer}/pyproject.toml", "")) if parser is not None
-            else acc._project_version_at(main_head, f"{consumer}/pyproject.toml")
-        )
-        if main_version is None:
-            continue  # never shipped on main yet -- dev's own literal stands as-is
-        dev_version = acc.read_consumer_version(consumer)
-        if dev_version is None or dev_version == main_version:
-            continue
-        seed_result[consumer] = (dev_version, main_version)
-    if seed_result:
-        missing = set(seed_result) - set(acc.apply(seed_result))
-        if missing:
-            raise PromotionError(f"cannot seed shipped versions for: {', '.join(sorted(missing))}")
-
-
-def _sync_instruction_projections(
-    scratch: Path, *, trusted_source: Path | None = None,
-) -> list[str]:
-    """Re-render any declarative instruction-projection files (e.g.
-    ``.github/instructions/efforts/completion-gate.instructions.md``) so
-    they reflect the version bumps ``consume_pending_changes`` just applied.
-
-    These projections embed their source plugin's version verbatim in
-    rendered content (``[owner: <plugin>@<version>]``) -- a version surface
-    neither ``accumulate_bumps.py`` nor ``check-version-consistency.py``
-    tracks, so it silently drifted on every real promotion that bumped a
-    plugin owning one until this call existed: confirmed live on `main`
-    (ThomasMichon/copilot-extensions#3378 fixed the symptom once by hand;
-    this closes the actual gap that let it recur, 2026-09-25). Delegates to
-    the plugin's own CLI (``manage-instruction-projections.py sync``)
-    rather than reimplementing its rendering/locking rules here.
-
-    Returns the list of destination paths that changed; an empty list if
-    the customizing-copilot plugin (or this script) isn't present in the
-    tree at all -- this sweep is best-effort and never a hard dependency of
-    promotion (a synthetic/stripped-down checkout, e.g. this module's own
-    test fixtures, simply has nothing to sync)."""
-    relative = (
-        Path("plugins") / "customizing-copilot" / "skills" / "reviewing-customizations"
-        / "scripts" / "manage-instruction-projections.py"
-    )
-    script = (trusted_source or scratch) / relative
-    if not (scratch / relative).exists() or not script.exists():
-        return []
-    from promotion_source_archive import run_composition_child
-
-    proc = run_composition_child(
-        [sys.executable, str(script), "sync", str(scratch), "--json"],
-        capture_output=True, text=True, env=git_environment(),
-        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-        **git_timeout_options(),
-    )
     try:
-        payload = json.loads(proc.stdout) if proc.stdout.strip() else None
-    except json.JSONDecodeError:
-        payload = None
-    if payload is None or proc.returncode not in (0, 1):
-        raise PromotionError(
-            "instruction-projection sync crashed "
-            f"(exit {proc.returncode}): {proc.stderr.strip() or proc.stdout.strip()}"
-        )
-    if payload.get("blocking"):
-        raise PromotionError(
-            "instruction-projection sync reported blocking finding(s) -- "
-            f"refusing to promote unsynced projections: {json.dumps(payload.get('findings', []))}"
-        )
-    return list(payload.get("changed", []))
+        seed_versions(scratch, main_head, acc=acc, repo=repo)
+    except ValueError as error:
+        raise PromotionError(str(error)) from error
 
 
 def consume_pending_changes(
     scratch: Path, *, last_dev_head: str | None = None, main_head: str, repo: Path = REPO,
     trusted_source: Path | None = None, allocate_versions: bool = True,
-) -> dict:
+) -> dict[str, Any]:
     """Compose candidate data with its own or explicitly trusted signing tooling.
 
     ``allocate_versions=False`` retains Main versions and omits only scratch
@@ -294,40 +201,15 @@ def consume_pending_changes(
         reader(parallel=parallel_reads())
         if "parallel" in inspect.signature(reader).parameters else reader()
     )
-    _seed_versions_from_main(scratch, main_head, acc=acc, repo=repo)
     changefile_names = [p.name for p, _data in all_changefiles]
-    if not allocate_versions:
-        new_entries = []
-    elif last_dev_head is None:
-        new_entries = all_changefiles
-    else:
-        new_entries = [
-            (path, data) for path, data in all_changefiles
-            if not _changefile_existed_at(last_dev_head, path.name, repo=repo)
-        ]
-    newly_applied_names = [path.name for path, _data in new_entries]
-
-    grouped: dict[str, list[str]] = {}
-    for _path, data in new_entries:
-        for change in data.get("changes", []):
-            grouped.setdefault(change["plugin"], []).append(change["type"])
-    computed = acc.compute(grouped)
-    applied = acc.apply(computed) if computed else []
-    unapplied = sorted(set(computed) - set(applied))
-    if unapplied:
-        # A computed bump that `apply()` could not actually write (a
-        # manifest-format edge case `apply()` doesn't recognize, a
-        # missing file, etc.) must never be silently accepted --
-        # consuming the changefile below regardless would ship the OLD
-        # version on `main` while permanently discarding the bump
-        # intent (PR #4514 review, a recurring finding across several
-        # prior rounds' individual TOML-format fixes; this is the
-        # structural fix instead of another one-off format patch).
-        raise PromotionError(
-            f"promotion refused: computed a version bump for "
-            f"{', '.join(unapplied)} but apply() could not write it -- "
-            "fix the underlying manifest(s) before promoting again."
+    try:
+        computed, applied, new_entries = prepare_versions(
+            scratch, main_head, acc=acc, repo=repo, entries=all_changefiles,
+            last_dev_head=last_dev_head, allocate_versions=allocate_versions,
         )
+    except ValueError as error:
+        raise PromotionError(str(error)) from error
+    newly_applied_names = [path.name for path, _data in new_entries]
     if all_changefiles:
         # Delete every changefile physically present, not just the ones
         # that drove a bump this round -- an already-consumed changefile
@@ -340,6 +222,11 @@ def consume_pending_changes(
 
     git_timeout_options()
     materialize_log = mm.materialize(scratch, canonical_root=scratch)
+    if not any(line.startswith("SKIP") for line in materialize_log):
+        from materialize_source_applications import bind_promotion_source
+        materialize_log.extend(bind_promotion_source(
+            scratch, lambda: _git(["rev-parse", "HEAD", "HEAD^{tree}"], cwd=scratch),
+        ))
     git_timeout_options()
     unresolved = [line for line in materialize_log if line.startswith("SKIP")]
     if unresolved:
@@ -349,7 +236,6 @@ def consume_pending_changes(
             "escaping pointer would otherwise ship as an unexpanded stub "
             "in the main snapshot:\n  " + "\n  ".join(unresolved)
         )
-    projections_synced = _sync_instruction_projections(scratch, trusted_source=trusted_source)
 
     from promotion_control import ControlPreservationError, preserve_control
 
@@ -361,7 +247,6 @@ def consume_pending_changes(
         "bumps": {p: computed[p] for p in applied},
         "changefiles_consumed": changefile_names,
         "changefiles_newly_applied": newly_applied_names,
-        "projections_synced": projections_synced,
         "materialize_log": materialize_log,
     }
     if control is not None:
@@ -369,7 +254,7 @@ def consume_pending_changes(
     return summary
 
 
-def _read_pipeline_state(main_head: str, *, repo: Path) -> dict:
+def _read_pipeline_state(main_head: str, *, repo: Path) -> dict[str, Any]:
     """Read the pipeline state committed at ``main_head``, or a fresh
     default state if the commit predates this file's introduction."""
     raw = _git(
@@ -385,12 +270,12 @@ def _read_pipeline_state(main_head: str, *, repo: Path) -> dict:
             "last_rollback": None,
         }
     try:
-        return json.loads(raw)
+        return cast(dict[str, Any], json.loads(raw))
     except json.JSONDecodeError as exc:
         raise PromotionError(f"pipeline state at {main_head} is not valid JSON: {exc}")
 
 
-def _write_pipeline_state_into_scratch(scratch: Path, state: dict) -> None:
+def _write_pipeline_state_into_scratch(scratch: Path, state: dict[str, Any]) -> None:
     path = scratch / PIPELINE_STATE_PATH
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
@@ -558,9 +443,18 @@ def _remove_pycache(root: Path) -> None:
             _shutil.rmtree(cache_dir, ignore_errors=True)
 
 
-def build_promotion_tree(scratch: Path, *, control: dict | None = None) -> str:
+def build_promotion_tree(scratch: Path, *, control: dict[str, Any] | None = None) -> str:
     _remove_pycache(scratch)
-    _git(["add", "-A"], cwd=scratch)
+    # Normalize generated LF inputs through attributes without a checkout round-trip veto.
+    stage = ["-c", "core.safecrlf=false", "add"]
+    _git([*stage, "-A"], cwd=scratch)
+    from materialize_source_applications import promotion_outputs
+    for application in promotion_outputs(scratch):
+        # A generated app is one complete distribution, including ignored source shims.
+        _git([*stage, "-f", "-A", "--", application], cwd=scratch)
+    from promotion_release_scope import project_index
+    # Main carries only the reviewed consumption-side scope; Dev keeps everything.
+    project_index(scratch, _git)
     if control is not None:
         # Stage pinned blobs after checkout filters and core.filemode handling.
         for path, blob in control["files"].items():
@@ -576,31 +470,9 @@ def _tree_excluding_state(tree_sha: str, *, repo: Path) -> str:
     tree is a fair, content-only comparison that never treats a mere
     bookkeeping update (pipeline state) or a freshly re-collected coverage
     baseline with no real code change behind it as a real promotion."""
-    with tempfile.TemporaryDirectory() as tmp:
-        index_file = Path(tmp) / "index"
-        env = git_environment(GIT_INDEX_FILE=str(index_file))
-        subprocess.run(
-            ["git", "read-tree", tree_sha], cwd=str(repo), env=env,
-            check=True, capture_output=True,
-            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-        )
-        subprocess.run(
-            ["git", "rm", "--cached", "-f", "-q", "--ignore-unmatch", PIPELINE_STATE_PATH],
-            cwd=str(repo), env=env, check=True, capture_output=True,
-            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-        )
-        subprocess.run(
-            ["git", "rm", "--cached", "-f", "-q", "-r", "--ignore-unmatch",
-             COVERAGE_BASELINES_DIR],
-            cwd=str(repo), env=env, check=True, capture_output=True,
-            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-        )
-        result = subprocess.run(
-            ["git", "write-tree"], cwd=str(repo), env=env,
-            capture_output=True, text=True, check=True,
-            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-        )
-        return result.stdout.strip()
+    from promotion_source_history import content_tree
+
+    return content_tree(tree_sha, repo=repo)
 
 
 def promote(
@@ -623,7 +495,7 @@ def promote(
     prepare_candidate_dir: Path | None = None,
     frozen_candidate_dir: Path | None = None,
     expected_candidate_sha: str | None = None,
-) -> dict:
+) -> dict[str, Any]:
     """Run one full promotion cycle. Returns a report dict; never raises for
     "nothing to promote" (reported via ``report["promoted"] is False``).
 
@@ -712,12 +584,12 @@ def promote(
             raise PromotionError("a frozen candidate cannot be recomposed")
         if expected_candidate_sha is None:
             raise PromotionError("frozen publication requires the admitted composition SHA")
-        return publish_frozen(
+        return cast(dict[str, Any], publish_frozen(
             frozen_candidate_dir, repo=repo, dev_head=dev_head, main_head=main_head,
             promotion_time=promotion_time, python_artifacts_dir=python_artifacts_dir,
             push=push, candidate_branch=candidate_branch,
             candidate_sha=expected_candidate_sha,
-        )
+        ))
     scratch = add_scratch_worktree(dev_head, repo=repo)
     try:
         summary = consume_pending_changes(
@@ -756,6 +628,7 @@ def promote(
         new_state["last_promotion"] = {
             "dev_head": dev_head,
             "main_before": main_head,
+            "content_tree": content_tree,
             "tag": source_tag,
             "release_id": dev_head,
             "promoted_at": prepared_at,
@@ -806,7 +679,7 @@ def promote(
                     raise PromotionError("existing source release tag binds a different source/composition")
                 if not existing:
                     _git(
-                        ["tag", "-a", tag_name, "-F", "-", commit],
+                        ["tag", "-a", cast(str, tag_name), "-F", "-", commit],
                         cwd=scratch, input_text=message,
                     )
             else:
@@ -815,7 +688,7 @@ def promote(
                 tag_name = None
             if push:
                 _git(["push", "origin", f"{commit}:refs/heads/main"], cwd=scratch)
-                _git(["push", "origin", tag_name], cwd=scratch)
+                _git(["push", "origin", cast(str, tag_name)], cwd=scratch)
 
         report = {
             "promoted": True,
@@ -961,10 +834,6 @@ def main(argv: list[str] | None = None) -> int:
         # `last_promotion.dev_head`, so nothing greps this line any more;
         # it's for human/log visibility only.
         print(f"  changefile-consumed: {name}")
-    for path in report.get("projections_synced", []):
-        # Confirms the version-drift sweep (#3378-recurrence) actually
-        # re-rendered something this run, not just ran silently.
-        print(f"  projection-synced: {path}")
     for plugin in report.get("coverage_baselines_written", []):
         print(f"  coverage-baseline-checked-in: {plugin}")
     if report.get("python_artifacts_exported"):

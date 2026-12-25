@@ -3,24 +3,33 @@
 import copy
 from datetime import datetime, timezone
 import hashlib
+import importlib.metadata
 import io
 import json
+import os
 from pathlib import Path
+import platform
+import sys
 from types import SimpleNamespace
+from typing import Any, NoReturn
 import zipfile
 
 import pytest
 
 import ci_pr_unit_reuse as reuse
-from candidate_qualification_receipt import UnitQualificationError
-from promotion_unit_contract import UnitEvidenceError
-from promotion_unit_tests.test_packet import SOURCE, packet_case as packet_case
+from candidate_qualification_receipt import PACKET_FILES, UnitQualificationError
+import promotion_commit_units as derived_units
+import promotion_release_helpers as helpers
+from promotion_unit_contract import UnitEvidenceError, manifest_digest
+from promotion_unit_tests.test_packet import SOURCE, PacketCase, packet_case as packet_case
+
+DerivedPacket = tuple[Path, reuse.JsonObject, Path]
 
 
-def archive(directory, extra=None):
+def archive(directory: Path, extra: str | None = None) -> bytes:
     stream = io.BytesIO()
     with zipfile.ZipFile(stream, "w") as zipped:
-        for name in reuse.PACKET_FILES:
+        for name in PACKET_FILES:
             zipped.writestr(name, (directory / name).read_bytes())
         if extra:
             zipped.writestr(extra, b"unexpected")
@@ -28,9 +37,22 @@ def archive(directory, extra=None):
 
 
 @pytest.fixture
-def case(packet_case):  # noqa: F811 -- pytest fixture re-export
-    directory, manifest, _, _, root = packet_case
-    environment = {
+def derived_packet(packet_case: PacketCase) -> DerivedPacket:  # noqa: F811 -- pytest fixture re-export
+    """The same passing packet, recorded as commit-bound evidence without digests."""
+    directory, listed, proof, _, root = packet_case
+    manifest = derived_units.build_manifest(
+        nodes=listed["nodes"], sources=listed["sources"], coverage_targets=listed["coverage_targets"],
+    )
+    proof = {**proof, "profile": manifest["profile"], "manifest_sha256": manifest_digest(manifest)}
+    (directory / "unit-manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    (directory / "unit-proof.json").write_text(json.dumps(proof), encoding="utf-8")
+    return directory, manifest, root
+
+
+@pytest.fixture
+def case(derived_packet: DerivedPacket) -> SimpleNamespace:
+    directory, manifest, root = derived_packet
+    environment: dict[str, str] = {
         "GITHUB_EVENT_NAME": "pull_request",
         "GITHUB_REPOSITORY": "example/project",
         "GITHUB_SHA": SOURCE,
@@ -44,7 +66,7 @@ def case(packet_case):  # noqa: F811 -- pytest fixture re-export
         "HOME": "/synthetic/home",
         "PATH": "/synthetic/bin",
     }
-    event = {
+    event: reuse.JsonObject = {
         "number": 7,
         "repository": {"id": 10, "full_name": "example/project"},
         "pull_request": {
@@ -53,7 +75,7 @@ def case(packet_case):  # noqa: F811 -- pytest fixture re-export
             "head": {"sha": "b" * 40, "repo": {"id": 10}},
         },
     }
-    runtime = {
+    runtime: reuse.JsonObject = {
         "python": "test-python",
         "executable_sha256": "3" * 64,
         "implementation": "cpython",
@@ -68,8 +90,8 @@ def case(packet_case):  # noqa: F811 -- pytest fixture re-export
             }
         },
     }
-    identity = reuse.context(environment, event, manifest, runtime)
-    run = {
+    identity = reuse.context(environment, event, runtime)
+    run: reuse.JsonObject = {
         "id": 20,
         "run_attempt": 2,
         "workflow_id": 30,
@@ -83,7 +105,7 @@ def case(packet_case):  # noqa: F811 -- pytest fixture re-export
         "created_at": "2026-01-01T00:00:00Z",
         "pull_requests": [copy.deepcopy(event["pull_request"])],
     }
-    job = {
+    job: reuse.JsonObject = {
         "id": 40,
         "run_id": 20,
         "run_attempt": 2,
@@ -148,7 +170,7 @@ def case(packet_case):  # noqa: F811 -- pytest fixture re-export
     return result
 
 
-def read_provider(case, path, binary=False):
+def read_provider(case: SimpleNamespace, path: str, binary: bool = False) -> Any:
     case.calls.append((path, binary))
     if "workflows/ci.yml/runs?" in path:
         return {"total_count": 1, "workflow_runs": [case.run]}
@@ -160,10 +182,9 @@ def read_provider(case, path, binary=False):
     return case.raw
 
 
-def resolve(case):
+def resolve(case: SimpleNamespace) -> reuse.JsonObject:
     return reuse.resolve(
         case.identity,
-        case.manifest,
         case.root,
         100,
         lambda path, binary=False: read_provider(case, path, binary),
@@ -171,7 +192,7 @@ def resolve(case):
     )
 
 
-def test_reuse_verifies_actual_archive_packet_and_exact_provider_attempt(case):
+def test_reuse_verifies_actual_archive_packet_and_exact_provider_attempt(case: SimpleNamespace) -> None:
     result = resolve(case)
     assert result["mode"] == "reused"
     assert result["origin_run"] == "20" and result["origin_attempt"] == "2"
@@ -179,13 +200,48 @@ def test_reuse_verifies_actual_archive_packet_and_exact_provider_attempt(case):
     assert len(case.calls) == 4 and case.calls[-1][1]
 
 
-def test_artifact_names_bind_each_producing_run_and_attempt(case):
+def test_reused_packets_also_qualify_main_controller_helpers(
+    case: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple[Path, reuse.JsonObject, tuple[str, ...]]] = []
+
+    def qualify(
+        root: Path, manifest: reuse.JsonObject, _coverage: reuse.JsonObject, *,
+        development_root: Path | None = None, controllers: tuple[str, ...] = (),
+    ) -> None:
+        assert development_root is None
+        calls.append((root, manifest, controllers))
+
+    # Main's helpers need the same positive decision coverage as the checkout's.
+    monkeypatch.setattr(helpers, "verify_helper_coverage", qualify)
+    result = reuse.resolve(
+        case.identity, case.root, 100,
+        lambda path, binary=False: read_provider(case, path, binary), case.now,
+        controllers=("main controller",),
+    )
+    assert result["mode"] == "reused"
+    assert calls == [(case.root, case.manifest, ("main controller",))]
+
+
+def test_a_packet_missing_main_controller_helpers_is_refused(
+    case: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def incomplete(*_arguments: object, **_options: object) -> NoReturn:
+        raise UnitEvidenceError("release helper qualification is incomplete")
+
+    monkeypatch.setattr(helpers, "verify_helper_coverage", incomplete)
+    assert reuse.verify_packet(case.directory, SOURCE, case.root)["manifest"] == case.manifest
+    with pytest.raises(UnitEvidenceError, match="release helper"):
+        reuse.verify_packet(case.directory, SOURCE, case.root, ("main controller",))
+
+
+def test_artifact_names_bind_each_producing_run_and_attempt(case: SimpleNamespace) -> None:
     name = reuse.artifact_name(case.identity, 20, 2)
     assert name != reuse.artifact_name(case.identity, 20, 1)
     assert name != reuse.artifact_name(case.identity, 21, 2)
 
 
-def test_context_fingerprints_identify_changes_without_disclosing_values(case):
+def test_context_fingerprints_identify_changes_without_disclosing_values(case: SimpleNamespace) -> None:
     identity = copy.deepcopy(case.identity)
     identity["environment"]["PATH"] = "/private/synthetic/path"
     identity["source_root"] = "/private/synthetic/workspace"
@@ -201,7 +257,9 @@ def test_context_fingerprints_identify_changes_without_disclosing_values(case):
 
 
 @pytest.mark.parametrize("run_id,attempt", [(0, 1), (1, 0), (True, 1), (1, True)])
-def test_artifact_names_refuse_unqualified_origins(case, run_id, attempt):
+def test_artifact_names_refuse_unqualified_origins(
+    case: SimpleNamespace, run_id: int, attempt: int,
+) -> None:
     with pytest.raises(reuse.ReuseUnavailable, match="invalid-artifact-origin"):
         reuse.artifact_name(case.identity, run_id, attempt)
 
@@ -213,7 +271,7 @@ def test_artifact_names_refuse_unqualified_origins(case, run_id, attempt):
         "workflow_sha",
         "base_sha",
         "head_sha",
-        "manifest_sha256",
+        "unit_profile",
         "pr",
         "base_ref",
         "repository_id",
@@ -224,7 +282,7 @@ def test_artifact_names_refuse_unqualified_origins(case, run_id, attempt):
         "source_root",
     ],
 )
-def test_any_unit_input_difference_retains_fresh_execution(case, field):
+def test_any_unit_input_difference_retains_fresh_execution(case: SimpleNamespace, field: str) -> None:
     identity = copy.deepcopy(case.identity)
     identity[field] = 999 if isinstance(identity[field], int) else "different"
     case.identity = identity
@@ -261,17 +319,17 @@ def test_any_unit_input_difference_retains_fresh_execution(case, field):
     ],
 )
 def test_incomplete_failed_stale_or_wrong_attempt_evidence_cannot_authorize_reuse(
-    case,
-    target,
-    key,
-    value,
-):
+    case: SimpleNamespace,
+    target: str,
+    key: str,
+    value: object,
+) -> None:
     getattr(case, target)[key] = value
     with pytest.raises(reuse.ReuseUnavailable):
         reuse.producer(case.identity, case.run, [case.job], case.artifact, case.now)
 
 
-def test_reused_job_without_fresh_upload_cannot_become_another_producer(case):
+def test_reused_job_without_fresh_upload_cannot_become_another_producer(case: SimpleNamespace) -> None:
     case.job["steps"][1]["conclusion"] = "skipped"
     with pytest.raises(reuse.ReuseUnavailable, match="fresh-execution-or-upload"):
         reuse.producer(case.identity, case.run, [case.job], case.artifact, case.now)
@@ -280,7 +338,9 @@ def test_reused_job_without_fresh_upload_cannot_become_another_producer(case):
 @pytest.mark.parametrize(
     "extra", ["../outside", "unit-reuse-context.json", "C:\\outside"]
 )
-def test_archive_inventory_cannot_expand_the_original_three_file_packet(case, extra):
+def test_archive_inventory_cannot_expand_the_original_three_file_packet(
+    case: SimpleNamespace, extra: str,
+) -> None:
     case.raw = archive(case.directory, extra)
     case.artifact["size_in_bytes"] = len(case.raw)
     case.artifact["digest"] = "sha256:" + hashlib.sha256(case.raw).hexdigest()
@@ -290,8 +350,8 @@ def test_archive_inventory_cannot_expand_the_original_three_file_packet(case, ex
 
 @pytest.mark.parametrize("mutation", ["source", "effects", "skip", "coverage"])
 def test_provider_digest_does_not_replace_canonical_coverage_and_phase_validation(
-    case, mutation
-):
+    case: SimpleNamespace, mutation: str
+) -> None:
     path = case.directory / "unit-proof.json"
     proof = json.loads(path.read_bytes())
     if mutation == "source":
@@ -310,13 +370,44 @@ def test_provider_digest_does_not_replace_canonical_coverage_and_phase_validatio
         resolve(case)
 
 
-def test_archive_bytes_must_match_the_immutable_provider_digest(case):
+def test_downloaded_members_share_the_derived_packet_file_bound(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(derived_units, "MAX_DERIVED_FILE_BYTES", 64)
+    monkeypatch.setattr(derived_units, "MAX_DERIVED_PACKET_BYTES", 64 * len(PACKET_FILES))
+    observed: dict[str, bytes] = {}
+
+    def bind(
+        directory: Path, source: str, root: Path, controllers: tuple[str, ...] = (),
+    ) -> reuse.JsonObject:
+        observed.update({name: (directory / name).read_bytes() for name in PACKET_FILES})
+        return {"source": source}
+
+    # Archive admission and bounded extraction stay real; packet semantics have their own controls.
+    monkeypatch.setattr(reuse, "verify_packet", bind)
+    for size in (64, 65):
+        files = {name: b"x" * size for name in PACKET_FILES}
+        stream = io.BytesIO()
+        with zipfile.ZipFile(stream, "w") as zipped:
+            for name, body in files.items():
+                zipped.writestr(name, body)
+        raw = stream.getvalue()
+        artifact = {"digest": "sha256:" + hashlib.sha256(raw).hexdigest(), "size_in_bytes": len(raw)}
+        if size == 64:
+            assert reuse.verify_download(raw, artifact, {"source_sha": SOURCE}, tmp_path) == {"source": SOURCE}
+            assert observed == files
+        else:
+            with pytest.raises(reuse.ReuseUnavailable, match="oversized-unit-packet-file"):
+                reuse.verify_download(raw, artifact, {"source_sha": SOURCE}, tmp_path)
+
+
+def test_archive_bytes_must_match_the_immutable_provider_digest(case: SimpleNamespace) -> None:
     case.artifact["digest"] = "sha256:" + "0" * 64
     with pytest.raises(UnitQualificationError, match="conflicting bytes"):
         resolve(case)
 
 
-def test_current_run_or_future_run_is_never_reused(case):
+def test_current_run_or_future_run_is_never_reused(case: SimpleNamespace) -> None:
     case.run["run_attempt"] = 1
     for run_id in (100, 101):
         case.run["id"] = run_id
@@ -335,28 +426,27 @@ def test_current_run_or_future_run_is_never_reused(case):
     ],
 )
 def test_newer_failed_or_pending_head_qualification_cannot_be_hidden_by_old_success(
-    case,
-    status,
-    conclusion,
-):
+    case: SimpleNamespace,
+    status: str,
+    conclusion: str | None,
+) -> None:
     newer = {**case.run, "id": 50, "status": status, "conclusion": conclusion}
 
-    def read(path, binary=False):
+    def read(path: str, binary: bool = False) -> Any:
         if "workflows/ci.yml/runs?" in path:
             return {"total_count": 2, "workflow_runs": [case.run, newer]}
         assert not binary, "old proof must not be downloaded after the epoch changes"
         return read_provider(case, path, binary)
 
-    result = reuse.resolve(case.identity, case.manifest, case.root, 100, read, case.now)
+    result = reuse.resolve(case.identity, case.root, 100, read, case.now)
     assert result["mode"] == "executed"
     assert result["reason"] == "no-qualified-completed-packet"
 
 
-def test_duplicate_provider_runs_do_not_authorize_reuse(case):
+def test_duplicate_provider_runs_do_not_authorize_reuse(case: SimpleNamespace) -> None:
     with pytest.raises(reuse.ReuseUnavailable, match="invalid-provider-run-inventory"):
         reuse.resolve(
             case.identity,
-            case.manifest,
             case.root,
             100,
             lambda *_: {"total_count": 2, "workflow_runs": [case.run, case.run]},
@@ -364,7 +454,7 @@ def test_duplicate_provider_runs_do_not_authorize_reuse(case):
         )
 
 
-def test_lower_id_failed_retry_invalidates_a_higher_id_success(case):
+def test_lower_id_failed_retry_invalidates_a_higher_id_success(case: SimpleNamespace) -> None:
     retry = {
         **case.run,
         "id": 10,
@@ -375,21 +465,20 @@ def test_lower_id_failed_retry_invalidates_a_higher_id_success(case):
         "updated_at": "2026-01-01T00:00:55Z",
     }
 
-    def read(path, binary=False):
+    def read(path: str, binary: bool = False) -> Any:
         if "workflows/ci.yml/runs?" in path:
             return {"total_count": 2, "workflow_runs": [case.run, retry]}
         assert not binary, "retry epoch must invalidate the old higher-ID artifact"
         return read_provider(case, path, binary)
 
-    result = reuse.resolve(case.identity, case.manifest, case.root, 100, read, case.now)
+    result = reuse.resolve(case.identity, case.root, 100, read, case.now)
     assert result["mode"] == "executed"
 
 
-def test_truncated_head_history_cannot_authorize_an_unknown_failure_epoch(case):
+def test_truncated_head_history_cannot_authorize_an_unknown_failure_epoch(case: SimpleNamespace) -> None:
     with pytest.raises(reuse.ReuseUnavailable, match="invalid-provider-run-inventory"):
         reuse.resolve(
             case.identity,
-            case.manifest,
             case.root,
             100,
             lambda *_: {"total_count": 11, "workflow_runs": [case.run]},
@@ -397,18 +486,18 @@ def test_truncated_head_history_cannot_authorize_an_unknown_failure_epoch(case):
         )
 
 
-def test_incomplete_artifact_or_job_pagination_is_not_assumed_complete(case):
-    def read(path, binary=False):
+def test_incomplete_artifact_or_job_pagination_is_not_assumed_complete(case: SimpleNamespace) -> None:
+    def read(path: str, binary: bool = False) -> Any:
         result = read_provider(case, path, binary)
         if "artifacts?" in path:
             result["total_count"] = 101
         return result
 
     with pytest.raises(reuse.ReuseUnavailable, match="incomplete-artifact"):
-        reuse.resolve(case.identity, case.manifest, case.root, 100, read, case.now)
+        reuse.resolve(case.identity, case.root, 100, read, case.now)
 
 
-def test_child_environment_excludes_provider_credentials_and_event_epochs():
+def test_child_environment_excludes_provider_credentials_and_event_epochs() -> None:
     environment = reuse.unit_environment(
         {
             "HOME": "/synthetic/home",
@@ -430,8 +519,8 @@ def test_child_environment_excludes_provider_credentials_and_event_epochs():
 
 
 def test_installed_dependency_byte_change_changes_binding_without_a_version_change(
-    tmp_path, monkeypatch
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     library = tmp_path / "library.py"
     library.write_bytes(b"VALUE = 1\n")
     executable = tmp_path / "python"
@@ -443,12 +532,12 @@ def test_installed_dependency_byte_change_changes_binding_without_a_version_chan
         read_text=lambda _: "unchanged RECORD",
         locate_file=lambda name: tmp_path / name,
     )
-    monkeypatch.setattr(reuse.sys, "prefix", str(tmp_path))
-    monkeypatch.setattr(reuse.sys, "executable", str(executable))
-    monkeypatch.setattr(reuse.platform, "machine", lambda: "fixture-machine")
-    monkeypatch.setattr(reuse.platform, "release", lambda: "fixture-kernel")
+    monkeypatch.setattr(sys, "prefix", str(tmp_path))
+    monkeypatch.setattr(sys, "executable", str(executable))
+    monkeypatch.setattr(platform, "machine", lambda: "fixture-machine")
+    monkeypatch.setattr(platform, "release", lambda: "fixture-kernel")
     monkeypatch.setattr(
-        reuse.importlib.metadata, "distributions", lambda: [distribution]
+        importlib.metadata, "distributions", lambda: [distribution]
     )
     before = reuse.runtime_identity()
     library.write_bytes(b"VALUE = 2\n")
@@ -473,10 +562,12 @@ def test_installed_dependency_byte_change_changes_binding_without_a_version_chan
         ("GITHUB_SERVER_URL", "https://example.invalid"),
     ],
 )
-def test_unknown_toolchains_and_non_pr_events_cannot_reuse(case, field, value):
+def test_unknown_toolchains_and_non_pr_events_cannot_reuse(
+    case: SimpleNamespace, field: str, value: str,
+) -> None:
     case.environment[field] = value
     with pytest.raises(reuse.ReuseUnavailable):
-        reuse.context(case.environment, case.event, case.manifest, case.runtime)
+        reuse.context(case.environment, case.event, case.runtime)
 
 
 @pytest.mark.parametrize(
@@ -501,16 +592,13 @@ def test_unknown_toolchains_and_non_pr_events_cannot_reuse(case, field, value):
     ],
 )
 def test_actual_cli_requires_zero_children_on_hit_and_one_real_runner_on_miss(
-    case,
-    tmp_path,
-    monkeypatch,
-    event,
-    mode,
-    child_code,
-):
-    (case.root / "tools/promotion-unit-manifest.json").write_text(
-        json.dumps(case.manifest)
-    )
+    case: SimpleNamespace,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    event: str,
+    mode: str,
+    child_code: int,
+) -> None:
     event_path, output, destination = (
         tmp_path / "event",
         tmp_path / "outputs",
@@ -526,9 +614,9 @@ def test_actual_cli_requires_zero_children_on_hit_and_one_real_runner_on_miss(
         "GITHUB_RUN_ATTEMPT": "2" if mode == "retry" else "1",
         "GH_TOKEN": "synthetic-credential",
     }
-    calls = []
+    calls: list[tuple[list[str], dict[str, Any]]] = []
 
-    def process(arguments, **kwargs):
+    def process(arguments: list[str], **kwargs: Any) -> SimpleNamespace:
         calls.append((arguments, kwargs))
         if arguments[0] == "git":
             return SimpleNamespace(
@@ -543,11 +631,11 @@ def test_actual_cli_requires_zero_children_on_hit_and_one_real_runner_on_miss(
         assert kwargs["env"] == expected_environment
         if child_code == 0:
             destination.mkdir()
-            for name in reuse.PACKET_FILES:
+            for name in PACKET_FILES:
                 (destination / name).write_bytes((case.directory / name).read_bytes())
         return SimpleNamespace(returncode=child_code)
 
-    def lookup(*_):
+    def lookup(*_: object) -> reuse.JsonObject:
         assert event == "pull_request"
         assert mode != "retry", "reruns must not try to consume old success"
         if mode == "executed":
@@ -555,14 +643,14 @@ def test_actual_cli_requires_zero_children_on_hit_and_one_real_runner_on_miss(
         return {"mode": "reused", "origin_run": "20", "packet_sha256": "1" * 64}
 
     monkeypatch.setattr(reuse, "ROOT", case.root)
-    monkeypatch.setattr(reuse.os, "environ", environment)
+    monkeypatch.setattr(os, "environ", environment)
     monkeypatch.setattr(reuse, "_process", process)
     monkeypatch.setattr(reuse, "runtime_identity", lambda: case.runtime)
     monkeypatch.setattr(reuse, "resolve", lookup)
     if mode == "late":
         monkeypatch.setattr(reuse, "MAX_LOOKUP_SECONDS", -1)
     monkeypatch.setattr(
-        reuse.sys,
+        sys,
         "argv",
         [
             "ci_pr_unit_reuse.py",
@@ -587,14 +675,11 @@ def test_actual_cli_requires_zero_children_on_hit_and_one_real_runner_on_miss(
 
 @pytest.mark.parametrize("dirty", [False, True])
 def test_current_checkout_contradictions_fail_instead_of_relabelling_fresh_proof(
-    case,
-    tmp_path,
-    monkeypatch,
-    dirty,
-):
-    (case.root / "tools/promotion-unit-manifest.json").write_text(
-        json.dumps(case.manifest)
-    )
+    case: SimpleNamespace,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    dirty: bool,
+) -> None:
     event, output = tmp_path / "event", tmp_path / "outputs"
     event.write_text(json.dumps(case.event))
     environment = {
@@ -603,7 +688,7 @@ def test_current_checkout_contradictions_fail_instead_of_relabelling_fresh_proof
         "GITHUB_OUTPUT": str(output),
     }
 
-    def process(arguments, **_):
+    def process(arguments: list[str], **_: Any) -> SimpleNamespace:
         assert arguments[0] == "git"
         if "rev-parse" in arguments:
             return SimpleNamespace(
@@ -612,11 +697,11 @@ def test_current_checkout_contradictions_fail_instead_of_relabelling_fresh_proof
         return SimpleNamespace(stdout=b" M tools/example.py\n" if dirty else b"")
 
     monkeypatch.setattr(reuse, "ROOT", case.root)
-    monkeypatch.setattr(reuse.os, "environ", environment)
+    monkeypatch.setattr(os, "environ", environment)
     monkeypatch.setattr(reuse, "runtime_identity", lambda: case.runtime)
     monkeypatch.setattr(reuse, "_process", process)
     monkeypatch.setattr(
-        reuse.sys,
+        sys,
         "argv",
         [
             "ci_pr_unit_reuse.py",
@@ -633,14 +718,11 @@ def test_current_checkout_contradictions_fail_instead_of_relabelling_fresh_proof
 
 @pytest.mark.parametrize("dirty", [False, True])
 def test_checkout_validation_is_mandatory_when_toolchain_binding_is_unavailable(
-    case,
-    tmp_path,
-    monkeypatch,
-    dirty,
-):
-    (case.root / "tools/promotion-unit-manifest.json").write_text(
-        json.dumps(case.manifest)
-    )
+    case: SimpleNamespace,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    dirty: bool,
+) -> None:
     output = tmp_path / "outputs"
     environment = {
         **case.environment,
@@ -649,7 +731,7 @@ def test_checkout_validation_is_mandatory_when_toolchain_binding_is_unavailable(
         "GITHUB_RUN_ATTEMPT": "1",
     }
 
-    def process(arguments, **_):
+    def process(arguments: list[str], **_: Any) -> SimpleNamespace:
         assert arguments[0] == "git", "wrong checkout must never execute units"
         if "rev-parse" in arguments:
             return SimpleNamespace(
@@ -657,15 +739,15 @@ def test_checkout_validation_is_mandatory_when_toolchain_binding_is_unavailable(
             )
         return SimpleNamespace(stdout=b" M tools/example.py\n" if dirty else b"")
 
-    def unavailable():
+    def unavailable() -> NoReturn:
         raise reuse.ReuseUnavailable("unavailable-toolchain")
 
     monkeypatch.setattr(reuse, "ROOT", case.root)
-    monkeypatch.setattr(reuse.os, "environ", environment)
+    monkeypatch.setattr(os, "environ", environment)
     monkeypatch.setattr(reuse, "runtime_identity", unavailable)
     monkeypatch.setattr(reuse, "_process", process)
     monkeypatch.setattr(
-        reuse.sys,
+        sys,
         "argv",
         [
             "ci_pr_unit_reuse.py",

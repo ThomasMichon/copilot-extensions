@@ -15,14 +15,11 @@ markers, pruning, and failure semantics. The `borrowing-codespaces` skill owns
 lease and release semantics. Use those skills rather than duplicating their
 mechanics here.
 
-Use the exact `argv` from the agent-codespaces session command catalog for
-CodeSpace operations and the exact `argv` from the agent-containers catalog
-when reconciling a paired container lease. Append the arguments shown below;
-never substitute a same-named command found through `PATH`.
+Invoke the plugin CLI directly on `PATH` (`~/.local/bin`, with `.local/bin/` in the session folder available as a compatibility forwarder when `PATH` was not inherited).
 
 ## 1. Identify candidates
 
-Start from `<agent-codespaces catalog argv[0]> list --json`, lifecycle reclaim state, and any
+Start from `agent-codespaces list --json`, lifecycle reclaim state, and any
 resource explicitly named by the user. A completed label or a `recovered` /
 `prunable` marker is a candidate hint, not permission to delete.
 
@@ -57,9 +54,9 @@ For every candidate, report:
    at least one the raw field didn't flag as having unpushed work turned out
    to have a genuinely uncommitted file and an unpushed commit in its real
    sibling product-repo checkout. **Do not use that raw field, from
-   any repo-scoped `gh` or `<agent-codespaces catalog argv[0]> list` call, to
+   any repo-scoped `gh` or `agent-codespaces list` call, to
    decide dirty vs. clean for a multi-repo workspace.** Use
-   `<agent-codespaces catalog argv[0]> verify <name> --json` instead -- its
+   `agent-codespaces verify <name> --json` instead -- its
    cleanliness probe scans *every* git
    repo under `/workspaces/*` **plus the account's persisted personalization
    checkout** (a hidden, dot-prefixed directory under
@@ -94,17 +91,17 @@ continuing.
 
 Prefer lazy reclaim:
 
-1. `<agent-codespaces catalog argv[0]> finalize <name>` to preserve and stop the resource.
+1. `agent-codespaces finalize <name>` to preserve and stop the resource.
 2. Archive the associated effort in the user's state repo after its work and PR
    conditions are satisfied.
 3. Mark it reclaimable:
-   `<agent-codespaces catalog argv[0]> mark <name> prunable --reason "<verified reason>"`.
-4. Preview or run `<agent-codespaces catalog argv[0]> prune` according to the user's request.
+   `agent-codespaces mark <name> prunable --reason "<verified reason>"`.
+4. Preview or run `agent-codespaces prune` according to the user's request.
 
 For confirmed eager deletion, use:
 
 ```bash
-<agent-codespaces catalog argv[0]> finalize <name> --delete
+agent-codespaces finalize <name> --delete
 ```
 
 Do not bypass a lifecycle refusal here. Diagnose through
@@ -112,7 +109,7 @@ Do not bypass a lifecycle refusal here. Diagnose through
 `recovering-codespaces`.
 
 When the effort records `**Container:**`, also run
-`<agent-containers catalog argv[0]> release <effort-slug>` and reconcile that binding through
+`agent-containers release <effort-slug>` and reconcile that binding through
 `borrowing-containers`. CodeSpace lease release follows
 `borrowing-codespaces` and the lifecycle command's documented behavior.
 

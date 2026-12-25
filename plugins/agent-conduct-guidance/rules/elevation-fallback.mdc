@@ -1,0 +1,6 @@
+---
+description: 'Require scoped Windows elevation consent'
+alwaysApply: true
+---
+
+[owner: agent-conduct-guidance] Before UAC use `requesting-windows-elevation`. Require named-operation consent, private log, matching terminal marker and actual exit result. No persistent privileged tasks, stored credentials, weaker UAC, silent retries or implied reboot authority.

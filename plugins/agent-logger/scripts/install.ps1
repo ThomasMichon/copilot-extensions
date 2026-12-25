@@ -62,6 +62,8 @@ if ($WheelProfile -or $WheelDirectory -or $WheelPython -or $WheelUv) {
     $BootstrapPython = $WheelPython
 }
 $NativeWheelSelection = $null
+. (Join-Path $PSScriptRoot 'installer-bootstrap.ps1')
+$script:LoggerInstallerSelection = $null
 
 
 if ($Action -eq 'uninstall' -and $InstallDir) {
@@ -95,8 +97,61 @@ function Copy-InstallerStageDirectory {
 }
 # === end install-contract:v4 payload-copy ===
 
+# Refuse running the legacy .venv/bin installer against a new-footprint
+# application root (~/.copilot-extensions/apps/agent-logger or any root whose
+# versions/ slots carry application.json) so it can never overwrite
+# apps/agent-logger/current-version.
+function Assert-NotNewFootprintTarget {
+    param([string]$TargetRoot, [bool]$ExplicitInstallDir)
+    $profileRoot = if ($env:USERPROFILE) { $env:USERPROFILE } else { $HOME }
+    $normalizedTarget = [IO.Path]::GetFullPath($TargetRoot).TrimEnd('\', '/')
+    if ($profileRoot) {
+        $appsPrefix = [IO.Path]::GetFullPath((Join-Path $profileRoot '.copilot-extensions\apps')).TrimEnd('\', '/')
+        if (
+            $normalizedTarget.Equals($appsPrefix, [StringComparison]::OrdinalIgnoreCase) -or
+            $normalizedTarget.StartsWith($appsPrefix + '\', [StringComparison]::OrdinalIgnoreCase) -or
+            $normalizedTarget.StartsWith($appsPrefix + '/', [StringComparison]::OrdinalIgnoreCase)
+        ) {
+            throw ("Refusing to run legacy agent-logger install.ps1 against new-footprint application root '$normalizedTarget'. " +
+                'Manage new-footprint applications via worktree-manager/bootstrap (application.json __source-start reconciles Windows scheduling when windows_scheduled_task: enabled is set in config.yaml).')
+        }
+    }
+    $versionsDir = Join-Path $normalizedTarget 'versions'
+    if (Test-Path -LiteralPath $versionsDir -PathType Container) {
+        $hasAppSlot = @(Get-ChildItem -LiteralPath $versionsDir -Directory -ErrorAction SilentlyContinue | Where-Object {
+            Test-Path -LiteralPath (Join-Path $_.FullName 'application.json') -PathType Leaf
+        }).Count -gt 0
+        if ($hasAppSlot) {
+            throw ("Refusing to run legacy agent-logger install.ps1 against new-footprint application root '$normalizedTarget' (contains application.json slots). " +
+                'Manage new-footprint applications via worktree-manager/bootstrap instead of overwriting current-version.')
+        }
+    }
+    if (-not $ExplicitInstallDir -and $profileRoot) {
+        $selector = Join-Path $profileRoot '.copilot-extensions\install-footprint'
+        $newAppRoot = Join-Path $profileRoot '.copilot-extensions\apps\agent-logger'
+        if ((Test-Path -LiteralPath $selector -PathType Leaf) -and (Test-Path -LiteralPath $newAppRoot -PathType Container)) {
+            try {
+                $selItem = Get-Item -LiteralPath $selector -Force -ErrorAction Stop
+                if (-not ($selItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -and $selItem.Length -le 64) {
+                    $selText = [IO.File]::ReadAllText($selector, [Text.UTF8Encoding]::new($false, $true))
+                    if ($selText -cmatch '^new(?:\r?\n)?\z') {
+                        throw ("Refusing to run legacy agent-logger install.ps1 on a new-footprint host (install-footprint=new; active app root '$newAppRoot'). " +
+                            'Manage new-footprint applications via worktree-manager/bootstrap (application.json __source-start reconciles Windows scheduling when windows_scheduled_task: enabled is set in config.yaml).')
+                    }
+                }
+            } catch {
+                if ($_.Exception.Message -like 'Refusing to run legacy agent-logger install.ps1*') { throw }
+            }
+        }
+    }
+}
+
 # Staging itself writes installation state, so publication admission precedes it.
 if ($Action -in @('install', 'update', 'stamp', 'provision')) {
+    $guardRoot = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($(if ($InstallDir) {
+        $InstallDir
+    } else { Join-Path $env:USERPROFILE '.agent-logger' }))
+    Assert-NotNewFootprintTarget -TargetRoot $guardRoot -ExplicitInstallDir ([bool]$InstallDir)
     . (Join-Path $PSScriptRoot 'versioned_runtime_native.ps1')
     $publicationProject = if ($env:COPILOT_EXTENSIONS_INSTALL_PROJECT_ROOT -and (
         $env:COPILOT_EXTENSIONS_COMMAND_LIFECYCLE -or
@@ -132,7 +187,8 @@ if ($Action -in @('install', 'update', 'stamp', 'provision')) {
         }
         $publicationCandidates += @{ Path = $BootstrapPython; Prefix = @() }
     } else {
-        $discoveredPython = Resolve-NativeBootstrapPython -MinimumMinor 10
+        $support = Get-LoggerInstallerSupport
+        $discoveredPython = Resolve-NativeBootstrapPython -MinimumMinor 10 -BootstrapDirectory $support
         if ($discoveredPython) {
             $publicationCandidates += @{ Path = $discoveredPython; Prefix = @() }
         }
@@ -321,30 +377,101 @@ if (-not $env:COPILOT_PLUGIN_INSTALL_STAGED -or
                 # and log. The killed child's stage dir has a dead owner pid, so
                 # the next run's pid-guarded reap cleans it; its half-built slot
                 # has no completion marker, so it is tossed + rebuilt (retry).
-                # Deadline: <NAME>_INSTALL_DEADLINE_SEC, else
-                # COPILOT_PLUGIN_INSTALL_DEADLINE_SEC, else 480s; <=0 disables.
+                # The default bounds output inactivity, not a progressing build
+                # followed by cutover. Explicit deadline overrides retain their
+                # elapsed-time meaning; <=0 disables.
                 $__wdDeadline = 480
                 $__wdEnvVar = (($__selfStageName -replace '[^A-Za-z0-9]+', '_').ToUpper()) + '_INSTALL_DEADLINE_SEC'
                 $__wdRaw = [Environment]::GetEnvironmentVariable($__wdEnvVar)
                 if (-not $__wdRaw) { $__wdRaw = $env:COPILOT_PLUGIN_INSTALL_DEADLINE_SEC }
                 if ($__wdRaw) { [void][int]::TryParse([string]$__wdRaw, [ref]$__wdDeadline) }
+                $__wdExplicit = [bool]$__wdRaw
+                if (Get-Variable -Name 'InstallerWatchdogDefaultApplied' -ValueOnly -ErrorAction SilentlyContinue) {
+                    $__wdExplicit = $false
+                }
                 $__selfStageArgs = (@('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $__selfStagedEntry) + $__selfStageFwd |
                     ForEach-Object {
                         '"' + ([regex]::Replace(
                             [regex]::Replace([string]$_, '(\\*)"', '$1$1\"'), '(\\+)$', '$1$1'
                         )) + '"'
                     }) -join ' '
-                $__wdChild = Start-Process -FilePath $__selfStageExe -PassThru -NoNewWindow `
-                    -WorkingDirectory $env:USERPROFILE `
-                    -ArgumentList $__selfStageArgs
+                $__wdStart = New-Object System.Diagnostics.ProcessStartInfo
+                $__wdStart.FileName = $__selfStageExe
+                $__wdStart.Arguments = $__selfStageArgs
+                $__wdStart.WorkingDirectory = $env:USERPROFILE
+                $__wdStart.UseShellExecute = $false
+                $__wdStart.CreateNoWindow = $true
+                $__wdStart.RedirectStandardOutput = $true
+                $__wdStart.RedirectStandardError = $true
+                $__wdChild = [Diagnostics.Process]::Start($__wdStart)
                 # Windows PowerShell must retain the handle before waiting to preserve ExitCode.
                 $null = $__wdChild.Handle
-                if ($__wdDeadline -gt 0 -and -not $__wdChild.WaitForExit($__wdDeadline * 1000)) {
-                    try { & taskkill.exe /PID $__wdChild.Id /T /F 2>&1 | Out-Null } catch {}
-                    try { Stop-Process -Id $__wdChild.Id -Force -ErrorAction SilentlyContinue } catch {}
+                $__wdClock = [Diagnostics.Stopwatch]::StartNew()
+                $__wdLastOutput = 0L
+                $__wdRootExitAt = -1L
+                $__wdExpired = $false
+                $__wdFailure = $null
+                $__wdOutputCancel = New-Object System.Threading.CancellationTokenSource
+                $__wdPipes = @(
+                    @{ Stream = $__wdChild.StandardOutput.BaseStream; Sink = [Console]::OpenStandardOutput(); Buffer = (New-Object byte[] 8192); Read = $null; Write = $null; Done = $false },
+                    @{ Stream = $__wdChild.StandardError.BaseStream; Sink = [Console]::OpenStandardError(); Buffer = (New-Object byte[] 8192); Read = $null; Write = $null; Done = $false }
+                )
+                try {
+                    foreach ($__wdPipe in $__wdPipes) {
+                        $__wdPipe.Read = $__wdPipe.Stream.ReadAsync($__wdPipe.Buffer, 0, $__wdPipe.Buffer.Length)
+                    }
+                    while ($true) {
+                        foreach ($__wdPipe in $__wdPipes) {
+                            if ($__wdPipe.Write -and $__wdPipe.Write.IsCompleted) {
+                                $null = $__wdPipe.Write.GetAwaiter().GetResult()
+                                $__wdPipe.Write = $null
+                                $__wdLastOutput = $__wdClock.ElapsedMilliseconds
+                                $__wdPipe.Read = $__wdPipe.Stream.ReadAsync($__wdPipe.Buffer, 0, $__wdPipe.Buffer.Length)
+                            }
+                            if (-not $__wdPipe.Done -and -not $__wdPipe.Write -and $__wdPipe.Read.IsCompleted) {
+                                $__wdCount = $__wdPipe.Read.GetAwaiter().GetResult()
+                                if ($__wdCount -eq 0) {
+                                    $__wdPipe.Done = $true
+                                } else {
+                                    $__wdLastOutput = $__wdClock.ElapsedMilliseconds
+                                    $__wdPipe.Write = $__wdPipe.Sink.WriteAsync(
+                                        $__wdPipe.Buffer, 0, $__wdCount, $__wdOutputCancel.Token
+                                    )
+                                }
+                            }
+                        }
+                        if ($__wdChild.HasExited) {
+                            if ($__wdRootExitAt -lt 0) { $__wdRootExitAt = $__wdClock.ElapsedMilliseconds }
+                            # Descendants can retain inherited pipes after the installer has completed.
+                            if (($__wdPipes[0].Done -and $__wdPipes[1].Done) -or
+                                ($__wdClock.ElapsedMilliseconds - $__wdRootExitAt -ge 2000)) { break }
+                        } else {
+                            $__wdElapsed = $__wdClock.ElapsedMilliseconds
+                            if (-not $__wdExplicit) { $__wdElapsed -= $__wdLastOutput }
+                            if ($__wdDeadline -gt 0 -and $__wdElapsed -ge ([long]$__wdDeadline * 1000)) {
+                                $__wdExpired = $true
+                                break
+                            }
+                        }
+                        Start-Sleep -Milliseconds 20
+                    }
+                } catch {
+                    $__wdFailure = $_
+                } finally {
+                    if ($__wdExpired -or $__wdFailure) {
+                        try { & taskkill.exe /PID $__wdChild.Id /T /F 2>&1 | Out-Null } catch {}
+                        try { Stop-Process -Id $__wdChild.Id -Force -ErrorAction SilentlyContinue } catch {}
+                    }
+                    $__wdOutputCancel.Cancel()
+                    foreach ($__wdPipe in $__wdPipes) { $__wdPipe.Stream.Dispose() }
+                    $__wdOutputCancel.Dispose()
+                }
+                if ($__wdFailure) { throw $__wdFailure }
+                if ($__wdExpired) {
                     $__wdLog = Join-Path (Join-Path $env:USERPROFILE ".$__selfStageName") 'reconcile.err.log'
                     try {
-                        Add-Content -LiteralPath $__wdLog -Value ("[{0}] WATCHDOG-KILL {1}: install exceeded {2}s deadline (child pid {3}); killed tree. Slot lacks a completion marker -> will be tossed + retried. Stage: {4}" -f ((Get-Date).ToUniversalTime().ToString('s') + 'Z'), $__selfStageName, $__wdDeadline, $__wdChild.Id, $__selfStageDir)
+                        $__wdKind = if ($__wdExplicit) { 'elapsed-time' } else { 'output-inactivity' }
+                        Add-Content -LiteralPath $__wdLog -Value ("[{0}] WATCHDOG-KILL {1}: install exceeded {2}s {5} deadline (child pid {3}); killed tree. Inspect incoming readiness and selections before retrying. Stage: {4}" -f ((Get-Date).ToUniversalTime().ToString('s') + 'Z'), $__selfStageName, $__wdDeadline, $__wdChild.Id, $__selfStageDir, $__wdKind)
                     } catch {}
                     exit 124
                 }
@@ -399,6 +526,10 @@ if ($env:COPILOT_PLUGIN_INSTALL_SMOKE) {
 }
 # === end install-contract:v4 smoke seam ===
 
+if (-not $BootstrapPython -and $Action -in @('install', 'update', 'provision')) {
+    Initialize-LoggerBootstrap -Operation Prepare
+}
+
 # Serialize the complete mutating installer. The session-start reconciler and
 # agent-worktrees universal reconciler may discover the same version drift at
 # once; this process-held, exclusive file handle makes those paths converge
@@ -408,7 +539,22 @@ $script:SkipPackageInstall = $false
 $script:SkipStamp = $false
 function ConvertTo-AgentLoggerVersionKey {
     param([string]$Value)
-    if ($Value -notmatch '^(\d+)\.(\d+)\.(\d+)(?:[.-]dev(\d+))?(?:\+[A-Za-z0-9][A-Za-z0-9._-]*)?$') { return $null }
+    if (-not $Value) { return $null }
+    $pattern = '^(\d+)\.(\d+)\.(\d+)(?:[.-]dev(\d+))?(?:\+[A-Za-z0-9][A-Za-z0-9._-]*)?$'
+    if ($Value -notmatch $pattern) {
+        $py = Get-BootstrapPython
+        if (-not $py) { return $null }
+        $project = 'import sys; sys.path.insert(0, sys.argv[1]); import versioned_runtime as runtime; print(runtime.package_version(sys.argv[2]))'
+        $nativeError = ''
+        $projected = Invoke-Hidden -FilePath $py -ArgList @(
+            '-I', '-S', '-B', '-c', $project, $ScriptDir, $Value
+        ) -ErrorOutput ([ref]$nativeError) -StreamErrorOutput
+        if ($LASTEXITCODE -ne 0) {
+            throw "Logger runtime version projection failed (exit ${LASTEXITCODE}): $nativeError"
+        }
+        $Value = $projected.Trim()
+        if ($Value -notmatch $pattern) { return $null }
+    }
     $build = if ($Matches[4]) { [int]$Matches[4] } else { [int]::MaxValue }
     return [Version]::new(
         [int]$Matches[1],
@@ -522,87 +668,58 @@ function Write-Fail    { param([string]$m) Write-Host "  [FAIL] $m" -ForegroundC
 
 . (Join-Path $PSScriptRoot '..\..\..\libs\installer-engine\installer-engine.ps1')
 
-function Test-UvConfiguredIndex {
-    $configPaths = if ($env:UV_CONFIG_FILE) {
-        @($env:UV_CONFIG_FILE)
-    } else {
-        $paths = @()
-        $roaming = [Environment]::GetFolderPath('ApplicationData')
-        if ($roaming) {
-            $paths += Join-Path $roaming 'uv\uv.toml'
-        }
-        if ($env:PROGRAMDATA) {
-            $paths += Join-Path $env:PROGRAMDATA 'uv\uv.toml'
-        }
-        $paths
-    }
-    foreach ($configPath in $configPaths) {
-        if (-not $configPath -or -not (Test-Path -LiteralPath $configPath)) { continue }
-        $inIndex = $false
-        foreach ($line in Get-Content -LiteralPath $configPath) {
-            $value = ($line -replace '\s+#.*$', '').Trim()
-            if ($value -match '^index-url\s*=') { return $true }
-            if ($value -match '^\[\[index\]\]$') {
-                $inIndex = $true
-                continue
-            }
-            if ($value -match '^\[') { $inIndex = $false }
-            if ($inIndex -and $value -match '^default\s*=\s*true$') {
-                return $true
-            }
-        }
-    }
-    return $false
-}
-
 function Ensure-UvIndex {
-    if ($env:UV_DEFAULT_INDEX -or $env:UV_INDEX_URL -or (Test-UvConfiguredIndex)) { return }
-    $idx = ''
-    # pip writes routine "no such key" notices to stderr when unconfigured; under
-    # $ErrorActionPreference='Stop' that becomes a terminating error even with a
-    # 2>$null redirect, so relax it for the duration of these probes.
-    $prevEAP = $ErrorActionPreference
-    $ErrorActionPreference = 'Continue'
-    try {
-        if (Get-Command pip -CommandType Application -ErrorAction SilentlyContinue) {
-            $out = & pip config get global.index-url 2>$null
-            if ($LASTEXITCODE -eq 0) { $idx = ($out | Out-String).Trim() }
-        }
-        if (-not $idx) {
-            if (Get-Command py -CommandType Application -ErrorAction SilentlyContinue) {
-                $out = & py -3 -m pip config get global.index-url 2>$null
-                if ($LASTEXITCODE -eq 0) { $idx = ($out | Out-String).Trim() }
-            } elseif (Get-Command python -CommandType Application -ErrorAction SilentlyContinue) {
-                $out = & python -m pip config get global.index-url 2>$null
-                if ($LASTEXITCODE -eq 0) { $idx = ($out | Out-String).Trim() }
-            }
-        }
-    } finally {
-        $ErrorActionPreference = $prevEAP
+    param([Parameter(Mandatory)][string]$UvCommand)
+    if ($env:UV_DEFAULT_INDEX -or $env:UV_INDEX_URL) { return }
+    $helper = Join-Path (Get-LoggerInstallerSupport) 'installer_pip_index.py'
+    if (-not (Test-Path -LiteralPath $helper -PathType Leaf)) {
+        throw 'The index reader is not prepared; use the owning source-preparation flow.'
     }
-    if (-not $idx) {
-        $configPaths = @($env:PIP_CONFIG_FILE)
-        $roaming = [Environment]::GetFolderPath('ApplicationData')
-        if ($roaming) {
-            $configPaths += Join-Path $roaming 'pip\pip.ini'
-        }
-        if ($env:PROGRAMDATA) {
-            $configPaths += Join-Path $env:PROGRAMDATA 'pip\pip.ini'
-        }
-        foreach ($configPath in $configPaths) {
-            if (-not $configPath -or -not (Test-Path -LiteralPath $configPath)) { continue }
-            $match = Select-String -LiteralPath $configPath `
-                -Pattern '^\s*index-url\s*=\s*(\S+)\s*$' |
-                Select-Object -First 1
-            if ($match) {
-                $idx = $match.Matches[0].Groups[1].Value
-                break
-            }
-        }
+    $python = Get-BootstrapPython
+    if (-not $python) { throw 'The index reader requires prepared uv-managed bootstrap Python' }
+    $sitePrefix = ''
+    if ($env:VIRTUAL_ENV -and (Test-Path -LiteralPath (Join-Path $env:VIRTUAL_ENV 'pyvenv.cfg'))) {
+        $sitePrefix = $env:VIRTUAL_ENV
+    } elseif ($env:CONDA_PREFIX -and (Test-Path -LiteralPath (Join-Path $env:CONDA_PREFIX 'conda-meta') -PathType Container)) {
+        $sitePrefix = $env:CONDA_PREFIX
     }
+    $readerArguments = @('-I', '-B', '-X', 'utf8', $helper, '--uv', $UvCommand, '--json')
+    if ($sitePrefix) { $readerArguments += @('--site-prefix', $sitePrefix) }
+    $result = Invoke-NativeCapture { & $python @readerArguments }
+    if ($result.ExitCode -ne 0) { throw "Package index configuration reader failed: $($result.Output)" }
+    $idx = if ($result.Output) { $result.Output | ConvertFrom-Json } else { '' }
     if ($idx) {
         $env:UV_DEFAULT_INDEX = $idx
         Write-Changed 'uv index derived from pip config (governed-feed bridge)'
+    }
+}
+
+function New-LoggerApplicationVenv {
+    $support = Get-LoggerInstallerSupport
+    . (Join-Path $support 'bootstrap-uv.ps1')
+    $environment = Get-UvBootstrapEnvironment
+    $environment.UV_CONFIG_FILE = $null
+    $environment.UV_NO_CONFIG = '1'
+    $previous = @{}
+    try {
+        foreach ($name in $environment.Keys) {
+            $previous[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
+            if ($null -eq $environment[$name]) {
+                Remove-Item -LiteralPath "Env:\$name" -ErrorAction SilentlyContinue
+            } else {
+                [Environment]::SetEnvironmentVariable($name, $environment[$name], 'Process')
+            }
+        }
+        return (New-SignedVenv -VenvDir $VenvDir -VenvPython $VenvPython -PythonVersion '3.12' `
+            -UvCommand $uvPath -RequireSignedBase ($env:OS -eq 'Windows_NT') -AllowExisting $true -WithoutPip)
+    } finally {
+        foreach ($name in $previous.Keys) {
+            if ($null -eq $previous[$name]) {
+                Remove-Item -LiteralPath "Env:\$name" -ErrorAction SilentlyContinue
+            } else {
+                [Environment]::SetEnvironmentVariable($name, $previous[$name], 'Process')
+            }
+        }
     }
 }
 
@@ -830,7 +947,8 @@ function Get-BootstrapPython {
     # interpreter rather than reselecting an unsupported launcher default.
     $admitted = Get-Variable publicationPython -Scope Script -ValueOnly -ErrorAction SilentlyContinue
     if ($admitted) { return $admitted }
-    return Resolve-NativeBootstrapPython -MinimumMinor 10
+    if (-not $script:LoggerInstallerSelection) { Initialize-LoggerBootstrap -Operation Inspect }
+    return $script:LoggerInstallerSelection.Python
 }
 
 function Get-PayloadHash {
@@ -972,6 +1090,25 @@ function Materialize-SnapshotInstallerEngine {
         $source = Resolve-SnapshotInstallerEngineSource -Ext $ext
         $destination = Join-Path $scriptsDir $name
         if ([System.IO.Path]::GetFullPath($source) -ne [System.IO.Path]::GetFullPath($destination)) {
+            Copy-Item -LiteralPath $source -Destination $destination -Force
+        }
+    }
+    $engineDirectory = Split-Path -Parent (Resolve-SnapshotInstallerEngineSource -Ext sh)
+    foreach ($name in @(
+        'installer_pip_index.py', 'installer_dependency_policy.py', 'installer_dependency_config.py',
+        'installer_dependency_arguments.py', 'installer_retained_content.py',
+        'bootstrap-uv.sh', 'bootstrap-uv.ps1', 'installer-instance-python-version.txt',
+        'native_owned.sh', 'native_capture.sh', 'bootstrap-capture.ps1', 'bootstrap-capture.exe'
+    )) {
+        $source = Join-Path $PSScriptRoot $name
+        if (-not [IO.File]::Exists($source)) {
+            $source = if ($name -in @('native_owned.sh', 'native_capture.sh')) {
+                Join-Path $PSScriptRoot "../../../libs/agent-procutil/src/agent_procutil/$name"
+            } else { Join-Path $engineDirectory $name }
+        }
+        if (-not [IO.File]::Exists($source)) { throw "Snapshot installer support is unavailable: $name" }
+        $destination = Join-Path $scriptsDir $name
+        if ([IO.Path]::GetFullPath($source) -ne [IO.Path]::GetFullPath($destination)) {
             Copy-Item -LiteralPath $source -Destination $destination -Force
         }
     }
@@ -1321,11 +1458,30 @@ sys.exit(1)
 }
 
 function Write-SyncTaskLauncher {
+    . (Join-Path $ScriptDir 'logger-sync-publication.ps1')
     $launcherDir = Split-Path -Parent $TaskLauncher
     if (-not (Test-Path $launcherDir)) {
         New-Item -ItemType Directory -Path $launcherDir -Force | Out-Null
     }
-    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    $uv = if ($WheelProfile) { $WheelUv } else {
+        @(Get-Command uv -CommandType Application -ErrorAction Stop)[0].Source
+    }
+    if (-not [IO.Path]::IsPathRooted($uv) -or -not [IO.File]::Exists($uv) -or
+        $uv -match '[\r\n\x00]' -or $uv -match '[\\/]WindowsApps[\\/]') {
+        throw 'Logger sync publication requires the prepared uv application.'
+    }
+    if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
+        . (Join-Path $ScriptDir 'bootstrap-capture.ps1')
+        $capability = Invoke-BootstrapOwnedCapture -FilePath (Join-Path $ScriptDir 'bootstrap-capture.exe') `
+            -ArgList @('--capabilities') -TimeoutMilliseconds 30000 -CleanupMilliseconds 3000
+        if ($capability.ExitCode -ne 0 -or
+            ($capability.Stdout | ConvertFrom-Json -ErrorAction Stop).capabilities -cnotcontains 'finite-task-v1') {
+            throw 'Logger sync requires the native finite-task provider.'
+        }
+    }
+    foreach ($helper in @('resolve-runtime.ps1', 'bootstrap-uv.ps1', 'bootstrap-capture.ps1', 'bootstrap-capture.exe')) {
+        Publish-SyncTaskFile -Source (Join-Path $ScriptDir $helper) -Destination (Join-Path $launcherDir $helper)
+    }
     $repoConfig = Get-ConfigRepoRegistrationPath
     $repoConfigLine = ''
     if ($repoConfig) {
@@ -1336,27 +1492,14 @@ function Write-SyncTaskLauncher {
             $repoConfigLine += "`n`$env:AGENT_WORKTREES_REPOS_YAML = '$escapedReposYaml'"
         }
     }
-    $launcherContent = @'
-$ErrorActionPreference = 'Stop'
-$env:PYTHONUTF8 = '1'
-$_root = '__INSTALL_DIR__'
-$_resolver = Join-Path $_root 'bin\resolve-runtime.ps1'
-function Resolve-RuntimePython {
-    $AgentRtPy = $null
-    if (Test-Path -LiteralPath $_resolver) {
-        $env:AGENT_RT_ROOT = $_root
-        . $_resolver
+    $source = Join-Path $ScriptDir 'logger-sync.ps1'
+    if (([IO.File]::GetAttributes($source) -band
+        ([IO.FileAttributes]::Directory -bor [IO.FileAttributes]::ReparsePoint)) -ne 0) {
+        throw 'Logger sync entry source must be an ordinary file.'
     }
-    return $AgentRtPy
-}
-$env:AGENT_LOGGER_HOME = $_root
-__REPO_CONFIG_LINE__
-$_py = Resolve-RuntimePython
-if (-not $_py) { exit 1 }
-& $_py -m agent_logger.sync.engine run --prune
-exit $LASTEXITCODE
-'@.Replace('__INSTALL_DIR__', ($InstallDir -replace "'", "''")).Replace('__REPO_CONFIG_LINE__', $repoConfigLine)
-    [System.IO.File]::WriteAllText($TaskLauncher, $launcherContent, $utf8NoBom)
+    $launcherContent = [IO.File]::ReadAllText($source).Replace('__PREPARED_UV__', $uv.Replace("'", "''"))
+    $launcherContent = $launcherContent.Replace('__REPO_CONFIG_LINE__', $repoConfigLine)
+    Publish-SyncTaskFile -Content $launcherContent -Destination $TaskLauncher
 }
 
 function Write-LoggerDeployManifest {
@@ -1395,13 +1538,11 @@ function Install-Package {
     if (-not (Test-Path $LocalBin))   { New-Item -ItemType Directory -Path $LocalBin -Force | Out-Null }
 
     # Prerequisite: uv (venv + package management per the install contract).
-    if (-not $WheelProfile) { Ensure-UvIndex }
     $uvPath = if ($WheelProfile) { $WheelUv } else { Ensure-Uv -InstallRoot $InstallDir }
     if (-not $uvPath) {
         Write-Fail 'uv is required but could not be resolved or acquired'
         exit 1
     }
-
     [void](Invoke-VersionedSlotClean)
     if ($script:RuntimeConstructionReuse) {
         $selected = Join-Path $InstallDir 'current-version'
@@ -1424,9 +1565,11 @@ function Install-Package {
         return
     }
 
+    if (-not $WheelProfile) { Ensure-UvIndex -UvCommand $uvPath }
+
     # SAC-safe venv: prefer a signed base Python via --copies; rebuild unsigned.
     Invoke-VersionedSlotClean
-    if (-not (New-SignedVenv -VenvDir $VenvDir -VenvPython $VenvPython -PythonVersion '3.10' -UvCommand $uvPath -RequireSignedBase ($env:OS -eq 'Windows_NT') -AllowExisting $true -WithoutPip)) {
+    if (-not (New-LoggerApplicationVenv)) {
         Write-Fail "Failed to create venv at $VenvDir"
         exit 1
     }
@@ -1446,65 +1589,10 @@ function Install-Package {
         exit 1
     }
     # Local first-party code still resolves its external and build dependencies
-    # through the configured, seasoned index, in one retained transaction.
-    $installArgs = @('--python', $VenvPython)
-    foreach ($lib in @(
-        @{
-            Name = 'configuration-layers'
-            Package = 'agent-configuration-layers'
-            Dir = 'configuration-layers'
-        },
-        @{
-            Name = 'config-migrate'
-            Package = 'agent-config-migrate'
-            Dir = 'config-migrate'
-        },
-        @{
-            Name = 'agent-procutil'
-            Package = 'agent-procutil'
-            Dir = 'agent-procutil'
-        },
-        @{
-            Name = 'single-instance-lease'
-            Package = 'agent-single-instance-lease'
-            Dir = 'single-instance-lease'
-        },
-        @{
-            Name = 'update-driver'
-            Package = 'agent-update-driver'
-            Dir = 'update-driver'
-        },
-        @{
-            Name = 'dropin-registry'
-            Package = 'agent-dropin-registry'
-            Dir = 'dropin-registry'
-        },
-        @{
-            Name = 'plugin-resolve'
-            Package = 'agent-plugin-resolve'
-            Dir = 'plugin-resolve'
-        },
-        @{
-            Name = 'plugin-activation'
-            Package = 'agent-plugin-activation'
-            Dir = 'plugin-activation'
-        }
-    )) {
-        # Prefer the plugin-local vendored copy; fall back to the monorepo's
-        # top-level libs\ directory for a local dev checkout where the payload
-        # was staged without its own libs\ copy (mirrors install.sh's own
-        # ${PLUGIN_DIR}/../../libs/<lib> fallback).
-        $libPath = Join-Path $PluginDir "libs\$($lib.Dir)"
-        if (-not (Test-Path (Join-Path $libPath 'pyproject.toml'))) {
-            $monorepoLibPath = Join-Path $PluginDir "..\..\libs\$($lib.Dir)"
-            if (Test-Path (Join-Path $monorepoLibPath 'pyproject.toml')) {
-                $libPath = $monorepoLibPath
-            }
-        }
-        if (-not (Test-Path (Join-Path $libPath 'pyproject.toml'))) { continue }
-        $installArgs += @('--reinstall-package', $lib.Package, $libPath)
-    }
-    $installArgs += @('--reinstall-package', 'agent-logger', $PluginDir, '--quiet')
+    # through the configured, seasoned index, in one retained transaction: uv
+    # resolves every vendored lib through [tool.uv.sources], and each lib's
+    # [tool.uv] cache-keys rebuilds it when its source changes.
+    $installArgs = @('--python', $VenvPython, $PluginDir, '--quiet')
     $installResult = Invoke-UvPipInstallResilient -UvCommand $uvPath -PayloadDirToScrub $PluginDir -Arguments $installArgs
     $out = $installResult.Output
     $result = $installResult.ExitCode
@@ -1571,58 +1659,11 @@ function New-SyncTaskAction {
     # path so this never depends on PATH contents at all.
     $pwshCmd = Get-Command pwsh -ErrorAction SilentlyContinue
     $taskHost = if ($pwshCmd) { $pwshCmd.Source } else { Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe' }
-    # A GUI root plus CREATE_NO_WINDOW avoids Default Terminal handoff without
-    # conhost's loss of the child's exit code.
-    $guiPythonJson = & $VenvPython -I -c 'import json; from agent_procutil import windowless_python; print(json.dumps(windowless_python(require_windowless=True), ensure_ascii=True))'
-    if ($LASTEXITCODE -ne 0 -or -not $guiPythonJson) {
-        throw 'Cannot register headless sync task: windowless Python is unavailable'
-    }
-    $guiPython = $guiPythonJson | ConvertFrom-Json -ErrorAction Stop
-    $headlessLauncher = [System.IO.Path]::ChangeExtension($TaskLauncher, '.py')
-    $headlessBody = @'
-import os
-import subprocess
-import sys
-import traceback
-from pathlib import Path
-
-log = Path(__file__).resolve().parent.parent / "logs" / "session-sync.log"
-log.parent.mkdir(parents=True, exist_ok=True)
-with log.open("w", encoding="utf-8") as output:
-    try:
-        sys.path.insert(0, str(Path(__file__).resolve().parent))
-        from versioned_runtime import resolve_python
-        runtime = resolve_python(log.parent.parent)
-        if runtime is None:
-            raise RuntimeError("Cannot resolve installed sync runtime")
-        sys.path.insert(0, str(runtime.parent.parent / "Lib" / "site-packages"))
-        from agent_procutil import spawn_sync_in_kill_on_close_job
-        process, job = spawn_sync_in_kill_on_close_job(
-            [sys.argv[1], "-NoProfile", "-NonInteractive", "-ExecutionPolicy",
-             "Bypass", "-File", sys.argv[2]],
-            require_job=True, allow_breakaway=False,
-            stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
-            creationflags=subprocess.CREATE_NO_WINDOW,
-            env={**os.environ, "PYTHONUTF8": "1"},
-        )
-        try:
-            code = process.wait(timeout=25 * 60)
-        except subprocess.TimeoutExpired:
-            print("session-sync: scheduled operation timed out; terminating owned descendants",
-                  file=output, flush=True)
-            code = 124
-        finally:
-            if job is not None:
-                job.terminate_and_wait(10)
-            process.wait(timeout=5)
-    except Exception:
-        traceback.print_exc(file=output)
-        code = 1
-sys.exit(code)
-'@
-    [System.IO.File]::WriteAllText($headlessLauncher, $headlessBody, [System.Text.UTF8Encoding]::new($false))
-    return New-ScheduledTaskAction -Execute ("$guiPython").Trim() `
-        -Argument ('-I "' + $headlessLauncher + '" "' + $taskHost + '" "' + $TaskLauncher + '"')
+    $native = Join-Path (Split-Path -Parent $TaskLauncher) 'bootstrap-capture.exe'
+    $log = Join-Path (Join-Path $InstallDir 'logs') 'session-sync.log'
+    return New-ScheduledTaskAction -Execute $native `
+        -Argument ('--task 1515000 15000 "' + $log + '" "' + $InstallDir + '" "' +
+            $taskHost + '" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + $TaskLauncher + '"')
 }
 
 function Test-SyncTaskActionCurrent {
@@ -1656,19 +1697,54 @@ function Register-SyncTask {
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries `
         -DontStopIfGoingOnBatteries -StartWhenAvailable `
         -ExecutionTimeLimit (New-TimeSpan -Minutes 30) -MultipleInstances IgnoreNew
-    # Interactive logon: runs as the current user when logged on, and -- unlike
-    # an S4U principal -- registers without elevation. Right default for a
-    # per-user roaming workstation. (Run-when-logged-off would need admin.)
-    $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited
+    # Optional per-machine S4U logon policy (~/.copilot-extensions/windows-task-policy.json).
+    # Defaults to Interactive (no elevation); honors s4u when explicitly opted in.
+    $loggerPolicyPath = if ($env:COPILOT_EXTENSIONS_WINDOWS_TASK_POLICY) {
+        $env:COPILOT_EXTENSIONS_WINDOWS_TASK_POLICY.Trim()
+    } elseif ($env:USERPROFILE) {
+        Join-Path (Join-Path $env:USERPROFILE '.copilot-extensions') 'windows-task-policy.json'
+    } else { '' }
+    $loggerLogonType = 'Interactive'
+    if ($loggerPolicyPath -and (Test-Path -LiteralPath $loggerPolicyPath)) {
+        $lpItem = Get-Item -LiteralPath $loggerPolicyPath -Force -ErrorAction Stop
+        if ($lpItem.PSIsContainer -or ($lpItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $lpItem.Length -gt 16384) {
+            throw 'Windows task policy must be a bounded ordinary file'
+        }
+        $lpDoc = [IO.File]::ReadAllText($lpItem.FullName) | ConvertFrom-Json -ErrorAction Stop
+        if ($lpDoc.schema -cne 'copilot-extensions.windows-task-policy' -or
+            $lpDoc.version -ne 1 -or
+            ($lpDoc.version -isnot [int] -and $lpDoc.version -isnot [long])) {
+            throw 'Unsupported windows-task-policy document'
+        }
+        $lpVal = ([string]$lpDoc.logon_type).Trim().ToLowerInvariant()
+        if ($lpVal -ceq 's4u') { $loggerLogonType = 'S4U' }
+        elseif ($lpVal -ceq 'interactive') { $loggerLogonType = 'Interactive' }
+        else { throw "Unsupported windows-task-policy logon_type: $($lpDoc.logon_type)" }
+    }
+    if ($loggerLogonType -ceq 'S4U') {
+        $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType S4U -RunLevel Limited
+    } else {
+        $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited
+    }
 
-    if (Get-LoggerScheduledTask) {
-        if (Test-SyncTaskActionCurrent -Action $action) {
+    $existingLoggerTask = Get-LoggerScheduledTask
+    if ($existingLoggerTask) {
+        $existingLogon = if ($existingLoggerTask.Principal) { "$($existingLoggerTask.Principal.LogonType)" } else { '' }
+        $logonMatches = (-not $existingLogon) -or ($existingLogon -eq $loggerLogonType)
+        if ((Test-SyncTaskActionCurrent -Action $action) -and $logonMatches) {
             Write-Ok "scheduled task already correct (every 4h) -- left registered as-is"
             return
         }
         try {
-            Set-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger `
-                -Settings $settings -Principal $principal -ErrorAction Stop | Out-Null
+            if (-not $logonMatches) {
+                Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger `
+                    -Settings $settings -Principal $principal `
+                    -Description 'Agent Logger -- push Copilot session data to the configured target every 4 hours.' `
+                    -Force -ErrorAction Stop | Out-Null
+            } else {
+                Set-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger `
+                    -Settings $settings -Principal $principal -ErrorAction Stop | Out-Null
+            }
             Write-Changed "scheduled task updated (every 4h)"
         } catch {
             Write-TaskAccessDeniedWarning $_ 'update'
@@ -1716,18 +1792,51 @@ function Write-TaskAccessDeniedWarning {
 }
 
 function Update-SyncTaskBinding {
-    if (Get-LoggerScheduledTask) {
+    $existingTask = Get-LoggerScheduledTask
+    if ($existingTask) {
         $action = New-SyncTaskAction
         if (-not $action) {
             Write-Warn2 "scheduled task left unchanged: no provisioned runtime"
             return
         }
-        if (Test-SyncTaskActionCurrent -Action $action) {
+        $desiredLogon = 'Interactive'
+        $loggerPolicyPath = if ($env:COPILOT_EXTENSIONS_WINDOWS_TASK_POLICY) {
+            $env:COPILOT_EXTENSIONS_WINDOWS_TASK_POLICY.Trim()
+        } elseif ($env:USERPROFILE) {
+            Join-Path (Join-Path $env:USERPROFILE '.copilot-extensions') 'windows-task-policy.json'
+        } else { '' }
+        if ($loggerPolicyPath -and (Test-Path -LiteralPath $loggerPolicyPath)) {
+            $lpItem = Get-Item -LiteralPath $loggerPolicyPath -Force -ErrorAction Stop
+            if ($lpItem.PSIsContainer -or ($lpItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $lpItem.Length -gt 16384) {
+                throw 'Windows task policy must be a bounded ordinary file'
+            }
+            $lpDoc = [IO.File]::ReadAllText($lpItem.FullName) | ConvertFrom-Json -ErrorAction Stop
+            if ($lpDoc.schema -cne 'copilot-extensions.windows-task-policy' -or
+                $lpDoc.version -ne 1 -or
+                ($lpDoc.version -isnot [int] -and $lpDoc.version -isnot [long])) {
+                throw 'Unsupported windows-task-policy document'
+            }
+            $lpVal = ([string]$lpDoc.logon_type).Trim().ToLowerInvariant()
+            if ($lpVal -ceq 's4u') { $desiredLogon = 'S4U' }
+            elseif ($lpVal -ceq 'interactive') { $desiredLogon = 'Interactive' }
+            else { throw "Unsupported windows-task-policy logon_type: $($lpDoc.logon_type)" }
+        }
+        $existingLogon = if ($existingTask.Principal) { "$($existingTask.Principal.LogonType)" } else { '' }
+        $logonMatches = (-not $existingLogon) -or ($existingLogon -eq $desiredLogon)
+        if ((Test-SyncTaskActionCurrent -Action $action) -and $logonMatches) {
             Write-Ok "scheduled task already current -- not re-registering"
             return
         }
         try {
-            Set-ScheduledTask -TaskName $TaskName -Action $action -ErrorAction Stop | Out-Null
+            if (-not $logonMatches) {
+                $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType $desiredLogon -RunLevel Limited
+                Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $existingTask.Triggers `
+                    -Settings $existingTask.Settings -Principal $principal `
+                    -Description 'Agent Logger -- push Copilot session data to the configured target every 4 hours.' `
+                    -Force -ErrorAction Stop | Out-Null
+            } else {
+                Set-ScheduledTask -TaskName $TaskName -Action $action -ErrorAction Stop | Out-Null
+            }
             Write-Changed "scheduled task runtime updated"
         } catch {
             Write-TaskAccessDeniedWarning $_ 'update'
@@ -1763,7 +1872,11 @@ fi
 AGENT_RT_ROOT="$_root"
 AGENT_RT_RESOLVE_TRACE_MODE=ready
 . "$_resolver"
-[ -n "$AGENT_RT_PY" ] && exec "$AGENT_RT_PY" -m agent_logger "$@"
+if [ -n "$AGENT_RT_PY" ]; then
+    export AGENT_RT_ROOT="${AGENT_RT_ROOT:-$_root}"
+    export AGENT_LOGGER_HOME="$AGENT_RT_ROOT"
+    exec "$AGENT_RT_PY" -m agent_logger "$@"
+fi
 _payload="$(cat "$_root/payload-dir" 2>/dev/null)"
 _shim="$_payload/bin/agent-logger"
 _gate="$_payload/scripts/runtime-gate.sh"
@@ -1797,6 +1910,9 @@ function _Resolve-Py([string]$TraceMode = 'ready') {
     $AgentRtPy = $null
     $env:AGENT_RT_ROOT = $_root
     . $_resolver -TraceMode $TraceMode
+    if ($AgentRtPy -and $env:AGENT_RT_ROOT) {
+        $env:AGENT_LOGGER_HOME = $env:AGENT_RT_ROOT
+    }
     return $AgentRtPy
 }
 $_py = _Resolve-Py
@@ -1935,6 +2051,8 @@ function Invoke-Stamp {
 
 function Get-FiniteUninstallPython {
     param([Parameter(Mandatory)][string]$InstallRoot)
+    Initialize-LoggerBootstrap -Operation Inspect -TimeoutMilliseconds 30000
+    $candidate = $script:LoggerInstallerSelection.Python
     $probe = @'
 import sys
 assert sys.version_info >= (3, 10)
@@ -1950,33 +2068,12 @@ for value in paths:
         assert all(not actual.is_relative_to(boundary) for boundary in roots)
 print(Path(sys.executable).resolve(strict=True))
 '@
-    $candidates = @()
-    foreach ($name in @('python3', 'python')) {
-        $candidates += @(Get-Command $name -All -CommandType Application -ErrorAction SilentlyContinue |
-            Where-Object { $_.Source -notmatch 'WindowsApps' } | ForEach-Object { $_.Source })
-    }
-    foreach ($launcher in @(Get-Command py -All -CommandType Application -ErrorAction SilentlyContinue |
-            Where-Object { $_.Source -notmatch 'WindowsApps' })) {
-        try {
-            $nativeError = ''
-            $listed = Invoke-Hidden -FilePath $launcher.Source -ArgList @('-0p') -ErrorOutput ([ref]$nativeError)
-            if ($LASTEXITCODE -eq 0) {
-                foreach ($match in [regex]::Matches("$listed", '(?m)([A-Za-z]:[\\/].*python(?:[0-9.]*)?\.exe)"?\s*$')) {
-                    $candidates += $match.Groups[1].Value
-                }
-            }
-        } catch { }
-    }
-    foreach ($candidate in @($candidates | Select-Object -Unique)) {
-        try {
-            $nativeError = ''
-            $selected = Invoke-Hidden -FilePath $candidate -ArgList @(
-                '-I', '-B', '-c', $probe, $InstallRoot, $candidate
-            ) -ErrorOutput ([ref]$nativeError)
-            if ($LASTEXITCODE -eq 0 -and $selected -and [IO.File]::Exists($selected.Trim())) {
-                return $selected.Trim()
-            }
-        } catch { }
+    $nativeError = ''
+    $selected = Invoke-Hidden -FilePath $candidate -ArgList @(
+        '-I', '-B', '-c', $probe, $InstallRoot, $candidate
+    ) -ErrorOutput ([ref]$nativeError)
+    if ($LASTEXITCODE -eq 0 -and $selected -and [IO.File]::Exists($selected.Trim())) {
+        return $selected.Trim()
     }
     return $null
 }

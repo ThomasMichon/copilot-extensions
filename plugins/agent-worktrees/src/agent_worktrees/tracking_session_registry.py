@@ -1,10 +1,16 @@
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import json
 import os
+import threading
+import time
+from collections.abc import Iterator
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING
+from types import ModuleType
+from typing import TYPE_CHECKING, Any
 
 from .tracking_session_activations import source_end_authoritative
 
@@ -23,7 +29,7 @@ _SESSION_REGISTER_REQUEST_DEADLINE_S = 1.5
 _SESSION_DEREGISTER_REQUEST_DEADLINE_S = 1.5
 
 
-def _tracking():
+def _tracking() -> ModuleType:
     from . import tracking as tracking_mod
 
     return tracking_mod
@@ -145,7 +151,9 @@ def _end_session_activation(
     return True
 
 
-def seal_worktree_identity(record: tracking.WorktreeRecord | None) -> dict:
+def seal_worktree_identity(
+    record: tracking.WorktreeRecord | None,
+) -> dict[str, Any]:
     tracking = _tracking()
     from . import sessions as _sessions
 
@@ -285,7 +293,13 @@ def stop_fsmonitor_daemon(worktree_path: str) -> None:
 
 
 _REPO_FRESHNESS_FILENAME = "repo-freshness.json"
-REPO_FRESHNESS_MAX_AGE_S = 120.0
+# Must exceed the resident monitor's per-repo sweep cooldown
+# (`session_catalog._REPO_FRESHNESS_SWEEP_COOLDOWN_S`, 300s): after its
+# cooldown the sweep re-checks whenever its bounded record scan revisits an
+# active record of the repo, and fetches once the ledger lapses, so an active
+# repo is stale only until that revisit. It only ever confirms
+# `upstream_containment`; destructive dispositions also need fresh claims.
+REPO_FRESHNESS_MAX_AGE_S = 360.0
 
 
 def _repo_freshness_path() -> Path:
@@ -294,7 +308,86 @@ def _repo_freshness_path() -> Path:
     return registry_paths.registry_path(_REPO_FRESHNESS_FILENAME)
 
 
-def _load_repo_freshness(path: Path) -> dict:
+_REPO_FRESHNESS_RACY_NS = 1_000_000_000
+_repo_freshness_lock = threading.Lock()
+_repo_freshness_cache: dict[
+    str, tuple[tuple[int, int, int, int, int], dict[str, Any]]
+] = {}
+_REPO_FRESHNESS_SCOPE: contextvars.ContextVar[
+    tuple[str, dict[str, Any], datetime, dict[tuple[str, float], bool]] | None
+] = contextvars.ContextVar("worktrees_repo_freshness_scope", default=None)
+
+
+def _clear_repo_freshness_cache() -> None:
+    with _repo_freshness_lock:
+        _repo_freshness_cache.clear()
+
+
+@contextlib.contextmanager
+def repo_freshness_scope() -> Iterator[None]:
+    """Snapshot repo-freshness data once per materialization batch."""
+    if _REPO_FRESHNESS_SCOPE.get() is not None:
+        yield
+        return
+    try:
+        path = _tracking()._repo_freshness_path()
+        data = _read_repo_freshness_cached(path)
+    except Exception:
+        yield
+        return
+    token = _REPO_FRESHNESS_SCOPE.set((os.path.normcase(str(path)), data, datetime.now(), {}))
+    try:
+        yield
+    finally:
+        _REPO_FRESHNESS_SCOPE.reset(token)
+
+
+def _repo_freshness_file_id(st: os.stat_result) -> tuple[int, int, int, int, int]:
+    return (st.st_ino, st.st_dev, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def _read_repo_freshness_cached(path: Path) -> dict[str, Any]:
+    cache_key = os.path.normcase(str(path))
+    try:
+        st = os.stat(path)
+    except OSError:
+        with _repo_freshness_lock:
+            _repo_freshness_cache.pop(cache_key, None)
+        return {}
+    identity = _repo_freshness_file_id(st)
+    settled = time.time_ns() - st.st_mtime_ns >= _REPO_FRESHNESS_RACY_NS
+    if settled:
+        with _repo_freshness_lock:
+            hit = _repo_freshness_cache.get(cache_key)
+            if hit is not None and hit[0] == identity:
+                return hit[1]
+    try:
+        raw = json.loads(path.read_text("utf-8"))
+    except (FileNotFoundError, OSError, ValueError):
+        with _repo_freshness_lock:
+            _repo_freshness_cache.pop(cache_key, None)
+        return {}
+    data = raw if isinstance(raw, dict) else {}
+    try:
+        after = os.stat(path)
+    except OSError:
+        after = None
+    if (
+        after is not None
+        and _repo_freshness_file_id(after) == identity
+        and time.time_ns() - after.st_mtime_ns >= _REPO_FRESHNESS_RACY_NS
+    ):
+        with _repo_freshness_lock:
+            if len(_repo_freshness_cache) >= 16 and cache_key not in _repo_freshness_cache:
+                _repo_freshness_cache.clear()
+            _repo_freshness_cache[cache_key] = (identity, data)
+    else:
+        with _repo_freshness_lock:
+            _repo_freshness_cache.pop(cache_key, None)
+    return data
+
+
+def _load_repo_freshness(path: Path) -> dict[str, Any]:
     try:
         raw = json.loads(path.read_text("utf-8"))
     except (FileNotFoundError, OSError, ValueError):
@@ -314,6 +407,8 @@ def record_repo_fetch_confirmed(repo: str, *, at: str | None = None) -> None:
             data = _load_repo_freshness(path)
             data[repo] = {"confirmed_at": at or tracking._now_iso()}
             tracking._atomic_write(path, json.dumps(data))
+            with _repo_freshness_lock:
+                _repo_freshness_cache.pop(os.path.normcase(str(path)), None)
     except Exception:
         pass
 
@@ -323,7 +418,13 @@ def repo_fetch_confirmed_at(repo: str) -> str | None:
     if not repo:
         return None
     try:
-        entry = _load_repo_freshness(tracking._repo_freshness_path()).get(repo)
+        path = tracking._repo_freshness_path()
+        scoped = _REPO_FRESHNESS_SCOPE.get()
+        if scoped is not None and scoped[0] == os.path.normcase(str(path)):
+            data = scoped[1]
+        else:
+            data = _read_repo_freshness_cached(path)
+        entry = data.get(repo)
     except Exception:
         return None
     if not isinstance(entry, dict):
@@ -338,15 +439,32 @@ def is_repo_fetch_fresh(
     max_age_seconds: float = REPO_FRESHNESS_MAX_AGE_S,
     now: str | None = None,
 ) -> bool:
+    if not repo:
+        return False
+    scoped = _REPO_FRESHNESS_SCOPE.get() if now is None else None
+    if scoped is not None:
+        cache_key = (repo, max_age_seconds)
+        cached = scoped[3].get(cache_key)
+        if cached is not None:
+            return cached
     confirmed_at = repo_fetch_confirmed_at(repo)
     if not confirmed_at:
+        if scoped is not None:
+            scoped[3][(repo, max_age_seconds)] = False
         return False
     try:
         confirmed_dt = datetime.strptime(confirmed_at, "%Y-%m-%dT%H:%M:%S")
-        now_dt = datetime.strptime(now, "%Y-%m-%dT%H:%M:%S") if now else datetime.now()
+        now_dt = (
+            datetime.strptime(now, "%Y-%m-%dT%H:%M:%S")
+            if now
+            else (scoped[2] if scoped is not None else datetime.now())
+        )
     except ValueError:
         return False
-    return (now_dt - confirmed_dt).total_seconds() <= max_age_seconds
+    fresh = (now_dt - confirmed_dt).total_seconds() <= max_age_seconds
+    if scoped is not None:
+        scoped[3][(repo, max_age_seconds)] = fresh
+    return fresh
 
 
 def deregister_session(
@@ -358,7 +476,7 @@ def deregister_session(
     recorded_at: str | None = None,
     source_identity: str | None = None,
     end_reason: str | None = None,
-) -> dict | None:
+) -> dict[str, Any] | None:
     """Mark a Copilot session as ended on a worktree.
 
     Dispatches through the ``session_deregister`` verb (daemon write path
@@ -382,7 +500,7 @@ def deregister_session(
     tracking = _tracking()
     yaml_path = tracking._owning_tracking_dir(worktree_id) / f"{worktree_id}.yaml"
     if not yaml_path.exists():
-        return
+        return None
     from . import locks as _locks
     from . import status_monitor_runtime as _smr
     from . import tracking_write

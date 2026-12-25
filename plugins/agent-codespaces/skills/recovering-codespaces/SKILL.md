@@ -19,9 +19,7 @@ semantics. `agent-bridge` owns session liveness and reattachment.
 `borrowing-codespaces` owns claims and lease semantics. This skill supplies only
 the destructive-recovery safety gates and ordered orchestration.
 
-Use the exact `argv` from the agent-codespaces session command catalog for
-CodeSpace operations. Append the arguments shown below; never substitute a same-named command
-found through `PATH`.
+Invoke the plugin CLI directly on `PATH` (`~/.local/bin`, with `.local/bin/` in the session folder available as a compatibility forwarder when `PATH` was not inherited).
 
 ## Diagnose: disconnect or corruption
 
@@ -47,6 +45,27 @@ Before any destructive action:
 
 Do not run diagnostic SSH against an active dispatch when lifecycle guidance
 says it could disrupt the session.
+
+## Mismatched ownership records (diverged fencing tokens)
+
+If `claim_return` retains a local claim because the local claim and shared lease
+disagree on their fencing token (even when holder and `lease_id` match):
+
+1. **Keep the fencing check intact:** do not run `delete --force`, clear
+   `leases.json`, or hand-edit fencing tokens. Matching holder/lease names do
+   not establish permission to release or reuse a generation whose token
+   diverged.
+2. **Inspect read-only:** run `agent-worktrees lease inspect codespace <name>`
+   and `agent-codespaces list --json`, and read `leases.json` directly without
+   modifying it (avoid `agent-codespaces leases`, which prunes expired local
+   claims that lack pending return progress), to distinguish a same-holder
+   unpersisted renewal (live or expired) from a different holder or an
+   already-released shared lease.
+3. **Preserve work and check liveness:** confirm remote agent/session liveness
+   and off-box git/conversation safety before tearing down any connection.
+4. **Require explicit owner action:** when authority cannot be re-established
+   through the owning worktree, keep the CodeSpace, source, conversations, and
+   local claim retained and report the exact owner decision required.
 
 ## Gated rebuild
 
@@ -82,7 +101,7 @@ When normal finalization cannot operate on a proven-corrupt resource and the
 audit gates passed:
 
 ```bash
-<agent-codespaces catalog argv[0]> delete <name> --force
+agent-codespaces delete <name> --force
 ```
 
 Use the lifecycle's normal finalize/delete path whenever it remains available.

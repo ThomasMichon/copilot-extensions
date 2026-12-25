@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { cp, copyFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { access, cp, copyFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -67,6 +67,7 @@ test("minimal session capture is allowlisted and offline-only", async () => {
     assert.equal(result.capture.session_id, invocation.sessionId);
     assert.equal(result.freshness, "unknown");
     assert.equal(result.raw_reset, "unsupported");
+    assert.deepEqual(result.monthly, { status: "unavailable" });
     assert.deepEqual(Object.keys(result.capture.projection).sort(), ["isTbbUser", "snapshots"]);
     assert.equal(result.capture.projection.snapshots.premium_interactions.usedRequests, 250);
     assert(!("calculated" in result));
@@ -87,10 +88,20 @@ test("actual extension entry joins once with no startup read or extra authority"
     t.after(() => rm(root, { recursive: true }));
     await cp(fileURLToPath(new URL("../extensions/budget-guidance/", import.meta.url)),
         join(root, "extensions"), { recursive: true });
+    const helper = join(root, "extensions", "sdk-compat.mjs");
+    try {
+        await access(helper);
+    } catch (error) {
+        if (error.code !== "ENOENT") throw error;
+        await copyFile(fileURLToPath(new URL(
+            "../../../libs/copilot-driver-core/src/agent_remote_driver/bridge_extension/sdk-compat.mjs",
+            import.meta.url,
+        )), helper);
+    }
     const sdkRoot = join(root, "node_modules", "@github", "copilot-sdk");
     await mkdir(sdkRoot, { recursive: true });
     await writeFile(join(sdkRoot, "package.json"), JSON.stringify({
-        type: "module", exports: { "./extension": "./extension.mjs" },
+        type: "module", exports: { ".": "./extension.mjs", "./extension": "./extension.mjs" },
     }));
     await copyFile(fileURLToPath(new URL("./fixtures/host-sdk.mjs", import.meta.url)),
         join(sdkRoot, "extension.mjs"));
@@ -106,12 +117,9 @@ test("actual extension entry joins once with no startup read or extra authority"
     assert.equal(result.status, "captured");
     assert.deepEqual(sdk.state.calls, ["status", "quota", "status"]);
     assert(!response.textResultForLlm.includes(secret));
-    // The outer Python test feeds this actual entry-point capture to the CLI.
-    console.log("ENTRY_CAPTURE=" + JSON.stringify(result.capture));
     sdk.state.stringQuantity = true;
     const rejected = JSON.parse((await tool.handler({}, invocation)).textResultForLlm);
     withheld(rejected, "quota-projection-invalid");
-    console.log("ENTRY_STRING_RESULT=" + JSON.stringify(rejected));
 });
 
 test("old SDK shapes and missing invocation identity never read quota", async () => {
@@ -335,6 +343,59 @@ test("bounded serialization stops early and counts actual JSON escapes and UTF-8
     withheld(await f.read(), "capture-depth-limit");
 });
 
+test("only unambiguous current user evidence yields monthly figures", async () => {
+    const f = fixture();
+    const now = Date.now();
+    const stamp = (offset) => new Date(now + offset).toISOString();
+    const state = {
+        provider: { id: "example", label: secret }, quotaId: "plan", compatibilityKey: "premium_interactions",
+        acquisitionStatus: "succeeded", observationKind: "account_snapshot", observedAt: stamp(0),
+        accessState: "allowed", capacityState: "available", quantityKind: "authoritative_budget",
+        unit: "ai_credits", budgetMetadata: {
+            entitlement: 500, consumed: 0, unlimited: false, resetEstimated: false, resetAtEpochMs: now + 86400000,
+        },
+        monthlyUsage: { state: "available", scope: "user", unit: "ai_credits", consumedQuantity: 0,
+            queriedAt: stamp(0), cycleStart: stamp(-86400000), resetOn: stamp(86400000), note: secret },
+    };
+    const raw = { providerQuotas: [state] };
+    f.session.rpc.quota.get = async () => raw;
+    const expected = { status: "available", providerId: "example", quotaId: "plan",
+        scope: "user", unit: "ai_credits", entitlement: 500, consumed: 0,
+        observedAt: stamp(0), cycleStart: stamp(-86400000), resetOn: stamp(86400000) };
+    assert.deepEqual((await f.read()).monthly, expected);
+    raw.providerQuotas.push({ ...state, quotaId: "other" });
+    assert.deepEqual((await f.read()).monthly, { status: "unavailable" });
+    assert.deepEqual((await f.read({ providerId: "example", quotaId: "plan" })).monthly, expected);
+    const fractional = {
+        ...state, availableQuantity: 0.2,
+        budgetMetadata: { ...state.budgetMetadata, entitlement: 0.3, consumed: 0.1 },
+        monthlyUsage: { ...state.monthlyUsage, consumedQuantity: 0.1 },
+    };
+    raw.providerQuotas = [fractional];
+    assert.deepEqual((await f.read()).monthly, { ...expected, entitlement: 0.3, consumed: 0.1 });
+    fractional.availableQuantity = 0.21;
+    assert.deepEqual((await f.read()).monthly, { status: "unavailable" });
+    raw.providerQuotas = [{ ...state, hasQuota: "false" }];
+    const invalid = await f.read();
+    assert.equal(invalid.status, "captured");
+    assert.deepEqual(invalid.monthly, { status: "unavailable" });
+    withheld(await f.read({ providerId: "example" }), "quota-projection-invalid");
+    for (const patch of [
+        { observedAt: stamp(-301000) }, { observedAt: stamp(60000) }, { accessState: "denied" },
+        { monthlyUsage: { ...state.monthlyUsage, consumedQuantity: 1 } },
+        { monthlyUsage: { ...state.monthlyUsage, scope: "unknown" } },
+        { monthlyUsage: { ...state.monthlyUsage, resetOn: stamp(-1000) },
+            budgetMetadata: { ...state.budgetMetadata, resetAtEpochMs: now - 1000 } },
+        { budgetMetadata: { ...state.budgetMetadata, entitlement: "500" } },
+    ]) {
+        raw.providerQuotas = [{ ...state, ...patch }];
+        assert.deepEqual((await f.read()).monthly, { status: "unavailable" });
+    }
+    raw.providerQuotas = [state];
+    raw.snapshots = projection().snapshots;
+    assert.deepEqual((await f.read()).monthly, { status: "unavailable" });
+});
+
 test("selected provider evidence is filtered, preserving business and reset diagnostics", async () => {
     const f = fixture();
     const state = {
@@ -359,7 +420,6 @@ test("selected provider evidence is filtered, preserving business and reset diag
     assert.deepEqual(selected.provider, { id: "provider-example" });
     assert.equal(selected.budgetMetadata.resetAtEpochMs, 1896134400000);
     assert.equal(selected.monthlyUsage.consumedQuantity, 250);
-    console.log("PROVIDER_CAPTURE=" + JSON.stringify(result.capture));
     assert(!("providerQuotas" in (await f.read()).capture.projection));
     state.observationKind = "unknown";
     withheld(await f.read(args), "quota-projection-invalid");

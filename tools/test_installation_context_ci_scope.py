@@ -3,19 +3,41 @@
 from __future__ import annotations
 
 import ast
+from collections import Counter
+from collections.abc import Mapping
 import importlib.util
 import json
 import os
 import re
+import runpy
 import shlex
 import shutil
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
+from typing import Any, NoReturn, TypedDict
 
 import pytest
 import yaml
+from plugin_test_containment import Limits
+from _pytest.mark.expression import Expression
+
+_CREATION_FLAGS = 0
+if sys.platform == "win32":
+    _CREATION_FLAGS = subprocess.CREATE_NO_WINDOW
+
+class FoundationObservation(TypedDict, total=False):
+    admitted: bool
+    released: bool
+    arguments: list[str]
+    cwd: Path
+    env: Mapping[str, str]
+    sandbox: Path
+    limits: Limits
+    native_application: bool
+
 
 HERE = Path(__file__).resolve().parent
 SPEC = importlib.util.spec_from_file_location(
@@ -26,10 +48,51 @@ MODULE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(MODULE)
 
 
+def test_standard_manual_packet_preserves_nonexiting_faulthandler_options(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    spec = importlib.util.spec_from_file_location(
+        "dispatch_diagnostic_runner", HERE / "run-plugin-tests.py",
+    )
+    assert spec is not None and spec.loader is not None
+    runner = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, runner)
+    spec.loader.exec_module(runner)
+    plugin = tmp_path / "update-driver"
+    tests = plugin / "tests"
+    tests.mkdir(parents=True)
+    target = tests / "test_diagnostic.py"
+    target.write_text("def test_controlled(): pass\n", encoding="utf-8")
+    options = "-o faulthandler_timeout=60 -o faulthandler_exit_on_timeout=false"
+    monkeypatch.setenv("PYTEST_ADDOPTS", options)
+    monkeypatch.setattr(runner, "_plugin_dir", lambda _name: plugin)
+    monkeypatch.setattr(runner, "_ensure_venv", lambda *a, **k: Path(sys.executable))
+    calls: list[list[str]] = []
+
+    def execute(command: list[str], **kwargs: Any) -> int:
+        calls.append(command)
+        assert kwargs["env"]["PYTEST_ADDOPTS"] == options
+        assert kwargs["env"]["COPILOT_EXTENSIONS_TEST_CONTAINED"] == "1"
+        assert "--timeout=900" in command
+        assert "-s" not in command and not any(arg.startswith("--capture") for arg in command)
+        assert kwargs["limits"].wall_seconds <= 900
+        return 0
+
+    monkeypatch.setattr(runner, "run_contained", execute)
+    assert runner.run_plugin(
+        "update-driver", "unused", reinstall=False, kexpr="controlled",
+        test_files=(str(Path("tests") / target.name),), test_profile="standard",
+        limits=Limits(wall_seconds=1080), plugin_timeout=900,
+        test_timeout=900, max_files_per_subsuite=25,
+    ) == 0
+    assert len(calls) == 1
+
+
 @pytest.mark.parametrize("outcome", ["passed", "failed", "skipped", "missing", "source-mismatch"])
 def test_runtime_only_portfolio_refuses_incomplete_native_evidence(
-    tmp_path, monkeypatch, capsys, outcome,
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    outcome: str,
+) -> None:
     import xml.etree.ElementTree as ET
 
     workflow = yaml.safe_load(
@@ -51,9 +114,12 @@ def test_runtime_only_portfolio_refuses_incomplete_native_evidence(
             "test_real_cold_driver_and_native_reentry_use_the_same_owner[" + case + "]"
             for case in ("False-False", "False-True", "True-False")
         )
-    calls = []
+    calls: list[list[str]] = []
 
-    def run(arguments, *, timeout, max_stdout_bytes, max_stderr_bytes, env=None):
+    def run(
+        arguments: list[str], *, timeout: float, max_stdout_bytes: int,
+        max_stderr_bytes: int, env: dict[str, str] | None = None,
+    ) -> subprocess.CompletedProcess[str]:
         calls.append(arguments)
         if arguments[0] == "git":
             return subprocess.CompletedProcess(arguments, 0, "a" * 40 + "\n", "")
@@ -72,7 +138,7 @@ def test_runtime_only_portfolio_refuses_incomplete_native_evidence(
 
     package = ModuleType("agent_procutil")
     process = ModuleType("agent_procutil.owned_process")
-    process.run_caller_owned = run
+    monkeypatch.setattr(process, "run_caller_owned", run, raising=False)
     monkeypatch.setitem(sys.modules, package.__name__, package)
     monkeypatch.setitem(sys.modules, process.__name__, process)
     monkeypatch.chdir(tmp_path)
@@ -86,8 +152,8 @@ def test_runtime_only_portfolio_refuses_incomplete_native_evidence(
     if outcome == "passed":
         exec(body, {})
     else:
-        expected = subprocess.CalledProcessError if outcome == "failed" else AssertionError
-        with pytest.raises(expected):
+        expected_error = subprocess.CalledProcessError if outcome == "failed" else AssertionError
+        with pytest.raises(expected_error):
             exec(body, {})
     assert len(calls) == (1 if outcome == "source-mismatch" else 2)
     if outcome == "failed":
@@ -96,7 +162,7 @@ def test_runtime_only_portfolio_refuses_incomplete_native_evidence(
         assert "runner diagnostic" in captured.err
 
 
-def test_bridge_historical_guards_preserve_selection_and_failure_diagnostics():
+def test_bridge_historical_guards_preserve_selection_and_failure_diagnostics() -> None:
     workflow = yaml.safe_load(
         (HERE.parent / ".github/workflows/installation-context-full.yml").read_text()
     )
@@ -145,8 +211,9 @@ def test_bridge_historical_guards_preserve_selection_and_failure_diagnostics():
 @pytest.mark.parametrize("outcome", ["passed", "failed", "skipped", "missing", "empty", "duplicate"])
 @pytest.mark.parametrize("step_id", ["readers", "incoming"])
 def test_registration_inspection_portfolio_requires_complete_native_evidence(
-    tmp_path, monkeypatch, capsys, outcome, step_id,
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    outcome: str, step_id: str,
+) -> None:
     workflow = yaml.safe_load(
         (HERE.parent / ".github/workflows/installation-context-full.yml").read_text()
     )
@@ -206,8 +273,8 @@ ET.ElementTree(root).write(reports / "synthetic-admission-control.xml")
     if outcome == "passed":
         exec(body, {})
     else:
-        expected = subprocess.CalledProcessError if outcome == "failed" else AssertionError
-        with pytest.raises(expected):
+        expected_error = subprocess.CalledProcessError if outcome == "failed" else AssertionError
+        with pytest.raises(expected_error):
             exec(body, {})
     if outcome == "failed":
         captured = capsys.readouterr()
@@ -226,7 +293,9 @@ ET.ElementTree(root).write(reports / "synthetic-admission-control.xml")
 
 
 @pytest.mark.parametrize("expected", ["", "b" * 40, "a" * 40])
-def test_registration_inspection_source_pin_precedes_execution(monkeypatch, expected):
+def test_registration_inspection_source_pin_precedes_execution(
+    monkeypatch: pytest.MonkeyPatch, expected: str,
+) -> None:
     workflow = yaml.safe_load(
         (HERE.parent / ".github/workflows/installation-context-full.yml").read_text()
     )
@@ -248,8 +317,8 @@ def test_registration_inspection_source_pin_precedes_execution(monkeypatch, expe
 @pytest.mark.parametrize("outcome", ["passed", "failed", "skipped"])
 @pytest.mark.parametrize("step_id", ["readers", "consumers"])
 def test_related_knowledge_portfolio_requires_native_reader_execution(
-    tmp_path, monkeypatch, outcome, step_id,
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str, step_id: str,
+) -> None:
     workflow = yaml.safe_load(
         (HERE.parent / ".github/workflows/installation-context-full.yml").read_text()
     )
@@ -287,8 +356,8 @@ ET.ElementTree(root).write(reports / "native.xml")
     if outcome == "passed" or (outcome == "skipped" and step_id == "consumers"):
         exec(body, {})
     else:
-        expected = subprocess.CalledProcessError if outcome == "failed" else AssertionError
-        with pytest.raises(expected):
+        expected_error = subprocess.CalledProcessError if outcome == "failed" else AssertionError
+        with pytest.raises(expected_error):
             exec(body, {})
     arguments = json.loads((tmp_path / "arguments.json").read_text())
     assert arguments[0] == "agent-worktrees"
@@ -297,18 +366,18 @@ ET.ElementTree(root).write(reports / "native.xml")
         arguments[index + 1] for index, value in enumerate(arguments)
         if value == "--test-file"
     ]
-    expected = [
+    expected_files = [
         "tests/test_related_knowledge.py", "tests/native/test_related_knowledge_native.py",
     ] if step_id == "readers" else [
         "tests/test_pr_related_binding.py", "tests/test_session_context_registry.py",
         "tests/test_session_context_companions.py", "tests/test_repos_configuration.py",
     ]
-    assert selected == expected
+    assert selected == expected_files
     assert "--allow-host-state" not in arguments
 
 
 @pytest.mark.parametrize("platform", ["linux", "windows"])
-def test_gateway_native_groups_preserve_the_complete_disjoint_selection(platform):
+def test_gateway_native_groups_preserve_the_complete_disjoint_selection(platform: str) -> None:
     from _pytest.mark.expression import Expression
 
     root = HERE.parent
@@ -319,7 +388,7 @@ def test_gateway_native_groups_preserve_the_complete_disjoint_selection(platform
     assert len(events["workflow_dispatch"]["inputs"]) <= 25
     job = workflow["jobs"]["gateway-host-application-" + platform]
     steps = [step for step in job["steps"] if "run" in step]
-    assert job["timeout-minutes"] == 6 and len(steps) == 3
+    assert job["timeout-minutes"] == (8 if platform == "windows" else 6) and len(steps) == 3
     assert [shlex.split(step["run"]) for step in steps] == [
         ["python", "tools/run-standalone-tests.py", "fleet-manager", "--prepare", "--timeout", "180"],
         ["python", "tools/run-standalone-tests.py", "fleet-manager", "--timeout", "180"],
@@ -330,26 +399,73 @@ def test_gateway_native_groups_preserve_the_complete_disjoint_selection(platform
     assert continuity["timeout-minutes"] == 6
     assert continuity["needs"] == "gateway-host-application-" + platform
     followthrough = [step for step in continuity["steps"] if "run" in step]
-    assert len(followthrough) == 1 and not followthrough[0].get("continue-on-error")
+    assert len(followthrough) == 2 and not any(step.get("continue-on-error") for step in followthrough)
     assert shlex.split(followthrough[0]["run"]) == [
         "python", "tools/run-standalone-tests.py", "fleet-manager", "--prepare", "--timeout", "180",
     ]
     normal = workflow["jobs"]["gateway-normal-setup-" + platform]
-    assert normal["timeout-minutes"] == 6
-    assert normal["needs"] == "gateway-continuity-application-" + platform
+    assert normal["if"] == "${{ inputs.pr_artifacts }}"
+    assert normal["runs-on"] == ("ubuntu-latest" if platform == "linux" else "windows-latest")
+    assert normal["timeout-minutes"] == (12 if platform == "windows" else 8)
+    assert normal["needs"] == [
+        "gateway-continuity-application-" + platform, "pr-artifacts-" + platform,
+    ]
+    assert not normal.get("continue-on-error")
     normal_steps = [step for step in normal["steps"] if "run" in step]
-    assert [shlex.split(step["run"]) for step in normal_steps] == [
+    source = normal_steps[0]
+    assert source["name"] == "Retain the selected immutable application Source"
+    assert source["shell"] == "python"
+    ast.parse(source["run"])
+    assert normal["env"]["COPILOT_EXTENSIONS_SSH_SETUP_SOURCE_COMMIT"] == (
+        "${{ inputs.immutable_runtime_ref || github.sha }}"
+    )
+    assert [shlex.split(step["run"]) for step in normal_steps[1:-1]] == [
         ["python", "tools/run-plugin-tests.py", "agent-worktrees", "--prepare-only"],
+        ["python", "tools/run-plugin-tests.py", "worktree-manager", "--prepare-only"],
         ["python", "tools/run-plugin-tests.py", "agent-worktrees",
          "--test-file", "tests/test_repository_continuity.py",
          "-k", "normal_ssh_setup or setup_status"],
-        ["python", "tools/run-standalone-tests.py", "fleet-manager", "--prepare", "--timeout", "180",
-         "--ephemeral-native-ssh-setup"],
     ]
     assert not any(step.get("continue-on-error") for step in normal_steps)
-    assert normal_steps[2]["env"]["COPILOT_EXTENSIONS_SSH_SETUP_NATIVE"] == "1"
+    controls = [
+        step for step in continuity["steps"]
+        if "tests/test_repository_continuity.py" in step.get("run", "")
+    ]
+    assert len(controls) == 1 and not controls[0].get("if")
+    assert followthrough[-1] == controls[0]
+    assert not any(
+        "tests/test_repository_continuity.py" in step.get("run", "")
+        for step in workflow["jobs"]["pr-artifacts-" + platform]["steps"]
+    )
+    preparation_controls = normal_steps[-2]
+    assert preparation_controls["if"] == "${{ !inputs.pr_artifacts }}"
+    assert preparation_controls["run"] == controls[0]["run"]
+    lifecycle = normal_steps[-1]
+    assert lifecycle["shell"] == "python"
+    assert lifecycle["env"]["COPILOT_EXTENSIONS_SSH_SETUP_NATIVE"] == "1"
+    assert normal["env"]["COPILOT_EXTENSIONS_SSH_SETUP_COHORT_ONLY"] == "0"
+    tree = ast.parse(lifecycle["run"])
+    limits = [
+        node for node in ast.walk(tree) if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Subscript) and isinstance(node.func.slice, ast.Constant)
+        and node.func.slice.value == "Limits"
+    ]
+    assert len(limits) == 1
+    assert len(limits[0].keywords) == 1 and limits[0].keywords[0].arg == "wall_seconds"
+    assert isinstance(limits[0].keywords[0].value, ast.Name)
+    assert limits[0].keywords[0].value.id == "preparation_seconds"
+    constants = {node.value for node in ast.walk(tree) if isinstance(node, ast.Constant)}
+    assert {"repository_ssh_cohort_fixture.py", "--source-commit", "--ephemeral-native-ssh-setup"} <= constants
+    preparation = workflow["jobs"]["gateway-normal-preparation-" + platform]
+    assert preparation["if"] == "${{ inputs.runtime_profiles && !inputs.pr_artifacts }}"
+    assert preparation["timeout-minutes"] == 6
+    assert preparation["env"]["COPILOT_EXTENSIONS_SSH_SETUP_COHORT_ONLY"] == "1"
+    assert preparation["env"]["COPILOT_EXTENSIONS_SSH_SETUP_SOURCE_COMMIT"] == (
+        normal["env"]["COPILOT_EXTENSIONS_SSH_SETUP_SOURCE_COMMIT"]
+    )
+    assert preparation["steps"] == normal["steps"]
     expressions = []
-    for step in steps + followthrough + [normal_steps[2]]:
+    for step in steps + [followthrough[0], lifecycle]:
         arguments = shlex.split(step["env"]["PYTEST_ADDOPTS"])
         expressions.append(Expression.compile(arguments[arguments.index("-k") + 1]))
     original = Expression.compile(
@@ -367,11 +483,15 @@ def test_gateway_native_groups_preserve_the_complete_disjoint_selection(platform
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test_")
     }
 
-    def selected(expression):
-        return {
-            node for node in nodes
-            if expression.evaluate(lambda keyword: keyword.casefold() in node.casefold())
-        }
+    def selected(expression: Expression) -> set[str]:
+        result = set()
+        for node in nodes:
+            def matches(keyword: str, /, **_kwargs: str | int | bool | None) -> bool:
+                return keyword.casefold() in node.casefold()
+
+            if expression.evaluate(matches):
+                result.add(node)
+        return result
 
     groups = [selected(expression) for expression in expressions]
     assert groups[0] == {
@@ -402,6 +522,178 @@ def test_gateway_native_groups_preserve_the_complete_disjoint_selection(platform
         "test_continuity_bootstrap.py::"
         "test_provider_caller_does_not_recreate_a_concurrently_removed_identity"
     ) in groups[2]
+
+
+@pytest.mark.parametrize("platform", ["linux", "windows"])
+def test_gateway_native_groups_prepare_under_owned_scratch_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, platform: str,
+) -> None:
+    workflow = yaml.safe_load(
+        (HERE.parent / ".github/workflows/installation-context-acceptance.yml").read_text(),
+    )
+    steps = workflow["jobs"]["gateway-normal-setup-" + platform]["steps"]
+    script = next(
+        step["run"] for step in steps if step.get("name") == "Normal Manager and engine SSH setup"
+    )
+    private = tmp_path / "private"
+    private.mkdir()
+    observed: list[Path] = []
+
+    class Allocated(Exception):
+        pass
+
+    def sandbox(*, prefix: str, dir: Path) -> NoReturn:
+        observed.append(dir)
+        raise Allocated
+
+    runner = {
+        "default_python": lambda _: tmp_path / "env/Scripts/python.exe",
+        "ordinary_cache_root": lambda _: tmp_path / "cache",
+        "runs_root": lambda _: private,
+        "acquire": lambda *_: None,
+        "run_prefix": lambda _: "c-",
+        "TestSandbox": sandbox,
+    }
+    monkeypatch.setattr(runpy, "run_path", lambda _: runner)
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path / "shared-runner-temp"))
+    with pytest.raises(Allocated):
+        exec(compile(script, "normal-source-preparation", "exec"), {})
+    assert observed == [private]
+
+
+@pytest.mark.parametrize("platform", ["posix", "nt"])
+@pytest.mark.parametrize("preparation_only", [False, True])
+def test_gateway_native_budgets_reach_the_owned_producer_and_native_consumer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, platform: str, preparation_only: bool,
+) -> None:
+    workflow = yaml.safe_load(
+        (HERE.parent / ".github/workflows/installation-context-acceptance.yml").read_text(),
+    )
+    script = next(
+        step["run"] for step in workflow["jobs"]["gateway-normal-setup-windows"]["steps"]
+        if step.get("name") == "Normal Manager and engine SSH setup"
+    )
+    environment = {
+        **os.environ,
+        "COPILOT_EXTENSIONS_SSH_SETUP_COHORT_ONLY": "1" if preparation_only else "0",
+        "COPILOT_EXTENSIONS_SSH_SETUP_SOURCE_COMMIT": "a" * 40,
+    }
+    sandbox = tmp_path / "sandbox"
+    sandbox.mkdir()
+    receipt = tmp_path / "native-arguments.json"
+    observed: list[Limits] = []
+    cleanup: list[SimpleNamespace] = []
+    temporary = SimpleNamespace(name=str(sandbox), retained=False)
+
+    class Lease:
+        released = 0
+
+        def release(self) -> None:
+            self.released += 1
+
+    lease = Lease()
+
+    def producer(arguments: list[str], *, limits: Limits, **_options: object) -> int:
+        assert arguments[-2:] == ["--source-commit", "a" * 40]
+        observed.append(limits)
+        return 0
+
+    def consumer(
+        arguments: list[str], *, env: dict[str, str], check: bool,
+        stdin: int, stdout: object, stderr: object, creationflags: int,
+    ) -> subprocess.CompletedProcess[bytes]:
+        assert not check and stdin == subprocess.DEVNULL
+        assert stdout is sys.stdout and stderr is sys.stderr
+        assert creationflags == (_CREATION_FLAGS if platform == "nt" else 0)
+        return subprocess.run(
+            [
+                sys.executable, "-I", "-B", "-c",
+                "import json,sys;from pathlib import Path;"
+                "Path(sys.argv[1]).write_text(json.dumps(sys.argv[2:]))",
+                str(receipt), *arguments[2:],
+            ],
+            env=env, capture_output=True, check=False, timeout=10,
+            creationflags=_CREATION_FLAGS,
+        )
+
+    runner = {
+        "default_python": lambda _: tmp_path / "env/Scripts/python.exe",
+        "ordinary_cache_root": lambda _: tmp_path / "cache",
+        "runs_root": lambda _: tmp_path,
+        "acquire": lambda *_: lease,
+        "run_prefix": lambda _: "c-",
+        "TestSandbox": lambda **_: temporary,
+        "record_owner": lambda *_args, **_kwargs: None,
+        "prepare": lambda *_: None,
+        "isolated_environment": lambda *_: dict(environment),
+        "venv_root": lambda _: tmp_path / "venvs",
+        "run_contained": producer, "Limits": Limits,
+        "UnreapedProcessError": RuntimeError,
+        "cleanup_sandbox": cleanup.append,
+    }
+    monkeypatch.setattr(runpy, "run_path", lambda _: runner)
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    tree = ast.parse(script)
+    for index, node in enumerate(tree.body):
+        if isinstance(node, ast.Import) and len(node.names) == 1 and node.names[0].name in {"os", "subprocess"}:
+            name = node.names[0].name
+            tree.body[index] = ast.Assign(
+                targets=[ast.Name(id=name, ctx=ast.Store())],
+                value=ast.Name(id="workflow_" + name, ctx=ast.Load()),
+            )
+    exec(compile(ast.fix_missing_locations(tree), "normal-native-budget", "exec"), {
+        "workflow_os": SimpleNamespace(name=platform, environ=environment),
+        "workflow_subprocess": SimpleNamespace(
+            run=consumer, DEVNULL=subprocess.DEVNULL, CREATE_NO_WINDOW=_CREATION_FLAGS,
+        ),
+    })
+    windows_native = platform == "nt" and not preparation_only
+    assert [limit.wall_seconds for limit in observed] == [300 if windows_native else 180]
+    if preparation_only:
+        assert not receipt.exists()
+    else:
+        assert json.loads(receipt.read_text()) == [
+            "fleet-manager", "--timeout", "300" if windows_native else "240",
+            "--ephemeral-native-ssh-setup",
+        ]
+    assert lease.released == 1 and cleanup == [temporary]
+
+
+def test_gateway_native_lifecycle_forwards_output_from_a_headless_parent(tmp_path: Path) -> None:
+    workflow = yaml.safe_load(
+        (HERE.parent / ".github/workflows/installation-context-acceptance.yml").read_text(),
+    )
+    script = next(
+        step["run"] for step in workflow["jobs"]["gateway-normal-setup-windows"]["steps"]
+        if step.get("name") == "Normal Manager and engine SSH setup"
+    )
+    calls = [
+        node for node in ast.walk(ast.parse(script))
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+        and isinstance(node.func.value, ast.Name) and node.func.value.id == "subprocess"
+        and node.func.attr == "run"
+    ]
+    assert len(calls) == 1
+    call = calls[0]
+    call.args = [ast.Name(id="child_command", ctx=ast.Load())]
+    parent = tmp_path / "workflow_parent.py"
+    parent.write_text(
+        "import os,subprocess,sys\n"
+        "environment=dict(os.environ)\n"
+        "child_command=[sys.executable,'-I','-c',"
+        "\"import sys;print('native-stdout');print('native-stderr',file=sys.stderr)\"]\n"
+        "result=" + ast.unparse(call) + "\n"
+        "raise SystemExit(result.returncode)\n",
+        encoding="utf-8",
+    )
+    result = subprocess.run(
+        [sys.executable, "-I", str(parent)], capture_output=True, text=True,
+        timeout=10, creationflags=_CREATION_FLAGS,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.strip() == "native-stdout"
+    assert result.stderr.strip() == "native-stderr"
 
 
 @pytest.mark.parametrize(
@@ -453,8 +745,10 @@ def test_unrelated_changes_do_not_expand_ci(paths: list[str]) -> None:
     assert not MODULE.needs_installation_context_smoke(paths)
 
 
-def test_dispatch_selects_smoke_without_git(monkeypatch, capsys) -> None:
-    def unexpected_git(*args, **kwargs):
+def test_dispatch_selects_smoke_without_git(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    def unexpected_git(*args: object, **kwargs: object) -> NoReturn:
         raise AssertionError("manual dispatch must not need diff metadata")
 
     monkeypatch.setattr(MODULE.subprocess, "run", unexpected_git)
@@ -462,7 +756,9 @@ def test_dispatch_selects_smoke_without_git(monkeypatch, capsys) -> None:
     assert capsys.readouterr().out == "true\n"
 
 
-def test_missing_base_selects_smoke_visibly(monkeypatch, capsys) -> None:
+def test_missing_base_selects_smoke_visibly(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
     monkeypatch.setattr(
         MODULE.subprocess, "run",
         lambda *args, **kwargs: subprocess.CompletedProcess([], 128, "", "unknown revision\n"),
@@ -473,7 +769,9 @@ def test_missing_base_selects_smoke_visibly(monkeypatch, capsys) -> None:
     assert "base revision unavailable" in output.err
 
 
-def test_diff_error_is_not_reported_as_unrelated(monkeypatch, capsys) -> None:
+def test_diff_error_is_not_reported_as_unrelated(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
     results = iter(
         [
             subprocess.CompletedProcess([], 0, "base\n", ""),
@@ -499,7 +797,11 @@ def test_native_jobs_do_not_reenter_required_unit_only_ci(retired_job: str) -> N
     units = workflow["jobs"]["unit-tests"]
     execution = next(step for step in units["steps"] if step.get("id") == "units")
     assert execution["if"] == "steps.impact.outputs.run == 'true'"
-    assert "tools/ci_pr_unit_reuse.py" in execution["run"]
+    assert execution["run"].split() == [
+        "python", "tools/ci_pr_unit_reuse.py", "--source-sha", '"$GITHUB_SHA"',
+        "--output-dir", '"$RUNNER_TEMP/promotion-unit-evidence"',
+        "--main-controller", '"$RUNNER_TEMP/main-release-controller.yml"',
+    ]
     assert not execution.get("continue-on-error", False)
 
 
@@ -542,7 +844,9 @@ def test_native_launch_acceptance_is_explicit_and_source_pinned() -> None:
     ("native-seed-reply-linux", "ubuntu-latest"),
     ("native-seed-reply-macos", "macos-latest"),
 ])
-def test_native_seed_reader_acceptance_uses_stock_posix_shells_only_when_selected(name, runner) -> None:
+def test_native_seed_reader_acceptance_uses_stock_posix_shells_only_when_selected(
+    name: str, runner: str,
+) -> None:
     workflow = yaml.safe_load(
         (HERE.parent / ".github/workflows/installation-context-acceptance.yml").read_text()
     )
@@ -597,7 +901,14 @@ def test_dispatch_maintenance_native_acceptance_is_manual_bounded_and_source_pin
         assert job["steps"][0]["with"] == {
             "ref": "${{ github.sha }}", "persist-credentials": False,
         }
-        preflight = job["steps"][-2]
+        preflights = [
+            step for step in job["steps"]
+            if step.get("name") == "Verify native Windows and immutable qualification source"
+        ]
+        assert len(preflights) == 1
+        preflight = preflights[0]
+        assert job["steps"].index(preflight) < len(job["steps"]) - 1
+        assert preflight["shell"] == "pwsh" and "if" not in preflight
         assert "if (-not $IsWindows)" in preflight["run"]
         assert "$actual -cne $env:GITHUB_SHA" in preflight["run"]
         words = shlex.split(job["steps"][-1]["run"])
@@ -664,7 +975,7 @@ def test_displaced_native_sources_and_unavailable_portfolio_remain_explicit() ->
     ("update-diagnostics-linux", "ubuntu-latest"),
     ("update-diagnostics-windows", "windows-latest"),
 ])
-def test_update_diagnostics_native_packet_preserves_bounds_and_source(name, route):
+def test_update_diagnostics_native_packet_preserves_bounds_and_source(name: str, route: str) -> None:
     workflow = yaml.safe_load(
         (HERE.parent / ".github/workflows/installation-context-acceptance.yml").read_text()
     )
@@ -716,7 +1027,7 @@ def test_update_diagnostics_native_packet_preserves_bounds_and_source(name, rout
         "agent-procutil": {"tests/test_retirement_custody.py"},
         "payload-invocation": {"tests/test_command_lifecycle.py", "tests/test_generate.py"},
     }
-    selected = {target: set() for target in required}
+    selected: dict[str, set[str]] = {target: set() for target in required}
     for step in families:
         command = step["run"]
         arguments = shlex.split(command)
@@ -756,8 +1067,8 @@ def test_update_diagnostics_native_packet_preserves_bounds_and_source(name, rout
 
 @pytest.mark.parametrize("matches", [False, True])
 def test_update_diagnostics_checks_actual_checkout_before_reporting_source(
-    monkeypatch, capsys, matches,
-):
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], matches: bool,
+) -> None:
     workflow = yaml.safe_load(
         (HERE.parent / ".github/workflows/installation-context-acceptance.yml").read_text()
     )
@@ -784,7 +1095,7 @@ def test_update_diagnostics_checks_actual_checkout_before_reporting_source(
 
 @pytest.mark.parametrize("fail_on", ["tools/seasoned_uv.py", "-m"])
 def test_windows_step_does_not_mask_native_admission_failure(
-    tmp_path, fail_on,
+    tmp_path: Path, fail_on: str,
 ) -> None:
     shell = shutil.which("pwsh") or shutil.which("powershell")
     if not shell:
@@ -818,7 +1129,7 @@ function python {
             "FIXTURE_COMMAND_LOG": str(log), "FIXTURE_FAIL_ON": fail_on,
         },
         capture_output=True, text=True, timeout=20,
-        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        creationflags=_CREATION_FLAGS,
     )
     assert result.returncode == 23, result.stdout + result.stderr
     assert log.read_text().splitlines() == (
@@ -840,7 +1151,9 @@ def test_derived_native_diagnostics_are_not_a_required_smoke_fallback() -> None:
 @pytest.mark.parametrize("platform,runner", [
     ("linux", "ubuntu-latest"), ("windows", "windows-latest"),
 ])
-def test_candidate_profiles_remain_focused_opt_in_native_acceptance(platform, runner) -> None:
+def test_candidate_profiles_remain_focused_opt_in_native_acceptance(
+    platform: str, runner: str,
+) -> None:
     workflow = yaml.safe_load(
         (HERE.parent / ".github/workflows/installation-context-acceptance.yml").read_text()
     )
@@ -920,7 +1233,8 @@ def test_pr_sweep_is_a_focused_manual_portfolio_not_required_ci() -> None:
     job = workflow["jobs"]["pr-sweep-linux"]
     assert job["if"] == "github.event_name == 'workflow_dispatch' && inputs.portfolio == 'pr-sweep'"
     assert job["runs-on"] == "ubuntu-latest" and job["timeout-minutes"] == 10
-    assert "strategy" not in job and job["env"]["UV_PYTHON"] == "3.12"
+    assert "strategy" not in job and "UV_PYTHON" not in job.get("env", {})
+    assert {"uses": "./.github/actions/pin-uv-python", "name": "Pin uv to .python-version"} in job["steps"]
     execution = next(step for step in job["steps"] if "run" in step)
     assert execution["run"].count("--test-file") == 6
     assert "--test-file tests/test_pr_sweep_process.py" in execution["run"]
@@ -984,11 +1298,12 @@ def test_source_profile_acceptance_uses_existing_opt_in_and_unchanged_native_bud
         assert job["runs-on"] == runner
         assert job["timeout-minutes"] == 6
         commands = [step["run"] for step in job["steps"] if "run" in step]
-        assert commands[:2] == [
+        assert commands[:3] == [
             "python tools/seasoned_uv.py --uv uv --registry-only -- --system pytest packaging pyyaml",
-            "python -m pytest -q tools/test_runtime_source_wheels.py",
+            "python -m pytest -q tools/test_runtime_source_wheels.py tools/test_runtime_source_witness.py",
+            "python -m pytest -q tools/test_runtime_source_lock.py -k native_source_lock_binds",
         ]
-        assert len(commands) == 3
+        assert len(commands) == 4
         execution = job["steps"][-1]
         assert execution["shell"] == "python"
         packet = execution["run"]
@@ -1130,6 +1445,7 @@ def test_full_derived_native_acceptance_has_explicit_bounded_matrix() -> None:
         "runtime_removal", "source_cache", "uv_deployment_compatibility",
         "windows_broker_probe", "windows_broker_consumers", "native_daemon_exit",
     }
+    assert len(inputs) <= 25
     assert inputs["watch_owner"]["type"] == "boolean"
     assert inputs["watch_owner"]["default"] is False
     assert inputs["ssh_service"]["type"] == "boolean"
@@ -1153,7 +1469,11 @@ def test_full_derived_native_acceptance_has_explicit_bounded_matrix() -> None:
         "pr-artifacts-linux", "pr-artifacts-windows",
         "gateway-role-tunnels", "gateway-host-application-linux", "gateway-host-application-windows",
         "gateway-continuity-application-linux", "gateway-continuity-application-windows",
+        "gateway-normal-setup-linux", "gateway-normal-setup-windows",
+        "gateway-normal-preparation-linux", "gateway-normal-preparation-windows",
         "dependency-compile-linux", "dependency-compile-windows",
+        "packaging-seed-linux", "packaging-seed-windows",
+        "update-diagnostics-linux", "update-diagnostics-windows",
         "source-build-linux", "source-build-windows",
         "source-cache-linux", "source-cache-windows",
         "uv-deployment-compatibility-linux", "uv-deployment-compatibility-windows",
@@ -1183,6 +1503,7 @@ def test_full_derived_native_acceptance_has_explicit_bounded_matrix() -> None:
         "windows-broker-portable", "windows-broker-probe", "windows-broker-consumers",
         "windows-native-process",
         "native-daemon-exit-windows",
+        "wmi-durable-launch-windows",
         "uv-deployment-compatibility-linux", "uv-deployment-compatibility-windows",
     }
     for name, runner in routes.items():
@@ -1213,13 +1534,13 @@ def test_full_derived_native_acceptance_has_explicit_bounded_matrix() -> None:
             assert step["env"]["INSTALLATION_CONTEXT_POWERSHELL"] == "powershell"
 
 
-def test_chat_floor_matrix_keeps_python310_tests_with_python311_runner_bootstrap():
+def test_chat_floor_matrix_runs_the_python311_floor_with_python311_runner_bootstrap() -> None:
     workflow = yaml.safe_load(
         (HERE.parent / ".github/workflows/installation-context-acceptance.yml").read_text()
     )
     for key in ("chat-construction-linux", "chat-construction-windows"):
         job = workflow["jobs"][key]
-        assert job["strategy"]["matrix"]["python"] == ["3.10", "3.11"]
+        assert job["strategy"]["matrix"]["python"] == ["3.11"]
         steps = job["steps"]
         selected = next(step for step in steps if step.get("id") == "chat-python")
         bootstrap = next(step for step in steps if step.get("name") == "Python 3.11 runner bootstrap")
@@ -1230,7 +1551,7 @@ def test_chat_floor_matrix_keeps_python310_tests_with_python311_runner_bootstrap
         assert acceptance["env"]["UV_PYTHON"] == "${{ steps.chat-python.outputs.python-path }}"
 
 
-def test_constructor_groups_and_mutations_move_to_existing_lanes_without_dropping_cache_scope():
+def test_constructor_groups_and_mutations_move_to_existing_lanes_without_dropping_cache_scope() -> None:
     workflow = yaml.safe_load(
         (HERE.parent / ".github/workflows/installation-context-acceptance.yml").read_text()
     )
@@ -1252,19 +1573,23 @@ def test_constructor_groups_and_mutations_move_to_existing_lanes_without_droppin
     expected_files = {"tools/test_installer_source_build.py", "tools/test_runtime_source_wheel_cache.py"}
     for key in ("source-build-linux", "source-build-windows"):
         job = workflow["jobs"][key]
-        assert job["timeout-minutes"] == 6
+        assert job["timeout-minutes"] == (
+            "${{ matrix.suite == 'profiles' && 8 || 6 }}"
+            if key == "source-build-windows" else 6
+        )
         matrix = job["strategy"]["matrix"]
-        assert matrix["suite"] == ["profiles", "refusals", "manager", "normal", "toolkit"]
+        assert matrix["suite"] == ["profiles", "refusals", "manager", "normal", "toolkit", "overlap"]
         normal = next(item for item in matrix["include"] if item["suite"] == "normal")
         assert normal["normal_expression"] == f"not ({refusal_expression} or {groups})"
         profiles = next(item for item in matrix["include"] if item["suite"] == "profiles")
         refusals = next(item for item in matrix["include"] if item["suite"] == "refusals")
         assert profiles["constructor_expression"] == groups
+        assert "native_library_builds_overlap" in profiles["expression"]
         assert refusals["constructor_expression"] == refusal_expression
         admission = next(step for step in job["steps"] if step.get("name", "").startswith("Real authenticated source,"))
         assert admission["if"] == "${{ matrix.suite == 'profiles' || matrix.suite == 'refusals' }}"
         assert shlex.split(admission["run"]) == [
-            "python", "-m", "pytest", "-q",
+            "python", "-m", "pytest", "-q", "--durations=15",
             "tools/test_runtime_source_build.py", "tools/test_runtime_source_wheel_cache.py",
             "-k", "${{ matrix.expression }}",
         ]
@@ -1272,7 +1597,27 @@ def test_constructor_groups_and_mutations_move_to_existing_lanes_without_droppin
         assert toolkit["if"] == "${{ matrix.suite == 'toolkit' }}"
         assert shlex.split(toolkit["run"]) == [
             "python", "-m", "pytest", "-q", "tools/test_runtime_admission_toolkit.py",
+            "tools/test_runtime_packaged_artifacts.py",
+            "tools/test_local_install_source.py::test_native_archive_writes_owned_file_without_captured_binary",
             "libs/payload-invocation/tests/test_runtime_admission.py",
+        ]
+        overlap = next(step for step in job["steps"] if step.get("name") == "Bounded library overlap and serial application construction")
+        assert overlap["if"] == "${{ matrix.suite == 'overlap' }}"
+        assert overlap["shell"] == "python"
+        assert 'Limits(wall_seconds=240)' in overlap["run"]
+        assert (
+            '"native_library_builds_overlap or library_builds_overlap or library_dispatch_cancellation"'
+            in overlap["run"]
+        )
+        assert 'if owner.retained or temporary.exists():' in overlap["run"]
+        privacy = next(
+            step for step in job["steps"]
+            if step.get("name") == "Native POSIX lease privacy and existing-mode preservation"
+        )
+        assert privacy["if"] == "${{ matrix.suite == 'overlap' && runner.os == 'Linux' }}"
+        assert shlex.split(privacy["run"]) == [
+            "python", "-m", "pytest", "-q",
+            "libs/versioned-runtime/tests/test_runtime_lease_privacy.py",
         ]
         execution = next(step for step in job["steps"] if step.get("name", "").startswith("Ordinary constructors,"))
         assert set(shlex.split(execution["run"])[4:6]) == expected_files
@@ -1280,12 +1625,22 @@ def test_constructor_groups_and_mutations_move_to_existing_lanes_without_droppin
         refusal = next(step for step in job["steps"] if step.get("name", "").startswith("Ordinary constructor profiles"))
         assert refusal["if"] == "${{ matrix.suite == 'profiles' || matrix.suite == 'refusals' }}"
         assert shlex.split(refusal["run"]) == [
-            "python", "-m", "pytest", "-q", "tools/test_installer_source_build.py",
+            "python", "-m", "pytest", "-q", "--durations=15", "tools/test_installer_source_build.py",
             "-k", "${{ matrix.constructor_expression }}",
         ]
         backend = next(step for step in job["steps"] if step.get("name", "").startswith("Acquire the pinned real backend"))
-        assert backend["if"] == "${{ matrix.suite != 'manager' && matrix.suite != 'toolkit' }}"
+        assert backend["if"] == "${{ matrix.suite != 'manager' && matrix.suite != 'toolkit' && matrix.suite != 'overlap' }}"
         assert job["steps"].index(backend) < job["steps"].index(refusal)
+    packet = {
+        path.name: path.read_text(encoding="utf-8")
+        for path in (HERE / "promotion_unit_tests").glob("test_*.py")
+    }
+    assert not any(
+        "test_posix_fresh_lease_root_passes_strict_private_admission" in text
+        or "test_posix_existing_root_is_not_repaired_for_private_admission" in text
+        for text in packet.values()
+    )
+    assert "def test_posix_lease_requests_private_root_before_descendants(" in packet["test_windows_lease_acl.py"]
     for key in ("source-cache-linux", "source-cache-windows"):
         matrix = workflow["jobs"][key]["strategy"]["matrix"]
         assert matrix == {"suite": ["normal"]}
@@ -1307,9 +1662,9 @@ def test_constructor_groups_and_mutations_move_to_existing_lanes_without_droppin
 @pytest.mark.parametrize("job_key", ["source-build-linux", "source-build-windows"])
 @pytest.mark.parametrize("failure_at", [None, 0, 1])
 def test_manager_native_step_retains_owned_cleanup_and_child_failure(
-    tmp_path, monkeypatch, job_key, failure_at,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, job_key: str, failure_at: int | None,
 ) -> None:
-    import plugin_test_containment as containment
+    containment = importlib.import_module("plugin_test_containment")
 
     workflow = yaml.safe_load(
         (HERE.parent / ".github/workflows/installation-context-acceptance.yml").read_text()
@@ -1320,9 +1675,11 @@ def test_manager_native_step_retains_owned_cleanup_and_child_failure(
         if step.get("name") == "Persisted Manager admission and fresh-process offline reuse"
     )
     assert step["shell"] == "python"
-    calls = []
+    calls: list[tuple[list[str], Path, Limits]] = []
 
-    def run(command, *, cwd, env, sandbox, limits):
+    def run(
+        command: list[str], *, cwd: Path, env: dict[str, str], sandbox: Path, limits: Limits,
+    ) -> int:
         assert cwd == tmp_path and sandbox.is_dir()
         assert Path(env["HOME"]).resolve().is_relative_to(sandbox.resolve())
         source_paths = [str(tmp_path / "tools")]
@@ -1357,10 +1714,15 @@ def test_manager_native_step_retains_owned_cleanup_and_child_failure(
     assert [limits.wall_seconds for _command, _sandbox, limits in calls] == [300, 120][:len(calls)]
     if len(calls) == 2:
         assert calls[1][0][4:-2] == ["worktree-manager/tests/test_runtime_source.py"]
-    assert job["timeout-minutes"] == 6
+    assert job["timeout-minutes"] == (
+        "${{ matrix.suite == 'profiles' && 8 || 6 }}"
+        if job_key == "source-build-windows" else 6
+    )
 
 
-def test_manager_native_step_loads_first_party_helpers_without_site_packages(monkeypatch) -> None:
+def test_manager_native_step_loads_first_party_helpers_without_site_packages(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     import plugin_test_containment as containment
 
     repo = HERE.parent
@@ -1371,8 +1733,8 @@ def test_manager_native_step_loads_first_party_helpers_without_site_packages(mon
         step for step in workflow["jobs"]["source-build-linux"]["steps"]
         if step.get("name") == "Persisted Manager admission and fresh-process offline reuse"
     )
-    original_run = containment.run_contained
-    calls = []
+    original_run: Callable[..., int] = containment.run_contained
+    calls: list[list[str]] = []
     script = """
 import pathlib, sys
 import agent_procutil
@@ -1399,11 +1761,15 @@ assert pathlib.Path(single_instance_lease.__file__).resolve() == (
 print("manager-source-helpers-without-site-packages-ok")
 """
 
-    def run(command, **kwargs):
+    def run(
+        command: list[str], *, cwd: Path, env: Mapping[str, str],
+        sandbox: Path, limits: Limits,
+    ) -> int:
         calls.append(command)
         probe = script if len(calls) == 2 else "print('original-admission-path-retained')"
         return original_run(
-            [sys.executable, "-S", "-c", probe, str(repo)], **kwargs,
+            [sys.executable, "-S", "-c", probe, str(repo)],
+            cwd=cwd, env=env, sandbox=sandbox, limits=limits,
         )
 
     monkeypatch.chdir(repo)
@@ -1424,7 +1790,8 @@ def test_real_broker_consumers_retain_native_removal_failures_without_expanding_
     assert native["if"] == "${{ inputs.native_daemon_exit }}"
     assert native["runs-on"] == "windows-latest" and native["timeout-minutes"] == 15
     assert not native.get("continue-on-error")
-    assert native["env"] == {"PROCUTIL_NATIVE_DAEMON_LIFETIME": "1", "UV_PYTHON": "3.12"}
+    assert native["env"] == {"PROCUTIL_NATIVE_DAEMON_LIFETIME": "1"}
+    assert {"uses": "./.github/actions/pin-uv-python", "name": "Pin uv to .python-version"} in native["steps"]
     native_commands = [step["run"] for step in native["steps"] if "run" in step]
     assert len(native_commands) == 1
     assert shlex.split(native_commands[0]) == [
@@ -1433,6 +1800,55 @@ def test_real_broker_consumers_retain_native_removal_failures_without_expanding_
         "--test-file", "tests/test_native_daemon.py",
         "--test-timeout", "60", "--timeout", "600", "--plugin-timeout", "720",
     ]
+    wmi = jobs["wmi-durable-launch-windows"]
+    assert wmi["if"] == native["if"]
+    assert wmi["runs-on"] == "windows-latest" and wmi["timeout-minutes"] == 5
+    assert not wmi.get("continue-on-error")
+    checkout = next(step for step in wmi["steps"] if step.get("uses") == "actions/checkout@v4")
+    assert checkout["with"]["persist-credentials"] is False
+    wmi_steps = [step for step in wmi["steps"] if "run" in step]
+    assert len(wmi_steps) == 2 and not any(step.get("continue-on-error") for step in wmi_steps)
+    assert shlex.split(wmi_steps[0]["run"]) == [
+        "python", "tools/run-plugin-tests.py", "agent-procutil", "--prepare-only",
+    ]
+    assert wmi_steps[1]["shell"] == "python"
+    packet = wmi_steps[1]["run"]
+    tree = ast.parse(packet)
+    assert 'environment_root = ordinary_cache_root(venv_root(root) / "agent-procutil")' in packet
+    assert 'python = environment_root / "Scripts" / "python.exe"' in packet
+    assert "lease = acquire(0, environment_root)" in packet
+    assert "isolated_environment(os.environ, sandbox, allow_explicit_tiers=True)" in packet
+    assert 'str(root / "libs/agent-procutil/tests/test_durable_wmi_job_survival.py")' in packet
+    assert '"--basetemp", str(sandbox / "t")' in packet
+    assert '"--timeout=60"' in packet
+    assert "limits=Limits(wall_seconds=120), native_application=True" in packet
+    assert any(
+        isinstance(node, ast.Try)
+        and any(ast.unparse(statement) == "lease.release()" for statement in node.finalbody)
+        for node in ast.walk(tree)
+    )
+    assert "report_fixture_logs(sandbox)" in packet and "raise SystemExit(result)" in packet
+    wmi_tree = ast.parse(wmi_steps[1]["run"])
+    wmi_limits = [
+        node for node in ast.walk(wmi_tree) if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name) and node.func.id == "Limits"
+    ]
+    assert len(wmi_limits) == 1
+    assert {keyword.arg: ast.literal_eval(keyword.value) for keyword in wmi_limits[0].keywords} == {
+        "wall_seconds": 120,
+    }
+    wmi_calls = [
+        node for node in ast.walk(wmi_tree) if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name) and node.func.id == "run_contained"
+    ]
+    assert len(wmi_calls) == 1
+    assert next(
+        ast.literal_eval(keyword.value) for keyword in wmi_calls[0].keywords
+        if keyword.arg == "native_application"
+    ) is True
+    wmi_constants = {node.value for node in ast.walk(wmi_calls[0].args[0]) if isinstance(node, ast.Constant)}
+    assert {"libs/agent-procutil/tests/test_durable_wmi_job_survival.py", "--timeout=60"} <= wmi_constants
+    assert wmi_steps[1]["run"].rstrip().endswith("finally:\n    lease.release()")
     assert jobs["windows-broker-probe"]["timeout-minutes"] == 4
     assert jobs["windows-broker-portable"]["timeout-minutes"] == 6
     consumer = jobs["windows-broker-consumers"]
@@ -1621,18 +2037,25 @@ def test_windows_cold_foundation_modules_have_independent_aggregate_budgets() ->
     ("first-use", "test_first_use_genesis.py"),
     ("vault-command", "test_first_use_vault_command.py"),
     ("vault-bootstrap", "test_first_use_vault_bootstrap.py"),
+    (
+        "dispatch-original",
+        "test_first_use_dispatch.py::test_actual_dispatch_original_provision_survives_caller_loss",
+    ),
 ])
 @pytest.mark.parametrize("cleanup_raises", [False, True])
 @pytest.mark.parametrize("cleanup_overrun", [False, True])
 @pytest.mark.parametrize("stack_diagnostics", [False, True])
 def test_explicit_foundation_lifetime_retains_negative_controls_and_failure(
-    tmp_path, monkeypatch, capsys, selection, expected, cleanup_raises, cleanup_overrun, stack_diagnostics,
-):
-    from plugin_test_containment import UnreapedProcessError
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    selection: str, expected: str, cleanup_raises: bool, cleanup_overrun: bool,
+    stack_diagnostics: bool,
+) -> None:
+    containment = importlib.import_module("plugin_test_containment")
 
     spec = importlib.util.spec_from_file_location(
         "qualified_foundation_lifetime", HERE / "qualify_foundation_lifetime.py",
     )
+    assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     environment = tmp_path / "venvs"
@@ -1642,30 +2065,36 @@ def test_explicit_foundation_lifetime_retains_negative_controls_and_failure(
     sandbox = tmp_path / "sandbox"
     sandbox.mkdir()
     (sandbox / "fixture.log").write_text("exact fixture failure", encoding="utf-8")
-    observed = {}
+    observed: FoundationObservation = {}
     clock = [0.0]
-    failure = UnreapedProcessError("unconfirmed fixture cleanup")
+    failure = containment.UnreapedProcessError("unconfirmed fixture cleanup")
 
-    def run(arguments, **options):
+    def run(
+        arguments: list[str], *, cwd: Path, env: Mapping[str, str], sandbox: Path,
+        limits: Limits, native_application: bool,
+    ) -> int:
         assert observed.get("admitted") is True
-        observed.update(arguments=arguments, **options)
+        observed.update({
+            "arguments": arguments, "cwd": cwd, "env": env, "sandbox": sandbox,
+            "limits": limits, "native_application": native_application,
+        })
         clock[0] = 899
         if cleanup_raises:
             raise failure
         return 0 if cleanup_overrun or stack_diagnostics else 17
 
     class Sandbox:
-        def __enter__(self):
+        def __enter__(self) -> str:
             return str(sandbox)
 
-        def __exit__(self, *_args):
+        def __exit__(self, *_args: object) -> None:
             clock[0] += 2 if cleanup_overrun else .5
 
-    def admit(wait, root):
+    def admit(wait: float, root: Path) -> SimpleNamespace:
         assert wait == 0 and root == environment / "update-driver"
         observed["admitted"] = True
 
-        def release():
+        def release() -> None:
             assert clock[0] == (901 if cleanup_overrun else 899.5)
             observed["released"] = True
 
@@ -1697,22 +2126,32 @@ def test_explicit_foundation_lifetime_retains_negative_controls_and_failure(
         assert "900s including daemon settlement and sandbox cleanup" in diagnostic
     else:
         assert "copied stack instrumentation; not native acceptance" in diagnostic
-    assert [Path(value).name for value in observed["arguments"][-2:]] == [
-        expected, "test_native_lifetime.py",
-    ]
+    expected_nodes = [expected, "test_native_lifetime.py"]
+    if selection == "dispatch-original":
+        expected_nodes = [
+            expected,
+            "test_native_lifetime.py::test_fixture_identity_mismatch_closes_without_termination",
+            "test_native_lifetime.py::test_native_worker_survives_submitter_job_only_in_production",
+            "test_durable_wmi_job_survival.py",
+        ]
+    assert [Path(value).name for value in observed["arguments"][-len(expected_nodes):]] == expected_nodes
     assert observed["native_application"] is True
     assert observed["released"] is True
     assert observed["limits"].wall_seconds == (180 if stack_diagnostics else 900)
     assert observed["env"]["UPDATE_DRIVER_NATIVE_LIFETIME"] == "1"
     assert observed["env"].get("UPDATE_DRIVER_NATIVE_SERVICE_LIFETIME") == (
-        "1" if selection in {"vault-command", "vault-bootstrap"} else None
+        "1" if selection in {"vault-command", "vault-bootstrap", "dispatch-original"} else None
     )
+    assert ("--timeout=900" if selection == "dispatch-original" else "--timeout=1200") in observed["arguments"]
 
 
-def test_native_foundation_busy_environment_refuses_before_interpreter_inspection(tmp_path, monkeypatch, capsys):
+def test_native_foundation_busy_environment_refuses_before_interpreter_inspection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
     spec = importlib.util.spec_from_file_location(
         "qualified_foundation_busy", HERE / "qualify_foundation_lifetime.py",
     )
+    assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     environment = tmp_path / "venvs" / "update-driver"
@@ -1721,7 +2160,7 @@ def test_native_foundation_busy_environment_refuses_before_interpreter_inspectio
     class Busy(Exception):
         pass
 
-    def refuse(wait, root):
+    def refuse(wait: float, root: Path) -> NoReturn:
         assert wait == 0 and root == environment
         raise Busy
 
@@ -1737,10 +2176,13 @@ def test_native_foundation_busy_environment_refuses_before_interpreter_inspectio
     assert list(environment.iterdir()) == []
 
 
-def test_foundation_failure_log_capture_is_bounded_and_read_only(tmp_path, capsys):
+def test_foundation_failure_log_capture_is_bounded_and_read_only(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
     spec = importlib.util.spec_from_file_location(
         "qualified_foundation_diagnostics", HERE / "qualify_foundation_lifetime.py",
     )
+    assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     paths = []
@@ -1756,12 +2198,15 @@ def test_foundation_failure_log_capture_is_bounded_and_read_only(tmp_path, capsy
     assert all(path.stat().st_size == 17018 for path in paths)
 
 
-def test_foundation_failure_logs_survive_windows_console_encoding(tmp_path, monkeypatch):
+def test_foundation_failure_logs_survive_windows_console_encoding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     import io
 
     spec = importlib.util.spec_from_file_location(
         "qualified_foundation_encoding", HERE / "qualify_foundation_lifetime.py",
     )
+    assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     transcript = tmp_path / "native-installer.log"
@@ -1820,7 +2265,7 @@ def test_pull_requests_command_adoption_uses_explicit_native_portfolio() -> None
     ("windows", "windows-latest", "UPDATE_DRIVER_NATIVE_FOUNDATION_GENESIS"),
 ])
 def test_bridge_commands_partition_real_native_cases_without_relaxing_bounds(
-    platform, runner, opt_in,
+    platform: str, runner: str, opt_in: str,
 ) -> None:
     workflow = yaml.safe_load(
         (HERE.parent / ".github/workflows/installation-context-full.yml").read_text()
@@ -1997,8 +2442,12 @@ def test_logger_snapshot_fixture_outer_budget_preserves_inner_deadlines() -> Non
     ]
     assert sorted(inner) == ["420", "_STAMP_TIMEOUT_SECONDS"]
     assert ast.unparse(outer) == "630 if os.name == 'nt' else 600"
+    assert isinstance(outer, ast.IfExp) and isinstance(stamp, ast.IfExp)
+    assert isinstance(outer.body, ast.Constant) and isinstance(stamp.body, ast.Constant)
+    assert isinstance(outer.orelse, ast.Constant) and isinstance(stamp.orelse, ast.Constant)
     for allowance, stamp_limit in ((outer.body.value, stamp.body.value),
                                    (outer.orelse.value, stamp.orelse.value)):
+        assert isinstance(allowance, int) and isinstance(stamp_limit, int)
         assert allowance == stamp_limit + 420 + 120
 
 
@@ -2136,6 +2585,215 @@ def test_bridge_snapshots_use_explicit_bounded_native_portfolio() -> None:
              "--test-file", "tests/test_bootstrap_driver.py",
              "--test-timeout", "60", "--timeout", "180"],
         ]
+
+
+@pytest.mark.parametrize(("platform", "runner", "opt_in"), [
+    ("linux", "ubuntu-latest", "UPDATE_DRIVER_NATIVE_LINUX_GENESIS"),
+    ("windows", "windows-latest", "UPDATE_DRIVER_NATIVE_FOUNDATION_GENESIS"),
+])
+def test_dispatch_recipes_keep_literal_native_runners_and_bounded_packets(
+    platform: str, runner: str, opt_in: str,
+) -> None:
+    workflow = yaml.safe_load(
+        (HERE.parent / ".github/workflows/installation-context-full.yml").read_text()
+    )
+    trigger = workflow.get("on", workflow.get(True))
+    assert "dispatch-recipes" in trigger["workflow_dispatch"]["inputs"]["portfolio"]["options"]
+    name = f"dispatch-recipes-{platform}"
+    job = workflow["jobs"][name]
+    assert job["if"] == (
+        "github.event_name == 'workflow_dispatch' && inputs.portfolio == 'dispatch-recipes'"
+    )
+    assert job["runs-on"] == runner and job["timeout-minutes"] == 35
+    assert job["env"][opt_in] == "1" and not job.get("continue-on-error")
+    expected_environment = {opt_in: "1", "UV_PYTHON": "3.12"}
+    if platform == "windows":
+        expected_environment["PYTEST_ADDOPTS"] = (
+            "${{ matrix.packet.name == 'cold-original' && "
+            "'-o faulthandler_timeout=60 -o faulthandler_exit_on_timeout=false' || '' }}"
+        )
+    assert job["env"] == expected_environment
+    assert job["strategy"]["fail-fast"] is False
+    if platform == "windows":
+        assert job["strategy"]["max-parallel"] == 5
+    assert set(job["strategy"]["matrix"]) == {"packet"}
+    packets = job["strategy"]["matrix"]["packet"]
+    assert len(packets) == 12
+    assert {item["name"]: item["file"] for item in packets} == {
+        "python-refusals": "test_first_use_dispatch.py",
+        "native-policy-refusals": "test_first_use_dispatch.py",
+        "native-source-refusals": "test_first_use_dispatch.py",
+        "recipe-controls": "test_first_use_dispatch.py",
+        "deferred-stamp": "test_first_use_dispatch.py",
+        "cold-original": "test_first_use_dispatch.py",
+        "concurrent": "test_first_use_dispatch.py",
+        "reuse-failed-source": "test_first_use_dispatch.py",
+        "supervisor-failure": "test_first_use_dispatch.py",
+        "bridge-python-refusals": "test_first_use_bridge.py",
+        "bridge-native-refusals": "test_first_use_bridge.py",
+        "bridge-recipe-controls": "test_first_use_bridge.py",
+    }
+    policy = (
+        "(client-only or no-self or pinned or managed or malformed or custom-root "
+        "or cell or installation-policy or nested or dispatcher or module)"
+    )
+    assert {item["name"]: item["select"] for item in packets} == {
+        "python-refusals": "(refusal or actual_installer_missing_prerequisite) and python-api",
+        "native-policy-refusals": "refusal and native-front and " + policy,
+        "native-source-refusals": (
+            "(refusal or actual_installer_missing_prerequisite) and native-front and not " + policy
+        ),
+        "recipe-controls": (
+            "(not refusal and not actual) or copied_foundation_supplies_the_actual_lifecycle_archive"
+        ),
+        "deferred-stamp": "actual and stamp",
+        "cold-original": "original_provision",
+        "concurrent": "actual and concurrent",
+        "reuse-failed-source": "reuse_failed",
+        "supervisor-failure": "supervisor_effect_failure",
+        "bridge-python-refusals": "refusal and False",
+        "bridge-native-refusals": "refusal and True",
+        "bridge-recipe-controls": "not refusal and not actual",
+    }
+    checkout = next(step for step in job["steps"] if step.get("uses") == "actions/checkout@v4")
+    assert checkout["with"]["persist-credentials"] is False
+    execution_step = next(
+        step for step in job["steps"]
+        if step.get("name") == "Qualify one bounded Dispatch recipe packet"
+    )
+    assert execution_step["if"] == "runner.os != 'Windows' || matrix.packet.name != 'cold-original'"
+    assert "env" not in execution_step
+    execution = execution_step["run"]
+    for packet in packets:
+        rendered = re.sub(
+            r"\$\{\{\s*matrix\.packet\.(file|select)\s*\}\}",
+            lambda match: packet[match.group(1)], execution,
+        )
+        assert shlex.split(rendered) == [
+            "python", "tools/run-plugin-tests.py", "update-driver",
+            "--test-file", "tests/" + packet["file"], "-k", packet["select"],
+            "--test-timeout", "900", "--timeout", "1080",
+        ]
+    preparation = next(
+        step for step in job["steps"]
+        if step.get("name") == "Prepare the Windows original-caller lifetime packet"
+    )
+    native = next(
+        step for step in job["steps"]
+        if step.get("name") == "Qualify Windows original-caller lifetime under its native owner"
+    )
+    assert preparation["if"] == native["if"] == (
+        "runner.os == 'Windows' && matrix.packet.name == 'cold-original'"
+    )
+    assert preparation["shell"] == "pwsh"
+    for step in (preparation, native):
+        assert "AGENT_SCRATCH_ROOT" not in step.get("env", {})
+        assert "AGENT_SCRATCH_ROOT" not in step["run"]
+    assert "-k original_provision --collect-only" in preparation["run"]
+    assert native["run"] == "python tools/qualify_foundation_lifetime.py dispatch-original"
+    required = yaml.safe_load((HERE.parent / ".github/workflows/ci.yml").read_text())
+    assert name not in required["jobs"]
+
+
+@pytest.fixture(scope="module")
+def dispatch_recipe_collections() -> dict[str, dict[str, list[str]]]:
+    workflow = yaml.safe_load(
+        (HERE.parent / ".github/workflows/installation-context-full.yml").read_text()
+    )
+    packets = {
+        platform: workflow["jobs"][f"dispatch-recipes-{platform}"]["strategy"]["matrix"]["packet"]
+        for platform in ("linux", "windows")
+    }
+    original = {
+        "python-refusals": "refusal and python-api",
+        "native-source-refusals": (
+            "refusal and native-front and not (client-only or no-self or pinned or managed "
+            "or malformed or custom-root or cell or installation-policy or nested or dispatcher or module)"
+        ),
+        "recipe-controls": "not refusal and not actual",
+    }
+    packets["baseline"] = [
+        {**packet, "select": original.get(packet["name"], packet["select"])}
+        for packet in packets["linux"]
+    ]
+    script = """
+import contextlib, io, json, sys
+from pathlib import Path
+root = Path.cwd()
+sys.path[:0] = [str(root / "libs" / name / "src") for name in
+               ("update-driver", "agent-procutil", "single-instance-lease", "zdd")]
+import pytest
+packets = json.load(sys.stdin)
+class Collected:
+    def pytest_collection_finish(self, session):
+        self.results = [item.nodeid for item in session.items]
+cache = {}
+def collect(name, expression=""):
+    key = (name, expression)
+    if key in cache:
+        return cache[key]
+    collected = Collected()
+    output = io.StringIO()
+    with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+        status = pytest.main([
+        "--collect-only", "-q", "--color=no", "-p", "no:cacheprovider", "-o", "addopts=",
+        "--rootdir", str(root / "libs/update-driver"),
+        *(["-k", expression] if expression else []),
+        str(root / "libs/update-driver/tests" / name),
+        ], plugins=[collected])
+    if status:
+        print(output.getvalue(), file=sys.stderr)
+        raise SystemExit(status)
+    cache[key] = collected.results
+    return cache[key]
+results = {"inventory": {
+    name: collect(name) for name in ("test_first_use_dispatch.py", "test_first_use_bridge.py")
+}}
+for platform, entries in packets.items():
+    results[platform] = {
+        packet["name"]: collect(packet["file"], packet["select"])
+        for packet in entries
+    }
+print(json.dumps(results))
+"""
+    environment = {
+        **os.environ, "PYTEST_ADDOPTS": "", "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+    }
+    result = subprocess.run(
+        [sys.executable, "-c", script], input=json.dumps(packets), cwd=HERE.parent,
+        env=environment, capture_output=True, text=True, timeout=20,
+        creationflags=_CREATION_FLAGS,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    collections: dict[str, dict[str, list[str]]] = json.loads(result.stdout)
+    return collections
+
+
+@pytest.mark.parametrize("platform", ["linux", "windows"])
+def test_dispatch_recipes_collect_existing_and_new_controls_exactly_once(
+    platform: str, dispatch_recipe_collections: dict[str, dict[str, list[str]]],
+) -> None:
+    inventory = dispatch_recipe_collections["inventory"]["test_first_use_dispatch.py"]
+    prerequisites = {
+        node for node in inventory
+        if "::test_dispatch_actual_installer_missing_prerequisite_refuses_before_acquisition[" in node
+    }
+    archive = {
+        node for node in inventory
+        if node.endswith("::test_dispatch_copied_foundation_supplies_the_actual_lifecycle_archive")
+    }
+    assert len(prerequisites) == 16 and len(archive) == 1
+    additions = {
+        "python-refusals": {node for node in prerequisites if node.endswith("-python-api]")},
+        "native-source-refusals": {node for node in prerequisites if node.endswith("-native-front]")},
+        "recipe-controls": archive,
+    }
+    selected = dispatch_recipe_collections[platform]
+    for packet, previous in dispatch_recipe_collections["baseline"].items():
+        assert set(selected[packet]) == set(previous) | additions.get(packet, set()), packet
+    counts = Counter(node for nodes in selected.values() for node in nodes)
+    assert all(counts[node] == 1 for node in prerequisites | archive), counts
 
 
 def test_bridge_recipes_use_explicit_bounded_native_portfolio() -> None:
@@ -2312,6 +2970,55 @@ def test_worktree_state_durability_is_manual_native_and_source_pinned() -> None:
     assert "worktree-state-windows" not in required["jobs"]
 
 
+def test_installer_diagnostics_is_manual_exact_head_and_preserves_test_budgets() -> None:
+    root = HERE.parent
+    workflow = yaml.safe_load(
+        (root / ".github/workflows/installer-diagnostics-acceptance.yml").read_text()
+    )
+    trigger = workflow.get("on", workflow.get(True))
+    assert set(trigger) == {"workflow_dispatch"}
+    assert not (trigger["workflow_dispatch"] or {}).get("inputs")
+    assert set(workflow["jobs"]) == {"installer-diagnostics-linux", "installer-diagnostics-windows"}
+    assert workflow["permissions"] == {"contents": "read"}
+    for platform, runner, wrapper, deadline in (
+        ("linux", "ubuntu-latest", "tools/run_tests_in_devcontainer.py", 30),
+        ("windows", "windows-latest", "tools/run-plugin-tests.py", 20),
+    ):
+        job = workflow["jobs"]["installer-diagnostics-" + platform]
+        assert "if" not in job
+        assert job["runs-on"] == runner and job["timeout-minutes"] == deadline
+        assert not job.get("continue-on-error") and not job.get("strategy")
+        assert not job.get("env") and not job.get("permissions")
+        checkout = job["steps"][0]
+        assert checkout["with"] == {"ref": "${{ github.sha }}", "persist-credentials": False}
+        commands = [step["run"].split() for step in job["steps"] if "run" in step]
+        if platform == "linux":
+            assert commands.pop(0) == ["python", "tools/setup_test_devcontainer_cli.py"]
+        else:
+            uv = next(step for step in job["steps"] if step.get("uses") == "astral-sh/setup-uv@v9.0.0")
+            assert uv["with"] == {"version": "0.13.1"}
+        assert commands == [
+            ["python", wrapper, "agent-worktrees",
+             "--test-file", "tests/test_installer_diagnostics.py",
+             "--test-file", "tests/test_installer_presentation.py",
+             "--test-file", "tests/test_installer_bash_diagnostics.py",
+             "--test-file", "tests/test_installer_python_producer.py",
+             "--test-file", "tests/test_installer_launch_diagnostics.py",
+             "--test-file", "tests/test_installer_guardian.py",
+             "--max-files-per-sub-suite", "1"],
+            ["python", wrapper, "agent-worktrees",
+             "--test-file", "tests/test_python_installer_engine.py",
+             "-k", "test_numbered_construction_uses_real_uv_and_remains_frozen_after_source_change"],
+        ]
+    periodic = yaml.safe_load((root / ".github/workflows/windows-coverage-rotation.yml").read_text())
+    assert periodic["jobs"]["test"]["if"] == "${{ false }}"
+    setup = next(
+        step for step in periodic["jobs"]["linux-full"]["steps"]
+        if step.get("name") == "Provision the locked seasoned Dev Containers CLI"
+    )
+    assert setup["run"] == "python tools/setup_test_devcontainer_cli.py"
+
+
 def test_pr_service_acceptance_is_bounded_and_independently_selected() -> None:
     workflow = yaml.safe_load(
         (HERE.parent / ".github/workflows/installation-context-acceptance.yml").read_text()
@@ -2328,7 +3035,9 @@ def test_pr_service_acceptance_is_bounded_and_independently_selected() -> None:
         assert job["runs-on"] == runner and job["timeout-minutes"] == 10
         assert not job.get("strategy") and not job.get("continue-on-error")
         commands = [step for step in job["steps"] if "run" in step]
-        assert len(commands) == 2 and not any(step.get("env") for step in commands)
+        assert len(commands) == 3 and not commands[0].get("env")
+        assert commands[1]["env"] == {"PYTEST_ADDOPTS": "-k filtered"}
+        assert commands[2]["env"] == {"PYTEST_ADDOPTS": "-k 'not filtered'"}
         assert commands[0]["run"].split() == [
             "python", "tools/run-plugin-tests.py", "agent-pull-requests",
             "--test-file", "tests/test_watch_replay_store.py",
@@ -2344,6 +3053,10 @@ def test_pr_service_acceptance_is_bounded_and_independently_selected() -> None:
         assert commands[1]["run"].split() == [
             "python", "tools/run-standalone-tests.py", "services/pr",
             "--prepare", "--timeout", "180", "--admission-wait", "30",
+        ]
+        assert commands[2]["run"].split() == [
+            "python", "tools/run-standalone-tests.py", "services/pr",
+            "--timeout", "420", "--admission-wait", "30",
         ]
 
 
@@ -2362,18 +3075,26 @@ def test_compile_acceptance_is_bounded_native_and_independently_selected() -> No
         assert job["if"] == "${{ inputs.dependency_compile }}"
         assert job["runs-on"] == runner
         assert job["timeout-minutes"] == 6 and not job.get("continue-on-error")
-        assert not job.get("strategy")
-        commands = [step["run"] for step in job["steps"] if "run" in step]
-        assert commands == [
-            "python tools/seasoned_uv.py --uv uv --registry-only -- --system pytest pyyaml",
-            'python -m pytest -q tools/test_installer_dependency_compile.py '
-            'tools/test_installer_dependency_policy.py '
-            'tools/test_runtime_source_lock.py '
-            'tools/test_runtime_source_authentication.py '
-            'tools/test_runtime_source_feed.py '
-            '-k "compile or real_uv_registry_transitive_and_isolated_build_age or runtime_source_lock '
-            'or runtime_source_authentication or runtime_source_feed"',
+        assert job["strategy"]["fail-fast"] is False
+        assert job["strategy"]["matrix"]["include"] == [
+            {"suite": "native-compile", "test": "tools/test_installer_dependency_compile.py"},
+            {"suite": "compile-policy", "test": "tools/test_installer_dependency_policy.py"},
+            {"suite": "source-lock", "test": "tools/test_runtime_source_lock.py"},
+            {"suite": "source-authentication", "test": "tools/test_runtime_source_authentication.py"},
+            {"suite": "source-feed", "test": "tools/test_runtime_source_feed.py"},
         ]
+        tooling = next(step for step in job["steps"] if step.get("name") == "Validator tooling only")
+        assert tooling["run"] == (
+            'python tools/seasoned_uv.py --uv uv --registry-only -- --system pytest '
+            '"pytest-timeout>=2.3,<3" pyyaml'
+        )
+        packet = next(step for step in job["steps"] if step.get("shell") == "python")
+        assert packet["env"] == {"PACKET_TEST": "${{ matrix.test }}"}
+        assert 'os.environ["PACKET_TEST"]' in packet["run"]
+        assert '"compile or real_uv_registry_transitive_and_isolated_build_age or runtime_source_lock or runtime_source_authentication or runtime_source_feed"' in packet["run"]
+        assert 'Limits(wall_seconds=300)' in packet["run"]
+        assert 'if owner.retained or temporary.exists():' in packet["run"]
+        assert 'raise SystemExit(code)' in packet["run"]
 
 
 def test_installer_latency_contracts_are_native_bounded_and_opt_in() -> None:
@@ -2572,10 +3293,11 @@ print(json.dumps(results))
     result = subprocess.run(
         [sys.executable, "-c", script],
         cwd=HERE.parent, env=environment, capture_output=True, text=True, check=False,
-        timeout=20, creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        timeout=20, creationflags=_CREATION_FLAGS,
     )
     assert result.returncode == 0, result.stdout + result.stderr
-    return json.loads(result.stdout)
+    collections: dict[str, list[str]] = json.loads(result.stdout)
+    return collections
 
 
 @pytest.mark.parametrize("mode", ["mode_legacy", "mode_active"])

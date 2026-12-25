@@ -5,7 +5,10 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
-from typing import Any
+import logging
+import time
+from collections.abc import AsyncIterator
+from typing import Any, NoReturn
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
@@ -14,16 +17,33 @@ from ssh_manager import (
     CarrierBackpressure,
     CarrierRemoteError,
     CarrierUnavailable,
+    Envelope,
     EnvelopeType,
 )
 
+from ..remote_errors import RemoteBridgeError
 from ..remote_operations import (
-    RemoteBridgeError,
     RemoteOperationService,
     validate_caller_id,
 )
-from ..live_peer_address import peer_operation_timeout
+from .event_pages import DEFAULT_PAGE_LIMIT, MAX_PAGE_LIMIT
+from .remote_acp import router as _remote_acp_router
+from ..live_peer_address import (
+    bind_local_reply_to,
+    peer_operation_timeout,
+    settle_reply_to_decision,
+)
+from ..remote_observation import parse_request
+from ..remote_native_prompt import NativePromptBody, parse_request as parse_prompt_request
+from ..remote_live_prompt import ExactLivePromptBody, parse_request as parse_live_prompt_request
+from ..result_snapshot import (
+    DEFAULT_MAX_ITEMS,
+    DEFAULT_MAX_TEXT_CHARS,
+    MAX_MAX_ITEMS,
+    MAX_MAX_TEXT_CHARS,
+)
 
+log = logging.getLogger("agent-bridge")
 router = APIRouter(prefix="/api/v1/remote", tags=["remote"])
 
 
@@ -88,6 +108,7 @@ class RemoteLiveMessageRequest(BaseModel):
     idempotency_key: str | None = Field(default=None, min_length=1, max_length=256)
     timeout: float = Field(default=20.0, ge=1.0, le=615.0)
     reply_to: str | None = Field(default=None, min_length=1, max_length=256)
+    reply_to_auto: bool = False
     wait: bool = False
     wait_timeout: float = Field(default=120.0, ge=0.0, le=600.0, allow_inf_nan=False)
 
@@ -111,7 +132,7 @@ def _service(request: Request) -> RemoteOperationService:
     return service
 
 
-def _raise(error: RemoteBridgeError) -> None:
+def _raise(error: RemoteBridgeError) -> NoReturn:
     raise HTTPException(status_code=error.status, detail=error.public_detail())
 
 
@@ -149,7 +170,7 @@ def _multiplex_control(
 
 
 def _control_response(error: RemoteBridgeError) -> StreamingResponse:
-    async def stream():
+    async def stream() -> AsyncIterator[str]:
         yield _control(error)
 
     return StreamingResponse(
@@ -167,7 +188,7 @@ def _multiplex_control_response(
     error: RemoteBridgeError,
     subscription: RemoteEventMultiplexSubscription,
 ) -> StreamingResponse:
-    async def stream():
+    async def stream() -> AsyncIterator[str]:
         yield _multiplex_control(error, subscription)
 
     return StreamingResponse(
@@ -186,10 +207,13 @@ async def remote_session_status(
     host: str,
     session_id: str,
     request: Request,
-    caller_id: str = Query(min_length=1, max_length=128),
+    caller_id: str | None = Query(default=None, min_length=1, max_length=128),
 ) -> dict[str, Any]:
     try:
-        return await _service(request).session_status(
+        service = _service(request)
+        if caller_id is None:
+            return await service.session_status_readonly(host, session_id)
+        return await service.session_status(
             host, session_id, validate_caller_id(caller_id)
         )
     except RemoteBridgeError as exc:
@@ -206,6 +230,70 @@ async def remote_live_session(
         )
     except RemoteBridgeError as exc:
         _raise(exc)
+
+
+@router.get("/{host}/sessions/{session_id}/result")
+async def remote_result_snapshot(
+    host: str,
+    session_id: str,
+    request: Request,
+    native_session_id: str = Query(min_length=1, max_length=256),
+    represented: bool = Query(),
+    position: str | None = Query(default=None, max_length=2048),
+    max_items: int = Query(default=DEFAULT_MAX_ITEMS, ge=1, le=MAX_MAX_ITEMS),
+    max_text_chars: int = Query(
+        default=DEFAULT_MAX_TEXT_CHARS, ge=256, le=MAX_MAX_TEXT_CHARS,
+    ),
+) -> dict[str, Any]:
+    try:
+        selected = parse_request({
+            "session_id": session_id,
+            "native_session_id": native_session_id,
+            "represented": represented,
+            "position": position,
+            "max_items": max_items,
+            "max_text_chars": max_text_chars,
+        })
+        return await _service(request).result_snapshot(host, **selected.model_dump())
+    except RemoteBridgeError as exc:
+        _raise(exc)
+
+
+@router.post("/{host}/sessions/{session_id}/native-prompt")
+async def remote_native_prompt(
+    host: str, session_id: str, body: NativePromptBody, request: Request,
+) -> dict[str, Any]:
+    try:
+        selected = parse_prompt_request({"session_id": session_id, **body.model_dump()})
+        result = await _service(request).submit_native_prompt(host, **selected.model_dump())
+        return {**result, "host": host}
+    except RemoteBridgeError as exc:
+        _raise(RemoteBridgeError(
+            exc.status, exc.code, str(exc),
+            details={
+                **exc.details, "host": host, "session_id": session_id,
+                "native_session_id": body.native_session_id,
+                "invocation_key": body.invocation_key,
+            },
+        ))
+
+
+@router.post("/{host}/live-sessions/{session_id}/exact-prompt")
+async def remote_exact_live_prompt(
+    host: str, session_id: str, body: ExactLivePromptBody, request: Request,
+) -> dict[str, Any]:
+    try:
+        selected = parse_live_prompt_request({"session_id": session_id, **body.model_dump()})
+        result = await _service(request).submit_exact_live_prompt(host, **selected.model_dump())
+        return {**result, "host": host}
+    except RemoteBridgeError as exc:
+        _raise(RemoteBridgeError(
+            exc.status, exc.code, str(exc),
+            details={
+                **exc.details, "host": host, "session_id": session_id,
+                "sender": body.sender, "invocation_key": body.invocation_key,
+            },
+        ))
 
 
 @router.post("/{host}/sessions")
@@ -272,8 +360,29 @@ async def remote_send_live_message(
     body: RemoteLiveMessageRequest,
     request: Request,
 ) -> dict[str, Any]:
+    service = _service(request)
     try:
-        return await _service(request).send_live_message(
+        verified_reply_to, omitted_reason, reply_to_origin_token = await asyncio.to_thread(
+            bind_local_reply_to,
+            request.app.state,
+            body.reply_to,
+            now=time.time(),
+            host=host,
+            target=target,
+            idempotency_key=body.idempotency_key,
+            reply_to_auto=body.reply_to_auto,
+        )
+    except RemoteBridgeError as exc:
+        _raise(exc)
+    if omitted_reason is not None:
+        log.warning(
+            "Omitting unverified local reply_to %s on remote send to %s (%s)",
+            body.reply_to,
+            host,
+            omitted_reason,
+        )
+    try:
+        result = await service.send_live_message(
             host,
             target,
             sender=body.sender,
@@ -283,13 +392,40 @@ async def remote_send_live_message(
             expected_session_id=body.expected_session_id,
             idempotency_key=body.idempotency_key,
             timeout=body.timeout,
-            reply_to=body.reply_to,
+            reply_to=verified_reply_to,
             wait=body.wait,
             wait_timeout=body.wait_timeout,
             **({"qualified_peer": True} if body.qualified_peer else {}),
         )
     except RemoteBridgeError as exc:
+        if body.idempotency_key and reply_to_origin_token:
+            await asyncio.to_thread(
+                settle_reply_to_decision,
+                request.app.state,
+                host=host,
+                target=target,
+                idempotency_key=body.idempotency_key,
+                origin_token=reply_to_origin_token,
+                admitted_or_uncertain=exc.status not in {400, 404, 422},
+            )
         _raise(exc)
+    if body.idempotency_key and reply_to_origin_token:
+        await asyncio.to_thread(
+            settle_reply_to_decision,
+            request.app.state,
+            host=host,
+            target=target,
+            idempotency_key=body.idempotency_key,
+            origin_token=reply_to_origin_token,
+            admitted_or_uncertain=True,
+        )
+    if omitted_reason is not None or verified_reply_to != body.reply_to:
+        return {
+            **result,
+            "reply_to": verified_reply_to,
+            **({"reply_to_omitted_reason": omitted_reason} if omitted_reason is not None else {}),
+        }
+    return result
 
 
 @router.get("/{host}/sessions/{session_id}/events")
@@ -297,20 +433,37 @@ async def remote_session_events(
     host: str,
     session_id: str,
     request: Request,
-    caller_id: str = Query(min_length=1, max_length=128),
+    caller_id: str | None = Query(default=None, min_length=1, max_length=128),
     after: int | None = Query(default=None, ge=0),
     continuity_id: str | None = Query(
         default=None, min_length=1, max_length=128
     ),
-) -> StreamingResponse:
+    before: int | None = Query(default=None, ge=1),
+    limit: int = Query(default=DEFAULT_PAGE_LIMIT, ge=1, le=MAX_PAGE_LIMIT),
+) -> Any:
+    if before is not None and after is not None:
+        raise HTTPException(status_code=422, detail="before cannot be combined with after")
+    if before is not None:
+        try:
+            return await _service(request).events_before_page(
+                host, session_id, before=before, limit=limit, continuity_id=continuity_id
+            )
+        except RemoteBridgeError as exc:
+            _raise(exc)
     try:
-        subscription = await _service(request).subscribe_events(
-            host,
-            session_id,
-            caller_id=validate_caller_id(caller_id),
-            after=after,
-            continuity_id=continuity_id,
-        )
+        service = _service(request)
+        if caller_id is None:
+            subscription = await service.subscribe_readonly_events(
+                host, session_id, after=after, continuity_id=continuity_id
+            )
+        else:
+            subscription = await service.subscribe_events(
+                host,
+                session_id,
+                caller_id=validate_caller_id(caller_id),
+                after=after,
+                continuity_id=continuity_id,
+            )
     except CarrierBackpressure as exc:
         return _control_response(
             RemoteBridgeError(
@@ -336,8 +489,8 @@ async def remote_session_events(
                 return False
         return False
 
-    async def stream():
-        get_task: asyncio.Task | None = None
+    async def stream() -> AsyncIterator[str]:
+        get_task: asyncio.Task[Envelope] | None = None
         try:
             while True:
                 if await closing():
@@ -370,6 +523,13 @@ async def remote_session_events(
                     )
                     yield f": tool_progress {data}\n\n"
                     continue
+                if kind == "session_status":
+                    data = json.dumps(
+                        {"data": payload.get("data") or {}},
+                        separators=(",", ":"),
+                    )
+                    yield f"event: session_status\ndata: {data}\n\n"
+                    return
                 if kind != "event":
                     continue
                 event_id = int(payload["id"])
@@ -419,8 +579,9 @@ async def remote_session_events(
         "Cache-Control": "no-cache",
         "Connection": "keep-alive",
         "X-Accel-Buffering": "no",
-        "X-Agent-Bridge-Cursor": str(subscription.last_acked_id),
     }
+    if caller_id is not None:
+        headers["X-Agent-Bridge-Cursor"] = str(subscription.last_acked_id)
     if subscription.continuity_id:
         headers["X-Agent-Bridge-Continuity"] = subscription.continuity_id
     return StreamingResponse(
@@ -487,8 +648,8 @@ async def multiplex_remote_session_events(
         except Exception:
             return False
 
-    async def stream():
-        tasks: dict[asyncio.Task, tuple[RemoteEventMultiplexSubscription, Any]] = {}
+    async def stream() -> AsyncIterator[str]:
+        tasks: dict[asyncio.Task[Any], tuple[RemoteEventMultiplexSubscription, Any]] = {}
         try:
             for item, subscription in subscriptions:
                 tasks[asyncio.create_task(subscription.get())] = (
@@ -614,3 +775,6 @@ async def remote_session_cursor(
         }
     except RemoteBridgeError as exc:
         _raise(exc)
+
+
+router.include_router(_remote_acp_router)

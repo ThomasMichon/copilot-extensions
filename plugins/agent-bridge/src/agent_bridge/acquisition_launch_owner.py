@@ -5,13 +5,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 import uuid
 
 from .acquisition_contract import AcquisitionRequest
 from .frontend_process import frontend_producer, require_frontend_process
 from .local_launch_owner import LocalLaunchOwner, require_local
-from .models import SessionStatus
+from .session_status import SessionStatus
 from .runtime_custody import (
     RuntimeAdmission, RuntimeCustodyError, RuntimeInstallation, RuntimeProducer,
 )
@@ -87,7 +87,7 @@ class AcquisitionLaunchOwner(LocalLaunchOwner):
     def worktree_id(self) -> str:
         return self.request.worktree_id
 
-    def read_launch(self) -> dict:
+    def read_launch(self) -> dict[str, Any]:
         return self.frontend.runtime.store.journal.read_launch(self.request, self.handoff_id)
 
     def require_custody(self, *, accepted: bool) -> None:
@@ -115,9 +115,10 @@ class AcquisitionLaunchOwner(LocalLaunchOwner):
 
     def child_context(self, child_argv: list[str], cwd: str | None) -> str:
         from .acquisition_host_admission import context
+        from .subtree_targeting import effective_session_cwd
 
         self.require_current()
-        if self._target is None or cwd != self._target.cwd:
+        if self._target is None or cwd is None or cwd != effective_session_cwd(self._target, self._target.cwd):
             raise RuntimeCustodyError("Acquisition child workspace changed")
         return context(self, child_argv, cwd)
 

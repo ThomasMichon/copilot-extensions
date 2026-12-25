@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 from pathlib import Path, PurePosixPath, PureWindowsPath
+from typing import Any
 
 from .registrar import RegistrarError
 from .registrar_recipes import _absolutize_emitter_cwd, resolve_extends
 
 
-def inspect_template(path: Path, activation, snapshot=None) -> tuple[dict, dict]:
+def inspect_template(
+    path: Path, activation: Any, snapshot: Any = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
     from .worker_instances import digest
 
-    context = {}
+    context: dict[str, Any] = {}
     document = resolve_extends(
         {"extends": str(path)}, base_dir=path.parent, activation=activation,
         resolution_context=context, snapshot=snapshot,
@@ -25,12 +28,12 @@ def inspect_template(path: Path, activation, snapshot=None) -> tuple[dict, dict]
     return document, context
 
 
-def selected_template(source_id: str, revision: str) -> dict:
+def selected_template(source_id: str, revision: str) -> dict[str, Any]:
     from plugin_activation import resolve_active_plugins
     from .worker_templates import discover_templates
 
     activation = resolve_active_plugins()
-    definitions = {}
+    definitions: dict[str, Any] = {}
     discover_templates(activation, _definitions=definitions)
     selected = definitions.get(source_id)
     if selected is None or selected["row"]["revision"] != revision:
@@ -49,8 +52,8 @@ def _absolute_or_named(value: object) -> bool:
 
 
 def materialize_template(
-    selected: dict, overrides: dict, name: str, repo_root: str, *, snapshot=None,
-) -> dict:
+    selected: dict[str, Any], overrides: dict[str, Any], name: str, repo_root: str, *, snapshot: Any = None,
+) -> dict[str, Any]:
     from . import registrar_discovery as rd
     from .registrar_document import _identity_origin_root, qualify_supplier_context
     from .registrar_reconcile import declaration_to_registration
@@ -68,8 +71,8 @@ def materialize_template(
     path = selected["path"]
     directory = Path(repo_root).expanduser() if repo_root else path.parent
     request = {"extends": selected["reference"], **overrides, "name": name, "owner": OWNER}
-    origins = {}
-    context = {}
+    origins: dict[str, Any] = {}
+    context: dict[str, Any] = {}
     resources = snapshot or RepositoryResourceSnapshot(execution=False)
     expected_context = selected["recipe_context"]
     document = resolve_extends(
@@ -82,7 +85,8 @@ def materialize_template(
             {"kind": "emitter", "spec": document["emitter"]},
             directory=origins["emitter.cwd"],
         )["spec"]
-    original = rd.expand_declaration_document(
+    expand_doc: Any = getattr(rd, "expand_declaration_document")
+    original = expand_doc(
         request, directory=directory, repo_root=repo_root or None,
         activation=selected["activation"],
         snapshot=resources, expected_context=expected_context,
@@ -120,7 +124,7 @@ def materialize_template(
         if Path(resources.resolve(origin)) != Path(resources.resolve(effective)):
             raise RegistrarError("effort worker identity source context cannot yet be materialized safely")
     for declaration in original:
-        policy = None
+        policy: object = None
         if declaration.kind == "supervised-lane":
             policy = declaration.evaluator
         elif declaration.kind == "evaluator" and declaration.spec.get("evaluator_spec") is None:
@@ -148,14 +152,20 @@ def materialize_template(
             raise RegistrarError("source-relative evaluator paths cannot yet be materialized safely")
         if declaration.kind == "evaluator":
             path = policy
-            if path and (not _absolute_or_named(path) or path.startswith("repo:")):
+            if isinstance(path, str) and path and (not _absolute_or_named(path) or path.startswith("repo:")):
                 raise RegistrarError("file-backed evaluator materialization requires an absolute local path")
             spec = declaration.spec.get("evaluator_spec")
             if isinstance(spec, dict) and spec.get("scripts") and not _absolute_or_named(spec.get("cwd")):
                 raise RegistrarError("source-relative evaluator script cwd cannot yet be materialized safely")
         if declaration.kind == "emitter" and any(
             key in declaration.spec
-            for key in ("command", "repository_issue_loop", "effort_driver_loop", "ci_repair")
+            for key in (
+                "command",
+                "repository_issue_loop",
+                "effort_driver_loop",
+                "ci_repair",
+                "pr_service_reviewer",
+            )
         ):
             from .producers.emitter import validate_spec
 
@@ -171,8 +181,8 @@ def materialize_template(
                 ):
                     raise RegistrarError("worker identity source context cannot yet be materialized safely")
     data, relocated = validate_configuration(name, document, repo_root, snapshot=snapshot)
-    def registrations(declarations):
-        result = []
+    def registrations(declarations: Any) -> list[dict[str, Any]]:
+        result: list[dict[str, Any]] = []
         for declaration in declarations:
             registration = declaration_to_registration(declaration, machine=None)
             spec = registration["spec"]

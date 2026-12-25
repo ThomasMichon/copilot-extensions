@@ -13,11 +13,12 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any, cast
 
-from . import workspace_creation_cli
+from . import session_start_cli, workspace_creation_cli
 from .cli_mode_provider import _cmd_create_cli, _portable_provider_run as _portable_provider_run
-from .client_protocol_floor import connection_refused, hold_protocol_floor as _hold_protocol_floor
+from .client_protocol_floor import connection_refused, hold_protocol_floor
 
 _connection_refused = connection_refused
+_hold_protocol_floor = hold_protocol_floor
 
 _COMPANION_SEED_HEADS_UP = (
     "Heads-up: you are an agent-bridge companion agent, not an agent-dispatch "
@@ -45,6 +46,10 @@ def _read_prompt_from_file(path: str) -> str:
 
 
 def _resolve_prompt(args: argparse.Namespace, *, required: bool) -> str | None:
+    if hasattr(args, "_resolved_prompt"):
+        cached = getattr(args, "_resolved_prompt")
+        if cached is not None or not required:
+            return cast(str | None, cached)
     positional = getattr(args, "prompt", None)
     prompt_file = getattr(args, "prompt_file", None)
     if positional is not None and prompt_file:
@@ -54,22 +59,24 @@ def _resolve_prompt(args: argparse.Namespace, *, required: bool) -> str | None:
             file=sys.stderr,
         )
         sys.exit(2)
+    resolved: str | None = None
     if prompt_file:
-        return _read_prompt_from_file(prompt_file)
-    if positional == "-":
+        resolved = _read_prompt_from_file(prompt_file)
+    elif positional == "-":
         # `send <target> -` is the conventional "read stdin"; sending a literal
         # "-" as the message is never what the caller meant.
-        return _read_prompt_from_file("-")
-    if positional is not None:
-        return cast(str, positional)
-    if required:
+        resolved = _read_prompt_from_file("-")
+    elif positional is not None:
+        resolved = cast(str, positional)
+    elif required:
         print(
             "[FAIL] No prompt given. Provide it as the positional argument or "
             "via --prompt-file <path> (or --prompt-file - to read stdin).",
             file=sys.stderr,
         )
         sys.exit(2)
-    return None
+    setattr(args, "_resolved_prompt", resolved)
+    return resolved
 
 
 def _companion_seed_prompt(prompt: str | None) -> str | None:
@@ -80,6 +87,15 @@ def _companion_seed_prompt(prompt: str | None) -> str | None:
 
 
 def _cmd_send(args: argparse.Namespace) -> None:
+    if getattr(args, "idem_key", None) is not None:
+        from .cli_convergence import run_converged_send
+
+        run_converged_send(args, _cmd_send_inner)
+        return
+    _cmd_send_inner(args)
+
+
+def _cmd_send_inner(args: argparse.Namespace) -> None:
     from .send_outcome import run_send
     from .startup_observation import observing_send
 
@@ -92,6 +108,11 @@ def _send(args: argparse.Namespace) -> None:
     from .startup_observation import configure_client, validate_options
 
     validate_options(args)
+    from .bridge_send_cli import selected as bridge_selected, send as send_bridge
+
+    if bridge_selected(args):
+        send_bridge(args)
+        return
     if getattr(args, "settle_native_send", False):
         from .native_send_settlement_cli import send as settle_native_send
         settle_native_send(args)
@@ -221,8 +242,19 @@ def _send(args: argparse.Namespace) -> None:
         core._submit_and_stream(client, args, target, prompt, caller_id=core._caller_id_for(args))
         return
 
+    from .client import BridgeClientError
     from .live_peer_address import peer_target_after_lookup
-    live = client.resolve_live_session(target)
+
+    try:
+        live = client.resolve_live_session(target)
+    except BridgeClientError as exc:
+        if not (
+            target.startswith("live:") and exc.status == 503
+            and exc.detail == "owner_source_unavailable"
+        ):
+            raise
+        # This read is local. The qualified address names the admission owner.
+        live = None
     address = peer_target_after_lookup(target, prompt, live=bool(live))
     from .startup_observation import refuse_live_target
     refuse_live_target(live, address, target)
@@ -251,7 +283,12 @@ def _send(args: argparse.Namespace) -> None:
                 file=sys.stderr,
             )
             sys.exit(2)
-        _deliver_to_live_session(client, args, live["session_id"], prompt)
+        target_session_id = (
+            str(expected_session_id)
+            if getattr(args, "exact_session", False) and expected_session_id
+            else live["session_id"]
+        )
+        _deliver_to_live_session(client, args, target_session_id, prompt)
         return
     if address is not None:
         if getattr(args, "wait_delivery", False):
@@ -527,11 +564,13 @@ def _resolve_known_session(
         ready()
         return session_id
     if status == "stopped":
-        print(f"[>] Resuming stopped session {session_id}...")
-        client.resume_session(session_id, request_timeout=core._startup_request_timeout(resume=True))
-        from .startup_observation import ready
-        ready()
-        return session_id
+        from .send_outcome import SendRefused
+
+        raise SendRefused(
+            "refused_unavailable", reason="resume_required", retryable=False,
+            target=session_id,
+            error=f"Session {session_id} is dormant; explicitly resume it before sending",
+        )
     agent = session.get("agent_name") or ""
     if not force:
         print(
@@ -570,10 +609,11 @@ def _resolve_target(
     force: bool = False,
     model: str | None = None,
     effort: str | None = None,
-    charter: str | None = None,
-    target_dir: str | None = None,
-    worktree_id: str | None = None,
+    charter: str | None = None, target_dir: str | None = None,
+    subdir: str | None = None, plugin_policy: str | None = None,
+    worktree_id: str | None = None, project: str | None = None,
     caller_id: str | None = None,
+    anchor_direct: bool = False, anchor_break_glass: str | None = None,
 ) -> str:
     core = _core()
     from .client import BridgeClientError
@@ -589,23 +629,16 @@ def _resolve_target(
     from .startup_observation import refuse_missing
     refuse_missing(target)
 
-    # `target` may be a *worktree handle*, not a session id -- the case a
-    # bridge-managed session created via `agent-bridge create --worktree-id`
-    # (or resumed via `agent-bridge resume <worktree-id>`, which can mint a
-    # session id that differs from the worktree handle) falls into: it is
-    # never registered in the interactive `live-sessions` registry
-    # `resolve_live_session` above already checked, and it isn't its own
-    # session id either, so the direct `get_session(target)` lookup above
-    # 404s. Resolve it the same way `read`/`wait` already do (by worktree id
-    # against the bridge's own session registry) before falling through to
-    # agent-name matching -- otherwise a perfectly valid, just-created or
-    # just-resumed worktree session is misread as an unknown agent name to
-    # spawn fresh (copilot-extensions#2247). `resume_worktree` is a
-    # synchronous server call, so an instant lookup (no retry/grace wait) is
-    # correct here and keeps an ordinary agent-name `send` exactly as fast as
-    # before -- unlike `read`'s streaming-reconnect race, there is no
-    # eventual-consistency window to wait out in this call chain.
-    worktree_session_id = core._resolve_read_worktree_session(client, target)
+    # Resolve worktree handles before agent-name matching (copilot-extensions#2247),
+    # scoping completeness checks when the caller targets a specific project/agent.
+    scope, preloaded_agents = session_start_cli._resolve_target_scope(
+        client, target, force_new=force_new, project=project,
+        target_dir=target_dir, worktree_id=worktree_id,
+    )
+    worktree_session_id = (
+        core._resolve_read_worktree_session(client, target, **scope)
+        if scope else core._resolve_read_worktree_session(client, target)
+    )
     if worktree_session_id:
         try:
             session = client.get_session(worktree_session_id)
@@ -618,9 +651,7 @@ def _resolve_target(
                 client, worktree_session_id, session, force=force, caller_id=caller_id,
             )
 
-    from .session_start_cli import _read_agent_inventory
-
-    agents = _read_agent_inventory(client)
+    agents = preloaded_agents if preloaded_agents is not None else session_start_cli._read_agent_inventory(client)
 
     matches = _match_agents(target, agents)
     if len(matches) > 1:
@@ -632,36 +663,26 @@ def _resolve_target(
             file=sys.stderr,
         )
         sys.exit(1)
+    from . import subtree_targeting
+    subtree_kw = subtree_targeting.subtree_kwargs(subdir, plugin_policy)
     if len(matches) == 1:
         return cast(str, core._start_agent_session(
-            client,
-            matches[0],
-            force_new=force_new,
-            refuse_on_conflict=refuse_on_conflict,
-            force=force,
-            model=model,
-            effort=effort,
-            charter=charter,
-            target_dir=target_dir,
-            worktree_id=worktree_id,
-            agent_inventory=agents,
-            caller_id=caller_id,
+            client, matches[0], force_new=force_new, refuse_on_conflict=refuse_on_conflict,
+            force=force, model=model, effort=effort, charter=charter,
+            target_dir=target_dir, worktree_id=worktree_id, agent_inventory=agents,
+            caller_id=caller_id, **subtree_kw,
+            **({"anchor_direct": anchor_direct, "anchor_break_glass": anchor_break_glass}
+               if anchor_direct or anchor_break_glass is not None else {}),
         ))
 
     try:
         return cast(str, core._start_agent_session(
-            client,
-            target,
-            force_new=force_new,
-            refuse_on_conflict=refuse_on_conflict,
-            force=force,
-            model=model,
-            effort=effort,
-            charter=charter,
-            target_dir=target_dir,
-            worktree_id=worktree_id,
-            agent_inventory=agents,
-            caller_id=caller_id,
+            client, target, force_new=force_new, refuse_on_conflict=refuse_on_conflict,
+            force=force, model=model, effort=effort, charter=charter,
+            target_dir=target_dir, worktree_id=worktree_id, agent_inventory=agents,
+            caller_id=caller_id, **subtree_kw,
+            **({"anchor_direct": anchor_direct, "anchor_break_glass": anchor_break_glass}
+               if anchor_direct or anchor_break_glass is not None else {}),
         ))
     except BridgeClientError as exc:
         if exc.status != 404:
@@ -695,6 +716,7 @@ def _match_agents(target: str, agents: list[dict[str, Any]]) -> list[str]:
 
 
 def _cmd_create(args: argparse.Namespace) -> None:
+    anchor_direct, anchor_break_glass = session_start_cli.validate_anchor_create_args(args)
     dispatch_origin = workspace_creation_cli.validate_origin_arguments(args)
     worktree_writer = workspace_creation_cli.validate_arguments(args)
     if getattr(args, "detach", False) and not getattr(args, "cli", False):
@@ -706,6 +728,9 @@ def _cmd_create(args: argparse.Namespace) -> None:
     if getattr(args, "cli", False):
         if getattr(args, "require_agent_hosting", False):
             print("[FAIL] --require-agent-hosting is not supported with --cli", file=sys.stderr)
+            sys.exit(2)
+        if getattr(args, "subdir", None) or getattr(args, "plugin_policy", None):
+            print("[FAIL] --subdir and --plugin-policy are not supported with --cli", file=sys.stderr)
             sys.exit(2)
         if getattr(args, "charter", None):
             print(
@@ -754,10 +779,12 @@ def _cmd_create(args: argparse.Namespace) -> None:
             file=sys.stderr,
         )
         sys.exit(2)
-    from .resume_handoff_cli import reject_singleton_create
+    if not anchor_direct:
+        from .resume_handoff_cli import reject_singleton_create
 
-    reject_singleton_create(client=client, target=target, match_agents=core._match_agents)
+        reject_singleton_create(client=client, target=target, match_agents=core._match_agents)
 
+    from . import subtree_targeting
     try:
         session_id = core._resolve_target(
             client,
@@ -768,8 +795,12 @@ def _cmd_create(args: argparse.Namespace) -> None:
             effort=getattr(args, "effort", None),
             charter=getattr(args, "charter", None),
             target_dir=getattr(args, "target_dir", None),
+            **subtree_targeting.cli_kwargs(args),
             worktree_id=getattr(args, "worktree_id", None),
+            project=getattr(args, "project", None),
             caller_id=caller_id,
+            **({"anchor_direct": True, "anchor_break_glass": anchor_break_glass}
+               if anchor_direct else {}),
         )
     except _AgentSessionConflict as conflict:
         sid = conflict.existing_session_id
@@ -794,6 +825,10 @@ def _cmd_create(args: argparse.Namespace) -> None:
                 pass
             print(f"[FAIL] Could not write --session-id-file {session_id_file!r}: {exc}", file=sys.stderr)
             sys.exit(1)
+    if os.environ.get("CE_JOB_ID", "").strip():
+        from .cli_convergence import record_created_session_artifact
+
+        record_created_session_artifact(session_id, target=str(target))
 
     prompt = _resolve_prompt(args, required=False)
     if not prompt:
@@ -872,10 +907,10 @@ def _mark_resume_if_behind(client: Any, session_id: str, *, caller_id: str | Non
 
 def register_session_targeting_commands(sub: argparse._SubParsersAction[Any]) -> None:
     core = _core()
-    send_p = sub.add_parser("send", help="Send a prompt to an agent or session (reuses/resumes this caller's existing session)")
+    send_p = sub.add_parser("send", help="Send an ordinary prompt to an exact project bridge; specialized modes retain their existing selectors")
     from .hosting_admission_cli import add_argument as add_hosting_argument
     add_hosting_argument(send_p)
-    send_p.add_argument("target", help="Agent name, session ID, or a live session's worktree handle (a worktree handle resolves to whichever session is live now)")
+    send_p.add_argument("target", help="Exact workspace/native/managed identity; use --legacy-selector for prior agent/profile matching and implicit resume")
     send_p.add_argument("prompt", nargs="?", default=None, help="Prompt text to send (omit and use --prompt-file for multi-line prompts that shouldn't transit the shell's argv)")
     send_p.add_argument("--prompt-file", dest="prompt_file", default=None, metavar="PATH", help="Read the prompt from PATH (or '-' for stdin) instead of the positional argument. Use this for multi-line prompts to avoid shell argv mangling (e.g. PowerShell word-splitting a prompt at the first embedded double-quote). Mutually exclusive with the positional prompt.")
     send_p.add_argument("--sender", "--from", dest="sender", default=None, help="Attribution label when the target is a live interactive session (default: this caller's worktree/user). Legibility only, not routing.")
@@ -912,6 +947,8 @@ def register_session_targeting_commands(sub: argparse._SubParsersAction[Any]) ->
     from .native_keyed_client import add_arguments as add_native_keyed_arguments
     add_native_keyed_arguments(send_p)
     core._add_stream_args(send_p)
+    from .bridge_send_cli import register as register_bridge_send
+    register_bridge_send(send_p)
     send_p.set_defaults(func=_cmd_send)
     from .live_delivery_client import command as delivery_receipt
 
@@ -932,7 +969,11 @@ def register_session_targeting_commands(sub: argparse._SubParsersAction[Any]) ->
     create_p.add_argument("--effort", dest="effort", default=None, metavar="EFFORT", help="Reasoning-effort override for THIS session (e.g. low|medium|high), applied the same per-session way as --model.")
     create_p.add_argument("--charter", dest="charter", default=None, metavar="AGENT", help="Optional .github/agents/<charter>.agent.md behavior overlay -- passed as Copilot's own --agent flag on the launched session, independent of TARGET (the venue this session spawns onto).")
     create_p.add_argument("--target-dir", dest="target_dir", default=None, metavar="PATH", help="Run this agent session in an existing checkout directory.")
+    from . import subtree_targeting
+    subtree_targeting.add_subtree_args(create_p)
     create_p.add_argument("--worktree-id", dest="worktree_id", default=None, metavar="ID", help="Bind the created session to an existing agent-worktrees worktree id.")
+    create_p.add_argument("--anchor", dest="anchor_direct", action="store_true", default=False, help="Explicitly target a repository anchor root instead of allocating a managed worktree (requires --break-glass).")
+    create_p.add_argument("--break-glass", dest="anchor_break_glass", choices=["direct-anchor", "additional-anchor"], default=None, help="Scoped break-glass for direct or additional anchor creation (requires --anchor).")
     workspace_creation_cli.add_arguments(create_p)
     create_p.add_argument("--cli", action="store_true", help="Deliver a live, human-attachable CLI-mode Copilot session on the venue TARGET names (codespace:<name>, container:<name>, or ssh:<name>) instead of an ordinary headless ACP session -- hands off entirely to that provider's own `copilot` verb, optionally seeded with the positional prompt as its first turn (agent-bridge-cli-mode-sessions Phase 4). Defaults to anchor mode on the venue (no worktree required). Refused for a bare/unprefixed TARGET -- use `agent-worktrees copilot` directly for a local session.")
     create_p.add_argument("--driver", default=None, metavar="LABEL", help="With --cli: forwarded to the remote `agent-worktrees copilot --driver` (stamps the 'driven by' banner).")

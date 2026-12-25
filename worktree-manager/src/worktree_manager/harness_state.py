@@ -30,8 +30,10 @@ import os
 import re
 import stat
 import subprocess
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 import yaml
 from agent_procutil import no_window_kwargs
@@ -55,9 +57,10 @@ def _platform_key() -> str:
     return "macos" if _p.system() == "Darwin" else "linux"
 
 
-def _read_json(p: Path) -> dict:
+def _read_json(p: Path) -> dict[str, Any]:
     try:
-        return json.loads(p.read_text("utf-8"))
+        loaded = json.loads(p.read_text("utf-8"))
+        return loaded if isinstance(loaded, dict) else {}
     except (OSError, ValueError):
         return {}
 
@@ -75,28 +78,29 @@ def _has_dangling_link(path: Path) -> bool:
 
 
 class _StrictYamlLoader(yaml.SafeLoader):
-    def construct_mapping(self, node, deep=False):
+    def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict[Any, Any]:
         if not isinstance(node, yaml.MappingNode):
             raise ValueError("YAML mapping node is invalid")
         self.flatten_mapping(node)
-        result = {}
+        result: dict[Any, Any] = {}
+        construct: Any = self.construct_object
         for key_node, value_node in node.value:
-            key = self.construct_object(key_node, deep=deep)
+            key = construct(key_node, deep=deep)
             try:
                 duplicate = key in result
             except TypeError as error:
                 raise ValueError("YAML mapping keys must be scalar values") from error
             if duplicate:
                 raise ValueError("Duplicate YAML mapping key")
-            result[key] = self.construct_object(value_node, deep=deep)
+            result[key] = construct(value_node, deep=deep)
         return result
 
 
-def _load_yaml(text: str, *, strict: bool = False):
+def _load_yaml(text: str, *, strict: bool = False) -> Any:
     return yaml.load(text, Loader=_StrictYamlLoader) if strict else yaml.safe_load(text)
 
 
-def _read_yaml(p: Path, *, strict: bool = False, required_key: str | None = None) -> dict:
+def _read_yaml(p: Path, *, strict: bool = False, required_key: str | None = None) -> dict[str, Any]:
     try:
         data = _load_yaml(p.read_text("utf-8"), strict=strict)
         if strict and data is not None and not isinstance(data, dict):
@@ -132,11 +136,40 @@ class EnabledPlugin:
         return f"{self.name}@{self.marketplace}"
 
 
-def user_settings(home_dir: Path | None = None) -> dict:
-    return _read_json((home_dir or home()) / ".copilot" / "settings.json")
+def _is_linked_or_reparse(path: Path) -> bool:
+    try:
+        st = path.lstat()
+    except OSError:
+        return False
+    return stat.S_ISLNK(st.st_mode) or bool(
+        (getattr(st, "st_file_attributes", 0) or 0) & 0x400
+    )
 
 
-def _parse_enabled(settings: dict) -> list[EnabledPlugin]:
+def copilot_home(home_dir: Path | None = None) -> Path:
+    if home_dir is None:
+        override = os.environ.get("COPILOT_HOME", "").strip()
+        if override and os.path.isabs(override):
+            candidate = Path(override)
+            cursor = candidate
+            linked = False
+            while True:
+                if _is_linked_or_reparse(cursor):
+                    linked = True
+                    break
+                if cursor.parent == cursor:
+                    break
+                cursor = cursor.parent
+            if not linked:
+                return candidate
+    return (home_dir or home()) / ".copilot"
+
+
+def user_settings(home_dir: Path | None = None) -> dict[str, Any]:
+    return _read_json(copilot_home(home_dir) / "settings.json")
+
+
+def _parse_enabled(settings: dict[str, Any]) -> list[EnabledPlugin]:
     out = []
     for key, val in (settings.get("enabledPlugins") or {}).items():
         name, _, market = str(key).partition("@")
@@ -238,7 +271,12 @@ class ProfileInputRoots:
         return self.projects[name]
 
 
-def _registry_path(home_dir, kind, *, input_roots=None) -> Path:
+def _registry_path(
+    home_dir: Path | None,
+    kind: str,
+    *,
+    input_roots: ProfileInputRoots | None = None,
+) -> Path:
     root = input_roots.registry if input_roots else (home_dir or home()) / ".agent-worktrees"
     return root / f"{kind}.yaml"
 
@@ -246,7 +284,7 @@ def _registry_path(home_dir, kind, *, input_roots=None) -> Path:
 def _registry(
     home_dir: Path | None, kind: str, *, strict: bool,
     input_roots: ProfileInputRoots | None = None,
-) -> dict:
+) -> dict[str, Any]:
     path = _registry_path(home_dir, kind, input_roots=input_roots)
     data = _read_yaml(path, strict=True, required_key=kind) if strict else _read_yaml(path)
     if strict:
@@ -265,7 +303,7 @@ def _registry(
     return data
 
 
-def _validate_registry_entry(kind: str, name: str, entry: dict) -> None:
+def _validate_registry_entry(kind: str, name: str, entry: dict[str, Any]) -> None:
     string_fields = (
         ("windows", "linux", "wsl", "remote", "class", "account")
         if kind == "repos" else ("config_dir", "anchor", "display_name")
@@ -294,18 +332,18 @@ def _validate_registry_entry(kind: str, name: str, entry: dict) -> None:
 def repos_registry(
     home_dir: Path | None = None, *, strict: bool = False,
     input_roots: ProfileInputRoots | None = None,
-) -> dict:
+) -> dict[str, Any]:
     return _registry(home_dir, "repos", strict=strict, input_roots=input_roots)
 
 
 def projects_registry(
     home_dir: Path | None = None, *, strict: bool = False,
     input_roots: ProfileInputRoots | None = None,
-) -> dict:
+) -> dict[str, Any]:
     return _registry(home_dir, "projects", strict=strict, input_roots=input_roots)
 
 
-def project_config(name: str, home_dir: Path | None = None) -> dict:
+def project_config(name: str, home_dir: Path | None = None) -> dict[str, Any]:
     return _read_yaml((home_dir or home()) / f".{name}" / "config.yaml")
 
 
@@ -341,7 +379,8 @@ def _load_roster(machines_yaml: Path, *, strict: bool = False) -> tuple[RosterMa
             continue
         if strict and "ssh" in entry and not isinstance(entry["ssh"], dict):
             raise ValueError(f"Invalid SSH entry in roster: {machines_yaml}")
-        ssh = entry.get("ssh") if isinstance(entry.get("ssh"), dict) else {}
+        raw_ssh = entry.get("ssh")
+        ssh: dict[str, Any] = raw_ssh if isinstance(raw_ssh, dict) else {}
         envs = []
         environments = ssh.get("environments") if strict else (ssh.get("environments") or [])
         if environments is None:
@@ -397,7 +436,7 @@ def project_roster(repo_path: str | None, *, strict: bool = False) -> tuple[Rost
     return _load_roster(machines_yaml)
 
 
-def _account_for(name: str, entry: dict, account_map: dict) -> str | None:
+def _account_for(name: str, entry: dict[str, Any], account_map: dict[str, Any]) -> str | None:
     if entry.get("account"):
         return str(entry["account"])
     remote = entry.get("remote") or ""
@@ -413,7 +452,8 @@ def pr_model(repo_path: str | None) -> str:
         return "?"
     cfg = Path(repo_path) / ".agent-worktrees" / "config.yaml"
     data = _read_yaml(cfg)
-    pr = data.get("pr") if isinstance(data.get("pr"), dict) else {}
+    raw_pr = data.get("pr")
+    pr: dict[str, Any] = raw_pr if isinstance(raw_pr, dict) else {}
     if pr.get("required"):
         return "pr-required"
     if pr.get("enabled"):
@@ -448,11 +488,12 @@ def repo_enabled_plugins(repo_path: str | None) -> list[str]:
     ]
 
 
-def _registered_repo_path(entry, platform_key):
-    return entry.get(platform_key) or entry.get("windows") or entry.get("linux") or entry.get("wsl")
+def _registered_repo_path(entry: dict[str, Any], platform_key: str) -> str | None:
+    value = entry.get(platform_key) or entry.get("windows") or entry.get("linux") or entry.get("wsl")
+    return str(value) if value is not None else None
 
 
-def _selected_project_anchor(repo_path, entry):
+def _selected_project_anchor(repo_path: str | None, entry: dict[str, Any]) -> str | None:
     override = entry.get("anchor") if isinstance(entry.get("anchor"), str) else None
     return repo_path or override
 
@@ -465,7 +506,8 @@ class ProjectAnchorSelection:
 
 def project_anchor_selection(
     name: str, home_dir: Path | None = None, *,
-    input_roots: ProfileInputRoots | None = None, reader=None,
+    input_roots: ProfileInputRoots | None = None,
+    reader: Callable[[Path], Any] | None = None,
     require_project: bool = True,
 ) -> ProjectAnchorSelection:
     """Resolve one anchor; knowledge readers may explicitly allow repo-only registration."""
@@ -540,11 +582,8 @@ def build_repos(
     home_dir: Path | None = None, *, strict: bool = False,
     input_roots: ProfileInputRoots | None = None,
 ) -> list[RepoInfo]:
-    kwargs = {"strict": strict, "input_roots": input_roots} if input_roots else (
-        {"strict": True} if strict else {}
-    )
-    reg = repos_registry(home_dir, **kwargs)
-    project_reg = projects_registry(home_dir, **kwargs)
+    reg = repos_registry(home_dir, strict=strict, input_roots=input_roots)
+    project_reg = projects_registry(home_dir, strict=strict, input_roots=input_roots)
     projects = set((project_reg.get("projects") or {}).keys())
     account_map = reg.get("account_map") or {}
     pkey = _platform_key()
@@ -689,13 +728,8 @@ def build_projects(
     home_dir: Path | None = None, *, strict_rosters: bool = False,
     input_roots: ProfileInputRoots | None = None,
 ) -> list[ProjectInfo]:
-    root_kwargs = {"input_roots": input_roots} if input_roots else {}
-    reg = (projects_registry(home_dir, strict=True, **root_kwargs) if strict_rosters
-           else projects_registry(home_dir, **root_kwargs))
-    repos = {r.name: r for r in (
-        build_repos(home_dir, strict=True, **root_kwargs) if strict_rosters
-        else build_repos(home_dir, **root_kwargs)
-    )}
+    reg = projects_registry(home_dir, strict=strict_rosters, input_roots=input_roots)
+    repos = {r.name: r for r in build_repos(home_dir, strict=strict_rosters, input_roots=input_roots)}
     out: list[ProjectInfo] = []
     for name, entry in (reg.get("projects") or {}).items():
         entry = entry or {}
@@ -704,7 +738,8 @@ def build_projects(
         cfg = (_read_yaml(project_dir / "config.yaml", strict=strict_rosters)
                if strict_rosters or input_roots else project_config(name, home_dir))
         repo = repos.get(name)
-        wsl = entry.get("wsl") if isinstance(entry.get("wsl"), dict) else {}
+        raw_wsl = entry.get("wsl")
+        wsl: dict[str, Any] = raw_wsl if isinstance(raw_wsl, dict) else {}
         # Prefer the repos.yaml-resolved path; fall back to this project's
         # own projects.yaml `anchor:` override for a project registered
         # without (or overriding) a repos.yaml entry.

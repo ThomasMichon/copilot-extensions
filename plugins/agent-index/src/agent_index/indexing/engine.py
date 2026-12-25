@@ -25,17 +25,20 @@ from dataclasses import asdict, dataclass
 from functools import partial
 from typing import TYPE_CHECKING, cast
 
+from agent_procutil.owned_process import OwnedCleanupError
+
+from agent_index.stdio import configure_utf8_stdio
 from agent_index.store.source_layout import selected_layout
 from agent_index.indexing.work_counts import current_counts, measure_reindex
 from agent_index.indexing.source_ownership import own_reindex
+from agent_index.indexing.prepared_application import publish_prepared_manifest as _publish_prepared_manifest
+from agent_index.indexing import provider_sources
 
 # UTF-8 stdio so human-facing status glyphs render safely (Rule B, #769).
-_utf8_sys = __import__("sys")
-_utf8_sys.stdout.reconfigure(encoding="utf-8")
-_utf8_sys.stderr.reconfigure(encoding="utf-8")
+configure_utf8_stdio()
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterable
 
     from agent_index.chunking.base import Chunk
     from agent_index.engine.client import EngineClient
@@ -166,7 +169,7 @@ def configured_source_specs() -> list[SourceSpec]:
                 repo=entry.get("repo"),
                 auth_account=(auth or {}).get("account") if isinstance(auth, dict) else None,
                 trust_domain=entry.get("trust_domain"),
-                repo_path=entry.get("_repo_path"),
+                repo_path=provider_sources.configured_repo_path(entry),
                 ref=entry.get("ref"),
                 auth_gateway=(auth or {}).get("gateway") if isinstance(auth, dict) else None,
                 remote_url=entry.get("remote"),
@@ -223,10 +226,9 @@ def _resolve_gh_token(account: str) -> str | None:
 
 
 def _connector_kwargs(spec: SourceSpec) -> dict[str, object]:
-    """Per-source connector kwargs. Raises on an *explicitly-targeted* source that
-    can't be resolved so the run loop records it as failed (never a silent no-op;
-    #1350). The bare default ``git`` source (no repo/repo_path) resolves to no
-    kwargs, letting ``GitRepoConnector`` fall back to its cwd/env default."""
+    """Resolve explicit source requirements before credentials or construction."""
+    if spec.type == "provider":
+        return provider_sources.connector_kwargs(spec)
     if spec.auth_gateway is not None or spec.auth_relay is not None:
         from agent_index.sources.credentials import gateway_connector_kwargs
 
@@ -295,6 +297,7 @@ def run_reindex(
     embedding_runtime: EmbeddingRuntime | None = None,
     change_hints: ChangeHints | None = None,
     retirement_policy: SourceRetirementPolicy | None = None,
+    require_paged_acquisition: bool = False,
 ) -> dict[str, object]:
     """Run the four-phase indexing pipeline.
 
@@ -316,6 +319,7 @@ def run_reindex(
         change_hints: Required exact-source acquisition identities; never a poll fallback.
         retirement_policy: Optional source inventory and legacy naming policy.
             Defaults retain configured-source and registered-source collection.
+        require_paged_acquisition: Require v1 page acquisition, including retained replay.
 
     Returns:
         Dict with keys ``chunks_total``, ``chunks_deleted``, ``files_crawled``,
@@ -338,6 +342,8 @@ def run_reindex(
     from agent_index.indexing.state import IndexState
     from agent_index.store.multi_model_store import MultiModelStore
 
+    if type(require_paged_acquisition) is not bool:
+        raise ValueError("require_paged_acquisition must be a bool")
     config = config if config is not None else IndexConfig()
     runtime = embedding_runtime if embedding_runtime is not None else default_embedding_runtime()
     retirement = retirement_policy if retirement_policy is not None else SourceRetirementPolicy()
@@ -346,6 +352,7 @@ def run_reindex(
         configured if source is None else
         [_resolve_explicit_source_spec(source, {spec.name: spec for spec in configured})]
     )
+    provider_sources.require_provider_sources(sources_to_index)
     hinted_connector = None
     if change_hints is not None:
         from agent_index.indexing.hinted_crawl import prepare_hint_connector
@@ -416,14 +423,15 @@ def run_reindex(
                     before_model_embed=prepare_embedding,
                     source_scope=source_scope_hash(spec),
                     connector=hinted_connector, change_hints=change_hints,
+                    require_paged_acquisition=require_paged_acquisition,
                 )
                 total_chunks += stored
                 total_deleted += deleted
                 total_files_crawled += crawled
-            except IndexingCancelled:
+            except (IndexingCancelled, OwnedCleanupError):
                 raise
             except Exception as exc:
-                if change_hints is not None:
+                if change_hints is not None or require_paged_acquisition:
                     raise
                 logger.exception("Failed to index source: %s", src_name)
                 print(f"  ERROR: {src_name} failed - continuing with next source")
@@ -596,6 +604,8 @@ def run_reindex(
 
 
 setattr(run_reindex, "change_hints_versions", (1,))
+setattr(run_reindex, "paged_acquisition_versions", (1,))
+setattr(run_reindex, "external_provider_source_versions", (1,))
 
 
 def _refresh_clusters(
@@ -629,6 +639,7 @@ def _index_source(
     source_scope: str | None = None,
     connector: SourceConnector | None = None,
     change_hints: ChangeHints | None = None,
+    require_paged_acquisition: bool = False,
 ) -> tuple[int, int, int]:
     """Replay pinned partial acquisition before observing newer source changes."""
     from agent_index.indexing.pending_crawl import recover_source, recovery_scope
@@ -638,6 +649,12 @@ def _index_source(
 
     if connector is None:
         connector = get_connector(source_name, **(connector_kwargs or {}))
+    from agent_index.indexing.acquisition_requirement import require_connector_pages
+
+    require_connector_pages(
+        connector, source=source_name, full=full, change_hints=change_hints,
+        required=require_paged_acquisition,
+    )
     scope = recovery_scope(source_scope or source_name, connector)
     application = partial(
         _apply_source_manifest, source_name, config=config, state=state,
@@ -673,35 +690,12 @@ def _index_source(
             _crawl_source, source_name, config=config, state=state, path_index=path_index,
             full=full, progress_cb=progress_cb, connector_kwargs=connector_kwargs,
             connector=connector, source_scope=source_scope, change_hints=change_hints,
+            require_paged_acquisition=require_paged_acquisition,
         ),
-        apply=application,
+        apply=application, change_hints=change_hints,
+        require_paged_acquisition=require_paged_acquisition,
         prepare=prepare if isinstance(multi_store, MultiModelStore) else None,
     )
-
-
-def _publish_prepared_manifest(
-    *, manifest: CrawlManifest, full: bool, application: Callable[..., tuple[int, int, int]],
-    store: MultiModelStore, prepared: PreparedApplication,
-) -> tuple[int, int, int]:
-    from contextlib import nullcontext
-
-    from agent_index.store.ingestion_index import prepare_ingestion_indices
-
-    domain = store._source_domain
-    with domain.operation(store.content_store.db) if domain is not None else nullcontext():
-        prepared.require_current_checkpoints()
-        if prepared.batch_count == 0 and not manifest.deletions:
-            return application(manifest=manifest, full=full, prepared=prepared)
-        planned_rows = (
-            sum(len(batch.chunks) for batch in prepared.batches()) if domain is not None else 0
-        )
-        if domain is not None:
-            prepare_ingestion_indices(store, max_rows=0, reserve_segment=planned_rows > 0)
-        with domain.write(store.content_store.db) if domain is not None else nullcontext():
-            result = application(manifest=manifest, full=full, prepared=prepared)
-            if domain is not None:
-                prepare_ingestion_indices(store, max_rows=planned_rows)
-            return result
 
 
 def _apply_source_manifest(
@@ -730,6 +724,9 @@ def _apply_source_manifest(
     Returns:
         Tuple of (chunks_stored, chunks_deleted, files_crawled).
     """
+    from agent_index.indexing.component_manifest import require_unordered_application
+
+    require_unordered_application(manifest)
     print(f"Indexing source: {source_name}")
     counts = current_counts()
     if manifest.is_empty:
@@ -776,6 +773,7 @@ def _apply_source_manifest(
             path_index=path_index,
             reconcile_file=reconcile_file,
             stream_batch_size=config.stream_batch_size,
+            stream_yield_ms=getattr(config, "stream_yield_ms", 0.0),
             progress_cb=progress_cb,
             resume_since=resume_since,
             force=full,
@@ -841,6 +839,7 @@ def _crawl_source(
     connector: SourceConnector | None = None,
     source_scope: str | None = None,
     change_hints: ChangeHints | None = None,
+    require_paged_acquisition: bool = False,
 ) -> CrawlManifest:
     """Compatibility entrypoint for the separately owned crawl phase."""
     from agent_index.indexing.crawl import collect_source_changes
@@ -852,6 +851,7 @@ def _crawl_source(
         source_aware=bool(selected_layout()), progress_cb=progress_cb,
         connector_kwargs=connector_kwargs,
         connector=connector, source_scope=source_scope, change_hints=change_hints,
+        require_paged_acquisition=require_paged_acquisition,
     )
     counts = current_counts()
     if counts is not None:
@@ -863,35 +863,21 @@ def _crawl_source(
 
 
 def _embed_and_store_files(
-    files: list[FileEntry],
-    *,
-    multi_store: MultiModelStore,
+    files: Iterable[FileEntry], *, multi_store: MultiModelStore,
     multi_clients: dict[str, EngineClient],
     model_profiles: dict[str, ModelProfile] | None = None,
-    path_index: PathIndex,
-    reconcile_file: Callable[[str, str, set[str]], None],
-    stream_batch_size: int = STREAM_BATCH_SIZE,
-    progress_cb: ProgressCallback | None = None,
-    resume_since: float | None = None,
-    force: bool = False,
-    before_store: Callable[[], None] | None = None,
+    path_index: PathIndex, reconcile_file: Callable[[str, str, set[str]], None],
+    stream_batch_size: int = STREAM_BATCH_SIZE, stream_yield_ms: float = 0.0,
+    progress_cb: ProgressCallback | None = None, resume_since: float | None = None,
+    force: bool = False, before_store: Callable[[], None] | None = None,
     before_model_embed: Callable[[str], None] | None = None,
-    chunker_revision: str = "1",
-    prepared: PreparedApplication | None = None,
+    chunker_revision: str = "1", prepared: PreparedApplication | None = None,
 ) -> tuple[int, set[tuple[str, str]]]:
-    """Phase 2: Chunk files, embed via the engine, upsert to stores.
-
-    Reconciles stale chunks before checkpointing EACH completed batch, so an
-    interruption never publishes reusable work with unfinished cleanup. Compatible
-    file checkpoints are reused on normal rounds. An explicit full rebuild
-    forces writes, except for compatible work committed in its retry window.
-
-    Returns ``(total_chunks_stored, stored_files)`` where ``stored_files`` is the
-    set of ``(source, path)`` this run actually (re)stored — excluding skipped
-    files, so Phase 3 stale-cleanup does not delete their still-valid chunks.
-    """
+    """Phase 2: chunk files, embed, upsert, reconcile stale chunks per batch."""
     from agent_index.indexing.embedding_coverage import EmbeddingCoverage
-    from agent_index.indexing.file_batches import file_batches
+    from agent_index.indexing.file_batches import (
+        CountingFileStream, file_batches, pause_between_batches, validate_stream_yield_ms,
+    )
 
     coverage = EmbeddingCoverage(path_index)
     batch: list[Chunk] = []
@@ -951,19 +937,23 @@ def _embed_and_store_files(
         if progress_cb:
             progress_cb.batch_complete(total_stored, total_chunks)
 
+    stream_yield_ms = validate_stream_yield_ms(stream_yield_ms)
+    stream = CountingFileStream(files)
     batches = prepared.batches() if prepared is not None else file_batches(
-        files, path_index=path_index, model_profiles=model_profiles,
+        stream, path_index=path_index, model_profiles=model_profiles,
         stream_batch_size=stream_batch_size, force=force, resume_since=resume_since,
         chunker_revision=chunker_revision, progress_cb=progress_cb,
     )
-    for planned in batches:
+    for index, planned in enumerate(batches):
+        if prepared is None and index > 0:
+            pause_between_batches(stream_yield_ms, progress_cb)
         batch, pending = planned.chunks, planned.checkpoints
         total_chunks += len(batch)
         stored_files.update((source, path) for source, path, _hash, _count in pending)
         _flush()
 
     msg = f"  Embedded: {total_chunks} chunks generated, {total_stored} stored"
-    skipped = len(files) - len(stored_files)
+    skipped = max(0, stream.count - len(stored_files))
     if skipped:
         msg += f" ({skipped} compatible file checkpoints reused)"
     print(msg)

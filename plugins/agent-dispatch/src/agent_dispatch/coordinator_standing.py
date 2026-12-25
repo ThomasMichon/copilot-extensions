@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from typing import Any, Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr
 
 from .assignment_workspace import AssignmentWorkspace
-from .coordinator_auth import _make_control_auth
+from .coordinator_auth import ControlTokenLike, _make_control_auth
 from .coordinator_task_models import AssignmentWorkspaceBody
 from .coordinator_task_views import _task_dict
 from .queue import TaskQueue
@@ -100,7 +101,27 @@ class StandingRecoveryBatchBody(_Body):
     limit: StrictInt = Field(default=1, ge=1, le=10)
 
 
-def standing_capability(queue: TaskQueue) -> dict:
+class StandingOwnerFenceBody(StandingReserveBody):
+    expected_generation: StrictInt = _Revision
+    owner_session_id: StrictStr = _Text
+    expected_head_revision: StrictInt = _Revision
+
+
+class StandingIdleBody(StandingOwnerFenceBody):
+    posture: Literal["parked", "active"]
+
+
+class StandingSteeringWakeBody(StandingOwnerFenceBody):
+    card_id: StrictStr = Field(min_length=1, max_length=128)
+    card_revision: StrictStr = Field(min_length=1, max_length=128)
+
+
+class StandingLinkedWakeBody(StandingOwnerFenceBody):
+    child_id: StrictStr = _Text
+    child_updated_at: float = Field(strict=True, gt=0, allow_inf_nan=False)
+
+
+def standing_capability(queue: TaskQueue) -> dict[str, Any]:
     """Advertise standing operations; attachment needs the writer's own standing support."""
     from .assignment_local_standing import LocalStandingRelationshipWriter
 
@@ -127,9 +148,9 @@ def register_standing_routes(
     app: FastAPI,
     queue: TaskQueue,
     *,
-    control_token: str | None,
-    emit_task: Callable[[str, dict], None],
-    emit_event: Callable[[str, dict], None],
+    control_token: ControlTokenLike,
+    emit_task: Callable[[str, dict[str, Any]], None],
+    emit_event: Callable[[str, dict[str, Any]], None],
 ) -> None:
     control = [Depends(_make_control_auth(
         control_token, emit_event,
@@ -140,7 +161,7 @@ def register_standing_routes(
         forbidden_message="invalid or missing standing charter control authority",
     ))]
 
-    def mutate(action: str, op: Callable[[], Task], task_id: str | None = None) -> dict:
+    def mutate(action: str, op: Callable[[], Task], task_id: str | None = None) -> dict[str, Any]:
         try:
             task = op()
         except TaskError as exc:
@@ -152,8 +173,17 @@ def register_standing_routes(
         emit_task(f"task.standing_{action}", result)
         return result
 
+    @app.get("/standing-charters/{task_id}/next-candidates", dependencies=control)
+    def next_candidates(task_id: str, repo: str) -> dict[str, Any]:
+        from .standing_next_snapshot import read_next_snapshot
+
+        try:
+            return dict(read_next_snapshot(queue, task_id, repo))
+        except TaskError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
     @app.post("/standing-charters", dependencies=control)
-    def reconcile(body: StandingReconcileBody) -> dict:
+    def reconcile(body: StandingReconcileBody) -> dict[str, Any]:
         try:
             declaration = StandingCharterDeclaration(**body.declaration.model_dump())
         except TaskError as exc:
@@ -163,21 +193,21 @@ def register_standing_routes(
         ))
 
     @app.get("/standing-charters/source-repositories", dependencies=control)
-    def source_repositories(namespace: str) -> dict:
+    def source_repositories(namespace: str) -> dict[str, Any]:
         try:
             return {"repositories": queue.standing_source_repositories(namespace)}
         except TaskError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/standing-charters/source-sets", dependencies=control)
-    def source_observation(repo: str, namespace: str) -> dict:
+    def source_observation(repo: str, namespace: str) -> dict[str, Any]:
         try:
             return {"observation": queue.standing_source_observation(repo, namespace)}
         except TaskError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/standing-charters/source-sets", dependencies=control)
-    def reconcile_source_set(body: StandingSourceSetBody) -> dict:
+    def reconcile_source_set(body: StandingSourceSetBody) -> dict[str, Any]:
         try:
             result = queue.reconcile_standing_source_set(
                 body.repo, body.namespace, [entry.model_dump() for entry in body.entries],
@@ -186,20 +216,22 @@ def register_standing_routes(
         except TaskError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         for task_id in (*result["enrolled"], *result["changed"]):
-            emit_task("task.standing_reconciled", _task_dict(queue.get(task_id)))
+            if (enrolled := queue.get(task_id)) is not None:
+                emit_task("task.standing_reconciled", _task_dict(enrolled))
         for retired in result["retired"]:
-            emit_task("task.standing_retiring", _task_dict(queue.get(retired["id"])))
+            if (retiring := queue.get(retired["id"])) is not None:
+                emit_task("task.standing_retiring", _task_dict(retiring))
         return result
 
     @app.post("/tasks/{task_id}/standing/reserve", dependencies=control)
-    def reserve(task_id: str, body: StandingReserveBody) -> dict:
+    def reserve(task_id: str, body: StandingReserveBody) -> dict[str, Any]:
         workspace = _workspace(body.workspace)
         return mutate("reserved", lambda: queue.reserve_standing_charter(
             task_id, workspace, expected_revision=body.expected_revision,
         ), task_id)
 
     @app.post("/tasks/{task_id}/standing/accept", dependencies=control)
-    def accept(task_id: str, body: StandingAcceptBody) -> dict:
+    def accept(task_id: str, body: StandingAcceptBody) -> dict[str, Any]:
         workspace = _workspace(body.workspace)
         return mutate("accepted", lambda: queue.accept_standing_charter(
             task_id, workspace, expected_revision=body.expected_revision,
@@ -210,7 +242,7 @@ def register_standing_routes(
         ), task_id)
 
     @app.post("/tasks/{task_id}/standing/cancel", dependencies=control)
-    def cancel(task_id: str, body: StandingCancelBody) -> dict:
+    def cancel(task_id: str, body: StandingCancelBody) -> dict[str, Any]:
         workspace = _workspace(body.workspace)
         return mutate("cancelled", lambda: queue.cancel_standing_reservation(
             task_id, workspace, expected_revision=body.expected_revision,
@@ -218,7 +250,7 @@ def register_standing_routes(
         ), task_id)
 
     @app.post("/tasks/{task_id}/standing/release", dependencies=control)
-    def release(task_id: str, body: StandingReleaseBody) -> dict:
+    def release(task_id: str, body: StandingReleaseBody) -> dict[str, Any]:
         workspace = _workspace(body.workspace)
         return mutate("released", lambda: queue.release_standing_attachment(
             task_id, workspace, expected_revision=body.expected_revision,
@@ -227,8 +259,30 @@ def register_standing_routes(
             expected_conclusion_revision=body.expected_conclusion_revision,
         ), task_id)
 
+    @app.put("/tasks/{task_id}/standing/idle-posture", dependencies=control)
+    def idle_posture(task_id: str, body: StandingIdleBody) -> dict[str, Any]:
+        from .standing_idle import StandingIdleFence, set_idle_posture
+
+        workspace = _workspace(body.workspace)
+        return mutate("idle_posture_changed", lambda: set_idle_posture(
+            queue, task_id, workspace,
+            fence=StandingIdleFence(
+                body.expected_revision, body.expected_generation, body.owner_session_id,
+                body.expected_head_revision,
+            ),
+            parked=body.posture == "parked",
+        ), task_id)
+
+    @app.get("/standing-charters/idle-posture-capabilities", dependencies=control)
+    def idle_posture_capabilities() -> dict[str, int]:
+        from .assignment_local_standing import LocalStandingRelationshipWriter
+
+        return {"logical_idle_posture": int(isinstance(
+            queue._standing_relationship_writer, LocalStandingRelationshipWriter,
+        ))}
+
     @app.post("/tasks/{task_id}/standing/recovery-grant", dependencies=control)
-    def recovery_grant(task_id: str, body: StandingRecoveryGrantBody) -> dict:
+    def recovery_grant(task_id: str, body: StandingRecoveryGrantBody) -> dict[str, Any]:
         workspace = _workspace(body.workspace)
         try:
             grant = StandingRecoveryGrant(
@@ -242,13 +296,13 @@ def register_standing_routes(
         ), task_id)
 
     @app.post("/tasks/{task_id}/standing/recovery-revoke", dependencies=control)
-    def recovery_revoke(task_id: str, body: StandingRecoveryRevokeBody) -> dict:
+    def recovery_revoke(task_id: str, body: StandingRecoveryRevokeBody) -> dict[str, Any]:
         return mutate("recovery_revoked", lambda: queue.revoke_standing_recovery(
             task_id, grant_id=body.grant_id, expected_revision=body.expected_revision,
         ), task_id)
 
     @app.post("/standing/recovery/reconcile", dependencies=control)
-    def recovery_reconcile(body: StandingRecoveryBatchBody, request: Request) -> dict:
+    def recovery_reconcile(body: StandingRecoveryBatchBody, request: Request) -> dict[str, Any]:
         from .standing_recovery_driver import recover
 
         gate = request.app.state.drain_gate
@@ -279,8 +333,8 @@ def register_standing_routes(
         "settle-retirement": ("retired", queue.settle_standing_retirement),
         "reenroll": ("reenrolled", queue.reenroll_standing_charter),
     }
-    def lifecycle_route(action: str, method: Callable[..., Task]):
-        def change(task_id: str, body: StandingRevisionBody) -> dict:
+    def lifecycle_route(action: str, method: Callable[..., Task]) -> Callable[..., dict[str, Any]]:
+        def change(task_id: str, body: StandingRevisionBody) -> dict[str, Any]:
             return mutate(action, lambda: method(task_id, expected_revision=body.expected_revision), task_id)
 
         return change
@@ -290,3 +344,37 @@ def register_standing_routes(
             f"/tasks/{{task_id}}/standing/{route}", lifecycle_route(action, method),
             methods=["POST"], dependencies=control, name=f"standing_{route.replace('-', '_')}",
         )
+
+    @app.post("/tasks/{task_id}/standing/steering-wake/{wake_action}", dependencies=control)
+    def steering_wake_event(
+        task_id: str, wake_action: Literal["arm", "record"], body: StandingSteeringWakeBody, request: Request,
+    ) -> dict[str, Any]:
+        from .queue_worktree_steering import WorktreeSteerStore
+        from .standing_steering_wake import StandingSteeringEvent, retain_steering_event
+
+        store = getattr(request.app.state, "worktree_steers", None)
+        if not isinstance(store, WorktreeSteerStore):
+            raise HTTPException(503, "worktree steering store is unavailable")
+        event = StandingSteeringEvent(
+            _workspace(body.workspace), body.expected_revision, body.expected_generation,
+            body.owner_session_id, body.expected_head_revision, body.card_id, body.card_revision,
+        )
+        return mutate(f"steering_wake_{wake_action}", lambda: retain_steering_event(
+            queue, store, task_id, event, action=wake_action,
+        ), task_id)
+
+    @app.post("/tasks/{task_id}/standing/linked-work-wake/record", dependencies=control)
+    def linked_work_wake_event(task_id: str, body: StandingLinkedWakeBody) -> dict[str, Any]:
+        from .standing_idle import StandingIdleFence
+        from .standing_linked_wake import StandingLinkedWorkEvent, retain_linked_work_event
+
+        workspace = _workspace(body.workspace)
+        return mutate("linked_work_wake_recorded", lambda: retain_linked_work_event(
+            queue, task_id, StandingLinkedWorkEvent(
+                workspace, StandingIdleFence(
+                    body.expected_revision, body.expected_generation, body.owner_session_id,
+                    body.expected_head_revision,
+                ),
+                body.child_id, body.child_updated_at,
+            ),
+        ), task_id)

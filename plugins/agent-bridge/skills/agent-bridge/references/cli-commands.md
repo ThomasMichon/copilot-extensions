@@ -1,28 +1,21 @@
 # Agent-Bridge CLI Command Reference
 
-Use the exact `argv[0]` from the agent-bridge session command catalog for
-interactive bridge operations in this reference. Replace
-`<agent-bridge catalog argv[0]>` with that path and never search `PATH`.
-Commands labeled as service, deployment, provider, or elevated management
-boundaries remain literal global-wrapper invocations.
+Invoke `agent-bridge` directly on `PATH` (`~/.local/bin`, with `.local/bin/` in the session folder available as a compatibility forwarder when `PATH` was not inherited).
 
 Full command catalog for the `agent-bridge` CLI. See [SKILL.md](../SKILL.md)
 for the overview, when to use the bridge vs internal sub-agents, and common
 patterns. Client commands connect to the local agent-bridge HTTP API; the service
 must be running (the `start` management operation). `version`, including its
-contract-disclosure mode, is local and needs no daemon.
-
-`agent-bridge` is a logical command name throughout this reference. Replace each
-leading token with the exact `argv[0]` from the agent-bridge session command
-catalog; never resolve it through ambient `PATH`.
+contract-disclosure mode, and `config session-mode` are local and need no daemon.
 
 ## Contents
+- Conversation Inventory & Discovery (`list`, `show`, `potential-targets`, `targets`)
 - List Available Agents / Machines
-- Send a Prompt to an Agent (sync / async, sessions, timeouts)
-- Session management
-- Detached CLI-mode session on a CodeSpace; browser view (`ui`)
-- Config (adopt / show)
-- Service control
+- Observe One Exact Conversation (`read`, `wait`, `feed`)
+- Send a Prompt to an Agent (sync / async, sessions, timeouts, `--key`, `--dry-run`)
+- Create a Fresh Session / Detached CLI-mode session; browser view (`ui`)
+- Session management (`sessions`, `status`, `attention`, `stop`, `resume`, `end`, `gc`)
+- Service control & Config (adopt / show / validate / migrate / session-mode)
 
 ---
 ## CLI Commands
@@ -31,16 +24,53 @@ For `questions` and generation-qualified live `answer`, see the
 [live question answer contract](../../../docs/live-question-answers.md).
 Owned ACP answers and tool-permission decisions remain distinct.
 
+For body-free `pending-queue` inspection and explicit original-offer
+preparation, see [pending queue controls](../../../docs/pending-queue.md).
+Unlike `attention`, this reads backend inbox stages; native SDK queue and
+receiver-local notice coverage remain explicit unknowns.
+
 The service must be running (the `start` management operation) for HTTP client
 commands to work. Local version/contract disclosure does not contact it.
+
+### Conversation Inventory & Discovery (`list`, `show`, `potential-targets`)
+
+`list` and `show` are the canonical unified inventory commands across both CLI
+and ACP conversations (replacing the retired `agent-bridge live-sessions`
+listing and resolve commands):
+
+```bash
+# Active conversations across all projects on this host
+agent-bridge list --active --all-projects --json
+
+# Active conversations across the fleet (this host + configured remote hosts)
+agent-bridge list --active --fleet --json
+
+# Project-scoped roster (defaults to current directory's project)
+agent-bridge --project <repo> list --json
+agent-bridge list --project <repo> --status <state> --live --archived --json
+agent-bridge list --host <host> --json
+agent-bridge list --fleet --exclude-host <other-host> --json
+
+# Inspect one exact conversation by session ID or worktree handle
+agent-bridge show <target> --all-projects --json
+agent-bridge show <target> --project <repo> --host <host> --json
+
+# Cached placements, including sessionless workspaces (requires contract v1)
+agent-bridge potential-targets --all-projects --json
+```
+
+`list`, `show`, and `potential-targets` accept `--project`/`-p`, `--all-projects`,
+`--machine`, `--namespace`, and trailing `--json`. `list` and `show` accept
+repeatable `--host`; `list` also supports `--active`, `--live`, `--status`,
+`--fleet`, `--archived`, and `--exclude-host`.
 
 ### List Available Agents
 
 ```bash
-<agent-bridge catalog argv[0]> agents
-<agent-bridge catalog argv[0]> --json agents
-<agent-bridge catalog argv[0]> --project <repo> agents
-<agent-bridge catalog argv[0]> agents --all-projects
+agent-bridge agents
+agent-bridge --json agents
+agent-bridge --project <repo> agents
+agent-bridge agents --all-projects
 ```
 
 Shows all registered agents from the topology config (name, type, host,
@@ -49,10 +79,10 @@ spawnable status).
 ### List Machines
 
 ```bash
-<agent-bridge catalog argv[0]> machines
-<agent-bridge catalog argv[0]> --json machines
-<agent-bridge catalog argv[0]> --project <repo> machines
-<agent-bridge catalog argv[0]> machines --all-projects
+agent-bridge machines
+agent-bridge --json machines
+agent-bridge --project <repo> machines
+agent-bridge machines --all-projects
 ```
 
 `agents` and `machines` infer their project from CWD. Top-level `--project`
@@ -67,35 +97,78 @@ make the command exit with status 2.
 Shows all machines in the topology with SSH readiness and environment
 details.
 
+### Observe One Exact Conversation
+
+Plain `read ID` and `wait ID` select an exact, project-scoped workspace,
+native or managed identity. `--bridge` remains an explicit alias.
+Without `--host`, selection stays local. One explicit configured host selects
+only that host's inventory and pins its result owner and native conversation:
+
+```bash
+agent-bridge --json read <identity> --bridge --host <host> --tail 4
+agent-bridge --json wait <identity> --bridge --host <host>
+```
+
+These are cursor-neutral reads, not sends or delivery receipts. They do not
+start a daemon, resume a session or follow a successor. `wait` rechecks a
+represented registration on the selected host after each snapshot before it
+reports idle. The observer requires `bridge_inventory: 2` and, for another
+host, `remote_native_result: 1`; the remote result owner must support native
+identity. Unsupported peers refuse without local fallback. Explicit legacy
+selection and specialized event-range and attention forms retain their existing
+operations. Automated older-compatible observation callers can set
+`AGENT_BRIDGE_LEGACY_OBSERVATION=1` in the child's environment; explicit
+`--bridge` still wins.
+See [exact observations](../../../docs/target-inventory.md#exact-local-conversation-observation)
+for bounds, deadlines, refusal and rollback.
+
 ### Send a Prompt to an Agent
+
+Plain `send ID PROMPT` selects an existing exact conversation in the caller's
+project; it does not match profiles or start/resume a conversation.
+The profile and implicit-startup examples below deliberately select
+`--legacy-selector`. See [ordinary selector defaults](../../../docs/target-inventory.md#ordinary-selector-defaults-and-legacy-support)
+for supported specialized forms and rollback. Never retry an uncertain exact
+send through legacy selection.
+
+Use `targets --json` to list the union of active Session Host/extension
+registrations and discovered workspaces, including workspaces without a
+Bridge row. `targets --refresh` refreshes workspace discovery; `sessions`
+remains the legacy managed-session list. Source availability is retained in
+the target response. Workspace-handle reads hydrate missing metadata without
+starting a native conversation. Raw sends to a dormant managed target require
+an explicit `resume <worktree-id>` first; they return `resume_required` rather
+than silently resuming it. See
+[metadata-only target lookup](../../../docs/retained-acquisition-writer.md#target-inventory-and-metadata-only-lookup)
+for compatibility and held-owner outcomes.
 
 ```bash
 # Reuse this caller's session for the agent (resumes it if stopped),
 # or start one if none exists, then send a prompt (streams response)
-<agent-bridge catalog argv[0]> send <agent-name> "your prompt here"
+agent-bridge send <agent-name> "your prompt here" --legacy-selector
 
 # Send to a specific existing session
-<agent-bridge catalog argv[0]> send <session-id> "follow-up prompt"
+agent-bridge send <session-id> "follow-up prompt"
 
 # Fire-and-forget (don't wait for response)
-<agent-bridge catalog argv[0]> send <agent-name> "do this" --no-wait
+agent-bridge send <agent-name> "do this" --no-wait --legacy-selector
 
 # Multi-line / quote-heavy prompt: read it from a file (or '-' for stdin) so it
 # never transits the shell's argv (avoids PowerShell mangling a prompt at the
 # first embedded double-quote). Mutually exclusive with the positional prompt.
-<agent-bridge catalog argv[0]> send <agent-name> --prompt-file ./dispatch.md
-Get-Content ./dispatch.md | & "<agent-bridge catalog argv[0]>" send <agent-name> --prompt-file -
+agent-bridge send <agent-name> --prompt-file ./dispatch.md --legacy-selector
+Get-Content ./dispatch.md | agent-bridge send <agent-name> --prompt-file - --legacy-selector
 
 # Deliver INTO a live interactive session (human-attached), attributed and
 # answerable -- routes to the message queue, not an ACP turn. The receiver
-# replies with `<agent-bridge catalog argv[0]> send <reply-to> "..."`.
-<agent-bridge catalog argv[0]> send <live-session-id> "message body"
-<agent-bridge catalog argv[0]> send <live-session-id> "msg" --from "reviewer@example-host" --reply-to <my-session-id>
+# replies with `agent-bridge send <reply-to> "..."`.
+agent-bridge send <live-session-id> "message body" --legacy-selector
+agent-bridge send <live-session-id> "msg" --from "reviewer@example-host" --reply-to <my-session-id> --legacy-selector
 # Durable producers pass a stable key so retries return the original message id.
-<agent-bridge catalog argv[0]> send <live-session-id> "wake" --no-wait --idempotency-key wake:example:1
+agent-bridge send <live-session-id> "wake" --no-wait --idempotency-key wake:example:1 --legacy-selector
 ```
 
-`send` auto-detects whether the target is an agent name, a bridge-owned session
+`send --legacy-selector` auto-detects whether the target is an agent name, a bridge-owned session
 ID, or a **live interactive session** (delivered as an attributed
 `<agent-message>` envelope). See
 [agent-messages.md](agent-messages.md) for the receive/reply convention.
@@ -105,13 +178,19 @@ For an exact ACP follow-up, the same command accepts
 Bridge owns the native admission and strict context-preserving resume; callers
 do not supply startup invocation JSON. See the [native follow-up contract](../../../docs/delegation-contract.md#exact-native-follow-ups-through-ordinary-send)
 for support discovery, retry receipts and the current busy/queue limits.
+For a resumed Windows elevated session, the primary Bridge stores the
+sub-daemon's shorter relay ID in `acp_session_id` rather than the inner Copilot
+native UUID: use the default exact Bridge selector
+(`agent-bridge --project <repo> send <bridge-id> --key <key> "<prompt>"`)
+instead of `--legacy-selector --key` or fencing on the inner Copilot UUID; see
+[elevated Windows sessions after resume](../../../docs/session-stop-and-resume.md#elevated-windows-sessions-after-resume).
 
 An authorized original-key adjustment uses explicit `--settle-native-send`,
 not ordinary sending or passive receipt observation. See
 [native-send settlement](../../../docs/native-send-settlement.md) for running
 support discovery, exact request retention and unknown-outcome recovery.
 
-**Typed outcomes.** `<agent-bridge catalog argv[0]> --json send ...` prints exactly one JSON
+**Legacy typed outcomes.** `agent-bridge --json send ... --legacy-selector` prints exactly one JSON
 document on stdout for every classified outcome (progress text goes to
 stderr), always with an `outcome`.
 Explicit settlement resolves with `accepted` or `not_admitted`; neither means
@@ -159,28 +238,35 @@ A refused preflight or missing replacement agent leaves the incumbent intact.
 
 > **There is no `send --new`.** It was removed because it silently reused a
 > pre-existing (often stopped, stale) session instead of creating a fresh one.
-> To force a brand-new session, use the payload-local `create` operation below.
+> A stopped conversation is normally the one to resume, not a reason to create
+> another. Use `create` for a new assignment with no incumbent, an explicit
+> successor handoff, or last-resort replacement after supported recovery fails.
 
 ### Create a Fresh Session
 
+Before replacing a retained conversation, follow
+[stop and resume](../../../docs/session-stop-and-resume.md).
+The command's ability to create a session does not authorize replacing an
+existing head or deleting its history.
+
 ```bash
 # Force a brand-new session for an agent (no reuse)
-<agent-bridge catalog argv[0]> create <agent-name>
+agent-bridge create <agent-name>
 
 # ...and send a first prompt in one step
-<agent-bridge catalog argv[0]> create <agent-name> "your first prompt"
+agent-bridge create <agent-name> "your first prompt"
 
 # ...or read the first prompt from a file (or '-' for stdin) -- robust for
 # multi-line / quote-heavy dispatch prompts (no argv mangling)
-<agent-bridge catalog argv[0]> create <agent-name> --prompt-file ./dispatch.md --no-wait
+agent-bridge create <agent-name> --prompt-file ./dispatch.md --no-wait
 
 # Orchestration seam: atomically capture the exact session this create owns
-<agent-bridge catalog argv[0]> create <agent-name> --prompt-file ./dispatch.md \
+agent-bridge create <agent-name> --prompt-file ./dispatch.md \
   --session-id-file ./created-session-id
 
 # Replay-safe native creation on an exact prepared provider-exec instance.
 # Requires protocol 36; establishes native identity without a first prompt.
-<agent-bridge catalog argv[0]> create <prepared-agent> \
+agent-bridge create <prepared-agent> \
   --creation-key <opaque-key> --provider-instance
 ```
 
@@ -197,16 +283,17 @@ for pending, changed-facts and terminal refusal behavior.
 For agents
 that allow only **one session at a time** — CodeSpaces share a single
 checkout — `create` **refuses** if a session already exists rather than
-silently latching onto it, and tells you to end the existing one first:
-
-```bash
-<agent-bridge catalog argv[0]> end <existing-session-id>   # free the CodeSpace
-<agent-bridge catalog argv[0]> create <agent-name> "..."   # then start clean
-```
+silently latching onto it. Continue the existing session instead of replacing
+it: if it is stopped, `resume` it explicitly (`resume <session-id>
+--legacy-selector --strict`, since a CodeSpace conversation has no workspace
+owner for plain `resume`) and verify the retained native ID before you `send`. Ending it to free the CodeSpace
+deletes its retained Bridge history; do that only under the separately
+authorized last-resort replacement procedure in
+[stop and resume](../../../docs/session-stop-and-resume.md).
 
 For a **singleton repo** (one anchor checkout, no worktree isolation),
 `create` is also a declared refusal: there is no second checkout to create.
-Use `resume <repo-or-agent>` to load/take over the anchor's current head, or
+Use `resume <repo-or-agent> --legacy-selector` to load the anchor's current head, or
 `handoff <repo-or-agent>` to roll it forward deliberately.
 Recognized singleton agent aliases are canonicalized to `<repo>@anchor`
 before worktree-ID validation; the raw alias is not treated as a worktree ID.
@@ -231,11 +318,11 @@ deliberately refuse CLI-mode session hosting), and `ssh:<name>` where `<name>`
 is the SSH host alias that agent-ssh's `copilot` verb accepts.
 
 ```bash
-<agent-bridge catalog argv[0]> create codespace:<name> --cli --detach \
+agent-bridge create codespace:<name> --cli --detach \
   --prompt-file ./task.md --driver orchestrator
-<agent-bridge catalog argv[0]> create container:<name> --cli --detach \
+agent-bridge create container:<name> --cli --detach \
   --prompt-file ./task.md --driver orchestrator
-<agent-bridge catalog argv[0]> create ssh:<name> --cli --detach \
+agent-bridge create ssh:<name> --cli --detach \
   --prompt-file ./task.md --driver orchestrator
 # -> {"ok": true, "session_id": "<sid>", "scope_id": "anchor-<repo>@<name>",
 #     "commands": {"status": ..., "observe": ..., "nudge": ..., "attach": ..., "stop": ...}}
@@ -245,11 +332,13 @@ The session is an ordinary **live session** from then on -- observe and steer it
 with bounded reads instead of streaming its transcript into your context:
 
 ```bash
-<agent-bridge catalog argv[0]> --json live-sessions resolve --handle <sid>   # status, liveness, turn_state, latest_progress
-<agent-bridge catalog argv[0]> result <sid> --json --max-items 5 --max-text-chars 2000 [--position <p>]
-<agent-bridge catalog argv[0]> send <sid> "focus on the failing test first" --json  # immediate admission receipt
-<agent-bridge catalog argv[0]> send <sid> "check the next test step" --steer --no-wait  # join the running turn at its next step
-<agent-bridge catalog argv[0]> send <sid> "stop and handle this now" --interrupt --no-wait  # abort current turn first
+agent-bridge show <sid> --all-projects --json                # unified inventory: status, hosting, control, active, activity_reason, disposition.activity, controller, route
+agent-bridge list --active --all-projects --json             # active conversations on this host
+agent-bridge list --active --fleet --json                    # active conversations across the fleet
+agent-bridge result <sid> --json --max-items 5 --max-text-chars 2000 [--position <p>]
+agent-bridge send <sid> "focus on the failing test first" --json  # immediate admission receipt
+agent-bridge send <sid> "check the next test step" --steer --no-wait  # join the running turn at its next step
+agent-bridge send <sid> "stop and handle this now" --interrupt --no-wait  # abort current turn first
 ```
 
 Live-session `send` defaults to non-aborting steering and immediate receipt
@@ -283,8 +372,8 @@ a coordination effort). Each venue registers under a venue-qualified identity
 ### Browser view (`ui`)
 
 ```bash
-<agent-bridge catalog argv[0]> ui              # start the daemon if needed; open /ui already signed in
-<agent-bridge catalog argv[0]> ui --print-url  # print a one-time signed-in link instead
+agent-bridge ui              # start the daemon if needed; open /ui already signed in
+agent-bridge ui --print-url  # print a one-time signed-in link instead
 ```
 
 Sign-in uses a one-time login code (single use, 60 s) in the URL fragment,
@@ -314,53 +403,70 @@ Before dispatching work to an agent, **check whether it already has a
 session and whether that session's state is relevant to the work**:
 
 ```bash
-<agent-bridge catalog argv[0]> sessions          # is there a session for this agent/caller?
-<agent-bridge catalog argv[0]> session-usage <session-id>   # how full is its context?
+agent-bridge sessions          # is there a session for this agent/caller?
+agent-bridge session-usage <session-id>   # how full is its context?
 ```
 
-- **Relevant & healthy** (same effort, context well under ~70%) → `send`
-  to continue it. Idle sessions continue normally. A session that was stopped
+- **Relevant** (same effort or owner) → continue it. A running, idle session
+  continues with `send`. `send` refuses a stopped conversation: first `resume`
+  it through the supported resume path below (plain `resume` for a
+  workspace-owned conversation; `--legacy-selector --strict` for one without a
+  workspace owner), verify the returned native ID
+  matches the retained one, then `send`. A session that was stopped
   *mid-turn* can return `Operation cancelled by user` + an empty `end_turn` on
   the **first** reattached turn (a stale host cancel draining, not a broken
-  resume) — just `send` again and it continues.
-- **Stale / unrelated / context-heavy** (different effort, near the context
-  limit, or known-bad state) →
-  `<agent-bridge catalog argv[0]> end <session-id>` then the payload-local
-  `create` operation for a clean start.
+  resume) — just `send` again and it continues. Context pressure is handled by
+  same-owner context continuity, not by ending the session.
+- **Unrelated work** → dispatch it to the agent or worktree that owns that
+  work. Do not repurpose or delete another owner's retained session.
+- **Known-bad state** → diagnose and resume per
+  [stop and resume](../../../docs/session-stop-and-resume.md). A replacement
+  is a last resort after resume cannot recover the session, or an explicit
+  successor handoff; never routine `end` plus `create`.
 
-`send` is the safe default; it reuses/resumes and drains a stale cancel after
-one turn. Reach for `create` only when you have decided the existing session must
-be discarded (or the cancel signature *persists* across sends). See the
-*Resume on drop* section of the skill for the cause.
+Continuing the retained session is the safe default: `send` reuses a running
+session and drains a stale cancel after one turn, and an explicit `resume`
+reattaches a stopped one. Reach for `create` only when no retained session exists for the work,
+or after the last-resort conditions above. See the *Resume on drop* section of
+the skill for the cause.
 
 ### Session Management
 
 ```bash
-# List all sessions (includes CONTEXT column showing usage %)
-<agent-bridge catalog argv[0]> sessions
-<agent-bridge catalog argv[0]> sessions --status idle
+# List all sessions (includes CONTEXT column showing usage %; supports --format table|json|jsonl)
+agent-bridge sessions
+agent-bridge sessions --status idle --format jsonl
+
+# Stream structured turn events as NDJSON, JSON, or table
+agent-bridge feed <session-id> [--after <id>] [--limit <n>] [--follow] [--format jsonl]
+
+# Preview exact or legacy lifecycle/prompt plans without executing side effects
+agent-bridge send <session-id> "prompt" --key <idempotency-key> --dry-run
+agent-bridge create <agent-name> "prompt" --dry-run
+agent-bridge stop <session-id> [--bridge] [--reap-host] --dry-run
+agent-bridge end <session-id> [--bridge] [--if-idle] --dry-run
 
 # Check context window usage for a session
-<agent-bridge catalog argv[0]> session-usage <session-id>
+agent-bridge session-usage <session-id>
 
 # What sessions reported spending (premium requests, AIU; tokens once shut down),
 # read from their own transcripts. Unreported reads "not reported", never 0; the
 # total sums only the reports and says how many sessions they cover.
-<agent-bridge catalog argv[0]> usage <session|agent> [<session|agent> ...] [--json]
+agent-bridge usage <session|agent> [<session|agent> ...] [--json]
 
 # Compact one-screen status: state, in-flight tool + elapsed, and how far
 # behind your delivery cursor is (head/acked) -- without dumping the feed.
-<agent-bridge catalog argv[0]> status <session-id>
-<agent-bridge catalog argv[0]> status <session-id> --steps 5   # also show the last 5 collapsed steps
+agent-bridge status <session-id>
+agent-bridge status <session-id> --steps 5   # also show the last 5 collapsed steps
 # Exact full SessionInfo JSON (native/worktree/project/path and readiness facts).
 # Unlike compact status, this reads the full identity without resuming it.
-<agent-bridge catalog argv[0]> status <session-id> --full
+agent-bridge status <session-id> --full
 # Optional requalification of that exact session's original keyed writer.
 # Requires both the full-session form and negotiated daemon support.
-<agent-bridge catalog argv[0]> status <session-id> --full --worktree-writer
+agent-bridge status <session-id> --full --worktree-writer
 
 # Wait for a running session's current turn
-<agent-bridge catalog argv[0]> wait <session-id>
+agent-bridge wait <session-id>
 
 # What each session is parked on right now -- read once, never a wait (that's
 # `wait --attention`). Works for bridge-managed sessions and registered
@@ -384,10 +490,12 @@ be discarded (or the cancel signature *persists* across sends). See the
 # keeps since but has a null position. A daemon older than HTTP protocol 42
 # omits both keys. A daemon older than HTTP protocol 29 reports every session
 # unsupported (no request is sent).
-<agent-bridge catalog argv[0]> --json attention <session|worktree> [<session|worktree> ...]
+agent-bridge --json attention <session|worktree> [<session|worktree> ...]
 
-# Stop a session (preserves state for resume)
-<agent-bridge catalog argv[0]> stop <session-id>
+# Stop a session activation (preserves the conversation for resume).
+# Verify process exit separately: some hosting paths detach a retained host.
+# This does not conclude the durable session or finalize its worktree.
+agent-bridge stop <session-id>
 
 # Cooperative stop: queue a wind-down notice (never interrupting a running
 # turn), wait up to 60s for the agent to act on it and settle, then stop it
@@ -400,25 +508,53 @@ be discarded (or the cancel signature *persists* across sends). See the
 # refused_busy (a background task, no --force) exits 75, refused_unsupported
 # (--grace against a daemon older than HTTP protocol 25) exits 69, unconfirmed
 # exits 1. The notice never resumes a session a concurrent stop just stopped.
-<agent-bridge catalog argv[0]> --json stop <session-id> --grace 60
+agent-bridge --json stop <session-id> --grace 60
 
-# Resume a stopped session -- or load/take-over a worktree / singleton anchor.
-# The target may be an owned ACP session id, a worktree handle, or a
-# singleton repo key / agent name. Singleton repos are keyed internally by a
-# stable `<repo>@anchor` pseudo-worktree id, but the CLI accepts the repo key.
+# Resume one exact, project-scoped workspace conversation.
+# The target may be a native/managed session ID or a worktree handle.
 # A stopped worktree resumes its owner's exact native head, including a CLI
 # conversation with no retained bridge record. Default: headless ACP.
 # --cli chooses a headed/muxed CLI without changing conversation identity.
 # A live conflicting holder, unknown head, pending handoff or failed native
 # load refuses. Stop the incumbent explicitly; cold resume never kills it or
 # creates replacement history, including when --force was supplied.
-<agent-bridge catalog argv[0]> resume <session-id|worktree-handle|repo-or-agent>
-<agent-bridge catalog argv[0]> resume <worktree-handle|repo-or-agent> --cli
+agent-bridge resume <native-or-managed-id|worktree-handle>
+agent-bridge resume <worktree-handle> --cli
 
-# Select exactly one managed worktree, without session-alias or singleton lookup.
-<agent-bridge catalog argv[0]> --json resume --worktree-id <worktree-id> --strict
-<agent-bridge catalog argv[0]> --json resume --worktree-id <worktree-id> --cli
+# Retained strict form: use the original exact native-head owner.
+agent-bridge --json resume --worktree-id <worktree-id> --strict
+# Common selector: require exactly one managed worktree ID.
+agent-bridge --json resume --worktree-id <worktree-id> --cli
+
+# Explicit alias for the default exact selection.
+agent-bridge --json --project <repo> resume <native-or-managed-id> --bridge
+agent-bridge --json resume --worktree-id <worktree-id> --bridge --cli
+
+# Retain original session, singleton-repo and agent/profile matching.
+agent-bridge resume <session-id|repo-or-agent> --legacy-selector
 ```
+
+Plain resume uses the common exact inventory selector and one identity-pinned
+workspace resume. It requires the executing daemon's `bridge_inventory: 2`
+and `worktree_exact_resume: 1` capabilities. The executing CLI separately
+advertises `exact-bridge-workspace-resume` and `bridge-workspace-resume-default`
+in `agent-bridge.resume/v1`.
+Selection supports `--all-projects`, `--machine` and `--namespace` through the
+local serving daemon, not a remote `--host`. Without `--cli`, the existing ACP
+mode remains selected; cached hosting does not authorize takeover.
+Standalone conversations lacking a workspace owner refuse. A singleton's
+known conversation can resume, but an empty singleton cannot initialize.
+The exact mode rejects writer/recovery inputs and `--force`/`--reclaim` before
+input or discovery. It never ensures the service, falls back to a profile,
+or retries a refused or unknown operation. `--legacy-selector`, the invocation
+environment `AGENT_BRIDGE_LEGACY_RESUME=1`, and the specialized contracts below
+retain their original selectors. Explicit `--bridge` wins over the environment.
+Existing `--strict` and `--require-agent-hosting` forms also keep their original
+selection when no selector flag is supplied, so older Dispatch processes remain
+compatible. Explicit `--bridge` supports either option without weakening its fence.
+See
+[exact workspace resume](../../../docs/target-inventory.md#exact-workspace-resume)
+for identity checks and rollback.
 
 For an original keyed creation with a retained writer requirement,
 `resume <exact-session-id> --strict --worktree-writer-file <path>` carries the
@@ -490,14 +626,15 @@ exact native conversation without a fresh fallback; CLI mode is unsupported.
 
 ```bash
 # Retire the current session and continue in a fresh successor in place.
-<agent-bridge catalog argv[0]> handoff <session-id|worktree-handle|repo-or-agent>
+agent-bridge handoff <session-id|worktree-handle|repo-or-agent>
 
-# End a session (full cleanup)
-<agent-bridge catalog argv[0]> end <session-id>
+# Destructively delete the retained Bridge session and events; not a process stop.
+# Use only the separately authorized last-resort replacement procedure.
+agent-bridge end <session-id>
 
 # Garbage-collect aged terminal/disconnected sessions + compact the DB.
 # Runs automatically (startup + periodic sweep); this forces it on demand.
-<agent-bridge catalog argv[0]> gc
+agent-bridge gc
 ```
 
 ### Service Control
@@ -567,15 +704,15 @@ agent-bridge start # marketplace-isolation: allow service-management
 agent-bridge start --port 9280 --bind 127.0.0.1 # pin a fixed port (default is dynamic) -- marketplace-isolation: allow service-management
 
 # Health check (also shows the bound URL)
-<agent-bridge catalog argv[0]> status
+agent-bridge status
 # Passive raw health JSON; preserves readiness, draining and capability fields.
-<agent-bridge catalog argv[0]> --json status
+agent-bridge --json status
 
 # Version
-<agent-bridge catalog argv[0]> version
+agent-bridge version
 
 # Purely local executing-CLI contract support, separate from daemon HTTP support.
-<agent-bridge catalog argv[0]> version --contracts-json
+agent-bridge version --contracts-json
 ```
 
 `version` keeps its plain `agent-bridge <package-version>` output, even with
@@ -624,13 +761,13 @@ credential endpoint is hardcoded.
 
 ```bash
 # Baseline cwd + repo-local capability + same-child reattach
-<agent-bridge catalog argv[0]> parity container:example-1 \
+agent-bridge parity container:example-1 \
   --expect-workspace /workspaces/example-web \
   --expect-capability example-local-skill
 
 # Add credential-consumer checks. Values are captured privately; JSON contains
 # booleans only, never tokens or helper output.
-<agent-bridge catalog argv[0]> parity container:example-1 \
+agent-bridge parity container:example-1 \
   --expect-workspace /workspaces/example-web \
   --auth \
   --ado-url https://example.visualstudio.com/Project/_git/repo \
@@ -638,7 +775,7 @@ credential endpoint is hardcoded.
   --json
 
 # Narrow no-regression smoke against an explicitly chosen idle CodeSpace.
-<agent-bridge catalog argv[0]> parity codespace:example-codespace \
+agent-bridge parity codespace:example-codespace \
   --expect-workspace /workspaces/example-web \
   --expect-capability example-local-skill
 ```
@@ -679,8 +816,11 @@ agent-bridge deploy --recover # heal a prior aborted cutover, then exit -- marke
 ```
 
 The installer `update` path performs graceful cutover automatically when a live
-daemon is running and the new slot differs from the active slot; it falls back
-to drain/stop/start only if cutover cannot run or fails. `AGENT_BRIDGE_ZERO_DOWNTIME`
+daemon is running and the new slot differs from the active slot. This selected
+cutover uses the ordinary lifecycle owner's recovery path, without implicit
+shell force or strict predecessor admission, then confirms current local serving
+readiness. Failure does not fall back to shell drain/stop/start or report update
+completion. `AGENT_BRIDGE_ZERO_DOWNTIME`
 is accepted for compatibility but is no longer an opt-in switch.
 
 ```bash
@@ -694,6 +834,11 @@ install.sh update     # Linux/WSL, from the plugin payload
 > flips the table after a health check and calls `/api/v1/relay/adopt` once the
 > old daemon releases the relay port. The port-keyed singleton lock lets the
 > active and passive daemons coexist on one config dir during the overlap.
+> A passive instance also loads no sessions until the routing table names it
+> active and the old daemon has exited; until then session requests get a
+> retryable 503 `sessions_loading` (`Retry-After: 1`), which `BridgeClient` and
+> `acp-connect` retry for up to 300 s, and its `/health` reports
+> `sessions_loaded: false` with a `sessions_load_reason`.
 
 
 
@@ -716,10 +861,11 @@ flagged once, at adoption time:
 agent-worktrees register <Project> --base-repo --elevated # marketplace-isolation: allow agent-worktrees-management
 ```
 
-After that, **just send to it by its bare name** -- no special prefix:
+After that, select the existing profile by its bare name with explicit legacy
+selection:
 
 ```bash
-<agent-bridge catalog argv[0]> send <Project> "do the elevated work"
+agent-bridge send <Project> "do the elevated work" --legacy-selector
 ```
 
 The (non-elevated) primary daemon cannot spawn an elevated Copilot directly, so
@@ -766,17 +912,21 @@ published state into `~/.agent-bridge/config.yaml`. <!-- marketplace-isolation: 
 
 ```bash
 # Show current config
-<agent-bridge catalog argv[0]> config show
-<agent-bridge catalog argv[0]> --json config show
+agent-bridge config show
+agent-bridge --json config show
 
 # Add/update a topology profile for a repo
-<agent-bridge catalog argv[0]> config adopt --repo /path/to/repo --profile multi-machine system
+agent-bridge config adopt --repo /path/to/repo --profile my-profile
 
 # Remove a topology profile
-<agent-bridge catalog argv[0]> config remove my-profile
+agent-bridge config remove my-profile
 
-# Validate config (checks file paths, topology completeness)
-<agent-bridge catalog argv[0]> config validate
+# Validate or migrate config (checks file paths, topology completeness, schema)
+agent-bridge config validate
+agent-bridge config migrate
+
+# Read or set offline new-session mode preference (acp / cli)
+agent-bridge config session-mode --json
 ```
 
 Explicit `--machines-yaml` and `--agents-config` arguments remain exact even

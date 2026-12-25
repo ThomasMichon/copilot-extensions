@@ -6,7 +6,7 @@ mirrors ``record_cache.py``'s own split out of ``tracking.py`` for the same
 reason.
 
 copilot-extensions#4716 (a #3751 follow-up): the resident status-monitor's
-background sweep thread (``worktree_status_daemon.start_sweep_thread``, 10s
+background sweep thread (``worktree_status_daemon.start_sweep_thread``, 30s
 cadence) calls ``sessions.verify_worktree_active`` -> ``reclaim.
 resolve_bound_copilots`` once per *demanded* (actively-watched) worktree,
 back-to-back, within the same sweep pass -- and neither passes a shared
@@ -20,7 +20,7 @@ instead of one.
 A short TTL (not an mtime/size key like ``record_cache`` uses for files --
 there is no single file whose change stamp identifies "the process table
 changed") coalesces every read-only resolve within one sweep pass into a
-single real snapshot, while staying far more real-time than the 10s sweep
+single real snapshot, while staying far more real-time than the 30s sweep
 cadence itself governs anyway.
 
 Deliberately NOT used by ``reclaim.build_process_table()`` itself, and not
@@ -36,16 +36,16 @@ from __future__ import annotations
 
 import threading
 import time
-from typing import Callable
+from typing import Any, Callable
 
 _TTL_S = 2.0
 _lock = threading.Lock()
-_cache: tuple[float, dict[int, dict]] | None = None
+_cache: tuple[float, dict[int, dict[str, Any]]] | None = None
 
 
 def cached(
-    build: Callable[[], dict[int, dict]], *, ttl: float = _TTL_S,
-) -> dict[int, dict]:
+    build: Callable[[], dict[int, dict[str, Any]]], *, ttl: float = _TTL_S,
+) -> dict[int, dict[str, Any]]:
     """``build()``, short-TTL-memoized across repeated read-only calls.
 
     ``build`` is only invoked on a cache miss (nothing cached yet, or the

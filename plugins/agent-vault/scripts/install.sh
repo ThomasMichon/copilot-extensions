@@ -41,7 +41,18 @@ _parse_arguments() {
         esac
     done
 }
+
+_vault_check_path_root() {
+    case "$1" in
+        //|//[!/]*) _fail "Vault directory requires the serving user and an unredirected path: $1"; return 1 ;;
+    esac
+}
+
 _parse_arguments "$@"
+case "$ACTION:$DRY_RUN" in
+    status:*|stop:*|uninstall:1) ;;
+    *) _vault_check_path_root "$INSTALL_DIR" || exit 1 ;;
+esac
 if [[ -n "$PROFILE" ]]; then
     case "$PROFILE" in base|ssh|federated-relay|ssh-federated-relay) ;; *) _fail 'Unsupported Vault installation profile'; exit 2 ;; esac
     case "$ACTION" in
@@ -51,26 +62,445 @@ if [[ -n "$PROFILE" ]]; then
     export AGENT_VAULT_INSTALL_PROFILE="$PROFILE"
 fi
 
+if [[ -n "${AGENT_VAULT_CONFIG:-}" && "$AGENT_VAULT_CONFIG" != /* ]]; then
+    export AGENT_VAULT_CONFIG="$PWD/$AGENT_VAULT_CONFIG"
+fi
+
+_vault_check_activation() {
+    local activation status=0
+    . "$SCRIPT_DIR/runtime-activation.sh" || return 3
+    activation="$(vault_runtime_activation "$1")" || status=$?
+    case "$status" in
+        0) return 0 ;;
+        2) printf '[SKIP] %s\n' "$activation"; return 2 ;;
+        *) printf '[agent-vault] activation configuration could not be resolved.\n' >&2; return 3 ;;
+    esac
+}
+
+vault_activation_origin=""
 case "$ACTION" in
     install|update|stamp|provision|start)
-        . "$SCRIPT_DIR/runtime-activation.sh"
-        activation_code=0
         activation_project="${COPILOT_EXTENSIONS_INSTALL_PROJECT_ROOT:-$PWD}"
-        activation="$(vault_runtime_activation "$activation_project")" || activation_code=$?
-        if [[ "$activation_code" == 2 ]]; then
-            printf '[SKIP] %s\n' "$activation"
-            exit 0
-        fi
-        if [[ "$activation_code" != 0 ]]; then
-            printf '[agent-vault] activation configuration could not be resolved.\n' >&2
-            exit 3
+        if [[ "${OSTYPE:-}:$PLUGIN_DIR" == linux*:*/.copilot/installed-plugins/* ]]; then
+            vault_activation_origin="$PWD"
+        else
+            activation_code=0
+            _vault_check_activation "$activation_project" || activation_code=$?
+            case "$activation_code" in
+                0) ;;
+                2) exit 0 ;;
+                *) exit "$activation_code" ;;
+            esac
         fi
         export COPILOT_EXTENSIONS_INSTALL_PROJECT_ROOT="$activation_project"
         ;;
 esac
 
+_vault_load_installer_engine() {
+    # The activation reader matches the canonical source line verbatim.
 # shellcheck source=/dev/null
 . "$SCRIPT_DIR/../../../libs/installer-engine/installer-engine.sh"
+}
+if [[ -z "$vault_activation_origin" ]]; then _vault_load_installer_engine; fi
+
+_bootstrap_python() {
+    . "$SCRIPT_DIR/runtime-activation.sh" || return 1
+    vault_bootstrap_python
+}
+
+_vault_acl_python() {
+    if [[ "$ACTION" == uninstall ]]; then
+        . "$SCRIPT_DIR/uninstall-runtime.sh" || return 1
+        _uninstall_external_python "${INSTALL_DIR:-$HOME/.agent-vault}"
+    else
+        _bootstrap_python
+    fi
+}
+
+unset vault_acl_python
+_prepare_vault_directory() {
+    _vault_check_path_root "$1" || return 1
+    case "${OSTYPE:-}" in
+        linux*)
+            if [[ -z "${vault_acl_python:-}" ]]; then vault_acl_python="$(_vault_acl_python)" || return 1; fi
+            "$vault_acl_python" -I -S -B "$SCRIPT_DIR/vault_linux_install_path.py" "$1"
+            ;;
+        darwin*) _prepare_vault_directory_macos "$1" ;;
+        *) _fail "Vault directory ACL inspection requires Linux or macOS"; return 1 ;;
+    esac
+}
+
+_vault_unix_directory_owner_mode() {
+    # BSD stat %Lp masks off the sticky bit along with the other special bits.
+    stat -c '%u %a' . 2>/dev/null || stat -f '%u %Op' .
+}
+
+_prepare_vault_directory_macos() (
+    local path="$1" component expected attributes owner mode listing permissions delete_denial=0
+    local mac_home_acl='^[[:blank:]]*0:[[:blank:]]+(group:)?everyone[[:blank:]]+deny[[:blank:]]+delete$'
+    local -a components
+    _check_vault_macos_ancestor() {
+        attributes="$(_vault_unix_directory_owner_mode)" || {
+            _fail "Cannot verify Vault directory ownership and permissions: $expected"; return 1;
+        }
+        read -r owner mode <<< "$attributes"
+        if [[ ( "$owner" != 0 && "$owner" != "$EUID" ) || -z "$mode" || "$mode" == *[!0-7]* ]]; then
+            _fail "Vault directory path has an untrusted owner or mode: $expected"
+            return 1
+        fi
+        # A trusted sticky ancestor protects its trusted child entries (e.g. /tmp).
+        if (( (8#$mode & 8#022) != 0 && (8#$mode & 8#1000) == 0 )); then
+            _fail "Vault directory path is group- or world-writable; inspect and recover it explicitly: $expected"
+            return 1
+        fi
+        listing="$(LC_ALL=C /bin/ls -lde .)" || return 1
+        read -r permissions _ <<< "$listing"
+        delete_denial=0
+        if [[ "$listing" == *$'\n'* || "$permissions" == *[+?] ]]; then
+            # Permit only the standard macOS ancestor restriction, never a grant or an inherited ACL.
+            if [[ "$permissions" == *[+@] && "$listing" == *$'\n'* &&
+                  "${listing#*$'\n'}" =~ $mac_home_acl ]]; then
+                delete_denial=1
+            else
+                _fail "Vault directory path has unverifiable access control entries: $expected"
+                return 1
+            fi
+        fi
+    }
+
+    if [[ "$UID" != "$EUID" || "$path" != /* || "$path" == *$'\n'* || "$path/" == */../* ]]; then
+        _fail "Vault directory requires the serving user and an unredirected path: $path"
+        return 1
+    fi
+    cd -P / || return 1
+    expected=/
+    _check_vault_macos_ancestor || return 1
+    IFS=/ read -r -a components <<< "$path"
+    for component in "${components[@]}"; do
+        [[ -n "$component" && "$component" != . ]] || continue
+        expected="${PWD%/}/$component"
+        if [[ ! -e "./$component" && ! -L "./$component" ]]; then
+            mkdir -m 700 -- "./$component" || [[ -d "./$component" ]] || return 1
+        fi
+        if [[ -L "./$component" ]] || ! cd -P -- "./$component" || [[ "$PWD" != "$expected" ]]; then
+            _fail "Vault directory requires an unredirected path: $expected"
+            return 1
+        fi
+        _check_vault_macos_ancestor || return 1
+    done
+    if (( delete_denial )); then
+        _fail "Vault directory path has unverifiable access control entries: $PWD"
+        return 1
+    fi
+    if [[ "$PWD" == / || "$owner" != "$EUID" || ! -r . || ! -w . || ! -x . ]] ||
+       (( (8#$mode & 8#722) != 8#700 )); then
+        _fail "Vault directory requires safe serving-user ownership and permissions; inspect and recover it explicitly: $path"
+        return 1
+    fi
+)
+
+_install_self_stage_plugin_name() {
+    printf '%s\n' agent-vault
+}
+
+_vault_admit_self_stage_directory() {
+    local stage="$1" parent="${1%/*}" payload_name
+    [[ "$parent" == "$HOME/.agent-vault/.install-stage" ]] || return 1
+    if [[ -n "$vault_activation_origin" ]]; then
+        (cd "$vault_activation_origin" && _vault_check_activation "$activation_project") || return "$?"
+    fi
+    if ! payload_name="$(sed -n 's/.*"name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$PLUGIN_DIR/plugin.json" | head -1)" ||
+       [[ "$payload_name" != agent-vault ]]; then
+        _fail 'Vault staging requires the agent-vault plugin identity'
+        return 1
+    fi
+    if [[ -n "$vault_activation_origin" ]]; then
+        _vault_load_installer_engine || return 1
+    fi
+    _prepare_vault_directory "$HOME/.agent-vault" || return 1
+    _prepare_vault_directory "$parent" || return 1
+    mkdir -m 700 -- "$stage" || return 1
+}
+
+_install_self_stage_directory() {
+    if [[ "${OSTYPE:-}" == linux* ]]; then
+        local status=0
+        _vault_marketplace_command _vault_admit_self_stage_directory "$1" || status=$?
+        case "$status" in
+            2) exit 0 ;;
+            3|124) exit "$status" ;;
+        esac
+        return "$status"
+    fi
+    _vault_admit_self_stage_directory "$1"
+}
+
+_vault_report_stage_free_command() {
+    set +e
+    trap ':' TERM
+    (set -e; trap 'exit 143' TERM; "$@") >&22 2>&23 22>&- 23>&-
+    printf 'command:%s\n' "$?"
+}
+
+_vault_stage_free_tool() {
+    if [[ -x "$1" ]]; then
+        printf '%s\n' "$1"
+    else
+        type -P "${1##*/}" || { _fail "Vault watchdog requires ${1##*/}"; return 1; }
+    fi
+}
+
+_vault_call_stage_free_tool() {
+    local tool
+    tool="$(_vault_stage_free_tool "$1")" || return 1
+    shift
+    "$tool" "$@"
+}
+
+_vault_stage_free_read() {
+    local was_posix=0 status=0
+    [[ ! -o posix ]] || was_posix=1
+    # POSIX mode makes newer Bash use a relative alarm, not a wall-clock deadline.
+    set -o posix
+    IFS= TMOUT=0 read -r -t "$1" "$2" || status=$?
+    [[ "$was_posix" == 1 ]] || set +o posix
+    return "$status"
+}
+
+_vault_read_stage_free_probe() {
+    local limit="$1" probe_pid result entry
+    shift
+    probe_pid="$(exec /bin/sh -c 'printf "%s" "$PPID"')" || return 2
+    [[ "$probe_pid" =~ ^[1-9][0-9]*$ && "$probe_pid" != 1 && "$probe_pid" != "$$" ]] || return 2
+    kill -0 -- "-$probe_pid" || return 2
+    set +m
+    exec 27< <(
+        entry="$("$@")" && printf 'ok:%s\n' "$entry" || printf 'absent:\n'
+    )
+    if _vault_stage_free_read "$limit" result <&27; then
+        case "$result" in
+            ok:*) printf '%s\n' "${result#ok:}"; return ;;
+            absent:) return 1 ;;
+        esac
+    fi
+    # A stalled lookup or tool (including descendants holding its output) belongs to this group.
+    kill -KILL -- "-$probe_pid"
+}
+
+_vault_stage_free_probe() (
+    local probe status=0
+    set -m
+    _vault_read_stage_free_probe "$@" &
+    probe=$!
+    set +m
+    wait "$probe" || status=$?
+    case "$status" in
+        0|1) return "$status" ;;
+        *) return 2 ;;
+    esac
+) 2>/dev/null
+
+_vault_stage_free_child_alive() {
+    local entry status=0
+    local child_pattern='^[[:blank:]]*([0-9]+)[[:blank:]]+([^[:blank:]]+)[[:blank:]]*$'
+    entry="$(_vault_stage_free_probe 1 _vault_call_stage_free_tool /bin/ps -o ppid= -o stat= -p "$1")" || status=$?
+    if [[ "$status" != 0 ]]; then
+        if [[ "$status" == 1 ]] && ! kill -0 "$1" 2>/dev/null; then return 1; fi
+        return 2
+    fi
+    [[ "$entry" =~ $child_pattern ]] || return 2
+    [[ "${BASH_REMATCH[1]}" == "$2" && "${BASH_REMATCH[2]}" != Z* ]]
+}
+
+_vault_stage_free_sleep() {
+    _vault_stage_free_probe 2 _vault_call_stage_free_tool /bin/sleep "$1" >/dev/null
+}
+
+_vault_settle_stage_free_helper() {
+    local alive
+    if ! wait "$1" 2>/dev/null; then
+        # Older Bash exposes the substitution PID but cannot wait on it.
+        while kill -0 "$1" 2>/dev/null; do
+            alive=0
+            _vault_stage_free_child_alive "$1" "$dispatcher_pid" || alive=$?
+            case "$alive" in
+                1) return 0 ;;
+                2) return 1 ;;
+            esac
+            _vault_stage_free_sleep 0.05 || return 1
+        done
+    fi
+}
+
+_vault_interrupt_stage_free_command() {
+    [[ "$pending" != 0 ]] || pending="$1"
+    [[ "$launching" == 0 ]] || return 0
+    local discarded
+    trap '' HUP INT TERM
+    exec 25>&-
+    while IFS= TMOUT=0 read -r discarded <&24; do :; done
+    exec 24<&-
+    _vault_settle_stage_free_helper "$launcher_pid" || true
+    _vault_settle_stage_free_helper "$lifeline_pid" || true
+    exit "$pending"
+}
+
+_vault_stage_free_lifeline() {
+    if [[ "$timed" == 1 ]]; then
+        _vault_stage_free_read "$deadline" _
+    else
+        IFS= TMOUT=0 read -r _
+    fi
+}
+
+_vault_open_stage_free_lifeline() {
+    local fd="${1#/dev/fd/}"
+    lifeline_pid=$!
+    [[ "$1" == /dev/fd/* && "$fd" =~ ^[0-9]+$ && "$fd" != 25 ]] || return 1
+    # Bash 3.2 otherwise leaves the original writer open after fd 25 is closed.
+    exec 25>&"$fd"-
+}
+
+_vault_stage_free_guard_status() {
+    local alive=1
+    if kill -0 "$lifeline_pid" 2>/dev/null; then
+        _vault_stage_free_child_alive "$lifeline_pid" "$dispatcher_pid" && return 0
+        alive=$?
+        if [[ "$alive" == 2 ]] && ! kill -0 "$lifeline_pid" 2>/dev/null; then
+            alive=1
+        fi
+    fi
+    # The dispatcher drains this result on a signal but returns its own signal status.
+    if [[ "$alive" == 1 && "$timed" == 1 ]]; then return 124; fi
+    return "$alive"
+}
+
+_vault_own_stage_free_group() {
+    local owner_pid reporter_pid outcome= alive guard_status=0
+    owner_pid="$(exec /bin/sh -c 'printf "%s" "$PPID"')" || return 1
+    [[ "$owner_pid" =~ ^[1-9][0-9]*$ && "$owner_pid" != 1 && "$owner_pid" != "$$" ]] || return 1
+    kill -0 -- "-$owner_pid" || return 1
+    set +m
+    _vault_stage_free_guard_status || guard_status=$?
+    if [[ "$guard_status" == 124 ]]; then
+        printf 'timeout:124\n'
+        return
+    fi
+    [[ "$guard_status" == 0 ]] || return 1
+    exec 26< <(_vault_report_stage_free_command "$@")
+    reporter_pid=$!
+    exec 22>&- 23>&-
+    exec 2>/dev/null
+    trap '' PIPE
+    while :; do
+        if [[ -z "$outcome" ]]; then
+            _vault_stage_free_read 1 outcome <&26 || outcome=
+        fi
+        _vault_stage_free_guard_status || { guard_status=$?; break; }
+        alive=0
+        _vault_stage_free_child_alive "$reporter_pid" "$owner_pid" || alive=$?
+        [[ "$alive" != 2 ]] || { _vault_stage_free_guard_status || guard_status=$?; break; }
+        if [[ "$alive" == 1 ]]; then
+            if [[ -z "$outcome" ]]; then
+                # The reporter may have finished just after a timed read returned.
+                _vault_stage_free_read 1 outcome <&26 || outcome=command:1
+            fi
+            wait "$reporter_pid" 2>/dev/null || true
+            _vault_stage_free_guard_status || { guard_status=$?; break; }
+            printf '%s\n' "$outcome" && return 0
+            break
+        fi
+        if [[ -n "$outcome" ]]; then
+            _vault_stage_free_sleep 0.05 || break
+        fi
+    done
+
+    if [[ "$guard_status" == 124 ]]; then printf 'timeout:124\n' || true; fi
+    exec 26<&-
+    trap '' TERM
+    kill -TERM -- "-$owner_pid" || true
+    _vault_stage_free_sleep 1 || true
+    kill -KILL -- "-$owner_pid"
+}
+
+_vault_guard_stage_free_command() {
+    local owner
+    set -m
+    _vault_own_stage_free_group "$@" &
+    owner=$!
+    exec 2>/dev/null
+    set +m
+    exec 22>&- 23>&-
+    wait "$owner" || true
+}
+
+_vault_launch_stage_free_guard() {
+    local guardian
+    trap ':' HUP INT TERM
+    set -m
+    _vault_guard_stage_free_command "$@" &
+    guardian=$!
+    set +m
+    exec 22>&- 23>&-
+    while ! wait "$guardian"; do
+        [[ -n "$(jobs -p)" ]] || break
+    done
+}
+
+_vault_marketplace_command() {
+    local deadline="${AGENT_VAULT_INSTALL_DEADLINE_SEC:-${COPILOT_PLUGIN_INSTALL_DEADLINE_SEC:-480}}"
+    [[ "$deadline" =~ ^-?[0-9]+$ ]] || deadline=480
+    local launching=1 pending=0 timed=0 result extra dispatcher_pid lifeline_pid launcher_pid settled=0
+    if [[ "$deadline" != -* && ! "$deadline" =~ ^0+$ ]]; then
+        timed=1
+        deadline="${deadline#"${deadline%%[!0]*}"}"
+        # Bash 3.2 uses a whole-second alarm with a finite integer width.
+        if [[ ${#deadline} -gt 10 ]] || (( deadline > 2147483647 )); then deadline=2147483647; fi
+    fi
+    trap '_vault_interrupt_stage_free_command 129' HUP
+    trap '_vault_interrupt_stage_free_command 130' INT
+    trap '_vault_interrupt_stage_free_command 143' TERM
+    # A relative pipe read ends on either the deadline or dispatcher cancellation.
+    if ! _vault_open_stage_free_lifeline >(_vault_stage_free_lifeline) ||
+       ! dispatcher_pid="$(exec /bin/sh -c 'printf "%s" "$PPID"')" ||
+       [[ ! "$dispatcher_pid" =~ ^[1-9][0-9]*$ ]]; then
+        exec 25>&-
+        wait "$lifeline_pid" 2>/dev/null || true
+        trap - HUP INT TERM
+        [[ "$pending" == 0 ]] || return "$pending"
+        return 1
+    fi
+    exec 22>&1 23>&2
+    exec 24< <(
+        exec 25>&-
+        _vault_launch_stage_free_guard "$@" 2>/dev/null
+    )
+    launcher_pid=$!
+    exec 22>&- 23>&-
+    launching=0
+    [[ "$pending" == 0 ]] || _vault_interrupt_stage_free_command "$pending"
+    IFS= TMOUT=0 read -r result <&24 || _vault_interrupt_stage_free_command 1
+    # The guard drains its owned group before closing the result pipe.
+    IFS= TMOUT=0 read -r extra <&24 && result=invalid
+    exec 25>&-
+    _vault_settle_stage_free_helper "$launcher_pid" || settled=1
+    _vault_settle_stage_free_helper "$lifeline_pid" || settled=1
+    trap - HUP INT TERM
+    exec 24<&-
+    case "$result" in
+        timeout:124) return 124 ;;
+        command:*)
+            [[ "$settled" == 0 ]] || return 1
+            return "${result#*:}"
+            ;;
+        *) return 1 ;;
+    esac
+}
+
+# Read-only previews and shell-only handlers do not write a Vault stage.
+stage_free_marketplace=0
+if [[ -n "${COPILOT_PLUGIN_INSTALL_SMOKE:-}" ]] ||
+   [[ "$ACTION" != status && "$ACTION" != stop && "$ACTION:$DRY_RUN" != uninstall:1 ]]; then
 
 # === install-contract:v4 self-stage -- keep byte-identical across plugins ===
 # dotfiles #935: a plugin installer reads its own payload (src/, libs/,
@@ -99,7 +529,11 @@ if [[ -z "${COPILOT_PLUGIN_INSTALL_STAGED:-}" ||
     __ss_payload="$(cd "$__ss_self_dir/.." && pwd)"
     case "$(printf '%s' "$__ss_payload" | tr '\\' '/')" in
         */.copilot/installed-plugins/*)
-            __ss_name="$(sed -n 's/.*"name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$__ss_payload/plugin.json" 2>/dev/null | head -1)"
+            if declare -F _install_self_stage_plugin_name _install_self_stage_directory >/dev/null; then
+                __ss_name="$(_install_self_stage_plugin_name)"
+            else
+                __ss_name="$(sed -n 's/.*"name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$__ss_payload/plugin.json" 2>/dev/null | head -1)"
+            fi
             if [[ -n "$__ss_name" ]]; then
                 case "${OSTYPE:-}:$PWD" in
                     msys*:*/.copilot/installed-plugins/*|cygwin*:*/.copilot/installed-plugins/*)
@@ -114,7 +548,11 @@ if [[ -z "${COPILOT_PLUGIN_INSTALL_STAGED:-}" ||
                 fi
                 __ss_root="$HOME/.$__ss_name/.install-stage"
                 __ss_stage="$__ss_root/$(date -u +%Y%m%dT%H%M%S)-$$"
-                if mkdir -p "$__ss_stage" && cp -a "$__ss_payload" "$__ss_stage/"; then
+                if { if declare -F _install_self_stage_directory >/dev/null; then
+                         _install_self_stage_directory "$__ss_stage"
+                     else
+                         mkdir -p "$__ss_stage"
+                     fi; } && cp -a "$__ss_payload" "$__ss_stage/"; then
                     __ss_staged_payload="$__ss_stage/$(basename "$__ss_payload")"
                     __ss_entry="$__ss_staged_payload/scripts/$(basename "${BASH_SOURCE[0]}")"
                     # Reap prior stage dirs; NEVER touch a live one. Remove only a
@@ -133,7 +571,7 @@ if [[ -z "${COPILOT_PLUGIN_INSTALL_STAGED:-}" ||
                     # COPILOT_PLUGIN_INSTALL_DEADLINE_SEC, else 480s; <=0 disables.
                     __ss_deadline=480
                     __ss_dl_var="$(printf '%s' "$__ss_name" | sed 's/[^A-Za-z0-9][^A-Za-z0-9]*/_/g' | tr '[:lower:]' '[:upper:]')_INSTALL_DEADLINE_SEC"
-                    __ss_dl_raw="${!__ss_dl_var:-}"
+                    __ss_dl_raw="$(printenv "$__ss_dl_var" 2>/dev/null || true)"
                     if [[ -z "$__ss_dl_raw" ]]; then __ss_dl_raw="${COPILOT_PLUGIN_INSTALL_DEADLINE_SEC:-}"; fi
                     if [[ "$__ss_dl_raw" =~ ^-?[0-9]+$ ]]; then __ss_deadline="$__ss_dl_raw"; fi
                     export COPILOT_PLUGIN_INSTALL_STAGED=1
@@ -211,6 +649,9 @@ INSTALL_WATCHDOG
     esac
 fi
 # === end install-contract:v4 self-stage ===
+elif [[ "$PLUGIN_DIR" == */.copilot/installed-plugins/* ]]; then
+    stage_free_marketplace=1
+fi
 
 # === install-contract:v4 smoke seam (test-only) -- keep byte-identical ===
 # #935 install-flow test hook. When COPILOT_PLUGIN_INSTALL_SMOKE is set, prove
@@ -249,44 +690,46 @@ fi
 # is the authoritative TOTAL bound, this just shortens single-request stalls.
 if [[ -z "${UV_HTTP_TIMEOUT:-}" ]]; then export UV_HTTP_TIMEOUT=60; fi
 
-PKG_SRC_DIR="$PLUGIN_DIR/src/agent_vault"
+_vault_initialize_paths() {
+    local legacy_cmp install_cmp
+    PKG_SRC_DIR="$PLUGIN_DIR/src/agent_vault"
 
-INSTALL_DIR="${INSTALL_DIR:-$HOME/.agent-vault}"
-if [[ "$INSTALL_DIR" != /* ]]; then
-    INSTALL_DIR="$PWD/$INSTALL_DIR"
-fi
-LEGACY_INSTALL_DIR="$HOME/.agent-vault"
-legacy_cmp="$(printf '%s' "$LEGACY_INSTALL_DIR" | tr '\\' '/' | tr '[:upper:]' '[:lower:]')"
-install_cmp="$(printf '%s' "$INSTALL_DIR" | tr '\\' '/' | tr '[:upper:]' '[:lower:]')"
-if [[ "$install_cmp" == "$legacy_cmp" ]]; then
-    SERVICE_SUFFIX=""
-    SYSTEMD_UNIT="agent-vault.service"
-else
-    if command -v sha256sum >/dev/null 2>&1; then
-        SERVICE_SUFFIX="$(printf '%s' "$install_cmp" | sha256sum | awk '{print substr($1,1,12)}')"
-    elif command -v shasum >/dev/null 2>&1; then
-        SERVICE_SUFFIX="$(printf '%s' "$install_cmp" | shasum -a 256 | awk '{print substr($1,1,12)}')"
-    else
-        SERVICE_SUFFIX="$(printf '%s' "$install_cmp" | cksum | awk '{print $1}')"
+    INSTALL_DIR="${INSTALL_DIR:-$HOME/.agent-vault}"
+    if [[ "$INSTALL_DIR" != /* ]]; then
+        INSTALL_DIR="$PWD/$INSTALL_DIR"
     fi
-    SYSTEMD_UNIT="agent-vault-${SERVICE_SUFFIX}.service"
-fi
-INSTALLATION_ID="${AGENT_VAULT_INSTALLATION_ID:-}"
-RUN_DIR="$INSTALL_DIR/run"
-SOCKET_PATH="$RUN_DIR/agent-vault.sock"
-PIPE_PATH="\\\\.\\pipe\\agent-vault${SERVICE_SUFFIX:+-$SERVICE_SUFFIX}"
-PID_FILE="$RUN_DIR/agent-vault-service.pid"
-LOG_FILE="$INSTALL_DIR/logs/agent-vault-service.log"
-PORT_ENV_LINE=""
-if [[ -n "$INSTALLATION_ID" ]]; then
-    PORT_ENV_LINE="Environment=AGENT_VAULT_PORT=0"
-fi
-VENV_DIR="$INSTALL_DIR/.venv"
-LOCAL_BIN="$HOME/.local/bin"
-VENV_PYTHON="$VENV_DIR/bin/python"
-STUB="$LOCAL_BIN/agent-vault"
-ASKPASS="$LOCAL_BIN/vault-askpass"
-UNIT_DIR="$HOME/.config/systemd/user"
+    LEGACY_INSTALL_DIR="$HOME/.agent-vault"
+    legacy_cmp="$(printf '%s' "$LEGACY_INSTALL_DIR" | tr '\\' '/' | tr '[:upper:]' '[:lower:]')"
+    install_cmp="$(printf '%s' "$INSTALL_DIR" | tr '\\' '/' | tr '[:upper:]' '[:lower:]')"
+    if [[ "$install_cmp" == "$legacy_cmp" ]]; then
+        SERVICE_SUFFIX=""
+        SYSTEMD_UNIT="agent-vault.service"
+    else
+        if command -v sha256sum >/dev/null 2>&1; then
+            SERVICE_SUFFIX="$(printf '%s' "$install_cmp" | sha256sum | awk '{print substr($1,1,12)}')"
+        elif command -v shasum >/dev/null 2>&1; then
+            SERVICE_SUFFIX="$(printf '%s' "$install_cmp" | shasum -a 256 | awk '{print substr($1,1,12)}')"
+        else
+            SERVICE_SUFFIX="$(printf '%s' "$install_cmp" | cksum | awk '{print $1}')"
+        fi
+        SYSTEMD_UNIT="agent-vault-${SERVICE_SUFFIX}.service"
+    fi
+    INSTALLATION_ID="${AGENT_VAULT_INSTALLATION_ID:-}"
+    RUN_DIR="$INSTALL_DIR/run"
+    SOCKET_PATH="$RUN_DIR/agent-vault.sock"
+    PIPE_PATH="\\\\.\\pipe\\agent-vault${SERVICE_SUFFIX:+-$SERVICE_SUFFIX}"
+    PID_FILE="$RUN_DIR/agent-vault-service.pid"
+    LOG_FILE="$INSTALL_DIR/logs/agent-vault-service.log"
+    PORT_ENV_LINE=""
+    if [[ -n "$INSTALLATION_ID" ]]; then
+        PORT_ENV_LINE="Environment=AGENT_VAULT_PORT=0"
+    fi
+    VENV_DIR="$INSTALL_DIR/.venv"
+    LOCAL_BIN="$HOME/.local/bin"
+    VENV_PYTHON="$VENV_DIR/bin/python"
+    STUB="$LOCAL_BIN/agent-vault"
+    ASKPASS="$LOCAL_BIN/vault-askpass"
+    UNIT_DIR="$HOME/.config/systemd/user"
 
 # === install-contract:v3 versioned-venv (agent-vault: .venv-as-symlink) ===
 # Immutable per-version runtime (#581): build the venv into versions/<version>
@@ -297,26 +740,27 @@ UNIT_DIR="$HOME/.config/systemd/user"
 # ALWAYS versioned -- the env opt-out (COPILOT_EXT_NO_VERSIONED /
 # AGENT_VAULT_VERSIONED) and the legacy in-place fork are retired;
 # scripts/versioned_runtime.py owns the swap + migration + gc.
-LINK_DIR="$VENV_DIR"
-LINK_PYTHON="$VENV_PYTHON"
-VERSIONED_RUNTIME=1
-SRC_VERSION=""
-if [[ -f "$PLUGIN_DIR/pyproject.toml" ]]; then
-    SRC_VERSION="$(sed -n 's/^version *= *"\([^"]*\)".*/\1/p' "$PLUGIN_DIR/pyproject.toml" | head -n1)"
-fi
-if [[ -z "$SRC_VERSION" ]]; then
-    echo "[FAIL] Cannot determine plugin version from pyproject.toml (required for the versioned runtime)." >&2
-    exit 1
-fi
-VENV_DIR="$INSTALL_DIR/versions/$SRC_VERSION"
-VENV_PYTHON="$VENV_DIR/bin/python"
+    LINK_DIR="$VENV_DIR"
+    LINK_PYTHON="$VENV_PYTHON"
+    VERSIONED_RUNTIME=1
+    SRC_VERSION=""
+    if [[ -f "$PLUGIN_DIR/pyproject.toml" ]]; then
+        SRC_VERSION="$(sed -n 's/^version *= *"\([^"]*\)".*/\1/p' "$PLUGIN_DIR/pyproject.toml" | head -n1)"
+    fi
+    if [[ -z "$SRC_VERSION" ]]; then
+        echo "[FAIL] Cannot determine plugin version from pyproject.toml (required for the versioned runtime)." >&2
+        exit 1
+    fi
+    VENV_DIR="$INSTALL_DIR/versions/$SRC_VERSION"
+    VENV_PYTHON="$VENV_DIR/bin/python"
 # Marker-only: retire the `.venv` symlink (uniform-runtime-resolution, #765).
 # LINK_PYTHON now points at the versioned slot directly (the link is no longer
 # created) -- this is what the systemd ExecStart + version checks use. LINK_DIR is
 # kept ONLY to derive `--link-name` so activate/gc can still find and REMOVE any
 # pre-existing `.venv` link.
-LINK_PYTHON="$VENV_PYTHON"
+    LINK_PYTHON="$VENV_PYTHON"
 # === end install-contract:v3 versioned-venv ===
+}
 
 # === install-contract:v3 versioned-venv helpers (agent-vault) ===
 _versioned_activate() {
@@ -365,26 +809,6 @@ _versioned_gc() {
 }
 # === end install-contract:v3 versioned-venv helpers ===
 
-_bootstrap_python() {
-    # Keep construction supervision outside the candidate being built.
-    local __c
-    if [[ -n "${PROFILE:-}" || -e "$INSTALL_DIR/runtime-profile.json" || -L "$INSTALL_DIR/runtime-profile.json" ]]; then
-        for __c in python3 python python3.13 python3.12 python3.11; do
-            if command -v "$__c" >/dev/null 2>&1 &&
-                "$__c" -I -S -B -c 'import sys; assert sys.version_info >= (3, 11)' 2>/dev/null; then
-                command -v "$__c"
-                return 0
-            fi
-        done
-        printf '%s\n' 'Vault dependency profiles require an existing Python 3.11+ bootstrap interpreter' >&2
-        return 1
-    fi
-    for __c in python3 python; do
-        if command -v "$__c" >/dev/null 2>&1; then command -v "$__c"; return 0; fi
-    done
-    return 1
-}
-
 _payload_hash() {
     if [[ -n "${RUNTIME_PROFILE:-}" ]]; then
         local profile_python
@@ -429,6 +853,9 @@ _versioned_slot_clean() {
     local vr="$SCRIPT_DIR/versioned_runtime.py" py helpers
     py="$(_bootstrap_python)" || return 1
     [[ -n "$py" ]] || return 1
+    if [[ -e "$INSTALL_DIR/runtime-provider-roots.json" || -L "$INSTALL_DIR/runtime-provider-roots.json" ]]; then
+        "$py" -I -B "$SCRIPT_DIR/runtime_profile.py" --root "$INSTALL_DIR" require-inputs || return 1
+    fi
     if ! declare -F _runtime_construction_begin >/dev/null; then
         helpers="$("$py" -I "$vr" --root "$INSTALL_DIR" construction-shell --shell sh)" || return 1
         eval "$helpers"
@@ -588,15 +1015,7 @@ _downgrade_guard() {
 }
 
 _find_python() {
-    local candidate
-    for candidate in python3 python; do
-        if command -v "$candidate" >/dev/null 2>&1 \
-           && "$candidate" --version 2>&1 | grep -qi python; then
-            printf '%s\n' "$candidate"
-            return 0
-        fi
-    done
-    return 1
+    _bootstrap_python
 }
 
 _check_keepassxc() {
@@ -621,22 +1040,23 @@ _deploy_binstub() {
 }
 
 # Mirror pip's configured index to uv on a governed box (public PyPI TLS-blocked):
-# uv does not read pip.conf, so derive index-url from pip config / the pip.conf
-# files and export it. No-op where pip has no index (e.g. pristine -- the index
-# then arrives via env / the clean-room fixture).
+# uv does not read pip.conf; the canonical data reader retains its precedence.
 _ensure_uv_index() {
     [[ -n "${UV_INDEX_URL:-}${UV_DEFAULT_INDEX:-}" ]] && return 0
-    local idx=""
-    if command -v pip >/dev/null 2>&1; then idx="$(pip config get global.index-url 2>/dev/null | tr -d '[:space:]' || true)"; fi
-    if [[ -z "$idx" ]] && command -v pip3 >/dev/null 2>&1; then idx="$(pip3 config get global.index-url 2>/dev/null | tr -d '[:space:]' || true)"; fi
-    if [[ -z "$idx" ]]; then
-        local f
-        for f in "${PIP_CONFIG_FILE:-}" "$HOME/.config/pip/pip.conf" "$HOME/.pip/pip.conf" /etc/pip.conf /etc/xdg/pip/pip.conf; do
-            [[ -n "$f" && -f "$f" ]] || continue
-            idx="$(sed -n 's/^[[:space:]]*index-url[[:space:]]*=[[:space:]]*//p' "$f" | head -n1 | tr -d '[:space:]')"
-            [[ -n "$idx" ]] && break
-        done
+    local uv_cmd="${1:?selected uv command required}" py idx site_prefix=""
+    local helper_dir="${INSTALLER_ENGINE_DEPENDENCY_POLICY%/*}"
+    if [[ ! -f "$helper_dir/installer_pip_index.py" ]]; then
+        _fail 'The index reader is not prepared; use the owning source-preparation flow.'
+        return 1
     fi
+    if [[ -n "${VIRTUAL_ENV:-}" && -f "$VIRTUAL_ENV/pyvenv.cfg" ]]; then
+        site_prefix="$VIRTUAL_ENV"
+    elif [[ -n "${CONDA_PREFIX:-}" && -d "$CONDA_PREFIX/conda-meta" ]]; then
+        site_prefix="$CONDA_PREFIX"
+    fi
+    py="$(_bootstrap_python)" || return 1
+    idx="$("$py" -I -B -X utf8 "$helper_dir/installer_pip_index.py" \
+        --uv "$uv_cmd" --site-prefix "$site_prefix" </dev/null)" || return 1
     if [[ -n "$idx" ]]; then export UV_DEFAULT_INDEX="$idx"; _step "uv index derived from pip config (governed-feed bridge)"; fi
 }
 
@@ -645,8 +1065,8 @@ _ensure_uv_index() {
 do_stamp() {
     _assert_source_runtime || return 1
     _step 'agent-vault stamp; runtime deferred to first use'
-    mkdir -p "$INSTALL_DIR" "$LOCAL_BIN" || {
-        _fail "Stamp directories cannot be prepared: $INSTALL_DIR"; return 1;
+    mkdir -p "$LOCAL_BIN" || {
+        _fail "Stamp bin directory cannot be prepared: $LOCAL_BIN"; return 1;
     }
     _deploy_binstub || return 1
     if [[ -n "${SOURCE_RUNTIME_IDENTITY:-}" ]]; then
@@ -703,22 +1123,22 @@ _ensure_runtime() {
         exit 1
     fi
     local py have_uv=0
-    py="$(_find_python)" || { _fail 'Python not found on PATH (need 3.10+)'; exit 1; }
-    _ok "Python: $py"
+    py="$(_find_python)" || { _fail 'The declared managed bootstrap Python is not prepared'; exit 1; }
+    _ok "Managed bootstrap Python: $py"
     # Self-acquire uv (vendored if absent) + mirror the governed pip index to uv
     # so a solo/standalone install works on a pristine or governed box.
     local uv_cmd=""
-    _ensure_uv_index
     uv_cmd="$(ensure_uv "$INSTALL_DIR" tool 1 || true)"
     if [[ -z "$uv_cmd" ]]; then
         _fail 'uv is required but could not be resolved or acquired'
         exit 1
     fi
+    _ensure_uv_index "$uv_cmd" || return 1
     have_uv=1
     if [[ -n "${RUNTIME_PROFILE:-}" ]]; then export AGENT_VAULT_INSTALL_UV="$uv_cmd"; fi
 
-    mkdir -p "$INSTALL_DIR" "$LOCAL_BIN" || {
-        _fail "Vault runtime directories cannot be prepared: $INSTALL_DIR"; return 1;
+    mkdir -p "$LOCAL_BIN" || {
+        _fail "Vault bin directory cannot be prepared: $LOCAL_BIN"; return 1;
     }
     _ok "Directories: $INSTALL_DIR"
 
@@ -743,7 +1163,7 @@ _ensure_runtime() {
 
     if [[ ! -x "$VENV_PYTHON" ]]; then
         _versioned_slot_clean || return 1
-        if ! new_signed_venv "$uv_cmd" "$VENV_DIR" "3.10"; then
+        if ! new_signed_venv "$uv_cmd" "$VENV_DIR" "3.12"; then
             _fail "Failed to create venv at $VENV_DIR"
             exit 1
         fi
@@ -757,28 +1177,19 @@ _ensure_runtime() {
     # canonical-on-dev / materialized-on-release reference and the other
     # `uv`-editable canonical references (``agent-procutil``,
     # ``agent-single-instance-lease``: vendor-pointer-generalization
-    # effort, Phase 1) -- needs an explicit pre-install here: `uv`
-    # resolves `[tool.uv.sources]` fine when installing the main package
-    # directly, but the non-uv (bare `pip install`) fallback below ignores
-    # that table entirely and would otherwise try (and fail) to resolve
-    # each as an ordinary index package.
+    # effort, Phase 1) -- is resolved by `uv` through `[tool.uv.sources]`
+    # in the single package install below, but the non-uv (bare `pip
+    # install`) fallback ignores that table entirely and would otherwise
+    # try (and fail) to resolve each as an ordinary index package, so it
+    # alone pre-installs them.
     for _lib in configuration-layers zdd agent-procutil single-instance-lease; do
         _lib_dir="$PLUGIN_DIR/libs/$_lib"
         if [[ ! -f "$_lib_dir/pyproject.toml" ]]; then
             _lib_dir="$(cd "$PLUGIN_DIR/../.." && pwd)/libs/$_lib"
         fi
-        if [[ -f "$_lib_dir/pyproject.toml" ]]; then
-            if [[ "$have_uv" -eq 1 ]]; then
-                _lib_out=""
-                if ! _lib_out=$(invoke_uv_pip_install_resilient "${uv_cmd:-uv}" --python "$VENV_PYTHON" "$_lib_dir" --quiet); then
-                    [[ -n "$_lib_out" ]] && printf '%s\n' "$_lib_out" >&2
-                    _fail "$_lib library install failed"
-                    exit 1
-                fi
-            else
-                "$VENV_PYTHON" -I "$SCRIPT_DIR/installer_dependency_policy.py" --uv uv -- --python "$VENV_PYTHON" --quiet "$_lib_dir" \
-                    || { _fail "$_lib library install failed"; exit 1; }
-            fi
+        if [[ "$have_uv" -ne 1 && -f "$_lib_dir/pyproject.toml" ]]; then
+            "$VENV_PYTHON" -I "$SCRIPT_DIR/installer_dependency_policy.py" --uv uv -- --python "$VENV_PYTHON" --quiet "$_lib_dir" \
+                || { _fail "$_lib library install failed"; exit 1; }
         fi
     done
 
@@ -846,28 +1257,131 @@ _finalize_runtime() {
     esac
 }
 
+_active_vault_python() (
+    if [[ -f "$INSTALL_DIR/bin/resolve-runtime.sh" ]]; then
+        export AGENT_RT_ROOT="$INSTALL_DIR" AGENT_RT_RESOLVE_TRACE_MODE=read-only
+        . "$INSTALL_DIR/bin/resolve-runtime.sh"
+        [[ -n "${AGENT_RT_PY:-}" ]] || return 1
+        printf '%s\n' "$AGENT_RT_PY"
+    elif [[ -x "$LINK_PYTHON" ]]; then
+        printf '%s\n' "$LINK_PYTHON"
+    else
+        return 1
+    fi
+)
+
+_vault_selected_generation() {
+    local python="$1" mode="${2:-ready}" timeout="${3:-300}"
+    [[ "$mode" == ready && ${#timeout} -le 32 &&
+        "$timeout" =~ ^[+]?([0-9]+([.][0-9]*)?|[.][0-9]+)([eE][+-]?[0-9]+)?$ ]] || {
+        printf '%s\n' 'Selected Vault generation readiness timeout is invalid' >&2
+        return 2
+    }
+    AGENT_RT_ROOT="$INSTALL_DIR" AGENT_VAULT_HOME="$INSTALL_DIR" AGENT_VAULT_RUN_DIR="$RUN_DIR" \
+    AGENT_VAULT_CORE_RUN_DIR="$INSTALL_DIR/core" AGENT_VAULT_CACHE_DIR="$INSTALL_DIR/cache" \
+    AGENT_VAULT_SOCKET="$SOCKET_PATH" AGENT_VAULT_PIPE="$PIPE_PATH" \
+    AGENT_VAULT_PID="$PID_FILE" AGENT_VAULT_LOG="$LOG_FILE" \
+    AGENT_VAULT_TASK_NAME="AgentVault${SERVICE_SUFFIX:+-$SERVICE_SUFFIX}" \
+    AGENT_VAULT_INSTALLATION_ID="$INSTALLATION_ID" \
+    "$python" -I -B -c '
+import os, sys, time
+try:
+    from agent_vault import config
+    from agent_vault.configuration import service_configuration_snapshot
+    source = service_configuration_snapshot(sys.argv[1])
+    os.environ["AGENT_VAULT_CONFIG"] = source["config"]
+    if os.environ.get("AGENT_VAULT_INSTALLATION_ID"):
+        os.environ["AGENT_VAULT_PORT"] = "0"
+    else:
+        os.environ.pop("AGENT_VAULT_PORT", None)
+    config.bind_service_configuration(
+        source["root"], native_default=source.get("native_default_owner") == "1",
+    )
+    from agent_vault import service
+    from agent_vault.service_generation import (
+        endpoint_health, read_endpoint, same_generation, selected,
+    )
+except (ImportError, AttributeError, OSError, RuntimeError, TypeError, ValueError) as error:
+    print("Selected Vault generation cannot be inspected (" + type(error).__name__ + ")", file=sys.stderr)
+    raise SystemExit(2)
+# BEGIN selected-generation-argument-validation
+import math
+import re
+try:
+    mode, raw_timeout = sys.argv[2], sys.argv[3]
+    if (
+        mode != "ready"
+        or not raw_timeout.isascii()
+        or len(raw_timeout) > 32
+        or re.fullmatch(
+            r"\+?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?",
+            raw_timeout,
+        ) is None
+    ):
+        raise ValueError
+    timeout = float(raw_timeout)
+    if not math.isfinite(timeout) or timeout < 0 or timeout > 300:
+        raise ValueError
+except (IndexError, ValueError):
+    print("Selected Vault generation readiness timeout is invalid", file=sys.stderr)
+    raise SystemExit(2)
+# END selected-generation-argument-validation
+deadline = time.monotonic() + timeout
+while True:
+    if not selected():
+        raise SystemExit(3)
+    status = endpoint_health(read_endpoint(service.run_dir()))
+    if same_generation(status) and status is not None and status.get("accepting_work") is True:
+        raise SystemExit(0 if selected() else 3)
+    if time.monotonic() >= deadline:
+        break
+    time.sleep(0.1)
+raise SystemExit(1)
+' "${COPILOT_EXTENSIONS_INSTALL_PROJECT_ROOT:-$PWD}" "$mode" "$timeout"
+}
+
+_publish_service_assets() {
+    local service_uv support
+    service_uv="$(command -v uv)" || {
+        _fail 'Vault service UV prerequisite is unavailable'; return 1;
+    }
+    [[ "$service_uv" == /* && "$service_uv" != *$'\n'* && "$service_uv" != *$'\r'* &&
+        -f "$service_uv" && -x "$service_uv" ]] || {
+        _fail 'Vault service UV prerequisite is not an absolute executable'; return 1;
+    }
+    for support in bootstrap-uv.sh native_owned.sh daemon_instance_runtime.pyz vault-cache-service.sh vault-service.sh; do
+        [[ -f "$SCRIPT_DIR/$support" ]] || {
+            _fail "Vault service support is unavailable: $support"; return 1;
+        }
+        _runtime_publication_state "$INSTALL_DIR/bin/$support" >/dev/null || return 1
+    done
+    _runtime_publication_state "$INSTALL_DIR/bin/vault-service-uv" >/dev/null || return 1
+    for support in bootstrap-uv.sh native_owned.sh daemon_instance_runtime.pyz vault-cache-service.sh; do
+        _runtime_publication_copy "$SCRIPT_DIR/$support" "$INSTALL_DIR/bin/$support" || return 1
+    done
+    _runtime_publication_write_value "$INSTALL_DIR/bin/vault-service-uv" "$service_uv" || return 1
+    _runtime_publication_copy "$SCRIPT_DIR/vault-service.sh" "$INSTALL_DIR/bin/vault-service.sh"
+}
+
 _install_service() {
     if [[ "$NO_SERVICE" -eq 1 ]]; then
         _skip "agent-vault service skipped (--no-service): this host is a client only"
         return 0
     fi
     if ! command -v systemctl >/dev/null 2>&1; then
-        _skip "systemd not available -- the CLI can cold-start the daemon on demand"
-        return 0
+        _fail "systemd is unavailable; service-enabled setup requires its native manager (--no-service remains client only)"
+        return 1
     fi
-    # $RUN_DIR/logs must exist before the daemon's first bind (the unix socket
-    # bind fails outright with a bare FileNotFoundError if $RUN_DIR is
-    # missing, and the log file open warns-and-continues without $INSTALL_DIR/
-    # logs) -- neither was created here before.
     mkdir -p "$UNIT_DIR" "$RUN_DIR" "$INSTALL_DIR/logs" "$INSTALL_DIR/bin" || {
         _fail "Vault service directories cannot be prepared: $UNIT_DIR"; return 1;
     }
-    cp -- "$SCRIPT_DIR/vault-service.sh" "$INSTALL_DIR/bin/vault-service.sh" || {
+    _publish_service_assets || {
         _fail 'Vault service launcher could not be published'; return 1;
     }
-    local unit_path="$UNIT_DIR/$SYSTEMD_UNIT" unit_tmp
-    if [[ -d "$unit_path" ]]; then
-        _fail "Vault service unit destination is a directory: $unit_path"
+    local unit_path="$UNIT_DIR/$SYSTEMD_UNIT" unit_tmp unit_existed=0
+    [[ ! -e "$unit_path" ]] || unit_existed=1
+    if [[ -d "$unit_path" || -L "$unit_path" ]]; then
+        _fail "Vault service unit destination is a directory or link: $unit_path"
         return 1
     fi
     unit_tmp="$(mktemp "$UNIT_DIR/.$SYSTEMD_UNIT.XXXXXX")" || {
@@ -896,16 +1410,25 @@ _install_service() {
             AGENT_VAULT_RUN_DIR="$RUN_DIR" \
             AGENT_VAULT_SOCKET="$SOCKET_PATH" \
             AGENT_VAULT_INSTALLATION_ID="$INSTALLATION_ID" \
-            "$LINK_PYTHON" -B -m agent_vault.service --export-handoff 2>/dev/null
+            "$LINK_PYTHON" -I -B -m agent_vault.service --export-handoff 2>/dev/null
         )" || handoff_json=""
     fi
 
     service_configuration="$("$LINK_PYTHON" -I -B -X utf8 -c \
-        'import sys; from agent_vault.configuration import service_configuration_snapshot; value=service_configuration_snapshot(sys.argv[1]); print(value["root"]); print(value["config"])' \
+        'import sys; from agent_vault.configuration import service_configuration_snapshot; value=service_configuration_snapshot(sys.argv[1]); print(value.get("native_default_owner","0")); print(value["root"]); print(value["config"])' \
         "${COPILOT_EXTENSIONS_INSTALL_PROJECT_ROOT:-$PWD}")" || {
             _fail 'Vault service configuration context could not be captured'
             return 1
         }
+    service_default_owner="${service_configuration%%$'\n'*}"
+    service_configuration="${service_configuration#*$'\n'}"
+    service_default_argument=''
+    if [[ "$service_default_owner" == 1 ]]; then
+        service_default_argument=' --native-default-owner'
+    elif [[ "$service_default_owner" != 0 ]]; then
+        _fail 'Vault service configuration provenance is invalid'
+        return 1
+    fi
     service_configuration_root="${service_configuration%%$'\n'*}"
     service_configuration_path="${service_configuration#*$'\n'}"
     service_configuration_path="${service_configuration_path//\\/\\\\}"
@@ -936,7 +1459,7 @@ Environment=AGENT_VAULT_TASK_NAME=AgentVault${SERVICE_SUFFIX:+-$SERVICE_SUFFIX}
 Environment=AGENT_VAULT_INSTALLATION_ID=$INSTALLATION_ID
 Environment="AGENT_VAULT_CONFIG=$service_configuration_path"
 $PORT_ENV_LINE
-ExecStart=/bin/sh "$INSTALL_DIR/bin/vault-service.sh" "$LINK_PYTHON" "$INSTALL_DIR" --foreground --persistent --handoff-stdin --configuration-root "$service_configuration_root"
+ExecStart=/bin/sh "$INSTALL_DIR/bin/vault-service.sh" "$LINK_PYTHON" "$INSTALL_DIR" --foreground --persistent --handoff-stdin --configuration-root "$service_configuration_root"$service_default_argument
 Restart=on-failure
 RestartSec=5
 WorkingDirectory=$INSTALL_DIR
@@ -955,8 +1478,16 @@ EOF
         _fail "Vault service unit publication failed: $unit_path"
         return 1
     fi
-    systemctl --user daemon-reload 2>/dev/null || true
-    systemctl --user enable "$SYSTEMD_UNIT" 2>/dev/null || true
+    if ! systemctl --user daemon-reload; then
+        if [[ "$unit_existed" == 0 ]]; then rm -f -- "$unit_path"; fi
+        _fail "Vault service manager could not reload the selected unit"
+        return 1
+    fi
+    if [[ "$unit_existed" == 0 ]] && ! systemctl --user enable "$SYSTEMD_UNIT"; then
+        rm -f -- "$unit_path"
+        _fail "Vault service manager could not enroll the selected unit"
+        return 1
+    fi
     # Drain-safe cutover (#743), continued: hand the captured payload to the
     # NEW generation via systemd's own per-manager environment -- set right
     # before the restart spawns it, unset right after (`restart` blocks until
@@ -967,19 +1498,31 @@ EOF
     if [[ -n "$handoff_json" ]]; then
         systemctl --user set-environment "AGENT_VAULT_HANDOFF_JSON=$handoff_json" 2>/dev/null || true
     fi
-    systemctl --user restart "$SYSTEMD_UNIT" 2>/dev/null || true
+    local restart_code=0
+    systemctl --user restart "$SYSTEMD_UNIT" || restart_code=$?
     if [[ -n "$handoff_json" ]]; then
         systemctl --user unset-environment AGENT_VAULT_HANDOFF_JSON 2>/dev/null || true
     fi
-    if systemctl --user is-active "$SYSTEMD_UNIT" >/dev/null 2>&1; then
+    if [[ "$restart_code" == 0 ]] && _vault_selected_generation "$LINK_PYTHON" ready; then
         if [[ -n "$handoff_json" ]]; then
             _ok "agent-vault service installed + started ($SYSTEMD_UNIT, drain-safe cutover: no re-unlock)"
         else
             _ok "agent-vault service installed + started ($SYSTEMD_UNIT)"
         fi
     else
-        _warn "agent-vault service installed but not active -- check: systemctl --user status $SYSTEMD_UNIT"
+        _fail "Vault selected service generation is not ready"
+        return 1
     fi
+}
+
+_prepare_service_installation() {
+    case "$ACTION" in install|update|provision) ;; *) return 0 ;; esac
+    [[ "$NO_SERVICE" -ne 1 ]] || return 0
+    if ! command -v systemctl >/dev/null 2>&1; then
+        _fail "systemd is unavailable; service-enabled setup requires its native manager (--no-service remains client only)"
+        return 1
+    fi
+    _prepare_vault_directory "$RUN_DIR"
 }
 
 do_install() {
@@ -1003,9 +1546,18 @@ do_start() {
         _fail "No service unit installed -- run: $0 install"
         exit 1
     fi
-    systemctl --user start "$SYSTEMD_UNIT"
-    systemctl --user is-active "$SYSTEMD_UNIT" >/dev/null 2>&1 \
-        && _ok "agent-vault service started" || { _fail "Failed to start agent-vault service"; exit 1; }
+    _prepare_vault_directory "$RUN_DIR" || return 1
+    local python
+    python="$(_active_vault_python)" || { _fail 'Vault selected runtime is unavailable'; return 1; }
+    local readiness=0
+    _vault_selected_generation "$python" ready 0 || readiness=$?
+    if [[ "$readiness" == 0 ]]; then
+        _ok "agent-vault selected service generation is already ready"
+        return 0
+    fi
+    [[ "$readiness" == 1 ]] || { _fail 'Vault selected generation cannot be inspected'; return 1; }
+    local LINK_PYTHON="$python" NO_SERVICE=0
+    _install_service
 }
 
 do_stop() {
@@ -1128,7 +1680,7 @@ _remove_vault_helper_files() {
 
 # === install-transaction lock (fail-closed) ===
 # Serializes every mutating action of this runtime (stamp/install/update/
-# provision): an exclusive lock on $INSTALL_DIR/.install.lock (flock on fd 8, or
+# provision/start): an exclusive lock on $INSTALL_DIR/.install.lock (flock on fd 8, or
 # an exact-path PID receipt fallback where flock is unavailable) held for the whole build +
 # publish transaction. A concurrent run waits up to the timeout
 # (COPILOT_PLUGIN_INSTALL_LOCK_TIMEOUT_SEC, default 300s) and then FAILS -- it
@@ -1234,9 +1786,14 @@ _exit_install_lock() {
 
 _enter_install_lock() {
     local __timeout="${1:-$(_install_lock_timeout)}"
-    mkdir -p "$INSTALL_DIR" 2>/dev/null || return 1
+    mkdir -p -m 700 -- "$INSTALL_DIR" || return 1
     if command -v flock >/dev/null 2>&1 && [[ "${COPILOT_EXT_NO_FLOCK:-}" != "1" ]]; then
-        { exec 8>"$INSTALL_DIR/.install.lock"; } 2>/dev/null || return 1
+        local __lock="$INSTALL_DIR/.install.lock"
+        if [[ -L "$__lock" || ( -e "$__lock" && ! -f "$__lock" ) ]]; then
+            _fail "Vault install lock must be a regular file, not a link: $__lock"
+            return 1
+        fi
+        { exec 8>>"$__lock"; } 2>/dev/null || return 1
         if ! flock -w "$__timeout" 8; then
             exec 8>&-
             return 1
@@ -1295,7 +1852,34 @@ _enter_install_lock() {
 }
 # === end install-transaction lock ===
 
+_vault_dispatch() {
+    case "$ACTION" in
+        install)   do_install || exit 1 ;;
+        stamp)     do_stamp || exit 1 ;;
+        provision) do_install || exit 1 ;;
+        update)    do_update || exit 1 ;;
+        start)     do_start ;;
+        stop)      do_stop ;;
+        status)    do_status ;;
+        uninstall) do_uninstall ;;
+        *) _fail "Unknown action: $ACTION (use: install|stamp|provision|update|status|start|stop|uninstall)"; exit 2 ;;
+    esac
+}
+
+_vault_run_stage_free_action() {
+    cd "$HOME" || return 1
+    _vault_initialize_paths
+    _vault_stage_free_guard_status || return "$?"
+    _vault_dispatch
+}
+
 . "$SCRIPT_DIR/source-runtime.sh"
+if [[ "$stage_free_marketplace" == 1 ]]; then
+    _vault_marketplace_command _vault_run_stage_free_action
+    exit 0
+fi
+
+_vault_initialize_paths
 PACKAGE_VERSION="$SRC_VERSION"
 SOURCE_RUNTIME_IDENTITY=""
 RUNTIME_PROFILE=""
@@ -1304,14 +1888,16 @@ case "$ACTION" in
 esac
 case "$ACTION:${DRY_RUN:-0}" in
     uninstall:1) ;;
-    install:*|update:*|stamp:*|provision:*|uninstall:*)
+    install:*|update:*|stamp:*|provision:*|start:*|uninstall:*)
+        _prepare_vault_directory "$INSTALL_DIR" || exit 1
         if ! _enter_install_lock; then
-            _fail "Could not acquire the install transaction lock ($INSTALL_DIR/.install.lock) within $(_install_lock_timeout)s -- another install is still running; refusing to proceed unlocked"
+            _fail "Could not acquire the install transaction lock ($INSTALL_DIR/.install.lock) within $(_install_lock_timeout)s; refusing to proceed unlocked"
             exit 1
         fi
         trap '_exit_install_lock' EXIT
         trap '_exit_install_lock; exit 130' INT
         trap '_exit_install_lock; exit 143' TERM
+        _prepare_service_installation || exit 1
         ;;
 esac
 
@@ -1339,7 +1925,14 @@ d=json.loads(sys.argv[1]); print(d["profile"]); print(d["runtime_version"])' "$s
         ;;
 esac
 case "$ACTION" in
-    install|update|provision|stamp) _assert_source_runtime || exit 1 ;;
+    install|update|provision|stamp)
+        _assert_source_runtime || exit 1
+        if [[ -e "$INSTALL_DIR/runtime-provider-roots.json" || -L "$INSTALL_DIR/runtime-provider-roots.json" ]]; then
+            provider_python="$(_bootstrap_python)" || exit 1
+            "$provider_python" -I -B "$SCRIPT_DIR/runtime_profile.py" \
+                --root "$INSTALL_DIR" require-inputs || exit 1
+        fi
+        ;;
 esac
 case "$ACTION:${DRY_RUN:-0}" in
     install:0|update:0|provision:0)
@@ -1347,15 +1940,5 @@ case "$ACTION:${DRY_RUN:-0}" in
         reconcile_installer_instances "$SCRIPT_DIR" "" "$INSTALL_DIR"
         ;;
 esac
-case "$ACTION" in
-    install)   do_install || exit 1 ;;
-    stamp)     do_stamp || exit 1 ;;
-    provision) do_install || exit 1 ;;
-    update)    do_update || exit 1 ;;
-    start)     do_start ;;
-    stop)      do_stop ;;
-    status)    do_status ;;
-    uninstall) do_uninstall ;;
-    *) _fail "Unknown action: $ACTION (use: install|stamp|provision|update|status|start|stop|uninstall)"; exit 2 ;;
-esac
+_vault_dispatch
 exit 0

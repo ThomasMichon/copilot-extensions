@@ -22,40 +22,42 @@ description: >
 
 # agent-vault Setup
 
-Use installer paths below for install, update, supervision, status, and
-uninstall: those are explicit management boundaries that run outside session
-command context. For runtime CLI checks, use the exact `argv[0]` from the
-plugin's session command catalog. Replace
-`<agent-vault catalog argv[0]>` with that path; in PowerShell invoke it as
-`& "<agent-vault catalog argv[0]>" <args>`.
+Invoke `agent-vault` directly on `PATH` (`~/.local/bin`, with `.local/bin/` in the session folder available as a compatibility forwarder when `PATH` was not inherited).
 
-`agent-vault` is a runtime plugin: a Python package/venv, binstub(s), and an
+`agent-vault` is a runtime plugin: a Python application/venv, binstub(s), and an
 optional always-on local daemon. It is also **standalone**: setup does not depend
 on registering the current repo with `agent-worktrees`.
 
-Runtime defaults:
+Runtime defaults (check `~/.copilot-extensions/install-footprint` — `new` uses
+`~/.copilot-extensions/apps/agent-vault/`; unset or `legacy` uses `~/.agent-vault`):
 
-| Host | Runtime | Binstub(s) | Service |
-|------|---------|------------|---------|
-| Windows | `%USERPROFILE%\.agent-vault` | `%USERPROFILE%\.local\bin\agent-vault.ps1` + `.cmd` | Scheduled Task `AgentVault` |
-| Linux / WSL | `~/.agent-vault` | `~/.local/bin/agent-vault` + `vault-askpass` | systemd user unit `agent-vault.service` when systemd is available <!-- marketplace-isolation: allow deployed-runtime-diagnostics --> |
+| Host | New application footprint (primary) | Legacy footprint (compatibility) | Binstub(s) | Service |
+|------|-------------------------------------|----------------------------------|------------|---------|
+| Windows | `%USERPROFILE%\.copilot-extensions\apps\agent-vault` | `%USERPROFILE%\.agent-vault` | `%USERPROFILE%\.local\bin\agent-vault.ps1` + `.cmd` | Scheduled Task `AgentVault` |
+| Linux / WSL | `~/.copilot-extensions/apps/agent-vault` | `~/.agent-vault` | `~/.local/bin/agent-vault` + `vault-askpass` | systemd user unit `agent-vault.service` when systemd is available <!-- marketplace-isolation: allow deployed-runtime-diagnostics --> |
+
+On a **managed new-footprint host** (`install/new-footprint/bootstrap.{sh,ps1}`
+or migrated via `worktree-manager footprint migrate`), `agent-vault` is deployed
+and updated from a **promoted footprint** through `<repo> update` /
+`worktree-manager update` (never from a raw `dev` checkout). After a footprint
+migration or service cutover, the daemon restarts locked — run
+`agent-vault unlock` once to reconnect.
 
 ## Prerequisites
 
-- Python 3.10+.
+- Python 3.11+ (managed via `uv` on the new application footprint; Python 3.10+ on legacy standalone installs).
 - KeePassXC with `keepassxc-cli` on PATH (or `C:\Program Files\KeePassXC\keepassxc-cli.exe` on Windows). The runtime can install without it, but unlocks fail until it is present.
 - Windows: a code-signed base Python is preferred. The installer warns if it must build from an unsigned interpreter, because Smart App Control may block the venv.
 - Ensure `~/.local/bin` (or `%USERPROFILE%\.local\bin`) is on PATH.
 
-## Minimal bootstrap (stamp + self-provision)
+## Standalone / legacy bootstrap (stamp + install)
 
-The plugin's session-start hook runs `scripts/bootstrap-check.*`. When no deploy
-manifest exists, it performs a cheap `stamp`: copy/record the payload and write a
-self-provisioning binstub. The first payload-local runtime command then builds
-the venv and prints `::agent-provisioning::` (~30-120s). Do not kill that
-first run.
+`agent-vault` has **no `sessionStart` hook** (runtime self-provisioning at
+session start is retired; see `docs/COMPATIBILITY.md`). On a legacy-footprint
+or standalone host without `<repo> update`, stamp or install explicitly from a
+published payload or promoted checkout:
 
-Manual stamp from a checkout:
+Manual stamp:
 
 ```powershell
 pwsh -File plugins\agent-vault\scripts\install.ps1 -Action stamp
@@ -118,9 +120,10 @@ selection, immutable-slot and failure behavior.
 
 ## Update after a payload refresh
 
-If the plugin payload version changes, `bootstrap-check.*` detects drift on a
-later session start and runs the installer in the background. To refresh
-immediately, run the installer update action from the fresh payload or a checkout:
+On a managed host (new or legacy footprint), run `<repo> update` (or
+`worktree-manager update`) to reconcile payloads and runtimes together from the
+selected promoted footprint. On a standalone/legacy host without Manager, run
+the installer update action explicitly:
 
 ```powershell
 pwsh -File plugins\agent-vault\scripts\install.ps1 -Action update
@@ -162,9 +165,9 @@ There is no `doctor` subcommand today. Use installer status plus these runtime
 checks:
 
 ```bash
-<agent-vault catalog argv[0]> which --json
-<agent-vault catalog argv[0]> ping
-<agent-vault catalog argv[0]> cache-status --json
+agent-vault which --json
+agent-vault ping
+agent-vault cache-status --json
 ```
 
 Common findings:
@@ -184,14 +187,14 @@ After install/stamp, configure the database before reading entries:
 
 ```powershell
 $env:KPDB = "C:\Users\you\Secrets\vault.kdbx"
-& "<agent-vault catalog argv[0]>" which
-& "<agent-vault catalog argv[0]>" unlock
+agent-vault which
+agent-vault unlock
 ```
 
 ```bash
 export KPDB="$HOME/Secrets/vault.kdbx"
-<agent-vault catalog argv[0]> which
-<agent-vault catalog argv[0]> unlock
+agent-vault which
+agent-vault unlock
 ```
 
 For multi-vault setup, use the payload-local `vault add` and

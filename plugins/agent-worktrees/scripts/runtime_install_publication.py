@@ -5,7 +5,10 @@ import os
 from pathlib import Path
 import sys
 from collections.abc import Callable
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from versioned_runtime_publication import CopyBinding
 
 import versioned_runtime as runtime
 
@@ -14,15 +17,20 @@ HOOKS = (
     "versioned_runtime_source.py", "versioned_runtime_readiness.py", "versioned_runtime_publication.py",
     "killswitch_mutation.py",
     "session-conduct.ps1", "session-conduct.sh", "session-machine.ps1", "session-machine.sh",
+    "bootstrap-killswitch-json-query.awk", "bootstrap-killswitch-uv.sh",
+    "bootstrap-killswitch-python-version.txt",
     "bootstrap-killswitch-guard.ps1", "bootstrap-killswitch-guard.sh",
     "bootstrap-check.ps1", "bootstrap-check.sh", "project-hooks.ps1", "project-hooks.sh",
     "register-nudge.ps1", "register-nudge.sh", "register-session.ps1", "register-session.sh",
-    "deregister-session.ps1", "deregister-session.sh", "anchor-hygiene-check.ps1",
+    "deregister-session.ps1", "deregister-session.sh", "footprint-paths.ps1", "anchor-hygiene-check.ps1",
     "anchor-hygiene-check.sh", "provision-check.ps1", "provision-check.sh", "statelessness_guard.py",
-    "guarded_anchor_map.py", "cross_repo_guard.py", "anchor_shell_parser.py", "anchor_write_guard.py", "pr_supersede_guard.py",
+    "guarded_anchor_map.py", "cross_repo_guard.py", "posix_heredoc_parser.py", "anchor_shell_parser.py", "anchor_registry.py", "anchor_write_guard.py", "pr_supersede_guard.py",
     "registry_root.py", "nudge_status.py", "bind_nudge.py", "hook_runtime.py", "hook_process_identity.py", "hook_pre_relevance.py", "hook_pre_policy.py", "hook_policy_process.py",
-    "hook_lifecycle_runtime.py", "native_source_context.py", "pretool_killswitch.py", "hook_client.py",
+    "hook_lifecycle_runtime.py", "hook_native_tool.py", "hook_telemetry.py", "native_source_context.py",
+    "pretool_killswitch.py", "hook_client.py",
+    "path_first_guidance.py", "session_catalog_consolidator.py", "session_dynamic_guidance.py",
     "managed_session.py", "tool_call_forms.py", "managed-session.ps1", "managed-session.sh", "execution_platform.py",
+    "hook_resident_selection.py", "resident-handover.ps1", "resident-handover.sh",
     "managed_project_identity.py", "remote_identity.py",
     "hook-read-policy.json", "versioned_runtime_native.ps1", "pre-tool-hook.ps1", "post-tool-hook.ps1", "hook-facts.ps1", "terminal_probe.py", "bind-nudge.sh", "bind-nudge.ps1",
 )
@@ -45,7 +53,9 @@ TOOLS = (
 )
 
 
-def declared_copies(content: Path, root: Path, scope: str, shell: str, contextual: bool) -> list[dict]:
+def declared_copies(
+    content: Path, root: Path, scope: str, shell: str, contextual: bool,
+) -> list[dict[str, Any]]:
     """The owner's allowlist, not authority inferred from callback output."""
     publication = runtime._runtime_component("versioned_runtime_publication")
     result = []
@@ -63,6 +73,10 @@ def declared_copies(content: Path, root: Path, scope: str, shell: str, contextua
 
     for name in ("resolve-runtime.ps1", "resolve-runtime.sh"):
         add(content / "scripts" / name, root / "bin" / name, shell == "sh", required=True)
+    if (content / "bin" / "terminal-launch.ps1").is_file():
+        add(content / "bin" / "terminal-launch.ps1", root / "bin" / "terminal-launch.ps1", False)
+        add(content / "scripts" / "daemon_instances.ps1", root / "scripts" / "daemon_instances.ps1", False)
+        add(content / "scripts" / "daemon_instance_runtime.pyz", root / "scripts" / "daemon_instance_runtime.pyz", False)
     if scope == "wrappers":
         for name in HOOKS:
             source = (content / "src/agent_worktrees" if name == "native_source_context.py"
@@ -90,7 +104,7 @@ def declared_copies(content: Path, root: Path, scope: str, shell: str, contextua
     return result
 
 
-def parse_copies(plan: dict) -> list:
+def parse_copies(plan: dict[str, Any]) -> list[CopyBinding]:
     publication = runtime._runtime_component("versioned_runtime_publication")
     raw = Path(plan["copies"]).read_bytes()
     fields = raw.decode("utf-8").split("\0")
@@ -163,7 +177,7 @@ class HelperPublication:
 
 
 def publish(
-    plan: dict, directory: Path, metadata: dict[Path, tuple[int, int]],
+    plan: dict[str, Any], directory: Path, metadata: dict[Path, tuple[int, int]],
     validate_inputs: Callable[[], None],
 ) -> HelperPublication:
     publication = runtime._runtime_component("versioned_runtime_publication")

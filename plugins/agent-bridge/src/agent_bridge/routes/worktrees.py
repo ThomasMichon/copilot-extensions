@@ -8,15 +8,20 @@ refreshed periodically.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Collection
+import contextvars
 import json
 import logging
 import os
 import signal
+import subprocess
+import sys
 import threading
 import time
 from typing import Any
 
 from fastapi import APIRouter, FastAPI, HTTPException, Query, Request
+from fastapi.responses import JSONResponse
 
 from ..agent_registry import AgentConfig, AgentResolver
 from ..loop_governance import LoopGovernance
@@ -25,10 +30,20 @@ from ..session_manager import (
     DaemonDrainingError,
     SessionManager,
 )
+from .transcript_cache import coalescer_for_app as _transcript_coalescer_for_app
 from .worktree_binstub import resolve_local_binstub as _resolve_local_binstub
 from .worktree_entry import WorktreeEntry as _WorktreeEntry
-from .worktree_reporting import reported_machine
-from .worktree_refresh import DiscoveryReadError, ObservedRows, WorktreeRefreshOwner, is_option_unsupported, validate_inventory
+from .worktree_entry import observe_worktree_list as _observe_worktree_list
+from .worktree_entry import parse_worktree_list as _parse_worktree_list  # noqa: F401 -- compatibility export
+from .worktree_refresh import (
+    FRESH_SECONDS,
+    MAX_CRAWL_CONCURRENCY,
+    WORKTREE_TIMEOUT_SENTINEL,
+    DiscoveryReadError,
+    WorktreeRefreshOwner,
+    is_option_unsupported,
+    worktree_sources,
+)
 from .worktree_refresh import is_classify_unsupported as _is_classify_unsupported
 from .worktree_probe import (
     find_worktree_entry as _find_cached_worktree_entry,  # noqa: F401 -- native resume shares this owner boundary
@@ -54,6 +69,17 @@ _GOVERNANCE_BACKOFF_SECONDS = 10.0
 #: worktree the SessionManager doesn't hard-guard (local/SSH targets).
 _fresh_start_locks: dict[str, asyncio.Lock] = {}
 
+#: Per-crawl fan-out limiter so multi-source discovery stays bounded without
+#: changing ``_crawl_agent``'s call signature for existing monkeypatches.
+_CRAWL_SEMAPHORE: contextvars.ContextVar[asyncio.Semaphore | None] = contextvars.ContextVar(
+    "agent_bridge_worktree_crawl_semaphore", default=None,
+)
+#: Per-crawl map recording each source's post-semaphore read-start timestamp
+#: without altering ``_crawl_agent``'s call signature.
+_CRAWL_READ_ORDER: contextvars.ContextVar[dict[str, int] | None] = contextvars.ContextVar(
+    "agent_bridge_worktree_crawl_read_order", default=None,
+)
+
 
 class WorktreeDiscoveryCache:
     """In-memory cache for discovered worktrees.
@@ -63,9 +89,14 @@ class WorktreeDiscoveryCache:
     :meth:`crawl_if_empty`.
     """
 
-    def __init__(self, interval: float = 0) -> None:
+    def __init__(
+        self, interval: float = 0, *, max_crawl_concurrency: int = MAX_CRAWL_CONCURRENCY,
+    ) -> None:
+        if max_crawl_concurrency < 1:
+            raise ValueError("max_crawl_concurrency must be >= 1")
         self._cache: dict[str, list[_WorktreeEntry]] = {}
         self._interval = interval
+        self._max_crawl_concurrency = max_crawl_concurrency
         self._task: asyncio.Task[None] | None = None
         self._resolver: AgentResolver | None = None
         self._refresh = WorktreeRefreshOwner()
@@ -90,6 +121,7 @@ class WorktreeDiscoveryCache:
         # per-source `use_classify` caching (picker_tui.data_ssh).
         self._classify_unsupported: set[str] = set()
         self._fresh_unsupported: set[str] = set()
+        self._passive_unsupported: set[str] = set()
         # Coalesce concurrent same-id archived probes onto one in-flight
         # task instead of an N-agent stampede per call.
         self._archive_probe_inflight: dict[
@@ -172,7 +204,11 @@ class WorktreeDiscoveryCache:
 
     def _sync_sources(self, resolver: AgentResolver | None) -> None:
         self._cache = self._refresh.sync_sources(
-            resolver, self._cache, self._classify_unsupported, self._fresh_unsupported,
+            resolver,
+            self._cache,
+            self._classify_unsupported,
+            self._fresh_unsupported,
+            self._passive_unsupported,
         )
 
     def render_snapshot(self) -> dict[str, Any]:
@@ -180,6 +216,39 @@ class WorktreeDiscoveryCache:
         if self._refresh.needs_refresh(max_age=max(30.0, self._interval)):
             self._ensure_warm()
         return self._refresh.metadata(max_age=max(30.0, self._interval))
+
+    def warm_if_stale(self) -> None:
+        """Start the owned background refresh for an expired or failed source.
+
+        A non-empty cache is never recrawled by ``crawl_if_empty`` and
+        periodic discovery is off by default, so ordinary listings use this to
+        recover stale sources without waiting for the refresh.
+        """
+        if self._resolver is not None:
+            self.render_snapshot()
+
+    def warm_local_if_stale(
+        self, names: Collection[str], *, transport_free: bool = False,
+    ) -> asyncio.Task[None] | None:
+        """Start a single-flight local-only background refresh without touching remotes."""
+        resolver = self._resolver
+        if resolver is None or not names:
+            return None
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return None
+        self._sync_sources(resolver)
+        if not self._refresh.needs_local_refresh(names, max_age=FRESH_SECONDS):
+            return None
+        scoped = frozenset(names)
+        return self._refresh.ensure_local(
+            lambda epoch: self._do_crawl(
+                resolver, classify=False, epoch=epoch, only_sources=scoped,
+                **({"transport_free": True} if transport_free else {}),
+            ),
+            scope=scoped,
+        )
 
     def _ensure_warm(self) -> asyncio.Task[None] | None:
         resolver = self._resolver
@@ -210,7 +279,7 @@ class WorktreeDiscoveryCache:
             task = asyncio.create_task(_probe_archived_owner(worktree_id, resolver))
             self._archive_probe_inflight[worktree_id] = task
 
-            def _evict(t: asyncio.Task, wid: str = worktree_id) -> None:
+            def _evict(t: asyncio.Task[tuple[str, AgentConfig] | None], wid: str = worktree_id) -> None:
                 if self._archive_probe_inflight.get(wid) is t:
                     del self._archive_probe_inflight[wid]
 
@@ -235,7 +304,7 @@ class WorktreeDiscoveryCache:
             task = asyncio.create_task(_probe_live_worktree(worktree_id, resolver))
             self._live_probe_inflight[worktree_id] = task
 
-            def _evict(t: asyncio.Task, wid: str = worktree_id) -> None:
+            def _evict(t: asyncio.Task[tuple[str, _WorktreeEntry] | None], wid: str = worktree_id) -> None:
                 if self._live_probe_inflight.get(wid) is t:
                     del self._live_probe_inflight[wid]
 
@@ -282,51 +351,92 @@ class WorktreeDiscoveryCache:
     async def _do_crawl(
         self, resolver: AgentResolver | None, *, epoch: int,
         classify: bool = True, fresh: bool = False,
+        only_sources: Collection[str] | None = None,
+        transport_free: bool = False,
     ) -> None:
         """Crawl all eligible agents concurrently (the actual work).
 
         Only the refresh owner starts this operation. Publication is atomic
         and fenced against source replacement or shutdown.
         """
+        if not fresh:
+            # Yield one loop turn without calling asyncio.sleep so caller-triggered
+            # warm_if_stale()/render_snapshot() HTTP responses flush immediately
+            # without disturbing sleep-monkeypatching tests.
+            loop = asyncio.get_running_loop()
+            turn: asyncio.Future[None] = loop.create_future()
+
+            def _complete_turn() -> None:
+                if not turn.done():
+                    turn.set_result(None)
+
+            loop.call_soon(_complete_turn)
+            await turn
         self._sync_sources(self._resolver if self._resolver is not None else resolver)
         if resolver is None or not self._refresh.current(epoch):
             return
         eligible = [
-            (name, cfg) for name, cfg in resolver.agents.items()
+            (name, cfg) for name, cfg in worktree_sources(resolver).items()
             if cfg.project and cfg.worktree_discovery
+            and (only_sources is None or name in only_sources)
         ]
-        results = await asyncio.gather(
-            *(self._crawl_agent(name, cfg, resolver, epoch=epoch, classify=classify, **({"fresh": True} if fresh else {}))
-              for name, cfg in eligible),
-            return_exceptions=True,
-        )
-        result = self._governance.recheck("pre-mutation:update-worktree-cache") if self._governance else None
-        if result is not None and result.get("status") != "ready":
+        if only_sources is not None and not eligible:
+            return
+        inventory_only_names = getattr(resolver, "inventory_sources", None) or {}
+        from .worktree_inventory import _CRAWL_SELECTION
+
+        selection_token = None
+        if any(name in inventory_only_names and not cfg.host for name, cfg in eligible):
+            from ..session_lifecycle_cli import (
+                _agent_worktrees_environment, _agent_worktrees_launch_prefix,
+            )
+
+            try:
+                resolved_prefix = await asyncio.to_thread(
+                    _agent_worktrees_launch_prefix, allow_path_fallback=False,
+                )
+                shared_env = (
+                    await asyncio.to_thread(_agent_worktrees_environment)
+                    if resolved_prefix else None
+                )
+                selection_token = _CRAWL_SELECTION.set((
+                    tuple(resolved_prefix) if resolved_prefix else (),
+                    shared_env,
+                ))
+            except (OSError, ValueError, RuntimeError):
+                selection_token = _CRAWL_SELECTION.set(((), None))
+        read_order: dict[str, int] = {}
+        semaphore_token = _CRAWL_SEMAPHORE.set(asyncio.Semaphore(self._max_crawl_concurrency))
+        order_token = _CRAWL_READ_ORDER.set(read_order)
+        try:
+            results = await asyncio.gather(
+                *(self._crawl_agent(
+                    name, cfg, resolver, epoch=epoch, classify=classify,
+                    **({"fresh": True} if fresh else {}),
+                    **({"transport_free": True} if transport_free else {}),
+                )
+                  for name, cfg in eligible),
+                return_exceptions=True,
+            )
+        finally:
+            _CRAWL_READ_ORDER.reset(order_token)
+            _CRAWL_SEMAPHORE.reset(semaphore_token)
+            if selection_token is not None:
+                _CRAWL_SELECTION.reset(selection_token)
+        governance = self._governance.recheck("pre-mutation:update-worktree-cache") if self._governance else None
+        if governance is not None and governance.get("status") != "ready":
             raise RuntimeError(
                 "worktree discovery governance changed before cache update: "
-                f"{result.get('reason')}"
+                f"{governance.get('reason')}"
             )
 
         self._sync_sources(self._resolver if self._resolver is not None else resolver)
         if not self._refresh.current(epoch):
             return
-        updated = dict(self._cache)
-        errors: dict[str, str | None] = {}
-        observations: dict[str, float] = {}
-        for (name, _), result in zip(eligible, results):
-            if isinstance(result, BaseException):
-                log.warning("Worktree discovery failed for %s: %s", name, result)
-                errors[name] = (
-                    str(result) if isinstance(result, DiscoveryReadError) else "source-read-failed"
-                )
-            else:
-                updated[name] = result
-                errors[name] = None
-                observed = getattr(result, "observed", None)
-                if observed is not None:
-                    observations[name] = observed
-        self._cache = updated
-        self._refresh.published(epoch, errors, observed=observations)
+        self._cache = self._refresh.update_results(
+            epoch, self._cache, [name for name, _ in eligible], results,
+            read_order=read_order,
+        )
 
     async def _crawl_agent(
         self,
@@ -337,6 +447,7 @@ class WorktreeDiscoveryCache:
         epoch: int | None = None,
         classify: bool = True,
         fresh: bool = False,
+        transport_free: bool = False,
     ) -> list[_WorktreeEntry]:
         """List worktrees for a single agent via subprocess or SSH.
 
@@ -351,9 +462,17 @@ class WorktreeDiscoveryCache:
         if not project:
             return []
         if fresh and agent_name in self._fresh_unsupported:
+            if (order := _CRAWL_READ_ORDER.get()) is not None:
+                order[agent_name] = self._refresh.next_read_order()
             raise DiscoveryReadError("source-refresh-unsupported")
 
-        is_local = not config.host
+        is_local = (
+            is_native_local_source(config, resolver) if transport_free else not config.host
+        )
+        if transport_free and not is_local:
+            if (order := _CRAWL_READ_ORDER.get()) is not None:
+                order[agent_name] = self._refresh.next_read_order()
+            raise DiscoveryReadError("source-unavailable")
         host: str | None = None
         user: str | None = None
         if not is_local:
@@ -361,6 +480,8 @@ class WorktreeDiscoveryCache:
             try:
                 target = resolver.resolve(agent_name)
             except (KeyError, ValueError) as exc:
+                if (order := _CRAWL_READ_ORDER.get()) is not None:
+                    order[agent_name] = self._refresh.next_read_order()
                 log.warning("Cannot resolve agent %s for discovery: %s", agent_name, exc)
                 raise DiscoveryReadError("source-unavailable") from exc
             # If the resolved target is the local machine, run locally
@@ -371,72 +492,181 @@ class WorktreeDiscoveryCache:
                 host = target.host or config.host
                 user = target.user or config.ssh_user
 
-        async def _run(args: list[str], *, timeout: float | None = None):
-            if is_local:
-                return await _run_local_ex(project, args, timeout=timeout)
-            return await _run_ssh_ex(
-                host=host, user=user, project=project, args=args,
-                timeout=timeout,
-            )
+        inventory_only = agent_name in (getattr(resolver, "inventory_sources", None) or {})
+        read_started = time.monotonic()
+        timed_out = False
+        native_success = False
+        cancelled = False
 
-        legacy_args = ["list", "--json", "--mux-details", *(["--fresh"] if fresh else [])]
-        if not classify or agent_name in self._classify_unsupported:
-            raw, stderr = await _run(legacy_args)
+        async def _run(args: list[str], *, timeout: float | None = None) -> tuple[str | None, str]:
+            nonlocal read_started, timed_out
+            read_started = time.monotonic()
+            if is_local:
+                if inventory_only:
+                    from .worktree_inventory import (
+                        WINDOWS_CLEANUP_UNCONFIRMED, WINDOWS_READ_BUSY, read,
+                    )
+
+                    raw_out, err = await read(
+                        project, args,
+                        timeout=_CMD_TIMEOUT if timeout is None else timeout,
+                    )
+                    if raw_out is None and err in (WINDOWS_CLEANUP_UNCONFIRMED, WINDOWS_READ_BUSY):
+                        raise DiscoveryReadError(err)
+                else:
+                    raw_out, err = await _run_local_ex(project, args, timeout=timeout)
+            else:
+                raw_out, err = await _run_ssh_ex(
+                    host=host, user=user, project=project, args=args,
+                    timeout=timeout,
+                )
+            if raw_out is None and err == WORKTREE_TIMEOUT_SENTINEL:
+                timed_out = True
+            return raw_out, err
+
+        async def _fallback_passive(*, timeout: float | None = None) -> str | None:
+            if fresh or inventory_only or agent_name in self._passive_unsupported:
+                return None
+            if timeout is not None and timeout <= 0:
+                return None
+            passive_raw, passive_stderr = await _run(["list", "--json", "--passive"], timeout=timeout)
+            if passive_raw is None and is_option_unsupported(passive_stderr, "--passive"):
+                if self._refresh.current(epoch):
+                    self._passive_unsupported.add(agent_name)
+            return passive_raw
+
+        def _canonicalize_local(raw_text: str, entries: list[_WorktreeEntry]) -> list[_WorktreeEntry]:
+            if not is_local or not entries:
+                return entries
+            from ..bridge_observations import canonical_local_machine_for_context
+
+            canonical = canonical_local_machine_for_context(raw_text, resolver)
+            if canonical is not None:
+                for item in entries:
+                    if item.machine != canonical:
+                        item.machine = canonical
+            return entries
+
+        async def _execute() -> list[_WorktreeEntry]:
+            nonlocal native_success
+            used_passive_fallback = False
+            legacy_args = ["list", "--json", *(["--passive"] if inventory_only else ["--mux-details"]), *(["--fresh"] if fresh else [])]
+            if not classify or inventory_only or agent_name in self._classify_unsupported:
+                first_paint_deadline = time.monotonic() + _CMD_TIMEOUT
+                raw, stderr = await _run(legacy_args)
+                if raw is None:
+                    if fresh and is_option_unsupported(stderr, "--fresh"):
+                        if self._refresh.current(epoch):
+                            self._fresh_unsupported.add(agent_name)
+                        raise DiscoveryReadError("source-refresh-unsupported")
+                    remaining_budget = None if classify else first_paint_deadline - time.monotonic()
+                    raw = await _fallback_passive(timeout=remaining_budget)
+                    if raw is None:
+                        raise DiscoveryReadError("source-read-failed")
+                    used_passive_fallback = True
+                observed = _observe_worktree_list(
+                    raw, agent_name, fresh=fresh, read_started=read_started, retain=True,
+                )
+                _canonicalize_local(raw, observed)
+                native_success = observed.diagnostic is None and not used_passive_fallback
+                return observed
+
+            # worktree-finality-and-obligations (Phase 5): --classify is included
+            # so the crawl carries the canonical closure descriptor through to
+            # the cockpit projection. Two safety nets so a slow/old target never
+            # loses discovery entirely:
+            #   1. a longer, classify-specific timeout budget (the extra ~5 git
+            #      calls per worktree can exceed the base _CMD_TIMEOUT) -- a
+            #      timeout here falls back to the legacy (unclassified) call
+            #      rather than dropping the whole crawl to []. Only reachable
+            #      from the periodic loop/backfill, never the blocking first
+            #      paint (see ``classify=False`` above).
+            #   2. an explicit "--classify unrecognized" stderr check -- an
+            #      older agent-worktrees runtime falls back the same way. The
+            #      verdict is cached per agent (``_classify_unsupported``) so a
+            #      long-lived daemon probes a permanently-old runtime once.
+            classify_args = [*legacy_args, "--classify"]
+
+            raw, stderr = await _run(classify_args, timeout=_CLASSIFY_CMD_TIMEOUT)
             if raw is None:
                 if fresh and is_option_unsupported(stderr, "--fresh"):
                     if self._refresh.current(epoch):
                         self._fresh_unsupported.add(agent_name)
                     raise DiscoveryReadError("source-refresh-unsupported")
-                raise DiscoveryReadError("source-read-failed")
-            observed = validate_inventory(raw, fresh=fresh)
-            return ObservedRows(_parse_worktree_list(raw, agent_name), observed)
+                if stderr and _is_classify_unsupported(stderr):
+                    log.info(
+                        "agent %s: --classify unsupported by remote agent-worktrees; "
+                        "falling back to unclassified list",
+                        agent_name,
+                    )
+                    if self._refresh.current(epoch):
+                        self._classify_unsupported.add(agent_name)
+                else:
+                    log.warning(
+                        "agent %s: classified worktree list failed/timed out; "
+                        "falling back to unclassified list", agent_name,
+                    )
+                raw, stderr = await _run(legacy_args)
 
-        # worktree-finality-and-obligations (Phase 5): --classify is included
-        # so the crawl carries the canonical closure descriptor through to
-        # the cockpit projection. Two safety nets so a slow/old target never
-        # loses discovery entirely:
-        #   1. a longer, classify-specific timeout budget (the extra ~5 git
-        #      calls per worktree can exceed the base _CMD_TIMEOUT) -- a
-        #      timeout here falls back to the legacy (unclassified) call
-        #      rather than dropping the whole crawl to []. Only reachable
-        #      from the periodic loop/backfill, never the blocking first
-        #      paint (see ``classify=False`` above).
-        #   2. an explicit "--classify unrecognized" stderr check -- an
-        #      older agent-worktrees runtime falls back the same way. The
-        #      verdict is cached per agent (``_classify_unsupported``) so a
-        #      long-lived daemon probes a permanently-old runtime once.
-        classify_args = [*legacy_args, "--classify"]
+            if raw is None:
+                if fresh and is_option_unsupported(stderr, "--fresh"):
+                    if self._refresh.current(epoch):
+                        self._fresh_unsupported.add(agent_name)
+                    raise DiscoveryReadError("source-refresh-unsupported")
+                raw = await _fallback_passive()
+                if raw is None:
+                    raise DiscoveryReadError("source-read-failed")
+                used_passive_fallback = True
 
-        raw, stderr = await _run(classify_args, timeout=_CLASSIFY_CMD_TIMEOUT)
-        if raw is None:
-            if fresh and is_option_unsupported(stderr, "--fresh"):
-                if self._refresh.current(epoch):
-                    self._fresh_unsupported.add(agent_name)
-                raise DiscoveryReadError("source-refresh-unsupported")
-            if stderr and _is_classify_unsupported(stderr):
-                log.info(
-                    "agent %s: --classify unsupported by remote agent-worktrees; "
-                    "falling back to unclassified list",
-                    agent_name,
-                )
-                if self._refresh.current(epoch):
-                    self._classify_unsupported.add(agent_name)
-            else:
-                log.warning(
-                    "agent %s: classified worktree list failed/timed out; "
-                    "falling back to unclassified list", agent_name,
-                )
-            raw, stderr = await _run(legacy_args)
+            observed = _observe_worktree_list(
+                raw, agent_name, fresh=fresh, read_started=read_started, retain=True,
+            )
+            _canonicalize_local(raw, observed)
+            native_success = observed.diagnostic is None and not used_passive_fallback
+            return observed
 
-        if raw is None:
-            if fresh and is_option_unsupported(stderr, "--fresh"):
-                if self._refresh.current(epoch):
-                    self._fresh_unsupported.add(agent_name)
-                raise DiscoveryReadError("source-refresh-unsupported")
-            raise DiscoveryReadError("source-read-failed")
+        async def _admit_and_execute() -> list[_WorktreeEntry]:
+            nonlocal timed_out, cancelled
+            if (order := _CRAWL_READ_ORDER.get()) is not None:
+                order[agent_name] = self._refresh.next_read_order()
+            if not self._refresh.admit_source(agent_name, epoch=epoch):
+                raise DiscoveryReadError("source-circuit-open")
+            with self._refresh.hold_source(agent_name):
+                try:
+                    return await _execute()
+                except (TimeoutError, asyncio.TimeoutError, subprocess.TimeoutExpired):
+                    timed_out = True
+                    raise
+                except asyncio.CancelledError:
+                    cancelled = True
+                    self._refresh.cancel_source_probe(agent_name, epoch=epoch)
+                    raise
+                finally:
+                    if not cancelled:
+                        self._refresh.complete_source(
+                            agent_name, epoch=epoch, timed_out=timed_out, native_success=native_success,
+                        )
 
-        observed = validate_inventory(raw, fresh=fresh)
-        return ObservedRows(_parse_worktree_list(raw, agent_name), observed)
+        current_at_entry = self._refresh.current(epoch)
+        semaphore = _CRAWL_SEMAPHORE.get()
+        while True:
+            if semaphore is not None:
+                await semaphore.acquire()
+            try:
+                if self._refresh.closed or (current_at_entry and not self._refresh.current(epoch)):
+                    raise DiscoveryReadError("source-superseded")
+                holder = self._refresh.source_holder(agent_name)
+                if holder is None:
+                    return await _admit_and_execute()
+                if self._refresh.current(epoch) and self._refresh.source_suppressed(agent_name):
+                    raise DiscoveryReadError("source-circuit-open")
+            finally:
+                if semaphore is not None:
+                    semaphore.release()
+            # A queued crawl reserves neither the source nor a fan-out permit.
+            await asyncio.shield(holder)
+            if not self._refresh.current(epoch):
+                raise DiscoveryReadError("source-superseded")
 
     async def _loop(self, resolver: AgentResolver) -> None:
         first_pass = True
@@ -478,7 +708,7 @@ async def _run_local_ex(
 ) -> tuple[str | None, str]:
     """Like :func:`_run_local`, also returning stderr (empty on success) so
     a caller can distinguish a timeout/crash from a rejected flag."""
-    binstub_str = _resolve_local_binstub(project)
+    binstub_str = await asyncio.to_thread(_resolve_local_binstub, project)
     cmd = [binstub_str, *(args if args is not None else ["list", "--json"])]
     return await _exec_ex(cmd, timeout=timeout)
 
@@ -488,6 +718,14 @@ def _is_local_target(
 ) -> bool:
     """Use the resolver's selected identity for transport loopback."""
     return resolver.is_local_transport(ssh_host, execution_space_key=execution_space_key)
+
+
+def is_native_local_source(config: AgentConfig, resolver: AgentResolver) -> bool:
+    """Classify a static worktree source without preparing a spawn target."""
+    return not config.provider and (
+        not config.host
+        or (not config.spawn_command and resolver._is_local_loopback_agent(config))
+    )
 
 
 async def _run_ssh(
@@ -542,21 +780,13 @@ async def _exec_ex(
     """Like :func:`_exec`, also returning stderr (empty string on success
     or when unavailable) so a caller can distinguish a timeout/crash from
     a rejected flag."""
+    from ._worktree_exec_cleanup import spawn_exec_process
+
     proc: asyncio.subprocess.Process | None = None
+    job: Any = None
     eff_timeout = _CMD_TIMEOUT if timeout is None else timeout
     try:
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            # Run the child in its OWN session/process group so a timeout can
-            # reap the WHOLE subtree, not just the direct child. The discovery
-            # command (``<project> list --json --mux-details``) may shell out to
-            # per-worktree mux probes; if it ever spins again (#4439), killing
-            # only the top process would orphan those grandchildren and leave
-            # them pinning cores. POSIX-only; a no-op on Windows.
-            start_new_session=True,
-        )
+        proc, job = await spawn_exec_process(cmd)
         stdout, stderr = await asyncio.wait_for(
             proc.communicate(), timeout=eff_timeout,
         )
@@ -569,37 +799,47 @@ async def _exec_ex(
             )
             return None, stderr_text
         return stdout.decode(), stderr_text
-    except TimeoutError:
+    except (TimeoutError, asyncio.TimeoutError):
         log.error("Command timed out after %.0fs: %s", eff_timeout, " ".join(cmd))
+        if job is not None:
+            job.close()
+            job = None
         _kill_process_tree(proc)
         if proc:
             try:
                 await asyncio.wait_for(proc.communicate(), timeout=5)
             except Exception:
                 pass
-        return None, ""
+        return None, WORKTREE_TIMEOUT_SENTINEL
     except asyncio.CancelledError:
+        if job is not None:
+            job.close()
+            job = None
         if proc and proc.returncode is None:
             _kill_process_tree(proc)
             try:
-                await proc.communicate()
+                await asyncio.wait_for(proc.communicate(), timeout=5)
             except Exception:
                 pass
         raise
     except Exception:
         log.exception("Failed to run: %s", " ".join(cmd))
         return None, ""
+    finally:
+        if job is not None:
+            job.close()
 
 
 def _kill_process_tree(proc: asyncio.subprocess.Process | None) -> None:
-    """SIGKILL the child *and its process group* so no grandchild (e.g. a
-    mux probe) orphans and keeps pinning a core (#4439). Falls back to
-    the child alone where process groups aren't available. Never raises.
+    """Terminate the child *and its owned subtree* so no grandchild (e.g. a
+    venv worker or mux probe) orphans on timeout (#4439). Uses process-group
+    SIGKILL on POSIX and identity-bound leaf-first termination on Windows.
+    Never raises.
     """
     if proc is None or proc.returncode is not None:
         return
     pid = proc.pid
-    if hasattr(os, "killpg") and hasattr(os, "getpgid"):
+    if sys.platform != "win32" and hasattr(os, "killpg") and hasattr(os, "getpgid"):
         try:
             os.killpg(os.getpgid(pid), signal.SIGKILL)
             return
@@ -607,68 +847,14 @@ def _kill_process_tree(proc: asyncio.subprocess.Process | None) -> None:
             return
         except OSError:
             pass  # group unavailable -- fall through to a direct child kill
+    if sys.platform == "win32":
+        from ._worktree_exec_cleanup import kill_windows_process_tree
+
+        kill_windows_process_tree(pid)
     try:
         proc.kill()
     except (ProcessLookupError, OSError):
         pass
-
-
-def _parse_worktree_list(raw: str, agent_name: str) -> list[_WorktreeEntry]:
-    """Parse agent-worktrees JSON output into WorktreeEntry objects."""
-    try:
-        data = json.loads(raw)
-    except json.JSONDecodeError:
-        log.error("Invalid JSON from worktree list for %s: %s", agent_name, raw[:200])
-        return []
-
-    # Handle enveloped ({"version":1,"worktrees":[...]}) or flat list
-    items = data.get("worktrees", data) if isinstance(data, dict) else data
-    if not isinstance(items, list):
-        return []
-
-    try:
-        reporter = reported_machine(data)
-    except ValueError as exc:
-        raise DiscoveryReadError("source-reporting-malformed") from exc
-    entries: list[_WorktreeEntry] = []
-    for w in items:
-        if not isinstance(w, dict):
-            log.warning("Invalid worktree row from %s", agent_name)
-            continue
-        wt_id = w.get("id") or w.get("name", "")
-        if not isinstance(wt_id, str) or not wt_id:
-            continue
-        entries.append(_WorktreeEntry(
-            id=wt_id,
-            agent_name=agent_name,
-            machine=reporter if reporter is not None else w.get("machine", agent_name),
-            path=w.get("path", ""),
-            branch=w.get("branch", ""),
-            status=w.get("status", "active" if w.get("active") else "ended"),
-            title=w.get("title"),
-            started_at=w.get("started_at"),
-            resume_count=w.get("resume_count", 0),
-            session_count=w.get("session_count", 0),
-            turn_count=w.get("turn_count", 0),
-            mux_session=bool(w.get("mux_session", False)),
-            mux_clients=w.get("mux_clients"),
-            mux_attached=w.get("mux_attached"),
-            # #2668: taxonomy marks (absent on older agent-worktrees -> None/shown).
-            interface=w.get("interface"),
-            origin=w.get("origin"),
-            picker_hidden=bool(w.get("picker_hidden", False)),
-            # #2956: status core -- disposition + derived live pulse.
-            follow_up=bool(w.get("follow_up", False)),
-            summary=w.get("summary"),
-            status_note_at=w.get("status_note_at"),
-            live_intent=w.get("live_intent"),
-            live_intent_at=w.get("live_intent_at"),
-            live_intent_idle=bool(w.get("live_intent_idle", False)),
-            # Phase 5: raw/opaque passthrough, absent unless --classify ran.
-            closure=w.get("closure") if isinstance(w.get("closure"), dict) else None,
-            bound_agent=w.get("bound_agent") or None,
-        ))
-    return entries
 
 
 # -- Singleton cache (initialized via app lifespan) ---------------------------
@@ -705,9 +891,9 @@ async def list_worktrees(
     that have been deleted from disk are not returned (the binstub only
     reports what physically exists).
 
-    Each worktree is decorated with linkage to its most recent bridge
-    session (if any) so consumers can load history, resume, or detect a
-    session that is still live:
+    Each worktree prefers a live qualified bridge record over an inactive
+    predecessor, retaining recency within each class, so consumers can load
+    history, resume, or detect a session that is still live:
 
     - ``session_id``: latest bridge session for this worktree, or None
     - ``acp_session_id``: that session's ACP-sourced id (durable identity),
@@ -743,23 +929,59 @@ async def list_worktrees(
         refresh_result = await cache.refresh_live()
     elif not render:
         await cache.crawl_if_empty()
+        cache.warm_if_stale()
     metadata = cache.render_snapshot() if render and not refresh else cache._refresh.metadata()
     groups = cache.get_all()
 
-    # Build worktree_id -> latest bridge session map for linkage. A worktree
-    # may have had several sessions over its life; list_sessions() is
-    # already sorted newest-first, so the first match per worktree wins.
-    latest_by_wt: dict[str, Any] = {}
+    sessions_by_wt: dict[str, list[Any]] = {}
     mgr = getattr(request.app.state, "session_manager", None)
-    if mgr is not None:
+    resolver = getattr(request.app.state, "resolver", None)
+    from ..local_session_catalog import REPOSITORY_INVENTORY_UNAVAILABLE
+
+    if getattr(resolver, "repository_inventory_unavailable", False):
+        metadata = {
+            **metadata, "completeness": "incomplete",
+            "repository_inventory": {
+                "availability": "unavailable", "reason": REPOSITORY_INVENTORY_UNAVAILABLE,
+            },
+        }
+    deferred = getattr(request.app.state, "deferred_cold_start", None)
+    if deferred is not None and not deferred.loaded:  # passive start before it owns sessions
+        metadata = {
+            **metadata, "completeness": "incomplete",
+            "bridge_sessions": {"availability": "unavailable", "reason": "sessions_not_loaded"},
+        }
+    elif mgr is not None:
         for session in mgr.list_sessions():
             wt_id = getattr(session.target, "worktree_id", None)
-            if wt_id and wt_id not in latest_by_wt:
-                latest_by_wt[wt_id] = session
+            if wt_id:
+                sessions_by_wt.setdefault(wt_id, []).append(session)
 
-    def _decorate(wt: _WorktreeEntry) -> dict[str, Any]:
+    from ..workspace_transport_identity import identity as transport_identity
+
+    owner_targets: dict[str, tuple[str, str | None] | None] = {}
+
+    def _decorate(owner: str, wt: _WorktreeEntry) -> dict[str, Any]:
         entry = wt.to_dict()
-        session = latest_by_wt.get(wt.id)
+        config = getattr(resolver, "agents", {}).get(owner)
+        candidates = [
+            candidate for candidate in sessions_by_wt.get(wt.id, [])
+            if config is not None and isinstance(config.project, str)
+            and candidate.agent_name == owner
+            and candidate.target.project == config.project and candidate.target.cwd == wt.path
+        ]
+        candidates.sort(
+            key=lambda candidate: candidate.status.value in {"created", "starting", "running", "idle"},
+            reverse=True,
+        )
+        if resolver is not None and candidates and owner not in owner_targets:
+            owner_targets[owner] = transport_identity(resolver, owner)
+        expected = owner_targets.get(owner)
+        session = next((
+            candidate for candidate in candidates
+            if expected is not None
+            and (candidate.target.type, candidate.target.host) == expected
+        ), None)
         if session is not None:
             public_status, at_rest, _liveness = session.public_state()
             status = public_status.value
@@ -782,7 +1004,7 @@ async def list_worktrees(
 
     return {
         "groups": {
-            name: [_decorate(wt) for wt in worktrees]
+            name: [_decorate(name, wt) for wt in worktrees]
             for name, worktrees in groups.items()
         },
         "discovery": metadata,
@@ -802,7 +1024,7 @@ def _latest_session_for_worktree(mgr: Any, worktree_id: str) -> Any:
 @router.post("/api/v1/worktrees/{worktree_id}/resume", response_model=SessionInfo)
 async def resume_worktree(
     worktree_id: str, request: Request, reclaim: bool = False, strict: bool = False
-) -> SessionInfo:
+) -> SessionInfo | JSONResponse:
     """Keep the original HTTP shape while always preserving the native head."""
     from ..worktree_native_resume import resume_native_worktree
 
@@ -828,7 +1050,7 @@ async def handoff_worktree(
 
     mgr = getattr(request.app.state, "session_manager", None)
     session = _latest_session_for_worktree(mgr, worktree_id)
-    if session is None:
+    if mgr is None or session is None:
         raise HTTPException(
             status_code=404,
             detail=f"No session found for worktree {worktree_id}",
@@ -881,7 +1103,7 @@ async def handoff_worktree_request(
 
     mgr = getattr(request.app.state, "session_manager", None)
     session = _latest_session_for_worktree(mgr, worktree_id)
-    if session is None:
+    if mgr is None or session is None:
         raise HTTPException(
             status_code=404,
             detail=f"No session found for worktree {worktree_id}",
@@ -923,40 +1145,46 @@ async def handoff_worktree_request(
 # -- Session reading (worktree-scoped) ----------------------------------------
 
 
+async def _run_for_agent_ex(
+    agent_name: str,
+    config: AgentConfig,
+    resolver: AgentResolver,
+    args: list[str],
+) -> tuple[str | None, str]:
+    """Like :func:`_run_for_agent`, also returning stderr for option-support checks."""
+    if not config.project:
+        return None, ""
+    if not config.host:
+        return await _run_local_ex(config.project, args)
+    try:
+        target = resolver.resolve(agent_name)
+    except (KeyError, ValueError) as exc:
+        log.warning("Cannot resolve agent %s for session read: %s", agent_name, exc)
+        return None, str(exc)
+    if _is_local_target(target.host, resolver, target.execution_space_key):
+        return await _run_local_ex(config.project, args)
+    if target.ssh_shell in {"pwsh", "powershell", "cmd"}:
+        return await _run_ssh_ex(
+            host=target.host or config.host, user=target.user or config.ssh_user,
+            project=config.project, args=args, ssh_shell=target.ssh_shell,
+        )
+    return await _run_ssh_ex(
+        host=target.host or config.host,
+        user=target.user or config.ssh_user,
+        project=config.project,
+        args=args,
+    )
+
+
 async def _run_for_agent(
     agent_name: str,
     config: AgentConfig,
     resolver: AgentResolver,
     args: list[str],
 ) -> str | None:
-    """Run ``<project> <args>`` on the host that owns ``agent_name``.
-
-    Mirrors the host dispatch in ``_crawl_agent`` (local vs SSH, resolved
-    through topology), but with an arbitrary subcommand instead of the
-    hardcoded ``list --json``.
-    """
-    if not config.project:
-        return None
-
-    if not config.host:
-        return await _run_local(config.project, args)
-
-    try:
-        target = resolver.resolve(agent_name)
-    except (KeyError, ValueError) as exc:
-        log.warning("Cannot resolve agent %s for session read: %s", agent_name, exc)
-        return None
-
-    if _is_local_target(target.host, resolver, target.execution_space_key):
-        return await _run_local(config.project, args)
-
-    return await _run_ssh(
-        host=target.host or config.host,
-        user=target.user or config.ssh_user,
-        project=config.project,
-        args=args,
-        **({"ssh_shell": target.ssh_shell} if target.ssh_shell in {"pwsh", "powershell", "cmd"} else {}),
-    )
+    """Run ``<project> <args>`` on the host that owns ``agent_name``."""
+    stdout, _stderr = await _run_for_agent_ex(agent_name, config, resolver, args)
+    return stdout
 
 
 @router.get("/api/v1/worktrees/{worktree_id}/sessions")
@@ -1065,13 +1293,20 @@ async def get_worktree_lineage(
 
 @router.get("/api/v1/worktrees/{worktree_id}/sessions/{session_id}/transcript")
 async def get_worktree_session_transcript(
-    worktree_id: str, session_id: str, request: Request,
+    worktree_id: str,
+    session_id: str,
+    request: Request,
+    tail: int | None = Query(default=None, ge=1, le=5000),
 ) -> dict[str, Any]:
     """Return the rendered transcript for a session in a worktree.
 
     Shells out to ``<project> session-transcript <session_id> --json`` on
-    the machine that owns the worktree, so Neuron Forge (or any consumer)
-    can view a CLI transcript for *any* session in *any* worktree.
+    the machine that owns the worktree, so a consumer can view a CLI
+    transcript for *any* session in *any* worktree. When ``tail`` is given,
+    passes ``--tail <N>`` to read from EOF (falling back to an unbounded
+    read plus slice for older remote binaries) and short-TTL caches the
+    bounded response; concurrent requests always coalesce into a single
+    subprocess invocation.
 
     Falls through to a registered cold-store provider when there is no
     live owning agent, or the owning agent's local session-state has
@@ -1081,64 +1316,79 @@ async def get_worktree_session_transcript(
     cache = cache_for_app(request.app)
     await cache.crawl_if_empty()
 
-    owner = await _owning_agent(worktree_id, request)
-    agent_name: str | None = None
-    events: list[Any] = []
-    meta: dict[str, Any] | None = None
+    async def _load() -> dict[str, Any]:
+        owner = await _owning_agent(worktree_id, request)
+        agent_name: str | None = None
+        events: list[Any] = []
+        meta: dict[str, Any] | None = None
 
-    if owner is not None:
-        agent_name, config = owner
-        resolver = request.app.state.resolver
-        raw = await _run_for_agent(
-            agent_name, config, resolver,
-            ["session-transcript", session_id, "--json"],
-        )
-        if raw is None:
-            raise HTTPException(
-                status_code=502,
-                detail=f"Failed to read transcript for session {session_id}",
-            )
-        try:
-            data = json.loads(raw)
-        except json.JSONDecodeError as exc:
-            raise HTTPException(
-                status_code=502,
-                detail=f"Invalid transcript JSON for session {session_id}",
-            ) from exc
-        events = data.get("events", []) if isinstance(data, dict) else []
-        meta = data.get("meta") if isinstance(data, dict) else None
+        if owner is not None:
+            agent_name, config = owner
+            resolver = request.app.state.resolver
+            if tail is not None:
+                raw, stderr = await _run_for_agent_ex(
+                    agent_name, config, resolver,
+                    ["session-transcript", session_id, "--tail", str(tail), "--json"],
+                )
+                if raw is None and is_option_unsupported(stderr, "--tail"):
+                    raw = await _run_for_agent(
+                        agent_name, config, resolver,
+                        ["session-transcript", session_id, "--json"],
+                    )
+            else:
+                raw = await _run_for_agent(
+                    agent_name, config, resolver,
+                    ["session-transcript", session_id, "--json"],
+                )
+            if raw is None:
+                raise HTTPException(
+                    status_code=502,
+                    detail=f"Failed to read transcript for session {session_id}",
+                )
+            try:
+                data = json.loads(raw)
+            except json.JSONDecodeError as exc:
+                raise HTTPException(
+                    status_code=502,
+                    detail=f"Invalid transcript JSON for session {session_id}",
+                ) from exc
+            events = data.get("events", []) if isinstance(data, dict) else []
+            if tail is not None and len(events) > tail:
+                events = events[-tail:]
+            meta = data.get("meta") if isinstance(data, dict) else None
 
-    if not events:
-        mgr: SessionManager = request.app.state.session_manager
-        cold = await mgr.fetch_cold_store_session(session_id)
-        # ``cold is not None`` is already the provider's validated identity
-        # hit -- a legitimate archive can have zero events, so gate on
-        # ``worktree_id`` instead of event truthiness: this route is
-        # worktree-scoped but cold-store is keyed by session_id alone, so a
-        # provider answer for a *different* worktree_id must not be
-        # accepted as this worktree's transcript.
-        if cold is not None and (
-            cold.worktree_id is None or cold.worktree_id == worktree_id
-        ):
-            events = list(cold.events)
-            meta = {
-                "read_only": True,
-                "at_rest": True,
-                "worktree_id": cold.worktree_id,
-            }
-        elif owner is None:
-            raise HTTPException(
-                status_code=404,
-                detail=f"Worktree {worktree_id} not found on any agent",
-            )
+        if not events:
+            mgr: SessionManager = request.app.state.session_manager
+            cold = await mgr.fetch_cold_store_session(session_id)
+            if cold is not None and (
+                cold.worktree_id is None or cold.worktree_id == worktree_id
+            ):
+                events = list(cold.events[-tail:] if tail is not None else cold.events)
+                meta = {
+                    "read_only": True,
+                    "at_rest": True,
+                    "worktree_id": cold.worktree_id,
+                }
+            elif owner is None:
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"Worktree {worktree_id} not found on any agent",
+                )
 
-    return {
-        "worktree_id": worktree_id,
-        "agent_name": agent_name,
-        "session_id": session_id,
-        "events": events,
-        "meta": meta,
-    }
+        return {
+            "worktree_id": worktree_id,
+            "agent_name": agent_name,
+            "session_id": session_id,
+            "events": events,
+            "meta": meta,
+        }
+
+    coalescer = _transcript_coalescer_for_app(request.app)
+    return await coalescer.get_or_fetch(
+        (worktree_id, session_id, tail),
+        _load,
+        cacheable=tail is not None,
+    )
 
 
 @router.post("/api/v1/worktrees/{worktree_id}/restart")

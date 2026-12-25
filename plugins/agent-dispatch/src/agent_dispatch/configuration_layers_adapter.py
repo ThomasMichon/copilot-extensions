@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -42,8 +43,9 @@ def configuration_report(root: Path) -> dict[str, Any] | None:
             return None
         except OSError as error:
             raise ConfigurationError("optional Worktrees installation could not be inspected") from error
+    prefix = (agent_worktrees_launch_prefix() or ()) if own is not None else ()
     report = read_owner_context(
-        agent_worktrees_launch_prefix() if own is not None else None,
+        prefix,
         str(root),
         environment=agent_worktrees_environment(),
     )
@@ -55,7 +57,9 @@ def configuration_report(root: Path) -> dict[str, Any] | None:
     return report
 
 
-def surface_layers(report: dict[str, Any], surface: str, *, observe_sources: bool = False):
+def surface_layers(
+    report: dict[str, Any], surface: str, *, observe_sources: bool = False,
+) -> Iterator[tuple[Path, Path, str, str]]:
     context = context_from_owner(report)
     base = Path(context["base_root"])
     roots = [(base, "repository", "base")]
@@ -79,7 +83,9 @@ def surface_layers(report: dict[str, Any], surface: str, *, observe_sources: boo
             yield root, directory, tier, origin
 
 
-def layer_record(context, root, path, tier, origin, values):
+def layer_record(
+    context: dict[str, Any], root: Path, path: Path, tier: str, origin: str, values: dict[str, Any],
+) -> dict[str, Any]:
     layer = {
         "id": str(path), "tier": tier, "origin": origin, "values": values,
         "source": {"root": str(root), "path": path.relative_to(root).as_posix()},
@@ -92,21 +98,28 @@ def layer_record(context, root, path, tier, origin, values):
     return layer
 
 
-def read_registrar_layers(report, *, owner=None, directory_reads=None, document_reads=None):
+def read_registrar_layers(
+    report: dict[str, Any],
+    *,
+    owner: str | None = None,
+    directory_reads: dict[Path, Any] | None = None,
+    document_reads: dict[Path, str | None] | None = None,
+) -> list[Any]:
+    from . import registrar_doc_cache
     from .registrar import RegistrarError
     from .registrar_discovery import _decode, _iter_declaration_files, read_declaration_file_set
     from .registrar_document import expand_declaration_document
     from .registrar_source_revision import record_document_read
 
     context = context_from_owner(report)
-    records = {}
-    atomic = {}
-    origins = {}
+    records: dict[str, list[dict[str, Any]]] = {}
+    atomic: dict[str, Any] = {}
+    origins: dict[str, tuple[Path, Path, Path]] = {}
     for root, directory, tier, origin in surface_layers(
         report, "registrar", observe_sources=directory_reads is not None,
     ):
-        names = set()
-        observed = {}
+        names: set[str] = set()
+        observed: dict[Path, Any] = {}
         paths = _iter_declaration_files(directory, directory_reads=observed)
         if directory_reads is not None:
             # Optional local preferences are normally absent. Their absence
@@ -116,9 +129,10 @@ def read_registrar_layers(report, *, owner=None, directory_reads=None, document_
                 if status != "missing" or tier == "repository"
             })
         for path in paths:
-            text = path.read_text(encoding="utf-8")
+            text, document = registrar_doc_cache.read_and_decode_document(
+                path, path.suffix, lambda raw, suf: _decode(raw, suf, where=str(path)),
+            )
             record_document_read(document_reads, path, text)
-            document = dict(_decode(text, path.suffix, where=str(path)))
             # Resource/recipe kinds keep their native whole-document supplier,
             # reference and activation contracts; ordinary lane preferences
             # merge before the existing strict native parser.

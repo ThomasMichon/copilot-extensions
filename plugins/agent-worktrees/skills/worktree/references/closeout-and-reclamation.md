@@ -11,14 +11,27 @@ semantics allow a resource to persist without blocking completion merely because
 its bytes remain. Preserve effort, PR, protected-pair and accepted-transfer gates;
 do not clear unfinished responsibility with a generic release.
 
+**No-handoff close-out:** complete the close-out chain directly in the current
+session rather than handing off solely to finalize — recursively settle
+outbound child claims bottom-up, land or explicitly dispose of remaining WIP,
+reconcile the owning effort/tracker, and run `finalize` to a passing result.
+Preserve all safety, PR, and operator-approval gates while doing so.
+
 Finalization does not require deletion. Physical reclamation is a separate
 explicit cleanup decision, initiated by an agent or the user under applicable
 scope and retention policy. Record finalized-retained storage honestly.
 
-**Current runtime compatibility:** installed `finalize` implementations may
+**Explicit retention:** selected runtimes supporting
+`get finalize-retention` schema `agent-worktrees.finalize-retention`, version 1,
+accept `finalize --retain-checkout`. This completes the normal source, PR,
+effort, producer and child gates but deliberately keeps the checkout and branch.
+Use `claims retained [--worktree-id ID] --json` for bounded known child discovery,
+including settled edges. Neither operation authorizes physical removal.
+
+**Legacy runtime compatibility:** older `finalize` implementations may
 also remove an eligible idle checkout as part of their existing lifecycle.
-This guidance does not change those implementations or introduce a retain-only
-flag. Inspect the selected command's actual behavior and preview. If logical-only
+Do not infer support from a newer payload's package version. Inspect the selected
+runtime's actual support and preview. If logical-only
 finalization is required but unavailable, keep the checkout and report that
 unsupported boundary rather than hand-editing state or running deletion anyway.
 An authorized removing closeout still uses the managed owner, never raw removal.
@@ -33,7 +46,8 @@ destination-artifact ledger.
 
 Agendas and journals belong in owner-resolved local history outside disposable
 checkouts. Existing checkout-local history remains protected until owner-led
-rescue/disposition; an ignored path is not automatically disposable or archival.
+rescue/disposition; an ignored history home is not automatically disposable or
+archival, although ordinary ignored build output is removed with the checkout.
 Checkout retirement, consistent archive collection and history deletion remain
 separate decisions. A backup or copy attempt is not accepted transfer or completion.
 

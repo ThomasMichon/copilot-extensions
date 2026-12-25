@@ -145,6 +145,16 @@ force replacement, native experiment, hook bypass or resource release.
 Normal review, complete current receiving readback and a separate source
 judgment precede any tracking retirement; no new generic ACK is required.
 
+### Continuing #4307 Linux/WSL diagnostic custody
+
+The finite Linux/WSL lane below preserves the existing Bridge/startup source,
+platform-validation and resource owners. It does not broaden, contact or
+displace #3303's bounded Windows cold-hook claimant, absorb its inherited
+acceptance, or appoint an executor. Existing holds, budgets and operation
+permissions remain unchanged. Normal reviewed delivery and complete current
+receiving readback precede a separate #4307 tracking judgment; planned intake
+is neither a diagnostic run nor permission to execute hooks or native workloads.
+
 ## Context
 
 This effort is seeded directly from a live investigation this session (see
@@ -364,27 +374,32 @@ or whole-parent completion gate is added.
   atomic claim stay deferred. Native context-only continuation and new-process cutover
   remain separate.
 
-- [ ] **P2830-6:** Inherited2633 row1: keep bounded project/config/plan resolution
+- [x] **P2830-6:** Inherited2633 row1: keep bounded project/config/plan resolution
   INCLUDING direct fallback's own resolution; do not cancel so early that required
   resolution becomes unbounded.
 
-- [ ] **P2830-7:** Inherited2633 row2: disarm at ACTUAL handoff BEFORE legitimate
+- [x] **P2830-7:** Inherited2633 row2: disarm at ACTUAL handoff BEFORE legitimate
   long-lived local executable or interactive SSH child wait; preserve healthy Windows
   launcher-wait cancellation and normal lifetime without timeout enlargement.
 
-- [ ] **P2830-8:** Inherited2633 row3: unconditional normal/error/SystemExit
+- [x] **P2830-8:** Inherited2633 row3: unconditional normal/error/SystemExit
   cancellation; synthetic timer/child/blocking-wait controls observe timer already
   disarmed INSIDE wait. No real watchdog, budget sleep, process launch/probe/termination
   for this ordering proof.
 
-- [ ] **P2830-9:** Inherited2633 row4: conservative full-ancestor/snapshot/live-edge
+- [x] **P2830-9:** Inherited2633 row4: conservative full-ancestor/snapshot/live-edge
   safeguards; live Copilot/mux/SSH/WSL vetoes, service/self/age/signature gates and
   explicit termination authority. Unknown ancestry/claim visibility is non-authorizing.
 
-- [ ] **P2830-10:** Inherited2633 row5: CPython-close and larger repeated-trigger remain
+- [x] **P2830-10:** Inherited2633 row5: CPython-close and larger repeated-trigger remain
   hypotheses unless established. Original2830 native incident acceptance stays
   separately owned; finite watchdog boundary does not complete the incident or wait for
   all parents.
+
+Finite source acceptance: [#13291 and its qualification record](journal/2026/11.18-watchdog-handoff.md)
+resolve only these five inherited rows at their original synthetic/source tier.
+The ancestry/reaper logic and custody are preserved, not requalified as native
+incident recovery. P2830-1..5, P2830-11, V2830-1/3 and G2830 remain open.
 
 - [ ] **P2830-11:** Source-specific canonical restriction: Keep2830 as FULL incident
   owner;4282/2457/2633 are bounded related scopes, not exhaustive successors. No
@@ -526,6 +541,44 @@ first unresolved gate and independent full-harness qualification.
 - [ ] **V4547-E:** Keep the three original variants independently attributable;
   source or contained evidence must not be relabeled installed/native proof.
 
+### Direct retained #4307 Linux/WSL diagnostic contract
+
+All rows remain unchecked. This is the original finite platform-flow obligation,
+not another full-roster baseline or a replacement for existing startup phases.
+
+- [ ] **P4307-1:** Identify the Linux/WSL equivalent of the prior Windows-focused
+  startup-hook hang diagnostic flow and its actual hook/reconciliation boundary.
+  Attribute platform, supported caller/version, relevant configuration and
+  blocking stage; do not substitute a different upstream MCP-connect failure,
+  isolated stamp/no-flock component or generic portable source inspection.
+- [ ] **P4307-2:** Revalidate that flow on a Linux/WSL host through the existing
+  authorized validation owner. Record attributable findings, including a
+  genuinely clean result if no blocking reconciliation is discovered, rather
+  than assuming Windows behavior or inferring native success from source tests.
+- [ ] **P4307-3:** Harden every blocking reconciliation path established by
+  that flow using bounded and/or asynchronous behavior, rather than leaving
+  the demonstrated path synchronously blocking. Preserve intended instruction
+  delivery, registration and daemon/reconciliation behavior, existing deadline
+  budgets and truthful failure/recovery outcomes.
+- [ ] **P4307-4:** Record the diagnosis, any resulting finite corrections and
+  their re-verification. Credit #3098's async metadata/readiness, #2241's
+  historical WSL upstream-connect fix and the existing WSL no-flock stamp case
+  only at their actual component scope. This lane neither waits for the entire
+  independent 20/20 programme nor qualifies it by itself.
+- [ ] **V4307-1:** Establish an attributable actual Linux/WSL execution of the
+  equivalent startup-hook diagnostic flow, with its observed blocking or clean
+  outcome and honest unavailable coverage. Portable code, a Windows result or
+  an unrelated WSL component witness is not this result.
+- [ ] **V4307-2:** For each blocker actually found, qualify the bounded/async
+  correction at its real caller and preserve the hook's intended work and
+  failure semantics. Reuse relevant existing regression evidence and record
+  the platform-flow recheck; do not add an arbitrary new run count or all-host
+  matrix.
+- [ ] **V4307-3:** Keep historical component, source/contained and actual
+  platform-flow evidence distinct. Preserve the independent Windows claim,
+  source/resource holds and existing budgets; no native execution, process
+  intervention, installation or deployment follows from this tracking intake.
+
 ## Validation Plan
 
 - [ ] 20/20 clean full-harness starts: all 3 real extensions (and any others
@@ -592,7 +645,7 @@ first unresolved gate and independent full-harness qualification.
   dirty/unpushed/live/unknown safeguards. Original trigger may remain explicitly
   unknown.
 
-- [ ] **V2830-2:** For the FIVE inherited2633 rows, use synthetic
+- [x] **V2830-2:** For the FIVE inherited2633 rows, use synthetic
   timer/child/blocking-wait controls: required fallback resolution stays bounded, timer
   is already disarmed at actual handoff before legitimate wait, finally cancels on
   normal/error/SystemExit. No real watchdog, timeout-budget sleep, process
@@ -713,10 +766,46 @@ lane inherits the whole-parent/native gate as a prerequisite to planned intake.
   every-adopter/native rollout or historical-slot remediation to finish first;
   it does not weaken those incumbent gates or authorize their execution.
 
+### Global validation for #4307
+
+- [ ] **G4307:** Resolve every P4307-1 through 4 and V4307-1 through 3 at the
+  original finite Linux/WSL diagnostic-and-established-blocker tier. Preserve
+  the existing full-roster 20/20 gate and other independently owned lanes,
+  without making their completion a prerequisite for this finite slice.
+  Reviewed planned receiving is not technical completion, native evidence,
+  source/claim reassignment or resource release.
+
 ## Proposal
 
-_Pending — first 20-attempt baseline batch (Phase 1) will inform whether this
-needs a design doc beyond the Round Ledger itself._
+**Vision-alignment steering (2026-12-04, `#15438`):** Re-anchor Phases 1–3
+and the Round Ledger to the consolidated `sessionStart` architecture landed in
+`#15387`, `#15405`, `#15412`, `#15420`, and `#15423` and ratified in
+[`visions/plugin-services/README.md`](../../../visions/plugin-services/README.md)
+(`consolidated-session-hooks-and-batched-discovery`,
+`proportionate-cooperation-safeguards`, `self-auditing-drop-in-composition`):
+
+1. **Per-plugin `bootstrap-check`, `register-*`, and `write-session-guidance`
+   `sessionStart` hooks are retired (32 -> 1).** Do not add or tune individual
+   per-plugin `sessionStart` hooks to fix startup regressions; marketplace
+   `sessionStart` work executes in one consolidated `agent-worktrees` pass
+   (declarative catalog projection via `session_catalog_consolidator.py` +
+   concurrent dynamic guidance via `session_dynamic_guidance.py` within the
+   16 KiB budget, with input-keyed caching for successful outputs). Bounded
+   failure backoff for persistently failing dynamic guidance writers (which
+   `session_dynamic_guidance.py` does not yet retain across launches) remains
+   open convergence work under this effort and `#15438`.
+2. **Focus Phase 1–3 measurement and regression guards on the live startup
+   surface:** (a) the single consolidated `agent-worktrees` `sessionStart` pass
+   and its dynamic plugin runners, (b) plugin extension host initialization
+   (`ready` without mid-turn `exit code=1`), (c) non-marketplace consumer
+   `sessionStart` hooks, and (d) preventing multi-hop shell wrapper chains
+   (`cmd -> conhost -> pwsh -> python`), defensive uncached re-scans, or coarse
+   shared-data lock holds during startup.
+3. Preserve all retained `#1151`/`#2830`/`#3944`/`#3945`/`#4547`/`#4307`
+   acceptance clauses, Round Ledger history, and existing custody unchanged.
+
+_Further design detail beyond the Round Ledger awaits the next post-consolidation
+20-attempt baseline batch._
 
 ## Round Ledger
 
@@ -885,6 +974,18 @@ correction inline, per the effort's own journal discipline)._
   round.
 
 ## Journal
+
+### 2026-12-04 — Vision alignment steering (`#15438`)
+
+- Steered Proposal to reflect the landed 32 -> 1 marketplace `sessionStart`
+  consolidation (`#15387`, `#15405`, `#15412`, `#15420`, `#15423`) and `#15438`'s
+  vision updates (`consolidated-session-hooks-and-batched-discovery`,
+  `proportionate-cooperation-safeguards`).
+- Clarified that future test-bench rounds and Phase 3 regression guards target
+  the single consolidated `sessionStart` pass, extension host `ready`
+  reliability, and non-marketplace consumer hooks rather than retired per-plugin
+  `bootstrap-check`, `register-*`, or `write-session-guidance` hooks. All
+  retained acceptance clauses and historical Round Ledger entries remain intact.
 
 ### 2026-09-22 — Kickoff
 
@@ -1220,3 +1321,35 @@ publication credit, the original hypothesis distinction and every incumbent
 phase, check state and claimant. This entry records authored planned intake,
 not review, merge, whole-family acceptance, source retirement or operational
 repair. Complete current receiving readback and separate source judgment remain.
+
+### 2026-11-16 - Proposed finite Linux/WSL diagnostic receiving
+
+Added direct P4307/V4307 and actual global G4307 acceptance for the complete
+Linux/WSL startup-hook revalidation and hardening of blockers established by
+that flow. The equivalent-flow/platform boundary remains explicit; portable
+async code, upstream MCP connection and no-flock stamp cases retain their
+bounded historical credit. All eight new technical rows remain unchecked,
+and every incumbent row, phase, budget and custodian is preserved. Normal
+review and complete current receiving readback precede a separate tracking
+judgment; no hook, diagnostic, native workload or operational remedy ran here.
+
+### 2026-11-18 - Finite resolution-watchdog handoff candidate
+
+The [bounded implementation and qualification record](journal/2026/11.18-watchdog-handoff.md)
+addresses only P2830-6..10 and V2830-2, following the retained plan accepted
+in #9496. Resolution remains bounded; direct local/SSH waits receive the
+cancellation callback at actual handoff. The source candidate and accurate
+whole-file type contracts have focused passing evidence, but publication,
+review/CI and finite acceptance remain gates. All incumbent check states,
+the complete #2830 incident, independent research/advisory lanes and existing
+source/resource/native owners remain unchanged.
+
+### 2026-11-18 - Finite watchdog source acceptance
+
+#13291 actually merged as`f353f7758cdfc5c9ab7388861ce306caf58e4e25`
+after current-head approval, empty inline/thread findings and green requiredCI.
+The [qualification record](journal/2026/11.18-watchdog-handoff.md) accepts
+only P2830-6..10/V2830-2, including preserved ancestry/custody and explicit
+unknown incident causes. The whole incident, native recovery, independent
+research/advisory work and full startup objective remain open. No source
+acceptance here grants installed rollout or releases another owner's resource.

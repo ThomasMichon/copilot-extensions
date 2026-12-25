@@ -751,7 +751,7 @@ source pins and qualified execution remain coordinated integration work under
   identities are historical source scope, not permission to restore mixed
   integration testing to required PR/promotion gates. Further integration
   belongs to the existing CI owner under the current
-  [unit-only policy](../../../TESTING.md#unit-only-promotion-packet).
+  [unit-only policy](../../../docs/testing/unit-only-promotion-packet.md).
 - Full routing/executor work, qualification, activation and real-job acceptance
   remain open under #7122. No workflow, runner, source pin, native state or
   release policy changed; the effort remains Active.

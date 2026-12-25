@@ -25,9 +25,7 @@ description: >
 
 # Git Collaboration
 
-Use the exact `argv[0]` from the agent-worktrees session command catalog for
-every worktree helper below. Replace `<agent-worktrees catalog argv[0]>` with
-that raw path, quote it at each shell call site, and never search `PATH`.
+Invoke `agent-worktrees` directly on `PATH` (`~/.local/bin`, with `.local/bin/` in the session folder available as a compatibility forwarder when `PATH` was not inherited).
 
 This skill covers the **git collaboration flows** that sit *below* the high-level
 sign-off flow (`push-changes` / `create-pr` / `finalize`, owned by the
@@ -60,9 +58,9 @@ use plain git.
 | `add`, `commit`, `restore`, local `switch`, `rebase -i` **on your own worktree branch** | **plain git** | local history; disposable until it lands |
 | `stash` | **avoid -- see below** | the stash stack is **shared across every worktree of the same clone**, not scoped to yours |
 | `fetch` | **plain git** | read-only; updates remote-tracking refs only |
-| Advance the worktree onto the merged default ("pull forward") | helper: `<agent-worktrees catalog argv[0]> git sync` | wraps fetch + rebase; drops squash-merged commits without losing local work |
-| Create / update / push a **shared** feature branch | helper: `<agent-worktrees catalog argv[0]> git feature-branch ...` | wraps create + ff + push; a real remote branch many agents build on |
-| Merge a delegate's slice into the shared feature branch | helper: `<agent-worktrees catalog argv[0]> git merge-to-feature ...` | wraps rebase + ff + push; must be **ff-only** (no two-parent nodes) |
+| Advance the worktree onto the merged default ("pull forward") | helper: `agent-worktrees git sync` | wraps fetch + rebase; drops squash-merged commits without losing local work |
+| Create / update / push a **shared** feature branch | helper: `agent-worktrees git feature-branch ...` | wraps create + ff + push; a real remote branch many agents build on |
+| Merge a delegate's slice into the shared feature branch | helper: `agent-worktrees git merge-to-feature ...` | wraps rebase + ff + push; must be **ff-only** (no two-parent nodes) |
 | Push to the remote **default** branch / open a PR | flow: `push-changes` * `create-pr` * `finalize` | the lifecycle/sign-off flow (see the `worktree` skill) |
 | Bare `git push` of a `worktree/*` branch | **forbidden** | `worktree/*` refs must never reach the remote |
 | Manual merge to the default branch | **forbidden** | breaks linear, one-commit-per-worktree history -- use `finalize` |
@@ -84,41 +82,24 @@ default and stack new work on top -- **do not** start a fresh worktree.
 not an optional cleanup. As soon as you confirm the merge, pull forward.
 
 **`pr-status` confirms the merge and tells you to do it.**
-`<agent-worktrees catalog argv[0]> pr-status` reconciles the active PR against
+`agent-worktrees pr-status` reconciles the active PR against
 the provider, so a PR merged
 externally (e.g. via the `auto-merge` label) reports `state: merged` rather than
 a stale `open`. When it has landed and the worktree is not yet on top of the
 updated default branch, it flags `pull_forward_recommended: true` with a
 `next_action`. Treat that flag as a directive.
 
-The flow is plain git you could run by hand:
+Use the managed command to pull forward:
 
 ```
-git fetch origin && git rebase origin/<default>     # the manual flow
+agent-worktrees git sync          # the helper
 ```
 
-The turn-key helper does exactly that, plus the guards:
+`sync` fetches the remote and rebases onto `<remote>/<default>`. It verifies that a tracked merged PR landed before skipping the original PR commits, then replays only the later local commits. A plain `git rebase` can replay commits from a multi-commit squash merge because it does not know the merged PR's original head.
 
-```
-<agent-worktrees catalog argv[0]> git sync          # the helper
-```
+If a tracked PR still appears open, `sync` checks its provider when the remote PR branch is missing or the local Git history proves an exact squash match. A match alone does not confirm a merge. If the remote branch is missing and the provider cannot confirm a terminal state, `sync` refuses to proceed.
 
-`sync` fetches the remote and rebases the worktree branch onto
-`<remote>/<default>`, **dropping commits that were squash-merged upstream**
-(they reappear as a single commit on the default branch; git skips them as
-already-applied) while preserving any genuinely-new local commits. It runs
-**mid-flight** -- it does *not* finalize, prune, or push. A dirty tree or a true
-rebase conflict stops it with a clear message instead of guessing; on a conflict
-the rebase auto-aborts so the branch is left untouched -- resolve by hand, then
-re-run. Because the PR squashed your work into one commit, conflicts are
-uncommon.
-
-Remote PR branches may be deleted immediately after merge. If the tracked PR
-still appears open when its remote branch is gone, `sync` refreshes that PR's
-provider state itself; a confirmed terminal PR permits pull-forward. It does
-not require retaining the remote branch, delete the local worktree branch, or
-finalize the worktree. An open or unobservable PR with a missing ref still
-refuses rather than inferring a merge.
+The command saves the original local head and does not finalize, prune, or push. It stops before rebasing a dirty worktree and aborts a conflicting rebase so the branch is left unchanged.
 
 This is the **review-gate continuation** for efforts: submit the effort PR ->
 it's reviewed + merged -> confirm via `pr-status` -> `git sync` -> build Phase
@@ -228,10 +209,10 @@ a shareable URL or ongoing pushes — before inviting review, so the fast
 auto-merge path can't land it while you are still working:
 
 ```
-<agent-worktrees catalog argv[0]> create-pr --draft
+agent-worktrees create-pr --draft
 # ...address feedback locally...
-<agent-worktrees catalog argv[0]> push-changes
-<agent-worktrees catalog argv[0]> pr-ready
+agent-worktrees push-changes
+agent-worktrees pr-ready
 ```
 
 `create-pr --draft` opens the PR in the provider's native draft state (a `WIP:`
@@ -259,15 +240,15 @@ When several agents collaborate on one effort over a single branch:
 1. **Host** drafts the effort and gets it reviewed/approved (the effort PR).
 2. **Host** creates and pushes the shared feature branch:
    ```
-   <agent-worktrees catalog argv[0]> git feature-branch <name> --push
+   agent-worktrees git feature-branch <name> --push
    ```
 3. Each **delegate** syncs to the branch, completes its assigned section, commits
    on the branch, writes back its slice of the effort README, then ff-merges its
    work into the shared branch:
    ```
-   <agent-worktrees catalog argv[0]> git feature-branch <name> --sync   # pull the branch forward
+   agent-worktrees git feature-branch <name> --sync   # pull the branch forward
    # ...do the work, commit...
-   <agent-worktrees catalog argv[0]> git merge-to-feature <name>        # ff-only handoff
+   agent-worktrees git merge-to-feature <name>        # ff-only handoff
    ```
 4. **Host** syncs forward from its side as delegates land slices, and -- when
    coordination is done -- ensures its local branch matches the shared branch and

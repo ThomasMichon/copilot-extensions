@@ -19,10 +19,33 @@ two ``DESCRIPTOR_VERSION`` values ever diverge.
 """
 from __future__ import annotations
 
+from typing import TypedDict
+
 DESCRIPTOR_VERSION = 2
+QUALIFIED_STYLES = {
+    "DIRTY*": "dirty", "WIP*": "wip", "MERGED*": "merged-blocked",
+}
+LANDED_CHECKOUT_DISPLAY_LABELS = frozenset({"FINAL", "MERGED", *QUALIFIED_STYLES})
+PUBLICATION_DISPLAY_LABELS = LANDED_CHECKOUT_DISPLAY_LABELS | {"PR"}
 
 
-def interpret_descriptor_payload(payload: dict | None) -> dict:
+class _FinalizedDisplay(TypedDict, total=False):
+    finalized_display: bool
+
+
+class DescriptorView(_FinalizedDisplay):
+    supported: bool
+    final: bool
+    label: str
+    style: str
+    compact: str
+    held_claims: int
+    open_follow_ups: int
+    action_disposition: str
+    reason: str | None
+
+
+def interpret_descriptor_payload(payload: object) -> DescriptorView:
     """Mixed-version fleet safety (Phase 5): interpret a raw closure-descriptor
     payload from a remote/cached source (e.g. a machine running an older or
     newer `agent-worktrees`) without trusting fields it may not understand.
@@ -63,13 +86,14 @@ def interpret_descriptor_payload(payload: dict | None) -> dict:
     action = payload.get("action")
     claims = payload.get("claims")
     follow_ups = payload.get("follow_ups")
-    for field_name, field_value in (
-        ("closure", closure), ("action", action),
-        ("claims", claims), ("follow_ups", follow_ups),
-    ):
-        if not isinstance(field_value, dict):
-            return _unsupported_descriptor(
-                f"unsupported-descriptor:{field_name}-missing-or-not-a-mapping")
+    if not isinstance(closure, dict):
+        return _unsupported_descriptor("unsupported-descriptor:closure-missing-or-not-a-mapping")
+    if not isinstance(action, dict):
+        return _unsupported_descriptor("unsupported-descriptor:action-missing-or-not-a-mapping")
+    if not isinstance(claims, dict):
+        return _unsupported_descriptor("unsupported-descriptor:claims-missing-or-not-a-mapping")
+    if not isinstance(follow_ups, dict):
+        return _unsupported_descriptor("unsupported-descriptor:follow_ups-missing-or-not-a-mapping")
     label = payload.get("label")
     style = payload.get("style")
     final_value = closure.get("final")
@@ -129,6 +153,17 @@ def interpret_descriptor_payload(payload: dict | None) -> dict:
         )):
             return _unsupported_descriptor("unsupported-descriptor:display-mismatch")
         label, style, compact = display["label"], display["style"], display["compact"]
+        aggregate = display.get("aggregate")
+        if label == "MERGED" and isinstance(aggregate, dict):
+            qualified = aggregate.get("label")
+            qualified_compact = aggregate.get("compact")
+            if (
+                isinstance(qualified, str) and qualified in QUALIFIED_STYLES
+                and aggregate.get("style") == QUALIFIED_STYLES[qualified]
+                and isinstance(qualified_compact, str)
+                and qualified_compact.split(" ", 1)[0] == qualified
+            ):
+                label, style, compact = qualified, QUALIFIED_STYLES[qualified], qualified_compact
     return {
         "supported": True,
         "final": final_value,
@@ -143,7 +178,7 @@ def interpret_descriptor_payload(payload: dict | None) -> dict:
     }
 
 
-def _unsupported_descriptor(reason: str) -> dict:
+def _unsupported_descriptor(reason: str) -> DescriptorView:
     """The shared degrade-to-neutral result for any ``interpret_descriptor_
     payload`` rejection path. Kept in sync with ``agent_worktrees/prune.py``'s
     copy."""
@@ -155,7 +190,7 @@ def _unsupported_descriptor(reason: str) -> dict:
     }
 
 
-def _non_negative_int(value) -> int | None:
+def _non_negative_int(value: object) -> int | None:
     """Validate a claim/follow-up count as a non-negative int, returning
     ``None`` for anything else (a string, a list, ``None``, a bool, or a
     negative number) rather than silently coercing it to ``0``. Kept in sync

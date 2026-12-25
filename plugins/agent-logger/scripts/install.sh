@@ -21,6 +21,10 @@ LOCAL_BIN="${HOME}/.local/bin"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PLUGIN_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
+. "$SCRIPT_DIR/installer-bootstrap.sh"
+LOGGER_BOOTSTRAP_PYTHON=""
+LOGGER_UV=""
+
 if [[ "$ACTION" == uninstall ]]; then
     __uninstall_args=("$@")
     for (( __arg=1; __arg<${#__uninstall_args[@]}; __arg++ )); do
@@ -39,6 +43,79 @@ if [[ "$ACTION" == uninstall ]]; then
     done
     set -- "${__uninstall_args[@]}"
 fi
+
+_normalize_posix_path() {
+    local raw="$1"
+    while [[ "$raw" != "/" && "$raw" == */ ]]; do
+        raw="${raw%/}"
+    done
+    if [[ -d "$raw" ]]; then
+        (cd -P -- "$raw" 2>/dev/null && pwd) || printf '%s\n' "$raw"
+        return 0
+    fi
+    local parent="$raw"
+    local suffix=""
+    while [[ "$parent" != "/" && "$parent" != "." && ! -d "$parent" ]]; do
+        suffix="/${parent##*/}${suffix}"
+        parent="${parent%/*}"
+        [[ -n "$parent" ]] || parent="/"
+    done
+    if [[ -d "$parent" ]]; then
+        local resolved_parent
+        resolved_parent="$(cd -P -- "$parent" 2>/dev/null && pwd || printf '%s' "$parent")"
+        if [[ "$resolved_parent" == "/" ]]; then
+            printf '%s\n' "${suffix:-/}"
+        else
+            printf '%s\n' "${resolved_parent}${suffix}"
+        fi
+        return 0
+    fi
+    printf '%s\n' "$raw"
+}
+
+# Refuse running the legacy .venv/bin installer against a new-footprint
+# application root (~/.copilot-extensions/apps/agent-logger or any root whose
+# versions/ slots carry application.json) so it can never overwrite
+# apps/agent-logger/current-version.
+_assert_not_new_footprint_target() {
+    local target_root="$1"
+    local explicit_install_dir="$2"
+    local normalized_target
+    normalized_target="$(_normalize_posix_path "$target_root")"
+    if [[ -n "${HOME:-}" ]]; then
+        local apps_prefix
+        apps_prefix="$(_normalize_posix_path "${HOME%/}/.copilot-extensions/apps")"
+        if [[ "$normalized_target" == "$apps_prefix" || "$normalized_target" == "$apps_prefix/"* ]]; then
+            printf "Refusing to run legacy agent-logger install.sh against new-footprint application root '%s'. Manage new-footprint applications via worktree-manager/bootstrap.\n" "$normalized_target" >&2
+            exit 1
+        fi
+    fi
+    if [[ -d "$normalized_target/versions" ]]; then
+        local slot_json
+        for slot_json in "$normalized_target"/versions/*/application.json; do
+            if [[ -f "$slot_json" ]]; then
+                printf "Refusing to run legacy agent-logger install.sh against new-footprint application root '%s' (contains application.json slots). Manage new-footprint applications via worktree-manager/bootstrap instead of overwriting current-version.\n" "$normalized_target" >&2
+                exit 1
+            fi
+        done
+    fi
+    if [[ "$explicit_install_dir" == 0 && -n "${HOME:-}" ]]; then
+        local selector="${HOME%/}/.copilot-extensions/install-footprint"
+        local new_app_root="${HOME%/}/.copilot-extensions/apps/agent-logger"
+        if [[ -f "$selector" && ! -L "$selector" && -d "$new_app_root" ]]; then
+            local sel_size
+            sel_size="$(wc -c < "$selector" 2>/dev/null | tr -d '[:space:]')"
+            if [[ "$sel_size" =~ ^[0-9]+$ && "$sel_size" -le 64 ]]; then
+                local sel_text
+                sel_text="$(tr -d '\r' < "$selector" && printf x)"
+                if [[ "$sel_text" == "newx" || "$sel_text" == $'new\nx' ]]; then
+                    printf "Refusing to run legacy agent-logger install.sh on a new-footprint host (install-footprint=new; active app root '%s'). Manage new-footprint applications via worktree-manager/bootstrap.\n" "$new_app_root" >&2
+                    exit 1
+                fi
+            fi
+        fi
+    fi
+}
 
 # Staging itself writes installation state, so publication admission precedes it.
 case "$ACTION" in
@@ -60,13 +137,16 @@ case "$ACTION" in
         export COPILOT_EXTENSIONS_INSTALL_PROJECT_ROOT="$__publication_project"
         __publication_args=("$@")
         __publication_root="$INSTALL_DIR"
+        __publication_explicit_install_dir=0
         for ((__publication_i=1; __publication_i<${#__publication_args[@]}; __publication_i++)); do
             if [[ "${__publication_args[__publication_i]}" == --install-dir ]]; then
                 __publication_i=$((__publication_i + 1))
                 __publication_root="${__publication_args[__publication_i]:?--install-dir requires a directory}"
+                __publication_explicit_install_dir=1
             fi
         done
         [[ "$__publication_root" == /* ]] || __publication_root="$PWD/$__publication_root"
+        _assert_not_new_footprint_target "$__publication_root" "$__publication_explicit_install_dir"
         for ((__publication_i=1; __publication_i<${#__publication_args[@]}; __publication_i++)); do
             if [[ "${__publication_args[__publication_i]}" == --install-dir ]]; then
                 __publication_i=$((__publication_i + 1))
@@ -81,16 +161,9 @@ case "$ACTION" in
             __publication_payload="$COPILOT_PLUGIN_STAGED_FROM"
         fi
         __publication_python=""
-        while IFS= read -r __publication_candidate; do
-            [[ -f "$__publication_candidate" && -x "$__publication_candidate" ]] || continue
-            case "$__publication_candidate" in */Microsoft/WindowsApps/*) continue ;; esac
-            __publication_candidate="$(cd -P -- "$(dirname -- "$__publication_candidate")" &&
-                printf '%s/%s\n' "$PWD" "$(basename -- "$__publication_candidate")")" || exit 1
-            "$__publication_candidate" -I -B -c 'import sys; assert sys.version_info >= (3,10)' \
-                >/dev/null 2>&1 || continue
-            __publication_python="$__publication_candidate"
-            break
-        done < <(type -ap python3 python)
+        if _initialize_logger_bootstrap Inspect; then
+            __publication_python="$LOGGER_BOOTSTRAP_PYTHON"
+        fi
         if [[ -n "$__publication_python" && -z "${COPILOT_EXTENSIONS_CONTEXT:-}" ]]; then
             __publication_binding=(
                 -I -B -X utf8 "$SCRIPT_DIR/command_binding.py"
@@ -190,7 +263,11 @@ if [[ -z "${COPILOT_PLUGIN_INSTALL_STAGED:-}" ||
     __ss_payload="$(cd "$__ss_self_dir/.." && pwd)"
     case "$(printf '%s' "$__ss_payload" | tr '\\' '/')" in
         */.copilot/installed-plugins/*)
-            __ss_name="$(sed -n 's/.*"name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$__ss_payload/plugin.json" 2>/dev/null | head -1)"
+            if declare -F _install_self_stage_plugin_name _install_self_stage_directory >/dev/null; then
+                __ss_name="$(_install_self_stage_plugin_name)"
+            else
+                __ss_name="$(sed -n 's/.*"name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$__ss_payload/plugin.json" 2>/dev/null | head -1)"
+            fi
             if [[ -n "$__ss_name" ]]; then
                 case "${OSTYPE:-}:$PWD" in
                     msys*:*/.copilot/installed-plugins/*|cygwin*:*/.copilot/installed-plugins/*)
@@ -205,7 +282,11 @@ if [[ -z "${COPILOT_PLUGIN_INSTALL_STAGED:-}" ||
                 fi
                 __ss_root="$HOME/.$__ss_name/.install-stage"
                 __ss_stage="$__ss_root/$(date -u +%Y%m%dT%H%M%S)-$$"
-                if mkdir -p "$__ss_stage" && cp -a "$__ss_payload" "$__ss_stage/"; then
+                if { if declare -F _install_self_stage_directory >/dev/null; then
+                         _install_self_stage_directory "$__ss_stage"
+                     else
+                         mkdir -p "$__ss_stage"
+                     fi; } && cp -a "$__ss_payload" "$__ss_stage/"; then
                     __ss_staged_payload="$__ss_stage/$(basename "$__ss_payload")"
                     __ss_entry="$__ss_staged_payload/scripts/$(basename "${BASH_SOURCE[0]}")"
                     # Reap prior stage dirs; NEVER touch a live one. Remove only a
@@ -224,7 +305,7 @@ if [[ -z "${COPILOT_PLUGIN_INSTALL_STAGED:-}" ||
                     # COPILOT_PLUGIN_INSTALL_DEADLINE_SEC, else 480s; <=0 disables.
                     __ss_deadline=480
                     __ss_dl_var="$(printf '%s' "$__ss_name" | sed 's/[^A-Za-z0-9][^A-Za-z0-9]*/_/g' | tr '[:lower:]' '[:upper:]')_INSTALL_DEADLINE_SEC"
-                    __ss_dl_raw="${!__ss_dl_var:-}"
+                    __ss_dl_raw="$(printenv "$__ss_dl_var" 2>/dev/null || true)"
                     if [[ -z "$__ss_dl_raw" ]]; then __ss_dl_raw="${COPILOT_PLUGIN_INSTALL_DEADLINE_SEC:-}"; fi
                     if [[ "$__ss_dl_raw" =~ ^-?[0-9]+$ ]]; then __ss_deadline="$__ss_dl_raw"; fi
                     export COPILOT_PLUGIN_INSTALL_STAGED=1
@@ -335,18 +416,19 @@ if [[ -n "${COPILOT_PLUGIN_INSTALL_SMOKE:-}" ]]; then
 fi
 # === end install-contract:v4 smoke seam ===
 
+case "$ACTION" in
+    install|update|provision) _initialize_logger_bootstrap Prepare || exit $? ;;
+esac
+
 # #935: bound uv's per-request network wait so a hung index/download degrades to
 # "failed + retryable" rather than wedging the install; the self-stage watchdog
 # is the authoritative TOTAL bound, this just shortens single-request stalls.
 if [[ -z "${UV_HTTP_TIMEOUT:-}" ]]; then export UV_HTTP_TIMEOUT=60; fi
 
 _bootstrap_python() {
-    # Keep construction supervision outside the candidate being built.
-    local __c
-    for __c in python3 python; do
-        if command -v "$__c" >/dev/null 2>&1; then command -v "$__c"; return 0; fi
-    done
-    return 1
+    [[ -n "${LOGGER_BOOTSTRAP_PYTHON:-}" ]] ||
+        _initialize_logger_bootstrap Inspect || return
+    printf '%s\n' "$LOGGER_BOOTSTRAP_PYTHON"
 }
 
 if [[ $# -gt 0 ]]; then
@@ -388,6 +470,8 @@ _normalize_install_root() {
 }
 _uninstall_external_python() {
     local root="${1:?runtime root required}" candidate selected probe
+    _initialize_logger_bootstrap Inspect 30 || return 1
+    candidate="$LOGGER_BOOTSTRAP_PYTHON"
     probe='import sys
 from pathlib import Path
 assert sys.version_info >= (3, 10)
@@ -401,18 +485,10 @@ for value in paths:
     for actual in (path, path.resolve(strict=True)):
         assert all(not actual.is_relative_to(boundary) for boundary in roots)
 sys.stdout.write(str(Path(sys.executable).resolve(strict=True)))'
-    while IFS= read -r candidate; do
-        case "$candidate" in "$root"/*|*WindowsApps*) continue ;; esac
-        case "${OSTYPE:-}" in
-            msys*|cygwin*) [[ "$candidate" == *.exe || ! -f "$candidate.exe" ]] || candidate="$candidate.exe" ;;
-        esac
-        selected="$("$candidate" -I -B -c "$probe" "$root" "$candidate" 2>/dev/null)" || continue
-        [[ -n "$selected" && -x "$selected" ]] || continue
-        printf '%s' "$selected"
-        return 0
-    done < <(type -aP python3 python 2>/dev/null)
-    printf '%s\n' 'Uninstall requires an existing external Python outside runtime and prefix closure' >&2
-    return 1
+    case "$candidate" in "$root"/*|*WindowsApps*) return 1 ;; esac
+    selected="$("$candidate" -I -B -c "$probe" "$root" "$candidate" 2>/dev/null)" || return 1
+    [[ -n "$selected" && -x "$selected" ]] || return 1
+    printf '%s' "$selected"
 }
 INSTALL_DIR="$(_normalize_install_root "$INSTALL_DIR")"
 if [[ "$ACTION" == uninstall ]]; then
@@ -725,7 +801,7 @@ if [[ "$ACTION" != "status" ]]; then
             __current="$(tr -d '[:space:]' < "$INSTALL_DIR/current-version")"
         fi
         __deployed=""
-        __lock_py="$(command -v python3 || command -v python || true)"
+        __lock_py="${LOGGER_BOOTSTRAP_PYTHON:-}"
         if [[ -n "$__lock_py" && -f "$INSTALL_DIR/deploy-manifest.json" ]]; then
             __deployed="$("$__lock_py" -c 'import json,sys; print(json.load(open(sys.argv[1])).get("source",{}).get("version",""))' "$INSTALL_DIR/deploy-manifest.json" 2>/dev/null || true)"
         elif [[ -f "$INSTALL_DIR/deploy-manifest.json" ]]; then
@@ -733,9 +809,8 @@ if [[ "$ACTION" != "status" ]]; then
         fi
         __version_cmp() {
             local left="$1" right="$2"
-            # Source hashes are opaque, never an ordering dimension.
-            left="${left%%+*}"; right="${right%%+*}"
             if [[ -z "$__lock_py" ]]; then
+                left="${left%%+*}"; right="${right%%+*}"
                 local left_major left_minor left_patch left_dev
                 local right_major right_minor right_patch right_dev
                 if [[ "$left" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)(-dev([0-9]+))?$ ]]; then
@@ -770,17 +845,22 @@ if [[ "$ACTION" != "status" ]]; then
                 printf '%s' 0
                 return
             fi
-            "$__lock_py" -c '
+            "$__lock_py" -I -S -B -c '
 import re, sys
+sys.path.insert(0, sys.argv[1])
 def key(value):
-    match = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)(?:-dev(\d+))?", value)
+    pattern = r"(\d+)\.(\d+)\.(\d+)(?:[.-]dev(\d+))?"
+    match = re.fullmatch(pattern, value.split("+", 1)[0])
+    if not match:
+        import versioned_runtime as runtime
+        match = re.fullmatch(pattern, runtime.package_version(value).split("+", 1)[0])
     if not match:
         return None
     major, minor, patch, dev = match.groups()
     return (int(major), int(minor), int(patch), int(dev) if dev is not None else sys.maxsize)
-left, right = key(sys.argv[1]), key(sys.argv[2])
+left, right = key(sys.argv[2]), key(sys.argv[3])
 print((left > right) - (left < right) if left is not None and right is not None else -1)
-' "$left" "$right" 2>/dev/null || printf '%s' -1
+' "$SCRIPT_DIR" "$left" "$right" 2>/dev/null || printf '%s' -1
         }
         __stamped=""
         if [[ -f "$INSTALL_DIR/stamped-version" ]]; then
@@ -789,7 +869,7 @@ print((left > right) - (left < right) if left is not None and right is not None 
         if [[ "$ACTION" =~ ^(install|update|provision)$ && -n "$__desired" ]]; then
             if [[ -n "$__current" && -f "$INSTALL_DIR/versions/$__current/.install-complete.json" ]]; then
                 __active_cmp="$(__version_cmp "$__current" "$__desired")"
-                if [[ "$__active_cmp" = 1 || ( "$__install_lock_contended" = 1 && "$__active_cmp" = 0 && "$__deployed" = "$__current" ) ]]; then
+                if [[ "$__active_cmp" = 1 || ( "$__install_lock_contended" = 1 && "$__active_cmp" = 0 && "$__current" = "$__desired" && "$__deployed" = "$__current" ) ]]; then
                     SKIP_PACKAGE_INSTALL=1
                     # Action-specific unit work must target the active newer
                     # slot, not the queued payload's stale SRC_VERSION.
@@ -806,13 +886,13 @@ print((left > right) - (left < right) if left is not None and right is not None 
         elif [[ "$ACTION" = stamp && -n "$__desired" ]]; then
             if [[ -n "$__current" && -f "$INSTALL_DIR/versions/$__current/.install-complete.json" ]]; then
                 __current_cmp="$(__version_cmp "$__current" "$__desired")"
-                if [[ "$__current_cmp" = 1 || ( "$__install_lock_contended" = 1 && "$__current_cmp" = 0 ) ]]; then
+                if [[ "$__current_cmp" = 1 || ( "$__install_lock_contended" = 1 && "$__current_cmp" = 0 && "$__current" = "$__desired" ) ]]; then
                     SKIP_STAMP=1
                 fi
             fi
             if [[ "$SKIP_STAMP" = 0 && -n "$__stamped" && -f "$INSTALL_DIR/payload-dir" ]]; then
                 __stamped_cmp="$(__version_cmp "$__stamped" "$__desired")"
-                if [[ "$__stamped_cmp" = 1 || ( "$__install_lock_contended" = 1 && "$__stamped_cmp" = 0 ) ]]; then
+                if [[ "$__stamped_cmp" = 1 || ( "$__install_lock_contended" = 1 && "$__stamped_cmp" = 0 && "$__stamped" = "$__desired" ) ]]; then
                     SKIP_STAMP=1
                 fi
             fi
@@ -820,25 +900,43 @@ print((left > right) - (left < right) if left is not None and right is not None 
     fi
 fi
 
-# Mirror pip's configured index to uv on a governed box (public PyPI TLS-blocked):
-# uv does not read pip.conf, so derive index-url from pip config / the pip.conf
-# files and export it. No-op where pip has no index (e.g. pristine -- the index
-# then arrives via env / the clean-room fixture).
 _ensure_uv_index() {
-    [ -n "${UV_INDEX_URL:-}${UV_DEFAULT_INDEX:-}" ] && return 0
-    local idx=""
-    if command -v pip >/dev/null 2>&1; then idx="$(pip config get global.index-url 2>/dev/null | tr -d '[:space:]' || true)"; fi
-    if [ -z "$idx" ] && command -v pip3 >/dev/null 2>&1; then idx="$(pip3 config get global.index-url 2>/dev/null | tr -d '[:space:]' || true)"; fi
-    if [ -z "$idx" ]; then
-        local f
-        for f in "${PIP_CONFIG_FILE:-}" "$HOME/.config/pip/pip.conf" "$HOME/.pip/pip.conf" /etc/pip.conf /etc/xdg/pip/pip.conf; do
-            [ -n "$f" ] && [ -f "$f" ] || continue
-            idx="$(sed -n 's/^[[:space:]]*index-url[[:space:]]*=[[:space:]]*//p' "$f" | head -n1 | tr -d '[:space:]')"
-            [ -n "$idx" ] && break
-        done
+    [[ -n "${UV_INDEX_URL:-}${UV_DEFAULT_INDEX:-}" ]] && return 0
+    local support py idx site_prefix=""
+    support="$(_logger_installer_support)" || return
+    [[ -f "$support/installer_pip_index.py" ]] || {
+        _fail 'The index reader is not prepared; use the owning source-preparation flow.'
+        return 1
+    }
+    if [[ -n "${VIRTUAL_ENV:-}" && -f "$VIRTUAL_ENV/pyvenv.cfg" ]]; then
+        site_prefix="$VIRTUAL_ENV"
+    elif [[ -n "${CONDA_PREFIX:-}" && -d "$CONDA_PREFIX/conda-meta" ]]; then
+        site_prefix="$CONDA_PREFIX"
     fi
-    if [ -n "$idx" ]; then export UV_DEFAULT_INDEX="$idx"; chg "uv index derived from pip config (governed-feed bridge)"; fi
+    if [[ -n "$site_prefix" && "$site_prefix" != /* ]]; then
+        site_prefix="$PWD/$site_prefix"
+    fi
+    py="$(_bootstrap_python)" || return
+    idx="$("$py" -I -B -X utf8 "$support/installer_pip_index.py" \
+        --uv "$UV_CMD" --site-prefix "$site_prefix" </dev/null)" || return
+    if [[ -n "$idx" ]]; then
+        export UV_DEFAULT_INDEX="$idx"
+        chg "uv index derived from pip config (governed-feed bridge)"
+    fi
 }
+
+_create_application_venv() (
+    local support
+    support="$(_logger_installer_support)" || return
+    . "$support/bootstrap-uv.sh" || return
+    unset UV_CONFIG_FILE BASH_ENV ENV
+    export UV_NO_CONFIG=1
+    invoke_uv_bootstrap_environment "$BASH" --noprofile --norc -c '
+        . "$1/installer-engine.sh" || exit
+        _warn() { printf "%s\n" "$1" >&2; }
+        new_signed_venv "$2" "$3" 3.12
+    ' logger-application-construction "$support" "$UV_CMD" "$VENV"
+)
 
 # Deploy the self-provisioning `agent-logger` binstub (install-on-first-use). Fast
 # path execs the venv's `agent-logger` console script; otherwise it provisions on
@@ -878,6 +976,10 @@ _resolve() {
         AGENT_RT_ROOT="$_root"
         local AGENT_RT_RESOLVE_TRACE_MODE="${1:-ready}"
         . "$_resolver"
+        if [ -n "$AGENT_RT_PY" ]; then
+            export AGENT_RT_ROOT="${AGENT_RT_ROOT:-$_root}"
+            export AGENT_LOGGER_HOME="$AGENT_RT_ROOT"
+        fi
     fi
 }
 _resolve
@@ -989,7 +1091,7 @@ _rewrite_snapshot_engine_ref() {
 _materialize_snapshot_engine() {
     local snapshot_dir="$1"
     local scripts_dir="$snapshot_dir/scripts"
-    local sh_src ps1_src sh_dest ps1_dest
+    local sh_src ps1_src sh_dest ps1_dest name source destination
     mkdir -p "$scripts_dir" || {
         _fail "Snapshot scripts directory cannot be prepared: $scripts_dir"; return 1;
     }
@@ -1007,6 +1109,28 @@ _materialize_snapshot_engine() {
             _fail "Snapshot installer engine copy failed: $ps1_src"; return 1;
         }
     fi
+    for name in installer_pip_index.py installer_dependency_policy.py installer_dependency_config.py \
+         installer_dependency_arguments.py installer_retained_content.py \
+         bootstrap-uv.sh bootstrap-uv.ps1 installer-instance-python-version.txt \
+        native_owned.sh native_capture.sh bootstrap-capture.ps1 bootstrap-capture.exe; do
+        source="$SCRIPT_DIR/$name"
+        if [[ ! -f "$source" ]]; then
+            case "$name" in
+                native_owned.sh|native_capture.sh)
+                    source="$SCRIPT_DIR/../../../libs/agent-procutil/src/agent_procutil/$name" ;;
+                *) source="$(dirname -- "$sh_src")/$name" ;;
+            esac
+        fi
+        [[ -f "$source" ]] || {
+            _fail "Snapshot installer support is unavailable: $name"; return 1;
+        }
+        destination="$scripts_dir/$name"
+        if [[ "$source" != "$destination" ]]; then
+            cp -f "$source" "$destination" || {
+                _fail "Snapshot installer support copy failed: $name"; return 1;
+            }
+        fi
+    done
     _rewrite_snapshot_engine_ref \
         "$scripts_dir/install.sh" \
         '. "$SCRIPT_DIR/../../../libs/installer-engine/installer-engine.sh"' \
@@ -1289,13 +1413,11 @@ install_package() {
   # Prerequisite: uv (venv + package management per the install contract).
   # Self-acquire uv (vendored if absent) + mirror the governed pip index to uv so
   # a solo/standalone install works on a pristine or governed box.
-  _ensure_uv_index
   UV_CMD="$(ensure_uv "${INSTALL_DIR}" tool 1 || true)"
   if [[ -z "${UV_CMD}" ]]; then
     printf 'ERROR: uv is required but could not be resolved or acquired\n' >&2
     exit 1
   fi
-
     _versioned_slot_clean || return 1
     if [[ "$_RUNTIME_CONSTRUCTION_REUSE" == 1 ]]; then
         if [[ ! -f "$INSTALL_DIR/current-version" || "$(cat "$INSTALL_DIR/current-version")" != "$SRC_VERSION" ]]; then
@@ -1313,9 +1435,11 @@ install_package() {
         return 0
     fi
 
+  _ensure_uv_index || return 1
+
   if [[ ! -x "${VENV}/bin/python" || ! -f "${VENV}/pyvenv.cfg" ]]; then
     _versioned_slot_clean || return 1
-    if ! new_signed_venv "${UV_CMD}" "${VENV}" "3.10"; then
+    if ! _create_application_venv; then
       printf 'ERROR: Failed to create venv at %s\n' "${VENV}" >&2
       exit 1
     fi
@@ -1327,28 +1451,10 @@ install_package() {
     exit 1
   fi
   # Local first-party code still resolves its external and build dependencies
-  # through the configured, seasoned index, in one retained transaction.
-  local -a install_args=(--python "${VENV}/bin/python")
-  local lib_spec lib_dir lib_package
-  for lib_spec in \
-    configuration-layers:agent-configuration-layers \
-    config-migrate:agent-config-migrate \
-    agent-procutil:agent-procutil \
-    single-instance-lease:agent-single-instance-lease \
-    update-driver:agent-update-driver \
-    dropin-registry:agent-dropin-registry \
-    plugin-resolve:agent-plugin-resolve \
-    plugin-activation:agent-plugin-activation; do
-    lib_dir="${PLUGIN_DIR}/libs/${lib_spec%%:*}"
-    lib_package="${lib_spec#*:}"
-    if [[ ! -f "${lib_dir}/pyproject.toml" ]]; then
-      lib_dir="$(cd "${PLUGIN_DIR}/../.." && pwd)/libs/${lib_spec%%:*}"
-    fi
-    if [[ -f "${lib_dir}/pyproject.toml" ]]; then
-      install_args+=(--reinstall-package "$lib_package" "$lib_dir")
-    fi
-  done
-  install_args+=(--reinstall-package agent-logger "${PLUGIN_DIR}" --quiet)
+  # through the configured, seasoned index, in one retained transaction: uv
+  # resolves every vendored lib through [tool.uv.sources], and each lib's
+  # [tool.uv] cache-keys rebuilds it when its source changes.
+  local -a install_args=(--python "${VENV}/bin/python" "${PLUGIN_DIR}" --quiet)
   export INSTALLER_ENGINE_PAYLOAD_DIR_TO_SCRUB="${PLUGIN_DIR}"
   local install_out
   if ! install_out=$(invoke_uv_pip_install_resilient "${UV_CMD}" "${install_args[@]}"); then
@@ -1383,6 +1489,30 @@ install_package() {
   else
     warn "config migration skipped"
   fi
+}
+
+_publish_sync_assets() {
+  local support
+  if [[ -z "${UV_CMD:-}" ]]; then
+    UV_CMD="$(ensure_uv "$INSTALL_DIR" tool 1)" || return 1
+  fi
+  [[ "$UV_CMD" == /* && "$UV_CMD" != *$'\n'* && "$UV_CMD" != *$'\r'* &&
+      -f "$UV_CMD" && -x "$UV_CMD" ]] || {
+    _fail 'Logger sync UV prerequisite is not an absolute executable'; return 1;
+  }
+  for support in resolve-runtime.sh bootstrap-uv.sh native_owned.sh daemon_instance_runtime.pyz logger-sync.sh; do
+    [[ -f "$SCRIPT_DIR/$support" ]] || {
+      _fail "Logger sync support is unavailable: $support"; return 1;
+    }
+    _runtime_publication_state "$INSTALL_DIR/bin/$support" >/dev/null || return 1
+  done
+  _runtime_publication_state "$INSTALL_DIR/bin/logger-sync-uv" >/dev/null || return 1
+  mkdir -p "$INSTALL_DIR/bin" || return 1
+  for support in resolve-runtime.sh bootstrap-uv.sh native_owned.sh daemon_instance_runtime.pyz; do
+    _runtime_publication_copy "$SCRIPT_DIR/$support" "$INSTALL_DIR/bin/$support" || return 1
+  done
+  _runtime_publication_write_value "$INSTALL_DIR/bin/logger-sync-uv" "$UV_CMD" || return 1
+  _runtime_publication_copy "$SCRIPT_DIR/logger-sync.sh" "$INSTALL_DIR/bin/logger-sync.sh"
 }
 
 write_units() {
@@ -1593,6 +1723,17 @@ Environment=\"${repos_yaml_value}\""
       done
     fi
   fi
+  local sync_entry="$INSTALL_DIR/bin/logger-sync.sh" sync_home="AGENT_LOGGER_HOME=$INSTALL_DIR"
+  sync_entry="${sync_entry//\\/\\\\}"; sync_home="${sync_home//\\/\\\\}"
+  sync_entry="${sync_entry//\"/\\\"}"; sync_home="${sync_home//\"/\\\"}"
+  sync_entry="${sync_entry//%/%%}"; sync_home="${sync_home//%/%%}"
+  sync_entry="${sync_entry//$'\r'/\\r}"; sync_home="${sync_home//$'\r'/\\r}"
+  sync_entry="${sync_entry//$'\n'/\\n}"; sync_home="${sync_home//$'\n'/\\n}"
+  sync_entry="${sync_entry//$'\t'/\\t}"; sync_home="${sync_home//$'\t'/\\t}"
+  case "$INSTALL_DIR" in
+    *[!a-zA-Z0-9_./+-]*) sync_home="Environment=\"$sync_home\"" ;;
+    *) sync_home="Environment=AGENT_LOGGER_HOME=${INSTALL_DIR}" ;;
+  esac
   if ! cat > "$service_tmp" <<EOF
 [Unit]
 Description=Agent Logger session-sync -- push Copilot session data to the configured target
@@ -1601,9 +1742,9 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
-Environment=AGENT_LOGGER_HOME=${INSTALL_DIR}
+${sync_home}
 ${repo_config_env}
-ExecStart=${VENV}/bin/session-sync run --prune
+ExecStart=:/bin/sh "${sync_entry}" run --prune
 # Generous start timeout: the FIRST sync cold-copies the entire session
 # history (potentially thousands of sessions over a CIFS mount) and can take
 # 10+ minutes; 120s killed it mid-copy. Incremental runs finish in seconds.
@@ -1659,6 +1800,7 @@ esac
 case "${ACTION}" in
   install)
     if [[ "$SKIP_PACKAGE_INSTALL" = 0 ]]; then install_package || exit 1; fi
+    _publish_sync_assets || exit 1
     write_units || exit 1
     systemctl --user daemon-reload || exit 1
     systemctl --user enable --now "${TIMER_NAME}.timer" || exit 1
@@ -1675,6 +1817,7 @@ case "${ACTION}" in
     ;;
   update)
     if [[ "$SKIP_PACKAGE_INSTALL" = 0 ]]; then install_package || exit 1; fi
+    _publish_sync_assets || exit 1
     write_units || exit 1
     systemctl --user daemon-reload || true
     if [[ "$SKIP_PACKAGE_INSTALL" = 0 ]]; then _write_runtime_manifest || exit 1; fi

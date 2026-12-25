@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import shutil
 import time
+from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
@@ -106,6 +107,137 @@ def test_current_context_route_retains_bridge_authentication() -> None:
     ).status_code == 401
 
 
+def project_topologies(tmp_path: Path) -> ServiceConfig:
+    paths = [tmp_path / "first.yaml", tmp_path / "second.yaml"]
+    for index, path in enumerate(paths):
+        path.write_text(
+            "machines:\n  native:\n    hostname: observed-host\n"
+            f"    display_name: display-{index}\n    role: role-{index}\n"
+            f"    environment: description-{index}\n    description: text-{index}\n"
+            f"    capabilities: [capability-{index}]\n    copilot: {str(bool(index)).lower()}\n"
+            f"    ssh:\n      ready: {str(bool(index)).lower()}\n      environments:\n"
+            f"        - {{name: windows, alias: native, port: {22 + index}, user: user-{index}}}\n"
+            f"        - {{name: wsl, alias: native-wsl, port: {2200 + index}, shell: shell-{index}}}\n",
+            encoding="utf-8",
+        )
+    return ServiceConfig(topologies={
+        str(index): TopologyProfile(machines_yaml=str(path)) for index, path in enumerate(paths)
+    })
+
+
+@pytest.mark.parametrize("environment, expected", [("windows", "native"), ("wsl", "native-wsl")])
+def test_project_connection_and_display_differences_do_not_hide_reporter_identity(
+    tmp_path: Path, environment: str, expected: str,
+) -> None:
+    client = client_for(project_topologies(tmp_path))
+    response = client.get(
+        "/api/v1/execution-context", params={"hostname": "observed-host", "environment": environment},
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["context"]["execution_machine"] == expected
+
+
+def test_reporter_heartbeat_restores_filtered_registration_after_identity_recovers(
+    tmp_path: Path, tmp_db: Database,
+) -> None:
+    from agent_procutil.owned_process import run_caller_owned
+
+    client = client_for(project_topologies(tmp_path))
+    app: Any = client.app
+    app.state.db = tmp_db
+    second = tmp_path / "second.yaml"
+    valid = second.read_text(encoding="utf-8")
+    second.write_text(valid.replace("observed-host", "other-host"), encoding="utf-8")
+    params = {"hostname": "observed-host", "environment": "windows"}
+    unavailable = client.get("/api/v1/execution-context", params=params)
+    assert unavailable.status_code == 503
+    second.write_text(valid, encoding="utf-8")
+    recovered = client.get("/api/v1/execution-context", params=params)
+    assert recovered.status_code == 200
+    responses = [
+        {"status": response.status_code, "body": response.json()}
+        for response in (unavailable, recovered)
+    ]
+    node = shutil.which("node")
+    assert node is not None, "reporter recovery control requires Node"
+    modules = (
+        Path(__file__).resolve().parents[3]
+        / "libs/copilot-driver-core/src/agent_remote_driver/bridge_extension"
+    )
+    script = """
+import {machineLookup} from __LOOKUP__;
+import {serializedRegister} from __DELIVERY__;
+import {refreshRegistrationMetadata, processIdentity} from __METADATA__;
+const responses = __RESPONSES__;
+const state = {sessionId: "reporter", registered: false, meta: {
+  machine: "old-name", cwd: "/fixture", worktree_id: "reporter-worktree", repo: "example",
+}};
+const lookup = machineLookup(async (method, path) => {
+  if (method !== "GET" || path !== "/api/v1/execution-context?hostname=observed-host&environment=windows") {
+    throw new Error("unexpected reporter request");
+  }
+  const response = responses.shift();
+  return {status: response.status, ok: response.status === 200, json: async () => response.body};
+}, {observe: async () => ({hostname: "observed-host", environment: "windows"})});
+const packets = [];
+const register = serializedRegister(state, async (id, metadata) => {
+  packets.push({session_id: id, ...processIdentity(), ...metadata});
+  return true;
+}, () => {}, {prepare: () => refreshRegistrationMetadata(state, lookup)});
+await register();
+await register();
+await register.close();
+if (responses.length) throw new Error("reporter did not refresh naming");
+console.log(JSON.stringify(packets));
+""".replace("__LOOKUP__", json.dumps((modules / "machine-context.mjs").as_uri())).replace(
+        "__DELIVERY__", json.dumps((modules / "delivery.mjs").as_uri()),
+    ).replace("__METADATA__", json.dumps((modules / "metadata.mjs").as_uri())).replace(
+        "__RESPONSES__", json.dumps(responses),
+    )
+    result = run_caller_owned(
+        [node, "--input-type=module", "--eval", script],
+        timeout=60, max_stdout_bytes=64 * 1024, max_stderr_bytes=64 * 1024,
+    )
+    assert result.returncode == 0, result.stderr
+    failed, restored = json.loads(result.stdout)
+    assert failed["machine"] is None and failed["clear_targeting_metadata"] is True
+    assert restored["machine"] == "native"
+    assert restored["worktree_id"] == "reporter-worktree"
+    assert client.post("/api/v1/live-sessions", json=failed).status_code == 200
+    query = {"worktree_id": "reporter-worktree"}
+    assert client.get("/api/v1/live-sessions", params=query).json()["live_sessions"] == []
+    assert client.post("/api/v1/live-sessions", json=restored).status_code == 200
+    listed = client.get("/api/v1/live-sessions", params=query)
+    assert listed.status_code == 200
+    (row,) = listed.json()["live_sessions"]
+    assert (row["session_id"], row["machine"], row["repo"]) == ("reporter", "native", "example")
+
+
+@pytest.mark.parametrize("field,value", [
+    ("hostname", "other-host"),
+    ("physical_host", "other-family"),
+    ("execution_platform", "linux"),
+])
+def test_conflicting_reporter_names_across_profiles_remain_unavailable(
+    tmp_path: Path, field: str, value: str,
+) -> None:
+    paths = [tmp_path / "first.yaml", tmp_path / "second.yaml"]
+    first = (
+        "machines:\n  native:\n    hostname: observed-host\n"
+        "    physical_host: host\n    execution_platform: windows\n"
+    )
+    paths[0].write_text(first, encoding="utf-8")
+    original = {"hostname": "observed-host", "physical_host": "host", "execution_platform": "windows"}
+    paths[1].write_text(first.replace(f"{field}: {original[field]}", f"{field}: {value}"), encoding="utf-8")
+    client = client_for(ServiceConfig(topologies={
+        str(index): TopologyProfile(machines_yaml=str(path)) for index, path in enumerate(paths)
+    }))
+    response = client.get(
+        "/api/v1/execution-context", params={"hostname": "observed-host", "environment": "windows"},
+    )
+    assert response.status_code == 503
+
+
 @pytest.mark.parametrize("family_sibling", [False, True])
 def test_explicit_hostname_conflict_is_not_resolved_by_the_machine_key(
     tmp_path: Path, family_sibling: bool,
@@ -188,5 +320,7 @@ console.log(JSON.stringify(packets));
     tmp_db.create_cli_mode_reservation("rollover-worktree", now=now)
     for offset, packet in enumerate(packets, 1):
         assert tmp_db.register_live_session(**packet, now=now + offset) == "live"
-    assert tmp_db.get_live_session("predecessor")["session_id"] == "successor"
-    assert tmp_db.get_cli_mode_reservation("rollover-worktree")["claimed_by_session_id"] == "successor"
+    successor = tmp_db.get_live_session("predecessor")
+    assert successor is not None and successor["session_id"] == "successor"
+    reservation = tmp_db.get_cli_mode_reservation("rollover-worktree")
+    assert reservation is not None and reservation["claimed_by_session_id"] == "successor"

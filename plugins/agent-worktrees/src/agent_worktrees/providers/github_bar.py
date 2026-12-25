@@ -10,7 +10,9 @@ can't be read, or comes back truncated or malformed, is named in
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import json
+from typing import Any
 
 from ..pr_bar import Snapshot
 
@@ -50,7 +52,7 @@ def _unreadable(exc: Exception) -> str:
     return str(exc) if isinstance(exc, ReadError) else f"malformed response ({type(exc).__name__}: {exc})"
 
 
-def _s(value) -> str:
+def _s(value: object) -> str:
     return value if isinstance(value, str) else ""
 
 
@@ -61,7 +63,7 @@ _DECISIONS = (None, "APPROVED", "CHANGES_REQUESTED", "REVIEW_REQUIRED")
 _REVIEW_STATES = ("APPROVED", "CHANGES_REQUESTED", "COMMENTED", "DISMISSED", "PENDING")
 
 
-def _review(node: dict) -> None:
+def _review(node: dict[str, Any]) -> None:
     """Fail closed on the review fields the verdicts turn on: an unreadable state, or
     a submitted review without a readable time (it orders the verdicts)."""
     state, at = node.get("state"), node.get("submittedAt")
@@ -77,7 +79,7 @@ def _review(node: dict) -> None:
         raise ReadError(f"reviews: a {state} review without a readable commit (it decides 'on the head')")
 
 
-def _field(pr: dict, key: str, valid) -> object:
+def _field(pr: dict[str, Any], key: str, valid: Callable[[Any], bool]) -> Any:
     """A core field the bar decides on, or :class:`ReadError`: a malformed lifecycle
     state, head, draft flag or title must never read as a clean PR."""
     value = pr.get(key)
@@ -86,7 +88,7 @@ def _field(pr: dict, key: str, valid) -> object:
     return value
 
 
-def _login(node) -> str:
+def _login(node: dict[str, Any]) -> str:
     """The author's login; ``""`` for a deleted user (``null``). Any other shape is
     unreadable: the author decides who counts as a human reviewer."""
     author = node.get("author")
@@ -97,8 +99,8 @@ def _login(node) -> str:
     return author.get("login") or ""
 
 
-def _graphql(run, query: str, *, host: str, env: dict, owner: str, name: str,
-             number: int, after: str = "") -> dict:
+def _graphql(run: Callable[..., Any], query: str, *, host: str, env: dict[str, str],
+             owner: str, name: str, number: int, after: str = "") -> dict[str, Any]:
     args = ["gh", "api", "graphql", "--hostname", host, "-f", f"query={query}",
             "-f", f"owner={owner}", "-f", f"name={name}", "-F", f"number={number}"]
     if after:
@@ -122,10 +124,11 @@ def _graphql(run, query: str, *, host: str, env: dict, owner: str, name: str,
     return pr
 
 
-def _pages(run, query: str, path, *, what: str, **kw) -> list[dict]:
+def _pages(run: Callable[..., Any], query: str, path: Callable[[dict[str, Any]], Any], *,
+           what: str, **kw: Any) -> list[dict[str, Any]]:
     """Every node of one connection, page by page; :class:`ReadError` on any
     unreadable page, a cursor that doesn't advance, or more than :data:`MAX_PAGES`."""
-    nodes: list[dict] = []
+    nodes: list[dict[str, Any]] = []
     after = ""
     for _ in range(MAX_PAGES):
         conn = path(_graphql(run, query, after=after, **kw))
@@ -148,14 +151,14 @@ def _pages(run, query: str, path, *, what: str, **kw) -> list[dict]:
 
 
 def read_thread_resolution(
-    repo: str, number: int, *, head: str, base_ref: str, host: str, run,
+    repo: str, number: int, *, head: str, base_ref: str, host: str, run: Callable[..., Any],
 ) -> list[bool]:
     """Read every thread's explicit resolution state for one pinned head/base."""
     owner, _, name = repo.partition("/")
     if not owner or not name or not head or not base_ref:
         raise ReadError("review threads: PR identity is unavailable")
 
-    def connection(pr: dict):
+    def connection(pr: dict[str, Any]) -> Any:
         if pr.get("headRefOid") != head or pr.get("baseRefName") != base_ref:
             raise ReadError("review threads: PR head/base changed")
         return pr.get("reviewThreads")
@@ -178,7 +181,7 @@ def read_thread_resolution(
     return resolved
 
 
-def _core(run, **kw) -> dict:
+def _core(run: Callable[..., Any], **kw: Any) -> dict[str, Any]:
     """The PR's core fields with **every** label (a hold label can sit past the first
     page): ``labels`` becomes the full, sorted list of names. :class:`ReadError` on any
     unreadable or truncated label page."""
@@ -197,7 +200,7 @@ def _core(run, **kw) -> dict:
     return {**pr, "labels": sorted(names)}
 
 
-def _checks_conn(pr: dict, head: str):
+def _checks_conn(pr: dict[str, Any], head: str) -> dict[str, Any] | None:
     """The head commit's check contexts; an empty list when the commit has no
     rollup (nothing reported), ``None`` (unreadable) when the commit is missing.
     Every page must be for *head*: a head that moved and came back (A -> B -> A)
@@ -212,17 +215,39 @@ def _checks_conn(pr: dict, head: str):
     return rollup.get("contexts") if isinstance(rollup, dict) else {"nodes": [], "pageInfo": {"hasNextPage": False}}
 
 
-def read_bar(repo: str, number: int, *, host: str, token: str | None = None, run=None) -> Snapshot:
+def _review_shape(n: dict[str, Any]) -> dict[str, Any]:
+    _review(n)
+    return {
+        "id": n.get("databaseId") if type(n.get("databaseId")) is int else None,
+        "author": _login(n), "bot": (n.get("author") or {}).get("__typename") == "Bot",
+        "state": _s(n.get("state")), "commit": _s((n.get("commit") or {}).get("oid")),
+        "body": _s(n.get("body")), "at": _s(n.get("submittedAt")),
+    }
+
+
+def read_bar(
+    repo: str, number: int, *, host: str, token: str | None = None,
+    run: Callable[..., Any] | None = None,
+) -> Snapshot:
     """One full read of *repo*#*number* (every page), never raising: each part
     that can't be read is named in ``Snapshot.errors``."""
     if run is None:
-        from .base import run_cli as run
+        from .base import run_cli
+        runner: Callable[..., Any] = run_cli
+    else:
+        runner = run
     owner, _, name = repo.partition("/")
-    env = {"GH_TOKEN": token} if token else {}
-    kw = {"host": host, "env": env, "owner": owner, "name": name, "number": int(number)}
+    env: dict[str, str] = {}
+    if token:
+        env["GH_TOKEN"] = token
+        if host and host != "github.com":
+            env["GH_ENTERPRISE_TOKEN"] = token
+    if host:
+        env["GH_HOST"] = host
+    kw: dict[str, Any] = {"host": host, "env": env, "owner": owner, "name": name, "number": int(number)}
     snap = Snapshot(repo=repo, number=int(number))
     try:
-        pr = _core(run, **kw)
+        pr = _core(runner, **kw)
         snap.state = _field(pr, "state", lambda v: v in _STATES)
         snap.mergeable = _field(pr, "mergeable", lambda v: v in _MERGEABLE)
         snap.head = _field(pr, "headRefOid", lambda v: isinstance(v, str) and bool(v))
@@ -237,22 +262,18 @@ def read_bar(repo: str, number: int, *, host: str, token: str | None = None, run
         ("checks", _CHECKS_QUERY, lambda pr: _checks_conn(pr, snap.head), lambda n: {
             "name": _s(n.get("name")) or _s(n.get("context")) or "?",
             "status": _s(n.get("status")) or _s(n.get("state")), "conclusion": _s(n.get("conclusion"))}),
-        ("reviews", _REVIEWS_QUERY, lambda pr: pr.get("reviews"), lambda n: _review(n) or {
-            "id": n.get("databaseId") if type(n.get("databaseId")) is int else None,
-            "author": _login(n), "bot": (n.get("author") or {}).get("__typename") == "Bot",
-            "state": _s(n.get("state")), "commit": _s((n.get("commit") or {}).get("oid")),
-            "body": _s(n.get("body")), "at": _s(n.get("submittedAt"))}),
+        ("reviews", _REVIEWS_QUERY, lambda pr: pr.get("reviews"), _review_shape),
         ("threads", _THREADS_QUERY, lambda pr: pr.get("reviewThreads"), lambda n: {
             "resolved": n.get("isResolved") is True, "outdated": n.get("isOutdated") is True,
             "path": _s(n.get("path")), "author": _login(((n.get("comments") or {}).get("nodes") or [{}])[0])}),
     )
     for part, query, path, shape in parts:
         try:
-            setattr(snap, part, [shape(n) for n in _pages(run, query, path, what=part, **kw)])
+            setattr(snap, part, [shape(n) for n in _pages(runner, query, path, what=part, **kw)])
         except _SHAPE_ERRORS as exc:
             snap.errors[part] = _unreadable(exc)
     try:  # the same core again: any change since the first read means a mixed view
-        after = _core(run, **kw)
+        after = _core(runner, **kw)
         snap.head_after = _field(after, "headRefOid", lambda v: isinstance(v, str) and bool(v))
         changed = [f for f in ("state", "isDraft", "title", "labels", "reviewDecision")
                    if after.get(f) != pr.get(f)]

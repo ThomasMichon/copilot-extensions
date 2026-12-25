@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -64,7 +65,9 @@ class LogRecord:
 
 
 def default_log_dir() -> Path:
-    return Path.home() / ".copilot" / "logs" / "extensions"
+    override = os.environ.get("COPILOT_HOME", "").strip()
+    base = Path(override) if override and os.path.isabs(override) else Path.home() / ".copilot"
+    return base / "logs" / "extensions"
 
 
 def _parse_launch_time(name: str, mtime: float) -> datetime:

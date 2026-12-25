@@ -1,0 +1,448 @@
+"""Verify that each Manager installer bundle can load its full-setup helper."""
+import ast
+import json
+import os
+import shutil
+import subprocess
+import sys
+import zipfile
+from pathlib import Path
+
+import pytest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+MATERIALIZER = "materialize_source_applications.py"
+
+
+def _materializer_groups() -> list[tuple[str, str]]:
+    """Every packaged tool group that ships the application materializer."""
+    return [
+        (manifest, group["payloadDir"])
+        for manifest in ("worktree-manager/packaged-assets.json", "plugins/agent-worktrees/packaged-assets.json")
+        for group in json.loads((ROOT / manifest).read_bytes())["groups"]
+        if MATERIALIZER in group["files"]
+    ]
+
+
+@pytest.mark.parametrize(("manifest", "payload"), _materializer_groups())
+def test_packaged_materializer_imports_from_its_own_group(manifest: str, payload: str, tmp_path: Path) -> None:
+    group, = (g for g in json.loads((ROOT / manifest).read_bytes())["groups"] if g["payloadDir"] == payload)
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    for name in group["files"]:
+        if name.endswith(".py"):
+            shutil.copyfile(ROOT / group["canonicalDir"] / name, tools / name)
+    probe = f"""
+import sys
+sys.path.insert(0, {str(ROOT / "libs/installer-engine")!r})
+sys.path.insert(0, {str(tools)!r})
+import materialize_source_applications
+"""
+    result = subprocess.run(
+        [sys.executable, "-I", "-B", "-c", probe], cwd=tmp_path, capture_output=True, text=True, timeout=60,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    assert result.returncode == 0, result.stderr[-1500:]
+
+
+def test_packaged_source_tools_ship_the_trusted_runtime_resource_inputs() -> None:
+    import plugin_runtime_resources as resources
+
+    groups = json.loads((ROOT / "worktree-manager/packaged-assets.json").read_bytes())["groups"]
+    shipped = {f"{g['payloadDir']}/{name}" for g in groups for name in g["files"]}
+    builders = [g for g in groups if {"plugin_runtime_resources.py", "promote_release.py"} <= set(g["files"])]
+    assert builders
+    for builder in builders:
+        # The packaged tools resolve their trusted inputs relative to the parent of their tools directory.
+        root = builder["payloadDir"].rpartition("/")[0]
+        wanted = {f"{root}/libs/versioned-runtime/standalone_build.py"} | {
+            f"{root}/plugins/{name}/setup.py"
+            for name in (*resources.APPLICATIONS, resources.CONSUMER.name)
+        }
+        assert wanted <= shipped, sorted(wanted - shipped)
+
+
+@pytest.mark.parametrize("provider", ["runtime-input-provider", "runtime-source-tools"])
+def test_packaged_artifact_loader(provider: str, tmp_path: Path) -> None:
+    groups = json.loads((ROOT / "worktree-manager/packaged-assets.json").read_bytes())["groups"]
+    group, = (g for g in groups if provider in Path(g["payloadDir"]).parts
+              and any(Path(name).name == "runtime_application_install.py" for name in g["files"]))
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    installer, = (Path(name) for name in group["files"] if Path(name).name == "runtime_application_install.py")
+    for name in map(Path, group["files"]):
+        if name.parent == installer.parent and name.suffix == ".py":
+            shutil.copyfile(ROOT / group["canonicalDir"] / name, runtime / name.name)
+    probe = """
+import sys
+from pathlib import Path
+slot = Path.cwd()
+runtime = slot / 'runtime'
+sys.path.insert(0, str(runtime))
+import runtime_application_install
+helper = runtime_application_install._artifacts(slot)
+assert Path(helper.__file__).samefile(runtime / 'runtime_application_artifacts.py')
+assert Path(sys.modules['installer_dependency_config'].__file__).samefile(runtime / 'installer_dependency_config.py')
+"""
+    subprocess.run(
+        [sys.executable, "-I", "-B", "-c", probe], cwd=tmp_path, check=True, timeout=30,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+
+
+def _knowledge_composition_group() -> tuple[Path, list[str]]:
+    groups = json.loads((ROOT / "worktree-manager/packaged-assets.json").read_bytes())["groups"]
+    group, = (
+        g for g in groups
+        if g["payloadDir"] == "scripts/runtime-source-tools/knowledge_composition"
+    )
+    canonical = ROOT / str(group["canonicalDir"])
+    files = [str(name) for name in group["files"]]
+    return canonical, files
+
+
+def test_packaged_knowledge_composition_sibling_imports_are_self_contained() -> None:
+    """Every sibling import inside packaged knowledge_composition assets must be packaged."""
+    canonical, files = _knowledge_composition_group()
+    packaged = set(files)
+    allowed_external = set(sys.stdlib_module_names) | {"plugin_resolve"}
+    missing: list[str] = []
+    disallowed: list[str] = []
+
+    for filename in files:
+        if not filename.endswith(".py"):
+            continue
+        source = canonical / filename
+        tree = ast.parse(source.read_text(encoding="utf-8"), filename=str(source))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom):
+                if node.level > 0:
+                    targets = (
+                        [node.module.split(".")[0]]
+                        if node.module
+                        else [alias.name for alias in node.names]
+                    )
+                    for target in targets:
+                        if f"{target}.py" not in packaged:
+                            missing.append(f"{filename}:{node.lineno} -> {target}.py")
+                elif node.module:
+                    top = node.module.split(".")[0]
+                    if top not in allowed_external:
+                        disallowed.append(f"{filename}:{node.lineno} -> {node.module}")
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    top = alias.name.split(".")[0]
+                    if top not in allowed_external:
+                        disallowed.append(f"{filename}:{node.lineno} -> {alias.name}")
+
+    assert missing == [], f"Unpackaged sibling imports in knowledge_composition: {missing}"
+    assert disallowed == [], (
+        f"Unpackaged/disallowed external imports in knowledge_composition: {disallowed}"
+    )
+
+
+def test_packaged_knowledge_composition_executes_isolated_with_ledger(tmp_path: Path) -> None:
+    """Staged knowledge_composition assets run _compose_locked without agent_worktrees installed."""
+    canonical, files = _knowledge_composition_group()
+    pkg = tmp_path / "pkg" / "knowledge_composition"
+    pkg.mkdir(parents=True)
+    (tmp_path / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    for name in files:
+        shutil.copyfile(canonical / name, pkg / name)
+
+    fake_home = tmp_path / "home"
+    harness = tmp_path / "harness"
+    knowledge = tmp_path / "knowledge"
+    (harness / ".github" / "copilot").mkdir(parents=True)
+    (knowledge / ".github" / "copilot").mkdir(parents=True)
+    (harness / ".github" / "copilot" / "settings.json").write_text(
+        json.dumps({"enabledPlugins": {"agent-bridge@copilot-extensions": True}}),
+        encoding="utf-8",
+    )
+    # Include a different copilot-extensions directory marketplace in knowledge so composition
+    # would collide unless promoted_footprint_ledger.is_ledger_owned_marketplace recognizes
+    # the harness entry as ledger-owned.
+    knowledge_mp = {"source": {"source": "directory", "path": str(tmp_path / "knowledge-mp")}}
+    (knowledge / ".github" / "copilot" / "settings.json").write_text(
+        json.dumps({
+            "extraKnownMarketplaces": {"copilot-extensions": knowledge_mp},
+            "enabledPlugins": {"agent-dispatch@copilot-extensions": True},
+        }),
+        encoding="utf-8",
+    )
+    settings_local = harness / ".github" / "copilot" / "settings.local.json"
+    promoted_entry = {"source": {"source": "directory", "path": str(tmp_path / "marketplace")}}
+    settings_local.write_text(
+        json.dumps({"extraKnownMarketplaces": {"copilot-extensions": promoted_entry}}),
+        encoding="utf-8",
+    )
+    ledger_file = (
+        fake_home / ".copilot-extensions" / "agent-worktrees" / "promoted-footprint-overlays.json"
+    )
+    ledger_file.parent.mkdir(parents=True)
+    key = str(settings_local.resolve())
+    if sys.platform == "win32":
+        key = key.lower()
+    ledger_file.write_text(
+        json.dumps({
+            "schema": "copilot-extensions.promoted-footprint-overlays",
+            "version": 1,
+            "entries": {
+                key: {"marketplace": "copilot-extensions", "value": promoted_entry},
+            },
+        }),
+        encoding="utf-8",
+    )
+
+    plugin_resolve_src = ROOT / "libs" / "plugin-resolve" / "src"
+    probe = f"""
+import json, sys
+from pathlib import Path
+sys.path.insert(0, {str(plugin_resolve_src)!r})
+sys.path.insert(0, {str(tmp_path)!r})
+from pkg.knowledge_composition import knowledge_overlay
+knowledge_overlay._compose_locked(Path({str(harness)!r}), Path({str(knowledge)!r}))
+doc = json.loads(Path({str(settings_local)!r}).read_text(encoding="utf-8"))
+assert doc["enabledPlugins"]["agent-dispatch@copilot-extensions"] is True
+assert doc["extraKnownMarketplaces"]["copilot-extensions"] == {promoted_entry!r}
+"""
+    env = {**os.environ, "HOME": str(fake_home), "USERPROFILE": str(fake_home)}
+    result = subprocess.run(
+        [sys.executable, "-I", "-B", "-c", probe],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    assert result.returncode == 0, result.stderr[-1500:]
+
+
+def test_packaged_assets_manifest_import_closure_across_all_groups() -> None:
+    """Every manifest file exists and all module-level relative imports are packaged."""
+    groups = json.loads((ROOT / "worktree-manager/packaged-assets.json").read_bytes())["groups"]
+    by_payload: dict[str, tuple[str, str]] = {}
+    missing_sources: list[str] = []
+    for group in groups:
+        cdir = str(group["canonicalDir"])
+        pdir = str(group["payloadDir"])
+        for rel in group["files"]:
+            src = f"{cdir}/{rel}"
+            dst = f"{pdir}/{rel}"
+            by_payload[dst] = (src, pdir)
+            if not (ROOT / src).is_file():
+                missing_sources.append(src)
+    assert missing_sources == [], (
+        f"Missing canonical sources in packaged-assets.json: {missing_sources}"
+    )
+
+    missing_top_level: list[str] = []
+    missing_strict_subtrees: list[str] = []
+    strict_prefixes = (
+        "scripts/runtime-source-tools/policy/configuration_layers/",
+        "scripts/runtime-source-tools/policy/configuration_context/",
+        "scripts/runtime-source-tools/knowledge_composition/",
+        "scripts/runtime-input-provider/libs/agent-procutil/src/agent_procutil/",
+        "scripts/runtime-source-tools/libs/agent-procutil/src/agent_procutil/",
+    )
+
+    def _collect_relative_imports(
+        node: ast.AST, *, in_type_checking: bool = False,
+    ) -> list[tuple[int, int, str | None, list[str]]]:
+        found: list[tuple[int, int, str | None, list[str]]] = []
+        if isinstance(node, ast.If):
+            is_tc = "TYPE_CHECKING" in ast.unparse(node.test)
+            for stmt in node.body:
+                found.extend(
+                    _collect_relative_imports(stmt, in_type_checking=in_type_checking or is_tc)
+                )
+            for stmt in node.orelse:
+                found.extend(_collect_relative_imports(stmt, in_type_checking=in_type_checking))
+            return found
+        if not in_type_checking and isinstance(node, ast.ImportFrom) and node.level > 0:
+            found.append((node.lineno, node.level, node.module, [a.name for a in node.names]))
+        for child in ast.iter_child_nodes(node):
+            found.extend(_collect_relative_imports(child, in_type_checking=in_type_checking))
+        return found
+
+    for dst, (src, _pdir) in sorted(by_payload.items()):
+        if not dst.endswith(".py"):
+            continue
+        src_path = ROOT / src
+        tree = ast.parse(src_path.read_text(encoding="utf-8"), filename=str(src_path))
+        for stmt in tree.body:
+            if isinstance(stmt, ast.ImportFrom) and stmt.level > 0:
+                base_src = src_path.parent
+                base_dst = Path(dst).parent
+                for _ in range(stmt.level - 1):
+                    base_src = base_src.parent
+                    base_dst = base_dst.parent
+                targets = (
+                    [stmt.module.split(".")[0]]
+                    if stmt.module
+                    else [alias.name for alias in stmt.names]
+                )
+                for target in targets:
+                    sf = base_src / f"{target}.py"
+                    sp = base_src / target / "__init__.py"
+                    df = (base_dst / f"{target}.py").as_posix()
+                    dp = (base_dst / target / "__init__.py").as_posix()
+                    if sf.is_file() and df not in by_payload:
+                        missing_top_level.append(f"{dst}:{stmt.lineno} -> {df}")
+                    elif sp.is_file() and dp not in by_payload:
+                        missing_top_level.append(f"{dst}:{stmt.lineno} -> {dp}")
+        if dst.startswith(strict_prefixes):
+            for lineno, level, mod, names in _collect_relative_imports(tree):
+                base_src = src_path.parent
+                base_dst = Path(dst).parent
+                for _ in range(level - 1):
+                    base_src = base_src.parent
+                    base_dst = base_dst.parent
+                targets = [mod.split(".")[0]] if mod else names
+                for target in targets:
+                    sf = base_src / f"{target}.py"
+                    sp = base_src / target / "__init__.py"
+                    df = (base_dst / f"{target}.py").as_posix()
+                    dp = (base_dst / target / "__init__.py").as_posix()
+                    if sf.is_file() and df not in by_payload:
+                        missing_strict_subtrees.append(f"{dst}:{lineno} -> {df}")
+                    elif sp.is_file() and dp not in by_payload:
+                        missing_strict_subtrees.append(f"{dst}:{lineno} -> {dp}")
+
+    assert missing_top_level == [], f"Missing module-level relative imports: {missing_top_level}"
+    assert missing_strict_subtrees == [], (
+        f"Missing relative imports in strict packaged subtrees: {missing_strict_subtrees}"
+    )
+
+
+def test_built_worktree_manager_wheel_smoke_tests_onboarding_policy_index_and_vault(
+    tmp_path: Path,
+) -> None:
+    """Materialize packaged-assets, build a real worktree-manager wheel, and smoke-test policy."""
+    import yaml
+
+    staged_repo = tmp_path / "repo"
+    staged_wm = staged_repo / "worktree-manager"
+    staged_wm.mkdir(parents=True)
+    for name in ("pyproject.toml", "setup.py", "packaged-assets.json"):
+        shutil.copyfile(ROOT / "worktree-manager" / name, staged_wm / name)
+    ignore = shutil.ignore_patterns("__pycache__", "*.pyc", "tests", ".pytest_cache")
+    shutil.copytree(ROOT / "worktree-manager" / "src", staged_wm / "src", ignore=ignore)
+    shutil.copytree(
+        ROOT / "libs" / "versioned-runtime",
+        staged_repo / "libs" / "versioned-runtime",
+        ignore=ignore,
+    )
+    shutil.copytree(
+        ROOT / "fleet-manager" / "src" / "fleet_manager",
+        staged_repo / "fleet-manager" / "src" / "fleet_manager",
+        ignore=ignore,
+    )
+    import importlib
+
+    toml_mod = importlib.import_module("tomllib" if sys.version_info >= (3, 11) else "tomli")
+    wm_meta = toml_mod.loads((ROOT / "worktree-manager/pyproject.toml").read_text(encoding="utf-8"))
+    for spec in wm_meta.get("tool", {}).get("uv", {}).get("sources", {}).values():
+        rel_path = spec.get("path") if isinstance(spec, dict) else None
+        if not isinstance(rel_path, str):
+            continue
+        src_lib = (ROOT / "worktree-manager" / rel_path).resolve()
+        dst_lib = (staged_wm / rel_path).resolve()
+        if src_lib.is_dir() and not dst_lib.exists():
+            shutil.copytree(src_lib, dst_lib, ignore=ignore)
+    groups = json.loads((ROOT / "worktree-manager/packaged-assets.json").read_bytes())["groups"]
+    for group in groups:
+        cdir = ROOT / str(group["canonicalDir"])
+        pdir = staged_wm / str(group["payloadDir"])
+        for rel in group["files"]:
+            dst = pdir / str(rel)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(cdir / str(rel), dst)
+
+    dist_dir = tmp_path / "dist"
+    dist_dir.mkdir()
+    build_code = (
+        "import os; "
+        "from setuptools import build_meta; "
+        f"os.chdir({str(staged_wm)!r}); "
+        f"name = build_meta.build_wheel({str(dist_dir)!r}); "
+        "print(name)"
+    )
+    build = subprocess.run(
+        [sys.executable, "-B", "-c", build_code],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    assert build.returncode == 0, build.stderr[-2000:]
+    wheels = list(dist_dir.glob("copilot_extensions_worktree_manager-*.whl"))
+    assert len(wheels) == 1, f"Expected 1 built wheel, found {wheels}"
+
+    wheel_site = tmp_path / "wheel_site"
+    with zipfile.ZipFile(wheels[0]) as archive:
+        names = set(archive.namelist())
+        policy_prefix = "worktree_manager/_runtime_assets/scripts/runtime-source-tools/policy/"
+        for expected in (
+            "configuration_layers/__init__.py",
+            "configuration_layers/service_federation.py",
+            "configuration_context/__init__.py",
+            "configuration_context/footprint.py",
+            "configuration_context/readiness.py",
+            "configuration_context/runtime.py",
+        ):
+            assert policy_prefix + expected in names, f"Missing {expected} in built wheel"
+        archive.extractall(wheel_site)
+
+    assert yaml.__file__ is not None
+    yaml_parent = str(Path(yaml.__file__).resolve().parents[1])
+    root = tmp_path / "suite"
+    anchor = tmp_path / "control"
+    companion = tmp_path / "knowledge"
+    anchor.mkdir()
+    companion.mkdir()
+    (anchor / ".agent-worktrees").mkdir()
+    (anchor / ".agent-worktrees" / "config.yaml").write_text(
+        "requires_external_state_root: true\n", encoding="utf-8",
+    )
+    (companion / ".agent-index").mkdir()
+    (companion / ".agent-index" / "config.yaml").write_text(
+        "indexer:\n  machine: fixture-host\n", encoding="utf-8",
+    )
+    (companion / ".agent-vault.json").write_text('{"enabled": true}', encoding="utf-8")
+
+    env = {
+        **os.environ,
+        "AGENT_INDEX_MACHINE": "fixture-host",
+        "AGENT_INDEX_CONFIG": str(tmp_path / "machine-index.yaml"),
+        "AGENT_VAULT_CONFIG": str(tmp_path / "machine-vault.json"),
+    }
+    for app, expected_out in (("agent-index", "host"), ("agent-vault", "configured")):
+        probe = (
+            "import runpy, sys; "
+            f"sys.path.insert(0, {yaml_parent!r}); "
+            f"sys.path.insert(0, {str(wheel_site)!r}); "
+            "runpy.run_module('worktree_manager.onboarding_policy', run_name='__main__')"
+        )
+        run = subprocess.run(
+            [
+                sys.executable, "-I", "-B", "-c", probe,
+                app, str(root), "control", str(anchor), str(companion), "fixture-host",
+            ],
+            cwd=tmp_path,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        assert run.returncode == 0, f"{app} failed from built wheel:\n{run.stderr[-2000:]}"
+        assert run.stdout.strip() == expected_out
+

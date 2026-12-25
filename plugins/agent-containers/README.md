@@ -21,12 +21,30 @@ this plugin and work standalone; without agent-bridge only bridge addressing
 
 ## Application-project qualification
 
-The internal `__source-setup` and `__source-start` callbacks validate
-configuration strictly and repeatably without
-starting Docker, fleet members, relays or Session Hosts. Containers has no
-installation-owned resident. Configuration admission is not serving readiness:
-the existing `installer-readiness` command separately reports configured and
-provisioned fleet state.
+READY-command entry admits the selected application interpreter through the
+shared prepared-only UV resolver before module execution. Missing UV or admission
+support fails with explicit setup guidance, without acquiring prerequisites or
+entering first-use provisioning. The independently declared evaluator, selected
+installation context/generation, runtime and state roots, argument/stdio/exit
+forwarding and readiness isolation remain unchanged. The existing publication
+policy still governs genuinely absent-runtime first use. These checks do not
+establish fleet readiness or migrate every child producer; see the
+[isolated command controls](tests/README.md).
+
+The required-context gate records native entry refusals through the packaged
+fixed-cause evidence owner. Ordinary module dispatch optionally uses the
+payload-local command-evidence archive on the same admitted interpreter;
+unavailable evidence assets preserve original forwarding. Readiness retains its
+isolated probe. Windows automatic application-entry traces and error reports use
+the existing writer; POSIX automatic reporting remains disabled. These local
+diagnostic records establish neither container readiness nor backend acceptance.
+
+The installed application declares only the `__source-setup` callback. It
+validates configuration without starting Docker, fleet members, relays or
+Session Hosts. The application has no host service of its own. Older Managers
+can still call `__source-start`, which validates configuration but does not
+start anything. Use `installer-readiness` to check configured and provisioned
+fleet state.
 
 After strict configuration admission, setup publishes the explicit plain
 `providers.d/agent-containers.standalone.json` contribution through the shared
@@ -83,6 +101,31 @@ origin as a separate bounded item, sharing only its fixture-owned installed
 slot and restoring every moved resource. This preserves every refusal control
 without accumulating nine child probes in one item deadline.
 
+## Standalone installer Python
+
+Explicit `scripts/init.sh` install/init/provision and the matching PowerShell
+actions establish UV 0.8.0+ and the canonical exact installer helper before
+reading source identity. Missing UV uses Astral's user-local prerequisite setup
+and durable command exposure; it does not require Manager, winget, ambient
+Python or pip, or a private runtime-local UV download. Source checkouts reference
+the canonical providers; released payloads carry their own materialized closure.
+Source stamping only inspects prepared prerequisites and never acquires them.
+Ordinary non-Source stamping retains its existing native path.
+
+The helper request is independent of the application's Python 3.11 request.
+The existing profile constructor builds through managed UV on POSIX and the
+canonical managed signed-venv helper on Windows. It never falls back to ambient
+Python/`py` or an unrestricted stdlib venv. Closed-wheel installation retains
+its admitted Python/UV inputs. Profile intent, source target, immutable-slot
+reuse, construction/retention leases, health and activation remain unchanged.
+The POSIX governed-feed bridge reads pip configuration through its canonical
+helper without executing an ambient pip command.
+
+The isolated [installer controls](tests/test_installer_bootstrap.py) exercise
+raw and materialized prepared-only refusal, inert cold prerequisite acquisition,
+source-reader ordering and real managed application construction. They do not
+perform a production installation or qualify host fleet readiness.
+
 ## Legacy runtime removal
 
 Use `scripts/init.ps1 -Action uninstall -InstallDir <root>` or
@@ -95,6 +138,19 @@ owned deploy manifest last. It never purges the root, coordination leases,
 ancestors, unproven runtime ownership and live processes refuse explicitly.
 An older installer-engine without the finite entry-name API refuses; there is
 no purge fallback.
+
+Uninstall requires UV 0.8.0 or newer and the already-prepared exact managed
+installer request (currently CPython 3.11.18). It does not enumerate PATH
+Python or launchers, acquire an interpreter, or borrow the runtime being
+removed. Both shells retain the full outside-root executable/prefix check;
+the POSIX no-flock path receives that same admitted interpreter explicitly.
+Windows selection and its original-prefix probe share a thirty-second deadline
+through the existing native Job capture, with cleanup reserved inside it.
+The helper refuses a reader without that callback contract rather than
+downgrading to unbounded capture.
+Missing prerequisites refuse before finite helper entry. Prepare prerequisites
+through explicit installation management. These removal controls do not
+establish installed-host or native-stamp acceptance.
 
 The adapter passes its trusted `scripts/uninstall-profile.json` to canonical
 `installer_engine_uninstall.py`; it does not own a second custody or cleanup
@@ -485,6 +541,23 @@ unchanged.
 
 - **Fleet** — a named pool of long-lived dev containers built from one
   devcontainer spec. Kept warm (stopped, not destroyed) between uses.
+- **On-demand growth** — `size` is the warm floor `up` maintains. An optional
+  `max_size` (an integer `>= size`) lets `borrow` grow the fleet: when no
+  member is free and the fleet has fewer than `max_size` members, `borrow`
+  provisions exactly one more `<name_prefix>-<n>` member through the same
+  Docker, devcontainer or external-driver path `up` uses, leases it and prints
+  its name. A fleet-scoped growth lock spans the capacity check, provisioning
+  and the lease, so racing borrows never overshoot `max_size`; the lease lock
+  is not held while provisioning. Until the grower leases it, the member being
+  built (including a devcontainer's temporary pre-rename name) is hidden from
+  other borrows and refused session admission; a member left by a failed
+  provisioning is removed (or quarantined if removal fails). A provisioning failure writes no lease and
+  returns the usual "all leased" refusal with the error appended. Growth
+  applies to `--fleet`-scoped borrows (or the only configured fleet) and
+  never to `--container`; `borrow --no-grow` opts out per call. Grown members
+  are ordinary warm members: they stay after `release`, and `down`/`start`/`rm`
+  treat them like any other. Trimming back to `size` is not automatic. Without
+  `max_size`, behavior is unchanged.
 - **Lease / borrow** — an *effort* (a logical unit of work) borrows a
   container for the duration of its work, then releases it. Leases persist
   across CLI invocations and agent dispatches; they expire on explicit
@@ -497,6 +570,7 @@ unchanged.
   logs but does not block cross-effort dispatch. Restricted destructive
   lifecycle adds a separate provider-owned hold: while a member is being checked
   for recreate/remove, new borrows and provider launches are refused.
+- **Stage input for a headless task** — When a task needs a file on a borrowed, trusted driver-backed member, run `agent-containers stage-ref <name> --effort <lease-holder> --expected-instance <container-id> --expected-runtime <runtime-id> --file <host-path> --json`. Get `lease`, `container_id` and `runtime_identity` from the member's `agent-containers fleet --json` row. Pass the returned `path` to the worker and remove the staged file before releasing the member.
 - **`container:` resolver** — `agent-bridge send container:<name> "..."`
   is served through agent-bridge's declarative provider registry. The
   `agent-containers` binstub implements `namespace-list`,
@@ -613,8 +687,9 @@ agent-containers rm <fleet> [--force] [--force-abandon] [--json]
 agent-containers rescue-capture <fleet> [--json]
                                       # capture running restricted members' session
                                       # evidence non-destructively (no stop/remove)
-agent-containers borrow <effort> [--fleet <fleet>] [--container <name>]
-                                      # lease a free/specific container -> prints name
+agent-containers borrow <effort> [--fleet <fleet>] [--container <name>] [--no-grow]
+                                      # lease a free/specific container -> prints name;
+                                      # grows a max_size fleet by one when full
 agent-containers release <target>    # release by container or effort name
 agent-containers leases              # show active leases
 agent-containers lifecycle-clear [name]
@@ -1425,3 +1500,13 @@ CLI exposes:
   absolute binstub.
 - `agent-containers config-migrate` — stamps/migrates only the machine-local
   `~/.agent-containers/containers.yaml`; repo/cwd configs are read-only.
+
+## CLI Convergence (`agent-cli-core`)
+
+`agent-containers` supports `[DATA]` `--format {table,json,jsonl}` on query verbs
+(`fleet`, `leases`, `drivers`), `[PROC]` `--dry-run` plans on lifecycle/lease
+mutations (`up`, `down`, `start`, `rm`, `stop`, `remove`, `borrow`, `release`),
+`container`/`fleet`/`lease` noun-verb routing, `MIGRATION_MAP` `[CLI-RELEARN]`
+forwarding, and `$CE_JOB_ID` emergent lease artifact recording, gated behind
+KillSwitch GUID `2e8b5c41-6d19-4a73-9b04-8f3c1e7a5d29`.
+

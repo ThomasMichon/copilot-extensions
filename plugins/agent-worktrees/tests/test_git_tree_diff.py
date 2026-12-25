@@ -7,10 +7,14 @@ import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from agent_worktrees import git_ops, git_tree_diff
+from agent_worktrees.git_state_types import WorktreeStateInfo
+
+_Evidence = subprocess.CompletedProcess[str] | BaseException
 
 pytestmark = [
     pytest.mark.contract("agent_worktrees.classify_tree_objects"),
@@ -23,21 +27,24 @@ _UPSTREAM = "3" * 40
 _ZERO = "0" * 40
 
 
-def _raw(path, before=_BASE, after=_BRANCH, *, status="M", modes="100644 100644"):
+def _raw(
+    path: str, before: str = _BASE, after: str = _BRANCH, *,
+    status: str = "M", modes: str = "100644 100644",
+) -> str:
     return f":{modes} {before} {after} {status}\0{path}\0"
 
 
-def _tree(path, object_id=_BRANCH, *, kind="blob", mode="100644"):
+def _tree(path: str, object_id: str = _BRANCH, *, kind: str = "blob", mode: str = "100644") -> str:
     return f"{mode} {kind} {object_id}\t{path}\0"
 
 
-def _result(stdout="", *, code=0):
+def _result(stdout: str = "", *, code: int = 0) -> subprocess.CompletedProcess[str]:
     return subprocess.CompletedProcess(["git"], code, stdout, "unavailable" if code else "")
 
 
 @pytest.mark.portfolio_tier("T0")
 @pytest.mark.parametrize("width", [40, 64])
-def test_parser_preserves_literal_paths_and_full_object_ids(width):
+def test_parser_preserves_literal_paths_and_full_object_ids(width: int) -> None:
     before, after = "1" * width, "2" * width
     paths = ["space name", "tab\tname", "line\nname", "quote\"name", "colon:name", "caf\u00e9"]
     output = "".join(_raw(path, before, after) for path in paths)
@@ -56,17 +63,20 @@ def test_parser_preserves_literal_paths_and_full_object_ids(width):
     _raw("path") + _raw("path"),
     _raw("path") + "incomplete\0",
 ])
-def test_parser_refuses_partial_or_ambiguous_evidence(output):
+def test_parser_refuses_partial_or_ambiguous_evidence(output: str) -> None:
     with pytest.raises(git_tree_diff.TreeDiffError):
         git_tree_diff.parse(output)
 
 
-def _model(monkeypatch, tmp_path, comparisons, *, fetch=False):
+def _model(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, comparisons: list[_Evidence], *,
+    fetch: bool = False,
+) -> tuple[WorktreeStateInfo, list[tuple[str, ...]]]:
     (tmp_path / ".git").mkdir(exist_ok=True)
-    calls = []
+    calls: list[tuple[str, ...]] = []
     diffs = iter(comparisons)
 
-    def run(*args, **kwargs):
+    def run(*args: str, **kwargs: object) -> subprocess.CompletedProcess[str]:
         calls.append(args)
         if args[:2] == ("rev-parse", "--abbrev-ref"):
             return _result("worktree/example\n")
@@ -83,7 +93,7 @@ def _model(monkeypatch, tmp_path, comparisons, *, fetch=False):
             return _result("+ " + _BRANCH + "\n")
         if args[0] in ("diff", "ls-tree"):
             result = next(diffs)
-            if isinstance(result, Exception):
+            if isinstance(result, BaseException):
                 raise result
             return result
         pytest.fail(f"unexpected Git child: {args}")
@@ -116,8 +126,8 @@ def _model(monkeypatch, tmp_path, comparisons, *, fetch=False):
     ("", "", "unused"),
 ])
 def test_classifier_batches_objects_without_masking_unmerged_paths(
-    monkeypatch, tmp_path, branch, upstream, expected,
-):
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, branch: str, upstream: str, expected: str,
+) -> None:
     info, calls = _model(monkeypatch, tmp_path, [_result(branch), _result(upstream)])
     assert info.state.value == expected
     assert (info.ahead, info.behind, info.dirty, info.title) == (1, 1, 0, "Pending work")
@@ -150,9 +160,10 @@ def test_classifier_batches_objects_without_masking_unmerged_paths(
     subprocess.TimeoutExpired(["git", "diff"], git_ops._CLASSIFY_GIT_TIMEOUT),
 ])
 def test_failed_tree_evidence_is_unknown_never_completed(
-    monkeypatch, tmp_path, caplog, stage, failure,
-):
-    results = [_result(_raw("file")), _result()]
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    stage: int, failure: _Evidence,
+) -> None:
+    results: list[_Evidence] = [_result(_raw("file")), _result()]
     results[stage] = failure
     info, _calls = _model(monkeypatch, tmp_path, results, fetch=True)
     assert info.state == git_ops.WorktreeState.UNKNOWN
@@ -164,7 +175,9 @@ def test_failed_tree_evidence_is_unknown_never_completed(
 
 @pytest.mark.portfolio_tier("T1")
 @pytest.mark.effect("filesystem")
-def test_many_paths_still_use_two_tree_reads_and_no_blob_children(monkeypatch, tmp_path):
+def test_many_paths_still_use_two_tree_reads_and_no_blob_children(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
     branch = "".join(_raw(str(index)) for index in range(1000))
     upstream = "".join(
         _tree(str(index), _UPSTREAM if index == 999 else _BRANCH) for index in range(1000)
@@ -180,8 +193,8 @@ def test_many_paths_still_use_two_tree_reads_and_no_blob_children(monkeypatch, t
 
 
 @pytest.mark.portfolio_tier("T0")
-def test_comparisons_share_no_mutable_or_installation_state():
-    def compare(installation):
+def test_comparisons_share_no_mutable_or_installation_state() -> None:
+    def compare(installation: str) -> set[str]:
         paths = git_tree_diff.read(
             lambda *args: _result(_raw(installation)),
             "base", "branch",
@@ -195,7 +208,7 @@ def test_comparisons_share_no_mutable_or_installation_state():
 
 @pytest.mark.portfolio_tier("T0")
 @pytest.mark.parametrize("width", [40, 64])
-def test_lookup_preserves_literal_names_and_all_tree_entry_types(width):
+def test_lookup_preserves_literal_names_and_all_tree_entry_types(width: int) -> None:
     object_id = "2" * width
     entries = [
         ("space name", "blob", "100644"),
@@ -212,12 +225,14 @@ def test_lookup_preserves_literal_names_and_all_tree_entry_types(width):
 
 
 @pytest.mark.portfolio_tier("T0")
-def test_lookup_bounds_arguments_and_keeps_ancestor_requests_separate(monkeypatch):
+def test_lookup_bounds_arguments_and_keeps_ancestor_requests_separate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setattr(git_tree_diff, "_MAX_ARG_UNITS", 220)
     paths = ["dir", "dir/leaf", "colon:name", "star*[x]", "line\nname", "space name"]
-    calls = []
+    calls: list[list[str]] = []
 
-    def run(*args):
+    def run(*args: str) -> subprocess.CompletedProcess[str]:
         assert sum(git_tree_diff._argument_cost(arg) for arg in ("git", *args)) <= 220
         requested = [arg.removeprefix(":(literal)") for arg in args[5:]]
         assert not any(
@@ -239,13 +254,13 @@ def test_lookup_bounds_arguments_and_keeps_ancestor_requests_separate(monkeypatc
     _tree("path") + _tree("path"),
     _tree("not-requested"),
 ])
-def test_lookup_rejects_incomplete_or_unrequested_entries(output):
+def test_lookup_rejects_incomplete_or_unrequested_entries(output: str) -> None:
     with pytest.raises(git_tree_diff.TreeDiffError):
         git_tree_diff.read_objects(lambda *args: _result(output), "upstream", ["path"])
 
 
 @pytest.mark.portfolio_tier("T0")
-def test_lookup_reports_oversized_path_without_spawning(monkeypatch):
+def test_lookup_reports_oversized_path_without_spawning(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(git_tree_diff, "_MAX_ARG_UNITS", 120)
     with pytest.raises(git_tree_diff.TreeDiffError, match="argument budget"):
         git_tree_diff.read_objects(
@@ -292,7 +307,9 @@ def _native_fixture(root: Path, count: int) -> None:
     reason="opt-in real Git classifier budget and mutable-state integration",
 )
 @pytest.mark.parametrize("count", [1, 20])
-def test_native_two_cycle_budget_and_fresh_mutable_state(monkeypatch, tmp_path, count):
+def test_native_two_cycle_budget_and_fresh_mutable_state(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, count: int,
+) -> None:
     environment = git_ops.repository_identity_env()
     for name in set(os.environ) - set(environment):
         monkeypatch.delenv(name)
@@ -301,21 +318,21 @@ def test_native_two_cycle_budget_and_fresh_mutable_state(monkeypatch, tmp_path, 
     root = tmp_path / "checkout"
     _native_fixture(root, count)
     upstream = git_ops.git("rev-parse", "origin/main", cwd=root).stdout.strip()
-    real_run = git_ops.subprocess.run
-    starts = []
+    real_run = subprocess.run
+    starts: list[tuple[str, ...]] = []
 
-    def counted_run(cmd, **kwargs):
+    def counted_run(cmd: list[str], **kwargs: Any) -> Any:
         result = real_run(cmd, **kwargs)
-        if cmd[0] == "git":
+        if Path(cmd[0]).stem.lower() == "git":
             starts.append(tuple(cmd[1:]))
             if cmd[1] == "ls-tree":
                 assert "upstream-only" not in result.stdout
                 assert len(result.stdout.split("\0")[:-1]) <= count
         return result
 
-    monkeypatch.setattr(git_ops.subprocess, "run", counted_run)
+    monkeypatch.setattr(subprocess, "run", counted_run)
 
-    def classify():
+    def classify() -> tuple[WorktreeStateInfo, int, float]:
         starts.clear()
         begin = time.perf_counter()
         info = git_ops.classify_worktree(
@@ -324,11 +341,12 @@ def test_native_two_cycle_budget_and_fresh_mutable_state(monkeypatch, tmp_path, 
         elapsed = time.perf_counter() - begin
         return info, len(starts), elapsed
 
-    for cycle in range(2):
+    # The unchanged warm cycle keeps only the current-branch and dirty checks.
+    for cycle, budget in enumerate((8, 2)):
         info, spawned, elapsed = classify()
         assert info.state == git_ops.WorktreeState.WIP
         assert (info.ahead, info.behind, info.dirty) == (1, 1, 0)
-        assert spawned == 8
+        assert spawned == budget
         print(f"files={count} cycle={cycle + 1} direct_git_starts={spawned} seconds={elapsed:.3f}")
     (root / "dirty.txt").write_text("new work\n", encoding="utf-8")
     assert classify()[0].state == git_ops.WorktreeState.DIRTY
@@ -347,13 +365,13 @@ def test_native_two_cycle_budget_and_fresh_mutable_state(monkeypatch, tmp_path, 
         lambda *args: git_ops.git(*args, cwd=root), "origin/main", "HEAD",
     ) == {}
     git_ops.git("replace", "-d", branch_head, cwd=root)
-    monkeypatch.setattr(git_ops.subprocess, "run", real_run)
+    monkeypatch.setattr(subprocess, "run", real_run)
     exact = git_tree_diff.read_objects(
         lambda *args: git_ops.git(*args, cwd=root),
         "origin/main", ["upstream-only", "upstream-only/000.txt"],
     )
     assert set(exact) == {"upstream-only", "upstream-only/000.txt"}
-    monkeypatch.setattr(git_ops.subprocess, "run", counted_run)
+    monkeypatch.setattr(subprocess, "run", counted_run)
     git_ops.git("checkout", "-q", "main", cwd=root)
     (root / f"{count - 1:03} caf\u00e9.txt").write_text("shared\n", encoding="utf-8")
     git_ops.git("commit", "-q", "-am", "Land content with a different patch shape", cwd=root)

@@ -16,25 +16,28 @@ from __future__ import annotations
 from agent_procutil.daemon_instances import DaemonInstanceSpec, spawn_instance
 from pathlib import Path
 
+import argparse
 import json
 import os
 import platform
 import subprocess
 import sys
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 from .companion import CompanionResolution
 from .procutil import no_window_kwargs
-from .registrations import RegistrationKind
+from .registrations import RegistrationKind, has_placement_provider
 
 
 class UnsupportedKind(RuntimeError):
     """A registration whose kind the daemon cannot yet run in a subprocess."""
 
 
-def registration_scope(args):
+def registration_scope(
+    args: argparse.Namespace, *, env: Mapping[str, str] | None = None,
+) -> tuple[str | None, str]:
     """Resolve the existing pool override or the master's machine/environment."""
     from .supervisor_pool_allocator import launch_scope
     from . import remote_dispatch
@@ -42,8 +45,9 @@ def registration_scope(args):
     if scope := launch_scope(args):
         return scope
     machine = getattr(args, "machine", None) or remote_dispatch.local_machine()
-    env = getattr(args, "env", None) or os.environ.get("AGENT_DISPATCH_ENV") or "default"
-    return machine, env
+    source_env = os.environ if env is None else env
+    env_name = getattr(args, "env", None) or source_env.get("AGENT_DISPATCH_ENV") or "default"
+    return machine, env_name
 
 
 def _is_connection_error(exc: BaseException) -> bool:
@@ -66,6 +70,17 @@ def _is_connection_error(exc: BaseException) -> bool:
     except Exception:  # pragma: no cover -- httpx is a hard dep in practice
         return False
     return isinstance(exc, httpx.TransportError)
+
+
+def _is_coordinator_demoted(exc: BaseException) -> bool:
+    """True when a draining coordinator explicitly reports it lost active route ownership."""
+    from .client_errors import DispatchError
+
+    return (
+        isinstance(exc, DispatchError)
+        and exc.status_code == 503
+        and exc.detail == "coordinator does not own the active route"
+    )
 
 
 def supervisor_lease_scope(machine: str | None, env: str) -> str:
@@ -151,7 +166,13 @@ def _self_update_settings() -> tuple[bool, float, float]:
     return enabled, poll, cooldown
 
 
-def _spawn_self_update_successor(python_path: Any, respawn_argv: list[str], *, profile_binding=None) -> None:
+def _spawn_self_update_successor(
+    python_path: Any,
+    respawn_argv: list[str],
+    *,
+    profile_binding: Mapping[str, str] | None = None,
+    base_env: Mapping[str, str] | None = None,
+) -> None:
     """Fire-and-forget spawn of a successor daemon from *python_path*.
 
     ``python_path`` is the newer version's own interpreter (resolved by
@@ -184,8 +205,9 @@ def _spawn_self_update_successor(python_path: Any, respawn_argv: list[str], *, p
     from .procutil import spawn_dispatch_daemon
 
     cmd = [python_path, "-m", "agent_dispatch", *respawn_argv]
+    source_env = os.environ if base_env is None else base_env
     env = {
-        k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", "PYTHONHOME")
+        k: v for k, v in source_env.items() if k not in ("PYTHONPATH", "PYTHONHOME")
     }
     if profile_binding is not None:
         env.update(profile_binding)
@@ -202,7 +224,7 @@ def _spawn_self_update_successor(python_path: Any, respawn_argv: list[str], *, p
     )
 
 
-def _spec_fingerprint(reg: dict) -> str:
+def _spec_fingerprint(reg: dict[str, Any]) -> str:
     """A stable fingerprint of a registration's runtime-relevant identity.
 
     Changes only when the ``kind``, ``spec``, or explicit runtime revision
@@ -210,7 +232,7 @@ def _spec_fingerprint(reg: dict) -> str:
     -- not on unrelated ``updated_at`` churn.
     """
     if reg.get("managed_launch_digest"):
-        return reg["managed_launch_digest"]
+        return str(reg["managed_launch_digest"])
     spec = dict(reg.get("spec") or {})
     spec.pop("reactive", None)
     spec.pop("reactive_interval", None)
@@ -228,14 +250,14 @@ def _spec_fingerprint(reg: dict) -> str:
     )
 
 
-def _runtime_equivalence_fingerprint(reg: dict) -> str:
+def _runtime_equivalence_fingerprint(reg: dict[str, Any]) -> str:
     """Fingerprint effective behavior, filling omitted lane defaults."""
     kind = str(reg.get("kind") or "")
     spec = dict(reg.get("spec") or {})
     spec.pop("reactive", None)
     spec.pop("reactive_interval", None)
     spec.pop("pool_definition", None)
-    if kind in {RegistrationKind.SUPERVISED_LANE, RegistrationKind.EVALUATOR}:
+    if kind in {*RegistrationKind.LANES, RegistrationKind.EVALUATOR}:
         defaults = {
             "labels": [],
             "max_concurrent": 1,
@@ -290,7 +312,7 @@ def _runtime_equivalence_fingerprint(reg: dict) -> str:
     )
 
 
-def registration_logical_ids(reg: dict) -> set[str]:
+def registration_logical_ids(reg: dict[str, Any]) -> set[str]:
     """Stable names that can identify one unit across legacy/direct sources."""
 
     result = {
@@ -309,12 +331,12 @@ def registration_logical_ids(reg: dict) -> set[str]:
     return result
 
 
-def registration_override_logical_ids(reg: dict) -> set[str]:
+def registration_override_logical_ids(reg: dict[str, Any]) -> set[str]:
     """Logical names suitable for an override token, excluding the concrete id."""
     return registration_logical_ids(reg) - {str(reg.get("id") or "")}
 
 
-def registration_override_ids(reg: dict) -> set[str]:
+def registration_override_ids(reg: dict[str, Any]) -> set[str]:
     """Concrete and logical override tokens that apply to one registration."""
     from .overrides import logical_override_id
 
@@ -332,13 +354,13 @@ def registration_override_ids(reg: dict) -> set[str]:
 class DesiredRegistrationSet:
     """One reconciled desired set plus source-migration diagnostics."""
 
-    registrations: dict[str, dict] = field(default_factory=dict)
+    registrations: dict[str, dict[str, Any]] = field(default_factory=dict)
     deduplicated: list[str] = field(default_factory=list)
     conflicts: list[str] = field(default_factory=list)
     replacements: dict[str, str] = field(default_factory=dict)
 
 
-def _pool_policy_equivalent(direct: dict, declared: dict) -> bool:
+def _pool_policy_equivalent(direct: dict[str, Any], declared: dict[str, Any]) -> bool:
     """Never let runtime-equivalent launch flags erase an explicit pool policy."""
     spec = direct.get("spec") or {}
     if "pool_definition" not in direct and "pool_definition" not in spec:
@@ -356,7 +378,7 @@ def _pool_policy_equivalent(direct: dict, declared: dict) -> bool:
 
 
 def merge_registration_sources(
-    direct: Iterable[dict], declared: Iterable[dict]
+    direct: Iterable[dict[str, Any]], declared: Iterable[dict[str, Any]]
 ) -> DesiredRegistrationSet:
     """Merge direct and declared registrations without duplicate children.
 
@@ -398,7 +420,7 @@ def merge_registration_sources(
     return result
 
 
-def _lane_flags(spec: dict) -> list[str]:
+def _lane_flags(spec: dict[str, Any]) -> list[str]:
     """The ``supervise`` lane flags shared by the supervised-lane and evaluator
     kinds (both drive the embody supervisor loop over a lane)."""
     argv: list[str] = []
@@ -408,6 +430,8 @@ def _lane_flags(spec: dict) -> list[str]:
         argv += ["--repo", str(spec["repo"])]
     for label in spec.get("labels", []) or []:
         argv += ["--label", str(label)]
+    for label in spec.get("reject_labels", []) or []:
+        argv += ["--reject-label", str(label)]
     argv += ["--max-concurrent", str(spec.get("max_concurrent", 1))]
     argv += ["--max-attempts", str(spec.get("max_attempts", 3))]
     for k, v in (spec.get("label_max_attempts") or {}).items():
@@ -440,6 +464,15 @@ def _lane_flags(spec: dict) -> list[str]:
             argv += ["--origin", str(fleet["origin"])]
         if fleet.get("headless"):
             argv.append("--headless")
+        if fleet.get("placement_provider") is not None:
+            from .fleet_placement import PlacementConfigError, declaration_argv
+
+            try:
+                argv += declaration_argv(fleet["placement_provider"], [str(h) for h in fleet["pool"]])
+            except PlacementConfigError as exc:
+                raise UnsupportedKind(str(exc)) from exc
+    elif fleet.get("placement_provider") is not None:
+        raise UnsupportedKind("fleet.placement_provider requires a non-empty fleet.pool")
     if spec.get("headless_agent"):
         argv += ["--headless-agent", str(spec["headless_agent"])]
     if spec.get("restricted_worker") is not None:
@@ -475,10 +508,10 @@ def _lane_flags(spec: dict) -> list[str]:
 
 
 def build_command(
-    reg: dict,
+    reg: dict[str, Any],
     *,
     python: str | None = None,
-    materialize: Callable[[str, dict], str] | None = None,
+    materialize: Callable[[str, dict[str, Any]], str] | None = None,
     target_args: tuple[str, ...] = (),
 ) -> list[str]:
     """Build the subprocess argv that runs one registration.
@@ -503,7 +536,7 @@ def build_command(
     spec = reg.get("spec") or {}
     base = [python or sys.executable, "-m", "agent_dispatch", *target_args]
 
-    def _need_materialize(name: str, payload: dict) -> str:
+    def _need_materialize(name: str, payload: dict[str, Any]) -> str:
         if materialize is None:
             raise UnsupportedKind(
                 f"registration kind {kind!r} needs a spec file but no materializer "
@@ -511,7 +544,14 @@ def build_command(
             )
         return materialize(name, payload)
 
-    if kind == RegistrationKind.SUPERVISED_LANE:
+    if kind in RegistrationKind.LANES:
+        # The placement requirement travels only under its own kind, which a
+        # pre-placement daemon refuses as unknown; never run either mismatch.
+        if has_placement_provider(spec) != (kind == RegistrationKind.PLACED_LANE):
+            raise UnsupportedKind(
+                "fleet.placement_provider requires, and is required by, the "
+                f"{RegistrationKind.PLACED_LANE!r} kind"
+            )
         scope = []
         if reg.get("machine") and reg.get("env"):
             scope = ["--registration-machine", str(reg["machine"]), "--registration-env", str(reg["env"])]
@@ -543,6 +583,7 @@ def build_command(
             or "repository_issue_loop" in spec
             or "effort_driver_loop" in spec
             or "ci_repair" in spec
+            or "pr_service_reviewer" in spec
         ):
             holder = str(reg.get("machine") or platform.node() or "local")
             return base + [
@@ -571,7 +612,20 @@ class ProcHandle(Protocol):
 class Launcher(Protocol):
     """Starts a registration's subprocess and returns its handle."""
 
-    def launch(self, reg: dict, cmd: list[str]) -> ProcHandle: ...
+    def launch(self, reg: dict[str, Any], cmd: list[str]) -> ProcHandle: ...
+
+
+def settle_exited_registration_instance(proc: object) -> None:
+    """Best-effort settle the instance record of an already-exited registration child."""
+    receipt = getattr(proc, "instance_receipt", None)
+    if receipt is None:
+        return
+    from agent_procutil.daemon_instances import cleanup_instance
+
+    try:
+        cleanup_instance(receipt, terminate=False)
+    except Exception:
+        pass
 
 
 class SubprocessLauncher:
@@ -580,10 +634,29 @@ class SubprocessLauncher:
     def __init__(self, *, cwd: str | None = None):
         self.cwd = cwd
 
-    def launch(self, reg: dict, cmd: list[str]) -> ProcHandle:
+    def launch(self, reg: dict[str, Any], cmd: list[str]) -> ProcHandle:
+        from .install_paths import install_dir
+
         root = Path(os.path.abspath(self.cwd or Path(__file__).parent))
-        return spawn_instance(
-            cmd,
+        command = list(cmd)
+        if (
+            os.name == "nt"
+            and len(command) >= 3
+            and Path(command[0]).name.lower() in ("python.exe", "pythonw.exe")
+            and "-m" in command
+            and not any(
+                isinstance(arg, str) and arg.startswith("agent_dispatch_install_dir=")
+                for arg in command
+            )
+        ):
+            module_index = command.index("-m")
+            if module_index + 1 < len(command) and command[module_index + 1] == "agent_dispatch":
+                command[1:1] = [
+                    "-X",
+                    "agent_dispatch_install_dir=" + str(Path(os.path.abspath(install_dir()))),
+                ]
+        handle: ProcHandle = spawn_instance(
+            command,
             instance=DaemonInstanceSpec(
                 "agent-dispatch-registration", root,
                 Path(__file__).resolve(),
@@ -592,6 +665,7 @@ class SubprocessLauncher:
             cwd=str(root) if self.cwd else self.cwd,
             **no_window_kwargs(),
         )
+        return handle
 
 
 @dataclass
@@ -601,11 +675,15 @@ class ManagedUnit:
     registration_id: str
     kind: str
     fingerprint: str
-    registration: dict = field(default_factory=dict)
+    registration: dict[str, Any] = field(default_factory=dict)
     companion_resolution: CompanionResolution | None = None
     proc: ProcHandle | None = None
     started_at: float = 0.0
+    #: Timestamp when this unit's process was first observed exited (for rapid-crash detection).
+    crashed_at: float | None = None
     restarts: int = 0
+    #: Consecutive crashes occurring within the rapid-crash window (for exponential backoff).
+    rapid_crashes: int = 0
     #: When set, the earliest time a crashed unit may be restarted (backoff).
     restart_after: float = 0.0
     #: True once the unit exceeded ``max_restarts`` -- retained (so it is not
@@ -635,3 +713,5 @@ class ReconcileSummary:
     backing_off: list[str] = field(default_factory=list)
     #: Units retained after exhausting their restart budget.
     dead: list[str] = field(default_factory=list)
+    #: Latest supervisor progress frame for the runtime-status publisher.
+    progress: dict[str, Any] = field(default_factory=dict)

@@ -76,6 +76,25 @@ def runner_scratch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("AGENT_SCRATCH_ROOT", str(tmp_path.parent / "runner-scratch"))
 
 
+@pytest.fixture
+def preparation_logic_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    import promotion_source_archive
+
+    monkeypatch.setattr(runner, "subprocess", SimpleNamespace(**vars(subprocess)))
+    monkeypatch.setattr(
+        promotion_source_archive, "run_composition_child",
+        lambda arguments, **options: runner.subprocess.run(arguments, **options),
+    )
+    monkeypatch.setattr(
+        runner, "run_preparation_command",
+        lambda arguments, **options: runner.subprocess.run(arguments, **options),
+    )
+    monkeypatch.setattr(
+        runner, "run_preparation_install",
+        lambda *args, **options: runner.run_uv_install(*args, **options),
+    )
+
+
 @pytest.mark.parametrize("owner,code,now,expected", [
     (None, 7, 11.0, []),
     ("machine/project/worktree", 0, 9.0, [("outcome", 0)]),
@@ -114,6 +133,7 @@ def test_owned_preparation_preserves_limits_and_failure_status(
 ) -> None:
     calls: list[tuple[list[str], containment.Limits]] = []
     limits = containment.Limits(wall_seconds=10.0, max_processes=17, max_memory_mb=256, max_temp_mb=128)
+    started = time.monotonic()
 
     def execute(command: list[str], **kwargs: Any) -> int:
         calls.append((command, kwargs["limits"]))
@@ -141,9 +161,26 @@ def test_owned_preparation_preserves_limits_and_failure_status(
         else:
             prepare()
         command, selected = calls[0]
-        assert command[2:] == ["fixture", "fixture-uv", str(tmp_path / "retained"), "reuse"]
+        assert command[2:6] == ["fixture", "fixture-uv", str(tmp_path / "retained"), "reuse"]
         assert selected.wall_seconds == (10.0 if budget is None else min(10.0, budget))
+        assert started + selected.wall_seconds <= float(command[6]) <= time.monotonic() + selected.wall_seconds
         assert (selected.max_processes, selected.max_memory_mb, selected.max_temp_mb) == (17, 256, 128)
+
+
+def test_owned_scratch_cleanup_exhaustion_preserves_allocation_on_cancellation() -> None:
+    scope = object.__new__(owned_scratch.OwnedTestSandbox)
+    scope.retained = False
+    scope.allocation = {"token": "fixture-active-allocation"}
+    cancellation = KeyboardInterrupt("fixture cancellation")
+    cleanup: Future[None] = Future()
+    cleanup.set_exception(containment.SandboxCleanupError("fixture cleanup exhausted"))
+    with pytest.raises(KeyboardInterrupt) as caught:
+        with runner._group_cleanup_worker(scope) as (_pool, pending):
+            pending.append(cleanup)
+            raise cancellation
+    assert caught.value is cancellation
+    assert scope.retained
+    assert scope.__exit__(type(cancellation), cancellation, None) is False
 
 
 def test_unreaped_tree_retains_sandbox_without_cleanup(
@@ -184,6 +221,8 @@ def test_unreaped_tree_retains_sandbox_without_cleanup(
 @pytest.fixture
 def cleanup_runner(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Callable[[], int]:
     plugin = tmp_path / "alpha"
+    (tmp_path / "repository").mkdir()
+    monkeypatch.setattr(runner, "REPO", tmp_path / "repository")
     monkeypatch.setenv("TEMP", str(tmp_path))
     monkeypatch.setattr(runner, "_has_suite", lambda name: True)
     monkeypatch.setattr(runner, "_plugin_dir", lambda name: plugin)
@@ -296,7 +335,7 @@ def test_temp_parent_is_canonical_before_sandbox_and_native_admission(
             parent = Path(kwargs["dir"])
             assert parent == parent.resolve(strict=True)
             parents.append(parent)
-            cast(Callable[..., None], super().__init__)(*args, **kwargs)
+            super().__init__(*args, **kwargs)
 
     def admitted(*args: Any, **kwargs: Any) -> int:
         root = kwargs["sandbox"] / "daemon-instances"
@@ -415,6 +454,92 @@ def test_reaped_group_cleanup_overlaps_the_next_group(
     assert len(workers) == 1
     assert removed and not any(path.exists() for path in removed)
     assert "including preparation and cleanup" in capsys.readouterr().out
+
+
+def test_reaped_group_cleanup_retries_transient_windows_access(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], cleanup_runner: Callable[[], int],
+) -> None:
+    original_remove: Callable[..., None] = runner.tempfile.TemporaryDirectory._rmtree
+    attempts, events, roots = [], [], []
+    failure = PermissionError("synthetic transient group sharing failure")
+    setattr(failure, "winerror", 5)
+    monkeypatch.setattr(containment.sys, "platform", "win32")
+
+    def remove(name: str, *args: Any, **kwargs: Any) -> None:
+        if Path(name).name == "g1":
+            attempts.append(name)
+            events.append("cleanup")
+            if len(attempts) == 1:
+                raise failure
+        return original_remove(name, *args, **kwargs)
+
+    def run(*args: Any, **kwargs: Any) -> int:
+        roots.append(kwargs["sandbox"])
+        events.append("settled")
+        return 0
+
+    monkeypatch.setattr(runner, "run_contained", run)
+    monkeypatch.setattr(runner.tempfile.TemporaryDirectory, "_rmtree", staticmethod(remove))
+    assert cleanup_runner() == 0
+    assert len(attempts) == 2 and len(roots) == 2
+    assert events.index("settled") < events.index("cleanup")
+    assert not roots[0].exists()
+    output = capsys.readouterr()
+    assert "[WARN] Windows sandbox cleanup" in output.err
+    assert "[FAIL]" not in output.err
+
+
+@pytest.mark.parametrize("interruption", [None, KeyboardInterrupt, SystemExit])
+def test_reaped_group_cleanup_expiry_retains_outer_without_another_retry(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], cleanup_runner: Callable[[], int], interruption: type[BaseException] | None,
+) -> None:
+    original_remove: Callable[..., None] = runner.tempfile.TemporaryDirectory._rmtree
+    failure = PermissionError("synthetic persistent group sharing failure")
+    setattr(failure, "winerror", 5)
+    roots, attempts = [], []
+    primary = interruption("second group interrupted") if interruption else None
+    clock = iter([10, 14.99, 15])
+    allow_cleanup = False
+    monkeypatch.setattr(containment.sys, "platform", "win32")
+    monkeypatch.setattr(containment.plugin_test_cleanup, "time", SimpleNamespace(
+        monotonic=lambda: next(clock), sleep=lambda delay: None,
+    ))
+
+    def remove(name: str, *args: Any, **kwargs: Any) -> None:
+        if not allow_cleanup and Path(name).name.startswith("ce-alph-"):
+            pytest.fail("expired group cleanup must retain the outer sandbox")
+        if not allow_cleanup and Path(name).name == "g1":
+            attempts.append(name)
+            raise failure
+        return original_remove(name, *args, **kwargs)
+
+    def run(*args: Any, **kwargs: Any) -> int:
+        roots.append(kwargs["sandbox"])
+        if len(roots) == 2 and primary is not None:
+            raise primary
+        return 0
+
+    monkeypatch.setattr(runner, "run_contained", run)
+    monkeypatch.setattr(runner.tempfile.TemporaryDirectory, "_rmtree", staticmethod(remove))
+    try:
+        with pytest.raises(interruption or containment.SandboxCleanupError) as caught:
+            cleanup_runner()
+        if primary is not None:
+            assert caught.value is primary
+        else:
+            assert caught.value.__cause__ is failure
+        assert len(attempts) == 3
+        assert roots[0].exists()
+        captured = capsys.readouterr()
+        assert "[PASS]" not in captured.out
+        output = captured.err
+        assert output.count("[WARN]") == 1
+        assert "[FAIL] Group sandbox cleanup failed" in output
+        assert "[KEEP] Cleanup retry exhausted" in output
+    finally:
+        allow_cleanup = True
+        if roots:
+            containment.cleanup_reaped_directory(roots[0])
 
 
 @pytest.mark.parametrize("interruption", [None, KeyboardInterrupt, runner.UnreapedProcessError])
@@ -672,6 +797,7 @@ def test_cleanup_cancellation_precedes_errors_but_not_unreaped_ownership(
 def test_real_group_processes_release_readonly_files_before_cleanup(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, cleanup_runner: Callable[[], int],
 ) -> None:
+    monkeypatch.setattr(runner, "REPO", Path(__file__).resolve().parents[1])
     plugin = tmp_path / "alpha"
     tests = plugin / "tests"
     tests.mkdir(parents=True)
@@ -707,8 +833,10 @@ def test_real_group_processes_release_readonly_files_before_cleanup(
 @pytest.mark.parametrize("cached", [False, True])
 def test_explicit_reinstall_invalidates_uv_cached_path_dependency_wheels(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reinstall: bool, cached: bool,
+    preparation_logic_only: None,
 ) -> None:
     import plugin_test_environment as preparation
+    monkeypatch.setattr(runner, "REPO", tmp_path)
     monkeypatch.setattr(preparation, "capture_preparation_auth",
                         lambda *args, **kwargs: {"UV_CREDENTIALS_DIR": str(tmp_path / "fixture-auth")})
     plugin = tmp_path / "plugin"
@@ -740,6 +868,9 @@ def test_explicit_reinstall_invalidates_uv_cached_path_dependency_wheels(
             assert Path(environment[key]).is_relative_to(private)
         assert environment["COPILOT_EXTENSIONS_TEST_CONTAINED"] == "1"
         assert "COPILOT_EXTENSIONS_CONTEXT" not in environment
+        assert kwargs.pop("deadline") > time.monotonic()
+        assert isinstance(kwargs.pop("limits"), containment.Limits)
+        assert kwargs.pop("sandbox") == private
         assert kwargs == {
             "cwd": plugin, "trusted_source_roots": (runner.REPO,), "check": True,
             "retained_resource_roots": (),
@@ -877,6 +1008,7 @@ def test_source_only_cache_invalidates_the_previous_tooling_selection() -> None:
 ])
 def test_preparation_selects_same_checkout_fleet_dependency(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str, extra: str,
+    preparation_logic_only: None,
 ) -> None:
     import plugin_test_environment as preparation
     monkeypatch.setattr(preparation, "capture_preparation_auth",
@@ -916,7 +1048,9 @@ def test_preparation_selects_same_checkout_fleet_dependency(
 
     def prepare(uv: str, arguments: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
         retained.append(kwargs["retained_resource_roots"])
-        return subprocess.run([uv, "pip", "install", *arguments])
+        command = [uv, "pip", "install", *arguments]
+        calls.append(command)
+        return subprocess.CompletedProcess(command, 0)
 
     monkeypatch.setattr(runner, "run_uv_install", prepare)
     runner._ensure_venv(name, "fixture-uv", reinstall=False)
@@ -956,6 +1090,7 @@ def test_dispatch_preparation_fingerprints_same_checkout_replay_dependency(
 @pytest.mark.parametrize("cached_editable", [False, True])
 def test_manager_bridge_is_prepared_only_by_the_test_runner(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bridge_fails: bool, cached_editable: bool,
+    preparation_logic_only: None,
 ) -> None:
     import plugin_test_environment as preparation
     monkeypatch.setattr(preparation, "capture_preparation_auth",
@@ -976,6 +1111,8 @@ def test_manager_bridge_is_prepared_only_by_the_test_runner(
     monkeypatch.setattr(runner, "REPO", tmp_path)
     monkeypatch.setattr(runner, "VENV_ROOT", tmp_path / "venvs")
     monkeypatch.setattr(runner, "_plugin_dir", lambda _name: manager)
+    for resource in runner.retained_build_resources("worktree-manager", tmp_path):
+        resource.mkdir(parents=True, exist_ok=True)
     (runner.VENV_ROOT / "worktree-manager").mkdir(parents=True)
     if cached_editable:
         python = runner._venv_python("worktree-manager")
@@ -1717,7 +1854,7 @@ def test_bridge_historical_partitions_collect_every_selected_case_exactly_once(
 def test_bridge_historical_partitions_share_the_original_plugin_deadline(
     bridge_historical_plan: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    clock = iter([0, 0, 0, 250, 650, 901, 901])
+    clock = iter([0, 0, 0, 0, 250, 650, 901, 901])
     monkeypatch.setattr(runner, "time", SimpleNamespace(monotonic=lambda: next(clock)))
     seen: list[float] = []
     monkeypatch.setattr(
@@ -1965,7 +2102,7 @@ def test_codespaces_partition_failures_and_empty_selections_remain_fail_closed(
 def test_codespaces_partitions_share_the_unchanged_plugin_aggregate(
     codespaces_native_plan: CodespacesPlan, monkeypatch: pytest.MonkeyPatch, first_result: int,
 ) -> None:
-    clock = iter([0, 0, 0, 250, 650, 901, 901])
+    clock = iter([0, 0, 0, 0, 250, 650, 901, 901])
     monkeypatch.setattr(runner, "time", SimpleNamespace(monotonic=lambda: next(clock)))
     seen: list[containment.Limits] = []
     monkeypatch.setattr(
@@ -2245,8 +2382,6 @@ def test_fresh_preparation_attributes_repository_sources(
 ) -> None:
     import agent_procutil.owned_process as owned_process
     import plugin_test_environment as preparation
-    monkeypatch.setattr(owned_process, "run_caller_owned",
-                        lambda *args, **kwargs: pytest.fail("pure preparation test attempted native execution"))
     monkeypatch.setattr(preparation, "capture_preparation_auth",
                         lambda *args, **kwargs: {"UV_CREDENTIALS_DIR": str(tmp_path / "fixture-auth")})
     plugin = tmp_path / "plugins" / "example"
@@ -2272,7 +2407,7 @@ def test_fresh_preparation_attributes_repository_sources(
     environment = runner.VENV_ROOT / "example"
     environment.mkdir(parents=True)
     python = runner._venv_python("example")
-    admitted = runner.run_uv_install
+    admitted = runner.run_preparation_install
     installs = []
     probes = []
 
@@ -2294,7 +2429,10 @@ def test_fresh_preparation_attributes_repository_sources(
             installs.append(arguments)
         return subprocess.CompletedProcess(arguments, 0, "", "")
 
-    monkeypatch.setattr(runner, "run_uv_install", prepare)
+    monkeypatch.setattr(owned_process, "run_caller_owned",
+                        lambda *args, **kwargs: pytest.fail("pure preparation attempted uncapped execution"))
+    monkeypatch.setattr(owned_scratch, "run_contained", lambda arguments, **kwargs: command(arguments, **kwargs).returncode)
+    monkeypatch.setattr(runner, "run_preparation_install", prepare)
     monkeypatch.setattr(runner.subprocess, "run", command)
     assert runner._ensure_venv("example", "uv", reinstall=False) == python
     assert len(probes) == 2 and len(installs) == 1
@@ -2634,11 +2772,12 @@ def test_external_targets_are_explicit_and_contained_in_repository(
     assert runner._plugin_dir("payload-invocation") == tmp_path / "libs" / "payload-invocation"
     assert runner._plugin_dir("runtime-source") == tmp_path / "libs" / "versioned-runtime"
     assert runner._plugin_dir("worktree-identity") == tmp_path / "libs" / "worktree-identity"
+    assert runner._plugin_dir("gateway-entra") == tmp_path / "libs" / "gateway-entra"
     assert runner._plugin_dir("repository-policy") == tmp_path / "libs" / "repository-policy"
     assert runner._plugin_dir("agent-procutil") == tmp_path / "libs" / "agent-procutil"
     assert runner.EXTERNAL_TEST_DEPENDENCIES["repository-policy"] == ("pyyaml>=6.0.3",)
     assert runner.EXTERNAL_TEST_DEPENDENCIES["payload-invocation"] == (
-        "pyyaml>=6.0.3", "-e", driver,
+        "pyyaml>=6.0.3", "setuptools>=84.2.1", "-e", driver,
     )
     assert runner.EXTERNAL_TEST_DEPENDENCIES["runtime-source"] == ("pyyaml>=6.0.3",)
 
@@ -2939,6 +3078,8 @@ def test_codespaces_functional_profile_budgets_and_caps(
 
     monkeypatch.setattr(runner.shutil, "which", lambda _name: "uv")
     monkeypatch.setattr(runner, "_acquire_admission", lambda *_args: Lease())
+    # Profile budgets only: Main candidates omit agent-codespaces and agent-ssh tests.
+    monkeypatch.setattr(runner, "_has_suite", lambda _name: True)
     observed: list[dict[str, Any]] = []
     monkeypatch.setattr(runner, "run_plugin", lambda *a, **kw: recorded(observed, kw, 0))
     files = [target]
@@ -3189,17 +3330,30 @@ def test_source_preflight_counts_against_plugin_budget_before_preparation(
     assert "preflight exhausted" in capsys.readouterr().err
 
 
-def test_run_plugin_prepare_only_never_invokes_pytest(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_run_plugin_prepare_only_never_invokes_pytest(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    for owned in (False, True):
+        _check_prepare_only(monkeypatch, tmp_path, owned)
+
+
+def _check_prepare_only(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, owned: bool,
+) -> None:
     """The whole point of `--prepare-only`: it must build/update the venv
     and return WITHOUT ever importing a single test module or
     `conftest.py` -- unlike `--collect-only`, which still runs pytest's
     own collection (and therefore executes that module-level code)."""
     monkeypatch.setattr(runner, "_has_suite", lambda _name: True)
+    monkeypatch.setattr(runner, "OWNED_SCRATCH_OWNER", "fixture/source/owner" if owned else None)
     ensure_venv_calls: list[tuple[str, bool]] = []
-    monkeypatch.setattr(
-        runner, "_ensure_venv",
-        lambda name, uv, *, reinstall: recorded(ensure_venv_calls, (name, reinstall), Path("fake-py")),
-    )
+    def prepare(name: str, uv: str, *, reinstall: bool, wall_seconds: float,
+                limits: containment.Limits | None = None) -> Path:
+        assert 0 < wall_seconds <= 60
+        assert limits is not None
+        return recorded(ensure_venv_calls, (name, reinstall), Path("fake-py"))
+
+    monkeypatch.setattr(runner, "_ensure_venv", prepare)
     monkeypatch.setattr(
         runner, "run_contained",
         lambda *_a, **_k: pytest.fail("--prepare-only must never invoke pytest"),
@@ -3216,6 +3370,38 @@ def test_run_plugin_prepare_only_never_invokes_pytest(monkeypatch: pytest.Monkey
     )
     assert rc == 0
     assert ensure_venv_calls == [("alpha", False)]
+    assert runner.run_plugin(
+        "alpha", "uv", reinstall=False, kexpr=None, limits=runner.Limits(),
+        plugin_timeout=60.0, test_timeout=10.0, max_files_per_subsuite=25,
+        prepare_only=True,
+    ) == 0
+    assert ensure_venv_calls == [("alpha", False), ("alpha", False)]
+
+
+def test_prepare_only_builds_venv_when_release_scope_removed_tests(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Main keeps Bridge runtime sources but not its tests; preparation must still run."""
+    monkeypatch.setattr(runner, "_has_suite", lambda _name: False)
+    monkeypatch.setattr(runner, "_has_pyproject", lambda _name: True)
+    ensure_venv_calls: list[str] = []
+    monkeypatch.setattr(
+        runner, "_ensure_venv",
+        lambda name, uv, *, reinstall, **_options: recorded(ensure_venv_calls, name, Path("fake-py")),
+    )
+
+    rc = runner.run_plugin(
+        "alpha", "uv",
+        reinstall=False, kexpr=None, limits=runner.Limits(
+            wall_seconds=60, max_processes=10, max_memory_mb=100,
+            max_temp_mb=100, poll_seconds=0.1,
+        ),
+        plugin_timeout=60.0, test_timeout=10.0, max_files_per_subsuite=25,
+        prepare_only=True,
+    )
+    assert rc == 0
+    assert ensure_venv_calls == ["alpha"]
+    assert "no test suite" not in capsys.readouterr().out
 
 
 def test_host_state_requires_explicit_tier_opt_in(capsys: pytest.CaptureFixture[str]) -> None:
@@ -3259,7 +3445,7 @@ class _FakeCompletedProcess:
 def test_changed_plugins_always_includes_cross_plugin_contract_testers(monkeypatch: pytest.MonkeyPatch) -> None:
     """A PR touching only plugin 'foo' must still schedule any registered
     cross-plugin contract tester (regression: ThomasMichon/copilot-extensions
-    #4166 broke copilot-extensions-harness's own marketplace-wide contract
+    #4166 broke copilot-extensions-maintainer's own marketplace-wide contract
     test without touching a single file under that plugin, so the PR's own
     --changed-scoped CI never ran it)."""
     calls = iter([
@@ -3269,10 +3455,10 @@ def test_changed_plugins_always_includes_cross_plugin_contract_testers(monkeypat
     monkeypatch.setattr(runner.subprocess, "run", lambda *a, **k: next(calls))
     monkeypatch.setattr(
         runner, "_has_suite",
-        lambda name: name in {"foo", "copilot-extensions-harness", "customizing-copilot"},
+        lambda name: name in {"foo", "copilot-extensions-maintainer", "customizing-copilot"},
     )
     result = runner.changed_plugins("origin/main")
-    assert result == sorted({"foo", "copilot-extensions-harness", "customizing-copilot"})
+    assert result == sorted({"foo", "copilot-extensions-maintainer", "customizing-copilot"})
 
 
 def test_changed_plugins_empty_diff_schedules_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -3286,3 +3472,33 @@ def test_changed_plugins_empty_diff_schedules_nothing(monkeypatch: pytest.Monkey
     monkeypatch.setattr(runner.subprocess, "run", lambda *a, **k: next(calls))
     monkeypatch.setattr(runner, "_has_suite", lambda name: True)
     assert runner.changed_plugins("origin/main") == []
+
+
+def test_named_plugin_without_released_tests_refuses_clearly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    (tmp_path / "tools").mkdir()
+    (tmp_path / "tools" / "promotion-release-scope.json").write_text(json.dumps({
+        "schema": "copilot-extensions.promotion-release-scope/v1",
+        "release_roots": ["plugins", "tools"],
+        "excluded": {"plugins/gone": "Dev only."},
+    }), encoding="utf-8")
+    (tmp_path / "tools" / "promotion-release-scope-patterns.json").write_text(json.dumps({
+        "schema": "copilot-extensions.promotion-release-scope-patterns/v1",
+        "excluded_patterns": {"plugins/kept/tests": "Dev only."},
+    }), encoding="utf-8")
+    for name in ("kept", "plain"):
+        (tmp_path / "plugins" / name).mkdir(parents=True)
+    monkeypatch.setattr(runner, "REPO", tmp_path)
+    monkeypatch.setattr(runner, "TOOLS_DIR", tmp_path / "tools")
+    monkeypatch.setattr(runner, "_plugin_dir", lambda name: tmp_path / "plugins" / name)
+
+    assert runner.released_without_tests(["kept", "plain"]) == ["kept"]
+    (tmp_path / "plugins" / "kept" / "tests").mkdir()
+    (tmp_path / "plugins" / "kept" / "tests" / "test_kept.py").write_text("", encoding="utf-8")
+    assert runner.released_without_tests(["kept"]) == []
+    shutil.rmtree(tmp_path / "plugins" / "kept" / "tests")
+
+    monkeypatch.setattr(runner.shutil, "which", lambda _name: pytest.fail("uv lookup"))
+    assert runner.main(["kept"]) == 2
+    assert "--ref dev" in capsys.readouterr().err

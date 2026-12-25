@@ -2,16 +2,20 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
-from . import config as cfg, output, pr_config, pr_publication_labels_cli
+from . import config as cfg
+from . import output, pr_config, pr_publication_labels_cli
 from .providers.base import ProviderError
 
 SCHEMA = "agent-worktrees.pr-author-capabilities"
 
 
-def load_author_config(path, repository: str, *, claimant: bool = False):
+def load_author_config(path: str | Path | None, repository: str, *,
+                       claimant: bool = False) -> cfg.Config:
     if path is None:
         return cfg.load_config()
     from .pr_read_context import read_explicit_config
@@ -37,26 +41,51 @@ def load_author_config(path, repository: str, *, claimant: bool = False):
     return replace(config, explicit_pr_target=target)
 
 
-def add_parsers(sub):
+def add_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    from .pr_thread_resolution import parse_thread_id
+
     for name in ("pr-author-capabilities", "pr-update", "pr-push", "pr-author-ready",
-                 "pr-author-nudge", "pr-thread-resolve", "pr-thread-reopen"):
+                 "pr-author-nudge", "pr-thread-resolve", "pr-thread-reopen",
+                 "pr-author-comment", "pr-author-review", "pr-author-close"):
         parser = sub.add_parser(name, help={
             "pr-author-capabilities": "Report target-qualified author operations without mutation",
             "pr-update": "Repair existing PR metadata without creating or pushing",
             "pr-push": "Publish an admitted delegated source without managed branch renaming",
             "pr-author-ready": "Move an explicit native draft PR to ready without consent or hold release",
             "pr-author-nudge": "Request the explicit target's configured automated reviewer without a comment",
-            "pr-thread-resolve": "Close one native ADO discussion with exact candidate/thread expectations",
-            "pr-thread-reopen": "Reopen one native ADO discussion with exact candidate/thread expectations",
+            "pr-thread-resolve": "Close one native discussion (ADO/GitHub) with exact candidate/thread expectations",
+            "pr-thread-reopen": "Reopen one native discussion (ADO/GitHub) with exact candidate/thread expectations",
+            "pr-author-comment": "Post one candidate-fenced PR comment (GitHub/Gitea) with receipt readback",
+            "pr-author-review": "Submit one candidate-fenced PR review (GitHub/Gitea) with receipt readback",
+            "pr-author-close": "Close one explicit open PR (GitHub/Gitea/ADO) with --confirm, candidate fence, and receipt readback",
         }[name], allow_abbrev=False)
         parser.add_argument("--repo", required=True)
         parser.add_argument("--config")
         parser.add_argument("--json", action="store_true")
         if name == "pr-author-capabilities":
             continue
+        if name == "pr-author-close":
+            parser.add_argument("--number", required=True, type=int)
+            parser.add_argument("--expected-head", required=True)
+            parser.add_argument("--operation-id", required=True)
+            parser.add_argument("--confirm", action="store_true", default=False)
+            close_comment = parser.add_mutually_exclusive_group()
+            close_comment.add_argument("--comment")
+            close_comment.add_argument("--comment-file")
+            continue
+        if name in ("pr-author-comment", "pr-author-review"):
+            parser.add_argument("--number", required=True, type=int)
+            parser.add_argument("--expected-head", required=True)
+            parser.add_argument("--operation-id", required=True)
+            if name == "pr-author-review":
+                parser.add_argument("--event", required=True)
+            feedback_body = parser.add_mutually_exclusive_group(required=(name == "pr-author-comment"))
+            feedback_body.add_argument("--body")
+            feedback_body.add_argument("--body-file")
+            continue
         if name in ("pr-thread-resolve", "pr-thread-reopen"):
             parser.add_argument("--number", required=True, type=int)
-            parser.add_argument("--thread", required=True, type=int)
+            parser.add_argument("--thread", required=True, type=parse_thread_id)
             parser.add_argument("--expected-candidate", required=True)
             parser.add_argument("--expected-thread", required=True)
             parser.add_argument("--operation-id", required=True)
@@ -79,40 +108,54 @@ def add_parsers(sub):
             parser.add_argument("--expected-head", required=True)
             parser.add_argument("--expected-remote-head",
                                 help="Optional exact old remote tip; empty means first push")
+            parser.add_argument(
+                "--credential-command",
+                help="Trusted non-secret JSON argv for typed ADO provider reads; not Git transport credentials",
+            )
 
 
-def capabilities(config, repository: str) -> dict:
+def capabilities(config: cfg.Config, repository: str) -> dict[str, Any]:
     resolution = pr_config.resolve_repo_config_for_slug(config, repository)
-    if not resolution.resolved:
+    if not resolution.resolved or resolution.repo_config is None:
         raise ValueError("Author target needs a registered repository PR binding")
     pr = resolution.repo_config.pr
-    supported = pr.enabled and pr.provider == "azure-devops"
+    all_providers = pr.enabled and pr.provider in ("azure-devops", "github", "gitea")
+    thread_supported = pr.enabled and pr.provider in ("azure-devops", "github")
+    feedback_supported = pr.enabled and pr.provider in ("github", "gitea")
     return {
         "schema": SCHEMA, "version": 1, "repo": repository, "provider": pr.provider,
         "operations": {
-            "qualified-create": supported, "metadata-update": supported,
-            "source-push": supported, "remote-evidence": False,
-            "worker-policy-config": pr.enabled and pr.provider in ("azure-devops", "github"),
+            "qualified-create": all_providers,
+            "metadata-update": all_providers,
+            "source-push": all_providers, "remote-evidence": False,
+            "source-push-observe-credentials": pr.enabled and pr.provider == "azure-devops",
+            "worker-policy-config": thread_supported,
             "worker-policy-export": True,
-            "draft-ready": supported,
+            "draft-ready": thread_supported,
             "reviewer-request": pr.enabled and pr.provider == "github",
-            "thread-resolve": supported,
-            "thread-reopen": supported,
-            "local-source-complete": pr.enabled and pr.provider in ("github", "gitea", "azure-devops"),
+            "thread-resolve": thread_supported,
+            "thread-reopen": thread_supported,
+            "comment-post": feedback_supported,
+            "review-submit": feedback_supported,
+            "pr-close": all_providers,
+            "local-source-complete": all_providers,
         },
-        "source_adapter": "reachable-workspace" if supported else None,
+        "source_adapter": "reachable-workspace" if all_providers else None,
         "completion_authority": "target-repository-policy",
     }
 
 
-def cmd_capabilities(args):
+def cmd_capabilities(args: argparse.Namespace) -> int:
     try:
         config = load_author_config(args.config, args.repo)
         result = capabilities(config, args.repo)
         output._json_output(result) if args.json else print(result)
         return 0
     except (ValueError, OSError, ProviderError) as exc:
-        return output._json_error(str(exc)) if args.json else (output.err(str(exc)) or 1)
+        if args.json:
+            return output._json_error(str(exc))
+        output.err(str(exc))
+        return 1
 
 
 def cmd_ready(args: argparse.Namespace) -> int:
@@ -147,6 +190,22 @@ def readiness_project_unavailable(argv: list[str], message: str) -> int:
     elif args.command == "pr-author-nudge":
         from . import pr_reviewer_request
         result = pr_reviewer_request.outcome(args.repo, args.number, error=message)
+    elif args.command in ("pr-author-comment", "pr-author-review"):
+        from . import pr_author_feedback
+        result = pr_author_feedback.outcome(
+            "review" if args.command == "pr-author-review" else "comment",
+            args.repo, args.number, args.expected_head, args.operation_id,
+            event=str(getattr(args, "event", "")),
+            reason="project-unavailable", error=message,
+        )
+    elif args.command == "pr-author-close":
+        from . import pr_author_close
+        has_comment = getattr(args, "comment", None) is not None or getattr(args, "comment_file", None) is not None
+        result = pr_author_close.outcome(
+            args.repo, args.number, args.expected_head, args.operation_id,
+            comment_status="not-attempted" if has_comment else "skipped",
+            reason="project-unavailable", error=message,
+        )
     else:
         result = pr_readiness.outcome(args.repo, args.number, error=message)
     output._json_output(result) if args.json else print(result)
@@ -201,7 +260,129 @@ def cmd_nudge(args: argparse.Namespace) -> int:
     return 0 if result["ok"] else 1
 
 
-def cmd_update(args):
+def _read_feedback_body(args: argparse.Namespace) -> str:
+    if getattr(args, "body_file", None):
+        return Path(args.body_file).read_bytes().decode("utf-8")
+    raw = getattr(args, "body", None)
+    return "" if raw is None else str(raw)
+
+
+def cmd_comment(args: argparse.Namespace) -> int:
+    """Post one explicit candidate-fenced PR comment without silent fallback."""
+    from . import auto_attribution, pr_author_feedback, pr_cli
+
+    try:
+        _, error = pr_cli.require_claimant_worktree("pr-author-comment")
+        if error:
+            raise ValueError(error)
+        config = load_author_config(args.config, args.repo, claimant=True)
+        body = _read_feedback_body(args)
+        if body.strip():
+            body = auto_attribution.stamp_body_for_operation(
+                body,
+                args.repo,
+                kind="comment",
+                operation_id=args.operation_id,
+                pr_number=args.number,
+                head_sha=args.expected_head,
+                config=config,
+            )
+        result = pr_author_feedback.post_comment(
+            config, args.repo, args.number,
+            expected_head=args.expected_head, operation_id=args.operation_id, body=body,
+        )
+    except (ValueError, OSError, UnicodeDecodeError, ProviderError) as exc:
+        result = pr_author_feedback.outcome(
+            "comment", args.repo, args.number, args.expected_head, args.operation_id,
+            error=str(exc),
+        )
+    output._json_output(result) if args.json else print(result)
+    return 0 if result["ok"] else 1
+
+
+def cmd_review(args: argparse.Namespace) -> int:
+    """Submit one explicit candidate-fenced PR review without silent fallback."""
+    from . import auto_attribution, pr_author_feedback, pr_cli
+
+    try:
+        _, error = pr_cli.require_claimant_worktree("pr-author-review")
+        if error:
+            raise ValueError(error)
+        config = load_author_config(args.config, args.repo, claimant=True)
+        body = _read_feedback_body(args)
+        if body.strip():
+            body = auto_attribution.stamp_body_for_operation(
+                body,
+                args.repo,
+                kind="review",
+                operation_id=args.operation_id,
+                pr_number=args.number,
+                head_sha=args.expected_head,
+                event=str(args.event or ""),
+                config=config,
+            )
+        result = pr_author_feedback.submit_review(
+            config, args.repo, args.number,
+            expected_head=args.expected_head, operation_id=args.operation_id,
+            event=args.event, body=body,
+        )
+    except (ValueError, OSError, UnicodeDecodeError, ProviderError) as exc:
+        result = pr_author_feedback.outcome(
+            "review", args.repo, args.number, args.expected_head, args.operation_id,
+            event=str(args.event), error=str(exc),
+        )
+    output._json_output(result) if args.json else print(result)
+    return 0 if result["ok"] else 1
+
+
+def _read_close_comment(args: argparse.Namespace) -> str | None:
+    comment_file = getattr(args, "comment_file", None)
+    if comment_file is not None:
+        if not isinstance(comment_file, str) or not comment_file or "\0" in comment_file:
+            raise ValueError("Explicit --comment-file must be a nonempty readable file path")
+        return Path(comment_file).read_bytes().decode("utf-8")
+    raw = getattr(args, "comment", None)
+    return None if raw is None else str(raw)
+
+
+def cmd_close(args: argparse.Namespace) -> int:
+    """Close one explicit open PR with --confirm, candidate fence, and receipt readback."""
+    from . import auto_attribution, pr_author_close, pr_cli
+
+    has_comment = getattr(args, "comment", None) is not None or getattr(args, "comment_file", None) is not None
+    try:
+        _, error = pr_cli.require_claimant_worktree("pr-author-close")
+        if error:
+            raise ValueError(error)
+        config = load_author_config(args.config, args.repo, claimant=True)
+        comment = _read_close_comment(args)
+        if comment is not None and comment.strip():
+            comment = auto_attribution.stamp_body_for_operation(
+                comment,
+                args.repo,
+                kind="close",
+                operation_id=args.operation_id,
+                pr_number=args.number,
+                head_sha=args.expected_head,
+                config=config,
+            )
+        result = pr_author_close.close_pull_request(
+            config, args.repo, args.number,
+            expected_head=args.expected_head, operation_id=args.operation_id,
+            confirm=bool(getattr(args, "confirm", False)),
+            comment=comment,
+        )
+    except (ValueError, OSError, UnicodeDecodeError, ProviderError) as exc:
+        result = pr_author_close.outcome(
+            args.repo, args.number, args.expected_head, args.operation_id,
+            comment_status="not-attempted" if has_comment else "skipped",
+            error=str(exc),
+        )
+    output._json_output(result) if args.json else print(result)
+    return 0 if result["ok"] else 1
+
+
+def cmd_update(args: argparse.Namespace) -> int:
     from . import pr_cli, pr_metadata
 
     try:
@@ -221,29 +402,45 @@ def cmd_update(args):
         output._json_output(result) if args.json else print(result)
         return 0 if result.get("ok") else 1
     except (ValueError, OSError, ProviderError) as exc:
-        return output._json_error(str(exc)) if args.json else (output.err(str(exc)) or 1)
+        if args.json:
+            return output._json_error(str(exc))
+        output.err(str(exc))
+        return 1
 
 
-def cmd_push(args):
-    from . import pr_cli, pr_publication_labels as labels, pr_source_publication, providers
+def cmd_push(args: argparse.Namespace) -> int:
+    from . import pr_cli, pr_source_publication, providers
+    from . import pr_publication_labels as labels
 
     try:
         identity, error = pr_cli.require_claimant_worktree("pr-push")
-        if error:
-            raise ValueError(error)
+        if error or identity is None:
+            raise ValueError(error or "Source publication requires a claimant worktree")
         config = load_author_config(args.config, args.repo, claimant=True)
         config = labels.activate(config, args.publication_origin, args.publication_label)
         origin = labels.selected_for_config(config)
         resolution = pr_config.resolve_repo_config_for_slug(config, args.repo)
-        if not resolution.resolved:
+        if not resolution.resolved or resolution.repo_config is None:
             raise ValueError("Source target needs a registered repository PR binding")
         prcfg = resolution.repo_config.pr
         if origin is not None:
             labels.validate_policy(prcfg, origin)
+        credential_options: dict[str, Any] = {}
+        if getattr(args, "credential_command", None) is not None:
+            from .pr_credential_command import command_source
+
+            if origin is not None:
+                raise ValueError("Typed observation credentials cannot reconcile publication labels")
+            if not prcfg.enabled or prcfg.provider != "azure-devops":
+                raise ValueError("Typed source-push observation requires an enabled Azure DevOps target")
+            credential_options["credential_source"] = command_source(
+                args.credential_command, max_acquisitions=2,
+            )
         result = pr_source_publication.publish_source(
             identity, config, target_repo=args.repo, workspace=args.workspace,
             branch=args.branch, expected_head=args.expected_head,
             expected_remote_head=args.expected_remote_head,
+            **credential_options,
         )
         if result.get("ok") and origin is not None:
             try:
@@ -274,4 +471,98 @@ def cmd_push(args):
         output._json_output(result) if args.json else print(result)
         return 0 if result.get("ok") else 1
     except (ValueError, OSError, ProviderError) as exc:
-        return output._json_error(str(exc)) if args.json else (output.err(str(exc)) or 1)
+        if args.json:
+            return output._json_error(str(exc))
+        output.err(str(exc))
+        return 1
+
+
+def run_foreign_branch_create_pr(
+    args: argparse.Namespace,
+    *,
+    worktree_id: str,
+    config: cfg.Config,
+    target_repo_arg: str,
+    from_branch: str,
+    body: str | None,
+    use_json: bool,
+    refuse: Callable[[str, int], int],
+    warn_publication_labels: Callable[[dict[str, Any]], None],
+) -> int:
+    """Execute ``create-pr --from-branch`` against a registered foreign repo."""
+    if getattr(args, "dry_run", False) or getattr(args, "no_open", False):
+        msg = (
+            "create-pr: --from-branch opens a real PR immediately "
+            "(there is no local squash/push step to preview or "
+            "skip) -- --dry-run and --no-open are not meaningful "
+            "with it."
+        )
+        return output._json_error(msg) if use_json else refuse(msg, 2)
+    title = (args.title or "").strip()
+    if not title:
+        msg = (
+            "create-pr: --from-branch has no local commit history "
+            "to derive a title from (unlike the local path) -- "
+            "pass a non-blank --title explicitly."
+        )
+        return output._json_error(msg) if use_json else refuse(msg, 2)
+
+    from . import pr_foreign_create
+
+    result = pr_foreign_create.create_foreign_pr_from_branch(
+        worktree_id,
+        config,
+        target_repo=target_repo_arg,
+        from_branch=from_branch,
+        title=title,
+        body=body or "",
+        draft=getattr(args, "draft", False) or getattr(args, "hold", False),
+        attribution=(False if getattr(args, "no_attribution", False) else None),
+        new=getattr(args, "new", False),
+        publication_origin=getattr(args, "publication_origin", None),
+        publication_labels=tuple(getattr(args, "publication_label", ())),
+        source_workspace=getattr(args, "source_workspace", None),
+        expected_head=getattr(args, "expected_head", None),
+    )
+    if result.get("error"):
+        if use_json:
+            output._json_output(result)
+        else:
+            output.err(str(result["error"]))
+        return 2
+    if result.get("pr_opened") and (result.get("url") or result.get("number")):
+        from . import job_orchestration_cli
+
+        fb = str(result.get("repo") or target_repo_arg or "")
+        job_orchestration_cli.record_emergent_pr(result, fallback_repo=fb)
+    if result.get("reused"):
+        from . import auto_attribution as _aa
+
+        _aa.sync_reused_pr_metadata(
+            config,
+            result,
+            args=args,
+            repo=target_repo_arg,
+            title=title,
+            body=body,
+            warn=output.warn,
+        )
+    if use_json:
+        output._json_output(result)
+    else:
+        verb = "Reused existing" if result.get("reused") else "Opened"
+        warn_publication_labels(result)
+        output.ok(
+            f"{verb} PR #{result.get('number')} via foreign-repo "
+            f"create: {result.get('url', '')}"
+        )
+        print(f"  head/base: {result.get('head')} -> {result.get('base')}")
+        if result.get("pr_label_error"):
+            output.warn(
+                f"PR opened, but a label did not apply: "
+                f"{result['pr_label_error']}. Re-apply the label(s) "
+                f"via the provider."
+            )
+        if not result.get("claimed"):
+            output.warn(str(result.get("claim_warning", "PR not claimed.")))
+    return 0

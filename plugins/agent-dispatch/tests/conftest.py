@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Iterator
+from pathlib import Path
 
 import pytest
 
@@ -24,7 +26,9 @@ import agent_dispatch.single_instance  # noqa: F401
 
 
 @pytest.fixture
-def isolated_service_environment(monkeypatch):
+def isolated_service_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> Iterator[None]:
     original = os.environ
     before = dict(original)
     monkeypatch.setattr(os, "environ", before.copy())
@@ -33,7 +37,11 @@ def isolated_service_environment(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def _isolate_discovery(monkeypatch, tmp_path):
+def _isolate_discovery(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    request: pytest.FixtureRequest,
+) -> None:
     """Isolate endpoint discovery from ambient machine state, suite-wide.
 
     Without this, any test that resolves the local endpoint (``client_url`` /
@@ -59,6 +67,13 @@ def _isolate_discovery(monkeypatch, tmp_path):
     # same as `AGENT_DISPATCH_SELF_RETIRE`/`AGENT_DISPATCH_ABANDONED_PASSIVE_REAP`
     # already do above this fixture's defaults (last `setenv` wins).
     monkeypatch.setenv("AGENT_DISPATCH_SELF_UPDATE", "0")
+    # ``core_v2`` local headless lane wiring is default-ON in production; keep
+    # legacy non-core_v2 supervisor unit tests (which mock V1 ``Supervisor``/
+    # ``make_headless_spawn``) hermetic unless the test exercises core_v2 directly.
+    if "test_core_v2" in request.node.nodeid:
+        monkeypatch.delenv("AGENT_DISPATCH_CORE_V2", raising=False)
+    else:
+        monkeypatch.setenv("AGENT_DISPATCH_CORE_V2", "0")
     # Isolate every test from this (or any) machine's real installed
     # service.env (read by `apply_service_env_overlay`, called from both
     # `__main__.py`'s first-use bootstrap and `coordinator_cli.py`'s own
@@ -69,6 +84,12 @@ def _isolate_discovery(monkeypatch, tmp_path):
     # by the overlay immediately before `_config.load_config()` ran. Point it
     # at an empty tmp dir so the overlay always finds no file and no-ops.
     monkeypatch.setenv("AGENT_DISPATCH_INSTALL_DIR", str(tmp_path / "install"))
+    # Isolate daemon-instance pruning from the OS user's real registry and reset
+    # the module debounce timer between tests (an explicit test override still wins).
+    monkeypatch.setenv("COPILOT_EXTENSIONS_DAEMON_REGISTRY", str(tmp_path / "daemon-instances"))
+    from agent_dispatch import diagnostic_logs as _dispatch_diagnostic_logs
+
+    monkeypatch.setattr(_dispatch_diagnostic_logs, "_next_instance_prune", 0.0)
     for var in (
         "AGENT_DISPATCH_ENDPOINT",
         "AGENT_DISPATCH_WINDOWS_RUN_DIR",
@@ -85,5 +106,16 @@ def _isolate_discovery(monkeypatch, tmp_path):
         "AGENT_DISPATCH_SHARED_TOKEN_COMMAND",
         "AGENT_DISPATCH_SHARED_CONTROL_TOKEN_COMMAND",
         "AGENT_DISPATCH_TASK_AUTHORITY",
+        "AGENT_DISPATCH_TOKEN_CACHE_TTL",
     ):
         monkeypatch.delenv(var, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _clear_token_cache() -> Iterator[None]:
+    """Token-command results are cached per process; never share across tests."""
+    from agent_dispatch import token_cache
+
+    token_cache.clear()
+    yield
+    token_cache.clear()

@@ -13,10 +13,10 @@ import shlex
 import shutil
 import subprocess
 import sys
-from collections.abc import Mapping, Sequence
-from functools import lru_cache
+from collections.abc import AsyncIterator, Callable, Coroutine, Mapping, Sequence
+from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 from agent_procutil import (
     JobHandle,
@@ -38,10 +38,41 @@ from .process import (
 )
 from .proxy_jump import JumpRoute, prepare_windows_launch, resolve_jump_route
 from .proxy_jump import expand_proxy_tokens as _expand_tokens
+from .redaction import (
+    RedactedSSHLaunchError as RedactedSSHLaunchError,
+    await_task,
+    error_type_name,
+    redacted_body,
+    redacted_call,
+    retrieve_outcome,
+    withheld_launch_program,
+)
 
 log = logging.getLogger("ssh-manager.proxy")
+
+_T = TypeVar("_T")
 _DRAIN_TIMEOUT = 2.0
 WINDOWS_OWNED_PROBE_VERSION = 1
+_CLIENT_SHELLS: dict[tuple[str, int], str | None] = {}
+_CLIENT_SHELL_LOCKS: dict[
+    tuple[asyncio.AbstractEventLoop, tuple[str, int]], tuple[asyncio.Lock, int]
+] = {}
+
+
+@contextlib.asynccontextmanager
+async def _client_shell_probe(key: tuple[str, int]) -> AsyncIterator[None]:
+    selected = asyncio.get_running_loop(), key
+    lock, users = _CLIENT_SHELL_LOCKS.get(selected, (asyncio.Lock(), 0))
+    _CLIENT_SHELL_LOCKS[selected] = lock, users + 1
+    try:
+        async with lock:
+            yield
+    finally:
+        _, users = _CLIENT_SHELL_LOCKS[selected]
+        if users == 1:
+            del _CLIENT_SHELL_LOCKS[selected]
+        else:
+            _CLIENT_SHELL_LOCKS[selected] = lock, users - 1
 
 
 def _is_windows() -> bool:
@@ -49,6 +80,8 @@ def _is_windows() -> bool:
 
 
 def _split_windows_command(command: str) -> list[str]:
+    if sys.platform != "win32":
+        raise OSError("Native Windows command-line splitting is unavailable")
     from ctypes import wintypes
 
     shell = ctypes.WinDLL("shell32", use_last_error=True)
@@ -69,22 +102,39 @@ def _split_windows_command(command: str) -> list[str]:
         kernel.LocalFree(argv)
 
 
-@lru_cache(maxsize=8)
-def _client_shell(executable: str, modified: int) -> str | None:
-    result = subprocess.run(
-        [executable, "-V"], capture_output=True, text=True, timeout=5, **no_window_kwargs(),
-    )
-    if result.returncode != 0:
-        raise RuntimeError(f"Could not identify SSH client: {result.stderr.strip()}")
-    if "OpenSSH_for_Windows" in result.stdout + result.stderr:
-        return None
-    shell = Path(executable).with_name("sh.exe")
-    return str(shell) if shell.is_file() else None
+async def _resolve_shell(
+    executable: str, *, cwd: str | None = None,
+    environment: Mapping[str, str] | None = None,
+    low_integrity: bool = False,
+) -> str | None:
+    from .profile_probe import capture
 
-
-async def _resolve_shell(executable: str) -> str | None:
     path = Path(shutil.which(executable) or executable)
-    return await asyncio.to_thread(_client_shell, str(path), path.stat().st_mtime_ns)
+    key = str(path), path.stat().st_mtime_ns
+    if key in _CLIENT_SHELLS:
+        return _CLIENT_SHELLS[key]
+    async with _client_shell_probe(key):
+        if key not in _CLIENT_SHELLS:
+            if low_integrity:
+                result = await capture(
+                    [str(path), "-V"], timeout=5, cwd=cwd, environment=environment,
+                    low_integrity=True,
+                )
+            else:
+                result = await capture(
+                    [str(path), "-V"], timeout=5, cwd=cwd, environment=environment,
+                )
+            if result.returncode != 0:
+                raise RuntimeError(f"Could not identify SSH client: {result.stderr.strip()}")
+            shell = path.with_name("sh.exe")
+            selected = (
+                str(shell) if "OpenSSH_for_Windows" not in result.stdout + result.stderr
+                and shell.is_file() else None
+            )
+            if len(_CLIENT_SHELLS) >= 8:
+                _CLIENT_SHELLS.pop(next(iter(_CLIENT_SHELLS)))
+            _CLIENT_SHELLS[key] = selected
+        return _CLIENT_SHELLS[key]
 
 
 def _client_command(port: int, capability: str, *, shell: bool = False) -> str:
@@ -143,18 +193,24 @@ class _ProxyBroker:
         self, command: list[str], env: dict[str, str] | None, *, cwd: str | None = None,
         capability: str | None = None,
         ssh_route: JumpRoute | None = None,
+        redact_diagnostics: bool = False,
+        require_job: bool = False,
+        low_integrity: bool = False,
     ) -> None:
         self._command = command
         self._env = env
         self._cwd = cwd
         self._ssh_route = ssh_route
+        self._redact = bool(redact_diagnostics)
+        self._low_integrity = bool(low_integrity)
+        self._require_job = bool(require_job) or self._low_integrity
         self.capability = capability or secrets.token_hex(32)
         self._server: asyncio.Server | None = None
-        self._clients: set[asyncio.Task] = set()
-        self._cleanups: set[asyncio.Task] = set()
+        self._clients: set[asyncio.Task[Any]] = set()
+        self._cleanups: set[asyncio.Task[Any]] = set()
         self._child_jobs: set[JobHandle] = set()
         self._used = False
-        self._close_task: asyncio.Task | None = None
+        self._close_task: asyncio.Task[Any] | None = None
 
     async def start(self) -> int:
         self._server = await asyncio.start_server(self._accept, "127.0.0.1", 0)
@@ -166,25 +222,34 @@ class _ProxyBroker:
         if self._used or len(self._clients) >= 4:
             writer.close()
             return
-        task = asyncio.create_task(self._serve(reader, writer))
+        task = asyncio.create_task(
+            redacted_body(
+                self._redact, "proxy connection", partial(self._serve, reader, writer),
+            ),
+        )
         self._clients.add(task)
         task.add_done_callback(self._clients.discard)
+        if self._redact:
+            task.add_done_callback(retrieve_outcome("proxy connection", log))
 
     async def _spawn_child(self) -> tuple[asyncio.subprocess.Process, JobHandle | None]:
-        options = {
+        options: dict[str, Any] = {
             "stdin": asyncio.subprocess.PIPE,
             "stdout": asyncio.subprocess.PIPE,
             "stderr": asyncio.subprocess.PIPE,
             "env": self._env,
             "cwd": self._cwd,
         }
+        policy = _job_policy(self._require_job)
+        integrity_policy = _low_integrity_policy(self._low_integrity)
         if self._ssh_route is not None:
             process = await _create_prepared_ssh(
                 self._command, self._ssh_route.config, self._ssh_route.upstream, options,
+                **({"redact": True} if self._redact else {}), **policy, **integrity_policy,
             )
             return process, None
-        return await spawn_in_kill_on_close_job(
-            *self._command, **options,
+        return await _spawn_owned(
+            self._redact, *self._command, **options, **policy, **integrity_policy,
             **(no_window_kwargs() if _is_windows() else ssh_subprocess_kwargs()),
         )
 
@@ -193,7 +258,7 @@ class _ProxyBroker:
     ) -> None:
         process = None
         child_job = None
-        tasks: list[asyncio.Task] = []
+        tasks: list[asyncio.Task[Any]] = []
         stderr_tail = bytearray()
 
         async def drain_stderr(stream: asyncio.StreamReader) -> None:
@@ -211,15 +276,18 @@ class _ProxyBroker:
                 raise RuntimeError("Invalid SSH proxy connection capability")
             self._used = True
             process, child_job = await self._spawn_child()
+            if child_job is None:
+                from .process import take_process_job
+
+                child_job = take_process_job(process)
             if child_job is not None:
                 self._child_jobs.add(child_job)
-                _track_owner_job(process, child_job)
             if process.stdin is None or process.stdout is None or process.stderr is None:
                 raise RuntimeError("SSH proxy did not receive its redirected streams")
-            inbound = asyncio.create_task(_pump(reader, process.stdin))
-            outbound = asyncio.create_task(_pump(process.stdout, writer))
-            exited = asyncio.create_task(process.wait())
-            errors = asyncio.create_task(drain_stderr(process.stderr))
+            inbound = asyncio.create_task(self._body(partial(_pump, reader, process.stdin)))
+            outbound = asyncio.create_task(self._body(partial(_pump, process.stdout, writer)))
+            exited = asyncio.create_task(self._body(process.wait))
+            errors = asyncio.create_task(self._body(partial(drain_stderr, process.stderr)))
             tasks = [inbound, outbound, exited, errors]
             done, _pending = await asyncio.wait(
                 [inbound, outbound, exited], return_when=asyncio.FIRST_COMPLETED,
@@ -241,41 +309,129 @@ class _ProxyBroker:
             for task in drained:
                 task.result()
             if process.returncode not in (None, 0):
-                await errors
-                log.warning(
-                    "SSH proxy exited with code %s: %s",
-                    process.returncode, stderr_tail.decode(errors="replace").strip(),
-                )
+                if self._redact:
+                    log.warning(
+                        "SSH proxy exited with code %s; diagnostics withheld",
+                        process.returncode,
+                    )
+                else:
+                    log.warning(
+                        "SSH proxy exited with code %s: %s",
+                        process.returncode, stderr_tail.decode(errors="replace").strip(),
+                    )
         except (asyncio.IncompleteReadError, asyncio.TimeoutError):
             log.debug("SSH proxy connection closed before authentication")
-        except (OSError, ConnectionError, RuntimeError):
-            log.warning("SSH proxy connection failed", exc_info=True)
+        except (OSError, ConnectionError, RuntimeError) as exc:
+            self._log_failure(exc)
+        except Exception as exc:
+            if not self._redact:
+                raise
+            self._log_failure(exc)
         finally:
-            cleanup = asyncio.create_task(
-                self._cleanup_connection(process, tasks, writer, child_job)
-            )
+            cleanup = asyncio.create_task(redacted_body(
+                self._redact, "proxy connection cleanup",
+                partial(self._cleanup_connection, process, tasks, writer, child_job),
+            ))
             self._cleanups.add(cleanup)
-            cleanup.add_done_callback(self._cleanups.discard)
-            await asyncio.shield(cleanup)
+            cleanup.add_done_callback(self._cleanup_done)
+            await await_task(self._redact, "proxy connection cleanup", cleanup, log)
+
+    def _body(
+        self, body: Callable[[], Coroutine[Any, Any, _T]],
+    ) -> Coroutine[Any, Any, _T]:
+        # A connection's own tasks: value-free under the policy, keeping the
+        # control-flow types _serve matches on.
+        return redacted_body(
+            self._redact, "proxy connection", body,
+            passthrough=(asyncio.IncompleteReadError, asyncio.TimeoutError, TimeoutError),
+        )
+
+    def _log_failure(self, exc: BaseException) -> None:
+        if self._redact:
+            # The proxy's own error can carry its profile, destination or output.
+            log.warning("SSH proxy connection failed (%s)", error_type_name(exc))
+        else:
+            log.warning("SSH proxy connection failed", exc_info=exc)
+
+    def _cleanup_done(self, task: asyncio.Task[Any]) -> None:
+        if not task.cancelled() and task.exception() is None:
+            self._cleanups.discard(task)
+
+    async def _retire_child(
+        self, process: asyncio.subprocess.Process, job: JobHandle | None,
+    ) -> None:
+        if job is not None:
+            from .profile_probe import _job_retirement
+
+            await asyncio.to_thread(_job_retirement(), job, 2.0)
+        else:
+            await terminate_ssh_process_tree(process)
 
     async def _cleanup_connection(
         self, process: asyncio.subprocess.Process | None,
-        tasks: list[asyncio.Task],
+        tasks: list[asyncio.Task[Any]],
         writer: asyncio.StreamWriter,
         child_job: JobHandle | None,
     ) -> None:
-        writer_cleanup = asyncio.create_task(_close_writer(writer))
+        writer_cleanup = asyncio.create_task(
+            redacted_body(
+                self._redact, "proxy connection cleanup", partial(_close_writer, writer),
+            ),
+        )
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        settled = process is None
         try:
             if process is not None:
-                await terminate_ssh_process_tree(process)
+                async def drain(stream: asyncio.StreamReader | None) -> None:
+                    if stream is not None:
+                        try:
+                            while await stream.read(65536):
+                                pass
+                        except OSError:
+                            return
+
+                drained = asyncio.gather(
+                    drain(getattr(process, "stdout", None)),
+                    drain(getattr(process, "stderr", None)),
+                )
+                retired = False
+                reported = False
+                while True:
+                    try:
+                        if not retired:
+                            await self._retire_child(process, child_job)
+                            retired = True
+                        await run_process_cleanup(process)
+                        await process.wait()
+                        await drained
+                        settled = True
+                        break
+                    except (OSError, RuntimeError, TimeoutError, asyncio.TimeoutError):
+                        if not reported:
+                            log.warning("SSH proxy cleanup unconfirmed; retaining the original owner")
+                            reported = True
+                        await asyncio.sleep(.1)
         finally:
-            if child_job is not None:
+            if settled and child_job is not None:
                 self._child_jobs.discard(child_job)
-            for task in tasks:
-                task.cancel()
-            if tasks:
-                await asyncio.gather(*tasks, return_exceptions=True)
-            await writer_cleanup
+            reported = False
+            while True:
+                try:
+                    await redacted_call(self._redact, "proxy connection cleanup", writer_cleanup)
+                    break
+                except (OSError, RuntimeError, TimeoutError, asyncio.TimeoutError):
+                    if not reported:
+                        log.warning("SSH writer cleanup unconfirmed; retaining the original owner")
+                        reported = True
+                    await asyncio.sleep(.1)
+                    writer_cleanup = asyncio.create_task(
+                        redacted_body(
+                            self._redact, "proxy connection cleanup", partial(_close_writer, writer),
+                        ),
+                    )
 
     async def _close(self) -> None:
         if self._server is not None:
@@ -291,9 +447,14 @@ class _ProxyBroker:
             await self._server.wait_closed()
 
     async def close(self) -> None:
-        if self._close_task is None:
-            self._close_task = asyncio.create_task(self._close())
-        await asyncio.shield(self._close_task)
+        if self._close_task is None or (
+            self._close_task.done()
+            and (self._close_task.cancelled() or self._close_task.exception() is not None)
+        ):
+            self._close_task = asyncio.create_task(
+                redacted_body(self._redact, "proxy close", self._close),
+            )
+        await await_task(self._redact, "proxy close", self._close_task, log)
 
 
 # How long the ambient background watcher (below) waits for its own
@@ -314,17 +475,30 @@ async def _watch_process(process: asyncio.subprocess.Process) -> None:
         await run_process_cleanup(process, timeout=_WATCHER_CLEANUP_TIMEOUT)
 
 
-_WATCHERS: set[asyncio.Task] = set()
-_OWNER_JOB_WATCHERS: set[asyncio.Task] = set()
+_WATCHERS: set[asyncio.Task[Any]] = set()
+_OWNER_JOB_WATCHERS: set[asyncio.Task[Any]] = set()
 
 
-def _watcher_done(task: asyncio.Task) -> None:
+def _watcher_done(task: asyncio.Task[Any], *, redact: bool = False) -> None:
     _WATCHERS.discard(task)
     if not task.cancelled() and (error := task.exception()) is not None:
+        if redact:
+            log.warning("SSH proxy cleanup failed (%s)", error_type_name(error))
+            return
         log.warning(
             "SSH proxy cleanup failed",
             exc_info=(type(error), error, error.__traceback__),
         )
+
+
+def _track_redacted_job(
+    process: asyncio.subprocess.Process, job_handle: JobHandle | None, redact: bool,
+) -> None:
+    # The policy keyword is passed only when on, so the default call is unchanged.
+    if redact:
+        _track_owner_job(process, job_handle, redact=True)
+    else:
+        _track_owner_job(process, job_handle)
 
 
 async def _close_owner_job_when_process_ends(
@@ -336,9 +510,12 @@ async def _close_owner_job_when_process_ends(
         close_process_job(process)
 
 
-def _job_watcher_done(task: asyncio.Task) -> None:
+def _job_watcher_done(task: asyncio.Task[Any], *, redact: bool = False) -> None:
     _OWNER_JOB_WATCHERS.discard(task)
     if not task.cancelled() and (error := task.exception()) is not None:
+        if redact:
+            log.debug("SSH owner job watcher failed (%s)", error_type_name(error))
+            return
         log.debug(
             "SSH owner job watcher failed",
             exc_info=(type(error), error, error.__traceback__),
@@ -348,13 +525,17 @@ def _job_watcher_done(task: asyncio.Task) -> None:
 def _track_owner_job(
     process: asyncio.subprocess.Process,
     job_handle: JobHandle | None,
+    *,
+    redact: bool = False,
 ) -> None:
     if job_handle is None:
         return
     _OWNER_JOBS[id(process)] = job_handle
-    watcher = asyncio.create_task(_close_owner_job_when_process_ends(process))
+    watcher = asyncio.create_task(redacted_body(
+        redact, "owner job watcher", partial(_close_owner_job_when_process_ends, process),
+    ))
     _OWNER_JOB_WATCHERS.add(watcher)
-    watcher.add_done_callback(_job_watcher_done)
+    watcher.add_done_callback(partial(_job_watcher_done, redact=redact))
 
 
 def ssh_process_env(
@@ -381,27 +562,123 @@ def _redirected_environment(
     return redirected_ssh_env(environment, windows=_is_windows())
 
 
+def redaction_kwargs(redact: object) -> dict[str, bool]:
+    """``create_ssh_subprocess`` keywords for a redaction policy.
+
+    Empty when off, so default-policy callers pass exactly what they did
+    before the policy existed. A live policy is read once, here: the launch
+    keeps that mode.
+    """
+    return {"redact_diagnostics": True} if redact else {}
+
+
+def low_integrity_kwargs(low_integrity: object) -> dict[str, bool]:
+    """``create_ssh_subprocess`` keywords for opt-in Windows low-integrity spawn.
+
+    Empty when off, so default-policy callers keep their exact call shapes.
+    """
+    return {"low_integrity": True} if low_integrity else {}
+
+
 async def create_ssh_subprocess(
-    *args: str, config: SSHConfig, **kwargs: Any,
+    *args: str, config: SSHConfig, redact_diagnostics: bool = False,
+    require_job: bool = False, low_integrity: bool = False, **kwargs: Any,
 ) -> asyncio.subprocess.Process:
-    """Launch SSH, owning any Windows native proxy outside OpenSSH's child spawn."""
+    """Launch SSH, owning any Windows native proxy outside OpenSSH's child spawn.
+
+    ``redact_diagnostics`` (default off) keeps the launch value-free end to
+    end: a launch failure raises :class:`RedactedSSHLaunchError` naming only
+    the exception type, and the Windows proxy broker -- nested ProxyJump hops
+    included -- and its watchers log exit codes and exception type names
+    only, never proxy stderr, profile, destination or traceback.
+
+    ``require_job`` (default off) makes Windows kill-on-close Job containment
+    mandatory for the client and for every process its broker starts --
+    ProxyCommand programs and nested ProxyJump hops included. A process whose
+    Job assignment fails is killed and settled before it ever runs: the
+    client launch then raises, and a broker connection is refused, so the
+    client's proxy sees end of file. Off Windows it changes nothing.
+
+    ``low_integrity`` (default off, Windows only) launches both the SSH root
+    and every brokered ProxyCommand / ProxyJump child with a privilege-reduced
+    Low Mandatory Level token inside a non-breakaway kill-on-close Job
+    (implying ``require_job=True``). Fails closed with ``NotImplementedError``
+    off Windows.
+    """
+    if type(low_integrity) is not bool:
+        raise ValueError("low_integrity must be a boolean")
+    return await redacted_call(
+        redact_diagnostics, "launch",
+        _launch_ssh(
+            args, config, kwargs, redact=redact_diagnostics,
+            require_job=require_job or low_integrity,
+            low_integrity=low_integrity,
+        ),
+        redacted=RedactedSSHLaunchError,
+    )
+
+
+def _job_policy(require_job: bool) -> dict[str, bool]:
+    # Empty when off, so default launches keep their call shapes.
+    return {"require_job": True} if require_job else {}
+
+
+def _low_integrity_policy(low_integrity: bool) -> dict[str, bool]:
+    # Empty when off, so default launches keep their call shapes.
+    return {"low_integrity": True} if low_integrity else {}
+
+
+async def _spawn_owned(
+    redact: bool, *args: str, require_job: bool = False, low_integrity: bool = False,
+    **kwargs: Any,
+) -> tuple[asyncio.subprocess.Process, JobHandle | None]:
+    with withheld_launch_program(redact, args[0] if args else None):
+        return await spawn_in_kill_on_close_job(
+            *args, **kwargs, **_job_policy(require_job),
+            **_low_integrity_policy(low_integrity),
+        )
+
+
+async def _launch_ssh(
+    args: Sequence[str], config: SSHConfig, kwargs: dict[str, Any], *, redact: bool,
+    require_job: bool = False, low_integrity: bool = False,
+) -> asyncio.subprocess.Process:
+    if low_integrity and not _is_windows():
+        raise NotImplementedError("low_integrity spawn is only supported on Windows")
     route: JumpRoute | None = None
     if _is_windows():
-        args, config = await prepare_windows_launch(
-            args, config, kwargs.get("executable") or args[0], cwd=kwargs.get("cwd"),
-            environment=_redirected_environment(config, kwargs.get("env")),
-        )
-        route = await resolve_jump_route(
-            config, kwargs.get("executable") or args[0], cwd=kwargs.get("cwd"),
-            environment=_redirected_environment(config, kwargs.get("env")),
-        )
-    return await _create_prepared_ssh(args, config, route, kwargs)
+        executable = kwargs.get("executable") or args[0]
+        probe_env = _redirected_environment(config, kwargs.get("env"))
+        if low_integrity:
+            args, config = await prepare_windows_launch(
+                args, config, executable, cwd=kwargs.get("cwd"),
+                environment=probe_env, low_integrity=True,
+            )
+            route = await resolve_jump_route(
+                config, executable, cwd=kwargs.get("cwd"),
+                environment=probe_env, low_integrity=True,
+            )
+        else:
+            args, config = await prepare_windows_launch(
+                args, config, executable, cwd=kwargs.get("cwd"), environment=probe_env,
+            )
+            route = await resolve_jump_route(
+                config, executable, cwd=kwargs.get("cwd"), environment=probe_env,
+            )
+    return await _create_prepared_ssh(
+        args, config, route, kwargs, redact=redact,
+        **_job_policy(require_job), **_low_integrity_policy(low_integrity),
+    )
 
 
 async def _create_prepared_ssh(
     args: Sequence[str], config: SSHConfig, route: JumpRoute | None,
-    kwargs: dict[str, Any],
+    kwargs: dict[str, Any], *, redact: bool = False, require_job: bool = False,
+    low_integrity: bool = False,
 ) -> asyncio.subprocess.Process:
+    if low_integrity and not _is_windows():
+        raise NotImplementedError("low_integrity spawn is only supported on Windows")
+    effective_require_job = require_job or low_integrity
     kwargs["env"] = _redirected_environment(config, kwargs.get("env"))
     proxy = getattr(config, "proxy_command", None)
     if not proxy and isinstance(config, SSHConfig):
@@ -412,12 +689,22 @@ async def _create_prepared_ssh(
             or _option(config, "proxyjump") is not None
         ):
             args = _broker_args(args, "none")
-        process, job_handle = await spawn_in_kill_on_close_job(
-            *args, **ssh_subprocess_kwargs(**kwargs)
+        process, job_handle = await _spawn_owned(
+            redact, *args, **ssh_subprocess_kwargs(**kwargs),
+            **_job_policy(effective_require_job), **_low_integrity_policy(low_integrity),
         )
-        _track_owner_job(process, job_handle)
+        _track_redacted_job(process, job_handle, redact)
         return process
-    shell = await _resolve_shell(kwargs.get("executable") or args[0])
+    if low_integrity:
+        shell = await _resolve_shell(
+            kwargs.get("executable") or args[0], cwd=kwargs.get("cwd"),
+            environment=kwargs.get("env"), low_integrity=True,
+        )
+    else:
+        shell = await _resolve_shell(
+            kwargs.get("executable") or args[0], cwd=kwargs.get("cwd"),
+            environment=kwargs.get("env"),
+        )
     if route is not None:
         command = list(route.argv)
     else:
@@ -429,21 +716,54 @@ async def _create_prepared_ssh(
         raise ValueError("SSH proxy command is empty")
     capability = secrets.token_hex(32)
     broker_options: dict[str, Any] = {"cwd": kwargs.get("cwd"), "capability": capability}
+    if redact:
+        broker_options["redact_diagnostics"] = True
+    broker_options.update(_job_policy(effective_require_job))
+    broker_options.update(_low_integrity_policy(low_integrity))
     if route is not None:
         broker_options["ssh_route"] = route
     broker = _ProxyBroker(command, kwargs.get("env"), **broker_options)
     try:
         port = await broker.start()
-        process, job_handle = await spawn_in_kill_on_close_job(
+        process, job_handle = await _spawn_owned(
+            redact,
             *_broker_args(args, _client_command(port, capability, shell=shell is not None)),
             **ssh_subprocess_kwargs(**kwargs),
+            **_job_policy(effective_require_job), **_low_integrity_policy(low_integrity),
         )
-        _track_owner_job(process, job_handle)
+        _track_redacted_job(process, job_handle, redact)
     except BaseException:
         await broker.close()
         raise
-    register_process_cleanup(process, broker.close)
-    watcher = asyncio.create_task(_watch_process(process))
+    register_process_cleanup(process, broker.close, **({"redact": True} if redact else {}))
+    watcher = asyncio.create_task(
+        redacted_body(redact, "proxy cleanup", partial(_watch_process, process)),
+    )
     _WATCHERS.add(watcher)
-    watcher.add_done_callback(_watcher_done)
+    watcher.add_done_callback(partial(_watcher_done, redact=redact))
     return process
+
+
+async def unbrokered_ssh_launch(
+    args: Sequence[str], config: SSHConfig, environment: Mapping[str, str] | None = None,
+) -> tuple[list[str], dict[str, str] | None]:
+    """Argv and environment for an SSH client another process owns and spawns.
+
+    The argv and env mirror :func:`create_ssh_subprocess` without its Windows
+    proxy broker, which lives in the launching process and so cannot serve a
+    client another process spawns. A route that still selects a
+    ProxyCommand/ProxyJump must therefore be refused on Windows by the caller
+    (as :func:`ssh_manager.self_contained_launch.self_contained_launch` does).
+    An explicit programmatic ``proxy_command`` -- ``none`` included, which
+    disables any ProxyCommand or ProxyJump the profile selects -- is passed to
+    OpenSSH ahead of the configuration on every platform, unless
+    ``extra_options`` already selects a ProxyCommand or ProxyJump; the caller
+    still verifies its jump hosts.
+    """
+    env = _redirected_environment(config, environment)
+    argv = list(args)
+    proxy = config.proxy_command
+    explicit = {str(key).casefold() for key in config.extra_options}
+    if proxy and not explicit & {"proxycommand", "proxyjump"}:
+        argv[1:1] = ["-o", f"ProxyCommand={proxy}"]
+    return argv, dict(env) if env is not None else None

@@ -10,6 +10,15 @@ the plugin; they do **not** require that repo to be registered as an agent
 harness. Some skills teach harness/plugin patterns, but the install itself is
 just plugin enablement.
 
+## Start with the decision
+
+| Reader | First stop |
+|---|---|
+| Using Copilot | `copilot help` for this build, `/env` for loaded components, [plugin activation](skills/installing-plugins/SKILL.md) for scope and verification. |
+| Packaging a capability | [Choose the manifest format](references/plugin-formats.md) before choosing directories. |
+| Writing guidance | [Choose what to expose](skills/authoring-skills/SKILL.md). Describe reach and real constraints; let the agent choose the approach. |
+| Reviewing a change | [Check discovery and behavior](skills/reviewing-customizations/SKILL.md). A shorter prompt that loses access or safety is a regression. |
+
 ## What it does (and how to use it)
 
 Ask for the customization task in natural language (or explicitly mention a
@@ -30,11 +39,11 @@ skill name) and Copilot loads the matching skill:
 | [hoisting-plugin-agents](skills/hoisting-plugin-agents/SKILL.md) | a delegated/background sub-agent or nested `copilot` process can't reach a marketplace-enabled plugin agent | Hoisting enabled directory-marketplace plugin agents into a repo-local `.github/agents/` fallback; generating, verifying, and retiring the hoisted copies |
 | [componentizing-modules](skills/componentizing-modules/SKILL.md) | a source or test file is oversized or growing toward its cap | Finding decomposition seams (CLI/route registration tables, policy vs. evaluator, vendored-copy canonicals), safely extracting, `--refresh-baseline`, splitting test modules by behavioral contract with `@pytest.mark.contract`, and prioritizing via `tools/rank-module-size.py` |
 | [orchestrating-componentization-campaigns](skills/orchestrating-componentization-campaigns/SKILL.md) | coordinating a multi-file componentization campaign across background agents | Per-file worktree + background-agent dispatch, incremental multi-PR slicing within one file, unblocking a stalled agent, diagnosing/detouring around shared repo-wide CI blockers, and long-running-agent monitoring (direct polling vs. scheduled check-ins) |
-| [setting-up-instruction-sync-worker](skills/setting-up-instruction-sync-worker/SKILL.md) | a repo wants its enabled plugins' static instruction projections kept current automatically | Scaffolding `projection-reflect`'s scheduled sync worker and review-gate bypass profile, gated on the adopting repo's own explicit, committed, live-rechecked opt-in |
+| [evaluating-guidance-changes](skills/evaluating-guidance-changes/SKILL.md) | proving a change to instructions, `AGENTS.md`, a skill, or an agent definition doesn't make the agent worse | Controlled A/B method: fixed sandboxed scenarios with observable gating checks (incl. stop-correctly controls), baseline vs. candidate under identical settings, outcome-based comparison with repetitions and variance, cost limits, unattended-run safety, and recorded provenance |
 
-Each skill supplements the base CLI documentation with this repo's authoring
-patterns, and points at authoritative GitHub Copilot CLI and Anthropic Agent
-Skills documentation where relevant.
+Use Copilot's own documentation for host behavior. Suite conventions may
+be stricter; compatibility with another client is not a requirement to
+adopt its layout or semantics.
 
 ## Choosing a surface: declarative first
 
@@ -48,16 +57,19 @@ Copilot CLI exposes two kinds of customization:
   `joinSession(...)` to register tools/commands, subscribe to `session.on(...)`
   events, and drive the session via `session.send(...)`.
 
-**Prefer the declarative surfaces.** They are simpler, safer, and first-class in
-the runtime. The Extensions API is heavier and **may be on its way out**: the
-native runtime (1.0.66+) already **removed extension SDK callback hooks**
-(`joinSession({ hooks: {...} })` now fails the extension at load), and the
-**declarative hook system has grown to cover what those callbacks did** --
+**Prefer the declarative surfaces** when they express the goal. The Extensions
+API remains available, including callback hooks subject to native trust and
+managed policy. Current hosts resolve `@microsoft/copilot-sdk/extension` and
+register callbacks under `hooks.handlers`; preceding hosts resolve
+`@github/copilot-sdk/extension` and use flat `hooks`. A namespace-only change
+does not migrate the registration shape. Read the selected host's bundled SDK
+declarations rather than inferring callback removal from an older warning.
+The **declarative hook system also covers many callback use cases** --
 including injecting `additionalContext` into the model from `postToolUse` /
 `notification` / `sessionStart` (see the `authoring-skills` hooks section). A
 hook can read a small **state file** (maintained by a lightweight background
 process if needed) and emit `{"additionalContext": "..."}`, which is the
-declarative replacement for the old extension `onPostToolUse` injection. Reach
+declarative alternative to extension `onPostToolUse` injection. Reach
 for an extension only when no declarative surface can express the goal (e.g. a
 genuinely interactive slash command with live UI), and keep the imperative part
 minimal.
@@ -96,8 +108,8 @@ Provides:
   temporary local fake provider. Current model settings and a 300-second
   timeout preserve large-harness behavior; raw data and interpretation stay
   local. The tool does not log an existing/shared service or invent provenance.
-- Authoring and diagnostic skills, the bundled `reviewing-customizations` scanner and instruction
-  projection manager, and the cross-platform
+- Authoring and diagnostic skills, the bundled `reviewing-customizations`
+  scanner and the cross-platform
   `installing-plugins/scripts/plugin-activation.py` state helper.
   Inspection distinguishes base and repository-local plugin declarations
   from installed inventory; it does not attest live foreground activation.

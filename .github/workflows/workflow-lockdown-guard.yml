@@ -80,20 +80,22 @@
 # elsewhere in this governance model (see docs/pipelines.md § Review
 # automation's actor-vs-author bypass note).
 #
-# IMPORTANT: this uses `pull_request_target`, not `pull_request`. A plain
-# `pull_request` trigger runs the workflow DEFINITION from the PR's own head
-# commit -- so a Write collaborator could edit *this file* within their own
-# PR to neuter the check, and the neutered version is exactly what would
-# run. `pull_request_target` always runs the trusted definition from the
-# repository's ACTUAL default branch (`main` here -- confirmed via the repo
-# API; NOT the `dev` branch this repo treats as its own "contribution
-# default"), regardless of what the PR head or even `dev` currently
-# contains, and still exposes `github.event.pull_request` metadata for the
-# untrusted head. This job never checks out or executes PR content -- it
-# reads the PR's file list and Git objects as inert data -- so it carries none of
-# the classic `pull_request_target` secret-exfiltration risk (see this
-# repo's own `promote-trigger.yml` for the citation on that risk
-# class).
+# TRUST MODEL: this runs via `workflow_run` after the token-less "Pull
+# request signal" workflow (pr-signal.yml), never via `pull_request` or
+# `pull_request_target`. A plain `pull_request` trigger runs the definition
+# from the PR's own head, so a collaborator could neuter the check from their
+# own PR; `workflow_run` always runs the trusted definition from the
+# repository's default branch (`main`), and every step loads tooling from
+# `github.workflow_sha`. `pull_request_target` gave the same guarantee but
+# public repositories now restrict it unless an Actions policy allows it, so
+# it is not used. The signal payload only selects which PRs to evaluate;
+# .github/actions/pr-signal.cjs re-reads each open `dev` PR (number, head,
+# base, author) from the API. Required checks are published as commit
+# statuses on the PR head (an API-created check run would join an arbitrary
+# Actions check suite and stop counting once that workflow reruns): jobs here
+# are deliberately not named after the contexts they publish. PR commits are fetched only as inert Git objects and
+# are never checked out or executed. If a first-time contributor's signal run
+# awaits approval, dispatch this workflow with `pull_request_number`.
 #
 # BOOTSTRAP ORDER MATTERS: because the trusted copy is loaded from `main`,
 # this check cannot report on any PR -- including the one that first adds
@@ -105,20 +107,22 @@
 # `workflow-lockdown-guard` check actually reports post-promotion -- never
 # enabled speculatively ahead of that.
 #
-# `edited` is included in `types` below alongside the usual opened/reopened/
-# synchronize: a PR originally opened against a different base branch and
-# later RETARGETED to `dev` fires `edited` (with `changes.base` present),
-# not any of the other types -- without `edited` here, a retargeted PR
-# would sit forever waiting on a required check that never runs. Re-running
-# on every other `edited` PR field (title, body, labels) too is harmless --
-# the check is small, fast, and always recomputes the same correct result.
+# The signal also fires on `edited` (covering a PR retargeted to `dev`) and on
+# label activity, which re-evaluate the PR head. `pull_request_review` signals
+# never alter PR files, body, labels, or attribution: `edited` review signals
+# skip `resolve` before runner allocation (and are isolated from the signal
+# concurrency group), while `submitted` and `dismissed` (and legacy unlabelled)
+# review signals retain `resolve` + `request-review` so a newer head or
+# dismissed review can still trigger a Copilot request while always skipping
+# the review-independent `workflow-lockdown-guard` and `source-attribution`
+# status publishers.
 name: Workflow lockdown guard
 run-name: ${{ inputs.promotion_run != '' && format('Workflow lockdown guard promotion {0} at {1}', inputs.promotion_run, inputs.promotion_sha) || '' }}
 
 on:
-  pull_request_target:
-    branches: [dev]
-    types: [opened, reopened, synchronize, edited, ready_for_review, labeled, unlabeled]
+  workflow_run:
+    workflows: ["Pull request signal"]
+    types: [completed]
   push:
     branches: [main]
   workflow_dispatch:
@@ -132,7 +136,7 @@ on:
         required: false
         type: string
       pull_request_number:
-        description: "Reconcile only this open dev PR's owned source checks (not a promotion)"
+        description: "Re-evaluate only this open dev PR's required checks (not a promotion)"
         required: false
         type: string
 
@@ -140,31 +144,89 @@ permissions:
   contents: read
   pull-requests: read
 
+# Each completed signal (including superseded, cancelled ones) wakes this
+# workflow. Ignored `edited` `pull_request_review` signals use their own run-ID
+# group so they cannot displace a pending `pull_request`, `submitted`, or
+# `dismissed` signal. An admitted signal's run only selects PRs from its head,
+# its PR numbers and its run-name hint, so queued runs with an identical
+# selection coalesce to the newest, which re-reads every fact. Running jobs are
+# never cancelled, and every other trigger (promotion verification, dispatch,
+# push) keeps its own group.
+concurrency:
+  group: >-
+    ${{ github.event_name == 'workflow_run'
+    && github.event.workflow_run.event == 'pull_request_review'
+    && github.event.workflow_run.display_title == 'Pull request signal edited'
+    && format('{0}-ignored-review-{1}', github.workflow, github.run_id)
+    || github.event_name == 'workflow_run'
+    && format('{0}-signal-{1}-{2}-{3}', github.workflow, github.event.workflow_run.head_sha, join(github.event.workflow_run.pull_requests.*.number, ','), github.event.workflow_run.display_title)
+    || format('{0}-run-{1}', github.workflow, github.run_id) }}
+  cancel-in-progress: false
+
 jobs:
-  request-review:
-    name: request-review-if-maintainer
+  resolve:
+    name: resolve-pull-requests
     if: >-
-      github.event_name == 'pull_request_target' &&
-      github.event.action != 'labeled' &&
-      github.event.action != 'unlabeled' &&
-      github.event.pull_request.draft == false &&
-      (github.event.action != 'edited' || github.event.changes.base != null)
+      (github.event_name == 'workflow_run' &&
+       !(github.event.workflow_run.event == 'pull_request_review' &&
+         github.event.workflow_run.display_title == 'Pull request signal edited')) ||
+      (github.event_name == 'workflow_dispatch' && inputs.pull_request_number != '')
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      pulls: ${{ steps.resolve.outputs.pulls }}
+      heads: ${{ steps.resolve.outputs.heads }}
+      head_groups: ${{ steps.resolve.outputs.head_groups }}
+      review_pulls: ${{ steps.resolve.outputs.review_pulls }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          sparse-checkout: .github/actions
+      - name: Resolve open dev pull requests from the API
+        id: resolve
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+        with:
+          script: |
+            const signal = require("./.github/actions/pr-signal.cjs");
+            const { pulls } = await signal.resolvePulls({ github, context, base: "dev" });
+            const reviewPulls = await signal.selectReviewPulls({ github, context, core, pulls });
+            core.setOutput("pulls", JSON.stringify(pulls));
+            core.setOutput("heads", JSON.stringify(signal.groupByHead(pulls)));
+            core.setOutput("head_groups", JSON.stringify(signal.groupPullsByHead(pulls)));
+            core.setOutput("review_pulls", JSON.stringify(reviewPulls));
+
+  request-review:
+    name: request-review-if-collaborator (#${{ matrix.pr.number }})
+    needs: resolve
+    if: github.event_name == 'workflow_run' && needs.resolve.outputs.review_pulls != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        pr: ${{ fromJSON(needs.resolve.outputs.review_pulls) }}
     permissions:
       contents: read
       issues: read
       pull-requests: read
     concurrency:
-      group: copilot-review-request-${{ github.repository }}-${{ github.event.pull_request.number }}
+      group: copilot-review-request-${{ github.repository }}-${{ matrix.pr.number }}
       cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 8
     steps:
-      - name: Determine collaborator / Maintainer status
+      - name: Determine collaborator status
         id: status
         uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+        env:
+          PR_AUTHOR: ${{ matrix.pr.author }}
         with:
           script: |
-            const author = context.payload.pull_request.user.login;
+            const author = process.env.PR_AUTHOR;
             // Public read permission does not prove collaborator membership.
             try {
               await github.rest.repos.checkCollaborator({
@@ -174,26 +236,19 @@ jobs:
             } catch (error) {
               if (error.status !== 404) throw error;
               core.info("Author is not an invited collaborator; automatic review skipped.");
-              core.setOutput("is_maintainer", "false");
+              core.setOutput("is_collaborator", "false");
               return;
             }
-            const { data } = await github.rest.repos.getContent({
-              ...context.repo,
-              path: ".github/CODEOWNERS",
-              ref: context.payload.pull_request.base.ref,
-            });
-            const text = Buffer.from(data.content, "base64").toString("utf8");
-            const root = text.split("\n").map(line => line.trim())
-              .find(line => line.split(/\s+/)[0] === "*");
-            if (!root) throw new Error("CODEOWNERS has no root Maintainer roster.");
-            const roster = root.split(/\s+/).slice(1).map(owner => owner.replace(/^@/, ""));
-            core.setOutput("is_maintainer", String(roster.includes(author)));
+            // Contributors and Maintainers both get automatic review.
+            core.setOutput("is_collaborator", "true");
 
       - name: Request Copilot review as a licensed Maintainer account
-        if: steps.status.outputs.is_maintainer == 'true'
+        if: steps.status.outputs.is_collaborator == 'true'
         uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
         env:
           REVIEW_READ_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ matrix.pr.number }}
+          PR_HEAD: ${{ matrix.pr.head_sha }}
         with:
           github-token: ${{ secrets.MAINTAINER_REVIEW_PAT }}
           script: |
@@ -202,14 +257,9 @@ jobs:
               auth: process.env.REVIEW_READ_TOKEN,
               retry: { enabled: false },
             });
-            const pull_number = context.payload.pull_request.number;
+            const pull_number = Number(process.env.PR_NUMBER);
             const request = { ...context.repo, pull_number };
             const REQUEST_GRACE_MS = 5 * 60_000;
-            const eventAt = Date.parse(context.payload.pull_request.updated_at);
-            const startedAt = Date.now();
-            if (!Number.isFinite(eventAt) || eventAt > startedAt) {
-              throw new Error("PR event has an invalid or future updated_at timestamp.");
-            }
             const bot = "copilot-pull-request-reviewer[bot]";
             // Timeline/request APIs use "Copilot"; reviews use the app login.
             const isCopilot = user => user?.type === "Bot" &&
@@ -220,7 +270,7 @@ jobs:
                 core.info("PR is closed, draft, or retargeted away from dev; no nudge.");
                 return null;
               }
-              if (livePr.head.sha !== context.payload.pull_request.head.sha) {
+              if (livePr.head.sha !== process.env.PR_HEAD) {
                 core.info("A newer push superseded this event; latest queued run owns the nudge.");
                 return null;
               }
@@ -293,13 +343,54 @@ jobs:
             );
 
   workflow-lockdown-guard:
-    name: workflow-lockdown-guard
-    if: github.event_name == 'pull_request_target'
-    # A skipped required check can count as success; label/body edits must not
-    # replace a protected-path failure with a skipped job.
+    # Publishes both required per-head commit statuses (`workflow-lockdown-guard`
+    # and, on workflow_run signals, `source-attribution`) from one trusted VM per
+    # head, avoiding a second checkout and runner queue wait. Commit statuses,
+    # unlike API-created check runs, are not attached to an Actions check suite,
+    # so later signal reruns cannot uncount them. `checks: write` only completes
+    # legacy check runs of the same name. Runs are serialized per head so an
+    # older evaluation can never overwrite a newer status.
+    name: "evaluate-pr-guards (#${{ join(matrix.group.numbers, ', #') }})"
+    needs: resolve
+    if: needs.resolve.outputs.head_groups != '[]' && (github.event_name != 'workflow_run' || github.event.workflow_run.event != 'pull_request_review')
+    concurrency:
+      group: workflow-lockdown-guard-${{ github.repository }}-${{ matrix.group.head }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      pull-requests: read
+      checks: write
+      statuses: write
+    strategy:
+      fail-fast: false
+      matrix:
+        group: ${{ fromJSON(needs.resolve.outputs.head_groups) }}
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
+      # Only trusted workflow tooling is checked out; PR commits are inert data.
+      - id: checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Start workflow-lockdown-guard status
+        id: check
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+        env:
+          PR_HEAD: ${{ matrix.group.head }}
+        with:
+          script: |
+            const id = await require("./.github/actions/pr-signal.cjs").startStatus({
+              github, context, name: "workflow-lockdown-guard", headSha: process.env.PR_HEAD,
+            });
+            core.setOutput("id", String(id));
+      - id: setup_python
+        if: always() && steps.checkout.outcome == 'success'
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version-file: .python-version
       - name: Check protected-path changes are submitted by the repo owner
         uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
         env:
@@ -313,6 +404,7 @@ jobs:
           # path PR there -- this policy is scoped to user-owned repos
           # only; see the file header and ci.yml's matching note.
           ALLOWED_LOGIN: ${{ github.repository_owner }}
+          PR_PULLS: ${{ toJSON(matrix.group.pulls) }}
         with:
           script: |
             const protectedPrefixes = [
@@ -321,140 +413,151 @@ jobs:
             ];
             const protectedExact = new Set([".github/CODEOWNERS"]);
             const allowedLogin = process.env.ALLOWED_LOGIN;
-            const pullNumber = context.payload.pull_request.number;
             // GitHub's "list pull request files" endpoint returns at most
             // 3000 entries, even across paginated pages -- a PR at or past
             // that cap could have a protected-path change past the
             // returned window. Fail closed rather than silently missing it.
             const FILES_HARD_CAP = 3000;
-
-            const files = await github.paginate(github.rest.pulls.listFiles, {
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              pull_number: pullNumber,
-              per_page: 100,
-            });
-
-            if (files.length >= FILES_HARD_CAP) {
-              core.setFailed(
-                `This PR's changed-file list hit the GitHub API's ${FILES_HARD_CAP}-file ` +
-                  "cap, so a protected-path change could exist outside the returned " +
-                  "window. Failing closed -- this ruleset has no bypass actors, so the " +
-                  "only way to clear this check is to split this PR into smaller changes.",
-              );
-              return;
-            }
+            const pulls = process.env.PR_PULLS
+              ? JSON.parse(process.env.PR_PULLS)
+              : [{ number: Number(process.env.PR_NUMBER), author: process.env.PR_AUTHOR }];
 
             const isProtected = (name) =>
               protectedExact.has(name) ||
               protectedPrefixes.some((prefix) => name.startsWith(prefix));
 
-            // A rename reports the new path as `filename` and the old path
-            // as `previous_filename` -- checking only `filename` would miss
-            // a protected file being renamed OUT of a protected path (the
-            // change to that protected file's history still happened).
-            const touched = files
-              .flatMap((f) => [f.filename, f.previous_filename].filter(Boolean))
-              .filter(isProtected);
+            for (const pr of pulls) {
+              const pullNumber = Number(pr.number);
+              const files = await github.paginate(github.rest.pulls.listFiles, {
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                pull_number: pullNumber,
+                per_page: 100,
+              });
 
-            if (touched.length === 0) {
-              core.info("No protected paths touched; nothing to enforce.");
-              return;
-            }
+              if (files.length >= FILES_HARD_CAP) {
+                core.setFailed(
+                  `PR #${pullNumber}'s changed-file list hit the GitHub API's ${FILES_HARD_CAP}-file ` +
+                    "cap, so a protected-path change could exist outside the returned " +
+                    "window. Failing closed -- this ruleset has no bypass actors, so the " +
+                    "only way to clear this check is to split this PR into smaller changes.",
+                );
+                continue;
+              }
 
-            const author = context.payload.pull_request.user.login;
-            if (author === allowedLogin) {
-              core.info(
-                `Protected path(s) touched (${touched.join(", ")}); PR submitted by ${allowedLogin}.`,
+              // A rename reports the new path as `filename` and the old path
+              // as `previous_filename` -- checking only `filename` would miss
+              // a protected file being renamed OUT of a protected path (the
+              // change to that protected file's history still happened).
+              const touched = files
+                .flatMap((f) => [f.filename, f.previous_filename].filter(Boolean))
+                .filter(isProtected);
+
+              if (touched.length === 0) {
+                core.info(`PR #${pullNumber}: No protected paths touched; nothing to enforce.`);
+                continue;
+              }
+
+              const author = pr.author;
+              if (author === allowedLogin) {
+                core.info(
+                  `PR #${pullNumber}: Protected path(s) touched (${touched.join(", ")}); PR submitted by ${allowedLogin}.`,
+                );
+                continue;
+              }
+
+              core.setFailed(
+                `PR #${pullNumber}: Protected paths (${touched.join(", ")}) were touched, but this PR was ` +
+                  `submitted by ${author}, not ${allowedLogin}. Only a PR opened by that ` +
+                  "account may modify workflows, actions, or CODEOWNERS -- ask them to " +
+                  "make this change, or split it out of this PR.",
               );
-              return;
             }
-
-            core.setFailed(
-              `Protected paths (${touched.join(", ")}) were touched, but this PR was ` +
-                `submitted by ${author}, not ${allowedLogin}. Only a PR opened by that ` +
-                "account may modify workflows, actions, or CODEOWNERS -- ask them to " +
-                "make this change, or split it out of this PR.",
-            );
 
       # These replace repository-owned pre-push validators. Keep them inside
       # this already-required job, not an informational success-shaped sibling.
-      # Only trusted workflow tooling is checked out; PR commits are inert data.
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          ref: ${{ github.workflow_sha }}
-          persist-credentials: false
-          fetch-depth: 0
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
-        with:
-          python-version: "3.12"
       - name: Fetch publication candidates as inert Git objects
         shell: bash
         env:
-          BASE: ${{ github.event.pull_request.base.sha }}
-          HEAD: ${{ github.event.pull_request.head.sha }}
+          HEAD: ${{ matrix.group.head }}
+          PR_PULLS: ${{ toJSON(matrix.group.pulls) }}
         run: |
+          mapfile -t bases < <(python -c '
+          import json, os, re, sys
+          sha = re.compile(r"^[0-9a-f]{40}$")
+          head = os.environ["HEAD"]
+          if not sha.match(head):
+              sys.exit("Invalid head SHA")
+          bases = sorted({p["base_sha"] for p in json.loads(os.environ["PR_PULLS"])})
+          if not bases or not all(sha.match(b) for b in bases):
+              sys.exit("Invalid base SHA")
+          print("\n".join(bases))
+          ')
           git -c core.hooksPath= -c core.fsmonitor=false fetch \
-            --no-tags --no-recurse-submodules origin "$BASE" "$HEAD"
+            --no-tags --no-recurse-submodules origin "$HEAD" "${bases[@]}"
       - name: Required identifier and final-diff size publication checks
         shell: bash
         env:
-          BASE: ${{ github.event.pull_request.base.sha }}
-          HEAD: ${{ github.event.pull_request.head.sha }}
+          HEAD: ${{ matrix.group.head }}
+          PR_PULLS: ${{ toJSON(matrix.group.pulls) }}
           COPILOT_EXTENSIONS_DISABLE_LIVE_SWEEP: "1"
           COPILOT_EXTENSIONS_FORBIDDEN_IDS_CI: |
             ${{ secrets.FORBIDDEN_IDS_FACILITY }}
             ${{ secrets.FORBIDDEN_IDS_WORK }}
         run: |
-          python tools/check-no-internal-identifiers.py --ci --base "$BASE" --git-ref "$HEAD"
-          python tools/check-large-files.py --base "$BASE" --head "$HEAD"
+          mapfile -t bases < <(python -c '
+          import json, os
+          print("\n".join(sorted({p["base_sha"] for p in json.loads(os.environ["PR_PULLS"])})))
+          ')
+          for base in "${bases[@]}"; do
+            python tools/check-no-internal-identifiers.py --ci --base "$base" --git-ref "$HEAD"
+            python tools/check-large-files.py --base "$base" --head "$HEAD"
+          done
 
-  source-attribution:
-    name: source-attribution
-    if: github.event_name == 'pull_request_target'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Publish workflow-lockdown-guard result
+        if: always() && steps.check.outputs.id != ''
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+        env:
+          PR_NUMBERS: ${{ toJSON(matrix.group.numbers) }}
+          PR_HEAD: ${{ matrix.group.head }}
+          OUTCOME: ${{ job.status }}
         with:
-          ref: ${{ github.workflow_sha }}
-          persist-credentials: false
-      - name: Install locked metadata parser without lifecycle scripts
+          script: |
+            await require("./.github/actions/pr-signal.cjs").finishStatus({
+              github, context, core, name: "workflow-lockdown-guard",
+              numbers: JSON.parse(process.env.PR_NUMBERS), headSha: process.env.PR_HEAD, base: "dev",
+              outcome: process.env.OUTCOME,
+            });
+
+      # Publishes the required `source-attribution` commit status independently
+      # on the same per-head VM so a lockdown failure never withholds source
+      # attribution reporting (and vice versa).
+      - id: install_parser
+        name: Install locked metadata parser without lifecycle scripts
+        if: always() && github.event_name == 'workflow_run' && github.event.workflow_run.event != 'pull_request_review' && steps.checkout.outcome == 'success' && steps.setup_python.outcome == 'success'
         run: python worktree-manager/scripts/picker-snapshot/install.py --directory .github/actions --health-module commonmark --health-module parse5
       - name: Require public-safe source metadata
+        if: always() && github.event_name == 'workflow_run' && github.event.workflow_run.event != 'pull_request_review' && steps.install_parser.outcome == 'success'
         uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+        env:
+          PR_NUMBERS: ${{ toJSON(matrix.group.numbers) }}
+          BOUND_HEAD: ${{ matrix.group.head }}
         with:
           retries: 0
           script: |
-            await require("./.github/actions/required-pr-attribution.cjs").enforce({github, context, core});
-
-  refresh-departed-source-attribution:
-    if: >-
-      github.event_name == 'pull_request_target' &&
-      github.event.action == 'synchronize' &&
-      github.event.pull_request.base.ref == 'dev'
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    concurrency:
-      group: source-departure-${{ github.repository }}-${{ github.event.before || github.event.pull_request.head.sha }}
-      cancel-in-progress: false
-    permissions:
-      contents: read
-      pull-requests: read
-      checks: write
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          ref: ${{ github.workflow_sha }}
-          persist-credentials: false
-      - name: Install locked metadata parser without lifecycle scripts
-        run: python worktree-manager/scripts/picker-snapshot/install.py --directory .github/actions --health-module commonmark --health-module parse5
-      - name: Reevaluate remaining dev PRs on the departed head
-        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
-        with:
-          retries: 0
-          script: |
-            await require("./.github/actions/required-pr-attribution.cjs").departed({github, context, core});
+            const attribution = require("./.github/actions/required-pr-attribution.cjs");
+            const failed = [];
+            for (const number of JSON.parse(process.env.PR_NUMBERS)) {
+              try {
+                await attribution.backfill({
+                  github, context, core, pullRequest: String(number), boundHead: process.env.BOUND_HEAD,
+                });
+              } catch (error) {
+                failed.push(number);
+                core.warning(`Source metadata reconciliation failed for PR ${number}: ${error.message}`);
+              }
+            }
+            if (failed.length) core.setFailed(`Source metadata reconciliation failed for PR(s) ${failed.join(", ")}; retry.`);
 
   refresh-source-attribution:
     if: >-
@@ -465,10 +568,14 @@ jobs:
     concurrency:
       group: source-metadata-refresh-${{ github.repository }}
       cancel-in-progress: false
+    # A promotion run checks out the promoted snapshot, which may still carry
+    # the earlier check-run publisher, so `checks: write` is kept with
+    # `statuses: write`.
     permissions:
       contents: read
       pull-requests: read
       checks: write
+      statuses: write
     steps:
       - name: Verify the dispatched promotion snapshot before checkout
         if: github.event_name == 'workflow_dispatch' && (inputs.promotion_sha != '' || inputs.promotion_run != '')

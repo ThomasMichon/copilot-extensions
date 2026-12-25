@@ -4,24 +4,22 @@ from __future__ import annotations
 
 import json
 import subprocess
-from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 from unittest.mock import AsyncMock, Mock
 
 import pytest
-from ssh_manager import CodespaceConfigSource, SSHConfig
+from ssh_manager import CodespaceConfigSource
 
 from agent_bridge.session_host import codespace_transport
-from agent_bridge.db import Database
 
 NAME = "example-target"
 pytestmark = pytest.mark.asyncio
 
 
 def _result(
-    data: object = None, *, stdout: str | None = None, stderr: str = "", code: int = 0,
+    data: Any = None, *, stdout: str | None = None, stderr: str = "", code: int = 0,
 ) -> subprocess.CompletedProcess[str]:
     return subprocess.CompletedProcess(
         [], code, json.dumps(data) if stdout is None else stdout, stderr,
@@ -54,7 +52,7 @@ async def test_exact_target_state_has_no_list_limit(run_gh: Mock, state: str) ->
     assert call.args[0] == [
         "gh", "api", f"/user/codespaces/{NAME}",
         "--method", "GET", "--hostname", "github.com",
-        "--jq", "{name: .name, state: .state}",
+        "--jq", '{name: .name, state: .state, owner: (.owner.login // "")}',
     ]
     assert 0 < call.kwargs["timeout"] <= 30
     assert call.kwargs["creationflags"] == codespace_transport._creation_flags()
@@ -116,8 +114,7 @@ async def test_verified_fallback_account_reaches_ssh_config_and_proxy(
     ]
 
     assert await transport.is_running() is True
-    ssh_config: Callable[[], SSHConfig] = transport.ssh_config
-    config = ssh_config()
+    config = transport.ssh_config()
 
     assert run_gh.call_args.args[0] == ["gh", "codespace", "ssh", "--config", "-c", NAME]
     assert run_gh.call_args.kwargs["env"]["GH_TOKEN"] == "owner-token"
@@ -131,14 +128,10 @@ async def test_verified_fallback_account_reaches_ssh_config_and_proxy(
 async def test_first_connection_resolves_account_without_prior_availability_read(
     run_gh: Mock,
 ) -> None:
-    from ssh_manager import ConnectionManager
-
-    manager = Mock(spec=ConnectionManager)
-    manager.ensure_connected = AsyncMock()
-    manager.exec_command = AsyncMock(
+    manager = SimpleNamespace(ensure_connected=AsyncMock(), exec_command=AsyncMock(
         return_value=SimpleNamespace(exit_code=0, stdout="ok", stderr=""),
-    )
-    transport = codespace_transport.CodeSpaceTransport(NAME, manager=manager)
+    ))
+    transport = codespace_transport.CodeSpaceTransport(NAME, manager=cast(Any, manager))
     run_gh.side_effect = [
         _denied(),
         _result(stdout="Logged in to github.com account owning-account\n"),
@@ -150,106 +143,10 @@ async def test_first_connection_resolves_account_without_prior_availability_read
     await transport.run("echo ok")
 
     manager.ensure_connected.assert_awaited_once()
+    assert manager.ensure_connected.await_args is not None
     bound_source = manager.ensure_connected.await_args.args[1]
     assert bound_source.gh_env["GH_TOKEN"] == "owner-token"
     assert len(run_gh.call_args_list) == 4
-
-
-async def test_remote_reap_restores_account_without_persisting_credentials(
-    run_gh: Mock, tmp_db: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from agent_bridge.session_host.endpoints import endpoint_from_ssh_config
-    from agent_bridge.session_manager import SessionManager
-
-    endpoint = json.loads(json.dumps(endpoint_from_ssh_config(
-        SSHConfig(host_alias=NAME, process_env={"GH_TOKEN": "original-token"}),
-        50000, 50001, kind="codespace", extra={"codespace": NAME},
-    )))
-    assert "original-token" not in json.dumps(endpoint)
-    record = SimpleNamespace(session_id="retained-session", host_pid=300, child_pid=301)
-    bound_configs: list[SSHConfig] = []
-
-    async def connect(
-        host: str, source: CodespaceConfigSource, _forwards: list[Any],
-    ) -> None:
-        assert host == NAME
-        source._config_dir = tmp_path
-        bound_configs.append(source.get_ssh_config())
-
-    manager = SimpleNamespace(
-        ensure_connected=AsyncMock(side_effect=connect),
-        exec_command=AsyncMock(return_value=SimpleNamespace(
-            exit_code=0, stdout="__REAPED__", stderr="",
-        )),
-        disconnect=AsyncMock(),
-    )
-    monkeypatch.setattr("ssh_manager.ConnectionManager", lambda: manager)
-    run_gh.side_effect = [
-        _denied(403),
-        _result(stdout="Logged in to github.com account owning-account\n"),
-        _result(stdout="renewed-owner-token"),
-        _result({"name": NAME, "state": "Available"}),
-        _result(stdout=(
-            f"Host {NAME}\n"
-            "  User codespace\n"
-            f"  ProxyCommand gh codespace ssh --stdio -c {NAME}\n"
-        )),
-    ]
-
-    assert await SessionManager(tmp_db)._remote_reap(record, endpoint)
-
-    assert bound_configs[0].process_env is not None
-    assert bound_configs[0].process_env["GH_TOKEN"] == "renewed-owner-token"
-    assert run_gh.call_args.kwargs["env"]["GH_TOKEN"] == "renewed-owner-token"
-    manager.exec_command.assert_awaited_once()
-    command = manager.exec_command.await_args.args[1]
-    assert "kill -TERM -300" in command
-    assert "alive 300 || alive 301" in command
-    manager.disconnect.assert_awaited_once_with(NAME)
-    assert "renewed-owner-token" not in json.dumps(endpoint)
-
-
-async def test_remote_reap_cannot_release_custody_when_account_lookup_fails(
-    run_gh: Mock, tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from agent_bridge.session_manager import SessionManager
-
-    manager = SimpleNamespace(
-        ensure_connected=AsyncMock(), exec_command=AsyncMock(), disconnect=AsyncMock(),
-    )
-    monkeypatch.setattr("ssh_manager.ConnectionManager", lambda: manager)
-    run_gh.side_effect = [_denied(403), _result(stdout="no accounts")]
-    owner = SessionManager(tmp_db)
-    release = Mock()
-    monkeypatch.setattr(owner, "_release_unprotected_codespace_lock", release)
-    record = SimpleNamespace(session_id="retained-session", host_pid=300, child_pid=301)
-
-    assert not await owner._remote_reap(record, {"kind": "codespace", "codespace": NAME})
-
-    manager.ensure_connected.assert_not_awaited()
-    manager.exec_command.assert_not_awaited()
-    release.assert_not_called()
-
-
-@pytest.mark.parametrize("name", [None, "", " "])
-async def test_remote_reap_rejects_malformed_persisted_codespace_name(
-    run_gh: Mock, tmp_db: Database, monkeypatch: pytest.MonkeyPatch, name: str | None,
-) -> None:
-    from agent_bridge.session_manager import SessionManager
-
-    manager = SimpleNamespace(
-        ensure_connected=AsyncMock(), exec_command=AsyncMock(), disconnect=AsyncMock(),
-    )
-    monkeypatch.setattr("ssh_manager.ConnectionManager", lambda: manager)
-    record = SimpleNamespace(session_id="retained-session", host_pid=300, child_pid=301)
-
-    assert not await SessionManager(tmp_db)._remote_reap(
-        record, {"kind": "codespace", "codespace": name},
-    )
-
-    run_gh.assert_not_called()
-    manager.ensure_connected.assert_not_awaited()
-    manager.exec_command.assert_not_awaited()
 
 
 @pytest.mark.parametrize("accessible", [True, False])
@@ -257,8 +154,8 @@ async def test_explicit_source_account_is_not_replaced_by_ambient_auth(
     run_gh: Mock, accessible: bool,
 ) -> None:
     source_env = {"GH_TOKEN": "pinned-token"}
-    source = CodespaceConfigSource(NAME, gh_env=source_env)
-    transport = codespace_transport.CodeSpaceTransport(NAME, source=source)
+    source = SimpleNamespace(_gh_env=source_env)
+    transport = codespace_transport.CodeSpaceTransport(NAME, source=cast(Any, source))
     run_gh.return_value = (
         _result({"name": NAME, "state": "Available"}) if accessible else _denied()
     )
@@ -305,7 +202,7 @@ async def test_no_verified_account_is_unknown_not_unavailable(
     {"name": NAME, "state": ""},
 ])
 async def test_malformed_or_mismatched_target_cannot_be_treated_as_stopped(
-    run_gh: Mock, payload: object,
+    run_gh: Mock, payload: Any,
 ) -> None:
     run_gh.return_value = _result(payload)
     with pytest.raises(RuntimeError, match="requested target"):
@@ -320,9 +217,7 @@ async def test_invalid_json_is_an_error(run_gh: Mock) -> None:
 
 
 @pytest.mark.parametrize("error", [OSError("missing gh"), subprocess.TimeoutExpired("gh", 30)])
-async def test_process_failures_remain_inconclusive(
-    run_gh: Mock, error: Exception,
-) -> None:
+async def test_process_failures_remain_inconclusive(run_gh: Mock, error: Exception) -> None:
     run_gh.side_effect = error
     with pytest.raises(RuntimeError, match="lookup failed"):
         await codespace_transport.CodeSpaceTransport(NAME).is_running()

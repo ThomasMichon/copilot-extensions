@@ -1,0 +1,9 @@
+---
+description: 'Trace upstream sources and distinguish release from rollout'
+alwaysApply: true
+---
+
+[owner: copilot-extensions-maintainer] Use `working-cross-repo` and `agent-worktrees related resolve <repo>` where available. Verify source before reporting gaps.
+Use cross-links in both directions only when both trackers and artifacts are public. A private downstream tracker may link to public upstream work; public upstream artifacts must never receive private links, IDs or context. Keep the private symptom/rationale downstream and the public report self-contained.
+A merge to `dev` does not make the change live: promote it to `main`, then `<repo> update` installs that promoted release with explicit rollout authorization and required gates. Manual instruction sync is not required; plugin rules load from the installed payload.
+Before promotion, report merged/pending release. After promotion but before local rollout, report released/pending rollout. Neither state means live or deployed.

@@ -71,6 +71,14 @@ that points directly into the repo tree.** Instead:
 installers should re-deploy cleanly, and every installed service keeps
 running regardless of where (or whether) the repo is checked out.
 
+For `copilot-extensions` itself, raw source checkouts (`dev`, PR branches, or
+trees with unconsumed `.changefiles/`) are never direct install-sources: deploy
+only from a **promoted footprint** (official promoted `main` releases or a
+constant-target local promoted footprint built via
+`tools/local_promoted_footprint.py`) into the unified
+`~/.copilot-extensions/apps/<app>/` application footprint (or legacy `~/.<app>/`
+on unmigrated machines).
+
 ### Never Edit Deployed Code
 
 **Never directly edit files under the install directory** (`/opt/`,

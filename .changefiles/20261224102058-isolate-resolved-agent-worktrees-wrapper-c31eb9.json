@@ -1,0 +1,25 @@
+{
+  "comment": "Isolate resolved agent-worktrees wrapper launches with -I -X utf8, retry transient native PSMux inventory reads in observe_psmux_many, surface diagnostic reasons in session_status, and emit structured JSON errors when embody mux observation is unavailable.",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-remote-driver",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-mcp",
+      "type": "patch"
+    },
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}

@@ -28,8 +28,7 @@ effort, not a generic WIP archive.
 
 If recurring producers are growing the backlog, contain them through their
 owning subsystem **before** reaping their outputs, within the operator's
-authorization. For Dispatch, use `agent-dispatch:agent-dispatch` and its exact
-session command catalog. Inventory local registrations, inspect native
+authorization. For Dispatch, use `agent-dispatch:agent-dispatch` via `agent-dispatch` on `PATH`. Inventory local registrations, inspect native
 `supervise override list`, and disable the approved exact IDs through
 `supervise override disable`. Verify each applicable registration against its
 persistent local mask, including relevant logical/declaration aliases. A
@@ -44,7 +43,7 @@ These commands are **project-scoped, not machine-wide**: `handoffs-check`,
 `reap-sessions`, and the `claims` commands this procedure uses (`fleet-audit`,
 `sweep`, `reconcile-at-rest`) all resolve against the current project (from
 cwd, or `--project <name>`). A machine has one such project per adopted repo
-(`<agent-worktrees catalog argv[0]> repos list --json`) -- repeat those
+(`agent-worktrees repos list --json`) -- repeat those
 commands once per project you want covered; there is no single
 all-projects invocation for them. Two exceptions: `reclaim --all` targets
 **every bound Copilot on the machine** (per its own `--help`) -- run it once,
@@ -56,10 +55,10 @@ Before mutating anything, confirm the tooling itself is healthy and get an
 authoritative read on what's actually still running:
 
 ```
-<agent-worktrees catalog argv[0]> doctor --json
-<agent-worktrees catalog argv[0]> handoffs-check --all --json
-<agent-worktrees catalog argv[0]> reap-sessions --dry-run --json
-<agent-worktrees catalog argv[0]> reclaim --all --json
+agent-worktrees doctor --json
+agent-worktrees handoffs-check --all --json
+agent-worktrees reap-sessions --dry-run --json
+agent-worktrees reclaim --all --json
 ```
 
 `reclaim --all` in particular reports genuinely-live PIDs bound to a
@@ -99,11 +98,11 @@ eligibility both consult the **claims/obligation ledger** (see
 ledger cluttered with claims that are already safe to clear:
 
 ```
-<agent-worktrees catalog argv[0]> claims fleet-audit          # read-only inventory
-<agent-worktrees catalog argv[0]> claims sweep                # dry-run: any provably-gone-and-safe claim kind
-<agent-worktrees catalog argv[0]> claims sweep --apply
-<agent-worktrees catalog argv[0]> claims reconcile-at-rest           # dry-run: settled claims, excluding sessions
-<agent-worktrees catalog argv[0]> claims reconcile-at-rest --apply
+agent-worktrees claims fleet-audit          # read-only inventory
+agent-worktrees claims sweep                # dry-run: any provably-gone-and-safe claim kind
+agent-worktrees claims sweep --apply
+agent-worktrees claims reconcile-at-rest           # dry-run: settled claims, excluding sessions
+agent-worktrees claims reconcile-at-rest --apply
 ```
 
 Both are purpose-built as **never-wedge** operations: `sweep` is explicitly
@@ -146,7 +145,7 @@ overriding a genuinely live owner.
 
 After settlement, verify the local ledger **and** any discovery/lease mirror.
 An already-released backend resource can still have an inherited orphan-journal
-row. Preview `claims cleanup <ref-or-source> --json` selectively; if it reports
+row. Preview `claims cleanup --worktree-id <source-worktree> --json` (or use `--claim-ref <ref>`) selectively; if it reports
 an unsupported kind, record the exact residual and track the missing native
 reconciliation path. Do not hand-edit the journal, relabel the resource, or
 claim that zero remaining workers means zero remaining audit obligations.
@@ -162,12 +161,12 @@ unfinished thread (a diagnosis that was never acted on, a PR that got
 superseded and needs someone to notice, a handoff nobody picked up). Before
 concluding a stale-`active` worktree is safe to clean, or even safe to
 leave alone unremarked, read what its session actually did. First find its
-session id(s) -- `<agent-worktrees catalog argv[0]> list-sessions --worktree
+session id(s) -- `agent-worktrees list-sessions --worktree
 <full-worktree-id> --json` (see [reference.md](reference.md) § Cross-Machine
 Inspection) -- then:
 
 - **Small session (both bounded event volume and few turns):** read it
-  directly -- `<agent-worktrees catalog argv[0]>
+  directly -- `agent-worktrees
   session-transcript <session-id> --json`. (The `read-session-digest`
   command from the agent-logger catalog is *not* an alternative direct-read
   path here -- it only reads an already-collated digest and does not ingest
@@ -221,12 +220,14 @@ tell you the story resolved.
 
 ## Step 4 -- Respect the tool's own refusals
 
-Only after completing Step 3 for a verified completed, dormant session,
-`conclude-session --worktree <full-id> --session <session-id> --state concluded`
-records completion; `deregister-session --worktree-id <full-id> --session-id
-<session-id>` closes its registration and session claim. Neither substitutes for
-the objective evidence. Do not conclude a live owner or an unfinished relay leg
-to clear a cleanup blocker.
+After Step 3, finalize a completed worktree through its normal owner and
+publication/resource gates. Do not conclude dormant sessions as a sweep
+operation. Follow [stop and resume](../../../docs/session-stop-and-resume.md)
+when the request is to stop a process: retain the head and resume that same
+conversation later. Conclusion belongs to finalization or explicit successor
+handoff, not stale-liveness cleanup. For an already-finalized worktree with a
+missed session-end claim release, use the targeted recovery in
+[cleanup-details.md](cleanup-details.md); never use it to bypass unfinished work.
 
 Preview an exact candidate list with subject, PR/base landing evidence,
 objective disposition, outstanding owner, and any unknowns. Obtain the
@@ -279,7 +280,7 @@ worktrees/projects when you need to trace it further.
 
 Separate three orphan cases: untracked on-disk directories (`gc --dry-run
 --orphans-only --no-reap-shells --json`), abandoned resource claims (`claims
-orphans` and a selective `claims cleanup <ref-or-source>` dry-run), and missing
+orphans` and a selective `claims cleanup --worktree-id <source-worktree>` (or `--claim-ref <ref>`) dry-run), and missing
 historical session/controller records. An already-absent directory may require
 ledger reconciliation rather than filesystem removal. Unknown locks, access
 denied, missing parents, and incomplete projections remain holds; never force

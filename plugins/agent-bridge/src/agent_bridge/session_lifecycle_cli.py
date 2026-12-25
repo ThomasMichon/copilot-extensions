@@ -39,7 +39,17 @@ def _core() -> ModuleType:
 
 
 def _cmd_stop(args: argparse.Namespace) -> None:
+    from . import bridge_stop_cli
     from .client import BridgeClientError
+
+    try:
+        use_bridge = bridge_stop_cli.selected(args)
+    except argparse.ArgumentTypeError as error:
+        print(f"[FAIL] {error}", file=sys.stderr)
+        raise SystemExit(2) from error
+    if use_bridge:
+        bridge_stop_cli.stop(args)
+        return
 
     client = _core()._get_client()
     if getattr(args, "grace", None) is not None or getattr(args, "json", False):
@@ -108,7 +118,17 @@ def _cmd_stop_phased(client: Any, args: argparse.Namespace) -> None:
 
 
 def _cmd_end(args: argparse.Namespace) -> None:
+    from . import bridge_end_cli
     from .client import BridgeClientError
+
+    try:
+        use_bridge = bridge_end_cli.selected(args)
+    except argparse.ArgumentTypeError as error:
+        print(f"[FAIL] {error}", file=sys.stderr)
+        raise SystemExit(2) from error
+    if use_bridge:
+        bridge_end_cli.end(args)
+        return
 
     client = _core()._get_client()
     try:
@@ -126,12 +146,14 @@ def _cmd_end(args: argparse.Namespace) -> None:
 
 
 def _cmd_resume(args: argparse.Namespace) -> None:
+    from . import bridge_resume_cli
     from .resume_handoff_cli import run_resume
     from .hosting_admission_cli import configure_client
     from .resume_cli_contract import resume_target
 
     try:
         target, worktree_only = resume_target(args)
+        bridge = bridge_resume_cli.selected(args)
         writer_path = getattr(args, "worktree_writer_file", None)
         recovery_path = getattr(args, "retained_recovery_file", None)
         if (writer_path is not None or recovery_path is not None) and (
@@ -146,6 +168,9 @@ def _cmd_resume(args: argparse.Namespace) -> None:
     except argparse.ArgumentTypeError as error:
         print(f"[FAIL] {error}", file=sys.stderr)
         raise SystemExit(2) from error
+    if bridge:
+        bridge_resume_cli.resume(args, target, worktree_only=worktree_only)
+        return
     from .workspace_creation_cli import read_writer_requirement
 
     writer = read_writer_requirement(writer_path) if writer_path is not None else None
@@ -353,26 +378,50 @@ def _legacy_worktrees_selection(
     return ([
         sys.executable, "-I", "-X", "utf8", "-m",
         "agent_bridge.worktree_owner_launch", str(own_root),
-    ], Path.home() / ".agent-worktrees", Path(runtime[0]))  # marketplace-isolation: allow legacy-compatibility
+    ], _legacy_worktrees_owner_root(own_root), Path(runtime[0]))
+
+
+def _native_worktrees_peer(own_root: Path) -> Path | None:
+    """The Worktrees owner beside a context-free legacy or application-footprint bridge."""
+    from .install_paths import uses_application_install_dir, uses_legacy_install_dir
+
+    if uses_legacy_install_dir(own_root):
+        return Path.home() / ".agent-worktrees"  # marketplace-isolation: allow legacy-compatibility
+    # The application footprint keeps sibling roots: <suite>/apps/<application>.
+    if uses_application_install_dir(own_root):
+        return own_root.parent / "agent-worktrees"
+    return None
 
 
 def _legacy_worktrees_owner_root(own_root: Path) -> Path:
-    from .install_paths import uses_legacy_install_dir
-
-    if not uses_legacy_install_dir(own_root):
+    root = _native_worktrees_peer(own_root)
+    if root is None:
         raise _peer_launch.ContextRefused("non-legacy bridge requires an installation context")
-    root = Path.home() / ".agent-worktrees"  # marketplace-isolation: allow legacy-compatibility
     tombstone = root / ".installation-ownership.json"
     if tombstone.exists() or tombstone.is_symlink():
         raise _peer_launch.ContextRefused("legacy worktree owner has installation-cell ownership")
     return root
 
 
+def _runtime_resolver(own_root: Path) -> Path | None:
+    """The installed resolver: payload scripts, else the slot's retained SDK."""
+    resolver = own_root / "scripts" / "versioned_runtime.py"
+    if resolver.is_file():
+        return resolver
+    slot = Path(sys.prefix)
+    if slot.name == ".venv":
+        slot = slot.parent
+    retained = slot / ".runtime-bootstrap" / "versioned_runtime.py"
+    if retained.is_file() and not retained.is_symlink() and own_root.parent.name == "apps":
+        return retained
+    return None
+
+
 def _legacy_worktrees_runtime_prefix(own_root: Path) -> list[str] | None:
     """Use the installed resolver, not an interactive shell's executable search."""
     root = _legacy_worktrees_owner_root(own_root)
-    resolver = own_root / "scripts" / "versioned_runtime.py"
-    if not resolver.is_file():
+    resolver = _runtime_resolver(own_root)
+    if resolver is None:
         return None
     with _legacy_runtime_lock:
         key = resolver.resolve()
@@ -474,6 +523,68 @@ def _cmd_questions(args: argparse.Namespace) -> None:
     core._json_out(result)
 
 
+def _try_answer_live_question_by_selector(
+    client: Any,
+    core: Any,
+    args: argparse.Namespace,
+    sid: str,
+    content: dict[str, Any],
+    *,
+    action: str,
+    tool_call_id: str | None,
+    request_id: str | None,
+) -> bool:
+    """Resolve an exact live interactive session when owned-ACP lookup returns 404."""
+    from .client import BridgeClientError
+
+    try:
+        snapshot = client.live_questions(sid)
+    except BridgeClientError as exc:
+        if exc.status in (404, 426):
+            return False
+        print(f"[FAIL] {exc.detail}", file=sys.stderr)
+        raise SystemExit(1) from exc
+    if snapshot.get("availability") != "available" or not snapshot.get("generation"):
+        reason = snapshot.get("reason") or "no fresh native question observation; use the terminal"
+        print(f"[FAIL] {reason}", file=sys.stderr)
+        raise SystemExit(1)
+    pending = [
+        q for q in snapshot.get("requests", [])
+        if q.get("answerable") is True
+        and (tool_call_id is None or q.get("tool_call_id") == tool_call_id)
+        and (request_id is None or q.get("request_id") == request_id)
+    ]
+    if not pending:
+        print(f"[FAIL] Live session {sid} has no matching answerable pending ask_user.", file=sys.stderr)
+        raise SystemExit(1)
+    if len(pending) > 1:
+        ids = ", ".join(str(q.get("request_id", "?")) for q in pending)
+        print(
+            f"[FAIL] {len(pending)} live questions match on {sid}; "
+            f"pass --request-id and --generation (candidates: {ids}).",
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
+    chosen = pending[0]
+    try:
+        result = client.answer_live_question(
+            sid,
+            str(chosen["request_id"]),
+            str(snapshot["generation"]),
+            content,
+            family=str(chosen["family"]),
+            sender=core._live_sender_label(args),
+            action=action,
+        )
+    except BridgeClientError as exc:
+        print(f"[FAIL] {exc.detail}", file=sys.stderr)
+        raise SystemExit(1) from exc
+    core._json_out(result)
+    if result.get("accepted") is not True:
+        raise SystemExit(1)
+    return True
+
+
 def _cmd_answer(args: argparse.Namespace) -> None:
     from .client import BridgeClientError
 
@@ -558,6 +669,11 @@ def _cmd_answer(args: argparse.Namespace) -> None:
         try:
             st = client.get_session_status(sid, caller_id=caller_id)
         except BridgeClientError as exc:
+            if exc.status == 404 and _try_answer_live_question_by_selector(
+                client, core, args, sid, content,
+                action=action, tool_call_id=None, request_id=request_id,
+            ):
+                return
             print(f"[FAIL] {exc.detail}", file=sys.stderr)
             sys.exit(1)
         pending = st.get("pending_ask_user") or []
@@ -579,6 +695,11 @@ def _cmd_answer(args: argparse.Namespace) -> None:
         )
     except BridgeClientError as exc:
         if exc.status == 404:
+            if _try_answer_live_question_by_selector(
+                client, core, args, sid, content,
+                action=action, tool_call_id=tool_call_id, request_id=request_id,
+            ):
+                return
             print(f"[FAIL] Session {sid} not found", file=sys.stderr)
         else:
             print(f"[FAIL] {exc.detail}", file=sys.stderr)
@@ -627,23 +748,33 @@ def _cmd_agent(args: argparse.Namespace) -> None:
         try:
             await run_agent(bridge_agent)
         finally:
-            await bridge_agent.cleanup()
+            try:
+                await bridge_agent.cleanup()
+            finally:
+                from .app_lifecycle import settled_thread_call
+                from .consumer_telemetry import close as close_consumer_telemetry
+
+                await settled_thread_call(close_consumer_telemetry, sm)
 
     asyncio.run(_run())
 
 
 def register_session_lifecycle_commands(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     stop_p = sub.add_parser("stop", help="Stop a session (with --grace, ask the agent to wind down first)")
-    stop_p.add_argument("session_id", help="Session ID")
+    stop_p.add_argument("session_id", help="Session ID (or exact bridge handle/native ID with --bridge)")
     stop_p.add_argument("--force", action="store_true", help="Tear down even with active background sub-agent tasks (kills them), skipping any --grace notice. Prefer waiting for them to finish.")
     stop_p.add_argument("--grace", type=_grace_seconds, default=None, metavar="SECONDS", help="Cooperative stop: queue a wind-down notice (never interrupting a running turn), wait up to SECONDS for the agent to act on it and settle, then stop the session either way. A notice still queued at the deadline is withdrawn.")
     stop_p.add_argument("--reap-host", action="store_true", help="Also retire the owned Session Host child instead of preserving it for reattachment")
+    from . import bridge_stop_cli
+    bridge_stop_cli.register(stop_p)
     stop_p.set_defaults(func=_cmd_stop)
 
     end_p = sub.add_parser("end", help="End (delete) a session")
-    end_p.add_argument("session_id", help="Session ID")
+    end_p.add_argument("session_id", help="Session ID (or exact bridge handle/native ID with --bridge)")
     end_p.add_argument("--force", action="store_true", help="Tear down even with active background sub-agent tasks (kills them). Prefer waiting for them to finish.")
     end_p.add_argument("--if-idle", action="store_true", help="End only if the session is still idle or stopped and has no queued prompts")
+    from . import bridge_end_cli
+    bridge_end_cli.register(end_p)
     end_p.set_defaults(func=_cmd_end)
 
     resume_p = sub.add_parser("resume", help="Resume a stopped session, or load/take-over a worktree by handle")
@@ -658,6 +789,8 @@ def register_session_lifecycle_commands(sub: argparse._SubParsersAction[argparse
     resume_p.add_argument("--worktree-writer-file", metavar="PATH", help="Original keyed writer JSON for strict exact-session ACP resume; - reads stdin")
     resume_p.add_argument("--retained-recovery-file", metavar="PATH", help="Once-only retained resume request including its writer; requires --strict; - reads stdin")
     resume_p.add_argument("--cli", action="store_true", help="Resume the exact native head in a headed/muxed CLI instead of headless ACP")
+    from .bridge_resume_cli import register as register_bridge_resume
+    register_bridge_resume(resume_p)
     resume_p.set_defaults(func=_cmd_resume)
 
     from . import restart_worktree_cli

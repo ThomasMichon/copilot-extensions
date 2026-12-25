@@ -5,17 +5,18 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from types import ModuleType
 import urllib.error
-from typing import Any
+from typing import Any, cast
 
 
-def _core():
+def _core() -> ModuleType:
     from . import __main__ as core
 
     return core
 
 
-def _turn_settled(client, session_id: str, cursor: int) -> bool:
+def _turn_settled(client: Any, session_id: str, cursor: int) -> bool:
     try:
         session = client.get_session(session_id)
     except Exception:
@@ -31,11 +32,11 @@ def _turn_settled(client, session_id: str, cursor: int) -> bool:
 
 
 def _stream_feed(
-    client,
+    client: Any,
     session_id: str,
     *,
     caller_id: str | None,
-    renderer,
+    renderer: Any,
     command_timeout: float = 0.0,
     attention_reasons: list[str] | None = None,
     attention_position: str | None = None,
@@ -62,7 +63,9 @@ def _stream_feed(
     def _probe_attention() -> dict[str, Any] | None:
         if not attention_reasons:
             return None
-        return client.wait_for_attention(session_id, reasons=attention_reasons, position=attention_position, timeout_seconds=0)
+        return cast(dict[str, Any], client.wait_for_attention(
+            session_id, reasons=attention_reasons, position=attention_position, timeout_seconds=0,
+        ))
 
     def _ack(up_to: int) -> None:
         try:
@@ -139,6 +142,16 @@ def _stream_feed(
                             return "error"
                         return "complete"
                     continue
+
+                if etype == "bridge_control" and (evt.get("data") or {}).get("code") == "source_unavailable":
+                    # The bridge retired this session's event source; reconnecting cannot revive it.
+                    prior_session_id = session_id
+                    if follow_handle and _follow_successor(require_successor=True) and session_id != prior_session_id:
+                        follow_successor_pending = False
+                        break
+                    detail = (evt.get("data") or {}).get("message") or "its event source is no longer available"
+                    print(f"\n[>] Session {prior_session_id} is unavailable: {detail}", file=sys.stderr)
+                    return "unavailable"
 
                 evt_id = evt.get("id", "")
                 try:
@@ -234,7 +247,12 @@ def _stream_feed(
 
 
 def _cmd_wait(args: argparse.Namespace) -> None:
+    from . import bridge_observation_cli
+
     core = _core()
+    if bridge_observation_cli.selected(args):
+        bridge_observation_cli.wait(args)
+        return
     client = core._get_client()
     caller_id = core._caller_id_for(args)
     selected = list(getattr(args, "attention", None) or [])
@@ -298,7 +316,7 @@ def _contract_changed_result(prior: dict[str, Any], successor_id: str) -> dict[s
     }
 
 
-def _cmd_attention_wait(client, args: argparse.Namespace, caller_id: str | None, reasons: list[str]) -> None:
+def _cmd_attention_wait(client: Any, args: argparse.Namespace, caller_id: str | None, reasons: list[str]) -> None:
     import time
 
     core = _core()
@@ -353,7 +371,7 @@ def _cmd_attention_wait(client, args: argparse.Namespace, caller_id: str | None,
                 continue
         else:
             print(f"[>] Waiting for attention from session {session_id}...")
-            result = _stream_feed(
+            streamed = _stream_feed(
                 client,
                 session_id,
                 caller_id=caller_id,
@@ -362,11 +380,13 @@ def _cmd_attention_wait(client, args: argparse.Namespace, caller_id: str | None,
                 attention_reasons=reasons,
                 attention_position=position,
             )
-            if isinstance(result, str):
-                if result == "timeout":
+            if isinstance(streamed, str):
+                if streamed == "timeout":
                     result = client.wait_for_attention(session_id, reasons=reasons, position=position, timeout_seconds=0)
                 else:
                     return
+            else:
+                result = streamed
         last_result = result
         successor_id = str((result.get("identity") or {}).get("successor_id") or "")
         if successor_id and not result.get("settled"):
@@ -400,12 +420,88 @@ def _cmd_attention_wait(client, args: argparse.Namespace, caller_id: str | None,
         return
 
 
+def _message_receipt(client: Any, identities: tuple[str, ...], message_id: int) -> dict[str, Any] | None:
+    """Original identity first; 404 is absence, other provider failures stay errors."""
+    from .client import BridgeClientError
+    for identity in dict.fromkeys(identities):
+        try:
+            return dict(client.get_live_message_receipt(identity, message_id))
+        except BridgeClientError as exc:
+            if exc.status != 404:
+                raise
+    return None
+
+
+def _message_inspection(
+    client: Any, target: str, represented_id: str, message_id: int,
+    max_text_chars: int | None,
+) -> dict[str, Any]:
+    """Exact original body plus receipt; older daemons keep the receipt-only read."""
+    from .client import BridgeClientError
+    inspect = getattr(client, "get_live_message_inspection", None)
+    try:
+        if inspect is None:
+            raise BridgeClientError(426, "this client cannot inspect message bodies")
+        data = dict(inspect(target, message_id, max_body_chars=max_text_chars))
+    except BridgeClientError as exc:
+        if exc.status not in (404, 426):
+            raise
+        availability = "unsupported_by_daemon" if exc.status == 426 else "not_found_for_exact_session"
+        return {
+            "message_receipt": _message_receipt(client, (target, represented_id), message_id),
+            "message_body": {
+                "session_id": target, "message_id": message_id,
+                "availability": availability, "reason": str(exc.detail),
+            },
+        }
+    return {"message_receipt": data.pop("receipt", None), "message_body": data}
+
+
+def _read_retained_message(client: Any, args: argparse.Namespace, target: str) -> None:
+    """Read one exact message's retained evidence when no live registration remains."""
+    from .client import BridgeConnectionError
+    from .protocol import LIVE_MESSAGE_RECEIPT_PROTOCOL_VERSION
+
+    evidence: dict[str, Any] = {}
+    try:
+        supported = client.daemon_supports(LIVE_MESSAGE_RECEIPT_PROTOCOL_VERSION) or (
+            client.daemon_supports(LIVE_MESSAGE_RECEIPT_PROTOCOL_VERSION, refresh=True)
+        )
+        if supported:
+            evidence = _message_inspection(
+                client, target, target, args.message_id, getattr(args, "max_text_chars", None),
+            )
+    except BridgeConnectionError as exc:
+        print(f"[FAIL] Read evidence unavailable; the daemon was not started: {exc}", file=sys.stderr)
+        sys.exit(1)
+    if not supported:
+        print("[FAIL] --message-id requires a daemon with live-message receipt support.", file=sys.stderr)
+        sys.exit(2)
+    payload = {
+        "session_id": target, "message_id": args.message_id,
+        "live_registration": "not_found", **evidence,
+    }
+    if getattr(args, "json", False):
+        _core()._json_out(payload)
+    else:
+        print(f"  {target}  [no live registration]")
+        print(f"    Receipt:   {json.dumps(payload['message_receipt'], ensure_ascii=False)}")
+        _render_message_body(payload["message_body"])
+    found = payload["message_body"].get("availability") in ("available", "withheld_control")
+    if payload["message_receipt"] is None and not found:
+        sys.exit(1)
+
+
 def _cmd_read(args: argparse.Namespace) -> None:
+    from . import bridge_observation_cli
     from .client import BridgeClientError, BridgeConnectionError
 
     core = _core()
+    bridge_mode = bridge_observation_cli.selected(args)
+    if bridge_mode:
+        bridge_observation_cli.read(core._get_client(), args)
+        return
     client = core._get_client(ensure=False)
-    caller_id = core._caller_id_for(args)
     target = args.session_id
     from .protocol import REPRESENTED_RESULT_SNAPSHOT_PROTOCOL_VERSION
 
@@ -430,17 +526,20 @@ def _cmd_read(args: argparse.Namespace) -> None:
         )
         message_id = getattr(args, "message_id", None)
         if message_id is not None:
-            payload["message_receipt"] = client.get_live_message_receipt(
-                represented["session_id"], message_id
-            )
+            payload.update(_message_inspection(
+                client, represented.get("message_inspection_session_id") or target,
+                represented["session_id"], message_id,
+                getattr(args, "max_text_chars", None),
+            ))
         if args.json:
             core._json_out(payload)
         else:
             _render_result_snapshot(payload, target)
         return
     if getattr(args, "message_id", None) is not None:
-        print("[FAIL] --message-id requires a represented live session with receipt support.", file=sys.stderr)
-        sys.exit(2)
+        _read_retained_message(client, args, target)
+        return
+    caller_id = core._caller_id_for(args)
     client = core._get_client()
     renderer = core._make_renderer(args)
     session_id, follow_handle = core._resolve_read_target(client, target)
@@ -469,7 +568,7 @@ def _cmd_read(args: argparse.Namespace) -> None:
             start_id, end_id = since + 1, None
         else:
             try:
-                lo, _, hi = rng.partition(":")
+                lo, _, hi = cast(str, rng).partition(":")
                 start_id = int(lo) if lo else 0
                 end_id = int(hi) if hi else None
             except ValueError:
@@ -562,7 +661,28 @@ def _cmd_result(args: argparse.Namespace) -> None:
     _render_result_snapshot(payload, args.session_ref)
 
 
-def _render_result_snapshot(payload: dict, session_ref: str) -> None:
+def _render_message_body(body: dict[str, Any] | None) -> None:
+    if not body:
+        return
+    availability = body.get("availability")
+    if availability not in ("available", "withheld_control"):
+        print(f"    Message:   {availability} ({body.get('reason') or 'body unavailable'})")
+        return
+    print(f"    Message:   {body.get('sender')} [{body.get('kind')}, {body.get('delivery')}]")
+    if availability == "withheld_control":
+        print("      (control message body withheld)")
+        return
+    text = body.get("body") or ""
+    for line in text.splitlines() or [text]:
+        print(f"      {line}")
+    if body.get("truncated"):
+        print(
+            f"      (truncated: {body.get('returned_chars')} of {body.get('body_chars')} "
+            "characters; raise --max-text-chars to read more)"
+        )
+
+
+def _render_result_snapshot(payload: dict[str, Any], session_ref: str) -> None:
     identity = payload.get("identity") or {}
     state = payload.get("state") or {}
     fidelity = payload.get("fidelity") or {}
@@ -592,6 +712,7 @@ def _render_result_snapshot(payload: dict, session_ref: str) -> None:
     print(f"    Inbox:     {json.dumps(inbox, ensure_ascii=False)}")
     if payload.get("message_receipt"):
         print(f"    Receipt:   {json.dumps(payload['message_receipt'], ensure_ascii=False)}")
+    _render_message_body(payload.get("message_body"))
 
     print(f"    Latest:    {latest.get('availability', 'unknown')}")
     latest_value = latest.get("value") or {}
@@ -626,28 +747,32 @@ def _render_result_snapshot(payload: dict, session_ref: str) -> None:
         print(f"    Position:  {incremental['position']}")
 
 
-def register_session_streaming_commands(sub: argparse._SubParsersAction) -> None:
+def register_session_streaming_commands(sub: argparse._SubParsersAction[Any]) -> None:
+    from . import bridge_observation_cli
+
     core = _core()
-    wait_p = sub.add_parser("wait", help="Wait for current turn to complete")
+    wait_p = sub.add_parser("wait", help="Observe an exact project bridge until idle, terminal state or timeout")
     wait_p.add_argument("session_id", help="Session ID")
-    wait_p.add_argument("--attention", action="append", choices=["turn_complete", "turn_cancelled", "failed", "input_required", "permission_required", "unreachable", "policy_required", "contract_changed", "stopped", "ended"], help="Settle on this attention reason (repeatable); omitted keeps the legacy turn-only wait")
+    wait_p.add_argument("--attention", action="append", choices=["turn_complete", "turn_cancelled", "failed", "input_required", "permission_required", "unreachable", "policy_required", "contract_changed", "stopped", "ended"], help="Select the existing owned-session attention wait and settle on this reason (repeatable)")
     wait_p.add_argument("--all-attention", action="store_true", help="Settle on any stable attention reason")
     wait_p.add_argument("--position", help="Resume from an opaque cursor-neutral attention position")
-    wait_p.add_argument("--json", action="store_true", help="Print one structured settlement without opening the delivery stream")
+    wait_p.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Print one structured settlement without opening the delivery stream")
     core._add_stream_args(wait_p)
+    bridge_observation_cli.register(wait_p)
     wait_p.set_defaults(func=_cmd_wait)
 
-    read_p = sub.add_parser("read", help="Read/resume a session's conversation from the delivery cursor")
+    read_p = sub.add_parser("read", help="Read a bounded exact project-bridge snapshot; explicit history options retain their existing semantics")
     read_p.add_argument("session_id", help="Session ID or a live session's worktree handle")
     read_p.add_argument("--no-follow", action="store_true", help="Deliver everything pending since the cursor, then exit (do not wait for completion)")
     read_p.add_argument("--range", metavar="A:B", help="Random-access read of event ids A..B (inclusive). Does NOT move the delivery cursor.")
     read_p.add_argument("--event", type=int, metavar="N", help="Random-access read of a single event id N. Does NOT move the delivery cursor.")
     read_p.add_argument("--tail", type=int, metavar="N", help="Random-access read of the last N events. Does NOT move the delivery cursor.")
     read_p.add_argument("--since", type=int, metavar="ID", help="Random-access read of events after event id ID (incremental only-new). Does NOT move the delivery cursor.")
-    read_p.add_argument("--message-id", type=int, help="Inspect this admitted live-message receipt alongside the bounded represented read")
+    read_p.add_argument("--message-id", type=int, help="Inspect this admitted live message's bounded original body and receipt alongside the bounded represented read; a session ID or retired alias is matched exactly, not followed to a successor")
     read_p.add_argument("--max-items", type=int, default=None, help="Represented read item bound (default 20, maximum 100)")
-    read_p.add_argument("--max-text-chars", type=int, default=None, help="Represented read text bound (default 6000, maximum 20000)")
+    read_p.add_argument("--max-text-chars", type=int, default=None, help="Represented read text bound (default 6000, maximum 20000); with --message-id it also bounds the message body (default 4000)")
     core._add_stream_args(read_p)
+    bridge_observation_cli.register(read_p)
     read_p.set_defaults(func=_cmd_read)
 
     result_p = sub.add_parser("result", help="Read a bounded delegated-result snapshot without moving a cursor")

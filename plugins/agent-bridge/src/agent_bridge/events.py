@@ -55,6 +55,9 @@ class SseEvent:
     timestamp: float = field(default_factory=time.time)
 
 
+_MAX_OPEN_TOOL_CALLS = 1024
+
+
 class EventLog:
     """Thread-safe append-only event log for a single session.
 
@@ -71,13 +74,19 @@ class EventLog:
         acp_session_id: str | None = None,
         worktree_id: str | None = None,
         telemetry_source: str = "owned",
+        max_events: int | None = None,
     ) -> None:
+        if max_events is not None and max_events <= 0:
+            raise ValueError("max_events must be positive")
+        self._max_events = max_events
         self._events: list[SseEvent] = []
         self._open_tool_calls: dict[str, SseEvent] = {}
         self._lock = Lock()
         self._next_id = 1
         self._waiters: list[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = []
         self._observation_revision = 0
+        self.source_unavailable = False
+        self._tool_statistics: ToolStartCounter | None
         self._reset_tool_statistics()
         #: Set when this log was merged into another: (target log, old id -> new id).
         self.merged_into: tuple[EventLog, dict[int, int]] | None = None
@@ -158,6 +167,75 @@ class EventLog:
             log._next_id = max_id + 1
         return log
 
+    def _refresh_position(self) -> tuple[str | None, int, int]:
+        return self._telemetry.log_epoch, self._next_id, self._observation_revision
+
+    def refresh_position(self) -> tuple[str | None, int, int]:
+        with self._lock:
+            return self._refresh_position()
+
+    def continues(self, hydrated: EventLog | None) -> bool:
+        """Whether `hydrated` keeps every consumed event ID of this history.
+
+        A rebuilt journal renumbers from ID 1 under a new continuity ID, so an
+        attached reader's cursor would skip replacement records. The caller's
+        position check rejects a concurrent change to this log.
+        """
+        events = self._events
+        if not events:
+            return True
+        return (
+            hydrated is not None and bool(hydrated._events)
+            and hydrated._telemetry.log_epoch == self._telemetry.log_epoch
+            and hydrated._events[-1].id >= events[-1].id
+        )
+
+    def retire_missing_source(self, expected: tuple[str | None, int, int]) -> bool:
+        if not self._lock.acquire(blocking=False):
+            return False
+        try:
+            if expected != self._refresh_position():
+                return False
+            self.source_unavailable = True
+            self._observation_revision += 1
+            waiters = list(self._waiters)
+        finally:
+            self._lock.release()
+        for loop, waiter in waiters:
+            if not loop.is_closed():
+                loop.call_soon_threadsafe(waiter.set)
+        return True
+
+    def refresh_subscribed_history(
+        self, hydrated: EventLog, *, expected: tuple[str | None, int, int] | None = None,
+    ) -> bool:
+        """Consume a private hydrated log; keep this reader's waiters and lock.
+
+        The caller excludes writers and discards the temporary log after transfer.
+        """
+        if self._db is None or self._db is not hydrated._db or not self._session_id or self._session_id != hydrated._session_id:
+            raise ValueError("Cannot refresh a different session's event history")
+        # A local rebuild can already hold the log lock while waiting for SQLite.
+        # Do not wait for it inside a publication transaction.
+        if not self._lock.acquire(blocking=expected is None):
+            return False
+        try:
+            if expected is not None and expected != self._refresh_position():
+                return False
+            self._events, hydrated._events = hydrated._events, self._events
+            self._next_id, hydrated._next_id = hydrated._next_id, self._next_id
+            self._open_tool_calls, hydrated._open_tool_calls = hydrated._open_tool_calls, self._open_tool_calls
+            self._tool_statistics, hydrated._tool_statistics = hydrated._tool_statistics, self._tool_statistics
+            self._telemetry, hydrated._telemetry = hydrated._telemetry, self._telemetry
+            self._observation_revision += 1
+            waiters = list(self._waiters)
+        finally:
+            self._lock.release()
+        for loop, waiter in waiters:
+            if not loop.is_closed():
+                loop.call_soon_threadsafe(waiter.set)
+        return True
+
     def append(
         self, event_type: str, data: dict[str, Any], *, timestamp: float | None = None,
     ) -> SseEvent:
@@ -175,6 +253,11 @@ class EventLog:
             evt = SseEvent(id=event_id, event=event_type, data=data, timestamp=ts)
             self._events.append(evt)
             self._observe_tool_start(evt)
+            if self._max_events is not None and len(self._events) > self._max_events:
+                overflow = len(self._events) - self._max_events
+                evicted = self._events[:overflow]
+                del self._events[:overflow]
+                self._evict_tool_starts(evicted)
             self._track_tool_event(evt)
             waiters = list(self._waiters)
             if event_id == 1:
@@ -197,17 +280,36 @@ class EventLog:
                     self._telemetry.log_epoch,
                     timestamp=ts,
                 )
-            from .status_producers import normalized
+            from .status_producers import normalized, owned_event_identity
             normalized(
                 self._db, self._session_id, event_type, data,
-                f"owned:{self._session_id}:{self._telemetry.log_epoch}:{event_id}",
+                owned_event_identity(self._session_id, self._telemetry.log_epoch, event_id),
                 timestamp=ts,
             )
         # Generic telemetry seam: emit only the reducer's content-free
         # structural transitions (no-op unless a consumer registered a sink).
         for record in telemetry_records:
-            telemetry.emit(record)
+            self._emit_telemetry(record)
         return evt
+
+    def bind_consumer_telemetry(self, binding: Any) -> None:
+        """Retain owner admission independently of replaceable reducer/history state."""
+        self._consumer_telemetry_binding = binding
+
+    def _emit_telemetry(self, record: dict[str, Any]) -> None:
+        from process_telemetry.emission import LEGACY
+
+        if not hasattr(self, "_consumer_telemetry_binding"):
+            owner = getattr(self._db, "_consumer_telemetry_owner", None)
+            binding = LEGACY if owner is None else owner.binding_for_log(self._session_id)
+            if owner is None or binding is not owner.unavailable:
+                self._consumer_telemetry_binding = binding
+        else:
+            binding = self._consumer_telemetry_binding
+        if binding is LEGACY:
+            telemetry.emit(record)
+        else:
+            telemetry.emit(record, binding=binding)
 
     def set_telemetry_identity(
         self,
@@ -315,7 +417,7 @@ class EventLog:
                         timestamp=ts,
                     )
         self.wake_waiters()
-        telemetry.emit(rebuild_marker)
+        self._emit_telemetry(rebuild_marker)
         return count
 
     def wake_waiters(self) -> None:
@@ -345,6 +447,40 @@ class EventLog:
                 return None
             return self._telemetry.log_epoch or None
 
+    def snapshot_window_with_floor(
+        self, *, after: int | None, limit: int, durable: bool = False
+    ) -> tuple[str | None, int, int, list[SseEvent]]:
+        """Atomically snapshot continuity, retained floor, head, and a bounded window."""
+        durable_head: int | None = None
+        if durable and self._db is not None and self._session_id is not None:
+            durable_head = self._db.get_max_event_id(self._session_id)
+        with self._lock:
+            if not self._events:
+                return (None, 0, 0, [])
+            head_limit = (
+                durable_head if durable_head is not None else self._events[-1].id
+            )
+            visible_count = bisect_right(
+                self._events, head_limit, key=lambda event: event.id
+            )
+            if visible_count <= 0:
+                return (None, 0, 0, [])
+            continuity = self._telemetry.log_epoch or None
+            floor = self._events[0].id
+            head = self._events[visible_count - 1].id
+            if limit <= 0:
+                return (continuity, floor, head, [])
+            if after is None:
+                start = max(0, visible_count - limit)
+                rows = list(self._events[start:visible_count])
+            else:
+                start = bisect_right(
+                    self._events, after, 0, visible_count, key=lambda event: event.id
+                )
+                end = min(visible_count, start + limit)
+                rows = list(self._events[start:end])
+            return (continuity, floor, head, rows)
+
     def snapshot_window(
         self, *, after: int | None, limit: int, durable: bool = False
     ) -> tuple[str | None, int, list[SseEvent]]:
@@ -355,30 +491,10 @@ class EventLog:
         an append or rebuild from mixing a position from one history with events
         from another.
         """
-        durable_head: int | None = None
-        if durable and self._db is not None and self._session_id is not None:
-            durable_head = self._db.get_max_event_id(self._session_id)
-        with self._lock:
-            if not self._events:
-                return (None, 0, [])
-            head_limit = (
-                durable_head if durable_head is not None else self._events[-1].id
-            )
-            visible_count = min(len(self._events), max(0, head_limit))
-            if visible_count <= 0:
-                return (None, 0, [])
-            continuity = self._telemetry.log_epoch or None
-            head = self._events[visible_count - 1].id
-            if limit <= 0:
-                return (continuity, head, [])
-            if after is None:
-                start = max(0, visible_count - limit)
-                rows = list(self._events[start:visible_count])
-            else:
-                start = max(0, after)
-                end = min(visible_count, start + limit)
-                rows = list(self._events[start:end])
-            return (continuity, head, rows)
+        continuity, _floor, head, rows = self.snapshot_window_with_floor(
+            after=after, limit=limit, durable=durable
+        )
+        return (continuity, head, rows)
 
     def snapshot_before(
         self, before: int, limit: int
@@ -394,9 +510,7 @@ class EventLog:
             continuity = (
                 (self._telemetry.log_epoch or None) if self._events else None
             )
-            end = min(len(self._events), max(0, before - 1))
-            while end > 0 and self._events[end - 1].id >= before:
-                end -= 1
+            end = bisect_left(self._events, before, key=lambda event: event.id)
             start = max(0, end - max(0, limit))
             return (continuity, list(self._events[start:end]), start > 0)
 
@@ -455,7 +569,7 @@ class EventLog:
         return self._telemetry.log_epoch or None, floor, head, list(self._events[start:end])
 
     def _reset_tool_statistics(self) -> None:
-        self._tool_statistics: ToolStartCounter | None = None
+        self._tool_statistics = None
         try:
             self._tool_statistics = ToolStartCounter()
         except Exception:
@@ -466,6 +580,19 @@ class EventLog:
         try:
             if self._tool_statistics is not None:
                 self._tool_statistics.observe(event.id, event.event)
+        except Exception:
+            self._tool_statistics = None
+
+    def _evict_tool_starts(self, evicted: list[SseEvent]) -> None:
+        try:
+            if self._tool_statistics is None:
+                return
+            remaining_floor = self._events[0].id if self._events else 0
+            for idx, ev in enumerate(evicted):
+                next_floor = (
+                    evicted[idx + 1].id if idx + 1 < len(evicted) else remaining_floor
+                )
+                self._tool_statistics.evict(ev.id, ev.event, next_floor=next_floor)
         except Exception:
             self._tool_statistics = None
 
@@ -482,17 +609,21 @@ class EventLog:
                 if durable_head is not None
                 else (self._events[-1].id if self._events else 0)
             )
-            visible_count = min(len(self._events), max(0, head_limit))
+            visible_count = bisect_right(
+                self._events, head_limit, key=lambda event: event.id
+            )
             continuity = (
                 (self._telemetry.log_epoch or None)
                 if visible_count > 0
                 else None
             )
             event = None
-            if 1 <= event_id <= visible_count:
-                candidate = self._events[event_id - 1]
-                if candidate.id == event_id:
-                    event = candidate
+            if event_id >= 1 and visible_count > 0:
+                idx = bisect_left(
+                    self._events, event_id, 0, visible_count, key=lambda ev: ev.id
+                )
+                if idx < visible_count and self._events[idx].id == event_id:
+                    event = self._events[idx]
             return (continuity, event)
 
     def active_tool_call(
@@ -541,7 +672,10 @@ class EventLog:
             return
         tool_call_id = event.data.get("tool_call_id") or ""
         if event.event == "tool_call_start":
+            self._open_tool_calls.pop(tool_call_id, None)
             self._open_tool_calls[tool_call_id] = event
+            while len(self._open_tool_calls) > _MAX_OPEN_TOOL_CALLS:
+                self._open_tool_calls.pop(next(iter(self._open_tool_calls)))
         elif event.event == "tool_call_update":
             status = event.data.get("status")
             if status and str(status).lower() in _TERMINAL_TOOL_STATUSES:
@@ -555,6 +689,8 @@ class EventLog:
         waiter = asyncio.Event()
         registration = (loop, waiter)
         with self._lock:
+            if self.source_unavailable:
+                return []
             events = [event for event in self._events if event.id > after]
             if events:
                 return events

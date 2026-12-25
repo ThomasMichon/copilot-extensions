@@ -1,6 +1,7 @@
 """Database schema bootstrap and migrations."""
 
 from __future__ import annotations
+from .message_contracts import prepare_schema as prepare_message_contracts
 
 import sqlite3
 from typing import TYPE_CHECKING
@@ -8,7 +9,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     import threading
 
-from .db_core import SCHEMA_VERSION, _SCHEMA_SQL, _SESSIONS_ENSURE_COLUMNS, log
+from .db_core import SCHEMA_VERSION, _SCHEMA_SQL, log
 from .owner_membership_schema import ensure_schema as ensure_membership_indexes
 from .mux_question_schema import ensure_schema as ensure_mux_question_schema
 from .mux_question_schema import validate_schema as validate_mux_question_schema
@@ -18,27 +19,12 @@ from .dispatch_cli_origin import ensure_schema as ensure_cli_origin_schema
 from .dispatch_cli_origin import validate_schema as validate_cli_origin_schema
 from .native_send_settlement_schema import ensure_schema as ensure_send_settlement
 from .native_send_settlement_schema import validate_schema as validate_send_settlement
-
-
-def validate_cold_recovery_schema(conn: sqlite3.Connection) -> None:
-    """Require writable preparation of the durable cold-recovery stop gate."""
-    column = next(
-        (row for row in conn.execute("PRAGMA table_info(sessions)")
-         if row[1] == "cold_recovery_stop_token"),
-        None,
-    )
-    if column is None or column[2].upper() != "TEXT" or column[3] != 0:
-        raise ValueError("Cold recovery stop gate requires supported writable preparation")
-
-
-def validate_exact_live_schema(conn: sqlite3.Connection) -> None:
-    """Require durable exact-native provenance before exposing its contract."""
-    column = next(
-        (row for row in conn.execute("PRAGMA table_info(live_messages)")
-         if row[1] == "exact_session"), None,
-    )
-    if column is None or column[2].upper() != "INTEGER" or column[3] != 1 or column[4] != "0":
-        raise ValueError("Exact live targeting requires supported writable preparation")
+from .live_message_schema import validate_exact_live_schema as validate_exact_live_schema
+from .managed_message_schema import ensure_schema as ensure_managed_messages
+from .managed_message_schema import validate_schema as validate_managed_messages
+from .db_session_schema import ensure_columns
+from .db_session_schema import validate_cold_recovery_schema as validate_cold_recovery_schema
+from .db_session_schema import validate_workspace_creation_identity_schema
 
 
 class _SchemaMixin:
@@ -68,6 +54,8 @@ class _SchemaMixin:
         from .provider_creation_launch_schema import validate_schema as validate_provider_launch_schema
         from .creation_writer_schema import ensure_schema as ensure_creation_writer_schema
         from .creation_writer_schema import validate_schema as validate_creation_writer_schema
+        from .live_message_schema import ensure_schema as ensure_pending_queue_schema
+        from .retained_attempts import ensure_schema as ensure_retained_attempts_schema
 
         conn = self._get_conn()
         with self._write_lock:
@@ -81,6 +69,7 @@ class _SchemaMixin:
                     validate_inbox_schema(
                         conn, exact_native=recorded["version"] >= 40,
                         compatible_messages=recorded["version"] >= 47,
+                        durable_messages=recorded["version"] >= 50,
                     )
                 if recorded is not None and recorded["version"] >= 31:
                     validate_consumer_schema(
@@ -102,7 +91,10 @@ class _SchemaMixin:
                 if recorded is not None and recorded["version"] >= 39:
                     validate_exact_live_schema(conn)
                 if recorded is not None and recorded["version"] >= 41:
-                    validate_creation_writer_schema(conn, require_recovery=recorded["version"] >= 45)
+                    validate_creation_writer_schema(
+                        conn, require_recovery=recorded["version"] >= 45,
+                        require_metadata=recorded["version"] >= 49,
+                    )
                 if recorded is not None and recorded["version"] >= 43:
                     validate_mux_question_schema(conn)
                 if recorded is not None and recorded["version"] >= 44:
@@ -111,6 +103,8 @@ class _SchemaMixin:
                     validate_cli_origin_schema(conn)
                 if recorded is not None and recorded["version"] >= 48:
                     validate_send_settlement(conn)
+                if recorded is not None and recorded["version"] >= 51:
+                    validate_managed_messages(conn)
             conn.executescript(_SCHEMA_SQL)
             # Check/set schema version
             row = conn.execute("SELECT version FROM schema_version").fetchone()
@@ -128,6 +122,7 @@ class _SchemaMixin:
                 ensure_mux_question_schema(conn)
                 ensure_status_schema(conn)
                 ensure_send_settlement(conn)
+                ensure_managed_messages(conn)
                 validate_schema(conn)
                 validate_inbox_schema(conn)
                 validate_consumer_schema(conn)
@@ -149,12 +144,16 @@ class _SchemaMixin:
                 if current < SCHEMA_VERSION:
                     self._migrate(conn, current)
             self._ensure_current_columns(conn)
+            prepare_message_contracts(conn)
+            ensure_pending_queue_schema(conn)
+            ensure_retained_attempts_schema(conn)
             validate_schema(conn)
             validate_inbox_schema(conn)
             validate_consumer_schema(conn)
             validate_turn_schema(conn)
             validate_acquisition_schema(conn)
             validate_creation_schema(conn)
+            validate_workspace_creation_identity_schema(conn)
             validate_creation_launch_schema(conn)
             validate_provider_launch_schema(conn)
             validate_creation_writer_schema(conn)
@@ -162,6 +161,7 @@ class _SchemaMixin:
             validate_exact_live_schema(conn)
             validate_cli_origin_schema(conn)
             validate_send_settlement(conn)
+            validate_managed_messages(conn)
             conn.commit()
 
     def _ensure_current_columns(self, conn: sqlite3.Connection) -> None:
@@ -179,6 +179,13 @@ class _SchemaMixin:
             item[1] for item in conn.execute("PRAGMA table_info(turns)")
         }:
             conn.execute("ALTER TABLE turns ADD COLUMN native_admission_json TEXT")
+        if "native_content_origin_json" not in {
+            item[1] for item in conn.execute("PRAGMA table_info(turns)")
+        }:
+            conn.execute("ALTER TABLE turns ADD COLUMN native_content_origin_json TEXT")
+        # Normalized creation identity, retained beside the raw facts_digest (nullable, rollback-safe).
+        if "normalized_facts_digest" not in {item[1] for item in conn.execute("PRAGMA table_info(workspace_embodiments)")}:
+            conn.execute("ALTER TABLE workspace_embodiments ADD COLUMN normalized_facts_digest TEXT")
         live_columns = {
             row[1] for row in conn.execute("PRAGMA table_info(live_messages)").fetchall()
         }
@@ -248,50 +255,17 @@ class _SchemaMixin:
         )
         # The registering process's start time: with the pid, it tells a
         # same-process resume from an unrelated process that reused the pid.
-        if "process_started_at" not in {
+        live_cols = {
             r[1] for r in conn.execute("PRAGMA table_info(live_sessions)")
-        }:
+        }
+        if "process_started_at" not in live_cols:
             conn.execute("ALTER TABLE live_sessions ADD COLUMN process_started_at REAL")
+        if "canonical_cwd" not in live_cols:
+            conn.execute("ALTER TABLE live_sessions ADD COLUMN canonical_cwd TEXT")
 
     def _ensure_columns(self, conn: sqlite3.Connection) -> None:
-        """Idempotently add any missing post-base ``sessions`` columns.
-
-        Independent of ``schema_version`` (that is the whole point): the
-        version-gated migrations below only run when the DB is *below* their
-        target version, so a table already stamped at/after that version but
-        missing the column would never receive it. This ensures the canonical
-        nullable column set on every init.
-        """
-        existing = {r[1] for r in conn.execute("PRAGMA table_info(sessions)")}
-        added: list[str] = []
-        for col, col_type in _SESSIONS_ENSURE_COLUMNS:
-            if col not in existing:
-                conn.execute(f"ALTER TABLE sessions ADD COLUMN {col} {col_type}")
-                added.append(col)
-        if "background_recovery_enabled" in added:
-            # The v20 migration's stopped-row backfill only runs when
-            # from_version < 20; a DB already stamped 20 but missing this
-            # column (reaching this safety net instead) would otherwise keep
-            # the blanket `DEFAULT 1`, silently re-enabling background
-            # recovery for existing dormant `stopped` rows.
-            conn.execute(
-                "UPDATE sessions SET background_recovery_enabled = "
-                "CASE WHEN status = 'stopped' THEN 0 ELSE 1 END"
-            )
-        if "cold_recovery_stop_token" in added:
-            # Legacy dormancy cannot distinguish an explicit stop from cold
-            # drain suppression. Preserve that ambiguity conservatively.
-            conn.execute(
-                "UPDATE sessions SET cold_recovery_stop_token=lower(hex(randomblob(16))) "
-                "WHERE status='stopped' AND background_recovery_enabled=0"
-            )
-        if added:
-            conn.commit()
-            log.warning(
-                "Ensured missing sessions column(s) via safety net: %s "
-                "(schema was stamped past their migration gate; see #815)",
-                ", ".join(added),
-            )
+        """Apply the shared idempotent session-column preparation."""
+        ensure_columns(conn)
 
     def _migrate(self, conn: sqlite3.Connection, from_version: int) -> None:
         """Run schema migrations from from_version to SCHEMA_VERSION."""
@@ -986,3 +960,34 @@ class _SchemaMixin:
                 validate_send_settlement(conn)
                 conn.execute("UPDATE schema_version SET version=?", (48,))
             log.info("Schema migrated to version 48: original native-send exclusion")
+
+        if from_version < 49:
+            from .creation_writer_schema import migrate_metadata
+
+            migrate_metadata(conn)
+            log.info("Schema migrated to version 49: retained metadata adoption and namespace exclusion")
+
+        if from_version < 50:
+            from .inbox_custody import migrate_durable_messages
+
+            migrate_durable_messages(conn)
+
+        if from_version < 51:
+            with conn:
+                ensure_managed_messages(conn)
+                validate_managed_messages(conn)
+                conn.execute("UPDATE schema_version SET version=?", (51,))
+            log.info("Schema migrated to version 51: original managed message queue receipts")
+
+        if from_version < 52:
+            live_cols = {
+                r[1]
+                for r in conn.execute("PRAGMA table_info(live_sessions)").fetchall()
+            }
+            if "last_turn_completed_at" not in live_cols:
+                conn.execute(
+                    "ALTER TABLE live_sessions ADD COLUMN last_turn_completed_at REAL"
+                )
+            conn.execute("UPDATE schema_version SET version=?", (52,))
+            conn.commit()
+            log.info("Schema migrated to version 52: live_sessions.last_turn_completed_at")

@@ -27,10 +27,29 @@ if [[ -z "$_aw_uses_default_setup" ]]; then
     # default-setup.sh emits for its own path). Honor a contextual/cell
     # launch's validated runtime root before the legacy $HOME fallback (same
     # precedence as default-setup.sh and launch-session.sh itself).
-    _aw_resolve="${AGENT_WORKTREES_LAUNCH_RUNTIME_ROOT:-$HOME/.agent-worktrees}/bin/resolve-runtime.sh"
+    _aw_rt_root="${AGENT_WORKTREES_LAUNCH_RUNTIME_ROOT:-${AGENT_RT_ROOT:-}}"
+    if [[ -z "$_aw_rt_root" ]]; then
+        _aw_sel="$HOME/.copilot-extensions/install-footprint"
+        _aw_rt_root="$HOME/.agent-worktrees" # footprint-path: allow legacy-default-root
+        if [[ "${AGENT_RT_FOLLOW:-}" != 0 && -f "$_aw_sel" && ! -L "$_aw_sel" ]]; then
+            _aw_fp_line=""
+            _aw_fp_extra=""
+            if { { IFS= read -r -n 16 _aw_fp_line || [[ -n "$_aw_fp_line" ]]; } &&
+                 ! IFS= read -r -n 1 _aw_fp_extra && [[ -z "$_aw_fp_extra" ]]; } < "$_aw_sel" 2>/dev/null; then
+                if [[ "$_aw_fp_line" == "new" || "$_aw_fp_line" == $'new\r' ]]; then
+                    _aw_rt_root="$HOME/.copilot-extensions/apps/agent-worktrees"
+                fi
+            fi
+        fi
+    fi
+    _aw_resolve="$_aw_rt_root/bin/resolve-runtime.sh"
     if [[ -f "$_aw_resolve" ]]; then
+        _aw_prev_rt="${AGENT_RT_ROOT-}"
+        _aw_had_rt="${AGENT_RT_ROOT+1}"
+        AGENT_RT_ROOT="$_aw_rt_root"
         # shellcheck disable=SC1090
         . "$_aw_resolve"
+        if [[ -n "$_aw_had_rt" ]]; then AGENT_RT_ROOT="$_aw_prev_rt"; else unset AGENT_RT_ROOT; fi
         if [[ -x "${AW_PY:-}" ]]; then
             _aw_wt="$(PYTHONPATH="" "$AW_PY" -I -m agent_worktrees get worktree-id 2>/dev/null || true)"
             if [[ -n "$_aw_wt" ]]; then

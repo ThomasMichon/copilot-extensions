@@ -1,11 +1,8 @@
 ---
 name: context-handoff-setup
 description: >
-  Troubleshoot context-handoff when its session-start continuity guidance,
-  Copilot CLI extension, tools, or reminders are missing. The plugin contributes
-  both a declarative hook and an extension with no runtime install step. Use
-  when context-handoff guidance or extension behavior is not loading. Trigger
-  phrases include:
+  Diagnose missing context-handoff rules, extension tools or reminders.
+  Trigger phrases include:
   - 'context-handoff not loading'
   - 'context-handoff extension missing'
   - 'handoff extension not working'
@@ -22,9 +19,8 @@ description: >
 The plugin has two independently loaded ambient components with no runtime
 install step:
 
-- A declarative `sessionStart` hook writes the full owner-marked continuity
-  contract to the exact session folder, where a static pointer instructs the
-  agent to read it. The hook emits only `{}`.
+- Native plugin rules advertise continuity and preserve the transfer
+  sequence even if extension registration fails.
 - The **context-handoff extension** provides the live context-window monitor:
   token tracking + percentage-based 55%/70% defaults with optional repository
   config + `generate_handoff_prompt` / `save_handoff_prompt` /
@@ -38,17 +34,9 @@ of this plugin's installation contract.
 
 ## How it loads
 
-When `context-handoff@copilot-extensions` is enabled, the CLI reads the
-plugin-declared `hooks.json`. One hook invokes the full `emit-guidance`
-producer with `--own-only` and atomically writes its result beneath the exact
-session's `instructions/context-handoff/` folder. The projected static pointer
-directs the agent to that file. No cross-plugin authority or competing startup
-output is involved.
-
-Separately, the CLI scans
-`~/.copilot/installed-plugins/copilot-extensions/context-handoff/extensions/`
-at session startup and loads `context-handoff/extension.mjs` as a `plugin`
-source extension. No installed runtime, venv, binstub, copy to
+Check the selected plugin payload and trust policy. The CLI discovers
+`rules/awareness.mdc` and `rules/handoff-fallback.mdc` independently of
+`extensions/context-handoff/extension.mjs`. No installed runtime, venv, binstub, copy to
 `~/.copilot/extensions/`, `scripts/install.*`, or manifest is involved.
 
 If extension registration fails, the enabled plugin payload still contains
@@ -59,11 +47,10 @@ look for a PATH binstub or run an installer.
 
 ## Verify
 
-Start a fresh Copilot CLI session. When the writer hook loads, the exact
-session folder contains
-`instructions/context-handoff/session-guidance.instructions.md`, beginning
-with the `# Context handoff session guidance` heading and an
-`[owner: context-handoff@<version>]` marker.
+In a fresh trusted session inspect `/instructions` for the two rules and
+`/skills list` for `context-handoff`. Check source and explicit opt-outs.
+Missing generated guidance is expected. A leftover file from an older
+payload is not current policy; do not use it or remove session history.
 
 A loaded extension exposes `generate_handoff_prompt`, `save_handoff_prompt`,
 `consume_handoff`, and `trigger_handoff`, and registers `/handoff-continue`

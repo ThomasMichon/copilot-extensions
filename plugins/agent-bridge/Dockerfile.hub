@@ -1,0 +1,52 @@
+# Container packaging for agent-bridge zero-agent Federation Hub mode.
+# Build from the repository root so local workspace libs resolve cleanly:
+#   docker build -f plugins/agent-bridge/Dockerfile.hub -t agent-bridge-hub .
+
+FROM python:3.12-slim AS builder
+
+ARG PYTHON_INDEX_URL=https://pypi.org/simple/
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    UV_COMPILE_BYTECODE=1 \
+    UV_LINK_MODE=copy \
+    UV_DEFAULT_INDEX=${PYTHON_INDEX_URL}
+
+# Copy the pinned, seasoned uv binary from the official release image rather
+# than bootstrapping uv via bare pip install.
+COPY --from=ghcr.io/astral-sh/uv:0.13.8 /uv /uvx /usr/local/bin/
+
+WORKDIR /build
+COPY libs/ /build/libs/
+COPY plugins/agent-bridge/ /build/plugins/agent-bridge/
+
+# Build from the plugin project directory with --no-editable so uv honors both
+# [tool.uv.sources] (local ../../libs/* packages from this checkout) and
+# [tool.uv] exclude-newer = "7 days" seasoning, while producing a self-contained
+# /opt/venv that remains valid after /build is discarded.
+WORKDIR /build/plugins/agent-bridge
+RUN UV_PROJECT_ENVIRONMENT=/opt/venv uv sync --no-dev --no-editable --no-cache \
+    && /opt/venv/bin/python -I -c "import agent_bridge.federation_hub_app, agent_procutil"
+
+FROM python:3.12-slim AS runtime
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    HOME="/tmp" \
+    COPILOT_EXTENSIONS_DAEMON_REGISTRY="/tmp/hub-instances" \
+    PATH="/opt/venv/bin:${PATH}" \
+    AGENT_BRIDGE_HUB_HOST="0.0.0.0" \
+    AGENT_BRIDGE_HUB_PORT="9285"
+
+RUN groupadd --gid 10001 hub \
+    && useradd --uid 10001 --gid 10001 --home-dir /nonexistent --no-create-home --shell /usr/sbin/nologin hub
+
+COPY --from=builder /opt/venv /opt/venv
+
+USER 10001:10001
+EXPOSE 9285
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD python -c "import os, urllib.request; port = os.environ.get('AGENT_BRIDGE_HUB_PORT', '9285'); urllib.request.urlopen(f'http://127.0.0.1:{port}/health?probe=liveness', timeout=3)"
+
+ENTRYPOINT ["agent-bridge", "hub"]

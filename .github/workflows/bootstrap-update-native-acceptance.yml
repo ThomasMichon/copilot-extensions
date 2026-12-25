@@ -21,10 +21,16 @@ on:
       - worktree-manager/scripts/bootstrap_inputs.py
       - worktree-manager/scripts/bootstrap_update.py
       - worktree-manager/scripts/runtime_install.py
+      - worktree-manager/scripts/runtime_install_inputs.py
       - worktree-manager/src/worktree_manager/update_driver_cli.py
+      - worktree-manager/src/worktree_manager/toolchain_config.py
+      - worktree-manager/src/worktree_manager/setup_cli.py
+      - worktree-manager/src/worktree_manager/setup_arguments.py
+      - worktree-manager/src/worktree_manager/repository_bootstrap.py
       - worktree-manager/src/worktree_manager/mux_daemon_process.py
       - worktree-manager/src/worktree_manager/runtime_application_inputs.py
       - worktree-manager/src/worktree_manager/update_bootstrap.py
+      - worktree-manager/src/worktree_manager/update_bootstrap_python.py
       - worktree-manager/src/worktree_manager/runtime_source_repair.py
       - worktree-manager/packaged-assets.json
       - worktree-manager/tests/native/test_bootstrap_update_native.py
@@ -35,10 +41,18 @@ on:
       - worktree-manager/tests/test_bootstrap_update.py
       - worktree-manager/tests/test_bootstrap_ps1.py
       - worktree-manager/tests/test_bootstrap_sh.py
+      - worktree-manager/tests/test_toolchain_config.py
+      - worktree-manager/tests/test_toolchain_handoff.py
       - worktree-manager/tests/test_update_python_context.py
       - worktree-manager/tests/test_application_input_provider.py
       - worktree-manager/tests/test_update_bootstrap.py
+      - worktree-manager/tests/test_update_bootstrap_python.py
+      - worktree-manager/tests/native/test_update_bootstrap_python_native.py
       - worktree-manager/tests/test_recovery_source.py
+
+concurrency:
+  group: bootstrap-update-native-acceptance-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -49,7 +63,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     env: &bootstrap-update-env
-      UV_PYTHON: "3.12"
       QUALIFICATION_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
     steps: &bootstrap-update-steps
       - &bootstrap-update-checkout
@@ -60,11 +73,15 @@ jobs:
       - &bootstrap-update-python
         uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
+      - &bootstrap-update-python-uv-pin
+        name: Pin uv to .python-version
+        uses: ./.github/actions/pin-uv-python
       - &bootstrap-update-uv
         uses: astral-sh/setup-uv@v9.0.0
         with:
           version: "0.12.6"
+          enable-cache: true
       - &bootstrap-update-source
         name: Record exact qualification source
         run: >-
@@ -81,10 +98,14 @@ jobs:
           --test-file tests/test_bootstrap_inputs.py
           --test-file tests/test_application_input_provider.py
           --test-file tests/test_update_bootstrap.py
+          --test-file tests/test_update_bootstrap_python.py
+          --test-file tests/native/test_update_bootstrap_python_native.py
           --test-file tests/test_recovery_source.py
           --test-file tests/test_bootstrap_update.py --allow-explicit-tiers
           --test-file tests/test_bootstrap_ps1.py
           --test-file tests/test_bootstrap_sh.py
+          --test-file tests/test_toolchain_config.py
+          --test-file tests/test_toolchain_handoff.py
           --test-file tests/test_update_python_context.py
           -k "not full_declared_repository_inputs_reach_immutable_retention and
           (not test_bootstrap_ps1.py or managed_python or
@@ -101,11 +122,22 @@ jobs:
           (not test_application_input_provider.py or child_receives_no_mixed_case) and
           (not test_update_bootstrap.py or prepared_repair_uses_declared_installer_entry) and
           (not test_recovery_source.py or unattributable_engine_uses_native_fresh_installation) and
-          (not test_bootstrap_update.py or observer_modes_share)"
+          (not test_bootstrap_update.py or observer_modes_share) and
+          (${{ matrix.selection || 'test or not test' }})"
   bootstrap-update-windows:
-    name: Whole bootstrap update (Windows)
+    name: Whole bootstrap update (Windows, ${{ matrix.packet }})
     runs-on: windows-latest
     timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - packet: native-callers
+            selection: test_bootstrap_update_native.py and (coalesces_pending_work or latest_waiter_preserves_active_worker)
+          - packet: native
+            selection: test_bootstrap_update_native.py and not (coalesces_pending_work or latest_waiter_preserves_active_worker)
+          - packet: adapters
+            selection: not test_bootstrap_update_native.py
     env: *bootstrap-update-env
     steps: *bootstrap-update-steps
 
@@ -117,6 +149,7 @@ jobs:
     steps: &bootstrap-python-steps
       - *bootstrap-update-checkout
       - *bootstrap-update-python
+      - *bootstrap-update-python-uv-pin
       - *bootstrap-update-uv
       - *bootstrap-update-source
       - name: Qualify prepared Python handoff through the native SDK
@@ -141,6 +174,7 @@ jobs:
     steps: &bootstrap-retention-steps
       - *bootstrap-update-checkout
       - *bootstrap-update-python
+      - *bootstrap-update-python-uv-pin
       - *bootstrap-update-uv
       - *bootstrap-update-source
       - name: Measure and verify the complete declared Manager and SDK source closure
@@ -171,6 +205,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - *bootstrap-update-python
+      - *bootstrap-update-python-uv-pin
       - *bootstrap-update-uv
       - *bootstrap-update-source
       - name: Install seasoned composition tooling

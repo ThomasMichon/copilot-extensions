@@ -7,6 +7,7 @@ import math
 import os
 from dataclasses import asdict
 from datetime import datetime
+from typing import Any
 
 from . import coordination, lease
 from .claim_guard import claim_guard
@@ -14,7 +15,7 @@ from .claim_guard import claim_guard
 RETURN_KEY = "__agent_codespaces_returns_v1__"
 
 
-def validate_pending(value, raw: dict) -> dict:
+def validate_pending(value: Any, raw: dict[str, Any]) -> dict[str, Any]:
     try:
         if set(value) != {"version", "returns"} or type(value["version"]) is not int or value["version"] != 1:
             raise ValueError
@@ -52,7 +53,7 @@ def validate_pending(value, raw: dict) -> dict:
         raise lease.ProviderAdmissionError("Local CodeSpace return progress is malformed") from error
 
 
-def pending_returns() -> dict:
+def pending_returns() -> dict[str, Any]:
     if not lease.LEASE_FILE.exists():
         return {}
     try:
@@ -64,15 +65,15 @@ def pending_returns() -> dict:
     return validate_pending(raw[RETURN_KEY], raw) if RETURN_KEY in raw else {}
 
 
-def write_leases(records: dict, pending: dict) -> None:
-    raw = {name: asdict(held) for name, held in records.items()}
+def write_leases(records: dict[str, lease.Lease], pending: dict[str, Any]) -> None:
+    raw: dict[str, Any] = {name: asdict(held) for name, held in records.items()}
     if pending:
         raw[RETURN_KEY] = {"version": 1, "returns": pending}
         validate_pending(raw[RETURN_KEY], raw)
     lease._write_private_json(lease.LEASE_FILE, raw)
 
 
-def _generation(record: dict) -> str | None:
+def _generation(record: dict[str, Any]) -> str | None:
     value = record.get("lease_id")
     return value if (
         isinstance(value, str) and len(value) == 32
@@ -80,7 +81,7 @@ def _generation(record: dict) -> str | None:
     ) else None
 
 
-def _resource_matches(record: dict, name: str) -> bool:
+def _resource_matches(record: dict[str, Any], name: str) -> bool:
     item = record.get("resource")
     encoded = base64.urlsafe_b64encode(name.encode("utf-8")).decode("ascii").rstrip("=")
     return isinstance(item, dict) and item == {
@@ -104,7 +105,9 @@ def _receiver_holder(value: object) -> bool:
     )
 
 
-def _confirmed_generation_return(record: dict | None, name: str, generation: str | None, holder: str) -> bool:
+def _confirmed_generation_return(
+    record: dict[str, Any] | None, name: str, generation: str | None, holder: str,
+) -> bool:
     if not record or not generation or not _resource_matches(record, name):
         return False
     current = _generation(record)
@@ -151,7 +154,7 @@ def _confirmed_generation_return(record: dict | None, name: str, generation: str
         return False
 
 
-def _original_holder(name: str, held: lease.Lease, shared: dict) -> str | None:
+def _original_holder(name: str, held: lease.Lease, shared: dict[str, Any]) -> str | None:
     holder = shared.get("holder")
     if not isinstance(holder, str) or not lease._same_holder_ref(holder, holder):
         return None
@@ -191,9 +194,85 @@ def _original_holder(name: str, held: lease.Lease, shared: dict) -> str | None:
     return holder if len(matches) == 1 else None
 
 
+def _inspect_hint(name: str) -> str:
+    return (
+        f"do not force-delete or hand-edit tokens; inspect read-only with "
+        f"'agent-worktrees lease inspect codespace {name}' and "
+        f"'agent-codespaces list --json'"
+    )
+
+
+def _unconfirmed_owner_message(name: str, held: lease.Lease, shared: dict[str, Any] | None) -> str:
+    """Explain an early owner-resolution refusal without exposing fencing tokens."""
+    del held
+    prefix = f"Return of '{name}' is unconfirmed; original owner and local claim are retained"
+    hint = _inspect_hint(name)
+    if not isinstance(shared, dict):
+        return f"{prefix} (shared lease record is absent or unreadable; {hint})"
+    state = shared.get("state")
+    shared_holder = shared.get("holder")
+    generation = _generation(shared)
+    gen_text = f" lease_id '{generation}'" if generation else ""
+    if state == "leased" and isinstance(shared_holder, str):
+        return (
+            f"{prefix} (shared lease{gen_text} is held by '{shared_holder}', which could not be "
+            f"confirmed as this local claim's owner; do not interrupt the current owner; {hint})"
+        )
+    if state == "released":
+        return (
+            f"{prefix} (shared lease{gen_text} is already released without local return progress; "
+            f"{hint} and verify remote workspace state before reconciling)"
+        )
+    return f"{prefix} (shared lease state '{state}' could not confirm original ownership; {hint})"
+
+
+def _ownership_mismatch_message(
+    name: str, holder: str, held: lease.Lease, shared: dict[str, Any] | None, *,
+    has_progress: bool = False,
+) -> str:
+    """Explain why shared ownership no longer matches without exposing fencing tokens."""
+    prefix = f"Shared ownership of '{name}' changed; local claim is retained"
+    inspect_hint = _inspect_hint(name)
+    if not isinstance(shared, dict):
+        return f"{prefix} (shared lease record is absent or unreadable; {inspect_hint})"
+    state = shared.get("state")
+    shared_holder = shared.get("holder")
+    generation = _generation(shared)
+    if state == "leased" and isinstance(shared_holder, str):
+        if lease._same_holder_ref(shared_holder, holder):
+            live = shared.get("live")
+            liveness = "live" if live is True else "expired" if live is False else "unknown liveness"
+            gen_text = f" lease_id '{generation}'" if generation else ""
+            if shared.get("token") != held.lease_token:
+                return (
+                    f"{prefix} (same holder '{holder}'{gen_text}, {liveness}, "
+                    f"fencing token diverged — likely from an unpersisted renewal; "
+                    f"{inspect_hint}, verify remote session/workspace liveness, "
+                    f"and preserve work before explicit owner action)"
+                )
+        else:
+            return (
+                f"{prefix} (shared lease is now held by '{shared_holder}', not '{holder}'; "
+                f"do not interrupt the current owner; {inspect_hint})"
+            )
+    if state == "released":
+        gen_text = f" lease_id '{generation}'" if generation else ""
+        detail = (
+            "without confirmed return proof for the pending local return"
+            if has_progress
+            else "without local return progress"
+        )
+        return (
+            f"{prefix} (shared lease{gen_text} is already released {detail}; "
+            f"{inspect_hint} and verify remote workspace state before reconciling)"
+        )
+    return f"{prefix} (shared lease state '{state}' does not match local claim; {inspect_hint})"
+
+
 def release_claim(name: str, owner: str, *, expected: lease.Lease | None = None) -> bool:
     """Keep local custody whenever shared return or ledger settlement is unknown."""
-    with claim_guard(name):
+    owner_cwd = owner if owner and os.path.isdir(owner) else None
+    with claim_guard(name), coordination.working_directory(owner_cwd):
         return _release_claim(name, owner, expected)
 
 
@@ -213,7 +292,7 @@ def _release_claim(name: str, owner: str, expected: lease.Lease | None) -> bool:
         else:
             holder = _original_holder(name, held, shared) if shared else None
         if not holder:
-            raise RuntimeError(f"Return of '{name}' is unconfirmed; original owner and local claim are retained")
+            raise RuntimeError(_unconfirmed_owner_message(name, held, shared))
         from .driving_worktrees import _qualified_claim_states
 
         states = _qualified_claim_states(holder)
@@ -224,10 +303,10 @@ def _release_claim(name: str, owner: str, expected: lease.Lease | None) -> bool:
             and lease._same_holder_ref(shared.get("holder"), holder)
         )
         if not progress and not same_epoch:
-            raise RuntimeError(f"Shared ownership of '{name}' changed; local claim is retained")
+            raise RuntimeError(_ownership_mismatch_message(name, holder, held, shared))
         if not progress:
             progress = {"holder": holder, "lease": asdict(held), "phase": "prepared"}
-            if _resource_matches(shared, name) and (generation := _generation(shared)):
+            if shared is not None and _resource_matches(shared, name) and (generation := _generation(shared)):
                 progress["lease_id"] = generation
             _save_progress(name, held, progress)
         if not released:
@@ -237,7 +316,9 @@ def _release_claim(name: str, owner: str, expected: lease.Lease | None) -> bool:
                     shared.get("state") == "leased" and shared.get("token") == held.lease_token
                     and lease._same_holder_ref(shared.get("holder"), holder)
                 ):
-                    raise RuntimeError(f"Shared ownership of '{name}' changed; local claim is retained")
+                    raise RuntimeError(_ownership_mismatch_message(
+                        name, holder, held, shared, has_progress=True,
+                    ))
                 if _resource_matches(shared, name) and (generation := _generation(shared)):
                     if progress.get("lease_id") not in (None, generation):
                         raise RuntimeError(f"Shared generation of '{name}' changed; local claim is retained")
@@ -275,7 +356,7 @@ def _release_claim(name: str, owner: str, expected: lease.Lease | None) -> bool:
         return True
 
 
-def _save_progress(name: str, held: lease.Lease, progress: dict) -> None:
+def _save_progress(name: str, held: lease.Lease, progress: dict[str, Any]) -> None:
     with lease._lease_lock():
         records = lease._read_records(lease.LEASE_FILE, lease.Lease, fail_closed=True)
         if records.get(name) != held:

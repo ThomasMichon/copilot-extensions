@@ -4,13 +4,54 @@ from __future__ import annotations
 from collections.abc import Callable
 import hashlib
 import json
-from pathlib import Path
+import os
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import subprocess
+from typing import TYPE_CHECKING
 
 from installer_dependency_policy import DependencyPolicyError, _native_retained_path
-from installer_source_build import SourceWheelInputs
 from installer_wheel_inputs import WheelDeadlineError, WheelError, _ordinary
 from installer_wheel_snapshot import WheelInstallInputs, WheelReuseInputs, _digest, _open, _unchanged
+
+if TYPE_CHECKING:
+    from installer_source_build import SourceWheelInputs
+
+
+_ORDERED_WHEEL_MEMBER_CHECK = """
+def _verify_wheel_members(rows, check):
+    from collections import deque
+    from concurrent.futures import Future, ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        pending = deque()
+        iterator = iter(rows)
+        def append():
+            try:
+                row = next(iterator)
+            except StopIteration:
+                return False
+            except BaseException as error:
+                failed = Future()
+                failed.set_exception(error)
+                pending.append(failed)
+                return False
+            try:
+                pending.append(executor.submit(check, row))
+            except BaseException as error:
+                failed = Future()
+                failed.set_exception(error)
+                pending.append(failed)
+                return False
+            return True
+        more = True
+        for _ in range(4):
+            more = append()
+            if not more:
+                break
+        while pending:
+            pending.popleft().result()
+            if more:
+                more = append()
+"""
 
 
 _SOURCE_WHEEL_CONTENT_CHECK = """
@@ -50,6 +91,238 @@ getattr(module, sys.argv[3])(json.loads(sys.argv[4]))
 
 class HealthRepairRequired(RuntimeError):
     """Published health needs a distinct generation, never an in-place rebuild."""
+
+
+def application_uv_selection(application: Path) -> bool:
+    """Inspect explicit executable support in the selected POSIX application."""
+    entry = application / "install.sh"
+    _ordinary(entry)
+    prefix = b"#!/bin/sh\n# installer-uv-selection: absolute/v1\n"
+    with _open(entry) as stream:
+        return stream.read(len(prefix)) == prefix
+
+
+def _strip_windows_extended_prefix(raw: str) -> str:
+    cleaned = raw.strip()
+    lower = cleaned.lower()
+    if lower.startswith("\\\\?\\unc\\") or lower.startswith("//?/unc/"):
+        return "\\\\" + cleaned[8:]
+    if lower.startswith("\\\\?\\") or lower.startswith("//?/"):
+        return cleaned[4:]
+    return cleaned
+
+
+def _windows_volume_root(raw: str, *, cwd: str) -> str:
+    cleaned = _strip_windows_extended_prefix(raw)
+    if not cleaned:
+        return ""
+    if cleaned.startswith(("\\\\", "//")):
+        parts = [part for part in cleaned[2:].replace("/", "\\").split("\\") if part]
+        return f"\\\\{parts[0].lower()}\\{parts[1].lower()}" if len(parts) >= 2 else ""
+    if len(cleaned) >= 2 and cleaned[1] == ":" and cleaned[0].isalpha():
+        return f"{cleaned[0].lower()}:"
+    return _windows_volume_root(cwd, cwd="") if cwd else ""
+
+
+def _slot_fallback_uv_cache(
+    target: Path | PureWindowsPath | str, *, windows: bool = True,
+) -> str | None:
+    if windows:
+        resolved = PureWindowsPath(_strip_windows_extended_prefix(str(target)))
+        for ancestor in (resolved, *resolved.parents):
+            if ancestor.name == "versions" and ancestor.parent != ancestor:
+                return str(ancestor.parent / "cache" / "uv")
+        return None
+    posix_target = PurePosixPath(str(target))
+    for posix_ancestor in (posix_target, *posix_target.parents):
+        if posix_ancestor.name == "versions" and posix_ancestor.parent != posix_ancestor:
+            return str(posix_ancestor.parent / "cache" / "uv")
+    return None
+
+
+def _nearest_existing_stat_dev(path: PurePosixPath | Path) -> int | None:
+    if os.name == "nt":
+        return None
+    candidate_path = Path(str(path))
+    for candidate in (candidate_path, *candidate_path.parents):
+        try:
+            return os.stat(candidate).st_dev
+        except OSError:
+            continue
+    return None
+
+
+def _target_existing_stat_dev(path: PurePosixPath | Path) -> int | None:
+    """Measure the destination directory's filesystem, following directory symlinks but not file symlinks."""
+    if os.name == "nt":
+        return None
+    import stat as _stat
+
+    candidate_path = Path(str(path))
+    for candidate in (candidate_path, *candidate_path.parents):
+        try:
+            info = os.stat(candidate)
+        except OSError:
+            continue
+        if _stat.S_ISDIR(info.st_mode):
+            return info.st_dev
+        if candidate.parent != candidate:
+            continue
+        return info.st_dev
+    return None
+
+
+def _resolve_windows_reparse_target(raw: str, *, cwd: str) -> str:
+    """Resolve an existing Windows junction/symlink ancestor when running on Windows."""
+    cleaned = _strip_windows_extended_prefix(raw)
+    if os.name != "nt" or not cleaned:
+        return cleaned
+    candidate = Path(cleaned)
+    if not candidate.is_absolute():
+        candidate = Path(_strip_windows_extended_prefix(cwd)) / candidate
+    for probe in (candidate, *candidate.parents):
+        try:
+            if probe.exists():
+                resolved = str(probe.resolve())
+                return _strip_windows_extended_prefix(resolved)
+        except OSError:
+            continue
+    return cleaned
+
+
+def clamp_same_volume_uv_cache(
+    env: dict[str, str],
+    target: Path | PureWindowsPath | str,
+    *,
+    fallback_cache: Path | PureWindowsPath | str | None = None,
+    is_windows: bool | None = None,
+    cwd: str | None = None,
+) -> dict[str, str]:
+    """Keep UV_CACHE_DIR on target's volume/filesystem so uv hardlinks succeed."""
+    windows = (os.name == "nt") if is_windows is None else is_windows
+    base_cwd = os.getcwd() if cwd is None else cwd
+    if not windows:
+        chosen = (
+            str(fallback_cache) if fallback_cache is not None
+            else _slot_fallback_uv_cache(target, windows=False)
+        )
+        target_path = PurePosixPath(str(target))
+        if not target_path.is_absolute():
+            target_path = PurePosixPath(base_cwd) / target_path
+        if "UV_CACHE_DIR" not in env:
+            if chosen is None:
+                return env
+            target_dev = _target_existing_stat_dev(target_path)
+            chosen_path = PurePosixPath(chosen)
+            if not chosen_path.is_absolute():
+                chosen_path = PurePosixPath(base_cwd) / chosen_path
+            chosen_dev = _target_existing_stat_dev(chosen_path)
+            if target_dev is None or chosen_dev is None or chosen_dev == target_dev:
+                return {**env, "UV_CACHE_DIR": chosen}
+            return env
+        raw_cache = env.get("UV_CACHE_DIR", "")
+        if not raw_cache.strip():
+            updated = dict(env)
+            if chosen is not None:
+                target_dev = _target_existing_stat_dev(target_path)
+                chosen_path = PurePosixPath(chosen)
+                if not chosen_path.is_absolute():
+                    chosen_path = PurePosixPath(base_cwd) / chosen_path
+                chosen_dev = _target_existing_stat_dev(chosen_path)
+                if target_dev is None or chosen_dev is None or chosen_dev == target_dev:
+                    updated["UV_CACHE_DIR"] = chosen
+                else:
+                    updated.pop("UV_CACHE_DIR", None)
+            else:
+                updated.pop("UV_CACHE_DIR", None)
+            return updated
+        cache_path = PurePosixPath(raw_cache)
+        if not cache_path.is_absolute():
+            cache_path = PurePosixPath(base_cwd) / cache_path
+        target_dev = _target_existing_stat_dev(target_path)
+        cache_dev = _nearest_existing_stat_dev(cache_path)
+        if target_dev is None or cache_dev is None or cache_dev == target_dev:
+            return env
+        updated = dict(env)
+        if chosen is not None:
+            chosen_path = PurePosixPath(chosen)
+            if not chosen_path.is_absolute():
+                chosen_path = PurePosixPath(base_cwd) / chosen_path
+            chosen_dev = _target_existing_stat_dev(chosen_path)
+            if chosen_dev is None or chosen_dev == target_dev:
+                updated["UV_CACHE_DIR"] = chosen
+            else:
+                updated.pop("UV_CACHE_DIR", None)
+        else:
+            updated.pop("UV_CACHE_DIR", None)
+        return updated
+    cache_keys = [key for key in env if key.upper() == "UV_CACHE_DIR"]
+    target_root = _windows_volume_root(str(target), cwd=base_cwd)
+    if not target_root:
+        return env
+    chosen = (
+        str(fallback_cache) if fallback_cache is not None
+        else _slot_fallback_uv_cache(target, windows=True)
+    )
+    if not cache_keys:
+        if chosen is not None:
+            resolved_chosen = _resolve_windows_reparse_target(chosen, cwd=base_cwd)
+            if _windows_volume_root(resolved_chosen, cwd=base_cwd) == target_root:
+                return {**env, "UV_CACHE_DIR": chosen}
+        return env
+    raw_cache = env.get("UV_CACHE_DIR", env[cache_keys[-1]])
+    resolved_cache = (
+        _resolve_windows_reparse_target(raw_cache, cwd=base_cwd) if raw_cache.strip() else ""
+    )
+    cache_root = _windows_volume_root(resolved_cache, cwd=base_cwd) if resolved_cache else ""
+    if cache_root and cache_root == target_root:
+        return env
+    updated = {key: value for key, value in env.items() if key.upper() != "UV_CACHE_DIR"}
+    if chosen is not None:
+        resolved_chosen = _resolve_windows_reparse_target(chosen, cwd=base_cwd)
+        if _windows_volume_root(resolved_chosen, cwd=base_cwd) == target_root:
+            updated["UV_CACHE_DIR"] = chosen
+    return updated
+
+
+def resolve_uv_working_directory(base: Path | PureWindowsPath | str, env: dict[str, str]) -> str:
+    """Resolve UV_WORKING_DIR against base (matching installer_dependency_arguments)."""
+    raw_base = _strip_windows_extended_prefix(str(base))
+    directory = env.get("UV_WORKING_DIR")
+    if not directory:
+        return raw_base
+    if os.name == "nt" or _windows_volume_root(raw_base, cwd=""):
+        return str(PureWindowsPath(raw_base) / _strip_windows_extended_prefix(directory))
+    return str((Path(raw_base).resolve() / directory).resolve())
+
+
+def application_staging_environment(
+    application: Path,
+    uv: Path,
+    base_python: Path,
+    *,
+    slot: Path | None = None,
+    cwd: Path | str | None = None,
+) -> dict[str, str]:
+    """Keep marked UV selection separate from ordinary legacy PATH lookup."""
+    exact_uv = os.name != "nt" and application_uv_selection(application)
+    env = {
+        **{
+            key: value for key, value in os.environ.items()
+            if key.upper() not in ("UV_NO_CACHE", "UV_LINK_MODE")
+        },
+        **(
+            {"COPILOT_INSTALLER_UV": str(uv)} if exact_uv else
+            {"PATH": str(uv.parent) + os.pathsep + os.environ.get("PATH", "")}
+        ),
+        "UV_PYTHON": str(base_python), "UV_PYTHON_DOWNLOADS": "never", "UV_OFFLINE": "1",
+        "UV_NO_CACHE": "0",
+    }
+    return clamp_same_volume_uv_cache(
+        env, slot if slot is not None else application,
+        cwd=str(cwd) if cwd is not None else None,
+    )
+
 
 def verify_installed_inputs(
     slot: Path, python: Path | None, module: str, *,
@@ -200,19 +473,33 @@ for name, expected in expected_origins.items():
             unquote(actual.path) == unquote(copied.path) and not actual.query and not actual.fragment, \
             f"{name} was not installed from its pinned slot wheel"
         if name in (expected_selection or []):
-            import base64, csv, io, zipfile
+            import base64, csv, io, sysconfig, zipfile
             with zipfile.ZipFile(slot / "wheels" / wheel["filename"]) as bundle:
                 records = [
                     member for member in bundle.namelist()
                     if member.count("/") == 1 and member.endswith(".dist-info/RECORD")
                 ]
                 assert len(records) == 1, f"{name} has ambiguous installed wheel RECORD"
+                data_directory = records[0].removesuffix(".dist-info/RECORD") + ".data"
                 data = bundle.read(records[0])
                 assert len(data) <= 4 << 20, f"{name} wheel RECORD exceeds its bound"
-                for member, recorded_hash, recorded_size in csv.reader(io.StringIO(data.decode("utf-8"))):
+                def check_member(row):
+                    member, recorded_hash, recorded_size = row
                     if member == records[0]:
-                        continue
-                    path = resolved(distribution.locate_file(member))
+                        return
+                    relative = pathlib.PurePosixPath(member)
+                    assert not relative.is_absolute() and ".." not in relative.parts and \
+                        not pathlib.PureWindowsPath(member).drive and chr(92) not in member, \
+                        f"{name} has an unsafe wheel member: {member}"
+                    if relative.parts[0] == data_directory:
+                        assert len(relative.parts) >= 3 and relative.parts[1] in \
+                            {"data", "purelib", "platlib"}, \
+                            f"{name} has an unsupported wheel relocation: {member}"
+                        # Wheel .data members are spread into the interpreter's install scheme.
+                        destination = pathlib.Path(sysconfig.get_path(relative.parts[1]))
+                        path = resolved(destination.joinpath(*relative.parts[2:]))
+                    else:
+                        path = resolved(distribution.locate_file(member))
                     native = pathlib.Path(native_path(path))
                     assert path.is_relative_to(slot) and native.stat().st_size == int(recorded_size), \
                         f"{name} installed member differs from its wheel: {member}"
@@ -223,6 +510,7 @@ for name, expected in expected_origins.items():
                             digest.update(chunk)
                     assert base64.urlsafe_b64encode(digest.digest()).rstrip(b"=").decode() == encoded, \
                         f"{name} installed content differs from its wheel: {member}"
+                _verify_wheel_members(csv.reader(io.StringIO(data.decode("utf-8"))), check_member)
     elif sys.argv[5] == "fresh":
         assert origin.get("url") == expected, f"{name} was not installed from frozen input"
     elif recorded_origins is not None:
@@ -239,6 +527,7 @@ for name in excluded_packages:
         continue
     raise AssertionError(f"excluded local package is installed: {name}")
 """
+    probe = _ORDERED_WHEEL_MEMBER_CHECK + probe
     if confirm_source_contents:
         probe += _SOURCE_WHEEL_CONTENT_CHECK
     probe = "import sys\ntry:\n" + "".join(

@@ -1,0 +1,22 @@
+# agent-ssh driver module for declarative Gateway SSH topology composition.
+module: gateway-ssh
+kind: composite
+composesOutboundDrivers: true
+summary: Ordered outbound agent-ssh drivers and declared Gateway SSH domain setup
+produces:
+  ssh_profile: false
+inbound_ports: none
+capabilities:
+  emit-profile: false
+  verify: false
+  install-client: false
+  provision-server: false
+  setup: true
+  status: true
+entrypoints:
+  setup:
+    windows: setup.py
+    posix: setup.py
+  status:
+    windows: status.py
+    posix: status.py

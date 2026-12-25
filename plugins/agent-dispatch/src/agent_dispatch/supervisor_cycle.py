@@ -6,8 +6,10 @@ import logging
 import time
 from typing import TYPE_CHECKING
 
-from .client import DispatchError
+from .client_errors import DispatchError
 from .action_controls import action_inhibited
+from .admission_holds import supervisor_inhibited
+from .placement_audit_outbox import PlacementAuditOutbox
 from .spawn_diagnostics import SpawnDiagnostics, diagnostic_text
 
 if TYPE_CHECKING:
@@ -29,9 +31,8 @@ def _poll(self: Supervisor, *, now: float, trace: SpawnDiagnostics) -> list[str]
     from . import bridge
     from .embody import EmbodyUnavailable
     from .ordinary_bridge import reserve_for_backend
-    from .spawn_factories import SpawnPreparationRetained
-    from . import supervisor as owner
-    from .supervisor_pool_allocator import begin_cycle
+    from .spawn_factories import SpawnPreparationRetained, request_failed_created_spawn_release
+    from .supervisor_pool_allocator import begin_cycle, instance_allocation_enabled
 
     try:
         configured_pool = begin_cycle(self)
@@ -45,6 +46,13 @@ def _poll(self: Supervisor, *, now: float, trace: SpawnDiagnostics) -> list[str]
             getattr(self, name)(**kwargs)
 
     call("reconcile")
+    with trace.stage("finalize_obsolete_closeouts"):
+        from .supervisor_relevance_finalize_first import sweep as finalize_obsolete_closeouts
+
+        try:
+            finalize_obsolete_closeouts(self)
+        except Exception as exc:  # An additive closeout sweep never gates the cycle.
+            log.error("relevance finalize-first sweep failed: %s", diagnostic_text(str(exc), trace.secrets))
     call("reconcile_reserving", now=now)
     call("release_requested_bodies", now=now)
     call("bind_headless_owner_sessions")
@@ -80,7 +88,10 @@ def _poll(self: Supervisor, *, now: float, trace: SpawnDiagnostics) -> list[str]
         return []
     with trace.stage("selection") as selected:
         eligible = list(self._eligible(now))
-        if configured_pool and not self.pool_allocation_enabled:
+        pool_enabled = configured_pool and instance_allocation_enabled(
+            self.pool_instance, broad_enabled=self.pool_allocation_enabled,
+        )
+        if configured_pool and not pool_enabled:
             eligible = [task for task in eligible if task.get("source") == "ci-repair"]
             trace.event("scheduling", "blocked", reason="pool_allocation_disabled")
         selected["eligible_count"] = len(eligible)
@@ -104,6 +115,10 @@ def _poll(self: Supervisor, *, now: float, trace: SpawnDiagnostics) -> list[str]
         with trace.stage("active_reservations"):
             active = len(self._active_reservations()) if legacy_needed else 0
     spawned: list[str] = []
+    # A spawn fn with per-cycle placement state (a fleet provider) starts fresh.
+    begin_placement = getattr(self.spawn_fn, "begin_placement_cycle", None)
+    if callable(begin_placement):
+        begin_placement()
     for task in eligible:
         task_trace = SpawnDiagnostics(
             supervisor_id=self.supervisor_id, cycle_id=trace.cycle_id,
@@ -142,12 +157,15 @@ def _poll(self: Supervisor, *, now: float, trace: SpawnDiagnostics) -> list[str]
             if action_inhibited("worker-admission", logger=log):
                 task_trace.event("scheduling", "blocked", reason="worker_admission_inhibited")
                 break
+            if supervisor_inhibited(self, task):
+                task_trace.event("scheduling", "blocked", reason="scoped_worker_admission_hold")
+                continue
             with task_trace.stage("reserve") as reserved:
                 resp = reserve_for_backend(
                     self.client, task, self.supervisor_id,
                     ordinary=getattr(self.spawn_fn, "ordinary_bridge_for", lambda _: False)(task),
                     restricted=getattr(self.spawn_fn, "restricted_bridge_for", lambda _: False)(task),
-                    instance=self.pool_instance if configured_pool and self.pool_allocation_enabled else None,
+                    instance=self.pool_instance if pool_enabled else None,
                     startup_timeout=self.reserving_timeout,
                     pool_driver=self._spawn_attribute(task, "pool_placement_driver", "") or None,
                 )
@@ -265,7 +283,7 @@ def _poll(self: Supervisor, *, now: float, trace: SpawnDiagnostics) -> list[str]
                              task["id"], key, diagnostic_text(str(handle.get("error")), task_trace.secrets))
                 elif spawn_task.get("spawn_worktree_ownership") == "created" and not handle.get("preserve_workspace"):
                     with task_trace.stage("request_failed_created_spawn_release"):
-                        owner.request_failed_created_spawn_release(
+                        request_failed_created_spawn_release(
                             self.client, key, handle, spawn_task, detail,
                         )
                     log.warning("spawn failed for task %s (%s): %s", task["id"], key,
@@ -279,8 +297,29 @@ def _poll(self: Supervisor, *, now: float, trace: SpawnDiagnostics) -> list[str]
         except DispatchError as exc:
             log.error("bookkeeping failed for reservation %s: %s", key,
                       diagnostic_text(str(exc), task_trace.secrets))
+        # Optional audit runs only after authoritative settlement, so it can never gate it.
+        record_placement_decision(self, task["id"], key, ok, handle)
     if self.event_wake is not None:
         with trace.stage("event_acknowledge"):
             self.event_wake.acknowledge()
     call("_sync_event_subscriptions")
     return spawned
+
+
+def record_placement_decision(
+    self: Supervisor, task_id: str, key: str, ok: bool, handle: dict[str, object],
+) -> None:
+    """Best-effort: hand the fleet spawn fn's placement decision to the
+    nonblocking audit outbox, which appends it as a task event off the cycle."""
+    take = getattr(self.spawn_fn, "take_placement_decision", None)
+    record = getattr(self.client, "record_placement_decision", None)
+    decision = take(task_id) if callable(take) else None
+    if not isinstance(decision, dict) or not callable(record):
+        return
+    decision = {**decision, "spawn_ok": bool(ok), "spawned_on": handle.get("machine")}
+    outbox = self.placement_audit
+    if outbox is None:
+        outbox = self.placement_audit = PlacementAuditOutbox(record)
+    if not outbox.submit(key, decision):
+        log.debug("placement decision for task %s (%s) omitted (audit sink unavailable or full)",
+                  task_id, key)

@@ -1,6 +1,21 @@
 #!/usr/bin/env bash
 # Dependency-light lifecycle gate for the agent-index payload and installed shim.
 set -u
+index_entry_finished() {
+    local code="$1" evidence="${BASH_SOURCE[0]%/*}/command-errors/command-errors.sh"
+    [[ "$code" -ne 0 ]] || return 0
+    if [[ -f "$evidence" ]] && . "$evidence" &&
+        declare -F command_error_write >/dev/null &&
+        command_error_write agent-index agent-index-runtime-gate explicit-error "$code"; then
+        :
+    else
+        printf '%s\n' 'command evidence unavailable (Index entry); inspect command-error discovery' >&2
+    fi
+}
+# The native gate is not errexit-based; capture refusals and unhandled shell
+# failures at exit without changing its conditional/provisioning semantics.
+trap 'index_entry_finished "$?"' EXIT
+
 export PYTHONUTF8=1
 unset PYTHONPATH PYTHONHOME AGENT_INDEX_RUNTIME_VERSION
 
@@ -28,8 +43,39 @@ RESOLVER="$SCRIPT_DIR/resolve-runtime.sh"
 COMMAND="${1:-status}"
 # Retained hook entry points never bootstrap or start a runtime.
 case "$COMMAND" in __cell-bootstrap|__cell-service-ensure) exit 0 ;; esac
-PY_GATE="$(command -v python3 || command -v python || true)"
+[ -f "$SCRIPT_DIR/_bootstrap_python/select.sh" ] || {
+    printf '%s\n' '[agent-index] prepared bootstrap selector is unavailable; use explicit setup. No installation was attempted.' >&2
+    exit 1
+}
+PY_GATE="$(bash "$SCRIPT_DIR/_bootstrap_python/select.sh")" || exit $?
 EFFECTIVE_RESOLVER="$SCRIPT_DIR/resolve_effective_config.py"
+PROBE_BOOTSTRAP="$SCRIPT_DIR/versioned_runtime_probe.py"
+if [ "$COMMAND" = installer-readiness ]; then
+    export COPILOT_EXTENSIONS_READONLY_PROBE=isolated-imports-v1
+fi
+
+_probe_refusal() {
+    if [ "$COMMAND" = installer-readiness ] && [ "$1" -eq 126 ]; then
+        [ -z "$2" ] || printf '%s\n' "$2"
+        exit 126
+    fi
+}
+
+_payload_reader() {
+    local script="$1"
+    shift
+    if [ "$COMMAND" = installer-readiness ]; then
+        if [ ! -f "$PROBE_BOOTSTRAP" ]; then
+            printf '%s\n' '{"schema":"copilot-extensions.probe-compatibility","version":1,"status":"unknown","requirement":"isolated-imports-v1","recovery":"update-owning-installation"}'
+            return 126
+        fi
+        "$PY_GATE" -I -B -X utf8 "$PROBE_BOOTSTRAP" \
+            --plugin agent-index --module agent_index \
+            --payload-only --script "$script" -- "$@"
+    else
+        "$PY_GATE" -B -E -X utf8 "$script" "$@"
+    fi
+}
 
 _emit_readiness() {
     local state="$1" detail="$2"
@@ -53,10 +99,13 @@ _emit_inactive() {
 if [ -z "$PY_GATE" ] || [ ! -f "$EFFECTIVE_RESOLVER" ]; then
     _configuration_failure
 fi
-EFFECTIVE_JSON="$("$PY_GATE" -E -X utf8 "$EFFECTIVE_RESOLVER" \
-    --cwd "${AGENT_INDEX_REPO:-$PWD}" 2>/dev/null)" || _configuration_failure
+EFFECTIVE_JSON="$(_payload_reader "$EFFECTIVE_RESOLVER" \
+    --cwd "${AGENT_INDEX_REPO:-$PWD}" 2>/dev/null)"
+effective_code=$?
+_probe_refusal "$effective_code" "$EFFECTIVE_JSON"
+[ "$effective_code" -eq 0 ] || _configuration_failure
 EFFECTIVE_FLAT="$(
-    printf '%s' "$EFFECTIVE_JSON" | "$PY_GATE" -E -X utf8 -c '
+    printf '%s' "$EFFECTIVE_JSON" | "$PY_GATE" -I -B -X utf8 -c '
 import json, sys
 value = json.load(sys.stdin)
 if (not isinstance(value, dict) or value.get("schema") != "agent-index.effective-config"
@@ -83,16 +132,24 @@ if [ "${EFFECTIVE_FIELDS[0]:-0}" != 1 ]; then
             '{"detail":"No effective .agent-index/config.yaml or repo-local agent-index overlay opts this repository in; session startup remains non-mutating.","module":"agent-index/runtime","schema":"copilot-extensions.module-readiness","state":"configuration-empty","version":1}'
         exit 0
     fi
-    _emit_inactive
-    case "$COMMAND" in status|__session-stamp) exit 0 ;; esac
-    exit 2
+    if { [ "$COMMAND" = stop ] || [ "$COMMAND" = restart ]; } &&
+       [ -n "${COPILOT_EXTENSIONS_MAINTENANCE_TOKEN:-}" ]; then
+        # Defer the inactive refusal until installation-context verifies active maintenance admission.
+        unset AGENT_INDEX_REPO
+    else
+        _emit_inactive
+        case "$COMMAND" in status|__session-stamp) exit 0 ;; esac
+        exit 2
+    fi
 fi
 # A reported base path is provenance, not an explicit merged-config override.
-[ -n "${EFFECTIVE_FIELDS[2]:-}" ] &&
-    export AGENT_INDEX_REPO="${EFFECTIVE_FIELDS[2]}"
-if [ "${EFFECTIVE_FIELDS[3]:-}" = forwarded ]; then
-    export AGENT_INDEX_FORWARDED=1
-    unset AGENT_INDEX_REPO
+if [ "${EFFECTIVE_FIELDS[0]:-0}" = 1 ]; then
+    [ -n "${EFFECTIVE_FIELDS[2]:-}" ] &&
+        export AGENT_INDEX_REPO="${EFFECTIVE_FIELDS[2]}"
+    if [ "${EFFECTIVE_FIELDS[3]:-}" = forwarded ]; then
+        export AGENT_INDEX_FORWARDED=1
+        unset AGENT_INDEX_REPO
+    fi
 fi
 SEP=$'\034'
 
@@ -316,16 +373,18 @@ else
     exit 126
 fi
 
-_find_management_python() {
-    local candidate
-    for candidate in python3 python; do
-        if command -v "$candidate" >/dev/null 2>&1; then
-            command -v "$candidate"
-            return 0
-        fi
-    done
-    return 1
-}
+# maintenance lifecycle admission: index-v1
+MAINTENANCE_STATE="$(_json_get "$RESOLUTION" "$(_json_path maintenance state)" 2>/dev/null || true)"
+MAINTENANCE_LIFECYCLE_ADMITTED=0
+if { [ "$COMMAND" = stop ] || [ "$COMMAND" = restart ]; } &&
+   [ -n "${COPILOT_EXTENSIONS_MAINTENANCE_TOKEN:-}" ] &&
+   [ "$MAINTENANCE_STATE" = active ]; then
+    MAINTENANCE_LIFECYCLE_ADMITTED=1
+fi
+if [ "${EFFECTIVE_FIELDS[0]:-0}" != 1 ] && [ "$MAINTENANCE_LIFECYCLE_ADMITTED" != 1 ]; then
+    _emit_inactive
+    exit 2
+fi
 
 if [ "$COMMAND" = __session-stamp ]; then
     [ -z "${AGENT_INDEX_FORWARDED:-}" ] || exit 0
@@ -335,7 +394,7 @@ if [ "$COMMAND" = __session-stamp ]; then
         exit 126
     fi
     # Python owns the no-follow lock descriptor through every metadata write.
-    "$PY_GATE" -I -X utf8 "$SCRIPT_DIR/session-stamp.py" "$ROOT" "$PAYLOAD_ROOT" "$ACTUAL_MODE"
+    "$PY_GATE" -I -B -X utf8 "$SCRIPT_DIR/session-stamp.py" "$ROOT" "$PAYLOAD_ROOT" "$ACTUAL_MODE"
     exit $?
 fi
 
@@ -358,8 +417,11 @@ _configured_role() {
         args+=(--repo "$AGENT_INDEX_REPO")
     fi
     if [ "${#args[@]}" -gt 2 ]; then
-        role="$("$PY_GATE" -E -X utf8 "$SCRIPT_DIR/resolve-activation-role.py" \
-            "${args[@]}" 2>/dev/null)" || return 2
+        role="$(_payload_reader "$SCRIPT_DIR/resolve-activation-role.py" \
+            "${args[@]}" 2>/dev/null)"
+        local role_code=$?
+        _probe_refusal "$role_code" "$role"
+        [ "$role_code" -eq 0 ] || return 2
         case "$role" in host|client) printf '%s' "$role"; return 0 ;; esac
         [ "$role" = unconfigured ] || return 2
         [ -z "${AGENT_INDEX_REPO:-}" ] || return 0
@@ -377,6 +439,35 @@ _configured_role() {
     esac
 }
 
+_admit_runtime_python() (
+    local expected="$1" provider="$SCRIPT_DIR/_bootstrap_python/bootstrap-uv.sh"
+    local capture="$SCRIPT_DIR/native_capture.sh" uv
+    # The outer gate retains its recorder; capture owns this subshell's EXIT.
+    trap - EXIT
+    # Release only this subshell's copies; the caller and provision lock retain theirs.
+    exec 5>&- 6>&- 7>&- 8>&- 9>&-
+    if [ ! -f "$capture" ]; then
+        capture="$PLUGIN_DIR/../../libs/agent-procutil/src/agent_procutil/native_capture.sh"
+    fi
+    if [ ! -f "$provider" ] || [ ! -f "$capture" ]; then
+        printf '%s\n' '[agent-index] application runtime admission support is unavailable; use explicit setup.' >&2
+        return 126
+    fi
+    uv="$(command -v uv)" || {
+        printf '%s\n' '[agent-index] uv is unavailable; prepare the command prerequisites through explicit setup.' >&2
+        return 126
+    }
+    # Capture owns the finite admission shell and UV, not the foreground application.
+    . "$capture"
+    if ! capture_native_process 10 "$BASH" -c \
+        '. "$1"; resolve_uv_runtime_python "$2" "$3"' \
+        index-runtime-admission "$provider" "$expected" "$uv"; then
+        printf '%s\n' '[agent-index] application runtime admission failed; use explicit setup.' >&2
+        return 126
+    fi
+    printf '%s\n' "$__native_capture_output"
+)
+
 _runtime_origin_ok() {
     local python="$1" expected_versions="${2:-}"
     local slot origin origin_dir origin_abs slot_abs expected_abs
@@ -393,10 +484,15 @@ _runtime_origin_ok() {
             *) return 1 ;;
         esac
     fi
+    local origin_args=(-c 'from pathlib import Path; import agent_index; print(Path(agent_index.__file__).resolve())')
+    if [ "$COMMAND" = installer-readiness ]; then
+        origin_args=("$PROBE_BOOTSTRAP" --plugin agent-index --module agent_index --origin)
+    fi
     origin="$(CDPATH= cd -- "$slot_abs" 2>/dev/null &&
-        "$python" -I -B -X utf8 -c \
-        'from pathlib import Path; import agent_index; print(Path(agent_index.__file__).resolve())' \
-        2>/dev/null)" || return 1
+        "$python" -I -B -X utf8 "${origin_args[@]}" 2>/dev/null)"
+    local origin_code=$?
+    _probe_refusal "$origin_code" "$origin"
+    [ "$origin_code" -eq 0 ] || return 1
     [ -n "$origin" ] && [ -f "$origin" ] || return 1
     origin_dir="$(dirname -- "$origin")"
     origin_abs="$(CDPATH= cd -- "$origin_dir" 2>/dev/null && pwd -P)/$(basename -- "$origin")" ||
@@ -416,16 +512,20 @@ _resolve_ready_runtime() {
             printf '%s\n' '[agent-index] installation-cell runtime validator is unavailable.' >&2
             exit 126
         }
-        cell_python="$(_find_management_python 2>/dev/null || true)"
-        [ -n "$cell_python" ] || {
-            printf '%s\n' '[agent-index] Python is unavailable for installation-cell validation.' >&2
-            exit 126
-        }
-        validation="$("$cell_python" -I -X utf8 "$cell_runtime" launch-validate \
+        cell_python="$PY_GATE"
+        local validation_args=("$cell_runtime")
+        if [ "$COMMAND" = installer-readiness ]; then
+            validation_args=(-B "$PROBE_BOOTSTRAP" --plugin agent-index --module agent_index
+                --payload-only --script "$cell_runtime" --)
+        fi
+        validation="$("$cell_python" -I -X utf8 "${validation_args[@]}" launch-validate \
             --context "$CONTEXT" \
             --expected-marketplace-id "$MARKETPLACE_ID" \
             --durable-home "$CONTEXT_DURABLE_HOME" \
-            "--command=$COMMAND")" || {
+            "--command=$COMMAND")"
+        local validation_code=$?
+        _probe_refusal "$validation_code" "$validation"
+        [ "$validation_code" -eq 0 ] || {
                 printf '%s\n' '[agent-index] selected installation runtime failed operative validation.' >&2
                 exit 126
             }
@@ -436,6 +536,9 @@ _resolve_ready_runtime() {
             start|transaction) ;;
             *) unset AGENT_INDEX_CELL_LOCK_TOKEN AGENT_INDEX_CELL_LOCK_ROOT ;;
         esac
+        if [ -n "${AGENT_RT_PY:-}" ]; then
+            AGENT_RT_PY="$(_admit_runtime_python "$AGENT_RT_PY")" || exit 126
+        fi
         if [ -n "${AGENT_RT_PY:-}" ] &&
            _runtime_origin_ok "$AGENT_RT_PY" "$ROOT/versions"; then
             if [ -n "$AGENT_RT_VERSION" ]; then
@@ -452,6 +555,13 @@ _resolve_ready_runtime() {
         export AGENT_RT_ROOT
         # shellcheck source=/dev/null
         . "$RESOLVER"
+        if [ -n "${AGENT_RT_ROOT:-}" ]; then
+            ROOT="$AGENT_RT_ROOT"
+            export AGENT_INDEX_HOME="$AGENT_RT_ROOT"
+        fi
+    fi
+    if [ -n "${AGENT_RT_PY:-}" ]; then
+        AGENT_RT_PY="$(_admit_runtime_python "$AGENT_RT_PY")" || exit 126
     fi
     if [ -n "${AGENT_RT_PY:-}" ] \
         && ! _runtime_origin_ok "$AGENT_RT_PY"; then
@@ -547,11 +657,13 @@ _select_snapshot_installer() {
 }
 
 PROVISION_LOCK_DIR=""
+PROVISION_LOCK_FD_HELD=0
 _acquire_provision_lock() {
     mkdir -p "$ROOT"
     if command -v flock >/dev/null 2>&1; then
         exec 9>"$ROOT/.provision.lock"
         flock 9
+        PROVISION_LOCK_FD_HELD=1
         return 0
     fi
     PROVISION_LOCK_DIR="$ROOT/.provision.lock.d"
@@ -575,6 +687,7 @@ _release_provision_lock() {
     else
         flock -u 9 2>/dev/null || true
         exec 9>&-
+        PROVISION_LOCK_FD_HELD=0
     fi
 }
 
@@ -667,13 +780,24 @@ _restore_setup_role() {
     SETUP_ROLE_TEMPORARY=0
 }
 
+_run_runtime() {
+    if [ -f "$SCRIPT_DIR/command-errors.pyz" ]; then
+        exec "$AGENT_RT_PY" -I -X utf8 "$SCRIPT_DIR/command-errors.pyz" run agent-index agent-index-runtime agent_index -- "$@"
+    fi
+    printf '[agent-index] command evidence support unavailable; original command continues.\n' >&2
+    exec "$AGENT_RT_PY" -I -X utf8 -m agent_index "$@"
+}
+
 _resolve_ready_runtime
-ROLE="$(_configured_role)" || _configuration_failure
+ROLE="$(_configured_role)"
+role_code=$?
+_probe_refusal "$role_code" "$ROLE"
+[ "$role_code" -eq 0 ] || _configuration_failure
 RUNTIME_STATE="$(_runtime_state)"
 
 case "$COMMAND" in
     --version|version)
-        if [ -n "${AGENT_RT_PY:-}" ]; then exec "$AGENT_RT_PY" -I -X utf8 -m agent_index "$@"; fi
+        if [ -n "${AGENT_RT_PY:-}" ]; then _run_runtime "$@"; fi
         _version
         exit 0
         ;;
@@ -686,10 +810,13 @@ case "$COMMAND" in
             fi
             exit 0
         fi
-        exec "$AGENT_RT_PY" -I -X utf8 -m agent_index "$@"
+        _run_runtime "$@"
         ;;
     installer-readiness)
-        if [ -n "${AGENT_RT_PY:-}" ]; then exec "$AGENT_RT_PY" -I -B -X utf8 -m agent_index "$@"; fi
+        if [ -n "${AGENT_RT_PY:-}" ]; then
+            exec "$AGENT_RT_PY" -I -B -X utf8 "$PROBE_BOOTSTRAP" \
+                --plugin agent-index --module agent_index -- "$@"
+        fi
         if [ -z "$ROLE" ]; then
             _emit_readiness configuration-empty 'No indexer is designated for the current repository.'
             exit 0
@@ -705,7 +832,7 @@ case "$COMMAND" in
             esac
             exit 0
         fi
-        if [ -n "${AGENT_RT_PY:-}" ]; then exec "$AGENT_RT_PY" -I -X utf8 -m agent_index "$@"; fi
+        if [ -n "${AGENT_RT_PY:-}" ]; then _run_runtime "$@"; fi
         case " $* " in
             *" --json "*) printf '%s\n' '{"role":"'"$ROLE"'","setup_required":false,"state":"ready"}' ;;
             *) printf '%s\n' "$ROLE" ;;
@@ -719,12 +846,26 @@ case "$COMMAND" in
         fi
         ;;
     *)
-        if [ -z "$ROLE" ]; then
+        if [ -z "$ROLE" ] && [ "$MAINTENANCE_LIFECYCLE_ADMITTED" != 1 ]; then
             _emit_setup_required "$RUNTIME_STATE"
             exit 2
         fi
         ;;
 esac
+
+if [ "$MAINTENANCE_LIFECYCLE_ADMITTED" = 1 ]; then
+    if [ "$COMMAND" = stop ]; then
+        # Normalize every maintenance-admitted stop to local host routing and
+        # the installation directory so both current and older runtimes drain
+        # only this installation's local daemon (never a remote client endpoint,
+        # and unaffected by an unrelated git repository in cwd).
+        unset AGENT_INDEX_REPO AGENT_INDEX_CONFIG_DATA_B64 AGENT_INDEX_EFFECTIVE_CONFIG AGENT_INDEX_ENDPOINT
+        export AGENT_INDEX_ROLE=host
+        [ -d "$ROOT" ] && cd "$ROOT"
+    elif [ "$COMMAND" = restart ] && [ "$ACTUAL_MODE" != namespaced ]; then
+        unset COPILOT_EXTENSIONS_MAINTENANCE_TOKEN
+    fi
+fi
 
 if [ -z "${AGENT_RT_PY:-}" ]; then
     if [ -n "${AGENT_INDEX_FORWARDED:-}" ]; then
@@ -747,7 +888,7 @@ if [ -z "${AGENT_RT_PY:-}" ]; then
 fi
 
 if [ "$COMMAND" = setup ]; then
-    SETUP_OUTPUT="$("$AGENT_RT_PY" -I -X utf8 -m agent_index "$@")"
+    SETUP_OUTPUT="$(_run_runtime "$@")"
     SETUP_RC=$?
     _restore_setup_role
     [ -n "$SETUP_OUTPUT" ] && printf '%s\n' "$SETUP_OUTPUT"
@@ -755,4 +896,4 @@ if [ "$COMMAND" = setup ]; then
     exit 0
 fi
 
-exec "$AGENT_RT_PY" -I -X utf8 -m agent_index "$@"
+_run_runtime "$@"

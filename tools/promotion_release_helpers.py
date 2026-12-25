@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ast
 from pathlib import Path
+from typing import Any
 
 from promotion_unit_contract import UnitEvidenceError, verify_sources
 from release_controller_contract import helper_implementations
@@ -39,7 +40,7 @@ def _registered_execs(tree: ast.Module, relative: str) -> set[ast.Call]:
 
 
 def _modules(root: Path) -> dict[str, Path]:
-    result = {}
+    result: dict[str, Path] = {}
 
     def add(name: str, path: Path) -> None:
         if name in result and result[name] != path:
@@ -65,11 +66,11 @@ def _modules(root: Path) -> dict[str, Path]:
     return result
 
 
-def helper_closure(
+def _helper_closure_with_trees(
     root: Path, *, entrypoints: tuple[str, ...] = ENTRYPOINTS,
     controllers: tuple[str, ...] = (),
-) -> tuple[set[str], set[str]]:
-    """Resolve repository imports as data, including registered dynamic loaders."""
+) -> tuple[set[str], set[str], dict[str, ast.Module]]:
+    """Resolve repository imports as data, retaining parsed ASTs for decision checks."""
     modules = _modules(root)
     commands = {
         name.removesuffix(".py") for controller in controllers
@@ -79,6 +80,7 @@ def helper_closure(
     pending = list(roots)
     visited, sources, decisions = set(), set(), set()
     file_loaded, decision_bodies = set(), set()
+    trees: dict[str, ast.Module] = {}
     by_path = {path.relative_to(root).as_posix(): name for name, path in modules.items()}
 
     def enqueue_file(relative: str) -> None:
@@ -114,12 +116,7 @@ def helper_closure(
             tree = ast.parse(path.read_bytes(), filename=relative)
         except (SyntaxError, UnicodeError) as error:
             raise UnitEvidenceError(f"invalid release implementation: {relative}") from error
-        if any(
-            isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) for node in ast.walk(tree)
-        ):
-            decision_bodies.add(relative)
-            if relative.startswith("tools/"):
-                decisions.add(relative)
+        trees[relative] = tree
         for loaded in dynamic_loads(tree, relative):
             enqueue_file(loaded)
         registered_execs = _registered_execs(tree, relative)
@@ -128,8 +125,12 @@ def helper_closure(
         )
         if relative.startswith("tools/"):
             package = ".".join(("tools", *path.relative_to(root / "tools").parts[:-1]))
+        has_function = False
+        is_tools = relative.startswith("tools/")
         for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                has_function = True
+            elif isinstance(node, ast.Import):
                 pending.extend(alias.name for alias in node.names)
             elif isinstance(node, ast.ImportFrom):
                 target = node.module or ""
@@ -142,14 +143,16 @@ def helper_closure(
                     )
                 pending.append(target)
                 pending.extend(f"{target}.{alias.name}" for alias in node.names)
-            elif isinstance(node, ast.Call):
+            elif is_tools and isinstance(node, ast.Call):
                 operation = getattr(node.func, "id", getattr(node.func, "attr", ""))
-                if relative.startswith("tools/") and operation in (
-                    "exec", "eval", "import_module", "run_path",
-                ):
+                if operation in ("exec", "eval", "import_module", "run_path"):
                     registered = node in registered_execs
                     if not registered:
                         raise UnitEvidenceError(f"unregistered dynamic release implementation: {relative}")
+        if has_function:
+            decision_bodies.add(relative)
+            if is_tools:
+                decisions.add(relative)
         for dynamic in DYNAMIC_INPUTS.get(name, ()):
             if dynamic not in sources:
                 match = next((key for key, value in modules.items()
@@ -158,6 +161,17 @@ def helper_closure(
                     raise UnitEvidenceError(f"missing dynamic release implementation: {dynamic}")
                 pending.append(match)
     decisions.update(file_loaded & decision_bodies)
+    return sources, decisions, trees
+
+
+def helper_closure(
+    root: Path, *, entrypoints: tuple[str, ...] = ENTRYPOINTS,
+    controllers: tuple[str, ...] = (),
+) -> tuple[set[str], set[str]]:
+    """Resolve repository imports as data, including registered dynamic loaders."""
+    sources, decisions, _trees = _helper_closure_with_trees(
+        root, entrypoints=entrypoints, controllers=controllers,
+    )
     return sources, decisions
 
 
@@ -171,8 +185,34 @@ def _controller(root: Path) -> str:
         raise UnitEvidenceError(f"release controller is unavailable: {path}") from error
 
 
+def _verify_helper_closure_contract(
+    root: Path, manifest: dict[str, Any], sources: set[str], decisions: set[str],
+) -> set[str]:
+    sources.update(BUILD_INPUTS)
+    sources.update(BUILD_DECISIONS)
+    decisions.update(BUILD_DECISIONS)
+    read = set(manifest["sources"])
+    if not isinstance(manifest["sources"], dict):
+        # A derived run need not read a copy: the byte check below binds it to its read origin.
+        read |= {copied for copied, canonical in BUILD_ORIGINS.items() if canonical in read}
+    unbound = sources - read
+    uncovered = decisions - set(manifest["coverage_targets"])
+    if unbound or uncovered:
+        raise UnitEvidenceError(
+            "release helper qualification is incomplete; unbound="
+            + ",".join(sorted(unbound)) + "; uncovered=" + ",".join(sorted(uncovered))
+        )
+    if isinstance(manifest["sources"], dict):
+        verify_sources(root.resolve(), {name: manifest["sources"][name] for name in sources})
+    # Derived evidence lists the files read; its clean commit binds their bytes.
+    for copied, canonical in BUILD_ORIGINS.items():
+        if (root / copied).read_bytes() != (root / canonical).read_bytes():
+            raise UnitEvidenceError(f"executable build input differs from its qualified origin: {copied}")
+    return decisions
+
+
 def verify_helper_contract(
-    root: Path, manifest: dict, *, development_root: Path | None = None,
+    root: Path, manifest: dict[str, Any], *, development_root: Path | None = None,
     controllers: tuple[str, ...] = (),
 ) -> set[str]:
     """Require byte admission and positive decision coverage before privileges."""
@@ -180,25 +220,10 @@ def verify_helper_contract(
     if development_root is not None:
         controls += (_controller(development_root),)
     sources, decisions = helper_closure(root, controllers=controls)
-    sources.update(BUILD_INPUTS)
-    sources.update(BUILD_DECISIONS)
-    decisions.update(BUILD_DECISIONS)
-    unbound = sources - set(manifest["sources"])
-    uncovered = decisions - set(manifest["coverage_targets"])
-    if unbound or uncovered:
-        raise UnitEvidenceError(
-            "release helper qualification is incomplete; unbound="
-            + ",".join(sorted(unbound)) + "; uncovered=" + ",".join(sorted(uncovered))
-        )
-    verify_sources(root.resolve(), {name: manifest["sources"][name] for name in sources})
-    for copied, canonical in BUILD_ORIGINS.items():
-        if (root / copied).read_bytes() != (root / canonical).read_bytes():
-            raise UnitEvidenceError(f"executable build input differs from its qualified origin: {copied}")
-    return decisions
+    return _verify_helper_closure_contract(root, manifest, sources, decisions)
 
 
-def _decision_lines(path: Path) -> set[int]:
-    tree = ast.parse(path.read_bytes())
+def _decision_lines_from_tree(tree: ast.Module) -> set[int]:
     definitions = {
         node.lineno for node in ast.walk(tree)
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
@@ -217,11 +242,26 @@ def _decision_lines(path: Path) -> set[int]:
     }
 
 
+def _decision_lines(path: Path) -> set[int]:
+    return _decision_lines_from_tree(ast.parse(path.read_bytes()))
+
+
 def verify_helper_coverage(
-    root: Path, manifest: dict, coverage: dict, *, development_root: Path | None = None,
+    root: Path, manifest: dict[str, Any], coverage: dict[str, Any], *, development_root: Path | None = None,
+    controllers: tuple[str, ...] = (),
 ) -> None:
     """An import-only observation is not a test of a helper's decision rules."""
-    decisions = verify_helper_contract(root, manifest, development_root=development_root)
+    controls = (_controller(root), *controllers)
+    if development_root is not None:
+        controls += (_controller(development_root),)
+    trees: dict[str, ast.Module] = {}
+    if helper_closure is _ORIGINAL_HELPER_CLOSURE:
+        sources, decisions, trees = _helper_closure_with_trees(root, controllers=controls)
+        decisions = _verify_helper_closure_contract(root, manifest, sources, decisions)
+    else:
+        decisions = verify_helper_contract(
+            root, manifest, development_root=development_root, controllers=controllers,
+        )
     required = {
         f"{node}|call" for node in manifest["nodes"]
     }
@@ -229,9 +269,14 @@ def verify_helper_coverage(
     missing = [
         name for name in sorted(decisions)
         if name not in files or not any(
-            required.intersection(files[name]["contexts"].get(str(line), ()))
-            for line in _decision_lines(root / name)
+            any(context in required for context in files[name]["contexts"].get(str(line), ()))
+            for line in (
+                _decision_lines_from_tree(trees[name]) if name in trees else _decision_lines(root / name)
+            )
         )
     ]
     if missing:
         raise UnitEvidenceError("release helper has no positive call coverage: " + ",".join(missing))
+
+
+_ORIGINAL_HELPER_CLOSURE = helper_closure

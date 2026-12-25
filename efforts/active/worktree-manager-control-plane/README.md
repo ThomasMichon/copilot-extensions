@@ -113,6 +113,7 @@ item in this umbrella.
 | Profile preparation implementer | Owns only the reviewed pre-adoption dependency-preparation follow-up under #11989; preserves #356/#8545 setup and #11976 acquisition ownership. | Managed source worktree; public source handle `sluggish-gasket`; coordination through #11989 and the linked subplan. |
 | First-run front-door implementer | Bounded #542 Manager entry, no-project presentation and existing-owner diagnostic/action composition; no configuration writer or rollout takeover. | Managed source worktree; public source handle `patient-knob`; coordination through #542 and the linked Phase 4 plan. |
 | Optional Sync-progress implementer | Bounded #4183 LP1-LP3/LPV Sync producer/local-consumer source increment accepted, including complete CLI comparison; other verbs/runtime/platform lanes stay separate, with no PK/WI ownership or rollout. | Managed source worktree; public source handle `patient-knob`; coordination through #4183 and the linked optional-progress plan. |
+| Native-wheel configuration implementer | Finite #4102/#4305 helper/fragment source and scope/default documentation accepted in #13524; native-wheel, version-selection, installer and legacy-file-retirement ownership remain separate. | Managed source worktree; public source handle `patient-knob`; finite discussion reservation on #4102. |
 
 ## Context
 
@@ -982,6 +983,14 @@ consumes the backstage already merged through #6427 rather than recreating it.
 Direct writes are machine-local; repository, knowledge, plugin, and preset
 sources are read-only. The sequencing and validation below are
 _(agent-recommended)_ realizations of that operator-approved boundary.
+
+- [ ] Receive the complete finite
+      [#356 first-repository adoption contract](phase-5-configuration-workbench.md#complete-finite-first-repository-adoption-from-356):
+      guided local OR remote-URL/chosen-root OR skip, discovery/consent-driven
+      registration and actual knowledge linking. Retain FA356-P1 through P7,
+      local V1 through V5, this ROOT's FA356-G and continuing Coordination.
+      The bounded #8545 shared setup seam and all other owners stay separate;
+      reviewed receiving is not implementation or a source disposition.
 
 - [ ] Optional bootstrap repository caller (#8545): establish core readiness,
       then compose attended acquisition and explicitly trusted repository setup.
@@ -2445,6 +2454,11 @@ not an implementation assignment or accepted source disposition.)_
 
 #### #4305 - Supported wheel forwarding
 
+The [finite native-wheel source acceptance](phase-psmux-native-wheel.md)
+records #13524 and its exact-source qualification. It does not check off
+the whole wheel or #4102 acceptance: actual native event evidence and
+whole-contract reconciliation remain separate.
+
 - [ ] **M4305-P1:** Preserve original reported PSMux 3.3.4 context:
   `send-keys -M` was unsupported after clearing default bindings. Establish
   an actually supported forwarding mechanism OR an explicit reviewed,
@@ -2704,6 +2718,16 @@ version-consistency guard; do not build competing mechanisms.
 
 ## Validation Plan
 
+- [ ] **FA356-G:** Resolve every
+  [FA356 Plan/local Validation clause](phase-5-configuration-workbench.md#complete-first-repository-adoption-validation-from-356)
+  at the finite first-repository/discovery/knowledge-linking tier. Preserve
+  literal local OR remote-with-chosen-root OR skip and the two discovery
+  cases without mandatory simultaneous inputs. Exercise actual owner paths,
+  consent/decline and usable readiness; retain source immutability and the
+  bounded #8545 shared setup seam. The applicable fresh-install/UI/native
+  matrix and all other phase owners remain. Planned intake is neither
+  technical completion nor permission for source/provider/runtime effects.
+
 - [ ] **M13-G4204-4182:** Resolve P3/V2/C2 as the #4182 consumer-display
   slice only. Preserve its separate source claim, unresolved semantic
   decision and #3791's conditional demand/materialization/readback duties.
@@ -2957,6 +2981,27 @@ tiers without imposing every-host or native-on-every-leaf requirements.
 
 ## Coordination
 
+The [finite native-wheel plan](phase-psmux-native-wheel.md) uses #4102's
+discussion reservation for helper/fragment source and directly related
+scope/default documentation only. Preserve #13507's version-selection,
+side-by-side installation and path/launcher ownership, ordinary tmux and
+all existing native/session/configuration/resource custodians. No live mux
+query, key event, installation, personal configuration edit or legacy-file
+retirement is admitted. M4305-LV/G and the parent remain open until their
+actual evidence and accepted capability disposition are reconciled.
+
+**FA356:** Keep the existing Manager/domain claim process, #542 assignment,
+bounded #8545 shared setup transfer and #11989/#11976 dependency/acquisition
+owners. The [complete Phase 5 intake](phase-5-configuration-workbench.md#complete-finite-first-repository-adoption-from-356)
+prospectively reconciles only #356's separate-OPEN tracking reference after
+actual reviewed delivery and FA356-V5's ENTIRE CURRENT ROOT/Phase 5/source
+readback. All other execution tokens, Participants, check states, historical
+credit, claims and source/native/resource gates remain. No implementation
+claim, resource transfer, expiry or generic owner-ACK requirement is created.
+Retain #356 if any complete scope, literal alternative or actual restriction
+cannot survive; a separate supported administrative judgment is
+`NOT_PLANNED`, never technical `COMPLETED`. Keep this parent Active.
+
 The finite #4118 intake below receives the Manager Picker consumer only.
 Worktrees creation/producer stamps and Bridge launch/session/API stay with
 their existing owners. Preserve all incumbent claims, source/resource
@@ -3148,6 +3193,44 @@ receiver readback; all other source-specific intake conditions remain in their
 own scopes. No source/resource/physical custody or updater authority transfers.
 
 ## Journal
+
+### 2026-11-19 - Finite native-wheel source accepted
+
+Implementation #13524 is merged after genuine current-head approval,
+required CI and 128 exact-head disposable Windows controls with zero
+failed/skipped cases. The [finite receipt](phase-psmux-native-wheel.md#journal)
+accepts only W-P1..5/W-V1..4, including the validation-fixture prerequisites.
+All direct M4305/global check states, the broader #4102 contract and native,
+installer, session, configuration, legacy-file and resource owners remain.
+
+### 2026-11-19 - Finite native-wheel configuration proposal
+
+The complete current #4102 discussion and #4305 tracking-only subsumption
+retain the supported-wheel and default-policy contracts. Both current
+PowerShell configuration producers still emit tmux-style mouse bindings.
+Upstream PSMux 3.3.4 and 3.4.0 sources instead expose native, bidirectional
+mouse-event paths, with different application-capability gates. The linked
+[proposal](phase-psmux-native-wheel.md) distinguishes those gates and retains
+unqualified native/installed acceptance rather than presenting source-file
+application or binding removal as proof that a frontend receives events.
+
+The finite discussion reservation is held by `patient-knob`. The current
+open side-by-side installation PR remains independently owned. This proposal
+changes no production code, runtime policy, version floor, settings or
+resource custody.
+
+### 2026-11-16 - Complete finite first-repository adoption proposal
+
+The complete #356 contract is now proposed directly in Phase 5 as FA356-P1
+through P7, local V1 through V5, the actual global FA356-G row and continuing
+Coordination. The bounded setup seam's actual transfer to #8545 is retained,
+with discovery/UI/local-remote-skip still outside that transfer. Historical
+read-model and narrower registration/binding delivery are partial credit,
+not the complete fresh-install outcome. Only #356's historical separate-OPEN
+tracking reference is prospectively reconciled after normal reviewed actual
+delivery and ENTIRE CURRENT ROOT, complete Phase 5 and source readback.
+No receiving receipt, issue closure, implementation, native execution,
+rollout or change to incumbent check states or custody is claimed.
 
 ### 2026-11-14 - Finite terminal-theme receiving proposal
 

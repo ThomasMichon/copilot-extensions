@@ -11,6 +11,55 @@ The engine is generic and public. Sensitive modules (install SSH, change power
 settings, bootstrap WSL, install package managers, and similar machine-specific
 actions) and per-machine data stay in the consuming repo.
 
+The foreground command admits its selected complete application interpreter
+through prepared UV with managed-only, no-download lookup. It never substitutes
+the payload's bootstrap version or an ambient Python. Missing UV or admission
+support fails before application import; use explicit setup to prepare it.
+Installation-context selection, first-use provisioning and its lock remain
+with their existing owners. Configuration and health collection still require
+an already provisioned runtime. Health capability checks and isolated readiness
+probes retain their separate entrypoints; PowerShell Legacy argument forwarding
+preserves empty, quoted and Unicode values plus native string conversion of
+numeric variables for both script and module entries.
+See the [inert command controls](tests/README.md) for qualification and limits.
+
+Explicit `install`, `init`, `provision` and `cell-provision` establish UV and
+the Installer Engine's declared managed bootstrap Python before Python-backed
+admission, source identity or the Windows cell watchdog. Missing UV uses
+Astral's official user-local prerequisite installer and its durable command
+exposure, not ambient Python or a private runtime's UV copy. Acquisition and
+discovery share the configured `UV_UNMANAGED_INSTALL` or `UV_INSTALL_DIR`
+destination, otherwise honoring `XDG_BIN_HOME` or `XDG_DATA_HOME/../bin` before
+the user-local `.local/bin` default.
+Slot validation and source-qualified stamping only inspect already-prepared
+prerequisites. Native legacy POSIX `stamp` and PowerShell `stamp-binstub`
+avoid eager UV selection while retaining their original transaction/admission
+owners; source-qualified stamping still validates its identity.
+The five early cell
+lifecycle actions retain their separate prepared-only ingress. Closed-wheel
+inputs remain explicit. Application construction uses the canonical managed
+venv owner with its independent Python requirement, then restores governed
+dependency/feed configuration for package installation. Bootstrap consumes the
+existing installer deadline rather than renewing the downstream watchdog.
+The PowerShell self-stage default remains an output-inactivity watchdog;
+caller-supplied deadlines retain elapsed-time enforcement or explicit disable.
+
+Legacy uninstall also inspects that prepared managed helper rather than
+enumerating ambient Python or launcher installations. Its original lexical
+and resolved executable/prefix checks still require an interpreter outside
+the removal root. POSIX passes the same admitted interpreter to its existing
+no-flock transaction path. Missing prerequisites refuse without acquisition;
+the canonical finite-removal owner, live leases and durable-state preservation
+are unchanged. Generic native-stamp transaction prerequisites remain separate.
+
+The POSIX session-start manifest check uses the installation-context native JSON
+reader, as its governance check already does. It does not start Python or UV.
+All fields use one native byte-preserving snapshot; decoded path/version captures
+retain trailing linefeeds rather than selecting another identity.
+Malformed, duplicate/case-ambiguous-key and invalid-UTF-8 manifests cannot trigger
+publication. First-use stamping, cell admission and the existing installer launch
+owner remain unchanged; the PowerShell counterpart continues to read JSON natively.
+
 The PowerShell installer's declared, captured human output initializes UTF-8
 only when requested by its admitting parent. Construction diagnostics use
 the existing dual-stream helper; the finite Python lifecycle producer honors
@@ -162,10 +211,10 @@ so an inherited finite guardian is not unlocked by the caller's exit trap.
   needs no adopted repo, registry, or `agent-worktrees` at all -- the fallback
   destination when no knowledge/control repo is bound or reachable.
 - **Restore is relationship-aware.** Bare `plan`, `validate`, and `restore`
-  reconcile the adopted project containing CWD plus its directly bound required
-  supplemental repository. This keeps a stateless harness and its knowledge
-  packages together without pulling in unrelated projects. `--repo` selects one
-  physical repository exactly; `--all-projects` selects the full machine union.
+  select the adopted project containing your working directory and its directly
+  required supplemental repository, or just the current Git repository if it
+  is not an adopted project. Outside Git, these commands use the same machine-wide
+  package set as `--all-projects`. `--repo` selects exactly one repository.
 - **Restore is on-demand.** Session start reconciles the **agent-machines
   runtime** only; it never applies machine state.
 - **Declarative resources.** Beyond Copilot settings, a package can declare typed
@@ -194,7 +243,10 @@ so an inherited finite guardian is not unlocked by the caller's exit trap.
   scheduled `fleet-update` resource opts a machine into a daily Scheduled
   Task/`systemd --user` timer that runs `worktree-manager update` -- the
   fleet-wide plugin install/update orchestrator the Worktree Manager already
-  owns -- asynchronously, without waiting on an interactive session. Uses its
+  owns -- asynchronously, without waiting on an interactive session. Explicit
+  `fleet-update run` negotiates the selected Manager and respects update ownership;
+  newly reconciled Linux timers use that caller too. Existing direct actions and
+  Windows tasks do not yet use that boundary. Uses its
   own state directory, lock namespace, and scheduled-task family from
   self-update's, so a bug in one can never affect the other's already-
   deployed mechanism. See [`docs/resources.md`](docs/resources.md#fleet-update).
@@ -250,6 +302,18 @@ closure in read-only/no-self-provision mode:
 agent-machines installation-repair --project-root <project>
 agent-machines installation-repair --project-root <project> --module <marketplace-id>::<plugin>/<module>
 ```
+
+Readiness actions run from the selected project root, even when the caller
+starts elsewhere, so repository-aware owners inspect that project's
+configuration rather than their installed payload directory. The admitted plan
+binds this root, and each probe refuses a missing or indirect project path.
+Manifest action targets remain payload-qualified absolute paths. Installer
+actions retain their payload working directory and existing apply authority.
+Read-only children retain only absolute PATH directories and disable implicit
+Windows current-directory command lookup. An all-relative PATH fails closed;
+it never becomes an empty, current-directory-searching PATH. They also remove
+`BASH_ENV`, so Bash cannot source a project-relative startup file before the
+admitted readiness script. Installer environments remain unchanged.
 
 For an explicit complete required-module selection, use `--required` instead of
 `--module`. It selects every discovered required module and its transitive
@@ -316,6 +380,10 @@ hash unrelated payload files or qualify installer executables. Its purpose-bound
 digest cannot authorize ordinary repair apply, including for an empty required
 set. Full repair planning and apply retain their existing payload hashes,
 per-leaf path checks and installer qualification.
+Full payload hashing streams content in 64 KiB chunks, admitting up to 256 MiB
+across at most 8,192 files, with an 8 MiB per-file limit. Larger or changing
+inputs remain refused; content beyond the former 64 MiB total participates in
+the same stale-plan identity.
 Declaration and action paths are checked in their original form, including
 payload-relative ancestors, before resolving a target. Symlinks and reparse
 points remain refused even when their destinations stay inside the payload.
@@ -426,6 +494,12 @@ installed plugin payload:
 - on first command use, the binstub self-provisions the venv;
 - after a payload version change, it reconciles the runtime in the background.
 
+On Windows, a legacy stamp preserves the released test files as part of the
+payload. Reconciliation reuses a completed runtime when the release payload
+is unchanged. If the contents differ at the same version, the installer reports
+both payload hashes when available and refuses to replace the completed slot,
+even with `-Force`. Use the original release payload or install a newer version.
+
 Manual bootstrap/repair from the plugin directory:
 
 ```powershell
@@ -487,7 +561,15 @@ unfinished publication and never removes a pre-existing snapshot.
 `cell-deactivate`, `cell-repair`, and `cell-uninstall` (PowerShell:
 `scripts\init.ps1 -Action cell-attribute-legacy`, `cell-retire-legacy`,
 `cell-deactivate`, `cell-repair`, or `cell-uninstall`) use the same
-stdlib-only management engine and an existing Python 3.10+ interpreter. They
+stdlib-only management engine and the prepared UV-managed installer interpreter.
+The early entrypoints inspect the canonical
+`installer-instance-python-version.txt` request, independently of the cell's
+selected application runtime. Source checkouts reference the canonical
+Installer Engine; release payloads contain the provider, request and native
+capture support. Selection has a finite thirty-second work budget and does not
+download Python, install UV or fall back to PATH Python. Missing prerequisites
+require explicit setup. Lifecycle authorization and state checks remain in the
+existing management engine. They
 never self-provision a toolchain or trust an inherited context/action.
 
 Legacy attribution requires these explicit inputs:
@@ -611,9 +693,9 @@ agent-machines discover                 # packages gated to this machine
 agent-machines doctor                   # layout health across adopted repos
 agent-machines migrate --repo myrepo    # preview legacy -> canonical moves
 agent-machines migrate --repo myrepo --apply
-agent-machines plan                     # current project + required supplement
-agent-machines validate                 # project-scope conflict validation
-agent-machines restore                  # project-scope dry-run preview
+agent-machines plan                     # show the plan for the default scope
+agent-machines validate                 # check the default scope for conflicts
+agent-machines restore                  # preview changes for the default scope
 agent-machines restore --all-projects   # full machine-scoped union
 agent-machines restore --repo myrepo    # another single repo
 agent-machines restore --only ssh       # preview one surface/module
@@ -635,15 +717,23 @@ agent-machines provision-playwright-cli --json
 agent-machines version
 ```
 
-`plan`, `validate`, and `restore` default to the adopted project containing CWD
-plus its directly required supplemental repository. The relationship must be
-active, explicitly configured, and canonically registered; an unavailable
-required repository fails loudly. Use `--repo <name-or-path>` for exactly one
-physical repository (including an intentional local-only recovery), or
-`--all-projects` for the full adopted-project plus supplemental-repository
-machine union. Entering a supplemental repository directly does not pull its
-requiring project back into scope. A CWD outside Git fails rather than silently
-broadening scope.
+Inside a Git repository, `plan`, `validate`, and `restore` default to the
+adopted project containing your working directory plus its directly required
+supplemental repository, or just the current repository if it is not an
+adopted project. The relationship must be active, explicitly configured, and
+canonically registered. An unavailable required repository causes an error.
+Entering a supplemental repository directly does not include the project that
+requires it.
+
+Outside a Git repository, these commands default to `all-projects`: the full
+package set from registered adopted projects, their required supplemental
+repositories, and user-scoped packages. Use `--all-projects` to select this
+scope from anywhere, or `--repo <name-or-path>` to select exactly one repository.
+If Git cannot determine the working directory's repository, these commands
+report an error instead of defaulting to `all-projects`.
+`validate` checks the combined package set for conflicts, and `restore`
+refuses to proceed if validation finds errors.
+
 `restore` defaults to a dry-run. `--apply` writes changes. `--only` filters by
 logical surface (`settings`, `permissions`, `trustedFolders`) or module name.
 Module stdout is shown by default in dry-runs, hidden during apply unless
@@ -901,6 +991,13 @@ The resolver requires the exact source-qualified active plugin, validates its
 `COPILOT_PLUGIN_ROOT`, and fails the module when that attributable provider is
 unavailable.
 
+A plugin is active for this check when the package's own repository enables it
+in `.github/copilot/settings.json` or `settings.local.json`, the same way
+Copilot CLI turns plugins on per repository. It does not need a `true` value in
+user-global `~/.copilot/settings.json`. When the package's repository does not
+mention the plugin, user-global settings and registered projects still apply;
+an explicit repository `false` keeps it inactive.
+
 ## Requirement packages
 
 Requirement packages use a repo-owned namespace:
@@ -919,6 +1016,14 @@ The machine directory is an implicit scope; an explicit package `gate` is still
 honored. Partial overrides of a shared package remain in that package's existing
 `per-machine` block rather than being a cross-file merge.
 Multi-machine packages belong in `all/` with an explicit `gate`.
+
+Machine topology is read from registered repository anchors, including when
+running inside a linked worktree or selecting that worktree with `--repo`.
+Branch-local topology edits do not override or conflict with the anchor's
+machine identity. Unregistered standalone repositories retain their local
+topology fallback; genuine conflicts between different anchors still fail.
+This rule applies to the main CLI and `fleet-update` without changing which
+checkout supplies repository-scoped requirement packages.
 
 `<machine>` is the canonical topology key when an adopted repository provides a
 matching `machines.yaml` entry. The raw `platform.node()` host name (Windows
@@ -965,17 +1070,20 @@ for cross-machine ambiguity. Legacy and explicit logical declarations can
 therefore coexist without requiring identical transport configuration.
 
 The canonical root is `.copilot-extensions/agent-machines/`. Legacy
-`.agent-machines/` and `.github/machine-state/` remain bounded fallbacks only
-when the canonical root is absent. An explicit marketplace-specific overlay may
+`.agent-machines/` remains a bounded fallback only when the canonical root is
+absent. Discovery no longer reads the retired `.github/machine-state/`
+directory; `agent-machines doctor` reports it as an error until its packages
+move. An explicit marketplace-specific overlay may
 live under `.copilot-extensions/agent-machines/marketplaces/<marketplace-id>/`.
 Move a repo atomically: once the canonical root exists, legacy files in that
 repo are ignored.
 
-Use `agent-machines doctor` to find legacy, mixed, or malformed layouts across
-adopted repos. `agent-machines migrate --repo <name-or-path>` previews a
-behavior-preserving migration: legacy YAML files move byte-for-byte into
-`.copilot-extensions/agent-machines/all/`, preserving gates, and a legacy
-`README.md` moves to the canonical root. Re-run with `--apply` to perform it.
+Use `agent-machines doctor` to find legacy, retired, mixed, or malformed layouts
+across adopted repos. `agent-machines migrate --repo <name-or-path>` previews a
+behavior-preserving migration: legacy and retired YAML files move byte-for-byte
+into the canonical root (flat `.github/machine-state/` files go to `all/`),
+preserving gates, and a legacy `README.md` moves to the canonical root. Re-run
+with `--apply` to perform it.
 Migration refuses mixed
 layouts, destination collisions, nested content, and unknown legacy entries
 rather than guessing. Reorganizing a migrated package into `machines/<machine>/`
@@ -1069,8 +1177,10 @@ still require platform `dry_run_args` or invocation `dry_run_arguments`.
 Within an `ensure-present` `enabledPlugins` map, `true` remains an additive
 floor and preserves an existing operator `false`. A declared `false` is a
 per-plugin tombstone: it authoritatively disables that one identity while
-preserving every undeclared operator plugin. Tombstones cannot disable
-bootstrap-critical plugins. Packages that rely on tombstones must declare
+preserving every undeclared operator plugin. A tombstone for a built-in
+bootstrap-critical plugin (`agent-worktrees`, `agent-machines`) is reported as
+an advisory, not an error: it changes only user-global activation, and those
+plugins can stay enabled per repository. Packages that rely on tombstones must declare
 `schema_version: 2`; older exact-v1 runtimes reject them before restore. Current
 runtimes continue to read legacy v1 packages that do not use tombstones.
 
@@ -1087,7 +1197,7 @@ copilot.settings.plugin-tombstones:
       retired-plugin@example-marketplace: false
 ```
 
-This group may contain only non-bootstrap plugin identities set to `false`.
+This group may contain only plugin identities set to `false`.
 Undeclared operator plugins remain untouched.
 
 Schema v3 adds precise desired absence for user-global plugin activation. A
@@ -1109,9 +1219,11 @@ manage:
 Restore previews exact `enabledPlugins` removals by default; `--apply` backs up
 `settings.json` before deleting only the listed keys. Duplicate removal requests
 compose across packages, while any true/false value declaration for the same
-identity is a validation conflict. `agent-worktrees`, `agent-machines`, and
-plugins named by any package's `bootstrap-floor.plugins` are protected from
-removal. This is intentionally distinct from `exclude` (a capture secret guard)
+identity is a validation conflict. Plugins named by any package's
+`bootstrap-floor.plugins` are protected from removal. Removing the user-global
+enablement of `agent-worktrees` or `agent-machines` is an advisory only: it
+never uninstalls them, and repositories enable them through their committed
+`.github/copilot/settings.json`. This is intentionally distinct from `exclude` (a capture secret guard)
 and `prune` (out-of-reconcile garbage collection).
 
 Recognized dispositions are `enforce`, `ensure-present`, `ensure-absent`,
@@ -1237,3 +1349,8 @@ For scope, hot-session delivery, installation-cell isolation and rollback, see
 [`libs/bootstrap-killswitch/README.md`](../../libs/bootstrap-killswitch/README.md#emergency-pre-tool-workflow-guard-switch).
 The control is inactive until explicitly enabled; a deployed release alone does
 not activate it.
+
+### `[DATA]` / `[PROC]` CLI convergence
+
+Read and plan commands (`discover`, `doctor`, `plan`, `validate`, `restore`, `migrate`) accept `--format {table,json,jsonl}` for line-oriented NDJSON pipelines. Mutating commands (`restore`, `migrate`, `installation-repair`) accept explicit `--dry-run` (mutually exclusive with `--apply`). Noun-verb forms (`package discover|validate|doctor|plan`, `machine restore|plan|doctor|discover`) and `MIGRATION_MAP` aliases (`list-packages`, `check`, `converge`) remain KillSwitch-gated under `5d9e3c14-7a28-4b61-9f03-2c8e6a4d1b95`.
+

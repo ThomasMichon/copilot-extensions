@@ -11,10 +11,11 @@ _warn() { printf '%s\n' "$*" >&2; }
 _fail() { printf '%s\n' "$*" >&2; }
 source "$helper"
 export UV_PYTHON_INSTALL_DIR="$bootstrap/python" UV_CACHE_DIR="$bootstrap/cache"
-export UV_NO_PROGRESS=1 UV_PYTHON=3.11 UV_PYTHON_PREFERENCE=only-managed
+unset UV_PYTHON_PREFERENCE UV_NO_MANAGED_PYTHON
+export UV_NO_PROGRESS=1 UV_PYTHON=3.12 UV_MANAGED_PYTHON=1
 uv="$(ensure_uv "$bootstrap")"
 [[ -n "$uv" ]] || exit 1
-new_signed_venv "$uv" "$bootstrap/venv" 3.11
+new_signed_venv "$uv" "$bootstrap/venv" 3.12
 # Paths are fixed by the owner; this is data, never an acquisition argv recipe.
 printf '%s\0' "$uv" >"$bootstrap/uv-path"
 sync -f -- "$bootstrap/uv-path"

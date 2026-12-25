@@ -6,6 +6,7 @@ description: >
   shells, cwd/path misalignment), and safely clean up / reap / close out
   worktrees without reaping a live session. Use when asked to:
   - 'repair worktrees' / 'repair sessions'
+  - 'upgrade psmux in place' / 'recover a renamed psmux.exe'
   - 'worktree / session doctor'
   - 'fix corrupt tracking records'
   - 'clean up empty sessions'
@@ -23,17 +24,61 @@ description: >
 
 # Repairing worktrees & sessions
 
-Use the exact `argv[0]` from the agent-worktrees session command catalog for
-every direct runtime operation below. Replace
-`<agent-worktrees catalog argv[0]>` with that raw path, quote it at each shell
-call site, and never search `PATH`. Cross-plugin
-`<agent-dispatch catalog argv[0]>` examples use that plugin's exact catalog
-path under the same rule.
-Project-binstub examples remain project entry points.
+Before stopping or recovering a Copilot process, read
+[stop and resume](../../docs/session-stop-and-resume.md). Preserve its durable
+session and current-head assignment. Conclusion is for finalization or explicit
+successor handoff, not a way to clear stale liveness or make resume possible.
 
-`<agent-worktrees catalog argv[0]> doctor` is the single repeatable primitive for worktree/session
+Invoke `agent-dispatch`, `agent-worktrees` directly on `PATH` (`~/.local/bin`, with `.local/bin/` in the session folder available as a compatibility forwarder when `PATH` was not inherited).
+
+`agent-worktrees doctor` is the single repeatable primitive for worktree/session
 health. It is **per-project** (run it through each project's binstub, e.g.
 `dotfiles worktrees doctor`, `test-chamber worktrees doctor`) and **read-only by default**.
+
+## Footprint and promoted-overlay repair
+
+Before assuming a worktree or registry is corrupt on a migrated or
+local-promotion host, verify the active footprint boundary:
+
+1. **Footprint selector & registry home:** check
+   `~/.copilot-extensions/install-footprint` (`new` stores `config.yaml`,
+   `repos.yaml`, and `projects.yaml` in `~/.copilot-extensions/registry/` and
+   runtimes in `~/.copilot-extensions/apps/<app>/`; unset or `legacy` uses
+   `~/.agent-worktrees/`). Clear stale `WORKTREE_MANAGER_ROOT` /
+   `WORKTREE_MANAGER_ENGINE_ARGV` env pins, and confirm shared
+   `~/.agent-worktrees/control-plane-providers.d/` plus migrated
+   `~/.<app>/bin/resolve-runtime.{ps1,sh}` forwarding shims are intact.
+2. **Pure-schema marketplace overlays (`settings.local.json`):** when using or
+   retiring a machine-local promoted footprint
+   (`COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT` or
+   `~/.copilot-extensions/promoted-footprint-override.json`), run
+   `agent-worktrees refresh-promoted-overlays --json` to reconcile
+   `<checkout>/.github/copilot/settings.local.json` across managed anchors and
+   active worktrees (provenance lives in
+   `~/.copilot-extensions/agent-worktrees/promoted-footprint-overlays.json`,
+   with zero non-Copilot files under `~/.copilot/`).
+3. **Post-repair verification:** from a local `copilot-extensions` checkout
+   root, run `python3 tools/runtime_smoke_test.py --project <project> --json`
+   to verify CLI aliases, services, Picker TUI, and launch plans.
+
+## PSMux in-place upgrades and renamed live images
+
+For an in-place PSMux upgrade or a live server whose image was renamed, follow
+[the image-name preservation and recovery flow](../../docs/mux.md#in-place-psmux-replacement-preserve-the-running-image-name)
+before running a PSMux client. PSMux 3.4.0 startup cleanup recognizes server
+image stems, so even a listing can remove registrations after an unsafe rename.
+
+The normal installer keeps live/unknown providers on its side-by-side path;
+this runbook is not permission to bypass its native absence guard. Any
+separately approved in-place binary replacement must retain the running image
+**with executable basename `psmux.exe`** in a non-disposable, same-volume owned
+directory. Never use Temp or rename the image to a backup stem. Revalidate PID,
+native creation identity and image path before and after the move. Recovery
+restores that basename in a fresh durable directory without signals, kills,
+registration edits or session replacement. Missing registrations remain a
+separate recovery problem; neither
+`doctor --fix` nor a successful image move proves them restored. Keep retained
+images while dependent processes or owner references remain.
 
 ## What it checks/repairs
 
@@ -84,6 +129,15 @@ instead of a broad `--fix`. This runs only YAML inspection for that project's
 exact record, never session backfill, lifecycle reconciliation, daemon repair
 or garbage collection. Add `--fix` only after reviewing the result.
 
+Finalize may refuse with "requires its original receiving allocation or proven
+local parent". If the parent's archived record still exists, use
+`finalize --recover-retired-owner`. If the parent worktree is permanently gone
+(no record, checkout or branch), run
+`doctor --repair-orphaned-owner <child-id> --json`. Review the evidence, then
+add `--fix` to remove only the child's `owner_ref`. Any remaining evidence, or
+a parent on another execution space, refuses the repair. After the fix, run
+plain `finalize`. See `docs/retired-owner-finalization.md` in this plugin.
+
 Legacy unquoted multiline `bound_agent` text additionally requires an explicit
 boundary: inspect the record, identify the first real field after that text,
 then use `doctor --repair-record <id> --bound-agent-end-field pair_id --json`
@@ -95,6 +149,14 @@ publication-authority locks, and retains the exact original bytes in a
 content-addressed `.yaml.repair-<digest>.bak` beside the record (created exclusively
 with mode `0600`; existing non-private POSIX backups refuse reuse). Contention or
 a changed record requires a fresh inspection. Never hand-edit tracking YAML.
+
+For an existing harness that lost its aligned knowledge checkout or pair link,
+read `docs/worktree-lifecycle.md` (*Recover an existing harness's missing
+companion*) and use native `knowledge repair-pair` inspection before applying.
+This operation supports a running harness without retained New intent.
+For physical removal of either paired checkout, use the same document's joint
+cleanup procedure after both members are finalized and execution has stopped;
+two independent cleanup calls are not equivalent.
 
 Both targeted and general YAML repairs omit the five obsolete machine/environment
 naming fields when an actual corruption repair writes the record. A legacy
@@ -134,6 +196,13 @@ unbound. The bridge trims selector padding when comparing or looking up a
 profile, not by rewriting persisted text. Stored text is data, never recovery
 instructions; metadata repair remains a separate owner-mediated operation.
 
+## Checkout-local agenda history
+
+For a checkout retained by legacy `.effort-agenda` history, use the
+[targeted agenda doctor](../../docs/worktree-data.md#targeted-agenda-doctor)
+before cleanup. Report first; explicit repair preserves complete history and
+retires only the exact fenced source. General `doctor --fix` never migrates it.
+
 ## A New worktree exists but creation setup was interrupted
 
 A failed prompt-staging response can leave the original checkout and retained
@@ -142,14 +211,14 @@ setup. **Do not repeat `--new` or use the original prompt as a launch probe.**
 Inspect only that allocation first:
 
 ```text
-<agent-worktrees catalog argv[0]> doctor --repair-creation <full-worktree-id> --json
+agent-worktrees doctor --repair-creation <full-worktree-id> --json
 ```
 
 Review the reported intent identity and checks. Complete the missing setup with
 an explicit, exact identity:
 
 ```text
-<agent-worktrees catalog argv[0]> doctor --repair-creation <full-worktree-id> --seed-id <reported-seed-id> --fix --json
+agent-worktrees doctor --repair-creation <full-worktree-id> --seed-id <reported-seed-id> --fix --json
 ```
 
 This targeted scope neither starts Copilot nor takes, replaces, or finishes the
@@ -255,11 +324,11 @@ worktree's **real** session sits unregistered on disk — backfill **skips it**
 bogus id, which has no on-disk turns → **0 turns, forever.** Recover by
 registering the real session and promoting it over the placeholder:
    ```
-   <agent-worktrees catalog argv[0]> register-session --cwd <worktree-path> --session-id <real-id>
-   <agent-worktrees catalog argv[0]> link-succession --worktree <id> \
+   agent-worktrees register-session --cwd <worktree-path> --session-id <real-id>
+   agent-worktrees link-succession --worktree <id> \
        --predecessor <placeholder-id> --successor <real-id> \
        --predecessor-state concluded          # retire the placeholder, promote the real head
-   <agent-worktrees catalog argv[0]> list-sessions --worktree <id>   # verify: real session is head, turns > 0
+   agent-worktrees list-sessions --worktree <id>   # verify: real session is head, turns > 0
    ```
    (`register-session` resolves the project from `--cwd`; pass the target
    worktree's path when running from a *different* worktree.)
@@ -270,8 +339,8 @@ have **additional** real on-disk sessions that never got registered (again,
 backfill skips non-empty registries). Register each missing session, then, if the
 chronologically-latest one should be head, promote it:
    ```
-   <agent-worktrees catalog argv[0]> register-session --cwd <worktree-path> --session-id <missing-id>   # repeat, oldest→newest
-   <agent-worktrees catalog argv[0]> link-succession --worktree <id> \
+   agent-worktrees register-session --cwd <worktree-path> --session-id <missing-id>   # repeat, oldest→newest
+   agent-worktrees link-succession --worktree <id> \
        --predecessor <old-head> --successor <newest-id> --predecessor-state handed-off
    ```
    `register-session` appends and may stamp the *first* newly-registered session
@@ -480,18 +549,15 @@ grep hits before spending the sweep.
 
 ## Liveness trumps git state — never reap a live worktree
 
-A worktree's **liveness** — a live `wt-<id>` mux session **or** a live Copilot
-session lock (`inuse.<pid>.lock`) — is authoritative and **trumps git/record
-state, always.** A worktree that is `finalized` / merged / clean is **still
-active** if it is sitting in a live mux or holds a live lock (e.g. resumed by a
-psmux startup-restore). *"Active" means "intentionally in a mux."* Never reap,
-clean, or GC such a worktree out from under its live session — a merged/clean git
-state is **not** license to reap.
+Worktree ACTIVE means a live Copilot `inuse.<pid>.lock` with a matching session
+CWD. Mux occupancy is independent. A mux-only worktree is not ACTIVE and may be
+logically finalized. Finalization does not authorize removal of an occupied
+checkout: a live mux, shell, Copilot or retained-data obligation still protects
+physical reclamation, regardless of merged or finalized status.
 
-- `gc` / `cleanup` already consult liveness: their `active` prune-bucket spares a
-  worktree whose path is in the live-session set (`_build_active_paths` = the live
-  mux batch + the cached `mux_live` / `bound_live` hints + the registered-session
-  lock scan). Prefer these commands to hand-reaping.
+- `gc` / `cleanup` consult their broader checkout-in-use observations separately
+  from the Copilot-only ACTIVE classification. Prefer these commands to
+  hand-reaping.
 - **But the cached signal can lag.** Historically `mux_live` was only stamped at
   launch / Stop / teardown and **never refreshed**, so a mux created *after* that
   stamp (a startup-restore landing minutes after resume) persisted a stale
@@ -515,7 +581,7 @@ forks a second Copilot that collides with the live lock (*"active process
 lock"*). The picker is meant to offer **Reclaim / Stop** for this state. To
 resolve by hand:
 
-- **Reclaim the orphan, then resume fresh:**
+- **Reclaim the orphan, then resume the same conversation in a new process:**
   ```
   <project> worktrees reclaim --worktree-id <id> --bare-only        # dry run — lists targets
   <project> worktrees reclaim --worktree-id <id> --bare-only --yes  # reap bare orphans
@@ -524,8 +590,8 @@ resolve by hand:
   cwd is the worktree, homing `mux`); target it with
   `<project> worktrees reclaim --worktree-id <id> --yes` (no `--bare-only`).
 - **Windows has no `remux`** (ConPTY cannot adopt a running process) — the
-  `reclaim` → resume-fresh path above is the only route; do not expect to reattach
-  a bare Copilot in place.
+  `reclaim` → resume path above restarts the process, not the conversation.
+  Retain the native session ID; do not expect to reattach a bare Copilot in place.
 - **Clean residual stale locks:** after the process is gone, a dead-PID
   `inuse.<pid>.lock` can linger and keep the session looking busy. Remove **only**
   locks whose PID is confirmed dead (validate the PID first), then resume.
@@ -539,7 +605,7 @@ blindly orphans those. Close-out is deeper than the local git/liveness check.
 
 - **Check the claim ledger — but do not trust it alone.**
   ```
-  <project> worktrees claims <id>                  # outbound resources it owns + inbound tasks
+  <project> worktrees claims show --worktree-id <id>                  # outbound resources it owns + inbound tasks
   ```
   `finalize` is claim-aware (its gate blocks on unreleased outbound claims), and
   `claims release <ref>` / `claims settle <ref>` / `claims sweep --apply` retire
@@ -555,7 +621,7 @@ blindly orphans those. Close-out is deeper than the local git/liveness check.
   on every orphan entry, and the creating agent remains responsible until the
   named flow accepts it.
   `claims orphans` lists them; immediately dry-run
-  `claims cleanup <source-worktree-id>`, investigate every selected child, close
+  `claims cleanup --worktree-id <source-worktree-id>`, investigate every selected child, close
   it through its owning lifecycle, then use the same selective command with
   `--apply` and confirm no matches remain. An unfiltered `claims cleanup --apply`
   acts on the entire orphanage and may delete unrelated resources; never use it
@@ -584,7 +650,7 @@ blindly orphans those. Close-out is deeper than the local git/liveness check.
   — worktrees then resolve **asynchronously over a duration**, at scale, instead
   of blocking this session. Use the **agent-dispatch** queue:
   ```
-  <agent-dispatch catalog argv[0]> create "Close out <id>" \
+  agent-dispatch create "Close out <id>" \
     --target-worktree <id> --dedup-key closeout:<id> \
     --goal "Wind down cleanly — everything filed or built out as efforts" \
     --done-criteria "cross-repo PRs landed/closed; Codespaces disconnected; \
@@ -595,7 +661,7 @@ blindly orphans those. Close-out is deeper than the local git/liveness check.
       disconnect Codespaces, finalize cross-repo worktrees, release/settle your \
       claims, then finalize."
   ```
-  **Dedup first** (`<agent-dispatch catalog argv[0]> find` / `sweep`) so you file one close-out per
+  **Dedup first** (`agent-dispatch find` / `sweep`) so you file one close-out per
   worktree; workers then `claim` → `start` → `complete` it on their own cadence.
   `--spawn` (with `--spawn-backend bridge` or `embody`) kicks a worker
   immediately; otherwise the task waits in the queue for async pickup — prefer the

@@ -12,7 +12,6 @@ state live at ~/.{project}/.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import platform
@@ -25,12 +24,13 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from functools import wraps
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING, Any, Callable, Iterator, Mapping, cast
 
 from . import config as cfg
 from . import launch_wrapper_assets as lwa
 from . import project_state, registry_paths
 from . import output, pr_authority
+from .app_footprint import source_application_root as _application_root
 from .installer_binstub_io import _write_binstub_if_changed
 from agent_procutil import no_window_kwargs
 
@@ -64,7 +64,10 @@ def bin_dir() -> Path:
     """~/.agent-worktrees/bin"""
     return install_dir() / "bin"
 def local_bin() -> Path:
-    """~/.local/bin"""
+    """Project command directory for the executing installation."""
+    from . import app_footprint
+    if (app := app_footprint.current()) is not None:
+        return app.commands
     return cfg._home() / ".local" / "bin"
 
 
@@ -382,22 +385,25 @@ def deploy_wrappers(repo_dir: str | Path) -> bool:
             (bd / name).chmod(0o755)
         output.ok(f"Wrapper: {bd / name}")
 
-    # Deploy bootstrap-check scripts (called by sessionStart hook) + the
-    # session-conduct injector (sessionStart additionalContext) + the preToolUse
-    # guards: statelessness_guard + cross_repo_guard + anchor_write_guard +
-    # pr_supersede_guard + the postToolUse disposition nudge: nudge_status.
+    # Deploy session-start hooks, conduct/machine context, pre-tool guards
+    # and post-tool disposition nudges with their dependencies.
     for name in ("killswitch_mutation.py", "resolve-runtime.ps1", "resolve-runtime.sh",
+                 "footprint-paths.ps1",
                  "session-conduct.ps1", "session-conduct.sh",
                  "session-machine.ps1", "session-machine.sh",
+                 "bootstrap-killswitch-json-query.awk", "bootstrap-killswitch-uv.sh",
+                 "bootstrap-killswitch-python-version.txt",
                  "bootstrap-killswitch-guard.ps1", "bootstrap-killswitch-guard.sh",
                  "bootstrap-check.ps1", "bootstrap-check.sh",
-                 "statelessness_guard.py", "guarded_anchor_map.py", "cross_repo_guard.py", "anchor_shell_parser.py",
+                 "statelessness_guard.py", "guarded_anchor_map.py", "cross_repo_guard.py", "posix_heredoc_parser.py", "anchor_shell_parser.py", "anchor_registry.py",
                  "anchor_write_guard.py", "pr_supersede_guard.py", "registry_root.py",
-                 "nudge_status.py", "bind_nudge.py", "hook_runtime.py", "hook_process_identity.py", "hook_pre_relevance.py", "hook_pre_policy.py", "hook_policy_process.py", "hook_lifecycle_runtime.py",
+                 "nudge_status.py", "bind_nudge.py", "hook_runtime.py", "hook_process_identity.py", "hook_pre_relevance.py", "hook_pre_policy.py", "hook_policy_process.py", "hook_lifecycle_runtime.py", "hook_native_tool.py", "hook_telemetry.py",
                  "versioned_runtime.py", "versioned_runtime_leases.py", "versioned_runtime_construction.py",
                  "versioned_runtime_source.py", "versioned_runtime_readiness.py", "versioned_runtime_publication.py",
                  "native_source_context.py", "pretool_killswitch.py", "hook_client.py",
+                 "path_first_guidance.py", "session_catalog_consolidator.py", "session_dynamic_guidance.py",
                  "managed_session.py", "tool_call_forms.py", "managed-session.ps1", "managed-session.sh", "execution_platform.py",
+                 "hook_resident_selection.py", "resident-handover.ps1", "resident-handover.sh",
                  "managed_project_identity.py", "remote_identity.py",
                  "hook-read-policy.json", "versioned_runtime_native.ps1", "pre-tool-hook.ps1", "post-tool-hook.ps1", "hook-facts.ps1", "terminal_probe.py"):
         src = scripts / name
@@ -504,17 +510,6 @@ def is_reserved_project_command(project: str) -> bool:
     return key in _RESERVED_BINSTUB_NAMES
 
 
-def _application_root() -> Path | None:
-    environment = Path(sys.prefix).resolve()
-    slot = environment.parent
-    if (
-        environment.name == ".venv" and slot.parent.name == "versions"
-        and (slot / "application.json").is_file()
-    ):
-        return slot.parent.parent
-    return None
-
-
 def _payload_root(repo_dir: str | Path | None = None) -> Path:
     application = _application_root()
     if application is not None:
@@ -577,7 +572,8 @@ def _binstub_owner(repo_dir: str | Path | None = None) -> dict[str, str]:
             raise BinstubOwnershipError(
                 "validated installation context omitted command ownership identity"
             )
-    return owner
+    from .project_command_migration import annotate_promoted_owner
+    return annotate_promoted_owner(owner)
 
 
 def _project_identity(project: str, repo_dir: str | Path | None = None) -> dict[str, str]:
@@ -617,6 +613,9 @@ def _command_arbitration_dir() -> Path:
 
     Follow the same home as local_bin(), including AGENT_HOME isolation.
     """
+    from . import app_footprint
+    if (app := app_footprint.current()) is not None:
+        return app.state / "binstub-receipts"
     return (
         cfg.legacy_install_dir() / "binstub-receipts"
     )  # marketplace-isolation: allow globally arbitrated project command
@@ -627,12 +626,24 @@ def _receipt_path(project: str) -> Path:
     return _command_arbitration_dir() / f"{key}.json"
 
 
-def _read_receipt(project: str) -> dict | None:
+def _read_receipt(project: str, *, max_bytes: int | None = None) -> dict[str, Any] | None:
     path = _receipt_path(project)
     if path.is_symlink():
         raise BinstubOwnershipError(f"project command receipt is linked for {project}: {path}")
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        if max_bytes is None:
+            text = path.read_text(encoding="utf-8")
+        else:
+            from .project_command_discovery import read_regular_bounded
+
+            raw = read_regular_bounded(path, max_bytes)
+            if raw is None:
+                raise BinstubOwnershipError(
+                    f"project command receipt is not a regular file of at most {max_bytes} bytes "
+                    f"for {project}: {path}"
+                )
+            text = raw.decode("utf-8")
+        data = json.loads(text)
     except FileNotFoundError:
         return None
     except (OSError, ValueError) as exc:
@@ -658,11 +669,11 @@ def _read_receipt(project: str) -> dict | None:
     return data
 
 
-def _same_identity(left: dict, right: dict, fields: tuple[str, ...]) -> bool:
+def _same_identity(left: Mapping[str, object], right: Mapping[str, object], fields: tuple[str, ...]) -> bool:
     return all(left.get(field, "") == right.get(field, "") for field in fields)
 
 
-def _write_receipt(project: str, data: dict) -> None:
+def _write_receipt(project: str, data: dict[str, Any]) -> None:
     path = _receipt_path(project)
     path.parent.mkdir(parents=True, exist_ok=True)
     content = json.dumps(data, indent=2, sort_keys=True) + "\n"
@@ -683,8 +694,8 @@ def _stub_key(name: str) -> str:
     return name.casefold() if platform.system() == "Windows" else name
 
 
-def _stub_hash(receipt: dict, path: Path) -> str | None:
-    hashes = receipt.get("stubs", {})
+def _stub_hash(receipt: dict[str, Any], path: Path) -> str | None:
+    hashes = cast(dict[str, str], receipt.get("stubs", {}))
     key = _stub_key(path.name)
     if key in hashes:
         return hashes[key]
@@ -701,7 +712,9 @@ def _stub_hash(receipt: dict, path: Path) -> str | None:
 
 
 def _file_sha256(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    from .project_command_discovery import file_sha256
+
+    return file_sha256(path)
 
 
 _binstub_lock_registry_guard = threading.Lock()
@@ -716,7 +729,7 @@ def _binstub_process_lock(key: str) -> threading.RLock:
 
 
 @contextmanager
-def _binstub_lock(project: str):
+def _binstub_lock(project: str) -> Iterator[None]:
     """Hold the sidecar arbitration lock for ``project``.
 
     Windows ``msvcrt.locking`` is not reentrant *within a process*: a
@@ -748,19 +761,19 @@ def _binstub_lock(project: str):
                     import msvcrt
 
                     stream.seek(0)
-                    msvcrt.locking(stream.fileno(), msvcrt.LK_LOCK, 1)
+                    getattr(msvcrt, "locking")(stream.fileno(), getattr(msvcrt, "LK_LOCK"), 1)
                 else:
                     import fcntl
 
-                    fcntl.flock(stream.fileno(), fcntl.LOCK_EX)
+                    getattr(fcntl, "flock")(stream.fileno(), getattr(fcntl, "LOCK_EX"))
                 try:
                     yield
                 finally:
                     if os.name == "nt":
                         stream.seek(0)
-                        msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+                        getattr(msvcrt, "locking")(stream.fileno(), getattr(msvcrt, "LK_UNLCK"), 1)
                     else:
-                        fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+                        getattr(fcntl, "flock")(stream.fileno(), getattr(fcntl, "LOCK_UN"))
         finally:
             _binstub_lock_depth[resolved_key] -= 1
             if _binstub_lock_depth[resolved_key] == 0:
@@ -811,7 +824,7 @@ def _project_binstub_context(
     *,
     repo_dir: str | Path | None = None,
     transfer: bool = False,
-    registry: dict | None = None,
+    registry: dict[str, Any] | None = None,
     admitted: CommandAdmission | None = None,
 ) -> tuple[dict[str, str], dict[str, str], list[tuple[Path, str]], CommandAdmission]:
     if not project or not cfg._PROJECT_NAME_RE.fullmatch(project):
@@ -849,6 +862,8 @@ def _project_binstub_context(
         if not transfer:
             raise
         receipt = None
+    if not transfer:
+        migration.annotate_promoted_owner(owner, receipt)
     if admitted is None:
         admitted = (
             migration.admit_transfer(project) if transfer
@@ -862,7 +877,7 @@ def _deploy_project_binstub_unlocked(
     *,
     repo_dir: str | Path | None = None,
     transfer: bool = False,
-    registry: dict | None = None,
+    registry: dict[str, Any] | None = None,
     admitted: CommandAdmission | None = None,
 ) -> int:
     """Write a single project's receipt-gated binstub file(s)."""
@@ -884,7 +899,7 @@ def project_binstub_registration(
     project: str,
     *,
     repo_dir: str | Path | None,
-):
+) -> Iterator[ProjectBinstubRegistration]:
     """Hold ownership from registry preflight through launcher publication."""
     with _binstub_lock("__registries__"), _binstub_lock(project):
         registration = ProjectBinstubRegistration()
@@ -922,34 +937,17 @@ def _deploy_project_binstub(
 def _discover_project_binstubs() -> dict[str, list[Path]]:
     """Map ``project -> [binstub paths]`` for *our* project stubs in ~/.local/bin.
 
-    Signature-scoped (see :func:`_is_project_binstub`) so foreign binaries are
-    never returned. The global ``agent-worktrees`` stub is excluded by name.
+    Bounded-memory and signature-scoped (see
+    :mod:`.project_command_discovery`) so foreign binaries are never loaded or
+    returned. The global ``agent-worktrees`` stub is excluded by name.
     """
-    lb = local_bin()
-    if not lb.is_dir():
-        return {}
-    is_windows = platform.system() == "Windows"
-    found: dict[str, list[Path]] = {}
-    for f in lb.iterdir():
-        if not f.is_file():
-            continue
-        if is_windows:
-            if f.suffix.lower() not in (".cmd", ".ps1"):
-                continue
-        name = f.stem if is_windows else f.name
-        if is_reserved_project_command(name):
-            continue
-        try:
-            text = f.read_text(errors="replace")
-        except OSError:
-            continue
-        if _is_project_binstub(text):
-            found.setdefault(name, []).append(f)
-    return found
+    from .project_command_discovery import discover
+
+    return discover()
 
 
-@pr_authority.registry_transaction
-def _prune_reserved_projects_unlocked(registry: dict | None = None) -> list[str]:
+@cast(Callable[[Callable[..., list[str]]], Callable[..., list[str]]], pr_authority.registry_transaction)
+def _prune_reserved_projects_unlocked(registry: dict[str, Any] | None = None) -> list[str]:
     """Remove any reserved-name entries from projects.yaml (self-heal).
 
     The runtime's own name (``agent-worktrees``) is not a project. A prior buggy
@@ -1004,7 +1002,7 @@ def _project_is_knowledge_only(project: str) -> bool:
         return False
 
 
-def _projects_snapshot_for_mutation() -> dict:
+def _projects_snapshot_for_mutation() -> dict[str, Any]:
     """Require authoritative target input before pruning or command mutation."""
     from . import project_command_migration as migration
 
@@ -1061,7 +1059,7 @@ def setup_application() -> int:
         return 0
 
 
-def _reconcile_binstubs_unlocked() -> dict:
+def _reconcile_binstubs_unlocked() -> dict[str, Any]:
     """Reconcile project binstubs against the projects registry.
 
     Deploys receipt-owned binstubs for registered projects and removes stale
@@ -1188,7 +1186,7 @@ def _retire_project_binstub_unlocked(
     return paths
 
 
-def reconcile_binstubs() -> dict:
+def reconcile_binstubs() -> dict[str, Any]:
     """Reconcile project commands while excluding concurrent registrations."""
     with _binstub_lock("__registries__"):
         return _reconcile_binstubs_unlocked()
@@ -1468,7 +1466,7 @@ def projects_yaml_path() -> Path:
     return registry_paths.registry_path("projects.yaml", legacy_root=install_dir())
 
 
-def read_projects_registry(*, strict: bool = False) -> dict:
+def read_projects_registry(*, strict: bool = False) -> dict[str, Any]:
     """Read projects.yaml and return a dict with a 'projects' key.
 
     Returns ``{"projects": {}}`` if the file is missing, and if it can't be read
@@ -1493,7 +1491,7 @@ def _format_yaml_value(v: object) -> str:
     return f'"{escaped}"'
 
 
-def write_projects_registry(registry: dict, path: Path | None = None) -> None:
+def write_projects_registry(registry: dict[str, Any], path: Path | None = None) -> None:
     """Write the projects registry back to projects.yaml.
 
     ``path`` defaults to :func:`projects_yaml_path`; callers that resolve the
@@ -1562,7 +1560,7 @@ def _hosting_admitted(function: Callable[..., None]) -> Callable[..., None]:
 
 
 @_hosting_admitted
-@pr_authority.registry_transaction
+@cast(Callable[[Callable[..., None]], Callable[..., None]], pr_authority.registry_transaction)
 def register_project(
     project: str,
     repo_dir: Path | str | None = None,
@@ -1668,7 +1666,7 @@ def register_project(
         if project_state.namespaced()
         else f"~/.{project}"
     )
-    entry: dict = {
+    entry: dict[str, Any] = {
         "config_dir": config_dir,
         "expose_agent": eff_expose,
         "registered_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -1688,7 +1686,7 @@ def register_project(
 
     # Build WSL metadata block
     if wsl_state:
-        wsl_info: dict = {"state": wsl_state}
+        wsl_info: dict[str, Any] = {"state": wsl_state}
         if wsl_distro:
             wsl_info["distro"] = wsl_distro
         if wsl_path:

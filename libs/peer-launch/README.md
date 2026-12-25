@@ -10,8 +10,12 @@ bootstrap imports a validator through an unvalidated payload pointer.
 Repeated in-process owner observations retain the packaged validator by its
 canonical source path, with serialized first load and a fork-reset load lock.
 Only code is retained: every observation still revalidates current installation,
-namespace and governance receipts. Peer validators selected from independently
-updated payloads are loaded fresh.
+namespace and governance receipts. Successfully loaded peer validators are also
+retained by canonical payload path and the identities and content hashes of
+their Python source files. Every observation rereads that code signature and
+revalidates current receipts and governance; no accepted selection is retained.
+A different payload path loads its own validator. Changed code at a retained
+path refuses until a fresh caller loads it, including same-metadata rewrites.
 Supported peers are `agent-worktrees`, `agent-bridge`, `agent-codespaces`,
 `agent-containers`, `agent-dispatch`, `agent-ssh`, `agent-machines`, and
 `agent-pull-requests`, plus `agent-vault` -- each a canonical
@@ -48,6 +52,13 @@ use that peer-owned Python resolver for both execution and child-free
 the native resolver's different selection. Native-only peers retain execution
 but return unknown from observation.
 
+Read-only probes reuse readiness support already loaded by the qualified
+caller. A standalone isolated child without that module loads the dependency-free
+helper from its validated caller payload's `scripts/versioned_runtime_probe.py`,
+not ambient package discovery. The canonical module identity preserves typed
+compatibility refusal across nested primitive initialization. Ordinary calls
+do not load this helper.
+
 `pinned_launch_prefix(owner, own_root, raw_context, peer)` is an opt-in
 compatibility path returning `(prefix, selected_python)`. Keep that same prefix
 for capability qualification and subsequent calls; creating a new prefix for
@@ -64,6 +75,16 @@ retired, redirected or same-path recreated slots fail without selecting another 
 the operation. Dynamic `launch_prefix` and native-only legacy execution remain
 unchanged; older bootstraps and missing or malformed generation evidence refuse
 only this optional route. No ordinary caller opts into pinning automatically.
+
+`retained_peer_prefix` is an explicit single-interpreter variant for an already
+observed peer and build identity. The selected peer Python starts isolated,
+without site imports or bytecode, validates the same current owner/peer receipts
+and governance, then runs the existing slot-local retention bootstrap in that
+process. That bootstrap still owns completion, retention leasing, exact build
+identity, site initialization and module execution. Missing pins, a different
+interpreter or pre-enabled site imports refuse before execution. Repository
+Vault calls use this variant while retaining their fresh parent-side before/after
+selection checks; legacy calls and other prefix consumers are unchanged.
 
 Bridge's `_agent_worktrees_pinned_selection()` retains the prefix, installation
 root and interpreter for an explicit caller. It also supports its existing
@@ -91,6 +112,16 @@ the source still requires a fresh caller. Ordinary load/selection exceptions
 are normalized to context refusal; interruption exceptions still propagate.
 The same refusal normalization covers installation-context primitive and
 fragment initialization, before owner or peer validation can consume that code.
+
+An in-process caller may lend an existing finite executor to a peer observation.
+Only the final independent owner, shipped-peer receipt and peer-governance
+readbacks overlap, each under a fresh copied context. All started work settles
+before results are consumed in their original priority, followed by the final
+runtime-selection check. Initial checks, observation boundaries and refusal
+semantics remain unchanged. The observer neither creates an executor nor retains
+accepted results. Repository Vault selection uses its operation's existing
+Source executor; callers without one and standalone children stay serial and
+do not import executor machinery on that route.
 
 Normal POSIX venv
 interpreter symlinks remain supported. This boundary does not provision,
@@ -201,6 +232,13 @@ The disposable native process control qualifies selection, exact argv and
 environment rebinding using a synthetic peer module, not credential or setup
 readiness. Actual Vault/SSH, logon and enrollment qualification remain separate.
 
+On Windows the final peer child receives its selected interpreter as an explicit
+executable. Paths beyond `MAX_PATH` use the corresponding extended DOS or UNC
+spelling without rewriting argv, changing the selected runtime, adding a shell,
+or detaching the child. The length check counts UTF-16 code units, including
+supplementary characters and unpaired surrogates, rather than Python code points.
+Existing short-path spellings remain unchanged.
+
 Bridge uses this boundary for `handoff-check`'s `agent-worktrees
 handoffs-check` call. Because `--execute` mutates predecessor state, a
 validated owner with no same-cell worktrees peer is genuine absence
@@ -227,3 +265,6 @@ Windows windowlessness. CodeSpaces `-k worktrees_peer` covers every converted
 adapter without duplicating the process matrix. Both run through
 [`tools/run-plugin-tests.py`](../../tools/run-plugin-tests.py); see
 [`TESTING.md`](../../TESTING.md).
+The explicit Dispatch `tests/native/test_peer_long_paths.py` extends those
+same fixtures with real Windows long-path dynamic/pinned launches and exact
+argument, stdin/stdout/stderr and exit-status checks.

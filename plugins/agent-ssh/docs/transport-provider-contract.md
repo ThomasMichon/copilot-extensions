@@ -37,13 +37,50 @@ gate, machines, and option maps) and rejects source/runtime contract drift
 before publishing. Transport-specific schemas may extend the normalized record,
 but must preserve these base constraints.
 
-`emit-profile` stamps the canonical absolute registry and module paths into the
-fragment. Those files are the current transport/topology authority and must
-remain durable after emission. Operational commands compare the fragment with a
-fresh render from those sources; a confirmed missing, changed, malformed, or
+`emit-profile` stamps the canonical absolute registry path and durable module
+reference into the fragment (`builtin:<transport>` for in-box `agent-ssh`
+transports so fragments survive versioned snapshot pruning, and canonical
+absolute paths for external transport modules). Existing pre-change fragments
+stamped with literal absolute paths to in-box modules remain valid after
+upgrade until re-emitted. Because OpenSSH ignores `# agent-ssh-metadata`
+comments, live SSH connections are unaffected across upgrades and rollbacks;
+if a shared `~/.ssh/config.d` must also be audited by a pre-change `agent-ssh`
+reader or rolled back to one, re-run `emit-profile` on that older runtime to
+re-stamp absolute module paths. Operational commands compare the fragment with
+a fresh render from those sources; a confirmed missing, changed, malformed, or
 identity-mismatched source withdraws that managed alias from agent-ssh
-diagnostics. Source or registry I/O uncertainty retains only an unchanged
+diagnostics. Source or registry I/O uncertainty (including an unresolvable
+active payload for a `builtin:<transport>` reference) retains only an unchanged
 last-known fragment in a stateful process and never activates a fresh one.
+
+For `per-machine` registries, `emit-profile --target <alias>` takes a
+complete proposed registry, not a fragment to append. Without
+`--previous-registry` it expects no existing transport fragment and exactly
+one proposed alias. To update an existing fragment, pass its stamped
+registry path as `--previous-registry`. All updated writers take a shared
+publication lock before their transport lock, check for foreign alias ownership
+and hold both through replacement. Older writers do not take the shared lock.
+The targeted writer also checks the predecessor and rejects removal, reordering or changes to the
+rendered blocks of other machines. A provider must not retry a refusal as
+an unconditional write. Publication does not verify connectivity.
+
+Discover this operation through the **selected runtime's**
+`agent-ssh emit-profile --describe-contract` (the compatibility emitter also
+accepts `--describe-contract`). This read needs no registry or credentials.
+Require schema `agent-ssh.emit-profile`, version `1`, capability
+`targeted-predecessor/v1` and concurrency `participating-writers-only`.
+Check once per selected runtime; invalidate the result on a selection change.
+Help text and package version are not evidence of this contract. A missing
+or incompatible declaration disables targeted publication, not existing
+whole-fragment operations. Never fall back to an unconditional write.
+
+Roll out the provider first. Before enabling targeted calls, the directory
+owner must ensure all concurrently eligible writers for that directory
+participate in the shared lock. One emitter's declaration cannot establish
+this for its peers. Keep targeted writes disabled while any legacy writer
+can publish there. Before rolling a writer back, stop admitting targeted
+operations and let admitted writes finish. A rollback does not revert
+registry data or remove existing fragments.
 
 ## The `proxy_command` template
 
@@ -59,7 +96,7 @@ Placeholders filled by the core per host:
 Examples:
 - Cloudflare: `"{proxy_binary} access ssh --hostname {hostname}"`
 - (a dev-tunnel transport supplies its own equivalent)
-- `wsl`: `"wsl.exe -d {distro} -u {user} exec nc 127.0.0.1 {port}"` (bridges the last hop through WSL interop instead of TCP)
+- `wsl`: `"wsl.exe -d {distro} -u {user} exec nc -N 127.0.0.1 {port}"` (bridges the last hop through WSL interop instead of TCP; `-N` closes the TCP socket on stdin EOF)
 - provider exec: `'"{proxy_binary}" ssh-stdio "{hostname}"'` (the external provider
   hosts SSH protocol over child-process stdio and translates accepted requests
   into its own execution boundary)
@@ -124,6 +161,24 @@ or `provision-server` scripts.
 
 ## Driver setup and status
 
+### Local runtime dependencies
+
+A transport may declare `runtimeDependencies: [example-provider/runtime]`. These are installer-readiness module identities, not package names, shell commands or remote-machine provisioning requests. SSH bounds the reference strings; the canonical owner validates identity syntax and binding through its admitted inventory. This preserves valid owner IDs containing dots or underscores without a second, narrower grammar. Omission preserves the existing behavior.
+
+A composite setup driver that consumes a machine's `ssh.outbound` driver references declares `composesOutboundDrivers: true`. Maintenance then follows those selected child drivers and their runtime prerequisites, without executing setup. Each machine's child selection is evaluated even when several machines share the same composite module. Missing/false composition metadata leaves outbound references unselected; malformed references and cycles refuse before installation.
+
+`agent-ssh driver-dependencies [--machines <registry>] [--project-root <project>] [--apply] --json` resolves the fleet's selected drivers through the normal trusted, enabled-plugin discovery. It deduplicates their prerequisites, then requires one active installation owner for each module. Preview plans only. Explicit apply delegates the selected closure to Agent Machines `installation-repair`, with its existing plan digest, ownership checks, manifest installers, post-readiness and restart obligations. SSH never implements another installer.
+
+The standard Worktrees update runs this operation after an active SSH runtime update, including when that runtime is already current. It does not run for inactive installed inventory. Startup, setup/status, profile emission, verification and connection probes do not invoke dependency maintenance. A standalone client with no selected dependencies does not require Machines.
+
+The selected Machines runtime must advertise `refresh: 1` in its packaged `installation-repair-v1.json`. Missing support refuses the maintenance operation before apply; update the owning installation. Explicit refresh reaches the idempotent installer even when an older runtime still passes readiness. An unavailable or ambiguous owner, failed installer, pending restart or unknown result is not successful convergence.
+
+Automatic driver dependency refresh supports restart-free closures only. A declared restart requirement refuses before any dependency installer runs. Use the canonical installation owner's explicit refresh, restart confirmation and non-refresh continuation for those modules; the SSH updater does not create its own durable restart workflow or repeat a completed refresh after confirmation. Every active repository that enables SSH supplies its own topology and plugin settings to maintenance.
+
+Repeat `--project-root` to process several repository contexts in one invocation. A pre-apply failure remains a failed overall result but does not prevent independent contexts from running. Once an apply has been attempted, any failure stops the batch; inspect that owner's result before retrying. The updater does not invent an active fallback context when all discovered repositories explicitly disable SSH.
+
+Without a local registry, only a successful external-state lookup saying no external source is required permits an implicit empty selection. An unavailable, failed or unbound lookup is not an empty fleet. A standalone caller can supply `--machines` explicitly. Native cleanup failures retain their original exception and stop the caller rather than becoming an optional-peer miss.
+
 Some transports need provider-owned per-machine setup (for example creating or
 enrolling a key, or a one-time interactive provider sign-in). A machine selects
 the transport module that owns this in `machines.yaml`:
@@ -173,6 +228,8 @@ candidates):
 
 A disabled candidate is never executed; when nothing else matches, the
 not-found error names the skipped disabled plugins.
+
+Directory lookup also supports a materialized bare project anchor: project files remain beside its `.git` directory, with `core.bare=true`. Git identifies that anchor; the same folder-trust, activation and source-path checks still apply. Lookup does not select another worktree or change Git configuration.
 
 `--module <path to module.yaml>` overrides discovery and is the explicit
 authorization path (the `module` name must still match the declaration).
@@ -278,8 +335,13 @@ package exists, so the tool resolves shim-free both interactively and over SSH.
 > under `%LOCALAPPDATA%\dtssh\bin` via the upstream dtssh installer and puts that
 > real binary on the User PATH. Its Windows scripts resolve `devtunnel.exe` from
 > a sibling copy when present, otherwise from PATH; if no `devtunnel` is found,
-> `install-client.ps1` falls back to `winget install Microsoft.devtunnel`. Because
-> that fallback can land a WinGet Links shim, the troubleshooting guidance still
+> `install-client.ps1` falls back to `winget install Microsoft.devtunnel`. That
+> fallback can land a WinGet Links shim, so both `install-client.ps1` and
+> `install-host.ps1` (install/update) then copy the real `devtunnel.exe` that the
+> link points to beside `dtssh.exe` (`Install-ShimFreeDevTunnel`). The link is read
+> without traversal, because RedirectionGuard on hardened hosts also refuses to
+> resolve it ("untrusted mount point", Win32 error 448). Re-run either installer to
+> refresh a stale copy after a devtunnel upgrade. The troubleshooting guidance still
 > treats shim-only helper binaries as a known over-SSH failure mode. Reference:
 > `transports/dtssh/scripts/install-client.ps1`,
 > `transports/dtssh/scripts/install-host.ps1`.

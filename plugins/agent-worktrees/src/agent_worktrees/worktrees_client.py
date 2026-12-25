@@ -4,11 +4,18 @@ from __future__ import annotations
 
 import json
 import math
+import sys
 import time
+from argparse import Namespace
+from pathlib import Path
+from types import ModuleType
+from typing import Any
 
 from zdd import routing
 
+from . import list_watchdog
 from . import status_monitor_cutover as control
+from .app_footprint import projection_path
 from . import config as cfg
 from . import worktrees_observation_contract as observations
 from . import worktrees_reporting
@@ -18,6 +25,7 @@ from .worktrees_runtime import CONTRACT_VERSION, request_selection
 
 READ_TIMEOUT = 1.0
 RECOVERY_WAIT = 0.5
+WAIT_TIMEOUT = 60.0
 
 
 class ResidentRecoveryPending(ProjectionUnavailable):
@@ -32,7 +40,7 @@ class _ResidentUnready(_ResidentRetryable):
     """A validated resident error reports that its first roster is not ready."""
 
 
-def __getattr__(name: str):
+def __getattr__(name: str) -> ModuleType:
     if name == "monitor":
         from . import status_monitor_runtime
 
@@ -40,7 +48,13 @@ def __getattr__(name: str):
     raise AttributeError(name)
 
 
-def validate_result(result: dict, request: dict, *, quality: str = "current") -> dict:
+def validate_result(
+    result: dict[str, Any],
+    request: dict[str, Any],
+    *,
+    quality: str = "current",
+    inventory_selection: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     if not isinstance(result, dict) or type(result.get("contract_version")) is not int:
         raise ProjectionUnavailable("resident lacks worktrees-current-v1; update the engine")
     if result["contract_version"] not in (CONTRACT_VERSION, observations.VERSION) or (
@@ -88,7 +102,7 @@ def validate_result(result: dict, request: dict, *, quality: str = "current") ->
         or count < len(rows)
         or type(head.get("selected_count")) is not int
         or head["selected_count"] != len(rows)
-        or type(observed_at) not in (int, float)
+        or (type(observed_at) is not int and type(observed_at) is not float)
         or not math.isfinite(observed_at)
         or observed_at < 0
     ):
@@ -109,7 +123,10 @@ def validate_result(result: dict, request: dict, *, quality: str = "current") ->
         if "reporting_context" in result:
             worktrees_reporting.validate(result["reporting_context"])
         if result["contract_version"] == observations.VERSION:
-            observations.validate_rows(rows, result.get("observations"), revision)
+            items = result.get("observations")
+            if not isinstance(items, list):
+                raise ProjectionError("incomplete observation roster")
+            observations.validate_rows(rows, items, revision)
         for row in rows:
             if result["contract_version"] == observations.VERSION:
                 wid = row["id"]
@@ -121,6 +138,37 @@ def validate_result(result: dict, request: dict, *, quality: str = "current") ->
     except ProjectionError as exc:
         raise ProjectionUnavailable(f"invalid resident current-roster row: {exc}") from exc
     _project, selection = request_selection(request)
+    req_inv = inventory_selection
+    res_inv = result.get("inventory_selection")
+    validated_inv: dict[str, Any] | None = None
+    inventory_filtered = False
+    if req_inv is not None or res_inv is not None:
+        from . import list_inventory
+
+        try:
+            validated_req_inv = (
+                list_inventory.validate_inventory_selection(req_inv)
+                if req_inv is not None
+                else None
+            )
+            validated_res_inv = (
+                list_inventory.validate_inventory_selection(res_inv)
+                if res_inv is not None
+                else None
+            )
+        except ValueError as exc:
+            raise ProjectionUnavailable(
+                f"invalid resident current-roster inventory_selection: {exc}"
+            ) from exc
+        if validated_req_inv != validated_res_inv:
+            raise ProjectionUnavailable(
+                "resident current-roster response violates inventory_selection"
+            )
+        validated_inv = validated_res_inv
+        inventory_filtered = (
+            validated_inv is not None
+            and list_inventory.inventory_selection_filters_rows(validated_inv)
+        )
     for row in rows:
         if (
             (
@@ -142,6 +190,13 @@ def validate_result(result: dict, request: dict, *, quality: str = "current") ->
             )
         ):
             raise ProjectionUnavailable("resident current-roster response violates selection")
+        if validated_inv is not None:
+            from . import list_inventory
+
+            if not list_inventory.row_matches_inventory_selection(row, validated_inv):
+                raise ProjectionUnavailable(
+                    "resident current-roster response violates inventory_selection"
+                )
     if selection["worktree_id"] is not None or selection["codename"] is not None:
         if len(rows) > 1:
             raise ProjectionUnavailable("point read returned multiple current-roster rows")
@@ -149,6 +204,7 @@ def validate_result(result: dict, request: dict, *, quality: str = "current") ->
         selection["status_filter"] is None
         and selection["platform_filter"] is None
         and selection["include_missing"]
+        and not inventory_filtered
         and len(rows) != count
     ):
         raise ProjectionUnavailable("incomplete resident current roster")
@@ -165,7 +221,7 @@ def validate_result(result: dict, request: dict, *, quality: str = "current") ->
     return result
 
 
-def resident_endpoint(runtime_home):
+def resident_endpoint(runtime_home: Path) -> routing.Endpoint:
     """Reject a confirmed dead route before a short Windows connect can time out."""
     from . import locks
 
@@ -191,23 +247,30 @@ def _control_client() -> control.ControlClient:
     return control.ControlClient(endpoint.base_url, token=token, timeout=READ_TIMEOUT)
 
 
-def read_health() -> dict:
+def read_health() -> dict[str, Any]:
     """Read the actual authenticated resident's capabilities, without an advisory fallback."""
     return _control_client().health()
 
 
-def _resident(request: dict) -> dict:
+def _resident(request: dict[str, Any]) -> dict[str, Any]:
     point_request = {key: value for key, value in request.items() if key != "bootstrap"}
-    return validate_result(_control_client().worktrees_read(point_request), request)
+    try:
+        return validate_result(_control_client().worktrees_read(point_request), request)
+    except ProjectionError:
+        if "include_charter" not in point_request or point_request.get("passive") is True:
+            raise
+        legacy_request = {key: value for key, value in point_request.items() if key != "include_charter"}
+        return validate_result(_control_client().worktrees_read(legacy_request), legacy_request)
 
 
-def saved_result(request: dict, reason: str, *, db_path=None) -> dict:
+def saved_result(request: dict[str, Any], reason: str, *, db_path: Path | None = None) -> dict[str, Any]:
     """Read the bounded saved publication without starting or computing anything."""
     project, selection = request_selection(request)
-    path = cfg.install_dir() / "worktrees-current.sqlite3" if db_path is None else db_path
+    path = projection_path(cfg.install_dir()) if db_path is None else db_path
     result = worktrees_reporting.read_publication(
         lambda project, **kwargs: read_advisory(path, project, **kwargs), project, **selection,
         contract_version=request["contract_version"],
+        include_charter=bool(request.get("include_charter", False)),
     )
     result.update(
         ok=True, contract_version=request["contract_version"],
@@ -219,34 +282,68 @@ def saved_result(request: dict, reason: str, *, db_path=None) -> dict:
     return validate_result(result, request, quality="advisory")
 
 
-def _wait_current(request: dict, *, recover: bool) -> dict:
-    """Wait for usable resident data; the invoking process owns overall lifetime."""
+MAX_WAIT_RECOVERY_ATTEMPTS = 2
+MIN_RECOVERY_REMAINING_SECONDS = 5.0
+
+
+def _wait_current(
+    request: dict[str, Any], *, recover: bool, deadline_at: float | None = None,
+) -> dict[str, Any]:
+    """Wait for usable resident data up to :data:`WAIT_TIMEOUT` seconds."""
     request_selection(request)
+    deadline = time.monotonic() + WAIT_TIMEOUT
+    if deadline_at is not None:
+        deadline = min(deadline, deadline_at)
     next_recovery = 0.0
+    recovery_attempts = 0
     delay = 0.05
+    last_reason: str | None = None
     while True:
+        if list_watchdog.pipe_closed(sys.stdout):
+            raise BrokenPipeError("stdout pipe closed while waiting for current roster")
         try:
             result = _resident(request)
-        except (_ResidentRetryable, TimeoutError):
-            pass
-        except ConnectionError:
+        except (_ResidentRetryable, TimeoutError) as exc:
+            last_reason = str(exc) or type(exc).__name__
+        except ConnectionError as exc:
             from . import status_monitor_runtime as monitor
 
+            last_reason = str(exc) or type(exc).__name__
             now = time.monotonic()
-            if recover and now >= next_recovery and monitor._status_monitor_enabled():
+            if (
+                recover
+                and recovery_attempts < MAX_WAIT_RECOVERY_ATTEMPTS
+                and (deadline - now) >= MIN_RECOVERY_REMAINING_SECONDS
+                and now >= next_recovery
+                and monitor._status_monitor_enabled()
+            ):
                 # The existing owner checks live identity and coalesces startup.
+                recovery_attempts += 1
                 next_recovery = now + 5.0
                 monitor._ensure_status_monitor()
         else:
-            if result.get("availability") is None:
+            availability = result.get("availability")
+            if availability is None:
                 return result
-        time.sleep(delay)
+            if isinstance(availability, dict) and isinstance(availability.get("reason"), str):
+                last_reason = availability["reason"]
+            else:
+                last_reason = "current roster is stale"
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ProjectionUnavailable(
+                f"timed out waiting for current roster: {last_reason or 'resident unavailable'}"
+            )
+        time.sleep(min(delay, remaining))
         delay = min(delay * 2, 1.0)
 
 
-def read_current(request: dict, *, recover: bool = True, wait: bool = False) -> dict:
+def read_current(
+    request: dict[str, Any], *, recover: bool = True, wait: bool = False,
+    deadline_at: float | None = None,
+) -> dict[str, Any]:
     if wait or "refresh_id" in request:
-        return _wait_current(request, recover=recover)
+        return _wait_current(request, recover=recover, deadline_at=deadline_at)
     request_selection(request)
     unavailable = None
     recovery_pending = False
@@ -301,14 +398,14 @@ def read_current(request: dict, *, recover: bool = True, wait: bool = False) -> 
     try:
         return saved_result(
             request, unavailable or "Resident unavailable; showing saved worktrees",
-            db_path=monitor._aw_runtime_home() / "worktrees-current.sqlite3",
+            db_path=projection_path(monitor._aw_runtime_home()),
         )
     except (ProjectionError, ProjectionUnavailable) as exc:
         failure = ResidentRecoveryPending if recovery_pending else ProjectionUnavailable
         raise failure(f"{unavailable}; no usable advisory roster: {exc}") from exc
 
 
-def emit_current(args) -> int:
+def emit_current(args: Namespace, *, deadline_at: float | None = None) -> int:
     from . import config as cfg
     from . import list_cache, output
 
@@ -321,7 +418,7 @@ def emit_current(args) -> int:
         return output._json_error("--passive cannot be combined with --follow, --glance or --refresh")
     if getattr(args, "refresh", False) and getattr(args, "follow", False):
         return output._json_error("--refresh cannot be combined with --follow")
-    request = {
+    request: dict[str, Any] = {
         "contract_version": CONTRACT_VERSION,
         "project": cfg.project_name(),
         "worktree_id": getattr(args, "worktree_id", None),
@@ -338,6 +435,7 @@ def emit_current(args) -> int:
     }
     if passive:
         request["passive"] = True
+    request["include_charter"] = True
     if getattr(args, "refresh", False):
         import uuid
 
@@ -392,26 +490,50 @@ def emit_current(args) -> int:
     try:
         # A passive read makes one bounded resident attempt and otherwise
         # returns the labeled saved roster; it never starts or awaits a resident.
-        result = read_current(request, recover=False) if passive else read_current(request, wait=True)
+        if passive:
+            result = read_current(request, recover=False)
+        elif deadline_at is not None:
+            result = read_current(request, wait=True, deadline_at=deadline_at)
+        else:
+            result = read_current(request, wait=True)
+    except BrokenPipeError:
+        return 0
     except (OSError, ValueError, RecursionError, ProjectionError, ProjectionUnavailable) as exc:
         return output._json_error(str(exc))
+    from . import list_inventory
+
+    inv_error = list_inventory.validate_inventory_args(args)
+    if inv_error is not None:
+        return output._json_error(inv_error, 2)
+    filtered_rows = list_inventory.apply_filters_and_sort(list(result["worktrees"]), args)
+    inventory_selection = list_inventory.describe_inventory_selection(args)
+    emitted = dict(result)
+    emitted["worktrees"] = filtered_rows
+    if inventory_selection is not None:
+        emitted["inventory_selection"] = inventory_selection
+    if isinstance(result.get("projection"), dict):
+        proj = dict(result["projection"])
+        proj["selected_count"] = len(filtered_rows)
+        emitted["projection"] = proj
     if getattr(args, "stream", False):
-        head = result["projection"]
+        head = emitted["projection"]
         print(
             json.dumps(
                 {
                     "type": "begin",
                     "contract_version": CONTRACT_VERSION,
                     "projection": head,
-                    "availability": result.get("availability"),
-                    "selected_count": len(result["worktrees"]),
-                    **({"reporting_context": result["reporting_context"]}
-                       if "reporting_context" in result else {}),
+                    "availability": emitted.get("availability"),
+                    "selected_count": len(emitted["worktrees"]),
+                    **({"inventory_selection": inventory_selection}
+                       if inventory_selection is not None else {}),
+                    **({"reporting_context": emitted["reporting_context"]}
+                       if "reporting_context" in emitted else {}),
                 }
             ),
             flush=True,
         )
-        for row in result["worktrees"]:
+        for row in emitted["worktrees"]:
             print(
                 json.dumps(
                     {
@@ -425,5 +547,5 @@ def emit_current(args) -> int:
             )
         print(json.dumps({"type": "done", "projection": head}), flush=True)
     else:
-        output._json_output(result)
+        output._json_output(emitted)
     return 0

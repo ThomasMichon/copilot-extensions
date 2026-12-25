@@ -4,11 +4,14 @@ import asyncio
 import contextlib
 import json
 import sys
+from pathlib import Path
+from typing import Any
 
 import pytest
 
-from agent_mcp.client import UpstreamError
-from agent_mcp.config import parse_config
+from agent_mcp.auth import base as auth_base
+from agent_mcp.client import OneShotSession, UpstreamError
+from agent_mcp.config import BridgeConfig, parse_config
 from agent_mcp.ipc import list_tools_via_socket
 from agent_mcp.serve import (
     _HAS_AF_UNIX,
@@ -19,6 +22,7 @@ from agent_mcp.serve import (
     request_via_socket,
     serve_socket_if_available,
 )
+from agent_mcp.session import BridgeSession
 
 # The serve daemon is cross-platform: an AF_UNIX socket on POSIX, a loopback-TCP
 # listener + token on Windows (where asyncio has no AF_UNIX). Every test drives
@@ -53,8 +57,8 @@ _CHILD = (
 )
 
 
-def _cfg(extra: dict | None = None):
-    data = {
+def _cfg(extra: dict[str, Any] | None = None) -> BridgeConfig:
+    data: dict[str, Any] = {
         "server": {"type": "stdio", "command": [sys.executable, "-c", _CHILD]},
         "auth": {"kind": "none"},
     }
@@ -63,7 +67,7 @@ def _cfg(extra: dict | None = None):
     return parse_config(data)
 
 
-async def test_warmpool_reuses_one_session():
+async def test_warmpool_reuses_one_session() -> None:
     pool = WarmPool()
     cfg = _cfg()
     try:
@@ -83,8 +87,8 @@ async def test_warmpool_reuses_one_session():
 
 
 async def test_warmpool_cli_bridge_recovers_from_transient_auth_failure(
-    tmp_path, monkeypatch,
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A transient CLI-bridge auth failure must not permanently poison the
     warm-pooled session.
 
@@ -94,9 +98,11 @@ async def test_warmpool_cli_bridge_recovers_from_transient_auth_failure(
     many calls over hours (exactly this test's ``pool.call`` reuse), so a
     one-time hiccup in the auth command (e.g. a cold vault) permanently broke
     every subsequent call for that bridge until the daemon restarted. The
-    auth command here fails on its first invocation and succeeds afterward;
-    the second ``pool.call`` against the same warm session must receive the
-    token, not the poisoned/ambient environment from the first failure.
+    auth command here fails on its first invocation and succeeds afterward.
+    Within the injector's brief negative-cache window the failing source is
+    not re-run; once that window elapses, the next ``pool.call`` against the
+    same warm session must receive the token, not the poisoned/ambient
+    environment from the first failure.
     """
     # Hermetic: the first call's assertion depends on MY_TOKEN being absent
     # from the base environment CliTransport merges in.
@@ -140,6 +146,12 @@ async def test_warmpool_cli_bridge_recovers_from_transient_auth_failure(
         sess1 = entry.session
         assert r1["content"][0]["text"] == "<unset>"
 
+        # Inside the negative-cache window the failing source is not re-run.
+        r_cached = await pool.call("k", cfg, "whoami", {})
+        assert r_cached["content"][0]["text"] == "<unset>"
+        assert counter.read_text() == "1"
+
+        monkeypatch.setattr(auth_base, "NEGATIVE_CACHE_SECONDS", 0.0)
         r2 = await pool.call("k", cfg, "whoami", {})
         # Same warm session/transport reused, not reopened.
         assert pool._entries["k"].session is sess1
@@ -149,7 +161,7 @@ async def test_warmpool_cli_bridge_recovers_from_transient_auth_failure(
         await pool.close_all()
 
 
-async def test_warmpool_list():
+async def test_warmpool_list() -> None:
     pool = WarmPool()
     try:
         tools = await pool.list("k", _cfg())
@@ -158,13 +170,13 @@ async def test_warmpool_list():
         await pool.close_all()
 
 
-async def test_closed_pool_rejects_new_work_without_opening(monkeypatch):
-    import agent_mcp.serve as serve
-
-    async def unexpected_open(session):
+async def test_closed_pool_rejects_new_work_without_opening(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def unexpected_open(session: OneShotSession) -> OneShotSession:
         pytest.fail("closed pool must not open an upstream")
 
-    monkeypatch.setattr(serve.OneShotSession, "__aenter__", unexpected_open)
+    monkeypatch.setattr(OneShotSession, "__aenter__", unexpected_open)
     pool = WarmPool()
     await pool.close_all()
     with pytest.raises(UpstreamError, match="warm pool is closing"):
@@ -174,7 +186,7 @@ async def test_closed_pool_rejects_new_work_without_opening(monkeypatch):
     assert pool.size == 0
 
 
-async def test_warmpool_enforces_fresh_tool_filter():
+async def test_warmpool_enforces_fresh_tool_filter() -> None:
     pool = WarmPool()
     try:
         initial = _cfg()
@@ -190,7 +202,7 @@ async def test_warmpool_enforces_fresh_tool_filter():
         await pool.close_all()
 
 
-async def test_warmpool_reopens_when_config_widens():
+async def test_warmpool_reopens_when_config_widens() -> None:
     pool = WarmPool()
     try:
         denied = _cfg({"tools": {"deny": ["echo"]}})
@@ -206,7 +218,7 @@ async def test_warmpool_reopens_when_config_widens():
         await pool.close_all()
 
 
-async def test_busy_bridge_does_not_block_other_bridge():
+async def test_busy_bridge_does_not_block_other_bridge() -> None:
     pool = WarmPool()
     lock = await pool._key_lock("busy")
     await lock.acquire()
@@ -223,7 +235,7 @@ async def test_busy_bridge_does_not_block_other_bridge():
         await pool.close_all()
 
 
-async def test_server_roundtrip_over_socket(tmp_path):
+async def test_server_roundtrip_over_socket(tmp_path: Path) -> None:
     sock = tmp_path / "serve.sock"
     # Write a bridge config to a file so the server can load_config(bridge).
     bridge = tmp_path / "echo.mcp.yaml"
@@ -245,7 +257,7 @@ async def test_server_roundtrip_over_socket(tmp_path):
         assert serve_socket_if_available(str(sock)) == sock
 
         # ping
-        pong = await request_via_socket(sock, {"op": "ping"})
+        pong = await _request(sock, {"op": "ping"})
         assert pong["ok"] and pong["pong"]
 
         # call via helper
@@ -261,7 +273,9 @@ async def test_server_roundtrip_over_socket(tmp_path):
     assert serve_socket_if_available(str(sock)) is None
 
 
-async def test_server_list_op_over_socket_matches_cold_materialize_filtering(tmp_path):
+async def test_server_list_op_over_socket_matches_cold_materialize_filtering(
+    tmp_path: Path,
+) -> None:
     """The wire-protocol counterpart of materialize's daemon fast path: a
     caller sends ``{"op": "list"}`` and gets exactly the same (bridge
     ``tools:``-filtered) result the cold ``OneShotSession.list_tools()`` path
@@ -295,7 +309,7 @@ async def test_server_list_op_over_socket_matches_cold_materialize_filtering(tmp
         await asyncio.wait_for(task, timeout=5)
 
 
-async def test_server_reports_config_error(tmp_path):
+async def test_server_reports_config_error(tmp_path: Path) -> None:
     sock = tmp_path / "serve.sock"
     server = Server(sock)
     task = asyncio.create_task(server.serve_forever())
@@ -312,7 +326,7 @@ async def test_server_reports_config_error(tmp_path):
         await asyncio.wait_for(task, timeout=5)
 
 
-def test_socket_detection_negatives(tmp_path, monkeypatch):
+def test_socket_detection_negatives(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("AGENT_MCP_NO_SERVE", raising=False)
     # Missing path -> None
     assert serve_socket_if_available(str(tmp_path / "absent.sock")) is None
@@ -325,7 +339,7 @@ def test_socket_detection_negatives(tmp_path, monkeypatch):
     assert serve_socket_if_available(str(reg)) is None
 
 
-def _bridge_file(tmp_path):
+def _bridge_file(tmp_path: Path) -> Path:
     bridge = tmp_path / "echo.mcp.yaml"
     bridge.write_text(
         "server:\n  type: stdio\n  command:\n"
@@ -337,7 +351,9 @@ def _bridge_file(tmp_path):
     return bridge
 
 
-def test_call_verb_uses_serve_daemon(tmp_path, monkeypatch, capsys):
+def test_call_verb_uses_serve_daemon(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
     """The `call` verb routes through a running daemon (fast-path integration)."""
     import threading
 
@@ -349,11 +365,11 @@ def test_call_verb_uses_serve_daemon(tmp_path, monkeypatch, capsys):
     server = Server(sock)
     ready = threading.Event()
 
-    def _run():
+    def _run() -> None:
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
 
-        async def _serve():
+        async def _serve() -> None:
             starter = asyncio.create_task(server.serve_forever())
             for _ in range(100):
                 if sock.exists():
@@ -380,7 +396,7 @@ def test_call_verb_uses_serve_daemon(tmp_path, monkeypatch, capsys):
     finally:
         loop2 = asyncio.new_event_loop()
 
-        async def _shutdown():
+        async def _shutdown() -> None:
             await request_via_socket(sock, {"op": "shutdown"})
 
         loop2.run_until_complete(_shutdown())
@@ -389,7 +405,7 @@ def test_call_verb_uses_serve_daemon(tmp_path, monkeypatch, capsys):
 
 
 @tcp_transport_only
-async def test_tcp_endpoint_published_and_token_enforced(tmp_path):
+async def test_tcp_endpoint_published_and_token_enforced(tmp_path: Path) -> None:
     """On the loopback-TCP transport the endpoint sidecar carries port+token, an
     unauthenticated connection is rejected, and the token grants access."""
     sock = tmp_path / "serve.sock"
@@ -401,6 +417,7 @@ async def test_tcp_endpoint_published_and_token_enforced(tmp_path):
                 break
             await asyncio.sleep(0.05)
         ep = _read_endpoint(sock)
+        assert ep is not None
         assert isinstance(ep["port"], int) and ep["port"] > 0
         assert ep["token"]
 
@@ -413,7 +430,7 @@ async def test_tcp_endpoint_published_and_token_enforced(tmp_path):
         writer.close()
 
         # request_via_socket presents the token -> authorized.
-        pong = await request_via_socket(sock, {"op": "ping"})
+        pong = await _request(sock, {"op": "ping"})
         assert pong["ok"] and pong["pong"]
     finally:
         await request_via_socket(sock, {"op": "shutdown"})
@@ -426,7 +443,7 @@ async def test_tcp_endpoint_published_and_token_enforced(tmp_path):
 
 # -- full-session attach (the #744 multiplexer session-host) ------------------
 
-def _write_bridge_config(tmp_path, name="echo.mcp.yaml"):
+def _write_bridge_config(tmp_path: Path, name: str = "echo.mcp.yaml") -> Path:
     """Write a stdio-echo bridge config file the server can load_config()."""
     bridge = tmp_path / name
     bridge.write_text(
@@ -439,7 +456,7 @@ def _write_bridge_config(tmp_path, name="echo.mcp.yaml"):
     return bridge
 
 
-async def _await_socket(sock):
+async def _await_socket(sock: Path) -> None:
     for _ in range(50):
         if serve_socket_if_available(str(sock)):
             return
@@ -447,14 +464,23 @@ async def _await_socket(sock):
     raise AssertionError("serve socket never appeared")
 
 
-async def _rpc(reader, writer, msg):
+async def _rpc(
+    reader: asyncio.StreamReader, writer: asyncio.StreamWriter, msg: dict[str, Any],
+) -> dict[str, Any]:
     writer.write((json.dumps(msg) + "\n").encode())
     await writer.drain()
     line = await asyncio.wait_for(reader.readline(), timeout=10)
-    return json.loads(line)
+    reply: dict[str, Any] = json.loads(line)
+    return reply
 
 
-async def test_attach_full_session_roundtrip(tmp_path):
+async def _request(sock: Path, msg: dict[str, Any]) -> dict[str, Any]:
+    resp = await request_via_socket(sock, msg)
+    assert resp is not None
+    return resp
+
+
+async def test_attach_full_session_roundtrip(tmp_path: Path) -> None:
     from agent_mcp.serve import open_attached_session
 
     sock = tmp_path / "serve.sock"
@@ -482,7 +508,7 @@ async def test_attach_full_session_roundtrip(tmp_path):
         await asyncio.wait_for(task, timeout=5)
 
 
-async def test_forced_drain_preserves_real_attached_mcp_session(tmp_path):
+async def test_forced_drain_preserves_real_attached_mcp_session(tmp_path: Path) -> None:
     from agent_mcp import cutover
     from agent_mcp.serve import open_attached_session
 
@@ -500,6 +526,7 @@ async def test_forced_drain_preserves_real_attached_mcp_session(tmp_path):
         )
         assert initialized["id"] == 1 and "result" in initialized
         assert server.attached == 1
+        assert isinstance(server._control_server, asyncio.Server)
         port = server._control_server.sockets[0].getsockname()[1]
         context = cutover._CutoverContext(
             data_root=tmp_path, new_socket_path=tmp_path / "new.sock",
@@ -525,7 +552,7 @@ async def test_forced_drain_preserves_real_attached_mcp_session(tmp_path):
         await asyncio.wait_for(task, timeout=5)
 
 
-async def test_two_attached_sessions_are_independent(tmp_path):
+async def test_two_attached_sessions_are_independent(tmp_path: Path) -> None:
     # One serve process hosts two concurrent client sessions, each with its own
     # upstream + pipeline (the multiplexer property: interpreters collapse, but
     # per-client MCP sessions stay separate).
@@ -554,7 +581,7 @@ async def test_two_attached_sessions_are_independent(tmp_path):
         await asyncio.wait_for(task, timeout=5)
 
 
-async def test_attach_missing_bridge_is_refused(tmp_path):
+async def test_attach_missing_bridge_is_refused(tmp_path: Path) -> None:
     from agent_mcp.serve import open_attached_session
 
     sock = tmp_path / "serve.sock"
@@ -569,7 +596,7 @@ async def test_attach_missing_bridge_is_refused(tmp_path):
         await asyncio.wait_for(task, timeout=5)
 
 
-async def test_attached_session_survives_invalid_json(tmp_path):
+async def test_attached_session_survives_invalid_json(tmp_path: Path) -> None:
     # A garbage line after attach is logged and dropped; the session stays live
     # and still answers the next valid request.
     from agent_mcp.serve import open_attached_session
@@ -595,7 +622,7 @@ async def test_attached_session_survives_invalid_json(tmp_path):
 
 # -- host lifecycle: single-instance lease + attach refcount + idle-evict (#744) --
 
-async def test_second_host_stands_down_under_lease(tmp_path):
+async def test_second_host_stands_down_under_lease(tmp_path: Path) -> None:
     """A second host on the same home (lock dir) can't take the single-instance
     lease, so it stands down without binding -- the first host keeps the socket."""
     sock = tmp_path / "serve.sock"
@@ -609,14 +636,14 @@ async def test_second_host_stands_down_under_lease(tmp_path):
         await asyncio.wait_for(server_b.serve_forever(), timeout=5)
         assert server_b._server is None  # never bound
         # The first host is still live and answering.
-        pong = await request_via_socket(sock, {"op": "ping"})
+        pong = await _request(sock, {"op": "ping"})
         assert pong["ok"] and pong["pong"]
     finally:
         await request_via_socket(sock, {"op": "shutdown"})
         await asyncio.wait_for(task_a, timeout=5)
 
 
-async def test_host_idle_evicts_with_no_attached_sessions(tmp_path):
+async def test_host_idle_evicts_with_no_attached_sessions(tmp_path: Path) -> None:
     """With nothing attached and no activity, the host self-evicts after its idle
     window -- serve_forever returns on its own (the losable/refcounted property)."""
     sock = tmp_path / "serve.sock"
@@ -627,7 +654,7 @@ async def test_host_idle_evicts_with_no_attached_sessions(tmp_path):
     assert serve_socket_if_available(str(sock)) is None
 
 
-async def test_attach_refcount_keeps_host_alive_then_evicts(tmp_path):
+async def test_attach_refcount_keeps_host_alive_then_evicts(tmp_path: Path) -> None:
     """An attached session holds the host open past the idle window; once it
     detaches and the window elapses, the host evicts itself."""
     from agent_mcp.serve import open_attached_session
@@ -639,7 +666,7 @@ async def test_attach_refcount_keeps_host_alive_then_evicts(tmp_path):
     await _await_socket(sock)
     _reader, writer = await open_attached_session(sock, str(bridge))
     # ping reports the live attach count.
-    pong = await request_via_socket(sock, {"op": "ping"})
+    pong = await _request(sock, {"op": "ping"})
     assert pong["attached"] == 1
     # Hold well past the idle window; the attached session keeps the host alive.
     await asyncio.sleep(0.6)
@@ -650,15 +677,18 @@ async def test_attach_refcount_keeps_host_alive_then_evicts(tmp_path):
     assert serve_socket_if_available(str(sock)) is None
 
 
-async def test_pending_attach_reserves_host_before_upstream_start(tmp_path, monkeypatch):
+async def test_pending_attach_reserves_host_before_upstream_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Admission holds liveness even when opening the upstream exceeds idle time."""
     import time
-    from agent_mcp.serve import BridgeSession, open_attached_session
+
+    from agent_mcp.serve import open_attached_session
 
     entered, release = asyncio.Event(), asyncio.Event()
     original_start = BridgeSession.start
 
-    async def slow_start(session):
+    async def slow_start(session: BridgeSession) -> None:
         entered.set()
         await release.wait()
         await original_start(session)
@@ -680,7 +710,7 @@ async def test_pending_attach_reserves_host_before_upstream_start(tmp_path, monk
         assert not server._stop.is_set()
         release.set()
         _reader, writer = await asyncio.wait_for(attach, timeout=5)
-        assert (await request_via_socket(sock, {"op": "ping"}))["attached"] == 1
+        assert (await _request(sock, {"op": "ping"}))["attached"] == 1
     finally:
         release.set()
         if attach is not None and writer is None:
@@ -695,26 +725,24 @@ async def test_pending_attach_reserves_host_before_upstream_start(tmp_path, monk
 
 @pytest.mark.parametrize("operation", ["call", "list"])
 async def test_shutdown_drains_pending_warm_open_before_retirement(
-    tmp_path, monkeypatch, operation,
-):
-    import agent_mcp.serve as serve
-
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str,
+) -> None:
     entered, release = asyncio.Event(), asyncio.Event()
-    original_open = serve.OneShotSession.__aenter__
-    closed = []
-    original_close = serve.OneShotSession.__aexit__
+    original_open = OneShotSession.__aenter__
+    closed: list[OneShotSession] = []
+    original_close = OneShotSession.__aexit__
 
-    async def slow_open(session):
+    async def slow_open(session: OneShotSession) -> OneShotSession:
         entered.set()
         await release.wait()
         return await original_open(session)
 
-    async def record_close(session, *args):
+    async def record_close(session: OneShotSession, *args: object) -> None:
         await original_close(session, *args)
         closed.append(session)
 
-    monkeypatch.setattr(serve.OneShotSession, "__aenter__", slow_open)
-    monkeypatch.setattr(serve.OneShotSession, "__aexit__", record_close)
+    monkeypatch.setattr(OneShotSession, "__aenter__", slow_open)
+    monkeypatch.setattr(OneShotSession, "__aexit__", record_close)
     sock = tmp_path / "serve.sock"
     bridge = _write_bridge_config(tmp_path)
     server = Server(sock, idle_timeout=0, enable_lease=False)
@@ -729,11 +757,12 @@ async def test_shutdown_drains_pending_warm_open_before_retirement(
         }))
         await asyncio.wait_for(entered.wait(), timeout=5)
         assert server.pool.size == 1
-        assert (await request_via_socket(sock, {"op": "shutdown"}))["ok"]
+        assert (await _request(sock, {"op": "shutdown"}))["ok"]
         await asyncio.sleep(0)
         assert not host.done() and not retired.is_set()
         release.set()
-        assert (await asyncio.wait_for(request, timeout=5))["ok"]
+        response = await asyncio.wait_for(request, timeout=5)
+        assert response is not None and response["ok"]
         await asyncio.wait_for(host, timeout=5)
         assert retired.is_set() and len(closed) == 1 and server.pool.size == 0
     finally:
@@ -744,15 +773,17 @@ async def test_shutdown_drains_pending_warm_open_before_retirement(
         await asyncio.wait_for(host, timeout=5)
 
 
-async def test_failed_attach_releases_reservation_and_closes_session(tmp_path, monkeypatch):
-    from agent_mcp.serve import BridgeSession, open_attached_session
+async def test_failed_attach_releases_reservation_and_closes_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_mcp.serve import open_attached_session
 
-    closed = []
+    closed: list[BridgeSession] = []
 
-    async def failed_start(session):
+    async def failed_start(session: BridgeSession) -> None:
         raise RuntimeError("fixture connect failure")
 
-    async def record_close(session):
+    async def record_close(session: BridgeSession) -> None:
         closed.append(session)
 
     monkeypatch.setattr(BridgeSession, "start", failed_start)
@@ -765,14 +796,14 @@ async def test_failed_attach_releases_reservation_and_closes_session(tmp_path, m
         await _await_socket(sock)
         with pytest.raises(OSError, match="fixture connect failure"):
             await open_attached_session(sock, str(bridge))
-        assert (await request_via_socket(sock, {"op": "ping"}))["attached"] == 0
+        assert (await _request(sock, {"op": "ping"}))["attached"] == 0
         assert len(closed) == 1
     finally:
         await request_via_socket(sock, {"op": "shutdown"})
         await asyncio.wait_for(task, timeout=5)
 
 
-async def test_disabling_lease_allows_two_hosts(tmp_path):
+async def test_disabling_lease_allows_two_hosts(tmp_path: Path) -> None:
     """enable_lease=False lets a test run two hosts on one home (the lease is the
     only thing preventing it) -- a guard that the stand-down above is lease-driven."""
     sock_a = tmp_path / "a.sock"
@@ -784,8 +815,8 @@ async def test_disabling_lease_allows_two_hosts(tmp_path):
     try:
         await _await_socket(sock_a)
         await _await_socket(sock_b)
-        assert (await request_via_socket(sock_a, {"op": "ping"}))["ok"]
-        assert (await request_via_socket(sock_b, {"op": "ping"}))["ok"]
+        assert (await _request(sock_a, {"op": "ping"}))["ok"]
+        assert (await _request(sock_b, {"op": "ping"}))["ok"]
     finally:
         await request_via_socket(sock_a, {"op": "shutdown"})
         await request_via_socket(sock_b, {"op": "shutdown"})
@@ -793,19 +824,20 @@ async def test_disabling_lease_allows_two_hosts(tmp_path):
         await asyncio.wait_for(tb, timeout=5)
 
 
-async def test_detach_decrements_refcount_even_if_aclose_raises(tmp_path, monkeypatch):
+async def test_detach_decrements_refcount_even_if_aclose_raises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A teardown error on detach must not wedge the refcount: _attached still
     returns to 0, so idle-eviction is never blocked by a failed aclose."""
-    import agent_mcp.serve as serve_mod
     from agent_mcp.serve import open_attached_session
 
-    orig_aclose = serve_mod.BridgeSession.aclose
+    orig_aclose = BridgeSession.aclose
 
-    async def _boom(self):
+    async def _boom(self: BridgeSession) -> None:
         await orig_aclose(self)
         raise RuntimeError("teardown blew up")
 
-    monkeypatch.setattr(serve_mod.BridgeSession, "aclose", _boom)
+    monkeypatch.setattr(BridgeSession, "aclose", _boom)
 
     sock = tmp_path / "serve.sock"
     bridge = _write_bridge_config(tmp_path)
@@ -814,7 +846,7 @@ async def test_detach_decrements_refcount_even_if_aclose_raises(tmp_path, monkey
     try:
         await _await_socket(sock)
         _reader, writer = await open_attached_session(sock, str(bridge))
-        assert (await request_via_socket(sock, {"op": "ping"}))["attached"] == 1
+        assert (await _request(sock, {"op": "ping"}))["attached"] == 1
         writer.close()
         # The failing aclose still drops the refcount; the host then idle-evicts.
         await asyncio.wait_for(task, timeout=5)
@@ -827,29 +859,32 @@ async def test_detach_decrements_refcount_even_if_aclose_raises(tmp_path, monkey
 
 @pytest.mark.parametrize("completion", ["normal", "error", "cancel"])
 async def test_attach_reservation_covers_request_drain_and_teardown(
-    tmp_path, monkeypatch, completion,
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, completion: str,
+) -> None:
     import time
-    from agent_mcp.serve import BridgeSession, open_attached_session
+
+    from agent_mcp.serve import open_attached_session
 
     request_entered, request_release = asyncio.Event(), asyncio.Event()
     close_entered, teardown_entered, teardown_release = (
         asyncio.Event(), asyncio.Event(), asyncio.Event())
-    handlers = []
+    handlers: list[asyncio.Task[Any]] = []
     original_start = BridgeSession.start
     original_dispatch = BridgeSession._dispatch
     original_close = BridgeSession.aclose
 
-    async def record_start(session):
-        handlers.append(asyncio.current_task())
+    async def record_start(session: BridgeSession) -> None:
+        current = asyncio.current_task()
+        assert current is not None
+        handlers.append(current)
         await original_start(session)
 
-    async def blocked_request(session, msg):
+    async def blocked_request(session: BridgeSession, msg: dict[str, Any]) -> None:
         request_entered.set()
         await request_release.wait()
         await original_dispatch(session, msg)
 
-    async def blocked_close(session):
+    async def blocked_close(session: BridgeSession) -> None:
         close_entered.set()
         await original_close(session)
         teardown_entered.set()
@@ -905,7 +940,7 @@ async def test_attach_reservation_covers_request_drain_and_teardown(
 
 
 @pytest.mark.skipif(not _HAS_AF_UNIX, reason="POSIX broken-symlink bind")
-async def test_serve_forever_binds_over_a_broken_symlink(tmp_path):
+async def test_serve_forever_binds_over_a_broken_symlink(tmp_path: Path) -> None:
     """Regression test: on POSIX the fixed cutover handle is a symlink to a
     generation-specific socket. If the promoted daemon it pointed at later
     exits (idle-evicted, crashed) and its generation socket is gone, the
@@ -925,7 +960,7 @@ async def test_serve_forever_binds_over_a_broken_symlink(tmp_path):
     try:
         await _await_socket(sock)
         assert not sock.is_symlink(), "bind must replace the broken symlink"
-        assert (await request_via_socket(sock, {"op": "ping"}))["ok"] is True
+        assert (await _request(sock, {"op": "ping"}))["ok"] is True
     finally:
         await request_via_socket(sock, {"op": "shutdown"})
         await asyncio.wait_for(task, timeout=5)

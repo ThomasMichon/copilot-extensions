@@ -16,6 +16,7 @@ from zdd.private_protocol import MAX_FRAME_BYTES, PrivateIPCError, Refusal
 from .agent_registry_resolver import AgentResolver
 from .auth_runtime import RestoredAuthentication, restore_authentication
 from .db import Database
+from .db_runtime_binding import verify_database_binding
 from .effective_runtime import RuntimeOrigins
 from .install_paths import CONFIG_DIR_ENV, INSTALL_DIR_ENV
 from .live_representation import LiveEventStore
@@ -86,8 +87,8 @@ class _Envelope:
     runtime: _RuntimeState
 
 
-_ADAPTER = TypeAdapter(_Envelope)
-_MANAGER_ADAPTER = TypeAdapter(_ManagerState)
+_ADAPTER: TypeAdapter[_Envelope] = TypeAdapter(_Envelope)
+_MANAGER_ADAPTER: TypeAdapter[_ManagerState] = TypeAdapter(_ManagerState)
 _MANAGER_ONLY = {
     "session_host_state_dir", "drain_auto_release_s", "drain_warn_interval_s",
 }
@@ -173,12 +174,14 @@ class RestoredRuntime:
             or Path(db.db_path).expanduser().absolute() != _absolute_path(self.config.db_path)
         ):
             raise PrivateIPCError(Refusal.AUTHORITY)
+        verify_database_binding(db)
         manager = session_manager_from_config(
             db, self.config, session_host_state_dir=self._manager.session_host_state_dir,
             drain_auto_release_s=self._manager.drain_auto_release_s,
             drain_warn_interval_s=self._manager.drain_warn_interval_s,
             read_only_rehydrate=True,
             captured_sessions=self.sessions,
+            private_legacy_runtime=True,
         )
         manager.set_resolver(self.resolver)
         expected = json.loads(_MANAGER_ADAPTER.dump_json(self._manager))
@@ -276,7 +279,10 @@ def restore_runtime(payload: object) -> RestoredRuntime:
             from .worktree_runtime import restore_worktrees
 
             worktrees = restore_worktrees(state.worktrees, resolver)
-        live_events = restore_live_events(state.live_events) if state.live_events is not None else None
+        live_events = restore_live_events(
+            state.live_events,
+            telemetry_legacy=state.config.consumer_telemetry_harnesses is None,
+        ) if state.live_events is not None else None
         authentication = (
             restore_authentication(state.authentication) if state.authentication is not None else None
         )

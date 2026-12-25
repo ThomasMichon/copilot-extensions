@@ -1,23 +1,48 @@
+function Test-ManagedNewFootprint([string]$HomeDir) {
+    $_fpSel = [IO.Path]::Combine($HomeDir, '.copilot-extensions', 'install-footprint')
+    if (-not [IO.File]::Exists($_fpSel)) { return $false }
+    try {
+        $_item = [IO.FileInfo]::new($_fpSel)
+        if (($_item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $_item.Length -gt 64) { return $false }
+        $_fs = [IO.File]::Open($_fpSel, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+        try {
+            $_buf = New-Object byte[] 65
+            $_read = 0
+            while ($_read -lt $_buf.Length) {
+                $_n = $_fs.Read($_buf, $_read, $_buf.Length - $_read)
+                if ($_n -eq 0) { break }
+                $_read += $_n
+            }
+        } finally { $_fs.Dispose() }
+        if ($_read -gt 64) { return $false }
+        $_utf8 = New-Object Text.UTF8Encoding($false, $true)
+        return ($_utf8.GetString($_buf, 0, $_read) -cmatch '^new(?:\r?\n)?\z')
+    } catch { return $false }
+}
+
 function Get-ManagedWorktreesRuntimeRoot {
-    $runtimeRoot = Join-Path $env:USERPROFILE '.agent-worktrees'
     if ($env:COPILOT_EXTENSIONS_CONTEXT) {
         $pointer = $env:COPILOT_EXTENSIONS_CONTEXT
         if ($pointer -notmatch '^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+[\\/])' -or
             [IO.Path]::GetFileName($pointer) -cne 'install.json') { throw 'Invalid context pointer' }
-        $runtimeRoot = Split-Path -Parent ([IO.Path]::GetFullPath($pointer))
-        if ((Split-Path -Leaf $runtimeRoot) -cne 'agent-worktrees' -or
-            (Split-Path -Leaf (Split-Path -Parent $runtimeRoot)) -cne 'plugins') {
+        $runtimeRoot = [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($pointer))
+        if ([IO.Path]::GetFileName($runtimeRoot) -cne 'agent-worktrees' -or
+            [IO.Path]::GetFileName([IO.Path]::GetDirectoryName($runtimeRoot)) -cne 'plugins') {
             throw 'Invalid context layout'
         }
         $ancestor = $pointer
         while ($ancestor) {
-            if ((Get-Item -LiteralPath $ancestor -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            if ([IO.File]::GetAttributes($ancestor) -band [IO.FileAttributes]::ReparsePoint) {
                 throw 'Linked context path'
             }
-            $ancestor = Split-Path -Parent $ancestor
+            $ancestor = [IO.Path]::GetDirectoryName($ancestor)
         }
+        return $runtimeRoot
     }
-    return $runtimeRoot
+    if (Test-ManagedNewFootprint $env:USERPROFILE) {
+        return [IO.Path]::Combine($env:USERPROFILE, '.copilot-extensions', 'apps', 'agent-worktrees')
+    }
+    return [IO.Path]::Combine($env:USERPROFILE, '.agent-worktrees') # footprint-path: allow standalone-fallback
 }
 
 function Get-ManagedWorktreesPython {
@@ -26,12 +51,15 @@ function Get-ManagedWorktreesPython {
         [IO.Path]::IsPathRooted($python) -and [IO.File]::Exists($python)) { return $python }
     $runtimeRoot = Get-ManagedWorktreesRuntimeRoot
     $python = $null
-    $resolver = Join-Path $PSScriptRoot 'resolve-runtime.ps1'
+    $resolver = [IO.Path]::Combine($PSScriptRoot, 'resolve-runtime.ps1')
     if ([IO.File]::Exists($resolver)) {
         $previousRoot = $env:AGENT_RT_ROOT
         try {
             $env:AGENT_RT_ROOT = $runtimeRoot
+            $AwFenced = $null
             . $resolver -TraceMode read-only
+            # A migration fence outlasted the wait: never fall back to PATH python.
+            if ($AwFenced) { return $null }
             $python = $AwPy
         } finally {
             if ($null -eq $previousRoot) { Remove-Item Env:AGENT_RT_ROOT -ErrorAction SilentlyContinue }
@@ -91,23 +119,31 @@ function ConvertTo-PreparedWorktreesJson {
 }
 
 function Get-PreparedWorktreesPath {
-    param([object]$Path)
+    param([object]$Path, [switch]$SkipCache)
     if ($Path -isnot [string] -or $Path.Length -gt 4096 -or
         $Path -notmatch '^[A-Za-z]:[\\/]' -or $Path.Contains([char]0)) {
         throw 'Unsupported prepared membership path'
     }
     $full = [IO.Path]::GetFullPath($Path)
     if ($full.Length -gt 3) { $full = $full.TrimEnd('\') }
+    $useCache = (-not $SkipCache) -and ($null -ne $script:verifiedUnlinkedAncestors)
+    $checked = $null
+    if ($useCache) { $checked = [Collections.Generic.List[string]]::new() }
     $ancestor = $full
     for ($depth = 0; $ancestor; $depth++) {
         if ($depth -ge 128) { throw 'Prepared membership path exceeds its bound' }
+        if ($useCache -and $script:verifiedUnlinkedAncestors.Contains($ancestor)) { break }
         try {
             if ([IO.File]::GetAttributes($ancestor) -band [IO.FileAttributes]::ReparsePoint) {
                 throw 'Prepared membership requires canonical unlinked paths'
             }
+            if ($useCache) { $checked.Add($ancestor) }
         } catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] {
         }
         $ancestor = [IO.Path]::GetDirectoryName($ancestor)
+    }
+    if ($useCache) {
+        foreach ($entry in $checked) { [void]$script:verifiedUnlinkedAncestors.Add($entry) }
     }
     return $full.ToLowerInvariant()
 }
@@ -166,7 +202,7 @@ function Test-PreparedWorktreesContent {
             $count += $read
         }
         if ($count -eq $bytes.Length) { return $false }
-        $null = Get-PreparedWorktreesPath $Path
+        $null = Get-PreparedWorktreesPath $Path -SkipCache
         $hash = [Security.Cryptography.SHA256]::Create()
         $actual = [BitConverter]::ToString($hash.ComputeHash($bytes, 0, $count)).Replace('-', '').ToLowerInvariant()
         return [string]::Equals($actual, $Digest, [StringComparison]::Ordinal)
@@ -180,6 +216,8 @@ function Test-PreparedManagedWorktreesSession {
     param([Parameter(Mandatory = $true)][AllowEmptyString()][string]$Raw, [ref]$Facts)
     if ($null -ne $Facts) { $Facts.Value = $null }
     $stream = $null
+    $previousAncestors = $script:verifiedUnlinkedAncestors
+    $script:verifiedUnlinkedAncestors = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     try {
         if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT -or
             $Raw.Length -gt 1048576) { return $false }
@@ -211,10 +249,20 @@ function Test-PreparedManagedWorktreesSession {
                 return $false
             }
         } else {
-            $registry = Get-PreparedWorktreesPath ([IO.Path]::Combine($registryHome, '.agent-worktrees'))
+            $_regRaw = if (Test-ManagedNewFootprint $registryHome) {
+                [IO.Path]::Combine($registryHome, '.copilot-extensions', 'registry')
+            } else {
+                [IO.Path]::Combine($registryHome, '.agent-worktrees') # footprint-path: allow standalone-fallback
+            }
+            $registry = Get-PreparedWorktreesPath $_regRaw
+        }
+        $copilotHome = if ($env:COPILOT_HOME -and $env:COPILOT_HOME.Trim()) {
+            Get-PreparedWorktreesPath $env:COPILOT_HOME.Trim()
+        } else {
+            [IO.Path]::Combine($userHome, '.copilot')
         }
         $marker = [IO.Path]::Combine(
-            $userHome, '.copilot', 'session-state', $session, 'agent-worktrees', 'managed-session.json'
+            $copilotHome, 'session-state', $session, 'agent-worktrees', 'managed-session.json'
         )
         $null = Get-PreparedWorktreesPath $marker
         if ([IO.File]::GetAttributes($marker) -band [IO.FileAttributes]::Directory) { return $false }
@@ -363,6 +411,7 @@ function Test-PreparedManagedWorktreesSession {
     } catch {
         return $false
     } finally {
+        $script:verifiedUnlinkedAncestors = $previousAncestors
         if ($null -ne $stream) { $stream.Dispose() }
     }
 }
@@ -377,7 +426,7 @@ function Test-ManagedWorktreesSession {
         if ($null -ne $Facts) { $Facts.Value = $nativeFacts }
         return $true
     }
-    $helper = Join-Path $PSScriptRoot 'managed_session.py'
+    $helper = [IO.Path]::Combine($PSScriptRoot, 'managed_session.py')
     if (-not [IO.File]::Exists($helper)) { return $false }
     $process = $null
     try {

@@ -24,9 +24,7 @@ description: >
 
 # Agent Worktrees -- Related Repos
 
-Use the exact `argv[0]` from the agent-worktrees session command catalog for
-every shell operation below. Replace `<agent-worktrees catalog argv[0]>` with
-that raw path, quote it at each shell call site, and never search `PATH`.
+Invoke `agent-worktrees` directly on `PATH` (`~/.local/bin`, with `.local/bin/` in the session folder available as a compatibility forwarder when `PATH` was not inherited).
 
 A **control-plane** repo (e.g. a dotfiles/harness repo) coordinates work across
 several OTHER repos. This skill manages the **directional, per-project** index
@@ -37,7 +35,7 @@ plain-markdown narrative per related repo under
 `.agent-worktrees/related.yaml` remains readable.
 
 It complements (does **not** duplicate) the **global** repos registry
-(`<agent-worktrees catalog argv[0]> repos`,
+(`agent-worktrees repos`,
 `~/.agent-worktrees/repos.yaml`): related entries are <!-- marketplace-isolation: allow deployed-runtime-diagnostics -->
 **keyed by global-registry names** and add only **relationship** (role,
 summary, doc), **locus** (where to work), and **delegate** (how to hand off).
@@ -120,6 +118,9 @@ related:
   an empty block or disablement; explicit retargets never inherit old credentials
   or hosting identity.
 - **`plugins`** -- plugins staged into the related repo's dispatched agent.
+  A higher entry that omits `plugins` inherits contributed plugin defaults even
+  when it replaces relationship metadata; an explicit `plugins` list (including
+  `[]`) replaces the lower selection.
   For CodeSpace/container venues, the dispatch path copies each plugin from the
   host's installed payload and passes the extracted destination as
   `--plugin-dir` (no marketplace fetch in the venue). Git-backed and repo-local
@@ -201,6 +202,9 @@ related owners [--json]                  List wholly-owned targets (ownership=ow
 related --conduct                        Emit merged session-start guidance
 ```
 
+`list --json` and `show --json` describe the grafted entry, including its
+normalized `plugins` selections (`source`, `enable`, optional `allow_missing`).
+
 `related --conduct` is the dynamic source used by the `session-conduct` hook.
 It combines all configured repos from the normal config loader (committed
 in-repo settings, machine-side overrides, and `config.d/` injections) with the
@@ -210,7 +214,7 @@ machine-specific entries -- and the knowledge overlay, later winning). The
 always-on output is intentionally bounded: registered repositories are
 discovered through the active project's repository tooling; the conduct output
 itself shows the directional-entry count, while
-`<agent-worktrees catalog argv[0]> related list` enumerates those entries. It then gives the
+`agent-worktrees related list` enumerates those entries. It then gives the
 cross-repo safety kernel and fully qualified `show`, `resolve`, and `doctor`
 commands instead of emitting the full roster every session.
 
@@ -279,7 +283,7 @@ A linked name should exist in the **global** registry (`repos add <name> ...`);
 `related add` scaffolds `related/<name>.md` -- a short narrative *from this
 repo's POV*: why the repo matters here, how to make a change, and its rules.
 The template bakes in the **never-hardcode-a-path** rule (resolve checkouts with
-`<agent-worktrees catalog argv[0]> repos find <name>`). Fill in the TODO sections; the docs are
+`agent-worktrees repos find <name>`). Fill in the TODO sections; the docs are
 committed alongside `related.yaml`.
 
 ## Common workflows

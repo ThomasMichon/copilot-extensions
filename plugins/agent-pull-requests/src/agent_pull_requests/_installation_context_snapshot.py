@@ -92,9 +92,11 @@ def _validate_snapshot_provenance(
     if durable_home is not None and not _path_is_fully_qualified(durable_home):
         _fail("--durable-home must be absolute.")
     durable = canonical_path(
-        durable_home
-        or Path(caller_environment.get("HOME") or Path.home())
-        / ".copilot-extensions"
+        _default_durable_home(
+            durable_home,
+            Path(caller_environment.get("HOME") or Path.home()),
+            caller_environment,
+        )
     )
     context_path = Path(context)
     if not _path_is_fully_qualified(context_path):
@@ -352,9 +354,11 @@ def stamp_snapshot_provenance(
     if durable_home is not None and not _path_is_fully_qualified(durable_home):
         _fail("--durable-home must be absolute.")
     durable = canonical_path(
-        durable_home
-        or Path(caller_environment.get("HOME") or Path.home())
-        / ".copilot-extensions"
+        _default_durable_home(
+            durable_home,
+            Path(caller_environment.get("HOME") or Path.home()),
+            caller_environment,
+        )
     )
     context_path = Path(context)
     if not _path_is_fully_qualified(context_path):

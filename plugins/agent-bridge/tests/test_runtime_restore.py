@@ -6,8 +6,10 @@ import copy
 import os
 import sqlite3
 import time
+from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path
+from typing import Any, cast
 
 import pytest
 from credential_relay.registry import RelayBuilder
@@ -20,13 +22,23 @@ from agent_bridge.agent_registry_resolver import AgentResolver
 from agent_bridge.db import Database
 from agent_bridge.effective_runtime import RuntimeOrigins, ServingRuntimeCapture
 from agent_bridge.events import EventLog
-from agent_bridge.models import ServiceConfig, SessionStatus
+from agent_bridge.models import ServiceConfig
 from agent_bridge.runtime_restore import restore_runtime
 from agent_bridge.session_manager import session_manager_from_config
+from agent_bridge.session_status import SessionStatus
+
+CapturedFixture = tuple[FastAPI, RuntimeOrigins, ServingRuntimeCapture]
+
+
+def private_payload(capture: ServingRuntimeCapture) -> dict[str, Any]:
+    return cast(dict[str, Any], capture.capture().private_payload())
 
 
 @pytest.fixture
-def captured(tmp_path, monkeypatch):
+def captured(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> Iterator[CapturedFixture]:
+    monkeypatch.setenv("AGENT_BRIDGE_CORE_V2", "0")
     monkeypatch.setenv("RUNTIME_FIXTURE_SECRET", "private-fixture-value")
     monkeypatch.delenv("ABSENT_RUNTIME_FIXTURE", raising=False)
     db = Database(tmp_path / "actual.db")
@@ -56,7 +68,9 @@ def captured(tmp_path, monkeypatch):
     db.close()
 
 
-def test_complete_state_roundtrip_uses_factory_and_preserves_manager_tunables(captured):
+def test_complete_state_roundtrip_uses_factory_and_preserves_manager_tunables(
+    captured: CapturedFixture,
+) -> None:
     app, origins, capture = captured
     payload = capture.capture().private_payload()
     restored = restore_runtime(payload)
@@ -80,15 +94,17 @@ def test_complete_state_roundtrip_uses_factory_and_preserves_manager_tunables(ca
     assert roundtrip["runtime"] == payload["runtime"]
 
 
-def test_decode_does_not_open_database_read_config_or_discover_providers(captured, monkeypatch):
+def test_decode_does_not_open_database_read_config_or_discover_providers(
+    captured: CapturedFixture, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     import agent_bridge.config as config
     import agent_bridge.agent_registry as registry
     import agent_bridge.runtime_restore as module
 
     _app, _origins, capture = captured
-    payload = capture.capture().private_payload()
+    payload = private_payload(capture)
 
-    def forbidden(*args, **kwargs):
+    def forbidden(*args: object, **kwargs: object) -> None:
         raise AssertionError("restoration accessed an external resource")
 
     monkeypatch.setattr(module, "Database", forbidden)
@@ -100,7 +116,9 @@ def test_decode_does_not_open_database_read_config_or_discover_providers(capture
     assert restored.config.db_path == payload["runtime"]["config"]["db_path"]
 
 
-def test_environment_is_child_only_and_retains_required_absence(captured, monkeypatch):
+def test_environment_is_child_only_and_retains_required_absence(
+    captured: CapturedFixture, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     _app, _origins, capture = captured
     restored = restore_runtime(capture.capture().private_payload())
     monkeypatch.setenv("RUNTIME_FIXTURE_SECRET", "caller-must-not-win")
@@ -117,7 +135,9 @@ def test_environment_is_child_only_and_retains_required_absence(captured, monkey
     assert "private-fixture" not in repr(restored)
 
 
-def test_actual_relay_is_restored_unstarted_without_minting(captured, monkeypatch):
+def test_actual_relay_is_restored_unstarted_without_minting(
+    captured: CapturedFixture, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     app, origins, _capture = captured
     app.state.config.enable_credential_relay = True
     builder = RelayBuilder()
@@ -127,17 +147,20 @@ def test_actual_relay_is_restored_unstarted_without_minting(captured, monkeypatc
     capture = ServingRuntimeCapture(app, origins, include_resolver=True, include_relay=True)
     payload = capture.capture().private_payload()
 
-    def forbidden(*args, **kwargs):
+    def forbidden(*args: object, **kwargs: object) -> None:
         raise AssertionError("restoration minted or bound a credential")
 
     monkeypatch.setattr(InjectedTokenSource, "resolve", forbidden)
     restored = restore_runtime(payload)
+    assert restored.relay is not None
     assert restored.relay is not app.state.credential_relay
     assert not restored.relay.running
-    assert restored.relay.sources[0]._env_var == "RUNTIME_FIXTURE_SECRET"
+    source = restored.relay.sources[0]
+    assert isinstance(source, InjectedTokenSource)
+    assert source._env_var == "RUNTIME_FIXTURE_SECRET"
 
 
-def test_persistent_origins_survive_passive_activation(captured):
+def test_persistent_origins_survive_passive_activation(captured: CapturedFixture) -> None:
     app, origins, _capture = captured
     origins = replace(origins, port_policy=12345)
     app.state.passive = True
@@ -176,9 +199,11 @@ def test_persistent_origins_survive_passive_activation(captured):
     (("runtime", "environment"), {"RUNTIME_FIXTURE_SECRET": "null\0value"}),
     (("runtime", "resolver", "schema"), 99),
 ])
-def test_malformed_private_state_refuses_with_no_secret_error(captured, path, value):
+def test_malformed_private_state_refuses_with_no_secret_error(
+    captured: CapturedFixture, path: tuple[str, ...], value: object,
+) -> None:
     _app, _origins, capture = captured
-    payload = copy.deepcopy(capture.capture().private_payload())
+    payload = copy.deepcopy(private_payload(capture))
     target = payload
     for key in path[:-1]:
         target = target[key]
@@ -191,30 +216,32 @@ def test_malformed_private_state_refuses_with_no_secret_error(captured, path, va
 
 
 @pytest.mark.parametrize("field", ["manager", "config", "environment", "relay", "resolver", "port_policy"])
-def test_missing_fields_never_fall_through_defaults(captured, field):
+def test_missing_fields_never_fall_through_defaults(captured: CapturedFixture, field: str) -> None:
     _app, _origins, capture = captured
-    payload = capture.capture().private_payload()
+    payload = private_payload(capture)
     del payload["runtime"][field]
     with pytest.raises(PrivateIPCError, match=Refusal.AUTHORITY.value):
         restore_runtime(payload)
 
 
-def test_oversized_private_payload_refuses(captured):
+def test_oversized_private_payload_refuses(captured: CapturedFixture) -> None:
     _app, _origins, capture = captured
-    payload = capture.capture().private_payload()
+    payload = private_payload(capture)
     payload["runtime"]["auth_token"] = "x" * MAX_FRAME_BYTES
     with pytest.raises(PrivateIPCError, match=Refusal.SIZE.value):
         restore_runtime(payload)
 
 
-def test_wrong_database_refuses_before_factory(captured, tmp_path, monkeypatch):
+def test_wrong_database_refuses_before_factory(
+    captured: CapturedFixture, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     import agent_bridge.runtime_restore as module
 
     _app, _origins, capture = captured
     restored = restore_runtime(capture.capture().private_payload())
     other = Database(tmp_path / "other.db")
 
-    def forbidden(*args, **kwargs):
+    def forbidden(*args: object, **kwargs: object) -> None:
         raise AssertionError("wrong database reached construction owner")
 
     monkeypatch.setattr(module, "session_manager_from_config", forbidden)
@@ -225,14 +252,16 @@ def test_wrong_database_refuses_before_factory(captured, tmp_path, monkeypatch):
         other.close()
 
 
-def test_config_mutation_refuses_before_factory(captured, monkeypatch):
+def test_config_mutation_refuses_before_factory(
+    captured: CapturedFixture, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     import agent_bridge.runtime_restore as module
 
     app, _origins, capture = captured
     restored = restore_runtime(capture.capture().private_payload())
     restored.config.idle_reap_ttl_seconds = 321
 
-    def forbidden(*args, **kwargs):
+    def forbidden(*args: object, **kwargs: object) -> None:
         raise AssertionError("mutated configuration reached construction")
 
     monkeypatch.setattr(module, "session_manager_from_config", forbidden)
@@ -240,18 +269,20 @@ def test_config_mutation_refuses_before_factory(captured, monkeypatch):
         restored.build_manager(app.state.db)
 
 
-def test_declared_root_environment_cannot_override_captured_namespace(captured):
+def test_declared_root_environment_cannot_override_captured_namespace(captured: CapturedFixture) -> None:
     _app, _origins, capture = captured
-    payload = capture.capture().private_payload()
+    payload = private_payload(capture)
     payload["runtime"]["required_environment"].append("AGENT_BRIDGE_CONFIG_DIR")
     payload["runtime"]["environment"]["AGENT_BRIDGE_CONFIG_DIR"] = "/different-namespace"
     with pytest.raises(PrivateIPCError, match=Refusal.AUTHORITY.value):
         restore_runtime(payload)
 
 
-def test_passive_manager_does_not_create_missing_host_root(captured, tmp_path):
+def test_passive_manager_does_not_create_missing_host_root(
+    captured: CapturedFixture, tmp_path: Path,
+) -> None:
     app, _origins, capture = captured
-    payload = capture.capture().private_payload()
+    payload = private_payload(capture)
     missing = tmp_path / "missing-hosts"
     payload["runtime"]["manager"]["session_host_state_dir"] = str(missing)
     restored = restore_runtime(payload)
@@ -260,7 +291,9 @@ def test_passive_manager_does_not_create_missing_host_root(captured, tmp_path):
     assert not missing.exists()
 
 
-def test_passive_manager_preserves_live_turns_replay_cursors_and_ended_rows(captured, monkeypatch):
+def test_passive_manager_preserves_live_turns_replay_cursors_and_ended_rows(
+    captured: CapturedFixture, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     app, _origins, capture = captured
     db = app.state.db
     now = time.time()
@@ -277,7 +310,7 @@ def test_passive_manager_preserves_live_turns_replay_cursors_and_ended_rows(capt
     before_turn = db.get_turn("running", 0)
     restored = restore_runtime(capture.capture().private_payload())
 
-    def forbidden(*args, **kwargs):
+    def forbidden(*args: object, **kwargs: object) -> None:
         raise AssertionError("passive hydration performed a persistent mutation")
 
     monkeypatch.setattr(db, "execute_write", forbidden)
@@ -285,16 +318,22 @@ def test_passive_manager_preserves_live_turns_replay_cursors_and_ended_rows(capt
     monkeypatch.setattr("agent_bridge.session_manager.SessionManager.gc", forbidden)
     manager = restored.build_manager(db)
     for status in ("running", "idle", "starting"):
-        assert manager.get_session(status).status is SessionStatus(status)
-        assert manager.get_session(status).client is None
+        session = manager.get_session(status)
+        assert session is not None
+        assert session.status is SessionStatus(status)
+        assert session.client is None
     assert db.list_sessions() == before_sessions
     assert db.get_events("running") == before_events
     assert db.get_turn("running", 0) == before_turn
     assert db.get_cursor("reader", "running") == 1
-    assert [event.id for event in manager.get_session("running").event_log.get_events(1)] == [2]
+    running = manager.get_session("running")
+    assert running is not None and running.event_log is not None
+    assert [event.id for event in running.event_log.get_events(1)] == [2]
 
 
-def test_native_read_only_database_supports_passive_hydration_without_writer(captured):
+def test_native_read_only_database_supports_passive_hydration_without_writer(
+    captured: CapturedFixture,
+) -> None:
     app, _origins, capture = captured
     db = app.state.db
     db.create_session("live", "live", None, ".", "local", "running", time.time())
@@ -303,8 +342,10 @@ def test_native_read_only_database_supports_passive_hydration_without_writer(cap
     passive_db = Database(db.db_path, read_only=True)
     try:
         manager = restored.build_manager(passive_db)
-        assert manager.get_session("live").status is SessionStatus.RUNNING
-        assert passive_db.get_turn("live", 0)["completed_at"] is None
+        live = manager.get_session("live")
+        turn = passive_db.get_turn("live", 0)
+        assert live is not None and live.status is SessionStatus.RUNNING
+        assert turn is not None and turn["completed_at"] is None
         assert passive_db.read_only
         assert passive_db._writer_thread is None
         with pytest.raises(PermissionError, match="Read-only"):
@@ -318,7 +359,7 @@ def test_native_read_only_database_supports_passive_hydration_without_writer(cap
     assert db.get_session("live")["status"] == "running"
 
 
-def test_read_only_database_never_creates_or_migrates_missing_database(tmp_path):
+def test_read_only_database_never_creates_or_migrates_missing_database(tmp_path: Path) -> None:
     missing = tmp_path / "absent-root" / "missing.db"
     with pytest.raises(sqlite3.OperationalError):
         Database(missing, read_only=True)

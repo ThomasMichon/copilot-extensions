@@ -5,42 +5,55 @@ These are construction inputs, not release approval or runtime activation.
 from __future__ import annotations
 
 import argparse
-from contextlib import nullcontext, redirect_stdout
-from collections.abc import Callable
+from contextlib import ExitStack, contextmanager, nullcontext, redirect_stdout
+from collections.abc import Callable, Iterator, Sequence
 import hashlib
 import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 import time
+from urllib.parse import urlsplit
 import zipfile
 from typing import TYPE_CHECKING, Any
-from packaging.requirements import Requirement
+
+sys.dont_write_bytecode = True
 
 from packaging.utils import canonicalize_name
 from packaging.version import Version
+from packaging.requirements import Requirement
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "worktree-manager" / "scripts"
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(SCRIPTS))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "libs" / "installer-engine"))
-import install_source as source_inputs
+import install_source as install_source
+source_inputs = install_source
 from installer_wheel_inputs import WheelLimits, _check_deadline, inspect_archive
-from installer_wheel_snapshot import WheelInstallInputs, WheelSnapshot, retain_wheel_inputs
+from installer_wheel_snapshot import WheelInstallInputs, WheelSnapshot, retain_wheel_inputs as retain_wheel_inputs
+from installer_source_build import frozen_procutil
 
 from build_toolchain_lock import _query_marker_environment
 from application_sources import application_sources
+from local_install_adopter import application_callbacks, producer_procutil
 from promotion_python_artifacts import validate_manifest, validate_wheel_sources
-from artifact_source_build import PromotionArtifactError
-from standalone_python_artifacts import project_key
-from runtime_profile import SCHEMA, ProfileError, _reachable, _requirement, validate_profile
+from artifact_source_build import PromotionArtifactError as PromotionArtifactError
+from standalone_python_artifacts import project_key as project_key
+from runtime_profile import SCHEMA, ProfileError as ProfileError, _reachable, _requirement, validate_profile
 from runtime_profile_wheels import profile_wheel_inputs
 from runtime_source_lock import _wheel_pins
 from standalone_build import embedded_projects as _embedded_projects
-import installer_dependency_policy as dependencies
-import installer_engine as engine
-import versioned_runtime_source as sources
+import installer_dependency_policy as installer_dependency_policy
+import installer_engine as installer_engine
+import versioned_runtime_source as versioned_runtime_source
+
+dependencies = installer_dependency_policy
+engine = installer_engine
+sources = versioned_runtime_source
 
 if TYPE_CHECKING:
     from installer_native_feed import NativeFeedInputs
@@ -116,7 +129,7 @@ def _associated_first_party(
     if manifest.get("component", manifest.get("plugin")) != component:
         raise ProfileError("source wheel manifest has a foreign component")
     entries = manifest["wheels"]
-    declared = {}
+    declared: dict[str, Version] = {}
     package_roots: dict[str, Path] = {}
     for package in engine._package_roots(selected.payload):
         metadata = dependencies._toml(package / "pyproject.toml")["project"]
@@ -246,7 +259,7 @@ def complete_profile(
         expanded += facts.unpacked_size
         if expanded > limits.max_expanded_bytes or name in wheels:
             raise ProfileError("native wheel closure exceeds its inspection budget")
-        wheel = {
+        wheel: dict[str, Any] = {
             "name": name, "version": facts.version, "filename": filename,
             "sha256": retained.digests[filename], "requires_python": facts.requires_python,
             "provides_extras": list(facts.provides_extras), "selected_extras": [],
@@ -271,6 +284,7 @@ def complete_profile(
 def _write_snapshot(
     selected: source_inputs.ProjectSource, output: Path, profile: RuntimeProfile,
     retained: WheelSnapshot, *, deadline: float, uv: str | None = None,
+    source_in_place: bool = False,
 ) -> Path:
     prepared = output / "snapshot"
     if prepared.exists() or prepared.is_symlink():
@@ -278,15 +292,49 @@ def _write_snapshot(
     component = selected.identity.plugin
     relative = "source/worktree-manager" if component == "worktree-manager" else selected.project["payload"]
     payload = prepared / relative
-    packages = engine._package_roots(selected.payload)
-    common = Path(os.path.commonpath(packages))
-    layout = selected.payload.relative_to(common)
-    payload_destination = payload.parents[len(layout.parts) - 1] if layout.parts else payload
-    frozen = engine.freeze_inputs(selected.payload, payload_destination, deadline=deadline)
-    if frozen.plugin != payload:
+    packages = engine._package_roots(
+        selected.payload, **({"closed_wheels": True} if selected.closed_wheel_source else {}),
+    )
+    source_files: tuple[Path, ...] = ()
+    source_hash: str | None = None
+
+    def check_time() -> None:
+        _check_deadline(deadline)
+
+    if source_in_place:
+        original_source = output / "source"
+        if (
+            not selected.closed_wheel_source
+            or selected.payload != source_inputs._member(output, relative)
+            or not selected.payload.is_relative_to(original_source)
+        ):
+            raise ProfileError("in-place snapshot requires its freshly composed closed-wheel Source")
+        source_files = engine._source_input_files(
+            packages, closed_wheel_source=True, on_progress=check_time,
+        )
+        source_hash = engine._construction_hash(
+            source_files, (), on_progress=check_time,
+        )
+        prepared.mkdir()
+        original_source.rename(prepared / "source")
+        (output / source_inputs.MANIFEST).rename(prepared / source_inputs.MANIFEST)
+        packages = tuple(prepared / "source" / root.relative_to(original_source) for root in packages)
+        source_files = tuple(
+            prepared / "source" / path.relative_to(original_source) for path in source_files
+        )
+        frozen_plugin = payload
+    else:
+        common = Path(os.path.commonpath(packages))
+        layout = selected.payload.relative_to(common)
+        payload_destination = payload.parents[len(layout.parts) - 1] if layout.parts else payload
+        frozen_plugin = engine.freeze_inputs(
+            selected.payload, payload_destination, deadline=deadline,
+            closed_wheel_source=selected.closed_wheel_source,
+        ).plugin
+    if frozen_plugin != payload:
         raise ProfileError("prepared project payload does not match its selected layout")
     if sources.read_source_identity(
-        frozen.plugin, selected.identity.package_version, plugin=component,
+        frozen_plugin, selected.identity.package_version, plugin=component,
     ) != selected.identity:
         raise ProfileError("prepared project source differs from its selected identity")
     wheels = prepared / "wheels" / component
@@ -294,8 +342,8 @@ def _write_snapshot(
     for filename, archive in retained.archives.items():
         _check_deadline(deadline)
         archive.seek(0)
-        with (wheels / filename).open("xb") as destination:
-            shutil.copyfileobj(archive, destination, 1 << 20)
+        with (wheels / filename).open("xb") as archive_output:
+            shutil.copyfileobj(archive, archive_output, 1 << 20)
     profile_path = prepared / "profiles" / (component + ".json")
     profile_path.parent.mkdir()
     profile_path.write_bytes(profile.canonical)
@@ -303,7 +351,7 @@ def _write_snapshot(
     record["projects"] = {selected.project_key: record["projects"][selected.project_key]}
     project = record["projects"][selected.project_key]
     project.update({
-        "payload": frozen.plugin.relative_to(prepared).as_posix(),
+        "payload": frozen_plugin.relative_to(prepared).as_posix(),
         "wheels": wheels.relative_to(prepared).as_posix(),
         "wheel_inputs": wheels.relative_to(prepared).as_posix(),
         "profile": profile_path.relative_to(prepared).as_posix(),
@@ -311,78 +359,125 @@ def _write_snapshot(
     (prepared / source_inputs.MANIFEST).write_text(
         json.dumps(record, sort_keys=True, indent=2) + "\n", encoding="utf-8",
     )
-    if uv is not None:
-        from runtime_application_project import emit, install_callbacks
-
-        project_metadata = dependencies._toml(frozen.plugin / "pyproject.toml")
-        metadata = project_metadata["project"]
-        profile_record = profile.record()
-        environment = profile_record["target"]["environment"]
-        major, minor = environment["python_full_version"].split(".")[:2]
-        application = prepared / "applications" / component
-        commands = metadata.get("scripts", {})
-        primary = metadata["name"] if metadata["name"] in commands else next(iter(commands), "")
-        roots = profile_record["roots"]
-        root_names = {
-            canonicalize_name(_requirement(requirement, deadline).name) for requirement in roots
-        }
-        with source_inputs.project_inputs(prepared, component, deadline=deadline) as (observed, inputs):
-            construction = source_inputs.application_inputs(observed, inputs)
-        setup, start = install_callbacks(
-            primary, extras=tuple(construction["extras"]), metadata=project_metadata,
-        )
-        emit(
-            application, distribution=metadata["name"], version=metadata["version"],
-            requires_python=f">={environment['python_full_version']},<{major}.{int(minor) + 1}",
-            commands=commands, setup=setup, start=start,
-            callback_timeout_seconds=project_metadata.get("tool", {}).get(
-                "copilot-extensions", {},
-            ).get("application", {}).get("callback_timeout_seconds"),
-            wheels={row["name"]: wheels / row["filename"] for row in profile_record["wheels"]},
-            runtime_source=selected.identity.document(), target_environment=environment,
-            target_tags=profile_record["target"]["tags"],
-            construction=construction,
-            requirements=[
-                *roots,
-                *(row["name"] + "==" + row["version"] for row in profile_record["wheels"]
-                  if row["name"] not in root_names),
-            ],
-        )
-        isolated = {
-            key: value for key, value in os.environ.items()
-            if key not in {
-                "UV_PROJECT", "UV_PROJECT_ENVIRONMENT", "UV_NO_SYNC", "UV_NO_PROJECT",
-                "UV_WORKING_DIR", "UV_FROZEN", "PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV",
-            }
-        }
-        result = subprocess.run(
-            [uv, "lock", "--offline", "--python", sys.executable],
-            cwd=application, env=isolated, capture_output=True, text=True,
-            timeout=max(0.1, deadline - time.monotonic()),
-            creationflags=_HEADLESS,
-        )
-        if result.returncode:
-            raise ProfileError(f"application uv lock failed: {result.stderr}")
-        project["application"] = application.relative_to(prepared).as_posix()
-    (prepared / source_inputs.MANIFEST).write_text(
-        json.dumps(record, sort_keys=True, indent=2) + "\n", encoding="utf-8",
-    )
+    emitted_wheel_directories = [(project["wheel_inputs"], retained.digests)]
     with source_inputs.project_inputs(prepared, component, deadline=deadline) as (observed, inputs):
         if observed.identity != selected.identity:
             raise ProfileError("prepared snapshot source changed during readback")
+        if uv is not None:
+            from runtime_application_project import emit, helper_supports_runtime_scope
+
+            project_metadata = dependencies._toml(frozen_plugin / "pyproject.toml")
+            metadata = project_metadata["project"]
+            profile_record = profile.record()
+            environment = profile_record["target"]["environment"]
+            major, minor = environment["python_full_version"].split(".")[:2]
+            application = prepared / "applications" / component
+            commands = metadata.get("scripts", {})
+            primary = metadata["name"] if metadata["name"] in commands else next(iter(commands), "")
+            roots = profile_record["roots"]
+            root_names = {
+                canonicalize_name(_requirement(requirement, deadline).name) for requirement in roots
+            }
+            construction = source_inputs.application_inputs(observed, inputs)
+            setup, start, declared_scope = application_callbacks(
+                selected.record, component, primary, extras=tuple(construction["extras"]),
+                metadata=project_metadata, payload=frozen_plugin,
+            )
+            app_cfg = project_metadata.get("tool", {}).get("copilot-extensions", {}).get("application", {})
+            supports_scope = helper_supports_runtime_scope(frozen_plugin)
+            emit(
+                application, distribution=canonicalize_name(metadata["name"]), version=metadata["version"],
+                requires_python=f">={environment['python_full_version']},<{major}.{int(minor) + 1}",
+                commands=commands, primary=primary, setup=setup, start=start,
+                remove=app_cfg.get("remove"), callback_timeout_seconds=app_cfg.get("callback_timeout_seconds"),
+                runtime_scope=declared_scope if supports_scope else None,
+                wheels={row["name"]: wheels / row["filename"] for row in profile_record["wheels"]},
+                runtime_source=selected.identity.document(), target_environment=environment,
+                target_tags=profile_record["target"]["tags"],
+                construction=construction,
+                requirements=[
+                    *roots,
+                    *(row["name"] + "==" + row["version"] for row in profile_record["wheels"]
+                      if row["name"] not in root_names),
+                ],
+            )
+            emitted_wheel_directories.append((
+                application.relative_to(prepared).as_posix() + "/wheels",
+                {row["filename"]: retained.digests[row["filename"]] for row in profile_record["wheels"]},
+            ))
+            _lock_application(application, uv=uv, deadline=deadline)
+            project["application"] = application.relative_to(prepared).as_posix()
+            if not supports_scope:
+                project["runtime_scope"] = declared_scope
+        (prepared / source_inputs.MANIFEST).write_text(
+            json.dumps(record, sort_keys=True, indent=2) + "\n", encoding="utf-8",
+        )
+        readback = source_inputs.select_project(prepared, component)
+        if readback.identity != selected.identity or readback.record != record:
+            raise ProfileError("prepared snapshot source changed during readback")
+        if profile_path.read_bytes() != profile.canonical:
+            raise ProfileError("prepared snapshot profile changed during emission")
+        # The inspected scope owns private copies, not these emitted files.
+        for directory, digests in emitted_wheel_directories:
+            with retain_wheel_inputs(
+                {
+                    name: source_inputs._member(prepared, directory + "/" + name)
+                    for name in digests
+                },
+                digests, max_wheels=256, max_archive_bytes=128 << 20,
+                max_total_bytes=512 << 20, max_snapshot_bytes=1 << 30, deadline=deadline,
+            ) as emitted:
+                emitted.verify()
         inputs.verify()
+    if source_in_place:
+        if (
+            engine._package_roots(frozen_plugin, closed_wheels=True) != packages
+            or engine._source_input_files(
+                packages, closed_wheel_source=True, on_progress=check_time,
+            ) != source_files
+            or engine._construction_hash(
+                source_files, (), on_progress=check_time,
+            ) != source_hash
+        ):
+            raise ProfileError("prepared source inputs changed during snapshot emission")
+    _check_deadline(deadline)
     return prepared
+
+
+def _lock_application(application: Path, *, uv: str, deadline: float) -> None:
+    from source_preparation_process import run
+
+    isolated = {
+        key: value for key, value in os.environ.items()
+        if key not in {
+            "UV_PROJECT", "UV_PROJECT_ENVIRONMENT", "UV_NO_SYNC", "UV_NO_PROJECT",
+            "UV_WORKING_DIR", "UV_FROZEN", "PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV",
+        }
+    }
+    command = [uv, "lock", "--offline", "--python", sys.executable]
+    if os.name == "nt":
+        # UV's relative wheel paths are not relocatable with a deep verbatim project operand.
+        project = str(application)
+        project = "\\\\" + project[8:] if project.startswith("\\\\?\\UNC\\") else project.removeprefix("\\\\?\\")
+        command.extend(["--project", project])
+    result = run(
+        command, cwd=Path(application.anchor) if os.name == "nt" else application,
+        env=isolated, capture_output=True, text=True,
+        deadline=deadline,
+    )
+    if result.returncode:
+        raise ProfileError(f"application uv lock failed: {result.stderr}")
 
 
 def _profile_policy(
     selected: source_inputs.ProjectSource, environment: dict[str, str],
     download_origins: tuple[str, ...],
 ) -> tuple[tuple[str, str | None], dict[str, Any]]:
-    from governed_feed_trust import _opaque_index_identity, _validated_trusted_index_url
+    from governed_feed_trust import _effective_default_index_url, _opaque_index_identity
 
-    trusted = _validated_trusted_index_url(environment)
-    if trusted is None:
-        raise ProfileError("native profile acquisition needs a configured, affirmatively trusted governed feed")
+    trusted = _effective_default_index_url(environment) or ("https://pypi.org/simple", None)
+    if urlsplit(trusted[0]).scheme != "https":
+        raise ProfileError("native profile acquisition needs an HTTPS default feed")
     return trusted, {
         "policyId": "sha256:" + _opaque_index_identity(json.dumps({
             "source": selected.identity.document(), "index": trusted,
@@ -394,7 +489,7 @@ def _profile_policy(
 
 def _profile_feed(
     selected: source_inputs.ProjectSource, transaction: dependencies.RetainedUVInstall,
-    projections: list[str], *, uv: str, download_origins: tuple[str, ...],
+    projections: Sequence[str], *, uv: str, download_origins: tuple[str, ...],
     wheels: list[dict[str, Any]] | None, deadline: float,
     excluded_local_packages: tuple[str, ...] = (),
 ) -> tuple[dict[str, Any], NativeFeedInputs]:
@@ -406,6 +501,7 @@ def _profile_feed(
         transaction, projections[1], projections[0], None, policy, uv, deadline,
         wheels=wheels, profile_policy="native-source-profile",
         opaque_identity=_opaque_index_identity, excluded_local_packages=excluded_local_packages,
+        allow_public_indexes=True,
     )
     if (
         {item.index_url for item in feed.feeds} != {trusted[0]}
@@ -415,10 +511,56 @@ def _profile_feed(
     return policy, feed
 
 
+def _embedded_procutil(
+    owner: ExitStack, snapshot: Path, selected: source_inputs.ProjectSource, packages: set[Path],
+) -> tuple[Path, ...]:
+    """A package root for the process ownership a published application embeds.
+
+    The installer loads process ownership from a package root named ``agent-procutil``. An
+    application published with its first-party code in its own ``src`` no longer declares that
+    package, and the composition carries the library without its project metadata. The root is
+    therefore built, for the life of ``owner``, from the application's embedded copy, and only
+    when that copy is byte-identical to the composition's library, so the code that owns
+    processes while installing is the code the application ships.
+    """
+    for root in packages:
+        try:
+            name = dependencies._toml(root / "pyproject.toml")["project"]["name"]
+        except (OSError, ValueError, KeyError, TypeError, dependencies.DependencyPolicyError) as error:
+            raise ProfileError(f"package root has no readable project name: {root}") from error
+        if name == "agent-procutil":
+            return ()
+    embedded = selected.payload / "src" / "agent_procutil"
+    if not embedded.is_dir():
+        return ()
+    library = source_inputs._member(snapshot, "source/libs/agent-procutil") / "src" / "agent_procutil"
+
+    def files(directory: Path) -> dict[str, bytes]:
+        found: dict[str, bytes] = {}
+        for path in sorted(directory.rglob("*")):
+            info = path.lstat()
+            if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+                raise ProfileError("process-ownership source must not contain links")
+            if path.is_file() and not path.name.upper().startswith("LICENSE"):
+                found[path.relative_to(directory).as_posix()] = path.read_bytes()
+        return found
+
+    shipped = files(embedded)
+    if shipped != files(library):
+        raise ProfileError("embedded process-ownership source differs from the selected source closure")
+    root = Path(owner.enter_context(tempfile.TemporaryDirectory(prefix="ce-procutil-"))).resolve(strict=True)
+    (root / "pyproject.toml").write_text('[project]\nname = "agent-procutil"\nversion = "0"\n', encoding="utf-8")
+    for name, content in shipped.items():
+        destination = root / "src" / "agent_procutil" / name
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(content)
+    return (root,)
+
+
 def _prepare_profile(
     snapshot: Path, selected: source_inputs.ProjectSource, wheels: dict[str, dict[str, Any]],
     record: dict[str, Any], output: Path, transaction: dependencies.RetainedUVInstall,
-    projections: list[str], *,
+    projections: Sequence[str], *,
     uv: str, download_origins: tuple[str, ...], deadline: float,
 ) -> Path:
     from installer_wheel_acquisition import AcquisitionLimits, acquire_wheel_inputs
@@ -433,54 +575,57 @@ def _prepare_profile(
         max_total_metadata_bytes=128 << 20, max_wheel_bytes=128 << 20,
         max_closure_bytes=512 << 20, max_temporary_bytes=1 << 30,
     )
-    packages = set(engine._package_roots(selected.payload))
-    associated = {row.get("wheel_directory") for row in wheels.values()}
-    for project in selected.record["projects"].values():
-        if project.get("wheels") in associated:
-            packages.update(engine._package_roots(
-                source_inputs._member(snapshot, project["payload"]),
-            ))
-    acquisition = acquire_wheel_inputs(
-        record["files"], feeds=feed.feeds, download_origins=feed.download_origins,
-        cutoffs=feed.cutoffs, policy_id=feed.policy_id, limits=limits, deadline=deadline,
-        ssl_context=feed.context, proxies=feed.proxies,
-        procutil=engine._procutil(engine.FrozenInputs(
-            selected.payload, tuple(sorted(packages)),
-            selected.identity.assembly_hash,
-        )),
-    ) if record["files"] else nullcontext(None)
-    with acquisition as acquired:
-        project = selected.project
-        archives = dict(acquired.snapshot.paths) if acquired is not None else {}
-        archives.update({
-            wheel["filename"]: source_inputs._member(
-                snapshot, wheel.get("wheel_directory", project["wheels"]) + "/" + wheel["filename"],
-            )
-            for wheel in wheels.values()
-        })
-        expected = {item["filename"]: item["sha256"] for item in record["files"]}
-        expected.update({item["filename"]: item["sha256"] for item in wheels.values()})
-        if len(archives) != len(record["files"]) + len(wheels):
-            raise ProfileError("registry and associated first-party wheel filenames collide")
-        with retain_wheel_inputs(
-            archives, expected, max_wheels=256, max_archive_bytes=128 << 20,
-            max_total_bytes=512 << 20, max_snapshot_bytes=1 << 30, deadline=deadline,
-        ) as retained:
-            profile = complete_profile(
-                selected, record["target"], record["roots"], retained,
-                policy_id=policy["policyId"], acquisition_id=feed.policy_id, deadline=deadline,
-            )
-            runtime = retained.subset(tuple(item["filename"] for item in profile.record()["wheels"]))
-            inputs = profile_wheel_inputs(
-                profile, runtime, max_archive_bytes=512 << 20, max_unpacked_bytes=1 << 30,
-                max_metadata_bytes=4 << 20, limits=wheel_limits(), deadline=deadline,
-            )
-            inputs.verify()
-            prepared = _write_snapshot(selected, output, profile, retained, deadline=deadline, uv=uv)
-            inputs.verify()
-            if acquired is not None:
-                (output / "acquisition.json").write_bytes(acquired.evidence_json)
-            return prepared
+    with ExitStack() as owner:
+        packages = set(engine._package_roots(selected.payload))
+        associated = {row.get("wheel_directory") for row in wheels.values()}
+        for project in selected.record["projects"].values():
+            if project.get("wheels") in associated:
+                packages.update(engine._package_roots(
+                    source_inputs._member(snapshot, project["payload"]),
+                ))
+        procutil = producer_procutil(selected.record) if record["files"] else None
+        packages.update(_embedded_procutil(owner, snapshot, selected, packages) if procutil is None else ())
+        acquisition = acquire_wheel_inputs(
+            record["files"], feeds=feed.feeds, download_origins=feed.download_origins,
+            cutoffs=feed.cutoffs, policy_id=feed.policy_id, limits=limits, deadline=deadline,
+            ssl_context=feed.context, proxies=feed.proxies,
+            procutil=procutil or frozen_procutil(engine.FrozenInputs(
+                selected.payload, tuple(sorted(packages)),
+                selected.identity.assembly_hash,
+            )),
+        ) if record["files"] else nullcontext(None)
+        with acquisition as acquired:
+            project = selected.project
+            archives = dict(acquired.snapshot.paths) if acquired is not None else {}
+            archives.update({
+                wheel["filename"]: source_inputs._member(
+                    snapshot, wheel.get("wheel_directory", project["wheels"]) + "/" + wheel["filename"],
+                )
+                for wheel in wheels.values()
+            })
+            expected = {item["filename"]: item["sha256"] for item in record["files"]}
+            expected.update({item["filename"]: item["sha256"] for item in wheels.values()})
+            if len(archives) != len(record["files"]) + len(wheels):
+                raise ProfileError("registry and associated first-party wheel filenames collide")
+            with retain_wheel_inputs(
+                archives, expected, max_wheels=256, max_archive_bytes=128 << 20,
+                max_total_bytes=512 << 20, max_snapshot_bytes=1 << 30, deadline=deadline,
+            ) as retained:
+                profile = complete_profile(
+                    selected, record["target"], record["roots"], retained,
+                    policy_id=policy["policyId"], acquisition_id=feed.policy_id, deadline=deadline,
+                )
+                runtime = retained.subset(tuple(item["filename"] for item in profile.record()["wheels"]))
+                inputs = profile_wheel_inputs(
+                    profile, runtime, max_archive_bytes=512 << 20, max_unpacked_bytes=1 << 30,
+                    max_metadata_bytes=4 << 20, limits=wheel_limits(), deadline=deadline,
+                )
+                inputs.verify()
+                prepared = _write_snapshot(selected, output, profile, retained, deadline=deadline, uv=uv)
+                inputs.verify()
+                if acquired is not None:
+                    (output / "acquisition.json").write_bytes(acquired.evidence_json)
+                return prepared
 
 
 def prepare_registry_lock(
@@ -494,7 +639,7 @@ def prepare_registry_lock(
     environment = _query_marker_environment(Path(sys.executable), deadline=deadline)
     from packaging.tags import sys_tags
 
-    target = {"environment": environment, "tags": [str(tag) for tag in sys_tags()], "device": "cpu"}
+    target: dict[str, Any] = {"environment": environment, "tags": [str(tag) for tag in sys_tags()], "device": "cpu"}
     name = engine._package_name(selected.payload)
     if name not in wheels:
         raise ProfileError("associated closure has no selected project wheel")
@@ -629,8 +774,9 @@ def prepare_applications(
         for name in components
     }
     snapshots = {}
-    for component in components:
+    for index, component in enumerate(components, start=1):
         preparation._remaining(deadline)
+        print(f"[prepare] ({index}/{len(components)}) {component}", file=sys.stderr, flush=True)
         profile_output = output / component
         prepared = prepare_registry_lock(
             snapshot, profile_output, uv=uv, deadline=deadline, prepare_profile=True,
@@ -645,6 +791,7 @@ def prepare_applications(
         if prepared.get("source") != record["projects"][projects[component]]["source"]:
             raise ProfileError("prepared application differs from the selected source")
         snapshots[component] = str(path)
+        print(f"[prepare] ({index}/{len(components)}) {component}: ready", file=sys.stderr, flush=True)
     for component, snapshot_path in snapshots.items():
         prepared_snapshot = Path(snapshot_path)
         with source_inputs.project_inputs(prepared_snapshot, component, deadline=deadline) as (selected, inputs):
@@ -655,9 +802,27 @@ def prepare_applications(
     return snapshots
 
 
+@contextmanager
+def _reuse_configuration(
+    uv: str, *, deadline: float,
+) -> Iterator[tuple[dependencies.RetainedUVInstall, list[str]]]:
+    """Validate and retain current native settings without executing a resolution."""
+    with tempfile.TemporaryDirectory(prefix="ce-profile-config-") as directory:
+        requirements = Path(directory) / "requirements.in"
+        requirements.write_text("", encoding="utf-8")
+        projections: list[str] = []
+        with dependencies.retain_uv_compile(
+            uv, [str(requirements), "--python", sys.executable, "--only-binary", ":all:",
+                 "--no-python-downloads", "--system-certs"],
+            cwd=Path.cwd(), env=dict(os.environ), deadline=deadline, native_target=True,
+            _projection=projections,
+        ) as transaction:
+            yield transaction, projections
+
+
 def reuse_applications(
     snapshot: Path, previous: Path, components: list[str], *, extras: dict[str, list[str]],
-    deadline: float, source_record_sha256: str, toolchain_record: dict[str, Any],
+    deadline: float, source_record_sha256: str, toolchain_record: dict[str, Any], uv: str = "uv",
 ) -> dict[str, str]:
     from packaging.tags import sys_tags
     from governed_feed_trust import ArtifactBuildError
@@ -694,41 +859,49 @@ def reuse_applications(
             "tags": [str(tag) for tag in sys_tags()], "device": "cpu",
         }
         old_record = source_inputs._read(previous / "inputs" / source_inputs.MANIFEST)
-        for component, path in expected.items():
-            prepared = Path(path)
-            with source_inputs.project_inputs(prepared, component, deadline=deadline) as (observed, inputs):
-                if observed.identity != identities[
-                    "standalone:" + component if component in COMPONENTS else component
-                ] or observed.project["artifact"] != old_record["projects"][observed.project_key]["artifact"]:
-                    raise ProfileError("prior application differs from its selected source/wheels")
-                profile = validate_profile(inputs.receipt()["binding"], deadline=deadline)
-                profile_record = profile.record()
-                selected_extras = engine._selected_extras(
-                    observed.payload, tuple(extras.get(component, ())),
-                )
-                name = engine._package_name(observed.payload)
-                root = name + ("[" + ",".join(selected_extras) + "]" if selected_extras else "")
-                root += "==" + inputs.receipt()["distributions"][name]["version"]
-                _trusted, policy = _profile_policy(observed, dict(os.environ), ())
-                if (
-                    profile_record["target"] != target or profile_record["roots"] != [root]
-                    or profile_record["approval_source"] != policy["policyId"]
-                ):
-                    raise ProfileError("prior application target, extras or source policy changed")
-                checked = profile_wheel_inputs(
-                    profile, inputs.snapshot, max_archive_bytes=512 << 20,
-                    max_unpacked_bytes=1 << 30, max_metadata_bytes=4 << 20,
-                    limits=wheel_limits(), deadline=deadline,
-                )
-                _verify_application(prepared, component, old_record, observed, inputs)
-                checked.verify()
-                inputs.verify()
+        with _reuse_configuration(uv, deadline=deadline) as (transaction, projections):
+            for component, path in expected.items():
+                prepared = Path(path)
+                with source_inputs.project_inputs(prepared, component, deadline=deadline) as (observed, inputs):
+                    if observed.identity != identities[
+                        "standalone:" + component if component in COMPONENTS else component
+                    ] or observed.project["artifact"] != old_record["projects"][observed.project_key]["artifact"]:
+                        raise ProfileError("prior application differs from its selected source/wheels")
+                    profile = validate_profile(inputs.receipt()["binding"], deadline=deadline)
+                    profile_record = profile.record()
+                    selected_extras = engine._selected_extras(
+                        observed.payload, tuple(extras.get(component, ())),
+                    )
+                    name = engine._package_name(observed.payload)
+                    root = name + ("[" + ",".join(selected_extras) + "]" if selected_extras else "")
+                    root += "==" + inputs.receipt()["distributions"][name]["version"]
+                    policy, feed = _profile_feed(
+                        observed, transaction, projections, uv=uv, download_origins=(),
+                        wheels=None, deadline=deadline,
+                    )
+                    if (
+                        profile_record["target"] != target or profile_record["roots"] != [root]
+                        or profile_record["approval_source"] != policy["policyId"]
+                        or profile_record["acquisition_policy"] != feed.policy_id
+                    ):
+                        raise ProfileError("prior application target, extras or source policy changed")
+                    checked = profile_wheel_inputs(
+                        profile, inputs.snapshot, max_archive_bytes=512 << 20,
+                        max_unpacked_bytes=1 << 30, max_metadata_bytes=4 << 20,
+                        limits=wheel_limits(), deadline=deadline,
+                    )
+                    _verify_application(prepared, component, old_record, observed, inputs)
+                    checked.verify()
+                    inputs.verify()
         if (
             _application_completion(expected, deadline=deadline) != completion
             or source_inputs._read(previous / "applications.json") != completion
         ):
             raise ProfileError("prior completion changed during application reuse")
-    except (OSError, ValueError, KeyError, TypeError, PromotionArtifactError, ArtifactBuildError) as error:
+    except (
+        OSError, ValueError, KeyError, TypeError, PromotionArtifactError, ArtifactBuildError,
+        dependencies.DependencyPolicyError,
+    ) as error:
         raise ProfileUnavailable(f"prior complete application outputs are not reusable: {error}") from error
     finally:
         verify_record()
@@ -786,7 +959,7 @@ def main(argv: list[str] | None = None) -> int:
                         args.install_source, args.reuse_applications, args.application_components,
                         extras={} if args.application_extras is None else args.application_extras,
                         deadline=deadline, source_record_sha256=args.source_record_sha256,
-                        toolchain_record=args.toolchain_record,
+                        toolchain_record=args.toolchain_record, uv=args.uv,
                     )
                 except ProfileUnavailable as error:
                     print(str(error), file=sys.stderr)

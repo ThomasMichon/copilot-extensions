@@ -159,7 +159,11 @@ if [[ -z "${COPILOT_PLUGIN_INSTALL_STAGED:-}" ||
     __ss_payload="$(cd "$__ss_self_dir/.." && pwd)"
     case "$(printf '%s' "$__ss_payload" | tr '\\' '/')" in
         */.copilot/installed-plugins/*)
-            __ss_name="$(sed -n 's/.*"name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$__ss_payload/plugin.json" 2>/dev/null | head -1)"
+            if declare -F _install_self_stage_plugin_name _install_self_stage_directory >/dev/null; then
+                __ss_name="$(_install_self_stage_plugin_name)"
+            else
+                __ss_name="$(sed -n 's/.*"name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$__ss_payload/plugin.json" 2>/dev/null | head -1)"
+            fi
             if [[ -n "$__ss_name" ]]; then
                 case "${OSTYPE:-}:$PWD" in
                     msys*:*/.copilot/installed-plugins/*|cygwin*:*/.copilot/installed-plugins/*)
@@ -174,7 +178,11 @@ if [[ -z "${COPILOT_PLUGIN_INSTALL_STAGED:-}" ||
                 fi
                 __ss_root="$HOME/.$__ss_name/.install-stage"
                 __ss_stage="$__ss_root/$(date -u +%Y%m%dT%H%M%S)-$$"
-                if mkdir -p "$__ss_stage" && cp -a "$__ss_payload" "$__ss_stage/"; then
+                if { if declare -F _install_self_stage_directory >/dev/null; then
+                         _install_self_stage_directory "$__ss_stage"
+                     else
+                         mkdir -p "$__ss_stage"
+                     fi; } && cp -a "$__ss_payload" "$__ss_stage/"; then
                     __ss_staged_payload="$__ss_stage/$(basename "$__ss_payload")"
                     __ss_entry="$__ss_staged_payload/scripts/$(basename "${BASH_SOURCE[0]}")"
                     # Reap prior stage dirs; NEVER touch a live one. Remove only a
@@ -193,7 +201,7 @@ if [[ -z "${COPILOT_PLUGIN_INSTALL_STAGED:-}" ||
                     # COPILOT_PLUGIN_INSTALL_DEADLINE_SEC, else 480s; <=0 disables.
                     __ss_deadline=480
                     __ss_dl_var="$(printf '%s' "$__ss_name" | sed 's/[^A-Za-z0-9][^A-Za-z0-9]*/_/g' | tr '[:lower:]' '[:upper:]')_INSTALL_DEADLINE_SEC"
-                    __ss_dl_raw="${!__ss_dl_var:-}"
+                    __ss_dl_raw="$(printenv "$__ss_dl_var" 2>/dev/null || true)"
                     if [[ -z "$__ss_dl_raw" ]]; then __ss_dl_raw="${COPILOT_PLUGIN_INSTALL_DEADLINE_SEC:-}"; fi
                     if [[ "$__ss_dl_raw" =~ ^-?[0-9]+$ ]]; then __ss_deadline="$__ss_dl_raw"; fi
                     export COPILOT_PLUGIN_INSTALL_STAGED=1
@@ -360,40 +368,23 @@ _versioned_activate() {
 # === end install-contract:v3 versioned-venv ===
 
 _bootstrap_python() {
-    if [[ -x "$VENV_DIR/bin/python" ]]; then echo "$VENV_DIR/bin/python"; return 0; fi
-    if [[ -x "$LINK_DIR/bin/python" ]]; then echo "$LINK_DIR/bin/python"; return 0; fi
-    local __c __resolved
-    for __c in python3 python; do
-        __resolved="$(command -v "$__c" 2>/dev/null)" || continue
-        # `command -v` only confirms a PATH entry exists -- on Windows this
-        # can resolve to the broken WindowsApps "App execution alias"
-        # stub, which still fails when actually invoked. Confirm it
-        # genuinely runs before trusting it.
-        if "$__resolved" -c '' >/dev/null 2>&1; then
-            printf '%s' "$__resolved"
-            return 0
-        fi
-    done
-    # No working system Python found -- uv (already a hard install
-    # prerequisite, resolved earlier into $UV_CMD) can provision one on
-    # demand. Without this fallback, a genuinely python-less first install
-    # would compute no payload hash at all, write an unhashed completion
-    # marker, then find a REAL hash available on the very next run (once
-    # the venv's own python exists) -- wrongly reporting unchanged content
-    # as a payload conflict.
-    if [[ -n "${UV_CMD:-}" ]]; then
-        __resolved="$("$UV_CMD" python find 2>/dev/null)" || __resolved=""
-        if [[ -z "$__resolved" ]]; then
-            "$UV_CMD" python install --quiet >/dev/null 2>&1 || true
-            __resolved="$("$UV_CMD" python find 2>/dev/null)" || __resolved=""
-        fi
-        if [[ -n "$__resolved" && -x "$__resolved" ]]; then
-            printf '%s' "$__resolved"
-            return 0
-        fi
-    fi
-    return 1
+    [[ -n "${PULL_REQUESTS_BOOTSTRAP_PYTHON:-}" ]] ||
+        _initialize_pull_requests_bootstrap Inspect || return
+    printf '%s\n' "$PULL_REQUESTS_BOOTSTRAP_PYTHON"
 }
+
+_create_application_venv() (
+    local support
+    support="$(_pull_requests_installer_support)" || return
+    . "$support/bootstrap-uv.sh" || return
+    unset UV_CONFIG_FILE BASH_ENV ENV
+    export UV_NO_CONFIG=1
+    invoke_uv_bootstrap_environment "$BASH" --noprofile --norc -c '
+        . "$1/installer-engine.sh" || exit
+        _warn() { printf "%s\n" "$1" >&2; }
+        new_signed_venv "$2" "$3" 3.12
+    ' pull-requests-application-construction "$support" "$UV_CMD" "$VENV_DIR"
+)
 
 _source_runtime_identity() {
     local py
@@ -584,12 +575,28 @@ _git_info() {
 _install_hook_files() {
     local bin_hook_dir="$INSTALL_DIR/bin"
     mkdir -p "$bin_hook_dir"
-    for h in killswitch_mutation.py bootstrap-check.ps1 bootstrap-check.sh bootstrap-killswitch-guard.ps1 bootstrap-killswitch-guard.sh; do
+    for h in killswitch_mutation.py bootstrap-check.ps1 bootstrap-check.sh bootstrap-killswitch-json-query.awk bootstrap-killswitch-uv.sh bootstrap-killswitch-python-version.txt bootstrap-killswitch-guard.ps1 bootstrap-killswitch-guard.sh; do
         [[ -f "$SCRIPT_DIR/$h" ]] && cp -f "$SCRIPT_DIR/$h" "$bin_hook_dir/$h"
     done
     _ok "Session-start hook: $bin_hook_dir/bootstrap-check.sh"
 }
 
+. "$SCRIPT_DIR/installer-bootstrap.sh"
+PULL_REQUESTS_BOOTSTRAP_PYTHON=""
+PULL_REQUESTS_UV=""
+case "$ACTION" in
+    install|update|provision) _initialize_pull_requests_bootstrap Prepare || exit $? ;;
+    stamp)
+        if [[ -n "${COPILOT_EXTENSIONS_RUNTIME_SOURCE_PIN+x}" ||
+            -e "$PLUGIN_DIR/runtime-source.json" || -L "$PLUGIN_DIR/runtime-source.json" ]]; then
+            _initialize_pull_requests_bootstrap Inspect || exit $?
+        fi
+        ;;
+esac
+if [[ -n "$PULL_REQUESTS_BOOTSTRAP_PYTHON" ]]; then
+    UV_CMD="$PULL_REQUESTS_UV"
+    export COPILOT_EXTENSIONS_BOOTSTRAP_PYTHON="$PULL_REQUESTS_BOOTSTRAP_PYTHON"
+fi
 if [[ "$ACTION" == install || "$ACTION" == update || "$ACTION" == stamp || "$ACTION" == provision ]]; then
     _initialize_source_runtime || exit 1
 fi
@@ -688,7 +695,7 @@ if [[ ! -d "$PKG_SRC_DIR" ]]; then
     exit 1
 fi
 
-UV_CMD="$(ensure_uv "$INSTALL_DIR" tool 1 || true)"
+UV_CMD="$PULL_REQUESTS_UV"
 if [[ -z "$UV_CMD" ]]; then
     _fail 'uv is required but could not be resolved or acquired'
     exit 1
@@ -718,7 +725,7 @@ if [[ "$VERSIONED_RUNTIME" == 1 ]]; then
 fi
 
 if [[ "$SLOT_ALREADY_COMPLETE" -eq 0 && ( "$FORCE" -eq 1 || ! -x "$VENV_PYTHON" || ! -f "$VENV_DIR/pyvenv.cfg" ) ]]; then
-    if ! new_signed_venv "$UV_CMD" "$VENV_DIR" "3.10"; then
+    if ! _create_application_venv; then
         _fail "Venv creation failed -- $VENV_PYTHON not found"
         exit 1
     fi
@@ -763,6 +770,17 @@ if "$LINK_PYTHON" -c 'import agent_pull_requests' 2>/dev/null; then
 else
     _fail 'Verification: module import failed'
     exit 1
+fi
+
+if [[ -f "$INSTALL_DIR/watch-daemon.lock" || -f "$INSTALL_DIR/agent-pull-requests-watch.lock" || -d "$INSTALL_DIR/watch-state" ]]; then
+    if restart_out="$(AGENT_PULL_REQUESTS_HOME="$INSTALL_DIR" "$LINK_PYTHON" -m agent_pull_requests restart --if-running --json)"; then
+        if [[ "$restart_out" == *'"restarted": true'* ]]; then
+            _ok 'Watch daemon restarted onto updated runtime'
+        fi
+    else
+        _fail 'Watch daemon restart failed after runtime activation'
+        exit 1
+    fi
 fi
 
 case ":$PATH:" in

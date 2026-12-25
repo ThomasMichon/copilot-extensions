@@ -1,0 +1,212 @@
+"""Wire protocol envelopes and two-writer safety sanitization for federation."""
+
+from __future__ import annotations
+
+import time
+from typing import Annotated, Any, Literal, Union
+
+from pydantic import BaseModel, Field, TypeAdapter, model_validator
+
+COLLECTION_SNAPSHOTS = "collection_snapshots"
+COLLECTION_SNAPSHOTS_VERSION = 1
+CollectionStatus = Literal["complete", "incomplete"]
+
+
+def supports_collection_snapshots(capabilities: dict[str, Any] | None) -> bool:
+    value = (capabilities or {}).get(COLLECTION_SNAPSHOTS)
+    return type(value) is int and value == COLLECTION_SNAPSHOTS_VERSION
+
+FEDERATION_PROTOCOL_VERSION = 1
+FEDERATION_CAPABILITY = "agent_bridge_federation"
+FEDERATION_CAPABILITY_VERSION = 1
+
+_PERMISSION_EVENT_NAMES = frozenset({"permission_request", "permission.requested"})
+_FORBIDDEN_REPRESENTED_PERMISSION_KEYS = frozenset(
+    {"requestId", "request_id", "correlation_id", "correlationId"}
+)
+
+
+def _strip_permission_ids(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {
+            k: _strip_permission_ids(v)
+            for k, v in value.items()
+            if k not in _FORBIDDEN_REPRESENTED_PERMISSION_KEYS
+        }
+    if isinstance(value, list):
+        return [_strip_permission_ids(item) for item in value]
+    return value
+
+
+def sanitize_represented_event(event: str, data: dict[str, Any]) -> dict[str, Any]:
+    """Enforce the two-writer safety boundary on represented live-session events.
+
+    A represented interactive session's permission prompts must remain strictly
+    read-only: never forward any correlation or request identifier that could
+    allow a remote viewer to answer on behalf of the terminal owner.
+    """
+    if event not in _PERMISSION_EVENT_NAMES:
+        return dict(data)
+    cleaned = _strip_permission_ids(data)
+    if not isinstance(cleaned, dict):
+        cleaned = {}
+    cleaned["read_only"] = True
+    return cleaned
+
+
+class HelloFrame(BaseModel):
+    type: Literal["hello"] = "hello"
+    protocol_version: int = FEDERATION_PROTOCOL_VERSION
+    spoke_id: str = Field(min_length=1)
+    machine: str | None = None
+    environment: str | None = None
+    bridge_version: str = ""
+    http_protocol_version: int = 0
+    epoch: str = Field(min_length=1)
+    capabilities: dict[str, Any] = Field(default_factory=dict)
+
+
+class HelloAckFrame(BaseModel):
+    type: Literal["hello_ack"] = "hello_ack"
+    protocol_version: int = FEDERATION_PROTOCOL_VERSION
+    hub_id: str = Field(min_length=1)
+    hub_epoch: str = Field(min_length=1)
+    heartbeat_interval_s: float = 15.0
+    known_cursors: dict[str, int] = Field(default_factory=dict)
+    live_cursors: dict[str, int] = Field(default_factory=dict)
+    capabilities: dict[str, Any] | None = None
+
+
+class SnapshotCompleteness(BaseModel):
+    model_config = {"extra": "forbid", "frozen": True}
+
+    agents: CollectionStatus
+    worktrees: CollectionStatus
+    sessions: CollectionStatus
+    live_sessions: CollectionStatus
+
+
+class SnapshotFrame(BaseModel):
+    type: Literal["snapshot"] = "snapshot"
+    spoke_id: str = Field(min_length=1)
+    epoch: str = Field(min_length=1)
+    agents: list[dict[str, Any]] = Field(default_factory=list)
+    worktrees: list[dict[str, Any]] = Field(default_factory=list)
+    sessions: list[dict[str, Any]] = Field(default_factory=list)
+    live_sessions: list[dict[str, Any]] = Field(default_factory=list)
+    pending_questions: dict[str, list[dict[str, Any]]] = Field(default_factory=dict)
+    pending_prompts: dict[str, list[dict[str, Any]]] = Field(default_factory=dict)
+    cursors: dict[str, int] = Field(default_factory=dict)
+    live_cursors: dict[str, int] = Field(default_factory=dict)
+    completeness: SnapshotCompleteness | None = None
+    ts: float = Field(default_factory=time.time)
+
+
+DeltaKind = Literal[
+    "agent",
+    "worktree",
+    "session",
+    "live_session",
+    "pending_questions",
+    "pending_prompts",
+    "inventory_freshness",
+]
+
+
+class StateDeltaFrame(BaseModel):
+    type: Literal["state_delta"] = "state_delta"
+    spoke_id: str = Field(min_length=1)
+    epoch: str = Field(min_length=1)
+    kind: DeltaKind
+    action: Literal["upsert", "remove"]
+    key: str = Field(min_length=1)
+    item: Any = None
+    ts: float = Field(default_factory=time.time)
+
+
+class SessionEventFrame(BaseModel):
+    type: Literal["session_event"] = "session_event"
+    spoke_id: str = Field(min_length=1)
+    epoch: str = Field(min_length=1)
+    session_id: str = Field(min_length=1)
+    seq: int = Field(ge=1)
+    event: str = Field(min_length=1)
+    data: dict[str, Any] = Field(default_factory=dict)
+    timestamp: float = Field(default_factory=time.time)
+
+
+class LiveSessionEventFrame(BaseModel):
+    type: Literal["live_session_event"] = "live_session_event"
+    spoke_id: str = Field(min_length=1)
+    epoch: str = Field(min_length=1)
+    session_id: str = Field(min_length=1)
+    worktree_id: str | None = None
+    seq: int = Field(ge=1)
+    event: str = Field(min_length=1)
+    data: dict[str, Any] = Field(default_factory=dict)
+    timestamp: float = Field(default_factory=time.time)
+
+    @model_validator(mode="after")
+    def _enforce_two_writer_safety(self) -> LiveSessionEventFrame:
+        self.data = sanitize_represented_event(self.event, self.data)
+        return self
+
+
+class PingFrame(BaseModel):
+    type: Literal["ping"] = "ping"
+    spoke_id: str | None = None
+    ts: float = Field(default_factory=time.time)
+
+
+class PongFrame(BaseModel):
+    type: Literal["pong"] = "pong"
+    spoke_id: str | None = None
+    ts: float = Field(default_factory=time.time)
+
+
+class RpcRequestFrame(BaseModel):
+    type: Literal["rpc_request"] = "rpc_request"
+    rpc_id: str = Field(min_length=1)
+    method: Literal["GET", "POST", "PUT", "PATCH", "DELETE"]
+    path: str = Field(min_length=1)
+    query: dict[str, Any] = Field(default_factory=dict)
+    body: Any = None
+    timeout_s: float = Field(default=60.0, gt=0.0, allow_inf_nan=False)
+
+
+class RpcResponseFrame(BaseModel):
+    type: Literal["rpc_response"] = "rpc_response"
+    rpc_id: str = Field(min_length=1)
+    status_code: int = Field(ge=100, le=599)
+    headers: dict[str, str] = Field(default_factory=dict)
+    body: Any = None
+    error: str | None = None
+
+
+WireFrame = Annotated[
+    Union[
+        HelloFrame,
+        HelloAckFrame,
+        SnapshotFrame,
+        StateDeltaFrame,
+        SessionEventFrame,
+        LiveSessionEventFrame,
+        PingFrame,
+        PongFrame,
+        RpcRequestFrame,
+        RpcResponseFrame,
+    ],
+    Field(discriminator="type"),
+]
+
+_WIRE_FRAME_ADAPTER: TypeAdapter[WireFrame] = TypeAdapter(WireFrame)
+
+
+def parse_wire_frame(payload: Any) -> WireFrame:
+    """Validate and parse a JSON-decoded federation wire frame."""
+    return _WIRE_FRAME_ADAPTER.validate_python(payload)
+
+
+def parse_wire_frame_json(raw: str | bytes) -> WireFrame:
+    """Validate and parse a raw JSON text/bytes federation wire frame."""
+    return _WIRE_FRAME_ADAPTER.validate_json(raw)

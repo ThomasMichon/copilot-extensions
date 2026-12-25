@@ -265,7 +265,8 @@ if ($env:OS -eq 'Windows_NT' -and
 # operator-provided generic value -- including 0 to disable the watchdog
 # entirely -- since the self-stage block always resolves the
 # plugin-specific name first.
-if (-not $env:AGENT_DISPATCH_INSTALL_DEADLINE_SEC -and -not $env:COPILOT_PLUGIN_INSTALL_DEADLINE_SEC) { $env:AGENT_DISPATCH_INSTALL_DEADLINE_SEC = '1050' }
+$script:InstallerWatchdogDefaultApplied = $false
+if (-not $env:AGENT_DISPATCH_INSTALL_DEADLINE_SEC -and -not $env:COPILOT_PLUGIN_INSTALL_DEADLINE_SEC) { $env:AGENT_DISPATCH_INSTALL_DEADLINE_SEC = '1050'; $script:InstallerWatchdogDefaultApplied = $true }
 
 # === install-contract:test-persistent-environment -- keep byte-identical across installers ===
 function Get-CopilotPersistentEnvironmentVariable {
@@ -382,30 +383,101 @@ if (-not $env:COPILOT_PLUGIN_INSTALL_STAGED -or
                 # and log. The killed child's stage dir has a dead owner pid, so
                 # the next run's pid-guarded reap cleans it; its half-built slot
                 # has no completion marker, so it is tossed + rebuilt (retry).
-                # Deadline: <NAME>_INSTALL_DEADLINE_SEC, else
-                # COPILOT_PLUGIN_INSTALL_DEADLINE_SEC, else 480s; <=0 disables.
+                # The default bounds output inactivity, not a progressing build
+                # followed by cutover. Explicit deadline overrides retain their
+                # elapsed-time meaning; <=0 disables.
                 $__wdDeadline = 480
                 $__wdEnvVar = (($__selfStageName -replace '[^A-Za-z0-9]+', '_').ToUpper()) + '_INSTALL_DEADLINE_SEC'
                 $__wdRaw = [Environment]::GetEnvironmentVariable($__wdEnvVar)
                 if (-not $__wdRaw) { $__wdRaw = $env:COPILOT_PLUGIN_INSTALL_DEADLINE_SEC }
                 if ($__wdRaw) { [void][int]::TryParse([string]$__wdRaw, [ref]$__wdDeadline) }
+                $__wdExplicit = [bool]$__wdRaw
+                if (Get-Variable -Name 'InstallerWatchdogDefaultApplied' -ValueOnly -ErrorAction SilentlyContinue) {
+                    $__wdExplicit = $false
+                }
                 $__selfStageArgs = (@('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $__selfStagedEntry) + $__selfStageFwd |
                     ForEach-Object {
                         '"' + ([regex]::Replace(
                             [regex]::Replace([string]$_, '(\\*)"', '$1$1\"'), '(\\+)$', '$1$1'
                         )) + '"'
                     }) -join ' '
-                $__wdChild = Start-Process -FilePath $__selfStageExe -PassThru -NoNewWindow `
-                    -WorkingDirectory $env:USERPROFILE `
-                    -ArgumentList $__selfStageArgs
+                $__wdStart = New-Object System.Diagnostics.ProcessStartInfo
+                $__wdStart.FileName = $__selfStageExe
+                $__wdStart.Arguments = $__selfStageArgs
+                $__wdStart.WorkingDirectory = $env:USERPROFILE
+                $__wdStart.UseShellExecute = $false
+                $__wdStart.CreateNoWindow = $true
+                $__wdStart.RedirectStandardOutput = $true
+                $__wdStart.RedirectStandardError = $true
+                $__wdChild = [Diagnostics.Process]::Start($__wdStart)
                 # Windows PowerShell must retain the handle before waiting to preserve ExitCode.
                 $null = $__wdChild.Handle
-                if ($__wdDeadline -gt 0 -and -not $__wdChild.WaitForExit($__wdDeadline * 1000)) {
-                    try { & taskkill.exe /PID $__wdChild.Id /T /F 2>&1 | Out-Null } catch {}
-                    try { Stop-Process -Id $__wdChild.Id -Force -ErrorAction SilentlyContinue } catch {}
+                $__wdClock = [Diagnostics.Stopwatch]::StartNew()
+                $__wdLastOutput = 0L
+                $__wdRootExitAt = -1L
+                $__wdExpired = $false
+                $__wdFailure = $null
+                $__wdOutputCancel = New-Object System.Threading.CancellationTokenSource
+                $__wdPipes = @(
+                    @{ Stream = $__wdChild.StandardOutput.BaseStream; Sink = [Console]::OpenStandardOutput(); Buffer = (New-Object byte[] 8192); Read = $null; Write = $null; Done = $false },
+                    @{ Stream = $__wdChild.StandardError.BaseStream; Sink = [Console]::OpenStandardError(); Buffer = (New-Object byte[] 8192); Read = $null; Write = $null; Done = $false }
+                )
+                try {
+                    foreach ($__wdPipe in $__wdPipes) {
+                        $__wdPipe.Read = $__wdPipe.Stream.ReadAsync($__wdPipe.Buffer, 0, $__wdPipe.Buffer.Length)
+                    }
+                    while ($true) {
+                        foreach ($__wdPipe in $__wdPipes) {
+                            if ($__wdPipe.Write -and $__wdPipe.Write.IsCompleted) {
+                                $null = $__wdPipe.Write.GetAwaiter().GetResult()
+                                $__wdPipe.Write = $null
+                                $__wdLastOutput = $__wdClock.ElapsedMilliseconds
+                                $__wdPipe.Read = $__wdPipe.Stream.ReadAsync($__wdPipe.Buffer, 0, $__wdPipe.Buffer.Length)
+                            }
+                            if (-not $__wdPipe.Done -and -not $__wdPipe.Write -and $__wdPipe.Read.IsCompleted) {
+                                $__wdCount = $__wdPipe.Read.GetAwaiter().GetResult()
+                                if ($__wdCount -eq 0) {
+                                    $__wdPipe.Done = $true
+                                } else {
+                                    $__wdLastOutput = $__wdClock.ElapsedMilliseconds
+                                    $__wdPipe.Write = $__wdPipe.Sink.WriteAsync(
+                                        $__wdPipe.Buffer, 0, $__wdCount, $__wdOutputCancel.Token
+                                    )
+                                }
+                            }
+                        }
+                        if ($__wdChild.HasExited) {
+                            if ($__wdRootExitAt -lt 0) { $__wdRootExitAt = $__wdClock.ElapsedMilliseconds }
+                            # Descendants can retain inherited pipes after the installer has completed.
+                            if (($__wdPipes[0].Done -and $__wdPipes[1].Done) -or
+                                ($__wdClock.ElapsedMilliseconds - $__wdRootExitAt -ge 2000)) { break }
+                        } else {
+                            $__wdElapsed = $__wdClock.ElapsedMilliseconds
+                            if (-not $__wdExplicit) { $__wdElapsed -= $__wdLastOutput }
+                            if ($__wdDeadline -gt 0 -and $__wdElapsed -ge ([long]$__wdDeadline * 1000)) {
+                                $__wdExpired = $true
+                                break
+                            }
+                        }
+                        Start-Sleep -Milliseconds 20
+                    }
+                } catch {
+                    $__wdFailure = $_
+                } finally {
+                    if ($__wdExpired -or $__wdFailure) {
+                        try { & taskkill.exe /PID $__wdChild.Id /T /F 2>&1 | Out-Null } catch {}
+                        try { Stop-Process -Id $__wdChild.Id -Force -ErrorAction SilentlyContinue } catch {}
+                    }
+                    $__wdOutputCancel.Cancel()
+                    foreach ($__wdPipe in $__wdPipes) { $__wdPipe.Stream.Dispose() }
+                    $__wdOutputCancel.Dispose()
+                }
+                if ($__wdFailure) { throw $__wdFailure }
+                if ($__wdExpired) {
                     $__wdLog = Join-Path (Join-Path $env:USERPROFILE ".$__selfStageName") 'reconcile.err.log'
                     try {
-                        Add-Content -LiteralPath $__wdLog -Value ("[{0}] WATCHDOG-KILL {1}: install exceeded {2}s deadline (child pid {3}); killed tree. Slot lacks a completion marker -> will be tossed + retried. Stage: {4}" -f ((Get-Date).ToUniversalTime().ToString('s') + 'Z'), $__selfStageName, $__wdDeadline, $__wdChild.Id, $__selfStageDir)
+                        $__wdKind = if ($__wdExplicit) { 'elapsed-time' } else { 'output-inactivity' }
+                        Add-Content -LiteralPath $__wdLog -Value ("[{0}] WATCHDOG-KILL {1}: install exceeded {2}s {5} deadline (child pid {3}); killed tree. Inspect incoming readiness and selections before retrying. Stage: {4}" -f ((Get-Date).ToUniversalTime().ToString('s') + 'Z'), $__selfStageName, $__wdDeadline, $__wdChild.Id, $__selfStageDir, $__wdKind)
                     } catch {}
                     exit 124
                 }
@@ -880,16 +952,23 @@ function Get-BootstrapPython {
     $probe = @'
 import json,sys
 assert sys.version_info >= (3,11)
+if sys.argv[2] == '1':
+    from pathlib import Path
+    python = Path(sys._base_executable).resolve(strict=True)
+    root = Path(sys.argv[3]).absolute()
+    assert '..' not in root.parts
+    assert all(not python.is_relative_to(boundary) for boundary in (root, root.resolve()))
 print(json.dumps(sys._base_executable if sys.argv[1] == 'base' else sys.executable))
 '@
     $mode = if ($ExternalOnly) { 'base' } else { 'executable' }
     $resolve = {
-        param([string]$Candidate)
+        param([string]$Candidate, [bool]$RequireExternal = $false)
         if (-not $Candidate -or $Candidate -match '[\\/]WindowsApps[\\/]') { return $null }
         try {
             $nativeError = ''
             $output = Invoke-Hidden -FilePath $Candidate -ArgList @(
-                '-I', '-S', '-B', '-c', $probe, $mode
+                '-I', '-S', '-B', '-c', $probe, $mode,
+                $(if ($RequireExternal) { '1' } else { '0' }), $InstallDir
             ) -ErrorOutput ([ref]$nativeError)
             if ($LASTEXITCODE -eq 0) {
                 $selected = ($output | Out-String) | ConvertFrom-Json
@@ -904,63 +983,29 @@ print(json.dumps(sys._base_executable if sys.argv[1] == 'base' else sys.executab
     if ($selected) { return $selected }
     $selected = & $resolve (Resolve-DispatchBasePython)
     if ($selected) { return $selected }
-    $candidates = @()
-    foreach ($name in 'python3', 'python') {
-        $candidates += @(Get-Command $name -All -CommandType Application -ErrorAction SilentlyContinue |
-            Where-Object { $_.Source -notmatch '[\\/]WindowsApps[\\/]' } |
-            ForEach-Object { $_.Source })
+    $bootstrapAction = if ($ExternalOnly) { 'uninstall' } else { $Action }
+    $bootstrapDirectory = [IO.Path]::GetFullPath(
+        (Split-Path -Parent $script:InstallerDependencyPolicy)
+    )
+    $bootstrapRoot = [IO.Path]::GetFullPath($InstallDir)
+    $cached = Get-Variable DispatchManagedBootstrapCache -Scope Script -ValueOnly -ErrorAction SilentlyContinue
+    if ($cached -and $cached.Directory -ceq $bootstrapDirectory -and
+        $cached.Root -ceq $bootstrapRoot -and $cached.Action -ceq $bootstrapAction -and
+        $cached.External -eq [bool]$ExternalOnly) {
+        $requireExternal = $ExternalOnly -or $bootstrapAction -in @('uninstall', 'broker-remove')
+        $selected = & $resolve $cached.Python $requireExternal
+        if ($selected) { return $selected }
+        $script:DispatchManagedBootstrapCache = $null
     }
-    foreach ($launcher in @(Get-Command py -All -CommandType Application -ErrorAction SilentlyContinue |
-            Where-Object { $_.Source -notmatch '[\\/]WindowsApps[\\/]' })) {
-        try {
-            $nativeError = ''
-            $listed = Invoke-Hidden -FilePath $launcher.Source -ArgList @('-0p') -ErrorOutput ([ref]$nativeError)
-            $launcherMatches = @()
-            if ($LASTEXITCODE -eq 0) {
-                $launcherMatches = @([regex]::Matches("$listed", '(?m)((?:[A-Za-z]:[\\/]|\\\\).*python(?:[0-9.]*)?\.exe)"?\s*$'))
-            }
-            if ($launcherMatches.Count) {
-                foreach ($match in $launcherMatches) { $candidates += $match.Groups[1].Value }
-            } else {
-                foreach ($version in '3.13', '3.12', '3.11', '3') {
-                    $exe = Invoke-Hidden -FilePath $launcher.Source -ArgList @(
-                        "-$version", '-I', '-S', '-B', '-c', 'import json,sys; print(json.dumps(sys.executable))'
-                    ) -ErrorOutput ([ref]$nativeError)
-                    if ($LASTEXITCODE -eq 0 -and $exe) { $candidates += ($exe | Out-String) | ConvertFrom-Json }
-                }
-            }
-        } catch { }
-    }
-    if ($env:OS -eq 'Windows_NT') {
-        $roots = @($env:ProgramFiles, ${env:ProgramFiles(x86)})
-        if ($env:LOCALAPPDATA) { $roots += Join-Path $env:LOCALAPPDATA 'Programs\Python' }
-        foreach ($root in $roots) {
-            if (-not $root) { continue }
-            $candidates += @(Get-ChildItem -LiteralPath $root -Filter 'Python3*' -Directory -ErrorAction SilentlyContinue |
-                Sort-Object Name -Descending |
-                ForEach-Object { Join-Path $_.FullName 'python.exe' })
+    $selected = Resolve-NativeBootstrapPython -MinimumMinor 11 -Action $bootstrapAction -Root $InstallDir `
+        -BootstrapDirectory $bootstrapDirectory
+    if ($selected) {
+        $script:DispatchManagedBootstrapCache = [pscustomobject]@{
+            Python = $selected; Directory = $bootstrapDirectory; Root = $bootstrapRoot
+            Action = $bootstrapAction; External = [bool]$ExternalOnly
         }
     }
-    foreach ($candidate in @($candidates | Select-Object -Unique)) {
-        $selected = & $resolve $candidate
-        if ($selected) {
-            $script:DispatchBootstrapPython = $selected
-            return $selected
-        }
-    }
-    foreach ($d in @($VenvDir, $LinkDir)) {
-        if ($ExternalOnly) { break }
-        if ($d) {
-            foreach ($rel in 'Scripts\python.exe', 'bin/python') {
-                $p = Join-Path $d $rel
-                if (Test-Path -LiteralPath $p -PathType Leaf) {
-                    $selected = & $resolve $p
-                    if ($selected) { return $selected }
-                }
-            }
-        }
-    }
-    return $null
+    return $selected
 }
 
 function Assert-DispatchActions {
@@ -1299,10 +1344,10 @@ function Remove-PluginBuildArtifacts {
        residue -- confirmed live: a stale libs/agent-procutil/build/lib
        silently shipped a version of agent_procutil missing a since-added
        function even after a fully clean `uv cache clean` + a forced
-       `--reinstall-package`/`--refresh-package` rebuild, because every
-       rebuild kept reading the stale build/lib copy instead of the fresh
-       src/ underneath it (those flags bust uv's resolution/build cache, not
-       a stale artifact sitting directly in the source tree uv builds FROM).
+       rebuild, because every rebuild kept reading the stale build/lib copy
+       instead of the fresh src/ underneath it (uv's cache only governs its
+       own wheels, not a stale artifact sitting directly in the source tree
+       uv builds FROM).
 
        Shared by BOTH the standalone zdd pre-install (which runs before the
        main package install below) and that main install's own scrub --
@@ -1533,6 +1578,24 @@ function Enter-PluginSnapshotLock {
 
 function Materialize-DispatchSnapshot {
     param([string]$SnapshotDir, [string]$PluginDir)
+    if ((Test-Path -LiteralPath (Join-Path $PluginDir 'packaged-assets.json')) -and
+        -not (Test-Path -LiteralPath (Join-Path $PluginDir 'scripts\installer-engine.ps1'))) {
+        $canonicalRoot = [IO.Path]::GetFullPath((Join-Path $PluginDir '..\..'))
+        $materializer = Join-Path $canonicalRoot 'tools\materialize_launch_wrapper_assets.py'
+        if (-not (Test-Path -LiteralPath $materializer -PathType Leaf)) {
+            throw 'Raw Dispatch source requires its canonical packaged-assets materializer'
+        }
+        $python = Get-BootstrapPython
+        if (-not $python) { throw 'Dispatch source materialization requires prepared bootstrap Python' }
+        $diagnostic = ''
+        $result = Invoke-Hidden -FilePath $python -ArgList @(
+            '-I', '-B', $materializer, '--source-consumer', $PluginDir,
+            '--destination-consumer', $SnapshotDir, '--canonical-root', $canonicalRoot
+        ) -ErrorOutput ([ref]$diagnostic)
+        if ($LASTEXITCODE -ne 0) {
+            throw "Dispatch packaged-assets materialization failed: $result$diagnostic"
+        }
+    }
     $utf8 = New-Object System.Text.UTF8Encoding($false)
     $libraries = [ordered]@{
         'agent-configuration-layers' = 'configuration-layers'
@@ -1546,6 +1609,8 @@ function Materialize-DispatchSnapshot {
         'agent-process-telemetry' = 'process-telemetry'
         'agent-plugin-activation' = 'plugin-activation'
         'agent-repository-policy' = 'repository-policy'
+        'agent-cli-core' = 'cli-core'
+        'agent-killswitch' = 'killswitch'
     }
     $libsDir = Join-Path $SnapshotDir 'libs'
     New-Item -ItemType Directory -Path $libsDir -Force | Out-Null
@@ -1616,16 +1681,19 @@ function New-PluginBuildSnapshot {
        payload open and block an update with ERROR_SHARING_VIOLATION.
 
        Existing snapshots are reused without a copy-of-a-copy. Direct local
-       builds retain checkout-relative dependencies and skip snapshotting.
+       builds with canonical packaged assets use the same materialized,
+       content-addressed snapshots as local stamps, without editing the checkout.
        -ForStamp materializes a local checkout's dependencies into a
        content-addressed standalone snapshot too. Identical material reuses
        its snapshot; source, engine or library edits publish a new identity.
 
-       -BestEffort (Install-Runtime's own call site): on ANY copy failure
+       -BestEffort (Install-Runtime's own call site): on a copy failure
        (disk full, permissions) logs a warning and returns $PluginDir
        unchanged -- an acceptable degraded outcome, since the only
        consequence is building from the live payload again rather than
-       aborting the whole install. Without -BestEffort (Invoke-Stamp's call
+       aborting the whole install. Raw source with canonical packaged assets
+       must fail instead: an unmaterialized fallback cannot build a complete
+       application wheel. Without -BestEffort (Invoke-Stamp's call
        site): a copy failure THROWS instead. Invoke-Stamp persists this
        function's return value as the self-provisioning binstub's durable
        `payload-dir`/`stamped-version` marker and reports success
@@ -1644,8 +1712,10 @@ function New-PluginBuildSnapshot {
     if (Test-Path -LiteralPath (Join-Path $PluginDir 'runtime-source.json')) {
         return (Publish-SourceSnapshot)
     }
-    $localStamp = $ForStamp -and ((Get-SourceKind -PluginPath $PluginDir) -ne 'marketplace')
-    if (-not $ForStamp -and (Get-SourceKind -PluginPath $PluginDir) -ne 'marketplace') {
+    $rawAssets = (Test-Path -LiteralPath (Join-Path $PluginDir 'packaged-assets.json')) -and
+        -not (Test-Path -LiteralPath (Join-Path $PluginDir 'scripts\installer-engine.ps1'))
+    $localStamp = ($ForStamp -or $rawAssets) -and ((Get-SourceKind -PluginPath $PluginDir) -ne 'marketplace')
+    if (-not $ForStamp -and -not $rawAssets -and (Get-SourceKind -PluginPath $PluginDir) -ne 'marketplace') {
         return $PluginDir
     }
     # Containment root is $InstallDir/snapshots specifically, NOT $InstallDir
@@ -1678,6 +1748,7 @@ function New-PluginBuildSnapshot {
         }
     }
     if (-not $Version) {
+        if ($rawAssets) { throw 'Raw Dispatch source requires a version for packaged-assets preparation' }
         Write-Skip 'No source version resolved -- building from the live payload (snapshot skipped)'
         return $PluginDir
     }
@@ -1793,7 +1864,7 @@ function New-PluginBuildSnapshot {
         if ($snapTmp -and (Test-Path $snapTmp)) {
             Remove-Item -LiteralPath $snapTmp -Recurse -Force -ErrorAction SilentlyContinue
         }
-        if (-not $BestEffort) { throw }
+        if (-not $BestEffort -or $rawAssets) { throw }
         Write-Warn "Could not create build snapshot ($($_.Exception.Message)) -- building from the live payload"
         return $PluginDir
     }
@@ -1881,10 +1952,19 @@ function Deploy-SelfProvisioningBinstub {
     # (uniform-runtime-resolution, #765).
     $binDir = Join-Path $InstallDir 'bin'
     if (-not (Test-Path $binDir)) { New-Item -ItemType Directory -Path $binDir -Force | Out-Null }
-    foreach ($r in @('resolve-runtime.ps1', 'resolve-runtime.sh', 'runtime-gate.ps1', 'runtime-gate.sh',
-            'delegated-waiter-callback.ps1', 'delegated-waiter-callback.sh')) {
+    foreach ($r in @('resolve-runtime.ps1', 'resolve-runtime.sh', 'runtime-gate.ps1', 'runtime-gate.sh', 'bootstrap-python.sh',
+            'delegated-waiter-callback.ps1', 'delegated-waiter-callback.sh',
+            'bootstrap-python-version.txt', 'bootstrap-python-launcher.txt')) {
         $rSrc = Join-Path $PSScriptRoot $r
         if (Test-Path $rSrc) { Copy-Item $rSrc (Join-Path $binDir $r) -Force }
+    }
+    $bootstrapSource = Join-Path $PSScriptRoot '_bootstrap_python'
+    if (Test-Path -LiteralPath $bootstrapSource -PathType Container) {
+        $bootstrapDestination = Join-Path $binDir '_bootstrap_python'
+        [void][IO.Directory]::CreateDirectory($bootstrapDestination)
+        foreach ($support in Get-ChildItem -LiteralPath $bootstrapSource -File) {
+            Copy-Item -LiteralPath $support.FullName -Destination (Join-Path $bootstrapDestination $support.Name) -Force
+        }
     }
     $contextDir = Join-Path $binDir 'installation-context'
     [void][IO.Directory]::CreateDirectory($contextDir)
@@ -1946,7 +2026,7 @@ function Test-DispatchVenv {
     if (-not (Test-Path -LiteralPath (Join-Path $Dir 'pyvenv.cfg') -PathType Leaf) -or
         -not (Test-Path -LiteralPath $Python -PathType Leaf)) { return $false }
     $result = Invoke-NativeCapture {
-        & $Python -c 'import os, sys; print(os.path.normcase(os.path.abspath(sys.prefix))); print("1" if sys.prefix != sys.base_prefix else "0")'
+        & $Python -I -B -c 'import os, sys; print(os.path.normcase(os.path.abspath(sys.prefix))); print("1" if sys.prefix != sys.base_prefix else "0")'
     }
     $probe = @($result.Output -split '\r?\n')
     if ($result.ExitCode -ne 0 -or $probe.Count -lt 2 -or $probe[1].Trim() -ne '1') { return $false }
@@ -1973,6 +2053,82 @@ function Install-RetainedRuntime {
     } finally {
         [void]$mutex.ReleaseMutex()
         $mutex.Dispose()
+    }
+}
+
+function New-DispatchRuntimeVenv {
+    param([Parameter(Mandatory)][string]$UvCommand, [string]$BasePython)
+    $bootstrap = Join-Path (Split-Path -Parent $script:InstallerDependencyPolicy) 'bootstrap-uv.ps1'
+    if (-not (Test-Path -LiteralPath $bootstrap -PathType Leaf)) {
+        throw 'Managed runtime construction requires the selected installer bootstrap assets'
+    }
+    . $bootstrap
+    $selectedUvCommand = $UvCommand
+    $childEnvironment = Get-UvBootstrapEnvironment
+    $childEnvironment.UV_CONFIG_FILE = $null
+    $childEnvironment.UV_NO_CONFIG = '1'
+    function Invoke-DispatchRuntimeUv {
+        param([Parameter(ValueFromRemainingArguments)][string[]]$UvArguments)
+        $diagnostic = ''
+        $output = Invoke-Hidden -FilePath $selectedUvCommand -ArgList $UvArguments `
+            -Environment $childEnvironment -ErrorOutput ([ref]$diagnostic)
+        $code = $LASTEXITCODE
+        if ($output) { $output }
+        if ($diagnostic) { $diagnostic }
+        $global:LASTEXITCODE = $code
+    }
+    # A bare 3.12 request records uv's minor-version junction as the venv home.
+    # Windows RedirectionGuard refuses that junction in SSH/network logons
+    # (os error 448), so the runtime would only start interactively. Pin the
+    # installed exact managed patch so the venv home is a real directory.
+    $pythonRequest = '3.12'
+    $exact = $null
+    $signedBase = $BasePython
+    if (-not $signedBase) {
+        $exact = Resolve-UvManagedPatchVersion -PythonVersion $pythonRequest -UvCommand Invoke-DispatchRuntimeUv
+        if ($exact) { $pythonRequest = $exact }
+        $signedBase = Get-InstallerManagedSignedBasePython -UvCommand Invoke-DispatchRuntimeUv -PythonVersion $pythonRequest
+    }
+    if ($signedBase) {
+        $diagnostic = ''
+        $output = Invoke-Hidden -FilePath $signedBase `
+            -ArgList @('-I', '-B', '-m', 'venv', '--copies', $VenvDir) `
+            -ErrorOutput ([ref]$diagnostic)
+        $code = $LASTEXITCODE
+        if (-not (Test-DispatchVenv -Dir $VenvDir -Python $VenvPython)) {
+            throw "Selected Python venv failed validation (exit $code): $output$diagnostic"
+        }
+        if ($code -ne 0) { Write-Warn "Selected Python exited $code after producing a usable venv" }
+        return
+    }
+    # The versioned construction owner retains partial-slot cleanup and receipts.
+    $uvArguments = @('--python', $pythonRequest, '--managed-python', '--no-project', '--allow-existing')
+    $result = Invoke-UvVenvResilient -VenvDir $VenvDir -UvCommand Invoke-DispatchRuntimeUv `
+        -Arguments $uvArguments
+    if ($exact) {
+        # Already pinned; neither fallback below applies.
+    } elseif ($result.ExitCode -eq 0) {
+        # uv may have just installed 3.12 for this request; re-home the new venv
+        # onto that exact patch instead of the minor-version junction.
+        $exact = Resolve-UvManagedPatchVersion -PythonVersion '3.12' -UvCommand Invoke-DispatchRuntimeUv
+        if ($exact) {
+            $uvArguments[1] = $exact
+            $result = Invoke-UvVenvResilient -VenvDir $VenvDir -UvCommand Invoke-DispatchRuntimeUv `
+                -Arguments $uvArguments
+        }
+    } elseif (Test-IsUntrustedMountPointRefusal ($result.Output | Out-String)) {
+        # Windows RedirectionGuard (e.g. Microsoft Dev Box) refuses uv's minor
+        # junction; retry once with the installed exact managed 3.12 patch.
+        $exact = Resolve-UvManagedPatchVersion -PythonVersion '3.12' -UvCommand Invoke-DispatchRuntimeUv
+        if ($exact) {
+            Write-Warn "uv refused the managed Python 3.12 link (os error 448) -- retrying with the installed $exact interpreter"
+            $uvArguments[1] = $exact
+            $result = Invoke-UvVenvResilient -VenvDir $VenvDir -UvCommand Invoke-DispatchRuntimeUv `
+                -Arguments $uvArguments
+        }
+    }
+    if ($result.ExitCode -ne 0 -or -not (Test-DispatchVenv -Dir $VenvDir -Python $VenvPython)) {
+        throw "Managed Python 3.12 venv failed validation (exit $($result.ExitCode)): $($result.Output)"
     }
 }
 
@@ -2034,20 +2190,14 @@ function Install-Runtime {
         }
     }
 
-    # Find a Python interpreter (skip Windows Store aliases that aren't real)
     $pythonCmd = $selectedBasePython
     if (-not $pythonCmd) { $pythonCmd = Get-BootstrapPython -ExternalOnly }
     if (-not $pythonCmd) {
         Write-Fail 'No usable Python 3.11+ for source/construction helpers'
-        Write-Host '    winget install Python.Python.3.13' -ForegroundColor DarkGray
+        Write-Host '    Prepare the declared managed installer Python through its prerequisite setup owner.' -ForegroundColor DarkGray
         exit 1
     }
     Write-Ok "Python: $pythonCmd"
-
-    $UvCommand = if ($WheelProfile) { $WheelUv } else { Ensure-Uv -InstallRoot $InstallDir }
-    if (-not $UvCommand) {
-        Write-Warn 'uv acquisition failed -- using Python venv/pip fallback'
-    }
 
     $directories = if ($PrepareOnly) { @($InstallDir) } else { @($InstallDir, $LocalBin) }
     foreach ($dir in $directories) {
@@ -2060,46 +2210,13 @@ function Install-Runtime {
         Assert-DispatchCandidateBase -Python $VenvPython -BasePython $selectedBasePython
     }
     if (-not $script:RuntimeConstructionReuse) {
-    # -- venv (SAC-trusted signed base python preferred; then uv; then venv) --
+    $UvCommand = if ($WheelProfile) { $WheelUv } else { Ensure-Uv -InstallRoot $InstallDir }
+    if (-not $UvCommand) {
+        throw 'uv is required for Dispatch runtime construction and dependency installation'
+    }
     if (-not (Test-DispatchVenv -Dir $VenvDir -Python $VenvPython)) {
-        $prevEAP = $ErrorActionPreference
-        $ErrorActionPreference = 'Continue'
-        $signedBase = $selectedBasePython
-        if (-not $signedBase -and $env:OS -eq 'Windows_NT' -and (Get-Command py -ErrorAction SilentlyContinue)) {
-            foreach ($v in '3.13', '3.12', '3.11') {
-                $cand = (& py "-$v" -c "import sys;print(sys.executable)" 2>$null | Out-String).Trim()
-                if ($LASTEXITCODE -eq 0 -and $cand -and (Test-Path $cand)) {
-                    try { if ((Get-AuthenticodeSignature $cand).Status -eq 'Valid') { $signedBase = $cand; break } } catch {}
-                }
-            }
-        }
-        if ($signedBase) {
-            $signedError = ''
-            $signedOutput = Invoke-Hidden -FilePath $signedBase -ArgList @('-I', '-B', '-m', 'venv', '--copies', $VenvDir) -ErrorOutput ([ref]$signedError)
-            $signedResult = @{ ExitCode = $LASTEXITCODE; Output = "$signedOutput$signedError" }
-            if (-not (Test-DispatchVenv -Dir $VenvDir -Python $VenvPython)) {
-                $ErrorActionPreference = $prevEAP
-                Write-Fail "Signed Python venv failed validation (exit $($signedResult.ExitCode)); construction aborted"
-                exit 1
-            } elseif ($signedResult.ExitCode -ne 0) {
-                Write-Warn "Signed Python exited $($signedResult.ExitCode) after producing a usable venv"
-            }
-        }
-        if (-not (Test-DispatchVenv -Dir $VenvDir -Python $VenvPython)) {
-            if ($UvCommand) {
-                Write-Step 'Creating venv via uv...'
-                Invoke-VersionedSlotClean
-                $result = Invoke-UvVenvResilient -VenvDir $VenvDir -Arguments @('--allow-existing', '--python', $pythonCmd) -UvCommand $UvCommand
-                if ($result.ExitCode -ne 0 -or -not (Test-DispatchVenv -Dir $VenvDir -Python $VenvPython)) {
-                    Write-Step 'uv venv failed -- falling back to python -m venv'
-                    & $pythonCmd -m venv $VenvDir 2>&1 | Out-Null
-                }
-            } else {
-                Write-Step 'Creating venv via python -m venv...'
-                & $pythonCmd -m venv $VenvDir 2>&1 | Out-Null
-            }
-        }
-        $ErrorActionPreference = $prevEAP
+        Write-Step 'Creating venv with the selected base or uv-managed Python 3.12...'
+        New-DispatchRuntimeVenv -UvCommand $UvCommand -BasePython $selectedBasePython
         if (-not (Test-DispatchVenv -Dir $VenvDir -Python $VenvPython)) {
             Write-Fail "Venv creation failed validation at $VenvDir"
             exit 1
@@ -2132,14 +2249,8 @@ function Install-Runtime {
         # change if it runs first without this -- pass $ZddDir explicitly
         # so an external resolved path is reached too, not just libs/*.
         Remove-PluginBuildArtifacts -PluginDir $BuildSrcDir -ExtraDir $ZddDir
-        if ($UvCommand) {
-            $zddResult = Invoke-UvPipInstallResilient -UvCommand $UvCommand -Arguments @('--python', $VenvPython, "$ZddDir", '--reinstall-package', 'agent-zdd', '--refresh-package', 'agent-zdd', '--quiet')
-            $zddOut = $zddResult.Output
-            $zddCode = $zddResult.ExitCode
-        } else {
-            $zddOut = & $VenvPython -I $script:InstallerDependencyPolicy --uv uv -- --python $VenvPython "$ZddDir" 2>&1
-            $zddCode = $LASTEXITCODE
-        }
+        $zddOut = & $VenvPython -I $script:InstallerDependencyPolicy --uv uv -- --python $VenvPython "$ZddDir" 2>&1
+        $zddCode = $LASTEXITCODE
         Remove-PluginBuildArtifacts -PluginDir $BuildSrcDir -ExtraDir $ZddDir
         if ($zddCode -ne 0) {
             $ErrorActionPreference = $prevEAP
@@ -2173,6 +2284,8 @@ function Install-Runtime {
         @{ Dir = 'update-driver'; Pkg = 'agent-update-driver'; Display = 'update-driver' },
         @{ Dir = 'worktree-identity'; Pkg = 'agent-worktree-identity'; Display = 'worktree-identity' },
         @{ Dir = 'process-telemetry'; Pkg = 'agent-process-telemetry'; Display = 'process-telemetry' },
+        @{ Dir = 'cli-core'; Pkg = 'agent-cli-core'; Display = 'cli-core' },
+        @{ Dir = 'killswitch'; Pkg = 'agent-killswitch'; Display = 'killswitch' },
         @{ Dir = 'plugin-activation'; Pkg = 'agent-plugin-activation'; Display = 'plugin-activation' }
     )) {
         $libDir = Resolve-VendoredLib -LibName $lib.Dir -LibRoot $BuildSrcDir
@@ -2181,14 +2294,8 @@ function Install-Runtime {
             exit 1
         }
         Remove-PluginBuildArtifacts -PluginDir $BuildSrcDir -ExtraDir $libDir
-        if ($UvCommand) {
-            $libResult = Invoke-UvPipInstallResilient -UvCommand $UvCommand -Arguments @('--python', $VenvPython, "$libDir", '--reinstall-package', $lib.Pkg, '--refresh-package', $lib.Pkg, '--quiet')
-            $libOut = $libResult.Output
-            $libCode = $libResult.ExitCode
-        } else {
-            $libOut = & $VenvPython -I $script:InstallerDependencyPolicy --uv uv -- --python $VenvPython "$libDir" 2>&1
-            $libCode = $LASTEXITCODE
-        }
+        $libOut = & $VenvPython -I $script:InstallerDependencyPolicy --uv uv -- --python $VenvPython "$libDir" 2>&1
+        $libCode = $LASTEXITCODE
         Remove-PluginBuildArtifacts -PluginDir $BuildSrcDir -ExtraDir $libDir
         if ($libCode -ne 0) {
             $ErrorActionPreference = $prevEAP
@@ -2201,36 +2308,6 @@ function Install-Runtime {
 
     }
 
-    # -ReinstallPackage/-RefreshPackage (uv only): this installs from a local
-    # PATH source (not a registry), and uv's local-path build cache is keyed
-    # by source path, not source content. A version string that was ever
-    # built before -- at this exact path, or a different one -- can silently
-    # serve a stale cached wheel instead of rebuilding from what's actually
-    # on disk right now. This is the confirmed root cause behind
-    # ThomasMichon/copilot-extensions#2863: a deployed package was missing a
-    # function its own import site required, even though every verified copy
-    # of that release's actual source (git history and the exact snapshot
-    # used for the install alike) defined it correctly. Force a fresh
-    # build/install every time so a stale cache entry can never silently ship
-    # again -- covering agent-dispatch itself AND its own local
-    # `[tool.uv.sources]` workspace path deps (agent-procutil, agent-zdd,
-    # agent-dropin-registry, agent-plugin-activation, agent-plugin-resolve,
-    # agent-single-instance-lease, agent-worktree-identity), which are equally
-    # local PATH sources and vulnerable. #2863 also flagged a same-class ImportError
-    # in the self-update fallback (`from agent_procutil import ...`) --
-    # agent-procutil is exactly one of these.
-    $StaleCacheRefreshPackages = @(
-        'agent-dispatch',
-        'agent-update-driver',
-        'agent-procutil',
-        'agent-zdd',
-        'agent-dropin-registry',
-        'agent-plugin-activation',
-        'agent-plugin-resolve',
-        'agent-single-instance-lease',
-        'agent-worktree-identity',
-        'agent-process-telemetry'
-    )
     $installPkg = {
         param([string]$Spec)
         # Installing FROM $BuildSrcDir (the durable per-version snapshot, NOT
@@ -2259,13 +2336,19 @@ function Install-Runtime {
         # way on POSIX and crash-looped a production daemon for ~8h; the
         # Windows path had the identical gap.
         & $scrubArtifacts
+        $savedBuildCwd = [IO.Directory]::GetCurrentDirectory()
+        Push-Location -LiteralPath $BuildSrcDir -ErrorAction Stop
         try {
+            # Scope both PowerShell's filesystem location (used by `&` when
+            # spawning native commands) and the .NET process CWD to
+            # $BuildSrcDir so installer_dependency_policy.py resolves
+            # pyproject.toml inside the snapshot's trusted root rather than
+            # a staged $PluginDir or unrelated caller repository.
+            [IO.Directory]::SetCurrentDirectory($BuildSrcDir)
             if ($UvCommand) {
-                $refreshFlags = @()
-                foreach ($pkg in $StaleCacheRefreshPackages) {
-                    $refreshFlags += @('--reinstall-package', $pkg, '--refresh-package', $pkg)
-                }
-                $result = Invoke-UvPipInstallResilient -UvCommand $UvCommand -Arguments (@('--python', $VenvPython) + $refreshFlags + @($Spec))
+                # Each vendored lib's [tool.uv] cache-keys rebuilds it when its
+                # source changes, so no per-package cache bust is needed.
+                $result = Invoke-UvPipInstallResilient -UvCommand $UvCommand -Arguments @('--python', $VenvPython, $Spec)
                 return [pscustomobject]@{ Code = $result.ExitCode; Output = $result.Output }
             } else {
                 # The refresh pre-pass's own exit status must gate the real
@@ -2285,6 +2368,8 @@ function Install-Runtime {
             }
             [pscustomobject]@{ Code = $LASTEXITCODE; Output = $out }
         } finally {
+            Pop-Location
+            [IO.Directory]::SetCurrentDirectory($savedBuildCwd)
             & $scrubArtifacts
         }
     }
@@ -2567,7 +2652,13 @@ function Get-ServiceMode {
         try {
             $m = ((Get-Content $marker -Raw -ErrorAction Stop)).Trim().ToLowerInvariant()
             if ($m -eq 'interactive') { return 'interactive' }
+            if ($m -eq 'boot') { return 'boot' }
         } catch { }
+    }
+    if (Get-Command Get-DispatchWindowsTaskLogonType -ErrorAction SilentlyContinue) {
+        $taskLogon = Get-DispatchWindowsTaskLogonType
+        if ($taskLogon -ceq 'Interactive') { return 'interactive' }
+        if ($taskLogon -ceq 'S4U') { return 'boot' }
     }
     return 'boot'
 }
@@ -2934,14 +3025,9 @@ function Start-CoordinatorNonElevatedFallback {
 }
 
 function Install-CoordinatorTask {
-    # Windows OWNS the coordinator (Phase 2, issue #2818): the always-on Windows
-    # host runs the full coordinator and the WSL guest is a client. This reverses
-    # the #2777 model (WSL-owned, Windows client). Explicit -NoService still forces
-    # a client-only host (e.g. a box that intentionally has no coordinator).
-    #
-    # -NoStart: register/refresh the boot task but do NOT start the coordinator NOW
-    # -- used after a graceful cutover already brought the new coordinator up, so a
-    # Start-ScheduledTask here would race a SECOND coordinator (Thread B).
+    # Windows owns the coordinator; -NoService preserves a client-only host.
+    # After graceful cutover, -NoStart refreshes registration without racing
+    # another coordinator.
     param([switch]$NoStart)
     Assert-DispatchActions @('coordinator-replacement')
     $schedulingPolicy = Get-DispatchSchedulingPolicy
@@ -2953,8 +3039,12 @@ function Install-CoordinatorTask {
         }
         $ownedLauncher = Join-Path $InstallDir 'serve-service.ps1'
         Assert-DispatchOrdinaryPath $ownedLauncher
-        $refreshOwned = [IO.File]::Exists($ownedLauncher) -and
-            (([IO.File]::ReadLines($ownedLauncher) | Select-Object -First 1) -like '# agent-dispatch coordinator launcher (generated by install.ps1)*')
+        $refreshOwned = $false
+        if ([IO.File]::Exists($ownedLauncher)) {
+            $reader = [IO.File]::OpenText($ownedLauncher)
+            try { $refreshOwned = $reader.ReadLine() -like '# agent-dispatch coordinator launcher (generated by install.ps1)*' }
+            finally { $reader.Dispose() }
+        }
         if (-not $refreshOwned) {
             if (-not $NoService -and -not $NoStart) { Invoke-DispatchCoordinatorEnsure }
             return
@@ -2977,7 +3067,8 @@ function Install-CoordinatorTask {
 # AGENT_DISPATCH_DB=%USERPROFILE%\.agent-dispatch\tasks.db   # default; uncomment to override
 # AGENT_DISPATCH_TOKEN=                                       # set to require bearer auth
 # AGENT_DISPATCH_CONTROL_TOKEN=                               # required to manage producer scopes (and to register evaluators)
-# AGENT_DISPATCH_CONTROL_TOKEN_COMMAND=                       # or fetch it on demand (e.g. a vault CLI) instead of a raw value above
+# AGENT_DISPATCH_CONTROL_TOKEN_COMMAND=                       # use a stable helper, not a version-slot interpreter
+# See docs/configuration.md (Windows coordinator control credential from Vault).
 # refuse task creation against an unregistered repo lane; register every real lane first with 'agent-dispatch registrar add-pointer'
 # AGENT_DISPATCH_ENFORCE_REGISTERED_REPOS=1
 "@
@@ -3449,13 +3540,24 @@ function Install-InteractiveScheduledTask {
     $action = New-ScheduledTaskAction -Execute 'conhost.exe' `
         -Argument "--headless powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$Launcher`"" `
         -WorkingDirectory $WorkingDirectory
-    $trigger = New-ScheduledTaskTrigger -AtLogOn
     $settings = New-ScheduledTaskSettingsSet `
         -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
         -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) `
         -ExecutionTimeLimit ([TimeSpan]::Zero) -StartWhenAvailable
     $currentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
-    $principal = New-ScheduledTaskPrincipal -UserId $currentUser -LogonType Interactive -RunLevel Limited
+    $taskLogon = if (Get-Command Get-DispatchWindowsTaskLogonType -ErrorAction SilentlyContinue) {
+        Get-DispatchWindowsTaskLogonType
+    } else { $null }
+    if ($taskLogon -ceq 'S4U') {
+        $trigger = @(
+            (New-ScheduledTaskTrigger -AtStartup),
+            (New-ScheduledTaskTrigger -AtLogOn)
+        )
+        $principal = New-ScheduledTaskPrincipal -UserId $currentUser -LogonType S4U -RunLevel Limited
+    } else {
+        $trigger = New-ScheduledTaskTrigger -AtLogOn
+        $principal = New-ScheduledTaskPrincipal -UserId $currentUser -LogonType Interactive -RunLevel Limited
+    }
 
     $prevEAP = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
@@ -3523,10 +3625,19 @@ if (
 ):
     raise ValueError('Invalid supervisor launch description v1')
 if ensure:
+    import inspect
     from agent_dispatch.supervisor_lane_status import ensure as ensure_profile
     arguments = description['arguments']
     module = arguments.index('agent_dispatch')
-    ensure_profile(Path(sys.argv[1]), profile, arguments[module + 1:], generation=generation)
+    options = {'generation': generation}
+    if 'pending_on_timeout' in inspect.signature(ensure_profile).parameters:
+        options['pending_on_timeout'] = True
+    readiness = ensure_profile(Path(sys.argv[1]), profile, arguments[module + 1:], **options)
+    if readiness.get('status') == 'first-cycle-pending':
+        print(
+            'WARNING: The supervisor is running, but its first cycle is not complete yet.',
+            file=sys.stderr,
+        )
     raise SystemExit(0)
 spawn_daemon(
     [description['executable'], '-X', 'agent_dispatch_install_dir=' + sys.argv[1],
@@ -3549,7 +3660,12 @@ spawn_daemon(
     & $Python @pythonPrefix -c $spawn $InstallDir $launchMode $windowsPowerShell -NoProfile -ExecutionPolicy Bypass `
         -File $Launcher @LauncherArguments
     if ($LASTEXITCODE -ne 0) {
-        throw "Could not launch durable service '$Launcher' outside the installer Job"
+        $failureMessage = if ($Ensure) {
+            "Could not confirm supervisor readiness for '$Launcher' outside the installer Job"
+        } else {
+            "Could not launch durable service '$Launcher' outside the installer Job"
+        }
+        throw "$failureMessage (exit code $LASTEXITCODE)"
     }
 }
 
@@ -3806,14 +3922,25 @@ function Install-SupervisorTaskInstance {
         return
     }
 
-    $trigger = New-ScheduledTaskTrigger -AtLogOn
     $settings = New-ScheduledTaskSettingsSet `
         -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
         -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) `
         -ExecutionTimeLimit ([TimeSpan]::Zero) -StartWhenAvailable
     $settings.Enabled = ($mode -eq 'serve' -or (Test-SupervisorLabelsConfigured -EnvFile $EnvFile))
     $currentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
-    $principal = New-ScheduledTaskPrincipal -UserId $currentUser -LogonType Interactive -RunLevel Limited
+    $taskLogon = if (Get-Command Get-DispatchWindowsTaskLogonType -ErrorAction SilentlyContinue) {
+        Get-DispatchWindowsTaskLogonType
+    } else { $null }
+    if ($taskLogon -ceq 'S4U') {
+        $trigger = @(
+            (New-ScheduledTaskTrigger -AtStartup),
+            (New-ScheduledTaskTrigger -AtLogOn)
+        )
+        $principal = New-ScheduledTaskPrincipal -UserId $currentUser -LogonType S4U -RunLevel Limited
+    } else {
+        $trigger = New-ScheduledTaskTrigger -AtLogOn
+        $principal = New-ScheduledTaskPrincipal -UserId $currentUser -LogonType Interactive -RunLevel Limited
+    }
 
     $prevEAP = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'

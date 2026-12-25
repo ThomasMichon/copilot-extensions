@@ -8,7 +8,7 @@ import json
 import os
 import time
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from .cold_store import ColdStoreSession, fetch_cold_store_session
 from .db import Database
@@ -18,10 +18,13 @@ from .models import (
     ContextThresholds,
     PhasedTimeouts,
     RetentionConfig,
-    SessionStatus,
 )
+from .passive_refresh import JUST_LOADED, InheritedRefresh, stored_target
+from .provider_refresh_diagnostics import BRIDGE_VERSION_KEY as _BRIDGE_VERSION_KEY, record_and_build_refresh_error
+from .session_state import hydrating, publish
+from .session_status import SessionStatus
+from .spawn_target import REQUEST_OVERRIDES_KEY as _REQUEST_OVERRIDES_KEY
 from .session_manager import (
-    _REQUEST_OVERRIDES_KEY,
     _format_optional_hours,
     _parse_progress_markers,
     ProviderTargetRefreshError,
@@ -29,9 +32,11 @@ from .session_manager import (
     log,
 )
 from .transport import SpawnTarget
+from .turn_admission import drop_unsent_turn
 from .session_drain_gate import _SessionDrainGateMixin
 
 if TYPE_CHECKING:
+    from .session_manager import SessionManager
     from .session_snapshot import SessionSnapshot
 
 
@@ -67,9 +72,10 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
         live_stall_interrupt_after_s: float = 900.0,
         session_host_unexpected_reap_seconds: float = 60.0,
         session_host_active_reap_seconds: float = 0.0,
-        remote_acp_targets: dict | None = None,
+        remote_acp_targets: dict[str, Any] | None = None,
         read_only_rehydrate: bool = False,
         captured_sessions: SessionSnapshot | None = None,
+        defer_rehydrate: bool = False,
     ) -> None:
         self._db = db
         self._remote_acp_targets = dict(remote_acp_targets or {})
@@ -146,9 +152,11 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
         # cross-worktree half of this gap.
         self._codespace_locks: dict[str, tuple[Any, str]] = {}
         self._codespace_lock_sessions: dict[str, str] = {}
-        # Strong refs to in-flight best-effort remote-reap tasks (so they are not
-        # GC'd mid-flight); each removes itself on completion.
+        # Strong refs to in-flight best-effort remote and hosted reap tasks (so
+        # they are not GC'd mid-flight); each removes itself on completion.
         self._remote_reap_tasks: set[Any] = set()
+        # In-flight off-loop hosted-transport reaps of background passes, by session.
+        self._hosted_reap_tasks: dict[str, tuple[Any, Any]] = {}
         from pathlib import Path as _Path
 
         from .session_host.host_index import HostIndex
@@ -157,9 +165,8 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
         # ~/.agent-bridge/sessions.db, so this still resolves to
         # ~/.agent-bridge/hosts -- identical behavior -- but a test/embedded use
         # with a temp DB gets an isolated index instead of writing into (and
-        # sharing, across parallel runs) the real developer/CI home. Now that
-        # Session Hosts are always on the index is ALWAYS constructed, so this
-        # isolation matters (dotfiles#1478 review).
+        # sharing, across parallel runs) the real developer/CI home; the index
+        # is always constructed, so this isolation matters (dotfiles#1478).
         if session_host_state_dir:
             sd = _Path(session_host_state_dir).expanduser()
         else:
@@ -171,7 +178,7 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
             if not sd.is_dir():
                 raise ValueError("Passive hydration requires an existing session-host root")
         else:
-            sd.mkdir(parents=True, exist_ok=True)
+            HostIndex.provision_root(sd)
         self._host_index = HostIndex(sd / "index.json", load=captured_sessions is None)
         # This process's own generation identity (effort
         # agent-bridge-unified-zdd-cutover, Phase 3): the outgoing generation
@@ -218,26 +225,28 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
             self.DRAIN_WARN_INTERVAL_S if drain_warn_interval_s is None
             else float(drain_warn_interval_s)
         )
-        self._private_session_snapshot = None
+        self._private_session_snapshot: SessionSnapshot | None = None
         if captured_sessions is not None:
             from .session_snapshot import hydrate_sessions
-
-            hydrate_sessions(self, captured_sessions)
-        else:
-            self._rehydrate(read_only=read_only_rehydrate)
+            hydrate_sessions(cast("SessionManager", self), captured_sessions)
+        elif not defer_rehydrate:  # deferred: a passive cutover loads once it owns sessions
+            with hydrating():
+                self._rehydrate(read_only=read_only_rehydrate)
 
     def set_resolver(self, resolver: Any) -> None:
         """Attach the live resolver used for safe provider target refresh."""
+        from .placement_locality import sync_resolver_locality
         self._resolver = resolver
+        sync_resolver_locality(self._db, resolver)
         if self._remote_acp_catalog is not None:
             from .remote_acp_catalog import RemoteAcpCatalog
-
             previous = getattr(resolver, "remote_acp_catalog", None)
             if isinstance(previous, RemoteAcpCatalog):
                 self._remote_acp_catalog.apply(previous.contribution_report)
             resolver.remote_acp_catalog = self._remote_acp_catalog
 
     def _route_acp_event(self, session: Session, event_type: str, data: dict[str, Any]) -> None:
+        self = cast("SessionManager", self)
         if session.event_log:
             session.event_log.append(event_type, data)
         if event_type == "preference_selected":
@@ -263,6 +272,7 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
         from .privileged_plugins import CONTEXT_KEY
         from .acquisition_worktree_writer import DELIVERY_KEY
         from .creation_worktree_writer import JOURNAL_KEY as CREATION_WRITER_KEY
+        from .retained_metadata_lineage import EPOCH_KEY
 
         return any(
             isinstance(value, dict) and bool(value)
@@ -270,7 +280,9 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
         ) or (
             isinstance(target.venue, dict)
             and any(
-                key not in {_REQUEST_OVERRIDES_KEY, CONTEXT_KEY, DELIVERY_KEY, CREATION_WRITER_KEY}
+                key not in {
+                    _REQUEST_OVERRIDES_KEY, CONTEXT_KEY, DELIVERY_KEY, CREATION_WRITER_KEY, EPOCH_KEY,
+                }
                 for key in target.venue
             )
         )
@@ -296,65 +308,67 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
         )
         from .acquisition_worktree_writer import DELIVERY_KEY
         from .creation_worktree_writer import JOURNAL_KEY as CREATION_WRITER_KEY
+        from .retained_metadata_lineage import EPOCH_KEY
 
-        writer_keys = {DELIVERY_KEY, CREATION_WRITER_KEY}
+        writer_keys = {DELIVERY_KEY, CREATION_WRITER_KEY, EPOCH_KEY}
 
         overrides = persisted_venue.get(_REQUEST_OVERRIDES_KEY)
         if not isinstance(overrides, dict):
-            raise ProviderTargetRefreshError(
-                "Provider target predates override provenance; recreate the "
-                "session to adopt the current provider configuration"
+            raise await record_and_build_refresh_error(
+                session, db=self._db, reason="missing_overrides",
+                internal_message="Provider target predates override provenance; recreate the "
+                "session to adopt the current provider configuration",
             )
         request_env = overrides.get("env")
         request_copilot_args = overrides.get("copilot_args")
         if not isinstance(request_env, dict) or not isinstance(
             request_copilot_args, list
         ):
-            raise ProviderTargetRefreshError(
-                "Provider target has invalid override provenance; recreate the "
-                "session to adopt the current provider configuration"
+            raise await record_and_build_refresh_error(
+                session, db=self._db, reason="invalid_overrides", overrides=overrides,
+                internal_message="Provider target has invalid override provenance; recreate the "
+                "session to adopt the current provider configuration",
             )
         try:
-            resolved = await self._resolver.resolve_async(session.agent_name)
+            from .container_fleet_context import restore_fleet_context
+
+            with restore_fleet_context(session.agent_name, persisted):
+                resolved = await self._resolver.resolve_async(session.agent_name)
         except Exception as exc:
-            log.warning(
-                "Could not refresh provider target for session %s (%s)",
-                session.session_id,
-                session.agent_name,
-                exc_info=True,
-            )
-            raise ProviderTargetRefreshError(
-                "Current provider target could not be resolved; repair provider "
-                "configuration and retry"
+            raise await record_and_build_refresh_error(
+                session, db=self._db, reason="resolver_error", overrides=overrides, cause=exc,
+                internal_message="Current provider target could not be resolved; repair provider "
+                "configuration and retry",
             ) from exc
+        from . import __version__ as _bridge_version
         refreshed = replace(
-            resolved,
-            cwd=persisted.cwd,
-            explicit_cwd=persisted.explicit_cwd,
-            project=persisted.project,
-            worktree_id=persisted.worktree_id,
-            caller_worktree=persisted.caller_worktree,
-            caller_owner_ref=persisted.caller_owner_ref,
+            resolved, cwd=persisted.cwd, explicit_cwd=persisted.explicit_cwd,
+            project=persisted.project, worktree_id=persisted.worktree_id,
+            caller_worktree=persisted.caller_worktree, caller_owner_ref=persisted.caller_owner_ref,
             env={**resolved.env, **request_env},
-            copilot_args=[
-                *resolved.copilot_args,
-                *request_copilot_args,
-            ],
+            copilot_args=[*resolved.copilot_args, *request_copilot_args],
             venue={
                 **{key: value for key, value in (resolved.venue or {}).items() if key not in writer_keys},
                 **{key: persisted_venue[key] for key in writer_keys if key in persisted_venue},
                 _REQUEST_OVERRIDES_KEY: {
-                    **overrides,
-                    "env": dict(request_env),
-                    "copilot_args": list(request_copilot_args),
+                    **overrides, "env": dict(request_env), "copilot_args": list(request_copilot_args),
+                    _BRIDGE_VERSION_KEY: _bridge_version,
                 },
             },
         )
+        from .subtree_targeting import restore_on_refresh
+        restore_on_refresh(refreshed, persisted)
         from .acquisition_worktree_writer import require_target
         from .provider_creation import assert_resume_placement
 
         require_target(refreshed)
-        assert_resume_placement(self._db, session.session_id, persisted, refreshed)
+        try:
+            assert_resume_placement(self._db, session.session_id, persisted, refreshed)
+        except ProviderTargetRefreshError as exc:
+            raise await record_and_build_refresh_error(
+                session, db=self._db, reason="placement_changed", overrides=overrides,
+                internal_message=str(exc), cause=exc,
+            ) from exc
         session.target = refreshed
         self._db.update_session_target(
             session.session_id,
@@ -385,6 +399,7 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
         frontend restart. Surfaced on /health and in the drain result so a
         drain/cutover never looks "clean" while live hosts it must preserve go
         unaccounted for (dotfiles#1656)."""
+        self = cast("SessionManager", self)
         return len(self._live_host_records())
 
     def busy_sessions(self) -> list[str]:
@@ -402,14 +417,15 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
         session is *at-rest* ``IDLE`` (which a cutover preserves via host
         reattach, so it need not block drain; the idle reaper is likewise
         remote-aware). This is the signal drain() waits on."""
+        self = cast("SessionManager", self)
         busy: set[str] = set()
         for sid, session in self._sessions.items():
             if session.status in (SessionStatus.RUNNING, SessionStatus.STARTING) \
                     or session.has_active_background_tasks:
                 busy.add(sid)
         for sid in self._live_remote_host_sessions():
-            session = self._sessions.get(sid)
-            if session is not None and session.status == SessionStatus.IDLE:
+            retained = self._sessions.get(sid)
+            if retained is not None and retained.status == SessionStatus.IDLE:
                 # At-rest remote host -> preserved across a cutover by host
                 # reattach; does not need to block drain.
                 continue
@@ -441,6 +457,7 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
 
         Returns a summary (``mode`` is ``"detach-only"`` or ``"cancel"``).
         """
+        self = cast("SessionManager", self)
         import asyncio as _asyncio
 
         targets = [
@@ -471,8 +488,9 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
             session = self._sessions.get(sid)
             if session is None or session.client is None:
                 continue
+            drop_unsent_turn(session)
             with contextlib.suppress(Exception):
-                await session.client.cancel_prompt()
+                await session.client.cancel_prompt(force=True)
             if self._host_index is not None:
                 with contextlib.suppress(Exception):
                     self._host_index.set_resume_flag(sid, True)
@@ -533,6 +551,7 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
         Teardown (stop/end) stays permitted throughout -- it is what lets the
         busy sessions this loop waits on settle (#1755).
         """
+        self = cast("SessionManager", self)
         import asyncio as _asyncio
 
         if getattr(self, "_cold_drain_entered", False):
@@ -564,7 +583,7 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
             if preserved else "",
             timeout, " (force)" if force else "",
         )
-        while (busy or getattr(self, "_active_acquisitions", 0)) and time.monotonic() < deadline:
+        while (bool(busy) or bool(getattr(self, "_active_acquisitions", 0))) and time.monotonic() < deadline:
             await _asyncio.sleep(poll)
             busy = [s for s in self.busy_sessions()
                     if s != exclude_session_id and s not in preserved]
@@ -612,13 +631,19 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
         """The backing database (used by routes for cursor persistence)."""
         return self._db
 
-    def _mark_session_failed(self, session: Session, *, trigger: str) -> None:
-        """Persist and publish one authoritative failed transition."""
-        session.status = SessionStatus.FAILED
+    def _mark_session_failed(
+        self, session: Session, *, trigger: str, stop_relays: bool = True,
+    ) -> None:
+        """Persist and publish one authoritative failed transition.
+
+        ``stop_relays=False`` is for a caller that already detached exactly
+        its launch's relays (any relays installed now belong to another one).
+        """
+        publish(session, status=SessionStatus.FAILED)
         # A failed session no longer owns a live credential relay: stop its
         # reconnect supervisor so it cannot keep re-waking a stopped CodeSpace.
         # A later resume re-supervises the relay from the durable endpoint.
-        kill_relays = getattr(self, "_kill_relays_sync", None)
+        kill_relays = getattr(self, "_kill_relays_sync", None) if stop_relays else None
         if callable(kill_relays):
             with contextlib.suppress(Exception):
                 kill_relays(session.session_id)
@@ -632,7 +657,7 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
             )
 
     @staticmethod
-    def _capture_progress(session: Session, event_type: str, data: dict) -> None:
+    def _capture_progress(session: Session, event_type: str, data: dict[str, Any]) -> None:
         """Update a session's structured progress from a captured event (#46.3)."""
         if data.get("history_replay") is True:
             return
@@ -644,23 +669,12 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
             if markers:
                 session.progress.update(markers)
 
-    @staticmethod
-    def _session_metadata_in_use(session: Session) -> bool:
-        return (
-            session.client is not None
-            or session._local_launch_owner is not None
-            or session._native_turn_transport is not None
-            or session._handoff_in_progress
-            or session.subscriber_count > 0
-            or session._lifecycle_lock.locked()
-            or session._codespace_ownership_lock.locked()
-            or session._turn_start_lock.locked()
-            or session._prompt_task is not None and not session._prompt_task.done()
-        )
+    _session_metadata_in_use = staticmethod(Session.metadata_in_use)
 
     def _rehydrate(
-        self, *, read_only: bool = False, merge: bool = False,
-        session_id: str | None = None,
+        self, *, read_only: bool = False, merge: bool = False, into: dict[str, Session] | None = None,
+        session_id: str | None = None, prepared: InheritedRefresh | None = None,
+        first_seen: dict[str, tuple[str, float]] | None = None,
     ) -> None:
         """Reload session metadata from DB on startup.
 
@@ -675,48 +689,66 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
 
         A merge is read-only and refreshes unowned metadata in place. Never
         replace a live successor's client, event stream, locks or turn state.
+        A prepared history that would renumber consumed events retires the source.
+        ``first_seen`` keeps each row's original status across retried loads.
         """
         read_only = read_only or merge
+        if prepared is not None:
+            if not merge or session_id is None:
+                raise ValueError("Prepared refresh requires a single-session merge")
+            if prepared.row is not None and (prepared.row["id"] != session_id or prepared.history is None):
+                raise ValueError("Expected complete metadata for the inherited session")
+            pending = self._sessions.get(session_id)
+            if (pending is None or not pending.awaiting_maintenance_refresh or pending.event_log is None
+                    or pending._retained_recovery_owner is not None or pending.metadata_in_use(include_readers=False)
+                    or prepared.target is None or not prepared.target.matches(pending)):
+                return
+            with prepared.if_current(self._db) as current:
+                if current and (prepared.row is None or not pending.event_log.continues(prepared.history)):
+                    owned = cast("SessionManager", self)._holds_remote_ownership(pending)
+                    if not owned and pending.event_log.retire_missing_source(prepared.target.cursor):
+                        self._sessions.pop(session_id)
+                elif current and prepared.row is not None:
+                    self._restore_rows([prepared.row], merge=True, read_only=True, prepared=prepared)
+            return
         if session_id is None:
             rows = self._db.list_sessions()
         else:
             row = self._db.get_session(session_id)
             rows = [row] if row is not None else []
-        retained = self._db.gc_retained_relationship_session_ids()
+        self._restore_rows(rows, merge=merge, read_only=read_only, into=into, first_seen=first_seen)
+
+    def _restore_rows(self, rows: list[dict[str, Any]], *, merge: bool, read_only: bool,
+                      prepared: InheritedRefresh | None = None, into: dict[str, Session] | None = None,
+                      first_seen: dict[str, tuple[str, float]] | None = None) -> None:
+        retained = self._db.gc_retained_relationship_session_ids() if prepared is None else set()
         now = time.time()
         for row in rows:
             sid = row["id"]
-            status = row["status"]
+            # A retried load restores each row as first seen, not as an earlier attempt left it.
+            seen = (row["status"], row["updated_at"])
+            status, updated_at = seen if first_seen is None else first_seen.setdefault(sid, seen)
             existing = self._sessions.get(sid) if merge else None
-            if existing is not None and self._session_metadata_in_use(existing):
+            if prepared is None and existing is not None and (
+                    JUST_LOADED.get() or self._session_metadata_in_use(existing)):
                 continue
-
-            if status == SessionStatus.ENDED.value and sid not in retained:
+            if prepared is None and status == SessionStatus.ENDED.value and sid not in retained:
                 if read_only:
                     if existing is not None:
-                        existing.status = SessionStatus.ENDED
+                        publish(existing, status=SessionStatus.ENDED)
                     continue
                 # Defense-in-depth: a single session's cleanup must never brick
                 # daemon startup -- log and skip on failure rather than aborting
                 # rehydrate (and thus the whole service).
                 try:
-                    self._db.delete_session(sid)
+                    self._db.delete_session(sid, release_ownership=True)
                 except Exception:
-                    log.warning(
-                        "Failed to clean up ENDED session %s on startup",
-                        sid, exc_info=True,
-                    )
+                    log.warning("Failed to clean up ENDED session %s on startup", sid, exc_info=True)
                 continue
 
-            target_json = row.get("target_json")
-            if target_json:
-                target = SpawnTarget.from_json(target_json)
-            else:
-                target = SpawnTarget(
-                    type=row.get("target_type", "local"),
-                    cwd=row.get("target_dir", "."),
-                )
-
+            target = stored_target(row)
+            if isinstance(target.venue, dict) and target.venue.get("_core_v2_owned") is True:
+                continue
             session = existing or Session(
                 session_id=sid,
                 name=row["name"],
@@ -726,16 +758,21 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
                 caller_session_id=row.get("caller_session_id"),
                 preserve_target=read_only,
             )
+            if prepared is not None:
+                assert session.event_log is not None and prepared.history is not None and prepared.target is not None
+                if not session.event_log.refresh_subscribed_history(prepared.history, expected=prepared.target.cursor):
+                    return
             session.name = row["name"]
             session.target = target
             session.agent_name = row.get("agent_name")
             session.caller_id = row.get("caller_id")
             session.caller_session_id = row.get("caller_session_id")
             session.created_at = row["created_at"]
-            session.updated_at = row["updated_at"]
+            session.updated_at = updated_at
             session.acp_session_id = row.get("acp_session_id")
+            session.successor_id = row.get("successor_id")
             # Startup already normalized the persisted row to STOPPED.
-            if not merge or existing is None or status != SessionStatus.STOPPED.value:
+            if prepared is not None or not merge or existing is None or status != SessionStatus.STOPPED.value:
                 session.restart_status = status
             session.background_recovery_enabled = (
                 row.get("runtime_custody_json") is None
@@ -771,62 +808,48 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
                             dict(s) for s in servers if isinstance(s, dict)
                         ]
 
-            # Mark formerly-active sessions as stopped
-            interrupted_on_restart = False
-            if not read_only and status in (
+            # Formerly-active sessions are stopped by a restart.
+            restarting = not read_only and status in (
                 SessionStatus.RUNNING.value,
                 SessionStatus.IDLE.value,
                 SessionStatus.STARTING.value,
-            ):
-                session.status = SessionStatus.STOPPED
-                self._db.update_session_status(sid, SessionStatus.STOPPED.value, now)
-                log.info("Session %s (%s) marked STOPPED after restart", sid, session.name)
-
-                # Mark incomplete turns as interrupted
-                for turn in self._db.get_turns(sid):
-                    if turn.get("completed_at") is None:
-                        self._db.update_turn(
-                            sid, turn["turn_index"],
-                            stop_reason="interrupted",
-                            completed_at=now,
-                        )
-                        interrupted_on_restart = True
-            else:
-                session.status = SessionStatus(status)
+            )
+            publish(session, status=SessionStatus.STOPPED if restarting else SessionStatus(status))
 
             # Restore event log from DB
-            session.event_log = EventLog.from_db(
-                self._db,
-                sid,
-                acp_session_id=session.acp_session_id,
-                worktree_id=target.worktree_id,
-            )
-            if not read_only and status in (
-                SessionStatus.RUNNING.value,
-                SessionStatus.IDLE.value,
-                SessionStatus.STARTING.value,
-            ):
-                # Persist the restart boundary the DB state already records.
-                # A formerly-running turn cannot remain open in telemetry/SSE
-                # after its process is gone.
-                if (
-                    interrupted_on_restart
-                    and session.event_log.telemetry_conversation_state
-                    in {None, "sending", "responding"}
-                ):
-                    session.event_log.append(
-                        "turn_complete", {"stop_reason": "interrupted"}
-                    )
-                session.event_log.append(
-                    "session_state_changed",
-                    {"status": SessionStatus.STOPPED.value, "trigger": "daemon_restart"},
+            if prepared is None:
+                session.event_log = EventLog.from_db(
+                    self._db, sid, acp_session_id=session.acp_session_id, worktree_id=target.worktree_id,
                 )
-            session.turn_count = len(self._db.get_turns(sid))
-
-            # Rebuild structured progress from the restored agent messages so a
-            # daemon restart preserves reported milestones (#46.3).
-            for ev in session.event_log.get_events(0):
-                self._capture_progress(session, ev.event, ev.data)
+            assert session.event_log is not None
+            if restarting:
+                # Persist the restart boundary before the turn and status rows
+                # that record it: a load failing first leaves the row active, and
+                # its retry appends each terminal event once. A formerly-running
+                # turn cannot remain open in telemetry/SSE after its process is gone.
+                open_turns = [t["turn_index"] for t in self._db.get_turns(sid) if t.get("completed_at") is None]
+                if open_turns and session.event_log.telemetry_conversation_state in {None, "sending", "responding"}:
+                    session.event_log.append("turn_complete", {"stop_reason": "interrupted"})
+                last = session.event_log.get_events(session.event_log.latest_id - 1)
+                if not last or last[-1].data.get("trigger") != "daemon_restart":
+                    session.event_log.append(
+                        "session_state_changed",
+                        {"status": SessionStatus.STOPPED.value, "trigger": "daemon_restart"},
+                    )
+                self._db.flush(session_id=sid)
+                for turn_index in open_turns:
+                    self._db.update_turn(sid, turn_index, stop_reason="interrupted", completed_at=now)
+                self._db.update_session_status(sid, SessionStatus.STOPPED.value, now)
+                log.info("Session %s (%s) marked STOPPED after restart", sid, session.name)
+            if prepared is None:
+                session.turn_count = len(self._db.get_turns(sid))
+                for ev in session.event_log.get_events(0):
+                    self._capture_progress(session, ev.event, ev.data)
+            else:
+                session.turn_count = prepared.turns
+                session.progress = dict(prepared.progress or {})
+                session.last_output_at = prepared.last_output
+                session.finish_inherited_refresh()
 
             # Restore context usage from DB
             session.context_size = row.get("context_size")
@@ -834,23 +857,20 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
             session.usage_model = row.get("usage_model")
             session.last_usage_at = row.get("last_usage_at")
 
-            self._sessions[sid] = session
+            (self._sessions if into is None else into)[sid] = session  # a deferred load publishes later
 
-        log.info("Rehydrated %d sessions from DB", len(self._sessions))
+        log.info("Rehydrated %d sessions from DB", len(self._sessions if into is None else into))
 
         if read_only:
             return
 
-        # Startup GC: prune aged terminal/disconnected sessions and compact
-        # the DB so a long-lived daemon's sessions.db doesn't grow without
-        # bound (a single big dispatch can otherwise leave tens of GB of
-        # freelist pages -- see RetentionConfig).
         try:
-            self.gc(reason="startup")
+            self.gc(reason="startup", sessions=into)
         except Exception:
             log.warning("Startup GC failed", exc_info=True)
 
-    def gc(self, *, now: float | None = None, reason: str = "manual") -> dict[str, Any]:
+    def gc(self, *, now: float | None = None, reason: str = "manual",
+           sessions: dict[str, Session] | None = None) -> dict[str, Any]:
         """Garbage-collect terminal/disconnected sessions and compact the DB.
 
         Prunes the bridge's relay metadata (session row + turns + events +
@@ -885,7 +905,7 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
         now = now if now is not None else time.time()
         cutoff = now - ret.max_age_hours * 3600.0
         retained = self._db.gc_status_summary(ret.statuses)
-        result["terminal_count"] = int(retained["count"])
+        result["terminal_count"] = cast(int, retained["count"])
         oldest_terminal = retained["oldest_updated_at"]
         if oldest_terminal is not None:
             result["oldest_terminal_age_hours"] = (
@@ -898,7 +918,7 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
         for sid in eligible:
             # Safety: never prune a session whose client is still running,
             # even if its persisted status looks terminal.
-            sess = self._sessions.get(sid)
+            sess = (self._sessions if sessions is None else sessions).get(sid)
             if sess is not None and sess.client and sess.client.is_running:
                 continue
             try:
@@ -906,7 +926,7 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
             except Exception:
                 log.warning("GC: failed to prune session %s", sid, exc_info=True)
                 continue
-            self._sessions.pop(sid, None)
+            (self._sessions if sessions is None else sessions).pop(sid, None)
             pruned.append(sid)
 
         result["pruned"] = pruned
@@ -960,6 +980,7 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
         matches = [
             sid for sid, session in self._sessions.items()
             if session.acp_session_id == ref
+            and (session.target.venue or {}).get("_agent_bridge_metadata_epoch") != session.session_id
         ]
         if len(matches) > 1 and any(
             self._sessions[sid].target.type == "remote-acp" for sid in matches
@@ -967,8 +988,9 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
             return None
         return matches[0] if matches else None
 
-    def get_session(self, session_id: str) -> Session | None:
-        return self._sessions.get(self._resolve_ref(session_id) or session_id)
+    def get_session(self, session_id: str, *, exact: bool = False) -> Session | None:
+        key = session_id if exact else (self._resolve_ref(session_id) or session_id)
+        return self._sessions.get(key)
 
     def list_sessions(self, status: str | None = None) -> list[Session]:
         sessions = list(self._sessions.values())

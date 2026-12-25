@@ -11,10 +11,9 @@ only the transport differs:
     and ssh-manager state (the same process-boundary pattern session_manager uses
     for ``relay-launch-env``).
 
-A session dict (as returned by ``BridgeClient.get_session`` /
-``list_sessions``) is the input: ``agent_name`` == ``codespace:<name>`` selects
-the codespace transport; otherwise the target is treated as local. ssh/container
-transports are future work (raise ``TargetExecError`` for now).
+A registered live session's remote ``venue`` takes precedence over legacy
+``agent_name`` / ``target_type`` routing. Only local and codespace transports
+are supported; other transports raise ``TargetExecError``.
 """
 
 from __future__ import annotations
@@ -22,6 +21,7 @@ from __future__ import annotations
 import logging
 import shutil
 import subprocess
+from typing import Any
 
 from agent_procutil import no_window_flags
 
@@ -40,7 +40,7 @@ class TargetExecError(RuntimeError):
     """The target's transport is unavailable or the remote exec failed."""
 
 
-def target_kind(session: dict) -> str:
+def target_kind(session: dict[str, Any]) -> str:
     """``codespace`` | ``container`` | ``local`` | ``<target_type>`` for a
     session dict.
 
@@ -53,6 +53,11 @@ def target_kind(session: dict) -> str:
     non-local-kind gate (e.g. the peek CLI's fail-closed routing) regardless of
     what it checks -- the bug is here, not downstream (#2042 follow-up).
     """
+    venue = session.get("venue")
+    if venue is not None:
+        kind = str(venue.get("kind") or "") if isinstance(venue, dict) else ""
+        if kind != "local":
+            return kind or "unknown venue"
     agent = str(session.get("agent_name") or "")
     if agent.startswith(_CODESPACE_PREFIX):
         return "codespace"
@@ -62,19 +67,25 @@ def target_kind(session: dict) -> str:
     return "local" if tt in ("local", "command") else tt
 
 
-def codespace_name(session: dict) -> str:
-    """The CodeSpace name from a ``codespace:<name>`` agent, or ``""``."""
+def codespace_name(session: dict[str, Any]) -> str:
+    """The CodeSpace name from the live venue or a ``codespace:<name>`` agent."""
+    venue = session.get("venue")
+    if venue is not None:
+        if not isinstance(venue, dict) or venue.get("kind") not in ("codespace", "local"):
+            return ""
+        if venue["kind"] == "codespace":
+            return str(venue.get("target") or venue.get("name") or "")
     agent = str(session.get("agent_name") or "")
     return agent[len(_CODESPACE_PREFIX):] if agent.startswith(_CODESPACE_PREFIX) else ""
 
 
-def exec_bash_on_target(session: dict, command: str, *, timeout: float) -> str:
+def exec_bash_on_target(session: dict[str, Any], command: str, *, timeout: float) -> str:
     """Run ``command`` (a bash string) on ``session``'s target; return stdout.
 
     ``timeout`` bounds the *remote* command; a transport-specific slack is added
     for connect/teardown. Raises ``TargetExecError`` when the transport is
-    missing/unsupported; a non-zero remote exit is NOT itself an error (callers
-    parse a marker line and degrade), so stdout is returned regardless.
+    missing/unsupported or fails without output. Preserve output from non-zero
+    remote exits so callers can still parse their result markers.
     """
     kind = target_kind(session)
     if kind == "codespace":
@@ -98,6 +109,9 @@ def exec_bash_on_target(session: dict, command: str, *, timeout: float) -> str:
             raise TargetExecError(f"codespace exec timed out after {timeout}s") from exc
         except Exception as exc:  # pragma: no cover - defensive
             raise TargetExecError(f"codespace exec failed: {exc}") from exc
+        if proc.returncode and not proc.stdout.strip():
+            detail = proc.stderr.strip() or "no diagnostic output"
+            raise TargetExecError(f"codespace exec failed (exit {proc.returncode}): {detail}")
         return proc.stdout
 
     if kind == "local":

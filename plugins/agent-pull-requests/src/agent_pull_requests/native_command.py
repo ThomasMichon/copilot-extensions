@@ -8,9 +8,12 @@ import logging
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import time
+from typing import cast
 
+from agent_procutil.owned_budget import OwnedExecutionBudget
 from agent_procutil.owned_process import OwnedCleanupError, run_caller_owned
 
 
@@ -18,13 +21,71 @@ class NativeCommandUnavailable(ValueError):
     """A native read failed only after exact retained cleanup settled."""
 
 
-def run_command(argv: list[str], *, timeout: float) -> subprocess.CompletedProcess:
+class NativeCommandNotStarted(ValueError):
+    """This invocation refused locally before entering the native process owner."""
+
+
+_APP_EXECUTION_ALIAS = 0x8000001B  # IO_REPARSE_TAG_APPEXECLINK
+
+
+def _native_executable(path: Path) -> str | None:
+    if path.suffix.casefold() != ".exe":
+        return None
+    try:
+        path = path.absolute()
+        info = path.lstat()
+        if getattr(info, "st_reparse_tag", 0) == _APP_EXECUTION_ALIAS:
+            return None
+        if stat.S_ISLNK(info.st_mode):
+            path = path.resolve(strict=True)
+            info = path.lstat()
+        if any(part.casefold() == "windowsapps" for part in path.parts[:-1]):
+            return None
+        if stat.S_ISREG(info.st_mode) and not getattr(info, "st_file_attributes", 0) & 0x400:
+            return str(path)
+    except (OSError, RuntimeError):
+        pass
+    return None
+
+
+def _windows_powershell() -> str | None:
+    selected = shutil.which("pwsh")
+    if selected is None:
+        return None
+    candidate = _native_executable(Path(selected))
+    if candidate is not None:
+        return candidate
+
+    # Store aliases and package images cannot run through this native Job boundary.
+    directories = [Path(item.strip('"')) for item in os.get_exec_path() if item]
+    for variable in ("ProgramW6432", "ProgramFiles"):
+        root = os.environ.get(variable)
+        if root:
+            directories.append(Path(root) / "PowerShell" / "7")
+    for directory in dict.fromkeys(directories):
+        candidate = _native_executable(directory / "pwsh.exe")
+        if candidate is not None:
+            return candidate
+    return None
+
+
+def run_command(
+    argv: list[str],
+    *,
+    timeout: float,
+    budget: OwnedExecutionBudget | None = None,
+    max_stdout_bytes: int = 1_048_576,
+    cwd: str | os.PathLike[str] | None = None,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    original_argv = list(argv)
     input_text = None
     if os.name == "nt" and Path(argv[0]).suffix.lower() == ".ps1":
-        interpreter = shutil.which("pwsh")
+        interpreter = _windows_powershell()
         if not interpreter:
-            raise ValueError(
-                "the attributed Worktrees PowerShell command requires PowerShell 7.3 or newer"
+            raise NativeCommandNotStarted(
+                "the attributed Worktrees PowerShell command requires a native PowerShell "
+                "7.3 or newer executable (Store packages and App Execution Aliases are not supported)"
             )
         script = (
             "$ErrorActionPreference = 'Stop'; "
@@ -44,20 +105,42 @@ def run_command(argv: list[str], *, timeout: float) -> subprocess.CompletedProce
             base64.b64encode(script.encode("utf-16-le")).decode("ascii"),
         ]
     elif os.name == "nt" and Path(argv[0]).suffix.lower() in (".cmd", ".bat"):
-        raise ValueError(
+        raise NativeCommandNotStarted(
             "native PR commands do not support Worktrees batch shims; "
             "use its attributed PowerShell command instead"
         )
-    return run_caller_owned(
-        argv, timeout=timeout, input_text=input_text,
-        max_stdout_bytes=1_048_576, max_stderr_bytes=65_536,
+    if budget is not None and time.monotonic() >= budget.execution_deadline:
+        raise NativeCommandNotStarted("native observation budget expired before process admission")
+    child_env = dict(os.environ if env is None else env)
+    child_env.setdefault("AGENT_WORKTREES_INTERNAL_PR_PEER", "1")
+    from . import consumer_telemetry
+    child_env.pop(consumer_telemetry.PEER_TELEMETRY_OWNED_ENV, None)
+    child_env.update(consumer_telemetry.peer_telemetry_env(original_argv))
+    return cast(
+        subprocess.CompletedProcess[str],
+        run_caller_owned(
+            argv, timeout=timeout, input_text=input_text,
+            max_stdout_bytes=max_stdout_bytes, max_stderr_bytes=65_536,
+            cwd=cwd, env=child_env, budget=budget,
+        ),
     )
 
 
-def run_observation_command(argv: list[str], *, timeout: float) -> subprocess.CompletedProcess:
+def run_observation_command(
+    argv: list[str],
+    *,
+    timeout: float,
+    budget: OwnedExecutionBudget | None = None,
+    max_stdout_bytes: int = 1_048_576,
+    cwd: str | os.PathLike[str] | None = None,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
     """Keep read-owner thread and writer custody until exact native cleanup joins."""
     try:
-        return run_command(argv, timeout=timeout)
+        return run_command(
+            argv, timeout=timeout, budget=budget, max_stdout_bytes=max_stdout_bytes,
+            cwd=cwd, env=env,
+        )
     except OwnedCleanupError as error:
         logging.getLogger(__name__).warning("native read cleanup delayed; original custody retained")
         while True:

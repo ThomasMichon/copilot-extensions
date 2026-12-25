@@ -15,9 +15,10 @@ import re
 import string
 from dataclasses import replace
 from pathlib import Path
+from typing import Any, Callable, TypeVar, cast
 
 from . import claim_history, config as cfg
-from . import git_ops, hooks, obligations, output, pr_authority, pr_creation_state, pr_publication_checks, pr_publication_state, pr_publish, publication_deadline, push_diagnostics, tracking
+from . import git_fetch, git_ops, hooks, obligations, output, pr_authority, pr_creation_state, pr_merged_boundary, pr_publication_checks, pr_publication_state, pr_publish, publication_deadline, push_diagnostics, tracking
 from .config import Config, SourceAttribution
 from .pr_patch_ids import (
     _commit_patch_ids as _commit_patch_ids,
@@ -25,6 +26,7 @@ from .pr_patch_ids import (
 )
 from .pr_bypass_note import self_merge_bypass_note
 from .pr_observation_persistence import persist_observation as _persist_pr_observation
+from .pr_provider_observation import Observation
 from .providers.base import PullResult
 from .tracking import PRRecord
 
@@ -184,7 +186,7 @@ def _resolve_username(cwd: str | None) -> str:
     return "user"
 
 
-def resolve_head_pattern(prcfg) -> str:
+def resolve_head_pattern(prcfg: Any) -> str:
     """The PR head-name template for *prcfg* (explicit override or default).
 
     An explicit ``head_pattern`` wins. Azure DevOps otherwise defaults to
@@ -193,7 +195,7 @@ def resolve_head_pattern(prcfg) -> str:
     and ``snapshot`` keeps ``{prefix}/{slug}-{suffix}`` (``feature/<slug>``).
     """
     if getattr(prcfg, "head_pattern", ""):
-        return prcfg.head_pattern
+        return str(prcfg.head_pattern)
     if getattr(prcfg, "provider", "") == "azure-devops": return "user/{username}/{slug}-{suffix}"
     if getattr(prcfg, "head_scheme", "snapshot") == "refspec":
         return "pr/{slug}-{suffix}"
@@ -218,7 +220,7 @@ def _augment_default_head_pattern_for_topic(pattern: str, *, has_topic: bool) ->
     return pattern.replace("{suffix}", "{topic}-{suffix}", 1)
 
 
-def _effective_head_pattern(prcfg, *, topic: str = "") -> tuple[str, str | None]:
+def _effective_head_pattern(prcfg: Any, *, topic: str = "") -> tuple[str, str | None]:
     """Resolved head pattern plus an optional note about ignored ``topic``."""
     pattern = resolve_head_pattern(prcfg)
     if not topic:
@@ -265,7 +267,7 @@ def audit_attribution_risk(config: Config) -> list[str]:
 
 
 def pr_head_name(
-    prcfg,
+    prcfg: Any,
     title: str,
     worktree_id: str,
     *,
@@ -336,7 +338,14 @@ def _title_from_commits(worktree_path: str, upstream: str) -> str | None:
     return subject or None
 
 
-@pr_authority.publication
+_Publication = TypeVar("_Publication", bound=Callable[..., Any])
+
+
+def _publication(function: _Publication) -> _Publication:
+    return cast(_Publication, pr_authority.publication(function))
+
+
+@_publication
 def create_pr(
     worktree_id: str,
     config: Config,
@@ -355,7 +364,7 @@ def create_pr(
     confirm_fork: bool = False,
     publication_origin: str | None = None,
     publication_labels: tuple[str, ...] = (),
-) -> dict:
+) -> dict[str, Any]:
     """Squash worktree commits, create + push a feature branch for a PR.
 
     Returns a JSON-friendly result dict.  On success it includes ``branch``,
@@ -425,7 +434,7 @@ def create_pr(
     worktree_path = tracking.resolve_worktree_path(worktree_id, repo.worktree_root)
     wt_branch = f"worktree/{worktree_id}"
 
-    base: dict = {"success": False, "worktree_id": worktree_id}
+    base: dict[str, Any] = {"success": False, "worktree_id": worktree_id}
 
     if not prcfg.enabled:
         return {**base, "error": (
@@ -449,31 +458,15 @@ def create_pr(
         except Exception:
             record = None
 
-    # Round-22 finding: preflight the same allocation-time policy
-    # `_open_via_provider`'s lazy backfill would otherwise only catch too
-    # late (after the squash/force-push and PR-record save, per that
-    # function's own docstring). Fail create_pr outright, before any side
-    # effect, when this record will need to lazy-backfill a codename (no
-    # codename yet) under an effective "codename" attribution -- the exact
-    # scenario the policy exists to block. A residual TOCTOU window between
-    # this preflight and the actual backfill is accepted (matching this
-    # plan's established narrowed-transactionality posture elsewhere); the
-    # already-documented re-raise inside `_open_via_provider` is the
-    # defense-in-depth backstop for that window, not a duplicate of this
-    # preflight.
-    if record is not None and not record.codename:
-        _want_attribution = (
-            prcfg.source_attribution if attribution is None else attribution
+    # Preflight codename allocation policy before any squash/push/state mutation.
+    _want_attribution = prcfg.source_attribution if attribution is None else attribution
+    if record is not None and not record.codename and _want_attribution == "codename":
+        from . import codename_tracking
+        codename_tracking.check_allocation_policy(
+            pr_enabled=prcfg.enabled,
+            codename_source=codename_tracking.classify_codename_source(repo.codename),
+            source_attribution_configured=prcfg.source_attribution_configured,
         )
-        if _want_attribution == "codename":
-            from . import codename_tracking
-            codename_tracking.check_allocation_policy(
-                pr_enabled=prcfg.enabled,
-                codename_source=codename_tracking.classify_codename_source(
-                    repo.codename
-                ),
-                source_attribution_configured=prcfg.source_attribution_configured,
-            )
 
     # Gate the write on the *normalized* value -- a whitespace-only `title`
     # is truthy and must not overwrite an existing, genuinely curated
@@ -582,6 +575,7 @@ def create_pr(
             if not pr_publish.head_branch_gone(repo, active, worktree_path):
                 break
             active.state = "merged"
+            active.provider_confirmed_terminal = False
             if not active.closed_at:
                 active.closed_at = tracking._now_iso()
             if record is not None:
@@ -589,7 +583,7 @@ def create_pr(
             active = record.active_pr() if record else None
             active_is_live = active is not None and not tracking._pr_is_terminal(active)
 
-    needs_body = new or not active_is_live or active.number is None
+    needs_body = new or not active_is_live or active is None or active.number is None
     if needs_body:
         missing_body = missing_required_body_sections(
             body,
@@ -605,7 +599,7 @@ def create_pr(
                 ),
             }
 
-    topic_slug = slugify(topic) if (topic or "").strip() else ""
+    topic_slug = slugify(topic or "") if (topic or "").strip() else ""
     topic_note = None
 
     # Resolve the feature branch name: explicit > live active PR > derived.
@@ -613,7 +607,7 @@ def create_pr(
         feature_branch = branch
         if topic_slug:
             topic_note = "Ignoring --topic because --branch fully overrides the head name."
-    elif active_is_live and not new and active.branch:
+    elif active_is_live and not new and active is not None and active.branch:
         feature_branch = active.branch
     else:
         _pattern, topic_note = _effective_head_pattern(prcfg, topic=topic_slug)
@@ -634,7 +628,6 @@ def create_pr(
     )
     try:
         from .providers.attribution import validate_effective_head
-        # Both physical metadata and execution owners can identify the source.
         validate_effective_head(
             feature_branch,
             worktree_id=worktree_id,
@@ -642,10 +635,16 @@ def create_pr(
                 config.machine, record.machine if record else "",
                 record.execution_machine if record else "",
             ),
-            source_attribution=effective_attribution,
+            source_attribution=effective_attribution, record=record,
+            source_attribution_configured=prcfg.source_attribution_configured,
         )
     except ValueError as exc:
         return {**base, "error": str(exc)}
+
+    from . import identity_marker as _id_marker
+    _reconciled_target = None if new else (pr_publish._pr_for(record, feature_branch) or (active if active_is_live and active and active.branch == feature_branch else None))
+    if (_enc_err := _id_marker.preflight_create_encryption(record, new=new, branch=feature_branch, live_attribution=effective_attribution, source_attribution_configured=prcfg.source_attribution_configured, target_pr=_reconciled_target)):
+        return {**base, "error": _enc_err}
 
     if dry_run:
         result = {
@@ -678,6 +677,7 @@ def create_pr(
     # the durable confirmation check, and the fork/remote bootstrap) lives
     # in fork_pr.py -- see resolve_fork_publish's docstring for its
     # contract.
+    publish_remote: str | None
     publish_remote, fork_owner, fork_head_repo, fork_head_identity = remote, "", "", ""
     if prcfg.roles:
         from . import pr_config
@@ -710,15 +710,24 @@ def create_pr(
             "before create-pr."
         )}
 
-    # Best-effort fetch so the rebase targets current upstream.
+    # Fetch so rebase/squash targets verified current upstream; never silently
+    # rebase/squash onto a stale remote-tracking ref (#16932).
+    upstream_ref = upstream
     if git_ops.has_remote(remote, cwd=worktree_path):
-        try:
-            git_ops.fetch(remote, cwd=worktree_path)
-        except git_ops.GitError:
-            pass
-        else:
-            if record and record.repo:
-                tracking.record_repo_fetch_confirmed(record.repo)
+        fetched = git_fetch.fetch_upstream_or_fetch_head(
+            remote, repo.default_branch,
+            fetch_cwd=worktree_path, upstream=upstream, operation="create-pr",
+        )
+        if fetched.error:
+            err_result: dict[str, Any] = {**base, "error": fetched.error}
+            if fetched.ref_lock is not None:
+                err_result["ref_lock"] = fetched.ref_lock.to_dict()
+            return err_result
+        upstream_ref = fetched.upstream_ref
+        if fetched.warning:
+            base.setdefault("warnings", []).append(fetched.warning)
+        elif record and record.repo:
+            tracking.record_repo_fetch_confirmed(record.repo)  # type: ignore[attr-defined]
 
     head_branch = git_ops._get_current_branch_safe(worktree_path)
     publish_remote, fork_owner, fork_head_repo, fork_head_identity = pr_publish.update_remote(
@@ -733,6 +742,9 @@ def create_pr(
         resume_source = pr_creation_state.publication_source(record, candidate, publish_remote, feature_branch, worktree_path, prcfg)
     except ValueError as exc:
         return {**base, "error": str(exc)}
+    _push_target = candidate if (head_branch == feature_branch or resume_source or not new) else None
+    if (_enc_err := _id_marker.preflight_create_encryption(record, new=new, branch=feature_branch, live_attribution=(prcfg.source_attribution if attribution is None else attribution), source_attribution_configured=prcfg.source_attribution_configured, target_pr=_push_target)):
+        return {**base, "error": _enc_err}
     if head_branch == feature_branch or resume_source:
         return _push_existing_feature(
             worktree_path, feature_branch, publish_remote, repo, prcfg, record,
@@ -758,7 +770,7 @@ def create_pr(
         pr_publication_labels.validate_scope(prcfg, active if reusing or provisional_retry else None)
     except ValueError as exc:
         return {**base, "error": str(exc)}
-    ahead = git_ops.get_commits_ahead(wt_branch, upstream, cwd=worktree_path)
+    ahead = git_ops.get_commits_ahead(wt_branch, upstream_ref, cwd=worktree_path)
     if reusing and not ahead and git_ops.local_branch_exists(
         feature_branch, cwd=worktree_path
     ):
@@ -836,27 +848,28 @@ def create_pr(
             (target_pr.base_sha if target_pr is not None else "")
             or (active.base_sha if active is not None else "")
         )
-        if not base_sha and git_ops.ref_exists(upstream, cwd=worktree_path):
+        if not base_sha and git_ops.ref_exists(upstream_ref, cwd=worktree_path):
             base_sha = git_ops.git(
-                "merge-base", upstream, "HEAD", cwd=worktree_path, check=False
+                "merge-base", upstream_ref, "HEAD", cwd=worktree_path, check=False
             ).stdout.strip()
-    elif git_ops.ref_exists(upstream, cwd=worktree_path):
-        # Fresh PR publish: rebase first so git can drop already-merged commits
-        # by patch-id (#546) before any squash happens.
-        if not git_ops.rebase(upstream, cwd=worktree_path):
+    elif git_ops.ref_exists(upstream_ref, cwd=worktree_path):
+        merged_pr = pr_merged_boundary.verified_merged_pr_head(
+            worktree_id, wt_branch, upstream_ref, record=record, cwd=worktree_path,
+        )
+        if not git_ops.rebase(upstream_ref, after=merged_pr[0] if merged_pr else None, cwd=worktree_path):
             _rollback(worktree_path, wt_branch, orig_sha)
             return {**base, "error": (
                 f"Rebase onto {upstream} hit genuine conflicts between the "
                 f"worktree's new commits and {upstream} (commits already merged "
                 f"upstream are dropped automatically). The rebase was aborted "
                 f"and '{wt_branch}' was left unchanged -- there is nothing to "
-                f"resolve in place. Rebase manually (git rebase {upstream}), fix "
+                f"resolve in place. Rebase manually (git rebase {upstream_ref}), fix "
                 f"the conflicts, then re-run create-pr."
             )}
         rebased_onto_upstream = True
-        base_sha = _rev(upstream, cwd=worktree_path)
+        base_sha = _rev(upstream_ref, cwd=worktree_path)
         # The rebase may have dropped already-merged commits, so refresh `ahead`.
-        ahead = git_ops.get_commits_ahead(wt_branch, upstream, cwd=worktree_path)
+        ahead = git_ops.get_commits_ahead(wt_branch, upstream_ref, cwd=worktree_path)
         if not ahead:
             _rollback(worktree_path, wt_branch, orig_sha)
             return {**base, "error": (
@@ -872,7 +885,7 @@ def create_pr(
     if not reusing and surviving_commits > 1:
         squash_backup = _rev("HEAD", cwd=worktree_path)
         squashed, squash_reason = git_ops.squash_branch(
-            upstream, squash_msg, cwd=worktree_path
+            upstream_ref, squash_msg, cwd=worktree_path
         )
         if not squashed:
             _rollback(worktree_path, wt_branch, orig_sha)
@@ -906,8 +919,14 @@ def create_pr(
     if reusing and not lease_expect and provisional is None:
         return {**base, "error": push_diagnostics.missing_expected_sha_error(
             feature_branch=feature_branch, retry_command="agent-worktrees create-pr")}
+    if not use_refspec:
+        # Prepare the snapshot ref before persisting publishing intent, so a
+        # reservation refusal leaves the attempt retryable.
+        refused = git_ops.force_branch(feature_branch, "HEAD", cwd=worktree_path, config=config)
+        if refused:
+            return {**base, "error": refused}
     try:
-        pr_creation_state.start_publication(record, target_pr, remote=publish_remote, source_ref=wt_branch if use_refspec else feature_branch, head_sha=head_sha, base_sha=base_sha, backup_sha=squash_backup)
+        pr_creation_state.start_publication(record, target_pr, remote=publish_remote, source_ref=wt_branch if use_refspec else feature_branch, head_sha=head_sha, base_sha=base_sha, backup_sha=squash_backup)  # type: ignore[arg-type]
     except ValueError as exc:
         return {**base, "error": str(exc)}
     expected_publication = replace(target_pr) if target_pr is not None else None
@@ -952,7 +971,6 @@ def create_pr(
         #
         # No checkout dance: `git push` publishes the named local ref while HEAD
         # stays on worktree/<id>.
-        git_ops.git("branch", "-f", feature_branch, "HEAD", cwd=worktree_path, check=False)
         with hooks.allow_pr_push():
             pushed = pr_publish.push_checked(
                 record, publish_remote, feature_branch, cwd=worktree_path,
@@ -1132,9 +1150,9 @@ def _release_pr_claim(record: tracking.WorktreeRecord | None, pr: PRRecord | Non
     return ref if settled is not None else None
 
 
-@pr_authority.publication
+@_publication
 def _open_via_provider(
-    result: dict,
+    result: dict[str, Any],
     config: Config,
     record: tracking.WorktreeRecord | None,
     target_pr: PRRecord,
@@ -1143,7 +1161,7 @@ def _open_via_provider(
     worktree_id: str,
     head_sha: str,
     *,
-    prcfg,
+    prcfg: Any,
     draft: bool = False,
     attribution: SourceAttribution = False,
 ) -> None:
@@ -1226,10 +1244,14 @@ def _open_via_provider(
                 source_attribution_configured=target_pr.attribution_explicit,
             )
         )
-        from . import root_chain
-        full_body = root_chain.compose_codename_body(
-            body, codename, marker_published, record, config, head=head_sha,
-        )
+        from . import identity_marker as _id_marker, root_chain
+        try:
+            full_body = root_chain.compose_codename_body(
+                body, codename, marker_published, record, config, head=head_sha,
+            )
+        except _id_marker.IdentityMarkerError as exc:
+            result["pr_open_error"] = str(exc)
+            return
     elif attribution is True:
         marker = attr.build_marker(
             worktree_id, machine=machine, session=session, head=head_sha,
@@ -1368,14 +1390,10 @@ def refresh_source_attribution(
     # `prcfg.source_attribution`/`source_attribution_configured` -- the live
     # config was consulted only once, above, at the freeze moment.
     if target_pr.attribution_mode == "codename":
-        # Public-safe mode -- see `_open_via_provider`'s matching branch for
-        # the same "skip, never downgrade to the raw marker" rule, and for
-        # why the codename is validated (not just checked for presence)
-        # before being interpolated into the HTML comment.
-        from . import codename as codename_mod
-        if not isinstance(record.codename, str) or not codename_mod.is_valid_handle(
-            record.codename
-        ):
+        from . import codename as codename_mod, identity_marker as _id_marker
+        if (_strict_err := _id_marker.preflight_codename_encryption(record, effective_attribution="codename", source_attribution_configured=target_pr.attribution_explicit)):
+            return _strict_err
+        if not isinstance(record.codename, str) or not codename_mod.is_valid_handle(record.codename):
             return ""
         if not attribution.may_publish_codename(
             codename_source=record.codename_source,
@@ -1383,7 +1401,10 @@ def refresh_source_attribution(
         ):
             return ""
         from .root_chain import build_codename_marker_with_root
-        marker = build_codename_marker_with_root(record.codename, record, config, head_sha)
+        try:
+            marker = build_codename_marker_with_root(record.codename, record, config, head_sha)
+        except _id_marker.IdentityMarkerError as exc:
+            return str(exc)
     elif target_pr.attribution_mode == "true":
         marker = attribution.build_marker(
             worktree_id,
@@ -1500,7 +1521,7 @@ def refresh_head_observation(
 
 
 def _finish_auto_open(
-    result: dict,
+    result: dict[str, Any],
     config: Config,
     record: tracking.WorktreeRecord | None,
     target_pr: PRRecord | None,
@@ -1512,9 +1533,9 @@ def _finish_auto_open(
     open_pr: bool | None,
     draft: bool,
     attribution: SourceAttribution | None,
-    prcfg,
+    prcfg: Any,
     published_identity: str = "",
-    observed_pulls: dict | None = None,
+    observed_pulls: dict[str, Any] | None = None,
 ) -> None:
     """Open the PR (when pending) or surface an already-open PR's number/url.
     Both initial and incremental create-pr publication record ownership here.
@@ -1540,7 +1561,7 @@ def _finish_auto_open(
         result["draft"] = False
         key = (target_pr.pr_id or (target_pr.provider, target_pr.repo), target_pr.number)
         include_publication_metadata(
-            result, (observed_pulls or {}).get(key), requested_draft=draft,
+            result, (observed_pulls or {}).get(key), requested_draft=draft,  # type: ignore[call-overload]
             require_draft_observation=prcfg.provider == "azure-devops",
         )
     if not want_open:
@@ -1584,12 +1605,12 @@ def _finish_auto_open(
         want_attribution = tracking.attribution_from_frozen_mode(target_pr)
         _open_via_provider(
             result, config, record, target_pr, title, body, worktree_id,
-            head_sha, prcfg=prcfg, draft=draft, attribution=want_attribution,
+            head_sha, prcfg=prcfg, draft=draft, attribution=want_attribution,  # type: ignore[arg-type]
         )
-        return
-    # The PR is already open on the provider -- report it so the caller trusts
-    # create-pr's result and does not open a second PR for the same branch.
+        return None
+    # Report an already-open PR so callers reuse rather than duplicate it.
     result["pr_opened"] = True
+    result["pr_existing"] = True
     result["number"] = target_pr.number
     if target_pr.url:
         result["url"] = target_pr.url
@@ -1622,7 +1643,7 @@ def _reconcile_active_pr(
     config: Config,
     *,
     best_effort: bool = False,
-) -> dict:
+) -> dict[str, Any]:
     """Reconcile tracked PRs and their claims against the configured provider.
 
     Includes terminal records with lingering live PR claims. Unavailable or
@@ -1631,11 +1652,14 @@ def _reconcile_active_pr(
     """
     if record is None:
         return {}
-    observations = {}
-    for pr in list(record.prs):
-        pull = _reconcile_pr(record, pr, config, best_effort=best_effort)
-        if pull is not None:
-            observations[(pr.pr_id or (pr.provider, pr.repo), pr.number)] = pull
+    from .pr_ado_read_binding import remote_snapshots
+
+    observations: dict[Any, Any] = {}
+    with remote_snapshots():
+        for pr in list(record.prs):
+            pull = _reconcile_pr(record, pr, config, best_effort=best_effort)
+            if pull is not None:
+                observations[(pr.pr_id or (pr.provider, pr.repo), pr.number)] = pull
     return observations
 
 
@@ -1654,69 +1678,29 @@ def _reconcile_pr(
     *, best_effort: bool = False,
 ) -> PullResult | None:
     """Persist one authority-matched provider observation and claim transition."""
-    if active is None or not _pr_needs_reconcile(record, active):
-        return
-    prcfg = config.default_repo.pr
-    api_base = getattr(prcfg, "api_base", "") or ""
-    from .finalize_open_pr_gate import trusted_target
-    target = trusted_target(active, prcfg, record.repo or "")
-    if not target:
-        # Unresolvable, or not provably this PR at the configured provider and
-        # authority: keep the local state rather than confirm an unrelated PR.
-        return
-    provider, target_repo = target
-    try:
-        from . import providers
+    from .pr_provider_observation import observe_pr
 
-        token = providers.account_token_for_slug(target_repo, prcfg)
-        pull = provider.get_pull(
-            target_repo, active.number, api_base=api_base, token=token,
-        )
-    except Exception:
-        # Provider unconfigured/unreachable -- keep the local state rather than
-        # guessing.  (Conservative: an unverifiable open PR is still iterated.)
-        return
-    state = (pull.state or "").strip().lower()
-    # ``merged`` is authoritative: a squash-merged PR reports state="closed" on
-    # some providers, so prefer it -- the record should say the work actually
-    # *landed* (not merely "closed"), which is what drives the post-merge
-    # pull-forward recommendation in :func:`pr_status`.
-    if pull.merged:
-        resolved = "merged"
-    elif state in ("merged", "closed"):
-        resolved = state
-    elif state == "open":
-        resolved = ""
-    else:
-        return
+    observed = observe_pr(record, active, config)
+    if active is None or observed is None:
+        return None
+    return _persist_observed_pr(record, active, observed, best_effort=best_effort)
 
-    provider_terminal = resolved in ("merged", "closed")
-    # Zombie self-heal (#1375/#1703): the provider says non-terminal, but if the
-    # PR's head is already contained in the base branch its content has merged --
-    # heal to ``merged``. Definite-only: an unknown/False result leaves it open.
-    if not resolved and active.state != "closed" and pull.head_sha and pull.base_ref:
-        try:
-            contained = provider.head_contained_in_base(
-                target_repo, pull.base_ref, pull.head_sha,
-                api_base=api_base, token=token,
-            )
-        except Exception:
-            contained = None
-        if contained is True:
-            resolved = "merged"
 
-    if active.state == "merged" and not provider_terminal:
-        return
+def _persist_observed_pr(
+    record: tracking.WorktreeRecord, active: PRRecord, observed: Observation, *, best_effort: bool = False,
+) -> PullResult | None:
+    """Persist *observed* for *active*; a busy publication authority is never waited for under a record lock."""
+    state, resolved, provider_terminal, pull, policy = observed
     try:
         _persist_pr_observation(record, active, state, resolved, provider_terminal, pull, best_effort=best_effort)
     except pr_authority.PublicationAuthorityBusy:
         if best_effort:
-            return
+            return None
         if tracking._thread_sidecar_counts():
             raise
         # Never wait for publication authority while holding a record lock.
         # Reload and revalidate the observation's authority after admission.
-        with pr_authority.guard(timeout=publication_deadline.lock_wait(publication_deadline.configured(prcfg))):
+        with pr_authority.guard(timeout=publication_deadline.lock_wait(publication_deadline.configured(policy))):
             _persist_pr_observation(record, active, state, resolved, provider_terminal, pull)
     return pull
 
@@ -1726,8 +1710,8 @@ def _live_pr_state(
     active: PRRecord | None,
     config: Config,
     *,
-    prcfg=None,
-) -> dict | None:
+    prcfg: Any = None,
+) -> dict[str, Any] | None:
     """Read the shared watch snapshot, gates and consent for a tracked PR.
 
     Unavailable provider evidence is reported separately from tracked metadata;
@@ -1737,12 +1721,14 @@ def _live_pr_state(
         return None
     prcfg = prcfg or config.default_repo.pr
     provider_name = active.provider or prcfg.provider
-    target_repo = active.repo or ((record.repo if record else "") or "")
+    from .pr_reconcile import UNTRUSTED_LIVE_TARGET, live_provider, live_target_repo
+    if (target_repo := live_target_repo(active, record, prcfg)) is None:
+        return {"live_error": UNTRUSTED_LIVE_TARGET}
     try:
         from . import pr_contract as pc, pr_checks, providers
         from .pr_occupancy import occupancy_from_state
 
-        provider = providers.get_provider(provider_name)
+        provider = live_provider(providers.get_provider(provider_name), active, record)
         authority_endpoint = provider.authority_endpoint(
             getattr(prcfg, "api_base", "") or ""
         )
@@ -1752,6 +1738,9 @@ def _live_pr_state(
             target_repo, active.number,
             prcfg=prcfg, api_base=getattr(prcfg, "api_base", "") or "", token=token,
         )
+    except providers.ProviderError as exc:
+        from .pr_watch_errors import error_fields
+        return error_fields(exc, message_key="live_error")
     except Exception as exc:
         return {"live_error": str(exc)}
     evidence_matches_endpoint = (
@@ -1778,17 +1767,19 @@ def _live_pr_state(
         from . import pr_config
 
         flow = pr_config._profile_for_pr_config(prcfg)
-        self_merge_note = self_merge_bypass_note(
-            flow, provider, target_repo, active.number,
+        gate: dict[str, Any] = dict(
             api_base=getattr(prcfg, "api_base", "") or "", token=token,
-            expected_head_sha=snap.head_sha,
             hold_labels=tuple(getattr(prcfg, "hold_labels", ()) or ()),
-            wip_title_prefixes=tuple(
-                getattr(prcfg, "wip_title_prefixes", ()) or ()
-            ),
+            wip_title_prefixes=tuple(getattr(prcfg, "wip_title_prefixes", ()) or ()),
         )
-    live: dict = {
-        **pr_checks.checks_payload(snap.checks_state, snap.check_failures, complete=snap.checks_complete, omitted=snap.check_failures_omitted),
+        self_merge_note = self_merge_bypass_note(
+            flow, provider, target_repo, active.number, expected_head_sha=snap.head_sha, **gate)
+    live: dict[str, Any] = {
+        **pr_checks.checks_payload(
+            snap.checks_state, snap.check_failures, complete=snap.checks_complete,
+            omitted=snap.check_failures_omitted, superseded_failures=snap.superseded_check_failures,
+            superseded_omitted=snap.superseded_check_failures_omitted,
+        ),
         "verdict": st.verdict,
         "approval_stale": st.approval_stale,
         "approval_stale_authorized": st.approval_stale_authorized,
@@ -1805,6 +1796,16 @@ def _live_pr_state(
     }
     if self_merge_note:
         live["self_merge_note"] = self_merge_note
+        from .pr_bypass_note import (BYPASS_APPROVAL_LABEL, bypass_occupancy, bypass_ready,
+                                     bypass_review_state, required_checks_pass)
+
+        review_state = bypass_review_state(flow, snap, self_merge_note)
+        if review_state and not st.conflict and st.verdict != "CHANGES_REQUESTED":
+            live.update(approved_via_review_bypass=True, approval_basis=BYPASS_APPROVAL_LABEL)
+            assess = live["review_assessment_required"] = review_state != "APPROVED"
+            ready = not assess and bypass_ready(snap) and required_checks_pass(
+                provider, target_repo, active.number, snap.head_sha, **gate)
+            live["occupancy"] = bypass_occupancy(assess, ready, live["occupancy"])
     if snap.observation is not None:
         live["observation"] = snap.observation.to_dict()
     return {"live": live}
@@ -1834,7 +1835,7 @@ def set_pr(
     select_number: int | None = None,
     select_branch: str | None = None,
     config: Config | None = None,
-) -> dict:
+) -> dict[str, Any]:
     """Record PR metadata (URL/number/state/provider) on a worktree record.
 
     Called by the agent after a provider sub-agent creates the PR.  Updates
@@ -1842,7 +1843,7 @@ def set_pr(
     ``--branch``, so create-pr's branch/base/head SHAs are preserved.  When a
     state transition reaches a terminal state, ``closed_at`` is stamped.
     """
-    base: dict = {"success": False, "worktree_id": worktree_id}
+    base: dict[str, Any] = {"success": False, "worktree_id": worktree_id}
 
     if state is not None and state not in _VALID_PR_STATES:
         return {**base, "error": (
@@ -1901,7 +1902,7 @@ def _repo_slug_from_pr_url(url: str, api_base: str = "") -> str:
 
 
 def _set_pr_locked(
-    base: dict,
+    base: dict[str, Any],
     yaml_path: Path,
     *,
     url: str | None,
@@ -1912,7 +1913,7 @@ def _set_pr_locked(
     select_number: int | None,
     select_branch: str | None,
     config: Config | None = None,
-) -> dict:
+) -> dict[str, Any]:
     """The load -> mutate -> save body of :func:`set_pr`, run under the record
     lock. Split out so the lock scope is exactly the RMW window."""
     worktree_id = base["worktree_id"]
@@ -2048,7 +2049,7 @@ def pr_ready(
     *,
     target_repo: str | None = None,
     pr_number: int | None = None,
-) -> dict:
+) -> dict[str, Any]:
     """Move a PR out of draft (draft -> ready-for-review).
 
     ``pr-ready`` is an **un-draft** verb: it clears the native draft state (a
@@ -2066,7 +2067,7 @@ def pr_ready(
     draft but does carry that hold label, it is removed (the equivalent
     transition) and reported as a legacy-hold release.
     """
-    base: dict = {"success": False, "worktree_id": worktree_id}
+    base: dict[str, Any] = {"success": False, "worktree_id": worktree_id}
     record = _load_record_or_none(worktree_id)
     if record is None:
         return {**base, "error": f"No tracking record found for '{worktree_id}'."}
@@ -2164,7 +2165,7 @@ def pr_ready(
 
 def pr_status(worktree_id: str, *, all_prs: bool = False,
               live: bool = True, config: Config | None = None,
-              prcfg=None) -> dict:
+              prcfg: Any = None) -> dict[str, Any]:
     """Return the tracked PR metadata for a worktree (for pr-status).
 
     Returns the **active** PR by default.  With ``all_prs`` the full ``prs``
@@ -2182,7 +2183,7 @@ def pr_status(worktree_id: str, *, all_prs: bool = False,
     so one command answers "where is my PR?".  The block is omitted silently when
     the provider is unconfigured/unreachable.
     """
-    base: dict = {"worktree_id": worktree_id}
+    base: dict[str, Any] = {"worktree_id": worktree_id}
     record = _load_record_or_none(worktree_id)
     if record is None:
         return {**base, "has_pr": False, "pr_count": 0,
@@ -2195,9 +2196,11 @@ def pr_status(worktree_id: str, *, all_prs: bool = False,
             _reconcile_active_pr(record, config)
         except pr_authority.PublicationAuthorityBusy as exc:
             reconciliation = exc.status_result()
+    from . import pr_creation_reconcile
     active = record.active_pr()
     result = {**base, "has_pr": active is not None, "pr_count": len(record.prs),
-              "creation_cancellation_contract": pr_creation_state.CONTRACT}
+              "creation_cancellation_contract": pr_creation_state.CONTRACT,
+              "creation_reconciliation_contract": pr_creation_reconcile.CONTRACT}
     if active is not None:
         result.update(_pr_to_dict(active))
         rec = _pull_forward_recommendation(record, active, config, live=live)
@@ -2218,7 +2221,7 @@ def pr_threads(
     *,
     resolve: bool = False,
     config: Config | None = None,
-) -> dict:
+) -> dict[str, Any]:
     """Read (and optionally resolve) the active PR's review comment threads.
 
     First-class comment-threading tied to the worktree flow: resolves the
@@ -2228,7 +2231,7 @@ def pr_threads(
     (never fatal: an unsupported/unreachable provider yields ``supported:
     False`` with a ``reason``).
     """
-    base: dict = {"worktree_id": worktree_id}
+    base: dict[str, Any] = {"worktree_id": worktree_id}
     record = _load_record_or_none(worktree_id)
     if record is None:
         return {**base, "has_pr": False,
@@ -2242,7 +2245,7 @@ def pr_threads(
     provider_name = active.provider or prcfg.provider
     target_repo = active.repo or (record.repo or "")
     api_base = getattr(prcfg, "api_base", "") or ""
-    out: dict = {**base, "has_pr": True, "number": active.number, "repo": target_repo}
+    out: dict[str, Any] = {**base, "has_pr": True, "number": active.number, "repo": target_repo}
     try:
         from . import providers
 
@@ -2289,7 +2292,7 @@ def pr_threads(
 from .pr_pull_forward import pull_forward_recommendation as _pull_forward_recommendation  # noqa: E402,F401
 
 
-def _pr_to_dict(pr: PRRecord) -> dict:
+def _pr_to_dict(pr: PRRecord) -> dict[str, Any]:
     return {
         "pr_id": pr.pr_id, "pr_revision": pr.pr_revision, "creation": dict(pr.creation),
         "state": pr.state,
@@ -2306,15 +2309,15 @@ def _pr_to_dict(pr: PRRecord) -> dict:
     }
 
 
-@pr_authority.publication
+@_publication
 def _push_existing_feature(
     worktree_path: str,
     feature_branch: str,
     remote: str,
-    repo,
-    prcfg,
+    repo: Any,
+    prcfg: Any,
     record: tracking.WorktreeRecord | None,
-    base: dict,
+    base: dict[str, Any],
     *,
     config: Config,
     worktree_id: str,
@@ -2324,8 +2327,8 @@ def _push_existing_feature(
     draft: bool,
     attribution: SourceAttribution | None,
     pr_head: str = "", fork_head_repo: str = "", fork_head_identity: str = "", source_ref: str = "",
-    observed_pulls: dict | None = None,
-) -> dict:
+    observed_pulls: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Resume an exact prepared source or update an existing feature branch.
 
     Complete pending auto-open, surfacing an existing number/url without duplication.
@@ -2360,11 +2363,11 @@ def _push_existing_feature(
         return {**base, "error": push_diagnostics.missing_expected_sha_error(
             feature_branch=feature_branch, retry_command="agent-worktrees create-pr")}
     try:
-        pr_creation_state.start_publication(record, target, remote=remote, source_ref=source_ref, head_sha=head_sha, base_sha=target.base_sha if target else "")
+        pr_creation_state.start_publication(record, target, remote=remote, source_ref=source_ref, head_sha=head_sha, base_sha=target.base_sha if target else "")  # type: ignore[arg-type]
     except ValueError as exc:
         return {**base, "error": str(exc)}
     expected_publication = replace(target) if target is not None else None
-    squash_backup = target.creation.get("push_backup", "") if pr_publication_state.unpublished(target) else ""
+    squash_backup = target.creation.get("push_backup", "") if target is not None and pr_publication_state.unpublished(target) else ""
     with hooks.allow_pr_push():
         pushed = pr_publish.push_checked(
             record, remote, f"{source_ref}:refs/heads/{feature_branch}", cwd=worktree_path,
@@ -2381,7 +2384,7 @@ def _push_existing_feature(
                 retry_command="agent-worktrees create-pr"
             )
         return {**base, "error": f"{error}\n{pushed.stderr.strip()}" if pushed.stderr else error}
-    if record is not None:
+    if record is not None and target is not None:
         # target is always non-terminal here (a live match or a fresh record).
         if pr_publication_state.unpublished(target):
             pr_publication_state.settle_creation(record, target)

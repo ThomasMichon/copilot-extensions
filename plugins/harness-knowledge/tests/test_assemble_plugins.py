@@ -430,3 +430,48 @@ def test_non_json_error_output(monkeypatch: pytest.MonkeyPatch, capsys: pytest.C
     assert captured.err.strip() == (
         "Knowledge plugin overlay not composed: agent-worktrees unavailable"
     )
+
+
+def test_windows_bare_command_resolution_for_composer(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(ap.os, "name", "nt")
+    # 1. Bare command resolves .cmd shim via shutil.which.
+    monkeypatch.setattr(
+        ap.shutil,
+        "which",
+        lambda name: r"C:\Users\dev\.local\bin\agent-worktrees.cmd"
+        if name == "agent-worktrees"
+        else None,
+    )
+    assert ap._resolve_command("agent-worktrees") == [
+        r"C:\Users\dev\.local\bin\agent-worktrees.cmd"
+    ]
+
+    # 2. Bare command resolves .ps1 shim and wraps in pwsh.exe host.
+    monkeypatch.setattr(
+        ap.shutil,
+        "which",
+        lambda name: (
+            r"C:\Users\dev\.local\bin\agent-worktrees.ps1"
+            if name == "agent-worktrees"
+            else (r"C:\Program Files\PowerShell\7\pwsh.exe" if name == "pwsh.exe" else None)
+        ),
+    )
+    assert ap._resolve_command("agent-worktrees") == [
+        r"C:\Program Files\PowerShell\7\pwsh.exe",
+        "-NoProfile",
+        "-NoLogo",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        r"C:\Users\dev\.local\bin\agent-worktrees.ps1",
+    ]
+
+    # 3. Explicit path is preserved without PATH lookup override.
+    assert ap._resolve_command(r"D:\custom\agent-worktrees.cmd") == [
+        r"D:\custom\agent-worktrees.cmd"
+    ]
+
+    # 4. Lookup failure falls back to literal name cleanly.
+    monkeypatch.setattr(ap.shutil, "which", lambda _name: None)
+    assert ap._resolve_command("agent-worktrees") == ["agent-worktrees"]
+

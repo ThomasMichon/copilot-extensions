@@ -3,37 +3,30 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+import os
+import subprocess
+import sys
 import pytest
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any, Iterator, NoReturn
 
+from update_driver import RequestSpec, Transaction, TrustedRunner
+from worktree_manager.automatic_updates_policy import Owner
+from worktree_manager.update_events import UpdateRun
 from worktree_manager import update_driver_cli as driver
+from _update_driver_cli_fixtures import (
+    Queued, QueueCapture, queued as queued, record_result, short_home as short_home,
+)
 
 # Include interpreter, observer, worker startup and participant handoff.
 _NATIVE_QUEUE_TIMEOUT = 30
+def _record_result(values: list[Any], value: Any, result: int) -> int:
+    values.append(value)
+    return result
 
 
-@pytest.fixture
-def short_home(tmp_path_factory: pytest.TempPathFactory, monkeypatch):
-    from agent_procutil.daemon_instances import REGISTRY_ENV, daemon_test_lifecycle
-
-    # Exercise queue ownership, not the platform's AF_UNIX address-length limit.
-    home = tmp_path_factory.mktemp("ud") / "home"
-    home.mkdir()
-    monkeypatch.setenv("WORKTREE_MANAGER_ROOT", str(home / ".worktree-manager"))
-    registry = home.parent / "daemon-instances"
-    cleanup = []
-    with daemon_test_lifecycle(
-        owner="manager-update-cli-tests", registry_root=registry, cleanup_results=cleanup,
-    ) as environment:
-        monkeypatch.setenv(REGISTRY_ENV, str(registry))
-        for key, value in environment.items():
-            monkeypatch.setenv(key, value)
-        yield home
-    assert all(result.status != "held" for result in cleanup), cleanup
-
-
-def test_default_wait_preserves_canonical_update_arguments():
+def test_default_wait_preserves_canonical_update_arguments() -> None:
     flags = ["--force", "--project", "example", "--skip-modules", "agent-bridge"]
     options, forwarded = driver.parse_options(flags)
     assert forwarded == flags
@@ -42,25 +35,182 @@ def test_default_wait_preserves_canonical_update_arguments():
     assert options.request_status is None
 
 
-def test_standalone_controller_override_is_forwarded():
+def test_standalone_controller_override_is_forwarded() -> None:
     flags = ["--no-project-controller", "--force"]
     _options, forwarded = driver.parse_options(flags)
     assert forwarded == flags
 
 
+@pytest.mark.parametrize("trigger", [
+    ["--automatic-trigger", "manager"],
+    ["--automatic-trigger", "legacy-agent-machines"],
+    ["--automatic-trigger", "external", "--controller", "example"],
+])
+def test_automatic_trigger_is_retained_in_durable_request(queued: Queued, trigger: list[str]) -> None:
+    seen, _request = queued
+    flags = [*trigger, "--project", "example"]
+    assert driver.cmd_update_request(flags) == 6
+    expected = [*flags, "--auto"]
+    assert seen["spec"].argv == tuple(expected)
+    assert seen["runner"].argv[-len(expected) - 1:] == ("update", *expected)
+    assert seen["spec"].repair is False
+
+
+def test_unattended_authentication_hint_is_manager_arguments_not_engine_context(queued: Queued, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("CE_UPDATE_UNATTENDED", "1")
+    seen, _request = queued
+    assert driver.cmd_update_request([]) == 6
+    assert "CE_UPDATE_UNATTENDED" not in dict(seen["spec"].context)
+    assert seen["spec"].argv == ("--unattended",)
+    assert seen["runner"].argv[-1] == "--unattended"
+    assert "CE_UPDATE_UNATTENDED" not in dict(seen["runner"].env)
+    assert "CE_UPDATE_UNATTENDED" in seen["runner"].context_keys
+
+
+@pytest.mark.parametrize("arguments,cleared", [
+    ([], False), (["--unattended"], True), (["--automatic-trigger", "manager"], True),
+])
+def test_initial_telemetry_context_is_cleared_only_for_unattended_requests(
+    queued: Queued, monkeypatch: pytest.MonkeyPatch, arguments: list[str], cleared: bool,
+) -> None:
+    seen, _ = queued
+    monkeypatch.setenv("COPILOT_EXTENSIONS_UPDATE_RUN_ID", "unrelated-caller")
+    assert driver.cmd_update_request([*arguments, "--detach"]) == 0
+    assert not (set(dict(seen["spec"].context)) & set(driver._TELEMETRY_KEYS))
+    selected = set(seen["runner"].context_keys) & set(driver._TELEMETRY_KEYS)
+    assert selected == (set(driver._TELEMETRY_KEYS) if cleared else set())
+
+
+def test_unattended_execution_sanitizes_the_current_executor_and_restores_it(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    for key in ("GH_TOKEN", "GITHUB_TOKEN", "AGENT_WORKTREES_AHP_AUTH_TOKEN",
+                "GIT_SSH_COMMAND", "GIT_DIR", "GIT_CONFIG_COUNT", "SSH_ASKPASS"):
+        monkeypatch.setenv(key, "conflicting-executor")
+    monkeypatch.setenv("SSH_ASKPASS_REQUIRE", "force")
+    monkeypatch.setenv("CE_UPDATE_UNATTENDED", "1")
+    original = dict(os.environ)
+    context = (("WORKTREE_MANAGER_ROOT", str(tmp_path)), ("WORKTREE_MANAGER_ENGINE_ARGV", '["selected-provider"]'))
+    with driver._request_environment(context, unattended=True):
+        assert "conflicting-executor" not in os.environ.values()
+        assert os.environ["SSH_ASKPASS_REQUIRE"] == "never"
+        assert os.environ["CE_UPDATE_UNATTENDED"] == "1"
+        assert os.environ["WORKTREE_MANAGER_ENGINE_ARGV"] == '["selected-provider"]'
+    assert dict(os.environ) == original
+    with driver._request_environment((), unattended=False):
+        assert "CE_UPDATE_UNATTENDED" not in os.environ
+    assert dict(os.environ) == original
+
+
+@pytest.mark.parametrize("route", [
+    ["--project", "example"], ["--target", "agent-bridge"],
+])
+@pytest.mark.parametrize("intent", ["explicit", "ambient", "auto"])
+def test_unattended_forms_queue_before_any_immediate_engine_shortcut(
+    queued: Queued, monkeypatch: pytest.MonkeyPatch, route: list[str], intent: str,
+) -> None:
+    from worktree_manager import engine_client
+
+    seen, _request = queued
+    monkeypatch.delenv("CE_UPDATE_UNATTENDED", raising=False)
+    if intent == "ambient":
+        monkeypatch.setenv("CE_UPDATE_UNATTENDED", "1")
+    flags = ["--unattended"] if intent == "explicit" else (["--auto"] if intent == "auto" else [])
+
+    def forbidden(*args: object, **kwargs: object) -> NoReturn:
+        pytest.fail("unattended update reached an immediate engine shortcut")
+
+    monkeypatch.setattr(engine_client, "get_value", forbidden)
+    monkeypatch.setattr(engine_client, "run_engine_passthrough", forbidden)
+    assert driver.cmd_update_request([*route, *flags]) == 6
+    assert seen["spec"].backend == "manager"
+    assert seen["spec"].argv == (*route, "--auto" if intent == "auto" else "--unattended")
+    assert "CE_UPDATE_UNATTENDED" in seen["runner"].context_keys
+
+
 @pytest.mark.parametrize("observer", [[], ["--detach"], ["--supervised-debug"]])
-def test_bootstrap_repair_prefix_survives_durable_observer_normalization(observer):
+def test_bootstrap_repair_prefix_survives_durable_observer_normalization(observer: list[str]) -> None:
     arguments = ["--repair-engine", "/fresh/source with spaces", "--project", "example"]
     _options, forwarded = driver.parse_options([*observer, *arguments])
     assert forwarded == arguments
 
 
-def test_bootstrap_repair_cannot_hide_after_ordinary_arguments():
+@pytest.mark.parametrize("arguments", [
+    ["--request-status", "known"], ["--recovery-status"], ["--auth-report"],
+])
+def test_shared_parser_keeps_control_queries_available_under_ambient_unattended_intent(
+    monkeypatch: pytest.MonkeyPatch, arguments: list[str],
+) -> None:
+    monkeypatch.setenv("CE_UPDATE_UNATTENDED", "1")
+    options, _forwarded = driver.parse_options(arguments)
+    assert options.unattended is False
+
+
+@pytest.mark.parametrize("state", ["disabled", "wrong-controller", "allowed"])
+def test_toolchain_preparation_requires_retained_automatic_admission(
+    queued: Queued, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, state: str,
+) -> None:
+    import update_driver
+    from worktree_manager import automatic_updates_policy as policy
+    from worktree_manager import project_update_controller, toolchain_config
+
+    _, request = queued
+    root = tmp_path / "manager"
+    wrong = state == "wrong-controller"
+    policy.configure(
+        root, owner="external" if wrong else ("manager" if state == "allowed" else "disabled"),
+        provenance="user", project="example" if state == "allowed" else None,
+        external_controller="selected" if wrong else None,
+    )
+    arguments = (
+        ["--automatic-trigger", "external", "--controller", "other"]
+        if wrong else ["--automatic-trigger", "manager"]
+    )
+    request.spec = RequestSpec(
+        "manager", tuple(arguments), cwd=str(tmp_path), source=driver._source_key(),
+        context=(
+            ("WORKTREE_MANAGER_ROOT", str(root)),
+            ("COPILOT_EXTENSIONS_TOOLCHAIN_CONFIG", str(tmp_path / "selected.conf")),
+            ("COPILOT_EXTENSIONS_TOOLCHAIN_REQUEST", "1"),
+        ),
+    )
+    request.state = "running"
+
+    class Custody:
+        request_id = request.id
+        root = tmp_path
+
+        def __enter__(self) -> Custody:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            pass
+
+        def assert_owned(self) -> None:
+            pass
+
+    calls: list[str] = []
+
+    def configure(*, root: Path, apply: bool) -> None:
+        assert root == tmp_path / "manager" and apply is True
+        calls.append("configure")
+
+    def handoff(*args: object, **kwargs: object) -> int:
+        calls.append("handoff")
+        return 7
+
+    monkeypatch.setattr(update_driver, "borrowed_custody", Custody)
+    monkeypatch.setattr(update_driver, "status", lambda *a, **k: request)
+    monkeypatch.setattr(toolchain_config, "configure_selected", configure)
+    monkeypatch.setattr(project_update_controller, "handoff", handoff)
+    assert driver.cmd_update_request(arguments) == (7 if state == "allowed" else 3)
+    assert calls == (["configure", "handoff"] if state == "allowed" else [])
+
+
+def test_bootstrap_repair_cannot_hide_after_ordinary_arguments() -> None:
     with pytest.raises(SystemExit):
         driver.parse_options(["--force", "--repair-engine", "/fresh/source"])
 
 
-def test_detach_json_is_an_observer_option_not_an_installer_argument():
+def test_detach_json_is_an_observer_option_not_an_installer_argument() -> None:
     options, forwarded = driver.parse_options(["--detach", "--json", "--force"])
     assert options.detach and options.json
     assert forwarded == ["--force"]
@@ -71,7 +221,9 @@ def test_detach_json_is_an_observer_option_not_an_installer_argument():
     (["--force"], True), (["--force-runtime", "agent-bridge"], True),
     (["--recreate-venv"], True), (["--repair-engine", "/fresh/source"], True),
 ])
-def test_operator_repair_classification_is_persisted(queued, flags, repair):
+def test_operator_repair_classification_is_persisted(
+    queued: Queued, flags: list[str], repair: bool,
+) -> None:
     seen, _request = queued
     assert driver.cmd_update_request(flags) == 6
     assert seen["spec"].repair is repair
@@ -85,12 +237,12 @@ def test_operator_repair_classification_is_persisted(queued, flags, repair):
     ["--recover-for-repair", "--auth-report"],
     ["--recover-for-repair", "--detach"],
 ])
-def test_operator_recovery_rejects_unrelated_modes(flags):
+def test_operator_recovery_rejects_unrelated_modes(flags: list[str]) -> None:
     with pytest.raises(SystemExit):
         driver.parse_options(flags)
 
 
-def test_explicit_operator_recovery_reports_authority_not_native_proof(queued, monkeypatch, capsys):
+def test_explicit_operator_recovery_reports_authority_not_native_proof(queued: Queued, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     import json
     import update_driver
 
@@ -99,7 +251,7 @@ def test_explicit_operator_recovery_reports_authority_not_native_proof(queued, m
     request.recovery_authority, request.released_at = "operator_repair", 2.0
     request.settled_at = request.settlement_kind = None
 
-    def recover(*, authorized):
+    def recover(*, authorized: bool) -> tuple[object, ...]:
         assert authorized is True
         return (request,)
 
@@ -127,14 +279,22 @@ def test_explicit_operator_recovery_reports_authority_not_native_proof(queued, m
     ["--request-status", "one", "--engine-acquisition-timeout", "600"],
     ["--recovery-status", "--engine-acquisition-timeout", "600"],
     ["--auth-report", "--engine-acquisition-timeout", "600"],
+    ["--automatic-trigger", "unknown"],
+    ["--automatic-trigger", "external"],
+    ["--controller", "example"],
+    ["--automatic-trigger", "manager", "--controller", "example"],
+    ["--automatic-trigger", "manager", "--auth-report"],
+    ["--request-status", "one", "--unattended"],
+    ["--recovery-status", "--unattended"],
+    ["--auth-report", "--unattended"],
 ])
-def test_invalid_observer_combinations_refuse(flags):
+def test_invalid_observer_combinations_refuse(flags: list[str]) -> None:
     with pytest.raises(SystemExit) as error:
         driver.parse_options(flags)
     assert error.value.code == 2
 
 
-def test_request_context_never_persists_credentials(monkeypatch):
+def test_request_context_never_persists_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("GH_TOKEN", "synthetic-secret")
     monkeypatch.setenv("GITHUB_TOKEN", "other-synthetic-secret")
     monkeypatch.setenv("AGENT_WORKTREES_UPDATE_CONTEXT", "example-context")
@@ -145,8 +305,8 @@ def test_request_context_never_persists_credentials(monkeypatch):
 
 
 def test_relative_home_is_captured_from_execution_directory_not_source_anchor(
-    tmp_path, monkeypatch,
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from worktree_manager.source_config import SOURCE_ANCHOR_ENV
 
     caller, anchor = tmp_path / "caller", tmp_path / "anchor"
@@ -163,7 +323,7 @@ def test_relative_home_is_captured_from_execution_directory_not_source_anchor(
         assert driver.request_context()["AGENT_HOME"] == str(caller / "state")
 
 
-def test_cold_bootstrap_context_requires_no_uninstalled_manager_dependencies():
+def test_cold_bootstrap_context_requires_no_uninstalled_manager_dependencies() -> None:
     import os
     import subprocess
     import sys
@@ -182,12 +342,14 @@ assert 'worktree_identity' not in sys.modules
         [sys.executable, "-I", "-S", "-B", "-c", program,
          str(Path(__file__).resolve().parents[1] / "src")],
         capture_output=True, text=True, timeout=15,
-        **({"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}),
+        **({"creationflags": getattr(subprocess, "CREATE_NO_WINDOW")} if os.name == "nt" else {}),
     )
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-def test_queue_captures_consumed_provider_without_restoring_ambient_transport(queued, monkeypatch):
+def test_queue_captures_consumed_provider_without_restoring_ambient_transport(
+    queued: Queued, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     import json
     from worktree_manager import engine_client
 
@@ -198,12 +360,15 @@ def test_queue_captures_consumed_provider_without_restoring_ambient_transport(qu
     assert driver.cmd_update_request([]) == 6
     assert json.loads(dict(seen["spec"].context)[engine_client.ENGINE_ARGV_ENV]) == provider
     assert engine_client.ENGINE_ARGV_ENV in seen["runner"].context_keys
-    assert engine_client.ENGINE_ARGV_ENV not in driver.os.environ
+    assert engine_client.ENGINE_ARGV_ENV not in os.environ
 
 
 @pytest.mark.parametrize("flags", [[], ["--detach"]], ids=["wait", "detach"])
 @pytest.mark.parametrize("context", ["", "relative", "missing", "file"])
-def test_invalid_context_refuses_before_submission(queued, monkeypatch, tmp_path, capsys, flags, context):
+def test_invalid_context_refuses_before_submission(
+    queued: Queued, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    capsys: pytest.CaptureFixture[str], flags: list[str], context: str,
+) -> None:
     seen, _request = queued
     path = tmp_path / context
     if context == "file":
@@ -216,7 +381,9 @@ def test_invalid_context_refuses_before_submission(queued, monkeypatch, tmp_path
     assert "existing absolute directory" in capsys.readouterr().err
 
 
-def test_source_identity_preserves_explicit_selection(tmp_path, monkeypatch):
+def test_source_identity_preserves_explicit_selection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from worktree_manager.runtime_source_config import RuntimeSource
     from worktree_manager import self_install
 
@@ -231,7 +398,9 @@ def test_source_identity_preserves_explicit_selection(tmp_path, monkeypatch):
     }
 
 
-def test_relative_source_is_anchored_before_worker_changes_directory(tmp_path, monkeypatch):
+def test_relative_source_is_anchored_before_worker_changes_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from worktree_manager import self_install
 
     monkeypatch.chdir(tmp_path)
@@ -244,8 +413,8 @@ def test_relative_source_is_anchored_before_worker_changes_directory(tmp_path, m
 
 
 def test_installed_cli_retains_inherited_source_anchor_separately_from_runner_cwd(
-    tmp_path, monkeypatch,
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     import update_driver
     from update_driver.authority import UpdateAuthority
     from worktree_manager import engine_client, source_config
@@ -260,10 +429,10 @@ def test_installed_cli_retains_inherited_source_anchor_separately_from_runner_cw
     source_config.set_source(repo="selected-source", ref="dev", root=root)
     monkeypatch.chdir(caller)
     admitted = driver._source_key()
-    seen = {}
+    seen: QueueCapture = {}
 
-    def enqueue(spec, *, runner):
-        seen.update(spec=spec, runner=runner)
+    def enqueue(spec: RequestSpec, *, runner: TrustedRunner) -> SimpleNamespace:
+        seen.update({"spec": spec, "runner": runner})
         return SimpleNamespace(
             id="anchored-request", state="pending", exit_code=None, error=None,
             log_path=tmp_path / "update.log",
@@ -288,10 +457,12 @@ def test_installed_cli_retains_inherited_source_anchor_separately_from_runner_cw
         assert driver.source_identity()["repo"] == str(anchor / "selected-source")
         source_config.set_source(repo="changed-source", root=root)
         assert driver._source_key() != admitted
-    assert driver.os.environ[source_config.SOURCE_ANCHOR_ENV] == str(worker)
+    assert os.environ[source_config.SOURCE_ANCHOR_ENV] == str(worker)
 
 
-def test_installed_cli_refuses_relative_inherited_source_anchor_before_enqueue(queued, monkeypatch):
+def test_installed_cli_refuses_relative_inherited_source_anchor_before_enqueue(
+    queued: Queued, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from worktree_manager.source_config import SOURCE_ANCHOR_ENV
 
     seen, _request = queued
@@ -300,7 +471,9 @@ def test_installed_cli_refuses_relative_inherited_source_anchor_before_enqueue(q
     assert seen == {}
 
 
-def test_credential_bearing_source_is_not_written_to_queue(tmp_path, monkeypatch):
+def test_credential_bearing_source_is_not_written_to_queue(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from worktree_manager import self_install
 
     monkeypatch.setattr(self_install, "default_root", lambda: tmp_path)
@@ -309,46 +482,9 @@ def test_credential_bearing_source_is_not_written_to_queue(tmp_path, monkeypatch
         driver.source_identity()
 
 
-@pytest.fixture
-def queued(monkeypatch, tmp_path):
-    import update_driver
-    from worktree_manager import __main__ as manager
-    from worktree_manager import engine_client
-    from update_driver.authority import UpdateAuthority
-
-    seen = {}
-    request = SimpleNamespace(
-        id="synthetic-request", state="pending", exit_code=None, error=None,
-        log_path=tmp_path / "update.log",
-    )
-
-    def enqueue(spec, *, runner):
-        seen["spec"], seen["runner"] = spec, runner
-        request.spec = spec
-        return request
-
-    def wait(request_id, **kwargs):
-        seen["wait"] = request_id
-        return SimpleNamespace(**{**vars(request), "state": "completed", "exit_code": 6})
-
-    def forbidden(*args, **kwargs):
-        pytest.fail("ordinary caller executed the installer")
-
-    monkeypatch.setattr(update_driver, "borrowed_custody", lambda: None)
-    monkeypatch.setattr(update_driver, "current_authority", lambda **_kwargs: UpdateAuthority())
-    monkeypatch.setattr(update_driver, "enqueue", enqueue)
-    monkeypatch.setattr(update_driver, "runtime_command", lambda module, args=(): (
-        (str(tmp_path / "python.exe"), "-m", module, *args), {},
-    ))
-    monkeypatch.setattr(update_driver, "ensure_worker", lambda *args, **kwargs: seen.update(worker=args))
-    monkeypatch.setattr(update_driver, "wait", wait)
-    monkeypatch.setattr(driver, "source_identity", lambda: {"repo": "synthetic-source", "ref": "fixed"})
-    monkeypatch.setattr(engine_client, "get_value", lambda *_args: "")
-    monkeypatch.setattr(manager, "_cmd_update", forbidden)
-    return seen, request
-
-
-def test_standalone_authority_skips_controller_before_manager_enqueue(queued, monkeypatch):
+def test_standalone_authority_skips_controller_before_manager_enqueue(
+    queued: Queued, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     import update_driver
     from update_driver.authority import selection
     from worktree_manager import engine_client
@@ -364,7 +500,10 @@ def test_standalone_authority_skips_controller_before_manager_enqueue(queued, mo
     assert "--no-project-controller" in seen["runner"].argv
 
 
-def test_public_submission_and_status_report_superseded_request(queued, monkeypatch, tmp_path, capsys):
+def test_public_submission_and_status_report_superseded_request(
+    queued: Queued, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     import json
     import update_driver
     from update_driver import core
@@ -381,10 +520,13 @@ def test_public_submission_and_status_report_superseded_request(queued, monkeypa
     result = json.loads(capsys.readouterr().out)
     assert result["state"] == "completed" and result["exit_code"] == 125
     assert second in result["error"] and "nothing ran" in result["error"]
-    assert core.status(second).state == "pending"
+    pending = core.status(second)
+    assert not isinstance(pending, tuple) and pending.state == "pending"
 
 
-def test_downlevel_driver_refuses_cleanly_without_queueing(queued, monkeypatch, capsys):
+def test_downlevel_driver_refuses_cleanly_without_queueing(
+    queued: Queued, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
     import update_driver
 
     seen, _request = queued
@@ -394,13 +536,13 @@ def test_downlevel_driver_refuses_cleanly_without_queueing(queued, monkeypatch, 
     assert "lacks authority support" in capsys.readouterr().err
 
 
-def test_project_authority_hands_manager_updates_to_its_selected_project(queued, monkeypatch):
+def test_project_authority_hands_manager_updates_to_its_selected_project(queued: Queued, monkeypatch: pytest.MonkeyPatch) -> None:
     import update_driver
     from update_driver.authority import selection
     from worktree_manager import engine_client
 
     seen, _request = queued
-    calls = []
+    calls: list[tuple[str | None, list[str], dict[str, object]]] = []
     monkeypatch.setattr(
         update_driver, "current_authority", lambda **_kwargs: selection("project", "harness"),
     )
@@ -412,7 +554,7 @@ def test_project_authority_hands_manager_updates_to_its_selected_project(queued,
     )
     monkeypatch.setattr(
         engine_client, "run_engine_passthrough",
-        lambda project, args, **kwargs: calls.append((project, args, kwargs)) or 47,
+        lambda project, args, **kwargs: record_result(calls, (project, args, kwargs), 47),
     )
     assert driver.cmd_update_request(["--project", "different", "--force"]) == 47
     assert calls == [("harness", ["update", "--force"], {})]
@@ -420,7 +562,9 @@ def test_project_authority_hands_manager_updates_to_its_selected_project(queued,
 
 
 @pytest.mark.parametrize("flags", [[], ["--no-project-controller"], ["--target", "worktree-manager"]])
-def test_project_authority_never_falls_back_to_manager(queued, monkeypatch, flags):
+def test_project_authority_never_falls_back_to_manager(
+    queued: Queued, monkeypatch: pytest.MonkeyPatch, flags: list[str],
+) -> None:
     import update_driver
     from update_driver.authority import selection
     from worktree_manager import engine_client
@@ -438,10 +582,10 @@ def test_project_authority_never_falls_back_to_manager(queued, monkeypatch, flag
     [], ["--detach", "--json"], ["--wait"], ["--supervised-debug"],
 ])
 @pytest.mark.parametrize("project", [["--project", "example"], ["--project=example"]])
-def test_project_controller_routes_before_manager_source(queued, monkeypatch, observer, project):
+def test_project_controller_routes_before_manager_source(queued: Queued, monkeypatch: pytest.MonkeyPatch, observer: list[str], project: list[str]) -> None:
     from worktree_manager import engine_client
 
-    calls = []
+    calls: list[tuple[str | None, list[str], dict[str, object]]] = []
     monkeypatch.setattr(
         engine_client, "get_value",
         lambda project, key: "tools/update.py" if (project, key) == (
@@ -450,7 +594,7 @@ def test_project_controller_routes_before_manager_source(queued, monkeypatch, ob
     )
     monkeypatch.setattr(
         engine_client, "run_engine_passthrough",
-        lambda project, args, **kwargs: calls.append((project, args, kwargs)) or 47,
+        lambda project, args, **kwargs: record_result(calls, (project, args, kwargs), 47),
     )
     monkeypatch.setattr(driver, "_source_key", lambda: pytest.fail("Manager source queried"))
     assert driver.cmd_update_request([*project, "--force", *observer]) == 47
@@ -460,12 +604,326 @@ def test_project_controller_routes_before_manager_source(queued, monkeypatch, ob
     )]
 
 
+@pytest.mark.parametrize("configured", [False, True])
+@pytest.mark.parametrize("trigger,owner", [
+    (["--automatic-trigger", "manager"], "manager"),
+    (["--automatic-trigger=external", "--controller=example"], "external"),
+    (["--automatic-trigger", "legacy-agent-machines"], None),
+])
+def test_automatic_controller_handoff_admits_owner_and_normalizes_engine_flags(
+    queued: Queued, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, configured: bool, trigger: list[str], owner: Owner | None,
+) -> None:
+    import update_driver
+    from update_driver.authority import UpdateAuthority, selection
+    from worktree_manager import automatic_updates_policy as policy, engine_client
+    from zdd.cutover_lock import CutoverLock
+
+    seen, request = queued
+    root = tmp_path / "manager"
+    monkeypatch.setenv("WORKTREE_MANAGER_ROOT", str(root))
+    if owner is not None:
+        policy.configure(
+            root, owner=owner, provenance="user", project="example",
+            external_controller="example" if owner == "external" else None,
+        )
+    monkeypatch.setattr(
+        update_driver, "current_authority",
+        lambda **_kwargs: selection("project", "harness") if configured else UpdateAuthority(),
+    )
+    project = "harness" if configured else "example"
+    monkeypatch.setattr(
+        engine_client, "get_value",
+        lambda selected, key: "tools/update.py" if (selected, key) == (
+            project, "update-controller",
+        ) else pytest.fail("wrong project controller probed"),
+    )
+    calls: list[tuple[str | None, list[str], dict[str, object]]] = []
+
+    def execute(selected: str | None, arguments: list[str], **options: object) -> int:
+        # Admission must not hold the Manager transaction across its engine child.
+        with CutoverLock(policy.state_dir(root) / "update-transaction"):
+            calls.append((selected, arguments, options))
+        return 4
+
+    monkeypatch.setattr(engine_client, "run_engine_passthrough", execute)
+    assert driver.cmd_update_request([
+        *trigger, "--project", "example", "--no-anchor-sync", "--detach", "--json",
+    ]) == 0
+    assert calls == []
+    assert seen["spec"].backend == "manager"
+    assert seen["spec"].project == project
+    assert seen["spec"].authority == ("project" if configured else "")
+    assert dict(seen["spec"].context)["WORKTREE_MANAGER_ROOT"] == str(root)
+    retained, _ = driver.parse_options(list(seen["spec"].argv), allow_receiver_options=True)
+    assert retained.auto is True
+    assert retained.automatic_trigger == ("legacy-agent-machines" if owner is None else owner)
+    assert retained.controller == ("example" if owner == "external" else None)
+
+    class Custody:
+        request_id = request.id
+        root = tmp_path
+
+        def __enter__(self) -> Custody:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            pass
+
+    request.state = "running"
+    monkeypatch.setattr(update_driver, "borrowed_custody", Custody)
+    monkeypatch.setattr(update_driver, "status", lambda *_args, **_kwargs: request)
+    assert driver.cmd_update_request(list(request.spec.argv)) == 4
+    assert calls == [(
+        project, ["update", "--no-anchor-sync", "--auto"], {},
+    )]
+
+
+@pytest.mark.parametrize("origin", ["manager", "external", "legacy-agent-machines"])
+@pytest.mark.parametrize("callback", [False, True])
+@pytest.mark.parametrize("code,outcome", [(0, "verified_current"), (4, "auth_required")])
+def test_public_automatic_controller_owns_scheduled_telemetry(
+    queued: Queued, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, origin: str, callback: bool, code: int, outcome: str,
+) -> None:
+    from contextlib import nullcontext
+    import os
+    import update_driver
+    import update_telemetry as telemetry
+    from test_automatic_updates_telemetry import _arguments, _assert_events, _assert_status
+    from worktree_manager import __main__ as manager, automatic_updates_cli as admission
+    from worktree_manager import automatic_updates_policy as policy, engine_client
+    from worktree_manager import runtime_source_update, update_bootstrap, update_orchestration
+    from zdd.cutover_lock import CutoverLock
+
+    _, request = queued
+    root = tmp_path / "manager"
+    home = tmp_path / "telemetry"
+    monkeypatch.setenv("WORKTREE_MANAGER_ROOT", str(root))
+    monkeypatch.setenv("COPILOT_EXTENSIONS_UPDATE_HOME", str(home))
+    for key in (telemetry.ENV_RUN_ID, telemetry.ENV_EVENTS, telemetry.ENV_OWNER):
+        monkeypatch.delenv(key, raising=False)
+    if origin != "legacy-agent-machines":
+        assert origin in {"manager", "external"}
+        policy.configure(
+            root, owner="manager" if origin == "manager" else "external", provenance="user", project="example",
+            external_controller="example-controller" if origin == "external" else None,
+        )
+    monkeypatch.setattr(engine_client, "get_value", lambda *_args: "tools/update.py")
+    assert driver.cmd_update_request([*_arguments(origin), "--project", "example", "--detach"]) == 0
+    assert not home.exists()  # Admission alone must not open an installation telemetry run.
+    assert not (set(dict(request.spec.context)) & set(driver._TELEMETRY_KEYS))
+    assert set(driver._TELEMETRY_KEYS) <= set(request.runner.context_keys)
+
+    class Custody:
+        request_id = request.id
+        root = tmp_path
+
+        def __enter__(self) -> Custody:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            pass
+
+        def assert_owned(self) -> None:
+            pass
+
+    request.state = "running"
+    monkeypatch.setattr(update_driver, "borrowed_custody", Custody)
+    monkeypatch.setattr(update_driver, "status", lambda *_args, **_kwargs: request)
+    monkeypatch.setattr(update_orchestration, "preflight_runtime_source", lambda *a, **k: True)
+    monkeypatch.setattr(runtime_source_update, "repair_selection", lambda args: nullcontext(None))
+    monkeypatch.setattr(update_bootstrap, "prepare_update", lambda args: SimpleNamespace(
+        exit_code=0, arguments=args, fresh_manager=False, environment={},
+    ))
+    monkeypatch.setattr(
+        manager, "_cmd_update",
+        lambda args: admission.guarded_update(args, manager._cmd_update_recorded),
+    )
+    callbacks = []
+
+    def manager_steps(_arguments: list[str], run: UpdateRun, **_options: object) -> int:
+        assert run._run is not None
+        callbacks.append(run._run.run_id)
+        with run.self_update_phase():
+            run.record_self_update("already-current", False, None)
+        return code
+
+    monkeypatch.setattr(manager, "_cmd_update_steps", manager_steps)
+
+    def engine(project: str | None, arguments: list[str], **_options: object) -> int:
+        assert project == "example" and arguments == ["update", "--auto"]
+        with CutoverLock(policy.state_dir(root) / "update-transaction"):
+            pass
+        active = _assert_status(home, origin, "in_progress")["run"]["id"]
+        participant = telemetry.Run.from_env_or_new("engine")
+        assert not participant.is_owner and participant.run_id == active
+        participant.target("runtime_reconcile", "engine", telemetry.VERIFIED_CURRENT)
+        if callback:
+            assert driver.cmd_update_request(["--auto", "--no-project-controller"]) == code
+            assert os.environ[telemetry.ENV_RUN_ID] == active
+        return participant.finish(telemetry.outcome_for_exit_code(code)[0])
+
+    monkeypatch.setattr(engine_client, "run_engine_passthrough", engine)
+    assert driver.cmd_update_request(list(request.spec.argv)) == code
+    status = _assert_status(home, origin, outcome)
+    events = _assert_events(status, origin)
+    assert {event["run_id"] for event in events} == {status["run"]["id"]}
+    assert any(event["proc"] == "engine" and event["phase"] == "runtime_reconcile" for event in events)
+    assert callbacks == ([status["run"]["id"]] if callback else [])
+    assert not (set(os.environ) & set(driver._TELEMETRY_KEYS))
+
+
+@pytest.mark.parametrize("refusal,code", [
+    ("disabled", 3), ("wrong-controller", 3), ("locked", 5),
+])
+def test_automatic_controller_handoff_refuses_before_engine_execution(
+    queued: Queued, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, refusal: str, code: int,
+) -> None:
+    from contextlib import nullcontext
+    import update_driver
+    from worktree_manager import automatic_updates_policy as policy, engine_client
+    from zdd.cutover_lock import CutoverLock
+
+    seen, request = queued
+    root = tmp_path / "manager"
+    monkeypatch.setenv("WORKTREE_MANAGER_ROOT", str(root))
+    monkeypatch.setenv("COPILOT_EXTENSIONS_UPDATE_HOME", str(tmp_path / "telemetry"))
+    if refusal != "disabled":
+        policy.configure(
+            root, owner="external", provenance="user", external_controller="selected",
+        )
+    monkeypatch.setattr(engine_client, "get_value", lambda *_args: "tools/update.py")
+    monkeypatch.setattr(
+        engine_client, "run_engine_passthrough",
+        lambda *_args, **_kwargs: pytest.fail("refused automatic trigger reached engine"),
+    )
+    arguments = [
+        "--automatic-trigger", "external", "--controller",
+        "other" if refusal == "wrong-controller" else "selected",
+        "--project", "example",
+    ]
+    assert driver.cmd_update_request([*arguments, "--detach"]) == 0
+    assert seen["spec"].backend == "manager"
+
+    class Custody:
+        request_id = request.id
+        root = tmp_path
+
+        def __enter__(self) -> Custody:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            pass
+
+        def assert_owned(self) -> None:
+            pass
+
+    request.state = "running"
+    monkeypatch.setattr(update_driver, "borrowed_custody", Custody)
+    monkeypatch.setattr(update_driver, "status", lambda *_args, **_kwargs: request)
+    guard = CutoverLock(policy.state_dir(root) / "update-transaction")
+    with guard if refusal == "locked" else nullcontext():
+        assert driver.cmd_update_request(list(request.spec.argv)) == code
+
+
+@pytest.mark.parametrize("configured", [False, True])
+@pytest.mark.parametrize("owner", ["manager", "external", "legacy-agent-machines"])
+@pytest.mark.parametrize("change", [
+    "disabled", "different-owner", "unchanged", "callback-disable", "callback-relabel",
+])
+def test_durable_project_request_rechecks_retained_automatic_owner(
+    queued: Queued, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, configured: bool, owner: str, change: str,
+) -> None:
+    import sys
+    import update_driver
+    from update_driver import core
+    from single_instance_lease.operation import OperationLockedError
+    from update_driver.authority import UpdateAuthority, selection
+    from update_driver.participant import borrowed_custody
+    from worktree_manager import __main__ as manager, engine_client
+    from worktree_manager import automatic_updates_cli as admission, automatic_updates_policy as policy
+
+    seen, _ = queued
+    root = tmp_path / "manager"
+    monkeypatch.setenv("WORKTREE_MANAGER_ROOT", str(root))
+    monkeypatch.setenv("COPILOT_EXTENSIONS_UPDATE_HOME", str(tmp_path / "telemetry"))
+    if owner != "legacy-agent-machines":
+        assert owner in {"manager", "external"}
+        policy.configure(
+            root, owner="manager" if owner == "manager" else "external", provenance="user", project="example",
+            external_controller="selected" if owner == "external" else None,
+        )
+    selected = selection("project", "example") if configured else UpdateAuthority()
+    monkeypatch.setattr(update_driver, "current_authority", lambda **_kwargs: selected)
+    monkeypatch.setattr(engine_client, "get_value", lambda *_args: "tools/update.py")
+    flags = [
+        "--automatic-trigger", owner, "--project", "example",
+        *(["--controller", "selected"] if owner == "external" else []),
+    ]
+    assert driver.cmd_update_request([*flags, "--detach"]) == 0
+    queue_root = tmp_path / "queue"
+    if configured:
+        update_driver.change_authority(
+            "project", project="example", root=queue_root, timeout=5,
+            verify_capabilities=lambda _deadline: True,
+        )
+    request = core.enqueue(
+        seen["spec"], root=queue_root,
+        runner=update_driver.TrustedRunner((sys.executable, "-c", "pass"), str(tmp_path)),
+    )
+    assert core.status(request.id, root=queue_root).spec == seen["spec"]
+    if change in {"disabled", "different-owner"}:
+        policy.configure(root, owner="disabled", provenance="user")
+        if change == "different-owner":
+            policy.configure(
+                root, owner="external", provenance="user", external_controller="replacement",
+            )
+    monkeypatch.setenv("WORKTREE_MANAGER_ROOT", str(tmp_path / "unrelated-manager"))
+    engine_calls: list[list[str]] = []
+    installs: list[str | None] = []
+
+    def engine(project: str | None, arguments: list[str], **_kwargs: object) -> int:
+        assert project == "example" and arguments == ["update", "--auto"]
+        assert os.environ["WORKTREE_MANAGER_ROOT"] == str(root)
+        engine_calls.append(arguments)
+        if change == "callback-disable":
+            with pytest.raises(OperationLockedError):
+                policy.configure(root, owner="disabled", provenance="user")
+        return driver.cmd_update_request([
+            "--project", project, "--no-project-controller", "--auto",
+            *(["--automatic-trigger", "external", "--controller", "replacement"]
+              if change == "callback-relabel" else []),
+        ])
+
+    monkeypatch.setattr(engine_client, "run_engine_passthrough", engine)
+    monkeypatch.setattr(
+        manager, "_cmd_update",
+        lambda arguments: admission.guarded_update(
+            arguments,
+            lambda _flags, _trigger, automatic: record_result(installs, automatic, 0),
+        ),
+    )
+
+    def execute(transaction: Transaction) -> int:
+        monkeypatch.setattr(
+            update_driver, "borrowed_custody",
+            lambda: borrowed_custody(root=queue_root, environ=transaction.participant_env()),
+        )
+        return driver.cmd_update_request(list(transaction.request.spec.argv))
+
+    assert core.drain(root=queue_root, executor=execute) == 0
+    result = core.status(request.id, root=queue_root)
+    expected = 0 if change in {"unchanged", "callback-disable"} else (1 if change == "callback-relabel" else 3)
+    assert result.state == "completed" and result.exit_code == expected
+    assert len(engine_calls) == (1 if change.startswith("callback-") or change == "unchanged" else 0)
+    assert installs == ([owner] if change in {"unchanged", "callback-disable"} else [])
+    assert os.environ["WORKTREE_MANAGER_ROOT"] == str(tmp_path / "unrelated-manager")
+
+
 @pytest.mark.parametrize("root_form", ["default", "relative"])
 def test_project_controller_handoff_freezes_manager_policy_root(
-    queued, monkeypatch, tmp_path, root_form,
-):
+    queued: Queued, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, root_form: str,
+) -> None:
     import os
-    from update_driver import RequestSpec
     from update_driver.core import automatic_update_refusal
     from worktree_manager import engine_client
 
@@ -486,48 +944,40 @@ def test_project_controller_handoff_freezes_manager_policy_root(
         monkeypatch.delenv("WORKTREE_MANAGER_ROOT", raising=False)
     else:
         monkeypatch.setenv("WORKTREE_MANAGER_ROOT", "manager")
-    seen = []
-    monkeypatch.setattr(engine_client, "get_value", lambda *_args: "tools/update.py")
+    seen, _request = queued
 
-    def execute(_project, arguments, **_kwargs):
-        context = {
-            "WORKTREE_MANAGER_ROOT": os.environ.get("WORKTREE_MANAGER_ROOT", ""),
-            "COPILOT_EXTENSIONS_CONTEXT": os.environ["COPILOT_EXTENSIONS_CONTEXT"],
-        }
-        request = RequestSpec(
-            backend="engine", argv=tuple(arguments[1:]), cwd=str(caller),
-            context=tuple(context.items()),
-        )
-        seen.append((context, automatic_update_refusal(request)))
-        return 0
+    def forbidden(*args: object, **kwargs: object) -> NoReturn:
+        pytest.fail("automatic update bypassed the durable receiver")
 
-    monkeypatch.setattr(engine_client, "run_engine_passthrough", execute)
-    assert driver.cmd_update_request(["--project", "example", "--auto"]) == 0
-    assert seen[0][0]["WORKTREE_MANAGER_ROOT"] == str(root.resolve())
-    assert "maintenance.automatic is false" in seen[0][1]
+    monkeypatch.setattr(engine_client, "get_value", forbidden)
+    monkeypatch.setattr(engine_client, "run_engine_passthrough", forbidden)
+    assert driver.cmd_update_request(["--project", "example", "--auto"]) == 6
+    assert dict(seen["spec"].context)["WORKTREE_MANAGER_ROOT"] == str(root.resolve())
+    refusal = automatic_update_refusal(seen["spec"])
+    assert refusal is not None and "maintenance.automatic is false" in refusal
     assert os.environ.get("WORKTREE_MANAGER_ROOT") == (
         None if root_form == "default" else "manager"
     )
 
 
-def test_project_controller_preserves_explicit_manager_skip(queued, monkeypatch):
+def test_project_controller_preserves_explicit_manager_skip(queued: Queued, monkeypatch: pytest.MonkeyPatch) -> None:
     from worktree_manager import engine_client
 
-    calls = []
+    calls: list[tuple[str | None, list[str]]] = []
     monkeypatch.setattr(engine_client, "get_value", lambda *_args: "tools/update.py")
     monkeypatch.setattr(
         engine_client, "run_engine_passthrough",
-        lambda project, args, **kwargs: calls.append((project, args)) or 0,
+        lambda project, args, **kwargs: record_result(calls, (project, args), 0),
     )
     assert driver.cmd_update_request(["--project", "example", "--no-manager", "--force"]) == 0
     assert calls == [("example", ["update", "--no-manager", "--force"])]
 
 
 @pytest.mark.parametrize("project", [None, "missing"])
-def test_neutral_controller_probe_does_not_block_manager_update(queued, monkeypatch, project):
+def test_neutral_controller_probe_does_not_block_manager_update(queued: Queued, monkeypatch: pytest.MonkeyPatch, project: str | None) -> None:
     from worktree_manager import engine_client, project_update_controller
 
-    def missing_project(*_args):
+    def missing_project(*_args: object) -> NoReturn:
         raise project_update_controller._NoProjectResolved("Could not resolve a project for 'get'.")
 
     seen, _request = queued
@@ -537,42 +987,52 @@ def test_neutral_controller_probe_does_not_block_manager_update(queued, monkeypa
     assert ("spec" in seen) is (project is None)
 
 
+@pytest.mark.parametrize("automatic", [False, True])
 def test_project_controller_routes_borrowed_request_before_manager_source(
-    queued, monkeypatch, tmp_path,
-):
+    queued: Queued, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, automatic: bool,
+) -> None:
     import update_driver
-    from worktree_manager import engine_client
+    from worktree_manager import automatic_updates_policy as policy, engine_client
+
+    flags = ["--project", "example", "--force"]
+    context: tuple[tuple[str, str], ...] = ()
+    if automatic:
+        root = tmp_path / "manager"
+        policy.configure(root, owner="manager", provenance="user", project="example")
+        flags += ["--automatic-trigger", "manager"]
+        context = (("WORKTREE_MANAGER_ROOT", str(root)),)
 
     class Custody:
         request_id = "synthetic-request"
         root = tmp_path
 
-        def __enter__(self):
+        def __enter__(self) -> Custody:
             return self
 
-        def __exit__(self, *_args):
+        def __exit__(self, *_args: object) -> None:
             pass
 
     request = SimpleNamespace(
         state="running",
         spec=SimpleNamespace(
-            backend="manager", context=(), killswitch_path=None, cwd=str(tmp_path),
+            backend="manager", context=context, killswitch_path=None, cwd=str(tmp_path),
+            argv=tuple(flags),
         ),
     )
-    calls = []
+    calls: list[tuple[str | None, list[str]]] = []
     monkeypatch.setattr(update_driver, "borrowed_custody", lambda: Custody())
     monkeypatch.setattr(update_driver, "status", lambda *_args, **_kwargs: request)
     monkeypatch.setattr(engine_client, "get_value", lambda *_args: "tools/update.py")
     monkeypatch.setattr(
         engine_client, "run_engine_passthrough",
-        lambda project, args, **kwargs: calls.append((project, args)) or 47,
+        lambda project, args, **kwargs: record_result(calls, (project, args), 4 if automatic else 47),
     )
     monkeypatch.setattr(driver, "_source_key", lambda: pytest.fail("Manager source queried"))
-    assert driver.cmd_update_request(["--project", "example", "--force"]) == 47
-    assert calls == [("example", ["update", "--force"])]
+    assert driver.cmd_update_request(flags) == (4 if automatic else 47)
+    assert calls == [("example", ["update", *(["--auto"] if automatic else []), "--force"])]
 
 
-def test_legacy_project_request_reaches_manager_controller_under_real_custody(tmp_path, monkeypatch):
+def test_legacy_project_request_reaches_manager_controller_under_real_custody(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import sqlite3
     import sys
     import update_driver
@@ -592,15 +1052,15 @@ def test_legacy_project_request_reaches_manager_controller_under_real_custody(tm
     )
     with sqlite3.connect(root / "queue.sqlite3") as db:
         db.execute("PRAGMA user_version=5")
-    calls = []
+    calls: list[tuple[str | None, list[str]]] = []
     monkeypatch.setattr(engine_client, "get_value", lambda *_args: "tools/update.py")
     monkeypatch.setattr(
         engine_client, "run_engine_passthrough",
-        lambda project, args, **_kwargs: calls.append((project, args)) or 0,
+        lambda project, args, **_kwargs: record_result(calls, (project, args), 0),
     )
     borrow = update_driver.borrowed_custody
 
-    def execute(transaction):
+    def execute(transaction: Transaction) -> int:
         monkeypatch.setattr(
             update_driver, "borrowed_custody",
             lambda: borrow(root=root, environ=transaction.participant_env()),
@@ -608,11 +1068,12 @@ def test_legacy_project_request_reaches_manager_controller_under_real_custody(tm
         return driver.cmd_update_request(["--project", "example", "--force"])
 
     assert update_driver.drain(root=root, executor=execute) == 0
-    assert update_driver.status(request.id, root=root).exit_code == 0
+    completed = update_driver.status(request.id, root=root)
+    assert not isinstance(completed, tuple) and completed.exit_code == 0
     assert calls == [("example", ["update", "--force"])]
 
 
-def test_borrowed_standalone_authority_stays_standalone(queued, monkeypatch, tmp_path):
+def test_borrowed_standalone_authority_stays_standalone(queued: Queued, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     import update_driver
     from update_driver.authority import selection
     from worktree_manager import __main__ as manager, engine_client
@@ -621,13 +1082,13 @@ def test_borrowed_standalone_authority_stays_standalone(queued, monkeypatch, tmp
         request_id = "synthetic-request"
         root = tmp_path
 
-        def __enter__(self):
+        def __enter__(self) -> Custody:
             return self
 
-        def __exit__(self, *_args):
+        def __exit__(self, *_args: object) -> None:
             pass
 
-        def assert_owned(self):
+        def assert_owned(self) -> None:
             pass
 
     request = SimpleNamespace(
@@ -637,7 +1098,7 @@ def test_borrowed_standalone_authority_stays_standalone(queued, monkeypatch, tmp
             authority="standalone",
         ),
     )
-    calls = []
+    calls: list[list[str]] = []
     monkeypatch.setattr(update_driver, "borrowed_custody", lambda: Custody())
     monkeypatch.setattr(update_driver, "status", lambda *_args, **_kwargs: request)
     monkeypatch.setattr(update_driver, "current_authority", lambda **_kwargs: selection("standalone"))
@@ -646,7 +1107,7 @@ def test_borrowed_standalone_authority_stays_standalone(queued, monkeypatch, tmp
         lambda *_args: pytest.fail("standalone authority probed a project controller"),
     )
     monkeypatch.setattr(driver, "_source_key", lambda: "selected")
-    monkeypatch.setattr(manager, "_cmd_update", lambda flags: calls.append(flags) or 8)
+    monkeypatch.setattr(manager, "_cmd_update", lambda flags: record_result(calls, flags, 8))
     assert driver.cmd_update_request(["--project", "example"]) == 8
     assert "--no-project-controller" in calls[0]
 
@@ -659,8 +1120,8 @@ def test_borrowed_standalone_authority_stays_standalone(queued, monkeypatch, tmp
     (("--target", "agent-bridge"), ("--target", "agent-bridge"), 1),
 ])
 def test_borrowed_project_authority_allows_controller_delegation(
-    queued, monkeypatch, tmp_path, parent_flags, child_flags, expected,
-):
+    queued: Queued, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, parent_flags: tuple[str, ...], child_flags: tuple[str, ...], expected: int,
+) -> None:
     import update_driver
     from update_driver.authority import selection
     from worktree_manager import __main__ as manager, engine_client
@@ -669,13 +1130,13 @@ def test_borrowed_project_authority_allows_controller_delegation(
         request_id = "synthetic-request"
         root = tmp_path
 
-        def __enter__(self):
+        def __enter__(self) -> Custody:
             return self
 
-        def __exit__(self, *_args):
+        def __exit__(self, *_args: object) -> None:
             pass
 
-        def assert_owned(self):
+        def assert_owned(self) -> None:
             pass
 
     request = SimpleNamespace(
@@ -684,7 +1145,7 @@ def test_borrowed_project_authority_allows_controller_delegation(
             "engine", parent_flags, project="example", cwd=str(tmp_path), authority="project",
         ),
     )
-    calls = []
+    calls: list[list[str]] = []
     monkeypatch.setattr(update_driver, "borrowed_custody", lambda: Custody())
     monkeypatch.setattr(update_driver, "status", lambda *_args, **_kwargs: request)
     monkeypatch.setattr(
@@ -694,7 +1155,7 @@ def test_borrowed_project_authority_allows_controller_delegation(
         engine_client, "get_value",
         lambda *_args: pytest.fail("delegated bypass re-entered the controller"),
     )
-    monkeypatch.setattr(manager, "_cmd_update", lambda flags: calls.append(flags) or 8)
+    monkeypatch.setattr(manager, "_cmd_update", lambda flags: record_result(calls, flags, 8))
     assert driver.cmd_update_request(["--project", "example", *child_flags]) == expected
     if expected == 8:
         assert all(flag in calls[0] for flag in child_flags)
@@ -702,7 +1163,7 @@ def test_borrowed_project_authority_allows_controller_delegation(
         assert not calls
 
 
-def test_ordinary_update_only_enqueues_and_observes_canonical_exit(queued):
+def test_ordinary_update_only_enqueues_and_observes_canonical_exit(queued: Queued) -> None:
     seen, request = queued
     assert driver.cmd_update_request(["--force", "--project", "example"]) == 6
     assert seen["spec"].argv == ("--force", "--project", "example")
@@ -715,7 +1176,7 @@ def test_ordinary_update_only_enqueues_and_observes_canonical_exit(queued):
 @pytest.mark.parametrize("root_form", ["absolute", "relative", "home"])
 @pytest.mark.parametrize("enabled", [False, True])
 def test_submission_keeps_selected_policy_for_automatic_and_manual_updates(
-    queued, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, root_form: str, enabled: bool,
+    queued: Queued, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, root_form: str, enabled: bool,
 ) -> None:
     import update_driver
     from update_driver.core import automatic_update_refusal
@@ -740,7 +1201,9 @@ def test_submission_keeps_selected_policy_for_automatic_and_manual_updates(
     monkeypatch.setenv("BOOTSTRAP_KILLSWITCH_STATE_FILE", str(tmp_path / "absent-hold.json"))
     enqueue = update_driver.enqueue
 
-    def admit(spec: update_driver.RequestSpec, *, runner: update_driver.TrustedRunner):
+    def admit(
+        spec: update_driver.RequestSpec, *, runner: update_driver.TrustedRunner,
+    ) -> update_driver.Request:
         assert dict(spec.context)["WORKTREE_MANAGER_ROOT"] == str(root.resolve())
         assert spec.cwd == str(caller.resolve())
         if reason := automatic_update_refusal(spec):
@@ -752,7 +1215,7 @@ def test_submission_keeps_selected_policy_for_automatic_and_manual_updates(
     assert ("spec" in seen) is enabled
     assert driver.cmd_update_request([]) == 6
     assert seen["spec"].argv == ()
-    assert driver.os.environ["WORKTREE_MANAGER_ROOT"] == selected[root_form]
+    assert os.environ["WORKTREE_MANAGER_ROOT"] == selected[root_form]
     assert not (caller / "~").exists()
 
 
@@ -769,7 +1232,7 @@ def test_source_identity_expands_home_before_freezing_selection(
     monkeypatch.setenv("USERPROFILE", str(home))
     monkeypatch.setenv("WORKTREE_MANAGER_ROOT", "~/manager")
     selected = home / "manager"
-    roots = []
+    roots: list[Path] = []
 
     def repo(root: Path) -> str:
         roots.append(root)
@@ -786,8 +1249,8 @@ def test_source_identity_expands_home_before_freezing_selection(
 
 @pytest.mark.parametrize("configured", [False, True])
 def test_self_install_request_uses_app_slot_workspace_and_retains_finite_owner(
-    queued, monkeypatch, tmp_path, configured,
-):
+    queued: Queued, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, configured: bool,
+) -> None:
     import update_driver
     from update_driver.authority import selection
     from worktree_manager import runtime_identity, self_install
@@ -797,7 +1260,7 @@ def test_self_install_request_uses_app_slot_workspace_and_retains_finite_owner(
     slot.mkdir(parents=True)
 
     @contextmanager
-    def no_custody():
+    def no_custody() -> Iterator[None]:
         yield None
 
     monkeypatch.setattr(
@@ -809,11 +1272,11 @@ def test_self_install_request_uses_app_slot_workspace_and_retains_finite_owner(
         self_install, "running_payload_dir",
         lambda: pytest.fail("app-only installation cannot select a source workspace"),
     )
-    monkeypatch.setattr(update_driver, "drain", lambda: seen.update(drained=True))
+    monkeypatch.setattr(update_driver, "drain", lambda: seen.update({"drained": True}))
     if configured:
         monkeypatch.setattr(update_driver, "current_authority", lambda **_kwargs: selection("standalone"))
     assert driver.self_install_request(lambda: pytest.fail("observer executed install")) == 6
-    assert seen["spec"].cwd == str(slot) and seen["runner"].cwd == str(slot)
+    assert seen["spec"].cwd == str(slot) and seen["runner"].cwd == str(slot.parent.parent)
     assert seen["spec"].project == str(slot.parent.parent)
     assert dict(seen["spec"].context)["WORKTREE_MANAGER_ROOT"] == str(slot.parent.parent)
     assert seen["runner"].argv[-2:] == ("self-install", "--apply")
@@ -821,22 +1284,24 @@ def test_self_install_request_uses_app_slot_workspace_and_retains_finite_owner(
     assert seen["drained"]
 
 
-def test_self_install_reports_project_authority_refusal(queued, monkeypatch, tmp_path, capsys):
+def test_self_install_reports_project_authority_refusal(queued: Queued, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     import update_driver
     from update_driver.authority import selection
     from worktree_manager import runtime_identity, self_install
 
     @contextmanager
-    def no_custody():
+    def no_custody() -> Iterator[None]:
         yield None
 
-    def refuse(*_args, **_kwargs):
+    def refuse(*_args: object, **_kwargs: object) -> NoReturn:
         raise update_driver.StateError("authority refusal")
 
     monkeypatch.setattr(
         self_install, "_runtime_installer", lambda: SimpleNamespace(_installation_custody=no_custody),
     )
-    monkeypatch.setattr(runtime_identity, "running_application_slot", lambda: tmp_path)
+    slot = tmp_path / "versions" / "1.2.3"
+    slot.mkdir(parents=True)
+    monkeypatch.setattr(runtime_identity, "running_application_slot", lambda: slot)
     monkeypatch.setattr(self_install, "default_root", lambda: tmp_path)
     monkeypatch.setattr(update_driver, "current_authority", lambda **_kwargs: selection("project", "example"))
     monkeypatch.setattr(update_driver, "enqueue", refuse)
@@ -844,7 +1309,47 @@ def test_self_install_reports_project_authority_refusal(queued, monkeypatch, tmp
     assert "authority refusal" in capsys.readouterr().err
 
 
-def test_fresh_repair_is_queued_without_running_in_the_observer(queued, monkeypatch):
+@pytest.mark.parametrize("flags", [
+    ["--target", "agent-bridge"],
+    ["--target", "agent-bridge", "--automatic-trigger", "manager"],
+    ["--target", "agent-bridge", "--automatic-trigger", "external", "--controller", "example"],
+    ["--target", "agent-bridge", "--auto"],
+])
+def test_public_component_update_preserves_manual_dispatch_and_automatic_admission(
+    queued: Queued, monkeypatch: pytest.MonkeyPatch, flags: list[str],
+) -> None:
+    from worktree_manager import engine_client
+
+    automatic = "--auto" in flags or "--automatic-trigger" in flags
+    dispatched = []
+
+    def passthrough(project: str | None, arguments: list[str], **options: object) -> int:
+        assert not automatic, "automatic targeted caller bypassed Manager admission"
+        dispatched.append((project, arguments, options))
+        return 6
+
+    monkeypatch.setattr(
+        engine_client, "run_engine_passthrough",
+        passthrough,
+    )
+    seen, _request = queued
+    assert driver.cmd_update_request(flags) == 6
+    if not automatic:
+        assert dispatched == [(None, ["update", "--no-manager", *flags], {})]
+        assert "spec" not in seen
+        return
+    assert not dispatched
+    expected = [*flags, "--auto"] if automatic and "--auto" not in flags else flags
+    assert seen["spec"].backend == "manager" and seen["spec"].argv == tuple(expected)
+    assert seen["spec"].repair is not automatic
+    if "--automatic-trigger" in flags:
+        assert "--unattended" not in seen["spec"].argv
+        assert "CE_UPDATE_UNATTENDED" not in dict(seen["spec"].context)
+
+
+def test_fresh_repair_is_queued_without_running_in_the_observer(
+    queued: Queued, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     seen, _request = queued
     monkeypatch.setenv("AGENT_WORKTREES_PAYLOAD_ROOT", "/registered/native/payload")
     arguments = ["--repair-engine", "/fresh/source with spaces", "--project", "example"]
@@ -856,7 +1361,9 @@ def test_fresh_repair_is_queued_without_running_in_the_observer(queued, monkeypa
     assert seen["runner"].argv[-len(arguments) - 1:] == ("update", *arguments)
 
 
-def test_engine_acquisition_budget_is_captured_by_the_durable_request(queued, monkeypatch):
+def test_engine_acquisition_budget_is_captured_by_the_durable_request(
+    queued: Queued, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     seen, _request = queued
     key = "WORKTREE_MANAGER_ENGINE_ACQUISITION_TIMEOUT_SEC"
     monkeypatch.setenv(key, "600")
@@ -870,14 +1377,14 @@ def test_engine_acquisition_budget_is_captured_by_the_durable_request(queued, mo
     with driver._request_environment(seen["spec"].context), driver._acquisition_environment(
         options.engine_acquisition_timeout,
     ):
-        assert driver.os.environ[key] == "600.0"
-    assert driver.os.environ[key] == "180"
+        assert os.environ[key] == "600.0"
+    assert os.environ[key] == "180"
     with driver._acquisition_environment(None):
-        assert key not in driver.os.environ
-    assert driver.os.environ[key] == "180"
+        assert key not in os.environ
+    assert os.environ[key] == "180"
 
 
-def test_manager_budget_is_consumed_before_engine_argument_forwarding():
+def test_manager_budget_is_consumed_before_engine_argument_forwarding() -> None:
     options, forwarded = driver.parse_options([
         "--repair-engine", "/fresh/source", "--engine-acquisition-timeout", "600",
         "--no-anchor-sync",
@@ -886,43 +1393,47 @@ def test_manager_budget_is_consumed_before_engine_argument_forwarding():
     assert forwarded == ["--repair-engine", "/fresh/source", "--no-anchor-sync"]
 
 
-def test_invalid_engine_acquisition_budget_is_not_enqueued(queued, monkeypatch):
+def test_invalid_engine_acquisition_budget_is_not_enqueued(
+    queued: Queued, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     seen, _request = queued
     monkeypatch.setenv("WORKTREE_MANAGER_ENGINE_ACQUISITION_TIMEOUT_SEC", "inf")
     assert driver.cmd_update_request([]) == 1
     assert "spec" not in seen
 
 
-def test_borrowed_execution_passes_repair_to_the_canonical_body(queued, monkeypatch, tmp_path):
+def test_borrowed_execution_passes_repair_to_the_canonical_body(queued: Queued, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     import update_driver
     from worktree_manager import __main__ as manager
 
     seen, request = queued
     request.state = "running"
-    request.spec = SimpleNamespace(
+    request.spec = RequestSpec(
         backend="manager", source=driver._source_key(),
         context=(("AGENT_WORKTREES_PAYLOAD_ROOT", "/registered/native/payload"),),
-        killswitch_path="", cwd=str(tmp_path),
+        killswitch_path="", cwd=str(tmp_path), argv=(),
     )
 
     class Custody:
         root = tmp_path
         request_id = request.id
 
-        def __enter__(self):
+        def __enter__(self) -> Custody:
             return self
 
-        def __exit__(self, *_args):
+        def __exit__(self, *_args: object) -> None:
             pass
 
-        def assert_owned(self):
+        def assert_owned(self) -> None:
             seen["custody"] = True
 
     monkeypatch.setattr(update_driver, "borrowed_custody", Custody)
     monkeypatch.setattr(update_driver, "status", lambda *args, **kwargs: request)
-    monkeypatch.setattr(
-        manager, "_cmd_update", lambda args: seen.update(body=args) or 7,
-    )
+    def body(arguments: list[str]) -> int:
+        seen["body"] = arguments
+        return 7
+
+    monkeypatch.setattr(manager, "_cmd_update", body)
     arguments = ["--repair-engine", "/fresh/source with spaces", "--force"]
     assert driver.cmd_update_request(arguments) == 7
     assert seen["custody"] is True and seen["body"] == arguments
@@ -932,8 +1443,8 @@ def test_borrowed_execution_passes_repair_to_the_canonical_body(queued, monkeypa
 @pytest.mark.parametrize("backend", ["manager", "engine"])
 @pytest.mark.parametrize("root_form", ["absolute", "relative", "home"])
 def test_borrowed_execution_rechecks_each_requests_switch_and_restores_worker(
-    queued, monkeypatch, tmp_path, backend, root_form,
-):
+    queued: Queued, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, backend: str, root_form: str,
+) -> None:
     import update_driver
     from worktree_manager import __main__ as manager, maintenance_policy
 
@@ -957,26 +1468,35 @@ def test_borrowed_execution_rechecks_each_requests_switch_and_restores_worker(
     monkeypatch.setenv("HOME", str(caller))
     monkeypatch.setenv("USERPROFILE", str(caller))
     monkeypatch.setenv("BOOTSTRAP_KILLSWITCH_STATE_FILE", str(held))
+    monkeypatch.setenv("GH_TOKEN", "fixture-session-credential")
+    monkeypatch.setenv("GIT_SSH_COMMAND", "fixture-worker-transport")
+    monkeypatch.setenv("SSH_ASKPASS", "fixture-worker-helper")
 
     class Custody:
         root = tmp_path
         request_id = request.id
 
-        def __enter__(self):
+        def __enter__(self) -> Custody:
             return self
 
-        def __exit__(self, *_args):
+        def __exit__(self, *_args: object) -> None:
             pass
 
-        def assert_owned(self):
+        def assert_owned(self) -> None:
             seen["custody"] = True
 
     monkeypatch.setattr(update_driver, "borrowed_custody", Custody)
     monkeypatch.setattr(update_driver, "status", lambda *args, **kwargs: request)
-    monkeypatch.setattr(
-        manager, "_cmd_update",
-        lambda args: 3 if maintenance_policy.update_refusal(args) else 0,
-    )
+    def execute(arguments: list[str]) -> int:
+        unattended = backend == "manager" and "--auto" in arguments
+        assert ("GH_TOKEN" not in os.environ) is unattended
+        assert ("GIT_SSH_COMMAND" not in os.environ) is unattended
+        assert ("SSH_ASKPASS" not in os.environ) is unattended
+        if unattended:
+            assert os.environ["SSH_ASKPASS_REQUIRE"] == "never"
+        return 3 if maintenance_policy.update_refusal(arguments) else 0
+
+    monkeypatch.setattr(manager, "_cmd_update", execute)
     for selected, arguments, expected in (
         (str(allowed), ["--auto"], 0),
         (str(held), ["--auto"], 3),
@@ -991,12 +1511,17 @@ def test_borrowed_execution_rechecks_each_requests_switch_and_restores_worker(
 
         assert (automatic_update_refusal(request.spec) is not None) is (expected == 3)
         assert driver.cmd_update_request(arguments) == expected
-        assert driver.os.environ["BOOTSTRAP_KILLSWITCH_STATE_FILE"] == str(held)
-        assert driver.os.environ["WORKTREE_MANAGER_ROOT"] == "worker-original"
+        assert os.environ["BOOTSTRAP_KILLSWITCH_STATE_FILE"] == str(held)
+        assert os.environ["WORKTREE_MANAGER_ROOT"] == "worker-original"
+        assert os.environ["GH_TOKEN"] == "fixture-session-credential"
+        assert os.environ["GIT_SSH_COMMAND"] == "fixture-worker-transport"
+        assert os.environ["SSH_ASKPASS"] == "fixture-worker-helper"
     assert "spec" not in seen
 
 
-def test_detached_receipt_does_not_wait_or_claim_completion(queued, capsys):
+def test_detached_receipt_does_not_wait_or_claim_completion(
+    queued: Queued, capsys: pytest.CaptureFixture[str],
+) -> None:
     import json
 
     seen, request = queued
@@ -1008,12 +1533,12 @@ def test_detached_receipt_does_not_wait_or_claim_completion(queued, capsys):
     assert "wait" not in seen
 
 
-def test_failed_worker_launch_is_not_foreground_fallback(queued, monkeypatch):
+def test_failed_worker_launch_is_not_foreground_fallback(queued: Queued, monkeypatch: pytest.MonkeyPatch) -> None:
     import update_driver
 
     seen, _request = queued
 
-    def fail(*args, **kwargs):
+    def fail(*args: object, **kwargs: object) -> NoReturn:
         raise update_driver.SpawnError("fixture launch denied")
 
     monkeypatch.setattr(update_driver, "ensure_worker", fail)
@@ -1022,12 +1547,12 @@ def test_failed_worker_launch_is_not_foreground_fallback(queued, monkeypatch):
     assert "wait" not in seen
 
 
-def test_invalid_witness_cannot_become_an_ordinary_request(queued, monkeypatch):
+def test_invalid_witness_cannot_become_an_ordinary_request(queued: Queued, monkeypatch: pytest.MonkeyPatch) -> None:
     import update_driver
 
     seen, _request = queued
 
-    def fail():
+    def fail() -> NoReturn:
         raise update_driver.ParticipantError("stale custody")
 
     monkeypatch.setattr(update_driver, "borrowed_custody", fail)
@@ -1035,26 +1560,27 @@ def test_invalid_witness_cannot_become_an_ordinary_request(queued, monkeypatch):
     assert "spec" not in seen
 
 
-def test_source_change_refuses_before_checked_participant_executes(queued, monkeypatch, tmp_path):
+def test_source_change_refuses_before_checked_participant_executes(queued: Queued, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     import update_driver
 
     seen, request = queued
     request.state = "running"
-    request.spec = SimpleNamespace(
+    request.spec = RequestSpec(
         backend="manager", source="different-selection", context=(), killswitch_path="", cwd=str(tmp_path),
+        argv=(),
     )
 
     class Custody:
         root = tmp_path
         request_id = request.id
 
-        def __enter__(self):
+        def __enter__(self) -> Custody:
             return self
 
-        def __exit__(self, *_args):
+        def __exit__(self, *_args: object) -> None:
             pass
 
-        def assert_owned(self):
+        def assert_owned(self) -> None:
             seen["custody"] = True
 
     monkeypatch.setattr(update_driver, "borrowed_custody", Custody)
@@ -1064,17 +1590,19 @@ def test_source_change_refuses_before_checked_participant_executes(queued, monke
     assert "custody" not in seen
 
 
-def test_public_manager_route_uses_request_boundary(monkeypatch):
+def test_public_manager_route_uses_request_boundary(monkeypatch: pytest.MonkeyPatch) -> None:
     from worktree_manager import __main__ as manager
 
-    seen = []
-    monkeypatch.setattr(driver, "cmd_update_request", lambda rest: seen.append(rest) or 17)
+    seen: list[list[str]] = []
+    monkeypatch.setattr(driver, "cmd_update_request", lambda rest: record_result(seen, rest, 17))
     assert manager.main(["update", "--wait"]) == 17
     assert seen == [["--wait"]]
 
 
 @pytest.mark.timeout(2 * _NATIVE_QUEUE_TIMEOUT)
-def test_real_cli_worker_preserves_exit_and_serializes_processes(tmp_path, monkeypatch, short_home):
+def test_real_cli_worker_preserves_exit_and_serializes_processes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, short_home: Path,
+) -> None:
     import json
     import sys
     from concurrent.futures import ThreadPoolExecutor
@@ -1110,6 +1638,7 @@ def test_real_cli_worker_preserves_exit_and_serializes_processes(tmp_path, monke
         assert records[index + 1]["phase"] == "end"
         assert records[index]["pid"] == records[index + 1]["pid"]
     requests = update_driver.status()
+    assert isinstance(requests, tuple)
     assert len(requests) in (1, 2)
     assert all(request.state == "completed" and request.exit_code == 6 for request in requests)
 
@@ -1117,8 +1646,9 @@ def test_real_cli_worker_preserves_exit_and_serializes_processes(tmp_path, monke
 @pytest.mark.parametrize("automatic,held", [(False, True), (True, True), (True, False)])
 @pytest.mark.timeout(_NATIVE_QUEUE_TIMEOUT)
 def test_real_cli_manual_auto_hold_reaches_the_execution_owner(
-    tmp_path, monkeypatch, short_home, automatic, held,
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, short_home: Path,
+    automatic: bool, held: bool,
+) -> None:
     import json
     import sys
     from agent_procutil.owned_process import run_installation_owned
@@ -1140,7 +1670,9 @@ def test_real_cli_manual_auto_hold_reaches_the_execution_owner(
     )
     skipped = automatic and held
     assert result.returncode == (3 if skipped else 6), result.stderr
-    request, = update_driver.status()
+    requests = update_driver.status()
+    assert isinstance(requests, tuple)
+    request, = requests
     assert request.spec.repair is not automatic
     assert dict(request.spec.context)["WORKTREE_MANAGER_ROOT"] == str(short_home / ".worktree-manager")
     assert ("--auto" in request.runner.argv) is automatic
@@ -1158,8 +1690,8 @@ def test_real_cli_manual_auto_hold_reaches_the_execution_owner(
 @pytest.mark.parametrize("fresh_repair", [False, True], ids=["ordinary", "fresh-repair"])
 @pytest.mark.timeout(2 * _NATIVE_QUEUE_TIMEOUT)
 def test_actual_queued_manager_keeps_consumed_provider(
-    tmp_path, monkeypatch, short_home, fresh_repair,
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, short_home: Path, fresh_repair: bool,
+) -> None:
     import json
     import sys
     from pathlib import Path
@@ -1189,8 +1721,8 @@ def test_actual_queued_manager_keeps_consumed_provider(
 
 @pytest.mark.timeout(7 * _NATIVE_QUEUE_TIMEOUT)
 def test_actual_queued_manager_isolates_explicit_and_absent_engine_overrides(
-    tmp_path, monkeypatch, short_home,
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, short_home: Path,
+) -> None:
     import json
     import sys
     from pathlib import Path
@@ -1221,6 +1753,7 @@ def test_actual_queued_manager_isolates_explicit_and_absent_engine_overrides(
         assert result.returncode == 0, result.stderr
     root = home / ".copilot-extensions" / "update-driver"
     requests = update_driver.status(root=root)
+    assert isinstance(requests, tuple)
     assert len(requests) == 3
     assert [request.state for request in requests] == ["completed", "completed", "pending"]
     assert all(request.exit_code == 125 and request.started_at is None for request in requests[:-1])
@@ -1237,10 +1770,11 @@ def test_actual_queued_manager_isolates_explicit_and_absent_engine_overrides(
     assert [record["acquisition_budget"] for record in starts] == [None]
 
 
+@pytest.mark.parametrize("automatic", [False, True])
 @pytest.mark.timeout(4 * _NATIVE_QUEUE_TIMEOUT)
 def test_real_manager_to_engine_custody_keeps_the_legacy_context_contract(
-    tmp_path, monkeypatch, short_home,
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, short_home: Path, automatic: bool,
+) -> None:
     import json
     import sys
     import update_driver
@@ -1253,9 +1787,10 @@ def test_real_manager_to_engine_custody_keeps_the_legacy_context_contract(
     monkeypatch.setenv("UPDATE_DRIVER_TEST_EVENTS", str(events))
     monkeypatch.setenv("UPDATE_DRIVER_TEST_ENGINE_HANDOFF", "1")
     monkeypatch.setenv(key, "600")
+    forwarded = ["--automatic-trigger", "manager"] if automatic else []
     fixture = Path(__file__).parent / "fixtures" / "update_driver_cli.py"
     result = run_installation_owned(
-        [sys.executable, str(fixture), "submit", "--wait"],
+        [sys.executable, str(fixture), "submit", "--wait", *forwarded],
         timeout=3 * _NATIVE_QUEUE_TIMEOUT,
         max_stdout_bytes=1024 * 1024, max_stderr_bytes=1024 * 1024,
     )
@@ -1264,15 +1799,20 @@ def test_real_manager_to_engine_custody_keeps_the_legacy_context_contract(
     manager = next(record for record in records if record["phase"] == "start")
     engine = next(record for record in records if record["phase"] == "engine")
     assert manager["acquisition_budget"] == "600.0"
-    assert manager["arguments"] == []
+    assert manager["arguments"] == [*forwarded, *(["--auto"] if automatic else [])]
     assert engine["no_manager"] is True and key not in engine["context_keys"]
     assert manager["pid"] != engine["pid"]
+    assert "CE_UPDATE_UNATTENDED" not in engine["context_keys"]
+    assert engine["unattended"] == ("1" if automatic else None)
     requests = update_driver.status(root=short_home / ".copilot-extensions" / "update-driver")
+    assert isinstance(requests, tuple)
     assert len(requests) == 1 and requests[0].state == "completed"
     assert requests[0].exit_code == 6
 
 
-def test_recovery_inspection_and_settlement_never_start_an_updater(queued, monkeypatch, capsys):
+def test_recovery_inspection_and_settlement_never_start_an_updater(
+    queued: Queued, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
     import json
     import update_driver
 
@@ -1288,13 +1828,13 @@ def test_recovery_inspection_and_settlement_never_start_an_updater(queued, monke
     assert seen == {}
 
 
-def test_same_boot_recovery_refusal_is_structured_and_does_not_enqueue(queued, monkeypatch, capsys):
+def test_same_boot_recovery_refusal_is_structured_and_does_not_enqueue(queued: Queued, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     import json
     import update_driver
 
     seen, _request = queued
 
-    def refuse():
+    def refuse() -> NoReturn:
         raise update_driver.RecoveryError("same_kernel_boot")
 
     monkeypatch.setattr(update_driver, "recover_after_restart", refuse)
@@ -1311,33 +1851,33 @@ def test_same_boot_recovery_refusal_is_structured_and_does_not_enqueue(queued, m
     (["stage-update", "--indicator-state"], False),
     (["doctor"], False),
 ])
-def test_engine_handoff_is_explicit_only_for_mutating_update_commands(args, carries_witness, monkeypatch):
+def test_engine_handoff_is_explicit_only_for_mutating_update_commands(args: list[str], carries_witness: bool, monkeypatch: pytest.MonkeyPatch) -> None:
     import update_driver
     from worktree_manager import engine_client
 
-    seen = {}
+    seen: dict[str, Any] = {}
     monkeypatch.setattr(update_driver, "participant_environment", lambda: {"UPDATE_DRIVER_WITNESS": "fixture"})
     monkeypatch.setattr(engine_client, "_engine_environment", lambda: {"SAFE": "fixture"})
     monkeypatch.setattr(engine_client, "engine_base_command", lambda: ["fixture-engine"])
 
-    def run(argv, **kwargs):
+    def run(argv: list[str], **kwargs: Any) -> SimpleNamespace:
         seen.update(kwargs)
         return SimpleNamespace(returncode=0)
 
-    monkeypatch.setattr(engine_client.subprocess, "run", run)
+    monkeypatch.setattr(subprocess, "run", run)
     assert engine_client.run_engine_passthrough(None, args) == 0
     assert ("UPDATE_DRIVER_WITNESS" in seen["env"]) == carries_witness
-    if carries_witness and engine_client.os.name == "nt":
-        assert seen["creationflags"] & engine_client.subprocess.CREATE_NO_WINDOW
-        assert seen["stdout"] is driver.sys.stdout
-        assert seen["stderr"] is driver.sys.stderr
+    if carries_witness and os.name == "nt":
+        assert seen["creationflags"] & getattr(subprocess, "CREATE_NO_WINDOW")
+        assert seen["stdout"] is sys.stdout
+        assert seen["stderr"] is sys.stderr
     elif not carries_witness:
         assert "creationflags" not in seen
         assert "stdout" not in seen and "stderr" not in seen
 
 
-@pytest.mark.skipif(driver.os.name != "nt", reason="native Windows no-window stream inheritance")
-def test_scoped_engine_passthrough_retains_both_channels_and_native_exit():
+@pytest.mark.skipif(os.name != "nt", reason="native Windows no-window stream inheritance")
+def test_scoped_engine_passthrough_retains_both_channels_and_native_exit() -> None:
     import subprocess
     import sys
     from agent_procutil import no_window_kwargs
@@ -1363,3 +1903,104 @@ sys.exit(engine_client.run_engine_passthrough(None, ["update", "--no-manager"], 
     assert result.returncode == 23, result.stdout + result.stderr
     assert result.stdout.splitlines() == [f"engine-out-{i}" for i in range(3)]
     assert result.stderr.splitlines() == [f"engine-err-{i}" for i in range(3)]
+
+
+@pytest.mark.timeout(4 * _NATIVE_QUEUE_TIMEOUT)
+def test_actual_queued_automatic_update_sanitizes_a_foreground_drivers_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, short_home: Path,
+) -> None:
+    import json
+    import sys
+    from dataclasses import asdict
+    import update_driver
+    from agent_procutil.owned_process import run_owned
+
+    events = tmp_path / "authentication-events.jsonl"
+    monkeypatch.setenv("HOME", str(short_home))
+    monkeypatch.setenv("USERPROFILE", str(short_home))
+    monkeypatch.setenv("UPDATE_DRIVER_TEST_EVENTS", str(events))
+    monkeypatch.delenv("UPDATE_DRIVER_TEST_ENGINE_HANDOFF", raising=False)
+    monkeypatch.delenv("CE_UPDATE_UNATTENDED", raising=False)
+    fixture = Path(__file__).parent / "fixtures" / "update_driver_cli.py"
+    root = short_home / ".copilot-extensions/update-driver"
+    for index, arguments in enumerate(([], ["--automatic-trigger", "manager"])):
+        accepted = run_owned(
+            [sys.executable, str(fixture), "submit-only", *arguments],
+            timeout=_NATIVE_QUEUE_TIMEOUT,
+        )
+        assert accepted.returncode == 0, accepted.stderr
+        assert len(update_driver.status(root=root)) == index + 1
+        with monkeypatch.context() as foreground_environment:
+            for key in ("GH_TOKEN", "GITHUB_TOKEN", "AGENT_WORKTREES_AHP_AUTH_TOKEN"):
+                foreground_environment.setenv(key, "foreground-driver-session-token")
+            foreground_environment.setenv("GIT_SSH_COMMAND", "unwanted-foreground-transport")
+            foreground_environment.setenv("GIT_DIR", str(tmp_path / "unwanted-repository"))
+            foreground_environment.setenv("GIT_CONFIG_COUNT", "0")
+            foreground_environment.setenv("SSH_ASKPASS", "unwanted-foreground-helper")
+            foreground_environment.setenv("SSH_ASKPASS_REQUIRE", "force")
+            foreground_environment.setenv("CE_UPDATE_UNATTENDED", "1")
+            completed = run_owned(
+                [sys.executable, "-m", "update_driver", "worker"],
+                timeout=_NATIVE_QUEUE_TIMEOUT,
+            )
+        assert completed.returncode == 0, completed.stderr
+    records = [json.loads(line) for line in events.read_text().splitlines()]
+    foreground, automatic = [record for record in records if record["phase"] == "start"]
+    assert foreground["session_credentials_present"] and foreground["git_override_present"]
+    assert foreground["askpass_requirement"] == "force"
+    assert foreground["unattended"] is None
+    assert automatic["arguments"] == ["--automatic-trigger", "manager", "--auto"]
+    assert not automatic["session_credentials_present"] and not automatic["git_override_present"]
+    assert not automatic["askpass_present"] and automatic["askpass_requirement"] == "never"
+    assert automatic["unattended"] == "1"
+    requests = update_driver.status(root=root)
+    assert all(request.state == "completed" and request.exit_code == 6 for request in requests)
+    journaled = json.dumps([(asdict(request.spec), asdict(request.runner)) for request in requests])
+    assert "foreground-driver-session-token" not in journaled
+    assert all("CE_UPDATE_UNATTENDED" not in dict(request.spec.context) for request in requests)
+
+
+def test_suite_runner_timeout_exceeds_combined_phase_budgets() -> None:
+    from worktree_manager import runtime_application_update, runtime_source_update
+
+    assert runtime_source_update.SUITE_RUNNER_TIMEOUT_S == (
+        runtime_source_update.SUITE_PREPARATION_MAX_S
+        + runtime_application_update.MANAGER_SELF_UPDATE_BUDGET_S
+        + runtime_source_update.SUITE_ENGINE_AND_CLOSEOUT_BUDGET_S
+    )
+    assert runtime_source_update.SUITE_RUNNER_TIMEOUT_S == 12000.0
+    assert (
+        runtime_source_update.SUITE_RUNNER_TIMEOUT_S
+        > runtime_source_update.SUITE_PREPARATION_MAX_S
+        + runtime_application_update.MANAGER_SELF_UPDATE_BUDGET_S
+    )
+
+
+@pytest.mark.parametrize("flags,expected_timeout", [
+    ([], 12000.0),
+    (["--auto"], 12000.0),
+    (["--unattended"], 12000.0),
+    (["--project", "example"], 12000.0),
+    (["--engine-acquisition-timeout", "180"], 12000.0),
+    (["--engine-acquisition-timeout", "1800"], 13620.0),
+    (["--target", "worktree-manager"], 7200.0),
+    (["--target", "agent-bridge", "--unattended"], 7200.0),
+])
+def test_update_request_scales_runner_timeout_for_full_suite_only(
+    queued: Queued, monkeypatch: pytest.MonkeyPatch,
+    flags: list[str], expected_timeout: float,
+) -> None:
+    seen, _request = queued
+    monkeypatch.delenv("WORKTREE_MANAGER_ENGINE_ACQUISITION_TIMEOUT_SEC", raising=False)
+    assert driver.cmd_update_request(flags) == 6
+    assert seen["runner"].timeout == expected_timeout
+
+
+def test_ambient_engine_acquisition_timeout_extends_suite_runner_ceiling(
+    queued: Queued, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen, _request = queued
+    monkeypatch.setenv("WORKTREE_MANAGER_ENGINE_ACQUISITION_TIMEOUT_SEC", "600")
+    assert driver.cmd_update_request([]) == 6
+    assert seen["runner"].timeout == 12420.0
+

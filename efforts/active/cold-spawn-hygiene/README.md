@@ -89,13 +89,19 @@ Followed by, after the diagnostic answer:
       the baseline this effort measures improvement against.
 
 ### Phase 2 — Merge safe sibling hook entries
-- [ ] For plugins with 2+ `sessionStart` entries with no independent-timeout
-      or independent-failure-isolation requirement (per the pattern doc's
-      merge criterion), combine into one script body / one `hooks.json`
-      entry. Candidates from the original diagnostic: `context-handoff`,
-      `agent-machines`, `agent-bridge` (each declare 2 today).
-- [ ] Re-measure per-plugin `powershell.exe` spawn count at session start
-      before/after.
+- [ ] _(Steered 2026-12-04 — superseded for marketplace `sessionStart` hooks)_
+      Marketplace-wide `sessionStart` consolidation (`#15387`, `#15405`,
+      `#15412`, `#15420`, `#15423`) retired the per-plugin `bootstrap-check`,
+      `register-*`, and `write-session-guidance` hooks into one consolidated
+      `agent-worktrees` `sessionStart` pass (32 -> 1). Do **not** design around
+      or re-introduce per-plugin `sessionStart` entries; instead, verify that
+      no marketplace plugin adds a standalone `sessionStart` entry and focus
+      any remaining sibling-entry merges on non-`sessionStart` events
+      (`preToolUse`, `postToolUse`, `sessionEnd`) and consumer hooks.
+- [ ] Re-measure per-session hook spawn count across the consolidated
+      `sessionStart` pass and remaining `preToolUse`/`postToolUse`/`sessionEnd`
+      hooks (confirming `sessionEnd` stays within the host's 1.5 s shutdown
+      ceiling and binstub runtime stays `<= 1.0 s`).
 
 ### Phase 3 — Native wire-protocol client prototype
 - [ ] Prototype a PowerShell (and bash) client for `hook_ipc.py`'s existing
@@ -138,11 +144,41 @@ Followed by, after the diagnostic answer:
 
 ## Proposal
 
-_Pending — Phase 1's audit will inform which plugins are worth touching in
-Phases 2-3; not every plugin's hooks are necessarily worth the merge/rewrite
-effort._
+**Vision-alignment steering (2026-12-04, `#15438`):** Align remaining work with
+[`visions/plugin-services/README.md`](../../../visions/plugin-services/README.md)
+(`consolidated-session-hooks-and-batched-discovery`,
+`proportionate-cooperation-safeguards`) and the updated
+[`docs/patterns/cold-spawn-latency-budget.md`](../../../docs/patterns/cold-spawn-latency-budget.md):
+
+1. Marketplace `sessionStart` hooks have already consolidated from 32 to 1
+   (`#15387`, `#15405`, `#15412`, `#15420`, `#15423`). Do not re-scope Phase 2
+   around merging per-plugin `sessionStart` entries; enforce the single-pass
+   `sessionStart` invariant instead.
+2. Focus Phase 1, Phase 3, and Phase 4 on the remaining cold-spawn surface:
+   eliminating multi-hop shell wrapper chains (`cmd -> conhost -> pwsh ->
+   python`) on the consolidated `sessionStart` pass and hot-path
+   `preToolUse`/`postToolUse`/`sessionEnd` hooks (preferring warm local IPC or
+   direct invocation and respecting the host's 1.5 s `sessionEnd` shutdown
+   ceiling), plus minimizing work before `ready` in concurrent `node.exe`
+   extension launches.
+3. Preserve `work-coalescing-singleton` fallback correctness without holding
+   shared-data locks across subprocesses or I/O.
+
+_Pending Phase 1's updated post-consolidation audit table before selecting
+Phase 3 implementation slices._
 
 ## Journal
+
+### 2026-12-04 — Vision alignment steering (`#15438`)
+- Steered Phase 2 and Proposal after the 32 -> 1 marketplace `sessionStart`
+  consolidation (`#15387`–`#15423`) and `#15438`'s vision/pattern updates
+  (`consolidated-session-hooks-and-batched-discovery`,
+  `proportionate-cooperation-safeguards`, `cold-spawn-latency-budget.md`).
+- Original Phase 2 assumed plugins still shipped multiple independent
+  `sessionStart` entries (`context-handoff`, `agent-machines`, `agent-bridge`).
+  Remaining cold-spawn work now targets the single consolidated `sessionStart`
+  pass, hot-path `preToolUse`/`postToolUse`/`sessionEnd` wrapper hops (within
+  the 1.5 s `sessionEnd` budget), and extension `ready` latency.
 
 ### 2026-09-21 — Kickoff
 - Effort created directly off the downstream tracker investigation and the

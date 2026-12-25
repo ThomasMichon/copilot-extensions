@@ -14,6 +14,79 @@ class _FailedCandidateRuntime(Protocol):
 _PathEvidence = tuple[tuple[int, int], tuple[int, int, int, int], str | None]
 
 
+def _mkdir_private_slot(path: Path) -> None:
+    """Create a private slot staging directory pinning explicit TokenUser ACL on Windows."""
+    if sys.platform != "win32":
+        path.mkdir(mode=0o700)
+        return
+    import ctypes
+    from ctypes import wintypes as w
+    import errno
+
+    class _SecurityAttributes(ctypes.Structure):
+        _fields_ = [("length", w.DWORD), ("descriptor", w.LPVOID), ("inherit", w.BOOL)]
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    advapi = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel.GetCurrentProcess.restype = w.HANDLE
+    kernel.CloseHandle.argtypes = [w.HANDLE]
+    kernel.LocalFree.argtypes = [w.LPVOID]
+    kernel.LocalFree.restype = w.LPVOID
+    kernel.CreateDirectoryW.argtypes = [w.LPCWSTR, ctypes.POINTER(_SecurityAttributes)]
+    kernel.CreateDirectoryW.restype = w.BOOL
+    advapi.OpenProcessToken.argtypes = [w.HANDLE, w.DWORD, ctypes.POINTER(w.HANDLE)]
+    advapi.OpenProcessToken.restype = w.BOOL
+    advapi.GetTokenInformation.argtypes = [
+        w.HANDLE, ctypes.c_int, w.LPVOID, w.DWORD, ctypes.POINTER(w.DWORD),
+    ]
+    advapi.GetTokenInformation.restype = w.BOOL
+    advapi.ConvertSidToStringSidW.argtypes = [w.LPVOID, ctypes.POINTER(w.LPWSTR)]
+    advapi.ConvertSidToStringSidW.restype = w.BOOL
+    advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
+        w.LPCWSTR, w.DWORD, ctypes.POINTER(w.LPVOID), w.LPVOID,
+    ]
+    advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = w.BOOL
+    token, text, descriptor, needed = w.HANDLE(), w.LPWSTR(), w.LPVOID(), w.DWORD()
+    if not advapi.OpenProcessToken(kernel.GetCurrentProcess(), 8, ctypes.byref(token)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        advapi.GetTokenInformation(token, 1, None, 0, ctypes.byref(needed))
+        if not needed.value:
+            raise ctypes.WinError(ctypes.get_last_error())
+        buf = ctypes.create_string_buffer(needed.value)
+        if not advapi.GetTokenInformation(token, 1, buf, needed, ctypes.byref(needed)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        user_ptr = ctypes.cast(buf, ctypes.POINTER(w.LPVOID)).contents.value
+        if not advapi.ConvertSidToStringSidW(user_ptr, ctypes.byref(text)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        sid = text.value or ""
+        sddl = f"O:{sid}D:P(A;OICI;FA;;;{sid})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
+        if not advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl, 1, ctypes.byref(descriptor), None,
+        ):
+            raise ctypes.WinError(ctypes.get_last_error())
+        value = os.path.abspath(path)
+        native = (
+            value if value.startswith("\\\\?\\")
+            else ("\\\\?\\UNC\\" + value[2:] if value.startswith("\\\\") else "\\\\?\\" + value)
+        )
+        attrs = _SecurityAttributes(ctypes.sizeof(_SecurityAttributes), descriptor, False)
+        if not kernel.CreateDirectoryW(native, ctypes.byref(attrs)):
+            err = ctypes.get_last_error()
+            if err in (80, 183):
+                raise FileExistsError(errno.EEXIST, "Runtime slot directory already exists", str(path))
+            if err in (2, 3):
+                raise FileNotFoundError(errno.ENOENT, "Runtime slot parent is missing", str(path))
+            if err == 5:
+                raise PermissionError(errno.EACCES, "Runtime slot creation denied", str(path))
+            raise ctypes.WinError(err)
+    finally:
+        for ptr in (descriptor, ctypes.cast(text, w.LPVOID) if text else None):
+            if ptr:
+                kernel.LocalFree(ptr)
+        kernel.CloseHandle(token)
+
+
 def _runtime_slot_paths(
     validated: Mapping[str, Any],
     runtime_version: str,
@@ -275,9 +348,11 @@ def validate_runtime_slot_ownership(
     if durable_home is not None and not _path_is_fully_qualified(durable_home):
         _fail("--durable-home must be absolute.")
     durable = canonical_path(
-        durable_home
-        or Path(caller_environment.get("HOME") or Path.home())
-        / ".copilot-extensions"
+        _default_durable_home(
+            durable_home,
+            Path(caller_environment.get("HOME") or Path.home()),
+            caller_environment,
+        )
     )
     context_path = Path(context)
     if not _path_is_fully_qualified(context_path):
@@ -404,9 +479,11 @@ def provision_runtime_slot(
     if durable_home is not None and not _path_is_fully_qualified(durable_home):
         _fail("--durable-home must be absolute.")
     durable = canonical_path(
-        durable_home
-        or Path(caller_environment.get("HOME") or Path.home())
-        / ".copilot-extensions"
+        _default_durable_home(
+            durable_home,
+            Path(caller_environment.get("HOME") or Path.home()),
+            caller_environment,
+        )
     )
     context_path = Path(context)
     if not _path_is_fully_qualified(context_path):
@@ -504,7 +581,7 @@ def provision_runtime_slot(
         temporary_ownership = temporary_slot / RUNTIME_SLOT_OWNERSHIP_FILE
         temporary_reservation = temporary_slot / RUNTIME_SLOT_RESERVATION_FILE
         try:
-            temporary_slot.mkdir(mode=0o700)
+            _mkdir_private_slot(temporary_slot)
             ownership = _runtime_slot_ownership_value(
                 validated,
                 snapshot,

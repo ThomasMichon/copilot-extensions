@@ -1,76 +1,21 @@
 #!/usr/bin/env python3
-"""Build promotion-time, content-addressed Python artifacts for one plugin:
-its own wheel plus a wheel for every vendored `libs/<lib>` dependency it
-needs, discovered recursively in BOTH shapes a consumer's `pyproject.toml`
-can carry: the dev-branch live, escaping `uv`-editable canonical-reference
-form (`uv_editable_ref.find_uv_editable_refs`) and an ordinary, non-escaping
-in-tree vendored copy (`find_in_tree_lib_sources`) -- the form every
-reference becomes once `materialize_main.py` has run, which is the real
-state this tool actually builds against during promotion. This is Phase 2
-of the `governed-python-artifact-promotion` effort
-(`efforts/active/governed-python-artifact-promotion/README.md`) -- the first
-implementation slice: wheel + manifest generation. Publication (a GitHub
-Release), attestation (Sigstore/OIDC), and promotion-pipeline wiring are
-separate, later slices; this script only builds artifacts and writes a
-manifest describing them, and does not publish or sign anything.
+"""Build content-addressed plugin wheels, their vendored closure and manifest.
 
-**Artifact identity.** Per the effort's resolved Open Design Questions, an
-artifact set's identity folds together:
+Recursively discovers live editable references and materialized in-tree copies
+using ``uv_editable_ref``'s dual-layout canonical resolver. Publication, signing,
+and pipeline orchestration remain separate owners.
 
-* a **payload hash** -- a content hash of the plugin's own directory plus
-  every vendored lib directory it needs, walked directly on disk (not
-  `git HEAD`: promotion builds from a scratch tree already mutated by
-  version bumps and materialization, so the bytes actually fed to the
-  build can differ from `HEAD` even though both describe "this commit" --
-  hashing the working tree is the only way the identity matches what was
-  actually built);
-* the **platform/python tags** read directly off the built wheels'
-  filenames (the canonical, self-describing source for this -- never
-  guessed from the running interpreter), with a conflicting pair of
-  non-universal tags across the wheel set treated as a hard failure rather
-  than resolved by whichever wheel happened to be built first;
-* the **build-tool closure** actually used -- a single, pre-resolved
-  ``setuptools``/``wheel`` version pair, pinned into one dedicated venv
-  (``resolve_toolchain_lock``) BEFORE any wheel is built and reused,
-  unchanged, across every wheel in one invocation (and, when a caller
-  passes the same ``--toolchain-venv`` across several invocations, across
-  a whole promotion run). Every wheel is built with ``uv build --wheel
-  --no-build-isolation`` against that one locked venv rather than `uv`'s
-  normal per-wheel isolated PEP 517 build, which would otherwise silently
-  resolve "whatever satisfies pyproject.toml's open-floor `requires`
-  today" -- unrecorded and unreproducible run-to-run. Each built wheel's
-  own `dist-info/WHEEL` ``Generator:`` line is read back and verified to
-  match the locked toolchain exactly; a mismatch (or a missing
-  `Generator:` line) fails the build closed rather than silently recording
-  an unknown or drifted toolchain; and
-* every **wheel's own filename and digest** -- two artifact sets with the
-  same source/tags/toolchain but byte-different wheels must never collide
-  on the same `artifact_id`.
-
-**Manifest schema note (version 3):** ``build_toolchain`` is a structured
-record containing ``packages``, ``lock_id``, and mandatory ``provenance``
-(source policy and resolved interpreter; public policy also binds age,
-pins, and eligible file hashes), describing the one locked toolchain
-every wheel in the set was built against -- not schema version 1's ad hoc
-list of per-wheel ``Generator:`` strings gathered after the fact.
-``packaging`` is locked alongside ``setuptools``/``wheel`` so this tool's
-own ``[build-system].requires`` verification can run inside the locked,
-policy-selected venv rather than depending on ``packaging`` being
-importable in whatever process runs this tool. Resolved locks also record
-source policy and interpreter provenance, both included in ``lock_id``.
-The default remains governed-only. Public promotion runners may explicitly
-select ``--toolchain-source seasoned-public --toolchain-min-age-days 7``;
-this build-tooling exception never applies to consumer runtime dependencies.
+Artifact identity folds together:
+* the working-tree payload hash of the consumer plus its vendored lib closure,
+* platform/python tags parsed from built wheel filenames (conflicting tags fail),
+* the locked ``setuptools``/``wheel``/``packaging`` build-tool closure and
+  provenance verified against every wheel's ``dist-info/WHEEL`` ``Generator:`` line,
+* every wheel's filename and digest.
 
 Usage::
 
     python tools/build_python_artifacts.py agent-bridge --out-dir /tmp/dist
-
-    # Share one locked toolchain across several plugins in one promotion
-    # run by passing the SAME --toolchain-venv to each invocation:
     python tools/build_python_artifacts.py agent-bridge --out-dir /tmp/dist \\
-        --toolchain-venv /tmp/toolchain-venv
-    python tools/build_python_artifacts.py agent-worktrees --out-dir /tmp/dist \\
         --toolchain-venv /tmp/toolchain-venv
 """
 from __future__ import annotations
@@ -82,34 +27,47 @@ import re
 import shutil
 import subprocess
 import sys
-import tempfile
+import tempfile as tempfile
 import time
 import zipfile
 from pathlib import Path
+from collections.abc import Callable
+from types import ModuleType
+from typing import Any, TYPE_CHECKING, TypedDict, cast
+
+_BuildOptions = TypedDict("_BuildOptions", {"uv": str, "deadline": float | None}, total=False)
+_RequirementOptions = TypedDict("_RequirementOptions", {
+    "deadline": float | None, "run": Callable[[list[str]], subprocess.CompletedProcess[str]]}, total=False)
 from artifact_source_build import PromotionArtifactError, parse_wheel_identity, payload_hash_directories
 from artifact_source_build import read_project_version as _read_project_version
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import uv_editable_ref as uer  # noqa: E402
+import uv_editable_ref as uv_editable_ref  # noqa: E402
+uer = uv_editable_ref
 from build_toolchain_lock import (  # noqa: E402
-    ArtifactBuildError,
-    ToolchainLock,
-    _assert_toolchain_satisfies_build_requires,
-    _hash_fields,
-    _query_marker_environment,  # noqa: F401 -- re-exported for test/caller use
-    _governed_feed_configured,  # noqa: F401 -- re-exported for test/caller use
-    _venv_python_path,  # noqa: F401 -- re-exported for test/caller use
-    _TRUSTED_INDEX_HOSTS_ENV_VAR,  # noqa: F401 -- re-exported for test/caller use
-    resolve_toolchain_lock,
-    sanitize_subprocess_env,
-    strip_package_source_env_vars,
+    ArtifactBuildError as ArtifactBuildError,
+    ToolchainLock as ToolchainLock,
+    _assert_toolchain_satisfies_build_requires as _assert_toolchain_satisfies_build_requires,
+    _hash_fields as _hash_fields,
+    _query_marker_environment as _query_marker_environment,  # noqa: F401
+    _governed_feed_configured as _governed_feed_configured,  # noqa: F401
+    _venv_python_path as _venv_python_path,  # noqa: F401
+    _TRUSTED_INDEX_HOSTS_ENV_VAR as _TRUSTED_INDEX_HOSTS_ENV_VAR,  # noqa: F401
+    resolve_toolchain_lock as resolve_toolchain_lock,
+    sanitize_subprocess_env as sanitize_subprocess_env,
+    strip_package_source_env_vars as strip_package_source_env_vars,
 )
 
-try:  # tomllib is stdlib on 3.11+; tomli backports it for this repo's
-    # 3.10 support floor -- mirrors uv_editable_ref's own identical fallback.
-    import tomllib
-except ModuleNotFoundError:  # pragma: no cover - exercised only on 3.10
-    import tomli as tomllib
+if TYPE_CHECKING:
+    if sys.version_info >= (3, 11):
+        import tomllib
+    else:
+        import tomli as tomllib
+else:
+    try:
+        import tomllib
+    except ModuleNotFoundError:  # pragma: no cover - exercised only on 3.10
+        import tomli as tomllib
 
 REPO = Path(__file__).resolve().parent.parent
 PLUGINS_DIR = REPO / "plugins"
@@ -126,7 +84,7 @@ _GENERATOR_RE = re.compile(r"^Generator:\s*(.+?)\s*$", re.MULTILINE)
 _UNIVERSAL_TAGS = {"none", "any", "py3", "py2.py3"}
 
 
-def _read_sources_table(consumer_dir: Path) -> dict:
+def _read_sources_table(consumer_dir: Path) -> dict[str, Any]:
     """The raw ``[tool.uv.sources]`` table from ``consumer_dir``'s
     `pyproject.toml` (``{}`` if the file is absent or symlinked -- a valid
     no-op, mirroring `uv_editable_ref.find_uv_editable_refs`'s own identical
@@ -201,25 +159,8 @@ def find_in_tree_lib_sources(consumer_dir: Path) -> list[tuple[str, str, str]]:
 
 
 def _validate_in_tree_lib_dir(label: str, unresolved: Path) -> Path:
-    """Structural acceptance check for an in-tree vendored `libs/<lib>`
-    directory -- deliberately lighter than
-    `uv_editable_ref.uv_editable_problems` (which enforces the ESCAPING
-    dev-branch form's own requirements: `editable = true` and a path that
-    escapes the consumer root -- both of which a correct in-tree vendored
-    copy must NOT have). Still requires the materializer's accepted Python
-    source layout, `pyproject.toml`, and a symlink-free tree, so it never builds
-    or describe a source a real materialization would consider incomplete.
-    Takes the UNRESOLVED candidate path and checks `.is_symlink()` on it
-    directly -- `Path.resolve()` follows symlinks, so checking a path
-    that's already been resolved can never detect one; this must run
-    before resolving. Also walks the ENTIRE tree for a nested symlink
-    (reusing `uv_editable_ref._find_symlink` -- the same check
-    `uv_editable_problems` applies to the escaping form) -- checking only
-    the lib directory itself would miss a symlink anywhere below it, which
-    hashing/building would then silently follow and consume bytes from
-    outside the vendored tree entirely. Returns the resolved canonical
-    directory."""
-    if unresolved.is_symlink():
+    """Validate an in-tree vendored ``libs/<lib>`` directory (ordinary, link-free, with sources)."""
+    if uer._is_link_or_reparse_point(unresolved):
         raise ArtifactBuildError(f"{label}: {unresolved} is a symlink -- refusing")
     canonical = unresolved.resolve()
     if not canonical.is_dir():
@@ -241,26 +182,27 @@ def _validate_in_tree_lib_dir(label: str, unresolved: Path) -> Path:
 
 
 def _validate_editable_canonical_ref(
-    *, consumer_dir: Path, name: str, raw_path: str, lib: str
+    *, consumer_dir: Path, name: str, raw_path: str, lib: str, root: Path | None = None,
 ) -> Path:
-    """Full acceptance check for one escaping canonical reference, including
-    explicitly retained flat modules -- the same rules
-    `uv_editable_ref.uv_editable_problems` applies, but scoped to a single
-    entry rather than a whole consumer's table. Applied uniformly at
-    EVERY recursion depth (not only the originally requested top-level
-    plugin, which already gets the aggregate `uv_editable_problems` check
-    too): a nested lib can carry its own escaping, editable reference, and
-    without this it would be queued and built completely unvalidated --
-    an unsafe name, a path resolving outside the canonical `libs/<lib>`, a
-    missing/incomplete directory, or a symlinked tree, none of which this
-    script would otherwise catch at that depth. Returns the resolved
-    canonical directory."""
+    """Validate one escaping canonical reference at any depth using the shared dual-layout resolver."""
     if not uer.is_safe_lib_name(lib):
         raise ArtifactBuildError(
             f"{consumer_dir}: {name} -> {raw_path}: unsafe lib name {lib!r}"
         )
-    canonical_unresolved = LIBS_DIR / lib
-    bad_ancestor = uer._find_symlinked_ancestor(canonical_unresolved, REPO)
+    effective_root = REPO if root is None else root
+    effective_root_r = effective_root.resolve()
+    canonical_relative, check_source_ancestors = uer.resolve_canonical_source_relative(
+        consumer_dir, effective_root_r, name=name, raw_path=raw_path, lib=lib,
+    )
+    if check_source_ancestors:
+        bad_source = uer._find_symlinked_ancestor(consumer_dir, effective_root_r)
+        if bad_source is not None:
+            raise ArtifactBuildError(
+                f"{consumer_dir}: {name} -> {raw_path}: {bad_source} is a "
+                "symlink -- refusing (a paired service consumer path must be a real directory)"
+            )
+    canonical_unresolved = effective_root_r / canonical_relative
+    bad_ancestor = uer._find_symlinked_ancestor(canonical_unresolved, effective_root_r)
     if bad_ancestor is not None:
         raise ArtifactBuildError(
             f"{consumer_dir}: {name} -> {raw_path}: {bad_ancestor} is a "
@@ -275,14 +217,14 @@ def _validate_editable_canonical_ref(
     if canonical_unresolved.resolve() != canonical:
         raise ArtifactBuildError(
             f"{consumer_dir}: {name} -> {raw_path} (resolved {canonical}) is "
-            f"not libs/{lib}"
+            f"not {canonical_relative.as_posix()}"
         )
     if not uer.has_canonical_python_sources(canonical):
         raise ArtifactBuildError(
             f"{consumer_dir}: {name} -> {raw_path} (resolved {canonical}): "
             "src does not exist and no valid flat py-modules are declared"
         )
-    if not (canonical / "pyproject.toml").is_file():
+    if not (canonical / "pyproject.toml").is_file() or uer._is_link_or_reparse_point(canonical / "pyproject.toml"):
         raise ArtifactBuildError(
             f"{consumer_dir}: {name} -> {raw_path} (resolved {canonical}): "
             "pyproject.toml is missing"
@@ -298,16 +240,7 @@ def _validate_editable_canonical_ref(
 
 
 def _check_no_in_tree_editable_entries(consumer_dir: Path) -> None:
-    """Fails closed on an `editable = true` entry whose path does NOT
-    escape ``consumer_dir``'s own root -- a combination neither discovery
-    function covers (`find_uv_editable_refs` only ever returns escaping
-    entries; `find_in_tree_lib_sources` explicitly skips every
-    `editable = true` entry, escaping or not), so it would otherwise be
-    silently omitted from the manifest entirely rather than built or
-    explicitly rejected. `editable = true` is reserved for the dev-branch
-    canonical reference, which always escapes to a top-level `libs/<lib>`;
-    an in-tree path marked editable has no established meaning in this
-    repo and must not be silently dropped."""
+    """Fail closed on an ``editable = true`` entry whose path stays inside ``consumer_dir``."""
     sources = _read_sources_table(consumer_dir)
     consumer_root = consumer_dir.resolve()
     for name, entry in sources.items():
@@ -332,13 +265,7 @@ def _check_no_in_tree_editable_entries(consumer_dir: Path) -> None:
 def _add_vendored_lib(
     out: dict[str, Path], pending: list[Path], *, lib: str, canonical: Path, label: str
 ) -> None:
-    """Records ``lib`` -> ``canonical`` in ``out``, queueing it for
-    recursion the first time it's seen. Fails closed if ``lib`` was
-    already recorded pointing at a DIFFERENT canonical directory --
-    deduplicating solely by the final directory name would otherwise
-    silently drop one of two genuinely distinct sources that happen to
-    share a name (e.g. `libs/a/libs/widget` and `libs/b/libs/widget`),
-    building and describing only whichever was visited first."""
+    """Record ``lib`` -> ``canonical`` in ``out``, refusing ambiguous same-name roots."""
     existing = out.get(lib)
     if existing is not None:
         if existing.resolve() != canonical.resolve():
@@ -351,22 +278,15 @@ def _add_vendored_lib(
     pending.append(canonical)
 
 
-def resolve_vendored_libs(consumer_dir: Path) -> list[tuple[str, Path]]:
-    """Discover the materializer's complete recursive vendored-lib closure.
-
-    Accept escaping editable canonical references, explicitly retained flat
-    canonical sources, and noneditable in-tree/sibling copies. Validate the
-    top-level consumer with the shared materializer policy, then validate each
-    nested reference individually: a legitimate sibling reference need not
-    escape to top-level ``libs`` or carry ``editable = true``.
-
-    Every library must retain the same declared Python layout, metadata and
-    containment guarantees before and after materialization. Return sorted
-    ``(lib_name, canonical_dir)`` pairs, refusing ambiguous same-name roots.
-    """
+def resolve_vendored_libs(
+    consumer_dir: Path, *, root: Path | None = None,
+) -> list[tuple[str, Path]]:
+    """Discover the materializer's complete recursive vendored-lib closure."""
     out: dict[str, Path] = {}
     pending = [consumer_dir]
     seen_dirs: set[Path] = set()
+    effective_root = REPO if root is None else root
+    effective_root_r = effective_root.resolve()
     is_top_level = True
     while pending:
         current = pending.pop()
@@ -376,7 +296,9 @@ def resolve_vendored_libs(consumer_dir: Path) -> list[tuple[str, Path]]:
         seen_dirs.add(current_r)
         if is_top_level:
             consumer_label = current_r.name
-            problems = uer.uv_editable_problems(consumer_label, current, repo=REPO)
+            problems = uer.uv_editable_problems(
+                consumer_label, current, repo=effective_root,
+            )
             if problems:
                 raise ArtifactBuildError(
                     f"{current}: rejected by uv_editable_problems: "
@@ -395,9 +317,12 @@ def resolve_vendored_libs(consumer_dir: Path) -> list[tuple[str, Path]]:
             if not editable:
                 if name in in_tree_names:
                     continue
+                canonical_rel, _ = uer.resolve_canonical_source_relative(
+                    current, effective_root_r, name=name, raw_path=raw_path, lib=lib,
+                )
                 if not (
                     uer.is_safe_lib_name(lib)
-                    and uer.is_retained_flat_ref(current, name, LIBS_DIR / lib)
+                    and uer.is_retained_flat_ref(current, name, effective_root_r / canonical_rel)
                 ):
                     raise ArtifactBuildError(
                         f"{current}: {name} -> {raw_path} is not editable = "
@@ -405,12 +330,8 @@ def resolve_vendored_libs(consumer_dir: Path) -> list[tuple[str, Path]]:
                         "vendored-lib location -- refusing to silently omit "
                         "it from the artifact set"
                     )
-            # Validated per-entry at EVERY recursion depth (not only via
-            # the top-level `uv_editable_problems` call above) -- a nested
-            # lib can carry its own escaping, editable reference, and
-            # without this it would be queued and built unvalidated.
             canonical = _validate_editable_canonical_ref(
-                consumer_dir=current, name=name, raw_path=raw_path, lib=lib
+                consumer_dir=current, name=name, raw_path=raw_path, lib=lib, root=effective_root,
             )
             _add_vendored_lib(
                 out, pending, lib=lib, canonical=canonical, label=str(current)
@@ -480,7 +401,9 @@ def directory_content_hash(d: Path) -> str:
     return _hash_fields(*flattened)
 
 
-def compute_payload_hash(dirs: list[Path], *, workers: int = 1) -> str:
+def compute_payload_hash(
+    dirs: list[Path], *, workers: int = 1, root: Path | None = None,
+) -> str:
     """A single hash over every directory in ``dirs`` (plugin + vendored
     libs), each identified by its repo-relative path and its own working-
     tree content hash (`directory_content_hash`). Sorted so key order never
@@ -488,10 +411,8 @@ def compute_payload_hash(dirs: list[Path], *, workers: int = 1) -> str:
     lib lives at which path is itself a change (not just the content). Must
     be called BEFORE building any wheel from ``dirs`` -- see
     `directory_content_hash`'s own docstring."""
-    return payload_hash_directories(
-        dirs, root=REPO, directory_hash=directory_content_hash,
-        hash_fields=_hash_fields, workers=workers,
-    )
+    return payload_hash_directories(dirs, root=REPO if root is None else root,
+        directory_hash=directory_content_hash, hash_fields=_hash_fields, workers=workers)
 
 
 def parse_wheel_filename(path: Path) -> dict[str, str]:
@@ -594,11 +515,11 @@ def sha256_file(path: Path) -> str:
     return f"sha256:{h.hexdigest()}"
 
 
-def _build_child(command: list[str], environment: dict[str, str], deadline: float | None):
+def _build_child(command: list[str], environment: dict[str, str], deadline: float | None) -> subprocess.CompletedProcess[str]:
     if deadline is None:
         return subprocess.run(
             command, capture_output=True, text=True, env=environment,
-            creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW") if sys.platform == "win32" else 0,
         )
     remaining = deadline - time.monotonic()
     if remaining <= 0:
@@ -629,9 +550,8 @@ def build_wheel(
     toolchain: ToolchainLock | None = None,
     reserved_names: set[str] | None = None,
     offline: bool = False,
-    uv: str = "uv",
-    deadline: float | None = None,
-    procutil=None,
+    uv: str = "uv", deadline: float | None = None,
+    procutil: ModuleType | None = None,
     construction_fd: int | None = None,
     retained_runtime: tuple[Path, str, Path] | None = None,
     normalize_timestamps: bool = False,
@@ -690,19 +610,17 @@ def build_wheel(
         build_env = sanitize_subprocess_env()
         strip_package_source_env_vars(build_env, strip_credentials=True)
 
-        def run(argv):
+        def run(argv: list[str]) -> subprocess.CompletedProcess[str]:
             # UV receives its source explicitly; Windows cannot launch with a
             # deeply retained source directory as the process working directory.
-            return run_owned(
-                argv, cwd=out_dir, env=build_env, timeout=deadline - time.monotonic(),
+            return run_owned(argv, cwd=out_dir, env=build_env, timeout=deadline - time.monotonic(),
                 deadline=deadline, procutil=procutil, construction_fd=construction_fd,
-                runtime_root=retained_runtime[0], runtime_version=retained_runtime[1],
-                runtime_path=retained_runtime[2],
+                runtime_root=retained_runtime[0], runtime_version=retained_runtime[1], runtime_path=retained_runtime[2],
             )
 
     out_dir.mkdir(parents=True, exist_ok=True)
     if toolchain is not None:
-        options = {"deadline": deadline} if deadline is not None else {}
+        options: _RequirementOptions = {"deadline": deadline} if deadline is not None else {}
         if run is not None:
             options["run"] = run
         _assert_toolchain_satisfies_build_requires(source_dir, toolchain, **options)
@@ -761,9 +679,7 @@ def read_project_version(project_dir: Path) -> str:
     return _read_project_version(project_dir, error_type=ArtifactBuildError)
 
 
-def _assert_version_corresponds(
-    *, raw_version: str, wheel_version: str, label: str
-) -> None:
+def _assert_version_corresponds(*, raw_version: str, wheel_version: str, label: str | Path) -> None:
     """Accept the repository's hyphen-to-dot PEP 440 spelling convention only."""
     if raw_version.replace("-", ".") != wheel_version:
         raise ArtifactBuildError(
@@ -773,13 +689,11 @@ def _assert_version_corresponds(
 
 
 def build_plugin_artifacts(
-    plugin: str,
-    *,
-    out_dir: Path,
+    plugin: str, *, out_dir: Path,
     python: str | None = None,
     toolchain: ToolchainLock | None = None,
     uv: str = "uv", deadline: float | None = None,
-) -> dict:
+) -> dict[str, Any]:
     """Builds the plugin's own wheel plus every vendored lib wheel it needs,
     and returns the manifest describing the whole set (also written to
     ``out_dir`` as ``<plugin>-<version>-manifest.json``).
@@ -822,16 +736,16 @@ def build_plugin_artifacts(
     return build_source_artifacts(
         identity=identity, source_dir=plugin_dir, dependencies=vendored_libs,
         out_dir=out_dir, python=python, toolchain=toolchain,
-        **({"uv": uv, "deadline": deadline} if uv != "uv" or deadline is not None else {}),
+        **cast(_BuildOptions, {"uv": uv, "deadline": deadline} if uv != "uv" or deadline is not None else {}),
     )
 
 
 def build_source_artifacts(
-    *, identity: dict, source_dir: Path, dependencies: list[tuple[str, Path]],
+    *, identity: dict[str, Any], source_dir: Path, dependencies: list[tuple[str, Path]],
     out_dir: Path, python: str | None, toolchain: ToolchainLock | None,
     resources: tuple[Path, ...] = (),
     uv: str = "uv", deadline: float | None = None,
-) -> dict:
+) -> dict[str, Any]:
     """Shared locked wheel construction; callers own source discovery and admission."""
     standalone = "component" in identity
     return build_project_artifacts(
@@ -842,22 +756,22 @@ def build_source_artifacts(
         raw_version=read_project_version(source_dir),
         schema_version=4 if standalone else MANIFEST_SCHEMA_VERSION,
         resources=resources, out_dir=out_dir, python=python, toolchain=toolchain,
-        **({"uv": uv, "deadline": deadline} if uv != "uv" or deadline is not None else {}),
+        **cast(_BuildOptions, {"uv": uv, "deadline": deadline} if uv != "uv" or deadline is not None else {}),
     )
 
 
 def build_project_artifacts(
-    *, identity: dict, projects: list[tuple[str, Path]], raw_version: str,
+    *, identity: dict[str, Any], projects: list[tuple[str, Path]], raw_version: str,
     schema_version: int, resources: tuple[Path, ...], out_dir: Path,
     python: str | None, toolchain: ToolchainLock | None,
-    selection: dict | None = None, payload_hash: str | None = None,
+    selection: dict[str, Any] | None = None, payload_hash: str | None = None,
     uv: str = "uv", deadline: float | None = None,
-) -> dict:
+) -> dict[str, Any]:
     """One locked construction path for plugin, standalone and core wheel sets."""
     from standalone_python_artifacts import artifact_label
     from installer_wheel_inputs import _check_deadline
 
-    execution = {"uv": uv, "deadline": deadline} if uv != "uv" or deadline is not None else {}
+    execution: _BuildOptions = {"uv": uv, "deadline": deadline} if uv != "uv" or deadline is not None else {}
     if deadline is not None:
         _check_deadline(deadline)
     label = artifact_label(identity)
@@ -881,7 +795,7 @@ def build_project_artifacts(
         _check_deadline(deadline)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    entries: list[dict] = []
+    entries: list[dict[str, Any]] = []
     wheel_infos: list[dict[str, str]] = []
     reserved_names: set[str] = set()
 
@@ -899,7 +813,7 @@ def build_project_artifacts(
             )
 
         toolchain_record = toolchain.record
-        def _build_and_verify(source_dir: Path) -> tuple[Path, dict, str]:
+        def _build_and_verify(source_dir: Path) -> tuple[Path, dict[str, str], str]:
             if deadline is not None:
                 _check_deadline(deadline)
             wheel = build_wheel(
@@ -986,13 +900,11 @@ def build_project_artifacts(
 def main() -> int:
     from artifact_builder_cli import main as run
     from standalone_python_artifacts import build_standalone_artifacts
-    def build_core_artifacts(**kwargs):
+    def build_core_artifacts(**kwargs: Any) -> dict[str, Any]:
         from core_python_artifacts import build_core_artifacts as build
         return build(**kwargs)
-    return run(
-        build_plugin_artifacts, __doc__ or "", standalone_builder=build_standalone_artifacts,
-        core_builder=build_core_artifacts,
-    )
+    return run(build_plugin_artifacts, __doc__ or "",
+        standalone_builder=build_standalone_artifacts, core_builder=build_core_artifacts)
 
 
 if __name__ == "__main__":

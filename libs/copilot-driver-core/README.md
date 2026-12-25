@@ -31,6 +31,186 @@ source. Portable receiving exports the selected Core's package resources without
 searching for a suite installation. This ownership move adds no SDK extension,
 service, hook permission or automatic delivery mode.
 
+`activateBridgeExtension` returns the exact native session it joined, after
+installing its existing contributions and observers. Driver's separate
+`activateDriverExtension({ joinSession })` activation can consume that result
+through its supplied join operation: hooks and `/peer` are registered by the
+one Core SDK join, while Driver attaches control and event forwarding to the
+same session object. Existing entrypoints and portable loadout/root checks are
+unchanged. This is a provider-side composition seam, not a mixed-version owner
+election or retirement of the Bridge extension.
+
+Portable receiving can explicitly prefer the launch-scoped `driver-native-v1`
+connector. The retained Core advertises it through `headed_connectors` in
+`--support-json`; the selected support archive separately declares its compatible
+facades. Only mutual support selects composition. Missing support preserves the
+legacy launch, and the preference defaults off. The receiving operation retains
+that decision with its original launch inputs and Core bytes before mux creation;
+a changed retained choice or Core refuses instead of selecting another sender.
+A preferred launch whose retained selection is missing also refuses; missing
+launch state is not a legacy capability advertisement.
+No new CLI option, installed setting or global plugin migration is involved.
+
+Core additionally accepts the explicit `driver-global-v1` contract for a
+globally enabled Driver that is itself the sole SDK connector. The selected
+global generation must advertise that contract in its retained
+`extensions/agent-remote-driver/native-connector.json`; missing or unsupported
+metadata refuses before staging or native creation. The declaration's Driver
+root names that actual global generation, not a separate portable facade.
+Its connector root must be the same root. Core validates and removes the
+original support plugin arguments, but adds no staged connector argument.
+Retained headed helpers remain private implementation resources, not another
+activated SDK owner. The global entrypoint joins once with the same Core
+contributions and binds that native object to the existing headed adapter.
+The live observer must report the global Driver's source-qualified ID and
+actual PID; only that exact executing entry is excluded from competing-sender
+checks. A second Driver, Bridge or staged connector still refuses input.
+An incomplete global payload, failed join or lost Host binding never selects
+the staged path or reconnects another SDK owner.
+
+This is provider-first optional support, not an ordinary receiving default.
+Older callers retain `driver-native-v1` and its staged owner. A caller selecting
+the global contract must discover support from both the executing Core's
+`headed_connectors` and the selected global generation's declaration.
+No existing launch is silently migrated, disabled or replayed on rollback.
+Native installation precedence and lifecycle qualification remain separate
+from synthetic SDK and closed-package evidence.
+
+For that selected launch, Core validates the real Bridge and floor Driver support
+roots in the original command, then omits only their support-only plugin arguments
+from the native child command. Their assets remain retained, but do not start
+independent extension bootstraps that would time out without an SDK join.
+Other plugin arguments and native input stay unchanged. The staged Driver entrypoint owns the one SDK join,
+including Bridge's existing hooks and `/peer`, and binds that exact native object
+to the common headed adapter. Retained Bridge sends pass through the same adapter's
+startup, input-ownership and auth-wait fences rather than another SDK sender or
+Host attachment. Metadata names the actual Driver connector root. The Host
+binds the support roots to the original native command before staging or process
+creation, while startup admission retains that original command. The connector
+validates its own module root and observes the
+live session extension registry: its source-qualified plugin identity must
+name its actual running PID, with no duplicate connector or running/starting
+Bridge or Driver extension. A same-named global installation record is not
+proof of another executing sender. Missing or unknown live observations refuse.
+The source-qualified ID is the identity key. Discovery-name metadata must be a
+non-empty string, but its spelling need not equal the ID's extension component.
+A matching or different display spelling cannot compensate for a different ID,
+source, running state, process or executing module.
+The common adapter repeats that observation before both native-send and ACP
+prompt effects, retaining its input reservation across asynchronous validation
+and rechecking takeover before dispatch.
+Malformed or mismatched selection never triggers a fallback join. Ordinary
+standalone sessions and legacy headed launches keep their existing entrypoints.
+This optional source path does not qualify native plugin precedence, installed
+adoption or withdrawal of independently enabled extensions.
+
+The observer contract is declared in the
+[public SDK `v1.0.28`](https://github.com/github/copilot-sdk/blob/v1.0.28/nodejs/src/generated/rpc.ts),
+[paired with CLI `1.0.105`](https://github.com/github/copilot-sdk/blob/v1.0.28/nodejs/package.json):
+`session.extensions.list` reports extension IDs, discovery source,
+status and running PID. `plugins.list().installedFrom` instead names a live
+plugin's **marketplace** directory; it cannot prove an invocation plugin's
+executing root. The selected connector uses its existing module/launch/Host
+binding and the live registry, not a guessed plugin-origin field. Legacy
+connectors retain their existing plugin-list validation; no observer failure
+selects another connector or retries input.
+
+Selected-context refusals retain JSON-RPC error `-32001` and append a bounded
+`[reason]` or `[reason:role]` diagnostic to the existing pre-dispatch message.
+Reasons distinguish unsupported observers, failed reads, changed session/CWD,
+and missing, duplicate, uninstalled or wrong-origin plugins, as well as an
+unsupported live registry, wrong executing identity/PID or competing sender;
+roles are only
+`bridge`, `driver` and `connector`. Unknown failures use
+`context-validation-failed`, never raw SDK exceptions, metadata or paths.
+The suffix is advisory text, not a new capability or retry permission. A failed
+observation still holds control without input, abort, fallback or replay.
+Older peers retain the same refusal without the diagnostic suffix.
+
+For a connector identity mismatch, an optional second `[owner-checks ...]`
+suffix distinguishes the observed ID comparison, directory/qualified/other
+name shape, known source/status enums and same/other/missing/invalid PID
+comparison. It contains only a fixed vocabulary, not actual IDs, names, PIDs,
+paths or raw registry records. Incomplete, extra or unrecognized diagnostic
+fields are omitted. These are comparisons from the refused observation, not
+proof that another field passed its later admission check or that startup
+completed. The diagnostic does not participate in identity, running-state, PID
+or competing-sender admission and cannot authorize retry or clear the adapter's
+hold.
+
+Compact receiving exports retain the selected process provider's separate
+Windows output helper when present, without requiring that layout from older
+providers.
+
+Headless and headed coordinators publish their original private state-file
+locator through the same instance-bound daemon registration. Inventory can
+therefore discover a headed Host whose caller selected a state file outside
+the runtime directory, including when its SDK backend or receiving owner
+admitted that same process first. Other daemon registrations without a Host
+locator remain outside Host discovery; a known headed backend without usable
+Host state remains explicitly unbound and unavailable. A failed headed locator
+publication reports unavailable control while retaining the original native
+child; it does not relaunch the child or replay its input.
+
+Host state observes the native Windows kernel boot GUID when the exact query
+contract succeeds; unsupported, failed, incomplete or empty observations remain
+unavailable. Linux retains its kernel boot-ID observation. A boot identifier is
+not an environment identity, complete recovery descriptor, whole-scope settlement
+receipt or permission to restore execution. Windows restart/recovery support is
+not enabled by this observation.
+
+### Native preference receipt foundation
+
+`agent_remote_driver.native_preferences` provides the provider-first, bounded
+v3 wire reader (`read_native_receipt`) and dormant same-user direct-child
+identity-binding helpers (`NativePreferenceDeclaration`,
+`validate_native_launch`, `build_native_receipt`, `spawn_native_direct`) for
+the [native authority contract](../../efforts/active/native-target-preference-authority/native-contract.md).
+Pre-creation checks refuse shell, batch, carrier, cross-OS, mismatched-image
+and home-override launches before process creation; post-creation binding
+verifies the held Windows process handle/token SID/image file-ID or Linux
+unreaped UID/namespace/`/proc/<pid>/exe` identity and reaps only the owned
+child on failure. Parsing alone is not attestation.
+
+This foundation is deliberately **not connected to HELLO, Host startup, or
+`--support-json`**. Existing receipt readers still reject v3; support discovery
+advertises no native preference launch capability. Receiving/retained-launch
+declaration ownership and full launch-bound integration must land before native
+inheritance can be enabled. Caller-settings and strict container v1/v2 meanings
+are unchanged.
+
+### Child launch options
+
+The Session Host starts its child with its own environment plus the launch
+overlay and normally discards the child's stderr. A launcher that hosts a
+command transport (for example a local provider command; a Host never runs
+`ssh`) may set two optional variables in the launch environment. The Host
+consumes both and removes them before the child starts:
+
+- `AGENT_REMOTE_DRIVER_CHILD_ENV_UNSET`: a JSON list of variable names the
+  child must not inherit, applied after the overlay (case-insensitive on
+  Windows). An empty or malformed value refuses the launch.
+- `AGENT_REMOTE_DRIVER_CHILD_STDERR_LOG`: a file path that receives the newest
+  64 KiB of the child's stderr. An empty value refuses the launch. A
+  dedicated writer thread, never the Host's event loop, owns the file. It
+  always creates a new file exclusively, with private permissions (`0600` on
+  POSIX, a private DACL on Windows) and without following a link. A regular
+  file already at the path is unlinked first; unlinking removes only the
+  name, never another file's content. Anything else (a symlink, a Windows
+  junction or other reparse point, a FIFO, device or directory) refuses the
+  log, so nothing is ever opened or truncated through the path. Updates that
+  arrive during a slow write coalesce into the newest snapshot. The Host
+  keeps draining stderr even when the file cannot be created or written, so
+  the child never stalls on a full pipe. Host teardown waits a bounded time
+  (5 seconds for the drain, then 5 for the writer) for the final snapshot,
+  and an exit hook bounds the same flush when teardown is skipped; a Host
+  killed outright keeps the last completed snapshot. Readers of the log
+  refuse a path that is not the same plain file after opening it.
+
+Launches that set neither variable behave as before. An older Host does not
+know these names: it passes them through to the child and still discards
+stderr.
+
 ### Read-only Host inspection
 
 The executing Host's `--support-json` declares
@@ -125,8 +305,9 @@ The Bash consumer retains the selected physical interpreter/entrypoint,
 uses bounded caller-owned processes and preserves AHP auth scrubbing.
 Unknown creation retains any original token handoff; a confirmed join
 settles only the unused local handoff and attaches without creating a pane.
-Manager retains terminal attachment, options, UI, status and original native
-admission. This finite operation does not wait for Copilot to exit.
+Manager retains terminal attachment, UI and original native admission. Native
+status presentation uses Core independently of Manager. This finite creation
+operation does not wait for Copilot to exit.
 
 The standalone Host front door also advertises `mux_creation` with
 `posix-private-create-v1` on POSIX. Its exact `--mux-create-private` invocation
@@ -152,7 +333,7 @@ no compatibility retirement or native POSIX qualification is implied.
 
 `agent_remote_driver.mux_observation` owns native PSMux reads for Driver
 creation, Worktrees presence/listing and Manager discovery/client counts.
-It reads the provider's port/key rendezvous and sends only bounded,
+Point observation reads the provider's port/key rendezvous and sends only bounded,
 authenticated `list-panes`/`list-clients` queries and a final read-only
 `display-message` identity fence over loopback. Each command uses its own
 authenticated connection for providers that accept only one command per
@@ -171,8 +352,15 @@ contents afterward. A PID sentinel, when present, must still match.
 Failed PID-less endpoint candidates may be stale; they do not block a complete
 authenticated inventory when every live native server is covered elsewhere.
 An unreachable or unregistered live server, unsupported process mode or changing
-inventory remains unknown. Listings share one absence-coverage
-snapshot within their finite budget; live positive rows use their own reads.
+inventory remains unknown.
+`list_psmux()` is a membership-only read: one complete inventory pass supplies
+authenticated session incarnation and actual attached-client count, without a
+second pane-observation pass. Its rows intentionally omit pane details; callers
+needing those use the unchanged `observe_psmux()` or `observe_psmux_many()`.
+The finite inventory batch uses at most eight short-lived query workers under
+the original one-second listing deadline. Each reads client names between
+matching initial/final session identities, preserving the shared byte bound and complete
+process-birth/registration coverage checks. It does not create a resident worker.
 Native process classification accepts paired double-quotes around the same
 supported `-L` and command tokens as their ordinary Windows argument spelling.
 Unknown options, malformed quoting and ambiguous server forms still refuse
@@ -180,8 +368,9 @@ classification; quoting support does not reduce census or registration coverage.
 Selected-namespace absence uses qualified registration identities while still
 covering every native server. The legacy name-only inventory API retains its
 ambiguity refusal for duplicate logical names across namespaces.
-Catalog discovery unions confirmed inventory identities with directory hints
-before namespace filtering, including registrations published between the reads.
+Catalog discovery uses the complete current inventory rather than probing
+stale directory hints again. Registrations published during the inventory
+must pass its unchanged before/after coverage checks.
 Registration basenames retain their authenticated logical names, so `__`
 inside a default-namespace session is not mistaken for a namespace separator.
 Unicode worktree identity components remain intact; path separators and
@@ -201,15 +390,82 @@ setting makes native tests safe on a shared host.
 
 The finite CLI advertises `copilot-driver.mux-observation`, version 1 and
 operation `psmux-observe` with its actual interpreter/entrypoint through
-`--describe-contract`. `--observe` consumes at most 4 KiB of JSON with exactly
-`version: 1` and `session`. Its response has the contract/version and
+`--describe-contract`. The ordinary `--observe` request takes `version: 1`
+and `session`. A runtime advertising `psmux-observe-pinned` also accepts an
+`expected_incarnation` (native `$id:created` string). This form requires an
+explicit absolute `PSMUX_DATA_DIR` and an explicitly set
+`COPILOT_DRIVER_PSMUX_NAMESPACE` (empty for the default). These select the
+caller's trusted scope, not scope supplied by a remote request. A missing
+rendezvous or different incarnation is `unknown`; this form does not consult
+host inventory. Consumers requiring the pin must not retry without it. Even
+a match establishes only mux identity, not a reachable Copilot session.
+Both forms accept at most 4 KiB of JSON. The response has the contract/version and
 `status` (`present`, `absent`, `unknown`, `unsupported`), with incarnation,
-client count and pane observations when present. Confirmed present/absent
+client count and pane observations when present in ordinary mode. The pinned
+form returns the operation, namespace, session, expected incarnation, status,
+reason and observed incarnation, without pane details or authentication data.
+Confirmed present/absent
 exits zero; unknown/unsupported exits 3. Duplicate/unknown properties and
 unknown options are refused. Older independently installed providers without
 the declaration stay unsupported; callers must not downgrade to passive
-PSMux CLI reads. Foreground attach/create and explicit provider writes still
-launch PSMux and retain its startup-cleanup risk.
+PSMux CLI reads. Foreground attach/create and other explicit provider writes
+still launch PSMux and retain its startup-cleanup risk.
+
+### Finite PSMux presentation
+
+`agent_remote_driver.mux_status.apply_psmux_status` publishes only the harness
+status fields and their status-bar formats through the native authenticated
+loopback endpoint. Worktrees' elected monitor and Manager's compatibility
+writer use this Core-owned operation instead of starting the cleanup-bearing
+PSMux CLI. TMux retains its existing writer.
+
+The caller supplies the current native session incarnation. The operation
+rechecks that identity and unchanged port/key hints before each option write,
+reads each value back, and checks the target again before reporting success.
+Rendezvous hints must also remain unchanged after each identity response.
+All requests share a bounded deadline. Unsupported options, control characters,
+oversized values, changed targets, failed authentication and incomplete readback
+return false, including after partial publication. No process, pane, input,
+session, provider registration or new background updater is created. This
+in-process seam ships with each consumer's declared Core dependency; it adds no
+independently deployed CLI or service contract and does not change observation
+or launch authority.
+
+Worktrees' native sweep retains its existing read-only observation and roster
+pass, then publishes its computed presentation directly through Core. Fresh
+Manager mappings remain usable when their native incarnations match the
+observation, but Manager is not a discovery or publication prerequisite.
+The original content owner publishes each completed path to that pass's admitted
+target before the bounded attribution rotation can outlive its cache entry.
+Unmapped or replaced sessions require an exact canonical name from a unique
+local tracking record, its existing worktree directory and a live native pane
+at that exact path. Two candidates are probed per round-robin pass. Unknown,
+ambiguous, foreign-path or changed-incarnation observations authorize no write.
+This path does not enter legacy PSMux CLI writes, handoff or pruning paths,
+start Manager, or allocate a second status producer.
+Ordinary rendering failures stay local to their session, allowing other sessions
+and later sweeps to proceed. Governance deferrals still propagate, and unsettled
+native cleanup remains with its existing cache owner rather than being discarded.
+
+Manager recognizes the legacy `@aw_updater`/`@aw_updater_prefix` bookkeeping
+fields without forwarding them as native ownership changes. An ownership-only
+delta requires no native write. Other unknown fields remain refused. Context
+publication initializes the canonical status formats, including for older
+mapping records, while ordinary segment refreshes retain existing coalescing.
+
+The presentation pass compares every cached incarnation with a fresh native
+observation, including a replacement under the same session name. A replacement
+clears context and delta caches only after independent native attribution.
+This does not rewrite Manager's mapping, tombstone or revision ledger; retained
+Manager callers keep their existing CAS registration and refusal semantics.
+Worktrees never sends native ownership markers or changes its monitor election.
+
+The monitor consumes the existing in-process Core operation, not a new Manager
+RPC. Its bundled Core dependency establishes receiver support without requiring
+an independently installed Manager upgrade. Older monitors and Manager callers
+retain their existing transport and refusal behavior; rolling the monitor back
+restores that older publication path, not an automatic CLI fallback. Service
+replacement and actual refresh verification remain with their existing owners.
 
 The explicit headed coordinator now runs in the original caller-owned pane.
 It stages the launch-bound SDK extension, retains the native child handle and
@@ -219,6 +475,13 @@ receiving executable under the original attempt, independent of the caller's
 venv. Neither path allocates a workspace, mux or additional launch journal.
 Original native startup admission and literal prompt argv are preserved.
 Full caller migration and restoration qualification remain in progress.
+
+Headed ACP forwards native text deltas and falls back to complete assistant
+messages when no deltas were observed for that message. Native message identity
+prevents duplicate full-message delivery alongside an existing stream; legacy
+unkeyed streams retain their streaming-only behavior. Empty deltas do not hide
+an available complete reply. This does not create, reload or replay a native turn.
+Delegated child events do not contribute text or complete the root ACP prompt.
 
 An in-process Windows caller may explicitly supply
 `run_headed(..., native_handoff=WindowsNativeHandoff(callback, handles))`.
@@ -263,6 +526,10 @@ concurrent effects or native input revoke control without replay. The
 original argv-seed exception expires at the first controlled send, even if
 its native event was not observed; later identical user text is not exempt.
 The existing standard ACP prompt/turn-completion interface is unchanged.
+The advertised `copilot-driver/input-status` and `copilot-driver/native-send`
+operations accept both their existing bare wire names and the leading-underscore
+forms emitted by standard ACP SDK extension-request helpers. Unknown operations
+remain unsupported; prior callers need no syntax change.
 Bridge's launch-selected retained inbox uses this client rather than a
 second direct SDK sender; Bridge keeps its own durable handoff and
 consumption authority. Restoration after a previous controller remains

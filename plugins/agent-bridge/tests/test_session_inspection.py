@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Iterator
+from contextlib import suppress
 from datetime import datetime
 import json
 import os
@@ -88,6 +89,7 @@ async def test_round_trip_is_fixed_size_and_never_touches_front_or_lifetime() ->
         assert snap == {
             "host_pid": os.getpid(), "host_generation": host._inspection_generation,
             "child_pid": child.pid, "child_alive": True, "turn_in_flight": True,
+            "turn_tracking_reliable": True,
             "max_seq": 1, "frontend_ack": 0, "buffer_depth": 1,
             "last_child_frame_age_s": snap["last_child_frame_age_s"],
         }
@@ -152,17 +154,19 @@ async def test_probe_remains_responsive_while_the_real_front_send_lock_is_backpr
     host = SessionHost(cast(ChildProcess, child))
     port = await host.serve(port=0)
     front = await SessionHostClient.connect(port=port)
+    flow = None
     try:
         await front.attach()
-        reader_transport = getattr(front._reader, "_transport")
-        reader_transport.pause_reading()
-        for _ in range(8):
-            child.feed_frame(b"x" * (1024 * 1024))
         active_front = host._front
         assert active_front is not None
+        # Drive the transport's flow-control callback, not a platform-specific
+        # socket-buffer threshold. The real FRAME write must block in drain().
+        flow = cast(asyncio.StreamReaderProtocol, active_front.writer.transport.get_protocol())
+        flow.pause_writing()
+        child.feed_frame(b"fixture")
 
         async def backpressured() -> None:
-            while not active_front.writer.transport.get_write_buffer_size():
+            while not active_front.send_lock.locked():
                 await asyncio.sleep(.01)
         await asyncio.wait_for(backpressured(), 2)
         assert active_front.send_lock.locked()
@@ -173,7 +177,8 @@ async def test_probe_remains_responsive_while_the_real_front_send_lock_is_backpr
         assert result["snapshot"]["buffer_depth"] >= 1
         assert _custody(host, child) == before
     finally:
-        reader_transport.resume_reading()
+        if flow is not None:
+            flow.resume_writing()
         await front.close()
         await host.close()
 
@@ -215,6 +220,7 @@ async def test_dead_child_reconnect_and_turn_silence_are_distinct() -> None:
 @pytest.mark.parametrize("fault", [
     "blackhole", "legacy", "bad-nonce", "partial", "oversized", "deep-json",
     "bad-child", "bad-generation", "bad-age", "overflow-age", "bad-version", "boolean-pid", "additive",
+    "bad-reliability",
 ])
 async def test_unknown_legacy_and_invalid_observers_do_not_attach_or_retry(fault: str) -> None:
     requests: list[tuple[proto.MsgType | None, bytes]] = []
@@ -261,6 +267,7 @@ async def test_unknown_legacy_and_invalid_observers_do_not_attach_or_retry(fault
                         "bad-version": {"version": 2},
                         "boolean-pid": {"host_pid": True},
                         "additive": {"future": "safe additive field"},
+                        "bad-reliability": {"turn_tracking_reliable": "yes"},
                     }
                     body.update(changes.get(fault, {}))
                 await proto.write_message(writer, proto.MsgType.PONG, json.dumps(body).encode())
@@ -278,6 +285,10 @@ async def test_unknown_legacy_and_invalid_observers_do_not_attach_or_retry(fault
             "bad-version": "unsupported", "additive": "responsive",
         }.get(fault, "invalid")
         assert "future" not in json.dumps(result)
+        if fault == "additive":
+            # An older Host omits the flag: its idle evidence is never trusted.
+            assert result["snapshot"]["turn_in_flight"] is False
+            assert result["snapshot"]["turn_tracking_reliable"] is False
         assert len(requests) == 1 and requests[0][0] == proto.MsgType.PING
     finally:
         release.set()
@@ -638,8 +649,9 @@ asyncio.run(main())
         if front is not None:
             await front.close()
         if process.returncode is None:
-            process.stdin.write(b"quit\n")
-            await process.stdin.drain()
+            with suppress(BrokenPipeError, ConnectionResetError):
+                process.stdin.write(b"quit\n")
+                await process.stdin.drain()
             try:
                 await asyncio.wait_for(process.wait(), 5)
             except TimeoutError:

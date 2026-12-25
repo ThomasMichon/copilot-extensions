@@ -6,6 +6,7 @@ import json
 import io
 import logging
 import os
+import stat
 import subprocess
 import tempfile
 from collections.abc import Callable, Iterable, Sequence
@@ -83,8 +84,10 @@ def _split_jsonc_header(raw: str) -> tuple[str, str]:
     return "".join(lines[:body_start]), "".join(lines[body_start:])
 
 
-def open_binary_shared(path: Path) -> BinaryIO:
+def open_binary_shared(path: Path, *, nonblocking: bool = False) -> BinaryIO:
     if os.name != "nt":
+        if nonblocking:
+            return open(path, "rb", opener=_open_nonblocking)
         return path.open("rb")
     import ctypes
     import msvcrt
@@ -111,6 +114,10 @@ def open_binary_shared(path: Path) -> BinaryIO:
     except BaseException:
         os.close(fd)
         raise
+
+
+def _open_nonblocking(path: str, flags: int) -> int:
+    return os.open(path, flags | getattr(os, "O_NONBLOCK", 0))
 
 
 def _replace_state(source: str, destination: Path) -> None:
@@ -163,23 +170,50 @@ def _open_state_text(path: Path) -> TextIO:
     return io.TextIOWrapper(open_binary_shared(path), encoding="utf-8")
 
 
-def read_json_object(
+def read_json_object_with_stat(
     path: Path,
     *,
     jsonc_header: bool = False,
-) -> tuple[str, dict[str, Any]]:
-    """Read one JSON object, rejecting malformed input and duplicate keys."""
+    max_bytes: int | None = None,
+) -> tuple[str, dict[str, Any], os.stat_result | None]:
+    """Read one JSON object and return ``os.fstat`` from the exact handle read."""
     if not path.exists():
-        return "", {}
+        return "", {}, None
     try:
-        with _open_state_text(path) as stream:
-            raw = stream.read()
+        if max_bytes is None:
+            with _open_state_text(path) as stream:
+                st = os.fstat(stream.fileno())
+                raw = stream.read()
+        else:
+            if not stat.S_ISREG(path.stat().st_mode):
+                raise PluginStateError("bounded settings read requires a regular file")
+            with open_binary_shared(path, nonblocking=True) as binary:
+                st = os.fstat(binary.fileno())
+                if not stat.S_ISREG(st.st_mode):
+                    raise PluginStateError("bounded settings read requires a regular file")
+                if st.st_size > max_bytes:
+                    raise PluginStateError("settings exceed the byte limit")
+                payload = binary.read(max_bytes + 1)
+            if len(payload) > max_bytes:
+                raise PluginStateError("settings exceed the byte limit")
+            raw = payload.decode("utf-8")
         header, body = _split_jsonc_header(raw) if jsonc_header else ("", raw)
         value = json.loads(body, object_pairs_hook=_reject_duplicates)
     except (OSError, UnicodeError, json.JSONDecodeError, PluginStateError) as exc:
         raise PluginStateError(f"cannot read {path}: {exc}") from exc
     if not isinstance(value, dict):
         raise PluginStateError(f"{path} must contain a JSON object")
+    return header, value, st
+
+
+def read_json_object(
+    path: Path,
+    *,
+    jsonc_header: bool = False,
+    max_bytes: int | None = None,
+) -> tuple[str, dict[str, Any]]:
+    """Read one JSON object, rejecting malformed input and duplicate keys."""
+    header, value, _st = read_json_object_with_stat(path, jsonc_header=jsonc_header, max_bytes=max_bytes)
     return header, value
 
 

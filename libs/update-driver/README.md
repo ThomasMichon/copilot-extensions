@@ -156,14 +156,50 @@ creation, not an implicit permission migration or a read-only status side effect
   versions, or bound worker-launch fan-out. The opt-in changes no journal schema.
   Existing unsettled global fences refuse admission with `InterruptedError`;
   a detached caller cannot receive an apparently healthy receipt behind one.
+  Explicit manual requests (`repair=True`) are governed by authoritative
+  runtime replacement: once exclusive execution custody confirms no conflicting
+  writer holds `execution.lock`, manual admission attempts positive restart
+  settlement as an optimization, releases remaining unsettled queue or
+  foundation records with `recovery_authority='operator_repair'` without
+  replaying them or fabricating cleanup proof, and retains unrecoverable
+  corrupt/unsupported unguarded state under `retained-uncertain/` with outcome
+  marked unknown before establishing fresh incoming execution in the same
+  addressed root. Automatic requests (`repair=False`), active live writers,
+  corrupt update-authority-guarded databases and symlinked state files remain
+  strictly refused.
 - `run_explicit(spec, *, runner, root=None)` takes execution custody without
   waiting and runs only its own newly admitted request. An active custodian or
   ordinary pending work is busy; a running row found under acquired custody is
   unsettled and raises `InterruptedError`. It leaves that row unchanged for
-  explicit recovery and never replays another request.
+  explicit recovery and never replays another request. Acceptance atomically
+  records `running` and the admission boot identity under execution custody,
+  before invoking the executor. A lost owner in that interval cannot leave
+  replayable pending work, including for prior generic workers using this
+  journal schema. `on_admitted(request)` optionally publishes the ordinary
+  durable receipt before execution. An exception there records interruption,
+  not completion or positive descendant settlement. A hard-killed owner may
+  leave `running` until the existing free-custody reconciliation records
+  interruption; neither an absent receipt nor an interrupted record authorizes
+  replay. Existing explicit recovery retains the original identity.
 - `status(request_id=None, *, root=None)` reads one Request or a tuple.
   Missing state is empty; status does not mkdir, initialize, repair, or recover
   a database. Unknown schema and malformed records fail explicitly.
+- `resolve_failed_unstarted(request_id, *, reason, authorized=False, root=None)`
+  resolves only an exact pending request with a recorded worker-launch failure
+  and no execution, boot or outcome timestamps. Explicit operator repair
+  authorization and the native installation lock are required. The row,
+  invocation and original error remain; the appended reason explains its
+  terminal `completed`, exit **125** disposition. This is non-success, not an
+  installation result or descendant-cleanup attestation. Other requests,
+  daemon records and permanent lock files remain unchanged. An identical
+  repeated disposition returns the same result; active or execution-bearing
+  requests refuse.
+  The finite owner command is
+  `python -m update_driver resolve-failed-unstarted --request-id <id>
+  --reason <reason> --authorized-repair [--root <absolute-root>]`.
+  Its help advertises `update-driver.failed-unstarted-disposition/v1`;
+  older commands reject the new action. CLI exit zero means the disposition
+  succeeded, while its JSON retains the request's nonzero exit code.
 - `ensure_worker(worker_argv, *, root=None, cwd=None, env=None, startup_timeout=15,
   python_bootstrap_root=None)` invokes
   `agent_procutil.spawn_daemon(console_children=True, breakaway=True,
@@ -195,6 +231,11 @@ creation, not an implicit permission migration or a read-only status side effect
   and needs no second update invocation, PID test, or age threshold.
   Pass the actual `ensure_worker` return as `worker`, retaining its canonical
   process handle for observation. Durable terminal outcomes take precedence.
+  A process that holds scoped participant custody for the same root cannot
+  wait for non-terminal work: the serial queue admits nothing until that
+  participant settles, so `wait` raises `ParticipantError` instead of hanging.
+  An in-process participant runs its sub-operation under its own custody
+  rather than submitting it as a new request.
   If that exact handle exits while the request is still pending, the waiter
   reports `SpawnError` only after the same nonblocking lock proves no other
   drainer owns execution. It preserves the pending request and records the
@@ -214,6 +255,9 @@ creation, not an implicit permission migration or a read-only status side effect
 The adapter-only `current_authority` and `change_authority` APIs select either
 the standalone suite updater or a named project controller. With no explicit
 selection, the existing project-controller and standalone routing is unchanged.
+Read-only inspection uses one snapshot while a first writer publishes a new
+queue. An empty version-zero database remains unconfigured without schema writes;
+guarded, foreign or nonempty state still requires normal validation.
 An explicit selection is per marketplace cell; receipt paths for different
 plugins in the same cell share it. The legacy installation has a separate
 per-user selection. The installation owner still validates its own receipts.
@@ -291,9 +335,12 @@ an older interpreter can use its already-available `tomli`, otherwise configured
 automatic policy reports unsupported rather than being silently ignored.
 No parser is downloaded at admission.
 
-Explicit/manual `repair=True` requests bypass only this automatic-update inhibition,
-under the operator authority of the submitting driver. They retain the same
-execution lock, native process containment, foundation and interruption fences.
+Explicit/manual `repair=True` requests (without `--auto`) bypass this
+automatic-update inhibition under the operator authority of the submitting
+driver. They retain the same execution lock and native process containment,
+while performing bounded manual continuation through stale, unsettled, or
+unrecoverable queue/foundation fences without replaying prior uncertain work
+(leaving authority-guarded corrupt queues and active live writers fail-closed).
 Switch activation does not kill a running job. Ordinary jobs require no
 additional per-job provenance approval: their trusted adapter and normal
 installation admission remain responsible for source and execution integrity.
@@ -313,6 +360,36 @@ The Manager's [Installation & Updates controls](../../worktree-manager/docs/conf
 expose the existing switches, not a new policy store or recurring-controller
 enrollment. A retained old worker must be upgraded before claiming enforcement
 of a newly supported Manager-policy veto.
+
+### Queued automatic ownership
+
+`QUEUED_AUTOMATIC_OWNERSHIP_CAPABILITY = "queued-automatic-ownership/v1"`
+identifies executing-driver support for the optional version-1
+`automatic-updates.json` ownership policy. Raw automatic `engine` and
+software-enabled `engine-launch-update` requests re-read it before becoming
+running, under the queue's existing execution lock. An absent policy preserves
+standalone behavior; an enrolled Manager/external owner, explicit disable or
+invalid/unreadable policy yields a durable exit `3` without a product runner.
+Explicit/manual updates and independent cells retain their existing scope.
+Manager requests retain their origin-specific admission and nested handoff;
+an engine participating in that same request does not submit another request.
+
+The shared `update_driver.automatic_updates` module owns this policy's strict
+reader and model. Manager policy publication uses its `enrollment_custody()`
+barrier: the same canonical queue `execution.lock`, not a lock held by the
+submitting/waiting CLI. A live worker therefore excludes ownership changes even
+after that CLI exits. Enrollment refuses a busy execution owner without changing
+policy; it neither drains pending work nor creates a queue database. Existing
+Manager foreground/policy locks remain in place, without another executor,
+participant protocol or installation journal.
+
+Qualify the actual selected driver and enrollment writer before relying on
+this boundary: older workers do not enforce it, and older enrollment writers
+do not take the queue lock. Updating a payload alone upgrades neither one.
+Caller migration, legacy scheduler retirement, enrollment and native
+Windows caller-Job survival remain separate qualification gates. The fixture
+process regression covers waiter exit and retained worker custody, not host
+enrollment or production Windows Job escape.
 
 ## Execution and borrowed custody
 
@@ -485,6 +562,55 @@ Schema 1 predates admission boot evidence and is explicitly unsupported rather
 than silently upgraded into fabricated recovery authority. Malformed state
 also refuses. Neither this proof nor the distinct authorization path below
 authorizes manual journal surgery, a reboot, or an unrequested live repair.
+
+### Execution-domain boot observations
+
+The additive `update_driver.boot.native_execution_domain_boot_evidence()`
+returns a frozen `ExecutionDomainBootEvidence` observation with exactly
+`version`, `platform`, `source`, `domain` and `boot`. Version **1** has one
+implemented source: Windows `windows-vm-generation-counter`, paired with the
+existing native Windows boot UUID. `domain` is the lower-case hexadecimal
+encoding of the device's 16 output bytes, not a UUID or a machine/profile ID.
+`parse_execution_domain_boot_evidence(record)` strictly decodes this exact
+record shape and source; decoding stored or caller-created bytes does not
+attest that they came from the native provider.
+
+The provider opens the fixed `\\.\VmGenerationCounter` device, performs only
+zero-input `IOCTL_VMGENCOUNTER_READ` operations, and closes each handle. It
+samples the counter twice inside two equal native boot observations and
+refuses any observed change. No event-driven wait, subprocess, inventory,
+state-file creation, elevation, installation or service operation is involved.
+Device absence, access denial, native errors, invalid lengths or sentinel
+identities raise `ExecutionDomainEvidenceError`; there is no fallback.
+The [Windows API](https://learn.microsoft.com/en-us/windows/win32/hyperv_v2/virtual-machine-generation-identifier)
+requires administrator/SYSTEM access. This API never requests those rights.
+
+The [VM Generation ID contract](https://uapi-group.org/specifications/specs/vmgenid/)
+keeps the generation unchanged across ordinary guest reboot and live migration,
+but changes it for cloning, snapshot restoration and backup recovery. Thus a
+copied home/state root on another conforming VM cannot reuse its domain
+observation. A restore/import that changes the generation conservatively loses
+continuity even if it is administratively considered the same VM. A hypervisor
+that duplicates or fails to refresh the generation is outside this provider's
+supported contract. The value identifies the guest execution generation, not
+its physical host or installation.
+
+Linux (including WSL), macOS, physical Windows hosts without the device and
+Windows containers without access to their execution kernel's device are
+unsupported or unavailable. Sharing a device/kernel does not make a container
+restart a kernel boot. No machine-id, SMBIOS UUID, mounted-home stamp or
+environment override substitutes for the missing native source.
+
+This source is **not yet native-qualified for state migration**. Actor-free
+tests cover the actual ctypes call construction and record boundary, not a
+real device, clone or reboot. Actual provider/venue qualification and a
+same-domain real-boot-crossing lane remain required before migration admission.
+The observation is unwired: it changes neither existing queue recovery nor
+watch journals, authority selection or ordinary startup. The existing
+`kernel_boot_identity()` / `valid_boot_identity()` APIs and all their callers
+retain their original behavior. A later consumer must retain original evidence,
+freshly sample through this owner at its guarded boundary and refuse unsupported
+providers; a parsed record or package version never grants recovery authority.
 
 ### Explicit operator-authorized queue release
 
@@ -852,6 +978,28 @@ record; they never run acquisition or installers themselves. A launch refusal
 does not select a foreground alternative. The direct script is the supervised
 debug path and acquires the same kernel authority.
 
+The optional `-NativeBootstrap` selection is used by Dispatch's explicitly
+admitted cold first-use owner. It chooses the shared
+[finite native bootstrap launcher](../agent-procutil/docs/native-bootstrap.md#explicit-cold-launch),
+not the prepared-Python daemon adapter. The first-use owner and foundation
+producer have separate instance records, with an 840-second operation ceiling
+and no extension of an active parent's original deadline. The producer uses
+the canonical packaged bootstrap capture owner for bounded acquisition and
+construction children. After validating the acquired interpreter, it transfers
+the same process/instance into prepared custody before builder work. Retained
+foundation and queue-aware admission paths make the same transition before
+their first Python operation. A later rebuild retains that original prepared
+guard and interpreter rather than transferring custody again to the newly
+acquired construction interpreter. The producer imports the receiver in its
+own script scope; an entrypoint's import does not initialize target-script
+transport state. Other callers keep their existing default.
+
+`tests/test_foundation_upgrade_process.py` drives this native selection through
+both source upgrade and failed retained-health rebuild, with controlled inner
+acquisition/construction helpers. It preserves the pending queue and original
+selection while requiring a completed prepared instance. These orchestration
+controls are not substitutes for the original cold installation portfolio.
+
 The finite worker holds the exact installation lock across source admission,
 prerequisite acquisition, construction, activation and outcome persistence.
 Only real kernel lock contention waits; malformed paths, absent capability
@@ -868,7 +1016,7 @@ The fixed owned acquisition child loads that frozen canonical
 rather than another downloader. `Ensure-Uv` retains its pinned
 archive/hash and existing-tool policy. `New-SignedVenv` prefers a compatible
 signed base and otherwise uses its canonical managed-Python fallback.
-Foundation bootstrap requests Python 3.11 and a 3.11 minimum signed base for
+Foundation bootstrap requests Python 3.12 and a 3.11 minimum signed base for
 stdlib TOML support; other adopters retain their 3.10 defaults.
 
 The logical UV returned by canonical acquisition is handed to the construction
@@ -942,9 +1090,58 @@ canonical queued request receipts.
 
 ### Fixed first-use recipes and command adoption
 
+The additive Python receiver `update_driver.first_use foreground` requires
+`--execution-contract copilot-extensions.first-use-execution/1/foreground-finite-v1`.
+It runs one fixed owning provision operation through the canonical admission,
+input freezer, participant installer and caller-owned process tree, without
+starting a detached queue worker. Its pre-admission source-inspection child
+also uses the existing caller-owned process API; cancellation there stops
+inspection without manufacturing a queue receipt. Stdout retains the ordinary
+`{"request_id": "...", "state": "running"}` receipt, stderr retains the completed
+request log, and the command returns the actual executor exit status. Busy,
+interrupted and uncertain outcomes are not successful installation.
+
+Foreground requests retain the existing `owning-plugin-provision` writer
+classification for project/cell authority fencing and native participant
+authorization. Their explicit execution-contract arguments distinguish their
+lifetime identity from queued provision requests without broadening either
+authorization boundary.
+
+Run deadline-sensitive Linux process controls from a Linux-native source
+snapshot, retaining its immutable source identity and the canonical runner's
+normal limits. A Windows-linked checkout viewed through WSL is not a native
+Linux filesystem performance qualification; keep failures from that venue
+distinct rather than extending deadlines or classifying them as accepted flakes.
+
+The exact imported receiving generation exposes `first_use.execution_contract()`
+with identity `copilot-extensions.first-use-execution`, revision `1`, capability
+`foreground-finite-v1`, and scope **`python-provision-only`**. This is a
+preexisting-runtime operation, not Python-free construction support. Resolve
+and reuse this declaration from the immutable generation selected to execute;
+a newer payload or matching package version is not evidence of support. No
+per-call discovery subprocess or universal handshake is required.
+
+This provider expansion does **not** change native `first-use.ps1 -Wait`,
+`first-use.sh --wait` or legacy Python `submit --wait`: those still use their
+documented queued/detached lifetime pending conditional caller migration.
+Revision-1 providers retain that legacy form throughout the expansion and
+provider-rollback window; no removal is scheduled here. Old providers lacking
+the new declaration cannot establish the foreground requirement. Select a
+capable provider before invoking the new form, or report the contract gap
+before effects; never probe it effectfully and replay `submit` as a fallback.
+Required-contract values and unknown CLI options are parsed strictly.
+
+Foreground identity is distinct from legacy background provisioning. Its
+request-local owner never joins or drains a peer. A busy peer can finish through
+its existing queue owner before a new explicit attempt; this initial receiver
+does not implement bounded caller continuation or authoritative replacement.
+It adds no service-start acceptance, service rollback, Job escape or
+independence claim. Native chain ownership, caller migration, full mixed-version
+qualification and the parent installation/replacement gates remain open.
+
 The additive `scripts/first-use.ps1` and `scripts/first-use.sh` front doors
 support the owning Agent Vault, Agent Pull Requests, Agent SSH, Agent CodeSpaces,
-Agent Logger, Agent Bridge and Agent MCP payloads' existing legacy
+Agent Logger, Agent Bridge, Agent MCP and Agent Dispatch payloads' existing legacy
 **direct `provision`** and **`stamp`** actions. Namespaced installation recipes refuse before
 queue or plugin mutation until separately qualified. Vault's cold payload command
 and generated primary command use this recipe; the latter delegates to its
@@ -954,6 +1151,15 @@ Vault's legacy session bootstrap also uses the fixed stamp/provision actions.
 Explicit installer entry points remain separate, unadopted callers.
 Other plugin identities and snapshot-specific recipes remain unsupported rather than being inferred
 from an arbitrary command line.
+
+The Linux native client advertises `budget-admission-deadline-v1` for the
+optional `--admission-deadline` argument. It forwards the caller's absolute
+Linux uptime deadline to native daemon admission without renewing it across
+publication/source checks. This bounds the launch handshake, not the
+independently owned installation operation; a timeout is not permission to
+retire or replay that operation. Budget's hook requires this capability before
+using the additive argument. Existing callers retain the default admission
+behavior.
 
 Windows Vault provision explicitly hands its verified participant witness and
 native re-entry marker to the frozen installer, including client-only recipes.
@@ -982,7 +1188,7 @@ native re-entry marker. The native installer receiver takes its execution-root
 address from that bounded witness frame, then authenticates the existing IPC
 owner before admission. Missing or invalid custody never becomes a new request
 or an ambient execution-root override.
-Windows native lifetime admission retains the setup-owned Python prerequisite;
+MCP's Windows native lifetime admission retains the setup-owned Python prerequisite;
 absence is not permission to download another interpreter or reuse a compiled
 fallback. The manual `mcp-recipes` portfolio separates admission, materialized
 stamp, cold construction, installed consumers and failed-candidate preservation.
@@ -1011,6 +1217,52 @@ actual materialized installation and installed CLI origin with isolated
 disabled config, native enabled/disabled/unknown registration adapters and
 caller loss. Adapter observations do not establish live host registration or
 serving readiness; no real CodeSpace or connection is needed.
+
+Dispatch's fixed `stamp`/`provision` prerequisite admits only its canonical
+installed payload and default legacy root, exact direct command/module and CMD
+catalog declarations, native installer lifecycle, and complete canonical
+Python/native helpers, including the native installer driver and Windows
+scheduling source, UV bootstrap adapters and installer Python-version request.
+A declared `action-controls.json` also requires the read-only
+action-control helper before acquisition or writes. No service override is added:
+`provision` performs the existing full native install on both Windows and Linux,
+including coordinator and label-gated supervisor reconciliation. `stamp` defers
+construction and native services. Its existing staging owner freezes the complete accepted
+source before executing; source/root/project/action and the ordinary result
+remain bound to the same request. Foreign execution/routing hints cannot select
+another operation, runtime, coordinator or configuration. Snapshot/copy sources,
+cells/custom roots, compound actions and nested submissions refuse before
+acquisition or queue/plugin writes.
+Explicit `AGENT_DISPATCH_INSTALLATION_CONFIG` selectors are outside this fixed
+default-root recipe and refuse in every admission front. Accepted requests
+clear an unrelated worker's selector; the default installation policy remains
+owned by the addressed installation. Supervisor machine routing and the Windows
+base-Python override retain the submitter's values, clearing unrelated worker
+values when absent on submission. Windows provisioning passes the original
+live custody witness through the real native installer driver rather than
+submitting a second request.
+The Windows first-use owner forwards its completed foundation operation's
+recorded UV directory and private managed-Python store. PATH and UV-store/cache values
+remain bound to the queued submitter rather than a later worker.
+When the addressed installation SDK admits the explicit cold Dispatch contract,
+Windows first use also selects the finite native launch path above. It neither
+injects a prepared test interpreter nor imports the legacy compiled daemon
+adapter. The first-use owner validates the completed foundation's selector,
+interpreter and completion marker, then transfers its original instance into
+prepared custody before submitting ordinary installation work. The native
+launch acknowledgement remains distinct from that ordinary durable receipt.
+Installer smoke controls are unsupported by this fixed production recipe:
+all admission fronts refuse them, and accepted requests clear unrelated worker
+smoke controls before execution rather than reporting a smoke-only success.
+The manual [`dispatch-recipes` portfolio](docs/dispatch-recipes.md) qualifies real cold construction and
+installed module/distribution/help consumers, original caller Job/group loss,
+and synthetic isolated task/unit effects. Windows original-caller survival uses
+the existing explicit native-lifetime owner and its daemon lease, cleanup and
+negative controls, not an ordinary contained caller Job. The Windows source-only health/deploy
+protocol is adapted before acceptance, never after immutable completion;
+it does not prove live coordinator serving. Ordinary command/bootstrap
+publishers, selected snapshots, explicit installers, scoped publication,
+serving, deployment and rollout remain separate, unadopted surfaces.
 
 Bridge's fixed `stamp`/`provision`/`install` recipes admit its canonical
 installed payload and default legacy root, required direct command/module
@@ -1342,6 +1594,19 @@ Windows admission is already in stock PowerShell 5.1 and invokes the same
 canonical read-only installation helper in-process, with explicit named source,
 root and project arguments. This avoids redundant interpreter startups while
 preserving both publication and provenance checks within the hook deadline.
+
+The `budget-install-v1` capability adds Budget's existing **V1** single-command
+declaration without changing its command ABI or pretending it has a V2 runtime
+gate. Its fixed `stamp`, `provision` and `install` actions require the canonical
+installed payload, default legacy root, UV launcher, complete self-contained
+inputs and the same publication/provenance checks. Mixed V2 declarations,
+custom roots and compound stamp/provision requests refuse before foundation
+acquisition. Accepted work retains the request's credential-free UV storage
+and offline/cache selection rather than inheriting another worker starter's
+settings. The existing queue, full-input copier and native installer own
+execution; no Budget-specific daemon or arbitrary installer command is added.
+This is provider support for consumer migration, not a claim that Budget's
+session bootstrap already uses it.
 
 After `enqueue` commits, the existing queue's ID/state JSON is the **durable
 ordinary-request receipt**. It appears in the supervisor log even if worker

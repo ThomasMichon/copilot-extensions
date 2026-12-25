@@ -298,13 +298,16 @@ def bootstrap_source(tmp_path_factory: pytest.TempPathFactory) -> Path:
     package.mkdir(parents=True)
     for name in (
         "__init__", "update_driver_cli", "engine_acquisition_budget", "source_config",
-        "runtime_source_config", "runtime_source", "self_install", "self_install_runtime",
+        "runtime_source_config", "runtime_source", "git_routing", "self_install", "self_install_runtime",
         "self_install_payload", "config_write_lock", "update_python_path", "runtime_identity",
-        "runtime_launchers", "self_install_recovery", "mux_file_lock",
+        "runtime_launchers", "self_install_recovery", "self_install_selector_recovery", "self_install_frontdoor_files",
+        "_windows_paths", "mux_file_lock",
         "engine_client", "engine_progress", "engine_sessions", "agent_plugin_runtime", "picker_review", "engine_posix_process",
-        "engine_environment", "worktree_rows_contract", "worktree_observation_contract",
+        "engine_environment", "engine_update_process", "engine_toolchain_context",
+        "worktree_rows_contract", "worktree_observation_contract",
         "worktree_reporting_contract",
-        "update_orchestration", "update_events", "project_update_controller",
+        "update_orchestration", "update_events", "project_update_controller", "toolchain_config",
+        "footprint_follow",
     ):
         shutil.copy2(SOURCE / "worktree-manager" / "src" / "worktree_manager" / f"{name}.py", package)
     for name in ("bootstrap.ps1", "bootstrap.sh"):

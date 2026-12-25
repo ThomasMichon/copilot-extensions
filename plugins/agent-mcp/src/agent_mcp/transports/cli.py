@@ -20,6 +20,7 @@ import asyncio
 import logging
 import os
 from pathlib import Path
+from typing import Any
 
 from .. import __version__
 from .. import protocol as proto
@@ -53,13 +54,13 @@ def _resolve_sidecar_command(tool: CliTool, argv: list[str]) -> list[str]:
     return resolved
 
 
-def _result(request: dict, result: object) -> dict:
+def _result(request: dict[str, Any], result: object) -> dict[str, Any]:
     """A JSON-RPC success response echoing ``request``'s id (inlined to avoid a
     circular import with :mod:`agent_mcp.pipeline`, which imports this package)."""
     return {"jsonrpc": "2.0", "id": request.get("id"), "result": result}
 
 
-def _error(request: dict, message: str, code: int = _INTERNAL_ERROR) -> dict:
+def _error(request: dict[str, Any], message: str, code: int = _INTERNAL_ERROR) -> dict[str, Any]:
     """A JSON-RPC error response echoing ``request``'s id."""
     return {"jsonrpc": "2.0", "id": request.get("id"),
             "error": {"code": code, "message": message}}
@@ -103,7 +104,15 @@ class CliTransport(Transport):
         tool that can source its own credential still runs.
         """
         if self._base_env is None:
-            env = dict(os.environ)
+            from ..path_env import build_child_env
+
+            env = build_child_env(
+                os.environ,
+                caller_path=self.cfg.inherited_path,
+                owner_repo=self.cfg.owner_repo,
+                owner_repo_root=self.cfg.owner_repo_root,
+                workspace_roots=(Path.cwd(),),
+            )
             env.update(self.cfg.server.env)
             self._base_env = env
         env = dict(self._base_env)
@@ -118,10 +127,10 @@ class CliTransport(Transport):
                         "spawning with ambient environment", exc)
         return env
 
-    async def send(self, msg: dict) -> None:
+    async def send(self, msg: dict[str, Any]) -> None:
         method = msg.get("method")
         # Notifications (no id) need no reply; ``notifications/initialized`` etc.
-        if msg.get("id") is None or "method" not in msg:
+        if msg.get("id") is None or not isinstance(method, str):
             return
         try:
             resp = await self._respond(method, msg)
@@ -146,11 +155,11 @@ class CliTransport(Transport):
         forced = self.cfg.server.forced_version()
         return (forced,) if forced else proto.SUPPORTED_VERSIONS
 
-    def _server_info(self) -> dict:
+    def _server_info(self) -> dict[str, str]:
         return {"name": f"agent-mcp-cli:{self.cfg.name or 'bridge'}",
                 "version": __version__}
 
-    async def _respond(self, method: str, msg: dict) -> dict:
+    async def _respond(self, method: str, msg: dict[str, Any]) -> dict[str, Any]:
         supported = self._supported_versions()
 
         # ``server/discover`` is the modern probe: always answer it (even for an
@@ -191,27 +200,37 @@ class CliTransport(Transport):
             return await self._call(msg)
         return _error(msg, f"method not found: {method}", _METHOD_NOT_FOUND)
 
-    async def _call(self, msg: dict) -> dict:
+    async def _call(self, msg: dict[str, Any]) -> dict[str, Any]:
         params = msg.get("params") or {}
         name = params.get("name")
         arguments = params.get("arguments") or {}
-        tool = self._tools.get(name)
+        tool = self._tools.get(name) if isinstance(name, str) else None
         if tool is None:
             # Unknown, or gated out of scope -> a tool-level error, not protocol.
             return _result(msg, _error_content(
                 f"unknown tool: {name!r} (not advertised on this host)"))
+        child_env = await self._child_env()
         try:
             argv = build_argv(tool, arguments)
-            argv = resolve_spawn(_resolve_sidecar_command(tool, argv))
+            argv = resolve_spawn(_resolve_sidecar_command(tool, argv), path=child_env.get("PATH"))
         except CliToolError as exc:
             return _result(msg, _error_content(f"invalid arguments: {exc}"))
 
+        child_cwd: str | None = None
+        if self.cfg.owner_repo is not None or self.cfg.source_path is not None:
+            from ..home import default_home_dir
+            from ..path_env import resolve_execution_cwd
+
+            child_cwd = resolve_execution_cwd(
+                self.cfg.owner_repo, self.cfg.owner_repo_root, default_home_dir(),
+            )
         try:
             proc = await asyncio.create_subprocess_exec(
                 *argv,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
-                env=await self._child_env(),
+                env=child_env,
+                cwd=child_cwd,
                 creationflags=no_window_creationflags(),  # Windows: no console window
             )
             out_b, err_b = await proc.communicate()
@@ -236,6 +255,6 @@ class CliTransport(Transport):
             f"`{tool.command}` exited {rc}: {tail[-2000:]}"))
 
 
-def _error_content(message: str) -> dict:
+def _error_content(message: str) -> dict[str, Any]:
     """An MCP tool result marked as a semantic error (``isError: true``)."""
     return {"content": [{"type": "text", "text": message}], "isError": True}

@@ -5,7 +5,6 @@ from __future__ import annotations
 from agent_procutil.daemon_instances import daemon_entrypoint
 
 import argparse
-import asyncio
 import json
 import importlib
 import logging
@@ -15,9 +14,13 @@ import sys
 import urllib.error
 from typing import TYPE_CHECKING, Any, Callable, Protocol, TypeVar, cast
 
-uvicorn = importlib.import_module("uvicorn")
-
 _CallableT = TypeVar("_CallableT", bound=Callable[..., Any])
+
+
+def __getattr__(name: str) -> Any:
+    if name not in ("uvicorn", "asyncio"):
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    return globals().setdefault(name, importlib.import_module(name))
 
 
 class _DaemonDecorator(Protocol):
@@ -51,7 +54,7 @@ def _cmd_elevated(args: argparse.Namespace) -> None:
             sys.exit(1)
         port = elevated.discovered_port()
         print(f"Elevated sub-daemon up on 127.0.0.1:{port}")
-        print(f"Token:  {tok[:8]}...")
+        print(f"Token:  configured in {elevated.elevated_dir() / 'auth.yaml'}" if tok else "Token:  missing")
         print(f"ACP WS: ws://127.0.0.1:{port}/acp/<agent>")
     elif action == "stop":
         elevated.stop(deregister=bool(getattr(args, "deregister", False)))
@@ -65,9 +68,8 @@ def _cmd_elevated(args: argparse.Namespace) -> None:
 
 def _cmd_session_host_agent(args: argparse.Namespace) -> None:
     from .session_host.agent_runner import run_agent_session_host
-
     try:
-        asyncio.run(
+        (globals().get("asyncio") or importlib.import_module("asyncio")).run(
             run_agent_session_host(
                 args.agent,
                 port=args.port,
@@ -108,11 +110,77 @@ def _bind_listen_socket(host: str, port: int) -> socket.socket:
     return sock
 
 
-def _cmd_source_start(_args: argparse.Namespace) -> None:
-    from .source_start import start_installed_slot
+def _held_daemon_lease(lock_dir: Any, *, own_lock_name: str) -> str | None:
+    """Name another daemon lease in *lock_dir* that a live process holds.
 
-    if not start_installed_slot():
-        raise SystemExit(1)
+    The singleton is port-scoped, so owning this start's lease does not rule
+    out an incumbent on a different (explicit) port. Each existing lease file
+    is probed read-only (see :func:`_lease_is_held`), never rewriting its
+    recorded owner pid.
+    """
+    from pathlib import Path
+
+    root = Path(lock_dir)
+    candidates = [root / "agent-bridge.lock", *sorted(root.glob("agent-bridge.*.lock"))]
+    for path in candidates:
+        if path.name != own_lock_name and _lease_is_held(path):
+            return path.name
+    return None
+
+
+# Must match single_instance_lease's Windows lock byte (disjoint from the pid record).
+_WIN_LEASE_LOCK_OFFSET = 1 << 30
+
+
+def _lease_is_held(path: Any) -> bool:
+    """True when a live process holds the lease lock on *path*.
+
+    Opens the existing regular file read-only (no create, no symlink follow)
+    and tries the same non-blocking exclusive lock the lease uses, releasing
+    it immediately; the file's contents are never written.
+    """
+    import stat as _stat
+
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except OSError:
+        return False
+    try:
+        opened = os.fstat(fd)
+        current = os.lstat(str(path))
+        if not _stat.S_ISREG(current.st_mode) or not os.path.samestat(opened, current):
+            return False
+        if sys.platform == "win32":
+            import msvcrt
+
+            os.lseek(fd, _WIN_LEASE_LOCK_OFFSET, os.SEEK_SET)
+            try:
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            except OSError:
+                return True
+            os.lseek(fd, _WIN_LEASE_LOCK_OFFSET, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            return False
+        import fcntl
+
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return True
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
+def _cmd_source_start(_args: argparse.Namespace) -> None:
+    from .source_start import start_installed_slot_exit_code
+
+    if rc := start_installed_slot_exit_code():
+        raise SystemExit(rc)
 
 
 @daemon_entrypoint("agent-bridge", source=__file__, purpose="production")
@@ -227,23 +295,55 @@ def _run_start(
     if idle is not None:
         cfg.idle_shutdown_seconds = idle
 
+    stale_forward: dict[str, Any] | None = None
+    reason = ""
     if passive:
         cfg.enable_credential_relay = False
     elif core._active_endpoint_is_forward():
-        message = (
-            "[agent-bridge] SKIP: this machine reaches a host bridge through "
-            "a forward (active.json); not publishing or starting a local daemon "
-            "over it."
+        from .routing_state import (
+            FORWARD_LIVE, FORWARD_PENDING, active_route, assess_forwarded_route,
+            set_aside_stale_forward,
         )
-        print(message)
-        logging.getLogger("agent-bridge").info(message)
-        return
+
+        forward = active_route(core._INSTALL_DIR)
+        state, reason = assess_forwarded_route(core._INSTALL_DIR, forward)
+        if state == FORWARD_LIVE:
+            message = (
+                "[agent-bridge] SKIP: this machine reaches a host bridge through "
+                "a forward (active.json); not publishing or starting a local daemon "
+                "over it."
+            )
+            print(message)
+            logging.getLogger("agent-bridge").info(message)
+            return
+        if state == FORWARD_PENDING or forward is None:
+            message = (
+                "[agent-bridge] WAIT: active.json names a forwarded host bridge "
+                f"that is not answering yet ({reason}); exiting non-zero so the "
+                "supervisor retries."
+            )
+            print(message, file=sys.stderr)
+            logging.getLogger("agent-bridge").warning(message)
+            sys.exit(1)
+        stale_forward = forward
 
     singleton = SingleInstance(config_dir(), port=cfg.port)
     try:
         singleton.acquire()
     except AlreadyRunningError as exc:
         holder = f" (pid {exc.holder_pid})" if exc.holder_pid else ""
+        if stale_forward is not None:
+            # The stale forward stays in place: removing it here would leave
+            # the running daemon's (possibly dynamic) port unpublished while
+            # this start reported success.
+            message = (
+                "[agent-bridge] WAIT: active.json names a forwarded host bridge "
+                f"that is not live, but another daemon is already running{holder}; "
+                "not reclaiming the route, exiting non-zero so the supervisor retries."
+            )
+            print(message, file=sys.stderr)
+            logging.getLogger("agent-bridge").warning(message)
+            sys.exit(1)
         print(
             f"[agent-bridge] Another daemon is already running{holder} for "
             f"{config_dir()} port {cfg.port} -- not starting a duplicate.",
@@ -251,6 +351,38 @@ def _run_start(
         )
         logging.getLogger("agent-bridge").info("Singleton guard: %s -- exiting", exc)
         return
+
+    if stale_forward is not None:
+        incumbent = _held_daemon_lease(
+            config_dir(), own_lock_name=f"agent-bridge.{cfg.port}.lock",
+        )
+        if incumbent is not None:
+            singleton.release()
+            message = (
+                "[agent-bridge] WAIT: active.json names a forwarded host bridge "
+                f"that is not live, but another daemon holds {incumbent}; not "
+                "reclaiming the route, exiting non-zero so the supervisor retries."
+            )
+            print(message, file=sys.stderr)
+            logging.getLogger("agent-bridge").warning(message)
+            sys.exit(1)
+        if not set_aside_stale_forward(core._INSTALL_DIR, stale_forward):
+            singleton.release()
+            message = (
+                "[agent-bridge] WAIT: the stale forwarded route in active.json "
+                "changed while being reclaimed; exiting non-zero so the "
+                "supervisor retries."
+            )
+            print(message, file=sys.stderr)
+            logging.getLogger("agent-bridge").warning(message)
+            sys.exit(1)
+        message = (
+            "[agent-bridge] RECLAIM: active.json named a forwarded host bridge "
+            f"that is not live ({reason}); moved it aside to "
+            "active.json.stale-forward and starting a local daemon."
+        )
+        print(message, file=sys.stderr)
+        logging.getLogger("agent-bridge").warning(message)
 
     app = create_app(config=cfg, token=token)
     if runtime_origins is not None:
@@ -291,7 +423,7 @@ def _run_start(
     app.state.bound_port = bound_port
 
     print(f"[agent-bridge] Starting on {cfg.bind}:{bound_port}")
-    print(f"[agent-bridge] Auth token: {token[:8]}...")
+    print("[agent-bridge] Auth token: configured")
     print(f"[agent-bridge] DB: {cfg.db_path}")
     if cfg.idle_shutdown_seconds and cfg.idle_shutdown_seconds > 0:
         print(f"[agent-bridge] Idle shutdown after {cfg.idle_shutdown_seconds}s")
@@ -301,12 +433,13 @@ def _run_start(
         from .windows_proactor import resilient_loop_factory
 
         config_kwargs["loop"] = resilient_loop_factory
-    config = uvicorn.Config(app, **config_kwargs)
+    uv_mod = globals().get("uvicorn") or importlib.import_module("uvicorn")
+    config = uv_mod.Config(app, **config_kwargs)
     # Uvicorn's dictConfig closes existing handlers, so adopt the bounded
     # application writer only after that real configuration boundary.
     if logging_initializer is not None:
         logging_initializer()
-    server = uvicorn.Server(config)
+    server = uv_mod.Server(config)
     app.state.uvicorn_server = server
 
     watchdog_kwargs: dict[str, Any] = {}
@@ -363,7 +496,7 @@ def _cmd_status(args: argparse.Namespace) -> None:
     if getattr(args, "full", False):
         print("[FAIL] status --full requires a session ID", file=sys.stderr)
         sys.exit(2)
-    client = core._get_client(ensure=False)
+    client = core._get_client(ensure=not getattr(args, "_service_status_probe", False))
     base = getattr(client, "_base", "")
     try:
         info = client.health()
@@ -379,10 +512,8 @@ def _cmd_status(args: argparse.Namespace) -> None:
         raise
     except Exception as exc:
         suffix = f" at {base}" if base else ""
-        if getattr(args, "json", False):
-            print(f"[FAIL] agent-bridge is not responding{suffix}: {exc}", file=sys.stderr)
-        else:
-            print(f"[FAIL] agent-bridge is not responding{suffix}")
+        detail = f": {exc}" if (getattr(args, "json", False) or not base) else ""
+        print(f"[FAIL] agent-bridge is not responding{suffix}{detail}", file=sys.stderr)
         sys.exit(1)
 
 
@@ -399,7 +530,7 @@ def _cmd_session_status(args: argparse.Namespace) -> None:
     from .client import BridgeClientError
 
     core = _core()
-    client = core._get_client(ensure=False)
+    client = core._get_client()
     sid = args.session_id
     try:
         if getattr(args, "full", False):
@@ -410,6 +541,12 @@ def _cmd_session_status(args: argparse.Namespace) -> None:
             return
         st = client.get_session_status(sid, caller_id=core._caller_id_for(args))
     except BridgeClientError as exc:
+        if exc.status == 404 and getattr(args, "json", False) and getattr(args, "full", False):
+            core._json_out({
+                "outcome": "refused_unavailable", "reason": "native_session_unavailable",
+                "target": sid,
+            })
+            sys.exit(1)
         if exc.status == 404:
             print(f"[FAIL] Session {sid} not found", file=sys.stderr)
         else:
@@ -541,7 +678,7 @@ def _cmd_remote(args: argparse.Namespace) -> None:
     from .client import BridgeClientError, BridgeConnectionError
 
     core = _core()
-    client = core._get_client(ensure=False)
+    client = core._get_client()
     try:
         if args.remote_action == "status":
             result = client.get_remote_session_status(
@@ -724,7 +861,10 @@ def _cmd_ui(args: argparse.Namespace) -> None:
 
 def register_service_start_commands(sub: argparse._SubParsersAction[Any]) -> None:
     from .diagnostic_logs import register_log_commands
+    from .federation_hub_cli import register_hub_command
+
     register_log_commands(sub)
+    register_hub_command(sub)
     core = _core()
 
     sub.add_parser("__source-start", help=argparse.SUPPRESS).set_defaults(func=_cmd_source_start)

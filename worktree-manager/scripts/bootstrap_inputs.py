@@ -6,7 +6,6 @@ import hashlib
 import json
 import os
 from pathlib import Path, PureWindowsPath
-import tempfile
 
 import installer_engine as engine
 import versioned_runtime as runtime
@@ -14,7 +13,7 @@ import versioned_runtime as runtime
 
 def _preparation_asset_group(
     payload: Path, manifest_name: str, schema: str, canonical: str, destination: str,
-    *, targets: set[Path] | None = None, directories: set[Path] | None = None,
+    *, targets: set[str] | None = None, directories: set[str] | None = None,
 ) -> dict[Path, Path]:
     manifest = payload / manifest_name
     if not manifest.is_file():
@@ -49,7 +48,7 @@ def _preparation_asset_group(
     else:
         raise ValueError("Unsupported Manager source preparation assets")
 
-    def relative(value, *, allow_root=False):
+    def relative(value: object, *, allow_root: bool = False) -> Path:
         if allow_root and value == ".":
             return Path(".")
         if (
@@ -92,8 +91,8 @@ def _preparation_asset_group(
 
 
 def _preparation_assets(payload: Path) -> dict[Path, Path]:
-    targets: set[Path] = set()
-    directories: set[Path] = set()
+    targets: set[str] = set()
+    directories: set[str] = set()
     return {
         **_preparation_asset_group(
             payload, "packaged-assets.json", "copilot-extensions.packaged-assets",
@@ -114,7 +113,7 @@ def retain(
 ) -> tuple[Path, bool]:
     from worktree_manager.runtime_source import _git
     from worktree_manager.runtime_source_config import configured_source
-    from update_driver.core import create_queue_directory
+    from update_driver._directory import create_queue_directory
 
     payload = payload.resolve(strict=True)
     source = payload.parent
@@ -178,10 +177,11 @@ def retain(
         if destination.resolve() != destination:
             raise RuntimeError("Bootstrap snapshot must not be indirect")
         if not destination.exists():
-            with tempfile.TemporaryDirectory(
-                prefix=".prepare-", dir=engine._native_retained_path(directory),
+            construction = runtime._runtime_component("versioned_runtime_construction")
+            with construction.private_staging_dir(
+                Path(engine._native_retained_path(directory)), prefix=".prepare-", runtime=runtime,
             ) as temporary:
-                prepared = Path(runtime._normalize_windows_extended_path(temporary)) / "inputs"
+                prepared = Path(runtime._normalize_windows_extended_path(str(temporary))) / "inputs"
                 frozen = engine.freeze_inputs(
                     payload, prepared, additional_plugins=(sdk,) if include_sdk else (),
                 )
@@ -191,7 +191,7 @@ def retain(
                     target = frozen.plugin / relative_asset
                     Path(engine._native_retained_path(target.parent)).mkdir(parents=True, exist_ok=True)
                     Path(engine._native_retained_path(target)).write_bytes(asset_bytes[source_asset])
-                runtime._runtime_component("versioned_runtime_construction").publish_prepared_snapshot(
+                construction.publish_prepared_snapshot(
                     Path(engine._native_retained_path(prepared)),
                     Path(engine._native_retained_path(destination)),
                     runtime=runtime, verify=verify_prepared,

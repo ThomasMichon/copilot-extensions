@@ -23,28 +23,16 @@ description: >
 One-time setup and configuration for agent-codespaces. For day-to-day
 operations (SSH, listing, bridge), see the `codespaces-lifecycle` skill.
 
-Use the exact `argv` from the agent-codespaces session command catalog for
-CodeSpace operations and the exact `argv` from the agent-worktrees catalog for
-related-repo management. For dispatch, use the exact `argv[0]` from the
-session command catalog for agent-bridge and replace
-`<agent-bridge catalog argv[0]>` below with that path. Append the arguments
-shown below; never substitute a same-named plugin command found through `PATH`.
+Invoke `agent-bridge` directly on `PATH` (`~/.local/bin`, with `.local/bin/` in the session folder available as a compatibility forwarder when `PATH` was not inherited).
 
 ## Readiness — agent-codespaces provisions its own runtime (standalone)
 
 This plugin is **self-provisioning and standalone**: it needs no
 worktree manager or session launcher.
 
-In an agent session, invoke the exact `argv` from the session command catalog.
-The payload-local command provisions its runtime on first use (vendors `uv` if
-missing and builds the venv), printing a `::agent-provisioning::` line and
-progress. This can take ~30–120s; let it finish and do not kill it.
+Invoke the plugin CLI directly on `PATH` (`~/.local/bin`, with `.local/bin/` in the session folder available as a compatibility forwarder when `PATH` was not inherited). First use may self-provision the runtime (~30-120s; watch for `::agent-provisioning::`); let it finish.
 
-If a host loads the skill but does not inject a session command catalog, do not
-fall back to ambient `PATH` or scan every installed marketplace. Select the
-payload explicitly through that host's plugin management surface, then invoke
-its payload-local command or stamp a management binstub from that chosen
-payload:
+Invoke the plugin CLI directly on `PATH` (`~/.local/bin`, with `.local/bin/` in the session folder available as a compatibility forwarder when `PATH` was not inherited).
 
 - Windows:
   `pwsh -NoProfile -ExecutionPolicy Bypass -File "<explicit-payload-path>\scripts\install.ps1" stamp`
@@ -76,9 +64,9 @@ So for a repo whose CodeSpaces match convention, there is **nothing to
 configure**:
 
 ```bash
-<agent-codespaces catalog argv[0]> create <your-org>/<standard-repo>
-<agent-codespaces catalog argv[0]> doctor
-<agent-bridge catalog argv[0]> send codespace:<name> "<task>"
+agent-codespaces create <your-org>/<standard-repo>
+agent-codespaces doctor
+agent-bridge send codespace:<name> "<task>"
 ```
 
 Add config **only** when a repo deviates from convention. The rest of this skill
@@ -93,7 +81,7 @@ is about that supplementary config.
   ```
   Without the `codespace` scope, CodeSpace operations fail with
   `HTTP 403 ... needs the "codespace" scope`.
-  `<agent-codespaces catalog argv[0]> doctor` checks
+  `agent-codespaces doctor` checks
   the accounts that serve a CodeSpace (plus the active account when a CodeSpace
   uses ambient ownership) and prints the exact remedy.
 - **agent-bridge** (optional sibling) -- needed for `codespace:<name>`
@@ -126,7 +114,7 @@ From inside the repo:
 
 ```bash
 cd /path/to/your/repo
-<agent-codespaces catalog argv[0]> config init
+agent-codespaces config init
 ```
 
 `config init`:
@@ -145,7 +133,7 @@ file it writes is safe to delete.
 **Or author it by hand:** copy the annotated example,
 [`references/config.yaml`](references/config.yaml), to
 `.copilot-extensions/agent-codespaces/config.yaml` and adapt. Then run
-`<agent-codespaces catalog argv[0]> config adopt`.
+`agent-codespaces config adopt`.
 
 > **Auto-discovery.** Running any `agent-codespaces` command *inside* a repo that
 > carries `.copilot-extensions/agent-codespaces/config.yaml` picks it up
@@ -159,7 +147,7 @@ back-compat fallback. Relocate it to the canonical location:
 
 ```bash
 cd /path/to/your/repo
-<agent-codespaces catalog argv[0]> config migrate
+agent-codespaces config migrate
 ```
 
 Adoption is unaffected (the manifest tracks the repo root, not the file). Commit
@@ -196,7 +184,7 @@ update the account dotfiles repo:
 
 1. Link it as a related repo (see the `agent-worktrees:agent-worktrees-related` skill):
    ```bash
-   <agent-worktrees catalog argv[0]> related add <your-user>/dotfiles --role tooling \
+   agent-worktrees related add <your-user>/dotfiles --role tooling \
      --summary "Account dotfiles repo cloned into every CodeSpace; hosts install.sh." \
      --delegate none
    ```
@@ -227,8 +215,8 @@ defaults:
 ### 5. Validate
 
 ```bash
-<agent-codespaces catalog argv[0]> config validate
-<agent-codespaces catalog argv[0]> config show
+agent-codespaces config validate
+agent-codespaces config show
 ```
 
 ## Config Reference
@@ -282,7 +270,7 @@ extras below.
 |-----|------|---------|-------------|
 | `relay_port` | int | `0` (dynamic) | TCP port for the relay. `0` binds an OS-assigned ephemeral port (recommended). A positive value pins a fixed port. |
 | `ado_host` | string | -- | Default Azure DevOps host (e.g. `<your-org>.visualstudio.com`) for bare `get-access-token` requests that carry no host (npm/nuget via ado-auth-helper). Unset = such requests are rejected. Also settable via the `CODESPACES_ADO_HOST` env var on the relay host. |
-| `feed_token_env` | list[string] | `[]` | Env-var names to populate at launch with a fresh relay-minted Azure bearer for tooling that reads feed/cache auth from a static env token. |
+| `feed_token_env` | list[string] | `[]` | Env-var names to populate at launch with a fresh relay-minted Azure bearer for tooling that reads feed/cache auth from a static env token. Common feed clients (`rush`, `pnpm`, `npm`, `nuget`, `dotnet`, ...) re-mint them per invocation through a launch-scoped PATH wrapper. |
 | `identity_env` | list[string] | `[]` | Env-var names to populate at launch with the host Azure-login identity string behind relay-minted Azure tokens. Ordinary user principals export the short alias (UPN local part); other principal types keep the reported identity string. |
 | `sources` | dict | -- | Optional per-source overrides (see below). |
 
@@ -380,25 +368,27 @@ Multiple repos can be adopted; config merges in memory:
 - **Credential sources:** union across repos (hosts merged)
 - **Target repos:** first definition wins on key conflicts
 
-## Session context map (additionalContext)
+## Check repository delegation
 
-The plugin ships a `sessionStart` hook that injects a brief
-`additionalContext` map of the repos **delegated to CodeSpaces** -- derived from
-`<agent-worktrees catalog argv[0]> related list` (entries with
-`delegate: agent-codespaces`) -- so
-every session knows which repos have no local checkout and must be worked via a
-CodeSpace. Nothing to configure; it emits nothing outside a managed project or
-when no repo is CodeSpace-delegated.
+Scope `AGENT_WORKTREES_NO_SELFPROVISION=1` to each discovery invocation
+below (both list and resolve). From the managed caller,
+`agent-worktrees related list --json --require-managed`
+lists declared routes. For `delegate: agent-codespaces` with
+`locus.preferred: codespace` use
+`agent-worktrees related resolve <name>` and confirm the vessel, checkout
+folder and machine before dispatch. Never substitute a local checkout.
+An unmanaged project, refused query or missing runtime is not a successful
+empty list. Do not provision a runtime to discover a route.
 
 ## CLI Reference
 
 ```bash
-<agent-codespaces catalog argv[0]> config init
-<agent-codespaces catalog argv[0]> config adopt
-<agent-codespaces catalog argv[0]> config migrate
-<agent-codespaces catalog argv[0]> config show
-<agent-codespaces catalog argv[0]> config validate
-<agent-codespaces catalog argv[0]> doctor
+agent-codespaces config init
+agent-codespaces config adopt
+agent-codespaces config migrate
+agent-codespaces config show
+agent-codespaces config validate
+agent-codespaces doctor
 ```
 
 ## Troubleshooting
@@ -406,13 +396,13 @@ when no repo is CodeSpace-delegated.
 - **"No CodeSpace config found"** -- expected for a convention repo; only add a
   file when you need supplementary config.
 - **`gh` missing or auth/scope wrong** -- run
-  `<agent-codespaces catalog argv[0]> doctor`; it
+  `agent-codespaces doctor`; it
   reports missing `gh`, unauthenticated accounts, or a missing `codespace` scope
   with the exact `gh auth ...` command to run.
 - **No agent-bridge** -- setup is still valid. You lose `codespace:<name>`
   dispatch and the managed credential relay, but the catalog command's
   `list` / `create` actions and
-  `<agent-codespaces catalog argv[0]> ssh --no-relay --remote-cmd "echo ok"`
+  `agent-codespaces ssh --no-relay --remote-cmd "echo ok"`
   still diagnose
   CodeSpace reachability.
 - **Headless `create` prompts/hangs** -- the repo ships >1 devcontainer; pin

@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import sys
+import time
 from pathlib import Path
 from typing import Any, BinaryIO, Callable
 
@@ -70,6 +71,63 @@ def release_daemon_lease(fh: BinaryIO) -> None:
     except OSError:
         pass
     fh.close()
+
+
+LOCK_REFRESH_INTERVAL_S = 30.0
+
+
+def _file_identity(path: Path) -> tuple[int, int, int] | None:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return st.st_ino, st.st_size, st.st_mtime_ns
+
+
+class LockRefresher:
+    """Keep the resident rendezvous lock current without rewriting it every tick.
+
+    Readers prove liveness by reaching the published endpoint, never by the
+    lock's age, so an unchanged payload needs no per-poll atomic replace.
+    Rewrite when the rendezvous fields change, when the file is no longer the
+    one this process last wrote (deleted or replaced), after a failed write,
+    or on a slow heartbeat; otherwise a single ``stat`` per tick suffices.
+    """
+
+    def __init__(
+        self,
+        path: Path,
+        write: Callable[[Path, dict[str, Any]], bool],
+        *,
+        heartbeat_s: float = LOCK_REFRESH_INTERVAL_S,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._path = path
+        self._write = write
+        self._heartbeat_s = heartbeat_s
+        self._clock = clock
+        self._extra: dict[str, Any] | None = None
+        self._identity: tuple[int, int, int] | None = None
+        self._written_at: float | None = None
+
+    def refresh(self, extra: dict[str, Any]) -> bool:
+        """Return whether the lock was (re)written on this call."""
+        now = self._clock()
+        if (
+            self._written_at is not None
+            and now - self._written_at < self._heartbeat_s
+            and extra == self._extra
+            and self._identity is not None
+            and self._identity == _file_identity(self._path)
+        ):
+            return False
+        if not self._write(self._path, extra):
+            self._written_at = None
+            return False
+        self._extra = dict(extra)
+        self._written_at = now
+        self._identity = _file_identity(self._path)
+        return True
 
 
 def scrub_session_credentials(env: dict[str, str]) -> dict[str, str]:

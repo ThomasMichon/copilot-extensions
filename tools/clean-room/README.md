@@ -30,8 +30,8 @@ to the Linux starts in both host wrappers, not the Windows container arm.
 | `base` (default) | git, python3, node, uv | Plugin-install checks where a stock dev toolchain is assumed. |
 | `pristine` | **Copilot + git only** — a system `python3` exists (as on any real box) but **no venv module, no pip, no uv, no `~/.local/bin`, no baked feed configuration** | Forces the harness to provision its own toolchain. Select with `-Image pristine`; add `-UvIndex ''` when testing missing feed governance. |
 
-Runtime Python installs default to the anonymous public Microsoft feed,
-`https://packagefeedproxy.microsoft.io/pypi/simple/`. The runners supply
+Runtime Python installs default to the public PyPI index,
+`https://pypi.org/simple/`. The runners supply
 `UV_DEFAULT_INDEX` to the container, not host-specific configuration or credentials.
 This also works for ordinary `uv` calls that do not consume the scenario helper.
 The image itself retains no baked index configuration.
@@ -102,12 +102,12 @@ uninstall in addition to install, explicit update, rollback, and isolation.
 > **Reproducing a network-blocked machine from an unrestricted dev box.**
 > `-BlockPublicFeeds` (`--block-public-feeds` on `run.sh`, or
 > `$env:CR_BLOCK_PUBLIC_FEEDS=1`) null-routes `pypi.org`,
-> `files.pythonhosted.org`, `registry.npmjs.org`, `download.pytorch.org`, and
-> `packagefeedproxy.microsoft.io` at
+> `files.pythonhosted.org`, `registry.npmjs.org`, and
+> `download.pytorch.org` at
 > the container network layer (Docker `--add-host`), regardless of what the
 > HOST machine can actually reach. This lets a fully-connected dev box exercise
-> the same "public feed genuinely unreachable" condition a governed machine
-> (e.g. private-downstream-repo's `owner_user-book2`) already produces naturally, catching a
+> the same "public feed genuinely unreachable" condition a restricted machine
+> already produces naturally, catching a
 > hardcoded public-feed straggler before it ever reaches that machine. Combine
 > with `-UvIndex`/`--uv-index` (a real substitute feed) to prove installs still
 > succeed under the block; omit it to confirm the existing `toolchain-uv` jam
@@ -220,6 +220,99 @@ timestamps for native evidence; passing wrapper tests alone is not a native
 resource-enforcement qualification.
 
 ## Scenarios & the scenario contract
+
+### Offline-job planning foundation
+
+`offline_job.py` provides an inert Python planning API for credential-free
+Linux jobs using a cached immutable image. It renders a single bounded
+container command with no pull/build fallback, a non-root identity, no network,
+no capabilities or privilege escalation, read-only root and explicit read-only
+inputs. Only the private results directory, an optional separate declared
+cache and an optional private workspace are writable host binds; all must be
+outside the repository and disjoint from one another and read-only inputs. Narrow
+read-only repository inputs remain supported. Test HOME and temporary files
+remain below the results mount; no host environment or credentials are forwarded.
+The plan explicitly clears all uppercase/lowercase Docker proxy defaults so
+the client's proxy configuration cannot inject authenticated URLs or private
+bypass lists. Home/repository protection uses resolved physical boundaries;
+mount sources with CSV delimiters, quotes or line breaks refuse.
+
+The planner alone is **not a runnable lane or an execution receipt**. It neither creates
+files nor calls Docker. Its declared host/container partition check is
+arithmetic, not proof of enforcement. The lifecycle caller must admit
+the actual ordinary identity and directory access, cached image/prerequisites,
+fresh resource name, native host and container limits, physical ID and retained
+stop/postflight before execution can qualify. Input contents and cache access
+remain the caller's responsibility; validating a mount root does not audit an
+entire input tree. Existing scenario/devcontainer defaults are unchanged.
+
+### Opt-in Linux offline-job owner
+
+`offline_job_run.run_job` composes that planner with the checkout-local
+`offline_job_host` and `offline_job_inspect` modules. This is a synchronous
+single-threaded Python API, not an installed plugin, fleet controller or command-line mode.
+Calling it explicitly can create/start/execute/stop a container; importing it
+does none of those things.
+
+The caller supplies a `Job`, private existing `results` directory, absent
+`control` directory below an existing private parent, repository boundary,
+absolute `deadline_epoch`, aggregate limits and a host-driver partition.
+An optional `Job.workspace` is an existing ordinary-owned mode-0700 directory
+bound at `/job/workspace`. Unlike fresh per-job results, it can retain a
+scenario's runtime at a stable path between separately authorized fresh jobs,
+with a separate package cache at `/job/cache`. The owner does not create,
+repair, empty or adopt workspace contents, grant reuse authority, or bypass
+fresh-container identity checks. The caller owns content provenance, exclusive
+use, construction/inspection ordering and independent cleanup between jobs.
+Control records and client configuration must remain outside this bind too;
+the exact writable workspace mount is checked before starting the container.
+The actual ordinary UID/GID must match the job. The existing Linux cgroup-v2
+host boundary must already enforce finite memory/CPU/PID limits no greater
+than that partition, with zero extra swap. The owner creates no cgroup or
+service and reserves no shared-host capacity.
+
+The deadline must fit **inside the caller's execution lifetime**. The owner's
+cleanup reserve is subtracted from that deadline; an outer supervisor's own
+cleanup window must not be borrowed as additional execution time. Native
+admission and independent caller cleanup remain the caller's responsibility.
+The partition counts the owned driver and container, not the shared Docker
+daemon's infrastructure.
+The PID1 timer subtracts a safety second so integer clock rounding does not
+silently consume the captured cleanup reserve.
+Failed, empty or noncanonical clock output refuses before arithmetic; the
+computed sleep must also fit the originally declared work duration.
+
+Control records, bounded CLI captures and a fresh empty Docker client config
+stay outside every payload bind. The host's HOME/PATH/configuration are not
+modified, and CLI calls do not inherit credentials, contexts or proxy settings.
+Both capture streams have child-only kernel file-size limits while the CLI
+runs: 64 KiB per control stream and 1 MiB per execution stream, respecting
+tighter inherited limits. Reaching a cap refuses rather than silently accepting
+truncation, and execution overflow still uses the original exact-ID cleanup.
+The client has core dumps disabled and a private control cwd. These are capture
+bounds, not a quota for the payload's declared writable output/cache.
+Whole-home protection uses the registered account home rather than a redirected
+HOME. The owner refuses name collisions, absent cached images and implicit image
+volumes/health checks before creation. It captures and records a full physical ID
+from `create`, verifies its configuration before `start`, then uses only that ID.
+No privileged permission helper, image pull/build, adoption or automatic removal
+is provided.
+
+The retained `cr-report.json` separates execution, configuration and owner-stop
+outcomes. A failed/uncertain create or start is not replayed; missing identity or
+unverified stop yields `unknown`. A zero execution exit alone cannot pass.
+Stopped containers, control records, partial inputs and outputs remain retained.
+The owner's stop observation is **not independent caller postflight**, and Docker
+configuration checks are **not a native kernel enforcement qualification**.
+
+Native qualification is opt-in, not required PR CI: use an authorized cached
+image with `/bin/sh`, `/bin/date` and `/bin/sleep`, scoped inputs and a bounded
+caller. Check the real container's kernel limits and the caller's cleanup,
+then independently inspect the exact retained physical ID after the owner exits.
+An authorized caller-loss/expiry control must observe an actually running
+container stop by its original deadline without lifetime renewal. Missing or
+uncertain evidence is a failure/hold, not permission to remove, restart or retry
+retained resources. Package-specific qualification still belongs in its scenario.
 
 The [Gateway role-tunnel proof](gateway-role-tunnels/README.md) is an opt-in,
 host-driven Tier-P lane with one Gateway, two outbound service connectors and
@@ -380,7 +473,7 @@ after inspecting the report.
 
 The Tier-P/F1 `budget-guidance-solo` scenario requires no Copilot or forge
 authentication. It requires Python 3.10+, Node.js 20+, and the standard Bash
-utilities declared in its manifest; version gates run before installation.
+utilities declared in its manifest; version gates run before composition.
 From the candidate repository root:
 
 ```bash
@@ -389,13 +482,9 @@ bash tools/clean-room/run.sh --scenario budget-guidance-solo \
 ```
 
 Use a unique suffix when another run may be active. The candidate is mounted
-read-only and copied into disposable container storage. The scenario stamps
-the payload, removes only that container-local original source copy, proves
-first-use installation, checks installed identity/static/unavailable posture,
-and exercises the installed snapshot's extension with candidate-owned fake-SDK
-fixtures (tests are intentionally not installed). It does not create
-a live Copilot session, acquire account data, or update a host runtime.
-Its Bash proof does not replace native Windows acceptance.
+read-only and copied into disposable container storage. The scenario copies the declared SDK
+adapter and runs the quota extension against a fake session. It never
+installs a runtime or reads a live account.
 
 ### Windows arm — `run.ps1 -Os windows`
 

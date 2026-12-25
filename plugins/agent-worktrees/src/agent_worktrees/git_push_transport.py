@@ -4,15 +4,18 @@ from __future__ import annotations
 
 import subprocess
 import logging
+import re
 import tempfile
 import shlex
 import uuid
 import os
-from contextlib import contextmanager, nullcontext
+import time
+from collections.abc import Iterator, Sequence
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
 from pathlib import Path
 
-from . import git_ops, push_timeout
+from . import git_acquisition_budget, git_ops, push_timeout
 from .github_credentials import GitAuthArgs
 
 _destination: ContextVar[
@@ -29,7 +32,8 @@ def _auth_attempts(auth: list[str]) -> list[list[str]]:
 
 @contextmanager
 def pinned_destination(remote: str, urls: tuple[str, ...],
-                       settings: tuple[tuple[str, str], ...] = (), *, fetch_url: str | None = None):
+                       settings: tuple[tuple[str, str], ...] = (), *,
+                       fetch_url: str | None = None) -> Iterator[None]:
     """Bind this publication's transport/auth to an already verified URL."""
     token = _destination.set((remote, urls, settings, fetch_url))
     try:
@@ -43,8 +47,10 @@ def captured_urls(remote: str) -> tuple[str, ...]:
 
 
 @contextmanager
-def _url_aliases(pairs, *, logical_remote: str = "", logical_fetch: str = ""):
-    def quoted(value):
+def _url_aliases(
+    pairs: Sequence[tuple[str, str]], *, logical_remote: str = "", logical_fetch: str = "",
+) -> Iterator[list[str]]:
+    def quoted(value: str) -> str:
         return '"' + value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n").replace("\t", "\\t") + '"'
     with tempfile.TemporaryDirectory(prefix="agent-worktrees-url-config-") as directory:
         config = Path(directory) / "pin.config"
@@ -64,7 +70,7 @@ def _url_aliases(pairs, *, logical_remote: str = "", logical_fetch: str = ""):
 
 
 @contextmanager
-def _hook_identity(remote: str, cwd: str | Path):
+def _hook_identity(remote: str, cwd: str | Path) -> Iterator[list[str]]:
     """Forward the real pre-push hook unchanged except for its logical remote name."""
     hook = git_ops.git("rev-parse", "--git-path", "hooks/pre-push", cwd=cwd,
                        isolated_repository=True).stdout.strip()
@@ -82,15 +88,50 @@ def _hook_identity(remote: str, cwd: str | Path):
         yield ["-c", f"core.hooksPath={Path(directory).as_posix()}"]
 
 
+def validate_force_push(
+    branch: str, *, allow_history_rewrite: bool, force_with_lease: bool,
+    force_with_lease_expect: str | None, force: bool,
+) -> str:
+    """Validate low-level history-rewrite and unleased force-push guards."""
+    if force:
+        source, separator, destination = branch.rpartition(":")
+        dest_branch = destination.removeprefix("refs/heads/")
+        if (not allow_history_rewrite or force_with_lease or force_with_lease_expect is not None
+                or not separator or not source or source.startswith(("-", "+"))
+                or not destination.startswith("refs/heads/") or "/" not in dest_branch
+                or dest_branch in {"main", "master", "dev"} or dest_branch.startswith(("worktree/", "release/"))):
+            return "Unleased force pushes require explicit rewrite authorization for a private refs/heads/ branch."
+    if allow_history_rewrite and not force_with_lease_expect and not force:
+        return "History rewrites require an exact expected-head lease."
+    return ""
+
+
 def push(
     remote: str, branch: str, *, cwd: str | Path,
     force_with_lease: bool = False, force_with_lease_expect: str | None = None,
+    force: bool = False,
     timeout: float | None = push_timeout.DEFAULT_PUSH_TIMEOUT,
 ) -> git_ops.PushResult:
-    extra = ([f"--force-with-lease={branch.rsplit(':', 1)[-1]}:{force_with_lease_expect}"]
+    if force:
+        source, separator, target = branch.rpartition(":")
+        if separator and source and not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", source):
+            resolved = git_ops.git(
+                "--no-replace-objects", "rev-parse", "--verify", f"{source}^{{commit}}",
+                cwd=cwd, check=False, isolated_repository=True,
+            )
+            resolved_sha = resolved.stdout.strip()
+            if resolved.returncode != 0 or not resolved_sha:
+                return git_ops.PushResult(
+                    ok=False,
+                    stderr=resolved.stderr or f"Cannot resolve push source: {source}",
+                )
+            branch = f"{resolved_sha}:{target}"
+    extra = (["--force"] if force else
+             [f"--force-with-lease={branch.rsplit(':', 1)[-1]}:{force_with_lease_expect}"]
              if force_with_lease_expect is not None else
              ["--force-with-lease"] if force_with_lease else [])
     pinned = _destination.get()
+    prior_tracked = _read_tracking_tip(remote, branch, cwd) if (force and pinned and pinned[0] == remote) else None
     destinations = pinned[1] if pinned and pinned[0] == remote else ()
     destination = destinations[0] if destinations else remote
     transport_remote = f"agent-worktrees-pinned-{uuid.uuid4().hex}" if destinations else remote
@@ -114,8 +155,16 @@ def push(
     for prefix in attempts:
         try:
             aliases = [(url, f"{transport_remote}-url-{index}") for index, url in enumerate(destinations)]
-            with _url_aliases(aliases, logical_remote=remote, logical_fetch=pinned[3] or "") if destinations else nullcontext([]) as alias_args, \
-                    _hook_identity(remote, cwd) if destinations else nullcontext([]) as hook_args:
+            alias_context: AbstractContextManager[list[str]]
+            hook_context: AbstractContextManager[list[str]]
+            if destinations:
+                alias_context = _url_aliases(
+                    aliases, logical_remote=remote, logical_fetch=(pinned[3] or "") if pinned else "",
+                )
+                hook_context = _hook_identity(remote, cwd)
+            else:
+                alias_context, hook_context = nullcontext([]), nullcontext([])
+            with alias_context as alias_args, hook_context as hook_args:
                 result = git_ops.git(
                     *prefix, *destination_args, *alias_args, *hook_args, "push", transport_remote, branch, *extra, "--quiet",
                     cwd=cwd, check=False, timeout=timeout, kill_tree=True,
@@ -128,7 +177,7 @@ def push(
             if pinned and pinned[0] == remote:
                 try:
                     _refresh_tracking(remote, destinations, branch, cwd, timeout,
-                                      force_with_lease_expect)
+                                      force_with_lease_expect, force=force, prior_tracked=prior_tracked)
                 except (OSError, git_ops.GitError, TimeoutError, subprocess.TimeoutExpired) as exc:
                     if isinstance(exc, subprocess.TimeoutExpired):
                         detail = f"remote-ref probe timed out after {exc.timeout:g} seconds"
@@ -150,8 +199,10 @@ def observed_ref(remote: str, destinations: tuple[str, ...], target: str,
     probe_settings = tuple((key, value) for key, value in (pinned[2] if pinned else ())
                            if key in ("uploadpack", "proxy", "proxyauthmethod", "vcs"))
     probe_remote = f"agent-worktrees-probe-{uuid.uuid4().hex}"
-    auth = git_ops._auth_config_args_for_url(destinations[0])
-    with _url_aliases([(destinations[0], alias)]) as alias_args:
+    with git_acquisition_budget.acquisition_budget(
+        time.monotonic() + git_acquisition_budget.NETWORK_HARD_TIMEOUT,
+    ), _url_aliases([(destinations[0], alias)]) as alias_args:
+        auth = git_ops._auth_config_args_for_url(destinations[0])
         for prefix in _auth_attempts(auth):
             published = git_ops.git(
                 *prefix, *alias_args,
@@ -160,7 +211,9 @@ def observed_ref(remote: str, destinations: tuple[str, ...], target: str,
                     "-c", f"remote.{probe_remote}.{key}={value}",
                 )],
                 "ls-remote", probe_remote, target, cwd=cwd,
-                check=False, timeout=30, kill_tree=True, isolated_repository=True,
+                check=False, timeout=git_acquisition_budget.NETWORK_HARD_TIMEOUT,
+                soft_timeout=git_acquisition_budget.NETWORK_SOFT_TIMEOUT,
+                kill_tree=True, isolated_repository=True,
             )
             if published.returncode == 0:
                 break
@@ -180,16 +233,63 @@ def published_ref(remote: str, destinations: tuple[str, ...], target: str,
     return sha
 
 
-def _refresh_tracking(remote: str, destinations: tuple[str, ...], refspec: str, cwd: str | Path,
-                      timeout: float | None, expected: str | None = None) -> None:
-    """Preserve Git's named-remote tracking update only for the still-matching remote."""
-    from . import pr_publish
+def _tracking_ref(remote: str, target: str, cwd: str | Path) -> str:
+    """Resolve the remote-tracking ref for *target*, or '' when unmapped/excluded."""
+    mappings = git_ops.git("config", "--get-all", f"remote.{remote}.fetch",
+                           cwd=cwd, check=False, isolated_repository=True).stdout.splitlines()
+    for mapping in mappings:
+        if not mapping.startswith("^"):
+            continue
+        excluded = mapping[1:]
+        if excluded == target:
+            return ""
+        if excluded.count("*") == 1:
+            prefix, suffix = excluded.split("*")
+            if target.startswith(prefix) and target.endswith(suffix) and len(target) >= len(prefix) + len(suffix):
+                return ""
+    for mapping in mappings:
+        fetch_source, _, fetch_target = mapping.lstrip("+").partition(":")
+        if fetch_source == target and fetch_target:
+            return fetch_target
+        if fetch_source.count("*") == 1 and fetch_target.count("*") == 1:
+            prefix, suffix = fetch_source.split("*")
+            if not target.startswith(prefix) or (suffix and not target.endswith(suffix)):
+                continue
+            end = len(target) - len(suffix) if suffix else len(target)
+            if end < len(prefix):
+                continue
+            return fetch_target.replace("*", target[len(prefix):end])
+    return ""
 
+
+def _read_tracking_tip(remote: str, refspec: str, cwd: str | Path) -> str:
+    """Snapshot the local tracking ref tip before an unlocked force push or probe."""
     _, separator, target = refspec.partition(":")
     if not separator:
         target = "refs/heads/" + refspec.removeprefix("refs/heads/")
     if not target.startswith("refs/heads/"):
+        return ""
+    tracked = _tracking_ref(remote, target, cwd)
+    if not tracked:
+        return ""
+    return git_ops.git("rev-parse", "--verify", tracked, cwd=cwd,
+                       check=False, isolated_repository=True).stdout.strip()
+
+
+def _refresh_tracking(remote: str, destinations: tuple[str, ...], refspec: str, cwd: str | Path,
+                      timeout: float | None, expected: str | None = None, *, force: bool = False,
+                      prior_tracked: str | None = None) -> None:
+    """Preserve Git's named-remote tracking update only for the still-matching remote."""
+    from . import pr_publish
+
+    source, separator, target = refspec.partition(":")
+    if not separator:
+        source = ""
+        target = "refs/heads/" + refspec.removeprefix("refs/heads/")
+    if not target.startswith("refs/heads/"):
         return
+    if force and prior_tracked is None:
+        prior_tracked = _read_tracking_tip(remote, refspec, cwd)
     sha = published_ref(remote, destinations, target, cwd)
     with pr_publish.publish_lock(str(cwd), acquire_timeout=1.0):
         current = git_ops.git("remote", "get-url", "--push", "--all", remote,
@@ -202,38 +302,16 @@ def _refresh_tracking(remote: str, destinations: tuple[str, ...], refspec: str, 
                                         check=False, isolated_repository=True)
             if current_fetch.returncode or current_fetch.stdout.rstrip("\r\n") != pinned[3]:
                 return
-        mappings = git_ops.git("config", "--get-all", f"remote.{remote}.fetch",
-                               cwd=cwd, check=False, isolated_repository=True).stdout.splitlines()
-        for mapping in mappings:
-            if not mapping.startswith("^"):
-                continue
-            excluded = mapping[1:]
-            if excluded == target:
-                return
-            if excluded.count("*") == 1:
-                prefix, suffix = excluded.split("*")
-                if target.startswith(prefix) and target.endswith(suffix) and len(target) >= len(prefix) + len(suffix):
-                    return
-        for mapping in mappings:
-            fetch_source, _, fetch_target = mapping.lstrip("+").partition(":")
-            if fetch_source == target and fetch_target:
-                tracked = fetch_target
-            elif fetch_source.count("*") == 1 and fetch_target.count("*") == 1:
-                prefix, suffix = fetch_source.split("*")
-                if not target.startswith(prefix) or (suffix and not target.endswith(suffix)):
-                    continue
-                end = len(target) - len(suffix) if suffix else len(target)
-                if end < len(prefix):
-                    continue
-                tracked = fetch_target.replace("*", target[len(prefix):end])
-            else:
-                continue
-            previous = git_ops.git("rev-parse", "--verify", tracked, cwd=cwd,
-                                   check=False, isolated_repository=True).stdout.strip()
-            if previous and previous != expected and not git_ops.is_commit_ancestor(previous, sha, cwd=cwd):
-                # Another completed publication may already have advanced this
-                # tracking ref. Never roll it back to an older successful push.
-                return
-            git_ops.git("update-ref", tracked, sha, previous or "0" * len(sha), cwd=cwd,
-                        isolated_repository=True)
+        tracked = _tracking_ref(remote, target, cwd)
+        if not tracked:
             return
+        previous = git_ops.git("rev-parse", "--verify", tracked, cwd=cwd,
+                               check=False, isolated_repository=True).stdout.strip()
+        if (previous and not (force and source == sha and previous == prior_tracked)
+                and previous != expected
+                and not git_ops.is_commit_ancestor(previous, sha, cwd=cwd)):
+            # Another completed publication or concurrent fetch may already have
+            # advanced this tracking ref. Never roll it back to an older push.
+            return
+        git_ops.git("update-ref", tracked, sha, previous or "0" * len(sha), cwd=cwd,
+                    isolated_repository=True)

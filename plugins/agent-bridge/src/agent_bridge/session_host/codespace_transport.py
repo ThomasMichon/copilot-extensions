@@ -18,6 +18,8 @@ seam operations:
 from __future__ import annotations
 
 import asyncio
+import contextvars
+import dataclasses
 import json
 import logging
 import os
@@ -25,21 +27,161 @@ import posixpath
 import re
 import shlex
 import subprocess
+import threading
 import time
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
-from functools import wraps
+from functools import partial, wraps
+from typing import TYPE_CHECKING, Any, TypeVar, cast
 from urllib.parse import quote
 
 from agent_procutil import no_window_flags
-from ssh_manager import CodespaceConfigSource, ConnectionManager
+from ssh_manager import CodespaceConfigSource, ConnectionManager, SSHConfig
+
+from .runtime_state import (
+    RuntimeState,
+    classify_codespace,
+    codespace_identity,
+    read_codespace,
+    valid_codespace_identity,
+)
+
+if TYPE_CHECKING:
+    from .spawner import CodeSpaceSpawner, SpawnedHost
 
 log = logging.getLogger("agent-bridge.session-host.codespace")
 # CodeSpace states in which an SSH reconnect would have to start (re-wake) it.
 _STOPPED_STATES = frozenset({"Shutdown", "Archived", "Deleted"})
+_STRIPPED_GH_ENV_KEYS = frozenset({
+    "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN",
+    "GITHUB_ENTERPRISE_TOKEN", "GH_HOST",
+})
+_CODESPACE_GH_ENV_TTL = 60.0
+_CODESPACE_GH_ENV_LOCK = threading.Lock()
+_CODESPACE_GH_ENV_CACHE: dict[tuple[str, str], tuple[str | None, dict[str, str], float]] = {}
 
 
 def _creation_flags() -> int:
     return no_window_flags()
+
+
+def _clean_gh_keyring_env(base: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Copy *base* (default ``os.environ``) without inherited GitHub token overrides."""
+    source = os.environ if base is None else base
+    env = {k: v for k, v in source.items() if k.upper() not in _STRIPPED_GH_ENV_KEYS}
+    env["NO_COLOR"] = "1"
+    return env
+
+
+def clear_codespace_gh_env_cache() -> None:
+    """Clear the in-process CodeSpace -> pinned ``gh`` env cache (for tests)."""
+    with _CODESPACE_GH_ENV_LOCK:
+        _CODESPACE_GH_ENV_CACHE.clear()
+
+
+def _store_cached_codespace_gh_env(
+    codespace_name: str, account: str | None, env: Mapping[str, str],
+) -> None:
+    expiry = time.monotonic() + _CODESPACE_GH_ENV_TTL
+    snapshot = dict(env)
+    with _CODESPACE_GH_ENV_LOCK:
+        _CODESPACE_GH_ENV_CACHE[(codespace_name, "")] = (account, snapshot, expiry)
+        if account:
+            _CODESPACE_GH_ENV_CACHE[(codespace_name, account.casefold())] = (
+                account, snapshot, expiry,
+            )
+
+
+def cached_codespace_gh_env(
+    codespace_name: str, *, account: str | None = None,
+) -> dict[str, str] | None:
+    """Return a cached pinned ``gh`` subprocess env without running ``gh``."""
+    now = time.monotonic()
+    acct_key = (account or "").strip().casefold()
+    keys = (
+        ((codespace_name, acct_key), (codespace_name, ""))
+        if acct_key else ((codespace_name, ""),)
+    )
+    with _CODESPACE_GH_ENV_LOCK:
+        for key in keys:
+            entry = _CODESPACE_GH_ENV_CACHE.get(key)
+            if entry is None:
+                continue
+            cached_acct, cached_env, expiry = entry
+            if now >= expiry:
+                _CODESPACE_GH_ENV_CACHE.pop(key, None)
+                continue
+            if acct_key and cached_acct and cached_acct.casefold() != acct_key:
+                continue
+            return dict(cached_env)
+    return None
+
+
+def _mint_gh_account_env(
+    login: str, *, base_env: Mapping[str, str] | None = None, timeout: float = 15.0,
+) -> dict[str, str] | None:
+    """Mint a ``GH_TOKEN``-pinned env for *login* without changing global ``gh`` state."""
+    clean = _clean_gh_keyring_env(base_env)
+    try:
+        token = subprocess.run(
+            ["gh", "auth", "token", "--hostname", "github.com", "--user", login],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=max(1.0, timeout), env=clean, creationflags=_creation_flags(),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if token.returncode != 0:
+        return None
+    value = (token.stdout or "").strip()
+    if not value or "\r" in value or "\n" in value:
+        return None
+    return {**clean, "GH_TOKEN": value}
+
+
+def resolve_codespace_gh_env(
+    codespace_name: str,
+    *,
+    account: str | None = None,
+    timeout: float = 30.0,
+    force_refresh: bool = False,
+    require_verified_access: bool = False,
+) -> tuple[str | None, dict[str, str] | None]:
+    """Resolve ``(account, gh_env)`` owning *codespace_name* for SSH/ProxyCommand spawns.
+
+    When *account* is supplied, mints a token specifically for that login (failing
+    closed rather than substituting an unrelated active ``gh`` account). When
+    absent (for example on an older persisted endpoint descriptor), discovers the
+    owning account across ``gh auth status --hostname github.com`` logins without
+    mutating the global active ``gh`` account. With ``require_verified_access``,
+    discovery failure raises instead of returning the same result as verified
+    ambient access without a keyring entry.
+    """
+    if not codespace_name or codespace_name.strip() != codespace_name:
+        return None, None
+    acct = (account or "").strip() or None
+    if not force_refresh:
+        cached = cached_codespace_gh_env(codespace_name, account=acct)
+        if cached is not None:
+            return acct, cached
+    deadline = time.monotonic() + max(1.0, timeout)
+    if acct is not None:
+        env = _mint_gh_account_env(acct, timeout=deadline - time.monotonic())
+        if env is not None:
+            _store_cached_codespace_gh_env(codespace_name, acct, env)
+            return acct, env
+        return None, None
+    transport = CodeSpaceTransport(codespace_name)
+    try:
+        transport._read_state(timeout=max(1.0, deadline - time.monotonic()))
+    except Exception:
+        if require_verified_access:
+            raise
+        return None, None
+    pinned = getattr(transport._source, "gh_env", None)
+    if pinned is not None:
+        _store_cached_codespace_gh_env(codespace_name, transport._gh_account, pinned)
+        return transport._gh_account, dict(pinned)
+    return transport._gh_account, None
 
 
 class CodeSpaceTransport:
@@ -52,27 +194,52 @@ class CodeSpaceTransport:
         codespace_name: str,
         repo: str = "",
         *,
+        gh_account: str | None = None,
         relay_port: int | None = None,
         manager: ConnectionManager | None = None,
         source: CodespaceConfigSource | None = None,
     ) -> None:
         self._name = codespace_name
         self._repo = repo
+        self._gh_account: str | None = (gh_account or "").strip() or None
+        self._explicit_account: bool = self._gh_account is not None
+        self._gh_env_expires_at: float = 0.0
         self._relay_port = relay_port
         self._source = source or CodespaceConfigSource(codespace_name)
+        self._caller_pinned_env: bool = getattr(self._source, "_gh_env", None) is not None
+        self._shared_gh_env: dict[str, str] | None = None
         self._manager = manager or ConnectionManager()
         self._connected = False
         self._home_dir: str | None = None
+
+    def _pin_shared_gh_env(self, minted: Mapping[str, str]) -> dict[str, str]:
+        """Update the transport's shared env dict in place so live relays stay current."""
+        if self._shared_gh_env is None:
+            self._shared_gh_env = dict(minted)
+            self._source = CodespaceConfigSource(
+                self._name,
+                config_dir=getattr(self._source, "_config_dir", None),
+                gh_env=self._shared_gh_env,
+            )
+        else:
+            self._shared_gh_env.clear()
+            self._shared_gh_env.update(minted)
+        self._gh_env_expires_at = time.monotonic() + _CODESPACE_GH_ENV_TTL
+        return self._shared_gh_env
 
     @property
     def codespace_name(self) -> str:
         """The CodeSpace this transport drives."""
         return self._name
 
+    async def ensure_gh_env(self) -> None:
+        """Resolve and pin the owning ``gh`` account off the event loop when unset."""
+        if isinstance(self._source, CodespaceConfigSource) and self._source.gh_env is None:
+            await asyncio.to_thread(self._read_state)
+
     async def _ensure(self) -> None:
         if not self._connected:
-            if isinstance(self._source, CodespaceConfigSource) and self._source.gh_env is None:
-                await asyncio.to_thread(self._read_state)
+            await self.ensure_gh_env()
             await self._manager.ensure_connected(self._name, self._source, [])
             self._connected = True
 
@@ -80,8 +247,12 @@ class CodeSpaceTransport:
         self, command: str, *, timeout: float = 60.0, input_bytes: bytes | None = None,
     ) -> tuple[int, str, str]:
         await self._ensure()
-        kwargs = {"input_bytes": input_bytes} if input_bytes is not None else {}
-        res = await self._manager.exec_command(self._name, command, timeout=timeout, **kwargs)
+        if input_bytes is not None:
+            res = await self._manager.exec_command(
+                self._name, command, timeout=timeout, input_bytes=input_bytes,
+            )
+        else:
+            res = await self._manager.exec_command(self._name, command, timeout=timeout)
         return (res.exit_code, res.stdout, res.stderr)
 
     async def close(self) -> None:
@@ -125,6 +296,29 @@ class CodeSpaceTransport:
         """Read the exact target without SSH, scoped to an account that can see it."""
         return await asyncio.to_thread(self._read_state) == "Available"
 
+    async def runtime_identity(self) -> dict[str, Any]:
+        """The available CodeSpace's numeric id and owner to pin, or ``{}``."""
+        if isinstance(self._source, CodespaceConfigSource) and self._source.gh_env is None:
+            try:
+                await asyncio.to_thread(self._read_state)
+            except Exception:
+                return {}
+        env = getattr(self._source, "_gh_env", None)
+        return codespace_identity(await asyncio.to_thread(read_codespace, self._name, env))
+
+    async def runtime_state(self, recorded: object) -> RuntimeState:
+        """Classify the pinned CodeSpace, read only through the pinned account."""
+        if not valid_codespace_identity(recorded):
+            return classify_codespace(None, recorded)
+        if isinstance(self._source, CodespaceConfigSource) and self._source.gh_env is None:
+            try:
+                await asyncio.to_thread(self._read_state)
+            except Exception:
+                return classify_codespace(None, recorded)
+        env = getattr(self._source, "_gh_env", None)
+        reply = await asyncio.to_thread(read_codespace, self._name, env)
+        return classify_codespace(reply, recorded)
+
     async def reconnect_allowed(self) -> bool:
         """Credential-relay reconnect gate: may an SSH reconnect run now?
 
@@ -140,10 +334,10 @@ class CodeSpaceTransport:
             return False
         raise RuntimeError(f"CodeSpace {self._name} is {state}; relay reconnect deferred")
 
-    def _read_state(self) -> str:
+    def _read_state(self, *, timeout: float = 30.0) -> str:
         if not self._name or self._name.strip() != self._name:
             raise RuntimeError("CodeSpace availability requires an exact target name")
-        deadline = time.monotonic() + 30.0
+        deadline = time.monotonic() + max(1.0, timeout)
 
         def run(args: list[str], env: dict[str, str]) -> subprocess.CompletedProcess[str]:
             remaining = deadline - time.monotonic()
@@ -158,11 +352,11 @@ class CodeSpaceTransport:
             except (OSError, subprocess.TimeoutExpired) as exc:
                 raise RuntimeError("CodeSpace availability lookup failed") from exc
 
-        def query(env: dict[str, str]) -> str | None:
+        def query(env: dict[str, str]) -> tuple[str, str | None] | None:
             result = run([
                 "api", f"/user/codespaces/{quote(self._name, safe='')}",
                 "--method", "GET", "--hostname", "github.com",
-                "--jq", "{name: .name, state: .state}",
+                "--jq", "{name: .name, state: .state, owner: (.owner.login // \"\")}",
             ], env)
             if result.returncode != 0:
                 if re.search(r"\(HTTP (401|403|404)\)", result.stderr or ""):
@@ -179,22 +373,71 @@ class CodeSpaceTransport:
                 or not data["state"].strip()
             ):
                 raise RuntimeError("CodeSpace availability did not identify the requested target")
-            return data["state"]
+            raw_owner = data.get("owner")
+            owner = raw_owner.strip() if isinstance(raw_owner, str) and raw_owner.strip() else None
+            return str(data["state"]), owner
 
         pinned_env = getattr(self._source, "_gh_env", None)
+        keyring_account = self._gh_account
+        refreshed_this_call = False
+        if (
+            not self._caller_pinned_env
+            and keyring_account
+            and (pinned_env is None or time.monotonic() >= self._gh_env_expires_at)
+        ):
+            minted = _mint_gh_account_env(
+                keyring_account, timeout=max(1.0, deadline - time.monotonic()),
+            )
+            if minted is None:
+                raise RuntimeError(
+                    "The configured account could not mint a GitHub token for CodeSpace availability"
+                )
+            pinned_env = self._pin_shared_gh_env(minted)
+            refreshed_this_call = True
         env = dict(pinned_env if pinned_env is not None else os.environ)
-        state = query(env)
-        if state is not None:
+        found = query(env)
+        if (
+            found is None
+            and not self._caller_pinned_env
+            and pinned_env is not None
+            and keyring_account
+            and not refreshed_this_call
+        ):
+            # Bounded single retry when a still-cached keyring token was revoked or rotated early.
+            minted = _mint_gh_account_env(
+                keyring_account, timeout=max(1.0, deadline - time.monotonic()),
+            )
+            if minted is None:
+                raise RuntimeError(
+                    "The configured account could not mint a GitHub token for CodeSpace availability"
+                )
+            pinned_env = self._pin_shared_gh_env(minted)
+            found = query(dict(pinned_env))
+        if found is not None:
+            state, owner = found
+            if not self._caller_pinned_env and pinned_env is None and owner:
+                # Only promote discovered ownership to a keyring-bound gh_account
+                # when the keyring actually holds a token for that login; an
+                # inherited GH_TOKEN/GITHUB_TOKEN without a keyring entry stays
+                # on its inherited environment across future checks.
+                minted = _mint_gh_account_env(
+                    owner, timeout=max(1.0, deadline - time.monotonic()),
+                )
+                if minted is not None:
+                    self._gh_account = owner
+                    shared = self._pin_shared_gh_env(minted)
+                    _store_cached_codespace_gh_env(self._name, self._gh_account, shared)
+            elif pinned_env is not None and not self._caller_pinned_env:
+                if self._gh_env_expires_at <= 0.0:
+                    self._gh_env_expires_at = time.monotonic() + _CODESPACE_GH_ENV_TTL
+                _store_cached_codespace_gh_env(self._name, self._gh_account, pinned_env)
             return state
-        if pinned_env is not None:
+        if pinned_env is not None or self._explicit_account:
             raise RuntimeError("The configured account could not verify CodeSpace availability")
 
         # A denied lookup is not evidence that the target is stopped. Inspect
         # the keyring without inherited tokens, then pin each candidate explicitly.
-        env = dict(env)
-        env.pop("GH_TOKEN", None)
-        env.pop("GITHUB_TOKEN", None)
-        env["NO_COLOR"] = "1"
+        env = _clean_gh_keyring_env(env)
         result = run(["auth", "status", "--hostname", "github.com"], env)
         # Some supported gh versions lack auth-status JSON. Keep only the
         # account names from its two supported logged-in status formats.
@@ -209,13 +452,12 @@ class CodeSpaceTransport:
             if token.returncode != 0 or not token.stdout.strip():
                 continue
             account_env = {**env, "GH_TOKEN": token.stdout.strip()}
-            state = query(account_env)
-            if state is not None:
-                self._source = CodespaceConfigSource(
-                    self._name,
-                    config_dir=getattr(self._source, "_config_dir", None),
-                    gh_env=account_env,
-                )
+            found = query(account_env)
+            if found is not None:
+                state, owner = found
+                self._gh_account = owner or login
+                shared = self._pin_shared_gh_env(account_env)
+                _store_cached_codespace_gh_env(self._name, self._gh_account, shared)
                 return state
         raise RuntimeError("No authenticated GitHub account could verify CodeSpace availability")
 
@@ -244,11 +486,17 @@ class CodeSpaceTransport:
                 f"{(err or out).decode(errors='replace').strip()}"
             )
 
-    def ssh_config(self):  # -> ssh_manager.SSHConfig
-        return self._source.get_ssh_config()
+    def ssh_config(self) -> SSHConfig:
+        cfg = self._source.get_ssh_config()
+        if self._shared_gh_env is not None:
+            return dataclasses.replace(cfg, process_env=self._shared_gh_env)
+        return cfg
 
-    def endpoint_extra(self) -> dict:
-        return {"codespace": self._name, "repo": self._repo}
+    def endpoint_extra(self) -> dict[str, Any]:
+        extra: dict[str, Any] = {"codespace": self._name, "repo": self._repo}
+        if self._gh_account:
+            extra["gh_account"] = self._gh_account
+        return extra
 
     def reverse_forwards(self) -> list[str]:
         if self._relay_port:
@@ -289,20 +537,21 @@ def workspace_folder_from_acp_command(acp_command: str) -> str | None:
 
 def _workspace_environment_probe(argument: str) -> str:
     """Parse only the provider's variable/fallback grammar; never shell-eval it."""
-    variables = []
-    value = argument
-    while value.startswith("${"):
-        match = re.match(r"\$\{([A-Za-z_][A-Za-z0-9_]*)", value)
+    variables: list[str] = []
+    remaining = argument
+    value: str | None = argument
+    while remaining.startswith("${"):
+        match = re.match(r"\$\{([A-Za-z_][A-Za-z0-9_]*)", remaining)
         if match is None:
             raise RuntimeError("Unsupported venue execution checkout expression")
         variables.append(match.group(1))
-        tail = value[match.end():]
+        tail = remaining[match.end():]
         if tail == "}":
             value = None
             break
         if not tail.startswith(":-") or not tail.endswith("}"):
             raise RuntimeError("Unsupported venue execution checkout expression")
-        value = tail[2:-1]
+        remaining = value = tail[2:-1]
     if not variables or value is not None and (
         value != "." and not value.startswith("/")
         or any(character in value for character in "$`{};|&\"'\r\n")
@@ -323,7 +572,7 @@ def _workspace_environment_probe(argument: str) -> str:
     )
 
 
-async def resolve_execution_workspace(target: dict, transport) -> str:
+async def resolve_execution_workspace(target: dict[str, Any], transport: Any) -> str:
     """Resolve a fresh/replacement child's leading `cd` without launching it."""
     from ..portable_policy import codespace_receiving_command
 
@@ -364,10 +613,10 @@ async def resolve_execution_workspace(target: dict, transport) -> str:
             raise RuntimeError(f"Could not resolve the venue execution checkout (exit {rc})")
     target["workspace_folder"] = path
     target["acp_command"] = f"cd {shlex.quote(path)} && {command.strip()}"
-    return path
+    return str(path)
 
 
-async def _refresh_checkout_metadata(target: dict) -> None:
+async def _refresh_checkout_metadata(target: dict[str, Any]) -> None:
     """Ask the provider to refresh legacy clone targets; never parse their shell."""
     provider = target.get("provider_command")
     if not isinstance(provider, list) or not provider or not all(
@@ -412,7 +661,9 @@ async def _refresh_checkout_metadata(target: dict) -> None:
     target["acp_command"] = codespace_receiving_command(target)
 
 
-async def provision_execution_checkout(target: dict, transport, *, prelude: str = "") -> None:
+async def provision_execution_checkout(
+    target: dict[str, Any], transport: Any, *, prelude: str = "",
+) -> None:
     """Run only the provider's separate clone step, inside the ready relay barrier."""
     if (
         "checkout_provision_command" not in target
@@ -434,15 +685,21 @@ async def provision_execution_checkout(target: dict, transport, *, prelude: str 
         raise RuntimeError(f"Required execution checkout provisioning failed (exit {rc})")
 
 
-def codespace_child_preparer(target, transport, *, prelude, controller_cwd,
-                             prepare_plugins, append_plugin_dirs):
+def codespace_child_preparer(
+    target: dict[str, Any], transport: Any, *, prelude: str, controller_cwd: str | None,
+    prepare_plugins: Callable[..., Awaitable[Any]], append_plugin_dirs: Callable[[str, Any], str],
+) -> Callable[[list[str]], Awaitable[list[str]]]:
     """Share the authenticated checkout/preparation barrier across fresh/recovery."""
-    async def prepare_codespace_child(argv):
+    async def prepare_codespace_child(argv: list[str]) -> list[str]:
+        from ..subtree_targeting import resolve_remote_subdir, retarget_acp_command_cwd
+
         await provision_execution_checkout(target, transport, prelude=prelude)
         workspace = target.get("workspace_folder") or ""
+        effective_cwd = resolve_remote_subdir(workspace, target.get("subdir")) or workspace
         validation = (
             f"test -d {shlex.quote(workspace)} && "
-            f"git -C {shlex.quote(workspace)} rev-parse --show-toplevel >/dev/null"
+            f"git -C {shlex.quote(workspace)} rev-parse --show-toplevel >/dev/null && "
+            f"test -d {shlex.quote(effective_cwd)}"
         )
         rc, _output, _error = await transport.run(
             f"bash -lc {shlex.quote(prelude + validation)}", timeout=30,
@@ -450,20 +707,31 @@ def codespace_child_preparer(target, transport, *, prelude, controller_cwd,
         if rc:
             raise RuntimeError("Required execution checkout is missing or invalid after provisioning")
         directories = await prepare_plugins(
-            target, transport, target.get("workspace_folder") or None,
-            prelude=prelude, controller_cwd=controller_cwd,
+            target, transport, effective_cwd or None,
+            prelude=prelude, controller_cwd=controller_cwd, plugin_policy=target.get("plugin_policy"),
         )
-        return ["bash", "-lc", prelude + append_plugin_dirs(target["acp_command"], directories)]
+        cmd = (
+            retarget_acp_command_cwd(target["acp_command"], effective_cwd, workspace_root=workspace)
+            if target.get("subdir")
+            else target["acp_command"]
+        )
+        return ["bash", "-lc", prelude + append_plugin_dirs(cmd, directories)]
     return prepare_codespace_child
 
 
-def codespace_session_operation(function):
+_Operation = TypeVar("_Operation", bound=Callable[..., Awaitable[Any]])
+
+
+def codespace_session_operation(function: _Operation) -> _Operation:
     """Serialize recovery/finalization with admission and explicit teardown."""
     @wraps(function)
-    async def serialized(manager, session, *args, **kwargs):
+    async def serialized(manager: Any, session: Any, *args: Any, **kwargs: Any) -> Any:
         if not manager._is_codespace_target(session.target):
             return await function(manager, session, *args, **kwargs)
-        async with session._codespace_ownership_lock:
+        from ..session_launch_lock import launch_lock_scope
+
+        # Session launch lock first, then ownership (the documented order).
+        async with launch_lock_scope(session), session._codespace_ownership_lock:
             if manager._sessions.get(session.session_id) is not session:
                 raise KeyError(session.session_id)
             from ..session_manager import _codespace_claim_key
@@ -472,14 +740,23 @@ def codespace_session_operation(function):
             if claim_key is not None:
                 manager._acquire_codespace_lock(session.session_id, claim_key[0])
             return await function(manager, session, *args, **kwargs)
-    return serialized
+    return cast("_Operation", serialized)
 
 
 @asynccontextmanager
-async def codespace_provider_call(function, *args, **kwargs):
-    """Settle one bounded provider call and its local receipt before cancellation."""
-    operation = asyncio.create_task(asyncio.to_thread(function, *args, **kwargs))
-    cancellation = None
+async def codespace_provider_call(
+    function: Callable[..., Any], *args: Any, **kwargs: Any,
+) -> AsyncIterator[Any]:
+    """Settle one bounded provider call and its local receipt before cancellation.
+
+    The worker is a bare executor future, never a Task: a shutdown cancels every
+    Task at once, and a cancelled wrapper reads as done while its thread still
+    runs. Nothing cancels this future; it completes only when the call returns.
+    """
+    operation = asyncio.get_running_loop().run_in_executor(None, partial(
+        contextvars.copy_context().run, function, *args, **kwargs,
+    ))
+    cancellation: asyncio.CancelledError | None = None
     try:
         while not operation.done():
             try:
@@ -499,9 +776,12 @@ async def codespace_provider_call(function, *args, **kwargs):
 
 
 @asynccontextmanager
-async def codespace_launch_ownership(manager, session_id, target, owner, core, *,
-                                    holder_ref=None, replace_session_id=None, retain_on_error=False,
-                                    claim_metadata=None, persist_claim_metadata=None):
+async def codespace_launch_ownership(
+    manager: Any, session_id: str, target: dict[str, Any], owner: str, core: Any, *,
+    holder_ref: str | None = None, replace_session_id: str | None = None,
+    retain_on_error: bool = False, claim_metadata: dict[str, Any] | None = None,
+    persist_claim_metadata: Callable[[], None] | None = None,
+) -> AsyncIterator[Callable[[], None]]:
     """Rollback only this start's resources, including preflight/cancellation failures."""
     from ..session_manager import CodespaceClaimConflictError, CodespaceCoordinationRejectedError
     from .spawner import RemoteSpawnCleanupPendingError
@@ -511,11 +791,11 @@ async def codespace_launch_ownership(manager, session_id, target, owner, core, *
     locked = claimed = transferred = False
     connect_started = False
 
-    def enter_connect():
+    def enter_connect() -> None:
         nonlocal connect_started
         connect_started = True
 
-    def restore_lock():
+    def restore_lock() -> None:
         if transferred:
             manager._transfer_codespace_lock(session_id, replace_session_id, name)
         elif locked and not already_held:
@@ -575,14 +855,14 @@ async def codespace_launch_ownership(manager, session_id, target, owner, core, *
         raise
 
 
-def parse_codespace_target(spawn_command: list[str]) -> dict | None:
+def parse_codespace_target(spawn_command: list[str]) -> dict[str, Any] | None:
     """Recognize a codespace command-target from its ``spawn_command`` shape.
 
     ``agent-codespaces``'s bridge provider registers each CodeSpace as a command
     agent: ``… agent_codespaces ssh --stdio <name> --repo <repo> --remote-cmd
     <acp_command>``. This extracts ``{name, repo, acp_command, workspace_folder}``
     so the daemon can route the agent through the :class:`CodeSpaceSpawner`
-    (Session-Host mode) instead of the front-owns-stdio path -- **without** a
+    (far-side Session Host) instead of hosting the stdio command locally -- **without** a
     provider-API change. ``workspace_folder`` is the ``cd`` target parsed from
     ``acp_command`` (used as the ACP session cwd; see
     :func:`workspace_folder_from_acp_command`).
@@ -637,7 +917,7 @@ def build_codespace_spawner(
     unexpected_reap_seconds: float = 60.0,
     active_reap_seconds: float = 0.0,
     provision_prelude: str = "",
-):
+) -> CodeSpaceSpawner:
     """Construct a :class:`CodeSpaceSpawner` wired to a CodeSpace transport.
 
     ``relay_port`` (the daemon's credential-relay port) is carried on the
@@ -650,7 +930,7 @@ def build_codespace_spawner(
     from .spawner import CodeSpaceSpawner
 
     class _PolicyGatedSpawner(CodeSpaceSpawner):
-        async def spawn(self, child_argv, **kwargs):
+        async def spawn(self, child_argv: list[str], **kwargs: Any) -> SpawnedHost:
             import asyncio
 
             from ..venue_launch_policy import ensure_codespace_launch_allowed

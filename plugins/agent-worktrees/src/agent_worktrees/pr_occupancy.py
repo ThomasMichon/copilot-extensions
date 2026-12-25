@@ -7,6 +7,8 @@ needs-review, never needs-consent.
 
 from __future__ import annotations
 
+from typing import Any
+
 
 def occupancy_for(
     *,
@@ -43,7 +45,7 @@ def occupancy_for(
     return "needs-review"
 
 
-def occupancy_from_state(state) -> str:
+def occupancy_from_state(state: Any) -> str:
     """Occupancy from a :class:`~agent_worktrees.pr_contract.PRState`."""
     return occupancy_for(
         wip=bool(state.wip),
@@ -57,7 +59,7 @@ def occupancy_from_state(state) -> str:
     )
 
 
-def occupancy_from_readiness(readiness: dict) -> dict:
+def occupancy_from_readiness(readiness: dict[str, Any]) -> dict[str, Any]:
     """Copy ``readiness`` and set ``occupancy`` from its classification fields."""
     out = dict(readiness)
     if readiness.get("merge_state") in ("merged", "closed"):
@@ -76,6 +78,14 @@ def occupancy_from_readiness(readiness: dict) -> dict:
         readiness.get("approval_stale")
         and not readiness.get("approval_stale_authorized")
         and readiness.get("verdict") != "APPROVED"
+        # A current-head approval via the verified review bypass supersedes a
+        # stale older approval once it names a concrete next step (direct merge
+        # or findings assessment); the historical flag itself is preserved.
+        and not (
+            readiness.get("approved_via_review_bypass")
+            and (readiness.get("ready_for_direct_merge")
+                 or readiness.get("review_assessment_required"))
+        )
     ):
         out["occupancy"] = "needs-review"
         return out

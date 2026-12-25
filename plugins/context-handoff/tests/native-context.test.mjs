@@ -143,6 +143,12 @@ test("native pressure defers checkpoint persistence and ordering to the host", (
 });
 
 async function runExtensionFixture(fixtureName, configText) {
+  for (const namespace of ["@microsoft/copilot-sdk", "@github/copilot-sdk"]) {
+    await runSdkExtensionFixture(fixtureName, configText, namespace);
+  }
+}
+
+async function runSdkExtensionFixture(fixtureName, configText, namespace) {
   const root = await mkdtemp(join(tmpdir(), "native-extension-"));
   try {
     await mkdir(join(root, ".git"));
@@ -156,10 +162,11 @@ async function runExtensionFixture(fixtureName, configText) {
       ["--experimental-loader", loader, fixture, extension], {
         cwd: root, encoding: "utf8", windowsHide: true, timeout: 15000,
         env: { ...process.env, COPILOT_HOME: root, HOME: root, USERPROFILE: root,
-          COPILOT_AGENT_SESSION_ID: "" },
+          COPILOT_AGENT_SESSION_ID: "", FIXTURE_SDK_NAMESPACE: namespace },
       });
 
-    assert.equal(result.status, 0, result.stderr || result.stdout);
+    assert.equal(result.status, 0,
+      `${namespace}: ${result.error?.message || result.stderr || result.stdout}`);
   } finally { await rm(root, { recursive: true, force: true }); }
 }
 
@@ -167,18 +174,33 @@ test("real extension event path suppresses force and resets only root windows", 
   await runExtensionFixture("native-extension.mjs", "mode: auto\nnative_pressure: nudge\n");
 });
 
+test("event-log size stays diagnostic while token pressure still nudges", async () => {
+  await runExtensionFixture("event-log-extension.mjs",
+    "mode: auto\nnative_pressure: nudge\nevent_log:\n  advisory_mb: 1\n  rollover_mb: 2\n");
+});
+
 test("production extension registers durable capture, reset replay and the complete paged reader", async () => {
   await runExtensionFixture("intent-extension.mjs", "mode: manual-only\n");
 });
 
 test("bound config overrides launch config, reloads live, and emergency store skips Goal discovery", async () => {
+  for (const namespace of ["@microsoft/copilot-sdk", "@github/copilot-sdk"]) {
+    await runBoundExtensionFixture(namespace);
+  }
+});
+
+async function runBoundExtensionFixture(namespace) {
   const root = await mkdtemp(join(tmpdir(), "intent-bound-"));
   try {
     const bound = join(root, "bound");
     await mkdir(join(root, ".git"));
     await mkdir(join(root, ".context-handoff"));
     await writeFile(join(root, ".context-handoff", "config.yaml"), "mode: auto\n");
-    await mkdir(join(bound, ".git"), { recursive: true });
+    const metadata = join(root, ".git", "worktrees", "bound");
+    await mkdir(metadata, { recursive: true });
+    await mkdir(bound);
+    await writeFile(join(bound, ".git"), `gitdir: ${metadata}\n`);
+    await writeFile(join(metadata, "commondir"), "../..\n");
     await mkdir(join(bound, ".context-handoff"));
     await writeFile(join(bound, ".context-handoff", "config.yaml"), "mode: off\n");
     await writeFile(join(bound, "effort.md"), "# Work\n\n## Goal\n\nBound Goal.\n");
@@ -194,15 +216,20 @@ test("bound config overrides launch config, reloads live, and emergency store sk
         env: { ...process.env, COPILOT_HOME: root, HOME: root, USERPROFILE: root,
           FIXTURE_BOUND_CWD: bound, FIXTURE_DELAYED_ID: variant === "immediate" ? "" : "true",
           FIXTURE_CONSUME: ["file", "task", "checkpoint"].includes(variant) ? variant : "",
-          COPILOT_AGENT_SESSION_ID: "" },
+          COPILOT_AGENT_SESSION_ID: "", FIXTURE_SDK_NAMESPACE: namespace },
       });
-      assert.equal(result.status, 0, result.stderr || result.stdout);
+      assert.equal(result.status, 0,
+        `${namespace}/${variant}: ${result.error?.message || result.stderr || result.stdout}`);
     }
   } finally { await rm(root, { recursive: true, force: true }); }
-});
+}
 
 test("native-selected sessions defer automatic pressure nudges to the host by default", async () => {
   await runExtensionFixture("native-defer-extension.mjs", "mode: auto\n");
+});
+
+test("multi-model phase pressure nudges once per window and survives send and pause races", async () => {
+  await runExtensionFixture("fusion-extension.mjs", "mode: auto\n");
 });
 
 test("live config reload re-arms tiers, rejects live-window misordering, and reports status", async () => {

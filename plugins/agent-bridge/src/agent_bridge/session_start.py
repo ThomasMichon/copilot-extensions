@@ -9,19 +9,22 @@ import time
 import uuid
 from dataclasses import replace
 from collections.abc import Awaitable, Callable
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypedDict, cast
 
 from repository_policy import AgentHostingError
 
+from .acp_call_log import acp_call, launch_stall_details
 from .caller_session import normalize_caller_session_id
 from .connect import ConnectError, ConnectStage, ConnectTracker
 from .events import EventLog
-from .models import SessionStatus
+from .launch_activity import tracked as _launch_tracked
+from .session_state import publish
+from .session_status import SessionStatus
+from .spawn_target import REQUEST_OVERRIDES_KEY as _REQUEST_OVERRIDES_KEY
 from .owned_workspace import acquire_start, prepare_session
 from .session_manager import (
     _ACTIVE_STATES,
     _AcpLaunchTiming,
-    _REQUEST_OVERRIDES_KEY,
     _append_plugin_dirs,
     _container_claim_key,
     _container_remote_child_argv,
@@ -39,15 +42,24 @@ from .session_manager import (
     log,
 )
 from .transport import AgentProcess, SpawnTarget
-from .session_preferences import client_preferences
+from agent_remote_driver.session_preferences import client_preferences
 from .venue_launch_policy import LaunchRefusedError
 from .privileged_plugins import relay_agent, start_client
+from .hosted_transport_prepare import hostable_locally
 
 if TYPE_CHECKING:
+    from .session_manager import SessionManager
     from .acp_client import AcpClient
+    from .hosted_transport_launch import HostedLaunchCustody
     from .local_launch_owner import LocalLaunchOwner
+    from .local_launch_preparation import PreparedLocalLaunch
 
 _CFG = ".agent-bridge/config.yaml"  # marketplace-isolation: allow deployed-runtime-diagnostics
+
+
+class _StartHostOptions(TypedDict, total=False):
+    prepared_local_launch: PreparedLocalLaunch
+    acquisition_launch: LocalLaunchOwner
 
 
 def _core() -> Any:
@@ -59,12 +71,13 @@ def _core() -> Any:
 class _SessionStartMixin:
     """Session start and failed-start parity cleanup helpers."""
 
-    def _find_active_session(self, ws_key: tuple) -> Session | None:
+    def _find_active_session(self, ws_key: tuple[str, ...]) -> Session | None:
         """Return an existing session that occupies the given workspace key.
 
         A session occupies a workspace when its status is in _ACTIVE_STATES.
         Used by the concurrency guard to enforce one session per CodeSpace.
         """
+        self = cast("SessionManager", self)
         for s in self._sessions.values():
             if s.status not in _ACTIVE_STATES:
                 continue
@@ -72,6 +85,7 @@ class _SessionStartMixin:
                 return s
         return None
 
+    @_launch_tracked
     async def start_session(
         self,
         target: SpawnTarget,
@@ -91,34 +105,17 @@ class _SessionStartMixin:
         creation_session_id: str | None = None,
         creation_before_launch: Callable[[], Awaitable[None]] | None = None,
         acquisition_launch: LocalLaunchOwner | None = None,
-        dispatch_origin: dict | None = None,
+        dispatch_origin: dict[str, Any] | None = None,
+        placement_anchor_dir: str | None = None,
+        allow_additional_anchor: bool = False,
+        placement_guarded: bool = False,
     ) -> Session:
         """Create and start a new agent session.
 
-        Spawns a copilot --acp --stdio subprocess, initializes the ACP
-        protocol, and creates a new ACP session. The session is ready
-        to receive prompts when this returns.
-
-        Args:
-            target: Where/how to spawn the agent.
-            agent_name: Optional display name for the agent.
-            caller_id: Optional caller identity (e.g. worktree ID) for
-                session affinity.  Sessions with matching (agent_name,
-                caller_id) are reused instead of creating new ones.
-            caller_session_id: Optional id of the Copilot session that
-                created this one; recorded only when it is a safe id.
-            permission_callback: Optional async callback for permission
-                requests. Signature: (session_id, options, tool_call) ->
-                RequestPermissionResponse. If set, auto_approve is disabled.
-            mcp_servers: Optional per-session MCP toolset (ACP server specs)
-                mounted into the ACP session at session/new. None preserves
-                the historic empty toolset.
-            copilot_args: Optional extra ``copilot`` CLI args appended to
-                ``target.copilot_args`` for this session only (e.g. a per-run
-                ``--additional-mcp-config``). None preserves the agent's args.
-            env_overrides: Request-owned environment overrides already merged
-                into ``target.env`` by the route.
+        Spawns a copilot --acp --stdio subprocess, initializes the ACP protocol,
+        and creates a new ACP session ready to receive prompts.
         """
+        self = cast("SessionManager", self)
         if self._draining:
             raise DaemonDrainingError("session")
         from .dispatch_origin import capture
@@ -173,15 +170,20 @@ class _SessionStartMixin:
                 target,
                 copilot_args=[*target.copilot_args, *copilot_args],
             )
+        from .acp_permission_posture import preapproved_target
+
+        # Launch-only: request provenance and persisted targets never carry it.
+        target = preapproved_target(target, manual_permissions=permission_callback is not None)
         privileged_relay = relay_agent(target) is not None
         if self._provider_backed_target(target) or privileged_relay:
+            from . import __version__ as _bridge_version
             target = replace(
                 target,
                 venue={
                     **(target.venue or {}),
                     _REQUEST_OVERRIDES_KEY: {
                         **(existing_overrides if isinstance(existing_overrides, dict) else {}),
-                        "env": request_env,
+                        "env": request_env, "bridge_version": _bridge_version,
                         "copilot_args": request_copilot_args,
                         **({"mcp_servers": mcp_servers} if privileged_relay else {}),
                     },
@@ -209,23 +211,40 @@ class _SessionStartMixin:
         if session_id in self._sessions:
             raise ValueError("creation session already exists; reconcile its original start")
         prepared_local_launch = None
+        prepared_local_cwd: str | None = None
+        from .placement_locality import check_placement_before_start_async, create_session_async
         if target.type == "local":
-            from .local_launch_preparation import prepare
+            from .placement_admission import start_placement_kwargs
+            from .placement_resume import prepare_local_launch_guarded
             from .venue_plugins import with_controller_origin
 
+            exclude_ids = (replace_session_id,) if replace_session_id else ()
+            head_cache: dict[str, Any] = {}
+            await check_placement_before_start_async(
+                self, target, exclude_session_ids=exclude_ids, placement_anchor_dir=placement_anchor_dir,
+                allow_additional_anchor=allow_additional_anchor, agent_name=agent_name, head_cache=head_cache,
+            )
             if creation_before_launch is not None and (not creation_session_id or not target.explicit_cwd):
                 raise ValueError("creation preflight requires a keyed exact local target")
             if target.local_plugin_preparation or creation_before_launch is not None:
-                target = with_controller_origin(
+                target = cast(Callable[..., SpawnTarget], with_controller_origin)(
                     target, controller_origin,
                     caller_session_id=normalize_caller_session_id(caller_session_id),
                 )
-            prepared_local_launch = await prepare(target, session_id)
+            prepared_local_launch = await prepare_local_launch_guarded(
+                self, target, session_id, exclude_session_ids=exclude_ids,
+                placement_anchor_dir=placement_anchor_dir, allow_additional_anchor=allow_additional_anchor,
+                agent_name=agent_name, head_cache=head_cache,
+            )
             if self._draining:
                 raise DaemonDrainingError("session")
             if creation_before_launch is not None:
                 await creation_before_launch()
-            prepared_local_launch.resolve(target, session_id)
+            resolved_local = prepared_local_launch.resolve(target, session_id)
+            prepared_local_cwd = (
+                resolved_local[1] if isinstance(resolved_local, tuple) and len(resolved_local) >= 2
+                else getattr(prepared_local_launch, "cwd", None)
+            )
             if self._draining:
                 raise DaemonDrainingError("session")
         name = _generate_name()
@@ -298,6 +317,9 @@ class _SessionStartMixin:
             session_id=session_id,
             worktree_id=target.worktree_id,
         )
+        from .consumer_telemetry import bind as bind_consumer_telemetry
+
+        bind_consumer_telemetry(self, session)
 
         # Wire ACP events into the session's event log
         def on_acp_event(event_type: str, data: dict[str, Any]) -> None:
@@ -314,23 +336,24 @@ class _SessionStartMixin:
             })
             if session.mcp_servers or model is not None or effort is not None or dispatch_origin is not None else None
         )
-        self._db.create_session(
-            session_id=session_id,
-            name=name,
-            agent_name=agent_name,
-            caller_id=caller_id,
-            caller_session_id=session.caller_session_id,
-            target_dir=target.cwd,
-            target_type=target.type,
-            status=SessionStatus.STARTING.value,
-            now=now,
-            target_json=target.to_json(),
-            config_json=config_json,
+        placement_args = (
+            start_placement_kwargs(
+                self, target, prepared_local_cwd=prepared_local_cwd, placement_anchor_dir=placement_anchor_dir,
+                allow_additional_anchor=allow_additional_anchor, replace_session_id=replace_session_id,
+            ) if target.type == "local" else {}
+        )
+        await create_session_async(
+            self._db, session_id=session_id, name=name, agent_name=agent_name,
+            caller_id=caller_id, caller_session_id=session.caller_session_id,
+            target_dir=target.cwd, target_type=target.type,
+            status=SessionStatus.STARTING.value, now=now,
+            target_json=target.to_json(), config_json=config_json,
             runtime_admission=acquisition_launch.admission if acquisition_launch is not None else None,
             background_recovery_enabled=session.background_recovery_enabled,
+            **placement_args,
         )
 
-        session.status = SessionStatus.STARTING
+        publish(session, status=SessionStatus.STARTING)
         codespace_start = self._is_codespace_target(target)
         if codespace_start:
             await session._codespace_ownership_lock.acquire()
@@ -347,32 +370,57 @@ class _SessionStartMixin:
         client: AcpClient | None = None
         agent_proc: AgentProcess | None = None
         acp_sid: str | None = None
+        hosted: HostedLaunchCustody | None = None
 
         async def _cleanup_failed_process_launch() -> None:
-            """Reap a process-owned launch before recording terminal failure."""
-            if agent_proc is None:
+            """Reap a process-owned or locally hosted launch before terminal failure.
+
+            A cancellation landing in a step (a loop shutdown cancels this task
+            again) never skips the reap: the start then fails as cancelled.
+            """
+            from .committed_cleanup import run_held, step_held
+
+            if (hosted is None or hosted.spawned is None) and agent_proc is None:
                 return
-            pid = agent_proc.pid
-            if client is not None:
-                with contextlib.suppress(Exception):
-                    await client.shutdown()
-            # AcpClient.shutdown owns this same process, but retain the
-            # AgentProcess whole-tree kill as a fallback if shutdown failed or
-            # returned before a wrapper/SSH descendant exited.
-            if agent_proc.alive:
-                with contextlib.suppress(Exception):
-                    await agent_proc.kill()
-            session.client = None
-            session.event_log.append("failed_launch_cleanup", {
-                "pid": pid,
-                "reaped": not agent_proc.alive,
-            })
-            log.info(
-                "Reaped failed process-owned launch for session %s (pid=%s, alive=%s)",
-                session_id,
-                pid,
-                agent_proc.alive,
-            )
+            cut = client is not None and await step_held(client.shutdown)
+            if hosted is not None and hosted.spawned is not None:
+                try:
+                    result = await hosted.reap(self, session_id, "session start failed")
+                except asyncio.CancelledError:  # re-raised once the reap's worker ended
+                    result, cut = hosted.reaped, True
+                publish(session, client=None)
+                if result is not None:
+                    assert session.event_log is not None
+                    session.event_log.append("failed_launch_cleanup", {
+                        "pid": result["pid"], "reaped": result["reaped"],
+                        **{
+                            k: result[k] for k in ("signal_failed", "identity_refused")
+                            if k in result
+                        },
+                    })
+            elif agent_proc is not None:
+                pid = agent_proc.pid
+                # AcpClient.shutdown owns this same process, but retain the
+                # AgentProcess whole-tree kill as a fallback if shutdown failed
+                # or returned before a wrapper/SSH descendant exited.
+                if agent_proc.alive:
+                    _, killed_cut = await run_held(
+                        agent_proc.kill, f"Failed launch kill for {session_id}",
+                    )
+                    cut = killed_cut or cut
+                publish(session, client=None)
+                assert session.event_log is not None
+                session.event_log.append("failed_launch_cleanup", {
+                    "pid": pid, "reaped": not agent_proc.alive,
+                })
+                log.info(
+                    "Reaped failed process-owned launch for session %s (pid=%s, alive=%s)",
+                    session_id, pid, agent_proc.alive,
+                )
+            if cut:
+                if session.status is not SessionStatus.FAILED:
+                    self._mark_session_failed(session, trigger="start_cancelled")
+                raise asyncio.CancelledError
 
         owned_start = None
         try:
@@ -395,9 +443,10 @@ class _SessionStartMixin:
             if (
                 cs_target is not None or container_target is not None or target.local_plugin_preparation
                 or (target.type == "ssh" and target.static_plugin_args is not None) or privileged_relay
+                or (isinstance(target.venue, dict) and target.venue.get("transport") == "driver-exec")
             ):
                 from .venue_plugins import with_controller_origin
-                target = with_controller_origin(
+                target = cast(Callable[..., SpawnTarget], with_controller_origin)(
                     target, controller_origin, caller_session_id=session.caller_session_id,
                 )
                 session.target = target
@@ -412,6 +461,11 @@ class _SessionStartMixin:
                 # Session-Host mode: the child lives in a survivable host that
                 # outlives this frontend (goal 1/3). resolve->launch host->
                 # reattach over loopback->drive ACP.
+                host_options: _StartHostOptions = {}
+                if prepared_local_launch is not None:
+                    host_options["prepared_local_launch"] = prepared_local_launch
+                if acquisition_launch is not None:
+                    host_options["acquisition_launch"] = acquisition_launch
                 client, acp_sid = await self._connect_via_session_host(
                     target,
                     tracker=tracker,
@@ -421,8 +475,7 @@ class _SessionStartMixin:
                     mcp_servers=mcp_servers,
                     model=model,
                     effort=effort,
-                    **({"prepared_local_launch": prepared_local_launch} if prepared_local_launch is not None else {}),
-                    **({"acquisition_launch": acquisition_launch} if acquisition_launch is not None else {}),
+                    **host_options,
                 )
             elif container_target is not None:
                 from .venue_plugins import prepare_venue_plugins, resolve_controller_cwd
@@ -504,20 +557,17 @@ class _SessionStartMixin:
                             is not None
                         ),
                     )
-                    remote_cwd = (
-                        prepared.get("workspace_folder")
-                        or container_target.get("workspace_folder")
-                        or None
-                    )
+                    from .subtree_targeting import resolve_guest_workspace_folder, resolve_remote_subdir
+                    remote_cwd = resolve_remote_subdir(prepared.get("workspace_folder") or resolve_guest_workspace_folder(target), target.subdir)
                     if not parity_fault:
-                        async def prepare_container_child(argv):
+                        async def prepare_container_child(argv: list[str]) -> list[str]:
                             plugin_dirs = await prepare_venue_plugins(
-                                container_target, container_spawner.transport, remote_cwd,
-                                remote_env=prepared.get("remote_env"), controller_cwd=controller_cwd,
+                                container_target, container_spawner.transport, cast(str, remote_cwd),
+                                remote_env=prepared.get("remote_env"), controller_cwd=controller_cwd, plugin_policy=target.plugin_policy,
                             )
                             return _container_remote_child_argv(
                                 container_target, prepared, plugin_dirs,
-                                copilot_args=target.copilot_args,
+                                copilot_args=target.copilot_args, remote_cwd=remote_cwd if target.subdir else None,
                             )
                         container_spawner.prepare_child = prepare_container_child
                     client, acp_sid = await self._connect_via_session_host(
@@ -537,7 +587,7 @@ class _SessionStartMixin:
                                 if parity_fault
                                 else None
                             ),
-                            copilot_args=target.copilot_args,
+                            copilot_args=target.copilot_args, remote_cwd=remote_cwd if target.subdir else None,
                         ),
                         remote_cwd=remote_cwd,
                         model=model,
@@ -614,10 +664,11 @@ class _SessionStartMixin:
                 from .session_host.codespace_transport import codespace_launch_ownership, codespace_provider_call
                 claim_owner = getattr(target, "caller_worktree", None) or caller_id or controller_cwd
                 core = _core()
+                assert target.venue is not None
                 async with codespace_launch_ownership(
                     self, session_id, cs_target, claim_owner or "", core,
                     holder_ref=getattr(target, "caller_owner_ref", None),
-                    replace_session_id=replace_session_id, retain_on_error=parity_fault,
+                    replace_session_id=replace_session_id, retain_on_error=parity_fault is not None,
                     claim_metadata=target.venue[_REQUEST_OVERRIDES_KEY],
                     persist_claim_metadata=lambda: self._db.update_session_target(
                         session_id, target.to_json(), target.cwd,
@@ -638,14 +689,18 @@ class _SessionStartMixin:
                     # Resolve intent before provisioning; strict Git validation
                     # runs after relay/authenticated hooks in prepare_child.
                     from .session_host.codespace_transport import resolve_execution_workspace
-                    remote_cwd = await resolve_execution_workspace(cs_target, cs_spawner.transport)
+                    from .subtree_targeting import apply_codespace_subtree
+                    base_ws = await resolve_execution_workspace(cs_target, cs_spawner.transport)
+                    remote_cwd, acp_command = apply_codespace_subtree(cs_target, base_ws, subdir=target.subdir, plugin_policy=target.plugin_policy)
                     target.codespace = cs_target
-                    target.cwd = remote_cwd
-                    self._db.update_session_target(session_id, target.to_json(), remote_cwd)
-                    acp_command = cs_target["acp_command"]
+                    target.cwd = base_ws
+                    self._db.update_session_target(session_id, target.to_json(), base_ws)
                     if not parity_fault:
                         from .session_host.codespace_transport import codespace_child_preparer
-                        cs_spawner.prepare_child = codespace_child_preparer(
+                        cs_spawner.prepare_child = cast(
+                            Callable[..., Callable[[list[str]], Awaitable[list[str]]]],
+                            codespace_child_preparer,
+                        )(
                             cs_target, cs_spawner.transport, prelude=relay_prelude,
                             controller_cwd=controller_cwd, prepare_plugins=prepare_venue_plugins,
                             append_plugin_dirs=_append_plugin_dirs,
@@ -689,15 +744,18 @@ class _SessionStartMixin:
                     f"not a disabled mode. Refusing to fall back to the "
                     f"process-owned (non-survivable) path."
                 )
+            elif hostable_locally(target):
+                # A local provider command: its agent runs on this machine, so
+                # it runs as the child of a local Session Host (#566).
+                hosted = self._hosted_launch_custody()
+                client, acp_sid = await self._connect_owned_host(
+                    session, tracker=tracker, on_acp_event=on_acp_event,
+                    permission_callback=permission_callback, mcp_servers=mcp_servers,
+                    model=model, effort=effort, custody=hosted,
+                )
             else:
-                # Process-owned (front-owns-stdio) transport for ssh/command
-                # targets (mesh, elevated, spawn_command providers). Local +
-                # CodeSpace always run under a survivable Session Host above;
-                # ssh/command have no host-boundary spawner yet (SshSpawner /
-                # ElevatedSpawner are the remaining gap -- see
-                # ThomasMichon/copilot-extensions#566), so this is their only
-                # path. It is NOT reachable for a local target. Emits per-stage
-                # checkpoints (auth-env, ssh-connect, worktree) into the event log.
+                # Process-owned (front-owns-stdio) transport for SSH, elevated,
+                # and container driver-exec targets (#566).
                 await prepare_session(session, self._db)
                 core = _core()
                 agent_proc = await core.spawn(
@@ -726,10 +784,12 @@ class _SessionStartMixin:
                         client.auto_approve = False
                     try:
                         step_started = time.monotonic()
-                        await asyncio.wait_for(
-                            start_client(client, agent_proc.proc, session),
-                            timeout=self._timeouts.session_start,
-                        )
+                        launch_pid = getattr(agent_proc.proc, "pid", None)
+                        with acp_call("initialize", pid=launch_pid):
+                            await asyncio.wait_for(
+                                start_client(client, agent_proc.proc, session),
+                                timeout=self._timeouts.session_start,
+                            )
                         timing.add("acp_initialize", time.monotonic() - step_started)
                         # Create ACP session -- binstub agents resolve CWD
                         # remotely, so target.cwd may be None.  The ACP spec
@@ -737,20 +797,24 @@ class _SessionStartMixin:
                         # workspace folder (container fleets surface it) so the
                         # agent runs from the repo checkout, not the home default;
                         # else derive a home-dir default.
-                        session_cwd = (
+                        base_cwd = (
                             _venue_workspace_cwd(target)
                             or target.cwd
                             or _default_cwd(target)
                         )
+                        from .subtree_targeting import effective_session_cwd
+
+                        session_cwd = effective_session_cwd(target, base_cwd) or base_cwd
                         step_started = time.monotonic()
-                        acp_sid = await asyncio.wait_for(
-                            client.new_session(
-                                cwd=session_cwd,
-                                mcp_servers=mcp_servers,
-                                timing_callback=timing.add,
-                            ),
-                            timeout=self._timeouts.session_new,
-                        )
+                        with acp_call("session/new", cwd=session_cwd, pid=launch_pid):
+                            acp_sid = await asyncio.wait_for(
+                                client.new_session(
+                                    cwd=session_cwd,
+                                    mcp_servers=mcp_servers,
+                                    timing_callback=timing.add,
+                                ),
+                                timeout=self._timeouts.session_new,
+                            )
                         timing.add("session_new_total", time.monotonic() - step_started)
                         log.info("ACP launch timing: result=ok %s", timing.summary())
                     except (TimeoutError, asyncio.TimeoutError) as exc:
@@ -766,6 +830,7 @@ class _SessionStartMixin:
                                 "session_new_timeout_s": self._timeouts.session_new,
                                 "stderr_tail": client.stderr_tail(),
                                 "timing_ms": timing.step_map_ms(),
+                                **launch_stall_details(client, list(target.copilot_args)),
                             })
                         log.warning("ACP launch timing: result=timeout %s", timing.summary())
                         raise ConnectError(
@@ -787,15 +852,15 @@ class _SessionStartMixin:
                         )
                         raise
 
-            session.client = client
+            publish(session, client=client)
             session.acp_session_id = acp_sid
-            session.status = SessionStatus.IDLE
+            publish(session, status=SessionStatus.IDLE)
             if session.event_log:
                 session.event_log.set_telemetry_identity(
                     acp_session_id=acp_sid,
                     worktree_id=target.worktree_id,
                 )
-            self._db.update_session_acp_id(session_id, acp_sid)
+            self._db.update_session_acp_id(session_id, cast(str, acp_sid))
             # Persist target with resolved values (worktree_id, cwd from plan)
             self._db.update_session_target(
                 session_id, target.to_json(), target.cwd
@@ -830,12 +895,14 @@ class _SessionStartMixin:
                     )
                 if current() is not None:
                     self._set_background_recovery_enabled(session, True)
+            if self._db.count_pending_prompts(session_id) > 0:
+                await self._drain_pending_prompts(session)
         except asyncio.CancelledError:
             self._mark_session_failed(session, trigger="start_cancelled")
             await _cleanup_failed_process_launch()
             raise
         except AgentHostingError as exc:
-            session.status = SessionStatus.STOPPED
+            publish(session, status=SessionStatus.STOPPED)
             self._db.update_session_status(session_id, SessionStatus.STOPPED.value, time.time())
             session.event_log.append("launch_refused", {"code": exc.code, "reason": str(exc)})
             session.event_log.append("session_state_changed", {

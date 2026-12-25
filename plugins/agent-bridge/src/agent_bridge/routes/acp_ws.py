@@ -59,7 +59,7 @@ class _WsOutTransport(asyncio.BaseTransport):
         self._closing = False
         self._buf = bytearray()
 
-    def write(self, data: bytes) -> None:  # type: ignore[override]
+    def write(self, data: bytes) -> None:
         if self._closing:
             return
         self._buf.extend(data)
@@ -72,10 +72,10 @@ class _WsOutTransport(asyncio.BaseTransport):
             if line:
                 self._queue.put_nowait(line.decode("utf-8", "replace"))
 
-    def is_closing(self) -> bool:  # type: ignore[override]
+    def is_closing(self) -> bool:
         return self._closing
 
-    def close(self) -> None:  # type: ignore[override]
+    def close(self) -> None:
         if self._closing:
             return
         self._closing = True
@@ -86,10 +86,10 @@ class _WsOutTransport(asyncio.BaseTransport):
         # Sentinel: tell the drain task there is nothing more to send.
         self._queue.put_nowait(None)
 
-    def abort(self) -> None:  # type: ignore[override]
+    def abort(self) -> None:
         self.close()
 
-    def get_extra_info(self, name: str, default: Any = None) -> Any:  # type: ignore[override]
+    def get_extra_info(self, name: str, default: Any = None) -> Any:
         return default
 
 
@@ -101,6 +101,15 @@ class _DrainProtocol(asyncio.BaseProtocol):
 
     async def _drain_helper(self) -> None:
         return
+
+
+def _daemon_stopping(app: Any, mgr: Any) -> bool:
+    """Whether the daemon is draining or shutting down (Hosts must survive)."""
+    state = app.state
+    return bool(
+        getattr(mgr, "is_draining", False) or getattr(state, "shutting_down", False)
+        or getattr(getattr(state, "uvicorn_server", None), "should_exit", False)
+    )
 
 
 def _extract_bearer(subprotocols: list[str]) -> str | None:
@@ -122,7 +131,21 @@ def _provided_token(ws: WebSocket, subprotocols: list[str]) -> str | None:
     return None
 
 
-@owned_auth_operation
+async def reject_unauthenticated(ws: WebSocket) -> bool:
+    """Close a WebSocket whose bearer token does not match (1008); True if closed.
+
+    The ``websocket`` scope bypasses ``BearerAuthMiddleware``, so every
+    WebSocket refusal path applies this check first.
+    """
+    expected = getattr(ws.app.state, "auth_token", None)
+    if expected and _provided_token(ws, list(ws.scope.get("subprotocols", []))) != expected:
+        log.warning("ACP WS auth rejected (path=%s)", ws.url.path)
+        await ws.close(code=1008)  # policy violation
+        return True
+    return False
+
+
+@owned_auth_operation  # type: ignore[misc]  # untyped custody wrapper keeps the signature
 async def _run_bridge_ws(
     ws: WebSocket,
     *,
@@ -132,7 +155,6 @@ async def _run_bridge_ws(
     """Authenticate, accept, and bridge a WebSocket to an ACP ``BridgeAgent``."""
     mgr = ws.app.state.session_manager
     resolver = getattr(ws.app.state, "resolver", None)
-    expected = getattr(ws.app.state, "auth_token", None)
     offered = list(ws.scope.get("subprotocols", []))
 
     if agent_name is not None and not getattr(ws.app.state, "ready", True):
@@ -140,12 +162,8 @@ async def _run_bridge_ws(
         return
 
     # --- Auth (websocket scope bypasses BearerAuthMiddleware) ---------------
-    if expected:
-        provided = _provided_token(ws, offered)
-        if provided != expected:
-            log.warning("ACP WS auth rejected (path=%s)", ws.url.path)
-            await ws.close(code=1008)  # policy violation
-            return
+    if await reject_unauthenticated(ws):
+        return
 
     # --- Validate target before accepting for a clean rejection -------------
     if agent_name is not None and resolver:
@@ -255,7 +273,7 @@ async def _run_bridge_ws(
         with contextlib.suppress(Exception):
             await conn.close()
         with contextlib.suppress(Exception):
-            await agent.cleanup()
+            await agent.cleanup(preserve_hosts=lambda: _daemon_stopping(ws.app, mgr))
         if ws.application_state == WebSocketState.CONNECTED:
             with contextlib.suppress(Exception):
                 await ws.close()

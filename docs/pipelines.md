@@ -7,7 +7,10 @@ without waiting for a real promotion, and the complete list of scheduled
 and reactive automation this repo runs. `CONTRIBUTING.md` owns contributor
 *process* (how to open a PR, the review-verdict waiting loop, documentation
 requirements); this doc owns the *infrastructure* those steps run on top
-of — link here rather than restating any of it.
+of — link here rather than restating any of it. Before adding or changing any
+workflow under `.github/workflows/`, apply
+[GitHub Actions workflow efficiency](patterns/github-actions-workflows.md) and
+run `python tools/check-workflow-hygiene.py`.
 
 ## Branch-only local publication
 
@@ -51,6 +54,15 @@ remain in the publication path to preserve local work.
 
 ## Standalone PR job admission
 
+The mixed-Python native workflow routes an edit confined to
+`libs/agent-procutil/tests/test_darwin_caller_owned.py` to its macOS
+qualification and evidence check. The production adapter remains a shared
+input, and unknown paths, unavailable diffs and manual runs still select
+the full native portfolio. Edits confined to `test_daemon_instances_linux.py`
+or `test_daemon_python_selection.py` in `libs/agent-procutil/tests/` select the
+existing command-bootstrap jobs, including their native evidence checks.
+The selector retains both paths of a rename.
+
 The existing manual `installation-context-full.yml` workflow additionally accepts
 `portfolio: foundation` for bounded Windows/Ubuntu foundation construction and
 custody qualification. Its scheduled/default `context` portfolio is unchanged;
@@ -65,9 +77,31 @@ This does not qualify macOS or authorize a host rollout.
 Source CI contains three jobs: operational `checks`, combined impact/execution
 in `unit-tests`, and `pr-gate`. Only PR events publish the fixed required name
 `PR gate (required check)`; other events select `Non-PR CI summary` instead.
+For first-attempt same-repository title/body-only PR edits (`run_attempt == 1`,
+`action == 'edited'` with `changes.base == null` and `changes.title` or
+`changes.body` present), `ci.yml` coalesces concurrency into a dedicated per-PR
+`metadata-<ref>` group with `cancel-in-progress: true` (isolated from
+executable CI and retries) and skips `checks` and `unit-tests` without
+allocating their runners, while checkout-free `pr-gate` verifies through the
+read-only GitHub API that an actual executable PR CI run on the exact open PR
+head SHA and base ref/SHA passed all three jobs (caching completed metadata-run
+classifications, paginating run history, waiting boundedly within its 15-minute
+timeout if one is in flight, and failing closed if prior CI failed, is missing,
+or head/base moved). Rerunning all jobs on a metadata-only workflow
+falls back to full executable CI (including after `dev` advances). A
+failed-job-only retry that retains both skipped jobs still verifies the
+exact head and base against executable CI; it does not run those jobs.
+Use an all-jobs rerun if that evidence is missing. Base-branch
+retarget edits, fork PRs, and missing or unrecognized `changes` payloads fail
+closed and run full CI.
 GitHub can retain the unevaluated name expression for an already skipped job;
 that check remains distinct from the protected PR context.
 The aggregate's PR admission and required guard/unit-evidence checks are unchanged.
+The unit job has a ten-minute outer deadline covering checkout, tooling,
+qualification and evidence upload. The admitted packet retains its separate
+300-second execution cap; the outer deadline does not extend that cap or any
+native test budget. The trusted workflow guard rejects both a shorter
+enclosing deadline and an unreviewed expansion.
 The unit job
 reads the actual PR base/head diff before installing test tooling or executing
 tests. Markdown-only changes have no executable coverage overlap and select
@@ -140,9 +174,8 @@ capture evidence, and does not waive a changed or unprovable closure.
 
 The checks job independently selects its tracking-write, headless-launch and
 asyncio-timeout AST scans from the pinned diff. Known narrative PRs and changes
-limited to direct Python files in `tools/promotion_unit_tests/` plus the exact
-`tools/promotion-unit-manifest.json` omit the group: these inputs are outside
-all three scanners' read roots. Unit selection is unchanged and still executes
+limited to direct Python files in `tools/promotion_unit_tests/` omit the
+group: these inputs are outside all three scanners' read roots. Unit selection is unchanged and still executes
 the admitted packet for packet-file changes. Other, nested/lookalike, mixed,
 production, scanner/policy and workflow changes retain complete scans; empty
 evidence, push, manual and unknown events always run them. Invalid or
@@ -170,7 +203,23 @@ execution. Manual CI runs the same admitted packet, not the old full portfolio.
 The retired self-hosted PR workflow is a manual routing pointer; payload-CWD
 native execution is explicitly unenrolled pending a container route.
 
-See [the unit packet reference](../TESTING.md#unit-only-promotion-packet).
+Unit evidence is commit-bound: the run selects every case collected under
+`tools/promotion_unit_tests/`, records the commit and the files it read, and
+admits those files by policy (tracked, regular, released). No checked-in
+inventory or per-file digest exists, so editing a source the packet reads needs
+no other file change. PR reuse requires the same commit and toolchain; the
+unit job also binds the helpers of Main's active release controller to the
+packet, which the checks job did from the retired manifest. Those helpers need
+the same positive decision coverage as the checkout controller's; an import
+alone does not qualify them. A packet file
+that re-exports original cases excludes the ones that cannot run in-process, or
+that use unittest `subTest` (evidence admits one call phase per case), in its
+own source: a module-level `PROMOTION_UNIT_EXCLUSIONS` maps each node name
+relative to the file (`Class::test[param]`) to its reason. The runner deselects
+them and fails when an entry names no collected node or gives no reason. The
+excluded cases still run in their original suites.
+
+See [the unit packet reference](testing/unit-only-promotion-packet.md).
 The [reviewed burndown](../efforts/active/dev-branch-release-pipeline/promotion-burndown.md)
 owns the migration and completion gate. Source CI changes do not activate,
 resume or bypass Main's separately governed controller. Inspect its actual
@@ -209,7 +258,7 @@ It never dispatches candidate CI.
 `native-resume-windows` is a separate, mandatory fifteen-minute Windows job for
 every composed promotion candidate, not an impact-selected PR test or part of
 unit coverage. It imports the same frozen candidate and uses the existing
-hash-pinned PSMux 3.3.8 dependency. The contained native packet starts four
+hash-pinned PSMux 3.4.0 dependency. The contained native packet starts four
 concurrent admitted cold Resume plans with PSMux prewarming enabled and disabled. It
 requires the production launcher, copied pane/startup readers, exact child
 arguments, acknowledged consumption, terminal attachment, detach without
@@ -245,7 +294,12 @@ and qualification receipts retain their 128 MiB limits. The three-file packet's
 384 MiB expanded total and its 384 MiB + 64 KiB transport bound remain unchanged,
 as does the retained release-evidence ZIP's 512 MiB + 64 KiB bound. Exact packet
 membership, source hashes, context completeness and the five-minute execution
-budget are unchanged.
+budget are unchanged. Commit-bound (derived) packets measure every module the
+run executes, so their files carry a 384 MiB bound (1,152 MiB per packet)
+instead. The qualifier's hosted admission selects it when Dev carries no unit
+manifest, PR reuse for every packet it admits (all derived), and the release
+publisher from the qualified receipt's derived unit profile; the retained ZIP
+keeps its own bound.
 Candidate packets retain every raw file/line/context hit and the complete
 byte-bound development mapping. The verifier reconstructs the development
 projection from those inputs rather than requiring its redundant raw-copy,
@@ -274,9 +328,10 @@ without extracting files or following source links. Link resolution uses the
 complete in-memory graph, including case-equivalent references; chained
 escapes, cycles, more than 40 traversals or literal targets over 4096 bytes
 fail closed. Unsupported submodules and unsafe/ambiguous paths are refused.
-The existing artifact
-bounds remain 512 MiB for the archive and expanded tree, 128 MiB per file and
-100,000 files.
+The archive keeps
+the 512 MiB asset bound that installed release discovery admits. The expanded
+tree may reach 1 GiB, because generated Main content is larger than its
+compressed archive. The bounds also remain 128 MiB per file and 100,000 files.
 
 An external canonical source manifest binds that full tree, Dev, candidate,
 Main base, current controller, qualification digest and the **whole unchanged
@@ -516,7 +571,8 @@ explicit canonical and already-materialized source fixtures. Both use the real
 producer, materializer and runtime admission checker, including complete local
 engine/support assets, byte-stable reapplication and tamper refusal. A
 materialized installer correctly needs no second reference rewrite; a canonical
-installer must still demonstrate that rewrite and declaration rebinding.
+installer must still demonstrate that rewrite and the declaration its source
+line implies.
 
 Before the checkout-free merger can advance `main`, the exact pushed candidate
 has a separate consumer gate. `materialized-candidate-plan` validates its
@@ -598,9 +654,16 @@ permissions, and no persisted checkout credentials. Every Python plugin
 shares one toolchain venv; every bundle contains only its
 own wheel, required first-party library wheels and schema-3 manifest.
 The trusted validator requires the complete installed payload set to equal
-the candidate's Python sources plus its explicit package-data declarations,
-with matching bytes. Undeclared data, `.pth` files and script payloads fail
-closed; unsupported data-files or exclusion layouts do not receive signatures.
+the candidate's Python sources, explicit package-data declarations and supported
+static `data-files`, with matching bytes. Static data files may target only
+canonical relative `share/` destinations. Each installed `.data/data/share/`
+member binds to its explicitly listed regular, unlinked project source file;
+missing, altered or additional members fail closed. Build admission rejects
+absolute/parent paths, globbed source selectors, linked sources, source-hash
+exclusions (including build/cache paths and bytecode), trailing dots/spaces,
+ambiguous flattened file/directory destinations, Python startup hooks and non-share install layouts
+before toolchain resolution. Undeclared data, `.pth` files, script schemes and
+unsupported exclusion layouts still do not receive signatures.
 Both preparation and release-authorized promotion compose candidate data
 using tools and the projection manager from the pinned workflow-source
 checkout, never Python tooling imported from the candidate scratch tree.
@@ -629,6 +692,122 @@ ref, artifact or runtime selection. Changefiles are removed only from its
 owned scratch checkout; the input checkout and pending bump intent remain
 unchanged. Main version metadata is read in bounded raw-blob batches, and
 inherited Git repository/index/config selectors do not redirect composition.
+
+An `application-source.json` beside a source project opts that project into an
+additional promotion output, `apps/<name>`, beside its unchanged legacy
+output. Declarations are discovered only in the standalone component source
+directories and `plugins/*` projects; the declared `name` must equal the
+prepared application identity (the project name when it is a console command,
+else its first command). The materializer iterates every declared project. A
+declaration or copy fault is reported as that application's `SKIP`, which stops
+promotion like a vendor-pointer failure. An application whose closure cannot be
+carried yet (see below) is reported as `OMIT` instead: it emits nothing, leaves no
+partial output, is ignored by source binding, and blocks neither the other
+applications nor the legacy outputs. Manager is the first declaration.
+Applications other than Manager have no embedded first-party group: their
+project metadata is emitted unchanged and the contained transitive closure of
+their local path libraries, including libraries that reference one another, is
+copied under the same relative paths. A plugin application's `apps/<name>`
+holds only that Python project, its libraries, its resources and the generated
+setup/command frontdoors; skills, agents and hooks stay legacy plugin content.
+Files a plugin project lists under `[tool.setuptools.data-files]` (for example
+`readiness-isolation.json`, which sits at the plugin root) are copied beside the
+emitted `pyproject.toml`; each entry must be a literal relative path to a regular
+file inside the source, and a glob, escape or missing file skips that application.
+An application's `apps/<name>` is locked as its own root project, so the lock
+must resolve without any sibling application. Requirements that name a
+first-party project outside the application's source closure (the integration
+extras such as `fleet` or `ssh-client`, and the matching development group
+entries) are therefore emptied in the emitted metadata; each extra and group
+stays defined, so self-references remain valid, and the note appears on the
+application's `OK` line. A *base* dependency on such a project (the
+application's own, or that of a library copied into it) cannot be trimmed. One
+the application itself makes (or reaches through an extra of a copied library
+that it requires directly) is satisfied by adopting the sibling when it names
+another repository application: that application's project and the contained
+closure of its path libraries are copied flat under `libs/<name>` in the emitted
+tree, and the dependent's project metadata gains a source mapping for it. A
+Git, URL or index source that the application, or a copied sibling,
+already declares for a carried project is repointed to that contained copy, so
+staging never resolves remote code instead of the copy; a source chosen by
+marker, extra or group cannot be repeated for one copy, and that application is
+omitted (`OMIT`). A `workspace` mapping is not repointed: it fails the
+application's declared tree before any copy (fatal `SKIP`), as it does for any
+other local source that would escape the emitted tree. A sibling that embeds its
+own first-party libraries, a name
+that is not an application, and a base dependency that a copied library itself
+makes (its manifest is copied unchanged) are not adopted; that application is omitted
+(`OMIT`) with the exact dependency named (tracked by #15456). Extras that a
+requirement selects on a copied library are followed through that library's own
+extras, so `lib[feature]` counts as a dependency on whatever `feature`
+requires, while an integration extra reaching a sibling is emptied of it like
+any other. An application needing neither adoption nor trimming keeps its
+project metadata byte-for-byte; one that adopts a sibling or has extras trimmed
+has its project metadata rewritten. The declared set is
+whichever projects carry an `application-source.json`; it is not enumerated
+here.
+For Manager, after the existing reference and
+packaged-asset expansion, `tools/materialize_source_applications.py` uses the
+canonical standalone build inventory to embed Python packages, runtime assets,
+package data and license notices under the application's own `src/`. Each
+embedded import root retains its library's license, including libraries with
+multiple packages. Declared operational assets also retain their project-local
+build paths so a relocated source build needs no sibling source tree.
+Declared sibling-library resources use the existing contained-source resolver
+before ordinary-file admission; missing, linked or escaping resources still
+refuse emission before output is created.
+Manager's generated
+project metadata removes the embedded first-party dependency group and its
+development source mappings, while retaining external requirements and their
+project-local inputs, including the existing vendor archive. The input project
+and its version declarations are unchanged. No prebuilt Manager wheel is
+committed as a replacement for this source representation.
+
+The local composer retains each generated directory when its corresponding
+source root is selected for export. Main and local composition therefore
+use the same source emitter, not a second local vendoring implementation.
+After emission, promotion associates the selected Git commit/tree and emitted
+source bytes through the existing `SourceIdentity` and local-runtime-version
+owner. Package versions remain unchanged by local composition. This records
+the pre-construction source inputs; it is not completion evidence for a later
+lock, environment, service or public release.
+The emitter uses the canonical data-only identity and fingerprint components,
+not the installed runtime's activation or resource loader. Runtime packaging,
+retained constructor/guardian resources and copied client bootstraps carry those
+same components; the identity format and fingerprint framing are unchanged.
+An app-local Git attributes file preserves emitted bytes through checkout and
+archive transport instead of inheriting repository text conversion. The
+repository's normal source-file line-ending policy remains unchanged.
+Promotion stages the complete emitted app as one unit, including required
+source shims that match development-only ignore patterns. It does not change
+the repository's ordinary development ignore rules.
+This output is independently buildable after relocation and carries generated
+slot-local setup/command frontdoors. Command paths that collide with project
+inputs or required directories are rejected before creating the output.
+Generated names also satisfy the existing portable-path contract, including
+Windows device-name refusal, before any destination directory is created.
+`bin/setup --stage` uses PATH UV with
+managed Python selected from the project's declaration. Initial setup creates
+a missing UV lock, then uses locked, non-editable environment synchronization;
+subsequent setup requires that lock. Ordinary commands do not synchronize or
+acquire an environment: missing staged inputs are refused before UV runs, and
+Python downloads are disabled for ordinary invocation. Staging does not publish current selection, neutral
+commands or a live service. Initial locking still needs the declared package
+metadata and build inputs from the selected feed or cache.
+
+The source-project output does not yet provide the complete retained
+Source/profile construction association for full setup or qualify cold
+bootstrap, installed adoption or the full application-footprint reference.
+Those remaining gates stay in the
+[Manager footprint plan](../efforts/active/source-managed-runtime-installs/app-footprint-transition.md).
+
+For an explicitly prepared source app, the opt-in
+`tools/test_materialize_source_applications.py::test_actual_promoted_manager_source_app_stages_without_activation`
+reads `MANAGER_SOURCE_APPLICATION`, copies the app into an isolated fixture and
+qualifies first/repeated staging with unchanged slot, input, legacy selector
+and global-command bytes. It starts no Manager service and does not qualify
+full setup or an unprovisioned host.
+
 The version writer admits all manifest, fallback, projection-template and catalog
 destinations before its first write. Linked changefile directories/files are
 rejected before version seeding or consumption, not left for later materialization.
@@ -941,14 +1120,13 @@ below).
 
 ### 3. Review automation
 
-The `request-review-if-maintainer` job in
+The `request-review-if-collaborator` job in
 `.github/workflows/workflow-lockdown-guard.yml` requests a Copilot review
-automatically, but **only** for a PR authored by a **Maintainer** (the
-CODEOWNERS root roster, owner included) — not merely any invited
-collaborator. A Contributor's PR gets no automatic request (a Maintainer
-can still request one manually via the "Reviewers" sidebar), and an
-uninvited outsider's PR gets no automatic review at all. This scoping
-exists because GitHub's `requestReviewers` call for
+automatically for a PR authored by any invited collaborator: a
+**Maintainer** (the CODEOWNERS root roster, owner included) or a
+**Contributor**. An uninvited outsider's PR gets no automatic review at all
+(a Maintainer can still request one manually via the "Reviewers" sidebar).
+The request needs a licensed account because GitHub's `requestReviewers` call for
 `copilot-pull-request-reviewer[bot]` silently no-ops — no exception, no
 timeline event — when made by the default `GITHUB_TOKEN`
 (`github-actions[bot]`) for a PR whose author isn't this repo's owner (a
@@ -956,16 +1134,14 @@ personal, non-org account has no equivalent of the org-only "members
 without a Copilot license" carve-out). `MAINTAINER_REVIEW_PAT`, a
 fine-grained PAT for the owner scoped to only this repo (`Pull requests:
 write` + `Metadata: read`), makes the request instead, as a licensed
-account rather than the bot — used only for Maintainer-authored PRs, since
-Maintainers already hold ruleset self-merge bypass (this extends no new
-trust), and a Contributor's PR still needs a Maintainer's own approving
-review regardless of Copilot's verdict. (The ruleset-native
+account rather than the bot — used only for collaborators' PRs. This
+extends no merge trust: a Contributor's PR still needs a Maintainer's own
+approving review regardless of Copilot's verdict. (The ruleset-native
 `copilot_code_review` auto-review rule has no such condition — it would
 fire for literally anyone — so this repo has removed that rule.)
-Both the required guard and the review fallback run on
-`pull_request_target`, so it can't fire until its own file has reached
-`main` via a promotion — request a review manually for any PR opened
-before that first promotion completes.
+Both the required guard and the review fallback run via `workflow_run` from
+the default branch, so a change to them takes effect only after it reaches
+`main` through a promotion.
 
 The automatic request reads one live eligibility snapshot and requests review
 immediately when no existing activity qualifies; it does not hold a runner for
@@ -1043,6 +1219,100 @@ approval counts, not all of them):
   own definition in `.github/workflows/ci.yml` for why a fixed anchor job
   exists rather than naming dynamic matrix jobs directly) apply to
   everyone with no bypass, including every Maintainer.
+
+#### Author-aware `maintainer-approval` check
+
+GitHub cannot express "code-owner review only for non-Maintainer authors":
+`require_code_owner_review` demands approval from a code owner *other than*
+the author, so a Maintainer's own PR stays `REVIEW_REQUIRED` even after
+Copilot approves, and the ruleset bypass above binds to the merging actor
+rather than the author. The `maintainer-approval` check
+(`.github/workflows/maintainer-approval.yml`, logic in
+`.github/actions/maintainer-approval.cjs`) encodes the intended policy
+directly, as a commit status on the PR's current head (see
+[Required contexts are commit statuses](#required-contexts-are-commit-statuses)):
+
+- **Non-Maintainer author:** passes only when a Maintainer other than the
+  author has an `APPROVED` review whose `commit_id` is the exact current
+  head. Approving an earlier commit does not count; every push needs a fresh
+  Maintainer approval. Copilot's approval never counts here.
+- **Maintainer author:** passes when Copilot has completed a review
+  (`APPROVED` or `COMMENTED`) on the current head, or another Maintainer
+  approved it. Resolving Copilot's Medium/High findings remains the author's
+  responsibility per `CONTRIBUTING.md`; the check does not grade them.
+- **Either author:** a Maintainer's latest `CHANGES_REQUESTED` review fails
+  the check until that Maintainer approves or the review is dismissed.
+
+The Maintainer roster is the root `*` entry of `.github/CODEOWNERS` on
+`dev`, never the PR head. PR activity and review events fire the token-less
+"Pull request signal" workflow; **Maintainer approval** then runs via
+`workflow_run` from the default branch and loads the evaluator from
+`github.workflow_sha`, so it never executes PR content. It deliberately avoids
+`pull_request_target`, which public repositories restrict unless an Actions
+policy allows it. Editing the signal workflow in a PR can only withhold the
+signal, leaving the check missing rather than passing. If a first-time
+contributor's signal run waits for Actions approval, run **Maintainer
+approval** manually with the PR number.
+
+GitHub holds every workflow run that Copilot's own review triggers for Actions
+approval: the signal for its `pull_request_review` event, and any
+`workflow_run` consumer it would wake. Copilot's review therefore never
+re-evaluates the check as an event. Instead, the check catches up each open
+Dev PR authored by a collaborator (author association `OWNER` or
+`COLLABORATOR`) whose head has no `maintainer-approval` status yet, or has a
+submitted review its latest status did not read. Each status records that in
+its details-link fragment (`#reviews-through=<time>&read=<ids>`: the newest
+review time it read, and which reviews from that second, since review times
+have one-second precision), so a review landing between an evaluation's last
+read and its final write is still caught up. A status left pending by a killed
+job, or failed closed by an error, is marked `#incomplete=<n>` instead and
+retried after 10, 20, 40, 80 and 160 minutes; after the sixth attempt it waits
+for the next review or signal. One GraphQL query selects those heads on every
+completed `CI` run (which runs under the PR author's actor and skips evaluation
+when no head is stale), on an optional `repository_dispatch` webhook trigger
+(`maintainer-approval-review-submitted`, with optional
+`client_payload.pull_request_number`), and on a five-minute `schedule` backstop
+for quiet periods. Pull request signal runs evaluate only their own selected PR
+heads so push bursts do not multiply stale-head evaluate jobs across concurrent
+signals. GitHub delays scheduled runs under load (here by 30 minutes
+to several hours) and sometimes drops them, so the schedule alone is not
+prompt; an idle catch-up run is a single short resolve job, and queued ones
+coalesce. A head is caught up once per review. If Copilot's review has already
+landed on the current head while `maintainer-approval` is still stale during a
+quiet period, dispatch **Maintainer approval** once against `--ref main` with
+`pull_request_number=<PR>` (never `--ref dev` and never in a polling loop).
+
+A required check belongs to a commit, not a pull request, so the check is
+evaluated per head: when several open Dev PRs share a head, it passes only if
+every one of them passes, and its summary names each PR. Evaluations of one
+head are serialized, and each re-reads the live reviews until two consecutive
+snapshots agree before publishing, so a review landing mid-evaluation cannot
+be overwritten by a stale result. Each evaluation first publishes a pending
+check, so the head fails closed: an evaluation error (an API failure, or
+reviews that keep changing) settles it and any earlier success on that head
+to failure, a killed job leaves it pending, and a head no open PR uses any
+more fails until a reopened PR re-evaluates it. A push re-evaluates PRs left on the departed head as well as the
+new one, and a merged change to `dev`'s `.github/CODEOWNERS` (the roster)
+re-evaluates every open Dev head, running the reviewed definition on `dev`.
+
+**Rollout (staged):** until the ruleset switch below, the check is advisory
+and the CODEOWNERS review gate above still applies. The switch happens only
+after the check has reported correctly on a real PR post-promotion (the same
+bootstrap order as the workflow/CODEOWNERS lockdown). Dispatch **Maintainer
+approval** from `main` with `all_open=true` and no PR number to populate the
+status for existing Dev PR heads without individual author action. The review-required
+ruleset drops `require_code_owner_review` and sets
+`required_approving_review_count` to 0, and `maintainer-approval` joins the
+no-bypass required-check ruleset pinned to the GitHub Actions integration.
+After the switch, a Maintainer's own PR no longer reads `REVIEW_REQUIRED`;
+agents read the `maintainer-approval` check instead of `reviewDecision`.
+This supersedes the earlier attempt to split the code-owner exception into a
+separate App-bypass ruleset, which was rolled back and stays disabled.
+
+The check shares the lockdown guard's structural limitation: a required
+status check matches by context name, so a forged same-named check from an
+edited `pull_request` workflow is a residual risk, mitigated by that guard
+(only the owner may change workflows) and the integration pin.
 
 #### Review escape hatch is separate from CI enforcement
 
@@ -1164,7 +1434,13 @@ account — it's an Enterprise-only feature.)
 `github.workflow_sha`, never the PR head, and reads the current description
 through the GitHub API. Body/base edits and metadata changes reevaluate the
 same head; repository automation and manually opened PRs are covered too.
-Both native enforcement and refresh fail closed when multiple open dev PRs
+Because the check is shared by every PR on a head, signal-driven evaluations
+run one matrix job per head, serialized on that head, and reconcile its PRs in
+order, so an older run's superseded result can never land after a newer run's
+verdict. Each job is bound to its resolved head: a PR that has since moved
+to another head is skipped there, and its new head's own signal reconciles
+it. A replaced pending run loses nothing: any run selecting a head
+selects every open PR on it. Both native enforcement and refresh fail closed when multiple open dev PRs
 share a head commit: GitHub's commit-scoped checks cannot safely express
 independent per-PR results. Each PR needs a distinct head. Refresh snapshots
 include current same-head PR membership, so a peer joining or leaving during
@@ -1204,28 +1480,56 @@ CONTRIBUTING.md and failure output publish the accepted codename, workflow and
 native gh-aw origin forms and concrete manual repair steps. Encryption remains
 optional, and syntax validation is not proof of actual source ownership.
 
-The source declarations coalesce Dev synchronize departure refresh into the
-existing `workflow-lockdown-guard.yml` invocation. Its isolated
-`refresh-departed-source-attribution` job reuses `.departed` to repair current
-Dev peers on the old `before` head; native enforcement independently validates
-the moving PR's new head. The departure-refresh job retains its own checks-write
-grant; native required-check jobs remain read-only. Existing review and Main
-push/manual refresh jobs retain their permissions and behavior.
+#### Required contexts are commit statuses
 
-`source-attribution-departures.yml` retains closed and edited events, including
-retargeting away from Dev. Its trusted, checks-writing job has a distinct
-non-required name and publishes the actual source context only for current
-Dev peers. It is not branch-filtered, so retarget-away remains observable; the
-route never creates a skipped
-`source-attribution` or `workflow-lockdown-guard` result that could bless a peer.
-This clears collision failures without requiring an unrelated edit to the
-remaining PR. It uses the same validator, freshness checks and request budget.
+`workflow-lockdown-guard`, `source-attribution` and `maintainer-approval` are
+published as commit statuses (`statuses: write`), not check runs. A check run
+created through the REST API with `GITHUB_TOKEN` is attached to an arbitrary
+existing GitHub Actions check suite on the commit; once that suite's workflow
+runs again on the same commit, the check run stops counting toward a required
+check and the merge box waits for a result that is already green. The signal
+workflow reruns on every PR event, so API-created check runs were never
+counted. Statuses belong to no check suite, and the latest status per context
+wins.
+
+When a check run and a commit status share a required name, both must pass,
+so heads evaluated before the switch could still carry a failed or unfinished
+check run. Each publisher repairs those earlier API-created `github-actions`
+check runs of the same name on the head while the passing status is still
+pending, then rechecks live state before publishing success. A failing
+evaluation never repairs a run to success; a failed repair is logged and a
+remaining failed run can still block merging. That is why these jobs keep `checks: write` beside
+`statuses: write`; the promotion refresh also keeps it because it can run an
+older promoted snapshot that still publishes check runs. Guard evaluations are
+serialized per head, like the source-attribution and maintainer-approval jobs,
+so an older evaluation cannot overwrite a newer status.
+
+Every completed signal, including superseded and cancelled ones, wakes both
+consumer workflows, so under a runner backlog their queued runs also coalesce.
+Each workflow's run-level concurrency group is keyed on the signal run's head,
+PR numbers and run-name hint, which is everything the shared selection reads,
+with `cancel-in-progress: false`. Duplicate signals leave one pending run that
+re-reads every fact, and a running evaluation is never cancelled. Promotion,
+dispatch and push runs keep unique groups, and `maintainer-approval`'s
+completed-CI and scheduled catch-ups coalesce together in one catch-up lane.
+
+Source attribution runs from the same signal as the other trusted checks.
+The guard's `resolve` job re-reads the selected pull requests from the API:
+the signalled PR while it is an open Dev PR, every open Dev PR on the
+signalled head, and every open Dev PR still on the head a push just left
+(carried as an unverified hint in the signal's run name). Each selected PR is
+re-evaluated with the same validator, freshness checks and request budget, so
+a peer left on a departed head is repaired without an unrelated edit and no
+separate departure workflow or checks-writing job is needed. Closed and
+edited events, including retargeting away from Dev, reach the guard through
+the same signal; the signal is not branch-filtered, so retarget-away remains
+observable, and a PR no longer open on Dev is simply not selected. The route
+never creates a skipped `source-attribution` or `workflow-lockdown-guard`
+result that could bless a peer.
 
 These source declarations become active only through qualified delivery to the
 trusted default branch. A Dev merge is not evidence of changed live routing.
-Sharing the synchronize invocation removes a workflow admission, not an
-allocated refresh job; non-synchronize events can gain a skipped non-required
-job record. Measure workflow runs, jobs and check records separately.
+Measure workflow runs, jobs and check records separately.
 
 Pushes to the default release branch and trusted manual dispatches refresh the
 distinct context on current open dev PR heads without editing their descriptions
@@ -1238,34 +1542,26 @@ Refresh publication starts pending, rereads metadata before and after completing
 its result, and supersedes any changed/unverifiable snapshot with a failure
 before a bounded retry. A delayed refresh must not leave a stale successful
 result after a concurrent description or metadata edit.
-Batch/departure refreshes do not rewrite completed conclusions: superseding
-failure uses a new check, and only an unfinished original is closed out directly.
+Superseding failures are new statuses for the same context; the latest wins.
 
 An authorized manual dispatch can instead supply `pull_request_number` alone
 to reconcile one current open `dev` PR. It uses the existing trusted default
-checkout and refresh job's checks-write permission; the native metadata jobs
+checkout and refresh job's statuses-write permission; the native metadata jobs
 stay read-only. The trusted inline script rejects selector/promotion mixing
 before loading the checked-out helper, including an older promotion snapshot
 whose helper does not understand the selector.
 No initial global PR listing occurs, although an incomplete/unavailable commit
 association response still requires the authoritative full census described
 above. Writes remain scoped to the selected head.
-The repair paginates all check runs and recognizes its direct series by the
-`github-actions` app, exact `source-attribution` name, `source-metadata:` digest
-namespace (including legacy unverified/superseded suffixes), and this repository's
-Actions-run URL or provider-normalized `/runs/<check-id>` URL matching that
-exact check ID. Workflow-backed jobs and other same-name producers remain
-untouched; this is producer scoping, not cryptographic publisher authentication.
-After a stable snapshot it reevaluates every owned historical run, including
-completed superseded failures, to the actual current decision and publishes a
-fresh result. A final paginated owned-series census detects new or overwritten
-results from concurrent departure refreshes; a stable PR alone cannot prove
-the whole direct series was reconciled. Invalid descriptions and shared heads
-remain failures.
-Cleanup requests are reserved for every attempted rewrite before mutation.
-Racing metadata, lost write responses and budget exhaustion fail the operation,
-publish a superseding failure and fail-close attempted rewrites, including
-completed successes. Failed cleanup remains an explicit unknown, never success.
+After a stable snapshot the repair publishes pending and then the current
+decision as a fresh `source-attribution` status, and reads the latest status
+for that context back; it only trusts statuses created by `github-actions[bot]`.
+A different latest result from a concurrent writer fails the operation.
+This is producer scoping, not cryptographic publisher authentication.
+Invalid descriptions and shared heads remain failures.
+A cleanup request is reserved before mutation. Racing metadata, lost write
+responses and budget exhaustion fail the operation and publish a superseding
+failure status. Failed cleanup remains an explicit unknown, never success.
 This is a scoped owner repair, not permission to ignore unsuccessful required
 checks or mutate checks from another producer. Without the selector, the
 existing global refresh behavior is unchanged.
@@ -1329,12 +1625,16 @@ contributions do not restart an executing source-admission run.
 | Workflow | Trigger | Purpose |
 |----------|---------|---------|
 | `ci.yml` | `pull_request` (all bases except `main`), `push` (`main`/`dev`), `workflow_dispatch` | Operational source guards, impact-conditional admitted units with single-pass coverage, and the fixed-name required PR aggregate. Pushes do not duplicate promotion's unit execution; manual CI remains unit-only. |
+| `unit-effect-guard-native.yml` | Path-gated `pull_request` → `dev`, `workflow_dispatch` | Fixed Linux/Windows routes qualify real audit-guard thread interleaving under a 120-second caller-owned boundary, with exact-source and cleanup checks. Ordinary units still refuse thread starts. |
 | `copilot-code-review.yml` | `workflow_dispatch`; official Copilot Code Review setup after default-branch publication | The `copilot-setup-steps` job preserves hosted review capacity with literal `ubuntu-latest`, with no checkout or dependency setup; Copilot supplies its own checkout afterward. It does not change the coding-agent fallback. The independently guarded `copilot-extensions-review` ARC role remains available only for an explicit reviewed route change, not additive overflow. A default-branch selector change requires an activation decision and an observed managed-review canary. |
-| `workflow-lockdown-guard.yml` | `pull_request_target` → `dev` (including body/label edits), `push` → `main`, `workflow_dispatch` | Independent trusted jobs host the existing required `workflow-lockdown-guard` check, separate `source-attribution`, Maintainer-only review fallback, and synchronize-only departed-head refresh. Default-branch push/manual runs retain existing source refresh for open `dev` PRs; job-scoped permissions/concurrency preserve their boundaries. Source changes need qualified trusted-default delivery. No PR code executes. |
-| `source-attribution-departures.yml` | `pull_request_target` (`closed`, `edited`) | Trusted metadata-only refresh for closed dev PRs and retargets away from dev, without a new-base filter. Synchronize refresh shares the existing trusted Dev entrypoint. Publishes no required-context skipped jobs and never executes PR content. |
+| `workflow-lockdown-guard.yml` | `workflow_run` of "Pull request signal" (Dev PR activity, including body/label edits, closes and retargets, plus `submitted`/`dismissed` reviews for Copilot re-request; `edited` `pull_request_review` signals skip `resolve` before runner allocation and are isolated from the signal concurrency group), `push` → `main`, `workflow_dispatch` | Runs from the default branch; a `resolve` job maps the signal to open Dev PRs and read-only pre-filters which collaborator PRs still need a Copilot review nudge (`edited` review signals skip `resolve` and all downstream jobs; `submitted`/`dismissed` and legacy unlabelled review signals retain `resolve` + `request-review` while skipping the review-independent guard publishers, leaving `maintainer-approval.yml` as the review verdict consumer). One per-head trusted job publishes both `workflow-lockdown-guard` and `source-attribution` commit statuses from a single checkout (including peers on a departed head), while `request-review` remains an isolated PAT job that boots only when a PR genuinely needs a review nudge. Default-branch push/manual runs retain existing source refresh for open `dev` PRs; job-scoped permissions/concurrency preserve their boundaries. Source changes need qualified trusted-default delivery. No PR code executes. |
+| `pr-signal.yml` | `pull_request` (including `closed`), `pull_request_review` | Token-less "Pull request signal" with no permissions; wakes `maintainer-approval.yml` and `workflow-lockdown-guard.yml` via `workflow_run`. Editing it can only withhold signals, leaving required checks missing. |
+| `maintainer-approval.yml` | `workflow_run` (signal, CI), `push` to `dev` touching `.github/CODEOWNERS`, `schedule` (every 5 minutes), `repository_dispatch` (`maintainer-approval-review-submitted`), `workflow_dispatch` | Publishes the author-aware `maintainer-approval` commit status on the PR head from the default-branch evaluator. Non-approval signals (`label`, title/body-only `metadata`, and `edited` reviews) are isolated from actionable concurrency groups and skip `resolve` before runner allocation; non-`departedSha` single-head signals publish inline inside `resolve` under the shared per-head concurrency lock (1 VM, 1 queue hop). Completed CI runs, optional webhook dispatches, and the schedule backstop catch up collaborators' PRs with a review (typically Copilot's, whose own signal is held for approval) that their latest status did not read. No PR code executes. |
 | `base-branch-reminder.yml` | `pull_request_target` → `main` | Hosts the trusted `main source gate`, the existing one-time retarget reminder, and identifier reporting for owner-authored PRs that pass admission. Gate permissions are contents-read only; any checkout is pinned trusted main, and PR commits are fetched only as Git data. No PR code executes. This replaces main-PR CI admission and post-CI scanning. |
 | `trusted-ci.yml` | `workflow_dispatch` | Routing metadata only: the old self-hosted PR integration route is retired; hardened periodic Linux integration belongs to `windows-coverage-rotation.yml`. |
-| `windows-qualification.yml` | `workflow_dispatch` | Individual-owner-only protected default-branch controller; one disposable hosted Windows worker per typed source-bound request. Focused selectors and one append-only non-branch transport ref; no required-CI, promotion or periodic-routing changes. [Usage and evidence limits](../TESTING.md#owner-only-hosted-windows-escape-hatch). |
+| `windows-qualification.yml` | `workflow_dispatch` | Individual-owner-only protected default-branch controller; one disposable hosted Windows worker per typed source-bound request. Focused selectors and one append-only non-branch transport ref; no required-CI, promotion or periodic-routing changes. [Usage and evidence limits](testing/owner-only-hosted-windows-escape-hatch.md). |
+
+`base-branch-reminder.yml` and `promote-trigger.yml` still use `pull_request_target`. Public repositories block that event by default, so a repository Actions event policy (Settings → Actions → Policies) allows it only for those workflow paths and the other events they use. Adding a new `pull_request_target` workflow requires extending that policy.
 
 The dedicated review setup is independently guarded: only its exact filename,
 official job identity, minimal permissions and setup step may select literal
@@ -1361,6 +1661,12 @@ before a custom ARC selector is enabled.
 |----------|---------|---------|
 | `promote-trigger.yml` | `workflow_run: ["CI"]` | One trusted invocation hosts independent dev-ancestry dispatch, fork-safe identifier scanning and committed-dev module baseline maintenance. Baseline PRs target dev only; pinned trusted tooling reads the completed dev input as data, with isolated Python, credential-free checkouts and baseline-only publication. Success/failure completions can widen existing ceilings without admitting new offenders; stale inputs skip. Automation never lowers or removes ceilings; tightening remains deliberate manual work. A stale higher ceiling is tolerated under ordinary review rather than exact-baseline equality or global strict-base CI. The release PAT is confined to PR publication. No extra verification dispatch is needed because that PAT triggers ordinary PR CI/review. |
 
+**Post-merge change triggers (push to `dev`):**
+
+| Workflow | Trigger | Purpose |
+|----------|---------|---------|
+| `emitted-inputs-review.yml` | `push: [dev]` on `plugins/copilot-extensions-maintainer/**` | When a push changes a Harness Python member or executable asset, opens or comments on one `emitted-inputs-review` issue asking a maintainer to re-review `python-emitted-inputs.json`. Replaces the declaration's file digests ([No same-PR hash pins](../CONTRIBUTING.md#no-same-pr-hash-pins-repository-invariant)). Detection only. |
+
 **The promotion pipeline (dev → main):**
 
 | Workflow | Trigger | Purpose |
@@ -1373,10 +1679,12 @@ already-merged PRs' branches):
 
 | Workflow | Trigger | Purpose |
 |----------|---------|---------|
+| `conflict-hotspots.yml` | `schedule` (weekly), `workflow_dispatch` | Replays the week's PRs merged into dev against the commits that landed while each was open (`tools/conflict_hotspots.py`), and keeps one `conflict-hotspot` issue ranking the files that made them conflict. It creates the issue only when a non-source file conflicted in 3 or more PRs. Detection only. |
 | `module-health-watchdog.yml` | `schedule` (daily), `workflow_dispatch` | Proactively finds the single worst module-size-ceiling offender (organic drift no PR-time gate catches) and files/updates one tracking issue for it. |
 | `stale-branch-sweep.yml` | Weekly branch sweep, hourly label backstop, `label: [created, edited]`, `workflow_dispatch` | Deletes lingering merged-PR branches and independently removes exact label names configured through private policy. Label events and hourly runs never sweep branches. |
 | `installation-context-full.yml` | `schedule` (daily), `workflow_dispatch` | Full-sweep variant of the installation-context contract smoke check `ci.yml` runs per-PR. |
-| `installation-context-acceptance.yml` | `workflow_dispatch` | Explicit all-copy native diagnostic acceptance on fixed GitHub-hosted POSIX and Windows PowerShell 5.1 routes, partitioned by mode and pointer evidence. [Portfolio and exact-ref gate](../TESTING.md#derived-native-installation-diagnostics). |
+| `installation-context-acceptance.yml` | `workflow_dispatch` | Explicit all-copy native diagnostic acceptance on fixed GitHub-hosted POSIX and Windows PowerShell 5.1 routes, partitioned by mode and pointer evidence. [Portfolio and exact-ref gate](testing/the-turn-key-runner.md#derived-native-installation-diagnostics). |
+| `installer-diagnostics-acceptance.yml` | `workflow_dispatch` | Focused Worktrees capture/caller/guardian/real-UV controls through native Windows containment and the hardened Linux wrapper. Separate dispatch stays within GitHub's 25-input limit without changing required CI or the disabled Windows portfolio. [Focused installer scope](testing/focused-installer-diagnostics.md). |
 | `context-handoff-exhaustive.yml` | `schedule` (weekly), `workflow_dispatch` | The real-git/child-process/lock-race exhaustive suite for `context-handoff`'s exhaustive test tree — deliberately its own workflow so its `schedule` trigger doesn't apply to the rest of `ci.yml`'s matrix. |
 | `crash-diagnostics-stress.yml` | `schedule` (daily), `workflow_dispatch` | Stress-tests `context-handoff` crash-diagnostics paths. |
 | `agent-dispatch-pwsh-race-exhaustive.yml` | `schedule` (weekly), `workflow_dispatch` | Runs `agent-dispatch`'s multi-process `pwsh` mutex-race tests (self-skipped by default in `ci.yml`'s smoke lane) on both `ubuntu-latest` and `windows-latest` — deliberately its own workflow for the same reason as `context-handoff-exhaustive.yml`. |
@@ -1429,6 +1737,77 @@ checks. Identifier reporting and Dev baseline maintenance are unchanged.
 This omits a no-op job allocation, not the surrounding workflow invocation.
 Preserved Main control requires its own qualified adoption before this source
 condition changes live admission.
+
+### Main release scope
+
+`main` is the install form, not a full copy of `dev`. Per-directory
+`.promotionignore` files say what stays on `dev`, in gitignore syntax: a
+deeper file overrides a shallower one, a later line an earlier one, `!`
+re-includes, and nothing under an excluded directory can be re-included.
+Patterns use `*`, `?` and whole-segment `**`; escapes, character classes and
+trailing `/` are refused (a pattern names files and directories alike), and
+each block of patterns starts with a `#` review reason.
+`tools/promotion_release_scope.py` answers path queries from these files
+without an index, so generated `apps/` paths and extracted trees are covered.
+`build_promotion_tree` applies the scope to the composed index before control
+pinning, so the candidate, its signed `content_tree`, qualification and the
+complete-source proof all describe the same projected tree.
+
+Installed Managers package an older reader that loads the JSON policy instead:
+`tools/promotion-release-scope.json` (top-level `release_roots` and
+`excluded` paths) and `tools/promotion-release-scope-patterns.json`
+(`excluded_patterns`, where each `*` is one path segment and a match removes
+everything under that prefix). Until every supported reader selects
+`.promotionignore`, the JSON files stay as a mirror: every query evaluates
+both and refuses a disagreement, so a release-scope change edits both.
+
+The root `.promotionignore` is an allowlist. Its `/*` keeps every top-level
+entry on `dev`, and each released or excluded entry is named literally below
+it. The required CI step `tools/check-promotion-release-scope.py` fails on Dev
+when a tracked top-level entry is decided only by `/*`, when a candidate unit
+source falls outside the scope, when a `.promotionignore` sits under the
+Main-owned `.github` or excludes a path there, or when the reader disagrees
+with Git (`git ls-files --cached --ignored
+--exclude-per-directory=.promotionignore`) or the JSON mirror on any tracked
+path.
+
+Excluded today: `.changefiles`, `efforts/` and the `tests/` folders inside
+vendored library copies (`<consumer>/libs/<lib>/tests` and
+`<group>/<consumer>/libs/<lib>/tests`). No install, runtime, promotion or
+released test path reads them: installs and the vendored-sync checks read only
+a copy's `src` and metadata, and test runners and workflows run only the
+canonical `libs/<lib>/tests`, which stay released. The same guard rejects
+adopter-page links into unreleased paths; link those through a Dev URL.
+
+Plugin test suites are also excluded (`/*/tests` in
+`plugins/.promotionignore`, mirrored as `plugins/*/tests`). Installs, hooks, extensions and runtimes never read them,
+and CI runs them from Dev. The original plugin test modules that candidate
+units in `tools/promotion_unit_tests/` execute live under
+`tools/promotion_unit_originals/`, which stays released; thin Dev-only
+shims at their former plugin paths re-export them for the plugin suites. The
+checker fails if a unit source becomes unreleased.
+Agent-bridge recorded evidence is excluded too
+(`plugins/agent-bridge/contract/.promotionignore`): the contract `fixtures/http`,
+`inputs`, `provenance` and `source-blobs` folders, which only Dev-side
+contract checkers, capture tools and bridge tests read. The contract README,
+registry and schemas stay released, and so does the small
+`contract/fixtures/session-host` tree that a Driver test reads.
+`tools/check-bridge-release-footprint.py` (Dev CI, and PR CI when Bridge,
+`libs/`, `worktree-manager/bin/`, an asset source named by a Bridge asset
+manifest, or the scope/materializer/checker inputs change) fails if these Bridge trees
+become released, a Bridge manifest names an unreleased path, or the Bridge
+plugin composed by Main's materialization exceeds 25 MiB. Bridge's
+`run-plugin-tests.py --prepare-only` works without the excluded test tree.
+`plugins/agent-bridge/spikes` stays
+released because `tools/daemon-coverage.json` names launch sites in it and
+the Main-push daemon-coverage guard validates them. Because the default
+branch is `main`, scheduled workflows that run excluded plugin tests check out
+`dev`; dispatch plugin-test and bridge-contract workflows from `dev`, not
+`main`. Typecheck skips a project only when every include path is excluded.
+
+Keep the complete-source bounds (512 MiB archive, 1 GiB expanded tree).
+Shrink `main` with this policy or by removing duplicated content, never by
+raising a bound.
 
 ### Inert main-control preservation support
 
@@ -1586,15 +1965,28 @@ pipeline itself (the purge is pure housekeeping, never load-bearing for
 promotion correctness: `tools/promote_release.py`'s own bump computation
 already excludes a consumed changefile regardless of whether it still
 physically exists on `dev`). Don't expect one to follow within minutes of
-every promotion -- routine cleanup, not something that needs review, but
-it can take up to a day to appear. Before committing or pushing a new cleanup,
-the trusted workflow completely pages open `dev` PRs. An owner-authored,
+every promotion; it can take up to a day to appear. Cleanup PRs still need
+passing required checks and approval. The workflow waits for approval on the
+verified PR head within the existing check deadline, including when the gate
+reports a temporary failure while a review is pending. A hard failure or a
+head change leaves the PR for manual review. Before committing or pushing a
+new cleanup, the trusted workflow completely pages open `dev` PRs. An owner-authored,
 same-repository `chore/purge-changefiles-<run>` PR with its matching workflow
 origin blocks another publication, including when it is draft or held. The
 job fails visibly with links for the existing cleanup owner; it does not
 merge, close or replace those PRs. Unavailable or invalid PR metadata also
 fails closed. Run-level serialization alone cannot prevent duplicate cleanup
-PRs after an earlier run times out waiting for checks. This source behavior
+PRs after an earlier run times out waiting for checks. One cleanup PR
+removes at most 1000 changefiles; later runs remove the rest. Before the
+admin merge, the workflow verifies the PR from the complete, paginated
+pull-request files listing, not `gh pr diff` (which fails above 300 files).
+The listing must match the PR's changed-file count and unchanged head, and
+every entry must remove a path under `.changefiles/`; otherwise the job
+fails closed. Before it watches the required checks, the workflow waits until
+`workflow-lockdown-guard`, `source-attribution` and CI's
+`PR gate (required check)` all exist on the PR. The PR gate is created only
+after CI's other jobs finish, and `--admin` cannot skip it. The wait is bounded
+to 20 minutes inside a 30-minute job. This source behavior
 becomes live only when the workflow's existing Main control owner adopts it.
 
 ### Previewing without waiting for a real promotion
@@ -1617,7 +2009,7 @@ refused; declare them through `[tool.uv.sources]` so the vendoring flow owns the
 materialization. Linked payload content is refused even when the link
 points back into the original payload, since it may break after relocation.
 
-- **`python tools/preview_release.py <plugin>`** builds a scratch copy of
+- **`tools/run-python tools/preview_release.py <plugin>`** builds a scratch copy of
   that plugin's payload — with its vendored `libs/<lib>` materialized from
   canonical and declared Invocation outputs regenerated by the pinned producer,
   and the version it would get if its pending changefiles were
@@ -1625,7 +2017,7 @@ points back into the original payload, since it may break after relocation.
   for "what would ship" without touching anything. Invocation generation
   refusals fail the preview before it publishes `PREVIEW.json`; source runtime
   preparation applies the same generator and refusal contract.
-- **`python tools/materialize_main.py --candidate --dest <new-directory>`**
+- **`tools/run-python tools/materialize_main.py --candidate --dest <new-directory>`**
   builds the complete marketplace from committed HEAD using the promotion
   materializers, with a durable `MATERIALIZED.json` whole-tree hash receipt.
   Unlike `PREVIEW.json`'s informational `source_commit`, this receipt binds that
@@ -1855,13 +2247,13 @@ PEP 440-compatible versioning: `MAJOR.MINOR.PATCH[-devN]`.
 plugin, run:
 
 ```bash
-python tools/changefile.py add --plugin <name> --type patch --comment "<summary>"
+tools/run-python tools/changefile.py add --plugin <name> --type patch --comment "<summary>"
 # one PR touching two plugins with one shared reason:
-python tools/changefile.py add \
+tools/run-python tools/changefile.py add \
   --plugin agent-worktrees --type patch \
   --plugin agent-bridge --type dev \
   --comment "Shared fix for Y"
-python tools/changefile.py list   # see what's pending
+tools/run-python tools/changefile.py list   # see what's pending
 ```
 
 Default to **`patch`** (or `dev` for an iterative fixup within an
@@ -1885,7 +2277,7 @@ Each plugin has its own version triplet. The promotion pipeline's
 whatever changefiles are pending; nothing here is hand-edited directly.
 
 > **Mechanical shortcut — release/recovery tooling only, not for an ordinary
-> contributor PR:** `python tools/accumulate_bumps.py --from-diff
+> contributor PR:** `tools/run-python tools/accumulate_bumps.py --from-diff
 > origin/dev --apply` bumps exactly what `check-version-bump.py` requires
 > for a branch — every touched plugin (all three files plus literal
 > `__version__` fallbacks), every plugin that vendors a changed lib, and
@@ -1954,7 +2346,7 @@ whatever changefiles are pending; nothing here is hand-edited directly.
 > change under `worktree-manager/` (or to a shared lib it consumes, as a
 > real vendored copy or a `uv`-editable canonical-reference pointer)
 > requires a changefile naming it the same way a plugin's own content
-> change does (`python tools/changefile.py add --plugin worktree-manager
+> change does (`tools/run-python tools/changefile.py add --plugin worktree-manager
 > --type patch --comment "..."` — the `--plugin` flag name is historical;
 > it accepts any recognized consumer identifier).
 > Registered standalone consumers such as **`fleet-manager`** follow this
@@ -1964,19 +2356,27 @@ whatever changefiles are pending; nothing here is hand-edited directly.
 >
 > **Shared-library release versions also use changefiles.** Address the
 > canonical project explicitly, for example
-> `python tools/changefile.py add --plugin libs/agent-procutil --type dev --comment "Release shared process helpers"`.
+> `tools/run-python tools/changefile.py add --plugin libs/agent-procutil --type dev --comment "Release shared process helpers"`.
 > Promotion seeds its version from the last shipped Main, applies the
 > requested bump to canonical and physical copies, and then materializes
 > editable pointers. This is separate from consumer changefiles: source
 > changes still require the consumer entries described above. Do not
 > hand-edit library manifests or weaken a consumer's minimum dependency.
 >
+> Source-test composition reuses the release-owned `promotion_versions`
+> seed/compute/admitted-apply seam, not the complete promotion command.
+> Its scoped metadata-only application writes library versions in existing
+> contained test inputs without consuming checkout changefiles, rewriting source
+> bodies, publishing artifacts or altering Main. Candidate version identity
+> remains distinct from an actually published compatible distribution; see
+> `TESTING.md` for retained constraints and fail-closed cache/preparation rules.
+>
 > **Before editing a shared lib, find every consumer first — two commands,
-> not one.** `python tools/check-vendored-libs-sync.py --list` enumerates
+> not one.** `tools/run-python tools/check-vendored-libs-sync.py --list` enumerates
 > every REAL, physical vendored copy (`plugins/*/libs/*` and a standalone
 > consumer's own top-level `libs/*`), but a lib consumed *solely* through a
 > `uv`-editable canonical-reference pointer (no local copy at all) is
-> invisible to it. `python tools/check-version-bump.py --list` additionally
+> invisible to it. `tools/run-python tools/check-version-bump.py --list` additionally
 > names those pointer-only consumers and expands canonical sibling-library
 > dependencies transitively, including shared edges and cycles. A nested
 > library change therefore requires changefiles for indirect consumers too;

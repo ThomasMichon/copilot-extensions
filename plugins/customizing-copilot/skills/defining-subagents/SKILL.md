@@ -1,12 +1,8 @@
 ---
 name: defining-subagents
 description: >
-  Defines and reviews Copilot CLI custom-agent and sub-agent definitions -- the
-  .agent.md format, frontmatter, tool aliases, bounded execution contracts,
-  per-agent MCP ownership, materialized CLI fallback, and anti-recursion /
-  MCP-readiness rules. Use when creating, defining, editing, or reviewing a
-  custom agent or its frontmatter, not when deciding how to route the current
-  runtime task.
+  Write or review a Copilot .agent.md definition, tool scope, MCP readiness
+  and recursion guards. Not for routing a current task.
   Trigger phrases include:
   - 'custom agent'
   - 'create a custom agent'
@@ -24,10 +20,7 @@ description: >
 
 # Defining Sub-Agents
 
-Use the exact `argv[0]` from the agent-mcp session command catalog for MCP
-fallback operations below. Replace `<agent-mcp catalog argv[0]>` with the raw
-path and quote it at the shell call site on POSIX; in PowerShell invoke it as
-`& "<agent-mcp catalog argv[0]>" <args>`.
+Invoke `agent-mcp` directly on `PATH` (`~/.local/bin`, with `.local/bin/` in the session folder available as a compatibility forwarder when `PATH` was not inherited).
 
 Custom agents are specialized profiles Copilot can delegate to. Each runs in its
 own subagent process with a separate context window. They are for **delegation**
@@ -47,35 +40,19 @@ Reference: https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copi
 |-------|------|
 | Project | `.github/agents/<name>.agent.md` or `.claude/agents/<name>.agent.md` |
 | Personal | `~/.copilot/agents/<name>.agent.md` |
-| Plugin | `plugins/<plugin>/agents/<name>.agent.md` (shipped by an enabled plugin) |
-| In-repo plugin (`.ai`) | `.ai/<name>/agents/<name>.agent.md` — a sub-agent packaged as a plugin in the repo's own **local marketplace** (`directory` source). **Preferred** for a repo's own MCP-owning sub-agents so they travel with the repo and compose across contexts; see `installing-plugins`. |
+| Legacy Copilot plugin | `agents/<name>.agent.md` relative to the plugin root, or declared paths |
+| Agent Plugins | `com.github.copilot/agents/<name>.agent.md` in the plugin; a client-specific capability |
 
 For same-ID collisions, personal agents load before project and plugin agents,
 so a personal agent overrides a project agent with the same file-derived ID.
 Plugin agents cannot override personal or project agents.
 
-> **Packaging a sub-agent as an `.ai` plugin.** A sub-agent that owns an MCP
-> server (per the per-agent MCP pattern below) is a natural unit to ship as an
-> `.ai` local-marketplace plugin — one `.ai/<name>/` with
-> `agents/<name>.agent.md`, enabled via the repo's `directory` marketplace
-> source (**which the repo must declare in `.github/copilot/settings.json` —
-> the `.ai` directory is inert until it is declared as a locally-referenced
-> marketplace**). This keeps the MCP wrapped in the sub-agent (out of the main
-> context) **and** lets the agent load whether the repo is launched directly or
-> consumed by another harness. **Prefer this local-plugin form** over a loose
-> `.github/agents/<name>.agent.md` when practical (same `.agent.md` either way —
-> see `authoring-skills` § *Two ways to add an in-repo skill or agent*). See
-> `installing-plugins` → *the `.ai` local marketplace* for the required
-> marketplace declaration.
->
-> **Always declare the `agents` field explicitly, even though the runtime
-> currently falls back to `plugin_root/agents` when it is absent.** Explicit
-> is more robust than implicit here: it matches every shipped example
-> (`copilot-extensions-harness`, etc.), survives a future change to the
-> default-path fallback, and gives a human/reviewer an unambiguous manifest to
-> read. The **`reviewing-customizations`** scan hard-flags a plugin with agent
-> files on disk and no such manifest declaration (BLOCKING for a
-> controlled/in-repo plugin) — do not defeat that check by omitting the field.
+Use a [plugin](../../references/plugin-formats.md) when the agent should
+travel across harnesses or be independently enabled. `installing-plugins`
+owns directory marketplace setup. Declare `agents` explicitly for controlled
+legacy packages as required by the suite scanner. Do **not** put that field
+in a portable manifest. Verify actual discovery in the target client;
+legacy checks are not a validator for the namespaced format.
 
 ## Agent file format
 
@@ -128,7 +105,7 @@ tools with `'server-name/*'` or `'server-name/tool-name'` in the tools list.
 
 > **Namespacing across plugins.** When you refer to (or delegate to) a sub-agent
 > **shipped by another plugin**, use the **`plugin:name`** form — e.g.
-> `agent-logger:session-log-writer` or `copilot-extensions-harness:clean-room-judge`
+> `agent-logger:session-log-writer` or `copilot-extensions-maintainer:clean-room-judge`
 > — including as the `task` tool's `agent_type`. A bare name is reserved for an
 > agent defined in the *same* plugin. The identical convention covers cross-plugin
 > **skill** references (see the authoring-skills skill).
@@ -188,83 +165,12 @@ decorators (`rename`, `defer`, `code-mode`, `transform`, `storage`) also vanish;
 their fallback is the wider raw catalog and must be documented honestly. A raw
 `curl`/HTTP/product-API bypass is never this fallback.
 
-## Per-toolset ownership: consolidate CLI/REST alongside MCP, not just the MCP
+## Per-toolset ownership
 
-A domain/service agent's job is to be the **one** place the host reaches that
-toolset — not only its MCP server. Most real backends are reachable through
-more than one surface (an MCP server, a CLI like `az`/`gh`/`kubectl`, a REST
-API, a vendor SDK); when the agent wraps only the MCP tools and leaves the
-CLI/REST surface unclaimed, the primary agent (or another plugin) ends up
-calling that CLI directly for the exact same backend. That reintroduces the
-problem per-agent MCP ownership exists to solve: authenticated access and
-noisy round-trips back on the primary context, now through a second,
-unguarded path alongside the sub-agent's guarded one.
-
-**Design every domain agent to own the whole toolset, not one transport into
-it.** Concretely:
-
-- If the domain has a CLI (or REST surface) that reaches the **same** backend
-  the agent's MCP server wraps, document and drive that CLI **from inside the
-  agent** — the same write-safety rules (bounded writes, confirmation,
-  attribution, read-back) apply to a CLI-driven mutation exactly as they do to
-  an MCP-driven one. Don't let the CLI surface stay an implicit, undocumented
-  side door.
-- A direct caller-level CLI/REST call to that backend is a **fallback for the
-  owning agent's own unavailability** (its MCP catalog and materialized/
-  one-shot recovery paths all failed) — not a routine parallel path a caller
-  reaches for merely because a local credential or CLI happens to also work.
-  State this boundary explicitly in the agent's own doc, so callers and
-  reviewers have one place to check it.
-- When review finds the primary agent (or a different plugin) running that
-  domain's CLI directly as a matter of routine, that's a signal to **extend**
-  the owning agent to cover it — not to leave two co-equal paths into the same
-  backend.
-
-**This is about the raw adapter, not every script that happens to call the
-backend.** A skill may freely ship (or reference) its own dedicated,
-purpose-built script or tool that itself calls the backend's API/CLI directly
-— that is not a violation, even when the agent that normally owns the domain
-exists and is healthy. The distinction is **raw vs. dedicated access**:
-
-- **Raw access** means the host (the primary agent, or a skill's own prose
-  guidance) is handed the backend's general-purpose adapter itself —
-  unrestricted `az <anything>`, hand-rolled REST calls built inline from a
-  minted token, or equivalent open-ended MCP tool access — and can compose
-  arbitrary requests against it. *This* is what a domain agent must wrap: the
-  raw adapter should not be something the primary agent (or a skill's
-  narrative instructions) reaches for directly, request by request.
-- **A dedicated script or tool** is a fixed, narrow, reviewed, checked-in
-  artifact that performs **one well-defined operation** against the backend
-  (e.g. a script that authors a specific kind of page, or looks up one
-  specific relationship) — not a general-purpose way to call the backend.
-  It may legitimately use the backend's raw CLI/REST internally (sometimes
-  for a good structural reason, like needing to run in an execution
-  environment the owning agent cannot reach), and skills may reference such
-  scripts without routing through the owning agent.
-
-When you find a skill reaching for the backend directly, the fix depends on
-which shape it is: inline raw-adapter guidance (prose instructions to mint a
-token and construct ad hoc calls) should either move behind the owning agent
-or be converted into its own small, dedicated script — either resolves it. An
-already-dedicated script performing one fixed operation needs no further
-change on this axis.
-
-**Worked example (generic).** A domain agent that wraps an issue-tracker MCP
-server is the natural place to also drive that same tracker's CLI/REST calls
-reaching the identical backend — item creation, label updates, link
-verification, token minting for a downstream call. The agent's own doc states
-this scope explicitly (e.g. "the preferred path for this tracker's CLI/REST
-calls too, not just the MCP's own tools"), and a host-level direct CLI call to
-that backend is reserved for the agent being genuinely down, not a shortcut
-taken because a locally available credential/CLI happens to also work. A
-different skill in the same repo may still ship its own dedicated script that
-creates one specific kind of linked artifact directly against the tracker's
-REST API — that script is not expected to route through the domain agent.
-
-This is a design posture, not (yet) a `reviewing-customizations` machine
-check — audit for it by reading a domain agent's actual scope against what
-CLI/REST surfaces exist for its backend, and by grepping the consuming repo
-for direct CLI calls to a backend an agent already owns.
+When an agent owns raw access to a backend, keep its CLI, REST and MCP
+routes under the same identity, authorization and verification rules.
+Distinguish dedicated, bounded tools from alternate raw adapters. For
+domain agents apply [the ownership test and examples](references/toolset-ownership.md).
 
 ## Anti-recursion and tool access
 
@@ -342,7 +248,7 @@ fallback behavior:
 2. **Same-bridge CLI fallback.** After a catalog/load failure, use the existing
    materialized fleet named by the agent. Re-materialize when the expected stub
    is missing or `manifest.json.generated_by` differs from
-   `<agent-mcp catalog argv[0]> --version`;
+   `agent-mcp --version`;
    config/schema drift needs a deploy-owned digest. Probe a read-only stub with
    `--no-serve` and verify identity/capability before acting. If both surfaces
    fail, report both errors and stop. This fallback does not bypass an auth
@@ -489,10 +395,10 @@ from the CLI, no JSON-RPC by hand. `<bridge>` is the bridge's **registered name 
 the exact config path** the frontmatter uses — e.g. the `--config <path>` the
 `mcp-servers` block passes, given positionally:
 
-- **`<agent-mcp catalog argv[0]> call <bridge> <tool> '<arguments-json>'`** — one-shot: invoke a
+- **`agent-mcp call <bridge> <tool> '<arguments-json>'`** — one-shot: invoke a
   single upstream tool and print the result (pipeable; also reads the args JSON on
   stdin).
-- **`<agent-mcp catalog argv[0]> materialize <bridge>`** — project the whole `tools/list` catalog
+- **`agent-mcp materialize <bridge>`** — project the whole `tools/list` catalog
   into a discoverable CLI stub fleet under `~/.agent-mcp/materialized/<server>/` <!-- marketplace-isolation: allow doc-example -->
   (each stub forwards through the legacy global `agent-mcp call` management <!-- marketplace-isolation: allow materialized-stub-management -->
   wrapper, so tools are invocable by name and pipe

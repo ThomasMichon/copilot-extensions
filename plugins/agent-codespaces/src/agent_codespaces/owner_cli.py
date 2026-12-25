@@ -7,9 +7,18 @@ from __future__ import annotations
 
 import argparse
 import sys
+from pathlib import Path
+from typing import TYPE_CHECKING, cast
+
+if TYPE_CHECKING:
+    from .codespace_config import CodespaceSource
+    from .transcript_mirror import TranscriptMirror
 
 
-def _account_source(codespace: str, gh_env: dict | None = None):
+_WINDOWS_SOURCE_START_OWNER_TIMEOUT = 60.0
+
+
+def _account_source(codespace: str, gh_env: dict[str, str] | None = None) -> CodespaceSource:
     """SSH config source pinned to the gh account that owns ``codespace``.
 
     The Owner's forwards must reach CodeSpaces of any mapped account, not only
@@ -25,7 +34,7 @@ def _account_source(codespace: str, gh_env: dict | None = None):
     return CodespaceSource(codespace, account=account)
 
 
-def _transcript_mirror():
+def _transcript_mirror() -> TranscriptMirror | None:
     """The Owner's transcript mirror, unless ``AGENT_CODESPACES_TRANSCRIPT_MIRROR=0``."""
     import os
 
@@ -47,13 +56,13 @@ OWNER_LOG_MAX_BYTES = 5 * 1024 * 1024
 OWNER_LOG_BACKUPS = 3
 
 
-def owner_log_path():
+def owner_log_path() -> Path:
     from .config import _runtime_dir
 
     return _runtime_dir() / "logs" / "owner.log"
 
 
-def _rotate_at_start(path) -> None:
+def _rotate_at_start(path: Path) -> None:
     """Shift ``owner.log`` to ``.1`` (and on) when it's past the size cap. Best
     effort: a predecessor still writing it (Windows refuses the rename) just
     means this Owner appends and the next start rotates.
@@ -107,9 +116,12 @@ def _attach_owner_log() -> str | None:
 
 
 def cmd_source_setup(_args: argparse.Namespace) -> int:
-    """Publish the plain application provider without starting its backend."""
+    """Qualify incoming state before publishing the plain application provider."""
     from .application_provider import register_installed_application
+    from .config import _runtime_dir
+    from .owner_identity import qualify_install_runtime
 
+    qualify_install_runtime(_runtime_dir())
     register_installed_application()
     return 0
 
@@ -117,7 +129,6 @@ def cmd_source_setup(_args: argparse.Namespace) -> int:
 def cmd_source_start(_args: argparse.Namespace) -> int:
     """Ensure only the config-wanted, selected installed Connection Owner."""
     from importlib.metadata import version
-    from pathlib import Path
 
     from agent_procutil._daemon_instance_identity import runtime_slot_paths
 
@@ -137,9 +148,10 @@ def cmd_source_start(_args: argparse.Namespace) -> int:
     normalized_slot = layout[0].lower().replace("-", ".").replace("_", ".")
     if reported != layout[0] and normalized_package != normalized_slot:
         raise RuntimeError("CodeSpaces callback package and slot generation differ")
-    if (layout[2] / "current-version").read_text(encoding="utf-8-sig").strip() != layout[0]:
+    root = Path(layout[2])
+    if (root / "current-version").read_text(encoding="utf-8-sig").strip() != layout[0]:
         raise RuntimeError("CodeSpaces callback generation is not selected")
-    selection = capture_owner_runtime(layout[2])
+    selection = capture_owner_runtime(root)
     if selection is None or selection.selected_identity() != selection.identity:
         raise RuntimeError("CodeSpaces callback requires selected completion attribution")
     from .connection_owner import _PROCESS_SELECTION, ensure_owner_running
@@ -147,6 +159,8 @@ def cmd_source_start(_args: argparse.Namespace) -> int:
     if _PROCESS_SELECTION is None or _PROCESS_SELECTION.identity != selection.identity:
         raise RuntimeError("CodeSpaces callback Owner attribution differs from selected completion")
 
+    if sys.platform == "win32":
+        return 0 if ensure_owner_running(config, spawn_timeout=_WINDOWS_SOURCE_START_OWNER_TIMEOUT) else 1
     return 0 if ensure_owner_running(config) else 1
 
 
@@ -254,13 +268,15 @@ def cmd_owner(args: argparse.Namespace) -> int:
     )
     if idle_shutdown_after is not None and idle_shutdown_after <= 0:
         idle_shutdown_after = None
-    factory = make_supervised_relay_factory(cfg, config_source_cls=_account_source)
+    # These factories call the injected constructor; they do not require a class.
+    config_source = cast("type[CodespaceSource]", _account_source)
+    factory = make_supervised_relay_factory(cfg, config_source_cls=config_source)
     owner = ConnectionOwner(
         factory,
         sessions=SessionForwards(
-            make_supervised_daemon_forward_factory(config_source_cls=_account_source),
+            make_supervised_daemon_forward_factory(config_source_cls=config_source),
             make_remote_mux_probe(),
-            local_factory=make_local_forward_factory(config_source_cls=_account_source),
+            local_factory=make_local_forward_factory(config_source_cls=config_source),
             bridge_probe=make_remote_bridge_probe(),
             transcript_mirror=_transcript_mirror(),
             availability=AvailabilityGate(),

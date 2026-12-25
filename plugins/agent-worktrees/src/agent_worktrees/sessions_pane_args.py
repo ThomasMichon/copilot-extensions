@@ -4,15 +4,42 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import re
 import tempfile
 import time
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 from . import config, output
 from ._installation_context_base import _is_link_or_junction
 
 PANE_ARGS_MAX_AGE = 24 * 60 * 60
+PANE_ARGS_SWEEP_INTERVAL = 300.0
+_ATTEMPT_DIR_RE = re.compile(r"[0-9a-f]{32}")
+_SHELL_DIR_RE = re.compile(r"[0-9a-f]{32}\.shell")
+
+
+class PeriodicPaneArgsSweeper:
+    """Pace resident pane-arg expiry sweeps (24 h TTL) without starving startup."""
+
+    def __init__(
+        self,
+        *,
+        interval: float = PANE_ARGS_SWEEP_INTERVAL,
+        now: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._interval = max(0.0, float(interval))
+        self._now = now
+        self._last_run: float | None = None
+
+    def maybe_sweep(self, sweep: Callable[[], object]) -> bool:
+        current = self._now()
+        if self._last_run is not None and current - self._last_run < self._interval:
+            return False
+        self._last_run = current
+        sweep()
+        return True
 
 
 def prompt_controls(initial_prompt: str | None, prompt_receipt: str | None) -> list[str]:
@@ -47,36 +74,53 @@ def _launch_args_root(root: Path, tracking_root: Path | None = None) -> bool:
     )
 
 
-def _launch_args_roots(tracking_root: Path):
+def _launch_args_roots(tracking_root: Path) -> Iterator[Path]:
     attempts = tracking_root / "launch-attempts"
     if _indirect(attempts) or not attempts.is_dir():
         return
-    for attempt in attempts.iterdir():
-        if (
-            re.fullmatch(r"[0-9a-f]{32}", attempt.name) is None
-            or _indirect(attempt) or not attempt.is_dir()
-        ):
-            continue
-        for shell in attempt.iterdir():
-            root = shell / "pane-args"
-            if _launch_args_root(root, tracking_root) and not _indirect(root) and root.is_dir():
-                yield root
+    # Ancestors through ``attempts`` are already verified non-links/junctions;
+    # only each newly descended segment needs a direct link/junction check.
+    with os.scandir(attempts) as attempt_entries:
+        for attempt_entry in attempt_entries:
+            if _ATTEMPT_DIR_RE.fullmatch(attempt_entry.name) is None:
+                continue
+            attempt = Path(attempt_entry.path)
+            if _is_link_or_junction(attempt) or not attempt_entry.is_dir(follow_symlinks=False):
+                continue
+            try:
+                with os.scandir(attempt) as shell_entries:
+                    for shell_entry in shell_entries:
+                        if _SHELL_DIR_RE.fullmatch(shell_entry.name) is None:
+                            continue
+                        shell = Path(shell_entry.path)
+                        if _is_link_or_junction(shell) or not shell_entry.is_dir(follow_symlinks=False):
+                            continue
+                        root = shell / "pane-args"
+                        if not _is_link_or_junction(root) and root.is_dir():
+                            yield root
+            except OSError:
+                continue
 
 
-def _sweep_root(root: Path) -> None:
-    if _indirect(root):
+def _sweep_root(root: Path, *, ancestors_checked: bool = False) -> None:
+    if not ancestors_checked and _indirect(root):
         output.warn("Refusing pane argument cleanup through a link or junction")
         return
     if not root.exists():
         return
     cutoff = time.time() - PANE_ARGS_MAX_AGE
     try:
-        for path in root.glob("aw-pane-*.json"):
-            try:
-                if not _is_link_or_junction(path) and path.is_file() and path.stat().st_mtime < cutoff:
-                    path.unlink(missing_ok=True)
-            except FileNotFoundError:
-                pass  # The consumer may have deleted it between inspection and stat.
+        with os.scandir(root) as entries:
+            for entry in entries:
+                if not (entry.name.startswith("aw-pane-") and entry.name.endswith(".json")):
+                    continue
+                path = Path(entry.path)
+                try:
+                    if not _is_link_or_junction(path) and entry.is_file(follow_symlinks=False):
+                        if entry.stat(follow_symlinks=False).st_mtime < cutoff:
+                            path.unlink(missing_ok=True)
+                except FileNotFoundError:
+                    pass  # The consumer may have deleted it between inspection and stat.
     except OSError as exc:
         output.warn(f"Could not expire pane argument handoffs: {exc}")
 
@@ -92,7 +136,7 @@ def sweep_mux_pane_args(tracking_roots: list[Path] | None = None) -> None:
     for tracking_root in tracking_roots:
         try:
             for root in _launch_args_roots(tracking_root):
-                _sweep_root(root)
+                _sweep_root(root, ancestors_checked=True)
         except OSError as exc:
             output.warn(f"Could not enumerate launch-owned pane argument handoffs: {exc}")
 

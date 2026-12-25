@@ -741,8 +741,8 @@ def test_exemplar_footprints_and_mutation_boundaries_are_complete() -> None:
     ) < machines_sh.index('_lock="$_root/.provision.lock"')
 
     for plugin, timeouts in {
-        "agent-machines": [15, 45],
-        "agent-index": [45, 20],
+        "agent-machines": [45],
+        "agent-index": [45],
     }.items():
         hooks = json.loads(
             (REPO / "plugins" / plugin / "hooks.json").read_text(encoding="utf-8")
@@ -750,8 +750,8 @@ def test_exemplar_footprints_and_mutation_boundaries_are_complete() -> None:
         assert [
             hook["timeoutSec"] for hook in hooks["hooks"]["sessionStart"]
         ] == timeouts
+        assert "bootstrap-check" not in json.dumps(hooks)
         if plugin == "agent-index":
-            assert "bootstrap-check" in json.dumps(hooks)
             assert "ensure-service" not in json.dumps(hooks)
             assert "write-session-guidance" in json.dumps(hooks)
             assert "install.ps1" not in json.dumps(hooks)

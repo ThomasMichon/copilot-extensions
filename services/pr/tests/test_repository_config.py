@@ -49,3 +49,77 @@ def test_local_selection_strict_fields(tmp_path: Path, field: str, value: object
     with pytest.raises((ValueError, TypeError)):
         RepositoryConfig.parse(raw, "test", root)
     assert not root.exists()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux peer credential profile")
+@pytest.mark.parametrize("protocol", [None, False, True, "", "unknown"])
+@pytest.mark.parametrize("profile", ["snapshot_batch", "inventory_query"])
+def test_batch_selection_is_not_a_permissive_boolean_or_ambient_provider(
+    tmp_path: Path, protocol: object, profile: str,
+) -> None:
+    root = tmp_path / "state"
+    raw = selection(root)
+    raw["repositories"][0][profile] = protocol
+    with pytest.raises(ValueError):
+        RepositoryConfig.parse(raw, "test", root)
+    assert not root.exists()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux peer credential profile")
+def test_batch_selection_retains_explicit_repository_and_credential_binding(tmp_path: Path) -> None:
+    root = tmp_path / "state"
+    raw = selection(root)
+    entry = raw["repositories"][0]
+    entry["identity"].update(provider="github", endpoint="https://api.github.com")
+    entry["snapshot_batch"] = "agent-worktrees.pr-snapshot-batch/v1"
+    configured = RepositoryConfig.parse(raw, "test", root).observations[0]
+    assert configured.snapshot_batch == entry["snapshot_batch"]
+    assert configured.inventory_config == entry["source_config"]
+    assert configured.credential_command == tuple(entry["credential_command"])
+    assert not root.exists()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux peer credential profile")
+def test_compact_selection_is_independent_and_requires_an_executing_core_binding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_pull_requests_service import repository_config
+    root = tmp_path / "state"
+    raw = selection(root)
+    entry = raw["repositories"][0]
+    entry["identity"].update(provider="github", endpoint="https://github.com")
+    entry["inventory_query"] = "agent-worktrees.pr-inventory-query/v1"
+    configured = RepositoryConfig.parse(raw, "test", root).observations[0]
+    assert configured.inventory_query == entry["inventory_query"] and configured.snapshot_batch is None
+    assert configured.credential_command == tuple(entry["credential_command"])
+
+    def old_binding(*_args: Any, **_kwargs: Any) -> Any:
+        pytest.fail("selected unsupported syntax reached the old binding")
+
+    monkeypatch.setattr(repository_config, "NativeObservationBinding", old_binding)
+    with pytest.raises(ValueError, match="compact inventory core unsupported"):
+        RepositoryConfig.parse(raw, "test", root)
+    assert not root.exists()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux peer credential profile")
+@pytest.mark.parametrize("missing", [True, False])
+def test_batch_selection_requires_app_free_check_identity_in_executing_core(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, missing: bool,
+) -> None:
+    from agent_pull_requests import snapshot_batch_native
+    root = tmp_path / "state"
+    raw = selection(root)
+    entry = raw["repositories"][0]
+    entry["identity"].update(provider="github", endpoint="https://api.github.com")
+    entry["snapshot_batch"] = "agent-worktrees.pr-snapshot-batch/v1"
+    if missing:
+        monkeypatch.delattr(snapshot_batch_native, "CHECK_IDENTITY")
+    else:
+        monkeypatch.setattr(snapshot_batch_native, "CHECK_IDENTITY", "legacy")
+    with pytest.raises(ValueError, match="snapshot batch core unsupported"):
+        RepositoryConfig.parse(raw, "test", root)
+    # Scalar rollback omits snapshot_batch and still parses cleanly.
+    entry.pop("snapshot_batch")
+    assert RepositoryConfig.parse(raw, "test", root).observations[0].snapshot_batch is None
+    assert not root.exists()

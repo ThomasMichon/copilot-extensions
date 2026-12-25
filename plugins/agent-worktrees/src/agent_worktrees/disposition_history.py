@@ -183,11 +183,11 @@ def read(
     return entries
 
 
-def remove(worktree_id: str) -> None:
+def remove(worktree_id: str, *, tracking_path: Path | None = None) -> None:
     """Delete a worktree's disposition-history sidecar. Best-effort (never
     raises) -- called wherever the tracking ``<id>.yaml`` is unlinked."""
     try:
-        history_path(worktree_id).unlink(missing_ok=True)
+        history_path(worktree_id, tracking_path=tracking_path).unlink(missing_ok=True)
     except Exception:
         pass
 

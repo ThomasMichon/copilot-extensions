@@ -1,14 +1,51 @@
 $ErrorActionPreference = 'Stop'
+function Write-EntryError {
+    param([Nullable[long]]$Code, [string]$Cause)
+    $savedCode = $global:LASTEXITCODE
+    try {
+        . (Join-Path $PSScriptRoot 'command-errors\command-errors.ps1')
+        Write-CommandErrorEvidence -Command agent-codespaces -Source agent-codespaces-runtime-gate -Cause $Cause -ExitCode $Code
+    } catch {
+        try { [Console]::Error.WriteLine('command evidence unavailable (Codespaces entry); inspect command-error discovery') } catch {}
+    } finally { $global:LASTEXITCODE = $savedCode }
+}
+function Exit-Entry {
+    param([int]$Code, [string]$Cause = 'runtime-selection-failed')
+    if ($Code -ne 0) { Write-EntryError $Code $Cause }
+    exit $Code
+}
+trap { Write-EntryError $null explicit-error; break }
+$hasPipelineInput = $MyInvocation.ExpectingInput
+$pipelineInput = if ($hasPipelineInput) { @($input) } else { @() }
 $env:PYTHONUTF8 = '1'
 Remove-Item Env:PYTHONPATH -ErrorAction SilentlyContinue
 Remove-Item Env:PYTHONHOME -ErrorAction SilentlyContinue
 $OutputEncoding = [Console]::OutputEncoding = New-Object Text.UTF8Encoding($false)
 
 $forwardArgs = [string[]]@($args)
+$readinessProbe = $false
+$skipProject = $false
+$projectOptions = @('--p', '--pr', '--pro', '--proj', '--proje', '--projec', '--project')
+foreach ($argument in $forwardArgs) {
+    if ($skipProject) { $skipProject = $false; continue }
+    $optionName = ([string]$argument -split '=', 2)[0]
+    if ($argument -ceq '-p' -or $argument -cin $projectOptions) {
+        $skipProject = $true
+    } elseif ($argument -cmatch '^-v+p(.*)$') {
+        $skipProject = $Matches[1] -ceq ''
+    } elseif ($optionName -cin $projectOptions -or $argument -clike '-p?*' -or
+              $argument -cmatch '^-v+$' -or
+              $argument -cin @('--v', '--ve', '--ver', '--verb', '--verbo', '--verbos', '--verbose')) {
+        continue
+    } elseif ($argument -cin @('installer-readiness', 'invocation-contract')) {
+        $readinessProbe = $true
+        break
+    } else { break }
+}
 $payloadRoot = [Environment]::GetEnvironmentVariable('AGENT_CODESPACES_PAYLOAD_ROOT', 'Process')
 if (-not $payloadRoot -or -not (Test-Path -LiteralPath $payloadRoot -PathType Container)) {
     [Console]::Error.WriteLine('[agent-codespaces] owning payload root is unavailable.')
-    exit 126
+    Exit-Entry 126 entrypoint-unavailable
 }
 $payloadRoot = (Resolve-Path -LiteralPath $payloadRoot).Path
 $scriptDir = Join-Path $payloadRoot 'scripts'
@@ -30,17 +67,17 @@ if (
     [Console]::Error.WriteLine(
         '[agent-codespaces] installation-context runtime support is unavailable.'
     )
-    exit 126
+    Exit-Entry 126 entrypoint-unavailable
 }
 if (-not (Select-String -LiteralPath $runtimeResolver -SimpleMatch '# Trace contract: normal/read-only/ready-v1' -Quiet)) {
     [Console]::Error.WriteLine('[agent-codespaces] read-only runtime resolver is unavailable. Re-enable/update the plugin, then retry.')
-    exit 126
+    Exit-Entry 126 entrypoint-unavailable
 }
 
 $hostExe = (Get-Process -Id $PID).Path
 if (-not $hostExe) {
     [Console]::Error.WriteLine('[agent-codespaces] PowerShell host executable is unavailable.')
-    exit 126
+    Exit-Entry 126 entrypoint-unavailable
 }
 
 $runtimeRoot = $legacyRoot
@@ -55,7 +92,7 @@ if ($env:COPILOT_EXTENSIONS_CONTEXT) {
 if (-not (Test-Path -LiteralPath $bootstrapHelper -PathType Leaf) -or
     -not (Test-Path -LiteralPath $portableModeRunner -PathType Leaf)) {
     [Console]::Error.WriteLine('[agent-codespaces] payload Python evaluator is unavailable; update the owning plugin.')
-    exit 126
+    Exit-Entry 126 python-unavailable
 }
 . $bootstrapHelper
 $bootstrap = Resolve-EvaluatorBootstrapPython
@@ -64,7 +101,7 @@ if ($bootstrap.Status -ceq 'unavailable') {
         '[agent-codespaces] Python 3.10+ must be available as python on PATH. ' +
         'Run the harness Python prerequisite setup, or install the standalone prerequisite, then retry.'
     )
-    exit 126
+    Exit-Entry 126 python-unavailable
 }
 if ($bootstrap.Status -cne 'selected') {
     if ($null -ne $bootstrap.Guard) { $bootstrap.Guard.Dispose() }
@@ -115,7 +152,7 @@ try {
         [Console]::Error.WriteLine(
             '[agent-codespaces] installation context could not be resolved.'
         )
-        exit 126
+        Exit-Entry 126
     }
     try {
         $resolution = ($resolutionJson -join "`n") | ConvertFrom-Json
@@ -123,7 +160,7 @@ try {
         [Console]::Error.WriteLine(
             '[agent-codespaces] installation context returned malformed status.'
         )
-        exit 126
+        Exit-Entry 126
     }
 
     $resolutionStatus = [string]$resolution.status
@@ -141,7 +178,7 @@ try {
             [Console]::Error.WriteLine(
                 '[agent-codespaces] requested installation context is not active.'
             )
-            exit 126
+            Exit-Entry 126
         }
     }
     elseif (
@@ -165,7 +202,7 @@ try {
                 "[agent-codespaces] installation context blocks invocation: " +
                 "status=$resolutionStatus reason=$resolutionReason."
             )
-            exit 126
+            Exit-Entry 126
         }
         $runtimeRoot = [string]$resolution.runtimeRoot
         $context = [string]$resolution.context
@@ -173,7 +210,7 @@ try {
             [Console]::Error.WriteLine(
                 '[agent-codespaces] active installation context is incomplete.'
             )
-            exit 126
+            Exit-Entry 126
         }
         $validationDurableHome = $context
         1..5 | ForEach-Object {
@@ -197,7 +234,7 @@ try {
             [Console]::Error.WriteLine(
                 '[agent-codespaces] installation context validation failed.'
             )
-            exit 126
+            Exit-Entry 126
         }
         try {
             $validatedContext = ($validationJson -join "`n") | ConvertFrom-Json
@@ -205,13 +242,13 @@ try {
             [Console]::Error.WriteLine(
                 '[agent-codespaces] installation context validation was malformed.'
             )
-            exit 126
+            Exit-Entry 126
         }
         if ([string]$validatedContext.generation -cne $installGeneration) {
             [Console]::Error.WriteLine(
                 '[agent-codespaces] installation context generation does not match governance.'
             )
-            exit 126
+            Exit-Entry 126
         }
     }
     else {
@@ -219,14 +256,14 @@ try {
             "[agent-codespaces] installation context blocks invocation: " +
             "status=$resolutionStatus reason=$resolutionReason."
         )
-        exit 126
+        Exit-Entry 126
     }
 
     if (-not $context) {
         $runtimeRoot = [string]$resolution.legacy.root
         if (-not $runtimeRoot -or -not [IO.Path]::IsPathRooted($runtimeRoot)) {
             [Console]::Error.WriteLine('[agent-codespaces] installation context is missing the canonical legacy root.')
-            exit 126
+            Exit-Entry 126
         }
     }
 } finally {
@@ -238,6 +275,7 @@ function Resolve-RuntimePython {
     $script:AgentRtPy = $null
     $env:AGENT_RT_ROOT = $runtimeRoot
     . $runtimeResolver -TraceMode $TraceMode
+    if ($env:AGENT_RT_ROOT) { $script:runtimeRoot = $env:AGENT_RT_ROOT }
     return $AgentRtPy
 }
 
@@ -251,8 +289,47 @@ function Set-RuntimeEnvironment {
     }
 }
 
+function Get-AdmittedRuntimePython([string]$Interpreter) {
+    try {
+        $supportRoot = Join-Path $scriptDir '_bootstrap_python'
+        . (Join-Path $supportRoot 'bootstrap-uv.ps1')
+        $windowsCapture = [Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT
+        if ($windowsCapture) {
+            . (Join-Path $supportRoot 'bootstrap-capture.ps1')
+        } else {
+            . (Join-Path $supportRoot 'versioned_runtime_native.ps1')
+        }
+        $admissionBudget = Get-UvRuntimeAdmissionBudget
+        $capture = {
+            param([string]$FilePath, [string[]]$ArgList, [hashtable]$Environment)
+            if ($windowsCapture) {
+                return Invoke-BootstrapOwnedCapture -FilePath $FilePath -ArgList $ArgList `
+                    -Environment $Environment -TimeoutMilliseconds $admissionBudget.TimeoutMilliseconds `
+                    -CleanupMilliseconds $admissionBudget.CleanupMilliseconds
+            }
+            $diagnostic = ''
+            $output = Invoke-Hidden -FilePath $FilePath -ArgList $ArgList -Environment $Environment `
+                -InputText '' -ErrorOutput ([ref]$diagnostic) `
+                -TimeoutMilliseconds $admissionBudget.TimeoutMilliseconds `
+                -CleanupMilliseconds $admissionBudget.CleanupMilliseconds
+            [pscustomobject]@{
+                ExitCode = $LASTEXITCODE; Stdout = [string]$output; Stderr = $diagnostic
+            }
+        }
+        $selected = Resolve-UvRuntimePython -ExpectedPython $Interpreter -InvokeCaptured $capture
+        if ($selected.Status -cne 'selected') {
+            throw 'Prepared UV prerequisites are unavailable; use explicit installation management.'
+        }
+        return $selected.Python
+    } catch {
+        [Console]::Error.WriteLine("[agent-codespaces] application runtime admission failed: $($_.Exception.Message)")
+        Exit-Entry 126
+    }
+}
+
 function Invoke-Runtime {
     param([Parameter(Mandatory)][string]$Python)
+    $Python = Get-AdmittedRuntimePython $Python
     Set-RuntimeEnvironment
     # Relax EAP for just this forwarding call: the wrapped module's own
     # exit code is the only contract this dispatcher relays, so a
@@ -261,15 +338,44 @@ function Invoke-Runtime {
     $previousEap = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {
+        $pythonOptions = @()
+        $probeEntry = ''
+        if ($readinessProbe) {
+            $pythonOptions = @('-I', '-B', '-X', 'utf8')
+            $probeEntry = Join-Path $payloadRoot 'scripts\versioned_runtime_probe.py'
+        }
+        $entryArchive = Join-Path $scriptDir 'command-errors.pyz'
+        $entryArgs = @($forwardArgs)
+        if ($probeEntry) {
+            $entryArgs = @('--plugin', 'agent-codespaces', '--module', 'agent_codespaces', '--') + $entryArgs
+        } elseif (Test-Path -LiteralPath $entryArchive -PathType Leaf) {
+            $probeEntry = $entryArchive
+            $entryArgs = @('run', 'agent-codespaces', 'agent-codespaces-runtime', 'agent_codespaces', '--') + $entryArgs
+        } else {
+            [Console]::Error.WriteLine('[agent-codespaces] command evidence support unavailable; original command continues.')
+        }
         if ($PSVersionTable.PSVersion -lt [version]'7.3' -or
             (Get-Variable PSNativeCommandArgumentPassing -ValueOnly -ErrorAction SilentlyContinue) -eq 'Legacy') {
             # Legacy native argument passing retokenizes embedded quotes.
-            $json = ConvertTo-Json -InputObject @($forwardArgs) -Compress
+            if ($probeEntry) {
+                $json = ConvertTo-Json -InputObject @{
+                    entry = $probeEntry
+                    arguments = @($entryArgs)
+                } -Compress
+                $bootstrap = "import base64,json,runpy,sys;p=json.loads(base64.b64decode(sys.argv[1]));sys.argv=[p['entry']]+p['arguments'];runpy.run_path(p['entry'],run_name='__main__')"
+            } else {
+                $json = ConvertTo-Json -InputObject @($forwardArgs) -Compress
+                $bootstrap = "import base64,json,runpy,sys;sys.argv=['agent_codespaces']+json.loads(base64.b64decode(sys.argv[1]));runpy.run_module('agent_codespaces',run_name='__main__',alter_sys=True)"
+            }
             $encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($json))
-            $bootstrap = "import base64,json,runpy,sys;sys.argv=['agent_codespaces']+json.loads(base64.b64decode(sys.argv[1]));runpy.run_module('agent_codespaces',run_name='__main__',alter_sys=True)"
-            & $Python -c $bootstrap $encoded
+            if ($hasPipelineInput) { $pipelineInput | & $Python @pythonOptions -c $bootstrap $encoded }
+            else { & $Python @pythonOptions -c $bootstrap $encoded }
+        } elseif ($probeEntry) {
+            if ($hasPipelineInput) { $pipelineInput | & $Python @pythonOptions $probeEntry @entryArgs }
+            else { & $Python @pythonOptions $probeEntry @entryArgs }
         } else {
-            & $Python -m agent_codespaces @forwardArgs
+            if ($hasPipelineInput) { $pipelineInput | & $Python @pythonOptions -m agent_codespaces @forwardArgs }
+            else { & $Python @pythonOptions -m agent_codespaces @forwardArgs }
         }
     } finally {
         $ErrorActionPreference = $previousEap
@@ -286,7 +392,7 @@ if ($env:AGENT_CODESPACES_NO_SELFPROVISION) {
     [Console]::Error.WriteLine(
         '[agent-codespaces] runtime not provisioned (AGENT_CODESPACES_NO_SELFPROVISION set).'
     )
-    exit 1
+    Exit-Entry 1 python-unavailable
 }
 
 $publicationArgs = @(
@@ -317,7 +423,7 @@ try {
         "[agent-codespaces] Runtime publication refused: $($_.Exception.Message) " +
         'Use explicit installation management to install or repair this runtime.'
     )
-    exit 3
+    Exit-Entry 3 runtime-selection-failed
 }
 $runtimePython = Resolve-RuntimePython -TraceMode normal
 if ($runtimePython) {
@@ -378,7 +484,7 @@ if ($_provisionRc -ne 0) {
         "failed rc=$_provisionRc $((Get-Date).ToUniversalTime().ToString('s'))Z" |
             Set-Content -LiteralPath $statusPath -Encoding utf8
     } catch {}
-    exit $_provisionRc
+    Exit-Entry $_provisionRc bootstrap-failed
 }
 if ($_provisionedPy) {
     try {
@@ -392,4 +498,4 @@ try {
         Set-Content -LiteralPath $statusPath -Encoding utf8
 } catch {}
 [Console]::Error.WriteLine('[agent-codespaces] provisioning completed without a resolvable runtime.')
-exit 1
+Exit-Entry 1 bootstrap-failed

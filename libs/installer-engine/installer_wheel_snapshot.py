@@ -13,15 +13,17 @@ from pathlib import Path
 import re
 import stat
 import sys
-from types import MappingProxyType
-from typing import Any, BinaryIO, Mapping
+from types import MappingProxyType, ModuleType
+from typing import Any, BinaryIO, Mapping, Protocol, TypeVar
 import zipfile
 import zlib
 
 from installer_wheel_inputs import (
-    WheelError, WheelLimits, _check_deadline, _identity, _member_chunks, _ordinary,
+    WheelError, WheelLimits, _check_deadline, _identity, _member_chunks, _ordinary, inspect_archive,
     _unsafe_windows_component, preflight_archive,
 )
+
+_SnapshotRecord = tuple[os.stat_result, os.stat_result, str, int]
 
 
 @contextmanager
@@ -103,7 +105,7 @@ def open_wheel_bundle_snapshot(
     Storage includes both unpacked inputs and retained copies. All byte/count
     bounds and the single deadline are inclusive and supplied by the caller.
     """
-    from installer_dependency_config import native_retained_path
+    from installer_dependency_config import native_retained_path, private_retained_root
 
     _check_deadline(deadline)
     if any(type(value) is not int or value <= 0 for value in (
@@ -154,8 +156,7 @@ def open_wheel_bundle_snapshot(
                     total += member.file_size
                     if total > max_total_bytes or 2 * total > max_snapshot_bytes:
                         raise WheelError("wheel bundle total or storage byte budget exceeded")
-                directory = root / "bundle"
-                directory.mkdir(mode=0o700)
+                directory = private_retained_root(root, error_type=WheelError, name="bundle")
                 for member in members:
                     _check_deadline(deadline)
                     name = member.filename.removeprefix("wheels/")
@@ -184,14 +185,20 @@ def open_wheel_bundle_snapshot(
 
 def _unchanged(
     path: Path, before: os.stat_result, stream: BinaryIO, *, opened: os.stat_result | None = None,
+    allow_hardlinks: bool = False,
 ) -> os.stat_result:
     after = os.fstat(stream.fileno())
+    # Concurrent link/unlink on a shared cache inode updates POSIX ctime without mutating bytes.
+    key = (lambda info: _identity(info)[:4]) if allow_hardlinks else _identity
     changed = []
-    if _identity(after) != _identity(before):
+    if key(after) != key(before):
         changed.append("handle identity")
-    if os.name != "nt" and opened is not None and after.st_ctime_ns != opened.st_ctime_ns:
+    if (
+        not allow_hardlinks and os.name != "nt"
+        and opened is not None and after.st_ctime_ns != opened.st_ctime_ns
+    ):
         changed.append("handle change time")
-    if _identity(_ordinary(path)) != _identity(before):
+    if key(_ordinary(path, allow_hardlinks=allow_hardlinks)) != key(before):
         changed.append("path identity")
     if changed:
         raise WheelError("wheel snapshot input changed: " + ", ".join(changed))
@@ -266,7 +273,7 @@ class WheelSnapshot:
 
     paths: Mapping[str, Path]
     archives: Mapping[str, BinaryIO]
-    _records: Mapping[str, tuple[os.stat_result, os.stat_result, str, int]]
+    _records: Mapping[str, _SnapshotRecord]
     _deadline: float
 
     @property
@@ -494,6 +501,81 @@ class WheelInstallInputs:
         self.snapshot.verify()
 
 
+class _ProcessInputs(Protocol):
+    @property
+    def wheel_inputs(self) -> WheelInstallInputs | WheelReuseInputs | None: ...
+
+
+_Inputs = TypeVar("_Inputs", bound=_ProcessInputs)
+
+
+@contextmanager
+def retained_procutil(
+    inputs: _Inputs, *, source_loader: Callable[[_Inputs], ModuleType],
+    package_loader: Callable[[Path], ModuleType], limits: WheelLimits,
+) -> Iterator[ModuleType]:
+    """Retain process inputs; package execution stays with the runtime caller."""
+    from installer_dependency_policy import _native_retained_path, _private_retained_root, _temporary_inputs
+
+    if not getattr(inputs, "closed_wheel_source", False):
+        yield source_loader(inputs)
+        return
+    wheels = inputs.wheel_inputs
+    if not isinstance(wheels, WheelInstallInputs):
+        raise WheelError("Closed-wheel process ownership requires retained wheel inputs")
+    _check_deadline(wheels.deadline)
+    selected = [item for item in wheels.distributions if item[0] == "agent-procutil"]
+    if len(selected) != 1:
+        raise WheelError("Closed wheels must declare exactly one agent-procutil distribution")
+    _name, version, filename, expected = selected[0]
+    if filename not in wheels.snapshot.paths or expected != wheels.snapshot.digests[filename]:
+        raise WheelError("Closed-wheel process owner differs from its retained binding")
+    path = wheels.snapshot.paths[filename]
+    stream = wheels.snapshot.archives[filename]
+    before, opened, _expected, size = wheels.snapshot._records[filename]
+    _unchanged(path, before, stream, opened=opened)
+    if _digest(stream, size, wheels.deadline) != (expected, size):
+        raise WheelError("Closed-wheel process owner digest changed")
+    facts = inspect_archive(stream, limits=limits, deadline=wheels.deadline)
+    if (
+        re.sub(r"[-_.]+", "-", facts.name).lower() != "agent-procutil"
+        or facts.version != version or facts.tags != ("py3-none-any",)
+        or facts.wheel_metadata["Root-Is-Purelib"] != "true"
+    ):
+        raise WheelError("Closed-wheel process owner must be the selected pure-Python package")
+    members = tuple(name for name in facts.member_hashes if name.startswith("agent_procutil/"))
+    if "agent_procutil/__init__.py" not in members:
+        raise WheelError("Closed-wheel process owner has no package entrypoint")
+    with _temporary_inputs(None) as temporary:
+        root = Path(_native_retained_path(_private_retained_root(Path(temporary))))
+        with zipfile.ZipFile(stream) as archive:
+            for name in members:
+                _check_deadline(wheels.deadline)
+                target = root / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                digest = hashlib.sha256()
+                member = archive.getinfo(name)
+                with target.open("xb") as output:
+                    for chunk in _member_chunks(
+                        stream, archive, member, limit=limits.max_member_bytes,
+                        deadline=wheels.deadline,
+                    ):
+                        digest.update(chunk)
+                        output.write(chunk)
+                if digest.hexdigest() != facts.member_hashes[name]:
+                    raise WheelError("Retained process-owner package content changed")
+        _unchanged(path, before, stream, opened=opened)
+        module = package_loader(root / "agent_procutil" / "__init__.py")
+        try:
+            _check_deadline(wheels.deadline)
+            yield module
+        finally:
+            # Siblings load lazily during launch and guardian preparation.
+            for name in tuple(sys.modules):
+                if name == module.__name__ or name.startswith(module.__name__ + "."):
+                    sys.modules.pop(name, None)
+
+
 @contextmanager
 def open_wheel_snapshot(
     root: Path, archives: Mapping[str, Path], expected: Mapping[str, str], *,
@@ -507,7 +589,7 @@ def open_wheel_snapshot(
     Acquisition uses the original deadline. An optional later finite deadline
     bounds retained verification only after the complete set has been acquired.
     """
-    from installer_dependency_config import native_retained_path
+    from installer_dependency_config import native_retained_path, private_retained_root
 
     retained_path: Callable[[Path], str] = native_retained_path
     root = Path(retained_path(root))
@@ -526,7 +608,7 @@ def open_wheel_snapshot(
     if set(archives) != set(expected):
         raise WheelError("wheel snapshot filename set differs from expected")
     paths, hashes = dict(archives), _selected_hashes(expected, max_wheels, deadline)
-    originals = {}
+    originals: dict[str, tuple[Path, os.stat_result]] = {}
     total = 0
     for name, source in paths.items():
         _check_deadline(deadline)
@@ -541,15 +623,14 @@ def open_wheel_snapshot(
             raise WheelError("wheel snapshot storage byte budget exceeded")
         originals[name] = source, before
     _check_deadline(deadline)
-    directory = root / "wheels"
-    directory.mkdir(mode=0o700)
+    directory = private_retained_root(root, error_type=WheelError, name="wheels")
     retained: dict[str, Path] = {}
     streams: dict[str, BinaryIO] = {}
-    records: dict[str, tuple[os.stat_result, os.stat_result, str, int]] = {}
+    records: dict[str, _SnapshotRecord] = {}
     with ExitStack() as opened:
         with ExitStack() as sources:
             actual = 0
-            source_streams = {}
+            source_streams: dict[str, tuple[BinaryIO, os.stat_result]] = {}
             for name, (source, before) in originals.items():
                 _check_deadline(deadline)
                 stream = sources.enter_context(_open(source))

@@ -1,7 +1,7 @@
 """Git subprocess helper and worktree state classification.
 
-All git operations go through :func:`git` which provides consistent
-error handling, explicit cwd, and machine-readable output.
+The main wrapper and early anchor probe share explicit-aware Git discovery.
+:func:`git` provides consistent error handling, explicit cwd and readable output.
 """
 
 from __future__ import annotations
@@ -17,20 +17,36 @@ import subprocess
 import sys
 import time
 from contextlib import contextmanager
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
-from enum import Enum
 from pathlib import Path
+from typing import Any, cast, overload
+from plugin_resolve.git import resolve_git
 
 
-from . import env_scrub, git_tree_diff, push_timeout
+from . import env_scrub, git_acquisition_budget, git_classification_memo, git_tree_diff, push_timeout
+from .git_process import (
+    ProcessRunner as _ProcessRunner, TextRunner as _TextRunner,
+    execute as _execute_git, current_branch as _probe_current_branch,
+)
 from .checkout_data import preservation_reason
 from .git_repository_environment import (
     _NO_HOOKS_PATH as _NO_HOOKS_PATH,
     _REPOSITORY_CONTEXT_ENV as _REPOSITORY_CONTEXT_ENV,
     repository_identity_env as repository_identity_env,
+    credential_config_scoped,
     identity_scoped,
 )
-from .git_errors import GitError, _redact_args as _redact_args
+from .git_errors import GitError as GitError, _redact_args as _redact_args
+from .git_fetch import _fetch_refspecs as _fetch_refspecs
+from .git_state_types import (
+    _GitProbeOptions,
+    _GitStateFields,
+    FastForwardResult as FastForwardResult,
+    WorktreeBaseResult as WorktreeBaseResult,
+    WorktreeState as WorktreeState,
+    WorktreeStateInfo as WorktreeStateInfo,
+)
 from .repos_registry_reader import RepositoryResolutionError
 from .github_credentials import (
     AccountCredentialError as AccountCredentialError,
@@ -57,42 +73,38 @@ def is_cwd_inside(worktree_path: str) -> bool:
     return cwd == wt or cwd.startswith(wt + os.sep)
 
 
-def resolve_to_anchor(repo_path: Path) -> Path:
-    """Resolve a git worktree path back to its anchor (main checkout).
-
-    If *repo_path* is already the anchor (has a ``.git`` directory), it is
-    returned unchanged. If it is a worktree (has a ``.git`` file),
-    ``git rev-parse --git-common-dir`` finds the shared git dir: an ordinary
-    clone nests it under ``<anchor>/.git``; a pure bare anchor's common dir
-    *is* the anchor itself, tried as a fallback (#7088).
-    """
+def _resolve_to_anchor_uncached(repo_path: Path) -> Path:
     def _probe(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
         from agent_procutil import no_window_kwargs
-
+        env = repository_identity_env()
         return subprocess.run(
-            ["git", "-C", str(cwd), *args], capture_output=True, text=True, timeout=5,
-            env=repository_identity_env(), **no_window_kwargs(),
+            [resolve_git(env=env), "-C", str(cwd), *args], capture_output=True, text=True, timeout=5,
+            env=env, **no_window_kwargs(),
         )
-
     git_path = repo_path / ".git"
     if git_path.is_dir():
-        return repo_path  # already the anchor
+        return repo_path
     if git_path.is_file():
         try:
             r = _probe(repo_path, "rev-parse", "--git-common-dir")
             if r.returncode == 0:
                 common = Path(r.stdout.strip())
-                if not common.is_absolute():
-                    common = (repo_path / common).resolve()
-                anchor = common.parent  # common is the shared .git dir
+                common = common if common.is_absolute() else (repo_path / common).resolve()
+                anchor = common.parent
                 if (anchor / ".git").is_dir():
                     return anchor
-                bare = _probe(common, "rev-parse", "--is-bare-repository")
+                bare = _probe(common, "--git-dir", str(common), "rev-parse", "--is-bare-repository")
                 if bare.returncode == 0 and bare.stdout.strip() == "true":
                     return common
         except Exception:
             pass
     return repo_path
+
+
+def resolve_to_anchor(repo_path: Path) -> Path:
+    """Resolve a git worktree path back to its anchor (#7088); memoized inside config-cache scopes."""
+    from .config_cache import memoize_in_scope
+    return memoize_in_scope(_resolve_to_anchor_uncached, repo_path)
 
 
 #: A hooks directory guaranteed to hold no hooks, used to disable a repo's
@@ -102,18 +114,74 @@ def resolve_to_anchor(repo_path: Path) -> Path:
 #: protection is unaffected. #3707.
 
 
+@overload
 def git(
     *args: str,
     cwd: str | Path | None = None,
     check: bool = True,
     capture: bool = True,
     timeout: float | None = None,
+    soft_timeout: float | None = None,
+    no_hooks: bool = False,
+    kill_tree: bool = False,
+    isolated_repository: bool = False,
+    auth_acquisition: bool = False,
+    input_data: None = None,
+    observation_deadline: float | None = None,
+    extra_config: tuple[tuple[str, str], ...] = (),
+) -> subprocess.CompletedProcess[str]: ...
+
+
+@overload
+def git(
+    *args: str,
+    cwd: str | Path | None = None,
+    check: bool = True,
+    capture: bool = True,
+    timeout: float | None = None,
+    soft_timeout: float | None = None,
+    no_hooks: bool = False,
+    kill_tree: bool = False,
+    isolated_repository: bool = False,
+    auth_acquisition: bool = False,
+    input_data: bytes,
+    observation_deadline: float | None = None,
+    extra_config: tuple[tuple[str, str], ...] = (),
+) -> subprocess.CompletedProcess[bytes]: ...
+
+
+@overload
+def git(
+    *args: str,
+    cwd: str | Path | None = None,
+    check: bool = True,
+    capture: bool = True,
+    timeout: float | None = None,
+    soft_timeout: float | None = None,
+    no_hooks: bool = False,
+    kill_tree: bool = False,
+    isolated_repository: bool = False,
+    auth_acquisition: bool = False,
+    input_data: bytes | None,
+    observation_deadline: float | None = None,
+    extra_config: tuple[tuple[str, str], ...] = (),
+) -> subprocess.CompletedProcess[str] | subprocess.CompletedProcess[bytes]: ...
+
+
+def git(
+    *args: str,
+    cwd: str | Path | None = None,
+    check: bool = True,
+    capture: bool = True,
+    timeout: float | None = None,
+    soft_timeout: float | None = None,
     no_hooks: bool = False,
     kill_tree: bool = False,
     isolated_repository: bool = False,
     auth_acquisition: bool = False,
     input_data: bytes | None = None,
     observation_deadline: float | None = None,
+    extra_config: tuple[tuple[str, str], ...] = (),
 ) -> subprocess.CompletedProcess[str] | subprocess.CompletedProcess[bytes]:
     """Run a git command with consistent error handling.
 
@@ -124,6 +192,7 @@ def git(
         capture: If True, capture stdout and stderr.
         timeout: Optional subprocess bound; None preserves unbounded network ops.
             Inspection callers pass a bound to prevent stalled probes.
+        soft_timeout: Warn after output inactivity without renewing the hard bound.
         observation_deadline: Optional absolute monotonic, cleanup-inclusive
             deadline for independently contained text observations; never persisted.
         no_hooks: If True, run with ``-c core.hooksPath=<empty>`` so a repo's client-side
@@ -141,63 +210,44 @@ def git(
     """
     if observation_deadline is not None and not _windows_observation():
         raise push_timeout.ObservationUnavailable("bounded observation is Windows-only")
-    prefix = ["-c", f"core.hooksPath={_NO_HOOKS_PATH}"] if no_hooks else []
-    cmd = ["git", *prefix, *args]
-    env = repository_identity_env() if isolated_repository or identity_scoped() else os.environ.copy()
+    prefix = (["-c", f"core.hooksPath={_NO_HOOKS_PATH}"] if no_hooks else []) + [a for k, v in extra_config for a in ("-c", f"{k}={v}")]
+    env = (
+        repository_identity_env(preserve_credentials=credential_config_scoped())
+        if isolated_repository or identity_scoped() else os.environ.copy()
+    )
     from .update_auth_context import repository_environment, run_acquisition
     env = repository_environment(env)
     env = env_scrub.scrub_python_runtime_env({**env, "GIT_TERMINAL_PROMPT": "0"})
+    cmd = [resolve_git(env=env, cwd=cwd), *git_acquisition_budget.git_prefix(args), *prefix, *args]
 
-    def execute():
-        if observation_deadline is not None:
-            return push_timeout.run_bounded(
-                cmd, cwd=cwd, env=env, timeout=timeout,
-                observation_deadline=observation_deadline,
-                **({"binary": True, "input": input_data} if input_data is not None else {}),
-            )
+    def execute() -> subprocess.CompletedProcess[str] | subprocess.CompletedProcess[bytes]:
+        timeout = git_acquisition_budget.remaining_timeout(requested_timeout)
         from agent_procutil import no_window_kwargs
-
-        if kill_tree and timeout is not None:
-            return push_timeout.run_bounded(
-                cmd, cwd=cwd, env=env, timeout=timeout,
-                **({"binary": True, "input": input_data} if input_data is not None else {}),
-            )
-        io = (
-            {"input": input_data} if input_data is not None
-            else {"text": True, "encoding": "utf-8", "errors": "replace"}
-        )
-        return subprocess.run(
-            cmd, cwd=cwd, capture_output=capture, env=env, timeout=timeout, **io,
-            **no_window_kwargs(),
+        return _execute_git(
+            cmd, cwd=cwd, env=env, capture=capture, timeout=timeout,
+            kill_tree=git_acquisition_budget.effective_kill_tree(kill_tree, capture=capture, timeout=timeout),
+            input_data=input_data, observation_deadline=observation_deadline,
+            run=cast(_ProcessRunner, subprocess.run),
+            bounded_run=cast(_ProcessRunner, push_timeout.run_bounded),
+            window_options=no_window_kwargs,
+            soft_timeout=soft_timeout,
         )
 
-    result = run_acquisition(execute, repository=True) if auth_acquisition else execute()
+    requested_timeout = timeout
+    result = (
+        cast(
+            subprocess.CompletedProcess[str] | subprocess.CompletedProcess[bytes],
+            run_acquisition(execute, repository=True),
+        )
+        if auth_acquisition else execute()
+    )
     if check and result.returncode != 0:
-        raise GitError(cmd, result.returncode, result.stderr.strip())
+        stderr = result.stderr.decode("utf-8", errors="replace") if isinstance(result.stderr, bytes) else result.stderr
+        raise GitError(cmd, result.returncode, stderr.strip())
     return result
 
 
-class WorktreeState(str, Enum):
-    """Worktree state classification.
-
-    Every value except :attr:`CONVO` is produced by :func:`classify_worktree`
-    from pure git inspection.  ``CONVO`` is a *session-derived* refinement of
-    ``UNUSED`` -- a clean, commit-less worktree whose Copilot session
-    nonetheless held conversation turns -- layered on by
-    :func:`refine_state_with_session`.  It lives in this enum (rather than as a
-    private render flag) so the tmux status bar and the picker data contract
-    (``list --json --classify``) share one display vocabulary.
-    """
-
-    ACTIVE = "active"
-    WIP = "wip"
-    DIRTY = "dirty"
-    UNUSED = "unused"
-    CONVO = "convo"
-    COMPLETED = "completed"
-    GONE = "gone"
-    ORPHAN = "orphan"
-    UNKNOWN = "unknown"
+_DEFAULT_GIT = git
 
 
 def refine_state_with_session(state: WorktreeState, turns: int) -> WorktreeState:
@@ -218,75 +268,6 @@ def refine_state_with_session(state: WorktreeState, turns: int) -> WorktreeState
     if state == WorktreeState.UNUSED and turns > 0:
         return WorktreeState.CONVO
     return state
-
-
-@dataclass
-class WorktreeStateInfo:
-    """Result of classifying a worktree's git state."""
-
-    state: WorktreeState
-    ahead: int = 0
-    behind: int = 0
-    dirty: int = 0
-    title: str = ""
-    current_branch: str | None = None
-    """The worktree's actual HEAD branch (None if detached or unreadable)."""
-    branch_drift: bool = False
-    """True when the worktree's HEAD is on a different branch than tracked."""
-    fetch_failed: bool = False
-    """True when a requested fetch either failed outright (network down,
-    remote unreachable -- classification proceeded on stale local refs) OR
-    could not be confirmed after an actual fetch attempt (a timeout on the
-    fetch itself or a later probe) -- both cases mean a `fetch=True`
-    caller must not treat the result as refreshed evidence. Always False
-    when ``fetch=False`` (no fetch was attempted) or classification short-
-    circuited before reaching the fetch (GONE/zombie/ACTIVE)."""
-    fetch_requested: bool = False
-    """True only when ``fetch=True`` actually reached the point of
-    attempting a fetch (i.e. classification proceeded past the GONE/zombie/
-    ACTIVE short-circuits). A caller must derive "was this genuinely
-    refreshed" as ``fetch_requested and not fetch_failed`` -- `fetch_failed`
-    alone is insufficient, since it stays False when no fetch was ever
-    attempted (e.g. the caller passed ``fetch=False``), which would
-    otherwise let a fetch-free classification masquerade as refreshed."""
-
-
-@dataclass
-class FastForwardResult:
-    """Outcome of attempting to fast-forward a worktree to its upstream.
-
-    ``updated`` is True only when commits were actually advanced.  ``reason``
-    is a stable token describing what happened (or why nothing did):
-
-    - ``updated``     -- fast-forwarded ``behind`` commits onto the branch.
-    - ``up-to-date``  -- clean and already level with upstream (no-op).
-    - ``dirty``       -- working tree has uncommitted changes; skipped.
-    - ``ahead``       -- branch has local commits, none behind; skipped.
-    - ``diverged``    -- branch has both local commits and is behind; skipped.
-    - ``detached``    -- HEAD is detached; skipped.
-    - ``no-upstream`` -- the upstream ref does not exist; skipped.
-    - ``orphan``      -- no merge base with upstream; skipped.
-    - ``gone``        -- the worktree path/.git is missing; skipped.
-    - ``ff-failed``   -- the fast-forward merge itself failed; skipped.
-
-    ``fetch_error``: the requested fetch failed (compared to the last-known ref).
-    """
-
-    updated: bool
-    reason: str
-    behind: int = 0
-    ahead: int = 0
-    fetch_error: str | None = None
-
-
-@dataclass
-class WorktreeBaseResult:
-    """Fresh-base resolution for worktree creation or local source binding."""
-
-    start_point: str
-    fetched: bool
-    fetch_error: str | None
-    anchor: FastForwardResult
 
 
 def _rev_count(rangespec: str, *, cwd: str | Path) -> int:
@@ -316,18 +297,10 @@ def _get_current_branch_safe(
     observation_deadline: float | None = None,
 ) -> str | None:
     """Return the worktree's current branch, or None if detached/unreadable."""
-    options = {}
-    if timeout is not None:
-        options["timeout"] = timeout
-    if kill_tree:
-        options["kill_tree"] = True
-    if observation_deadline is not None:
-        options["observation_deadline"] = observation_deadline
-    result = git("rev-parse", "--abbrev-ref", "HEAD", cwd=cwd, check=False, **options)
-    if result.returncode != 0:
-        return None
-    name = result.stdout.strip()
-    return None if name == "HEAD" else name
+    return _probe_current_branch(
+        cwd, timeout=timeout, kill_tree=kill_tree, observation_deadline=observation_deadline,
+        run=cast(_TextRunner, git), use_file_probe=git is _DEFAULT_GIT,
+    )
 
 
 def current_branch(
@@ -375,17 +348,17 @@ def classify_worktree(
         if observation_deadline is not None:
             raise push_timeout.ObservationUnavailable("bounded observation is Windows-only")
         from .git_observation_legacy import classify
-        return classify(
+        legacy_classify = cast(Callable[..., WorktreeStateInfo], classify)
+        return legacy_classify(
             sys.modules[__name__], worktree_path, branch, fetch=fetch, remote=remote,
             default_branch=default_branch, active_paths=active_paths,
         )
     path = Path(worktree_path)
-    if not path.exists():
-        return WorktreeStateInfo(state=WorktreeState.GONE)
-
-    # A directory without .git is an incomplete/removed checkout.
-    if not (path / ".git").exists():
-        return WorktreeStateInfo(state=WorktreeState.GONE)
+    if not path.exists() or not (path / ".git").exists():
+        # A missing checkout (or one without .git) is GONE unless dehydrated.
+        from .checkout_hydration_catalog import is_dehydrated_checkout
+        held = is_dehydrated_checkout(path)
+        return WorktreeStateInfo(state=WorktreeState.DEHYDRATED if held else WorktreeState.GONE)
 
     deadline = _observation_deadline(observation_deadline)
     norm = worktree_path.rstrip("/\\")
@@ -405,7 +378,7 @@ def classify_worktree(
                 state=WorktreeState.ACTIVE, current_branch=actual_branch, branch_drift=drift,
             )
         return _classify_git_state(
-            path, actual_branch if drift else branch, upstream,
+            path, cast(str, actual_branch) if drift else branch, upstream,
             fetch=fetch, remote=remote, default_branch=default_branch,
             actual_branch=actual_branch, drift=drift,
             observation_deadline=deadline,
@@ -440,18 +413,18 @@ def _classify_git_state(
     deadline = _observation_deadline(observation_deadline) if _windows_observation() else None
     fetch_started = False
 
-    def _g(*args):
+    def _g(*args: str) -> subprocess.CompletedProcess[str]:
         nonlocal fetch_started
         try:
-            options = (
-                _observation_options(deadline) if deadline is not None
+            options: _GitProbeOptions = (
+                cast(_GitProbeOptions, _observation_options(deadline)) if deadline is not None
                 else {"timeout": _CLASSIFY_GIT_TIMEOUT}
             )
             result = git(*args, cwd=path, check=False, **options)
         except (subprocess.TimeoutExpired, push_timeout.ObservationUnavailable) as error:
             if args[0] == "fetch" and getattr(error, "observation_started", deadline is None):
                 fetch_started = True
-            error.fetch_requested = fetch_started
+            setattr(error, "fetch_requested", fetch_started)
             raise
         if args[0] == "fetch":
             fetch_started = True
@@ -461,14 +434,83 @@ def _classify_git_state(
     # never masquerade as confirmed refreshed evidence for cleanup.
     fetch_failed = False
     if fetch:
-        fetch_r = _g("fetch", remote, default_branch, "--quiet")
-        fetch_failed = fetch_r.returncode != 0
+        fetch_key = git_classification_memo.fetch_scope_key(path, remote, default_branch)
+        in_backoff_scope = git_classification_memo.fetch_backoff_active()
+        if in_backoff_scope and git_classification_memo.fetch_backed_off(fetch_key):
+            fetch_failed = True
+        elif not (in_backoff_scope and git_classification_memo.fetch_satisfied_in_scope(fetch_key, worktree_path=str(path))):
+            try:
+                fetch_r = _g("fetch", "--no-tags", remote, default_branch, "--quiet")
+            except subprocess.TimeoutExpired:
+                if fetch_started and in_backoff_scope:
+                    git_classification_memo.note_fetch_timeout(fetch_key)
+                raise
+            fetch_failed = fetch_r.returncode != 0
+            if not fetch_failed:
+                git_classification_memo.note_fetch_succeeded(fetch_key, worktree_path=str(path))
 
     # Dirty check
     result = _g("status", "--porcelain")
     dirty_lines = [ln for ln in result.stdout.splitlines() if ln.strip()]
     dirty_count = len(dirty_lines)
+    fields: _GitStateFields = dict(
+        current_branch=actual_branch, branch_drift=drift,
+        fetch_requested=fetch, fetch_failed=fetch_failed,
+    )
 
+    # Branch-level probes depend only on refs the memo key reads from files,
+    # so an idle worktree reuses its last settled answer with zero spawns. A
+    # failed dirty check is not evidence of a clean, readable repository.
+    memo_key = git_classification_memo.key(path, effective_branch, upstream, dirty_count > 0)
+    memo_key = memo_key if result.returncode == 0 else None
+    cached = git_classification_memo.lookup(memo_key, dirty=dirty_count, **fields)
+    if cached is not None:
+        return cached
+    reusable = result.returncode == 0
+
+    cherry_timed_out = patch_id_only = False
+
+    def _probe(*args: str, timeout_cap: float | None = None) -> subprocess.CompletedProcess[str]:
+        nonlocal reusable, cherry_timed_out, patch_id_only
+        try:
+            if timeout_cap is None:
+                probe = _g(*args)
+            else:
+                opts: _GitProbeOptions = (
+                    cast(_GitProbeOptions, _observation_options(deadline, cap=timeout_cap))
+                    if deadline is not None else {"timeout": min(_CLASSIFY_GIT_TIMEOUT, timeout_cap)}
+                )
+                probe = git(*args, cwd=path, check=False, **opts)
+        except subprocess.TimeoutExpired:
+            if args and args[0] == "cherry" and timeout_cap is not None:
+                cherry_timed_out = True
+                git_classification_memo.note_cherry_timeout(memo_key)
+            else:
+                reusable = False
+            raise
+        if not git_classification_memo.reusable(args, probe):
+            patch_id_only, reusable = (True, reusable) if (probe.returncode == 0 and args and args[0] == "cherry") else (patch_id_only, False)
+        return probe
+
+    from . import display_observation_memo
+    skip_cherry = display_observation_memo.active() and git_classification_memo.cherry_backed_off(memo_key)
+    info = _classify_branch(_probe, path, effective_branch, upstream, dirty_count, fields, skip_cherry=skip_cherry)
+    cherry_provisional = cherry_timed_out or skip_cherry or patch_id_only
+    git_classification_memo.store(
+        memo_key, info, reusable=reusable and not cherry_provisional,
+        provisional_ttl=git_classification_memo.CHERRY_BACKOFF_SECONDS if (cherry_provisional and reusable) else None,
+    )
+    return info
+
+
+_CHERRY_MAX_BEHIND, _FAR_BEHIND_CHERRY_TIMEOUT = 500, 1.0
+
+
+def _classify_branch(
+    _g: Callable[..., subprocess.CompletedProcess[str]], path: Path, effective_branch: str,
+    upstream: str, dirty_count: int, fields: _GitStateFields, *, skip_cherry: bool = False,
+) -> WorktreeStateInfo:
+    """Branch-level classification after the dirty check (memoizable)."""
     # Ahead / behind in one spawn.  A symmetric-difference count also lets us
     # defer merge-base: unrelated histories necessarily have commits on both
     # sides, while an all-ahead or all-behind pair already shares an ancestor.
@@ -497,113 +539,67 @@ def _classify_git_state(
         return merge_base
 
     if (not counts_ok or (ahead > 0 and behind > 0)) and _merge_base() is None:
-        return WorktreeStateInfo(
-            state=WorktreeState.ORPHAN, dirty=dirty_count,
-            current_branch=actual_branch, branch_drift=drift,
-            fetch_requested=fetch, fetch_failed=fetch_failed,
-        )
-
+        return WorktreeStateInfo(state=WorktreeState.ORPHAN, dirty=dirty_count, **fields)
     if not counts_ok:
-        # Failed counts are not genuinely zero ahead. With a valid merge base,
-        # neither ORPHAN nor the zero-ahead squash/reflog heuristic is evidence.
-        # Retain UNKNOWN until a later uncontended observation.
-        return WorktreeStateInfo(
-            state=WorktreeState.UNKNOWN, dirty=dirty_count,
-            current_branch=actual_branch, branch_drift=drift,
-            fetch_requested=fetch, fetch_failed=fetch_failed,
-        )
-
-    # Last commit subject as fallback title
+        return WorktreeStateInfo(state=WorktreeState.UNKNOWN, dirty=dirty_count, **fields)
     title = ""
     if ahead > 0:
-        title_r = _g(
-            "--no-pager", "log", "-1", "--format=%s", effective_branch,
-        )
+        title_r = _g("--no-pager", "log", "-1", "--format=%s", effective_branch)
         if title_r.returncode == 0:
             title = title_r.stdout.strip()
             if len(title) > 60:
                 title = title[:57] + "..."
 
-    _drift_fields = dict(
-        current_branch=actual_branch, branch_drift=drift,
-        fetch_requested=fetch, fetch_failed=fetch_failed,
-    )
-
     if dirty_count > 0:
-        return WorktreeStateInfo(
-            state=WorktreeState.DIRTY,
-            ahead=ahead, behind=behind, dirty=dirty_count, title=title,
-            **_drift_fields,
-        )
+        return WorktreeStateInfo(state=WorktreeState.DIRTY, ahead=ahead, behind=behind, dirty=dirty_count, title=title, **fields)
 
     if ahead == 0:
-        # Check reflog for past commits (squash-merged back)
-        reflog = _g(
-            "--no-pager", "reflog", "show", effective_branch, "--format=%gs",
-        )
-        has_commits = any(
-            ln.startswith("commit")
-            for ln in (reflog.stdout or "").splitlines()
-        )
-        state = WorktreeState.COMPLETED if has_commits else WorktreeState.UNUSED
+        reflog = _g("--no-pager", "reflog", "show", effective_branch, "--format=%gs")
+        has_commits = any(ln.startswith("commit") for ln in (reflog.stdout or "").splitlines())
         return WorktreeStateInfo(
-            state=state, ahead=0, behind=behind, title="",
-            **_drift_fields,
+            state=WorktreeState.COMPLETED if has_commits else WorktreeState.UNUSED,
+            ahead=0, behind=behind, title="", **fields,
         )
 
-    # Branch has commits -- check if changes already in master (squash-merged).
-    #
-    # Use `git cherry` for patch-id comparison: it detects equivalent
-    # patches even when commit SHAs differ (squash-merge) and even when
-    # upstream later modified the same files.  Lines starting with "-"
-    # are already on upstream; "+" means unmerged.
-    cherry_r = _g("cherry", upstream, effective_branch)
-    if cherry_r.returncode == 0 and cherry_r.stdout.strip():
-        unmerged = [ln for ln in cherry_r.stdout.splitlines()
-                    if ln.startswith("+")]
-        if not unmerged:
-            return WorktreeStateInfo(
-                state=WorktreeState.COMPLETED,
-                ahead=ahead, behind=behind, title=title,
-                **_drift_fields,
-            )
+    # Check patch-id equivalence; bound far-behind scans so stale branches fall
+    # through to O(changed-files) tree comparison instead of timing out UNKNOWN.
+    cherry_r = None
+    if not skip_cherry:
+        try:
+            cherry_r = _g("cherry", upstream, effective_branch, **(
+                {"timeout_cap": _FAR_BEHIND_CHERRY_TIMEOUT} if behind > _CHERRY_MAX_BEHIND else {}
+            ))
+        except subprocess.TimeoutExpired:
+            cherry_r = None
+    if cherry_r is not None and cherry_r.returncode == 0 and cherry_r.stdout.strip() and not any(
+        ln.startswith("+") for ln in cherry_r.stdout.splitlines()
+    ):
+        return WorktreeStateInfo(state=WorktreeState.COMPLETED, ahead=ahead, behind=behind, title=title, **fields)
 
     # Fallback: direct blob comparison for cases git-cherry can't match
     # (e.g. content arrived on upstream via a different patch shape).
     merge_base = _merge_base()
     if merge_base is None:
-        return WorktreeStateInfo(
-            state=WorktreeState.ORPHAN, dirty=dirty_count,
-            current_branch=actual_branch, branch_drift=drift,
-            fetch_requested=fetch, fetch_failed=fetch_failed,
-        )
+        return WorktreeStateInfo(state=WorktreeState.ORPHAN, dirty=dirty_count, **fields)
     try:
         branch_changes = git_tree_diff.read(_g, merge_base, effective_branch)
         if not branch_changes:
-            return WorktreeStateInfo(
-                state=WorktreeState.UNUSED,
-                ahead=ahead, behind=behind, title=title,
-                **_drift_fields,
-            )
+            return WorktreeStateInfo(state=WorktreeState.UNUSED, ahead=ahead, behind=behind, title=title, **fields)
         upstream_objects = git_tree_diff.read_objects(_g, upstream, branch_changes)
     except git_tree_diff.TreeDiffError as exc:
         log.warning("classify_worktree: tree comparison failed for %s: %s", path, exc)
-        return WorktreeStateInfo(
-            state=WorktreeState.UNKNOWN,
-            ahead=ahead, behind=behind, title=title,
-            **_drift_fields,
-        )
+        return WorktreeStateInfo(state=WorktreeState.UNKNOWN, ahead=ahead, behind=behind, title=title, **fields)
 
     # Upstream-only changes do not make this branch WIP. Compare object IDs
     # only on paths changed by the branch, without two Git children per path.
-    unmerged = any(
+    has_unmerged = any(
         upstream_objects.get(file, "0" * len(after)) != after
         for file, (_before, after) in branch_changes.items()
     )
     return WorktreeStateInfo(
-        state=WorktreeState.WIP if unmerged else WorktreeState.COMPLETED,
+        state=WorktreeState.WIP if has_unmerged else WorktreeState.COMPLETED,
         ahead=ahead, behind=behind, title=title,
-        **_drift_fields,
+        **fields,
     )
 
 
@@ -647,12 +643,9 @@ def ensure_remote(name: str, url: str, *, cwd: str | Path) -> bool:
     return result.returncode == 0
 
 
-#: Default bound (seconds) for a network ``fetch``. An unbounded fetch hangs the
-#: whole flow when the remote is unreachable (Gitea down / offline) -- every
-#: fetch caller here is best-effort or has a fast-path fallback, so a stalled
-#: fetch should fail fast, not wedge push-changes / create-pr / pr-status /
-#: sync. Generous enough for a slow-but-live remote; callers may override.
-DEFAULT_FETCH_TIMEOUT = 30.0
+#: Hard ceiling for network fetch, including quiet credential acquisition.
+#: Its output-idle warning is separate from this non-renewable hard ceiling.
+DEFAULT_FETCH_TIMEOUT = git_acquisition_budget.NETWORK_HARD_TIMEOUT
 
 
 def fetch(
@@ -661,29 +654,40 @@ def fetch(
 ) -> None:
     """Fetch from a remote (auto-authenticating cross-account remotes; #29).
 
-    Bounded by ``timeout`` (default :data:`DEFAULT_FETCH_TIMEOUT`): a stall past it is a
-    :class:`GitError` (returncode 124), a best-effort fetch failure to every caller;
-    ``timeout=None`` is unbounded. ``branch`` explicitly refreshes that tracking
-    ref even when the remote's configured fetch refspec excludes it.
+    Background output inactivity warns after 30 seconds; its hard ceiling is five minutes.
+    Explicit shorter timeouts and enclosing acquisition budgets still apply.
+    ``None`` retains the hard ceiling for background acquisition. Foreground
+    creation explicitly selects ``None`` to wait for completion; numeric or
+    enclosing budgets still apply.
+    Foreground creation reports elapsed stage heartbeats during quiet fetches
+    instead of requesting a stream-idle timer from the unbounded process owner.
+    Hard expiry raises :class:`GitError` (returncode 124). ``branch`` refreshes
+    its tracking ref independently of configured fetch mappings.
     """
-    refspec = [f"+refs/heads/{branch}:refs/remotes/{remote}/{branch}"] if branch else []
-    try:
-        git(
-            *_auth_config_args(remote, cwd=cwd), "fetch", remote, "--quiet", *refspec,
-            cwd=cwd, timeout=timeout, isolated_repository=isolated_repository,
-            auth_acquisition=True, **({"no_hooks": True} if no_hooks else {}),
-        )
-    except subprocess.TimeoutExpired as exc:
-        raise GitError(
-            ["git", "fetch", remote, "--quiet", *refspec], 124,
-            f"fetch from '{remote}' timed out after {timeout}s "
-            "(remote unreachable?)",
-        ) from exc
+    _fetch_branches(
+        remote, cwd=cwd, branches=(branch,) if branch else (), timeout=timeout,
+        isolated_repository=isolated_repository, no_hooks=no_hooks,
+    )
 
 
-def rebase(onto: str, *, cwd: str | Path) -> bool:
-    """Rebase the current branch onto a ref. Returns True on success."""
-    result = git("rebase", onto, cwd=cwd, check=False, no_hooks=True)
+def _fetch_branches(
+    remote: str, *, cwd: str | Path, branches: tuple[str, ...],
+    timeout: float | None = DEFAULT_FETCH_TIMEOUT,
+    isolated_repository: bool = False, no_hooks: bool = False,
+    tracking_remote: str | None = None,
+) -> None:
+    destination = remote if tracking_remote is None else tracking_remote
+    _fetch_refspecs(
+        remote, cwd=cwd,
+        refspec=tuple(f"+refs/heads/{branch}:refs/remotes/{destination}/{branch}" for branch in branches),
+        timeout=timeout, isolated_repository=isolated_repository, no_hooks=no_hooks,
+    )
+
+
+def rebase(onto: str, *, cwd: str | Path, after: str | None = None) -> bool:
+    """Rebase the current branch, replaying only commits after ``after`` if set."""
+    args = ("--onto", onto, after) if after else (onto,)
+    result = git("rebase", *args, cwd=cwd, check=False, no_hooks=True)
     if result.returncode != 0:
         git("rebase", "--abort", cwd=cwd, check=False)
         return False
@@ -833,6 +837,8 @@ class PushResult:
     stdout: str = ""
     rebase_base_sha: str = ""
     published_head_sha: str = ""
+    head_repo: str = ""
+    head_identity: str = ""
 
     def __bool__(self) -> bool:
         return self.ok
@@ -894,6 +900,7 @@ def push(
     cwd: str | Path,
     force_with_lease: bool = False,
     force_with_lease_expect: str | None = None,
+    force: bool = False,
     allow_history_rewrite: bool = False,
     timeout: float | None = push_timeout.DEFAULT_PUSH_TIMEOUT,
 ) -> PushResult:
@@ -905,15 +912,18 @@ def push(
     Unlike ``rebase``, this is NEVER given ``no_hooks=True`` (#3561): a real pre-push release guard
     must be allowed to block a push. Worktree callers wrap this with ``hooks.allow_pr_push()``.
     """
-    if allow_history_rewrite and not force_with_lease_expect:
-        return PushResult(ok=False, stderr="History rewrites require an exact expected-head lease.")
+    from . import git_push_transport
+    if error := git_push_transport.validate_force_push(
+        branch, allow_history_rewrite=allow_history_rewrite,
+        force_with_lease=force_with_lease, force_with_lease_expect=force_with_lease_expect, force=force,
+    ):
+        return PushResult(ok=False, stderr=error)
     if force_with_lease_expect and not allow_history_rewrite and not is_commit_ancestor(
         force_with_lease_expect, branch.split(":", 1)[0] if ":" in branch else branch, cwd=cwd):
         return PushResult(ok=False, stderr=f"Refusing: {force_with_lease_expect} not an ancestor.")
-    from .git_push_transport import push as transport
-    return transport(
+    return git_push_transport.push(
         remote, branch, cwd=cwd, force_with_lease=force_with_lease,
-        force_with_lease_expect=force_with_lease_expect, timeout=timeout,
+        force_with_lease_expect=force_with_lease_expect, force=force, timeout=timeout,
     )
 
 
@@ -1037,9 +1047,11 @@ def _gh_token_for_owner(owner: str) -> str | None:
     try:
         result = subprocess.run(
             [executable, "auth", "token", "--user", owner],
-            capture_output=True, text=True, timeout=60, **no_window_kwargs(),
+            capture_output=True, text=True, timeout=git_acquisition_budget.remaining_timeout(60),
+            **no_window_kwargs(),
         )
     except (OSError, subprocess.SubprocessError):
+        git_acquisition_budget.remaining_timeout(None)
         return None
     if result.returncode != 0:
         return None
@@ -1058,7 +1070,7 @@ def gh_token_for_account(account: str) -> str | None:
 
 
 @contextmanager
-def _credential_pin_lock(repo_path: Path, git_dir: str):
+def _credential_pin_lock(repo_path: Path, git_dir: str) -> Iterator[None]:
     """Serialize concurrent :func:`pin_git_credential` calls on one checkout.
 
     An interprocess file lock (same OS-native primitive as the binstub
@@ -1252,9 +1264,10 @@ def _active_gh_account() -> str | None:
     try:
         result = subprocess.run(
             ["gh", "auth", "status"],
-            capture_output=True, text=True, timeout=10,
+            capture_output=True, text=True, timeout=git_acquisition_budget.remaining_timeout(10),
         )
     except Exception:
+        git_acquisition_budget.remaining_timeout(None)
         return None
     # `gh auth status` prints per-account blocks; the active one carries a
     # following "Active account: true" line. Track the most recent
@@ -1448,54 +1461,25 @@ def prepare_worktree_base(
     :func:`fast_forward_worktree` and is attempted only when the anchor is
     checked out on its configured default branch.
     """
-    anchor_path = Path(anchor)
-    fetched = False
-    fetch_error: str | None = None
-    if has_remote(remote, cwd=anchor_path):
-        try:
-            fetch(remote, cwd=anchor_path)
-            fetched = True
-        except Exception as exc:
-            fetch_error = str(exc)
+    from .worktree_base_preparation import prepare_worktree_base as prepare
 
-    start_point = resolve_start_point(
-        remote,
-        default_branch,
-        cwd=anchor_path,
-    )
-    branch = current_branch(anchor_path)
-    if not fast_forward_anchor:
-        anchor_result = FastForwardResult(False, "disabled")
-    elif branch is None:
-        anchor_result = FastForwardResult(False, "detached")
-    elif branch != default_branch:
-        anchor_result = FastForwardResult(False, "non-default-branch")
-    else:
-        anchor_result = fast_forward_worktree(
-            anchor_path,
-            remote=remote,
-            default_branch=default_branch,
-            do_fetch=False,
-        )
-    return WorktreeBaseResult(
-        start_point=start_point,
-        fetched=fetched,
-        fetch_error=fetch_error,
-        anchor=anchor_result,
+    return prepare(
+        Path(anchor), remote=remote, default_branch=default_branch,
+        fast_forward_anchor=fast_forward_anchor,
     )
 
 
 def create_worktree(
-    anchor: str | Path,
-    worktree_path: str,
-    branch: str,
-    start_point: str,
+    anchor: str | Path, worktree_path: str, branch: str, start_point: str, *, sparse: Any = None,
 ) -> None:
-    """Create a new git worktree on a new branch."""
-    git(
-        "worktree", "add", worktree_path, "-b", branch, start_point, "--quiet",
-        cwd=anchor,
-    )
+    """Create a new git worktree on a new branch (long paths enabled on Windows)."""
+    from . import git_longpaths, sparse_checkout
+
+    git_longpaths.ensure_repository(anchor)
+    if sparse is not None:
+        sparse_checkout.create_sparse_worktree(anchor, worktree_path, branch, start_point, sparse)
+        return
+    git(*git_longpaths.invocation_args(), "worktree", "add", worktree_path, "-b", branch, start_point, "--quiet", cwd=anchor)
 
 
 def remove_worktree(anchor: str | Path, worktree_path: str) -> bool:
@@ -1506,17 +1490,54 @@ def remove_worktree(anchor: str | Path, worktree_path: str) -> bool:
     if reason := preservation_reason(target):
         raise ValueError(reason)
     result = git(
-        "worktree", "remove", str(target), "--force",
-        cwd=anchor, check=False,
+        "worktree", "remove", str(target), "--force", cwd=anchor, check=False,
+        extra_config=(("core.longpaths", "true"), ("core.fsmonitor", "false")),
     )
     return result.returncode == 0
 
 
 def delete_branch(name: str, *, cwd: str | Path, force: bool = False) -> bool:
-    """Delete a local branch. Returns True on success."""
-    flag = "-D" if force else "-d"
-    result = git("branch", flag, name, cwd=cwd, check=False)
+    """Delete a local branch. Returns True on success.
+
+    Refuses a branch retained by a dehydrated checkout: it is the only durable
+    copy of that checkout's HEAD until rehydration.
+    """
+    from . import checkout_hydration_catalog
+
+    try:
+        with checkout_hydration_catalog.reservation_lock(cwd):
+            holder = checkout_hydration_catalog.dehydrated_branch_holder(cwd, name)
+            if holder:
+                log.warning("Refusing to delete branch %s: retained by dehydrated worktree %s", name, holder)
+                return False
+            flag = "-D" if force else "-d"
+            result = git("branch", flag, name, cwd=cwd, check=False)
+    except checkout_hydration_catalog.CatalogError as exc:
+        log.warning("Refusing to delete branch %s: %s", name, exc)
+        return False
     return result.returncode == 0
+
+
+def force_branch(name: str, target: str, *, cwd: str | Path, config: object = None) -> str | None:
+    """``git branch -f name target`` unless a dehydrated checkout retains ``name``.
+
+    The reservation check and the ref write run under the repository's
+    reservation lock, so a concurrent dehydration cannot interleave. Returns
+    ``None`` on success or a refusal/failure message.
+    """
+    from . import checkout_hydration_catalog
+
+    try:
+        with checkout_hydration_catalog.reservation_lock(cwd):
+            holder = checkout_hydration_catalog.dehydrated_branch_holder(cwd, name, config)
+            if holder:
+                return f"{name} is retained by dehydrated worktree {holder}; rehydrate it first."
+            result = git("branch", "-f", name, target, cwd=cwd, check=False)
+    except checkout_hydration_catalog.CatalogError as exc:
+        return f"cannot verify branch reservation for {name}: {exc}"
+    if result.returncode != 0:
+        return f"Failed to set {name} to {target}: {result.stderr.strip()}"
+    return None
 
 
 def get_dirty_files(cwd: str | Path) -> list[str]:

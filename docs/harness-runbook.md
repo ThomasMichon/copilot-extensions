@@ -161,10 +161,11 @@ map. Enable what the chosen workflow actually needs. Encode the choice in
 their phases apply. This is not the minimum for every use of the toolkit.
 
 > **Additional plugins are not implicitly excluded or required.**
-> `copilot-extensions-harness` is the operator harness for working *on* this
-> suite itself — enable it in a control repo that contributes to
-> copilot-extensions (it is the reference implementation of the `<repo>-harness`
-> standard). `wsl-setup` ships WSL2 provisioning/troubleshooting skills — enable
+> `copilot-extensions-harness` provides consumer diagnosis for this suite.
+> Its optional `copilot-extensions-maintainer` companion provides procedures
+> for explicitly assigned source work. Enabling either package does not assign
+> work or permit publication. An explicit contribution can use repository docs
+> without enabling the companion. `wsl-setup` ships WSL2 provisioning/troubleshooting skills — enable
 > it when a harness must stand up or debug a WSL host. Both are payload-only.
 > See [capabilities](capabilities.md) for SSH, indexing, machine requirements,
 > knowledge binding, conduct, attribution, budget, and opt-in remote drivability.
@@ -213,7 +214,7 @@ below invoke them in order.
 **For this recipe's selected workflows.** Requirements are not universal
 across every plugin or platform; see [installation requirements](installation.md#requirements-and-platform-scope).
 
-- **Copilot CLI**; for the local worktree lane, **Python 3.10+** and **Git 2.15+**
+- **Copilot CLI**; for the local worktree lane, **Python 3.11+** and **Git 2.15+**
   as documented by its [owner](../plugins/agent-worktrees/docs/getting-started.md#prerequisites).
 - **`uv`** — the selected runtime plugin's installer owns bootstrap/deployment.
 - **Activation and trust** — ordinary plugin loading does not require
@@ -323,15 +324,20 @@ newly enabled skills. In greenfield/brownfield, the order is: write
 plugin skills loaded → then continue. (agent-worktrees especially only takes
 effect after a restart.)
 
-**Verify the selected runtimes.** Use the
-[installation waypoint](installation.md#payload-runtime-and-adoption-are-different-steps)
-and each selected plugin's owner. Runtime readiness, first-use provisioning,
-service registration, and adoption are distinct contracts. The
-`agent-worktrees:copilot-extensions-setup` skill covers selected mesh/MCP setup;
-logger and dispatch retain their own setup procedures.
-Agent-facing checks use the plugin's attributable session command glossary;
-legacy `~/.local/bin` management wrappers are not generic cross-plugin
-discovery paths. Payload-only plugins have no separate Python package to
+**Verify the selected runtimes.** On a fresh machine, onboard onto the unified
+application footprint (`~/.copilot-extensions/apps/<app>/`) via
+[New-footprint machine onboarding](new-footprint-bootstrap.md) (or migrate an
+existing legacy `~/.<app>/` machine via
+[Footprint migration](footprint-migration.md)); raw `dev` or PR checkouts are
+never valid install-sources — install only from promoted `main` releases or an
+opted-in local promoted footprint (`tools/local_promoted_footprint.py`). Use
+the [installation waypoint](installation.md#payload-runtime-and-adoption-are-different-steps)
+and each selected plugin's owner. Runtime readiness, service registration, and
+adoption are distinct contracts. The
+`agent-worktrees:copilot-extensions-setup` skill covers adoption and selected
+mesh/MCP wiring; logger and dispatch retain their own setup procedures.
+Public CLI commands resolve directly on `PATH` (`~/.local/bin/` and per-project
+`<repo>` binstubs). Payload-only plugins have no separate Python package to
 deploy, but may still need hook/extension prerequisites.
 
 **Done when:** `.github/copilot/settings.json` lists the chosen set, the session
@@ -437,38 +443,30 @@ states, concisely:
   not a manual.
 - **Keep ambient guidance with its owner.** Repository identity, irreducible
   local invariants, configuration pointers, and minimal safety/publication
-  fail-safes live here. Generic plugin-owned ambient policy is config-backed and
-  delivered by the owning plugin through a checked-in static pointer plus an
-  output-free `sessionStart` writer that renders a concise context kernel into
-  that exact session's guidance file; detailed procedures live in on-demand
-  skills. A one-shot skill body decays,
-  but copying wholesale plugin policy into `AGENTS.md` creates a second owner.
-  Follow `docs/patterns/session-scoped-dynamic-guidance.md`.
-- **Preserve launch-path fallbacks.** Some headless/cloud paths do not load
-  plugin hooks. Keep critical static fail-safes on those paths even after
-  plugin-owned injection exists.
+  fail-safes live here. Each plugin ships a short native rule with its purpose
+  and expected CLI or skill. Prefer a scoped owner query for current facts.
+  Reserve [session files](patterns/session-scoped-dynamic-guidance.md) for
+  indispensable launch evidence. Verify safety on hookless paths without
+  copying plugin policy into the repository. A repository's own minimal
+  safety and publication gates are not projections. Keep them where plugins
+  can be absent; block removal without equivalent verified protection.
 
 Keep it **voice-neutral** unless the operator explicitly wants personality
 (unopinionated seam #7).
 
 ### Connective-tissue skills (`.github/skills/`)
 
-Thin, repo-local skills that stitch generic capability to local reality. Common
-kinds:
+Add a local skill only when the binding changes a decision or procedure.
+Use a related-repo narrative for ownership, a registry for machines, an
+addendum for placement conventions and the client's help for syntax.
+For example, a list of machines is not a skill. Choosing a safe venue
+when a host is unavailable can be one. State the inputs, boundaries and
+checkable result; leave strategy open where multiple approaches are valid.
 
-- **Repo redirect / narrative pointers** — a thin trigger-skill per related
-  repo that routes to its narrative (substance stays in the narrative, per
-  Phase 3).
-- **Machine/context skills** — one per machine the harness runs on (hardware,
-  paths, local scope), loaded on demand.
-- **Binding addenda** — the short efforts/visions repo addenda (Phase 7) that
-  specialize the generic pattern to this repo.
-- **Domain glue** — any repo-specific convention worth a trigger phrase.
-
-Author these with the **`customizing-copilot:authoring-skills`** skill (SKILL.md frontmatter,
-folder convention, validation checklist). Prefer **many small, well-triggered
-skills** over one giant skill — but only add a skill when a real trigger
-justifies it (mind context budget).
+Use `customizing-copilot:authoring-skills` for the task and
+[plugin formats](../plugins/customizing-copilot/references/plugin-formats.md)
+if the capability must travel. Count discovery metadata as well as the
+invoked body. Check that a smaller prompt has not hidden a necessary route.
 
 > **Knowledge goes into reviewable flows, not agent memory.** Conventions →
 > docs + skills; invariants → an architecture/contract doc; intent → a vision;
@@ -529,11 +527,20 @@ listing `agent-bridge agents` shows the remote agent and
 ## Phase 6 — Validate end-to-end with the Picker
 
 **For a selected Picker deployment:** run a real session through the
-**Picker** after following the separate
-[Worktree Manager setup](../worktree-manager/README.md).
+**Picker** after onboarding the machine via
+[New-footprint machine onboarding](new-footprint-bootstrap.md) (or the legacy
+[Worktree Manager setup](../worktree-manager/README.md) on unmigrated hosts).
 For standalone local CLI use, validate the lifecycle through the
 [worktrees owner guide](../plugins/agent-worktrees/docs/getting-started.md)
 instead; do not make the optional Picker host a universal installation gate.
+
+Before or alongside interactive validation, verify the installed runtime
+footprint with the standalone zero-install smoke test (`<=5 min`, stdlib-only
+Python 3.9+):
+
+```bash
+python3 tools/runtime_smoke_test.py --project <harness> --json
+```
 
 For the selected Picker lane, launch it:
 
@@ -731,8 +738,8 @@ resources only when correction is authorized. Highest-value checks, in order:
    full `services/`/`tools/` suite was replicated into the harness, flag it and
    propose extracting it to a related repo.
 3. **Guidance ownership is coherent** (Phase 4): `AGENTS.md` is a lean map with
-   repository-owned invariants/fail-safes, plugin ambient policy is injected by
-   its owner where supported, and skills contain detailed procedures.
+   repository-owned invariants/fail-safes, short plugin rules expose reach,
+   current facts are queried on demand and skills lead to verifiable outcomes.
 4. **efforts + visions are adopted with addenda** (Phase 7); planning lives in
    `efforts/`, not scattered `docs/plans/*.md`.
 5. **SSH uses aliases, never raw IPs** (Phase 5).

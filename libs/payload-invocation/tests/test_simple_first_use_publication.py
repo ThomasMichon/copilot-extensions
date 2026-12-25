@@ -42,6 +42,9 @@ def _release_payload(destination: Path, plugin: str) -> Path:
         messages += materializer["materialize_installer_engine_ref_into"](
             source_consumer_dir=source, dest_consumer_dir=payload, canonical_root=ROOT,
         )
+        messages += materializer["materialize_payload_invocation_into"](
+            source_consumer_dir=source, dest_consumer_dir=payload, canonical_root=ROOT,
+        )
     finally:
         sys.path[:] = previous_path
     assert not any(message.startswith("SKIP ") for message in messages), messages
@@ -107,7 +110,7 @@ def test_shared_actual_stamp_first_use_admission(
     environment.pop("COPILOT_PLUGIN_INSTALL_SMOKE", None)
     if state == "healthy-unicode":
         root = binding_fixture["home"] / "custom-\u00e9\u6d4b\u8bd5"
-        root.mkdir()
+        root.mkdir(mode=0o700)
         binding_fixture["legacy"] = root
         binding_fixture["arguments"]["legacy_root"] = root
     temporary = binding_fixture["home"] / "tmp"

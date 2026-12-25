@@ -1,0 +1,7 @@
+---
+description: 'Discover local development containers'
+alwaysApply: true
+---
+
+Prefer `agent-containers` on PATH for local dev containers. Check `leases` before borrowing; use `borrowing-containers` or `containers-fleet`.
+In the already-disclosed session folder use `instructions/agent-containers/session-guidance.instructions.md` if present; fallback `.local/bin/agent-containers` or PATH.

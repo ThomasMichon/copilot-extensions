@@ -1,0 +1,9 @@
+{
+  "comment": "Create private Connection Owner state roots and refuse unsafe roots before application cutover.",
+  "changes": [
+    {
+      "plugin": "agent-codespaces",
+      "type": "patch"
+    }
+  ]
+}

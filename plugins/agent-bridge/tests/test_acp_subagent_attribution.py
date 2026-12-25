@@ -31,6 +31,9 @@ EXPECTED_META = {
             "subagent.failed",
             "assistant.message",
             "assistant.reasoning",
+            "assistant.turn_start",
+            "assistant.turn_end",
+            "session.idle",
             "tool.execution_start",
         ]
     }
@@ -38,18 +41,18 @@ EXPECTED_META = {
 
 
 @pytest.fixture(autouse=True)
-def _feed_enabled(monkeypatch):
+def _feed_enabled(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("AGENT_BRIDGE_SUBAGENT_EVENTS", raising=False)
 
 
-def _client() -> tuple[AcpClient, list[tuple[str, dict]]]:
-    events: list[tuple[str, dict]] = []
+def _client() -> tuple[AcpClient, list[tuple[str, dict[str, Any]]]]:
+    events: list[tuple[str, dict[str, Any]]] = []
     client = AcpClient(on_event=lambda t, d: events.append((t, d)))
     client._acp_session_id = SESSION
     return client, events
 
 
-def _raw(client: AcpClient, type_: str, data: dict | None = None, *,
+def _raw(client: AcpClient, type_: str, data: dict[str, Any] | None = None, *,
          agent_id: str | None = None, session_id: str = SESSION) -> None:
     params: dict[str, Any] = {
         "sessionId": session_id,
@@ -80,7 +83,7 @@ def _thought(client: AcpClient, text: str) -> None:
     )
 
 
-def _tool_start(client: AcpClient, tool_call_id: str, meta: dict | None = None) -> None:
+def _tool_start(client: AcpClient, tool_call_id: str, meta: dict[str, Any] | None = None) -> None:
     kwargs: dict[str, Any] = {}
     if meta is not None:
         kwargs["field_meta"] = meta
@@ -95,7 +98,7 @@ def _tool_start(client: AcpClient, tool_call_id: str, meta: dict | None = None) 
     )
 
 
-def _tool_done(client: AcpClient, tool_call_id: str, meta: dict | None = None) -> None:
+def _tool_done(client: AcpClient, tool_call_id: str, meta: dict[str, Any] | None = None) -> None:
     kwargs: dict[str, Any] = {}
     if meta is not None:
         kwargs["field_meta"] = meta
@@ -124,7 +127,7 @@ def _started(client: AcpClient, agent_id: str = "agent-a", launch: str = "task-1
     )
 
 
-def _of(events: list[tuple[str, dict]], kind: str) -> list[dict]:
+def _of(events: list[tuple[str, dict[str, Any]]], kind: str) -> list[dict[str, Any]]:
     return [d for t, d in events if t == kind]
 
 
@@ -140,34 +143,34 @@ def _session_connection() -> MagicMock:
 
 
 @pytest.fixture
-def _no_model_config(monkeypatch):
+def _no_model_config(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(acp_mod, "resolve_acp_model_config", lambda: {})
 
 
-def test_new_session_requests_raw_event_feed(_no_model_config) -> None:
+def test_new_session_requests_raw_event_feed(_no_model_config: None) -> None:
     client, _ = _client()
     client._connection = _session_connection()
-    asyncio.run(client.new_session(cwd="/repo"))
+    asyncio.run(client.new_session(cwd="/repo"))  # type: ignore[arg-type]
     kwargs = client._connection.new_session.await_args.kwargs
     assert kwargs["cwd"] == "/repo"
     assert kwargs["github.com/copilot"] == EXPECTED_META["github.com/copilot"]
 
 
-def test_load_session_requests_raw_event_feed(_no_model_config) -> None:
+def test_load_session_requests_raw_event_feed(_no_model_config: None) -> None:
     client, _ = _client()
     client._connection = _session_connection()
-    asyncio.run(client.load_session(cwd="/repo", session_id="sess-old"))
+    asyncio.run(client.load_session(cwd="/repo", session_id="sess-old"))  # type: ignore[arg-type]
     kwargs = client._connection.load_session.await_args.kwargs
     assert kwargs["session_id"] == "sess-old"
     assert kwargs["github.com/copilot"] == EXPECTED_META["github.com/copilot"]
 
 
 @pytest.mark.parametrize("value", ["0", "false", "off", "No"])
-def test_feed_request_can_be_disabled(_no_model_config, monkeypatch, value) -> None:
+def test_feed_request_can_be_disabled(_no_model_config: None, monkeypatch: pytest.MonkeyPatch, value: str) -> None:
     monkeypatch.setenv("AGENT_BRIDGE_SUBAGENT_EVENTS", value)
     client, _ = _client()
     client._connection = _session_connection()
-    asyncio.run(client.new_session(cwd="/repo"))
+    asyncio.run(client.new_session(cwd="/repo"))  # type: ignore[arg-type]
     assert "github.com/copilot" not in client._connection.new_session.await_args.kwargs
 
 
@@ -179,12 +182,12 @@ def test_meta_serializes_as_underscore_meta() -> None:
     assert dumped["_meta"] == EXPECTED_META
 
 
-def test_feed_request_fails_open_on_invalid_params(_no_model_config) -> None:
+def test_feed_request_fails_open_on_invalid_params(_no_model_config: None) -> None:
     client, _ = _client()
     conn = _session_connection()
-    calls: list[dict] = []
+    calls: list[dict[str, Any]] = []
 
-    async def _new_session(**kwargs):
+    async def _new_session(**kwargs: Any) -> Any:
         calls.append(kwargs)
         if "github.com/copilot" in kwargs:
             raise RequestError(-32602, "Invalid params")
@@ -192,22 +195,22 @@ def test_feed_request_fails_open_on_invalid_params(_no_model_config) -> None:
 
     conn.new_session = _new_session
     client._connection = conn
-    assert asyncio.run(client.new_session(cwd="/repo")) == "sess-new"
+    assert asyncio.run(client.new_session(cwd="/repo")) == "sess-new"  # type: ignore[arg-type]
     assert len(calls) == 2
     assert "github.com/copilot" not in calls[1]
 
 
-def test_feed_request_does_not_mask_other_errors(_no_model_config) -> None:
+def test_feed_request_does_not_mask_other_errors(_no_model_config: None) -> None:
     client, _ = _client()
     conn = _session_connection()
     conn.new_session = AsyncMock(side_effect=RequestError(-32603, "boom"))
     client._connection = conn
     with pytest.raises(RequestError):
-        asyncio.run(client.new_session(cwd="/repo"))
+        asyncio.run(client.new_session(cwd="/repo"))  # type: ignore[arg-type]
     assert conn.new_session.await_count == 1
 
 
-def _run_initialize(monkeypatch, initialize) -> None:
+def _run_initialize(monkeypatch: pytest.MonkeyPatch, initialize: Any) -> None:
     conn = MagicMock()
     conn.initialize = initialize
     monkeypatch.setattr(acp_mod, "ClientSideConnection", lambda *a, **k: conn)
@@ -215,7 +218,7 @@ def _run_initialize(monkeypatch, initialize) -> None:
     asyncio.run(client._init_connection(MagicMock(), MagicMock()))
 
 
-def _initialize_wire(kwargs: dict) -> dict:
+def _initialize_wire(kwargs: dict[str, Any]) -> dict[str, Any]:
     from acp.schema import InitializeRequest
 
     meta = {k: v for k, v in kwargs.items() if "/" in k}
@@ -228,10 +231,11 @@ def _initialize_wire(kwargs: dict) -> dict:
     return request.model_dump(by_alias=True, exclude_none=True)
 
 
-def test_initialize_requests_raw_event_feed_in_client_capabilities(monkeypatch) -> None:
+def test_initialize_requests_raw_event_feed_in_client_capabilities(monkeypatch: pytest.MonkeyPatch) -> None:
     initialize = AsyncMock()
     _run_initialize(monkeypatch, initialize)
-    wire = _initialize_wire(initialize.await_args.kwargs)
+    assert initialize.await_args is not None
+    wire = _initialize_wire(dict(initialize.await_args.kwargs))
     assert wire["clientCapabilities"]["_meta"] == EXPECTED_META
     assert wire["_meta"] == EXPECTED_META
     # The capability flags the bridge always advertised are preserved.
@@ -240,19 +244,20 @@ def test_initialize_requests_raw_event_feed_in_client_capabilities(monkeypatch) 
 
 
 @pytest.mark.parametrize("value", ["0", "off"])
-def test_initialize_feed_request_can_be_disabled(monkeypatch, value) -> None:
+def test_initialize_feed_request_can_be_disabled(monkeypatch: pytest.MonkeyPatch, value: str) -> None:
     monkeypatch.setenv("AGENT_BRIDGE_SUBAGENT_EVENTS", value)
     initialize = AsyncMock()
     _run_initialize(monkeypatch, initialize)
-    wire = _initialize_wire(initialize.await_args.kwargs)
+    assert initialize.await_args is not None
+    wire = _initialize_wire(dict(initialize.await_args.kwargs))
     assert "_meta" not in wire["clientCapabilities"]
     assert "_meta" not in wire
 
 
-def test_initialize_fails_open_without_any_feed_request(monkeypatch) -> None:
-    calls: list[dict] = []
+def test_initialize_fails_open_without_any_feed_request(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[dict[str, Any]] = []
 
-    async def _initialize(**kwargs):
+    async def _initialize(**kwargs: Any) -> None:
         calls.append(kwargs)
         if len(calls) == 1:
             raise RequestError(-32602, "Invalid params")
@@ -445,7 +450,7 @@ def test_dropped_boundary_prevents_attribution() -> None:
     assert _of(events, "subagent_message") == []
 
 
-def test_overflowed_run_is_not_attributed(monkeypatch) -> None:
+def test_overflowed_run_is_not_attributed(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(subagents_mod, "MAX_TEXT_RUN_CHUNKS", 2)
     client, events = _client()
     for part in ("a", "b", "c"):
@@ -498,7 +503,7 @@ def test_other_session_events_are_ignored() -> None:
          "data": {"toolCallId": "t"}},
     ],
 )
-def test_malformed_params_never_raise_or_emit(params) -> None:
+def test_malformed_params_never_raise_or_emit(params: Any) -> None:
     client, events = _client()
     client._subagent_attr.handle_raw_event(params)
     assert events == []
@@ -528,7 +533,7 @@ def test_no_raw_events_leaves_stream_unchanged() -> None:
     assert not any("agent_id" in d for _, d in events)
 
 
-def test_attribution_state_is_bounded(monkeypatch) -> None:
+def test_attribution_state_is_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(subagents_mod, "MAX_ATTRIBUTION_ENTRIES", 3)
     client, _ = _client()
     for i in range(5):
@@ -540,6 +545,6 @@ def test_shutdown_resets_attribution_state() -> None:
     client, _ = _client()
     _started(client)
     _chunk(client, "x")
-    asyncio.run(client.shutdown())
+    asyncio.run(client.shutdown())  # type: ignore[arg-type]
     assert client._subagent_attr.subagents == {}
     assert client._subagent_attr.runs["message"] == []

@@ -8,14 +8,14 @@ import os
 import re
 import subprocess
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
-from types import SimpleNamespace
-from typing import Any
+from types import ModuleType, SimpleNamespace
+from typing import Any, cast
 
 
-def parse_cli(argv: Sequence[str] | None = None, *, description: str | None = None):
+def parse_cli(argv: Sequence[str] | None = None, *, description: str | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=description)
     parser.add_argument("--payload-root", required=True, type=Path)
     parser.add_argument("--plugin-id", required=True)
@@ -31,10 +31,10 @@ def parse_cli(argv: Sequence[str] | None = None, *, description: str | None = No
 
 
 @contextmanager
-def native_controller_custody(payload: Path, plugin: str, root: Path, *, root_check, load, error):
-    if os.name != "nt" or plugin != "agent-vault" or (
-        os.environ.get("COPILOT_EXTENSIONS_NATIVE_INSTALLER") != plugin
-    ):
+def native_controller_custody(payload: Path, plugin: str, root: Path, *, root_check: Callable[[Path, Path], None], load: Callable[[Path], ModuleType], error: type[RuntimeError]) -> Iterator[Any]:
+    # Every native participant's finite removal must carry its driver custody;
+    # without it the foreground driver (which names --root) is refused as a consumer.
+    if os.name != "nt" or os.environ.get("COPILOT_EXTENSIONS_NATIVE_INSTALLER") != plugin:
         yield None
         return
     root_check(payload, root)
@@ -42,11 +42,11 @@ def native_controller_custody(payload: Path, plugin: str, root: Path, *, root_ch
     driver.bootstrap(payload)
     with driver.custody() as owner:
         if owner is None:
-            raise error("Native Vault removal requires its authenticated execution owner")
+            raise error("Native runtime removal requires its authenticated execution owner")
         yield owner
 
 
-def run_cli(argv=None, *, description, cleanup, root_check, load, error) -> int:
+def run_cli(argv: Sequence[str] | None = None, *, description: str | None, cleanup: Callable[..., dict[str, Any]], root_check: Callable[[Path, Path], None], load: Callable[[Path], ModuleType], error: type[RuntimeError]) -> int:
     arguments = parse_cli(argv, description=description)
     try:
         with native_controller_custody(
@@ -66,10 +66,10 @@ def run_cli(argv=None, *, description, cleanup, root_check, load, error) -> int:
     return 0
 
 
-def lifecycle_controllers(rows, payload, root, plugin, *, load, authority_payload,
-                          arguments, parent, dependency):
+def lifecycle_controllers(rows: list[dict[str, Any]], payload: Path, root: Path, plugin: str, *, load: Callable[[Path], ModuleType], authority_payload: Callable[[Path], Path],
+                          arguments: Callable[[dict[str, Any]], list[str]], parent: Callable[..., bool], dependency: Callable[[Path, str], Path]) -> tuple[list[Path], set[int]]:
     """Admit only the live teardown owner and its exact native/staging callers."""
-    origins, admitted = [payload], set()
+    origins, admitted = [payload], set[int]()
     if not os.environ.get("COPILOT_EXTENSIONS_COMMAND_LIFECYCLE"):
         return origins, admitted
     binding = load(payload / "scripts" / "command_binding.py")
@@ -152,7 +152,7 @@ def lifecycle_controllers(rows, payload, root, plugin, *, load, authority_payloa
     return origins, admitted
 
 
-def bind(*, plain, run, error):
+def bind(*, plain: Callable[..., None], run: Callable[..., str], error: type[RuntimeError]) -> SimpleNamespace:
     """Keep filesystem/native operations and refusal identity owned by the remover."""
     _plain, _run, UninstallRefused = plain, run, error
 
@@ -204,10 +204,10 @@ try {
         import ctypes
         from ctypes import wintypes
 
-        parser = ctypes.WinDLL("shell32", use_last_error=True).CommandLineToArgvW
+        parser = cast(Any, ctypes).WinDLL("shell32", use_last_error=True).CommandLineToArgvW
         parser.argtypes = (wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_int))
         parser.restype = ctypes.POINTER(wintypes.LPWSTR)
-        free = ctypes.WinDLL("kernel32", use_last_error=True).LocalFree
+        free = cast(Any, ctypes).WinDLL("kernel32", use_last_error=True).LocalFree
         free.argtypes = (wintypes.HLOCAL,)
         free.restype = wintypes.HLOCAL
         count = ctypes.c_int()
@@ -254,6 +254,11 @@ try {
             result["-bootstrappython"] = str(python)
         return result
 
+    def _same_windows_path(left: str, right: str) -> bool:
+        import ntpath
+
+        return ntpath.isabs(left) and ntpath.normcase(ntpath.normpath(left)) == ntpath.normcase(ntpath.normpath(right))
+
     def _controller_python(row: dict[str, Any], root: Path) -> list[str]:
         arguments = _windows_argv(row["command"])
         image = Path(row["image"])
@@ -278,7 +283,7 @@ try {
                 or Path(arguments[6]) != payload / "scripts" / "runtime_install_driver.py"
                 or Path(options.get("--root", "")) != root or Path(options.get("--shell", "")) != Path(shell)):
             raise UninstallRefused("Worktrees driver source or root changed")
-        native = []
+        native: list[str] = []
         for key, flag in (("--action", "-Action"), ("--root", "-InstallDir"),
                           ("--bootstrap-python", "-BootstrapPython"), ("--project-name", "-ProjectName")):
             if key in options:
@@ -347,7 +352,7 @@ try {
         core = sys.modules.get("update_driver.core")
         participant = sys.modules.get("update_driver.participant")
         if (os.name != "nt" or engine is None or core is None or participant is None
-                or Path(engine.__file__) != payload / "scripts" / "installer_engine.py"):
+                or Path(cast(str, engine.__file__)) != payload / "scripts" / "installer_engine.py"):
             raise UninstallRefused("Worktrees removal driver source is unavailable")
         packages = {engine._package_name(path): path for path in engine._package_roots(payload)}
         if not {"agent-worktrees", "agent-update-driver", "agent-procutil"} <= packages.keys():
@@ -356,7 +361,7 @@ try {
         for module, name in ((engine, "installer_engine.py"), (core, "core.py"), (participant, "participant.py")):
             path = payload / "scripts" / name if module is engine else driver / name
             _plain(path, file=True)
-            if not path.is_file() or Path(module.__file__) != path:
+            if not path.is_file() or Path(cast(str, module.__file__)) != path:
                 raise UninstallRefused("Worktrees removal driver source changed")
         if type(custody) is not participant.BorrowedCustody:
             raise UninstallRefused("Worktrees removal requires authenticated driver custody")
@@ -369,7 +374,7 @@ try {
         recipe = _worktrees_recipe(request.spec.argv, root)
         original = _worktrees_driver(request.runner.argv, root, recipe, "participant", shell)
         lifecycle = sys.modules.get("_payload_command_lifecycle")
-        if (lifecycle is None or Path(lifecycle.__file__) != payload / "scripts" / "command_lifecycle.py"
+        if (lifecycle is None or Path(cast(str, lifecycle.__file__)) != payload / "scripts" / "command_lifecycle.py"
                 or type(lease) is not lifecycle.LifecycleLease or Path(lease.arguments["legacy_root"]) != root
                 or lease.arguments["plugin_id"] != "agent-worktrees" or Path(lease.arguments["payload_root"]) != original):
             raise UninstallRefused("Worktrees removal requires validated teardown custody")
@@ -466,6 +471,10 @@ try {
             if (cache.parent == custody.root / "cache" / "python" and ".." not in cache.parts
                     and re.fullmatch(r"(?:installed-[0-9a-f]{64}|unsealed-[0-9a-f]{32})", cache.name)):
                 arguments = [*arguments[:2], *arguments[4:]]
+        if len(arguments) == 9 and arguments[1:4] == ["-I", "-S", "-B"]:
+            arguments = [*arguments[:2], *arguments[4:]]
+        elif len(arguments) == 8 and arguments[1:3] == ["-I", "-B"]:
+            arguments = [*arguments[:2], *arguments[3:]]
         if (len(arguments) != 7 or arguments[1] != "-I" or Path(arguments[2]) != runner
                 or Path(arguments[3]) != custody.root or arguments[4] != request.id
                 or arguments[5] != witness or Path(arguments[6]) != procutil):
@@ -482,22 +491,23 @@ try {
             raise UninstallRefused("Worktrees native request changed during inspection")
         return {row["pid"] for row in chain[1:]}
 
-    def _native_plugin_controllers(rows, payload, root, shell, custody) -> set[int]:
-        """Recognize only Vault's authenticated native uninstall ancestry."""
+    def _native_plugin_controllers(rows: list[dict[str, Any]], payload: Path, root: Path, shell: str, custody: Any,
+                                   plugin: str = "agent-vault") -> set[int]:
+        """Recognize only the plugin's authenticated native uninstall ancestry."""
         engine = sys.modules.get("installer_engine")
         core = sys.modules.get("update_driver.core")
         participant = sys.modules.get("update_driver.participant")
         if (os.name != "nt" or engine is None or core is None or participant is None
-                or Path(engine.__file__) != payload / "scripts/installer_engine.py"):
+                or Path(cast(str, engine.__file__)) != payload / "scripts/installer_engine.py"):
             raise UninstallRefused("Native Vault removal source is unavailable")
         packages = {engine._package_name(path): path for path in engine._package_roots(payload)}
-        if not {"agent-vault", "agent-update-driver", "agent-procutil"} <= packages.keys():
+        if not {plugin, "agent-update-driver", "agent-procutil"} <= packages.keys():
             raise UninstallRefused("Native Vault removal source closure is incomplete")
         driver = packages["agent-update-driver"] / "src/update_driver"
         for module, name in ((core, "core.py"), (participant, "participant.py")):
             path = driver / name
             _plain(path, file=True)
-            if not path.is_file() or Path(module.__file__) != path:
+            if not path.is_file() or Path(cast(str, module.__file__)) != path:
                 raise UninstallRefused("Native Vault execution source changed")
         if type(custody) is not participant.BorrowedCustody:
             raise UninstallRefused("Native Vault removal requires authenticated driver custody")
@@ -513,10 +523,10 @@ try {
         if recipe.get("-action") != "uninstall" or Path(recipe.get("-installdir", "")) != root:
             raise UninstallRefused("Native Vault removal recipe changed")
 
-        def native_driver(arguments, role):
+        def native_driver(arguments: list[str], role: str) -> Path:
             if arguments[1:6] != ["-I", "-S", "-B", "-X", "utf8"] or len(arguments) < 7:
                 raise UninstallRefused("Unexpected native Vault driver entry")
-            options, native_options = {}, []
+            options, native_options = dict[str, str | bool](), list[str]()
             index = 7
             while index < len(arguments):
                 flag = arguments[index]
@@ -536,9 +546,14 @@ try {
                     else:
                         raise UninstallRefused("Unexpected native Vault controller argument")
                 index += 1
-            source = Path(options.pop("--payload", ""))
-            expected = {
-                "--root": str(root), "--shell": shell, "--plugin": "agent-vault", "--action": "uninstall",
+            source = Path(cast(str, options.pop("--payload", "")))
+            # The foreground host forwards its own launch spelling of these Windows
+            # paths (e.g. a lower-cased PATH entry); identity is case-insensitive.
+            for flag, value in (("--root", str(root)), ("--shell", shell)):
+                if flag in options and _same_windows_path(cast(str, options[flag]), value):
+                    options[flag] = value
+            expected: dict[str, str | bool] = {
+                "--root": str(root), "--shell": shell, "--plugin": plugin, "--action": "uninstall",
             }
             if role:
                 expected["--" + role] = True
@@ -562,9 +577,9 @@ try {
         witness = participant.participant_environment().get(participant.ENVIRONMENT_KEY)
         if not witness:
             raise UninstallRefused("Native Vault removal has no scoped participant")
-        chain = []
+        chain: list[dict[str, Any]] = []
 
-        def take():
+        def take() -> dict[str, Any]:
             pid = os.getpid() if not chain else chain[-1]["ppid"]
             matches = [row for row in rows if row["pid"] == pid]
             if len(matches) > 1 or pid in {row["pid"] for row in chain} or len(chain) == 7:
@@ -591,14 +606,14 @@ try {
             if (arguments[1:3] != ["-I", "-B"]
                     or Path(arguments[3]) != payload / "scripts/installer_engine_uninstall.py"
                     or Path(sys.argv[0]) != Path(arguments[3])
-                    or flags.get("--payload-root") != str(payload) or flags.get("--plugin-id") != "agent-vault"
+                    or flags.get("--payload-root") != str(payload) or flags.get("--plugin-id") != plugin
                     or flags.get("--root") != str(root) or flags.get("--shell") != shell
                     or not (flags.get("--remove-runtime") or flags.get("--check-consumers"))):
                 raise UninstallRefused("Native Vault finite removal callback changed")
         if inspector["ppid"] != os.getppid():
             raise UninstallRefused("Native Vault callback parent changed")
 
-        def native_shell(row, source):
+        def native_shell(row: dict[str, Any], source: Path) -> None:
             arguments = _windows_argv(row["command"])
             lower = [value.lower() for value in arguments]
             if (not arguments or Path(row["image"]) != Path(shell) or lower.count("-file") != 1
@@ -621,8 +636,8 @@ try {
         native_shell(take(), payload)
         if payload != original:
             parent = take()
-            if (payload.name != "agent-vault"
-                    or payload.parent.parent != Path.home() / ".agent-vault/.install-stage"
+            if (payload.name != plugin
+                    or payload.parent.parent != Path.home() / f".{plugin}" / ".install-stage"
                     or re.fullmatch(r"[0-9]{8}T[0-9]{9}-" + str(parent["pid"]), payload.parent.name) is None):
                 raise UninstallRefused("Native Vault source is not its owned stage")
             native_shell(parent, original)
@@ -642,6 +657,8 @@ try {
             if (cache.parent == custody.root / "cache/python" and ".." not in cache.parts
                     and re.fullmatch(r"(?:installed-[0-9a-f]{64}|unsealed-[0-9a-f]{32})", cache.name)):
                 arguments = [*arguments[:3], *arguments[5:]]
+        if len(arguments) == 9 and arguments[1:4] == ["-I", "-S", "-B"]:
+            arguments = [*arguments[:3], *arguments[4:]]
         if (len(arguments) != 8 or arguments[1:3] != ["-I", "-S"] or Path(arguments[3]) != runner
                 or Path(arguments[4]) != custody.root or arguments[5] != request.id
                 or arguments[6] != witness or Path(arguments[7]) != procutil):

@@ -13,6 +13,12 @@ a second HTTP implementation.
 
 ## Read and wait
 
+An explicitly selected, GitHub.com-only
+[snapshot-batch operation](pr-snapshot-batches.md) can acquire up to ten
+already-selected PRs through bounded GraphQL queries. It is an optional,
+provider-first capability in the existing inventory descriptor; no scalar
+default or observer selection changes.
+
 Use the exact agent-worktrees command selected for the caller:
 
 ```text
@@ -54,6 +60,37 @@ correct admitted scope rather than substitute `base_ref`. Existing watch
 cursors, transition criteria and merge policy are unchanged; exporting this
 field does not silently add a target-movement transition.
 
+The optional `reviews_complete` reports review-page coverage. Gitea captures
+`X-Total-Count` through the existing curl response owner, within the unchanged
+capture budget. That count includes raw rows before other users' pending drafts
+are filtered. Empty intermediate pages and server-clamped short pages therefore
+do not establish exhaustion.
+
+When the first count is available and remains unchanged, traversal completes
+after acquiring that many distinct rows or reaching the count's conservative
+last-page bound: a positive raw page size cannot put a row after page N for
+N raw rows. Filtered empty pages are traversed within the existing request
+budget and a 64-page ceiling; reaching a bound fails rather than certifying
+partial history. A changed/lost count, contradictory rows, malformed,
+oversized or overlapping pages also fail. Normal fully visible histories can
+finish without an extra empty-page request.
+
+Missing metadata on the first response leaves coverage unknown (`null`),
+including prior executable/transport forms; an empty body never upgrades it.
+Valid team-only review requests retain their request state without inventing an
+individual reviewer. This is not atomic multi-page evidence, a submitted verdict,
+reviewer-specific completeness or permission to act. The additive `updated_at`
+retains the PR mutation timestamp from the same PR object; it does not identify
+the actor or kind of mutation. Count capture adds no separate provider request,
+and older version-1 consumers may ignore the additive fields.
+
+The provider semantics follow Gitea's
+[raw review count](https://github.com/go-gitea/gitea/blob/894a971fab2c93f7018d0bc8139b1e25ec59be96/routers/api/v1/repo/pull_review.go),
+[post-pagination draft filtering](https://github.com/go-gitea/gitea/blob/894a971fab2c93f7018d0bc8139b1e25ec59be96/services/convert/pull_review.go)
+and [page normalization](https://github.com/go-gitea/gitea/blob/894a971fab2c93f7018d0bc8139b1e25ec59be96/routers/api/v1/utils/page.go).
+These describe the API contract, not qualification of an arbitrary server or
+curl binary. An older curl that supplies no usable count leaves it unknown.
+
 On-demand `threads` reads return discussion bodies, stable comment identities and
 comparison-round context; persisted watch snapshots contain metadata only.
 Each readable thread also reports a reply fingerprint or an explicit
@@ -86,6 +123,21 @@ aliases rather than inheriting another account's material.
 
 Tracked status remains available; `--no-live` deliberately skips live evidence.
 A failed provider read is a visible `live_error`, not an empty live success.
+For `pr-watch wait`, `snapshot`, and `status` with `--json`, exit 3 reports
+`ok: false`, `error`, `error_kind`, and `transient`. Gitea distinguishes
+`no_token_configured`, `token_command_failed`, `transport_failure`, and
+`response_parse_failure`. Command and transport failures may also report
+`exit_code` and a bounded, redacted `stderr` tail. Redaction masks the rest
+of a line after a secret-field assignment. Gitea review reads retain curl
+diagnostics if the final retry fails at the transport layer. Invalid arguments
+report `invalid_argument` with exit 2. A wait that times out after a failed final
+poll still exits 124 and includes that failure in `poll_error`. Explicit
+`pr-status --repo ... --pr ... --json` uses the same one-shot error output;
+tracked status includes the provider fields alongside `live_error`.
+For polling with a configured token command, Azure DevOps refreshes the
+binding on each poll. Other providers retry a transient command failure on
+the next poll and reuse the first successful token for that wait.
+
 One-shot reads do not acquire durable responsibility and can run in the shared
 owner's non-checkout process context. An explicit target resolves through its
 registered control-plane configuration; no project or target is guessed.
@@ -209,6 +261,23 @@ policy evidence. Native required policies are never disabled by this block.
 
 ### Renewable observation credentials
 
+An explicitly selected `snapshot <repo> <number> --config <file>
+--credential-command <JSON-argv>` resolves its target through the same bounded
+selected-file binding owner as repository inventory. No local anchor, project,
+registry or layered configuration is needed for this form. The file must contain
+one matching `repos.<name>.pr` provider/repository binding; relative paths retain
+their caller-directory meaning. Unavailable paths return a sanitized selection
+error, not a traceback. Gitea and Azure DevOps
+also require their explicit endpoint. GitHub retains its supported public
+default when the endpoint is omitted. Invalid or ambiguous selection refuses
+before credential acquisition. Ordinary reads without this explicit typed-source
+form retain their existing layered configuration behavior.
+
+The existing inventory contract declares this additive support as
+`snapshot_explicit_binding` version 1 (`scope: selected-file`,
+`local_checkout: not-required`). Older readers lacking that declaration must
+not be assumed checkout-free; no CLI option is added or retired.
+
 The native Python observation boundary (`pr_watch.build_fetch` and
 `pr_observation.configured_snapshot`) accepts an optional `credential_source`.
 It is a zero-argument callable returning typed material with `token`,
@@ -286,6 +355,40 @@ deprecated. This limits **credential acquisitions**, not physical HTTP sends:
 transport-internal redirects/retries and external custodian work still need
 their own qualified bounds under the caller's original shared allowance.
 The declaration neither verifies credentials nor grants live effects.
+
+Native `inventory` also accepts an optional `--page-size N` in `1..50`.
+Omission retains 50, including for existing callers. Rich PR descriptions can
+make a 50-member page exceed the unchanged 1 MiB response bound; selecting a
+smaller page reduces the requested response without increasing capture limits.
+The same value selects GitHub's `per_page` and Gitea's `limit`. An oversized
+page or a server exceeding the requested count remains a failed read; earlier
+accepted pages remain partial.
+Page, pull and deadline limits are unchanged: smaller pages do not grant more
+requests. A short nonempty page alone never proves a complete inventory.
+Legacy GitHub and Gitea reads need a later empty page. GitHub `direct-v1`
+inventory also accepts terminal pagination evidence from the final HTTP
+response: no `Link` header, or valid same-endpoint pagination links without
+`rel="next"`. Missing framing, malformed/duplicate links and unrelated
+destinations provide no terminal proof. Links are never followed; subsequent
+reads still construct the next numbered page through the same credential owner.
+Headers and body share the unchanged capture bound. A terminal page can complete
+within the original page budget; exhausting that budget without proof, or
+reaching the original pull limit, remains partial.
+There is no automatic retry or page-size fallback.
+
+For an explicitly selected GitHub.com-only query alternative, see
+[compact GitHub inventory](compact-github-inventory.md). Its separately
+declared optional profile and response leave these REST defaults unchanged.
+
+Passive `inventory --contract --json` additively advertises
+`inventory_page_size` with version 1, option `--page-size`, minimum 1, maximum
+50 and default 50. A consumer requiring smaller pages must discover that
+capability from its executing native runtime before sending the new option;
+missing support is unavailable for that selection, not permission to replay
+with a larger page or silently raise a budget. Discovery rejects a selected
+page size and acquires no credentials. Existing result and credential schemas,
+ordinary callers and provider rollback without this optional selection remain
+unchanged. This receiver-first extension does not switch any service consumer.
 
 Typed GitHub/Gitea `snapshot` and `inventory` calls can explicitly select
 `--http-profile direct-v1`. Omission retains `legacy`: existing `gh`, proxy,

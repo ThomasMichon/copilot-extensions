@@ -8,18 +8,39 @@ launch state; intentional interactive child launches are not rewritten.
 
 from __future__ import annotations
 
-import os
+import os as os
+from math import isfinite
 import shutil as shutil  # Retain the shared adapter seam for existing callers.
-import signal
-import subprocess
-import sys
-import time
-from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+import signal as signal
+import subprocess as subprocess
+import sys as sys
+import time as time
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor as ThreadPoolExecutor, wait as wait
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Mapping, Sequence, TypeVar
+from types import SimpleNamespace, TracebackType
+from typing import TYPE_CHECKING, Any, BinaryIO, Callable, Mapping, Sequence, TypeVar, cast
+from weakref import finalize
 
-if __package__:
+if TYPE_CHECKING:
+    from plugin_test_environment import (
+        ALLOW_HOST_STATE_ENV as ALLOW_HOST_STATE_ENV,
+        ALWAYS_SANDBOX_ENV_NAMES as ALWAYS_SANDBOX_ENV_NAMES,
+        ALWAYS_SCRUB_NAMES as ALWAYS_SCRUB_NAMES, CONTAINED_ENV as CONTAINED_ENV,
+        OPTIONAL_FILE_ENV_NAMES as OPTIONAL_FILE_ENV_NAMES, ROOT_ENV_NAMES as ROOT_ENV_NAMES,
+        SANDBOX_ENV as SANDBOX_ENV, isolated_environment as isolated_environment,
+        registry_environment_changes,
+    )
+    from native_qualification_contract import WORK_SECONDS, Boundary, Qualification, QualificationError
+    from native_test_paths import NativeTemporaryDirectory, native_test_path as native_test_path
+    from plugin_test_containment_posix import (
+        GroupObservationChanged, _darwin_group_usage, _darwin_poll_group_usage, _ps_group_usage as _ps_group_usage,
+    )
+    from plugin_test_registry import (
+        _WindowsEnvironmentSnapshot as _WindowsEnvironmentSnapshot,
+        read_registry_environment as _registry_snapshot,
+    )
+elif __package__:
     from .plugin_test_environment import (
         ALLOW_HOST_STATE_ENV as ALLOW_HOST_STATE_ENV,
         ALWAYS_SANDBOX_ENV_NAMES as ALWAYS_SANDBOX_ENV_NAMES,
@@ -31,7 +52,11 @@ if __package__:
     from .native_qualification_contract import WORK_SECONDS, Boundary, Qualification, QualificationError
     from .native_test_paths import NativeTemporaryDirectory, native_test_path as native_test_path
     from .plugin_test_containment_posix import (
-        GroupObservationChanged, _darwin_group_usage, _darwin_poll_group_usage, _ps_group_usage,
+        GroupObservationChanged, _darwin_group_usage, _darwin_poll_group_usage, _ps_group_usage as _ps_group_usage,
+    )
+    from .plugin_test_registry import (
+        _WindowsEnvironmentSnapshot as _WindowsEnvironmentSnapshot,
+        read_registry_environment as _registry_snapshot,
     )
 else:
     from plugin_test_environment import (
@@ -45,17 +70,29 @@ else:
     from native_qualification_contract import WORK_SECONDS, Boundary, Qualification, QualificationError
     from native_test_paths import NativeTemporaryDirectory, native_test_path as native_test_path
     from plugin_test_containment_posix import (
-        GroupObservationChanged, _darwin_group_usage, _darwin_poll_group_usage, _ps_group_usage,
+        GroupObservationChanged, _darwin_group_usage, _darwin_poll_group_usage, _ps_group_usage as _ps_group_usage,
     )
+    from plugin_test_registry import (
+        _WindowsEnvironmentSnapshot as _WindowsEnvironmentSnapshot,
+        read_registry_environment as _registry_snapshot,
+    )
+
+if TYPE_CHECKING:
+    import plugin_test_cleanup as plugin_test_cleanup
+elif __package__:
+    from . import plugin_test_cleanup
+else:
+    import plugin_test_cleanup
+
+SandboxCleanupError = plugin_test_cleanup.SandboxCleanupError
+cleanup_reaped_directory = plugin_test_cleanup.cleanup_reaped_directory
 
 # Repository runners consume the canonical source without a plugin installation.
 _previous_path = sys.path.copy()
-sys.path.insert(
-    0, str(Path(__file__).resolve().parents[1] / "libs" / "agent-procutil" / "src")
-)
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "libs" / "agent-procutil" / "src"))
 try:
-    from agent_procutil import JobHandle, no_window_kwargs
-    from agent_procutil.daemon_instances import DaemonLeasePolicy, daemon_test_lifecycle as daemon_test_lifecycle
+    from agent_procutil import JobHandle, no_window_kwargs as no_window_kwargs
+    from agent_procutil.daemon_instances import DaemonLeasePolicy as DaemonLeasePolicy, daemon_test_lifecycle as daemon_test_lifecycle
 finally:
     sys.path[:] = _previous_path
 
@@ -71,6 +108,7 @@ class Limits:
     max_memory_mb: int = 4096
     max_temp_mb: int = 2048
     poll_seconds: float = 0.25
+    absolute_deadline: float | None = None
 
     def validate(self) -> None:
         values = {
@@ -83,6 +121,8 @@ class Limits:
         invalid = [name for name, value in values.items() if value <= 0]
         if invalid:
             raise ValueError(f"containment limits must be positive: {', '.join(invalid)}")
+        if self.absolute_deadline is not None and not isfinite(self.absolute_deadline):
+            raise ValueError("absolute containment deadline must be finite")
 
 
 class ContainmentError(RuntimeError):
@@ -96,73 +136,48 @@ class UnreapedProcessError(ContainmentError):
         super().__init__(message)
         self.job = job
 
-
 class TestSandbox(NativeTemporaryDirectory):
     """Retain owned files whenever termination cannot be established."""
 
-    def __init__(self, *args, **kwargs):
+    _finalizer: finalize[..., object]
+    def __init__(self, *args: Any, cleanup_deadline: float | None = None, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self.retained = False
+        self.cleanup_deadline = cleanup_deadline
 
-    def retain(self) -> None:
+    def retain(self, reason: str = "Unreaped process tree") -> None:
         if not self.retained:
-            self._finalizer.detach()
+            getattr(self, "_finalizer").detach()
             self.retained = True
-            print(
-                f"[KEEP] Unreaped process tree: sandbox retained at {self.name}",
-                file=sys.stderr,
-            )
+            print(f"[KEEP] {reason}: sandbox retained at {self.name}", file=sys.stderr)
 
-    def __exit__(self, exc_type, exc_value, traceback):
+    def __exit__(self, exc_type: type[BaseException] | None,
+                 exc_value: BaseException | None, traceback: TracebackType | None) -> None:
+        if self.retained:
+            return
         if isinstance(exc_value, UnreapedProcessError):
             self.retain()
-            return False
+            return
+        if isinstance(exc_value, SandboxCleanupError):
+            self.retain("Cleanup retry exhausted")
+            return
+        exit_sandbox = super().__exit__
         try:
-            return super().__exit__(exc_type, exc_value, traceback)
+            return plugin_test_cleanup._cleanup_with_windows_retry(
+                lambda: exit_sandbox(exc_type, exc_value, traceback),
+                **({"deadline": self.cleanup_deadline} if getattr(self, "cleanup_deadline", None) is not None else {}),
+            )
         except OSError as cleanup_error:
+            if isinstance(cleanup_error, SandboxCleanupError):
+                self.retain("Cleanup retry exhausted")
             if not isinstance(exc_value, (KeyboardInterrupt, SystemExit)):
                 raise
             print(f"[FAIL] Sandbox cleanup failed: {cleanup_error}", file=sys.stderr)
-            return False
-
-
-@dataclass(frozen=True)
-class _WindowsEnvironmentSnapshot:
-    user: dict[str, tuple[Any, int]]
-    machine: dict[str, tuple[Any, int]]
+            return
 
 
 def _read_registry_environment() -> _WindowsEnvironmentSnapshot | None:
-    if os.name != "nt":
-        return None
-    import winreg
-
-    def read(hive: int, subkey: str) -> dict[str, tuple[Any, int]]:
-        values: dict[str, tuple[Any, int]] = {}
-        try:
-            key = winreg.OpenKey(hive, subkey, 0, winreg.KEY_READ)
-        except FileNotFoundError:
-            return values
-        with key:
-            index = 0
-            while True:
-                try:
-                    name, value, value_type = winreg.EnumValue(key, index)
-                except OSError as exc:
-                    if exc.winerror != 259:
-                        raise
-                    break
-                values[name] = (value, value_type)
-                index += 1
-        return values
-
-    return _WindowsEnvironmentSnapshot(
-        user=read(winreg.HKEY_CURRENT_USER, "Environment"),
-        machine=read(
-            winreg.HKEY_LOCAL_MACHINE,
-            r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
-        ),
-    )
+    return _registry_snapshot(os.name)
 
 
 def _registry_environment_drift(
@@ -173,7 +188,6 @@ def _registry_environment_drift(
     current_snapshot = _read_registry_environment()
     if current_snapshot is None:
         raise ContainmentError("Windows environment registry became unavailable")
-
     return registry_environment_changes(
         "User", snapshot.user, current_snapshot.user,
     ) + registry_environment_changes(
@@ -252,7 +266,7 @@ def _linux_group_usage(pgid: int, *, live_only: bool = False) -> tuple[int, int]
     proc_root = Path("/proc")
     if not proc_root.is_dir():
         return None
-    page_size = os.sysconf("SC_PAGE_SIZE")
+    page_size = cast(Callable[[str], int], getattr(os, "sysconf"))("SC_PAGE_SIZE")
     count = 0
     rss = 0
     for entry in proc_root.iterdir():
@@ -283,8 +297,10 @@ def _posix_group_usage(pgid: int) -> tuple[int, int] | None:
     return _linux_group_usage(pgid) or _ps_group_usage(pgid)
 
 
-def _posix_live_group_usage(pgid: int) -> tuple[int, int] | None:
+def _posix_live_group_usage(pgid: int, *, deadline: float | None = None) -> tuple[int, int] | None:
     if sys.platform == "darwin":
+        if deadline is not None:
+            return _darwin_group_usage(pgid, live_only=True, deadline=deadline)
         return _darwin_group_usage(pgid, live_only=True)
     return _linux_group_usage(pgid, live_only=True) or _ps_group_usage(pgid, live_only=True)
 
@@ -303,10 +319,10 @@ def _posix_exit_code(result_fd: int) -> int | None:
 
 
 def _posix_group_identity(pid: int) -> tuple[int, int]:
-    return os.getpgid(pid), os.getsid(pid)
+    return cast(Callable[[int], int], getattr(os, "getpgid"))(pid), cast(Callable[[int], int], getattr(os, "getsid"))(pid)
 
 
-def _terminate_posix_group(pgid: int, identity: tuple[int, int]) -> None:
+def _terminate_posix_group(pgid: int, identity: tuple[int, int], *, deadline: float | None = None) -> None:
     def verify_identity() -> None:
         try:
             current = _posix_group_identity(pgid)
@@ -316,20 +332,20 @@ def _terminate_posix_group(pgid: int, identity: tuple[int, int]) -> None:
             raise UnreapedProcessError("Refusing stale or reused POSIX process-group identity")
 
     def wait_until_empty(seconds: float, *, remaining: int = 0) -> bool:
-        deadline = time.monotonic() + seconds
+        until = min(time.monotonic() + seconds, deadline) if deadline is not None else time.monotonic() + seconds
         while True:
             try:
-                usage = _posix_live_group_usage(pgid)
+                usage = _posix_live_group_usage(pgid, **({"deadline": until} if deadline is not None else {}))
             except GroupObservationChanged as exc:
                 if sys.platform != "darwin":
                     raise UnreapedProcessError("Cannot verify POSIX process-group termination") from exc
-                if time.monotonic() >= deadline:
+                if time.monotonic() >= until:
                     if remaining:
                         return False
                     raise UnreapedProcessError(
                         "Darwin process-group termination remained unknown after observation churn"
                     ) from exc
-                time.sleep(0.05)
+                time.sleep(max(0.0, min(0.05, until - time.monotonic())) if deadline is not None else 0.05)
                 continue
             except (OSError, ValueError, IndexError, subprocess.TimeoutExpired) as exc:
                 raise UnreapedProcessError(
@@ -339,13 +355,13 @@ def _terminate_posix_group(pgid: int, identity: tuple[int, int]) -> None:
                 raise UnreapedProcessError("Cannot verify POSIX process-group termination")
             if usage[0] <= remaining:
                 return True
-            if time.monotonic() >= deadline:
+            if time.monotonic() >= until:
                 return False
-            time.sleep(0.05)
+            time.sleep(max(0.0, min(0.05, until - time.monotonic())) if deadline is not None else 0.05)
 
     verify_identity()
     try:
-        os.killpg(pgid, signal.SIGTERM)
+        getattr(os, "killpg")(pgid, signal.SIGTERM)
     except ProcessLookupError:
         return
     except OSError as exc:
@@ -355,7 +371,7 @@ def _terminate_posix_group(pgid: int, identity: tuple[int, int]) -> None:
     wait_until_empty(2.0, remaining=1)
     verify_identity()
     try:
-        os.killpg(pgid, signal.SIGKILL)
+        getattr(os, "killpg")(pgid, getattr(signal, "SIGKILL"))
     except ProcessLookupError:
         return
     except OSError as exc:
@@ -419,7 +435,7 @@ class _WindowsJob:
                 ("PeakJobMemoryUsed", ctypes.c_size_t),
             ]
 
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32 = cast(Any, ctypes).WinDLL("kernel32", use_last_error=True)
         kernel32.CreateJobObjectW.restype = wintypes.HANDLE
         kernel32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
         kernel32.SetInformationJobObject.argtypes = [
@@ -444,7 +460,7 @@ class _WindowsJob:
         job = kernel32.CreateJobObjectW(None, None)
         if not job:
             raise ContainmentError(
-                f"CreateJobObjectW failed with error {ctypes.get_last_error()}"
+                f"CreateJobObjectW failed with error {cast(Any, ctypes).get_last_error()}"
             )
         extended = _ExtendedLimit()
         extended.BasicLimitInformation.LimitFlags = (
@@ -468,7 +484,7 @@ class _WindowsJob:
             ctypes.byref(extended),
             ctypes.sizeof(extended),
         ):
-            error = ctypes.get_last_error()
+            error = cast(Any, ctypes).get_last_error()
             kernel32.CloseHandle(job)
             raise ContainmentError(
                 f"SetInformationJobObject failed with error {error}"
@@ -479,25 +495,25 @@ class _WindowsJob:
         self._ExtendedLimit = _ExtendedLimit
 
     def assign(self, pid: int) -> None:
-        import ctypes
+        ctypes: Any = __import__("ctypes")
 
         process = self._kernel32.OpenProcess(
             self._PROCESS_SET_QUOTA | self._PROCESS_TERMINATE, False, pid
         )
         if not process:
             raise ContainmentError(
-                f"OpenProcess({pid}) failed with error {ctypes.get_last_error()}"
+                f"OpenProcess({pid}) failed with error {getattr(ctypes, 'get_last_error')()}"
             )
         try:
             if not self._kernel32.AssignProcessToJobObject(self._handle, process):
                 raise ContainmentError(
                     "AssignProcessToJobObject failed with error "
-                    f"{ctypes.get_last_error()}"
+                    f"{getattr(ctypes, 'get_last_error')()}"
                 )
         finally:
             self._kernel32.CloseHandle(process)
 
-    def close(self, *, qualification: Qualification | None = None) -> None:
+    def close(self, *, qualification: Qualification | None = None, deadline: float | None = None) -> None:
         owner = getattr(self, "_retirement_owner", None)
         if owner is None:
             if not self._handle:
@@ -505,10 +521,11 @@ class _WindowsJob:
             owner = self._retirement_owner = JobHandle(self._handle)
         elif not owner.handle and not getattr(owner, "_native_retirement", None):
             return
-        deadline = (
+        selected_deadline = (
             min(time.monotonic() + 5.0, qualification.boundary.whole_deadline)
             if qualification is not None else time.monotonic() + 5.0
         )
+        deadline = min(selected_deadline, deadline) if deadline is not None else selected_deadline
         accounting_error = None
         try:
             try:
@@ -516,7 +533,8 @@ class _WindowsJob:
                     qualification.forced_termination = True
             except (Exception, KeyboardInterrupt) as error:
                 accounting_error = error
-                qualification.forced_termination = True
+                if qualification is not None:
+                    qualification.forced_termination = True
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 if qualification is not None:
@@ -542,7 +560,7 @@ class _WindowsJob:
             qualification.job_handle_closed = True
 
     def active_processes(self) -> int:
-        import ctypes
+        ctypes: Any = __import__("ctypes")
 
         accounting = self._BasicAccounting()
         if not self._kernel32.QueryInformationJobObject(
@@ -554,12 +572,12 @@ class _WindowsJob:
         ):
             raise ContainmentError(
                 "QueryInformationJobObject(accounting) failed with error "
-                f"{ctypes.get_last_error()}"
+                f"{getattr(ctypes, 'get_last_error')()}"
             )
         return int(accounting.ActiveProcesses)
 
     def usage(self) -> tuple[int, int]:
-        import ctypes
+        ctypes: Any = __import__("ctypes")
 
         active = self.active_processes()
         extended = self._ExtendedLimit()
@@ -572,7 +590,7 @@ class _WindowsJob:
         ):
             raise ContainmentError(
                 "QueryInformationJobObject(limits) failed with error "
-                f"{ctypes.get_last_error()}"
+                f"{getattr(ctypes, 'get_last_error')()}"
             )
         return max(0, active - 1), int(
             extended.PeakJobMemoryUsed
@@ -637,18 +655,18 @@ def _terminate_abandoned_posix_group() -> None:
         raise ContainmentError("Abandoned controller no longer owns its process group")
     # Stay allocated through escalation, even if a descendant ignores TERM.
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
-    os.killpg(pid, signal.SIGTERM)
+    getattr(os, "killpg")(pid, signal.SIGTERM)
     time.sleep(2)
     if _posix_group_identity(pid) != (pid, pid):
         raise ContainmentError("Abandoned controller process-group identity changed")
-    os.killpg(pid, signal.SIGKILL)
+    getattr(os, "killpg")(pid, getattr(signal, "SIGKILL"))
 
 
 def _posix_worker(command: list[str], ready: Path, result_fd: int, owner_fd: int) -> int:
     # A caught handler resets on exec; unlike SIG_IGN it is not inherited by
     # the command. Stay live to reap if the owner dies during TERM grace.
     signal.signal(signal.SIGTERM, lambda *_: None)
-    os.set_blocking(owner_fd, False)
+    getattr(os, "set_blocking")(owner_fd, False)
     command_proc = None
     deadline = time.monotonic() + 30.0
     reported = False
@@ -682,35 +700,10 @@ def _posix_worker(command: list[str], ready: Path, result_fd: int, owner_fd: int
         time.sleep(0.05)
 
 
-def _reap_controller(proc: subprocess.Popen, *, qualification: Qualification | None = None) -> None:
-    def remaining() -> float:
-        return (
-            max(0, min(5, qualification.boundary.whole_deadline - time.monotonic()))
-            if qualification is not None else 5
-        )
-
-    try:
-        proc.wait(timeout=remaining())
-    except subprocess.TimeoutExpired:
-        if qualification is not None:
-            qualification.forced_termination = True
-        try:
-            proc.kill()
-            proc.wait(timeout=remaining())
-        except (OSError, subprocess.TimeoutExpired, KeyboardInterrupt) as exc:
-            raise UnreapedProcessError("Controller process could not be reaped") from exc
-    except (OSError, KeyboardInterrupt) as exc:
-        raise UnreapedProcessError("Controller process could not be reaped") from exc
-    if qualification is not None:
-        qualification.worker_reaped = True
-        handle = getattr(proc, "_handle", None)
-        if handle is not None and not qualification.worker_handle_closed:
-            try:
-                handle.Close()
-                qualification.worker_handle_closed = True
-            except OSError as exc:
-                raise UnreapedProcessError("Original controller handle could not be closed") from exc
-        qualification.boundary.require(time.monotonic)
+def _reap_controller(
+    proc: subprocess.Popen[bytes], *, qualification: Qualification | None = None, deadline: float | None = None,
+) -> None:
+    plugin_test_cleanup.reap_controller(SimpleNamespace(**globals()), proc, qualification=qualification, deadline=deadline)
 
 
 def _run_contained_process(
@@ -723,9 +716,18 @@ def _run_contained_process(
     qualification: Qualification | None = None,
     native_application: bool = False,
     native_observer: Callable[[], None] | None = None,
+    job_observation: bool = False,
 ) -> int:
     """Run ``command`` in an owned process tree and return its exit code."""
     limits.validate()
+    absolute = limits.absolute_deadline
+    origin = time.monotonic() if absolute is not None else 0.0
+    work_deadline = (
+        min(origin + limits.wall_seconds, absolute - min(5.0, max(0.0, absolute - origin) / 2))
+        if absolute is not None else None
+    )
+    if work_deadline is not None and origin >= work_deadline:
+        return 124
     if qualification is not None:
         if os.name != "nt":
             raise QualificationError("Absolute native qualification requires the original Windows Job owner.")
@@ -743,7 +745,7 @@ def _run_contained_process(
         if os.name != "nt":
             result_read, result_write = os.pipe()
             owner_read, owner_write = os.pipe()
-            os.set_blocking(result_read, False)
+            getattr(os, "set_blocking")(result_read, False)
             worker_env["COPILOT_EXTENSIONS_CONTAINMENT_RESULT_FD"] = str(result_write)
             worker_env["COPILOT_EXTENSIONS_CONTAINMENT_OWNER_FD"] = str(owner_read)
             kwargs["pass_fds"] = (result_write, owner_read)
@@ -778,12 +780,13 @@ def _run_contained_process(
         if owner_read is not None:
             os.close(owner_read)
     job = None
+    observation = None
     posix_identity = None
     try:
         if qualification is not None:
             qualification.boundary.require(time.monotonic, work=True)
             assert proc.stdout is not None and proc.stderr is not None
-            qualification.capture.start((proc.stdout, proc.stderr))
+            qualification.capture.start((cast(BinaryIO, proc.stdout), cast(BinaryIO, proc.stderr)))
         if os.name == "nt":
             try:
                 job = (
@@ -791,6 +794,14 @@ def _run_contained_process(
                     if native_application else _WindowsJob(limits)
                 )
                 job.assign(proc.pid)
+                if job_observation:
+                    if TYPE_CHECKING:
+                        from plugin_test_job_observation import JobObservation
+                    elif __package__:
+                        from .plugin_test_job_observation import JobObservation
+                    else:
+                        from plugin_test_job_observation import JobObservation
+                    observation = JobObservation(job._handle, limits.max_processes)
             except BaseException:
                 try:
                     proc.terminate()
@@ -800,11 +811,15 @@ def _run_contained_process(
                     ) from exc
                 if qualification is not None:
                     _reap_controller(proc, qualification=qualification)
+                elif absolute is not None:
+                    _reap_controller(proc, deadline=absolute)
                 else:
                     _reap_controller(proc)
                 raise
         else:
             posix_identity = _posix_group_identity(proc.pid)
+        if work_deadline is not None and time.monotonic() >= work_deadline:
+            return 124
         if qualification is not None:
             qualification.boundary.require(time.monotonic, work=True)
         ready.write_text("assigned\n", encoding="ascii")
@@ -824,10 +839,12 @@ def _run_contained_process(
             now = time.monotonic()
             remaining = (
                 qualification.phase_remaining(time.monotonic) if qualification is not None
-                else started + limits.wall_seconds - now
+                else (work_deadline if work_deadline is not None else started + limits.wall_seconds) - now
             )
             cycle_deadline = min(now + limits.poll_seconds, now + remaining)
-            if qualification is None and now - started > limits.wall_seconds:
+            if qualification is None and (
+                remaining <= 0 if absolute is not None else now - started > limits.wall_seconds
+            ):
                 print(
                     f"[LIMIT] wall-clock limit exceeded ({limits.wall_seconds:g}s)",
                     file=sys.stderr,
@@ -871,7 +888,9 @@ def _run_contained_process(
             if violation is not None:
                 print(f"[LIMIT] {violation}", file=sys.stderr)
                 return 124
-            if qualification is not None or sys.platform == "darwin":
+            if observation is not None:
+                observation.sample(min(cycle_deadline, time.monotonic() + 0.02))
+            if qualification is not None or absolute is not None or sys.platform == "darwin":
                 time.sleep(max(0.0, cycle_deadline - time.monotonic()))
             else:
                 time.sleep(limits.poll_seconds)
@@ -880,38 +899,57 @@ def _run_contained_process(
         return 130
     finally:
         try:
-            if os.name == "nt":
-                if job is not None:
-                    if qualification is not None:
-                        job.close(qualification=qualification)
-                    else:
-                        job.close()
-            else:
-                if posix_identity is None:
-                    raise UnreapedProcessError("POSIX ownership identity was not captured")
-                _terminate_posix_group(proc.pid, posix_identity)
-        except (OSError, KeyboardInterrupt) as exc:
-            raise UnreapedProcessError("Process-tree teardown could not be verified") from exc
-        finally:
             try:
-                if owner_write is not None:
-                    os.close(owner_write)
-                if result_read is not None:
-                    os.close(result_read)
-            except OSError as exc:
-                raise UnreapedProcessError("Controller pipes could not be released") from exc
-            finally:
-                if qualification is not None:
-                    _reap_controller(proc, qualification=qualification)
+                if os.name == "nt":
+                    if job is not None:
+                        if qualification is not None:
+                            job.close(qualification=qualification)
+                        elif absolute is not None:
+                            job.close(deadline=absolute)
+                        else:
+                            job.close()
                 else:
-                    _reap_controller(proc)
-        ready.unlink(missing_ok=True)
-        if qualification is not None:
-            assert proc.stdout is not None and proc.stderr is not None
-            qualification.capture.finish(
-                (proc.stdout, proc.stderr), qualification.boundary, time.monotonic,
-            )
-            qualification.observe_receiver(time.monotonic)
+                    if posix_identity is None:
+                        raise UnreapedProcessError("POSIX ownership identity was not captured")
+                    _terminate_posix_group(
+                        proc.pid, posix_identity,
+                        **({"deadline": absolute} if absolute is not None else {}),
+                    )
+            except (OSError, KeyboardInterrupt) as exc:
+                raise UnreapedProcessError("Process-tree teardown could not be verified") from exc
+            finally:
+                try:
+                    if owner_write is not None:
+                        os.close(owner_write)
+                    if result_read is not None:
+                        os.close(result_read)
+                except OSError as exc:
+                    raise UnreapedProcessError("Controller pipes could not be released") from exc
+                finally:
+                    if qualification is not None:
+                        _reap_controller(proc, qualification=qualification)
+                    elif absolute is not None:
+                        _reap_controller(proc, deadline=absolute)
+                    else:
+                        _reap_controller(proc)
+            ready.unlink(missing_ok=True)
+            if qualification is not None:
+                assert proc.stdout is not None and proc.stderr is not None
+                qualification.capture.finish(
+                    (cast(BinaryIO, proc.stdout), cast(BinaryIO, proc.stderr)),
+                    qualification.boundary, time.monotonic,
+                )
+                qualification.observe_receiver(time.monotonic)
+        finally:
+            if observation is not None:
+                teardown_error = sys.exc_info()[1]
+                try:
+                    observation.finish(sys.stderr)
+                except OSError as exc:
+                    raise UnreapedProcessError(
+                        "CI Job observation handle closure could not be verified",
+                        job=getattr(teardown_error, "job", None),
+                    ) from (teardown_error if teardown_error is not None else exc)
 
 
 def run_contained(
@@ -927,7 +965,9 @@ def run_contained(
     native_application: bool = False,
 ) -> int:
     """Run an owned test tree; interactive tests require an explicit lease policy."""
-    if __package__:
+    if TYPE_CHECKING:
+        from plugin_test_lifecycle import run_contained as run
+    elif __package__:
         from .plugin_test_lifecycle import run_contained as run
     else:
         from plugin_test_lifecycle import run_contained as run

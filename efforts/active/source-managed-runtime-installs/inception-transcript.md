@@ -337,3 +337,254 @@ not restore V1's selector files. Unconfirmed startup remains an explicit
 incomplete outcome, not success. Publication failure after the commit point
 retains evidence for its owning installer rather than silently selecting the
 predecessor. This clarification changes no host permissions or rollout custody.
+
+## Manager-owned app footprints and local promotion
+
+Operator direction, 2026-11-16, successive turns preserved verbatim. These
+requests amend the target and its preparation model; they are not evidence of
+implemented conversion or authorization to deploy on a host.
+
+### Installation ownership and footprint
+
+````text
+Okay, we first need to move install management out of agent-worktrees and into worktree-manager.
+We need to do a heavy rewrite of the install flow across the board. We need one fully-onboarded component which installs and updates using only the ideal new flow.
+
+Help describe the "footprint" of a fully-converted app to the new flow.
+
+I imagine something like this:
+
+<repo>/
+  apps/
+    vault/
+      pyproject.toml
+      bin/
+        setup.ps1
+        setup.sh
+        setup.cmd
+      src/
+        ...
+
+becomes
+
+~/
+  .copilot-extensions/
+    apps/
+      vault/
+        versions/
+          <version>/
+            pyproject.toml
+            bin/
+              setup.ps1
+              setup.sh
+              setup.cmd
+            src/
+        version.yaml
+        bin/
+          setup.ps1
+          setup.sh
+          setup.cmd
+  .local/
+    bin/
+      agent-vault.ps1
+      agent-vault.sh
+      agent-vault.cmd
+
+The content of
+<repo>/apps/<app>
+should be wholesale copied to
+~/.copilot-extensions/apps/<app>/versions/<version>
+Then running the `setup --stage` from within the app-version's bin folder should internally handle the `uv run` with the target python version.
+If we have prebuilt wheels, we can copy them into some by-convention location for the target version, so the `setup` binstub will know to look for them.
+Running the setup binstub with `--stage` should avoid updatng `version.yaml` (or whatever we are using for the version marker). Running `setup` without it will update the version pointer, and ensure the downstream binstub redirects are all in place, matching the current version (version-neutral bin, and ~/.local/bin).
+
+Compare the actual best-path installer architecture to what I just outlines.
+````
+
+### Promotion and shared IPC components
+
+````text
+I expect dev-to-main promotion to take care of producing wholly-copyable directories. That's what our vendoring flow is supposed to do: main will carry copies of vendored libs across every apps/<app>/src which consumes it. Now, "shared dependencies", like "ssh-manager", etc, will be their own "apps" or "libraries" that have their own installers, and are intended to be referenced cross-process. If agent-vault needs ssh-manager for whatever reason, then our install orchestrator needs to install ssh-manager and run its setup --stage before agent-vault's full setup is allowed to run. We have several "shared libraries" in this manner. Importantly, their code is not *imported*; it's invoked using the version-neutral binstubs and communication is handled via IPC only.
+````
+
+### Pinned Dev and WIP installation
+
+````text
+For installing from a pinned commit of the dev branch, or a WIP on top of dev, the promotion flow needs to be run locally to produce an install-footprint folder, from which we run the install orhestration. That handles all vendoring, as well as assignment of local versions.
+````
+
+### Capture before refactoring
+
+````text
+Be sure to capture this in vision-doc updates, a verbatim effort snapshot, and perhaps also in a tracking issue, before we get started refactoring apps to use this new, proper model.
+````
+
+Settled scope: the existing promotion owner produces the installation input;
+Manager owns generic installation orchestration, not Worktrees. Main promotion
+materializes embedded library code in each consuming app. Shared runtime
+components have their own install/setup/version lifecycle and are invoked only
+through version-neutral binstubs and IPC, not imported implementation code.
+Local promotion of pinned Dev or frozen WIP assigns local output versions;
+this refines the earlier no-local-version-increment assumption without changing
+official release authority or mutating tracked source versions.
+
+The marker filename and precise wheel convention remain implementation choices.
+Vault and SSH Manager illustrate the dependency relationship; they are not an
+implementation assignment. The initial requested deliverable is this reviewed
+capture before refactoring. The [receiving plan](app-footprint-transition.md)
+marks agent-recommended sequencing and validation separately.
+
+## Manager reference and clean-break layout
+
+Subsequent operator direction, 2026-11-16, preserved verbatim. This extends
+the capture-only milestone into a bounded implementation assignment; it does
+not transfer existing source/resource ownership or authorize host rollout.
+
+### Complete delivery and reference selection
+
+````text
+Don't just open PRs and leave them: drive them through to completion. Let's scope this worktree's effort to have a clear let of outcomes, which should be recorded durably in this worktree's charter and be refreshed on every context clear
+````
+
+The reference-selection question stated the proposed bounds:
+
+````text
+Which reference component should this worktree own through complete install/update implementation, validation and merge? The charter will also include moving installation management into Manager and producing complete Main/pinned-Dev/WIP footprints. Every PR remains owned through review, fixes, required CI, actual merge and source-worktree finalization. Host/fleet rollout, credentials/access changes and unrelated app conversion are excluded unless separately authorized. Vault would use only its actual declared dependencies—not the hypothetical SSH Manager dependency from the example.
+````
+
+The operator selected:
+
+````text
+Worktree Manager itself
+````
+
+### Common application and repository hierarchy
+
+````text
+We could go so far as to update the new flow to specifically install its versions under ~/.copilot-extensions/apps/<app> instead of the current ~/.agent-<app> tree. Until the point where ~/.local/bin is updated to point to the new install locations, the new and old versions could live side-by-side.
+We should also endeavor to make the `versions/<version>` folders stateless beyond initial setup: all runtime state needs to live *outside* this location. Preferably
+~/.copilot-extensions/
+  apps/
+    <app>/
+      state/
+      config/
+      ...
+And we'll long-term want to seek to move per-repo config to
+~/.copilot-extensions/
+  repos/
+    <repo>/
+      worktrees/
+      config.yaml
+etc.
+Basically, this is the "marketplace-cell" hierarchy, just repurposed to achieve a "clean break" transitioning to the better install footprint.
+````
+
+### Exclusively version-owned disposable state
+
+````text
+Hm, we might have to make a slight exception to the "stateless" rule for any state which is owned purely within an executing version-slot (like disk caches to avoid memory bloat, temporary DBs, etc., but nothing that needs to persist across version updates). But we should be "clean" about separation, using a proper state/ folder under the version slot.
+````
+
+Settled interpretation: use the new app root with legacy/new coexistence until
+explicit command activation. Durable state/configuration stays outside slots.
+The later clarification permits exclusively version-owned, discardable runtime
+data under a slot's own `state/` directory, not arbitrary writes into code or
+state required across updates. Repository relocation is a long-term target,
+not part of the selected reference's live effects.
+
+## Legacy first-use foreground mapping
+
+The legacy first-use migration decision, 2026-11-20, preserves the existing
+foreground default and complete parent Goal. The assistant's question and
+offered choices below are decision context, not additional operator wording.
+
+Assistant decision question:
+
+````text
+The foreground default is settled, but this legacy `provision -Wait` entrypoint has no execution-mode declaration. Which migration should unblock #9026? I recommend mapping it to foreground semantics. Both choices require receiver-first source review and preserve the existing native/deployment holds.
+````
+
+Offered choices:
+
+````text
+Map -Wait to foreground (recommended): finite work follows the caller; record interruption/recovery honestly
+Preserve explicit legacy-background compatibility: add declared mode and accepted-owner evidence before caller loss
+````
+
+The operator selected, verbatim:
+
+````text
+foreground
+````
+
+Settled interpretation: map this legacy `-Wait` route to ordinary foreground
+semantics. Its finite construction/provisioning remains caller-owned; missing
+ordinary receipts do not become success. Honest interruption/recovery,
+explicit background work and independently accepted service startup remain
+distinct. The receiving contract and corresponding acceptance change clear
+source review before implementation. This selection does not authorize native
+escape, containment or Job weakening, deployment, or another owner's source or
+resource takeover.
+
+### Finite PR-watch calls and the PR service
+
+See also the subsequent [app-wide sequencing decision](#app-portfolio-and-recovery-order).
+
+> pr-watch doesn't need ZDD cutover: each call routes to the "current install" and runs until done. Since it's a tool-call which exists, we don't need live cutover. Only the `agent-pull-requests` service will need cutover when it comes to the PR toolset.
+
+This supersedes the earlier requirement to hand off a PR-watch writer during
+tool installation. Preserve the service's separate lifecycle and state.
+
+> Right. So long as a tool call only holds CWD on either the local calling worktree, the user ~/ root, or the tool's owned version slot folder, we don't need a live cutover, if that tool callhas a guaranteed "end" time. Only long-running services, which are expected not to terminate, need to have cutover flows.
+
+> Right. The flow of B retiring A only applies to the long-running service daemons, too. It shouldn't apply to most time-bounded calls. For example, `agent-worktrees list` or `agent-worktrees create` always terminate, so they don't need to be killed during an update. `agent-worktrees embody` does a "fire and forget" to create a mux session and terminates itself, so it's safe. `agent-worktrees copilot` should hand over to `[t|ps]mux attach -t ___`, so ideally the root is just a [sh|cmd|ps1] file that doesn't need cutover either.
+
+### App portfolio and recovery order
+
+Footprint selection amendment:
+
+> Note that we should permit a single config file placed into ~/.copilot-extensions/___ which will contain the config resolved by all tools and services, which will inform it which install footprint we are using; if it's not present we assume the old footprint
+>
+> For now, the new bootstrap should check for that file, and abort if the config doesn't permit the new footprint. We'll add a flag to the new bootstrap to force and update to the config file to accept the new footprint.
+
+> For this whole effort, we need to make a big manifest of every known binstub (e.g. `agent-worktrees`, `agent-bridge`, etc.) and every long-running service daemon we expect to initialize. We should list its current known status with respect to the install footprint. By-default, every tool or service is expected to "just start". If we make the transitions to storing local runtime state in the new footprint, and track it per-version with recovery and migration, then no tool or service should ever have a reason to block startup on any checks. Once we have all tools and services so they work with full-recovery-by-default, then we move to supporting migration and handoff from outgoing versions. But we need breadth-first handling of every tool or service in our plugin roser.
+>
+> For tools which simply operate on live state, these will be the easiest to validate, since they don't maintain a cache which requires cutover. For tools which simply call into long-running services, these should also be easy to validate, so long as they know to look in the right place for port-discovery and have support for re-checking if they get a 403/404/50x from their call. Tools we need to watch out for are any which directly read or write "runtime state" to maintain a cache independent of live data.
+>
+> For services, we expect few services to directly read or write live date without having an intermediary cache. This is because we really want to avoid live services agressively polling non-optimized data or upstream services. We prefer local caching with push-notifications and delta-sync APIs. But this means that after an update, the new version needs to either grab an export from the previous version and migrate it, or re-create from scratch. Re-creation from scratch *is* accpetable as a default behavior, provided it's not super slow. Notably, rebuilding the agent-worktrees roster is quite expensive, and so we consider the `.<repo>/worktrees` content to be live state, but the DB created from that is much cheaper and can be re-created.
+>
+> When I say "plugins", I actually mean "everything installable from copilot-extensions". As we are moving away from delivering these via marketplace plugins via this work, let's refer to these as "apps"
+
+> Ideally, we install all apps in parallel
+
+> We will need to modify agent-worktrees and other relevant apps to support the "new footprint" install path, which doesn't care about its source marketplace at all. This is part of the work you'll need to track in the manifest.
+>
+> In the manifest, track for each app:
+> - Does it support a clean copy-to-version-slot deployment?
+> - Does it support clean pre-built wheels?
+> - Does it have binstubs which all use `uv run` (create a row per binstub)
+> - Does it support `--stage`?
+> - Does it boot cleanly without an existing version present or any existing runtime/live data?
+> - Does it support recovery?
+> - Does it support migration from previous versions?
+> - Does it support tracking its outstanding processes and clean shutdown?
+
+> Right. The bootstrap must not set any shims; the apps just need to be updated to support being installed and invoked by the new-footprint bootstrap.
+
+## Committed test strategy
+
+After every roster app was converted and side-by-side publication merged, the
+operator asked for a testing strategy and adopted the proposed tiers as the
+plan forward ([summary](app-footprint-transition.md#committed-test-strategy-operator-adopted)).
+
+> Help come up with a viable testing strategy for the install-footprint conversion
+
+> Great. Get this updated as gthe new plan forward, and resume working toward goal
+
+## Real-machine migration
+
+After T0-T3 merged, the operator directed T4 and a fleet migration
+([plan](app-footprint-transition.md#real-machine-migration-operator-directed)).
+
+> T4: We can do the dogfood on this machine.
+> If we have a way to migrate our fleet to the new footprint first for a bit and use it, that would be great. I'm okay with suspending all operations except SSH for a bit across the fleet to get everything carefully migrated to the new footprint. We can also use the exercise to figure out how to make migration be part of the process.

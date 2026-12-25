@@ -22,50 +22,41 @@ import time
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
-from typing import BinaryIO
+from typing import Any, BinaryIO
 
 from agent_logger import sessions
 from agent_logger.process_logs import is_process_log_candidate
-from agent_logger.sessions import SessionRef
 from agent_logger.sync.archive_directory import (
     ArchiveDirectory, ArchiveRootChangedError, archive_directory,
 )
 from agent_logger.sync.detritus import (
     DetritusSummary,
-    discover_session_detritus,
+    discover_session_detritus as discover_session_detritus,
     discover_session_tree_detritus,
     is_excluded,
 )
-from agent_logger.sync.lock import sync_lock
+from agent_logger.sync.lock import sync_lock as sync_lock
 from agent_logger.sync.log_archive_readback import ProcessLogReadback, filesystem_log_readback
 from agent_logger.sync.publication_directory import PublicationDirectory, publication_directory
 from agent_logger.sync.meta import (
-    heartbeat_sync_meta,
-    read_sync_meta,
-    write_process_log_meta,
-    write_sync_meta,
+    heartbeat_sync_meta, read_sync_meta, write_pass_outcome_meta,
+    write_process_log_meta, write_sync_meta as write_sync_meta,
 )
 from agent_logger.sync.provenance import (
     MAX_PROVENANCE_BYTES,
     RESCUE_SNAPSHOT_PROVENANCE,
+    durable_replace as _prov_durable_replace,
     ensure_real_directory,
     existing_rescue_snapshot_path,
-    is_link_or_reparse,
-    open_regular_no_follow,
+    fsync_directory as _fsync_directory,
+    is_link_or_reparse as is_link_or_reparse,
+    open_regular_no_follow as open_regular_no_follow,
     rescue_session_key,
     rescue_snapshot_path,
-    short_unique_id,
+    short_unique_id as short_unique_id,
+    validate_relative_path as _validate_relative_path,
+    windows_extended_path as _prov_windows_extended_path,
 )
-from agent_logger.sync.provenance import (
-    durable_replace as _durable_replace,
-)
-from agent_logger.sync.provenance import (
-    fsync_directory as _fsync_directory,
-)
-from agent_logger.sync.provenance import (
-    windows_extended_path as _windows_extended_path,
-)
-from agent_logger.sync.provenance import validate_relative_path as _validate_relative_path
 from agent_logger.sync.targets import protected_publication, publication_admission
 from agent_logger.sync.targets.base import (
     SESSION_INDEX_NAMES,
@@ -77,10 +68,17 @@ from agent_logger.sync.targets.base import (
     Target,
     is_session_path_included,
 )
-from agent_logger.sync.targets.hub_sessions import _parse_iso, compact_hub_sessions
+from agent_logger.sync.targets.hub_sessions import (
+    _parse_iso,
+    compact_hub_sessions,
+    reconcile_hub_sessions,
+)
 from agent_logger.sync.targets.fleet_health import FleetScanLimits, read_fleet_status
 from agent_logger.sync.worktree_state_namespace import namespace_overlap, ordinary_publication
 from agent_logger.sync import worktree_state_preservation as preservation
+
+_durable_replace = _prov_durable_replace
+_windows_extended_path = _prov_windows_extended_path
 
 #: Excluded from sync: legacy lock names, ``.lock``/``.tmp`` suffixes, and ``.hold`` (Copilot's restrictive-ACL ``inuse.<pid>.hold`` marker).
 _EXCLUDE_NAMES, _EXCLUDE_SUFFIXES = frozenset({".lock", "lock"}), (".lock", ".tmp", ".hold")
@@ -190,7 +188,12 @@ def _fsync_regular_file(path: Path) -> None:
             ("ReparseTag", wintypes.DWORD),
         ]
 
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    win_dll = getattr(ctypes, "WinDLL")
+    win_error = getattr(ctypes, "WinError")
+    get_last_error = getattr(ctypes, "get_last_error")
+    open_osfhandle = getattr(msvcrt, "open_osfhandle")
+
+    kernel32 = win_dll("kernel32", use_last_error=True)
     create_file = kernel32.CreateFileW
     create_file.argtypes = [
         wintypes.LPCWSTR,
@@ -222,7 +225,7 @@ def _fsync_regular_file(path: Path) -> None:
         None,
     )
     if handle == wintypes.HANDLE(-1).value:
-        raise ctypes.WinError(ctypes.get_last_error())
+        raise win_error(get_last_error())
     info = FileAttributeTagInfo()
     if not get_info(
         handle,
@@ -230,7 +233,7 @@ def _fsync_regular_file(path: Path) -> None:
         ctypes.byref(info),
         ctypes.sizeof(info),
     ):
-        error = ctypes.WinError(ctypes.get_last_error())
+        error = win_error(get_last_error())
         close_handle(handle)
         raise error
     if info.FileAttributes & (
@@ -239,7 +242,7 @@ def _fsync_regular_file(path: Path) -> None:
         close_handle(handle)
         raise OSError(f"cannot fsync unsafe staged path: {path}")
     try:
-        fd = msvcrt.open_osfhandle(handle, os.O_WRONLY)
+        fd = open_osfhandle(handle, os.O_WRONLY)
     except OSError:
         close_handle(handle)
         raise
@@ -576,7 +579,7 @@ def _copy_process_logs_pinned(
     return copied, nbytes, locked
 
 
-def _read_json_regular(path: Path) -> dict | None:
+def _read_json_regular(path: Path) -> dict[str, Any] | None:
     """Read one bounded regular JSON object without following links."""
     try:
         mode = _lstat(path).st_mode
@@ -605,7 +608,7 @@ def _read_json_regular(path: Path) -> dict | None:
 def _lineage_from_provenance(
     path: Path,
     session_id: str,
-) -> tuple[tuple[float, str], str, dict] | None:
+) -> tuple[tuple[float, str], str, dict[str, Any]] | None:
     """Return rescue order, canonical fingerprint, and receipt fields."""
     payload = _read_json_regular(path)
     if payload is None or payload.get("provider") != "agent-containers":
@@ -873,7 +876,7 @@ def _iter_regular_source_files(
     excluded_roots: tuple[Path, ...] = (),
     *,
     directory_filter: Callable[[Path], bool] | None = None,
-):
+) -> Iterator[Path]:
     """Yield regular source files without descending through links/reparse points."""
     pending = [root]
     while pending:
@@ -919,7 +922,13 @@ def _copy_session_tree(
     return copied, nbytes
 
 
-def _iter_publication_source_files(source, excluded_roots, include_sessions, *, batch_mode):
+def _iter_publication_source_files(
+    source: Path,
+    excluded_roots: tuple[Path, ...],
+    include_sessions: set[str] | None,
+    *,
+    batch_mode: bool,
+) -> Iterator[Path]:
     def directory_in_scope(relative: Path) -> bool:
         if relative in (Path("session-state"), Path("provenance")):
             return True
@@ -1032,7 +1041,7 @@ def _write_transaction_manifest(
         _unlink_replace_target(temporary)
 
 
-def _load_transaction_manifest(transaction: Path) -> list[dict] | None:
+def _load_transaction_manifest(transaction: Path) -> list[dict[str, Any]] | None:
     manifest = transaction / "manifest.json"
     if not _path_exists(manifest):
         return None
@@ -1548,11 +1557,11 @@ def _remove_tree_checked(path: Path, *, allow_nonempty: bool = False) -> None:
     while pending:
         directory = pending.pop()
         with os.scandir(_windows_extended_path(directory)) as scan:
-            entries = [
+            child_entries = [
                 (entry.name, entry.stat(follow_symlinks=False).st_mode)
                 for entry in scan
             ]
-        for name, child_mode in entries:
+        for name, child_mode in child_entries:
             child = directory / name
             if is_link_or_reparse(child, child_mode):
                 raise OSError(f"refusing recursive removal of unsafe path: {child}")
@@ -1758,13 +1767,9 @@ class FilesystemTarget(Target):
                 source_files = _iter_publication_source_files(
                     source, detritus.roots, include_sessions, batch_mode=batch_mode,
                 )
+                v2_evidence_sessions: set[str] = set()
                 for src_file in source_files:
                     rel = src_file.relative_to(source)
-                    # Marker reserved only for identified publications (see
-                    # publication_admission.check_publication_identity).
-                    # Case-insensitive: a case-insensitive destination
-                    # filesystem resolves any differently-cased spelling to
-                    # the same real marker path.
                     is_root_marker = (
                         rel.parent == Path(".")
                         and src_file.name.casefold() == marker_name_casefold
@@ -1780,17 +1785,19 @@ class FilesystemTarget(Target):
                         _ensure_relative_directory(dest, rel.parent)
                     except OSError as exc:
                         return PushResult(ok=False, detail=f"unsafe destination: {exc}")
+                    if len(rel.parts) == 3 and rel.parts[0] == "session-state" and rel.parts[2].startswith("usage-evidence."):
+                        from agent_logger.sync.usage_evidence_protection import try_publish_unredacted_v2_member
+                        handled, b_copied, b_bytes, _, b_err = try_publish_unredacted_v2_member(
+                            source, dest, rel, v2_evidence_sessions, locked_paths,
+                        )
+                        if b_err is not None:
+                            return PushResult(ok=False, detail=b_err)
+                        if handled:
+                            copied += b_copied; nbytes += b_bytes
+                            continue
                     if _needs_copy(src_file, dst_file):
                         try:
-                            # Replace by unlink-then-copy, never truncate-in-place. A
-                            # destination written read-only by another syncer (e.g. the
-                            # legacy session-sync's ``.session-origin.json`` provenance
-                            # markers, chmod'd 0444 and surfaced as the DOS read-only
-                            # attribute over CIFS) cannot be truncate-opened, so a plain
-                            # ``copy2`` would raise EPERM and abort the entire push --
-                            # and with it the post-push notify. Unlinking needs only
-                            # write permission on the parent directory, which we have,
-                            # so it succeeds regardless of the file's own mode.
+                            # Unlink-then-copy handles read-only destination files (e.g. CIFS 0444).
                             _copy_replace(src_file, dst_file)
                         except OSError as exc:
                             if isinstance(exc, (_LockedSourceFile, _SourceChangedDuringCopy)):
@@ -1861,6 +1868,7 @@ class FilesystemTarget(Target):
                 excluded_measurement_complete=detritus.measurement_complete,
                 deferred_sessions=_deferred_session_ids(locked_paths),
                 index_deferred=_index_deferred(locked_paths),
+                deferred_files=tuple(str(path) for path in locked_paths),
             )
 
     def _record_process_log_health(
@@ -1934,22 +1942,12 @@ class FilesystemTarget(Target):
         try:
             copied, nbytes, locked_paths = _copy_process_logs(log_root, dest, source_identity)
         except (OSError, ValueError) as exc:
-            # ValueError surfaces here only from the root-pinning open
-            # itself (e.g. the configured root was replaced with a symlink
-            # between this method's own validation above and the copy) --
-            # a genuinely unsafe root, not the benign per-file skip
-            # `_copy_process_logs` already handles internally.
-            self._record_process_log_health(
-                machine, "partial", reason="process-log copy failed", root=root,
-            )
+            self._record_process_log_health(machine, "partial", reason="process-log copy failed", root=root)
             return PushResult(ok=False, detail=f"process-log copy failed: {exc}")
         detail = f"-> {dest}"
         if locked_paths:
             examples = ", ".join(path.name for path in locked_paths[:3])
             detail += f" (skipped {len(locked_paths)} locked file(s), will retry: {examples})"
-            # ok=True here means "the pass ran," not "every file landed" --
-            # at least one log was deferred (locked/rotated), so persisted
-            # health must reflect that, exactly like an outright failure.
         self._record_process_log_health(
             machine, "partial" if locked_paths else "ok",
             tuple(path.name for path in locked_paths), root=root,
@@ -1963,14 +1961,26 @@ class FilesystemTarget(Target):
     def sync_status(self, machine: str) -> SyncStatus:
         try:
             machine_root = _existing_relative_directory(self._root(), Path(machine))
-            metadata = (
-                read_sync_meta(machine_root)
-                if machine_root is not None
-                else None
-            )
+            metadata = read_sync_meta(machine_root) if machine_root is not None else None
             return SyncStatus(supported=True, metadata=metadata)
         except (OSError, ValueError) as exc:
             return SyncStatus(supported=True, error=str(exc))
+
+    def record_pass_outcome(
+        self, machine: str, pass_outcome: dict[str, Any], accounting: dict[str, Any],
+        *, session_deferrals: tuple[str, ...] | None = None, prior_session_streak: int | None = None,
+    ) -> dict[str, Any]:
+        try:
+            with self._machine_publication(machine, readonly=True) as root:
+                machine_root = _existing_relative_directory(root, Path(machine))
+        except OSError:
+            return dict(pass_outcome)
+        if machine_root is None:
+            return dict(pass_outcome)
+        return write_pass_outcome_meta(
+            machine_root, pass_outcome, accounting,
+            session_deferrals=session_deferrals, prior_session_streak=prior_session_streak,
+        )
 
     def heartbeat(self, machine: str) -> None:
         """Re-stamp destination health metadata, no transfer -- see
@@ -2077,6 +2087,10 @@ class FilesystemTarget(Target):
                 ok=False,
                 detail=f"cannot create safe archive destination for {machine}: {exc}",
             )
+        if self.protection is not None and self.protection.enabled:
+            from agent_logger.sync.protected_archive import push_protected_archives
+
+            return push_protected_archives(archive_root, dest, self.protection)
         copied = 0
         nbytes = 0
         for src_file in archive_root.iterdir():
@@ -2105,25 +2119,9 @@ class FilesystemTarget(Target):
         state = _existing_relative_directory(base, Path("session-state"))
         if archived is None or state is None:
             return 0
-        removed_ids: set[str] = set()
-        for arc in archived.iterdir():
-            if not arc.is_file() or not any(
-                arc.name.endswith(s) for s in sessions._ARCHIVE_SUFFIXES
-            ):
-                continue
-            sid = sessions._archive_stem(arc)
-            live = state / sid
-            if sid in removed_ids or not live.is_dir():
-                continue
-            ref = SessionRef(id=sid, kind="archive", path=arc, store=archived)
-            if not sessions.verify_archive(ref):
-                continue
-            if dry_run:
-                preservation.require_disposable_tree(live)
-            if dry_run or sessions.force_rmtree(live):
-                # Count successful removes only; OneDrive placeholders can defeat rmtree.
-                removed_ids.add(sid)
-        return len(removed_ids)
+        return reconcile_hub_sessions(
+            base, archived, state, dry_run=dry_run, protection=self.protection,
+        )
 
     def compact_backlog(
         self,
@@ -2144,13 +2142,7 @@ class FilesystemTarget(Target):
         self, root: Path, machine: str, min_age_days: int, codec: str,
         *, tracked_paths: set[str] | None, dry_run: bool,
     ) -> int:
-        """Compact cold hub-only sessions in place under ``{machine}/archived/``.
-
-        ``tracked_paths`` (when provided, for the running machine's own
-        namespace) protects any hub session whose worktree is still tracked --
-        so a hub copy of a live, picker-visible session is never archived even
-        if it is old.
-        """
+        """Compact cold hub-only sessions in place under ``{machine}/archived/``."""
         base = _existing_relative_directory(root, Path(machine))
         if base is None:
             return 0
@@ -2162,7 +2154,8 @@ class FilesystemTarget(Target):
             if dry_run else _ensure_relative_directory(base, Path("archived"))
         )
         return compact_hub_sessions(
-            state, archived, min_age_days, codec, tracked_paths=tracked_paths, dry_run=dry_run,
+            state, archived, min_age_days, codec,
+            tracked_paths=tracked_paths, dry_run=dry_run, protection=self.protection,
         )
 
     def doctor(self) -> DoctorResult:
@@ -2228,7 +2221,7 @@ class OneDriveTarget(FilesystemTarget):
                 "OneDrive root not found; set sync.targets.onedrive.root or the "
                 "OneDrive environment variable"
             )
-        subfolder = self.options.get("subfolder", "Apps/agent-logger/sessions")
+        subfolder = str(self.options.get("subfolder", "Apps/agent-logger/sessions"))
         return base / subfolder
 
     def doctor(self) -> DoctorResult:

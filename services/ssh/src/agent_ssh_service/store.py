@@ -241,7 +241,12 @@ class DirectoryStore:
             check(relay is not None or "relay" not in self.config.to_dict(),
                   "relay-public-key-required")
             if relay is not None:
-                rows.append({**row, "relay_public_key": relay[0]})
+                rows.append({
+                    **row,
+                    "relay_public_key": relay[0],
+                    "effective_inbound": decision["effective_inbound"],
+                    "effective_outbound": decision["effective_outbound"],
+                })
         return rows
 
     def relay_snapshot(self) -> list[Document]:

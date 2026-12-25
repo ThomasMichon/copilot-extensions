@@ -48,7 +48,11 @@ if [[ -z "${COPILOT_PLUGIN_INSTALL_STAGED:-}" ||
     __ss_payload="$(cd "$__ss_self_dir/.." && pwd)"
     case "$(printf '%s' "$__ss_payload" | tr '\\' '/')" in
         */.copilot/installed-plugins/*)
-            __ss_name="$(sed -n 's/.*"name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$__ss_payload/plugin.json" 2>/dev/null | head -1)"
+            if declare -F _install_self_stage_plugin_name _install_self_stage_directory >/dev/null; then
+                __ss_name="$(_install_self_stage_plugin_name)"
+            else
+                __ss_name="$(sed -n 's/.*"name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$__ss_payload/plugin.json" 2>/dev/null | head -1)"
+            fi
             if [[ -n "$__ss_name" ]]; then
                 case "${OSTYPE:-}:$PWD" in
                     msys*:*/.copilot/installed-plugins/*|cygwin*:*/.copilot/installed-plugins/*)
@@ -63,7 +67,11 @@ if [[ -z "${COPILOT_PLUGIN_INSTALL_STAGED:-}" ||
                 fi
                 __ss_root="$HOME/.$__ss_name/.install-stage"
                 __ss_stage="$__ss_root/$(date -u +%Y%m%dT%H%M%S)-$$"
-                if mkdir -p "$__ss_stage" && cp -a "$__ss_payload" "$__ss_stage/"; then
+                if { if declare -F _install_self_stage_directory >/dev/null; then
+                         _install_self_stage_directory "$__ss_stage"
+                     else
+                         mkdir -p "$__ss_stage"
+                     fi; } && cp -a "$__ss_payload" "$__ss_stage/"; then
                     __ss_staged_payload="$__ss_stage/$(basename "$__ss_payload")"
                     __ss_entry="$__ss_staged_payload/scripts/$(basename "${BASH_SOURCE[0]}")"
                     # Reap prior stage dirs; NEVER touch a live one. Remove only a
@@ -82,7 +90,7 @@ if [[ -z "${COPILOT_PLUGIN_INSTALL_STAGED:-}" ||
                     # COPILOT_PLUGIN_INSTALL_DEADLINE_SEC, else 480s; <=0 disables.
                     __ss_deadline=480
                     __ss_dl_var="$(printf '%s' "$__ss_name" | sed 's/[^A-Za-z0-9][^A-Za-z0-9]*/_/g' | tr '[:lower:]' '[:upper:]')_INSTALL_DEADLINE_SEC"
-                    __ss_dl_raw="${!__ss_dl_var:-}"
+                    __ss_dl_raw="$(printenv "$__ss_dl_var" 2>/dev/null || true)"
                     if [[ -z "$__ss_dl_raw" ]]; then __ss_dl_raw="${COPILOT_PLUGIN_INSTALL_DEADLINE_SEC:-}"; fi
                     if [[ "$__ss_dl_raw" =~ ^-?[0-9]+$ ]]; then __ss_deadline="$__ss_dl_raw"; fi
                     export COPILOT_PLUGIN_INSTALL_STAGED=1
@@ -356,6 +364,20 @@ UPDATE_DRIVER_DIR="$PLUGIN_DIR/libs/update-driver"
 if [[ ! -f "$UPDATE_DRIVER_DIR/pyproject.toml" ]]; then
     UPDATE_DRIVER_DIR="$REPO_ROOT/libs/update-driver"
 fi
+# process-telemetry dir (optional consumer-telemetry command route): plugin-
+# vendored in a materialized release payload, repo-root in a dev checkout.
+PROCESS_TELEMETRY_DIR="$PLUGIN_DIR/libs/process-telemetry"
+if [[ ! -f "$PROCESS_TELEMETRY_DIR/pyproject.toml" ]]; then
+    PROCESS_TELEMETRY_DIR="$REPO_ROOT/libs/process-telemetry"
+fi
+CLI_CORE_DIR="$PLUGIN_DIR/libs/cli-core"
+if [[ ! -f "$CLI_CORE_DIR/pyproject.toml" ]]; then
+    CLI_CORE_DIR="$REPO_ROOT/libs/cli-core"
+fi
+KILLSWITCH_DIR="$PLUGIN_DIR/libs/killswitch"
+if [[ ! -f "$KILLSWITCH_DIR/pyproject.toml" ]]; then
+    KILLSWITCH_DIR="$REPO_ROOT/libs/killswitch"
+fi
 
 DEPLOY_SOURCE_PATHS=("plugins/agent-codespaces/")
 INSTALLER_REL_PATH="plugins/agent-codespaces/scripts/install.sh"
@@ -375,29 +397,19 @@ _header()  { echo ""; echo "=== $* ==="; }
 # -- Helpers ---------------------------------------------------------------
 
 _bootstrap_python() {
-    # A python to run the stdlib-only versioned_runtime.py helper BEFORE the slot
-    # venv exists (e.g. the pre-build toss). Only returns a PATH interpreter or
-    # a completed active runtime; an incomplete target slot is never trusted to
-    # inspect or delete itself. Prints nothing + returns 1 if none found (#935).
-    local __c
-    for __c in python3 python; do
-        if command -v "$__c" >/dev/null 2>&1; then command -v "$__c"; return 0; fi
-    done
-    if [[ -f "$LINK_DIR/.install-complete.json" && -x "$LINK_DIR/bin/python" ]]; then
-        echo "$LINK_DIR/bin/python"
-        return 0
+    if [[ "${ACTION:-}" == uninstall ]]; then
+        _uninstall_python
+        return
     fi
-    return 1
+    [[ -n "${CODESPACES_BOOTSTRAP_PYTHON:-}" ]] ||
+        _initialize_codespaces_bootstrap Inspect || return
+    printf '%s\n' "$CODESPACES_BOOTSTRAP_PYTHON"
 }
 
 _run_versioned_runtime() {
     local py
     if py="$(_bootstrap_python)" && [[ -n "$py" ]]; then
-        "$py" "$SCRIPT_DIR/versioned_runtime.py" "$@"
-        return
-    fi
-    if command -v uv >/dev/null 2>&1; then
-        uv run --no-project --python 3.11 "$SCRIPT_DIR/versioned_runtime.py" "$@"
+        "$py" -I -B "$SCRIPT_DIR/versioned_runtime.py" "$@"
         return
     fi
     return 127
@@ -502,9 +514,10 @@ _assert_uv() {
 # a same-version path dep, leaving the venv stale).
 #
 # Development generations use the same non-editable installation recipe.
-_install_package_into() {
+_install_package_into() (
     local py="$1"
     _assert_source_runtime || return 1
+    export UV_PROJECT="${UV_PROJECT:-$PLUGIN_DIR}"
     if [[ ! -f "$SSH_MGR_DIR/pyproject.toml" ]]; then
         _fail "ssh-manager source not found at $SSH_MGR_DIR"
         return 1
@@ -541,21 +554,26 @@ _install_package_into() {
         _fail "update-driver source not found at $UPDATE_DRIVER_DIR"
         return 1
     fi
-    local packages=(agent-ssh-manager agent-credential-relay agent-config-migrate
-        agent-zdd agent-venue-copilot agent-session-liveness-probe
-        agent-single-instance-lease agent-remote-login-shell agent-update-driver agent-codespaces)
-    local sources=("$SSH_MGR_DIR" "$CRED_RELAY_DIR" "$CFG_MIGRATE_DIR"
-        "$ZDD_DIR" "$VENUE_COPILOT_DIR" "$SESSION_LIVENESS_PROBE_DIR"
-        "$SINGLE_INSTANCE_LEASE_DIR" "$REMOTE_LOGIN_SHELL_DIR" "$UPDATE_DRIVER_DIR" "$PLUGIN_DIR")
-    local i output install_args=(--python "$py")
-    for i in "${!packages[@]}"; do
-        install_args+=(--reinstall-package "${packages[$i]}" "${sources[$i]}")
-    done
-    if ! output="$(invoke_uv_pip_install_resilient "$UV_CMD" "${install_args[@]}" --quiet 2>&1)"; then
+    if [[ ! -f "$PROCESS_TELEMETRY_DIR/pyproject.toml" ]]; then
+        _fail "process-telemetry source not found at $PROCESS_TELEMETRY_DIR"
+        return 1
+    fi
+    if [[ ! -f "$CLI_CORE_DIR/pyproject.toml" ]]; then
+        _fail "cli-core source not found at $CLI_CORE_DIR"
+        return 1
+    fi
+    if [[ ! -f "$KILLSWITCH_DIR/pyproject.toml" ]]; then
+        _fail "killswitch source not found at $KILLSWITCH_DIR"
+        return 1
+    fi
+    # One transaction resolves every vendored lib through [tool.uv.sources];
+    # each lib's [tool.uv] cache-keys rebuilds it when its source changes.
+    local output
+    if ! output="$(invoke_uv_pip_install_resilient "$UV_CMD" --python "$py" "$PLUGIN_DIR" --quiet 2>&1)"; then
         _fail "agent-codespaces closure install failed: $output"
         return 1
     fi
-}
+)
 
 # Stamp _build_info.py into the INSTALLED site-packages copy (post-install).
 _stamp_build_info() {
@@ -582,33 +600,46 @@ BUILD_INFO: dict[str, str] = {
 PYEOF
 }
 
-# Mirror pip's configured index to uv when uv has none of its own. A governed box
-# sets pip's internal feed (a system/global pip.conf index-url) but NOT uv, so
-# uv/`uv pip install` still default to the TLS-blocked public PyPI and provisioning
-# fails. Best-effort: if neither UV_INDEX_URL nor UV_DEFAULT_INDEX is set but pip
-# has an index-url, export it for uv. No-op where pip is absent (e.g. pristine --
-# there the index arrives via env/the clean-room fixture).
 _ensure_uv_index() {
     [[ -n "${UV_INDEX_URL:-}${UV_DEFAULT_INDEX:-}" ]] && return 0
-    local idx=""
-    # Prefer `pip config get` when pip is on PATH.
-    if command -v pip &>/dev/null; then idx="$(pip config get global.index-url 2>/dev/null | tr -d '[:space:]' || true)"; fi
-    if [[ -z "$idx" ]] && command -v pip3 &>/dev/null; then idx="$(pip3 config get global.index-url 2>/dev/null | tr -d '[:space:]' || true)"; fi
-    # Else parse the standard pip.conf files directly -- a governed box carries the
-    # conf (index-url policy) but may not have pip on PATH in this context.
-    if [[ -z "$idx" ]]; then
-        local f
-        for f in "${PIP_CONFIG_FILE:-}" "$HOME/.config/pip/pip.conf" "$HOME/.pip/pip.conf" /etc/pip.conf /etc/xdg/pip/pip.conf; do
-            [[ -n "$f" && -f "$f" ]] || continue
-            idx="$(sed -n 's/^[[:space:]]*index-url[[:space:]]*=[[:space:]]*//p' "$f" | head -n1 | tr -d '[:space:]')"
-            [[ -n "$idx" ]] && break
-        done
+    local support py idx site_prefix=""
+    support="$(_codespaces_installer_support)" || return
+    [[ -f "$support/installer_pip_index.py" ]] || {
+        _fail 'The index reader is not prepared; use the owning source-preparation flow.'
+        return 1
+    }
+    if [[ -n "${VIRTUAL_ENV:-}" && -f "$VIRTUAL_ENV/pyvenv.cfg" ]]; then
+        site_prefix="$VIRTUAL_ENV"
+    elif [[ -n "${CONDA_PREFIX:-}" && -d "$CONDA_PREFIX/conda-meta" ]]; then
+        site_prefix="$CONDA_PREFIX"
     fi
+    if [[ -n "$site_prefix" && "$site_prefix" != /* ]]; then
+        site_prefix="$PWD/$site_prefix"
+    fi
+    py="$(_bootstrap_python)" || return
+    idx="$(
+        export UV_PROJECT="${UV_PROJECT:-$PLUGIN_DIR}"
+        "$py" -I -B -X utf8 "$support/installer_pip_index.py" \
+            --uv "$UV_CMD" --site-prefix "$site_prefix" </dev/null
+    )" || return
     if [[ -n "$idx" ]]; then
         export UV_DEFAULT_INDEX="$idx"
         _step "uv index derived from pip config (governed-feed bridge)"
     fi
 }
+
+_create_application_venv() (
+    local support
+    support="$(_codespaces_installer_support)" || return
+    . "$support/bootstrap-uv.sh" || return
+    unset UV_CONFIG_FILE BASH_ENV ENV
+    export UV_NO_CONFIG=1
+    invoke_uv_bootstrap_environment "$BASH" --noprofile --norc -c '
+        . "$1/installer-engine.sh" || exit
+        _warn() { printf "%s\n" "$1" >&2; }
+        invoke_uv_venv_resilient "$2" "$3" --python 3.12 --managed-python --allow-existing
+    ' codespaces-application-construction "$support" "$UV_CMD" "$1"
+)
 
 _select_install_runtime_generation() {
     _assert_source_runtime || return 1
@@ -633,15 +664,13 @@ deploy_venv() {
     _versioned_slot_clean || return 1
     [[ "$_RUNTIME_CONSTRUCTION_REUSE" == 1 ]] && return 0
     _assert_uv || return 1
-    _ensure_uv_index
+    _ensure_uv_index || return 1
     mkdir -p "$VENV_DIR"
     _versioned_slot_clean || return 1
     local venv_out
-    if ! venv_out="$(invoke_uv_venv_resilient "$UV_CMD" "$VENV_DIR" --python 3.11 --allow-existing 2>&1)"; then
-        if ! venv_out="$(invoke_uv_venv_resilient "$UV_CMD" "$VENV_DIR" --allow-existing 2>&1)"; then
-            _fail "Venv creation failed: $venv_out"
-            return 1
-        fi
+    if ! venv_out="$(_create_application_venv "$VENV_DIR" 2>&1)"; then
+        _fail "Venv creation failed: $venv_out"
+        return 1
     fi
     if [[ ! -f "$VENV_PYTHON" ]]; then
         _fail "Venv creation failed"
@@ -711,7 +740,7 @@ do_dev() (
     dev_python="$dev_dir/bin/python"
 
     _assert_uv || return 1
-    _ensure_uv_index
+    _ensure_uv_index || return 1
     local prev_version claim_args=(--root "$INSTALL_DIR" dev-claim --owner "$owner")
     prev_version="$(_run_versioned_runtime --root "$INSTALL_DIR" --link-name .venv current 2>/dev/null || true)"
     [[ -n "$prev_version" ]] && claim_args+=(--previous-version "$prev_version")
@@ -738,7 +767,7 @@ do_dev() (
     _runtime_construction_begin "$py" "$vr" "$INSTALL_DIR" "$dev_version" \
         "$payload_hash" '.venv' "$owner" || return 1
     local venv_out
-    if ! venv_out="$(invoke_uv_venv_resilient "$UV_CMD" "$dev_dir" --python 3.11 --allow-existing 2>&1)"; then
+    if ! venv_out="$(_create_application_venv "$dev_dir" 2>&1)"; then
         _fail "Development venv creation failed: $venv_out"
         return 1
     fi
@@ -827,11 +856,16 @@ fi
 _resolve_python() {
     AGENT_RT_ROOT="$_root"
     AGENT_RT_PY=""
+    _python=""
     local AGENT_RT_RESOLVE_TRACE_MODE="${1:-ready}"
     source "$_resolver"
-    [[ -z "$AGENT_RT_PY" ]] || printf '%s\n' "$AGENT_RT_PY"
+    if [[ -n "$AGENT_RT_PY" ]]; then
+        _python="$AGENT_RT_PY"
+        export AGENT_RT_ROOT="${AGENT_RT_ROOT:-$_root}"
+        export AGENT_CODESPACES_HOME="$AGENT_RT_ROOT"
+    fi
 }
-_python="$(_resolve_python)"
+_resolve_python
 # Fast path: runtime already provisioned.
 [ -n "$_python" ] && exec "$_python" -m agent_codespaces "$@"
 if [[ -n "${AGENT_CODESPACES_NO_SELFPROVISION:-}" ]]; then
@@ -850,10 +884,10 @@ if [[ ! -f "$_probe" ]]; then
     exit 126
 fi
 bash "$_probe" "$_snapshot" "$_name" "$_root" || exit $?
-_python="$(_resolve_python normal)"
+_resolve_python normal
 [ -n "$_python" ] && exec "$_python" -m agent_codespaces "$@"
 # --- not provisioned: self-install on first use --------------------------
-mkdir -p "$_root"
+mkdir -m 700 -p -- "$_root" || exit 1
 _status="$_root/.provision-status"
 # Announce -- human line (stderr) + machine-readable signal. NEVER silent: a
 # caller seeing ::agent-provisioning:: should extend its timeout, not kill us.
@@ -864,12 +898,12 @@ _lock="$_root/.provision.lock"
 exec 9>"$_lock"
 command -v flock >/dev/null 2>&1 && flock 9 2>/dev/null
 # Re-check under the lock -- another invocation may have finished provisioning.
-_python="$(_resolve_python)"
+_resolve_python
 [ -n "$_python" ] && exec "$_python" -m agent_codespaces "$@"
 printf 'provisioning %s\n' "$(date -u +%FT%TZ 2>/dev/null)" > "$_status" 2>/dev/null || true
 bash "$_install" provision --install-dir "$_root" >&2
 _rc=$?
-_python="$(_resolve_python)"
+_resolve_python
 if [ "$_rc" -eq 0 ] && [ -n "$_python" ]; then
     printf 'ready %s\n' "$(date -u +%FT%TZ 2>/dev/null)" > "$_status" 2>/dev/null || true
     exec "$_python" -m agent_codespaces "$@"
@@ -927,28 +961,47 @@ _write_codespaces_deploy_manifest() {
 # clean idle-exit is NOT treated as a failure to restart-loop). An explicit
 # opt-out -> the unit is ensured ABSENT, so a machine that disabled the feature
 # is unchanged (truly inert; on-demand spin-up also respects the disabled
-# config). ExecStart resolves through the stable `.venv` symlink so it
-# survives version cutover.
+# config). The installed owner binstub resolves the completed runtime on each
+# start, then admits that exact interpreter through prepared managed UV.
 SYSTEMD_OWNER_UNIT="agent-codespaces-owner.service"
+
+_publish_owner_assets() {
+    local support
+    [[ -n "${UV_CMD:-}" ]] || _assert_uv || return 1
+    [[ "$UV_CMD" == /* && "$UV_CMD" != *$'\n'* && "$UV_CMD" != *$'\r'* &&
+        -f "$UV_CMD" && -x "$UV_CMD" ]] || {
+        _fail 'Codespaces owner UV prerequisite is not an absolute executable'; return 1;
+    }
+    for support in resolve-runtime.sh bootstrap-uv.sh native_owned.sh daemon_instance_runtime.pyz codespaces-owner.sh; do
+        [[ -f "$SCRIPT_DIR/$support" ]] || {
+            _fail "Codespaces owner support is unavailable: $support"; return 1;
+        }
+        _runtime_publication_state "$INSTALL_DIR/bin/$support" >/dev/null || return 1
+    done
+    _runtime_publication_state "$INSTALL_DIR/bin/codespaces-owner-uv" >/dev/null || return 1
+    mkdir -p "$INSTALL_DIR/bin" || return 1
+    for support in resolve-runtime.sh bootstrap-uv.sh native_owned.sh daemon_instance_runtime.pyz; do
+        _runtime_publication_copy "$SCRIPT_DIR/$support" "$INSTALL_DIR/bin/$support" || return 1
+    done
+    _runtime_publication_write_value "$INSTALL_DIR/bin/codespaces-owner-uv" "$UV_CMD" || return 1
+    _runtime_publication_copy "$SCRIPT_DIR/codespaces-owner.sh" "$INSTALL_DIR/bin/codespaces-owner.sh"
+}
 
 # Echo "enabled", "disabled", or "unknown" for the merged Connection Owner config.
 # Unknown means leave any existing unit untouched: only affirmative disabled removes.
 _owner_enabled() {
     local json state
-    json="$(PYTHONUTF8=1 "$LINK_PYTHON" -m agent_codespaces owner --status 2>/dev/null)" || {
+    json="$(/bin/sh "$INSTALL_DIR/bin/codespaces-owner.sh" --status 2>/dev/null)" || {
         echo "unknown"
         return 0
     }
-    state="$(printf '%s\n' "$json" | "$LINK_PYTHON" -c 'import sys, json
-try:
-    data = json.load(sys.stdin)
-    enabled = data.get("enabled") if isinstance(data, dict) else None
-    # Only a real boolean decides; {} / null / a schema mismatch stays unknown.
-    print(("enabled" if enabled else "disabled") if isinstance(enabled, bool) else "unknown")
-except Exception:
-    print("unknown")' 2>/dev/null)" || state="unknown"
+    local query="$SCRIPT_DIR/installation-context/json-query.awk" kind
+    kind="$(LC_ALL=C awk -f "$query" -v mode=type -v query_path=enabled <<< "$json" 2>/dev/null)" || kind=""
+    [[ "$kind" == boolean ]] || { echo "unknown"; return 0; }
+    state="$(LC_ALL=C awk -f "$query" -v mode=get -v query_path=enabled <<< "$json" 2>/dev/null)" || state=""
     case "$state" in
-        enabled|disabled) echo "$state" ;;
+        true) echo "enabled" ;;
+        false) echo "disabled" ;;
         *) echo "unknown" ;;
     esac
 }
@@ -966,7 +1019,12 @@ _remove_owner_service() {
 
 _sync_owner_service() {
     # Config-gated provisioning: enabled -> install + (re)start the systemd --user
-    # unit; disabled (default) -> ensure it is absent. Idempotent + additive.
+    # unit; disabled -> ensure it is absent. Idempotent + additive.
+    if ! command -v systemctl &>/dev/null; then
+        _skip "systemd unavailable -- Connection Owner remains on-demand"
+        return 0
+    fi
+    _publish_owner_assets || return 1
     local owner_state
     owner_state="$(_owner_enabled)"
     if [[ "$owner_state" == "unknown" ]]; then
@@ -977,15 +1035,9 @@ _sync_owner_service() {
         _remove_owner_service
         return 0
     fi
-    if ! command -v systemctl &>/dev/null; then
-        _skip "Connection Owner enabled but systemd unavailable -- start it manually: agent-codespaces owner"
-        return 0
-    fi
     local unit_dir="$HOME/.config/systemd/user"
     mkdir -p "$unit_dir"
-    # Stable `.venv` symlink -> the active versions/<v> slot; never a versions/<v>
-    # absolute a `gc` could remove.
-    local venv_py="$VENV_PYTHON"
+    local working_directory="${INSTALL_DIR//%/%%}"
     cat > "$unit_dir/$SYSTEMD_OWNER_UNIT" << EOF
 [Unit]
 Description=agent-codespaces Connection Owner -- persistent per-machine CodeSpace credential-relay owner
@@ -993,10 +1045,10 @@ After=network.target
 
 [Service]
 Type=simple
-ExecStart=$venv_py -m agent_codespaces owner
+ExecStart=/bin/sh bin/codespaces-owner.sh
 Restart=on-failure
 RestartSec=5
-WorkingDirectory=$INSTALL_DIR
+WorkingDirectory=$working_directory/.
 Environment=PYTHONUTF8=1
 
 [Install]
@@ -1250,6 +1302,22 @@ do_provision() {
 source "$SCRIPT_DIR/source-runtime.sh"
 PACKAGE_VERSION="$SRC_VERSION"
 SOURCE_RUNTIME_IDENTITY=""
+. "$SCRIPT_DIR/installer-bootstrap.sh"
+CODESPACES_BOOTSTRAP_PYTHON=""
+CODESPACES_UV=""
+case "$ACTION" in
+    install|update|provision|dev) _initialize_codespaces_bootstrap Prepare || exit $? ;;
+    stamp)
+        if [[ -n "${COPILOT_EXTENSIONS_RUNTIME_SOURCE_PIN+x}" ||
+            -e "$PLUGIN_DIR/runtime-source.json" || -L "$PLUGIN_DIR/runtime-source.json" ]]; then
+            _initialize_codespaces_bootstrap Inspect || exit $?
+        fi
+        ;;
+esac
+if [[ -n "$CODESPACES_BOOTSTRAP_PYTHON" ]]; then
+    UV_CMD="$CODESPACES_UV"
+    export COPILOT_EXTENSIONS_BOOTSTRAP_PYTHON="$CODESPACES_BOOTSTRAP_PYTHON"
+fi
 if [[ "$ACTION" == uninstall ]]; then
     source "$SCRIPT_DIR/uninstall-runtime.sh"
     uninstall_state_preserving_runtime 1 validate || exit 1

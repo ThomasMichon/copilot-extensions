@@ -19,7 +19,7 @@ from single_instance_lease import AlreadyRunningError, SingleInstance
 from single_instance_lease.supersession import pid_alive as _pid_exists
 from agent_procutil._daemon_instance_identity import runtime_slot_paths
 
-from . import __version__, config
+from . import __version__, config, configuration
 from .config import home_dir, installation_id
 from .rendezvous import Endpoint, read_endpoint
 from .service_connections import Closable, VaultConnections, settle_owned
@@ -34,6 +34,8 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 PROTOCOL = 1
+# Bound, after lease acquisition, for a live donor to finish its post-release auth send.
+HANDOFF_SETTLE_SECONDS = 5.0
 
 
 def pid_alive(pid: int | None) -> bool:
@@ -166,6 +168,7 @@ class ServiceGeneration:
         self.generation_lease = generation_lease(home_dir())
         self.has_generation = False
         self.has_writer = False
+        self.writer_acquired_at = 0.0
         self.socket: str | None = None
         self.pipe: str | None = None
         self.port: int | None = None
@@ -177,6 +180,7 @@ class ServiceGeneration:
         self.hooks_started = False
         self.receiver: AuthReceiver | None = None
         self.handoff_result = "not-requested"
+        self.predecessor_writer_released = False
         self.predecessor: Predecessor | None = None
         self.predecessor_deadline = 0.0
         self.predecessor_retirement = "not-requested"
@@ -192,21 +196,44 @@ class ServiceGeneration:
     def _take_writer(self) -> bool:
         if self.has_writer:
             return True
-        waiting_for_exit = (
-            self.legacy_predecessor and self.previous and pid_alive(self.previous.pid)
-            and not (self.receiver and self.receiver.writer_released())
-            and not (self.predecessor and self.predecessor.exited())
-        )
         try:
             self.writer.acquire()
         except AlreadyRunningError as error:
             self.writer_candidate_pid = error.holder_pid
             return False
-        if waiting_for_exit:
-            self.writer.release()
-            return False
         self.has_writer = True
+        self.writer_acquired_at = time.monotonic()
         return True
+
+    def _legacy_writer_pending(self) -> bool:
+        """Exclude an identity-captured predecessor that may write outside the lease.
+
+        A bare discovery PID never blocks. A captured service owner defers
+        mutable work until it exits or sends its release receipt; a refused
+        retirement does not end that exclusion.
+        """
+        predecessor = self.predecessor
+        return not (
+            predecessor is None
+            or self.predecessor_retirement in {"exited", "cold-retired"}
+            or self.predecessor_writer_released
+            or (self.receiver is not None and self.receiver.writer_released())
+            or predecessor.exited()
+        )
+
+    def _handoff_pending(self) -> bool:
+        """Let a donor that released its lease finish sending auth state."""
+        receiver = self.receiver
+        if (
+            receiver is None or receiver.task is None or receiver.task.done()
+            or self.previous is None or not pid_alive(self.previous.pid)
+            or (self.predecessor is not None and self.predecessor.exited())
+        ):
+            return False
+        settle = self.writer_acquired_at + HANDOFF_SETTLE_SECONDS
+        if self.predecessor is not None:
+            settle = max(settle, self.predecessor_deadline)
+        return time.monotonic() < settle
 
     async def _tcp(self, port: int) -> None:
         listener = await asyncio.start_server(
@@ -218,10 +245,12 @@ class ServiceGeneration:
 
     async def start(self, tcp_port: int | None) -> None:
         api = self.api
-        self.requested_port = tcp_port if tcp_port is not None else (
-            config.daemon_bind_port(config.resolve_context())
-            if config.BIND_PORT_ENV in os.environ else api.configured_tcp_port()
-        )
+        if tcp_port is not None and tcp_port != 0:
+            raise ValueError(
+                "Static TCP ports are not supported; local agent-vault always uses "
+                "a dynamic loopback port (0)"
+            )
+        self.requested_port = config.daemon_bind_port(configuration.resident_startup_context())
         self.service._runtime_can_work = False
         try:
             self.generation_lease.acquire()
@@ -267,7 +296,10 @@ class ServiceGeneration:
                 except Exception:
                     self.handoff_result = "private-channel-unavailable"
             replacing = bool(self.previous and pid_alive(self.previous.pid))
-            self.service._runtime_can_work = self._take_writer()
+            can_work = (
+                self._take_writer() and self.receiver is None
+                and not self._legacy_writer_pending()
+            )
             await self._capture_writer()
             suffix = f".{os.getpid()}"
             if not api.IS_WINDOWS:
@@ -280,12 +312,6 @@ class ServiceGeneration:
                 self.servers.append(listener)
                 os.chmod(self.socket, 0o600)
                 self._record_socket(self.socket)
-            try:
-                await self._tcp(self.requested_port)
-            except OSError as error:
-                if error.errno not in {errno.EADDRINUSE, errno.EACCES} or not self.requested_port:
-                    raise
-                await self._tcp(0)
             if api.IS_WINDOWS:
                 self.pipe = api.PIPE_PATH + suffix if replacing else api.PIPE_PATH
                 try:
@@ -293,8 +319,13 @@ class ServiceGeneration:
                         self.pipe, self.connections.callback("pipe"),
                     ))
                 except Exception:
-                    log.warning("Named pipe unavailable; TCP discovery remains available")
-                    self.pipe = None
+                    from .serving_context import ServingContextError
+
+                    raise ServingContextError(
+                        "named_pipe_unavailable",
+                        "The serving Vault could not open its Windows named pipe",
+                    ) from None
+            await self._tcp(0)
             if not selected():
                 self.service._shutdown = True
                 return
@@ -309,6 +340,7 @@ class ServiceGeneration:
                 installation_id=installation_id(), alt=advertised[2] or None,
             )
             self._write_pid()
+            self.service._runtime_can_work = can_work
             if self.legacy_predecessor or self.writer_predecessor is not None:
                 from .service_predecessor import GRACE_SECONDS
 
@@ -364,10 +396,6 @@ class ServiceGeneration:
             return bool(
                 (not self.socket or self.api.SOCKET_PATH in self.owned_sockets)
                 and (not self.pipe or self.pipe == self.api.PIPE_PATH or self.legacy_pipe_bound)
-                and (
-                    not self.requested_port or self.port == self.requested_port
-                    or self.legacy_tcp_bound
-                )
             )
         finally:
             self.publication.release()
@@ -406,15 +434,6 @@ class ServiceGeneration:
                     self.legacy_pipe_bound = bool(servers)
                 except Exception:
                     log.warning("Legacy pipe alias unavailable; generation discovery remains active")
-        if (
-            self.requested_port and self.port != self.requested_port
-            and not self.legacy_tcp_bound
-        ):
-            try:
-                await self._tcp(self.requested_port)
-                self.legacy_tcp_bound = True
-            except OSError:
-                log.warning("Legacy TCP alias unavailable; generation discovery remains active")
 
     @staticmethod
     def _unix_stale(path: str) -> bool:
@@ -464,7 +483,7 @@ class ServiceGeneration:
             else:
                 self.superseded = 0
             return
-        if not recovery_settled or not selected() or endpoint is None:
+        if not selected() or endpoint is None:
             return
         previous_exited = self.predecessor_retirement in {"exited", "cold-retired"}
         if self.previous and not previous_exited:
@@ -474,17 +493,23 @@ class ServiceGeneration:
             )
             if previous_exited:
                 self.predecessor_retirement = "exited"
-        if self.predecessor_retirement == "grace":
+        if recovery_settled and self.predecessor_retirement == "grace":
             if previous_exited:
                 self.predecessor_retirement = "exited"
-            elif time.monotonic() >= self.predecessor_deadline:
+            elif (
+                time.monotonic() >= self.predecessor_deadline
+                and not (self._take_writer() and self._handoff_pending())
+            ):
                 self.predecessor_retirement = await settle_owned(asyncio.to_thread(
                     self._retire_previous,
                 ))
                 previous_exited = bool(
                     self.predecessor and self.predecessor.exited()
                 )
-        if self.writer_predecessor_retirement == "grace" and self.writer_predecessor is not None:
+        if (
+            recovery_settled and self.writer_predecessor_retirement == "grace"
+            and self.writer_predecessor is not None
+        ):
             if self.writer_predecessor.exited():
                 self.writer_predecessor_retirement = "exited"
             elif time.monotonic() >= self.predecessor_deadline:
@@ -494,12 +519,16 @@ class ServiceGeneration:
         if not self._take_writer():
             await self._capture_writer()
             return
+        if not self.hooks_started and (
+            self._legacy_writer_pending() or self._handoff_pending()
+        ):
+            return
         if not self.hooks_started:
             await self.close_handoff()
             if not self._publish_writer_pid():
                 return
             self.service._runtime_can_work = True
-            context = self.api.resolve_context()
+            context = configuration.resident_startup_context()
             self.api.get_registry().run_startup(
                 self.service,
                 self.api.StartupContext(
@@ -537,6 +566,10 @@ class ServiceGeneration:
         if relay is not None:
             await settle_owned(relay.pause())
         if self.connections.work:
+            return
+        if self._legacy_writer_pending():
+            # Keep the lease (and so the exclusion) until the pre-lease writer is gone;
+            # releasing now would let a successor overlap it.
             return
         expected = selected_generation()
         if expected is None or self.retiring.get("runtime_generation") == expected:
@@ -603,6 +636,10 @@ class ServiceGeneration:
 
             receiver, self.receiver = self.receiver, None
             await receiver.close()
+            # Retain the receipt beyond the receiver so a failed publication cannot lose it.
+            self.predecessor_writer_released = (
+                self.predecessor_writer_released or receiver.writer_released()
+            )
             payload = receiver.take()
             if payload is not None and selected():
                 warmed = apply_auth_state(self.service, payload)
@@ -638,20 +675,107 @@ class ServiceGeneration:
 
 
 def ensure_selected(timeout: float = 60.0) -> bool:
-    """Ensure this installed generation without stopping or relying on its peer."""
+    """Ensure the selected generation, waiting up to timeout seconds (60 by default)."""
     from . import service
-    from .launch import spawn_service
+    from .launch import request_interactive_owner, spawn_service
+    from .serving_context import ServingContextError, verified_windows_owner
 
-    status = endpoint_health(read_endpoint(service.run_dir()))
-    if status is not None and same_generation(status) and status.get("accepting_work") is True:
-        return True
+    def ready(status: dict[str, Any] | None) -> bool:
+        return bool(
+            status is not None and same_generation(status) and status.get("accepting_work") is True
+            and (not service.IS_WINDOWS or verified_windows_owner(status))
+        )
+
+    def _report_unready(
+        elapsed: float,
+        endpoint: Any,
+        status: dict[str, Any] | None,
+        *,
+        selection_valid: bool,
+        run_directory: Any,
+    ) -> None:
+        import contextlib as _contextlib
+        import sys as _sys
+
+        if not selection_valid:
+            sel_fn = globals().get("selected_generation")
+            current_sel = sel_fn() if callable(sel_fn) else None
+            reason = (
+                f"selection-superseded (selected={current_sel!r}, "
+                f"expected={PROCESS_GENERATION!r})"
+            )
+        elif endpoint is None:
+            reason = f"no-endpoint (run_dir={run_directory})"
+        elif status is None:
+            reason = (
+                f"endpoint-unreachable (pid={getattr(endpoint, 'pid', None)}, "
+                f"transport={getattr(endpoint, 'transport', None)})"
+            )
+        elif not same_generation(status):
+            reason = (
+                f"generation-mismatch (pid={status.get('pid')}, "
+                f"observed={status.get('runtime_generation')!r}, "
+                f"expected={PROCESS_GENERATION!r})"
+            )
+        else:
+            reason = (
+                f"not-accepting-work (pid={status.get('pid')}, "
+                f"accepting_work={status.get('accepting_work')!r}, "
+                f"predecessor_retirement={status.get('predecessor_retirement')!r}, "
+                f"auth_handoff={status.get('auth_handoff')!r})"
+            )
+        message = f"agent-vault ensure-selected not ready after {elapsed:.1f}s: {reason}"
+        logger = globals().get("log")
+        if logger is not None and callable(getattr(logger, "warning", None)):
+            logger.warning("%s", message)
+        with _contextlib.suppress(OSError):
+            print(message, file=_sys.stderr)
+
+    run_directory = service.run_dir()
     if not selected():
+        _report_unready(0.0, None, None, selection_valid=False, run_directory=run_directory)
         return False
-    spawn_service(["--foreground", "--persistent"])
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        status = endpoint_health(read_endpoint(service.run_dir()))
-        if status is not None and same_generation(status) and status.get("accepting_work") is True:
+    endpoint = read_endpoint(run_directory)
+    status = endpoint_health(endpoint)
+    if ready(status):
+        if selected():
             return True
+        _report_unready(0.0, endpoint, status, selection_valid=False, run_directory=run_directory)
+        return False
+    if not selected():
+        _report_unready(0.0, endpoint, status, selection_valid=False, run_directory=run_directory)
+        return False
+    try:
+        handed_off = request_interactive_owner()
+    except ServingContextError as error:
+        log.warning("Vault launch refused (%s): %s", error.code, error)
+        print(f"Vault launch refused ({error.code}): {error}", file=sys.stderr)
+        return False
+    if not handed_off:
+        spawn_service(["--foreground", "--persistent"])
+    started = time.monotonic()
+    deadline = started + timeout
+    now = started
+    while (now := time.monotonic()) < deadline:
+        if not selected():
+            _report_unready(
+                max(0.0, now - started), endpoint, status,
+                selection_valid=False, run_directory=run_directory,
+            )
+            return False
+        endpoint = read_endpoint(run_directory)
+        status = endpoint_health(endpoint)
+        if ready(status):
+            if selected():
+                return True
+            _report_unready(
+                max(0.0, now - started), endpoint, status,
+                selection_valid=False, run_directory=run_directory,
+            )
+            return False
         time.sleep(0.1)
+    _report_unready(
+        max(0.0, now - started), endpoint, status,
+        selection_valid=selected(), run_directory=run_directory,
+    )
     return False

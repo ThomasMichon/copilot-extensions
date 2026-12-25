@@ -1,6 +1,7 @@
 """Retained native transactions with real probes, leases and manifest writers."""
 from __future__ import annotations
 
+from collections.abc import Callable, Iterator
 from functools import lru_cache
 import json
 import os
@@ -8,8 +9,10 @@ import runpy
 from pathlib import Path
 import shlex
 import shutil
+import subprocess
 import sys
 from types import SimpleNamespace
+from typing import Any, cast
 import venv
 
 import pytest
@@ -19,20 +22,22 @@ from .test_source_runtime_install import (
     _function,
     _ps,
     _receipt,
-    _run,
+    _run as _source_run,
     _small_stage,
     source,
 )
 
+_run = cast(Callable[..., subprocess.CompletedProcess[str]], _source_run)
 
-def _host():
+
+def _host() -> str:
     executable = (shutil.which("pwsh") or shutil.which("powershell")) if os.name == "nt" else shutil.which("bash")
     if not executable:
         pytest.skip("native installer shell unavailable")
     return executable
 
 
-def _script(state, body, name):
+def _script(state: SimpleNamespace, body: str, name: str) -> subprocess.CompletedProcess[str]:
     path = state.work / (name + (".ps1" if os.name == "nt" else ".sh"))
     path.write_text(body, encoding="utf-8", newline="\n")
     argv = (
@@ -42,7 +47,7 @@ def _script(state, body, name):
     return _run(argv, env=state.env, cwd=state.payload / "src")
 
 
-def _payload_hash(state):
+def _payload_hash(state: SimpleNamespace) -> str:
     if os.name == "nt":
         body = f"$PluginDir = {_ps(state.payload)}\n"
         body += _function(state.plugin, "Get-PayloadHash", "ps1")
@@ -56,7 +61,7 @@ def _payload_hash(state):
 
 
 @lru_cache(maxsize=8)
-def _powershell_functions(plugin, names, source_mtime):
+def _powershell_functions(plugin: str, names: tuple[str, ...], source_mtime: int) -> str:
     path = REPOSITORY / "plugins" / plugin / "scripts" / "install.ps1"
     wanted = ", ".join(_ps(name) for name in names)
     command = f"""
@@ -82,7 +87,7 @@ $definitions | ConvertTo-Json -Depth 3 -Compress
     return "\n".join(definitions[name] for name in names)
 
 
-def _install_real_cli(site, plugin):
+def _install_real_cli(site: Path, plugin: str) -> None:
     project = REPOSITORY / "plugins" / plugin
     parse = runpy.run_path(str(project / "scripts" / "installer_dependency_policy.py"))["_toml"]
     pending, visited = [project], set()
@@ -106,7 +111,9 @@ def _install_real_cli(site, plugin):
 
 
 @pytest.fixture(autouse=True)
-def _reclaim_case_runtimes(tmp_path, record_property):
+def _reclaim_case_runtimes(
+    tmp_path: Path, record_property: Callable[[str, object], None],
+) -> Iterator[None]:
     # Copied interpreters must not accumulate until the module's last case.
     targets = [tmp_path / "candidate-template"]
     targets += [tmp_path / "home" / ("." + plugin) / "versions"
@@ -128,8 +135,15 @@ def _reclaim_case_runtimes(tmp_path, record_property):
             assert not target.exists(), f"Runtime fixture cleanup failed: {target}"
 
 
-def _case(tmp_path, plugin, *, incomplete_first=False):
+def _case(tmp_path: Path, plugin: str, *, incomplete_first: bool = False) -> SimpleNamespace:
     payload, fixtures = _small_stage(tmp_path, plugin)
+    shutil.copyfile(
+        REPOSITORY / "libs/agent-procutil/src/agent_procutil/daemon_instance_runtime.pyz",
+        payload / "scripts/daemon_instance_runtime.pyz",
+    )
+    if plugin == "agent-vault":
+        for name in ("runtime_profile.py", "runtime_source_target.py"):
+            shutil.copyfile(REPOSITORY / "plugins/agent-vault/scripts" / name, payload / "scripts" / name)
     marketplace = tmp_path / ".github" / "plugin" / "marketplace.json"
     marketplace.parent.mkdir(parents=True)
     marketplace.write_text(json.dumps({
@@ -137,7 +151,7 @@ def _case(tmp_path, plugin, *, incomplete_first=False):
     }), encoding="utf-8")
     package = plugin.replace("-", "_")
     checkout = payload / "src" / package
-    checkout.mkdir(parents=True)
+    checkout.mkdir(parents=True, exist_ok=True)
     wrong_source = tmp_path / "checkout-imported"
     (checkout / "__init__.py").write_text(
         f"from pathlib import Path\nPath({str(wrong_source)!r}).write_text('checkout')\n",
@@ -220,7 +234,10 @@ def _case(tmp_path, plugin, *, incomplete_first=False):
     return state
 
 
-def _reuse(state, identity, *, fail_helper_copy=False, build_candidate=False, stamp_only=False):
+def _reuse(
+    state: SimpleNamespace, identity: Any, *, fail_helper_copy: bool = False,
+    build_candidate: bool = False, stamp_only: bool = False,
+) -> subprocess.CompletedProcess[str]:
     assert not build_candidate or state.template is not None
     document = json.dumps(identity.document())
     (state.payload / "runtime-source.json").write_text(document, encoding="utf-8")
@@ -231,7 +248,8 @@ def _reuse(state, identity, *, fail_helper_copy=False, build_candidate=False, st
         ]
         names += (
             [
-                "Install-Package", "Invoke-VersionedMarkComplete", "Write-LoggerDeployManifest",
+                "Install-Package", "New-LoggerApplicationVenv",
+                "Invoke-VersionedMarkComplete", "Write-LoggerDeployManifest",
                 "Publish-PayloadSnapshot", "Publish-SnapshotSource", "Test-SnapshotRequiresMaterializedEngine",
                 "Materialize-SnapshotLibs", "Materialize-SnapshotInstallerEngine",
                 "Resolve-SnapshotInstallerEngineSource",
@@ -242,9 +260,10 @@ def _reuse(state, identity, *, fail_helper_copy=False, build_candidate=False, st
             ]
             if state.plugin == "agent-logger" else
             [
-                "Install-Runtime", "Test-RuntimeHealthy", "Test-VenvIsLink", "Write-VaultDeployManifest",
+                "Install-Runtime", "Complete-RuntimeInstallation",
+                "Test-RuntimeHealthy", "Test-VenvIsLink", "Write-VaultDeployManifest",
                 "Write-Binstubs", "Remove-ConsoleTrampolines", "Get-VersionedCurrent",
-                "Invoke-VersionedMarkComplete", "Invoke-VersionedGc", "Test-KeePassXCCli",
+                "Invoke-VersionedMarkComplete", "Test-KeePassXCCli",
                 "Invoke-Stamp",
             ]
         )
@@ -275,6 +294,7 @@ $CopyBlocker = {_ps(state.copy_blocker)}
 . (Join-Path $ScriptDir 'versioned_runtime_native.ps1')
 . (Join-Path $ScriptDir 'source-runtime.ps1')
 function Get-BootstrapPython {{ return {_ps(sys.executable)} }}
+function Get-LoggerInstallerSupport {{ return $ScriptDir }}
 function Resolve-PythonCommand {{ return {_ps(sys.executable)} }}
 function Ensure-UvIndex {{ }}
 function Ensure-Uv {{ return 'unused-retained-provider' }}
@@ -306,6 +326,7 @@ function Copy-Item {{
     Microsoft.PowerShell.Management\\Copy-Item @PSBoundParameters
 }}
 function Invoke-Stop {{ }}
+function Invoke-VersionedGc {{ }}
 function Stop-ScheduledTask {{ }}
 function Get-CopilotPersistentEnvironmentVariable {{ return $LocalBin }}
 function Set-CopilotPersistentEnvironmentVariable {{ throw 'Unexpected host environment mutation' }}
@@ -336,10 +357,10 @@ try {{
             ]
             if state.plugin == "agent-logger" else
             [
-                "_ensure_runtime", "_test_runtime_healthy", "do_install",
+                "_ensure_runtime", "_finalize_runtime", "_test_runtime_healthy", "do_install",
                 "_downgrade_guard", "_installed_version", "_source_version", "_version_lt",
                 "_deploy_binstub", "_write_askpass", "_versioned_current",
-                "_versioned_mark_complete", "_versioned_gc", "_check_keepassxc",
+                "_versioned_mark_complete", "_check_keepassxc",
                 "do_stamp",
             ]
         )
@@ -378,6 +399,7 @@ new_signed_venv() {{
     [[ "$_build_candidate" == 1 ]] || {{ printf '%s\\n' 'A completed slot must not rebuild' >&2; return 71; }}
     command cp -a "$_candidate_template/." "$2/"
 }}
+_create_application_venv() {{ new_signed_venv unused-retained-provider "$VENV"; }}
 invoke_uv_pip_install_resilient() {{
     [[ "$_build_candidate" == 1 ]] || {{ printf '%s\\n' 'A completed slot must not install packages' >&2; return 71; }}
 }}
@@ -390,6 +412,7 @@ cp() {{
     command cp "$@"
 }}
 _install_service() {{ :; }}
+_versioned_gc() {{ :; }}
 _git_info() {{ printf '%s\\n' 'fixture fixture false'; }}
 _fail() {{ printf '%s\\n' "$1" >&2; }}
 _warn() {{ :; }}
@@ -405,14 +428,16 @@ _initialize_source_runtime
     return _script(state, body, "reuse-" + identity.source_commit[0])
 
 
-def _assert_completion_unchanged(state):
+def _assert_completion_unchanged(state: SimpleNamespace) -> None:
     for version, (mtime, content) in state.completions.items():
         path = state.root / "versions" / version / ".install-complete.json"
         assert (path.stat().st_mtime_ns, path.read_bytes()) == (mtime, content)
 
 
 @pytest.mark.parametrize("plugin", ["agent-logger", "agent-vault"])
-def test_retained_source_reselection_publishes_exact_manifest_without_recompletion(tmp_path, plugin):
+def test_retained_source_reselection_publishes_exact_manifest_without_recompletion(
+    tmp_path: Path, plugin: str,
+) -> None:
     state = _case(tmp_path, plugin)
     for identity in (state.first, state.second, state.first):
         result = _reuse(state, identity)
@@ -431,7 +456,7 @@ def test_retained_source_reselection_publishes_exact_manifest_without_recompleti
     assert not state.wrong_source.exists()
 
 
-def test_corrupt_retained_vault_import_preserves_healthy_selection_and_manifest(tmp_path):
+def test_corrupt_retained_vault_import_preserves_healthy_selection_and_manifest(tmp_path: Path) -> None:
     state = _case(tmp_path, "agent-vault")
     selected = _reuse(state, state.second)
     assert selected.returncode == 0, selected.stdout + selected.stderr
@@ -451,7 +476,9 @@ def test_corrupt_retained_vault_import_preserves_healthy_selection_and_manifest(
 
 
 @pytest.mark.parametrize("plugin", ["agent-logger", "agent-vault"])
-def test_broken_retained_cli_with_healthy_initializer_is_not_selected_and_can_retry(tmp_path, plugin):
+def test_broken_retained_cli_with_healthy_initializer_is_not_selected_and_can_retry(
+    tmp_path: Path, plugin: str,
+) -> None:
     state = _case(tmp_path, plugin)
     baseline = _reuse(state, state.second)
     assert baseline.returncode == 0, baseline.stdout + baseline.stderr
@@ -482,7 +509,7 @@ def test_broken_retained_cli_with_healthy_initializer_is_not_selected_and_can_re
     assert not state.wrong_source.exists()
 
 
-def _protected_publication(state):
+def _protected_publication(state: SimpleNamespace) -> dict[str, tuple[int, bytes]]:
     names = ("current-version", "last-known-good", "deploy-manifest.json", "payload-dir", "stamped-version")
     paths = [state.root / name for name in names]
     for directory in (state.root / "bin", state.home / ".local" / "bin"):
@@ -501,7 +528,7 @@ def _protected_publication(state):
     return {str(path): (path.stat().st_mtime_ns, path.read_bytes()) for path in paths}
 
 
-def _assert_manifest_and_helpers(state, identity):
+def _assert_manifest_and_helpers(state: SimpleNamespace, identity: Any) -> None:
     manifest = json.loads((state.root / "deploy-manifest.json").read_text(encoding="utf-8-sig"))
     assert manifest["runtime_version"] == identity.runtime_version
     assert manifest["runtime_source"] == identity.document()
@@ -522,7 +549,9 @@ def _assert_manifest_and_helpers(state, identity):
 
 @pytest.mark.parametrize("plugin", ["agent-logger", "agent-vault"])
 @pytest.mark.parametrize("fresh", [False, True], ids=["retained", "fresh"])
-def test_native_helper_copy_failure_then_retry_preserves_selection_before_activation(tmp_path, plugin, fresh):
+def test_native_helper_copy_failure_then_retry_preserves_selection_before_activation(
+    tmp_path: Path, plugin: str, fresh: bool,
+) -> None:
     state = _case(tmp_path, plugin, incomplete_first=fresh)
     baseline = _reuse(state, state.second)
     assert baseline.returncode == 0, baseline.stdout + baseline.stderr
@@ -549,7 +578,9 @@ def test_native_helper_copy_failure_then_retry_preserves_selection_before_activa
 
 
 @pytest.mark.parametrize("plugin", ["agent-logger", "agent-vault"])
-def test_selected_retained_source_retry_repairs_missing_runtime_resolver(tmp_path, plugin):
+def test_selected_retained_source_retry_repairs_missing_runtime_resolver(
+    tmp_path: Path, plugin: str,
+) -> None:
     state = _case(tmp_path, plugin)
     baseline = _reuse(state, state.second)
     assert baseline.returncode == 0, baseline.stdout + baseline.stderr
@@ -564,7 +595,9 @@ def test_selected_retained_source_retry_repairs_missing_runtime_resolver(tmp_pat
 
 
 @pytest.mark.parametrize("plugin", ["agent-logger", "agent-vault"])
-def test_native_source_stamp_helper_copy_failure_preserves_old_payload_pointer(tmp_path, plugin):
+def test_native_source_stamp_helper_copy_failure_preserves_old_payload_pointer(
+    tmp_path: Path, plugin: str,
+) -> None:
     state = _case(tmp_path, plugin)
     baseline = _reuse(state, state.second)
     assert baseline.returncode == 0, baseline.stdout + baseline.stderr

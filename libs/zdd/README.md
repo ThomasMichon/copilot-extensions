@@ -105,11 +105,18 @@ synthetic; only the final recorder child and durable write execute for real.
 
 ### `zdd.routing` -- the routing table (no proxy)
 
-A file-based, client-read routing table (`active.json`) that decouples *which
+A file-based, client-read routing table (`active.json`) decouples *which
 port is live* from static config. Short-lived clients re-read it every
 invocation; the daemon publishes its endpoint on startup and flips
 `active`/`previous` atomically on cutover. Readers self-heal: a dead `active`
 falls back to `previous`, then to the caller's static config.
+
+On Windows, routing readers share delete access so a retained reader can finish
+its original snapshot while publication replaces the pathname. Publication
+prefers write-through rename; a sharing conflict can use native file replacement
+followed by an explicit replacement-file flush. A failed post-replacement flush
+remains a typed uncertain commit, never a claim that the old route is unchanged
+or permission to kill a possibly published successor.
 
 Why a table rather than a front proxy: a proxy holding a stable port is itself a
 long-lived process you must update, which re-introduces the very downtime it was
@@ -148,6 +155,25 @@ attempt. An adopter that cannot negotiate predecessor recovery may set
 `drain_predecessor=False` with its exact-owner retirement hook; the old peer is
 then left undrained until successor serving readiness permits native cleanup.
 Skipping drain without that bounded retirement owner is refused.
+
+Exact `expected_old` fencing retains writer-owned recovery by default. A pure
+no-drain adopter may explicitly set `writer_reconciliation=False`; this is
+refused if predecessor drain or pre-publication drain is enabled. Its breadcrumb
+records `predecessor_drain_requested: false`, so ordinary recovery preserves the
+original witness without reopening a predecessor admission gate it never closed.
+It also leaves the legacy `old` control target null, retaining the exact
+observation separately as `observed_predecessor`. Prior readers that do not know
+the new marker therefore take their existing no-old-peer recovery branch and
+cannot send undrain to an untouched predecessor.
+Existing stateful, conditional and resident recovery defaults are unchanged.
+An adopter selecting its predecessor outside `run()` can hold `CutoverLock`
+through stale-route reconciliation, selection and `run(held_lock=...)`, which
+borrows that exact authority instead of reacquiring it.
+
+Bounded retirement adapters must revalidate successor health after any native
+exit wait and before an irreversible signal. Synchronous cutover also checks
+incoming health after its retirement callback; actual incoming readiness loss
+is a failed committed result, not a non-fatal predecessor-cleanup outcome.
 
 Publications for a live PID also record its `process_start_time`, establishing
 the process identity when the route is written rather than sampling a potentially
@@ -881,6 +907,18 @@ reference back into a real local `libs/zdd/` tree for shipped `main` payloads,
 so development stays DRY without weakening the self-contained release payload.
 
 ## Development
+
+`tests/test_routing_native_contention.py` exercises ordinary routing with a
+separate native lock-holder process. While that process holds `active.lock`,
+strict table reads retain the published endpoint, a bounded publication refuses
+without changing the table, and publication succeeds with the next generation
+after release. A separate bad-path control requires an ordinary filesystem error,
+not a contention timeout. Run this packet on native Windows to exercise mandatory
+byte locks; a Linux pass exercises `flock`, not the Windows boundary.
+
+This is library consumer qualification, not evidence of installed consumer
+adoption, daemon retirement, or the cause of an earlier unrecorded permission
+failure. It does not impose former-owner capture on ordinary installation.
 
 ```bash
 uv pip install -e ".[dev]"

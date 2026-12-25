@@ -20,6 +20,15 @@
 
 ## Guiding Intent
 
+**Supersession (2026-12-18, #16810):** [Session quota only](../../2026/12/18%20session-quota-only/README.md)
+replaces the budget product requirements below, including the later intake,
+Plan and Validation Plan. The receiving effort owns session attribution,
+units, raw reset, freshness, unavailable states and packaged extension
+qualification. Do not restore the CLI, adapters, startup cue, forecasts or
+advice to finish historical checklists. Prior evidence and native deferrals
+remain historical, not live adoption. Independent model eligibility, explicit
+choices, existing claims and rollout limits are unchanged.
+
 Give a harness a portable, current view of finite AI-usage budget posture before
 it chooses among otherwise-eligible model classes. Keep allowance, usage, reset
 horizon, freshness, and errors attributable; calculate sustainable pace and

@@ -6,26 +6,28 @@ from datetime import datetime
 from enum import Enum
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StrictInt
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, model_validator
 
 from .acquisition_contract import WorktreeWriterRequirement
+from .decision_config import DecisionRouterConfig
+from .federation_config import FederationHubConfig, FederationSpokeConfig
 
 from .cli_mode_models import (  # noqa: F401 -- re-exported public models
-    CliModeReservationInfo,
-    CreateCliModeReservationRequest,
-    LiveSessionVenue,
-    RegisterLiveSessionRequest,
+    CliModeReservationInfo as CliModeReservationInfo,
+    CreateCliModeReservationRequest as CreateCliModeReservationRequest,
+    LiveSessionVenue as LiveSessionVenue,
+    RegisterLiveSessionRequest as RegisterLiveSessionRequest,
 )
 from .install_paths import effective_config_dir
 from .live_message_models import (  # noqa: F401 -- re-exported public models
-    AckMessagesRequest,
-    AckMessagesResult,
-    LiveMessage,
+    AckMessagesRequest as AckMessagesRequest,
+    AckMessagesResult as AckMessagesResult,
+    LiveMessage as LiveMessage,
     LiveMessageDelivery,
-    LiveMessageListResponse,
-    LiveMessageReceipt,
-    SendMessageRequest,
-    SendMessageResult,
+    LiveMessageListResponse as LiveMessageListResponse,
+    LiveMessageReceipt as LiveMessageReceipt,
+    SendMessageRequest as SendMessageRequest,
+    SendMessageResult as SendMessageResult,
 )
 from .protocol import HTTP_PROTOCOL_MIN_SUPPORTED, HTTP_PROTOCOL_VERSION
 from .preference_models import PreferencePolicyFields, SessionModes
@@ -123,6 +125,9 @@ class SessionInfo(BaseModel):
     acp_session_id: str | None = None  # ACP-sourced session id (durable identity)
     durable_session_id: str | None = None  # acp_session_id, or session_id if that's all there is
     target_dir: str | None = None
+    subdir: str | None = None
+    effective_cwd: str | None = None
+    plugin_policy: Literal["inherit", "isolated"] | None = None
     target_type: Literal["local", "ssh", "command", "remote-acp"] = "local"
     target_host: str | None = None
     project: str | None = None  # resolved repo/binstub (agent-worktrees project)
@@ -147,8 +152,17 @@ class SessionInfo(BaseModel):
     last_heartbeat_at: str | None = None
     liveness: str | None = None
     at_rest: bool = False
+    stopping: bool = False
+    resume_queued: bool = False
     remote_relationship: dict[str, Any] | None = None
     dispatch_origin: dict[str, Any] | None = None
+    active_background_tasks: list[str] = Field(default_factory=list)
+    active_background_shells: list[str] = Field(default_factory=list)
+    active_schedules: list[str] = Field(default_factory=list)
+    active_subscriptions: list[str] = Field(default_factory=list)
+    reattach_pending: bool = False
+    quiescent: bool = False
+    busy_reasons: list[str] = Field(default_factory=list)
 
 
 class WorktreeHandoffRequest(BaseModel):
@@ -272,6 +286,9 @@ class StartSessionResponse(PreferencePolicyFields):
     session_id: str
     name: str
     status: SessionStatus
+    subdir: str | None = None
+    effective_cwd: str | None = None
+    plugin_policy: Literal["inherit", "isolated"] | None = None
     caller_session_id: str | None = None  # recorded creating Copilot session (v24+)
     remote_relationship: dict[str, Any] | None = None
     # The responding daemon's HTTP wire-contract version + supported range, so a
@@ -325,6 +342,7 @@ class ResultIdentity(BaseModel):
     requested_ref: str
     snapshot_session_id: str
     current_session_id: str
+    native_session_id: str | None = None
     predecessor_id: str | None = None
     successor_id: str | None = None
 
@@ -472,6 +490,9 @@ class LiveSessionInfo(BaseModel):
     #: Coarse turn-state from the represented event tail: "running" | "idle" | None.
     turn_state: str | None = None
     last_activity_at: float | None = None
+    #: Timestamp of the most recent observed root ``assistant.turn_end``,
+    #: tracked separately from inbound-message ``last_activity_at``.
+    last_turn_completed_at: float | None = None
     #: Friendly liveness label computed on read: active / stalled / idle / None.
     liveness: str | None = None
     #: Operator-driven session's latest progress beat (parsed object) or None
@@ -521,6 +542,7 @@ class IngestLiveEventsResult(BaseModel):
     session_id: str
     ingested: int
     last_id: int
+    replay_accepted: bool | None = None
 
 
 class LiveProgressRequest(BaseModel):
@@ -751,6 +773,12 @@ class ServiceConfig(ExecutionSpaceConfigFields):
     remote_acp: dict[str, RemoteAcpTarget] = Field(default_factory=dict)
     remote_acp_bindings: dict[str, RemoteAcpBinding] = Field(default_factory=dict)
     remote_acp_auth_sources: dict[str, RemoteAuthApproval] = Field(default_factory=dict)
+    consumer_telemetry_harnesses: dict[str, str] | None = Field(
+        default=None,
+        description="Trusted local harness roots keyed by admitted caller_id. "
+        "Null preserves explicitly unbound legacy telemetry. An object enables "
+        "bound selection; callers absent from it export nothing.",
+    )
 
     # Port 0 is the "unset" sentinel: the daemon binds an OS-assigned ephemeral
     # port and advertises it via active.json (dotfiles #694 -- no fixed 9280/9281
@@ -772,8 +800,14 @@ class ServiceConfig(ExecutionSpaceConfigFields):
         description="Seconds between periodic worktree discovery sweeps. "
         "0 disables periodic crawling (on-demand only).")
     agent_roster_cache_interval: float = Field(
-        default=12.0, ge=1.0, allow_inf_nan=False,
-        description="Agent-roster cache rescan interval (Phase 3b), seconds (floor 1.0).")
+        default=60.0, ge=1.0, allow_inf_nan=False,
+        description="Agent-roster cache rescan interval while the roster has "
+        "readers (Phase 3b), seconds (floor 1.0).")
+    agent_roster_cache_idle_interval: float = Field(
+        default=300.0, ge=0.0, allow_inf_nan=False,
+        description="Agent-roster cache rescan interval once no reader has "
+        "asked for the roster for 5 minutes, seconds. A value not above "
+        "agent_roster_cache_interval disables idle backoff.")
     idle_shutdown_seconds: int = Field(
         default=0,
         description="If > 0, the daemon exits after this many seconds with no "
@@ -860,7 +894,11 @@ class ServiceConfig(ExecutionSpaceConfigFields):
         "stays alive so a reattach resumes it. The STOPPED session remains "
         "resumable from disk + worktree (fresh child + load_session replay), so "
         "freeing the idle child loses nothing; it only reclaims memory much "
-        "sooner than the daemon-side idle_reap_ttl_seconds backstop. 0 disables "
+        "sooner than the daemon-side idle_reap_ttl_seconds backstop. This applies "
+        "to a Session Host on the legacy lifetime policy; a local Host on the "
+        "``acp`` policy never self-reaps -- the bridge owns its lifetime (a stop "
+        "with reap_host, and the idle_reap_ttl_seconds backstop for a legacy "
+        "dormant STOPPED session). 0 disables "
         "the unexpected-grace timer (the graceful fast path still acts).",
     )
     session_host_active_reap_seconds: int = Field(
@@ -899,3 +937,38 @@ class ServiceConfig(ExecutionSpaceConfigFields):
         "acceptable. Set conservatively; 0 disables the live-stall interrupt "
         "entirely (the runner-less resync path is unaffected).",
     )
+    federated_endpoint: str | None = Field(
+        default=None,
+        description="Optional shorthand URL pointing this daemon at a federated hub.",
+    )
+    federation: FederationSpokeConfig | None = Field(
+        default=None,
+        description="Optional spoke-side federation settings (inactive when unset).",
+    )
+    hub: FederationHubConfig | None = Field(
+        default=None,
+        description="Optional zero-agent federated hub mode configuration.",
+    )
+    decision_router: DecisionRouterConfig = Field(
+        default_factory=DecisionRouterConfig,
+        description="Lazy-started resident decision-model prompt router configuration.",
+    )
+
+    @model_validator(mode="after")
+    def _normalize_federation_shorthand(self) -> ServiceConfig:
+        if self.federated_endpoint:
+            shorthand_cfg = FederationSpokeConfig(endpoint=self.federated_endpoint)
+            if self.federation is None:
+                self.federation = shorthand_cfg
+            elif not self.federation.endpoint:
+                self.federation = FederationSpokeConfig.model_validate(
+                    {**self.federation.model_dump(), "endpoint": shorthand_cfg.endpoint}
+                )
+            elif self.federation.endpoint != shorthand_cfg.endpoint:
+                raise ValueError(
+                    "Conflicting federated_endpoint and federation.endpoint values"
+                )
+            # Keep federation.endpoint as the sole persisted source so saving
+            # and reloading never leaves a stale duplicate shorthand behind.
+            self.federated_endpoint = None
+        return self

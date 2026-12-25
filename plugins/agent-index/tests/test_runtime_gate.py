@@ -3,12 +3,15 @@ from __future__ import annotations
 import base64
 import json
 import os
+import runpy
 import shlex
 import shutil
 import subprocess
 import sys
 import venv
 from pathlib import Path
+from types import ModuleType
+from collections.abc import Callable
 
 import pytest
 
@@ -50,6 +53,122 @@ DEFAULT_FAKE_RUNTIME = (
     "    print(json.dumps({'schema':'copilot-extensions.module-readiness','version':1,"
     "'module':'agent-index/runtime','state':'configuration-empty','detail':'unconfigured fixture'}))\n"
 )
+
+
+def _qualify_probe(path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({
+        "schema": "copilot-extensions.readiness-isolation", "version": 1,
+        "plugin": "agent-index", "module": "agent_index",
+    }), encoding="utf-8")
+
+
+def _fixture_bootstrap_selector(scripts: Path) -> None:
+    outputs = runpy.run_path(str(PLUGIN.parents[1] / "libs/payload-invocation/bootstrap_python.py"))[
+        "expected_files"
+    ](
+        scripts.parent / "payload-invocation.json",
+        {"bootstrapPython": "3.12.16", "bootstrapLauncher": "uv"},
+    )
+    for path, content in outputs.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content if isinstance(content, bytes) else content.encode("utf-8"))
+    shutil.copy2(
+        _procutil_src() / "agent_procutil/native_capture.sh", scripts / "native_capture.sh",
+    )
+    selector = scripts / "_bootstrap_python/select.sh"
+    selector.write_text(
+        "#!/bin/sh\nprintf '%s\\n' " + shlex.quote(sys.executable) + "\n",
+        encoding="utf-8",
+    )
+    (selector.parent / "select.ps1").write_text(
+        "'" + sys.executable.replace("'", "''") + "'\n", encoding="utf-8",
+    )
+
+
+@pytest.mark.parametrize("shell", ["bash", "powershell", "pwsh"])
+@pytest.mark.parametrize("uv_available", [True, False])
+def test_adopted_configuration_reader_ignores_path_python(
+    tmp_path: Path, shell: str, uv_available: bool,
+) -> None:
+    if shell == "bash" and os.name == "nt" or shell == "powershell" and os.name != "nt":
+        pytest.skip("This control requires the native shell")
+    uv = shutil.which("uv")
+    host = shutil.which("powershell.exe" if shell == "powershell" else shell)
+    if not uv or not host:
+        pytest.skip("This control requires uv and the addressed shell")
+    selected = subprocess.run(
+        [uv, "python", "find", "--no-project", "--system", "--managed-python",
+         "--no-python-downloads", "cpython@3.12.16"],
+        capture_output=True, text=True, timeout=15,
+    )
+    if selected.returncode:
+        pytest.skip("This acquisition-free control requires prepared CPython 3.12.16")
+    managed_root = subprocess.check_output(
+        [uv, "python", "dir"], text=True, timeout=15,
+    ).strip()
+    script, env = _fixture(tmp_path, "bash" if shell == "bash" else "pwsh")
+    policy = tmp_path / ".agent-worktrees" / "config.yaml"
+    policy.parent.mkdir()
+    policy.write_text(
+        "description: >-\n"
+        "  The owner's \"quoted\" setup guidance is ordinary prose.\n"
+        "  It does not change repository state policy.\n"
+        "stateless: false\nrequires_external_state_root: false\n",
+        encoding="utf-8",
+    )
+    bootstrap = runpy.run_path(str(PLUGIN.parents[1] / "libs/payload-invocation/bootstrap_python.py"))
+    outputs = bootstrap["expected_files"](
+        script.parents[1] / "payload-invocation.json",
+        {"bootstrapPython": "3.12.16", "bootstrapLauncher": "uv"},
+    )
+    for path, content in outputs.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content if isinstance(content, bytes) else content.encode("utf-8"))
+    tools = tmp_path / "old-python-first"
+    tools.mkdir()
+    if os.name == "nt":
+        (tools / "python.exe").write_bytes(b"PATH Python must not run")
+    else:
+        for name in ("python", "python3"):
+            (tools / name).write_text("#!/bin/sh\nexit 98\n", encoding="utf-8")
+            (tools / name).chmod(0o755)
+        for name in (
+            "bash", "dirname", "basename", "wc", "cat", "git", "id", "cut", "awk", "sed", "grep", "tr", "date",
+            "mktemp", "mkfifo", "sleep", "rm", "rmdir",
+        ):
+            executable = shutil.which(name)
+            assert executable
+            shutil.copy2(executable, tools / name)
+        getent = shutil.which("getent")
+        if getent:
+            shutil.copy2(getent, tools / "getent")
+    if uv_available:
+        shutil.copy2(uv, tools / Path(uv).name)
+    old_python = os.environ.get("TEST_OLD_PYTHON")
+    git = shutil.which("git")
+    assert git
+    env.update(
+        PATH=os.pathsep.join(filter(None, (
+            str(Path(old_python).parent) if old_python else "", str(tools),
+            str(Path(git).parent) if os.name == "nt" else "",
+        ))),
+        AGENT_INDEX_REPO=str(tmp_path), UV_PYTHON_INSTALL_DIR=managed_root,
+        UV_PYTHON_DOWNLOADS="never",
+    )
+    result = subprocess.run(
+        [host, str(script), "installer-readiness"] if shell == "bash" else
+        [host, "-NoProfile", "-File", str(script), "installer-readiness"],
+        env=env, cwd=tmp_path, capture_output=True, text=True, timeout=45,
+    )
+    if uv_available:
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert json.loads(result.stdout)["state"] == "configuration-empty"
+        assert not result.stderr
+    else:
+        assert result.returncode != 0
+        assert ("uv is unavailable" if shell == "bash" else "uv-not-on-path") in result.stderr
+        assert not result.stdout
 
 
 def test_installer_readiness_uses_supported_update_arguments() -> None:
@@ -147,7 +266,10 @@ def test_activation_import_checks_use_target_slot_python() -> None:
     assert "else { $LinkPython }" not in ps_activate
 
 
-def _fixture(tmp_path: Path, shell: str) -> tuple[Path, dict[str, str]]:
+def _fixture(
+    tmp_path: Path, shell: str, *, native_configuration_owner: bool = True,
+    runtime_python: Path | None = None,
+) -> tuple[Path, dict[str, str]]:
     subprocess.run(
         ["git", "init", "--quiet", str(tmp_path)],
         check=True,
@@ -163,10 +285,28 @@ def _fixture(tmp_path: Path, shell: str) -> tuple[Path, dict[str, str]]:
     payload = tmp_path / f"payload-{shell}"
     scripts = payload / "scripts"
     scripts.mkdir(parents=True)
+    shutil.copy2(
+        PLUGIN / "scripts" / "versioned_runtime_probe.py",
+        scripts / "versioned_runtime_probe.py",
+    )
+    shutil.copytree(
+        PLUGIN / "scripts" / "configuration-layers",
+        scripts / "configuration-layers",
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+    )
+    _qualify_probe(payload / "readiness-isolation.json")
     shutil.copytree(
         SOURCE_ROOT, payload / "src",
         ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
     )
+    if not native_configuration_owner:
+        # Synthetic dispatcher receipts do not qualify the independent preference owner.
+        layers = payload / "src" / "agent_index" / "configuration_layers.py"
+        layers.write_text(
+            layers.read_text(encoding="utf-8")
+            + "\ndef owner_report(*args, **kwargs):\n    return None\n",
+            encoding="utf-8",
+        )
     (payload / "pyproject.toml").write_text(
         '[project]\nname = "agent-index"\nversion = "9.9.9"\n',
         encoding="utf-8",
@@ -201,12 +341,15 @@ def _fixture(tmp_path: Path, shell: str) -> tuple[Path, dict[str, str]]:
         PLUGIN / "scripts" / "resolve_effective_config.py",
         scripts / "resolve_effective_config.py",
     )
+    for name in ("config_commands.py", "resolve_effective_probe.py", "config_schema.py", "config_yaml.py"):
+        shutil.copy2(PLUGIN / "scripts" / name, scripts / name)
     shutil.copy2(
         PLUGIN / "scripts" / "resolve-activation-role.py",
         scripts / "resolve-activation-role.py",
     )
     if shell == "bash":
         shutil.copy2(PLUGIN / "scripts" / "runtime-gate.sh", scripts / "runtime-gate.sh")
+        _fixture_bootstrap_selector(scripts)
         context_dir = scripts / "installation-context"
         context_dir.mkdir()
         shutil.copy2(
@@ -240,12 +383,13 @@ printf '{"pluginRoot":"%s","versionsRoot":"%s/versions","snapshotsRoot":"%s/snap
                 (PLUGIN / "libs" / "zdd" / "src").as_posix(),
             )
         )
-        env["TEST_PYTHON"] = _fake_runtime(
-            tmp_path,
-            DEFAULT_FAKE_RUNTIME,
+        env["TEST_PYTHON"] = (
+            runtime_python if runtime_python is not None
+            else _fake_runtime(tmp_path, DEFAULT_FAKE_RUNTIME)
         ).as_posix()
         return scripts / "runtime-gate.sh", env
     shutil.copy2(PLUGIN / "scripts" / "runtime-gate.ps1", scripts / "runtime-gate.ps1")
+    _fixture_bootstrap_selector(scripts)
     context_dir = scripts / "installation-context"
     context_dir.mkdir()
     (context_dir / "installation-context.ps1").write_text(
@@ -284,7 +428,8 @@ $root = $env:TEST_CELL_ROOT
         "$AgentRtPy = $env:TEST_PYTHON\n", encoding="utf-8"
     )
     env["TEST_PYTHON"] = str(
-        _fake_runtime(tmp_path, DEFAULT_FAKE_RUNTIME)
+        runtime_python if runtime_python is not None
+        else _fake_runtime(tmp_path, DEFAULT_FAKE_RUNTIME)
     )
     return scripts / "runtime-gate.ps1", env
 
@@ -302,13 +447,29 @@ def _configure_repository_role(root: Path, env: dict[str, str], role: str) -> No
     env["AGENT_INDEX_ROLE"] = role
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Native POSIX gate")
+def test_posix_readiness_parser_never_imports_checkout_json(tmp_path: Path) -> None:
+    script, env = _fixture(tmp_path, "bash")
+    (tmp_path / ".agent-index" / "config.yaml").unlink()
+    marker = tmp_path / "shadow-json-executed"
+    (tmp_path / "json.py").write_text(
+        f"from pathlib import Path\nPath({str(marker)!r}).touch()\n"
+        "raise RuntimeError('checkout json imported')\n", encoding="utf-8",
+    )
+    result = _run("bash", script, env, "installer-readiness", cwd=tmp_path)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert json.loads(result.stdout)["state"] == "configuration-empty"
+    assert not marker.exists()
+    assert not list(tmp_path.glob("__pycache__/*.pyc"))
+
+
 def _run(
     shell: str,
     script: Path,
     env: dict[str, str],
     *args: str,
     cwd: Path | None = None,
-):
+) -> subprocess.CompletedProcess[str]:
     run_cwd = cwd or script.parents[2]
     if shell == "bash":
         if os.name == "nt":
@@ -375,6 +536,7 @@ def _fake_runtime(
     package.mkdir()
     (package / "__init__.py").write_text("", encoding="utf-8")
     (package / "__main__.py").write_text(main_source, encoding="utf-8")
+    _qualify_probe(slot / "share" / "copilot-extensions" / "agent_index" / "readiness-isolation.json")
     return interpreter
 
 
@@ -413,6 +575,13 @@ def _real_setup_runtime(
         site_packages / "agent_index",
         ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
     )
+    # This setup CLI shares the dispatch fixture's synthetic receipt boundary.
+    layers = site_packages / "agent_index" / "configuration_layers.py"
+    layers.write_text(
+        layers.read_text(encoding="utf-8")
+        + "\ndef owner_report(*args, **kwargs):\n    return None\n",
+        encoding="utf-8",
+    )
     dependency_paths = {
         str(Path(value).resolve())
         for value in sys.path
@@ -427,6 +596,7 @@ def _real_setup_runtime(
         {
             str(_procutil_src().resolve()),
             str((PLUGIN / "libs" / "zdd" / "src").resolve()),
+            str((PLUGIN / "scripts" / "configuration-layers" / "src").resolve()),
         }
     )
     (site_packages / "test-runtime-dependencies.pth").write_text(
@@ -473,7 +643,7 @@ def test_fresh_namespaced_setup_reaches_role_writing(
 ) -> None:
     if shell == "bash" and (os.name == "nt" or shutil.which("bash") is None):
         pytest.skip("POSIX runtime-gate test")
-    script, env = _fixture(tmp_path, shell)
+    script, env = _fixture(tmp_path, shell, native_configuration_owner=False)
     cell_root = tmp_path / "cell" / "plugins" / "agent-index"
     context = cell_root / "install.json"
     context.parent.mkdir(parents=True)
@@ -595,11 +765,16 @@ def test_bootstrap_does_not_import_any_runtime_or_repo_shadow(
     scripts = payload / "scripts"
     scripts.mkdir(parents=True)
     suffix = "sh" if shell == "bash" else "ps1"
+    _fixture_bootstrap_selector(scripts)
     bootstrap = scripts / f"bootstrap-check.{suffix}"
     shutil.copy2(PLUGIN / "scripts" / bootstrap.name, bootstrap)
     shutil.copy2(PLUGIN / "scripts" / f"bootstrap-killswitch-guard.{suffix}", scripts)
     shutil.copy2(PLUGIN / "scripts" / f"runtime-gate.{suffix}", scripts)
-    shutil.copy2(PLUGIN / "scripts" / "resolve_effective_config.py", scripts)
+    for name in (
+        "resolve_effective_config.py", "resolve_effective_probe.py",
+        "config_commands.py", "resolve-activation-role.py", "config_schema.py", "config_yaml.py",
+    ):
+        shutil.copy2(PLUGIN / "scripts" / name, scripts)
     plugin_name = "agent-index-bootstrap-probe"
     (payload / "plugin.json").write_text(
         json.dumps({"name": plugin_name}),
@@ -722,7 +897,7 @@ def test_coordinator_python_invocations_force_utf8() -> None:
 
     assert '"-I",\n        "-X",\n        "utf8"' in coordinator
     assert 'exec "$CELL_PYTHON" -I -X utf8' in posix_installer
-    assert "& $cellPython -I -X utf8 @cellArgs" in powershell_installer
+    assert "& $cellPython -I -B -X utf8 @cellArgs" in powershell_installer
     assert 'unset PYTHONPATH PYTHONHOME\n    cd "$HOME"' in posix_installer
     assert "Remove-Item Env:PYTHONHOME" in powershell_installer
     assert "Set-Location -LiteralPath $env:USERPROFILE" in powershell_installer
@@ -736,7 +911,7 @@ def test_windows_powershell5_dispatches_from_non_ascii_path(
     if shutil.which("powershell.exe") is None:
         pytest.skip("Windows PowerShell 5 is unavailable")
     unicode_root = tmp_path / "célula-索引"
-    script, env = _fixture(unicode_root, "powershell")
+    script, env = _fixture(unicode_root, "powershell", native_configuration_owner=False)
     cell_root = unicode_root / "célula" / "plugins" / "agent-index"
     context = cell_root / "install.json"
     context.parent.mkdir(parents=True)
@@ -858,6 +1033,7 @@ def test_installer_readiness_never_provisions_at_session_start(
         pytest.skip("bash is not installed")
     script, env = _fixture(tmp_path, shell)
     env["TEST_PYTHON"] = ""
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
     home = Path(env["AGENT_INDEX_HOME"])
 
     result = _run(shell, script, env, "installer-readiness")
@@ -868,6 +1044,62 @@ def test_installer_readiness_never_provisions_at_session_start(
     assert payload["detail"]
     assert "::agent-provisioning::" not in result.stdout + result.stderr
     assert not home.exists()
+    assert not list(script.parent.parent.rglob("__pycache__"))
+
+
+@pytest.mark.parametrize("shell", ["bash", "powershell", "pwsh"])
+@pytest.mark.parametrize("qualification", ["bootstrap-missing", "payload-missing", "runtime-missing", "qualified"])
+def test_readiness_qualifies_early_readers_and_runtime_before_import(
+    tmp_path: Path, shell: str, qualification: str,
+) -> None:
+    script, env = _fixture(tmp_path, shell, native_configuration_owner=False)
+    python = Path(env["TEST_PYTHON"])
+    runtime = python.parent.parent
+    package = next(runtime.rglob("agent_index/__init__.py"))
+    imported = tmp_path / "runtime-imported"
+    package.write_text(
+        f"from pathlib import Path\nPath({str(imported)!r}).touch()\n", encoding="utf-8",
+    )
+    (package.parent / "__main__.py").write_text(
+        "import json, os, sys\n"
+        "assert (sys.flags.isolated, sys.flags.dont_write_bytecode) == (1, 1)\n"
+        "assert os.environ['COPILOT_EXTENSIONS_READONLY_PROBE'] == 'isolated-imports-v1'\n"
+        "print(json.dumps({'state':'configuration-empty','cwd':os.getcwd()}))\n",
+        encoding="utf-8",
+    )
+    early = tmp_path / "early-reader-executed"
+    reader = script.parent / "resolve_effective_config.py"
+    reader.write_text(reader.read_text(encoding="utf-8").replace(
+        "from __future__ import annotations",
+        "from __future__ import annotations\n"
+        f"from pathlib import Path\nPath({str(early)!r}).touch()",
+    ), encoding="utf-8")
+    if qualification == "bootstrap-missing":
+        (script.parent / "versioned_runtime_probe.py").unlink()
+    elif qualification == "payload-missing":
+        (script.parent.parent / "readiness-isolation.json").unlink()
+    elif qualification == "runtime-missing":
+        (runtime / "share" / "copilot-extensions" / "agent_index" / "readiness-isolation.json").unlink()
+    shadow = tmp_path / "shadow-imported"
+    (tmp_path / "agent_index.py").write_text(
+        f"from pathlib import Path\nPath({str(shadow)!r}).touch()\n", encoding="utf-8",
+    )
+    result = _run(shell, script, env, "installer-readiness", cwd=tmp_path)
+    observed = json.loads(result.stdout)
+    if qualification == "qualified":
+        assert result.returncode == 0, result.stderr
+        assert observed["state"] == "configuration-empty"
+        assert Path(observed["cwd"]) == tmp_path
+        assert imported.exists()
+    else:
+        assert result.returncode == 126, result.stderr
+        assert observed["schema"] == "copilot-extensions.probe-compatibility"
+        assert observed["status"] == "unknown"
+        assert not imported.exists()
+    assert early.exists() is (qualification not in {"bootstrap-missing", "payload-missing"})
+    assert not shadow.exists()
+    assert not list(script.parent.parent.rglob("*.pyc"))
+    assert not list(runtime.rglob("*.pyc"))
 
 
 @pytest.mark.parametrize("shell", ["bash", "pwsh"])
@@ -987,7 +1219,7 @@ def test_configured_roles_are_reported_without_mutation(
 
 @pytest.mark.parametrize("shell", ["bash", "pwsh"])
 @pytest.mark.parametrize("role", ["client", "host"])
-def test_stdio_mcp_never_provisions_missing_runtime(tmp_path: Path, shell: str, role: str):
+def test_stdio_mcp_never_provisions_missing_runtime(tmp_path: Path, shell: str, role: str) -> None:
     script, env = _fixture(tmp_path, shell)
     env["TEST_PYTHON"] = ""
     _configure_repository_role(tmp_path, env, role)
@@ -1070,10 +1302,13 @@ def test_real_resolver_absent_or_explicit_false_preserves_legacy(
         encoding="utf-8",
     )
     shutil.copy2(PLUGIN / "scripts" / "runtime-gate.ps1", scripts / "runtime-gate.ps1")
+    _fixture_bootstrap_selector(scripts)
     shutil.copy2(
         PLUGIN / "scripts" / "resolve_effective_config.py",
         scripts / "resolve_effective_config.py",
     )
+    for name in ("config_commands.py", "resolve_effective_probe.py", "config_schema.py", "config_yaml.py"):
+        shutil.copy2(PLUGIN / "scripts" / name, scripts)
     shutil.copy2(
         PLUGIN / "scripts" / "resolve-activation-role.py",
         scripts / "resolve-activation-role.py",
@@ -1081,6 +1316,13 @@ def test_real_resolver_absent_or_explicit_false_preserves_legacy(
     shutil.copytree(
         PLUGIN / "scripts" / "installation-context",
         scripts / "installation-context",
+    )
+    shutil.copytree(
+        SOURCE_ROOT, payload / "src",
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+    )
+    shutil.copytree(
+        PLUGIN / "scripts" / "configuration-layers", scripts / "configuration-layers",
     )
     (scripts / "resolve-runtime.ps1").write_text(
         "$AgentRtPy = $null\n",
@@ -1195,7 +1437,7 @@ def test_posix_existing_regular_policy_is_not_treated_as_absent(
 def test_blocked_installation_states_never_fall_back_to_legacy(
     tmp_path: Path, status: str, reason: str
 ) -> None:
-    script, env = _fixture(tmp_path, "pwsh")
+    script, env = _fixture(tmp_path, "pwsh", native_configuration_owner=False)
     env["TEST_INSTALLATION_STATUS"] = json.dumps(
         {
             "status": status,
@@ -1231,7 +1473,7 @@ def test_blocked_installation_states_never_fall_back_to_legacy(
 def test_active_cell_option_command_is_one_validator_argument(
     tmp_path: Path, shell: str, command: str,
 ) -> None:
-    script, env = _fixture(tmp_path, shell)
+    script, env = _fixture(tmp_path, shell, native_configuration_owner=False)
     cell_root = tmp_path / "cell" / "plugins" / "agent-index"
     context = cell_root / "install.json"
     context.parent.mkdir(parents=True)
@@ -1268,7 +1510,7 @@ def test_active_cell_option_command_is_one_validator_argument(
 
 
 def test_active_cell_dispatch_sets_cell_roots_and_context(tmp_path: Path) -> None:
-    script, env = _fixture(tmp_path, "pwsh")
+    script, env = _fixture(tmp_path, "pwsh", native_configuration_owner=False)
     cell_root = tmp_path / "cell" / "plugins" / "agent-index"
     context = cell_root / "install.json"
     context.parent.mkdir(parents=True)
@@ -1351,12 +1593,23 @@ def test_active_cell_preserves_original_repository_before_safe_cwd(
     tmp_path: Path,
     shell: str,
     command: str,
-    record_property,
+    monkeypatch: pytest.MonkeyPatch,
+    record_property: Callable[[str, object], None],
 ) -> None:
     if shell == "bash" and (os.name == "nt" or shutil.which("bash") is None):
         pytest.skip("POSIX runtime-gate test")
-    script, env = _fixture(tmp_path, shell)
-    from agent_index import _installation_context as installation, _peer_launch
+    script, env = _fixture(tmp_path, shell, native_configuration_owner=False)
+    env["HOME"] = str(tmp_path)
+    if sys.platform != "win32":
+        import pwd
+
+        account = pwd.getpwuid(os.getuid())
+        monkeypatch.setattr(pwd, "getpwuid", lambda uid: pwd.struct_passwd(
+            (*account[:5], str(tmp_path), *account[6:]),
+        ))
+    from agent_index import _installation_context as installation_module, _peer_launch
+
+    installation: ModuleType = installation_module
 
     (script.parents[1] / "plugin.json").write_text(
         json.dumps({"name": "agent-index", "version": "9.9.9"}), encoding="utf-8",
@@ -1375,19 +1628,24 @@ def test_active_cell_preserves_original_repository_before_safe_cwd(
     cell_root = Path(cell["pluginRoot"])
     context = Path(cell["installReceipt"])
 
-    def owner_probe(value):
+    def owner_probe(value: object) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             [
                 sys.executable, "-I", "-B", "-c",
-                "import json, sys; from pathlib import Path; "
-                "sys.path.insert(0, sys.argv[1]); "
-                "from agent_index import _peer_launch; "
+                "import json, os, sys\nfrom pathlib import Path\n"
+                "if os.name != 'nt':\n"
+                " import pwd\n account = pwd.getpwuid(os.getuid())\n"
+                " pwd.getpwuid = lambda uid: pwd.struct_passwd("
+                "(*account[:5], sys.argv[4], *account[6:]))\n"
+                "sys.path.insert(0, sys.argv[1])\n"
+                "from agent_index import _peer_launch\n"
                 "print(json.dumps(_peer_launch.validate_owner("
                 "'agent-index', Path(sys.argv[2]), sys.argv[3])))",
                 str(script.parents[1] / "src"), str(cell_root),
                 value if isinstance(value, str) else json.dumps(value),
+                str(tmp_path),
             ],
-            env=env, capture_output=True, text=True, timeout=20,
+            env=env, cwd=tmp_path, capture_output=True, text=True, timeout=20,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
 
@@ -1511,7 +1769,7 @@ def test_active_cell_rejects_validator_interpreter_outside_selected_slot(
 ) -> None:
     if shell == "bash" and (os.name == "nt" or shutil.which("bash") is None):
         pytest.skip("POSIX runtime-gate test")
-    script, env = _fixture(tmp_path, shell)
+    script, env = _fixture(tmp_path, shell, native_configuration_owner=False)
     cell_root = tmp_path / "cell" / "plugins" / "agent-index"
     context = cell_root / "install.json"
     context.parent.mkdir(parents=True)
@@ -1621,3 +1879,267 @@ def test_legacy_host_setup_installs_only_base_from_current_payload(
     assert result_data["service"]["state"] == "self-supervised"
     assert not result_data["service"]["started_by_setup"]
     assert not result_data["service"]["provisioned_by_setup"]
+
+
+@pytest.mark.parametrize("shell", ["bash", "pwsh"])
+@pytest.mark.parametrize("command", ["stop", "restart"])
+def test_maintenance_admitted_lifecycle_verbs_run_outside_opted_in_repo(
+    tmp_path: Path, shell: str, command: str
+) -> None:
+    if shell == "bash" and (os.name == "nt" or shutil.which("bash") is None):
+        pytest.skip("POSIX runtime-gate test")
+    fixture_root = tmp_path / "fixture"
+    fixture_root.mkdir()
+    script, env = _fixture(fixture_root, shell)
+    outside = tmp_path / "outside-home"
+    outside.mkdir()
+    captured = tmp_path / f"captured-{shell}-{command}.json"
+    env["TEST_PYTHON"] = str(
+        _fake_runtime(
+            tmp_path,
+            "import json, os, sys\n"
+            "from pathlib import Path\n"
+            f"Path({str(captured)!r}).write_text(json.dumps({{\n"
+            "  'argv': sys.argv[1:],\n"
+            "  'repo': os.environ.get('AGENT_INDEX_REPO'),\n"
+            f"}}), encoding='utf-8')\n",
+        )
+    )
+    env.pop("AGENT_INDEX_REPO", None)
+    env.pop("AGENT_INDEX_ROLE", None)
+    env["COPILOT_EXTENSIONS_MAINTENANCE_TOKEN"] = "a" * 32
+    env["TEST_INSTALLATION_STATUS"] = json.dumps(
+        {
+            "status": "ready",
+            "reason": "policy-default-false",
+            "actualMode": "legacy",
+            "desiredMode": "legacy",
+            "maintenance": {
+                "state": "active",
+                "scope": "user",
+                "marker": str(tmp_path / "maintenance"),
+                "sidecar": str(tmp_path / "maintenance.json"),
+            },
+            "policy": {"state": "missing", "enabled": False},
+        }
+    )
+
+    result = _run(shell, script, env, command, cwd=outside)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert json.loads(captured.read_text(encoding="utf-8")) == {
+        "argv": [command],
+        "repo": None,
+    }
+
+    # Un-opted-in git repo cwd must also succeed and clear AGENT_INDEX_REPO.
+    unopted_repo = tmp_path / "unopted-repo"
+    subprocess.run(
+        ["git", "init", "--quiet", str(unopted_repo)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    captured.unlink()
+    result_repo = _run(shell, script, env, command, cwd=unopted_repo)
+    assert result_repo.returncode == 0, result_repo.stdout + result_repo.stderr
+    assert json.loads(captured.read_text(encoding="utf-8")) == {
+        "argv": [command],
+        "repo": None,
+    }
+
+
+@pytest.mark.parametrize("shell", ["bash", "pwsh"])
+def test_maintenance_lifecycle_admission_preserves_opt_in_gate_when_unadmitted(
+    tmp_path: Path, shell: str
+) -> None:
+    if shell == "bash" and (os.name == "nt" or shutil.which("bash") is None):
+        pytest.skip("POSIX runtime-gate test")
+    fixture_root = tmp_path / "fixture"
+    fixture_root.mkdir()
+    script, env = _fixture(fixture_root, shell)
+    outside = tmp_path / "outside-home"
+    outside.mkdir()
+    marker = tmp_path / "runtime-invoked"
+    env["TEST_PYTHON"] = str(
+        _fake_runtime(
+            tmp_path,
+            "from pathlib import Path\n"
+            f"Path({str(marker)!r}).write_text('ran', encoding='utf-8')\n",
+        )
+    )
+    env.pop("AGENT_INDEX_REPO", None)
+    env.pop("AGENT_INDEX_ROLE", None)
+    env.pop("COPILOT_EXTENSIONS_MAINTENANCE_TOKEN", None)
+
+    # 1. Ordinary stop/restart outside an opted-in repo still exit 2 (inactive).
+    for verb in ("stop", "restart"):
+        res = _run(shell, script, env, verb, cwd=outside)
+        assert res.returncode == 2, res.stdout + res.stderr
+        assert json.loads(res.stdout)["state"] == "inactive"
+    assert not marker.exists()
+
+    # 2. Spoofed token when maintenance is inactive is rejected as inactive (exit 2).
+    inactive_maint = {"state": "inactive", "scope": "none", "marker": None, "sidecar": None}
+    active_maint = {"state": "active", "scope": "user", "marker": None, "sidecar": None}
+    spoof_env = {
+        **env,
+        "COPILOT_EXTENSIONS_MAINTENANCE_TOKEN": "b" * 32,
+        "TEST_INSTALLATION_STATUS": json.dumps(
+            {
+                "status": "ready",
+                "reason": "policy-default-false",
+                "actualMode": "legacy",
+                "desiredMode": "legacy",
+                "maintenance": inactive_maint,
+                "policy": {"state": "missing", "enabled": False},
+            }
+        ),
+    }
+    for verb in ("stop", "restart"):
+        res = _run(shell, script, spoof_env, verb, cwd=outside)
+        assert res.returncode == 2, res.stdout + res.stderr
+        assert json.loads(res.stdout)["state"] == "inactive"
+    assert not marker.exists()
+
+    # 3. Non-lifecycle commands remain opt-in gated even during admitted active maintenance.
+    admitted_env = {
+        **env,
+        "COPILOT_EXTENSIONS_MAINTENANCE_TOKEN": "c" * 32,
+        "TEST_INSTALLATION_STATUS": json.dumps(
+            {
+                "status": "ready",
+                "reason": "policy-default-false",
+                "actualMode": "legacy",
+                "desiredMode": "legacy",
+                "maintenance": active_maint,
+                "policy": {"state": "missing", "enabled": False},
+            }
+        ),
+    }
+    for verb in ("search", "start"):
+        res = _run(shell, script, admitted_env, verb, cwd=outside)
+        assert res.returncode == 2, res.stdout + res.stderr
+        assert json.loads(res.stdout)["state"] == "inactive"
+    assert not marker.exists()
+
+    # 4. Unmatched token / blocked maintenance stays blocked (exit 126).
+    blocked_env = {
+        **admitted_env,
+        "TEST_INSTALLATION_STATUS": json.dumps(
+            {
+                "status": "maintenance-blocked",
+                "reason": "maintenance-active",
+                "actualMode": "legacy",
+                "desiredMode": "legacy",
+                "maintenance": active_maint,
+                "policy": {"state": "missing", "enabled": False},
+            }
+        ),
+    }
+    res_blocked = _run(shell, script, blocked_env, "stop", cwd=outside)
+    assert res_blocked.returncode == 126
+    assert not marker.exists()
+
+    # 5. Admitted stop/restart without an installed runtime never self-provisions.
+    no_runtime_env = {**admitted_env, "TEST_PYTHON": ""}
+    res_no_rt = _run(shell, script, no_runtime_env, "restart", cwd=outside)
+    assert res_no_rt.returncode == 2
+    assert "cannot provision" in res_no_rt.stderr
+    assert not Path(env["AGENT_INDEX_HOME"]).exists()
+
+
+@pytest.mark.parametrize("shell", ["bash", "pwsh"])
+@pytest.mark.parametrize("machine_role", [None, "client", "host"])
+def test_maintenance_admitted_new_payload_works_with_older_runtime_stop_and_restart(
+    tmp_path: Path, shell: str, machine_role: str | None
+) -> None:
+    """New-payload/old-runtime compatibility across unconfigured, client, and host roles."""
+    if shell == "bash" and (os.name == "nt" or shutil.which("bash") is None):
+        pytest.skip("POSIX runtime-gate test")
+    fixture_root = tmp_path / "fixture"
+    fixture_root.mkdir()
+    script, env = _fixture(fixture_root, shell)
+    root = tmp_path / "index-home"
+    root.mkdir(parents=True)
+    env["AGENT_INDEX_HOME"] = str(root)
+    if machine_role == "client":
+        (root / "config.yaml").write_text(
+            "role: client\nendpoint: http://remote-indexer.example:49999\n",
+            encoding="utf-8",
+        )
+    elif machine_role == "host":
+        (root / "config.yaml").write_text("role: host\n", encoding="utf-8")
+    (root / "active.json").write_text(
+        json.dumps({"active": {"bind": "127.0.0.1", "port": 41234, "pid": 4242}}) + "\n",
+        encoding="utf-8",
+    )
+    outside = tmp_path / "outside-home"
+    outside.mkdir()
+    unopted_repo = tmp_path / "unopted-repo"
+    subprocess.run(
+        ["git", "init", "--quiet", str(unopted_repo)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    captured = tmp_path / f"old-runtime-{shell}-{machine_role or 'none'}.json"
+    # Simulates an older pre-fallback runtime whose cmd_stop relies solely on client_url()
+    # (which stops a remote endpoint when role == 'client', or returns None when cwd is inside
+    # an un-opted-in git repo or role is unconfigured).
+    old_runtime = (
+        "import json, os, subprocess, sys\n"
+        "from pathlib import Path\n"
+        "cmd = sys.argv[1] if len(sys.argv) > 1 else ''\n"
+        "in_git = subprocess.run(['git', 'rev-parse', '--show-toplevel'], "
+        "capture_output=True, text=True).returncode == 0\n"
+        "role = (os.environ.get('AGENT_INDEX_ROLE') or '').strip().lower()\n"
+        "repo = os.environ.get('AGENT_INDEX_REPO')\n"
+        "active = Path(os.environ['AGENT_INDEX_HOME']) / 'active.json'\n"
+        "stopped_url = None\n"
+        "if cmd == 'stop' and not repo and not in_git and role == 'host' and active.is_file():\n"
+        "    data = json.loads(active.read_text(encoding='utf-8'))['active']\n"
+        "    stopped_url = f\"http://{data['bind']}:{data['port']}\"\n"
+        "elif cmd == 'stop' and role == 'client':\n"
+        "    stopped_url = 'http://remote-indexer.example:49999'\n"
+        f"Path({str(captured)!r}).write_text(json.dumps({{\n"
+        "    'cmd': cmd, 'role': role, 'repo': repo, 'in_git': in_git,\n"
+        "    'stopped_url': stopped_url,\n"
+        "    'has_token': 'COPILOT_EXTENSIONS_MAINTENANCE_TOKEN' in os.environ,\n"
+        f"}}), encoding='utf-8')\n"
+    )
+    env["TEST_PYTHON"] = str(_fake_runtime(tmp_path, old_runtime))
+    env.pop("AGENT_INDEX_REPO", None)
+    env.pop("AGENT_INDEX_ROLE", None)
+    env["COPILOT_EXTENSIONS_MAINTENANCE_TOKEN"] = "d" * 32
+    env["TEST_INSTALLATION_STATUS"] = json.dumps(
+        {
+            "status": "ready",
+            "reason": "policy-default-false",
+            "actualMode": "legacy",
+            "desiredMode": "legacy",
+            "maintenance": {
+                "state": "active",
+                "scope": "user",
+                "marker": str(tmp_path / "maintenance"),
+                "sidecar": str(tmp_path / "maintenance.json"),
+            },
+            "policy": {"state": "missing", "enabled": False},
+        }
+    )
+
+    for cwd in (outside, unopted_repo):
+        res_stop = _run(shell, script, env, "stop", cwd=cwd)
+        assert res_stop.returncode == 0, res_stop.stdout + res_stop.stderr
+        data = json.loads(captured.read_text(encoding="utf-8"))
+        assert data["cmd"] == "stop"
+        assert data["role"] == "host"
+        assert data["repo"] is None
+        assert data["in_git"] is False
+        assert data["stopped_url"] == "http://127.0.0.1:41234"
+
+    res_restart = _run(shell, script, env, "restart", cwd=outside)
+    assert res_restart.returncode == 0, res_restart.stdout + res_restart.stderr
+    restart_data = json.loads(captured.read_text(encoding="utf-8"))
+    assert restart_data["cmd"] == "restart"
+    assert restart_data["has_token"] is False
+

@@ -3,6 +3,11 @@ requires = ["setuptools>=83.0.0"]
 build-backend = "setuptools.build_meta"
 
 [tool.uv]
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "readiness-isolation.json" },
+    { file = "src/agent_vault/**/*.py" },
+]
 exclude-newer = "7 days"
 
 [project]
@@ -11,7 +16,7 @@ version = "0.1.1-dev2"
 description = "Local KeePassXC-backed secret store for Copilot CLI agents."
 readme = "README.md"
 license = "MIT"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 authors = [
     { name = "Thomas Michon" }
 ]
@@ -54,6 +59,11 @@ agent-single-instance-lease = { path = "../../libs/single-instance-lease", edita
 [tool.copilot-extensions.application-sources]
 fleet-manager = "standalone:fleet-manager"
 
+[tool.copilot-extensions.application]
+setup = []
+start = ["__source-start"]
+callback_timeout_seconds = { start = 360 }
+
 [project.optional-dependencies]
 # The persistent on-disk credential cache (opt-in) encrypts entries with Fernet,
 # and the seal/unseal envelope-KEK multi-machine system encrypts with AES-256-GCM -- both need
@@ -81,8 +91,12 @@ core-delegation = "agent_vault.core_ext:register"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.data-files]
+"share/copilot-extensions/agent_vault" = ["readiness-isolation.json"]
+
 [tool.pytest.ini_options]
 asyncio_default_fixture_loop_scope = "function"
+norecursedirs = ["*.egg", ".*", "_darcs", "build", "CVS", "dist", "node_modules", "venv", "{arch}", "native"]
 markers = [
     "guard: fast structural and contract checks",
 ]

@@ -7,7 +7,7 @@ from pathlib import Path
 import sys
 
 from . import __version__
-from .client import Client, ClientError, emit
+from .client import Client, ClientError, TextOutput, emit
 from .store import ChatError, MAX_BODY_BYTES, strict_json
 from .transport import GatewayTransport
 
@@ -36,11 +36,23 @@ def configured(path: str | None) -> Client:
     return Client(GatewayTransport(config), config["actor"], config["state_dir"])
 
 
-def main(argv=None) -> int:
+def main(argv: list[str] | None = None) -> int:
     for stream in (sys.stdout, sys.stderr):
         reconfigure = getattr(stream, "reconfigure", None)
         if reconfigure is not None:
             reconfigure(encoding="utf-8", errors="strict", newline="\n")
+    from .cli_convergence import (
+        FormattedReadStream,
+        augment_chat_parser,
+        convergence_enabled,
+        emit_chat_formatted,
+        maybe_handle_chat_dry_run,
+        maybe_record_chat_artifact,
+        resolve_effective_request_id,
+        rewrite_legacy_argv,
+    )
+
+    argv = rewrite_legacy_argv(argv)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--version", action="version", version=__version__)
     parser.add_argument("--config", help="Explicit nonsecret client JSON; no ambient home fallback")
@@ -77,14 +89,28 @@ def main(argv=None) -> int:
     controls = scan.add_mutually_exclusive_group(required=True)
     controls.add_argument("--describe", action="store_true")
     controls.add_argument("--request-file", choices=["-"])
+    augment_chat_parser(sub)
     args = parser.parse_args(argv)
     try:
+        raw_fmt = getattr(args, "out_format", None)
+        if raw_fmt is not None and not convergence_enabled():
+            raise ClientError("killswitch_tripped", "--format is disabled by killswitch.")
+        dry_plan = maybe_handle_chat_dry_run(args, configured, max_body_bytes=MAX_BODY_BYTES)
+        if dry_plan is not None:
+            emit(dry_plan, sys.stdout)
+            return 0
         if args.command == "catalog":
             from .catalog import installed_catalog
             emit(installed_catalog(), sys.stdout)
             return 0
         if args.command == "scan" and args.describe:
-            emit(SCAN_CAPABILITY, sys.stdout)
+            emit_chat_formatted(
+                "scan_describe",
+                SCAN_CAPABILITY,
+                raw_fmt=raw_fmt,
+                default_emit=emit,
+                stream=sys.stdout,
+            )
             return 0
         if args.command == "workspace":
             from .workspace import resolve_workspace
@@ -108,16 +134,26 @@ def main(argv=None) -> int:
         elif args.command == "leave":
             result = client.leave(args.channel)
         elif args.command == "post":
+            req_id = resolve_effective_request_id(args)
             text = args.text
             if text == "-":
                 text = sys.stdin.buffer.read(8193).decode("utf-8")
-            result = client.post(args.channel, text, args.request_id)
+            result = client.post(args.channel, text, req_id)
+            transport_id = str(getattr(getattr(client, "transport", None), "identity", "") or "")
+            maybe_record_chat_artifact(
+                args.channel, req_id, result, transport_identity=transport_id
+            )
         elif args.command == "collaborate":
+            req_id = resolve_effective_request_id(args)
             fields = strict_json(sys.stdin.buffer.read(MAX_BODY_BYTES + 1))
             if not isinstance(fields, dict) or set(fields) != {"text", "collaboration"}:
                 raise ClientError("invalid_request", "Provide exactly text and collaboration.")
             result = client.post(
-                args.channel, fields["text"], args.request_id, collaboration=fields["collaboration"],
+                args.channel, fields["text"], req_id, collaboration=fields["collaboration"],
+            )
+            transport_id = str(getattr(getattr(client, "transport", None), "identity", "") or "")
+            maybe_record_chat_artifact(
+                args.channel, req_id, result, transport_identity=transport_id
             )
         elif args.command in {"thread", "inbox"}:
             fields = strict_json(sys.stdin.buffer.read(MAX_BODY_BYTES + 1)) if args.request_file else {}
@@ -135,7 +171,12 @@ def main(argv=None) -> int:
                 else client.inbox(args.channel, **fields)
             )
         elif args.command == "read":
-            client.read(args.channel, sys.stdout, limit=args.limit)
+            out_stream: TextOutput = (
+                FormattedReadStream(sys.stdout, raw_fmt=raw_fmt)
+                if raw_fmt in ("jsonl", "table")
+                else sys.stdout
+            )
+            client.read(args.channel, out_stream, limit=args.limit)
             return 0
         elif args.command == "scan":
             fields = strict_json(sys.stdin.buffer.read(MAX_BODY_BYTES + 1))
@@ -150,7 +191,13 @@ def main(argv=None) -> int:
             result = client.members(args.channel, limit=args.limit, after=args.after)
         else:
             result = client.wait(args.channel, timeout=args.timeout, batch_ms=args.batch_ms)
-        emit(result, sys.stdout)
+        emit_chat_formatted(
+            args.command,
+            result,
+            raw_fmt=raw_fmt,
+            default_emit=emit,
+            stream=sys.stdout,
+        )
         return 0
     except (ClientError, ChatError) as error:
         emit(error.as_dict(), sys.stderr)

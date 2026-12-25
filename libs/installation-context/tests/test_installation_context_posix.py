@@ -1426,6 +1426,22 @@ def test_python_and_posix_installed_resolution_match(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(("runner_name", "command"), RUNNERS)
+def test_inherited_isolated_copilot_home(
+    runner_name: str, command: tuple[str, ...], tmp_path: Path,
+) -> None:
+    del runner_name
+    copilot, payload, durable = _installed_layout(
+        tmp_path, {"source": "github", "repo": "example-org/example-marketplace.git"},
+    )
+    result = _run(
+        command, "resolve", "--payload-root", payload, "--durable-home", durable,
+        env={"COPILOT_HOME": str(copilot)},
+    )
+    assert json.loads(result.stdout)["locator"]["copilotHome"] == str(copilot.resolve())
+    assert not durable.exists()
+
+
+@pytest.mark.parametrize(("runner_name", "command"), RUNNERS)
 def test_conflicting_same_key_declarations_fail_closed(
     runner_name: str,
     command: tuple[str, ...],
@@ -1459,6 +1475,319 @@ def test_conflicting_same_key_declarations_fail_closed(
     assert result.returncode != 0
     assert "Conflicting declarations" in result.stderr
     assert not durable.exists()
+
+
+@pytest.mark.parametrize(("runner_name", "command"), RUNNERS)
+def test_verified_promoted_overlay_reconciles_across_python_and_posix(
+    runner_name: str,
+    command: tuple[str, ...],
+    tmp_path: Path,
+) -> None:
+    del runner_name
+    key = "copilot-extensions"
+    copilot = tmp_path / "copilot"
+    durable = tmp_path / "durable"
+    payload = copilot / "installed-plugins" / key / "agent-worktrees"
+    payload.mkdir(parents=True)
+    authoritative = {"source": "github", "repo": "Example/copilot-extensions"}
+    _write_json(
+        copilot / "settings.json",
+        {"extraKnownMarketplaces": {key: {"source": authoritative}}},
+    )
+    project = tmp_path / "project"
+    _write_json(
+        project / ".github" / "copilot" / "settings.json",
+        {"extraKnownMarketplaces": {key: {"source": authoritative}}},
+    )
+    footprint = durable / "local-promoted-footprint"
+    persistent_mp = footprint / "marketplace"
+    persistent_mp.mkdir(parents=True)
+    _write_json(
+        persistent_mp / ".github" / "plugin" / "marketplace.json",
+        {
+            "name": key,
+            "plugins": [{"name": "agent-worktrees", "source": "plugins/agent-worktrees"}],
+        },
+    )
+    _write_json(
+        persistent_mp / "plugins" / "agent-worktrees" / "plugin.json",
+        {"name": "agent-worktrees"},
+    )
+    _write_json(
+        footprint / "promoted-footprint.json",
+        {
+            "schema": "copilot-extensions.promoted-footprint",
+            "version": 1,
+            "kind": "local-promotion",
+            "source_commit": "a" * 40,
+            "source_tree": "b" * 40,
+            "marketplace_dir": "marketplace",
+            "persistent_marketplace_dir": "marketplace",
+        },
+    )
+    _write_json(
+        durable / "promoted-footprint-override.json",
+        {
+            "schema": "copilot-extensions.promoted-footprint-override",
+            "version": 1,
+            "path": str(footprint),
+        },
+    )
+    _write_json(
+        project / ".github" / "copilot" / "settings.local.json",
+        {
+            "extraKnownMarketplaces": {
+                key: {"source": {"source": "directory", "path": persistent_mp.as_posix()}},
+            }
+        },
+    )
+    result = _run(
+        command,
+        "resolve",
+        "--copilot-home",
+        copilot,
+        "--payload-root",
+        payload,
+        "--durable-home",
+        durable,
+        "--project-root",
+        project,
+    )
+    resolved = json.loads(result.stdout)
+    assert resolved["source"]["canonical"] == "github:example/copilot-extensions"
+
+    # Symlink alias pointing to the valid promoted marketplace must still fail closed.
+    alias = tmp_path / "marketplace-alias"
+    alias_created = False
+    try:
+        alias.symlink_to(persistent_mp, target_is_directory=True)
+        alias_created = True
+    except OSError:
+        if os.name == "nt":
+            proc = subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(alias), str(persistent_mp)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            alias_created = proc.returncode == 0
+    if alias_created:
+        _write_json(
+            project / ".github" / "copilot" / "settings.local.json",
+            {
+                "extraKnownMarketplaces": {
+                    key: {"source": {"source": "directory", "path": alias.as_posix()}},
+                }
+            },
+        )
+        alias_failed = _run(
+            command,
+            "resolve",
+            "--copilot-home",
+            copilot,
+            "--payload-root",
+            payload,
+            "--durable-home",
+            durable,
+            "--project-root",
+            project,
+            check=False,
+        )
+        assert alias_failed.returncode != 0
+        assert "Conflicting declarations" in alias_failed.stderr
+
+    # Ledger-owned prior-generation overlay under <footprint>/generations/ reconciles.
+    prior_mp = footprint / "generations" / "gen-prior" / "marketplace"
+    prior_mp.mkdir(parents=True)
+    _write_json(
+        prior_mp / ".github" / "plugin" / "marketplace.json",
+        {
+            "name": key,
+            "plugins": [{"name": "agent-worktrees", "source": "plugins/agent-worktrees"}],
+        },
+    )
+    _write_json(
+        prior_mp / "plugins" / "agent-worktrees" / "plugin.json",
+        {"name": "agent-worktrees"},
+    )
+    settings_local = (project / ".github" / "copilot" / "settings.local.json").resolve()
+    _write_json(
+        settings_local,
+        {
+            "extraKnownMarketplaces": {
+                key: {"source": {"source": "directory", "path": prior_mp.as_posix()}},
+            }
+        },
+    )
+    unowned_prior = _run(
+        command,
+        "resolve",
+        "--copilot-home",
+        copilot,
+        "--payload-root",
+        payload,
+        "--durable-home",
+        durable,
+        "--project-root",
+        project,
+        check=False,
+    )
+    assert unowned_prior.returncode != 0
+    assert "Conflicting declarations" in unowned_prior.stderr
+    _write_json(
+        durable / "agent-worktrees" / "promoted-footprint-overlays.json",
+        {
+            "schema": "copilot-extensions.promoted-footprint-overlays",
+            "version": 1,
+            "entries": {
+                str(settings_local): {
+                    "marketplace": key,
+                    "value": {
+                        "source": {"source": "directory", "path": prior_mp.as_posix()},
+                    },
+                }
+            },
+        },
+    )
+    ledger_resolved = json.loads(
+        _run(
+            command,
+            "resolve",
+            "--copilot-home",
+            copilot,
+            "--payload-root",
+            payload,
+            "--durable-home",
+            durable,
+            "--project-root",
+            project,
+        ).stdout
+    )
+    assert ledger_resolved["source"]["canonical"] == "github:example/copilot-extensions"
+
+    # Deleting the active marketplace's marketplace.json rejects the ledger prior gen too.
+    (persistent_mp / ".github" / "plugin" / "marketplace.json").unlink()
+    ledger_without_active = _run(
+        command,
+        "resolve",
+        "--copilot-home",
+        copilot,
+        "--payload-root",
+        payload,
+        "--durable-home",
+        durable,
+        "--project-root",
+        project,
+        check=False,
+    )
+    assert ledger_without_active.returncode != 0
+    assert "Conflicting declarations" in ledger_without_active.stderr
+
+    # Removing marketplace.json (empty directory) fails closed across both runners.
+    _write_json(
+        settings_local,
+        {
+            "extraKnownMarketplaces": {
+                key: {"source": {"source": "directory", "path": persistent_mp.as_posix()}},
+            }
+        },
+    )
+    empty_failed = _run(
+        command,
+        "resolve",
+        "--copilot-home",
+        copilot,
+        "--payload-root",
+        payload,
+        "--durable-home",
+        durable,
+        "--project-root",
+        project,
+        check=False,
+    )
+    assert empty_failed.returncode != 0
+    assert "Conflicting declarations" in empty_failed.stderr
+
+    # A valid first plugin followed by a later escaping plugin source fails closed.
+    _write_json(
+        persistent_mp / ".github" / "plugin" / "marketplace.json",
+        {
+            "name": key,
+            "plugins": [
+                {"name": "agent-worktrees", "source": "plugins/agent-worktrees"},
+                {"name": "bad-plugin", "source": "../../outside"},
+            ],
+        },
+    )
+    bad_later_failed = _run(
+        command,
+        "resolve",
+        "--copilot-home",
+        copilot,
+        "--payload-root",
+        payload,
+        "--durable-home",
+        durable,
+        "--project-root",
+        project,
+        check=False,
+    )
+    assert bad_later_failed.returncode != 0
+    assert "Conflicting declarations" in bad_later_failed.stderr
+
+    # Embedded newline in a plugin source fails closed across both runners.
+    _write_json(
+        persistent_mp / ".github" / "plugin" / "marketplace.json",
+        {
+            "name": key,
+            "plugins": [
+                {
+                    "name": "agent-worktrees",
+                    "source": "plugins/agent-worktrees\n/../../outside",
+                }
+            ],
+        },
+    )
+    newline_failed = _run(
+        command,
+        "resolve",
+        "--copilot-home",
+        copilot,
+        "--payload-root",
+        payload,
+        "--durable-home",
+        durable,
+        "--project-root",
+        project,
+        check=False,
+    )
+    assert newline_failed.returncode != 0
+    assert "Conflicting declarations" in newline_failed.stderr
+
+    # Removing the override causes the exact same settings.local.json to fail closed.
+    _write_json(
+        persistent_mp / ".github" / "plugin" / "marketplace.json",
+        {
+            "name": key,
+            "plugins": [{"name": "agent-worktrees", "source": "plugins/agent-worktrees"}],
+        },
+    )
+    (durable / "promoted-footprint-override.json").unlink()
+    failed = _run(
+        command,
+        "resolve",
+        "--copilot-home",
+        copilot,
+        "--payload-root",
+        payload,
+        "--durable-home",
+        durable,
+        "--project-root",
+        project,
+        check=False,
+    )
+    assert failed.returncode != 0
+    assert "Conflicting declarations" in failed.stderr
 
 
 @pytest.mark.parametrize(("runner_name", "command"), RUNNERS)

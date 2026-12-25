@@ -30,10 +30,10 @@ import shutil
 import subprocess
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TextIO, cast
 
 from . import activation_cli, capture_cli, dial_log_cli, launch_policy
 from . import claim_provider_cli
@@ -44,7 +44,9 @@ from . import pool as pool_mod
 from .allocation import intended_cores as _intended_cores
 from . import relay_launch
 from .codespace_config import CodespaceSource
-from .worktrees import ContextRefused, validate_context
+from .config_scaffold import render_codespaces_yaml as _render_codespaces_yaml
+from ._peer_launch import ContextRefused
+from .worktrees import validate_context
 from .config import (
     CANONICAL_CONFIG_REL,
     CONFIG_FILE_IN_DIR,
@@ -82,7 +84,18 @@ from ._ssh_retry import exec_with_retry
 log = logging.getLogger("agent-codespaces")
 
 if TYPE_CHECKING:
-    from ssh_manager import SSHConfig, SupervisedRelayForward
+    from dropin_registry.model import Finding
+    from ssh_manager import (
+        CommandResult,
+        ConnectionManager,
+        SSHConfig,
+        SupervisedRelayForward,
+    )
+
+    from .cleanliness import GitCleanliness
+    from .config import CodespacesConfig
+    from .lifecycle import CodespaceInfo
+    from .pool import PoolMember
 
 # Patience budget for the SSH-to-CodeSpace stage -- a Shutdown CodeSpace boots
 # on connect, which can take well over a minute. Overridable via env.
@@ -198,7 +211,13 @@ def _normalize_remote_cmd_file(
 
 
 def main(argv: list[str] | None = None) -> int:
-    """CLI entry point."""
+    """CLI entry point; noted lifecycle stages are offered once it returns."""
+    from . import consumer_telemetry
+
+    return cast(int, consumer_telemetry.instrument(_main)(argv))
+
+
+def _main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="agent-codespaces",
         description="GitHub Codespaces lifecycle, SSH, and credential relay",
@@ -990,7 +1009,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         if getattr(args, "func", None) is not None:
-            return args.func(args)
+            return cast(int, args.func(args))
         if args.command == "ssh":
             return _cmd_ssh(args)
         if args.command == "copilot":
@@ -1195,7 +1214,7 @@ def _build_launch_command(
     return f"bash -l -c {shlex.quote(inner)}"
 
 
-async def _preflight_copilot_platform(manager, name: str) -> None:  # noqa: ANN001
+async def _preflight_copilot_platform(manager: ConnectionManager, name: str) -> None:
     """Ensure the CodeSpace's copilot has its platform binary before ACP launch.
 
     #111: a fresh CodeSpace can ship the ``@github/copilot`` loader stub without
@@ -1279,8 +1298,8 @@ def _ssh_session(
     from ssh_manager import ConnectionManager, TargetBusyError, TargetLock
 
     from .gh_account import credential_account_for_codespace
+    from ._peer_launch import ContextRefused
     from .lifecycle import account_for_codespace
-    from .worktrees import ContextRefused
 
     source = CodespaceSource(args.name, account=account_for_codespace(args.name))
     github_account = None if getattr(args, "no_relay", False) else credential_account_for_codespace(args.name)
@@ -1296,7 +1315,10 @@ def _ssh_session(
     # be duplicated/bypassed per-verb again).
     from .lease import ClaimConflict, CoordinationRejected, claim_for_connect
 
+    from . import consumer_telemetry as ct
+
     fence_holder_ref = None
+    claim_started = ct.clock()
     try:
         fence_holder_ref = claim_for_connect(
             args.name,
@@ -1305,6 +1327,7 @@ def _ssh_session(
             session_id=getattr(args, "session_id", None),
         )
     except ClaimConflict as exc:
+        ct.note("claim", "failure", "claim_busy", started=claim_started)
         print(
             f"[BUSY] {exc}\n"
             f"       A CodeSpace is fronted by a single bridge, so a second "
@@ -1317,6 +1340,9 @@ def _ssh_session(
         )
         return _BUSY_EXIT
     except (CoordinationRejected, ContextRefused) as exc:
+        ct.note("claim", "failure",
+                "lease_conflict" if isinstance(exc, CoordinationRejected) else "other",
+                started=claim_started)
         print(
             f"[BLOCKED] CodeSpace claim requires durable coordination: {exc}",
             file=sys.stderr,
@@ -1324,7 +1350,12 @@ def _ssh_session(
         return _COORDINATION_EXIT
     except RuntimeError as exc:
         # Never let a claim-bookkeeping error block a connect.
+        ct.note("claim", "failure", "other", started=claim_started)
         print(f"[WARN] CodeSpace claim skipped: {exc}", file=sys.stderr)
+    else:
+        ct.note("claim", "success",
+                "force_claimed" if getattr(args, "force_claim", False) else "none",
+                started=claim_started)
 
     # Reusing a box clears any prune-lifecycle marker only after coordination
     # has allowed the operation to proceed.
@@ -1344,37 +1375,19 @@ def _ssh_session(
     # _build_relay_env AFTER the relay token is minted so the scrub is never
     # clobbered by the relay exports.
     relay_token: str | None = None
-    if not args.no_relay:
-        # Host TCP is advisory; the far-side protocol gate below controls admission.
-        if not _relay_listening(relay_port):
-            log.warning(
-                "Credential relay not listening on 127.0.0.1:%d before connecting "
-                "to %s -- git auth over the relay will fail (#122)",
-                relay_port, args.name,
-            )
-            relay_launch.warn_if_relay_unavailable(
-                relay_port, args.name, context="CodeSpace connect",
-            )
-        # Per-codespace relay token: the shared relay gates get-azure-token
-        # (it also serves network-reachable containers), so the codespace path
-        # must present its own secret for the official azure-auth-helper scope
-        # broker. Minted/persisted host-side; injected over SSH as LC_* so it
-        # survives the login shell into the relay client. Minted WITH the
-        # configured Azure scope: an unscoped token records no resources and
-        # the broker then denies every get-azure-token.
-        relay_token = relay_launch.scoped_relay_token(args.name, config)
 
     # Launch prelude: always scrub injected PATs (#160/#77); add the relay
-    # exports only when the relay is in use, after the token mint.
-    relay_env = _build_relay_env(
-        relay_port,
-        relay_token,
-        use_relay=not args.no_relay,
-        ado_host=getattr(config.credentials, "ado_host", None),
-        github_account=github_account,
-        feed_token_env=getattr(config.credentials, "feed_token_env", None),
-        identity_env=getattr(config.credentials, "identity_env", None),
-    )
+    # exports only when the relay is in use, after the token mint inside _run().
+    def _make_relay_env(port: int) -> str:
+        return _build_relay_env(
+            port, relay_token, use_relay=not args.no_relay,
+            ado_host=getattr(config.credentials, "ado_host", None),
+            github_account=github_account,
+            feed_token_env=getattr(config.credentials, "feed_token_env", None),
+            identity_env=getattr(config.credentials, "identity_env", None),
+        )
+
+    relay_env = _make_relay_env(relay_port) if args.no_relay else ""
 
     manager = ConnectionManager()
     relay_forward = None
@@ -1389,8 +1402,10 @@ def _ssh_session(
     # lock is acquired (below), so a busy-target rejection can't leak a hold
     # that would linger until its TTL.
     from . import connection_owner as _owner
+    from .owner_hold_renewal import OwnerHoldLease
     owner_tenant = f"ssh:{os.getpid()}"
     defer_to_owner = _owner.should_defer_to_owner(config, no_relay=args.no_relay)
+    owner_hold = OwnerHoldLease(args.name, owner_tenant)
 
     # The remote command is assembled inside _run() -- AFTER the relay is up and
     # any --stage-plugin payloads are staged -- so their on-CodeSpace
@@ -1433,7 +1448,23 @@ def _ssh_session(
         )
 
     async def _run() -> int:
-        nonlocal relay_forward
+        nonlocal relay_forward, relay_port, relay_token, relay_env, defer_to_owner
+
+        if not args.no_relay:
+            from . import relay_ensure
+
+            relay_port = await relay_ensure.prepare_ssh_relay_port_async(
+                config, args.name, no_relay=False,
+                effective_port_fn=relay_launch.effective_relay_port,
+                listening_fn=_relay_listening,
+                warn_fn=relay_launch.warn_if_relay_unavailable,
+                telemetry_note=ct.note,
+                timeout=overall_timeout,
+            )
+            relay_token = relay_launch.scoped_relay_token(args.name, config)
+            relay_env = _make_relay_env(relay_port)
+        if defer_to_owner and not owner_hold.acquire():
+            defer_to_owner = False
 
         # Stage 3 (ssh-to-target): a Shutdown CodeSpace boots on connect, so be
         # patient -- retry to the boot deadline, then fail fast with a clear,
@@ -1441,15 +1472,23 @@ def _ssh_session(
         tracker.started(ConnectStage.SSH_TO_TARGET, f"codespace={args.name}")
         deadline = time.monotonic() + _SSH_BOOT_TIMEOUT
         backoff = 3.0
+        connect_attempt = 0
         while True:
+            connect_attempt += 1
+            attempt_started = ct.clock()
             try:
                 connection = await manager.ensure_connected(
                     args.name, source, port_forwards,
                 )
                 tracker.reached(ConnectStage.SSH_TO_TARGET, f"codespace={args.name}")
+                ct.note("codespace_connect", "success", "none",
+                        started=attempt_started, attempt=connect_attempt)
                 break
             except (ConnectionError, TimeoutError) as exc:
                 if time.monotonic() + backoff >= deadline:
+                    ct.note("codespace_connect", "timeout", "transport_failed",
+                            started=attempt_started, attempt=connect_attempt,
+                            limit_ms=int(_SSH_BOOT_TIMEOUT * 1000))
                     tracker.failed(
                         ConnectStage.SSH_TO_TARGET,
                         f"Failed to reach CodeSpace {args.name}: {exc}",
@@ -1462,6 +1501,8 @@ def _ssh_session(
                         file=sys.stderr,
                     )
                     return 1
+                ct.note("codespace_connect", "retry", "transport_retry",
+                        started=attempt_started, attempt=connect_attempt)
                 log.info(
                     "CodeSpace %s not ready (booting?): %s -- retry in %.0fs",
                     args.name, exc, backoff,
@@ -1473,6 +1514,8 @@ def _ssh_session(
             tracker.started(ConnectStage.TARGET_AUTH_ENV, "credential relay")
             if defer_to_owner:
                 relay_ready = await _owner.await_owner_relay(args.name)
+                if relay_ready and (owner_port := _owner.owner_relay_port(args.name)) and owner_port != relay_port:
+                    relay_port, relay_env = owner_port, _make_relay_env(owner_port)
             else:
                 relay_forward = await _start_supervised_relay(
                     args.name,
@@ -1486,6 +1529,9 @@ def _ssh_session(
                 relay_ready = await relay_launch.ssh_relay_serving(
                     manager, args.name, relay_port, timeout=overall_timeout,
                 )
+            ct.note("credential_relay", *(
+                ("success", "none") if relay_ready else ("failure", "relay_not_listening")
+            ))
             if not relay_ready:
                 message = (
                     f"Required credential relay for CodeSpace '{args.name}' did not "
@@ -1513,6 +1559,7 @@ def _ssh_session(
             manager, args.name, fence_holder_ref,
             force=getattr(args, "force_claim", False),
         ):
+            ct.note("claim", "failure", "lease_conflict")
             await manager.disconnect(args.name)
             return _BUSY_EXIT
 
@@ -1523,7 +1570,7 @@ def _ssh_session(
             await _provision_relay_helpers(manager, args.name)
 
         cs_plugin_dirs: list[str] = []
-        launch_context: dict = {}
+        launch_context: dict[str, Any] = {}
         if minimal_provision:
             tracker.started(
                 ConnectStage.TARGET_BINSTUB,
@@ -1541,12 +1588,8 @@ def _ssh_session(
             # connect) and syncs it forward on reconnect. Needs the relay up for
             # git auth.
             if not args.no_relay and receiving_context is None:
-                await _provision_dotfiles(
-                    manager, args.name, config, relay_env=relay_env,
-                )
-                await _provision_harness(
-                    manager, args.name, config, relay_env=relay_env,
-                )
+                await _provision_dotfiles(manager, args.name, config, relay_env=relay_env, relay_port=relay_port)
+                await _provision_harness(manager, args.name, config, relay_env=relay_env, relay_port=relay_port)
 
             # Repo hooks may create the execution checkout preparation requires.
             if receiving_context is None:
@@ -1648,9 +1691,27 @@ def _ssh_session(
         if remote_cmd:
             # Non-interactive command execution
             tracker.started(ConnectStage.LAUNCH_ACP, "remote command")
-            result = await manager.exec_command(
-                args.name, remote_cmd, timeout=args.timeout,
-                **({"input_bytes": remote_input_builder()} if remote_input_builder is not None else {}),
+            exec_started = getattr(args, "remote_exec_started", None)
+            if callable(exec_started):
+                try:
+                    exec_started()
+                except Exception:
+                    pass
+            transport_started = ct.clock()
+            try:
+                result = await manager.exec_command(
+                    args.name, remote_cmd, timeout=args.timeout,
+                    **cast(
+                        "dict[str, Any]",
+                        {"input_bytes": remote_input_builder()} if remote_input_builder is not None else {},
+                    ),
+                )
+            except Exception:
+                ct.ssh_executed(transport_started, raised=True)
+                raise
+            ct.ssh_executed(
+                transport_started, timed_out=bool(getattr(result, "timed_out", False)),
+                exit_code=getattr(result, "exit_code", None), limit_s=args.timeout,
             )
             tracker.reached(ConnectStage.LAUNCH_ACP)
             if result_sink is not None:
@@ -1688,30 +1749,15 @@ def _ssh_session(
         print(busy.user_message(), file=sys.stderr)
         return _BUSY_EXIT
 
-    # Place the Owner hold only AFTER the target lock is held, so a busy-target
-    # rejection above can't leak a hold that would linger until its TTL. The
-    # matching release lives in _run_with_cleanup's finally, which runs iff we
-    # reach it (i.e. iff the lock was acquired and the hold was placed).
-    if defer_to_owner:
-        try:
-            _owner.hold(args.name, owner_tenant)
-            log.info(
-                "Deferring credential relay for %s to the Connection Owner "
-                "(tenant=%s)", args.name, owner_tenant,
-            )
-        except Exception as exc:
-            log.warning(
-                "Owner hold for %s failed (%s) -- owning the relay directly "
-                "instead", args.name, exc,
-            )
-            defer_to_owner = False
-
     async def _run_with_cleanup() -> int:
         try:
             if overall_timeout is not None and overall_timeout > 0:
                 return await asyncio.wait_for(_run(), timeout=overall_timeout)
             return await _run()
         except (TimeoutError, asyncio.TimeoutError):
+            from . import consumer_telemetry as ct
+
+            ct.ssh_timed_out(overall_timeout)
             print(
                 f"[FAIL] SSH operation for CodeSpace '{args.name}' exceeded "
                 f"{overall_timeout:g}s; disconnected and cleaned up.",
@@ -1726,26 +1772,16 @@ def _ssh_session(
             )
             raise
         finally:
-            # Settle the CodeSpace obligation on the borrowing worktree if its
-            # work is at-rest (resource-obligation-settlement Ph3b-wiring/2).
-            # Runs while the SSH channel is still up (before disconnect), so the
-            # read-only cleanliness probe can execute. Best-effort + degrade-safe:
-            # un-probeable / dirty / no holder-ref -> the obligation stays active
-            # (never settled blind).
-            if fence_holder_ref and settle_on_disconnect:
-                await _settle_codespace_on_disconnect(
-                    manager, args.name, fence_holder_ref,
-                )
-            if relay_forward is not None:
-                await relay_forward.stop()
-            # Release the Connection Owner hold this tenant placed (idempotent;
-            # the Owner tears the relay down only when no tenant holds it).
-            if defer_to_owner:
-                try:
-                    _owner.release(args.name, owner_tenant)
-                except Exception as exc:
-                    log.debug("Owner release for %s failed: %s", args.name, exc)
-            await manager.disconnect(args.name)
+            try:
+                if fence_holder_ref and settle_on_disconnect:
+                    await _settle_codespace_on_disconnect(
+                        manager, args.name, fence_holder_ref,
+                    )
+                if relay_forward is not None:
+                    await relay_forward.stop()
+            finally:
+                owner_hold.close()
+                await manager.disconnect(args.name)
 
     try:
         return asyncio.run(_run_with_cleanup())
@@ -1754,7 +1790,7 @@ def _ssh_session(
 
 
 async def _settle_codespace_on_disconnect(
-    manager, name: str, holder_ref: str | None,
+    manager: ConnectionManager, name: str, holder_ref: str | None,
 ) -> bool:
     """Probe cleanliness + settle the CodeSpace obligation on disconnect.
 
@@ -1809,19 +1845,18 @@ async def _settle_codespace_on_disconnect(
         # (resource-obligation-settlement item 2). Best-effort: needs the L2
         # token from L1; a no-token / degraded mirror never fails the disconnect.
         from . import lease as _lease
-        token = _lease.lease_token_for(name)
-        if coordination.mirror_disposition(name, "at-rest", token):
+        if _lease.mirror_disposition(name, "at-rest"):
             log.debug("Mirrored CodeSpace %s disposition -> at-rest on lease", name)
         return True
     return False
 
 
 async def _stage_plugins(
-    manager,
+    manager: ConnectionManager,
     name: str,
     sources: list[str],
     *,
-    repo_roots=(),
+    repo_roots: Iterable[Path] = (),
 ) -> list[str]:
     """Stage related-repo plugin payloads onto the CodeSpace over SSH.
 
@@ -1833,42 +1868,48 @@ async def _stage_plugins(
     """
     if not sources:
         return []
-    from .plugin_staging import build_stage_command, dest_dir, host_payload_dir
+    from .plugin_staging import (
+        build_stage_command,
+        dest_dir,
+        host_payload_dir,
+        promoted_override_batch,
+    )
 
     dirs: list[str] = []
-    for source in sources:
-        payload = host_payload_dir(source, repo_roots=repo_roots)
-        if payload is None:
-            log.warning(
-                "Skipping plugin stage for %s: no host payload in a repo-local "
-                "marketplace or ~/.copilot/installed-plugins",
-                source,
-            )
-            continue
-        dest = dest_dir(source)
-        try:
-            command, payload_b64 = build_stage_command(payload, dest)
-            result = await exec_with_retry(
-                manager, name, command, timeout=60.0, input_bytes=payload_b64
-            )
-            if result.exit_code == 0:
-                dirs.append(dest)
-                log.info("Staged plugin %s -> %s on %s", source, dest, name)
-            else:
+    with promoted_override_batch():
+        for source in sources:
+            payload = host_payload_dir(source, repo_roots=repo_roots)
+            if payload is None:
                 log.warning(
-                    "Staging %s on %s exited %s (venue will run WITHOUT it): %s",
-                    source, name, result.exit_code, result.stderr.strip(),
+                    "Skipping plugin stage for %s: no host payload in a repo-local "
+                    "marketplace or ~/.copilot/installed-plugins",
+                    source,
                 )
-        except Exception as exc:
-            log.warning(
-                "Staging %s on %s failed (venue will run WITHOUT it): %s",
-                source, name, exc,
-            )
+                continue
+            dest = dest_dir(source)
+            try:
+                command, payload_b64 = build_stage_command(payload, dest)
+                result = await exec_with_retry(
+                    manager, name, command, timeout=60.0, input_bytes=payload_b64
+                )
+                if result.exit_code == 0:
+                    dirs.append(dest)
+                    log.info("Staged plugin %s -> %s on %s", source, dest, name)
+                else:
+                    log.warning(
+                        "Staging %s on %s exited %s (venue will run WITHOUT it): %s",
+                        source, name, result.exit_code, result.stderr.strip(),
+                    )
+            except Exception as exc:
+                log.warning(
+                    "Staging %s on %s failed (venue will run WITHOUT it): %s",
+                    source, name, exc,
+                )
     return dirs
 
 
 async def _check_cross_harness_fence(
-    manager, name: str, holder_ref: str | None, *, force: bool = False,
+    manager: ConnectionManager, name: str, holder_ref: str | None, *, force: bool = False,
 ) -> bool:
     """Cross-harness in-CodeSpace lockfile fence (git-ref-resource-leases Ph4).
 
@@ -1946,7 +1987,7 @@ async def _check_cross_harness_fence(
     return True
 
 
-async def _provision_relay_helpers(manager, name: str) -> None:
+async def _provision_relay_helpers(manager: ConnectionManager, name: str) -> None:
     """Deploy the CodeSpace-side relay helper scripts over SSH.
 
     Installs ``ado-auth-helper-relay`` and the smart ``ado-auth-helper``
@@ -1974,7 +2015,8 @@ async def _provision_relay_helpers(manager, name: str) -> None:
 
 
 async def _provision_dotfiles(
-    manager, name: str, config, *, relay_env: str = "",
+    manager: ConnectionManager, name: str, config: CodespacesConfig,
+    *, relay_env: str = "", relay_port: int | None = None,
 ) -> None:
     """Ensure the configured dotfiles repo is present + current on a CodeSpace.
 
@@ -1994,9 +2036,7 @@ async def _provision_dotfiles(
     from .relay_launch import effective_relay_port
 
     try:
-        command = build_dotfiles_command(
-            config.dotfiles_repo, effective_relay_port(config),
-        )
+        command = build_dotfiles_command(config.dotfiles_repo, effective_relay_port(config) if relay_port is None else relay_port)
         if relay_env:
             command = relay_env + command
         # Run under a LOGIN shell: the dotfiles clone authenticates to GitHub via
@@ -2020,7 +2060,8 @@ async def _provision_dotfiles(
 
 
 async def _provision_harness(
-    manager, name: str, config, *, relay_env: str = "",
+    manager: ConnectionManager, name: str, config: CodespacesConfig,
+    *, relay_env: str = "", relay_port: int | None = None,
 ) -> None:
     """Ensure the configured control-plane *harness* checkout is present +
     current on a venue at ``/workspaces/<basename(harness_repo)>``.
@@ -2041,9 +2082,7 @@ async def _provision_harness(
     from .relay_launch import effective_relay_port
 
     try:
-        command = build_harness_command(
-            config.harness_repo, effective_relay_port(config),
-        )
+        command = build_harness_command(config.harness_repo, effective_relay_port(config) if relay_port is None else relay_port)
         if relay_env:
             command = relay_env + command
         # Login shell, same rationale as the dotfiles clone: the harness clone
@@ -2063,10 +2102,12 @@ async def _provision_harness(
 
 
 async def _register_codespace_plugins(
-    manager, name: str, repo: str | None, config, *, workspace: str | None = None,
-    sources=(), worktree_id: str | None = None, repo_roots=(),
+    manager: ConnectionManager, name: str, repo: str | None, config: CodespacesConfig, *,
+    workspace: str | None = None,
+    sources: Iterable[str] = (), worktree_id: str | None = None,
+    repo_roots: Iterable[Path] = (),
     prelude: str = "", relay_port: int | None = None,
-    prepared_context: dict | None = None,
+    prepared_context: dict[str, Any] | None = None,
     live_attachment: bool = False,
     hosting_required: bool = True,
     receiving_context: str | None = None,
@@ -2090,13 +2131,20 @@ async def _register_codespace_plugins(
         prelude=prelude, relay_port=relay_port,
         live_attachment=live_attachment,
         hosting_required=hosting_required,
-        **({"receiving_context": receiving_context} if receiving_context is not None else {}),
-        **({"prepared_context": prepared_context} if prepared_context is not None else {}),
+        **cast(
+            "dict[str, Any]",
+            {"receiving_context": receiving_context} if receiving_context is not None else {},
+        ),
+        **cast(
+            "dict[str, Any]",
+            {"prepared_context": prepared_context} if prepared_context is not None else {},
+        ),
     )
 
 
 async def _verify_remote_auth(
-    manager, name: str, config, *, github_account: str | None = None,
+    manager: ConnectionManager, name: str, config: CodespacesConfig, *,
+    github_account: str | None = None,
 ) -> None:
     """Verify host-side auth for the CodeSpace's git remote domains.
 
@@ -2171,7 +2219,7 @@ def _is_ado_host(host: str) -> bool:
     return h.endswith(".visualstudio.com") or h == "dev.azure.com"
 
 
-async def _preflight_ado_rest_token(name: str, config) -> None:
+async def _preflight_ado_rest_token(name: str, config: CodespacesConfig) -> None:
     """#77: ensure the host can mint an ADO REST bearer for dispatched agents.
 
     A dispatched agent's ``ado-auth-helper get-access-token`` is served by the
@@ -2232,9 +2280,9 @@ def _should_warm_auth_cache(args: argparse.Namespace, minimal_provision: bool) -
 
 
 async def _warm_remote_auth_cache(
-    manager,
+    manager: ConnectionManager,
     name: str,
-    config,
+    config: CodespacesConfig,
     *,
     relay_env: str,
     timeout: float = 20.0,
@@ -2307,7 +2355,7 @@ def _lookup_codespace_repo(name: str) -> str | None:
 
 
 async def _provision_repo_hooks(
-    manager, name: str, config, repo: str | None, *,
+    manager: ConnectionManager, name: str, config: CodespacesConfig, repo: str | None, *,
     include_on_create: bool = False, relay_env: str = "",
 ) -> None:
     """Run repo-declared provision hooks for a CodeSpace over SSH.
@@ -2355,7 +2403,7 @@ async def _provision_repo_hooks(
         log.warning("Repo provision hooks on %s failed: %s", name, exc)
 
 
-def _emit_remote_cmd_result(result, timeout: float) -> int:  # noqa: ANN001
+def _emit_remote_cmd_result(result: CommandResult, timeout: float) -> int:
     """Print a remote command's output and return its exit code.
 
     Surfaces partial output and a loud, cause-hinting error when the command
@@ -2383,7 +2431,7 @@ def _emit_remote_cmd_result(result, timeout: float) -> int:  # noqa: ANN001
     return result.exit_code
 
 
-async def _pipe_stdio(proc) -> None:
+async def _pipe_stdio(proc: asyncio.subprocess.Process) -> None:
     """Pipe a subprocess's stdio through to our own stdin/stdout.
 
     Uses threads for the stdin/stdout relay instead of asyncio pipe
@@ -2442,7 +2490,7 @@ async def _pipe_stdio(proc) -> None:
                 # read1 is not available on asyncio streams; use the
                 # loop to schedule the async read from this thread.
                 fut = asyncio.run_coroutine_threadsafe(
-                    proc.stdout.read(4096), loop
+                    cast(asyncio.StreamReader, proc.stdout).read(4096), loop
                 )
                 data = fut.result()  # block until data or EOF -- no timeout
                 if not data:
@@ -2710,7 +2758,7 @@ def _resolve_repo_root() -> Path:
     return cwd
 
 
-def _list_codespaces_for_init() -> list[dict]:
+def _list_codespaces_for_init() -> list[dict[str, Any]]:
     """Return `gh codespace list` entries across all mapped accounts, or [].
 
     Cross-account like :func:`lifecycle.list_codespaces` (#195/#190): lists
@@ -2722,7 +2770,7 @@ def _list_codespaces_for_init() -> list[dict]:
 
     from . import gh_account
 
-    def _one(login: str | None) -> list[dict]:
+    def _one(login: str | None) -> list[dict[str, Any]]:
         env = gh_account.env_for_account(login) if login else None
         try:
             result = sp.run(
@@ -2748,7 +2796,7 @@ def _list_codespaces_for_init() -> list[dict]:
     accounts = gh_account.mapped_accounts()
     if not accounts:
         return _one(None)
-    merged: dict[str, dict] = {}
+    merged: dict[str, dict[str, Any]] = {}
     for login in (*accounts, None):
         for entry in _one(login):
             name = entry.get("name")
@@ -2757,7 +2805,7 @@ def _list_codespaces_for_init() -> list[dict]:
     return list(merged.values())
 
 
-def _discover_workspace_folder(codespaces: list[dict], repository: str) -> str | None:
+def _discover_workspace_folder(codespaces: list[dict[str, Any]], repository: str) -> str | None:
     """Best-effort: read $WORKING_DIRECTORY from an already-Available CodeSpace.
 
     Only targets CodeSpaces already in the ``Available`` state so we never pay
@@ -2801,8 +2849,8 @@ def _discover_workspace_folder(codespaces: list[dict], repository: str) -> str |
 
 
 def _derive_codespaces_defaults(
-    codespaces: list[dict], from_codespace: str | None
-) -> dict | None:
+    codespaces: list[dict[str, Any]], from_codespace: str | None
+) -> dict[str, Any] | None:
     """Pick a representative CodeSpace and derive scaffold defaults.
 
     Returns a dict with keys: repository, machine_type, workspace_folder
@@ -2812,7 +2860,7 @@ def _derive_codespaces_defaults(
     if not codespaces:
         return None
 
-    chosen: dict | None = None
+    chosen: dict[str, Any] | None = None
     if from_codespace:
         chosen = next(
             (c for c in codespaces if c.get("name") == from_codespace), None
@@ -2838,7 +2886,7 @@ def _derive_codespaces_defaults(
         if m:
             machine_counts[m] = machine_counts.get(m, 0) + 1
     machine_type = (
-        max(machine_counts, key=machine_counts.get)
+        max(machine_counts, key=machine_counts.__getitem__)
         if machine_counts
         else "largePremiumLinux"
     )
@@ -2855,81 +2903,13 @@ def _derive_codespaces_defaults(
     }
 
 
-def _render_codespaces_yaml(defaults: dict | None) -> str:
-    """Render a ``.copilot-extensions/agent-codespaces/config.yaml``.
-
-    The file is **supplementary-only**: it carries just the CodeSpace-specific
-    bits convention can't derive. A repo that matches convention (machine
-    defaults, ``/workspaces/<basename>`` checkout, git-credential relay for
-    github.com + ADO) needs no file at all -- so the template leads with that and
-    keeps every block commented unless a discovered CodeSpace supplies a value.
-    """
-    header = (
-        "# .copilot-extensions/agent-codespaces/config.yaml -- SUPPLEMENTARY CodeSpace config.\n"
-        "#\n"
-        "# Most repos need NO file here. agent-codespaces derives by convention:\n"
-        "#   * machine_type=largePremiumLinux, location=EastUs\n"
-        "#   * checkout at /workspaces/<repo-basename>\n"
-        "#   * git-credential relay serving github.com AND Azure DevOps (via GCM)\n"
-        "# Add a block below ONLY when your repo deviates (e.g. a split\n"
-        "# CodeSpaces-vs-product repo, a pinned devcontainer, an ADO host, or a\n"
-        "# provision hook). All org/account/URL values live HERE, in your repo --\n"
-        "# never in the copilot-extensions plugin.\n"
-    )
-
-    if defaults:
-        repo = defaults.get("repository")
-        machine = defaults["machine_type"]
-        ws = defaults.get("workspace_folder")
-        derived = (
-            f"# Derived from your CodeSpace '{defaults['source_name']}'.\n"
-        )
-        # Only emit a repos: block when the discovered machine differs from the
-        # convention default, or a non-convention workspace folder was found.
-        basename = repo.split("/")[-1] if repo else ""
-        conv_ws = f"/workspaces/{basename.removesuffix('-codespaces')}" if basename else ""
-        lines: list[str] = []
-        if machine and machine != "largePremiumLinux":
-            lines.append(f"    machine_type: {machine}")
-        if ws and ws != conv_ws:
-            lines.append(f"    workspace_folder: {ws}")
-        elif basename.endswith("-codespaces"):
-            # A split repo: record the product mapping so agents land right.
-            product = basename.removesuffix("-codespaces")
-            lines.append(f"    workspace_repo: {product}   # -> /workspaces/{product}")
-        if lines and repo:
-            repo_block = f"\nrepos:\n  {repo}:\n" + "\n".join(lines) + "\n"
-        else:
-            repo_block = (
-                f"\n# This repo matches convention -- no overrides needed.\n"
-                f"# Add a repos: block only if that changes:\n"
-                f"# repos:\n#   {repo or '<org>/<repo>'}:\n"
-                f"#     workspace_repo: <product>   # only for split *-codespaces repos\n"
-            )
-        return header + derived + repo_block
-
-    return header + (
-        "\n# No existing CodeSpaces detected. Uncomment and adapt ONLY what you\n"
-        "# need; delete the rest.\n"
-        "#\n"
-        "# repos:\n"
-        "#   <org>/<repo>-codespaces:\n"
-        "#     workspace_repo: <product>          # split repo -> /workspaces/<product>\n"
-        "#     machine_type: largePremiumLinux256gb\n"
-        "#     devcontainer_path: .devcontainer/devcontainer.json  # pin if repo ships >1\n"
-        "#\n"
-        "# credentials:\n"
-        "#   ado_host: <your-org>.visualstudio.com   # only for bare ADO get-access-token\n"
-    )
-
-
 def _parse_gh_account_scopes(status_text: str) -> dict[str, set[str]]:
     from .auth_preflight import parse_gh_account_scopes
 
     return parse_gh_account_scopes(status_text)
 
 
-def _gh_auth_status(environment: dict | None = None) -> tuple[int, str]:
+def _gh_auth_status(environment: dict[str, Any] | None = None) -> tuple[int, str]:
     """Run ``gh auth status`` once -> ``(returncode, combined stdout+stderr)``.
 
     The single shared ``gh`` invocation behind both the multi-account
@@ -2960,7 +2940,7 @@ def _gh_auth_preflight() -> list[str]:
     return gh_auth_preflight(_gh_auth_status, _account_login_remedy)
 
 
-def _ambient_codespace_scope(environment: dict | None = None) -> tuple[bool, str]:
+def _ambient_codespace_scope(environment: dict[str, Any] | None = None) -> tuple[bool, str]:
     """``(ok, remedy)`` for the selected (default: ambient) token's ``codespace``
     scope. Focused (one credential only, unlike
     :func:`_gh_auth_preflight` which also checks each mapped account) so a
@@ -2985,7 +2965,7 @@ def _ambient_codespace_scope(environment: dict | None = None) -> tuple[bool, str
     return True, ""
 
 
-def _require_codespace_scope(op: str, *, environment: dict | None = None) -> int | None:
+def _require_codespace_scope(op: str, *, environment: dict[str, Any] | None = None) -> int | None:
     """Fail-fast gate before a mutating CodeSpace op (#980).
 
     When the selected gh token lacks the ``codespace`` scope, a ``gh codespace``
@@ -3014,10 +2994,13 @@ def _require_codespace_scope(op: str, *, environment: dict | None = None) -> int
 
 def _cmd_doctor(*, json_output: bool = False) -> int:
     """Check gh auth, relay credential readiness, and provider hygiene."""
-    auth_findings = _gh_auth_preflight()
-    from .auth_preflight import emit_github_credential_doctor, run_github_credential_doctor_checks
+    from .auth_preflight import (
+        doctor_scope_cache, emit_github_credential_doctor, run_github_credential_doctor_checks,
+    )
 
-    github_credentials = run_github_credential_doctor_checks()
+    with doctor_scope_cache():
+        auth_findings = _gh_auth_preflight()
+        github_credentials = run_github_credential_doctor_checks()
     # Summary entry (back-compat): the first failing account's result, else the first.
     github_credential = next((c for c in github_credentials if not c.ok), github_credentials[0])
     provider_reports = scan_config_providers()
@@ -3055,13 +3038,13 @@ def _cmd_doctor(*, json_output: bool = False) -> int:
         print("[OK] active plugin config declarations have no findings.")
     else:
         print("[plugin-manifests] declaration finding(s):", file=sys.stderr)
-        for finding in plugin_report.findings:
-            target = f" target={finding.target}" if finding.target else ""
-            detail = f" ({finding.detail})" if finding.detail else ""
+        for plugin_finding in plugin_report.findings:
+            target = f" target={plugin_finding.target}" if plugin_finding.target else ""
+            detail = f" ({plugin_finding.detail})" if plugin_finding.detail else ""
             print(
-                f"  - {finding.owner}: {finding.entry}: "
-                f"{finding.reason}{target}{detail}\n"
-                f"    Remedy: {finding.remedy}",
+                f"  - {plugin_finding.owner}: {plugin_finding.entry}: "
+                f"{plugin_finding.reason}{target}{detail}\n"
+                f"    Remedy: {plugin_finding.remedy}",
                 file=sys.stderr,
             )
 
@@ -3079,11 +3062,11 @@ def _cmd_doctor(*, json_output: bool = False) -> int:
         print("[OK] config.d has no registry findings.")
     else:
         print("[config.d] registry finding(s):", file=sys.stderr)
-        for finding in config_report.findings:
-            target = f" target={finding.target}" if finding.target else ""
+        for config_finding in config_report.findings:
+            target = f" target={config_finding.target}" if config_finding.target else ""
             print(
-               f"  - {finding.entry}: {finding.reason}{target}\n"
-               f"    Remedy: {finding.remedy}",
+               f"  - {config_finding.entry}: {config_finding.reason}{target}\n"
+               f"    Remedy: {config_finding.remedy}",
                file=sys.stderr,
             )
     return 1 if has_findings else 0
@@ -3108,7 +3091,7 @@ def _account_login_remedy(login: str) -> str:
                 flow = (data.get("login_flow") or "").strip()
                 if flow:
                     return f"run: {flow}"
-    except worktrees.ContextRefused:
+    except ContextRefused:
         raise
     except Exception:
         pass
@@ -3499,9 +3482,9 @@ def _cmd_finalize_progress(args: argparse.Namespace) -> int:
     """
     from .status import STATE_RECOVERED, set_status
 
-    out = sys.__stdout__
+    out = cast(TextIO, sys.__stdout__)
 
-    def emit(obj: dict) -> None:
+    def emit(obj: dict[str, Any]) -> None:
         try:
             out.write(json.dumps(obj, default=str) + "\n")
             out.flush()
@@ -3604,7 +3587,7 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     source = CodespaceSource(args.name, account=account_for_codespace(args.name))
     manager = ConnectionManager()
 
-    async def _run():
+    async def _run() -> GitCleanliness:
         try:
             await manager.ensure_connected(args.name, source, [])
             return await cleanliness.probe_cleanliness(
@@ -3766,10 +3749,9 @@ def _cmd_prune(args: argparse.Namespace) -> int:
     # Oldest-first: the box marked prunable longest ago is the safest to reclaim.
     prunable.sort(key=lambda s: s.state_at)
 
-    try:
-        live_names: set[str] | None = {cs.name for cs in list_codespaces()}
-    except RuntimeError:
-        live_names = None  # can't list (auth/network) -> don't gate on existence
+    from . import account_binding
+
+    live_names = account_binding.capture_complete_live_names(list_codespaces)
 
     pruned = 0
     for rec in prunable:
@@ -3825,7 +3807,7 @@ def _cmd_prune(args: argparse.Namespace) -> int:
 
 
 def _reclaim_for_quota(
-    err: str, *, account: str | None = None, environment: dict | None = None,
+    err: str, *, account: str | None = None, environment: dict[str, Any] | None = None,
     budget_cores: int | None = None,
 ) -> str | None:
     """On a CodeSpace-create quota error, attempt ONE safe reclaim so a retry
@@ -3865,7 +3847,7 @@ def _reclaim_for_quota(
         except RuntimeError:
             return None
 
-    def reclaim_identity(name):
+    def reclaim_identity(name: str) -> dict[str, Any] | None:
         if account is None:
             return {}
         from . import account_binding
@@ -3997,7 +3979,7 @@ def _cmd_create(args: argparse.Namespace) -> int:
         return rc
     print(f"Creating CodeSpace for {args.repo}...")
 
-    def _create():
+    def _create() -> CodespaceInfo:
         return create_codespace(
             args.repo, config, branch=args.branch,
             display_name=getattr(args, "display_name", None),
@@ -4240,7 +4222,7 @@ def _cmd_release_claim(args: argparse.Namespace) -> int:
     return 0
 
 
-def _annotate_pool_members(members) -> None:
+def _annotate_pool_members(members: Iterable[PoolMember]) -> None:
     owner, worktree = _self_claim_identity()
     if owner or worktree:
         for member in members:
@@ -4411,20 +4393,18 @@ def _cmd_cleanup(args: argparse.Namespace) -> int:
     print(f"=== {mode}: pruning stale codespace state ===")
 
     removed = cleanup_stale(dry_run=args.dry_run)
-
-    ssh_count = len(removed["ssh_configs"])
-    socket_count = len(removed["sockets"])
-    total = ssh_count + socket_count
-
-    if ssh_count:
-        print(f"\nSSH configs ({ssh_count}):")
-        for p in removed["ssh_configs"]:
-            print(f"  {'[WOULD REMOVE]' if args.dry_run else '[REMOVED]'} {p}")
-
-    if socket_count:
-        print(f"\nSockets ({socket_count}):")
-        for p in removed["sockets"]:
-            print(f"  {'[WOULD REMOVE]' if args.dry_run else '[REMOVED]'} {p}")
+    tag = "[WOULD REMOVE]" if args.dry_run else "[REMOVED]"
+    sections = (
+        ("SSH configs", removed.get("ssh_configs", [])),
+        ("Sockets", removed.get("sockets", [])),
+        ("Stale account bindings", removed.get("account_bindings", [])),
+    )
+    total = sum(len(items) for _, items in sections)
+    for label, items in sections:
+        if items:
+            print(f"\n{label} ({len(items)}):")
+            for item in items:
+                print(f"  {tag} {item}")
 
     if total == 0:
         print("No stale state found")
@@ -4480,7 +4460,7 @@ def _cmd_installer_readiness() -> int:
         if contribution.owner
     }
 
-    def render_finding(finding) -> str:
+    def render_finding(finding: Finding) -> str:
         return (
             f"{finding.owner or finding.entry}: {finding.entry}: "
             f"{finding.reason}; target: {finding.target or 'none'}; "
@@ -4513,6 +4493,9 @@ def _cmd_installer_readiness() -> int:
         for issue in config_issues
         if issue != NO_SUPPLEMENTAL_CONFIG_ADVISORY
     ]
+    from .owner_identity import runtime_barrier_issue
+    if merged.connection_owner.enabled and (barrier := runtime_barrier_issue()):
+        config_issues.append(barrier)
     return emit(
         evaluate(
             auth_findings=auth_findings,
@@ -4530,7 +4513,7 @@ def _cmd_version() -> int:
     from .source_build import effective_runtime_version
 
     try:
-        from ._build_info import BUILD_INFO
+        from ._build_info import BUILD_INFO  # type: ignore[import-not-found]
         ver = effective_runtime_version(BUILD_INFO.get("version", "0.0.0"))
         commit = BUILD_INFO.get("commit", "unknown")[:8]
         print(f"agent-codespaces {ver} ({commit})")

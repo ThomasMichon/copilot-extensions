@@ -22,60 +22,83 @@ description: >
 
 # Copilot Extensions Setup
 
-Use the exact `argv[0]` from each plugin's session command catalog for
-interactive checks and configuration below. Replace the
-`<agent-worktrees catalog argv[0]>`, `<agent-bridge catalog argv[0]>`,
-`<agent-codespaces catalog argv[0]>`, `<agent-containers catalog argv[0]>`,
-and `<agent-mcp catalog argv[0]>` placeholders with their published paths.
-Substitute each raw path, then quote it at its shell call site.
-Installer, service, and unified-update commands explicitly labeled as
-management boundaries remain literal global-wrapper invocations.
+Invoke `agent-bridge`, `agent-codespaces`, `agent-containers`, `agent-mcp`, `agent-worktrees` directly on `PATH` (`~/.local/bin`, with `.local/bin/` in the session folder available as a compatibility forwarder when `PATH` was not inherited).
 
 Install and adopt flows for the **core runtime** copilot-extensions plugins
-(the bridge **mesh** plus standalone agent-mcp). The full suite is larger — see
+(the bridge **mesh** plus standalone `agent-mcp`). The full suite is larger — see
 the [README](../../../../README.md) for the canonical plugin list; the other
-plugins (agent-logger, agent-dispatch, and the payload-only skill plugins) set up
-via their own skills:
+plugins (`agent-logger`, `agent-dispatch`, and payload-only skill plugins) set up
+via their own skills.
+
+## Primary path: new application footprint (`~/.copilot-extensions/apps/<app>/`)
+
+Managed hosts deploy onto the **new application footprint** (selected by
+`~/.copilot-extensions/install-footprint` containing `new`) strictly from a
+**promoted footprint** — never from a raw `dev` or PR source checkout:
+
+- **Fresh machine** (requires **Git** and **`uv`** already on `PATH`): run
+  `install/new-footprint/bootstrap.{sh,ps1}` with `--force-new-footprint` /
+  `-ForceNewFootprint` **and** `--repo <owner/harness>` / `-Repo <owner/harness>`
+  selecting a harness repository whose `.github/copilot/settings.json` enables
+  the desired plugins (omitting `--repo` / `-Repo` on a fresh machine installs
+  Worktree Manager alone; see
+  [`docs/new-footprint-bootstrap.md`](../../../../docs/new-footprint-bootstrap.md)
+  for authentication, SSH automation, and `--promoted-footprint` /
+  `-PromotedFootprint` local-override options).
+- **Existing legacy (`~/.<app>/`) machine**: migrate in place without stopping
+  SSH or active Copilot sessions using `worktree-manager footprint migrate`
+  (see [`docs/footprint-migration.md`](../../../../docs/footprint-migration.md);
+  supports `--rollback`).
+- **Local promoted footprint (optional)**: build a constant-target local root
+  via `python3 tools/local_promoted_footprint.py`, select it with
+  `COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT` or
+  `~/.copilot-extensions/promoted-footprint-override.json` (never under
+  `~/.copilot/`), and run `agent-worktrees refresh-promoted-overlays` to stamp
+  or retire pure-schema git-excluded `<checkout>/.github/copilot/settings.local.json`
+  overlays.
+- **Verify** from a local `copilot-extensions` checkout root:
+  `python3 tools/runtime_smoke_test.py [--project <name>] [--json]`.
+
+**Installed layout (new footprint):** applications under
+`~/.copilot-extensions/apps/<app>/` (`versions/<slot>/.venv/`, `current-version`,
+durable `state/` outside slots), suite registry under
+`~/.copilot-extensions/registry/` (`config.yaml`, `repos.yaml`, `projects.yaml`),
+shared in-place `~/.agent-worktrees/control-plane-providers.d/` & `accounts.yaml`,
+and public `PATH` binstubs in `~/.local/bin/`. Zero non-Copilot files live under
+`~/.copilot/`.
+
+**Legacy/standalone compatibility:** the legacy Worktree Manager bootstrap
+(`worktree-manager/bootstrap.{sh,ps1}`) and the per-plugin `init.{sh,ps1}` /
+`install.{sh,ps1}` flows below remain supported for unmigrated legacy-footprint
+(`~/.<app>/`) hosts or standalone single-plugin installs.
 
 | Plugin | Type | What It Does |
 |--------|------|-------------|
 | **agent-worktrees** | Session tool | Worktree isolation, launch sessions, finalize |
-| **agent-bridge** | Persistent service | Inter-agent sessions, machine mesh (port 9280 Win / 9281 WSL) |
-| **agent-codespaces** | CLI + relay | CodeSpace lifecycle, `codespace:` resolver, credential relay (port 9857) |
-| **agent-containers** | CLI + fleet | Local Docker dev-container fleet, lease broker, `container:` resolver |
+| **agent-bridge** | Persistent service | Inter-agent sessions, machine mesh (dynamic port discovered via `agent-bridge status`) |
+| **agent-codespaces** | CLI + relay | CodeSpace lifecycle, `codespace:` provider (`references/bridge-provider.json`), credential relay |
+| **agent-containers** | CLI + fleet | Local Docker dev-container fleet, lease broker, `container:` provider (`references/bridge-provider.json`) |
 | **agent-mcp** | MCP bridge (standalone) | Wrap an upstream MCP server + inject host creds; invoked from an agent's `mcp-servers` config — **not** part of the bridge mesh |
 
-These ship from the same `copilot-extensions` repo. Install order for the
-**mesh**: agent-worktrees first (prerequisite), then agent-codespaces and
-agent-containers, then agent-bridge (the bridge installer imports
-the Codespaces and container plugins for their `codespace:` / `container:`
-resolvers, so install them before the bridge). agent-mcp is **standalone and
-optional** — install it any time; it has no ordering constraint.
-
-**End state:** every module installed from the marketplace and running from its
-local install path (`~/.agent-worktrees`, `~/.agent-codespaces`,
-`~/.agent-containers`, `~/.agent-bridge`, `~/.agent-mcp`) with binstubs in
-`~/.local/bin`.
+`agent-bridge` discovers `agent-codespaces` and `agent-containers` providers
+on demand via their static `references/bridge-provider.json` manifests (no
+mandatory sibling venv-import order). `agent-mcp` is standalone and optional.
 
 ---
 
 ## 0. Install the plugins (marketplace)
 
 Two ways to register the plugins. **Repo-scoped registration is preferred** --
-it pins the plugin set to the control repo, keeps machines consistent, and lets
-the launcher keep everything fresh automatically.
+it pins the plugin set to the control repo and keeps machines consistent.
 
 ### Recommended: register at repo scope
 
-1. Enable experimental mode once per machine -- the CLI gates **all** extension
-   loading on it (`~/.copilot/settings.json`):
-
-   ```json
-   { "experimental": true }
-   ```
-
-2. Declare the marketplace + enable the plugins in the **control repo's**
-   `.github/copilot/settings.json` (committed, shared across every machine):
+1. Declare the marketplace + enable the plugins in the **control repo's**
+   `.github/copilot/settings.json` (committed, shared across every machine;
+   ordinary plugin payload loading does **not** require `experimental: true` —
+   only user-level session extensions require user-global enablement and
+   `"experimental": true` in `~/.copilot/settings.json` per
+   `docs/installation.md`):
 
    ```json
    {
@@ -95,25 +118,17 @@ the launcher keep everything fresh automatically.
    ```
 
    Copilot vendors the enabled plugin **payloads** when a session runs in that
-   repo. **agent-worktrees may only take effect after restarting the active
-   session** -- plugins are scanned at startup.
+   trusted repo. **Restart the session** after enabling plugins so skills and
+   hooks take effect.
 
-3. Deploy the **runtimes** (the `uv` venvs + binstubs) by running this setup
-   skill once the payloads are vendored -- *"set up copilot extensions"*
-   (sections 1-8 below install the uv/pip payloads).
-
-4. From then on, **boot via the binstub or terminal profile**. Each interactive
-   launch runs the payload-local `reconcile-plugins` operation, which keeps the repo's
-   enabled payloads installed and their runtimes matched to the payload version
-   -- so the plugin set stays fresh automatically (see
-   [`docs/install-contract.md`](../../../../docs/install-contract.md)).
+2. Deploy/reconcile the **runtimes** using the new-footprint bootstrap
+   (`install/new-footprint/bootstrap.{sh,ps1}`), `<repo> update`, or (for
+   legacy/standalone hosts) sections 1–8 below.
 
 ### Alternative: global install
 
 Install into the user profile instead (handy for a machine with no single
-control repo). **Install the four mesh plugins** -- agent-worktrees alone is not
-enough for codespace/container support. agent-mcp is optional; add it if you
-need to wrap an authenticated MCP.
+control repo or for user-level session-extension enablement):
 
 ```bash
 copilot plugin marketplace add ThomasMichon/copilot-extensions
@@ -128,15 +143,25 @@ Verify all vendored:
 
 ```powershell
 Get-ChildItem "$env:USERPROFILE\.copilot\installed-plugins\copilot-extensions"
-# expect: agent-worktrees, agent-bridge, agent-codespaces, agent-containers (+ agent-mcp if installed)
 ```
-
-If agent-codespaces or agent-containers is missing here, the bridge installer
-will WARN that the corresponding namespace resolver is unavailable.
 
 ---
 
-## Finding Plugin Directories
+## Per-plugin runtime install (legacy/standalone) and adoption/wiring (all hosts)
+
+On a machine bootstrapped with `--repo <owner/harness>` / `-Repo <owner/harness>`
+through `install/new-footprint/bootstrap.{sh,ps1}` or kept current via
+`<repo> update`, runtimes for the harness's enabled plugins under
+`~/.copilot-extensions/apps/<app>/` are deployed and updated together — skip
+only the redundant per-plugin runtime installers (sections 1, 3, 5, 7, and
+section 8's init script). **Still run the adoption, topology, authentication,
+and capability-wiring steps** in sections 2 (repo adopt), 4 (bridge topology
+adopt), 6 (nonstandard Codespaces config adopt, when needed), and section 8's
+MCP bridge definition / agent wiring (when using `agent-mcp`). Use the
+per-plugin runtime installers only for legacy-footprint (`~/.agent-*`) hosts or
+standalone single-plugin recovery.
+
+### Finding Plugin Directories
 
 Both install scripts live in their respective plugin directories:
 
@@ -226,8 +251,9 @@ export PATH="$HOME/.local/bin:$PATH"                   # Linux
 The global `agent-worktrees` binstub resolves the runtime through the
 `current-version` marker (falling back to the newest installed slot). If no slot
 exists but the payload is discoverable, it runs the lean `install.{ps1,sh}
-provision` path on first use. For normal updates, run
-`agent-worktrees update`: <!-- marketplace-isolation: allow deployment-management -->
+provision` path on first use. For normal updates, run the harness project's
+`<repo> update` (for example `my-project update`; bare `agent-worktrees update` <!-- marketplace-isolation: allow deployment-management -->
+only when no project binstub exists):
 it refreshes payloads, reconciles runtimes, and fast-forwards managed anchors.
 
 ---
@@ -293,7 +319,7 @@ rosters, and `terminal_profiles` selection in config. They are written to
 
 ```bash
 {repo-name}              # launches worktree picker
-<agent-worktrees catalog argv[0]> status   # shows adopted repo
+agent-worktrees status   # shows adopted repo
 ```
 
 ---
@@ -365,8 +391,8 @@ plugin-owned versions.
 ### Verify
 
 ```bash
-<agent-bridge catalog argv[0]> version
-<agent-bridge catalog argv[0]> status
+agent-bridge version
+agent-bridge status
 ```
 
 ### Other Actions
@@ -396,11 +422,11 @@ profile** in `~/.agent-bridge/config.yaml` pointing to the same <!-- marketplace
 
 ```bash
 # Auto-discovers machines.yaml (the roster is derived from it)
-<agent-bridge catalog argv[0]> config adopt --repo /path/to/repo --profile multi-machine system
+agent-bridge config adopt --repo /path/to/repo --profile multi-machine system
 
 # Verify
-<agent-bridge catalog argv[0]> config show
-<agent-bridge catalog argv[0]> config validate
+agent-bridge config show
+agent-bridge config validate
 ```
 
 ### Auto-Discovery Paths
@@ -429,7 +455,7 @@ guide the user interactively through:
 ### Explicit Paths
 
 ```bash
-<agent-bridge catalog argv[0]> config adopt \
+agent-bridge config adopt \
   --repo /path/to/repo --profile multi-machine system \
   --machines-yaml /custom/machines.yaml \
   --agents-config /custom/agents.json
@@ -438,8 +464,8 @@ guide the user interactively through:
 ### Multiple Repos
 
 ```bash
-<agent-bridge catalog argv[0]> config adopt --repo ~/src/my-project --profile my-project
-<agent-bridge catalog argv[0]> config adopt --repo ~/src/dotfiles --profile dotfiles
+agent-bridge config adopt --repo ~/src/my-project --profile my-project
+agent-bridge config adopt --repo ~/src/dotfiles --profile dotfiles
 ```
 
 ### After Adopt
@@ -454,14 +480,14 @@ agent-bridge service restart # marketplace-isolation: allow service-management
 systemctl --user restart agent-bridge.service  # marketplace-isolation: allow deployed-runtime-diagnostics
 
 # Then verify
-<agent-bridge catalog argv[0]> machines
-<agent-bridge catalog argv[0]> agents
+agent-bridge machines
+agent-bridge agents
 ```
 
 ### Remove a Profile
 
 ```bash
-<agent-bridge catalog argv[0]> config remove my-profile
+agent-bridge config remove my-profile
 ```
 
 ---
@@ -497,11 +523,11 @@ copilot plugin install agent-bridge@copilot-extensions
 #    -> pulls in agent-codespaces + agent-containers for the
 #       codespace: / container: resolvers
 # 4. Wire topology
-<agent-bridge catalog argv[0]> config adopt --repo /path/to/repo --profile my-control-harness
+agent-bridge config adopt --repo /path/to/repo --profile my-control-harness
 
 # 5. Install agent-codespaces runtime      (optional-plugins-setup.md §5)
 # 6. Adopt the repo for codespaces         (optional-plugins-setup.md §6)
-cs='<agent-codespaces catalog argv[0]>'
+cs='agent-codespaces'
 cd /path/to/repo && "$cs" config adopt
 
 # 7. Install agent-containers runtime      (optional-plugins-setup.md §7)
@@ -511,10 +537,10 @@ cd /path/to/repo && "$cs" config adopt
 agent-bridge start  # marketplace-isolation: allow service-management
 
 # 10. Verify everything
-<agent-worktrees catalog argv[0]> --version && <agent-worktrees catalog argv[0]> status
-<agent-bridge catalog argv[0]> version && <agent-bridge catalog argv[0]> machines && <agent-bridge catalog argv[0]> agents
-<agent-codespaces catalog argv[0]> version && <agent-codespaces catalog argv[0]> status
-<agent-containers catalog argv[0]> version && <agent-containers catalog argv[0]> fleet
+agent-worktrees --version && agent-worktrees status
+agent-bridge version && agent-bridge machines && agent-bridge agents
+agent-codespaces version && agent-codespaces status
+agent-containers version && agent-containers fleet
 # agent-mcp status   # if installed
 ```
 
@@ -534,3 +560,10 @@ Two WSL-specific facts:
   plugin's `wsl-setup:setting-up-wsl` skill (§ "Copilot CLI in WSL") for the details, and
   its `wsl-setup:setting-up-wsl` / `wsl-setup:troubleshooting-wsl-networking` skills for the distro,
   networking, and keepalive setup that this bootstrap assumes is already done.
+
+## Keep the harness current
+
+Keep each machine current with the full repository update (`<repo> update --auto`
+for unattended runs and retries),
+and prefer it to per-component updates; repair failures through each
+component's owner. See [references/keep-current.md](references/keep-current.md).

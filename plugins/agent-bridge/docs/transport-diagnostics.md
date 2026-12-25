@@ -68,6 +68,8 @@ retry policy is introduced by this procedure.
 
 ## Exact-session inspection
 
+For CodeSpace transcript reads, including `agent-bridge peek`, a failed provider command with no standard output reports its exit code and standard error. This is a transport failure, not evidence that the transcript is absent. A provider's target-busy refusal does not authorize releasing its lock, waking the session or replacing it. Preserve the refusal and the existing session while diagnosing the failed route.
+
 `agent-bridge status <session> --json` and its `inspect` alias use the existing
 `GET /api/v1/sessions/<session>/status` route. The global `--json` spelling
 remains supported. `--full` still selects metadata-only SessionInfo.

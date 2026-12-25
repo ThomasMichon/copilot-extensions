@@ -1,5 +1,13 @@
 # agent-logger
 
+The six declared command gates share fixed `agent-logger` command-evidence
+identity, with native admission failures and same-interpreter application
+forwarding through packaged support. Windows entry/report scopes are supported;
+the POSIX automatic report worker stays disabled. Missing evidence assets warn
+and retain the original dispatch path without provisioning. Records exclude
+session contents, arguments, input and diagnostic values; application entry
+does not establish sync or cold-store acceptance.
+
 Reusable Copilot CLI **session logging** for the GitHub Copilot CLI,
 packaged as a copilot-extensions plugin. It factors the reusable ends of a
 session-to-log pipeline out of any single bespoke service:
@@ -53,7 +61,35 @@ session-to-log pipeline out of any single bespoke service:
   [usage evidence](docs/usage-evidence.md) and
   [transcript estimation](docs/usage-estimation.md).
 
+## Foreground command admission
+
+The six payload-local commands select a completed owning runtime read-only,
+then admit its exact interpreter through PATH-resolved UV with managed-only
+selection, project discovery disabled and downloads forbidden. Ambient Python,
+virtual environments and UV Python selectors cannot redirect the application.
+Missing UV or admission support refuses before application Python and requires
+explicit setup. The native installation-context evaluator, command/module
+allowlist, scoped installation environment and existing first-use eligibility
+remain authoritative. This exact-runtime admission is not the complete
+independently declared project/environment launcher contract.
+
 ## Windows scheduling
+
+The task enters the canonical native GUI finite-task host, then the
+installation-local PowerShell binstub. It selects the completed runtime
+read-only and admits that exact interpreter through setup-bound absolute UV,
+with downloads and project discovery disabled. Missing preparation refuses
+before application Python; neither Python nor UV needs to be on the scheduler's
+PATH. This legacy exact-runtime admission does not yet implement independent
+declared project/environment selection.
+
+The native host suppresses console allocation, reports the sync command's exit
+code and streams the latest run's output to
+`<install-root>/logs/session-sync.log`. The existing 25-minute work allowance,
+15-second cleanup reserve, 30-minute scheduler cap and four-hour cadence remain.
+Explicit scheduling and task-only retirement recognize both legacy GUI-Python
+and current native bindings without overriding independent disables or foreign
+actions.
 
 Install/update preserve Windows scheduling by default: a missing task stays
 absent, and existing/custom triggers, actions and enablement are not rewritten.
@@ -82,6 +118,70 @@ its independent hold. Retirement neither stops a running sync nor removes
 runtime generations, configuration, databases, logs or credentials. Full
 `uninstall` remains a separate operation. Deliberately configured custom
 scheduling remains operator-owned.
+
+## Linux scheduled sync ingress
+
+The systemd user service enters the installation-local `bin/logger-sync.sh`.
+Explicit install/update binds absolute UV and publishes the native support;
+ordinary starts inspect the existing completed-generation resolver and admit
+that exact interpreter through managed-only UV with downloads disabled.
+Missing preparation refuses before application Python rather than provisioning
+or discovering Python/UV on PATH. This is legacy exact-runtime admission, not
+the complete declared project/environment launcher contract.
+
+The existing oneshot timeout, timer cadence, sync arguments, configuration
+trust checks and working directory are unchanged. Unit serialization retains
+literal installation roots, including spaces, quotes, dollars and percent
+characters; uninstall recognizes the old and new owned service forms.
+These source controls do not establish installed-host adoption.
+
+## Rotating oversized event logs of inactive sessions
+
+Copilot rotates a session's `events.jsonl` into `events.<n>.jsonl` archives
+only while the session runs with `COPILOT_SESSION_EVENT_LOG_ROTATION_BYTES`
+set. `session-sync rotate-events` applies that rotation to idle sessions that
+grew large before the variable was set. It lists sessions at or above
+`--threshold-mb` (default 100) and, with `--apply`, loads each one in a
+headless `copilot --acp` with plugins disabled and re-selects its current
+model. That makes no model call; it adds a few session events and lets the
+runtime rotate the log itself. Sessions that are locked by a live owner or
+written within `--min-idle-seconds` (default 1800) are skipped. The runtime
+may decline to rotate a session whose history it cannot checkpoint; those are
+reported as `declined` and left unchanged. Use `--session` and `--limit` to
+narrow a run and `--json` for a machine-readable summary.
+
+### Offline bounded chunking with verified ZIP backups
+
+`session-sync chunk-events` splits oversized `events.jsonl` logs of idle
+sessions offline without launching Copilot CLI. It streams the original lines
+verbatim into bounded `events.<n>.jsonl` segments (default `--max-chunk-mb 100`)
+and writes a compact standalone head `events.jsonl` starting at the latest
+`session.context_cleared` or `session.compaction_complete` boundary. The head
+retains every prior durable root `session.context_cleared` and reduced
+`session.compaction_complete` marker (plus minimal post-clear recovery
+witnesses when a compaction boundary follows the last clear), required session
+state, anchored inline skill bodies, and binary assets, and verifies window
+ordinal parity against `recovery/agents/*/checkpoint.json` before publishing.
+
+By default, before mutating any session, `chunk-events --apply` writes and
+SHA-256-verifies a lossless ZIP backup of the untouched `events.jsonl` under
+`<agent-logger-home>/events-backups/<session-id>/` (override with
+`--backup-dir`, or opt out with `--no-backup`). Keeping backups outside
+`session-state/` and `archived-sessions/` prevents `session-sync` or `compact`
+from overwriting them. Roll back a session to its untouched pre-chunk state
+with `session-sync chunk-events --restore <backup.zip> --session <id> --apply`.
+
+To repair already-chunked idle sessions whose head `events.jsonl` is missing
+prior durable root `session.context_cleared` / `session.compaction_complete`
+markers (while preserving every byte of post-chunk appended turns verbatim),
+run `session-sync chunk-events --repair` (dry run by default; pass `--apply`
+and optionally `--session <id>` or `--session-state-dir <path>`).
+
+Chunking targets Copilot CLI startup/resume latency and memory by shrinking the
+active head `events.jsonl`. It does not reduce total on-disk `session-state`
+size today because archived `events.<n>.jsonl` segments stay uncompressed on
+disk (plus the pre-chunk ZIP backups); use `session-sync compact` for
+cold-session disk reclamation on old untracked sessions.
 
 ## Design principles
 
@@ -122,6 +222,13 @@ installer staging area is allowed). Linux checks full current-user command
 lines and refuses ambiguously attributed Logger processes, including PATH
 launches through symlinked virtualenv interpreters; unavailable native process
 inspection refuses removal.
+Removal Python comes from the prepared exact UV-managed installer request,
+never ambient Python, launcher registrations or an application runtime.
+Missing UV, interpreter or bootstrap support refuses without acquisition.
+Its executable and prefix/base-prefix closure must remain outside the removal
+root, including lexical and resolved paths.
+Actual legacy removal currently requires Linux or Windows process inspection;
+macOS preserves state and refuses that unsupported inspection path.
 Uninstall roots cannot contain `..` components. Relative selections are bound
 before installer staging (and against PowerShell's provider location on Windows).
 POSIX removal children use the shared finite-process supervisor so timeout
@@ -145,6 +252,17 @@ ordinary queue/result records acceptance and the eventual outcome after the
 caller exits; no separate bootstrap lock or age-based process reaper remains.
 Cold-store provider registration (10 seconds) and exact-session guidance
 (45 seconds) retain independent hook ownership and exact payload command identity.
+The POSIX provider hook and both guidance wrappers inspect the declared prepared
+uv-managed bootstrap interpreter. They never acquire Python or fall back to an
+ambient interpreter; unavailable prerequisites quietly defer the hook with one
+`{}`. The PowerShell provider writer remains native. Canonical unmaterialized
+source references can use repository bootstrap support; incomplete shipped
+payloads cannot borrow it. Windows guidance selection and its bounded UTF-8
+writer reuse the existing hidden capture owner and share one deadline inside
+the unchanged hook limit.
+Git Bash enters the corresponding native PowerShell hook: provider registration
+stays Python-free, while guidance uses the same managed selector and capture
+owner as ordinary Windows invocation.
 
 Native `stamp`, `provision`, `install` and `update` admit publication before
 creating or reclaiming staging directories. An available bootstrap Python uses
@@ -153,7 +271,9 @@ including live management-purpose custody and revalidation by the staged child.
 POSIX legacy deploy-manifest refreshes also use its canonical manifest writer,
 preserving and completing the original source's command reservation and binding.
 PowerShell accepts `-BootstrapPython` to select an existing absolute interpreter.
-Absent Python, the canonical native deployment probe preserves missing-policy
+Otherwise publication inspects the exact prepared uv-managed installer request,
+without consulting ambient Python or launcher registrations. Absent preparation,
+the canonical native deployment probe preserves missing-policy
 and explicit standalone stamping and refuses managed or invalid policy without
 installing an interpreter. Staged probes revalidate the original payload's
 source and the canonical addressed root, including relative and trailing-slash
@@ -169,6 +289,33 @@ PowerShell captures its filesystem provider location before rerooting, including
 interactive `Set-Location` and relative install roots. Bash retains the exact
 selected Python and Bash executables as absolute paths before leaving the launch
 directory; a relative `PATH` entry cannot silently select another interpreter.
+
+After publication admission and payload self-staging, explicit `install`,
+`update` and `provision` prepare the exact managed installer Python through the
+shared UV bootstrap provider.
+Missing UV uses Astral's user-local prerequisite setup; no Python fallback or
+Manager installation is required. Source identity, manifest and construction
+supervision reuse that selection, independently of the application interpreter.
+`stamp` only inspects prepared prerequisites when its source readers need Python;
+`status` and removal do not acquire them. Raw source resolves the canonical
+repository bootstrap support; materialized payloads use their own declared
+copies. Existing native captures retain their finite selection/setup deadlines.
+Package-only snapshots materialize the bootstrap provider, exact request and
+native capture closure before rewriting their installer includes, so they do
+not borrow support from the original checkout. Plain legacy stamping retains
+its Python-free manifest/version comparison when no helper is prepared.
+Application construction uses the shared managed-only Python 3.11 constructor,
+independently of the exact installer request. Its construction-scoped bootstrap
+environment excludes inherited Python selectors and unrelated UV project/config
+selection; the caller's dependency-install environment and working directory
+remain intact. Signed-base selection and completed-slot reuse are unchanged.
+Feed discovery uses prepared installer Python and the canonical index reader,
+not ambient pip/Python or a second configuration parser. Explicit UV choices,
+caller-relative configuration and site prefixes retain canonical precedence.
+Completed-slot reuse does not read dependency-feed configuration; malformed
+configuration still refuses fresh dependency installation.
+Snapshots include that reader's policy closure. Scheduled sync and removal
+retain their separate contracts.
 
 Both native installers accept a canonically prepared `runtime-source.json`
 payload. They pin its full identity before the installation lock and revalidate
@@ -421,10 +568,7 @@ configuration fails explicitly instead of silently falling back.
 
 ### Discovering a fleet config repo for the scheduled sync
 
-The Windows task uses a GUI Python launcher and `CREATE_NO_WINDOW` so
-interactive-logon maintenance does not allocate a visible terminal. The task
-reports the sync command's exit code and retains the latest run's output in
-`<install-root>/logs/session-sync.log`. Accounting enumeration ignores dot-prefixed internal
+Accounting enumeration ignores dot-prefixed internal
 metadata directories under `session-state`; invalid session identities still
 fail explicitly.
 
@@ -434,7 +578,7 @@ per-session evidence without increasing read limits. A single session exceeding
 that budget still fails explicitly; healthy sibling batches continue.
 
 The scheduled sync (a systemd user timer on POSIX, a Scheduled Task on
-Windows) runs with no meaningful working directory of its own, so it can't
+Windows) uses its installation directory, not a caller's repository, so it can't
 rely on CWD-based repo-local config discovery the way an interactive shell
 does. To still pick up a fleet repo's schema v3 `sync.local_path`
 declaration, set `config_repo: <name>` in

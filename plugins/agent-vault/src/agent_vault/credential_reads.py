@@ -7,6 +7,7 @@ from dataclasses import dataclass
 import os
 import subprocess
 import sys
+from typing import Any, TypedDict
 
 from . import config
 from .cache_dpapi import CacheDecryptionUnavailable
@@ -26,20 +27,31 @@ class CredentialRead:
     warning: str | None = None
 
 
+class _CacheOptions(TypedDict, total=False):
+    strict: bool
+    legacy_entry: str | None
+
+
+class _EndpointOptions(TypedDict, total=False):
+    strict_endpoint: bool
+    require_endpoint: bool
+
+
 def legacy_cache_entry(entry: str, normalized: str) -> str | None:
     if config.PINNED_CONTEXT_ENV in os.environ or normalized != config.normalize_entry(entry, ""):
         return None
     return entry
 
 
-def read_credential(args) -> CredentialRead:
+def read_credential(args: Any) -> CredentialRead:
     from . import cli
     from .cache import get_cache
 
     entry = args.entry
     field = canonical_field(args.field or "password")
     try:
-        cache_entry = config.normalize_entry(entry, config.resolve_context().group)
+        context = config.resolve_context()
+        cache_entry = config.normalize_entry(entry, context.group)
     except (RuntimeError, ValueError, OSError) as exc:
         if not isinstance(exc, RuntimeError) and not getattr(args, "strict_cache", False):
             raise
@@ -54,6 +66,7 @@ def read_credential(args) -> CredentialRead:
     pinned = config.PINNED_CONTEXT_ENV in os.environ
     legacy_entry = legacy_cache_entry(entry, cache_entry)
     strict_cache = getattr(args, "strict_cache", False)
+    require_running = getattr(args, "require_running", False)
     readonly_cache = pinned or strict_cache or cache_only
     cache_decryption_failed = False
     cache_warning = None
@@ -94,17 +107,31 @@ def read_credential(args) -> CredentialRead:
             error = f"{entry} [{field}] not in cache"
         return CredentialRead(1, error=error, source="cache")
 
+    from .read_client import ReadSession
+
+    session = ReadSession(context=context)
     try:
-        ready = cli.ensure_service()
+        with session.activate():
+            if require_running:
+                running = cli.send_command(
+                    {"action": "ping"}, timeout=5.0, strict_endpoint=True, require_endpoint=True,
+                )
+                ready = cli._ready_for_work(running)
+            else:
+                ready = cli.ensure_service()
     except (AttributeError, OSError, RuntimeError, TypeError, ValueError, subprocess.SubprocessError):
-        if not strict_cache:
+        if not (strict_cache or require_running):
             raise
         return CredentialRead(
             1, error="service_unavailable; vault service could not be reached",
             warning=cache_warning,
         )
     if not ready:
-        return CredentialRead(1, error="could not start vault service", warning=cache_warning)
+        error = (
+            "service_unavailable; selected vault service must already be running"
+            if require_running else "could not start vault service"
+        )
+        return CredentialRead(1, error=error, warning=cache_warning)
 
     request = {
         "action": "get",
@@ -121,17 +148,29 @@ def read_credential(args) -> CredentialRead:
     )
     succeeded = False
     reconciliation_failed = False
-    with read_lock:
+    cache_options: _CacheOptions = (
+        {"strict": True, "legacy_entry": legacy_entry} if strict_cache else {}
+    )
+    endpoint_options: _EndpointOptions = (
+        {"strict_endpoint": True, "require_endpoint": True} if require_running else {}
+    )
+    with read_lock, session.activate():
         try:
-            resp = cli.send_command(request, timeout=None)
+            resp = cli.send_command(
+                request, timeout=None,
+                **endpoint_options,
+            )
         except (AttributeError, OSError, RuntimeError, TypeError, ValueError, subprocess.SubprocessError):
-            if not strict_cache:
+            if not (strict_cache or require_running):
                 raise
             return CredentialRead(
                 1, error="service_read_failed; vault service request did not complete",
                 warning=cache_warning,
             )
-        if strict_cache and resp is not None and (
+        cache_warning = "; ".join(
+            warning for warning in (cache_warning, session.warning) if warning
+        ) or None
+        if resp is not None and (
             not isinstance(resp, dict)
             or type(resp.get("ok")) is not bool
             or (resp["ok"] and not isinstance(resp.get("value"), str))
@@ -155,15 +194,13 @@ def read_credential(args) -> CredentialRead:
                         field,
                         value,
                         int(generation) if generation is not None else None,
-                        **({"strict": True, "legacy_entry": legacy_entry}
-                           if strict_cache else {}),
+                        **cache_options,
                     )
                 else:
                     cached_ok = cache.put(
                         cache_entry, field, value,
                         *(() if generation is None else (int(generation),)),
-                        **({"strict": True, "legacy_entry": legacy_entry}
-                           if strict_cache else {}),
+                        **cache_options,
                     )
                     reconciliation_failed = strict_cache and not cached_ok
     if reconciliation_failed or (succeeded and authoritative and cache_decryption_failed):
@@ -181,7 +218,7 @@ def read_credential(args) -> CredentialRead:
     return CredentialRead(1, error=error, warning=cache_warning)
 
 
-def cmd_get(args):
+def cmd_get(args: Any) -> int:
     result = read_credential(args)
     if result.warning:
         print(f"Warning: {result.warning}", file=sys.stderr)

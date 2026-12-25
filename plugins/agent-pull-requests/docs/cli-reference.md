@@ -1,34 +1,119 @@
 # agent-pull-requests CLI reference
 
-`agent-pull-requests` is a new, separate plugin for **cross-repo** PR
-operations addressed directly by `--repo owner/repo`, even when the target repo
-has no local worktree checkout.
+`agent-pull-requests` is the canonical plugin for **author-side and cross-repo**
+PR operations — supporting both tracked local worktrees (zero-argument defaults
+and `<repo> pull-requests <verb>` front-door routing) and checkout-free
+`--repo owner/repo` targets across GitHub, Gitea, and Azure DevOps.
 
-## Status of this slice
+## Status & migration from `agent-worktrees`
 
-This is the runtime-backed extraction from `agent-worktrees`' existing PR
-verbs into a superset plugin:
-
-- `agent-worktrees` is unchanged in this slice.
-- Consumer/doc migration and deprecation are explicitly later steps.
-- All four verbs (`status`, `create`, `merge`, `wait`) are implemented.
+- `agent-pull-requests <verb>` (and `<repo> pull-requests <verb>`) is the
+  canonical author-side PR surface.
+- Legacy `agent-worktrees` PR verbs (`create-pr`, `pr-status`, `pr-watch`,
+  `pr-merge`, `pr-ready`, `pr-nudge`, `pr-complete`, `pr-diff`, `pr-comment`,
+  `pr-review`, `pr-abandon`, `pr-research`, `set-pr`, `pr <verb>`, and PR-mode
+  `push-changes`) remain available as deprecated compatibility aliases emitting
+  a one-line `stderr` notice (suppressed automatically on internal peer calls
+  from `agent-pull-requests`).
+- Top-level `-p` / `--project <name>` (or `AGENT_PULL_REQUESTS_PROJECT`) scopes
+  worktree-bound calls to a registered project without changing the caller's
+  working directory.
 - Marketplace install deploys a real `~/.local/bin/agent-pull-requests`
   binstub backed by the plugin's own versioned runtime.
 
 ## Verb surface
 
-The examples below describe the legacy GitHub route. For target-qualified
-native author operations and their optional delivered worker `--config`, see
+Inside a tracked worktree, omit `--repo` / `--number` to act on the active
+tracked PR (using the repo's configured provider binding — GitHub, Gitea, or
+Azure DevOps). Supply `--repo <owner/repo>` (and `--number <n>`) for explicit
+or checkout-free cross-repo targets. For Azure DevOps checkout-free targets,
+canonical identity is `<Project>/<repo>` paired with a registered binding or
+equivalent org `--api-base` (`https://dev.azure.com/<org>` or
+`https://<org>.visualstudio.com`); with `--protocol azure-devops`, three-part
+`<org>/<Project>/<repo>` inputs canonicalize to `<Project>/<repo>` plus
+`https://dev.azure.com/<org>` (failing closed on conflicting `--api-base`),
+ambiguous multi-project registrations require `-p <project>`, unmatched or
+untrusted endpoints refuse ambient credentials fail-closed, and `create
+--dry-run` / `merge --dry-run` verify credentials, required body sections, and
+live merge eligibility before reporting `ok: true`. For target-qualified native
+author operations and their optional delivered worker `--config`, see
 [native author operations](author-operations.md). Native status, wait and merge
 retain the selected Worktrees peer's policy and do not accept that author-only
 configuration option.
 
 ```text
-agent-pull-requests status --repo <owner/repo> --number <n> [--json]
-agent-pull-requests create --repo <owner/repo> --head <branch> [--base <branch>] --title <t> [--body <b>] [--draft] [--json]
-agent-pull-requests merge  --repo <owner/repo> --number <n> [--squash|--merge|--rebase] [--auto] [--delete-branch] [--json]
-agent-pull-requests wait   --repo <owner/repo> --number <n> [--interval <s>] [--timeout <s>] [--json]
+# Worktree-aware & cross-repo author workflow (also via `<repo> pull-requests <verb>`)
+agent-pull-requests [-p <project>] create   [--title <t>] [--body <b> | --body-file <f>] [--draft] [--new] [--no-open] [--repo <owner/repo> --head <branch>] [--dry-run] [--key <k>] [--json]
+agent-pull-requests [-p <project>] push     [--title <t>] [--dry-run] [--json]
+agent-pull-requests [-p <project>] update   [--title <t>] [--body <b> | --body-file <f>] [--push] [--json]
+agent-pull-requests [-p <project>] status   [--repo <owner/repo> --number <n>] [--all] [--no-live] [--direct] [--threads] [--resolve-threads] [--format table|json|jsonl] [--json]
+agent-pull-requests [-p <project>] checks   [--repo <owner/repo> --number <n>] [--format table|json|jsonl] [--json]
+agent-pull-requests [-p <project>] list     --repo <owner/repo> [--state open|closed|merged|all] [--limit <1..100>] [--format table|json|jsonl] [--json]
+agent-pull-requests [-p <project>] wait     [--repo <owner/repo> --number <n>] [--until <list>] [--since <cursor>] [--interval <s>] [--timeout <s>] [--direct] [--json]
+agent-pull-requests [-p <project>] cursor   [--repo <owner/repo> --number <n>]
+agent-pull-requests [-p <project>] merge    [--repo <owner/repo> --number <n>] [--now] [--squash|--merge|--rebase] [--auto] [--delete-branch] [--key <k>] [--json]
+agent-pull-requests [-p <project>] ready    [--repo <owner/repo> --number <n>] [--json]
+agent-pull-requests [-p <project>] nudge    [--json]
+agent-pull-requests [-p <project>] complete --worktrees-command <path> [--dry-run] [--json]
+agent-pull-requests [-p <project>] diff     [--repo <owner/repo> --number <n>] [--json]
+agent-pull-requests [-p <project>] threads  [--repo <owner/repo> --number <n>] [--json]
+agent-pull-requests [-p <project>] comment  (--body <b> | --body-file <f>) [--repo <owner/repo> --number <n> --expected-head <sha> --operation-id <id>] [--json]
+agent-pull-requests [-p <project>] review   (--approve | --request-changes | --comment) [--body <b>] [--json]
+agent-pull-requests [-p <project>] abandon  --reason <r> [--confirm] [--json]
+agent-pull-requests [-p <project>] set      [--url <u>] [--number <n>] [--state <s>] [--branch <b>] [--json]
+agent-pull-requests [-p <project>] research --worktrees-command <path> [--repo <owner/repo>] [--json]
+agent-pull-requests [-p <project>] bar      [args...]
+agent-pull-requests [-p <project>] rounds   [args...]
+agent-pull-requests attribution parse (--text <t> | --body-file <f>) [--json]
+agent-pull-requests attribution sweep --repo <owner/repo> --worktrees-command <path> [--fleet] [--commands <f>] [--author <u>] [--owner-machine <m>] [--unattributed-only] [--match-patch-id] [--timeout <s>] [--overall-timeout <s>] [--max-output-bytes <n>] [--json]
+agent-pull-requests attribution decode <token-or-marker> --worktrees-command <path> [--json]
 ```
+
+For live provider research or local checkout reconciliation, pass the path
+to the trusted `agent-worktrees` launcher. Standalone `subscriptions
+resolve-config --json` shows local configuration, not live branch protection.
+
+## Source attribution (`attribution`)
+
+- `attribution parse` extracts `<!-- agent-worktrees:source ... -->` markers
+  (`codename`, `root`, `enc`, `workflow`, or raw internal fields) locally with
+  no external peer invocation.
+- `attribution sweep` delegates to `<worktrees-command> pr-sweep` across the
+  explicit process boundary, ranks each open PR's highest-confidence owner
+  (decrypted `enc=` identity > active claim > local git worktree/ref >
+  exact suffixed codename/session > tracked candidate > workflow automation;
+  bare two-word codename collisions remain unpromoted), and supports
+  `--owner-machine` and `--unattributed-only` filtering.
+- `attribution decode` delegates `enc=` decryption to `<worktrees-command>
+  identity-github decode`.
+
+## Native `associations`
+
+```text
+agent-pull-requests associations [--worktree <id>] [--claimant-dir <abs-path>] [--live] --worktrees-command <attributable-command> [--json]
+```
+
+Surfaces a worktree's durable PR associations (`record.prs`) and claimed
+cross-repo PR obligations (`kind: "pr"` claims) as primary work state through
+the selected Worktrees owner without creating a second store or forge client.
+
+- Resolves the claimant worktree via `get worktree-id` when `--worktree` is
+  omitted, honoring `--claimant-dir <abs-path>` (with inherited `GIT_*`
+  selectors stripped) for arbitrary-CWD operation.
+- Negotiates `companion-pr-observations-v1` (`--pr-associations`) from
+  `worktree-status-bundle` first; old or rolled-back runtimes refuse cleanly
+  before invoking `--pr-associations`.
+- Emits the version-1 `agent-pull-requests.pr-associations` envelope separating
+  tracked `associations` from claimed cross-repo `pr_claims` (preserving
+  `ResourceClaim` metadata including `created_at`, `claim_nonce`,
+  `handoff_bundle`, `metadata_opaque`, and `producer`; `held` uses plain claim
+  state for ordinary claims and conservatively fails closed to `true` whenever
+  `metadata_opaque` or `producer` is present because `facts.claims` does not
+  project Worktrees' authoritative producer subject-binding settlement).
+- With `--live`, enriches bound tracked associations via deduplicated on-demand
+  native `pr-watch snapshot` calls through the same Worktrees runtime, verifying
+  provider identity and reporting any per-entry failure honestly (`live_complete:
+  false`, exit 1) without inventing stale state as live.
 
 ## Native `diff`
 
@@ -133,8 +218,34 @@ Reads one GitHub pull request and reports:
 
 ## `create`
 
+For a tracked local source, native `create` uses the Worktrees owner's
+read-only `attribution-prepare` operation before pushing. The PR client
+still publishes through its configured provider. Supply the description
+without a source marker. Public codename mode never falls back to private
+fields. Disabled attribution and unmanaged default-mode checkouts do not
+require that peer.
+
+For closed systems using `pr.source_attribution: true`, the opening body
+must carry a plaintext worktree, machine and opening commit, plus session
+when available. Native private creation requires a matching registered
+destination, positive repository privacy evidence from GitHub or Gitea,
+uniquely tracked source and verified checkout head; `--no-attribution` is not a
+substitute. A reused PR keeps its original marker. If the source cannot be
+verified, reconcile through its owner or use the explicitly bound
+`--worktrees-command` route, including for delegated `--head` creation.
+Never infer the source from branch text or copy raw markers across hosts.
+Native `create --dry-run` checks the same source policy and reports
+`source_attribution_ok` without returning the marker or publishing.
+Push-only (`--no-open`) previews and completed keyed replays skip that check.
+Worktrees-backed Gitea description updates use the verified base repository's
+visibility to preserve a permitted opening marker, not the editor's identity
+or a fork's visibility. A visibility change during the edit requires reconciliation.
+Only a standalone Markdown HTML comment counts. Quoted and fenced examples
+are not ownership evidence. Close open code fences and HTML comments before
+submitting a description so the appended marker remains readable.
+
 ```text
-agent-pull-requests create --repo <owner/repo> --head <branch> [--base <branch>] --title <t> [--body <b>] [--draft] [--json]
+agent-pull-requests create --repo <owner/repo> --head <branch> [--base <branch>] --title <t> [--body <b>] [--draft] [--claimant-dir <abs-path>] [--json]
 ```
 
 Opens a pull request via `gh pr create --repo <owner/repo> --head <branch> ...`.
@@ -144,41 +255,71 @@ defaults to the repo's default branch when omitted. Returns the created PR's
 repo/number/url (parsed from `gh`'s printed PR URL).
 
 **Requires a claimant worktree.** Run this from the agent-worktrees worktree
-responsible for the work (the owning project is always the CWD, same
-contract `create-pr`/`pr-watch`/`pr-merge` enforce) -- refuses with an
-actionable message rather than silently opening an unowned PR when CWD
-doesn't trace to a tracked worktree. On success, auto-journals a `pr`-kind
-claim onto that worktree (`agent-worktrees claims add pr`) so `finalize`
-knows the cross-repo work is still outstanding; the result carries
+responsible for the work, or pass `--claimant-dir <abs-path>` pointing at that
+tracked worktree when invoking from an arbitrary working directory -- refuses
+with exit 2 rather than silently opening an unowned PR when neither CWD nor
+`--claimant-dir` traces to a tracked worktree. On success, auto-journals a
+`pr`-kind claim onto that worktree (`agent-worktrees claims add pr`) so
+`finalize` knows the cross-repo work is still outstanding; the result carries
 `claimed_by` (the worktree id) on success, or `claim_warning` when the
 journal step itself failed (the PR was still created -- that failure is
-never fatal to the create).
+never fatal to the create). With `--worktrees-command`, `--claimant-dir`
+executes the native Worktrees capability probe and `pr-create` inside that
+validated directory with inherited `GIT_*` repository selectors stripped and
+relative caller paths (`--body-file`, `--source-workspace`, `--config`)
+anchored against the invoking directory first.
 
 ## `merge`
 
 ```text
 agent-pull-requests merge --repo <owner/repo> --number <n> [--squash|--merge|--rebase] [--auto] [--delete-branch] [--json]
+agent-pull-requests merge --repo <registered-target> --number <n> --worktrees-command <Worktrees command> [--consent] [--dry-run] [--claimant-dir <abs-path>] [--json]
 ```
 
-Merges an existing pull request via `gh pr merge`. Defaults to `--squash`;
-`--auto` enables auto-merge instead of merging immediately; `--delete-branch`
-removes the head branch after a successful merge.
+Merges an existing pull request via `gh pr merge` on the legacy route, or
+delegates to the selected Worktrees `pr-merge` owner when `--worktrees-command`
+is passed.
+
+- On the legacy GitHub route (without `--worktrees-command`), defaults to
+  `--squash`; `--auto` enables auto-merge instead of merging immediately;
+  `--delete-branch` removes the head branch after a successful merge. Passing
+  native-only flags (`--claimant-dir`, `--consent`, or `--dry-run`) without
+  `--worktrees-command` refuses with exit 2.
+- On the native route (with `--worktrees-command`), the target repository's
+  policy controls merge method and branch deletion (so `--squash`, `--merge`,
+  `--rebase`, `--auto`, and `--delete-branch` are rejected). By default native
+  `merge` invokes `pr-merge <repo> <number> --now --json` for direct
+  `pr-self-merge` targets; passing `--consent` omits `--now` so consent-label
+  (Gitea) and auto-complete (Azure DevOps) targets can apply merge consent
+  without direct self-merge; passing `--dry-run` previews eligibility and the
+  planned action without mutating the PR. `--claimant-dir` resolves claimant
+  custody from an arbitrary working directory.
 
 ## `wait`
 
 ```text
-agent-pull-requests wait --repo <owner/repo> --number <n> [--interval <s>] [--timeout <s>] [--json]
+agent-pull-requests wait --repo <owner/repo> --number <n> [--interval <s>] [--timeout <s>] [--direct] [--json]
 ```
 
 Polls `status` (default 15s interval, 600s timeout) until the pull request
 reaches a terminal state (`MERGED` or `CLOSED`). Exit codes: `0` merged,
 `1` closed without merging (or a status error), `3` timed out while still
-open.
+open. Pass `--direct` to bypass the federated master cache and poll the forge
+directly.
+
+When a federated master (`master.json`) is unreachable, times out, or returns
+`503` / availability errors, concretely bound author-side CLI verbs (`create`,
+`status`, `wait`, `update`, `ready`, `nudge`, `comment`, `threads`,
+`resolve-thread`, `merge`, `abandon`) and local on-demand single-PR `WatchDaemon`
+polling reuse a single master client with bounded outage backoff and fall back
+directly to the forge. Security and integrity errors (such as identity mismatch
+or invalid responses) and unbound targets without local or explicit provider
+configuration continue to fail closed.
 
 ## `watch subscribe`, `watch health`, `watch status`, `watch unsubscribe`
 
 ```text
-agent-pull-requests watch subscribe --repo <owner/repo> --number <n> --subscriber-id <id> [--until <transition>] [--timeout <seconds>] [--acknowledged-notifications] [--notify-timeout <seconds>] [--json] --notify-argv <argv...>
+agent-pull-requests watch subscribe --repo <owner/repo> --number <n> --subscriber-id <id> [--until <transition>] [--timeout <seconds>] [--acknowledged-notifications] [--notify-timeout <seconds>] [--notify-context caller|legacy] [--json] --notify-argv <argv...>
 agent-pull-requests watch health [--json]
 agent-pull-requests watch status [--json]
 agent-pull-requests watch unsubscribe --repo <owner/repo> --number <n> --subscriber-id <id> [--registration-id <generation>] [--json]
@@ -231,6 +372,22 @@ numeric inputs and nonfinite timeouts are rejected. Do not persist secrets in
 argv. The consumer must handle ambiguous registration failures by reconciling
 its exact registration rather than arming two wait owners.
 
+`--notify-context caller|legacy` selects callback working-directory semantics
+(default: `legacy` while provider support is released separately from enabling
+caller defaults). With `--notify-context caller` and a nonempty callback `argv`,
+the CLI captures the invoking process's absolute cwd once before registration,
+rejects conflicting structured `notify.cwd` values from `--notify-stdin`,
+negotiates `subscriber_cwd/v1` from `health`, sends `legacy_callback_cwd/v1`
+(non-acknowledged) or `acknowledged_notifications/v1` (acknowledged) with
+`notify.cwd`, and strictly validates the response echo
+(`callback_context_protocol: "subscriber_cwd/v1"` and exact `callback_cwd`),
+reporting `ambiguous_registration` without retrying or falling back on missing
+or mismatched echoes. Empty/no-callback registrations do not acquire a cwd
+requirement. `--notify-context legacy` omits cwd and sends no callback-context
+protocol; use it only when the callback is genuinely cwd-independent (supply
+absolute executable and callback script/file paths; an absolute executable does
+not resolve a relative script argument).
+
 The callback reads one JSON object from stdin, with:
 
 - `repo`, `number`, `subscriber_id`, `transitions`, `timed_out` (legacy fields).
@@ -271,23 +428,29 @@ State remains in the existing `watch-subscriptions.json`; malformed opted-in
 records stop startup with an explicit sanitized error and are not discarded.
 Legacy persisted records still load. Do not downgrade until opted-in
 registrations have acknowledged or been explicitly cancelled.
+The [internal transition receiver](../README.md#governed-watch-state-groundwork-internal)
+also refuses startup, self-boot and restart when transition evidence is
+present; it cannot yet recover or activate a migrated state root. No CLI
+verb publishes that evidence or enables migration.
 
 For shutdown/restart boundaries, durability, and recovery detail, see
 [the owning README](../README.md#acknowledged-watch-callbacks-opt-in).
 
 ## Shared implementation details
 
-1. GitHub-only in this slice.
-2. All verbs shell out via `agent-worktrees repos gh <owner/repo> -- ...` to
-   reuse the existing account/token plumbing instead of inventing a second
-   auth path.
-3. An explicit `owner/repo` target works **without** a local checkout, but
-   the account-selection behavior still comes from `agent-worktrees`:
-   - registered repos can use pinned account data;
-   - unregistered repos fall back to owner-based resolution;
-   - org-owned repos whose actual `gh` login differs from the owner may still
-     warn and use ambient auth until this plugin grows its own lighter-weight
-     resolver.
+1. GitHub-only on the default route (other providers use `--worktrees-command`).
+2. All default GitHub verbs shell out via
+   `agent-worktrees repos gh --require-account <owner/repo> -- ...`, verifying
+   `agent_worktrees/repos-gh-v1.json` (`contract: "agent-worktrees.repos-gh"`,
+   `version: 1`, capability `"require-account"`) in the exact immutable
+   `agent-worktrees` runtime slot to be executed before launching.
+3. Legacy `agent-worktrees` runtimes lacking that descriptor, unmapped or
+   unverified GitHub accounts, and any `"using ambient auth"` diagnostic are
+   refused rather than falling back to ambient authentication.
+4. Claim-identity resolution (`get worktree-id`) and claim journaling
+   (`claims add pr`) route through the same-cell governed `agent-worktrees`
+   peer prefix when running in a governed installation cell, and accept
+   `--claimant-dir <abs-path>` for arbitrary-CWD `create`.
 
 ## Not implemented yet
 

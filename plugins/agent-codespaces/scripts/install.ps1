@@ -81,6 +81,14 @@ function Copy-InstallerStageDirectory {
 }
 # === end install-contract:v4 payload-copy ===
 . (Join-Path $PSScriptRoot 'versioned_runtime_native.ps1')
+. (Join-Path $PSScriptRoot 'installer-bootstrap.ps1')
+$script:CodespacesInstallerSelection = $null
+if (-not $WheelProfile -and $env:OS -eq 'Windows_NT' -and
+    $env:COPILOT_EXTENSIONS_TEST_CONTAINED -ne '1' -and
+    $Action -in @('install', 'update', 'provision')) {
+    Initialize-CodespacesBootstrap -Operation Prepare
+    $env:COPILOT_EXTENSIONS_BOOTSTRAP_PYTHON = $script:CodespacesInstallerSelection.Python
+}
 
 if ($env:OS -eq 'Windows_NT' -and
     $env:COPILOT_EXTENSIONS_TEST_CONTAINED -ne '1' -and
@@ -95,9 +103,13 @@ if ($env:OS -eq 'Windows_NT' -and
             $driverOptions += $name
         }
     }
+    $driverBootstrapPython = if ($script:CodespacesInstallerSelection) {
+        $script:CodespacesInstallerSelection.Python
+    } else { '' }
     $driverEntry = Enter-NativeInstallerDriver -Payload $driverPayload -Root $driverRoot `
         -Plugin 'agent-codespaces' -Action $Action -Options $driverOptions `
-        -WheelProfile $WheelProfile -WheelDirectory $WheelDirectory -WheelPython $WheelPython -WheelUv $WheelUv
+        -WheelProfile $WheelProfile -WheelDirectory $WheelDirectory -WheelPython $WheelPython -WheelUv $WheelUv `
+        -BootstrapPython $driverBootstrapPython
     if (-not $driverEntry.Participant -or $driverEntry.ExitCode -ne 0) { exit $driverEntry.ExitCode }
     $driverPython = $driverEntry.Python
     $driverArguments = $driverEntry.Arguments
@@ -218,30 +230,101 @@ if (-not $env:COPILOT_PLUGIN_INSTALL_STAGED -or
                 # and log. The killed child's stage dir has a dead owner pid, so
                 # the next run's pid-guarded reap cleans it; its half-built slot
                 # has no completion marker, so it is tossed + rebuilt (retry).
-                # Deadline: <NAME>_INSTALL_DEADLINE_SEC, else
-                # COPILOT_PLUGIN_INSTALL_DEADLINE_SEC, else 480s; <=0 disables.
+                # The default bounds output inactivity, not a progressing build
+                # followed by cutover. Explicit deadline overrides retain their
+                # elapsed-time meaning; <=0 disables.
                 $__wdDeadline = 480
                 $__wdEnvVar = (($__selfStageName -replace '[^A-Za-z0-9]+', '_').ToUpper()) + '_INSTALL_DEADLINE_SEC'
                 $__wdRaw = [Environment]::GetEnvironmentVariable($__wdEnvVar)
                 if (-not $__wdRaw) { $__wdRaw = $env:COPILOT_PLUGIN_INSTALL_DEADLINE_SEC }
                 if ($__wdRaw) { [void][int]::TryParse([string]$__wdRaw, [ref]$__wdDeadline) }
+                $__wdExplicit = [bool]$__wdRaw
+                if (Get-Variable -Name 'InstallerWatchdogDefaultApplied' -ValueOnly -ErrorAction SilentlyContinue) {
+                    $__wdExplicit = $false
+                }
                 $__selfStageArgs = (@('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $__selfStagedEntry) + $__selfStageFwd |
                     ForEach-Object {
                         '"' + ([regex]::Replace(
                             [regex]::Replace([string]$_, '(\\*)"', '$1$1\"'), '(\\+)$', '$1$1'
                         )) + '"'
                     }) -join ' '
-                $__wdChild = Start-Process -FilePath $__selfStageExe -PassThru -NoNewWindow `
-                    -WorkingDirectory $env:USERPROFILE `
-                    -ArgumentList $__selfStageArgs
+                $__wdStart = New-Object System.Diagnostics.ProcessStartInfo
+                $__wdStart.FileName = $__selfStageExe
+                $__wdStart.Arguments = $__selfStageArgs
+                $__wdStart.WorkingDirectory = $env:USERPROFILE
+                $__wdStart.UseShellExecute = $false
+                $__wdStart.CreateNoWindow = $true
+                $__wdStart.RedirectStandardOutput = $true
+                $__wdStart.RedirectStandardError = $true
+                $__wdChild = [Diagnostics.Process]::Start($__wdStart)
                 # Windows PowerShell must retain the handle before waiting to preserve ExitCode.
                 $null = $__wdChild.Handle
-                if ($__wdDeadline -gt 0 -and -not $__wdChild.WaitForExit($__wdDeadline * 1000)) {
-                    try { & taskkill.exe /PID $__wdChild.Id /T /F 2>&1 | Out-Null } catch {}
-                    try { Stop-Process -Id $__wdChild.Id -Force -ErrorAction SilentlyContinue } catch {}
+                $__wdClock = [Diagnostics.Stopwatch]::StartNew()
+                $__wdLastOutput = 0L
+                $__wdRootExitAt = -1L
+                $__wdExpired = $false
+                $__wdFailure = $null
+                $__wdOutputCancel = New-Object System.Threading.CancellationTokenSource
+                $__wdPipes = @(
+                    @{ Stream = $__wdChild.StandardOutput.BaseStream; Sink = [Console]::OpenStandardOutput(); Buffer = (New-Object byte[] 8192); Read = $null; Write = $null; Done = $false },
+                    @{ Stream = $__wdChild.StandardError.BaseStream; Sink = [Console]::OpenStandardError(); Buffer = (New-Object byte[] 8192); Read = $null; Write = $null; Done = $false }
+                )
+                try {
+                    foreach ($__wdPipe in $__wdPipes) {
+                        $__wdPipe.Read = $__wdPipe.Stream.ReadAsync($__wdPipe.Buffer, 0, $__wdPipe.Buffer.Length)
+                    }
+                    while ($true) {
+                        foreach ($__wdPipe in $__wdPipes) {
+                            if ($__wdPipe.Write -and $__wdPipe.Write.IsCompleted) {
+                                $null = $__wdPipe.Write.GetAwaiter().GetResult()
+                                $__wdPipe.Write = $null
+                                $__wdLastOutput = $__wdClock.ElapsedMilliseconds
+                                $__wdPipe.Read = $__wdPipe.Stream.ReadAsync($__wdPipe.Buffer, 0, $__wdPipe.Buffer.Length)
+                            }
+                            if (-not $__wdPipe.Done -and -not $__wdPipe.Write -and $__wdPipe.Read.IsCompleted) {
+                                $__wdCount = $__wdPipe.Read.GetAwaiter().GetResult()
+                                if ($__wdCount -eq 0) {
+                                    $__wdPipe.Done = $true
+                                } else {
+                                    $__wdLastOutput = $__wdClock.ElapsedMilliseconds
+                                    $__wdPipe.Write = $__wdPipe.Sink.WriteAsync(
+                                        $__wdPipe.Buffer, 0, $__wdCount, $__wdOutputCancel.Token
+                                    )
+                                }
+                            }
+                        }
+                        if ($__wdChild.HasExited) {
+                            if ($__wdRootExitAt -lt 0) { $__wdRootExitAt = $__wdClock.ElapsedMilliseconds }
+                            # Descendants can retain inherited pipes after the installer has completed.
+                            if (($__wdPipes[0].Done -and $__wdPipes[1].Done) -or
+                                ($__wdClock.ElapsedMilliseconds - $__wdRootExitAt -ge 2000)) { break }
+                        } else {
+                            $__wdElapsed = $__wdClock.ElapsedMilliseconds
+                            if (-not $__wdExplicit) { $__wdElapsed -= $__wdLastOutput }
+                            if ($__wdDeadline -gt 0 -and $__wdElapsed -ge ([long]$__wdDeadline * 1000)) {
+                                $__wdExpired = $true
+                                break
+                            }
+                        }
+                        Start-Sleep -Milliseconds 20
+                    }
+                } catch {
+                    $__wdFailure = $_
+                } finally {
+                    if ($__wdExpired -or $__wdFailure) {
+                        try { & taskkill.exe /PID $__wdChild.Id /T /F 2>&1 | Out-Null } catch {}
+                        try { Stop-Process -Id $__wdChild.Id -Force -ErrorAction SilentlyContinue } catch {}
+                    }
+                    $__wdOutputCancel.Cancel()
+                    foreach ($__wdPipe in $__wdPipes) { $__wdPipe.Stream.Dispose() }
+                    $__wdOutputCancel.Dispose()
+                }
+                if ($__wdFailure) { throw $__wdFailure }
+                if ($__wdExpired) {
                     $__wdLog = Join-Path (Join-Path $env:USERPROFILE ".$__selfStageName") 'reconcile.err.log'
                     try {
-                        Add-Content -LiteralPath $__wdLog -Value ("[{0}] WATCHDOG-KILL {1}: install exceeded {2}s deadline (child pid {3}); killed tree. Slot lacks a completion marker -> will be tossed + retried. Stage: {4}" -f ((Get-Date).ToUniversalTime().ToString('s') + 'Z'), $__selfStageName, $__wdDeadline, $__wdChild.Id, $__selfStageDir)
+                        $__wdKind = if ($__wdExplicit) { 'elapsed-time' } else { 'output-inactivity' }
+                        Add-Content -LiteralPath $__wdLog -Value ("[{0}] WATCHDOG-KILL {1}: install exceeded {2}s {5} deadline (child pid {3}); killed tree. Inspect incoming readiness and selections before retrying. Stage: {4}" -f ((Get-Date).ToUniversalTime().ToString('s') + 'Z'), $__selfStageName, $__wdDeadline, $__wdChild.Id, $__selfStageDir, $__wdKind)
                     } catch {}
                     exit 124
                 }
@@ -488,6 +571,20 @@ $UpdateDriverDir = Join-Path $PluginDir 'libs\update-driver'
 if (-not (Test-Path (Join-Path $UpdateDriverDir 'pyproject.toml'))) {
     $UpdateDriverDir = Join-Path $RepoRoot 'libs\update-driver'
 }
+# process-telemetry dir (optional consumer-telemetry command route): plugin-
+# vendored in a materialized release payload, repo-root in a dev checkout.
+$ProcessTelemetryDir = Join-Path $PluginDir 'libs\process-telemetry'
+if (-not (Test-Path (Join-Path $ProcessTelemetryDir 'pyproject.toml'))) {
+    $ProcessTelemetryDir = Join-Path $RepoRoot 'libs\process-telemetry'
+}
+$CliCoreDir = Join-Path $PluginDir 'libs\cli-core'
+if (-not (Test-Path (Join-Path $CliCoreDir 'pyproject.toml'))) {
+    $CliCoreDir = Join-Path $RepoRoot 'libs\cli-core'
+}
+$KillswitchDir = Join-Path $PluginDir 'libs\killswitch'
+if (-not (Test-Path (Join-Path $KillswitchDir 'pyproject.toml'))) {
+    $KillswitchDir = Join-Path $RepoRoot 'libs\killswitch'
+}
 
 $DeploySourcePaths = @('plugins/agent-codespaces/')
 $InstallerRelPath  = 'plugins/agent-codespaces/scripts/install.ps1'
@@ -526,37 +623,8 @@ function Remove-ConsoleTrampolines {
 # === install-contract:v4 marker/toss helpers (#935) ===
 function Get-BootstrapPython {
     if ($WheelProfile) { return $WheelPython }
-    <# A python to run the stdlib-only versioned_runtime.py helper (#935).
-       Prefers a real base Python via the `py` launcher or PATH -- avoiding the
-       Windows Store alias stub -- before considering a completed active slot.
-       Returns $null if none. #>
-    if (Get-Command py -ErrorAction SilentlyContinue) {
-        $exe = (Invoke-Hidden -FilePath py -ArgList @('-3', '-c', 'import sys; print(sys.executable)') | Out-String).Trim()
-        if ($LASTEXITCODE -eq 0 -and $exe -and (Test-Path $exe)) { return $exe }
-    }
-    foreach ($cand in 'python3', 'python') {
-        $c = Get-Command $cand -ErrorAction SilentlyContinue
-        if ($c -and $c.Source -notmatch 'WindowsApps') { return $c.Source }
-    }
-    $uv = Get-Command uv -ErrorAction SilentlyContinue
-    if ($uv) {
-        $previousErrorAction = $ErrorActionPreference
-        $ErrorActionPreference = 'Continue'
-        try {
-            $exe = (& $uv.Source python find 3.11 2>$null | Out-String).Trim()
-            if ($LASTEXITCODE -eq 0 -and $exe -and (Test-Path -LiteralPath $exe -PathType Leaf)) {
-                return $exe
-            }
-            $exe = (& $uv.Source run --no-project --python 3.11 python -I -c 'import sys; print(sys.executable)' 2>$null |
-                Out-String).Trim()
-            if ($LASTEXITCODE -eq 0 -and $exe -and (Test-Path -LiteralPath $exe -PathType Leaf)) {
-                return $exe
-            }
-        } finally {
-            $ErrorActionPreference = $previousErrorAction
-        }
-    }
-    return $null
+    if (-not $script:CodespacesInstallerSelection) { Initialize-CodespacesBootstrap -Operation Inspect }
+    return $script:CodespacesInstallerSelection.Python
 }
 
 function Invoke-VersionedRuntime {
@@ -567,16 +635,10 @@ function Invoke-VersionedRuntime {
     $ErrorActionPreference = 'Continue'
     try {
         if ($py) {
-            $output = (& $py $vr @Arguments 2>&1 | Out-String -Width 4096).Trim()
+            $output = (& $py -I -B $vr @Arguments 2>&1 | Out-String -Width 4096).Trim()
             return [pscustomobject]@{ ExitCode = $LASTEXITCODE; Output = $output }
         }
-        $uv = Get-Command uv -ErrorAction SilentlyContinue
-        if ($uv) {
-            $output = (& $uv.Source run --no-project --python 3.11 $vr @Arguments 2>&1 |
-                Out-String -Width 4096).Trim()
-            return [pscustomobject]@{ ExitCode = $LASTEXITCODE; Output = $output }
-        }
-        return [pscustomobject]@{ ExitCode = 127; Output = 'no bootstrap Python or uv is available' }
+        return [pscustomobject]@{ ExitCode = 127; Output = 'prepared managed installer Python is unavailable' }
     } finally {
         $ErrorActionPreference = $previousErrorAction
     }
@@ -808,28 +870,26 @@ function Install-PackageInto {
         Write-ServiceErr "update-driver source not found at $UpdateDriverDir"
         return $false
     }
+    if (-not (Test-Path (Join-Path $ProcessTelemetryDir 'pyproject.toml'))) {
+        Write-ServiceErr "process-telemetry source not found at $ProcessTelemetryDir"
+        return $false
+    }
+    if (-not (Test-Path (Join-Path $CliCoreDir 'pyproject.toml'))) {
+        Write-ServiceErr "cli-core source not found at $CliCoreDir"
+        return $false
+    }
+    if (-not (Test-Path (Join-Path $KillswitchDir 'pyproject.toml'))) {
+        Write-ServiceErr "killswitch source not found at $KillswitchDir"
+        return $false
+    }
     # Pre-strip: rename any locked console-script trampoline aside so uv can write
     # a fresh one (Windows denies overwriting an in-use .exe -- os error 5; the
     # stale binstub or a live `agent-codespaces ssh` session may hold it open).
     Remove-ConsoleTrampolines -VenvDir (Split-Path -Parent (Split-Path -Parent $Python))
-    $sources = [ordered]@{
-        'agent-ssh-manager' = $SshMgrDir
-        'agent-credential-relay' = $CredRelayDir
-        'agent-config-migrate' = $CfgMigrateDir
-        'agent-zdd' = $ZddDir
-        'agent-venue-copilot' = $VenueCopilotDir
-        'agent-session-liveness-probe' = $SessionLivenessProbeDir
-        'agent-single-instance-lease' = $SingleInstanceLeaseDir
-        'agent-remote-login-shell' = $RemoteLoginShellDir
-        'agent-update-driver' = $UpdateDriverDir
-        'agent-codespaces' = $PluginDir
-    }
-    $installArguments = @('--python', $Python)
-    foreach ($entry in $sources.GetEnumerator()) {
-        $installArguments += @('--reinstall-package', $entry.Key, $entry.Value)
-    }
+    # One transaction resolves every vendored lib through [tool.uv.sources];
+    # each lib's [tool.uv] cache-keys rebuilds it when its source changes.
     $result = Invoke-UvPipInstallResilient -UvCommand $UvCommand `
-        -Arguments ($installArguments + @('--quiet'))
+        -Arguments @('--python', $Python, $PluginDir, '--quiet')
     if ($result.ExitCode -ne 0) {
         Write-ServiceErr "agent-codespaces closure install failed (exit $($result.ExitCode)): $($result.Output)"
         return $false
@@ -943,10 +1003,8 @@ function Invoke-Dev {
     [void](Start-RuntimeConstruction -Python $py -Helper $vr -Root $InstallDir `
         -Version $devVersion -PayloadHash $payloadHash -LinkName '.venv' -DevOwner $owner)
     try {
-    $result = Invoke-UvVenvResilient -VenvDir $devDir `
-        -Arguments @('--python', '3.11', '--allow-existing') -UvCommand $UvCommand
-    if ($result.ExitCode -ne 0 -or -not (Test-PythonVenv -Dir $devDir -Python $devPython)) {
-        Write-ServiceErr "Development venv creation failed at ${devDir}: $($result.Output)"
+    if (-not (New-CodespacesApplicationVenv -Directory $devDir -Python $devPython)) {
+        Write-ServiceErr "Development venv creation failed at ${devDir}"
         return $false
     }
 
@@ -1004,6 +1062,36 @@ function Select-InstallRuntimeGeneration {
     $script:LinkPython = $VenvPython
 }
 
+function New-CodespacesApplicationVenv {
+    param([Parameter(Mandatory)][string]$Directory, [Parameter(Mandatory)][string]$Python)
+    $support = Get-CodespacesInstallerSupport
+    . (Join-Path $support 'bootstrap-uv.ps1')
+    $environment = Get-UvBootstrapEnvironment
+    $environment.UV_CONFIG_FILE = $null
+    $environment.UV_NO_CONFIG = '1'
+    $previous = @{}
+    try {
+        foreach ($name in $environment.Keys) {
+            $previous[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
+            if ($null -eq $environment[$name]) {
+                Remove-Item -LiteralPath "Env:\$name" -ErrorAction SilentlyContinue
+            } else {
+                [Environment]::SetEnvironmentVariable($name, $environment[$name], 'Process')
+            }
+        }
+        return (New-SignedVenv -VenvDir $Directory -VenvPython $Python -UvCommand $UvCommand `
+            -PythonVersion '3.12' -MinimumSignedBaseVersion ([version]'3.11') -WithoutPip)
+    } finally {
+        foreach ($name in $previous.Keys) {
+            if ($null -eq $previous[$name]) {
+                Remove-Item -LiteralPath "Env:\$name" -ErrorAction SilentlyContinue
+            } else {
+                [Environment]::SetEnvironmentVariable($name, $previous[$name], 'Process')
+            }
+        }
+    }
+}
+
 function Deploy-Venv {
     Assert-SourceRuntime
     <# Create the Python venv via uv. Deps come from pyproject at package
@@ -1016,49 +1104,8 @@ function Deploy-Venv {
     [void](Invoke-VersionedSlotClean)
     if ($script:RuntimeConstructionReuse) { return $true }
     Assert-Uv
-    $prevEAP = $ErrorActionPreference
-    $ErrorActionPreference = 'Continue'
-    # Prefer a SAC-trusted signed base Python via `--copies` so the venv
-    # python.exe is itself signed (Smart App Control blocks the unsigned
-    # uv-managed python + console-script trampoline). Fall back to uv.
-    $signedBase = $null
-    if ($env:OS -eq 'Windows_NT' -and (Get-Command py -ErrorAction SilentlyContinue)) {
-        foreach ($v in '3.13', '3.12', '3.11') {
-            $cand = (& py "-$v" -c "import sys;print(sys.executable)" 2>$null | Out-String).Trim()
-            if ($LASTEXITCODE -eq 0 -and $cand -and (Test-Path $cand)) {
-                try { if ((Get-AuthenticodeSignature $cand).Status -eq 'Valid') { $signedBase = $cand; break } } catch {}
-            }
-        }
-    }
-    if ($signedBase -and -not (Test-Path $VenvPython)) {
-        & $signedBase -m venv --copies --without-pip $VenvDir 2>&1 | Out-Null
-        $signedRc = $LASTEXITCODE
-        if (Test-PythonVenv -Dir $VenvDir -Python $VenvPython) {
-            if ($signedRc -ne 0) {
-                Write-ServiceWarn "Signed Python venv creation exited $signedRc after producing a usable venv"
-            }
-        } else {
-            $ErrorActionPreference = $prevEAP
-            Write-ServiceErr "Signed Python venv creation failed validation (exit $signedRc); construction aborted"
-            return $false
-        }
-    }
-    if (-not (Test-Path $VenvPython)) {
-        $result = Invoke-UvVenvResilient -VenvDir $VenvDir `
-            -Arguments @('--python', '3.11', '--allow-existing') -UvCommand $UvCommand
-        if ($result.ExitCode -ne 0 -or -not (Test-Path (Join-Path $VenvDir 'pyvenv.cfg'))) {
-            $result = Invoke-UvVenvResilient -VenvDir $VenvDir `
-                -Arguments @('--allow-existing') -UvCommand $UvCommand
-            if ($result.ExitCode -ne 0 -or -not (Test-Path (Join-Path $VenvDir 'pyvenv.cfg'))) {
-                $ErrorActionPreference = $prevEAP
-                Write-ServiceErr "Venv creation failed (exit $($result.ExitCode)): $($result.Output)"
-                return $false
-            }
-        }
-    }
-    $ErrorActionPreference = $prevEAP
-
-    if (-not (Test-PythonVenv -Dir $VenvDir -Python $VenvPython)) {
+    if (-not (New-CodespacesApplicationVenv -Directory $VenvDir -Python $VenvPython) -or
+        -not (Test-PythonVenv -Dir $VenvDir -Python $VenvPython)) {
         Write-ServiceErr "Venv validation failed at $VenvDir"
         return $false
     }
@@ -1135,6 +1182,9 @@ function _resolve_cs_py([string]$TraceMode = 'ready') {
     $env:AGENT_RT_ROOT = $_root
     $AgentRtPy = $null
     . $resolver -TraceMode $TraceMode
+    if ($AgentRtPy -and $env:AGENT_RT_ROOT) {
+        $env:AGENT_CODESPACES_HOME = $env:AGENT_RT_ROOT
+    }
     return $AgentRtPy
 }
 function _run_cs_runtime([string]$Python, [string[]]$Arguments) {
@@ -1281,6 +1331,81 @@ function Write-CodespacesDeployManifest {
 # Login scheduling is opt-in, separate from connection_owner capability.
 # Tenants also start the daemon on demand; idle_shutdown_after owns idle exit.
 # Task-only retirement never shuts down an Owner or changes durable state.
+function Publish-RuntimeHelperFile {
+    [CmdletBinding(DefaultParameterSetName='Source')]
+    param(
+        [Parameter(Mandatory, Position=0, ParameterSetName='Source')][string]$Source,
+        [Parameter(Mandatory, ParameterSetName='Content')][string]$Content,
+        [Parameter(Mandatory, Position=1)][string]$Destination
+    )
+    $invalid = [IO.FileAttributes]::Directory -bor [IO.FileAttributes]::ReparsePoint
+    if ($PSCmdlet.ParameterSetName -eq 'Source' -and
+        ([IO.File]::GetAttributes($Source) -band $invalid) -ne 0) {
+        throw "Runtime helper source must be an ordinary file: $Source"
+    }
+    if (Test-Path -LiteralPath $Destination) {
+        if (([IO.File]::GetAttributes($Destination) -band $invalid) -ne 0) {
+            throw "Runtime helper destination must be an ordinary file: $Destination"
+        }
+        if ($PSCmdlet.ParameterSetName -eq 'Content' -and
+            [IO.File]::ReadAllText($Destination) -ceq $Content) { return }
+        if ($PSCmdlet.ParameterSetName -eq 'Source' -and
+            [Convert]::ToBase64String([IO.File]::ReadAllBytes($Destination)) -ceq
+                [Convert]::ToBase64String([IO.File]::ReadAllBytes($Source))) { return }
+    }
+    $temporary = Join-Path (Split-Path -Parent $Destination) (
+        '.' + (Split-Path -Leaf $Destination) + '.' + [Guid]::NewGuid().ToString('N'))
+    $created = $false
+    try {
+        if ($PSCmdlet.ParameterSetName -eq 'Source') {
+            [IO.File]::Copy($Source, $temporary, $false)
+            $created = $true
+        } else {
+            $stream = [IO.File]::Open($temporary, [IO.FileMode]::CreateNew,
+                [IO.FileAccess]::Write, [IO.FileShare]::None)
+            $created = $true
+            try {
+                $bytes = [Text.UTF8Encoding]::new($true).GetPreamble() +
+                    [Text.UTF8Encoding]::new($true).GetBytes($Content)
+                $stream.Write($bytes, 0, $bytes.Length)
+            } finally { $stream.Dispose() }
+        }
+        if (Test-Path -LiteralPath $Destination) {
+            if (([IO.File]::GetAttributes($Destination) -band $invalid) -ne 0) {
+                throw "Runtime helper destination must be an ordinary file: $Destination"
+            }
+            [IO.File]::Replace($temporary, $Destination, [NullString]::Value)
+        } else {
+            [IO.File]::Move($temporary, $Destination)
+        }
+    } finally {
+        if ($created -and [IO.File]::Exists($temporary)) { [IO.File]::Delete($temporary) }
+    }
+}
+
+function Publish-ConnectionOwnerEntry {
+    $uv = if ($WheelProfile) { $WheelUv } else {
+        @(Get-Command uv -CommandType Application -ErrorAction Stop)[0].Source
+    }
+    if (-not [IO.Path]::IsPathRooted($uv) -or -not [IO.File]::Exists($uv) -or
+        $uv -match '[\r\n\x00]' -or $uv -match '[\\/]WindowsApps[\\/]') {
+        throw 'Codespaces owner publication requires the prepared uv application.'
+    }
+    $binDir = Join-Path $InstallDir 'bin'
+    New-Item -ItemType Directory -Path $binDir -Force -ErrorAction Stop | Out-Null
+    foreach ($helper in @('resolve-runtime.ps1', 'bootstrap-uv.ps1', 'bootstrap-capture.ps1', 'bootstrap-capture.exe')) {
+        Publish-RuntimeHelperFile -Source (Join-Path $PSScriptRoot $helper) `
+            -Destination (Join-Path $binDir $helper)
+    }
+    $source = Join-Path $PSScriptRoot 'codespaces-owner.ps1'
+    if (([IO.File]::GetAttributes($source) -band
+        ([IO.FileAttributes]::Directory -bor [IO.FileAttributes]::ReparsePoint)) -ne 0) {
+        throw 'Codespaces owner entry source must be an ordinary file.'
+    }
+    $content = [IO.File]::ReadAllText($source).Replace('__PREPARED_UV__', $uv.Replace("'", "''"))
+    Publish-RuntimeHelperFile -Content $content -Destination (Join-Path $binDir 'codespaces-owner.ps1')
+}
+
 function Get-ConnectionOwnerConfig {
     <# Ask the freshly-built runtime whether the Connection Owner is enabled.
        Returns @{ Known = <bool>; Enabled = <bool>; Interval = <double> }. A
@@ -1290,7 +1415,7 @@ function Get-ConnectionOwnerConfig {
     $prevEAP = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
     try {
         $env:PYTHONUTF8 = '1'
-        $json = & $LinkPython -m agent_codespaces owner --status 2>$null
+        $json = & (Join-Path $InstallDir 'bin\codespaces-owner.ps1') owner --status 2>$null
         if ($LASTEXITCODE -eq 0 -and $json) {
             $obj = (($json | Out-String).Trim() | ConvertFrom-Json)
             # Known only for an object with a real boolean ``enabled`` (and a
@@ -1330,6 +1455,7 @@ function Sync-ConnectionOwnerService {
         $task = Get-OwnerScheduledTask
         if ($task) { Assert-OwnerScheduledTaskOwned $task }
     }
+    Publish-ConnectionOwnerEntry
     $co = Get-ConnectionOwnerConfig
     if (-not $co.Known) {
         throw 'Connection Owner config query failed; selected Owner readiness not confirmed'
@@ -1338,7 +1464,7 @@ function Sync-ConnectionOwnerService {
         Write-ServiceOk 'Connection Owner disabled -- not starting an owner'
         return
     }
-    $stub = Join-Path $LocalBin 'agent-codespaces.ps1'
+    $stub = Join-Path $InstallDir 'bin\codespaces-owner.ps1'
     if ($policy -eq 'preserve') {
         Write-ServiceOk 'Windows scheduling preserved; no task created or rewritten'
     } elseif ($policy -eq 'absent') {
@@ -1356,10 +1482,42 @@ function Sync-ConnectionOwnerService {
         $action = New-ScheduledTaskAction -Execute 'conhost.exe' `
             -Argument "--headless `"$exe`" -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$stub`" owner" `
             -WorkingDirectory $InstallDir
-        # Interactive at-logon: the daemon needs the user's gh/ssh session context.
-        $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
-        $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME `
-            -LogonType Interactive -RunLevel Limited
+        # Optional per-machine S4U logon policy (~/.copilot-extensions/windows-task-policy.json).
+        $csPolicyPath = if ($env:COPILOT_EXTENSIONS_WINDOWS_TASK_POLICY) {
+            $env:COPILOT_EXTENSIONS_WINDOWS_TASK_POLICY.Trim()
+        } elseif ($env:USERPROFILE) {
+            Join-Path (Join-Path $env:USERPROFILE '.copilot-extensions') 'windows-task-policy.json'
+        } else { '' }
+        $csLogonType = 'Interactive'
+        if ($csPolicyPath -and (Test-Path -LiteralPath $csPolicyPath)) {
+            $cpItem = Get-Item -LiteralPath $csPolicyPath -Force -ErrorAction Stop
+            if ($cpItem.PSIsContainer -or ($cpItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $cpItem.Length -gt 16384) {
+                throw 'Windows task policy must be a bounded ordinary file'
+            }
+            $cpDoc = [IO.File]::ReadAllText($cpItem.FullName) | ConvertFrom-Json -ErrorAction Stop
+            if ($cpDoc.schema -cne 'copilot-extensions.windows-task-policy' -or
+                $cpDoc.version -ne 1 -or
+                ($cpDoc.version -isnot [int] -and $cpDoc.version -isnot [long])) {
+                throw 'Unsupported windows-task-policy document'
+            }
+            $cpVal = ([string]$cpDoc.logon_type).Trim().ToLowerInvariant()
+            if ($cpVal -ceq 's4u') { $csLogonType = 'S4U' }
+            elseif ($cpVal -ceq 'interactive') { $csLogonType = 'Interactive' }
+            else { throw "Unsupported windows-task-policy logon_type: $($cpDoc.logon_type)" }
+        }
+        if ($csLogonType -ceq 'S4U') {
+            $trigger = @(
+                (New-ScheduledTaskTrigger -AtStartup),
+                (New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME)
+            )
+            $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME `
+                -LogonType S4U -RunLevel Limited
+        } else {
+            # Interactive at-logon: default when no S4U opt-in is configured.
+            $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
+            $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME `
+                -LogonType Interactive -RunLevel Limited
+        }
         $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries `
             -DontStopIfGoingOnBatteries -StartWhenAvailable `
             -ExecutionTimeLimit (New-TimeSpan -Seconds 0) `
@@ -1374,9 +1532,12 @@ function Sync-ConnectionOwnerService {
         # Access-Denied WARN every single run on a non-elevated host.
         $existingTask = $task
         $existingAction = if ($existingTask) { @($existingTask.Actions) | Select-Object -First 1 } else { $null }
+        $existingLogon = if ($existingTask -and $existingTask.Principal) { "$($existingTask.Principal.LogonType)" } else { '' }
+        $logonCurrent = (-not $existingLogon) -or ($existingLogon -eq $csLogonType)
         $actionCurrent = $existingAction -and
             $existingAction.Execute -eq $action.Execute -and
-            ("$($existingAction.Arguments)").Trim() -eq ("$($action.Arguments)").Trim()
+            ("$($existingAction.Arguments)").Trim() -eq ("$($action.Arguments)").Trim() -and
+            $logonCurrent
         if ($actionCurrent) {
             Write-ServiceOk "Connection Owner scheduled task already correct ($OwnerTaskName) -- left registered as-is"
         } else {
@@ -1394,7 +1555,7 @@ function Sync-ConnectionOwnerService {
     $previousEap = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {
-        & $LinkPython -I -c 'from agent_codespaces.connection_owner import ensure_owner_running; raise SystemExit(0 if ensure_owner_running(None) else 1)'
+        & $stub -EnsureSelected
         if ($LASTEXITCODE -eq 0) {
             Write-ServiceOk 'Selected Connection Owner started (work activation may still be draining)'
         } else {
@@ -1666,6 +1827,9 @@ function Materialize-SnapshotDependencies {
         'agent-repository-policy' = 'repository-policy'
         'agent-configuration-layers' = 'configuration-layers'
         'agent-update-driver' = 'update-driver'
+        'agent-process-telemetry' = 'process-telemetry'
+        'agent-cli-core' = 'cli-core'
+        'agent-killswitch' = 'killswitch'
         'agent-ssh-manager' = 'ssh-manager'
         'agent-credential-relay' = 'credential-relay'
         'agent-config-migrate' = 'config-migrate'
@@ -1787,6 +1951,17 @@ $installTransaction = $null
 try {
     $ScriptDir = $PSScriptRoot
     . (Join-Path $ScriptDir 'source-runtime.ps1')
+    if (-not $WheelProfile -and $Action -in @('install', 'update', 'provision', 'dev')) {
+        if (-not $script:CodespacesInstallerSelection) { Initialize-CodespacesBootstrap -Operation Prepare }
+    } elseif ($Action -eq 'stamp' -and (
+        (Test-Path Env:\COPILOT_EXTENSIONS_RUNTIME_SOURCE_PIN) -or
+        (Test-Path -LiteralPath (Join-Path $PluginDir 'runtime-source.json')))) {
+        Initialize-CodespacesBootstrap -Operation Inspect
+    }
+    if ($script:CodespacesInstallerSelection) {
+        $script:UvCommand = $script:CodespacesInstallerSelection.Uv
+        $env:COPILOT_EXTENSIONS_BOOTSTRAP_PYTHON = $script:CodespacesInstallerSelection.Python
+    }
     if ($Action -eq 'uninstall') {
         . (Join-Path $ScriptDir 'uninstall-runtime.ps1')
         Invoke-StatePreservingUninstall -AdmissionOnly

@@ -31,7 +31,7 @@ class SessionStartClientMixin(_Base):
         from .startup_observation import current
 
         send = self._request
-        body = ()
+        body: tuple[dict[str, Any], ...] = ()
         if worktree_writer is not None:
             from .acquisition_contract import WorktreeWriterRequirement
             from .client_protocol_floor import protocol_floored_request
@@ -69,10 +69,15 @@ class SessionStartClientMixin(_Base):
                     allow_retry=False,
                 ) or {},
             )
+        if retained_recovery is not None:
+            return send(
+                "POST", f"/api/v1/sessions/{session_id}/resume", *body,
+                request_timeout=request_timeout,
+                allow_retry=False,
+            ) or {}
         return send(
             "POST", f"/api/v1/sessions/{session_id}/resume", *body,
             request_timeout=request_timeout,
-            **({"allow_retry": False} if retained_recovery is not None else {}),
         ) or {}
 
     def start_session(
@@ -81,6 +86,8 @@ class SessionStartClientMixin(_Base):
         agent: str | None = None,
         charter: str | None = None,
         target_dir: str | None = None,
+        subdir: str | None = None,
+        plugin_policy: str | None = None,
         caller_id: str | None = None,
         caller_session_id: str | None = None,
         sender_repo: str | None = None,
@@ -97,10 +104,13 @@ class SessionStartClientMixin(_Base):
         request_timeout: float | None = None,
         creation_key: str | None = None,
         creation_prompt: str | None = None,
+        no_pair: bool = False,
         provider_instance: bool = False,
         remote_session_id: str | None = None,
         worktree_writer: dict[str, Any] | None = None,
         dispatch_origin: dict[str, Any] | None = None,
+        anchor_direct: bool = False,
+        anchor_break_glass: str | None = None,
     ) -> dict[str, Any]:
         """POST /api/v1/sessions
 
@@ -161,6 +171,25 @@ class SessionStartClientMixin(_Base):
                 if not is_remote_address(agent or ""):
                     raise ValueError("remote_session_id requires remote-acp target")
                 body["remote_session_id"] = remote_session_id
+        required_protocol: int | None = None
+        if no_pair:
+            from .protocol import KEYED_WORKSPACE_NO_PAIR_PROTOCOL_VERSION
+
+            if (
+                creation_key is None or provider_instance or worktree_id
+                or target_dir is not None or remote_session_id is not None
+                or anchor_direct or worktree_writer is not None or dispatch_origin is not None
+                or is_remote_address(agent or "") or "://" in (agent or "")
+            ):
+                raise ValueError("no_pair requires keyed local workspace allocation")
+            if not self.daemon_supports(KEYED_WORKSPACE_NO_PAIR_PROTOCOL_VERSION):
+                raise BridgeClientError(
+                    426,
+                    f"daemon does not support no_pair keyed workspace creation "
+                    f"(requires HTTP protocol v{KEYED_WORKSPACE_NO_PAIR_PROTOCOL_VERSION})",
+                )
+            body["no_pair"] = True
+            required_protocol = KEYED_WORKSPACE_NO_PAIR_PROTOCOL_VERSION
         if provider_instance:
             from .protocol import PROVIDER_CREATION_PROTOCOL_VERSION
 
@@ -180,7 +209,7 @@ class SessionStartClientMixin(_Base):
         elif creation_prompt is not None:
             raise ValueError("creation_prompt requires creation_key")
         from .protocol import TARGET_PREFERENCES_PROTOCOL_VERSION
-        from .session_preferences import SOURCE_ENV, CONTEXT_ENV, SOURCES
+        from agent_remote_driver.session_preferences import CONTEXT_ENV, SOURCE_ENV, SOURCES
 
         selected_source = preference_source if preference_source is not None else (env or {}).get(SOURCE_ENV)
         if selected_source is not None and selected_source not in SOURCES:
@@ -197,7 +226,8 @@ class SessionStartClientMixin(_Base):
         if args := (["--agent", charter, *(copilot_args or [])] if charter else copilot_args):
             body["copilot_args"] = args
         for key, value in (
-            ("target_dir", target_dir), ("caller_id", caller_id), ("sender_repo", sender_repo),
+            ("target_dir", target_dir), ("subdir", subdir), ("plugin_policy", plugin_policy),
+            ("caller_id", caller_id), ("sender_repo", sender_repo),
             ("caller_session_id", gate_caller_session_id(self, caller_session_id)),
             ("caller_owner_ref", caller_owner_ref),
         ):
@@ -241,12 +271,30 @@ class SessionStartClientMixin(_Base):
             from .dispatch_origin import CAPABILITY as ORIGIN_CAPABILITY
 
             capabilities[ORIGIN_CAPABILITY] = 1
+        if subdir is not None or plugin_policy is not None:
+            from .protocol import SUBTREE_TARGETING_CAPABILITY, SUBTREE_TARGETING_CAPABILITY_VERSION
+
+            capabilities[SUBTREE_TARGETING_CAPABILITY] = SUBTREE_TARGETING_CAPABILITY_VERSION
+        if anchor_direct or anchor_break_glass is not None:
+            from .placement_admission import CAPABILITY as PLACEMENT_CAPABILITY
+
+            if not anchor_direct or anchor_break_glass not in ("direct-anchor", "additional-anchor"):
+                raise ValueError(
+                    "anchor_direct and anchor_break_glass ('direct-anchor' or 'additional-anchor') "
+                    "must be supplied together",
+                )
+            body["anchor_direct"] = True
+            body["anchor_break_glass"] = anchor_break_glass
+            capabilities[PLACEMENT_CAPABILITY] = 1
         if capabilities:
-            from .client_protocol_floor import protocol_floored_request
             from .protocol import PLUGIN_READINESS_PROTOCOL_VERSION
 
+            required_protocol = max(required_protocol or 0, PLUGIN_READINESS_PROTOCOL_VERSION)
+        if required_protocol is not None:
+            from .client_protocol_floor import protocol_floored_request
+
             send = protocol_floored_request(
-                self, PLUGIN_READINESS_PROTOCOL_VERSION, capabilities=capabilities,
+                self, required_protocol, capabilities=capabilities or None,
             )
         return send(
             "POST",

@@ -6,6 +6,7 @@ import json
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any, cast
 
 from . import config as cfg
 from . import git_ops, output, service_sources
@@ -13,13 +14,13 @@ from . import services as svc
 from . import worktree_identity
 
 
-def _core():
+def _core() -> Any:
     from . import __main__ as core
 
     return core
 
 
-def add_parsers(sub) -> None:
+def add_parsers(sub: Any) -> None:
     sub.add_parser("services", help="Service discovery and management (run 'services' for usage)")
 
 
@@ -85,6 +86,7 @@ _WORKTREE_VERBS = {
     "worktree-allocation": "worktree-allocation",
     "worktree-allocation-receive": "worktree-allocation-receive",
     "follow-ups": "follow-ups",
+    "closeout-plan": "closeout-plan",
     "claimant-liveness": "claimant-liveness",
     "codename-lookup": "codename-lookup",
     "remove-system": "remove-system",
@@ -156,7 +158,7 @@ def cmd_worktree_dispatch(argv: list[str]) -> int:
     if not handler:
         _worktree_usage()
         return 1
-    return handler(args)
+    return cast(int, handler(args))
 
 
 def cmd_services_dispatch(argv: list[str]) -> int:
@@ -336,7 +338,7 @@ def _resolve_service_source(
 
 def _is_copilot_plugin_name(name: str) -> bool:
     try:
-        root = Path.home() / ".copilot" / "installed-plugins"
+        root = cfg.copilot_home() / "installed-plugins"
         if not root.is_dir():
             return False
         return any((mkt / name).is_dir() for mkt in root.iterdir() if mkt.is_dir())
@@ -354,6 +356,15 @@ def _plugin_managed_notice(name: str) -> int:
         f"or 'copilot plugin update {name}'."
     )
     return 0
+
+
+def _manager_owned_refusal(name: str) -> int:
+    output.err(
+        f"'{name}' is a Worktree Manager supplementary installable; "
+        "the legacy service installer does not manage it."
+    )
+    output.info("Install or update it through Worktree Manager's supplementary installation.")
+    return 1
 
 
 def _cmd_service_passthrough(name: str, action_args: list[str]) -> int:
@@ -393,6 +404,8 @@ def _cmd_service_passthrough(name: str, action_args: list[str]) -> int:
         return 1
 
     service = match[0]
+    if service.installable:
+        return _manager_owned_refusal(name)
     if not service.installer_path:
         if service.ownership_model == "plugin" or _is_copilot_plugin_name(name):
             return _plugin_managed_notice(name)
@@ -457,6 +470,11 @@ def _cmd_services_batch(action: str, flags: list[str]) -> int:
         label = s.display_name or s.name
         st = svc.get_service_status(s, repo_dir)
         is_installed = _service_is_installed(s)
+
+        if s.installable:
+            output.skipped(f"{label} -- Worktree Manager supplementary installable")
+            skipped += 1
+            continue
 
         if not force:
             if action in ("install", "update") and not s.auto_update:

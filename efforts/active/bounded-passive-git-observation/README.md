@@ -254,7 +254,29 @@ maps the exact cache/background/roster/owner-loss gates. It rejects implementing
 the unproved POSIX anchor-lifetime candidate and proposes an explicitly
 review-gated platform slice, not disabling ordinary POSIX classification.
 
+**Vision-alignment steering (2026-12-04, `#15438`):** R1b's monitor
+snapshot/observe/commit separation directly realizes
+[`visions/plugin-services/README.md`](../../../visions/plugin-services/README.md)
+(`proportionate-cooperation-safeguards`: shared-data locks guard short state
+transitions only, never Git or subprocesses). In addition, per
+[`visions/plugins/agent-worktrees/README.md`](../../../visions/plugins/agent-worktrees/README.md),
+pair R1's per-call monotonic deadline with **bounded backoff on persistently
+failing or timing-out stale-worktree classifications** (such as repeated
+`git cherry` timeouts) and mtime/generation-invalidated caching for unchanged
+observations: a 15 s per-call deadline alone still burns CPU and stalls
+background reconciliation if it re-fires on every sweep cycle.
+
 ## Journal
+
+### 2026-12-04 — Vision alignment steering (`#15438`)
+
+- Steered Proposal to align R1b's unlocked observation handoff with
+  `proportionate-cooperation-safeguards` and added the
+  `visions/plugins/agent-worktrees/README.md` requirement to pair per-call
+  deadlines with bounded failure backoff on persistently timing-out stale
+  worktrees (`git cherry` timeouts) and cached unchanged observations.
+- Preserved all admitted R1a boundaries, gated R1b/R2 items, and `#7944`/`#7945`
+  retained acceptance clauses unchanged.
 
 ### 2026-10-28 - Direct retained acceptance and bounded-admission reconciliation
 

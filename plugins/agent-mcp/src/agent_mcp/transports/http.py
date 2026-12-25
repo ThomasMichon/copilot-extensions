@@ -31,13 +31,25 @@ import json
 import logging
 import urllib.error
 import urllib.request
+from collections.abc import Awaitable
+from typing import Any, TypeVar
 
 from .. import protocol as proto
-from .base import Transport
+from ..auth.base import (
+    CREDENTIAL_UNAVAILABLE_DATA,
+    AuthInjector,
+    CredentialUnavailableError,
+    describe_acquisition_error,
+)
+from ..config import BridgeConfig
+from ..routing_errors import RoutingError
+from .base import AdmissionTimeoutError, Transport
 from .happy_eyeballs import build_opener
 from .sse import parse_sse_events
 
 log = logging.getLogger("agent-mcp.http")
+
+_T = TypeVar("_T")
 
 #: One opener shared by every transport instance -- it holds no per-endpoint
 #: state (its handlers build a fresh connection per request, same as
@@ -49,7 +61,7 @@ _opener = build_opener()
 class HttpTransport(Transport):
     """Wrap a remote Streamable HTTP MCP endpoint."""
 
-    def __init__(self, cfg, injector) -> None:
+    def __init__(self, cfg: BridgeConfig, injector: AuthInjector) -> None:
         super().__init__(cfg, injector)
         self._url = cfg.server.url or ""
         # Secret ``${name}`` placeholders in the URL are resolved lazily on first
@@ -59,6 +71,11 @@ class HttpTransport(Transport):
         self._url_resolved = not bool(cfg.server.url_secrets)
         self._session_id: str | None = None
         self._lock = asyncio.Lock()
+        # Configured (non-``none``) auth is required: never send a request
+        # without the credential the bridge was configured to carry.
+        self._auth_kind = next(
+            (a.kind for a in cfg.auths if a.normalized_kind != "none"), None,
+        )
 
     async def _ensure_url_resolved(self) -> None:
         """Resolve any ``${name}`` URL secret placeholders once, before first use."""
@@ -68,13 +85,68 @@ class HttpTransport(Transport):
         self._url = await resolve_url(self.cfg)
         self._url_resolved = True
 
-    async def _base_headers(self, msg: dict) -> dict[str, str]:
+    async def prime_credentials(self, *, admission_timeout: float | None = None) -> float:
+        # Warm (URL resolved; credential cached or negatively cached): nothing
+        # to prime, so don't queue on the lock -- a request waiting here would
+        # wait outside its own deadline.
+        if self._url_resolved and not self.injector.needs_priming():
+            return 0.0
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        # Same single-flight lock as ``send``: concurrent primes must not run
+        # the credential source (or URL secret lookup) more than once. Only
+        # admission is bounded here; acquisition stays bounded by the
+        # credential source's own timeouts.
+        try:
+            await asyncio.wait_for(self._lock.acquire(), admission_timeout)
+        except (TimeoutError, asyncio.TimeoutError) as exc:
+            raise AdmissionTimeoutError(
+                f"credential priming did not start within {admission_timeout}s"
+            ) from exc
+        waited = loop.time() - started
+        try:
+            await self._ensure_url_resolved()
+            await self._guard_acquisition(self.injector.prime())
+        finally:
+            self._lock.release()
+        return waited
+
+    async def _guard_acquisition(self, acquisition: Awaitable[_T]) -> _T:
+        """Await a credential acquisition, reporting a raising source as unavailable.
+
+        A source that raises (e.g. a credential command that is not executable)
+        fails like one that produced nothing: a :class:`CredentialUnavailableError`
+        with the injector's sanitized reason, so the first failure and the
+        negatively cached retries report the same cause and never leak the
+        exception's own text (which can name a secret-bearing path).
+        Routed-contract failures keep their own code and data.
+        """
+        try:
+            return await acquisition
+        except (CredentialUnavailableError, RoutingError):
+            raise
+        except Exception as exc:
+            if not self._auth_kind:
+                raise
+            raise self._unavailable(
+                getattr(self.injector, "last_failure", None)
+                or describe_acquisition_error(exc)) from exc
+
+    def _unavailable(self, reason: str) -> CredentialUnavailableError:
+        return CredentialUnavailableError(
+            f"credential unavailable for '{self._auth_kind}' auth: {reason}")
+
+    async def _base_headers(self, msg: dict[str, Any]) -> dict[str, str]:
         headers = {
             "Content-Type": "application/json",
             "Accept": "application/json, text/event-stream",
         }
         headers.update(self.cfg.headers)
-        headers.update(await self.injector.headers())
+        auth_headers = await self._guard_acquisition(self.injector.headers())
+        if self._auth_kind and (not auth_headers or not all(auth_headers.values())):
+            raise self._unavailable(
+                getattr(self.injector, "last_failure", None) or "no credential acquired")
+        headers.update(auth_headers)
         version = proto.request_protocol_version(msg)
         if version is not None:
             # Modern: mirror the request's metadata into HTTP headers so gateways
@@ -96,13 +168,20 @@ class HttpTransport(Transport):
             text = exc.read().decode("utf-8", errors="replace") if exc.fp else ""
             return exc.code, {k.lower(): v for k, v in (exc.headers or {}).items()}, text
 
-    async def send(self, msg: dict) -> None:
+    async def send(self, msg: dict[str, Any]) -> None:
         async with self._lock:
             await self._send_locked(msg)
 
-    async def _send_locked(self, msg: dict, *, retried: bool = False) -> None:
+    async def _send_locked(self, msg: dict[str, Any], *, retried: bool = False) -> None:
         await self._ensure_url_resolved()
-        headers = await self._base_headers(msg)
+        try:
+            headers = await self._base_headers(msg)
+        except CredentialUnavailableError as exc:
+            # Never fall back to an anonymous request: upstream would answer an
+            # opaque 401 that hides the real (credential-source) failure.
+            log.error("not sending request upstream: %s", exc)
+            await self._error(msg, str(exc), data=dict(CREDENTIAL_UNAVAILABLE_DATA))
+            return
         body = json.dumps(msg).encode("utf-8")
         try:
             status, resp_headers, text = await asyncio.to_thread(self._post, headers, body)
@@ -155,17 +234,21 @@ class HttpTransport(Transport):
             if obj is not None:
                 await self._emit_message(obj)
 
-    async def _error(self, msg: dict, message: str) -> None:
+    async def _error(self, msg: dict[str, Any], message: str, *,
+                     data: dict[str, Any] | None = None) -> None:
         mid = msg.get("id")
         if mid is None:
             return
-        err = {"jsonrpc": "2.0", "id": mid, "error": {"code": -32603, "message": message}}
-        await self._emit_message(err)
+        error: dict[str, Any] = {"code": -32603, "message": message}
+        if data is not None:
+            error["data"] = data
+        await self._emit_message({"jsonrpc": "2.0", "id": mid, "error": error})
 
 
-def _safe_json(text: str) -> dict | None:
+def _safe_json(text: str) -> dict[str, Any] | None:
     try:
-        return json.loads(text)
+        obj: dict[str, Any] | None = json.loads(text)
+        return obj
     except json.JSONDecodeError:
         log.warning("non-JSON upstream payload: %s", text[:200])
         return None

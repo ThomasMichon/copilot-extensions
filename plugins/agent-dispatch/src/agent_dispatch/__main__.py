@@ -16,7 +16,7 @@ import os
 import sys
 import time
 from pathlib import Path as Path  # noqa: F401 -- compatibility export for tests
-from typing import Any
+from typing import Any, cast
 
 if __name__ == "__main__":
     from .early_cli import dispatch
@@ -28,6 +28,7 @@ import httpx
 
 from . import __version__
 from .client import DispatchClient, DispatchError
+from .client_control import control_token_source
 from .config import Config as Config  # noqa: F401 -- compatibility export for callers/tests
 from .config import producer_capability as producer_capability_value  # noqa: F401 -- compatibility export
 from .config import (
@@ -36,6 +37,7 @@ from .config import (
     client_url,
     failover_machine,
     has_live_local_coordinator,
+    primary_responsive,
     shared_control_token,
     shared_token,
     shared_url,
@@ -95,12 +97,13 @@ from .supervise_cli import (  # noqa: F401 -- re-exported for existing call site
     _build_registration_spec,
     _cmd_supervise,
     _read_supervisor_runtime_status,
-    _registration_scope,
     _spawn_supervisor_daemon_detached,
-    _supervisor_runtime_status_path,
 )
+from .supervisor_registration import registration_scope as _registration_scope  # noqa: F401 -- compatibility export
+from .supervisor_status_io import runtime_status_path as _supervisor_runtime_status_path  # noqa: F401 -- compatibility export
 from .coordinator_cli import (  # noqa: F401 -- re-exported for existing call sites/tests
     _add_cutover_flags,
+    _cmd_control_readiness,
     _cmd_cutover,
     _cmd_federation_run,
     _cmd_federation_status,
@@ -142,11 +145,12 @@ from .task_query_cli import (  # noqa: F401 -- re-exported for existing call sit
     _board_keep,
     _board_sort_key,
     _browse_peer,
-    _cmd_consume,
+    _cmd_consume as _cmd_consume,
     _cmd_doctor,
     _cmd_find,
     _cmd_inbox,
     _cmd_list,
+    register_doctor_command,
     register_list_command,
     _cmd_lookup,
     _cmd_mcp,
@@ -263,10 +267,11 @@ def _resolve_client_target(args: argparse.Namespace, *, read_only: bool = False)
         raise DispatchError(409, "read-only policy requires an explicit task authority")
     url = getattr(args, "url", None)
     token = getattr(args, "token", None)
+    discovery = {"token": token} if token else {}
     if url:
         return url, (token or client_token())
     if authority == "local":
-        return client_url(local=True), (token or client_token())
+        return client_url(local=True, **discovery), (token or client_token())
     if authority == "central":
         surl = shared_url()
         if not surl:
@@ -286,9 +291,9 @@ def _resolve_client_target(args: argparse.Namespace, *, read_only: bool = False)
     # probe (and only fall back) when a shared URL is configured, so the common
     # single-machine case pays nothing and behaves exactly as before.
     surl = shared_url()
-    if surl and not has_live_local_coordinator():
+    if surl and not primary_responsive(lambda: has_live_local_coordinator(**discovery)):
         return surl, (token or shared_token())
-    return client_url(), (token or client_token())
+    return client_url(**discovery), (token or client_token())
 
 
 def _should_ssh_failover(args: argparse.Namespace) -> str | None:
@@ -311,7 +316,8 @@ def _should_ssh_failover(args: argparse.Namespace) -> str | None:
 
     if not remote_dispatch.is_peer_machine(machine):
         return None
-    if has_live_local_coordinator():
+    token = getattr(args, "token", None)
+    if primary_responsive(lambda: has_live_local_coordinator(**({"token": token} if token else {}))):
         return None
     return machine
 
@@ -346,7 +352,7 @@ def _client(
         return DispatchClient(
             tunnel.base_url,
             token=None,
-            control_token=(getattr(args, "control_token", None) or client_control_token()),
+            control_token=control_token_source(args, client_control_token),
             tunnel=tunnel,
         )
     url, token = (
@@ -358,12 +364,10 @@ def _client(
     use_shared_control = bool(getattr(args, "shared", False)) or authority == "central" or (
         authority == "legacy" and shared_url() is not None and url == shared_url()
     )
-    if read_only:
-        control = None
-    elif use_shared_control:
-        control = getattr(args, "control_token", None) or shared_control_token()
-    else:
-        control = getattr(args, "control_token", None) or client_control_token()
+    control = None if read_only else control_token_source(
+        args, shared_control_token if use_shared_control else client_control_token,
+        shared=use_shared_control,
+    )
     return DispatchClient(url, token=token, control_token=control)
 
 
@@ -422,7 +426,7 @@ def _spawn_coordinator_process() -> None:
     )
 
 
-def _lazy_start_coordinator(*, timeout: float = 20.0, automatic: bool = True) -> bool:
+def _lazy_start_coordinator(*, timeout: float = 20.0, automatic: bool = True, token: str | None = None) -> bool:
     """Start a local coordinator if none answers, then wait until it does.
 
     Serialized across concurrent CLI processes via an exclusive lock file so a
@@ -432,7 +436,13 @@ def _lazy_start_coordinator(*, timeout: float = 20.0, automatic: bool = True) ->
     """
     from . import config
 
-    if config.has_live_local_coordinator():
+    def ready() -> bool | None:
+        try:
+            return config.has_live_local_coordinator(token=token) if token else config.has_live_local_coordinator()
+        except config.CoordinatorStarting:
+            return None
+
+    if ready():
         return True
     if os.name == "nt":
         from .action_controls import action_decision
@@ -469,7 +479,7 @@ def _lazy_start_coordinator(*, timeout: float = 20.0, automatic: bool = True) ->
         except OSError:
             starter = False
     try:
-        if starter and not config.has_live_local_coordinator():
+        if starter and ready() is False:
             print(
                 "agent-dispatch: no local coordinator answering; starting one...",
                 file=sys.stderr,
@@ -477,10 +487,10 @@ def _lazy_start_coordinator(*, timeout: float = 20.0, automatic: bool = True) ->
             _spawn_coordinator_process()
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            if config.has_live_local_coordinator():
+            if ready():
                 return True
             time.sleep(0.4)
-        return config.has_live_local_coordinator()
+        return ready() is True
     finally:
         if starter:
             try:
@@ -515,10 +525,12 @@ def _ensure_local_coordinator(args: argparse.Namespace, *, automatic: bool = Tru
     except Exception:
         pass
     try:
+        token = getattr(args, "token", None)
+        discovery = {"token": token} if token else {}
         if automatic:
-            _lazy_start_coordinator()
+            _lazy_start_coordinator(**discovery)
         else:
-            _lazy_start_coordinator(automatic=False)
+            _lazy_start_coordinator(automatic=False, **discovery)
     except Exception:
         pass
 
@@ -544,11 +556,15 @@ def _cmd_stop_coordinator(args: argparse.Namespace) -> int:
     error (a best-effort teardown aid for the installer, never a hard
     requirement). Not part of the public CLI surface.
     """
-    from .config import has_live_local_coordinator
+    from .config import _windows_application_discovery, has_live_local_coordinator
 
-    if not has_live_local_coordinator():
-        return 0
     try:
+        live = (
+            has_live_local_coordinator(client_observation=False)
+            if _windows_application_discovery() else has_live_local_coordinator()
+        )
+        if not live:
+            return 0
         from .client_authority import local_service_args
 
         with _client(local_service_args(args), ensure=False) as c:
@@ -669,7 +685,7 @@ def build_parser() -> argparse.ArgumentParser:
         "host's local coordinator. Authenticated with AGENT_DISPATCH_SHARED_TOKEN.",
     )
     parser.add_argument("--local", action="store_true", help="target only the local task authority; never fail over")
-    sub = parser.add_subparsers(dest="command", required=True)
+    sub = cast("argparse._SubParsersAction[argparse.ArgumentParser]", parser.add_subparsers(dest="command", required=True))
 
     from .action_controls_cli import register_commands as register_actions
     register_actions(sub)
@@ -683,59 +699,25 @@ def build_parser() -> argparse.ArgumentParser:
 
     register_task_lifecycle_commands(sub)
     register_task_recovery_commands(sub)
+    from .handoff_claim_cli import register_commands as register_handoff_claim_commands
+    register_handoff_claim_commands(sub)
     from .standing_cli import register_standing_commands
+    from .standing_next_cli import register_next
+    from .pool_advisory_cli import register_pool_advisory
+
     register_standing_commands(sub)
+    register_next(sub)
+    register_pool_advisory(sub)
     register_steering_commands(sub)
     register_attention_commands(sub)
     from .category_cli import register_category_commands
     register_category_commands(sub, client_factory=_client, scope_repo=_scope_repo)
 
-    register_list_command(sub, handler=_cmd_list)
+    from .cli_convergence import add_format_flag, register_bind_command
 
-    p = sub.add_parser(
-        "doctor",
-        help="diagnose held/suspended/queued-with-a-reservation tasks: "
-        "distinguish a confirmed-orphaned task (its worktree provably gone), "
-        "a queued task still carrying a failed prior spawn attempt "
-        "(#5209), from ordinary in-flight work or merely ambiguous "
-        "liveness, and (with --repair) unbind + re-queue only the "
-        "confirmed-orphaned ones",
-    )
-    p.add_argument(
-        "--task",
-        help="diagnose exactly this one task id (any status), instead of "
-        "sweeping --repo/--label",
-    )
-    p.add_argument(
-        "--repo", help="lane to examine (local name or remote URL); default: calling repo"
-    )
-    p.add_argument("--label", help="only examine tasks carrying this label")
-    p.add_argument("--limit", type=int, default=200)
-    p.add_argument(
-        "--check-live-sessions",
-        action="store_true",
-        help="walk each task's full reservation history and probe every "
-        "attempt's embody-session liveness by session id -- reports "
-        "'earlier_attempt_live' when an earlier attempt is live but shadowed "
-        "by a later dead/unknown one. Opt-in (probes the bridge per attempt).",
-    )
-    p.add_argument(
-        "--stale-lease-seconds",
-        type=float,
-        default=3600.0,
-        help="how long a 'started' task's lease may sit expired with no "
-        "reported activity before flagging it stale_lease (advisory only, "
-        "never auto-repaired; default: 3600 == agent_dispatch.doctor."
-        "DEFAULT_STALE_LEASE_GRACE_SECONDS)",
-    )
-    p.add_argument(
-        "--repair",
-        action="store_true",
-        help="unbind + re-queue every task diagnosed orphaned_worktree_gone "
-        "(fails its stale reservation, then releases/yields the task back "
-        "to queued); every other diagnosis is left untouched",
-    )
-    p.set_defaults(func=_cmd_doctor)
+    register_list_command(sub, handler=_cmd_list)
+    register_doctor_command(sub, handler=_cmd_doctor)
+    register_bind_command(sub)
 
     p = sub.add_parser(
         "inbox",
@@ -785,6 +767,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--label")
     p.add_argument("--limit", type=int, default=200)
+    add_format_flag(p)
     p.set_defaults(func=_cmd_inbox)
 
     p = sub.add_parser("lookup", help="exact repo-scoped live task lookup by dedup key")
@@ -799,6 +782,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--repo", help="lane to search (local name or remote URL); default: calling repo"
     )
     p.add_argument("--limit", type=int, default=50)
+    add_format_flag(p)
     p.set_defaults(func=_cmd_find)
 
     p = sub.add_parser(
@@ -812,6 +796,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--repo", help="lane to sweep (local name or remote URL); default: calling repo"
     )
     p.add_argument("--limit", type=int, default=500)
+    add_format_flag(p)
     p.set_defaults(func=_cmd_sweep)
 
     p = sub.add_parser("show", help="show one task")
@@ -822,13 +807,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="also include the task's durable attachment history "
         "(every session that has ever attached, newest first)",
     )
+    add_format_flag(p)
     p.set_defaults(func=_cmd_show)
 
     p = sub.add_parser(
         "claimant",
         help="task -> claiming worktree: which worktree owns a task (the inbound "
-        "reverse of worktree-status). Reports the actual owner once claimed, "
-        "else the pinned target worktree.",
+        "reverse of worktree-status). Reports the assigned workspace, "
+        "execution owner, or pinned target, in that order.",
     )
     p.add_argument("task_id")
     p.set_defaults(func=_cmd_claimant)
@@ -966,21 +952,31 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=source_start)
 
+    from .cli_convergence import augment_lifecycle_and_events_parsers
+
+    augment_lifecycle_and_events_parsers(sub, core=sys.modules[__name__])
+
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
+    from .cli_convergence import maybe_handle_dry_run, rewrite_legacy_argv
+
+    argv = rewrite_legacy_argv(argv)
     args = build_parser().parse_args(argv)
+    dry_rc = maybe_handle_dry_run(args, sys.modules[__name__])
+    if dry_rc is not None:
+        return dry_rc
     try:
         from .task_worker_cli import run_task_worker, task_worker
 
         worker = task_worker(args)
         if worker is not None:
             return run_task_worker(args, worker)
-        return args.func(args)
+        return cast(int, args.func(args))
     except DispatchError as exc:
         detail = exc.as_dict()
-        if detail.get("code", "").startswith("producer_"):
+        if cast(str, detail.get("code", "")).startswith("producer_"):
             json.dump({"error": detail}, sys.stderr, sort_keys=True)
             sys.stderr.write("\n")
         else:

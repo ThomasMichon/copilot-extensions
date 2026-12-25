@@ -16,8 +16,13 @@ def parse_service_arguments() -> argparse.Namespace:
         "--configuration-root",
         help="Native configuration source captured by the launcher; independent of service state cwd",
     )
-    parser.add_argument("--tcp-port", type=int, default=None,
-                        help=f"TCP port (default: {config.DEFAULT_TCP_PORT})")
+    parser.add_argument("--native-default-owner", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument(
+        "--tcp-port",
+        type=int,
+        default=None,
+        help="TCP listener port (must be 0 for OS-assigned loopback port; static ports are not supported)",
+    )
     parser.add_argument("--ping", action="store_true", help="Check if service is running")
     parser.add_argument("--stop", action="store_true", help="Stop running service")
     parser.add_argument("--ensure-selected", action="store_true", help=argparse.SUPPRESS)
@@ -45,8 +50,14 @@ def parse_service_arguments() -> argparse.Namespace:
     )
     parser.add_argument("--verbose", "-v", action="store_true", help="Verbose logging")
     args = parser.parse_args()
+    if args.tcp_port is not None and args.tcp_port != 0:
+        parser.error("--tcp-port must be 0 (dynamic loopback port); static ports are not supported")
+    if args.native_default_owner and args.configuration_root is None:
+        parser.error("--native-default-owner requires --configuration-root")
     if args.configuration_root is not None:
-        config.bind_service_configuration(args.configuration_root)
+        config.bind_service_configuration(
+            args.configuration_root, native_default=args.native_default_owner,
+        )
         if not (args.ping or args.stop or args.export_handoff) and not runtime_enabled():
             parser.error('Agent Vault is inactive; runtime activation requires enabled=true')
     return args

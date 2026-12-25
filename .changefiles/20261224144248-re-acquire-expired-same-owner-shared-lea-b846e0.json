@@ -1,0 +1,9 @@
+{
+  "comment": "Re-acquire expired same-owner shared lease and surface actionable own-claim renewal diagnostics",
+  "changes": [
+    {
+      "plugin": "agent-codespaces",
+      "type": "patch"
+    }
+  ]
+}

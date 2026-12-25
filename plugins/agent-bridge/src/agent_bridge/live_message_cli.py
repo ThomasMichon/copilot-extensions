@@ -4,10 +4,18 @@ from __future__ import annotations
 
 import argparse
 import sys
+from types import ModuleType
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .client import BridgeClient
+    from .live_peer_address import LivePeerAddress
 
 
-def deliver_to_live_session(client, args: argparse.Namespace, session_id: str, prompt: str,
-                            *, core, remote_address=None) -> None:
+def deliver_to_live_session(
+    client: BridgeClient, args: argparse.Namespace, session_id: str, prompt: str,
+    *, core: ModuleType, remote_address: LivePeerAddress | None = None,
+) -> None:
     from .client import BridgeClientError
     from .live_message_models import validate_live_reply_timeout
     from .send_outcome import SendRefused, emit, live_outcome, refusal_from_live_error
@@ -23,10 +31,15 @@ def deliver_to_live_session(client, args: argparse.Namespace, session_id: str, p
                 retryable=False, target=session_id,
             ) from exc
     sender = core._live_sender_label(args)
-    reply_to = (
-        getattr(args, "reply_to", None) if getattr(args, "plugin_context_stdin", False)
-        else core._live_reply_to(args)
-    )
+    if getattr(args, "plugin_context_stdin", False):
+        reply_to = getattr(args, "reply_to", None)
+    elif getattr(args, "exact_session", False):
+        from .live_peer_address import caller_reply_address
+        from .session_targeting_cli import _caller_worktree_handle
+
+        reply_to = caller_reply_address(args, lambda: client, _caller_worktree_handle)
+    else:
+        reply_to = core._live_reply_to(args)
     kind = core._live_message_kind(args)
     delivery = core._live_message_delivery(args)
     idempotency = getattr(args, "idempotency_key", None)
@@ -36,6 +49,8 @@ def deliver_to_live_session(client, args: argparse.Namespace, session_id: str, p
         delivery_options["idempotency_key"] = idempotency
     if expected_session_id:
         delivery_options["expected_session_id"] = expected_session_id
+    if getattr(args, "exact_session", False):
+        delivery_options["exact_session"] = True
     if getattr(args, "plugin_readiness", None) is not None:
         delivery_options["plugin_readiness"] = args.plugin_readiness
     try:
@@ -92,6 +107,9 @@ def deliver_to_live_session(client, args: argparse.Namespace, session_id: str, p
     )
     receipt = result.get("receipt") or {}
     print(f"    receipt: {receipt.get('stage') or 'unavailable (delivery evidence unavailable)'}")
+    disposition = receipt.get("disposition")
+    if disposition:
+        print(f"    {disposition['code']}: {disposition['reason']}")
     observation = result.get("delivery_observation")
     if observation:
         attention = observation["attention"]
@@ -121,6 +139,17 @@ def deliver_to_live_session(client, args: argparse.Namespace, session_id: str, p
                 "    (message receipt observation requires daemon protocol "
                 f"{LIVE_MESSAGE_RECEIPT_PROTOCOL_VERSION} or newer)"
             )
+    omitted_reason = result.get("reply_to_omitted_reason")
+    if omitted_reason and reply_to:
+        print(
+            f"[!] Omitted unroutable reply-to '{reply_to}' ({omitted_reason}): "
+            "no fresh live registration on local bridge.",
+            file=sys.stderr,
+        )
+    if "reply_to" in result:
+        reply_to = result["reply_to"]
+    elif omitted_reason:
+        reply_to = None
     if reply_to:
         print(f"    reply-to: {reply_to}")
     else:

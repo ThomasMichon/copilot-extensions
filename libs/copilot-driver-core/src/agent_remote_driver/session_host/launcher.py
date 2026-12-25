@@ -19,9 +19,7 @@ remain outside the core.
 
 from __future__ import annotations
 
-from agent_procutil.daemon_instances import (
-    daemon_entrypoint,
-)
+from agent_procutil.daemon_instances import INSTANCE_ENV, REGISTRY_ENV, daemon_entrypoint
 
 import argparse
 import asyncio
@@ -32,6 +30,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import logging
 import threading
 import time
 from dataclasses import dataclass, field
@@ -44,10 +43,14 @@ from agent_procutil import (
     windowless_daemon_kwargs,
 )
 
-from .. import winjob
+from .. import windows_env, winjob
 from ..session_preferences import execution_receipt
 from . import protocol as proto
+from .child_io import capture_stderr, finish_stderr_capture, stderr_mode, take_child_options
 from .host import SessionHost
+from .host_custody import boot_id, created_start_token, install_owner_stop, is_group_leader
+from .host_custody import reap_child
+from .host_custody import pinned_identity, process_start_ticks
 from .host_state import write_host_state as _write_host_state
 from .osutil import child_preexec, process_start_time
 from .startup_admission import CONTEXT_ENV as _STARTUP_ENV, StartupAdmissionClient, StartupAdmissionServer
@@ -69,6 +72,8 @@ class _DaemonDecorator(Protocol):
     def __call__(self, function: _CallableT, /) -> _CallableT: ...
 
 if TYPE_CHECKING:
+    from agent_procutil.daemon_broker import WindowsDaemonProcess
+
     daemon_entrypoint = cast(Callable[..., _DaemonDecorator], daemon_entrypoint)
 
 
@@ -79,6 +84,11 @@ _ACP_STDIO_LIMIT_BYTES = 64 * 1024 * 1024
 # copilot child is spawned so the child never inherits it.
 _NONCE_ENV = "AGENT_BRIDGE_SESSION_HOST_NONCE"
 _ACQUISITION_ENV = "AGENT_BRIDGE_ORIGINAL_ACQUISITION"
+# Far-side v2 registration subcommands (host_registration.COMMANDS), named
+# here so a Windows host never imports that POSIX-only module.
+_REGISTRATION_COMMANDS = frozenset({
+    "--prepare-launch", "--list-registrations", "--fence-launch", "--identity",
+})
 
 # How much of the host process's combined stdout/stderr (up through
 # readiness) to retain for surfacing in an "exited early" RuntimeError. A
@@ -159,7 +169,7 @@ def host_spawn_kwargs() -> dict[str, Any]:
 
 
 def _kill_host_process_tree(
-    proc: subprocess.Popen[Any], expected_identity: str | None,
+    proc: subprocess.Popen[Any] | WindowsDaemonProcess, expected_identity: str | None,
 ) -> None:
     """Kill a spawned-but-never-ready host, reaching its whole tree on POSIX.
 
@@ -213,9 +223,14 @@ class HostHandle:
     child_pid: int
     port: int
     state_file: str
-    proc: subprocess.Popen[bytes]
+    proc: subprocess.Popen[bytes] | WindowsDaemonProcess
     protocol_version: int = proto.PROTOCOL_VERSION
     nonce: str = field(default="", repr=False)
+    # Pinned at creation (``None`` when unavailable): the only identities a
+    # frontend may signal the Host by or confirm its child's exit with.
+    host_start: str | None = None
+    child_start: str | None = None
+    host_group_leader: bool = False
 
 
 def launch_session_host(
@@ -396,7 +411,7 @@ def _launch_in(
         if acquisition_launch is not None:
             acquisition_launch.begin_host()
         proc, startup_output = spawn_host(
-            host_argv, cwd=cwd, environment=child_env, state_dir=sd, phase=phase,
+            host_argv, cwd=cwd, environment=windows_env.windows_spawn_env(child_env), state_dir=sd, phase=phase,
         )
         crash_tail = _CrashTailCapture(startup_output)
         if acquisition_launch is not None:
@@ -407,12 +422,12 @@ def _launch_in(
         if startup is not None:
             startup.close()
         raise
+    # Pinned at the creation boundary, before any reaping could occur: the
+    # baseline a ready-timeout kill and every later signal verify against.
+    created_token = created_start_token(proc)
     expected_identity: str | None = None
     if sys.platform != "win32" and not contained_test_mode():
-        # Captured immediately after spawn, before any reaping could occur
-        # -- the baseline _kill_host_process_tree verifies against if a
-        # ready-timeout later needs to kill this process's group.
-        expected_identity = process_start_time(proc.pid)
+        expected_identity = created_token
 
     deadline = time.time() + ready_timeout
     while True:
@@ -448,6 +463,7 @@ def _launch_in(
                     protocol_version=int(data.get("protocol_version",
                                                   proto.PROTOCOL_VERSION)),
                     nonce=data.get("nonce", nonce),
+                    **pinned_identity(data, proc.pid, created_token),
                 )
         if time.time() >= deadline:
             # Recheck exit/readiness one more time right at the boundary
@@ -554,9 +570,12 @@ async def _spawn_child(
         child_env.update(env)
     # Host-only payload and attach context must be re-established by the
     # Copilot child's own plugin hooks, never inherited from this launcher.
-    child_env.pop(_NONCE_ENV, None)
-    child_env.pop(_STARTUP_ENV, None)
-    child_env.pop("COPILOT_PLUGIN_ROOT", None)
+    for key in (_NONCE_ENV, _STARTUP_ENV, "COPILOT_PLUGIN_ROOT",
+                "AGENT_BRIDGE_REMOTE_DRIVER_ROOT", "COPILOT_DRIVER_HEADED_CLIENT",
+                *(k for k in tuple(child_env) if (k.upper() if os.name == "nt" else k) in {INSTANCE_ENV, REGISTRY_ENV})):
+        child_env.pop(key, None)
+    child_env["AGENT_BRIDGE_ACP_SESSION"] = "1"
+    stderr_log = take_child_options(child_env)
     if not pass_fds:
         from ..preference_attestation import DIGEST_ENV, FD_ENV, MODE_ENV, NONCE_ENV, TARGET_ENV
 
@@ -566,7 +585,7 @@ async def _spawn_child(
     # hard host kill -- the Linux counterpart to the Windows kill-on-close job,
     # so a remote (mesh/CodeSpace) far side never orphans copilot. None (default)
     # on Windows, where preexec_fn is unsupported.
-    preexec = cast(Callable[[], Callable[[], None] | None], child_preexec)()
+    preexec = child_preexec()
     spawn_argv = _resolve_child_exe(argv, child_env.get("PATH"))
     admission = child_env.pop(_ACQUISITION_ENV, None)
     if admission is not None:
@@ -575,18 +594,18 @@ async def _spawn_child(
     if before_exec is not None:
         before_exec()
     descriptor_options: dict[str, Any] = {"pass_fds": pass_fds} if pass_fds else {}
-    return await asyncio.create_subprocess_exec(
+    return capture_stderr(await asyncio.create_subprocess_exec(
         *spawn_argv,
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.DEVNULL,
+        stderr=stderr_mode(stderr_log),
         cwd=cwd or None,
-        env=child_env,
+        env=windows_env.windows_spawn_env(child_env),
         limit=_ACP_STDIO_LIMIT_BYTES,
         preexec_fn=preexec,
         creationflags=no_window_flags(),
         **descriptor_options,
-    )
+    ), stderr_log)
 
 
 @daemon_entrypoint("agent-bridge-session-host", source=__file__, purpose="production")
@@ -610,6 +629,7 @@ async def run_host(
     lifetime_policy: str = "acp",
     ws_port: int | None = None,
     backend: str = "native-acp",
+    terminate_on_sigterm: bool = False,
 ) -> None:
     """Spawn the child, serve the reattachable endpoint, run until closed.
 
@@ -684,6 +704,7 @@ async def run_host(
         if startup is not None:
             startup.close()
     native_child = child
+    child_start = created_start_token(native_child)
     sdk_child = None
     if backend == "sdk":
         try:
@@ -692,9 +713,8 @@ async def run_host(
             )
             child = sdk_child
         except BaseException:
-            if native_child.returncode is None:
-                native_child.kill()
-            await native_child.wait()
+            await reap_child(native_child)
+            await finish_stderr_capture(native_child)
             raise
     state_path = Path(state_file) if state_file is not None else None
     state: dict[str, Any] = {}
@@ -715,6 +735,7 @@ async def run_host(
                        lifetime_policy=lifetime_policy)
     websocket = None
     tasks: list[asyncio.Task[Any]] = []
+    uninstall_stop = install_owner_stop(host, native_child) if terminate_on_sigterm else None
     try:
         bound_port = await host.serve(port=port)
         if ws_port is not None:
@@ -725,7 +746,9 @@ async def run_host(
         if local_birth_evidence:
             birth_evidence = {
                 "host_process_start_time": process_start_time(os.getpid()),
-                "child_process_start_time": process_start_time(child.pid),
+                "child_process_start_time": (
+                    child_start if child.pid == native_child.pid else None
+                ),
             }
 
         state.update({
@@ -733,6 +756,7 @@ async def run_host(
             "session_id": session_id,
             "pid": os.getpid(),
             "host_pid": os.getpid(),
+            "host_instance_id": getattr(host, "instance_id", None),
             "child_pid": child.pid,
             "port": bound_port,
             "protocol_version": proto.PROTOCOL_VERSION,
@@ -751,9 +775,10 @@ async def run_host(
             ),
             "cwd": cwd or "",
             "reverse_forwards": list(reverse_forwards or []),
-            "boot_id": _boot_id(),
-            "host_start_ticks": _process_start_ticks(os.getpid()),
-            "child_start_ticks": _process_start_ticks(child.pid),
+            "boot_id": boot_id(),
+            "host_start_ticks": process_start_ticks(os.getpid()),
+            "child_start_ticks": process_start_ticks(child.pid),
+            "process_group_leader": is_group_leader(),
             **birth_evidence,
         })
         if websocket is not None:
@@ -763,6 +788,14 @@ async def run_host(
             }
         if state_path is not None:
             _write_host_state(state_path, state)
+            publish_locator = getattr(host, "publish_state_file", None)
+            if callable(publish_locator):
+                try:
+                    publish_locator(state_path)
+                except (ImportError, OSError, ValueError, RuntimeError) as error:
+                    logging.getLogger(__name__).warning(
+                        "Host state locator unavailable (%s)", type(error).__name__,
+                    )
             if not host.child_alive:
                 exit_code = host.child_exit_code
                 if exit_code is None:
@@ -791,6 +824,8 @@ async def run_host(
             for task in done:
                 await task
     finally:
+        if uninstall_stop is not None:
+            uninstall_stop()
         for task in tasks:
             task.cancel()
         try:
@@ -809,33 +844,10 @@ async def run_host(
                         if sdk_child is not None:
                             await sdk_child.close()
                     finally:
-                        if native_child.returncode is None:
-                            try:
-                                native_child.kill()
-                            except ProcessLookupError:
-                                pass
-                            try:
-                                await native_child.wait()
-                            except ProcessLookupError:
-                                pass
-
-
-def _boot_id() -> str:
-    if sys.platform.startswith("linux"):
-        try:
-            return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
-        except OSError:
-            pass
-    return ""
-
-
-def _process_start_ticks(pid: int) -> str:
-    if sys.platform.startswith("linux") and pid > 1:
-        try:
-            return Path(f"/proc/{pid}/stat").read_text().split()[21]
-        except (OSError, IndexError):
-            pass
-    return ""
+                        try:
+                            await reap_child(native_child)
+                        finally:
+                            await finish_stderr_capture(native_child)
 
 
 def _require_receiving_policy(cwd: str | None, context: str | None) -> None:
@@ -871,6 +883,13 @@ def main(
         from ..mux_creation import private_main
 
         return private_main()
+    if (
+        sys.platform != "win32" and not legacy
+        and argv[:1] and argv[0] in _REGISTRATION_COMMANDS
+    ):
+        from .host_registration import main as registration_main
+
+        raise SystemExit(registration_main(argv))
     if argv[:2] == ["--preference-exec", "--"]:
         from ..preference_exec import main as preference_exec_main
 
@@ -967,6 +986,7 @@ def main(
             policy_context=args.repository_policy_context,
             lifetime_policy=lifetime_policy,
             ws_port=args.ws_port,
+            terminate_on_sigterm=True,
             **({"backend": args.backend} if args.backend != "native-acp" else {}),
         ))
     except KeyboardInterrupt:

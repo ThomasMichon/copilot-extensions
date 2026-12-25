@@ -8,6 +8,11 @@ import hashlib
 import json
 from pathlib import Path
 import re
+from typing import Any
+
+import agent_bridge_contract_git as git_evidence
+import agent_bridge_contract_registry as registry_codec
+from agent_bridge_contract_paths import safe as safe
 
 import bridge_http47_evidence as previous
 import bridge_http47_validation as historical
@@ -19,7 +24,6 @@ REGISTRY = previous.REGISTRY
 POLICY = "every-owned-interpreter-source-and-entrypoint-v1"
 encode = previous.encode
 digest = previous.digest
-safe = previous.safe
 
 
 @dataclass(frozen=True)
@@ -47,7 +51,9 @@ def _prefixed_python(spec: EvidenceSpec, path: str) -> bool:
     )
 
 
-def captured_inventory(spec: EvidenceSpec, required: set[str], tree: dict) -> set[str]:
+def captured_inventory(
+    spec: EvidenceSpec, required: set[str], tree: dict[str, tuple[str, str, str]],
+) -> set[str]:
     def runtime_python(path: str) -> bool:
         return (
             historical.closure_python(path) or installation.closure_python(path)
@@ -67,11 +73,11 @@ def historical_owners(spec: EvidenceSpec) -> set[str]:
     }
 
 
-def contract(registry: dict) -> dict:
+def contract(registry: dict[str, Any]) -> dict[str, Any]:
     return next(c for c in registry["contracts"] if c["id"] == "agent-bridge.http-wire")
 
 
-def baseline(spec: EvidenceSpec, root: Path, commit: str) -> previous.registry_codec.Snapshot:
+def baseline(spec: EvidenceSpec, root: Path, commit: str) -> registry_codec.Snapshot:
     snapshot = previous.baseline_snapshot(root, commit, generation=spec.generation)
     protocol = previous.git(root, "show", commit + ":" + previous.PREFIX + "protocol.py")
     for name, floor in spec.capability_floors:
@@ -80,7 +86,9 @@ def baseline(spec: EvidenceSpec, root: Path, commit: str) -> previous.registry_c
     return snapshot
 
 
-def source_snapshot(spec: EvidenceSpec, root: Path, commit: str, registry: dict) -> dict:
+def source_snapshot(
+    spec: EvidenceSpec, root: Path, commit: str, registry: dict[str, Any],
+) -> dict[str, dict[str, str]]:
     baseline(spec, root, commit)
     return previous.source_snapshot(
         root, commit, registry, generation=spec.generation,
@@ -95,10 +103,11 @@ def source_fixture_path(spec: EvidenceSpec, source: str) -> str:
 
 
 def history(
-    spec: EvidenceSpec, root: Path, registry: dict, outputs: dict[str, bytes] | None = None,
+    spec: EvidenceSpec, root: Path, registry: dict[str, Any],
+    outputs: dict[str, bytes] | None = None,
 ) -> dict[str, str]:
     result = {
-        path: digest(data) for path, data in previous.registry_codec.load(root).inputs.items()
+        path: digest(data) for path, data in registry_codec.load(root).inputs.items()
     }
     for owner in registry["contracts"]:
         for fixture in owner["fixtures"]:
@@ -107,21 +116,21 @@ def history(
             if (owner["id"] == "agent-bridge.http-wire" and fixture["generation"] == spec.generation
                     and outputs is not None and fixture["path"] in outputs):
                 allowed.add(digest(outputs[fixture["path"]]))
-            if previous.git_evidence.sha256_bytes(data) not in allowed:
+            if git_evidence.sha256_bytes(data) not in allowed:
                 raise ValueError(f"immutable baseline fixture drift: {fixture['path']}")
             result[fixture["path"]] = digest(data)
     for row in registry["deferred_contracts"]:
         if "reference_path" in row:
             data = safe(root, row["reference_path"]).read_bytes()
-            if previous.git_evidence.sha256_bytes(data) != row["reference_sha256"]:
+            if git_evidence.sha256_bytes(data) != row["reference_sha256"]:
                 raise ValueError("immutable deferred reference drift")
             result[row["reference_path"]] = digest(data)
     return result
 
 
 def build_outputs(
-    spec: EvidenceSpec, root: Path, commit: str, snapshot: previous.registry_codec.Snapshot,
-    proof: dict, observed: dict,
+    spec: EvidenceSpec, root: Path, commit: str, snapshot: registry_codec.Snapshot,
+    proof: dict[str, dict[str, str]], observed: dict[str, Any],
 ) -> dict[str, bytes]:
     # Object insertion order is not an observation; array order still is.
     observed = json.loads(json.dumps(observed, sort_keys=True, allow_nan=False))
@@ -144,7 +153,7 @@ def build_outputs(
         http["evidence_window"]["runtimes"].append(version)
     outputs: dict[str, bytes] = {}
 
-    def register(path: str, packet: dict, source: str, method: str) -> None:
+    def register(path: str, packet: dict[str, Any], source: str, method: str) -> None:
         packet["captured_from"] = {
             "commit": commit, "plugin_version": version, "protocol_generation": spec.generation,
             "source_path": source, "source_git_blob": proof[source]["blob"],
@@ -165,7 +174,7 @@ def build_outputs(
                     or owned.get("captured_from", {}).get("source_path") != source
                     or owned.get("captured_from", {}).get("protocol_generation") != spec.generation
                     or (owned.get("evidence_family") != packet["evidence_family"] and not upgrade)
-                    or previous.git_evidence.sha256_bytes(current) not in {
+                    or git_evidence.sha256_bytes(current) not in {
                         old["sha256"], digest(data),
                     }):
                 raise ValueError(f"{spec.label} current output is dirty or not owned: {path}")
@@ -229,18 +238,18 @@ def build_outputs(
             f"Shared actual {spec.label} ASGI evidence." if source in spec.affected
             else "Unchanged-source link to immutable historical operation evidence."
         ))
-    outputs.update(previous.registry_codec.plan(root, snapshot, registry))
+    outputs.update(registry_codec.plan(root, snapshot, registry))
     return outputs
 
 
 def validate_outputs(
-    spec: EvidenceSpec, root: Path, snapshot: previous.registry_codec.Snapshot, outputs: dict[str, bytes],
+    spec: EvidenceSpec, root: Path, snapshot: registry_codec.Snapshot, outputs: dict[str, bytes],
 ) -> None:
-    proposed = previous.registry_codec.load(
+    proposed = registry_codec.load(
         root, read=lambda path: outputs[path] if path in outputs
-        else previous.registry_codec.read_file(root, path),
+        else registry_codec.read_file(root, path),
     )
-    current = previous.registry_codec.load(root).materialized
+    current = registry_codec.load(root).materialized
     if current != snapshot.materialized and current != proposed.materialized:
         raise ValueError(f"{spec.label} capture registry is dirty or belongs to another plan")
     http = contract(snapshot.materialized)
@@ -277,13 +286,13 @@ def validate_outputs(
     if immutable & outputs.keys() or len({p.casefold() for p in outputs}) != len(outputs):
         raise ValueError(f"{spec.label} output collides with immutable input")
     for path, data in outputs.items():
-        if len(data) > previous.registry_codec.MAX_ARTIFACT_BYTES:
+        if len(data) > registry_codec.MAX_ARTIFACT_BYTES:
             raise ValueError(f"{spec.label} exceeds unchanged artifact size guard")
         target = safe(root, path)
         if target.exists() and path != REGISTRY and target.read_bytes() != data:
             registered = next((row for row in http["fixtures"] if row["path"] == path), None)
             if (registered is None or registered["generation"] != spec.generation
-                    or previous.git_evidence.sha256_bytes(target.read_bytes()) != registered["sha256"]):
+                    or git_evidence.sha256_bytes(target.read_bytes()) != registered["sha256"]):
                 raise ValueError(f"{spec.label} cannot replace an unowned artifact: {path}")
     loaded = {
         row["path"]: (row["sha256"], json.loads(safe(root, row["path"]).read_bytes()))
@@ -293,18 +302,28 @@ def validate_outputs(
         path: (digest(data), json.loads(data)) for path, data in outputs.items()
         if path in required - {REGISTRY}
     })
-    validate(spec, root, proposed.materialized, loaded, errors := [], require_tree=True)
+    errors: list[str] = []
+    validate(spec, root, proposed.materialized, loaded, errors, require_tree=True)
     if errors:
         raise ValueError("; ".join(errors))
 
 
 def validate(
-    spec: EvidenceSpec, root: Path, registry: dict, loaded: dict, errors: list[str], *,
+    spec: EvidenceSpec, root: Path, registry: dict[str, Any],
+    loaded: dict[str, tuple[str, dict[str, Any]]], errors: list[str], *,
     require_tree: bool = False,
 ) -> None:
     try:
         primary = loaded[spec.primary]
         packet = primary[1]
+        if not isinstance(packet, dict):
+            raise ValueError(f"{spec.label} packet must be a JSON object")
+        probes = packet.get("checked_probes")
+        if not isinstance(probes, dict) or any(
+            type(name) is not str or type(count) is not int
+            for name, count in probes.items()
+        ):
+            raise ValueError(f"{spec.label} invalid checked-probe JSON types")
         proof = packet["execution_closure"]
         captured = packet["captured_from"]
         historical_scope = contract(registry)["declared_range"]["current"] > spec.generation
@@ -316,7 +335,7 @@ def validate(
                 or packet["input_sha256"] != proof[spec.input]["sha256"]
                 or captured["protocol_generation"] != spec.generation):
             raise ValueError(f"{spec.label} primary evidence identity mismatch")
-        tree_result = previous.git_evidence.git("ls-tree", "-r", captured["commit"])
+        tree_result = git_evidence.git("ls-tree", "-r", captured["commit"])
         tree = {}
         if tree_result.returncode == 0:
             for line in tree_result.stdout.splitlines():
@@ -341,7 +360,7 @@ def validate(
             retained = capture_metadata.load(root, captured["commit"])
             if retained is not None:
                 captured_contract = contract(retained.materialized)
-        previous.git_evidence.prefetch_objects(
+        git_evidence.prefetch_objects(
             identity["blob"] for identity in proof.values()
             if isinstance(identity, dict) and isinstance(identity.get("blob"), str)
             and re.fullmatch(r"[0-9a-f]{40}", identity["blob"])
@@ -356,7 +375,7 @@ def validate(
                 ("100644", "blob", identity["blob"]), ("100755", "blob", identity["blob"]),
             }:
                 raise ValueError(f"{spec.label} closure blob differs from tree: {path}")
-            actual = previous.git_evidence.blob_sha256(identity["blob"])
+            actual = git_evidence.blob_sha256(identity["blob"])
             if actual is None:
                 data = safe(root, path).read_bytes()
                 canonical = data.decode().replace("\r\n", "\n").replace("\r", "\n").encode()
@@ -371,9 +390,9 @@ def validate(
             if actual != identity["sha256"]:
                 raise ValueError(f"{spec.label} closure content mismatch: {path}")
         vector_data = safe(root, spec.input).read_bytes()
-        if previous.git_evidence.sha256_bytes(vector_data) != proof[spec.input]["sha256"]:
+        if git_evidence.sha256_bytes(vector_data) != proof[spec.input]["sha256"]:
             vector_data = previous.git(root, "cat-file", "blob", proof[spec.input]["blob"])
-        if previous.git_evidence.sha256_bytes(vector_data) != proof[spec.input]["sha256"]:
+        if git_evidence.sha256_bytes(vector_data) != proof[spec.input]["sha256"]:
             raise ValueError(f"{spec.label} independent vector differs from closure")
         vector = json.loads(vector_data)
         if packet["observations"] != {
@@ -382,9 +401,9 @@ def validate(
             raise ValueError(f"{spec.label} observations differ from independent input")
         helper_data = safe(root, installation.ENTRY).read_bytes()
         helper_identity = proof[installation.ENTRY]
-        if previous.git_evidence.sha256_bytes(helper_data) != helper_identity["sha256"]:
+        if git_evidence.sha256_bytes(helper_data) != helper_identity["sha256"]:
             helper_data = previous.git(root, "cat-file", "blob", helper_identity["blob"])
-        if previous.git_evidence.sha256_bytes(helper_data) != helper_identity["sha256"]:
+        if git_evidence.sha256_bytes(helper_data) != helper_identity["sha256"]:
             raise ValueError(f"{spec.label} installation helper differs from closure")
         required_execution = installation.required_sources(helper_data)
         if (not required_execution <= proof.keys()

@@ -60,6 +60,7 @@ DEFAULT_PECKING_ORDER: dict[str, int] = {
     "bug": 1,
     "issue": 1,        # same tier as "bug" -- both are ADO/GitHub work items
     "effort": 2,
+    "deploy-lease": 3,
     "bridge": 3,
     "codespace": 4,
     "container": 4,    # CodeSpace and container share a tier (venue parity)

@@ -29,7 +29,10 @@ def _duplicate(source: int, handle: int) -> int:
         _PROCESS_ACCESS, False, 0,
     ):
         raise _refuse("native custody refused", cleanup_confirmed=False)
-    return duplicate.value
+    value = duplicate.value
+    if value is None:
+        raise _refuse("native custody refused", cleanup_confirmed=False)
+    return int(value)
 
 
 class NativeChild(WindowsDaemonProcess):
@@ -127,9 +130,11 @@ def stage(request: LaunchRequest, deadline: Deadline) -> NativeChild:
         None if request.stderr_log_path is None
         else pu._validated_daemon_log_path(request.stderr_log_path, "stderr_log_path")
     )
+    from .log_rotation import open_append_daemon_log
+
     child = None
-    with pu._open_daemon_log(output) as stdout:
-        stderr = pu._open_daemon_log(error) if error else None
+    with open_append_daemon_log(output) as stdout:
+        stderr = open_append_daemon_log(error) if error else None
         try:
             # Native capability is proved on this actual resident, never inferred
             # from a scheduler definition, creation flag or immediate caller Job.
@@ -141,9 +146,11 @@ def stage(request: LaunchRequest, deadline: Deadline) -> NativeChild:
                 creationflags=request.creationflags | _CREATE_SUSPENDED | _BREAKAWAY,
             )
             try:
-                handle = _duplicate(native().k.GetCurrentProcess(), int(process._handle))
+                handle = _duplicate(
+                    native().k.GetCurrentProcess(), int(getattr(process, "_handle")),
+                )
                 child = NativeChild.from_handle(handle, process.pid, list(request.argv))
-                child._popen = process
+                setattr(child, "_popen", process)
                 child.offer()
                 deadline.remaining()
                 return child

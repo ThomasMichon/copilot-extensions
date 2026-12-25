@@ -71,17 +71,25 @@ publishes current question snapshots on its existing two-second timer.
 Submission requires `generation`, `request_id`, `family`, `sender`, `action`
 and `content`; `wait_timeout` defaults to 30 seconds (0 returns after admission).
 The unique native-session/generation/family/request key admits only one answer.
-Retries and conflicting answers are refused, not replayed. A timed-out unclaimed
-control is withdrawn; a claimed control with no outcome remains `in_flight`.
-Each control also carries a finite application deadline. Terminal-first
+Retries and conflicting answers are refused, not replayed. A caller's wait
+timeout returns the original `answer_id` with `in_flight`; it does not withdraw
+an accepted answer. Each control carries the independent 130-second control
+application deadline. Terminal-first
 completion, supersession, expired or changed native identity, and unsupported
 SDK operations refuse before an answer can apply or return native rejection.
+Inspecting an overdue, unclaimed answer records `expired` even if the extension
+has stopped polling. Inspection never expires a claimed or completed answer;
+unobserved native effects retain their original outcome.
 
 The same durable control store records sender, exact original session,
 generation/request binding, response, claim time and outcome. Generic message,
 mode and readiness consumers cannot claim or acknowledge question controls.
 Question polling is independent of prompt-delivery custody, including a retained
-inbox; it cannot deliver prompts, switch mode or approve permissions. Audit
+inbox. Enrolling, replacing or temporarily losing the prompt consumer does not
+block a validated answer's queue write. The answer remains in the durable store
+across Bridge restarts, deregistration, lease reaping and takeover; registration
+cleanup does not silently erase either pending answers or their outcomes.
+Question polling cannot deliver prompts, switch mode or approve permissions. Audit
 reads and delayed acknowledgments stay pinned to the original native ID even
 after rollover or registration loss.
 Lost acknowledgments retry only that original audit scope, never the native
@@ -89,11 +97,17 @@ answer. A missing or mismatched original record is logged as unavailable and
 does not block a new session's snapshot; it never becomes a success claim.
 
 Current snapshots expire after 15 seconds and bind the registered extension
-process incarnation. A Bridge restart starts with no answer authority; the
-still-running extension may republish its actual pending in-memory request.
-An extension restart gets a new generation and does not reconstruct pending
-questions from transcript text. Unless a native request is observed again,
-use the original terminal. Forwarded requested/completed events improve
+process incarnation. A Bridge restart starts with no in-memory snapshot; the
+extension clears its idle-poll throttle on reconnect/registration and
+republishes its pending native requests (triggering immediate history backfill
+and restoring `attention` to `input_required` / `available`). The extension
+also persists observed root `ask_user` requests in a session-scoped structured
+sidecar (`agent-bridge-pending-questions.json`) and reconciles against
+structured session state (`events.jsonl` and `input-request-journal`) on
+extension restart so a parked native `ask_user` remains answerable through the
+same single-use native RPC without scraping terminal text or mux characters.
+Completed, terminal-answered, and already-submitted requests are pruned before
+rehydration and never reopen. Forwarded requested/completed events improve
 representation, but passive history remains read-only and cannot mint answers.
 Bounded passive results omit correlation when the complete identifier/family
 pair cannot fit their text budget; `questions` remains the selector source.
@@ -111,8 +125,10 @@ rollback to a provider without this capability refuses the optional operation.
 
 `tests/questions.test.mjs` exercises the ordinary RPC selection, stale identity,
 terminal/remote races, duplicate controls, unsupported SDKs and lost-ACK recovery.
-`tests/test_live_questions.py` covers authenticated HTTP admission and durable
-outcomes; representation tests cover native lifecycle correlation separately.
+`tests/test_live_questions.py` covers authenticated HTTP admission, wait-only
+timeouts and durable outcomes across registration cleanup. The enrolled-consumer
+roundtrip in `tests/test_live_inbox_producer.py` covers both retained receiving
+backends; representation tests cover native lifecycle correlation separately.
 Two actor-free validator controls are admitted in the required promotion unit
 packet; native and process-bearing integration remain opt-in.
 

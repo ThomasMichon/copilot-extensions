@@ -4,9 +4,16 @@ from __future__ import annotations
 
 import argparse
 import sys
+from collections.abc import Callable
 from pathlib import Path
+from typing import TYPE_CHECKING, cast
 
 import yaml
+
+if TYPE_CHECKING:
+    from .cold_store_sources import ColdStoreRegistryReport
+    from .provider_sources import ProviderRegistryReport
+
 
 def _cmd_config_session_mode(args: argparse.Namespace) -> None:
     from .session_modes import current_repo_root, resolve_session_mode, write_session_mode
@@ -16,7 +23,7 @@ def _cmd_config_session_mode(args: argparse.Namespace) -> None:
             "operator_repo": args.operator_repo, "repo": args.repo, "venue": args.venue,
             "default": args.default, "repo_root": current_repo_root(),
         }
-        result = resolve_session_mode(**options)
+        result: dict[str, object] = dict(resolve_session_mode(**options))
         written = None
         if args.set is not None or args.unset:
             written = write_session_mode(
@@ -24,31 +31,28 @@ def _cmd_config_session_mode(args: argparse.Namespace) -> None:
                 repo=args.repo, venue=args.venue, mode=args.set, unset=args.unset,
             )
         if written is not None:
-            result = resolve_session_mode(**options)
+            result = dict(resolve_session_mode(**options))
             result["written"] = written
     except (ValueError, OSError, yaml.YAMLError) as exc:
         print(f"[FAIL] session-mode preference: {exc}", file=sys.stderr)
         sys.exit(1)
     if args.json:
-        _core()._json_out(result)
+        from .__main__ import _json_out
+
+        _json_out(result)
     else:
         print(f"{result['mode']} ({result['source']})")
-
-
-def _core():
-    from . import __main__ as core
-
-    return core
 
 
 def _cmd_config_show(args: argparse.Namespace) -> None:
     from .config import config_dir, load_config
 
-    core = _core()
     cfg = load_config()
     cfg_path = config_dir() / "config.yaml"
     if args.json:
-        core._json_out(cfg.model_dump())
+        from .__main__ import _json_out
+
+        _json_out(cfg.model_dump())
         return
     print(f"Config: {cfg_path}")
     print(f"  port: {cfg.port}")
@@ -125,7 +129,9 @@ def _cmd_config_migrate(args: argparse.Namespace) -> None:
     print(config_migrations.summarize(config_migrations.run_migrations()))
 
 
-def _print_registry_findings(name: str, report, unit: str) -> None:
+def _print_registry_findings(
+    name: str, report: ProviderRegistryReport | ColdStoreRegistryReport, unit: str,
+) -> None:
     if not report.findings:
         print(f"[OK] {name} is {report.snapshot.authority.value}; {len(report.manifests)} {unit} active.")
         return
@@ -143,11 +149,12 @@ def _cmd_doctor(args: argparse.Namespace) -> None:
     from .cold_store_sources import scan_cold_store_registry
     from .provider_sources import scan_provider_registry
 
-    core = _core()
     report = scan_provider_registry()
     cold_report = scan_cold_store_registry()
     if args.json:
-        core._json_out(
+        from .__main__ import _json_out
+
+        _json_out(
             {
                 "registry": "providers.d",
                 "authority": report.snapshot.authority.value,
@@ -166,16 +173,22 @@ def _cmd_doctor(args: argparse.Namespace) -> None:
         sys.exit(1)
 
 
-def register_config_commands(sub: argparse._SubParsersAction) -> None:
+def register_config_commands(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    from .federation_config_cli import register as register_federation
     from .telemetry_cli import register as register_telemetry
 
-    register_telemetry(sub)
+    telemetry_registrar = cast(
+        "Callable[[argparse._SubParsersAction[argparse.ArgumentParser]], None]",
+        register_telemetry,
+    )
+    telemetry_registrar(sub)
     doctor_p = sub.add_parser("doctor", help="Audit provider drop-ins and report exact stale-entry cleanup")
     doctor_p.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Emit structured provider findings")
     doctor_p.set_defaults(func=_cmd_doctor)
 
     config_p = sub.add_parser("config", help="Manage configuration and topology profiles")
     config_sub = config_p.add_subparsers(dest="config_command")
+    register_federation(config_sub)
 
     mode_p = config_sub.add_parser(
         "session-mode", help="Read or explicitly set new-session mode preferences",

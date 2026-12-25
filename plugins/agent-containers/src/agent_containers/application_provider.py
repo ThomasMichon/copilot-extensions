@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import stat
 import tempfile
+from typing import Any
 
 from dropin_registry import atomic_write_text
 from plugin_resolve import split_source
@@ -21,7 +22,7 @@ def _normalized_path(path: Path) -> str:
     return os.path.normpath(raw)
 
 
-def _document(path: Path, *, limit: int | None = 65536):
+def _document(path: Path, *, limit: int | None = 65536) -> object:
     metadata = path.lstat()
     if (
         not stat.S_ISREG(metadata.st_mode) or path.is_symlink()
@@ -38,16 +39,23 @@ def _document(path: Path, *, limit: int | None = 65536):
 
 def register_installed_application() -> Path:
     """Publish only a new plain entry; never replace another producer's entry."""
+    from agent_procutil.footprint import peer_root
+
     override = os.environ.get("AGENT_BRIDGE_PROVIDERS_DIR")
     config = os.environ.get("AGENT_BRIDGE_CONFIG_DIR")
     install = os.environ.get("AGENT_BRIDGE_INSTALL_DIR")
-    config_root = Path(config or install or Path.home() / ".agent-bridge").expanduser()
+    explicit_root = config or install
+    config_root = Path(explicit_root or peer_root("agent-bridge", respect_env=False, strict=True)).expanduser()
     directory = (
         Path(override).expanduser() if override else config_root / "providers.d"
     )
+    allowed_roots = {_normalized_path(config_root)}
+    if not explicit_root:
+        # Allow an explicit AGENT_BRIDGE_PROVIDERS_DIR targeting a retained legacy Bridge.
+        allowed_roots.add(_normalized_path(Path.home() / ".agent-bridge"))  # footprint-path: allow retained-legacy-bridge-providers
     if (
         directory.name == "providers.d"
-        and _normalized_path(directory.parent) != _normalized_path(config_root)
+        and _normalized_path(directory.parent) not in allowed_roots
     ):
         raise RuntimeError(f"Provider registry targets a different Bridge installation: {directory}")
     try:
@@ -83,7 +91,8 @@ def register_installed_application() -> Path:
         except ValueError as error:
             raise RuntimeError(f"Refusing to replace provider entry: {target}") from error
         if (
-            existing != payload or type(existing.get("schema_version")) is not int
+            not isinstance(existing, dict) or existing != payload
+            or type(existing.get("schema_version")) is not int
             or type(existing.get("restricted")) is not bool
         ):
             raise RuntimeError(f"Refusing to replace another provider entry: {target}")
@@ -145,8 +154,8 @@ def register_installed_application() -> Path:
         raise RuntimeError(f"Cannot publish installed application provider: {target}") from error
 
 
-def add_install_parsers(sub, *, config_loader) -> None:
-    def source_callback(args) -> int:
+def add_install_parsers(sub: Any, *, config_loader: Any) -> None:
+    def source_callback(args: argparse.Namespace) -> int:
         config_loader(strict=True)
         if args.command == "__source-setup":
             register_installed_application()

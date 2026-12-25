@@ -11,15 +11,19 @@ import os
 import shutil
 import sys
 from pathlib import Path
-from typing import TYPE_CHECKING
+from types import ModuleType
+from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
+    from subprocess import Popen
+
+    from agent_procutil.daemon_broker import WindowsDaemonProcess
     from zdd.conditional import ConditionalCutover
 
 from ._kill_pid_identity import _kill_pid  # noqa: F401 -- re-exported for __main__/callers
 
 
-def _core():
+def _core() -> ModuleType:
     from . import __main__ as core
 
     return core
@@ -281,7 +285,9 @@ def _pid_is_agent_bridge(pid: int, timeout: float = 15.0) -> bool:
         return False
 
 
-def _reap_abandoned_passive(config_dir_path, record: dict | None) -> dict:
+def _reap_abandoned_passive(
+    config_dir_path: str | os.PathLike[str], record: dict[str, Any] | None,
+) -> dict[str, Any]:
     """Retire a passive daemon stranded by an abandoned cutover."""
     core = _core()
     try:
@@ -406,15 +412,16 @@ def _daemon_root_env() -> dict[str, str]:
     }
 
 
-def _launch_bridge_daemon(argv: list[str], *, display: str, contained_last_resort: bool):
+def _launch_bridge_daemon(
+    argv: list[str], *, display: str, contained_last_resort: bool,
+) -> Popen[bytes] | WindowsDaemonProcess:
     """Start a bridge daemon through ``spawn_daemon``; return its process handle.
 
     The daemon breaks away from the caller's Job and runs from the install root
     with ``agent-bridge.log`` and a separate ``agent-bridge-err.log``. Canonical
-    native admission verifies escape from tracked caller cleanup
-    Jobs. A caller may explicitly accept its shorter Job lifetime with
-    ``contained_last_resort`` after a settled refusal; direct starts and
-    passive generations do not accept that fallback.
+    native admission verifies escape from tracked caller cleanup Jobs. Persistent
+    Bridge callers disable ``contained_last_resort``: a settled refusal must not
+    become a caller-owned daemon that dies when the launcher exits.
     """
     core = _core()
     root = os.path.abspath(core._INSTALL_DIR)
@@ -436,14 +443,14 @@ def _launch_bridge_daemon(argv: list[str], *, display: str, contained_last_resor
         "env_overrides": environment,
         "console_children": True,
     }
-    return core.spawn_daemon(
+    return cast("Popen[bytes] | WindowsDaemonProcess", core.spawn_daemon(
         argv, display=display, contained_fallback=contained_last_resort,
         instance=DaemonInstanceSpec("agent-bridge", Path(root), Path(__file__).resolve()),
         **launch,
-    )
+    ))
 
 
-def _spawn_detached_argv(argv: list[str]):
+def _spawn_detached_argv(argv: list[str]) -> Popen[bytes] | WindowsDaemonProcess:
     """Spawn ``argv`` as a detached, job-surviving bridge process; return its handle.
 
     Never the caller's ambient cwd: this is a long-lived supervised daemon that
@@ -451,11 +458,11 @@ def _spawn_detached_argv(argv: list[str]):
     durable install dir where its logs also live.
     """
     return _launch_bridge_daemon(
-        argv, display="agent-bridge service", contained_last_resort=True
+        argv, display="agent-bridge service", contained_last_resort=False
     )
 
 
-def _spawn_detached_daemon():
+def _spawn_detached_daemon() -> Popen[bytes] | WindowsDaemonProcess:
     """Spawn ``agent-bridge start`` through the job-surviving launch path."""
     return _spawn_detached_argv(_daemon_launch_argv())
 
@@ -466,7 +473,10 @@ def _spawn_watchdog_replacement(
     start_args: list[str] | None = None,
     active_port: int | None = None,
 ) -> None:
-    """Schedule a fresh daemon after the wedged Windows process releases its lock."""
+    """Schedule the selected daemon after the wedged process releases its lock."""
+    from .install_paths import install_dir
+    from .source_start import resolve_selected_slot_python
+
     if os.name == "nt":
         from .service_process_identity import WINDOWS_WATCHDOG_START_CODE
 
@@ -493,21 +503,32 @@ def _spawn_watchdog_replacement(
             serving_port = None
         if serving_port == active_port:
             original_args.remove("--passive")
-    argv = [sys.executable, "-c", code, str(delay), *original_args]
+    replacement_python = resolve_selected_slot_python(
+        install_dir(), fallback=sys.executable,
+    )
+    argv = [replacement_python, "-c", code, str(delay), *original_args]
     _core()._spawn_detached_argv(argv)
 
 
-def _watchdog_dead(reason: str, *, active_port: int | None = None) -> None:
-    """Restart the Windows frontend promptly, then hard-exit the wedged one."""
+def _watchdog_dead(reason: str, *, active_port: int | None = None) -> bool:
+    """Restart the Windows frontend promptly, then hard-exit the wedged one.
+
+    When no durable replacement can be scheduled (for example a WMI launch
+    timing out on a loaded host), exiting would leave no Bridge at all, while
+    this process may merely be slow. Keep it alive and return False so the
+    watchdog keeps supervising and retries the handoff after a longer wait.
+    """
     from .watchdog import _force_exit, _record_event
 
     _record_event("replacement-requested", reason)
     try:
         _core()._spawn_watchdog_replacement(active_port=active_port)
-        _record_event("replacement-scheduled", reason)
     except Exception as exc:
-        _record_event("replacement-failed", type(exc).__name__)
+        _record_event("replacement-failed", f"{type(exc).__name__}; continuing to serve")
+        return False
+    _record_event("replacement-scheduled", reason)
     _force_exit(reason)
+    return True
 
 
 def _acquire_ensure_lock() -> int | None:
@@ -549,30 +570,32 @@ def _release_ensure_lock(fd: int) -> None:
 
 def _wait_for_ensure_owner() -> bool:
     """Follow a concurrent ensure from process appearance through liveness."""
-    import time
+    from .client_read_budget import pause, remaining
 
     core = _core()
     for _ in range(int(core._ENSURE_BACKOFF_S)):
+        remaining()
         if core._service_is_running():
             return True
         if core._service_process_is_live():
-            return core._wait_for_service_start()
+            return cast(bool, core._wait_for_service_start())
         if not os.path.exists(core._ENSURE_LOCK):
-            return core._wait_for_service_start()
-        time.sleep(1)
-    return core._service_is_running()
+            return cast(bool, core._wait_for_service_start())
+        pause(1.0)
+    return cast(bool, core._service_is_running())
 
 
 #: Waits (seconds) before re-probing a forwarded bridge that did not answer.
 _FORWARD_RETRY_DELAYS_S = (1.0, 2.0, 4.0)
 
 
-def _await_forwarded_bridge(core) -> bool:
+def _await_forwarded_bridge(core: ModuleType) -> bool:
     """Re-probe a forwarded bridge with backoff; never start a daemon over it."""
-    import time
+    from .client_read_budget import pause, remaining
 
     for delay in _FORWARD_RETRY_DELAYS_S:
-        time.sleep(delay)
+        remaining()
+        pause(delay)
         if core._service_is_running():
             return True
     print(
@@ -584,18 +607,28 @@ def _await_forwarded_bridge(core) -> bool:
     return False
 
 
+def _reap_stale_active_route(core: ModuleType) -> bool:
+    from .service_process_state import _reap_stale_active_route as _impl
+
+    return _impl(core)
+
+
 def _ensure_daemon() -> bool:
     """Boot the daemon if it is down, so a daemon-touching command self-heals."""
     import time
+    from .client_read_budget import pause, remaining
 
     core = _core()
+    remaining()
     if os.environ.get("AGENT_BRIDGE_NO_ENSURE") == "1":
-        return core._service_is_running()
+        return cast(bool, core._service_is_running())
     if core._service_is_running():
         return True
     if core._active_endpoint_is_forward():
         return _await_forwarded_bridge(core)
     if core._reconcile_live_dynamic_daemon():
+        return True
+    if _reap_stale_active_route(core):
         return True
     if core._service_process_is_live() and core._wait_for_service_start():
         return True
@@ -607,16 +640,17 @@ def _ensure_daemon() -> bool:
         last_attempt = 0.0
     if now - last_attempt < core._ENSURE_BACKOFF_S:
         if core._service_process_is_live():
-            return core._wait_for_service_start()
+            return cast(bool, core._wait_for_service_start())
         if os.path.exists(core._ENSURE_LOCK):
-            return core._wait_for_ensure_owner()
-        return core._service_is_running()
+            return cast(bool, core._wait_for_ensure_owner())
+        return cast(bool, core._service_is_running())
 
     fd = core._acquire_ensure_lock()
     if fd is None:
-        return core._wait_for_ensure_owner()
+        return cast(bool, core._wait_for_ensure_owner())
     lock_held = True
     try:
+        remaining()
         if core._service_is_running():
             return True
         if core._active_endpoint_is_forward():
@@ -626,7 +660,7 @@ def _ensure_daemon() -> bool:
         if core._service_process_is_live():
             core._release_ensure_lock(fd)
             lock_held = False
-            return core._wait_for_service_start()
+            return cast(bool, core._wait_for_service_start())
         try:
             with open(core._ENSURE_MARKER, "w") as fh:
                 fh.write(str(now))
@@ -638,7 +672,7 @@ def _ensure_daemon() -> bool:
             return _await_forwarded_bridge(core)
         core._spawn_detached_daemon()
         for _ in range(20):
-            time.sleep(1)
+            pause(1.0)
             if core._service_is_running():
                 return True
         return False
@@ -647,7 +681,7 @@ def _ensure_daemon() -> bool:
             core._release_ensure_lock(fd)
 
 
-def _record_started_pid(handle) -> None:
+def _record_started_pid(handle: Popen[bytes] | WindowsDaemonProcess | None) -> None:
     """Record the actual daemon's pid for direct and brokered starts alike."""
     if handle is None:
         return
@@ -684,8 +718,11 @@ def _service_start(direct: bool = False) -> None:
     if core._reconcile_live_dynamic_daemon():
         print(f"[OK] agent-bridge recovered dynamic route (port {core._service_port()})")
         return
+    if _reap_stale_active_route(core):
+        print(f"[OK] agent-bridge recovered live route (port {core._service_port()})")
+        return
 
-    used_platform_manager = False
+    platform_manager: str | None = None
     if direct:
         from agent_procutil import DaemonSpawnError
 
@@ -703,22 +740,49 @@ def _service_start(direct: bool = False) -> None:
         _record_started_pid(handle)
     elif core._systemd_available():
         sp.run(["systemctl", "--user", "start", core._SYSTEMD_UNIT])
-        used_platform_manager = True
+        platform_manager = "systemd"
     elif sys.platform == "win32" and core._win_task_exists():
         sp.run(["schtasks", "/Run", "/TN", core._WIN_TASK_NAME], capture_output=True, text=True)
-        used_platform_manager = True
+        platform_manager = "win_task"
     else:
         core._spawn_detached_daemon()
 
-    if core._wait_for_service_start():
+    def _wait_start(*, mgr: str | None = None) -> bool:
+        import inspect
+
+        wait_fn = core._wait_for_service_start
+        if mgr is not None:
+            try:
+                if "platform_manager" in inspect.signature(wait_fn).parameters:
+                    return cast(bool, wait_fn(platform_manager=mgr))
+            except (TypeError, ValueError):
+                pass
+        return cast(bool, wait_fn())
+
+    if _wait_start(mgr=platform_manager):
         print(f"[OK] agent-bridge started (port {core._service_port()})")
         return
 
-    if used_platform_manager:
-        core._spawn_detached_daemon()
-        if core._wait_for_service_start():
+    if platform_manager is not None:
+        from .service_process_state import _ensure_lock_is_fresh, _win_task_is_running
+
+        if core._service_is_running() or core._reconcile_live_dynamic_daemon():
             print(f"[OK] agent-bridge started (port {core._service_port()})")
             return
+        in_progress = (
+            core._service_process_is_live()
+            or _ensure_lock_is_fresh()
+            or (platform_manager == "win_task" and _win_task_is_running())
+        )
+        if in_progress:
+            if _wait_start(mgr=platform_manager):
+                print(f"[OK] agent-bridge started (port {core._service_port()})")
+                return
+        else:
+            core._spawn_detached_daemon()
+            if _wait_start():
+                print(f"[OK] agent-bridge started (port {core._service_port()})")
+                return
 
     print(
         "[WARN] agent-bridge start issued but health check did not pass yet "
@@ -751,9 +815,10 @@ def _service_stop() -> None:
     # the forward's bind. Its lock holder is still a victim: the ssh process
     # carrying a forward never holds this lock, and `_pid_from_lock` only
     # returns a live agent-bridge holder.
-    fixed_ports = {0, core._configured_port()}
+    cfg_port = core._configured_port()
+    fixed_ports = {0, cfg_port} if cfg_port and cfg_port > 0 else {0}
     victims = {core._read_pid_file(), *(core._pid_from_lock(p) for p in fixed_ports)}
-    if not core._active_endpoint_is_forward():
+    if not core._active_endpoint_is_forward() and port and port > 0:
         # A forwarded port is held by the ssh session carrying the forward.
         victims |= {core._pid_from_lock(port)}
         port_pid = core._pid_on_port(port)
@@ -831,18 +896,25 @@ def _cmd_service(
         else:
             venue_cli._cmd_deploy(args, conditional=conditional, routing_dir=routing_dir)
     elif action == "status":
-        core._cmd_status(args)
+        status_args = argparse.Namespace(**vars(args), _service_status_probe=True)
+        core._cmd_status(status_args)
         pid = core._service_pid()
         if pid:
             print(f"  PID:  {pid}")
-        print(f"  Port: {core._service_port()}")
+        port = core._service_port()
+        if port and port > 0:
+            print(f"  Port: {port}")
+        else:
+            print("  Port: none (no live dynamic endpoint in active.json)")
         core._print_reconcile_status()
     else:
         print("Usage: agent-bridge service {start|stop|restart|status}", file=sys.stderr)
         sys.exit(1)
 
 
-def register_service_control_commands(sub: argparse._SubParsersAction) -> None:
+def register_service_control_commands(
+    sub: argparse._SubParsersAction[argparse.ArgumentParser],
+) -> None:
     service_p = sub.add_parser(
         "service",
         help="Control the agent-bridge daemon (start/stop/restart/status)",

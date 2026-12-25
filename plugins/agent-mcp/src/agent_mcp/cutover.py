@@ -47,16 +47,19 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urlparse
+
+if TYPE_CHECKING:
+    from agent_procutil.daemon_broker import WindowsDaemonProcess
 
 
 class ControlError(OSError):
     """The control channel could not be reached or gave a malformed reply."""
 
 
-def control_request(host: str, port: int, token: str, req: dict,
-                    *, timeout: float = 5.0) -> dict:
+def control_request(host: str, port: int, token: str, req: dict[str, Any],
+                    *, timeout: float = 5.0) -> dict[str, Any]:
     """Send one line-JSON op to a daemon's control channel; return its reply.
 
     Synchronous + stdlib-only: the ``zdd.cutover.CutoverOrchestrator`` callbacks
@@ -99,7 +102,8 @@ def pick_free_port() -> int:
     s = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
     try:
         s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+        port: int = s.getsockname()[1]
+        return port
     finally:
         s.close()
 
@@ -116,9 +120,12 @@ class _CutoverContext:
     token_by_port: dict[int, str]
     config_home: Path | None = None
     fixed_socket: Path | None = None
+    advertised_runtime_root: str | None = None
 
 
-def spawn_passive_daemon(ctx: _CutoverContext, control_port: int) -> subprocess.Popen:
+def spawn_passive_daemon(
+    ctx: _CutoverContext, control_port: int,
+) -> subprocess.Popen[Any] | WindowsDaemonProcess:
     """``zdd`` ``spawn_passive`` callback: launch the installed code as a
     passive ``serve`` instance on its own data socket + this control port.
 
@@ -140,6 +147,7 @@ def spawn_passive_daemon(ctx: _CutoverContext, control_port: int) -> subprocess.
     """
     from agent_procutil import spawn_daemon, windowless_python, windowless_python_env
 
+    from . import source_serving
     from .sockio import daemon_env_overrides
 
     # Anchor every path against THIS process's cwd before the spawn: the
@@ -157,6 +165,9 @@ def spawn_passive_daemon(ctx: _CutoverContext, control_port: int) -> subprocess.
     if ctx.fixed_socket is not None:
         env_overrides["AGENT_MCP_SERVE_SOCKET"] = os.path.abspath(ctx.fixed_socket)
     env_overrides["AGENT_MCP_CONTROL_TOKEN"] = ctx.new_control_token
+    advertised_root = getattr(ctx, "advertised_runtime_root", None)
+    if isinstance(advertised_root, str) and advertised_root:
+        env_overrides[source_serving.ADVERTISED_ROOT_ENV] = advertised_root
     env_overrides.update(windowless_python_env(python))
     home.mkdir(parents=True, exist_ok=True)
     proc = spawn_daemon(cmd, cwd=home, log_path=log_path,
@@ -195,15 +206,18 @@ class CutoverClient:
         self._ctx = ctx
 
     def _token(self) -> str:
-        token = self._ctx.token_by_port.get(self._port)
+        port = self._port
+        token = self._ctx.token_by_port.get(port) if port is not None else None
         if token is None:
             raise ControlError(
                 f"no known control token for port {self._port}; "
                 "cannot authenticate to this generation")
         return token
 
-    def _request(self, req: dict, *, timeout: float = 5.0) -> dict:
-        return control_request(self._host, self._port, self._token(), req, timeout=timeout)
+    def _request(self, req: dict[str, Any], *, timeout: float = 5.0) -> dict[str, Any]:
+        # ``_token()`` refuses an unknown (including absent) port first.
+        token = self._token()
+        return control_request(self._host, cast(int, self._port), token, req, timeout=timeout)
 
     def health(self) -> dict[str, Any]:
         return self._request({"op": "ping"})
@@ -341,7 +355,7 @@ def source_fixed_socket() -> Path:
     ))
 
 
-def source_handle_state(fixed: Path) -> tuple:
+def source_handle_state(fixed: Path) -> tuple[Any, ...]:
     """Retain actual data-handle custody without a second identity protocol."""
     from . import serve
 
@@ -364,6 +378,7 @@ def source_handle_state(fixed: Path) -> tuple:
         info = path.lstat()
     except FileNotFoundError:
         return ("absent",)
+    content: str | bytes | None
     if serve._HAS_AF_UNIX:
         if stat.S_ISLNK(info.st_mode):
             content = os.readlink(path)
@@ -418,23 +433,28 @@ def source_data_owner(fixed: Path) -> int | None:
 
     if serve._HAS_AF_UNIX:
         darwin = sys.platform == "darwin"
-        if not darwin and not hasattr(_socket, "SO_PEERCRED"):
+        # Platform-only socket constants: absent ones refuse, never AttributeError.
+        unix_family: int | None = getattr(_socket, "AF_UNIX", None)
+        peer_credentials: int | None = (
+            None if darwin else getattr(_socket, "SO_PEERCRED", None)
+        )
+        if unix_family is None or (not darwin and peer_credentials is None):
             raise ControlError("Native Unix data-listener identity is unavailable")
-        with _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM) as peer:
+        with _socket.socket(unix_family, _socket.SOCK_STREAM) as peer:
             peer.settimeout(0.25)
             try:
                 peer.connect(str(fixed))
             except (FileNotFoundError, ConnectionRefusedError):
                 return None
             try:
-                if darwin:
+                if peer_credentials is None:
                     # Darwin sys/un.h: SOL_LOCAL=0, LOCAL_PEERPID=2. Unlike
                     # getpeereid(), this returns the connected peer's native PID.
                     identity = peer.getsockopt(0, 2, struct.calcsize("i"))
-                    pid = struct.unpack("i", identity)[0]
+                    pid: int = struct.unpack("i", identity)[0]
                 else:
                     identity = peer.getsockopt(
-                        _socket.SOL_SOCKET, _socket.SO_PEERCRED, struct.calcsize("3i"),
+                        _socket.SOL_SOCKET, peer_credentials, struct.calcsize("3i"),
                     )
                     pid = struct.unpack("3i", identity)[0]
             except (OSError, struct.error) as error:
@@ -488,7 +508,7 @@ def source_data_owner(fixed: Path) -> int | None:
     raise ControlError("Native TCP listener table changed during inspection")
 
 
-def _require_selected(layout: tuple) -> None:
+def _require_selected(layout: tuple[Any, ...]) -> None:
     path = layout[2] / "current-version"
     try:
         info = path.lstat()
@@ -511,7 +531,14 @@ def _require_selected(layout: tuple) -> None:
         raise ControlError("MCP callback slot is not the selected generation")
 
 
-def _installed_slot(*, require_selected: bool = True) -> tuple:
+def _same_directory(first: Path, second: Path) -> bool:
+    """Plain and ``\\\\?\\`` extended spellings name the same installation root."""
+    from .source_serving import same_directory
+
+    return same_directory(first, second)
+
+
+def _installed_slot(*, require_selected: bool = True) -> tuple[Any, ...]:
     from importlib.metadata import PackageNotFoundError, version
 
     from agent_procutil._daemon_instance_identity import runtime_slot_paths
@@ -523,7 +550,7 @@ def _installed_slot(*, require_selected: bool = True) -> tuple:
     if layout is None or not Path(__file__).resolve().is_relative_to(prefix.resolve()):
         raise ControlError("MCP callback is not running from its installed slot environment")
     declared_root = os.environ.get("AGENT_MCP_INSTALL_DIR")
-    if declared_root and Path(declared_root).resolve() != Path(layout[2]).resolve():
+    if declared_root and not _same_directory(Path(declared_root), Path(layout[2])):
         raise ControlError("MCP callback installation root differs from its physical slot")
     for parent in (prefix, *prefix.parents):
         info = parent.lstat()
@@ -547,17 +574,17 @@ def _installed_slot(*, require_selected: bool = True) -> tuple:
     return layout
 
 
-def _configured_readiness() -> dict:
+def _configured_readiness() -> dict[str, Any]:
     from .installer_readiness import configured_readiness
 
     return configured_readiness()
 
 
-def _intent_path(layout: tuple) -> Path:
+def _intent_path(layout: tuple[Any, ...]) -> Path:
     return Path(layout[1]) / ".mcp-serving-intent.json"
 
 
-def _read_intent(path: Path, generation: str) -> dict:
+def _read_intent(path: Path, generation: str) -> dict[str, Any]:
     info = path.lstat()
     if (
         not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
@@ -577,7 +604,7 @@ def _read_intent(path: Path, generation: str) -> dict:
     return record
 
 
-def source_setup() -> dict:
+def source_setup() -> dict[str, Any]:
     """Prepare a physical candidate's serving intent before selector publication."""
     layout = _installed_slot(require_selected=False)
     readiness = _configured_readiness()
@@ -604,7 +631,7 @@ def source_setup() -> dict:
     return {"ok": True, "state": readiness["state"], "wanted": wanted}
 
 
-def source_start() -> dict:
+def source_start() -> dict[str, Any]:
     """Apply only the selected installed slot's preserved optional serving intent."""
     layout = _installed_slot()
     if os.environ.get("AGENT_MCP_NO_SERVE") or os.environ.get("AGENT_MCP_NO_CUTOVER"):
@@ -622,7 +649,7 @@ def source_start() -> dict:
     )
 
 
-def run_source_startup(*, health_timeout: float = 60.0) -> dict:
+def run_source_startup(*, health_timeout: float = 60.0) -> dict[str, Any]:
     """Start selected Source code without controlling its predecessor."""
     from .source_build import is_source_build_version
 
@@ -633,9 +660,9 @@ def run_source_startup(*, health_timeout: float = 60.0) -> dict:
 
 
 def _run_slot_startup(
-    layout: tuple, physical_version: str, *, health_timeout: float,
+    layout: tuple[Any, ...], physical_version: str, *, health_timeout: float,
     fixed_socket: str | Path | None = None,
-) -> dict:
+) -> dict[str, Any]:
     from zdd import CutoverLock, routing
     from zdd.diagnostics import process_start_time
 
@@ -644,6 +671,7 @@ def _run_slot_startup(
     if not 0 < health_timeout <= 3600:
         raise ControlError("Source startup requires a bounded positive health timeout")
     _require_selected(layout)
+    runtime_root = Path(layout[2])
     fixed = Path(sockio.absolute_handle(fixed_socket)) if fixed_socket is not None else source_fixed_socket()
     home = fixed.parent
     home.mkdir(parents=True, exist_ok=True)
@@ -655,7 +683,9 @@ def _run_slot_startup(
         raw = table.get("active")
         previous = routing.Endpoint.from_dict(raw) if isinstance(raw, dict) else None
 
-        def refuse_existing_owner(current_raw, *, qualify_installation=True):
+        def refuse_existing_owner(
+            current_raw: Any, *, qualify_installation: bool = True,
+        ) -> str | None:
             current = (
                 routing.Endpoint.from_dict(current_raw) if isinstance(current_raw, dict)
                 else None
@@ -676,14 +706,14 @@ def _run_slot_startup(
             ):
                 return "MCP data listener has an unknown or foreign native owner"
             if qualify_installation and current is not None and routing._pid_alive(current.pid):
-                source_serving.require_installation_owner(fixed, current, Path(layout[2]))
+                source_serving.require_installation_owner(fixed, current, runtime_root)
             return None
 
         refusal = refuse_existing_owner(raw, qualify_installation=False)
         if refusal:
             raise routing.ActivePublicationRefused(refusal)
-        reusable = source_serving.ready_owner(
-            fixed, previous, physical_version, runtime_root=Path(layout[2]), deadline=deadline,
+        reusable, incumbent_root = source_serving.incumbent_owner(
+            fixed, previous, physical_version, runtime_root=runtime_root, deadline=deadline,
         )
         _require_selected(layout)
         if reusable is not None:
@@ -715,7 +745,8 @@ def _run_slot_startup(
             generation += 1
         ctx = _CutoverContext(
             home, candidate_socket, home / f"serve-g{generation}.log",
-            secrets.token_hex(16), None, {}, config_home=ipc.default_home_dir(), fixed_socket=fixed,
+            secrets.token_hex(16), None, {}, config_home=ipc.default_home_dir(),
+            fixed_socket=fixed, advertised_runtime_root=incumbent_root,
         )
         port = pick_free_port()
         process = spawn_passive_daemon(ctx, port)
@@ -737,7 +768,7 @@ def _run_slot_startup(
                     and not reply.get("draining") and reply.get("pid") == process.pid
                     and reply.get("version") == physical_version
                     and reply.get("data_socket") == str(ctx.new_socket_path)
-                    and source_serving.installation_matches(reply, Path(layout[2]))
+                    and source_serving.installation_matches(reply, runtime_root)
                 ):
                     break
                 if process.poll() is not None or time.monotonic() >= deadline:
@@ -750,7 +781,7 @@ def _run_slot_startup(
                 generation=generation, process_start_time=birth,
             )
 
-            def refuse_current(current_raw):
+            def refuse_current(current_raw: dict[str, Any] | None) -> str | None:
                 _require_selected(layout)
                 if source_handle_state(fixed) != handle:
                     return "MCP data handle changed before source publication"
@@ -767,7 +798,7 @@ def _run_slot_startup(
             serve.flip_data_handle(ctx.new_socket_path, legacy_path=fixed, expected_state=handle)
             return {
                 "ok": True, "pid": process.pid, "version": physical_version,
-                "data_socket": str(ctx.new_socket_path), "runtime_root": str(layout[2]),
+                "data_socket": str(ctx.new_socket_path), "runtime_root": str(runtime_root),
             }
         except BaseException as error:
             if publication_attempted:
@@ -802,7 +833,7 @@ def _protect_drain_diagnostic(result: Any) -> None:
 
 
 def run_cutover(*, health_timeout: float = 60.0, drain_timeout: float = 300.0,
-               force: bool = False, require_live_daemon: bool = False) -> dict:
+               force: bool = False, require_live_daemon: bool = False) -> dict[str, Any]:
     """Drive one cutover of the resident ``serve`` daemon. Returns a result
     dict; the CLI (`_cmd_cutover` in `__main__.py`) owns how it's printed.
 

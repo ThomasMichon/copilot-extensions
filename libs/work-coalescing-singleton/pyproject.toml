@@ -3,6 +3,10 @@ requires = ["setuptools>=68.0"]
 build-backend = "setuptools.build_meta"
 
 [tool.uv]
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "src/work_coalescing_singleton/**/*.py" },
+]
 exclude-newer = "7 days"
 
 [project]
@@ -11,7 +15,7 @@ version = "0.1.0-dev3"
 description = "Work-coalescing singleton daemon shape: coalesce/refcount/idle-exit wire protocol + client, for Copilot CLI plugins"
 readme = "README.md"
 license = "MIT"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 authors = [
     { name = "Thomas Michon" }
 ]

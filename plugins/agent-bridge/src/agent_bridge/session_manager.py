@@ -22,9 +22,10 @@ from typing import TYPE_CHECKING, Any
 from agent_procutil import no_window_flags
 
 from .events import EventLog
-from .models import SessionStatus
+from .session_status import SessionStatus
 from .provider_process import run_captured
 from .session_host_liveness import _HostLivenessMixin
+from .session_launch_lock import SessionLaunchLock
 from .session_lifecycle_cli import _agent_worktrees_environment, _agent_worktrees_launch_prefix
 from .session_recovery_dormancy import (
     _BACKGROUND_RECOVERY_IDLE_DORMANCY_AFTER,  # noqa: F401 -- re-exported for tests
@@ -221,10 +222,17 @@ def _container_remote_child_argv(
     *,
     acp_command_override: str | None = None,
     copilot_args: list[str] | None = None,
+    remote_cwd: str | None = None,
 ) -> list[str]:
     """Build the far-side child command from provider env + bridge policy."""
     from .container_preference_launch import container_child_argv
 
+    if remote_cwd and not acp_command_override:
+        from .subtree_targeting import retarget_container_inputs
+
+        container_target, prepared = retarget_container_inputs(
+            container_target, prepared, remote_cwd,
+        )
     return container_child_argv(
         container_target, prepared, plugin_dirs,
         acp_command_override=acp_command_override, copilot_args=copilot_args,
@@ -302,10 +310,10 @@ def _codespace_claim_key(target: "SpawnTarget") -> tuple[str, str] | None:
     cs = getattr(target, "codespace", None)
     if isinstance(cs, dict) and cs.get("name"):
         name = cs["name"]
-    elif getattr(target, "spawn_command", None):
+    elif command := getattr(target, "spawn_command", None):
         from .session_host.codespace_transport import parse_codespace_target
 
-        parsed = parse_codespace_target(target.spawn_command)
+        parsed = parse_codespace_target(command)
         if parsed:
             name = parsed.get("name")
     if not name:
@@ -316,26 +324,27 @@ def _codespace_claim_key(target: "SpawnTarget") -> tuple[str, str] | None:
         identity = overrides["codespace_claim"]
         if not isinstance(identity, dict):
             return None
-        key = identity.get("name"), identity.get("owner")
-        return key if all(isinstance(value, str) and value for value in key) else None
+        claim_name, claim_owner = identity.get("name"), identity.get("owner")
+        if isinstance(claim_name, str) and claim_name and isinstance(claim_owner, str) and claim_owner:
+            return claim_name, claim_owner
+        return None
     owner = getattr(target, "caller_worktree", None)
     if not owner:
         return None
     return name, owner
 
 
+_CODESPACE_CLAIM_RELEASE_TIMEOUT_SECONDS = 90
+_VENUE_CLAIM_TIMEOUT_SECONDS = 30
+
+
 def _run_venue_claim(
-    command: list[str], *, target_name: str, kind: str,
+    command: list[str], *, target_name: str, kind: str, cwd: str | None = None,
 ) -> tuple[str, str]:
     """Shell a claim-provider CLI's conflict-check command and interpret its
-    busy/coordination-rejected/ok exit code.
-
-    Shared by the CodeSpace and container claim seams (#897 /
-    codespace-venue-pool Phase 2b parity) so the subprocess-and-exit-code
-    plumbing lives in one place rather than being copy-pasted per venue kind.
-    """
+    busy/coordination-rejected/ok exit code."""
     try:
-        result = run_captured(command, timeout=30)
+        result = run_captured(command, timeout=_VENUE_CLAIM_TIMEOUT_SECONDS, cwd=cwd) if cwd is not None else run_captured(command, timeout=_VENUE_CLAIM_TIMEOUT_SECONDS)
     except Exception as exc:
         log.info("%s claim skipped for %s: %s", kind, target_name, exc)
         return "ok", ""
@@ -362,22 +371,7 @@ def _claim_codespace(
     *,
     holder_ref: str | None = None,
 ) -> tuple[str, str]:
-    """Acquire the exclusive, worktree-keyed CodeSpace claim before the
-    Session-Host transport is established (#897 Increment B step 2).
-
-    Session-Host dispatch never runs ``agent-codespaces ssh``, so the
-    direct-path claim enforcement is bypassed for a bridge dispatch -- this is
-    where the daemon closes that gap. Shells the ``agent-codespaces claim`` seam
-    rather than importing ``agent_codespaces`` in the bridge venv (#796), so the
-    two separately-versioned plugin venvs stay decoupled; mirrors
-    ``gh_account``'s shell-out-to-a-sibling-binstub pattern.
-
-    Returns ``("ok", "")`` after an allowed claim attempt,
-    ``("skipped", "")`` when no claim was attempted,
-    ``("conflict", detail)`` for a live owner conflict, or
-    ``("coordination-rejected", detail)`` for a compatible binding rejection.
-    Uncertain attempted outcomes conservatively remain cleanup-owned.
-    """
+    """Acquire the exclusive, worktree-keyed CodeSpace claim off-loop before transport (#897)."""
     if os.environ.get("AGENT_CODESPACES_DISABLE_CLAIM") and not holder_ref:
         return "skipped", ""
     if not codespace_name or (not owner and not holder_ref):
@@ -390,7 +384,7 @@ def _claim_codespace(
         command.extend(["--owner", owner])
     if holder_ref:
         command.extend(["--holder-ref", holder_ref])
-    return _run_venue_claim(command, target_name=codespace_name, kind="CodeSpace")
+    return _run_venue_claim(command, target_name=codespace_name, kind="CodeSpace", cwd=owner if owner and os.path.isdir(owner) else None)
 
 
 def _release_codespace_claim(codespace_name: str, owner: str) -> bool:
@@ -406,11 +400,12 @@ def _release_codespace_claim(codespace_name: str, owner: str) -> bool:
         log.warning("CodeSpace claim release provider is unavailable")
         return False
     try:
-        result = run_captured(
-            [*command, "release-claim", codespace_name, "--owner", owner], timeout=30,
-            env={key: value for key, value in os.environ.items()
-                 if key.upper() != "AGENT_CODESPACES_DISABLE_CLAIM"},
-        )
+        release_env = {k: v for k, v in os.environ.items() if k.upper() != "AGENT_CODESPACES_DISABLE_CLAIM"}
+        argv = [*command, "release-claim", codespace_name, "--owner", owner]
+        result = run_captured(argv, timeout=_CODESPACE_CLAIM_RELEASE_TIMEOUT_SECONDS, env=release_env, cwd=owner) if os.path.isdir(owner) else run_captured(argv, timeout=_CODESPACE_CLAIM_RELEASE_TIMEOUT_SECONDS, env=release_env)
+    except subprocess.TimeoutExpired:
+        log.warning("CodeSpace claim release timed out after %ss", _CODESPACE_CLAIM_RELEASE_TIMEOUT_SECONDS)
+        return False
     except Exception as exc:
         log.warning("CodeSpace claim release failed (%s)", type(exc).__name__)
         return False
@@ -486,13 +481,15 @@ def _release_container_claim(container_name: str, owner: str) -> bool:
     if not binstub:
         return False
     try:
-        result = subprocess.run(
-            [binstub, "release", container_name],
-            capture_output=True, text=True, timeout=30,
-            creationflags=no_window_flags(),
-        )
-    except Exception:
+        result = subprocess.run([binstub, "release", container_name], capture_output=True, text=True, timeout=_VENUE_CLAIM_TIMEOUT_SECONDS, creationflags=no_window_flags())
+    except subprocess.TimeoutExpired:
+        log.warning("Container claim release timed out after %ss", _VENUE_CLAIM_TIMEOUT_SECONDS)
         return False
+    except Exception as exc:
+        log.warning("Container claim release failed (%s)", type(exc).__name__)
+        return False
+    if result.returncode:
+        log.warning("Container claim release exited %s", result.returncode)
     return result.returncode == 0
 
 
@@ -573,12 +570,17 @@ class ProviderTargetRefreshError(RuntimeError):
         "provider configuration or recreate the session."
     )
 
+    def __init__(self, message: str = "", *, public_message: str | None = None) -> None:
+        super().__init__(message)
+        if public_message is not None:
+            self.public_message = public_message
+
 
 def _workspace_key(
     agent_name: str | None,
     target: SpawnTarget,
     caller_id: str | None,
-) -> tuple | None:
+) -> tuple[str, str] | None:
     """Compute the concurrency key for a session, or None if unguarded.
 
     A "workspace" is a checkout that can hold at most one active session.
@@ -769,8 +771,11 @@ class Session:
         self.client: AcpClient | None = None
         self._local_launch_owner: LocalLaunchOwner | None = None
         self._retained_recovery_owner: Any = None
+        self._remote_recovery_probes = 0
         self._native_turn_transport: NativeTurnTransport | AcquisitionHostTransport | None = None
         self._handoff_in_progress = False
+        self.awaiting_maintenance_refresh = False
+        self.refreshed_status: tuple[int, SessionStatus] | None = None
         self._remote_affinity_cookies: Any = None
         self._remote_requested_session_id: str | None = None
         self.status = SessionStatus.CREATED
@@ -809,6 +814,7 @@ class Session:
         self.subscriber_count = 0
         self.event_log: EventLog | None = None
         self.acp_session_id: str | None = None
+        self.successor_id: str | None = None
         # Effective per-session MCP configuration for any within-daemon fresh
         # recreation. Deliberately in-memory only: MCP definitions may contain
         # launch credentials and must not be serialized into sessions.db.
@@ -818,8 +824,8 @@ class Session:
         # `PROGRESS: key=value` lines (e.g. build=ok, commit=<sha>, pr=<id>) --
         # captured from agent_message text and surfaced in status (#46.3).
         self.progress: dict[str, str] = {}
-        self._prompt_task: asyncio.Task | None = None
-        self._lifecycle_lock = asyncio.Lock()
+        self._prompt_task: asyncio.Task[None] | None = None
+        self._lifecycle_lock = SessionLaunchLock()
         self._codespace_ownership_lock = asyncio.Lock()
         self._turn_start_lock = asyncio.Lock()
         # Set when a context-pressure handoff is owed but the session is not yet
@@ -828,6 +834,7 @@ class Session:
         self._handoff_pending = False
         self._stop_requested = False  # a stop's notice was admitted: no auto-handoff until stopped/resumed
         self._stop_notices = 0  # every stop notice admitted, ever: a handoff detects one arriving mid-flight
+        self._stop_settling = False  # an explicit stop is cancelling the turn: no new turn, drain or auto-handoff
 
     @property
     def pid(self) -> int | None:
@@ -859,6 +866,24 @@ class Session:
 
     def touch(self) -> None:
         self.updated_at = time.time()
+
+    def finish_inherited_refresh(self) -> None:
+        """Record the status this refresh applied, so readers never mistake a transient local status for it."""
+        self.awaiting_maintenance_refresh = False
+        self.refreshed_status = ((self.refreshed_status[0] if self.refreshed_status else 0) + 1, self.status)
+
+    def metadata_in_use(self, *, include_readers: bool = True) -> bool:
+        return (
+            self.client is not None
+            or self._local_launch_owner is not None
+            or self._native_turn_transport is not None
+            or self._handoff_in_progress
+            or (include_readers and self.subscriber_count > 0)
+            or self._lifecycle_lock.locked()
+            or self._codespace_ownership_lock.locked()
+            or self._turn_start_lock.locked()
+            or (self._prompt_task is not None and not self._prompt_task.done())
+        )
 
     def note_heartbeat(self, now: float | None = None) -> None:
         """Record that the transport was confirmed alive (periodic beat)."""
@@ -906,16 +931,13 @@ class Session:
     def public_state(self) -> tuple[SessionStatus, bool, str | None]:
         """Return a consistent status, at-rest, and liveness projection."""
         at_rest = self.is_at_rest()
-        return (
-            SessionStatus.IDLE if at_rest else self.status,
-            at_rest,
-            None if at_rest else self.liveness_state(),
-        )
+        return (SessionStatus.IDLE if at_rest else self.status, at_rest, None if at_rest else self.liveness_state())
 
 
 from .session_core import _SessionCoreMixin
 from .session_handoff import _SessionHandoffMixin
 from .session_host_connection import _SessionHostConnectionMixin
+from .remote_probe_custody import _RemoteProbeCustodyMixin
 from .session_host_recovery import _SessionHostRecoveryMixin
 from .session_lifecycle import _SessionLifecycleMixin
 from .session_monitoring import _SessionMonitoringMixin
@@ -960,6 +982,7 @@ class SessionManager(
     _HostLivenessMixin,
     _SessionHostConnectionMixin,
     _SessionParityMixin,
+    _RemoteProbeCustodyMixin,
     _SessionHostRecoveryMixin,
     _SessionMonitoringMixin,
     _SessionStartMixin,

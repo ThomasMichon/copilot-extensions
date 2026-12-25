@@ -24,9 +24,10 @@ description: >-
 
 > **Before you start — readiness (standalone runtime).** The runtime does not
 > require agent-worktrees, agent-bridge, or a harness. In an agent session,
-> invoke the exact `argv` from the agent-ssh session command catalog; the
-> payload-local command self-provisions on first use. Do not search `PATH` or
-> substitute a same-named command from another payload. Outside an agent
+> invoke `agent-ssh` directly on `PATH` (`~/.local/bin`, or `.local/bin/agent-ssh`
+> in the session folder when `PATH` was not inherited). For discovery, use
+> an existing runtime with `AGENT_SSH_NO_SELFPROVISION=1` scoped to the child.
+> If unavailable, report the gap; never install just to inspect. Outside an agent
 > session, stamp a management binstub from an explicitly chosen payload or
 > checkout:
 >
@@ -47,45 +48,46 @@ plugins and register against the same contract.
 
 ## What lives here
 
-- **SSH-profile emitter** (`<catalog argv[0]> emit-profile`) -- renders `Host <name>`
+- **SSH-profile emitter** (`agent-ssh emit-profile`) -- renders `Host <name>`
   blocks from a normalized registry. The ProxyCommand recipe comes from the
   transport's `module.yaml`, not from hardcoded transport logic.
 - **Coexistence layout** -- a single managed `Include ~/.ssh/config.d/*` plus a
   per-transport drop-in `50-agent-ssh-<module>.conf`. Each transport owns only
   its own fragment.
-- **Managed-fragment hygiene** (`<catalog argv[0]> doctor`) -- audits only the
+- **Managed-fragment hygiene** (`agent-ssh doctor`) -- audits only the
   managed fragment namespace against the current registry/module sources, isolates
   malformed or stale peers, and gives exhaustive human/JSON report-only cleanup
   guidance without touching unrelated OpenSSH files.
-- **Reachability verification** (`<catalog argv[0]> verify`) -- probes the active SSH
+- **Reachability verification** (`agent-ssh verify`) -- probes the active SSH
   profile by machine name and exits non-zero on missing names or unreachable
   aliases.
 - **Transport-provider contract** (`contract/`) -- schemas and public exemplars
   for provider plugins.
-- **Live introspection** (`<catalog argv[0]> explore`) -- read-only SSH probe of a
+- **Live introspection** (`agent-ssh explore`) -- read-only SSH probe of a
   reachable target's fabric runtimes, repos, and derived agents.
-- **Mesh status** (`<catalog argv[0]> mesh-status`) -- render the calling repo's SSH
+- **Mesh status** (`agent-ssh mesh-status`) -- render the calling repo's SSH
   machine mesh from its `machines.yaml` (per-host role, reachability, aliases).
   Config-driven and read-only; no probe.
-- **Driver setup/status** (`<catalog argv[0]> setup [--apply] [--interactive]`,
-  `<catalog argv[0]> status`, both with `[--machine K] [--machines P] [--module M]
+- **Driver setup/status** (`agent-ssh setup [--apply] [--interactive]`,
+  `agent-ssh status`, both with `[--machine K] [--machines P] [--module M]
   [--json]`) -- run the local machine's `ssh.driver` transport setup (plan by
   default) or read-only status. Non-interactive runs never prompt; operator steps
   come back as `auth_requests` (the input to an operator auth queue). Exit `0`
   ready/planned/applied, `2` operator action required, `1` failed. Contract:
   `docs/transport-provider-contract.md` § *Driver setup and status*.
-- **Static fleet driver** (`<catalog argv[0]> fleet-targets`) -- describe only
+- **Static fleet driver** (`agent-ssh fleet-targets`) -- describe only
   explicitly selected normalized registry records, with source revision and
   qualified provider identity. No probe, tunnel, enrollment or lifecycle action.
-- **Session snapshot** (`<catalog argv[0]> session-snapshot --json`) -- fresh
+- **Session snapshot** (`agent-ssh session-snapshot --json`) -- fresh
   declared topology plus this client's managed-fragment coverage, without
   OpenSSH evaluation, connectivity probes, profile generation or persisted warnings.
 
 ## Inspect the session snapshot
 
-The exact-session guidance file carries a bounded snapshot from the already
-available runtime; unavailable or older runtimes are reported without provisioning.
-Rerun `<catalog argv[0]> session-snapshot --json` for full current data.
+Run `agent-ssh session-snapshot --json` when you need current evidence,
+using the selected installation from the calling repository. Scope
+`AGENT_SSH_NO_SELFPROVISION=1` to this invocation. No startup file is needed.
+Unavailable, refused or unsupported is not an empty mesh.
 `--path` selects a topology file and `--config-d` selects a fragment directory.
 Existing caller topology discovery wins over optional external-state lookup;
 a selected invalid source is never replaced by a fallback.
@@ -113,7 +115,7 @@ never executable input.
 ## Emit a profile
 
 ```bash
-<catalog argv[0]> emit-profile registry.yaml --module transport/module.yaml
+agent-ssh emit-profile registry.yaml --module transport/module.yaml
 ```
 
 Use `--print` to inspect the fragment without writing it. Use `--config-d` and
@@ -124,7 +126,7 @@ those sources and operational commands use them as current authority.
 ## Describe selected static fleet targets
 
 ```bash
-<catalog argv[0]> fleet-targets registry.yaml --module transport/module.yaml \
+agent-ssh fleet-targets registry.yaml --module transport/module.yaml \
   --provider-instance lab-ssh --target worker-a --target worker-b
 ```
 
@@ -140,7 +142,7 @@ adopting controller/connector's explicit local policy.
 ## Audit managed fragments
 
 ```bash
-<catalog argv[0]> doctor [--json]
+agent-ssh doctor [--json]
 ```
 
 Doctor is exhaustive and report-only. It identifies the exact managed entry,
@@ -151,7 +153,7 @@ bounded, deduplicated warning set. Legacy fragments remain active with a
 ## Verify reachability
 
 ```bash
-<catalog argv[0]> verify --timeout 8 machine-a machine-b
+agent-ssh verify --timeout 8 machine-a machine-b
 ```
 
 A failure is fail-safe: the host is not considered reachable until the probe
@@ -177,7 +179,7 @@ ssh <machine> "<command>"
 ```
 
 Match the command syntax to the target shell reported by the machine registry
-or `<catalog argv[0]> explore <machine>`. To launch a repository's agent entry
+or `agent-ssh explore <machine>`. To launch a repository's agent entry
 point remotely, invoke that repository's published binstub through the same
 profile. Transport setup and repair remain in the dedicated client, host, key,
 and troubleshooting skills shipped by this plugin.
@@ -187,10 +189,10 @@ and troubleshooting skills shipped by this plugin.
 For an observable Copilot CLI session on a POSIX SSH machine:
 
 ```bash
-<catalog argv[0]> copilot-config set <ssh-target> --workspace /path/to/remote/checkout
-<catalog argv[0]> copilot <ssh-target>
-<catalog argv[0]> copilot <ssh-target> --detach --seed-file task.md
-<catalog argv[0]> copilot <ssh-target> --stop
+agent-ssh copilot-config set <ssh-target> --workspace /path/to/remote/checkout
+agent-ssh copilot <ssh-target>
+agent-ssh copilot <ssh-target> --detach --seed-file task.md
+agent-ssh copilot <ssh-target> --stop
 ```
 
 The target must already have `bash`, `tmux`, `copilot`, `agent-worktrees`, and
@@ -209,7 +211,7 @@ yet; run the orchestrator on that machine and embody the session there locally.
 
 The remote checkout is resolved fail-closed: explicit `--workspace`, then the
 per-host config this plugin owns, written by
-`<catalog argv[0]> copilot-config set <ssh-target> --workspace /path/to/checkout`
+`agent-ssh copilot-config set <ssh-target> --workspace /path/to/checkout`
 (`~/.agent-ssh/copilot-hosts.json`). It does not scan the remote machine for a
 checkout. If no workspace resolves, pass `--workspace` or set the per-host
 config. `--ttl-seconds` is attached mode only; detached launches use a fixed
@@ -226,7 +228,7 @@ The orchestrator passes only the host path and never reads the file itself.
 ## Explore a machine
 
 ```bash
-<catalog argv[0]> explore <ssh-target> [--json] [--timeout 10]
+agent-ssh explore <ssh-target> [--json] [--timeout 10]
 ```
 
 Introspects a **reachable** target over SSH and reports, by convention, what the
@@ -247,7 +249,7 @@ PowerShell-host probe is a follow-on.
 ## Show the machine mesh
 
 ```bash
-<catalog argv[0]> mesh-status [--path machines.yaml] [--json] [--summary]
+agent-ssh mesh-status [--path machines.yaml] [--json] [--summary]
 ```
 
 Renders the **calling repo's** SSH machine mesh from its `machines.yaml` — for
@@ -257,7 +259,7 @@ each machine: `display_name`, `role`, `environment`, declared reachability
 `machines.yaml` from the current git repo (or `--path`) and says nothing when the
 repo ships none, so one repo's mesh never leaks into another. **Read-only** — it
 parses config, it does not probe; `ssh.ready` is the operator's declared state,
-so use `<catalog argv[0]> verify <alias>` to probe a host live.
+so use `agent-ssh verify <alias>` to probe a host live.
 
 Run it (or `refresh-mesh`, `setup`, `status`) through agent-worktrees' `<repo> ssh …` front door
 (`<repo> ssh mesh-status`) to pin "the calling repo" to the named `<repo>`'s own
@@ -266,10 +268,9 @@ chdirs there itself before launching agent-ssh, and fails the invocation closed
 if `<repo>` doesn't resolve, rather than silently falling back to the caller's
 cwd.
 
-The exact-session writer captures the bounded `session-snapshot` described
-above for a validated caller cwd, including when no caller topology exists:
-this allows the optional bound external-state lookup. It does not require a
-root `machines.yaml` and does not infer a missing topology is an empty fleet.
+Run the query from the intended caller even when no local topology exists:
+this allows the optional bound external-state lookup. An older launcher
+may have written a snapshot; it is not evidence of current connectivity.
 Run `mesh-status` for the caller's complete declared mesh; use
 `session-snapshot --json` for full current local-profile evidence. The
 skill-owned unavailable-route procedure above governs repair and maintenance.
@@ -283,6 +284,6 @@ Ship a `module.yaml` conforming to `contract/module.schema.json`. Provide a
 profile, manages the managed Include, and verifies reachability.
 
 `entrypoints` in a transport module are metadata for installers/orchestrators;
-`<catalog argv[0]> emit-profile` and `<catalog argv[0]> verify` do not run transport setup
+`agent-ssh emit-profile` and `agent-ssh verify` do not run transport setup
 scripts. Use the relevant transport skill (`setting-up-ssh-host`,
 `setting-up-ssh-client`, or provider-owned docs) for install/provision steps.

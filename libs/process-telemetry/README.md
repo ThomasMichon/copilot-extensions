@@ -1,7 +1,9 @@
 # process-telemetry
 
-`agent-process-telemetry` is the dependency-free common callable seam used by
-Bridge and Dispatch. It is diagnostic only: sampled/dropped events never replace
+`agent-process-telemetry` is the shared callable seam used by Bridge and
+Dispatch. It has no telemetry SDK dependency; optional policy composition uses
+the dependency-free `agent-configuration-layers` library. It is diagnostic
+only: sampled/dropped events never replace
 durable update, recovery, delivery, approval or process-membership facts.
 
 ## Existing consumers
@@ -73,7 +75,391 @@ for content-free performance events; do not enqueue raw logs or payloads through
 the lifecycle/performance telemetry seam. The separately owned application
 adapter below admits only its explicitly shaped local logging fields.
 
+## Optional bound command telemetry
+
+The optional `command` extra supplies the shared
+[`consumer-telemetry-command` v1 route](../../docs/patterns/consumer-telemetry-command.md).
+Bridge is its first real adapter; see its
+[admission, receiver and validation reference](../../plugins/agent-bridge/docs/consumer-telemetry-command.md).
+Dispatch also adopts the same parser/runner through its
+[coordinator admission and producer reference](../../plugins/agent-dispatch/docs/consumer-telemetry-command.md),
+with the independent closed `dispatch.lifecycle.v1` projection.
+`SinkSlot.configure_commands()` retains a separate explicitly bound path beside
+the unchanged synchronous legacy sink. A binding never falls back to that sink.
+The owner may select `source="agent-dispatch"`; the default remains Bridge.
+Both pre-snapshot filtering and off-path projection are selected from these
+registered source adapters, never from event fields, commands or import strings.
+Each provider advertises only its own source schema; shared-library presence
+does not establish another provider's support.
+`BufferedSink.offer()` adds explicit admission accounting; `drain()` is a
+separate off-path, at-most-250-ms seal/wait. `close()` remains nonflushing.
+The command route reuses that one writer and the native process owner.
+It does not enroll other record families or import a receiver package.
+
+`process_telemetry.command.SOURCES` is the closed registry pairing each source
+with its schemas: Bridge and Dispatch as above, `agent-worktrees`
+(`worktrees.lifecycle.v1`, `hook.lifecycle.v1`), `agent-pull-requests`
+(`pull_requests.lifecycle.v1`), `agent-codespaces`
+(`codespaces.lifecycle.v1`) and `agent-containers` (`containers.lifecycle.v1`).
+`configure_commands(source=..., source_schema=...)` defaults to a source's first
+schema and refuses an unregistered pair. `stage_projection` owns the closed
+stage, PR-activity and hook projections. `finite_owner.FiniteOwner` gives a
+short CLI one route lifetime admitted by an owner-local
+`consumer-telemetry.json` (`{"schema_version":1,"root":"<absolute>"}`); absence
+is legacy and nothing starts. `hook_journal.HookRun.begin()/finish()` lets a
+latency-sensitive hook record a bounded, content-free observation without
+launching a receiver, and `hook_journal.drain()` hands it to a finite owner.
+Registration is not adoption: each provider ships its own descriptor.
+
+```python
+from process_telemetry import hook_journal
+from process_telemetry.finite_owner import FiniteOwner
+
+run = hook_journal.HookRun.begin(journal_dir, "agent-worktrees", "sessionStart")
+# ... hook work ...
+run.finish(outcome="success")
+
+with FiniteOwner.from_directory(install_dir, source="agent-worktrees",
+                                source_schema="hook.lifecycle.v1") as owner:
+    for event in hook_journal.drain(journal_dir):
+        owner.emit(event)
+```
+
+## Composed telemetry policy
+
+The optional policy reader composes a harness-owned sink catalog with
+owner-supplied repository, bound-knowledge, machine and exact-repository+machine
+layers through `configuration_layers`. It does not discover roots, parse owner
+files, bind a knowledge repository or start a receiver. Callers must supply the
+already-qualified context and native layers.
+
+Policy schema version 2 uses one closed `telemetry` object. The harness
+repository can declare named sinks, defaults and a bounded origin scope:
+
+```json
+{
+  "telemetry": {
+    "schema_version": 2,
+    "sinks": {
+      "local": {
+        "transport": "command-jsonl-v1",
+        "argv": ["python", "tools/receive.py"],
+        "source_schemas": ["bridge.lifecycle.v1"]
+      }
+    },
+    "defaults": {"lifecycle": "local"},
+    "scopes": {
+      "lifecycle": {
+        "repositories": ["registered-repository-id"],
+        "worktrees": ["registered-worktree-id"]
+      }
+    }
+  }
+}
+```
+
+Knowledge and machine layers may set `usages`, narrow `scopes`, add
+`exclusions`, and set per-usage `opt_out`; they cannot declare or replace sinks
+or harness defaults. Usage mappings use normal layer precedence, and explicit
+`null` disables that usage. Scope lists intersect across layers; exclusions
+accumulate; any `opt_out: true` remains effective across all layers. Empty scope
+lists deny that scope. Duplicate sink names, unknown fields, unsupported
+transports/sources, missing harness scope and malformed explicit sources refuse
+composition. Ordinary values retain winning-field provenance; intersected
+scopes, accumulated exclusions and monotonic opt-outs retain every contributing
+layer's source provenance.
+
+`PolicySnapshot.resolve()` requires a separately admitted driving origin and
+the exact selected provider's `ProviderCapabilities`. Its origin argument is
+data from the existing admission owner, not proof of origin by itself. A provider
+must explicitly add `policy_versions` to its
+`consumer-telemetry-contract.json`; an older descriptor without that field is
+unsupported, not silently treated as compatible. A provider rollback that
+removes the declaration is therefore refused for policy version 2; no implicit
+fallback selects a legacy sink. The existing command schema and its legacy
+reader remain unchanged. Resolving policy is not producer enrollment, receiver
+installation, OTLP support or delivery evidence.
+
 ## Optional retained application diagnostics
+
+### Command error evidence
+
+The optional `command-errors` extra supplies
+`process_telemetry.command_errors.CommandErrorRecorder(command, source, *,
+directory=None, correlation_id=None, lock_wait_seconds=2.0,
+diagnostic_stream=None)`. Its `record(code, message, *, phase,
+exit_code, completeness, observed_at=None)` method accepts a **producer-shaped safe cause**, not
+raw stderr, argv, stdin, prompts, arbitrary request bodies or exception values.
+It returns a write observation; failure never replaces the command's result.
+`current_recorder()` exposes the active same-process entry recorder to explicit
+application reports, including an error followed by exit zero. The process-entry
+recorder remains available to non-daemon threads and interpreter exit hooks;
+nested activation uses a shared context variable and restores its enclosing scope.
+An off-path adapter may supply a finite Unix observation time through
+`observed_at`; the retained UTC timestamp then describes the error, not the
+later writer callback.
+
+The default namespace is the current user's
+`.copilot-extensions/logs/diagnostics/commands`. An owner may supply its already
+qualified directory instead. Private directory and file creation/validation
+reuse Procutil's native permission owner, including the current-user owner SID
+when a Windows launcher has an administrator TokenOwner. Appends, rotation and elapsed-age
+maintenance reuse `DiagnosticLog` and operation custody. The entry calls
+`maintain()` at startup against **existing** storage, with one cross-process
+claim per minute. Each claim inventories at most 256 entries and applies the
+existing retention policy to one segment of at most 5 MB plus 64 KiB, selected
+round-robin by a private filename cursor. Larger/incomplete inventories and
+oversized segments degrade visibly without discarding evidence. Ordinary record
+emission and read-only discovery do no history scan. A fresh recorder can
+maintain existing logs without first emitting an error. Explicit owner maintenance
+can use `maintain(force=True)` for the full history and abandoned prune copies.
+Retention therefore progresses across due command startups, not during periods
+with no owner process; this adapter introduces no idle worker. Work bounds do
+not guarantee wall-clock storage latency; existing custody has a two-second
+acquisition budget per operation. The reader emits ASCII-escaped JSON so Unicode
+causes remain readable on redirected non-UTF-8 consoles.
+An off-callback owner can shorten `lock_wait_seconds` within the existing
+zero-to-two-second bound; zero makes a contended acquisition fail without a
+retry or sleep. It does not impose a deadline on filesystem operations.
+`diagnostic_stream` routes both recorder and storage-degradation warnings to an
+already-owned text sink without changing process-global stderr. Omission retains
+the existing stderr behavior. The shell setup formatter selects zero wait and
+its regular setup log so optional diagnostics cannot add repeated lock waits or
+block on an unread terminal pipe. An older SDK that lacks those named options
+is unavailable to that optional integration rather than silently using slower
+or unsafe defaults.
+Calls sharing one recorder serialize writer state and result inspection so a
+following successful append cannot hide an earlier failed call. Synchronization
+is process-scoped: forked children do not wait on another parent thread's lock.
+
+`recent_errors(directory=None, *, limit=20, max_bytes=262144, max_files=16)`
+reads the active file directly and bounded archive tails, reports unavailable/truncated evidence and never creates
+an absent root, takes a lock or provisions a runtime. Discovery does not prove
+write health. If the bounded name inventory is incomplete, it omits archives
+rather than presenting an arbitrary directory prefix as the latest history.
+Unsupported/private-path checks fail closed for the evidence
+write while preserving the original operation.
+
+#### Explicit execution trace scopes
+
+`CommandErrorRecorder.record_trace(event, code, message, *, phase, exit_code=None,
+elapsed_ms=None, links=None, observed_at=None, completeness="producer-shaped")`
+adds `command-trace.v1` records to the **same** private diagnostic namespace.
+`event` is `start`, `stage`, `finish` or `unknown`; `phase` uses the error API's
+entry/parser/application/child/completion boundaries. The producer names its
+actual observed scope in `code` and supplies a safe diagnostic message.
+A finished wrapper scope is not backend acceptance or an observed OS exit.
+Absent terminal evidence remains unknown.
+
+Call this synchronous persistence API from the producer's existing off-callback
+writer, not a hook, UI callback or telemetry callback. It starts no worker or
+helper and does not activate automatic tracing. UTC observation time and an
+optional nonnegative elapsed duration are producer observations. Sequence numbers
+are recorder/process-local and advance across failed appends so a later successful
+record does not conceal that gap. The return value reports persistence, never
+the controlled command's result.
+
+Optional `links` accepts only fixed identifiers named `attempt_id`,
+`resolution_id`, `operation_id`, `launch_id` and `worktree_id`. These reference
+existing authorities; they do not copy private inputs, create attempts or grant
+replay. Nested recorder activation retains the enclosing correlation as
+`parent_id`, and errors emitted by that recorder share its correlation.
+Messages retain the same producer-shaping and redaction requirements as errors.
+
+`recent_traces()` has the same directory, limit, byte and file bounds as
+`recent_errors()`, plus optional `command`, `correlation_id`, `attempt_id` and
+`launch_id` selectors. It filters within those bounds, not through an unbounded
+search. It declares `trace_schema: "command-trace.v1"` and
+`coverage: "explicit-producer-scopes"`; that support declaration is not proof
+that a producer used it or that a historical invocation was fully traced.
+Old error-only records remain visible through `recent_errors()` and are never
+reinterpreted as complete traces. Trace retention is elapsed-age based, not
+dependent on temporary setup logs or a count of later launches.
+
+Invocation packages the same owners as `scripts/command-errors.pyz`; see its
+[entry contract](../payload-invocation/README.md#command-error-entry-support).
+The isolated archive does not shadow the application's installed packages.
+On Windows, the archive also observes stdlib `ArgumentParser.error`, error-level
+`Logger.callHandlers` reports (after logger filtering, including nonpropagating
+loggers), `threading.excepthook` and `sys.unraisablehook`. It delegates to their
+original owners and retains only fixed classifications, not parser messages,
+logger names/format arguments, exception values or object representations.
+Warnings and logger-filtered records do not become command errors.
+Custom/shadowed parsers and subsequently replaced hooks are not automatically
+covered; an overridden stdlib parser produces an explicit unavailable record.
+
+Automatic callbacks offer bounded primitive snapshots to the existing
+`BufferedSink`. One explicitly initialized writer performs storage and custody
+off the callback; queued routing directories are never persisted as fields.
+Observation time and the emitting recorder's command/source/correlation/parent
+are captured before returning to the original owner. Accepted is not persisted:
+full/contended/invalid/inactive offers and failed or abandoned writes are
+incomplete evidence. Final drain and join are each bounded to 250 ms, with a
+fixed incomplete diagnostic on loss or an unsettled writer. A blocked or failed
+writer is not replaced to evade its bound. Discovery still cannot prove write
+health.
+
+On that platform, ordinary application exit hooks and logging shutdown run before the final
+drain. If logging was loaded before archive initialization, the earlier shutdown
+ordering cannot be promised: an explicit `report-shutdown-unavailable` record
+marks that partial coverage. Rejected offers latch incomplete coverage until
+explicit owner completion/shutdown warns off-callback.
+These lifecycle operations are separate from report callbacks; hard kills,
+`os._exit` and arbitrary replacement of the observed owners remain outside
+automatic completion guarantees.
+
+POSIX automatic report activation remains open under #14336. This slice starts
+no POSIX report worker, installs no POSIX stdlib observers, and does not wrap
+`os.fork` or change signal handlers/masks. Existing nonzero-exit, uncaught-exception
+and explicit producer evidence remains available there. Native fork, signal and
+caught-cancellation qualification must pass before changing that baseline.
+
+The archive's read-only `recent` response adds
+`automatic_reports: {"supported": <boolean>, "scope": "reader-platform"}`.
+This declares the executing reader's platform capability, not another process's
+activation, complete coverage or write health. Missing metadata from an older
+reader means unknown support; existing discovery fields and the library's
+`recent_errors()` API are unchanged.
+
+On Windows, that same archive entry also offers application start and observed
+return/unknown scopes to the **already running** automatic-report writer.
+There is no second worker, main-thread storage call or process wrapper.
+`run` and `run-script` retain their original streams, namespace and exception
+propagation. Traces and errors share the entry correlation and original parent;
+the existing `WORKTREE_LAUNCH_ID`, when identifier-shaped, links a native launch.
+Arguments, script paths, environments and exception values are not copied.
+Routing identity is frozen once on the existing owner; queued entry frames
+contain only the fixed code, reserved sequence, result and observation times.
+Messages and routing fields are expanded on the writer, keeping even large
+valid identities/directories within the unchanged snapshot bound.
+Automatic and explicit scopes reserve from the exposed recorder's same
+process-local sequence counter without taking its persistence lock; rejected
+offers leave sequence gaps. The public `record_trace` API is unchanged.
+One writer-owned SDK recorder publishes those reserved observations through the
+existing private store and custody. Admission loss, failed writes and unsettled completion
+retain the original report owner's bounded shutdown and incomplete warning.
+Final joined delivery is assessed after the same 250-ms drain and 250-ms join;
+a preliminary drain timeout alone does not label fully joined, delivered records
+incomplete. Loss and an unsettled worker still do.
+
+An application return or `SystemExit` observation is not the final OS exit,
+successful interpreter shutdown or backend acceptance. Interruptions and
+uncaught exceptions retain unknown native results. Abrupt termination can lose
+even an accepted start; absent terminal evidence remains unknown.
+The read-only archive response adds
+`automatic_traces: {"supported": <boolean>, "scope": "reader-platform",
+"coverage": "same-interpreter-application-entry"}`. This describes the reader's
+platform capability, not another process's activation or persisted coverage.
+Older readers lack this declaration. POSIX automatic archive-entry traces remain
+disabled with the unqualified report worker; explicit SDK/native scopes and
+ordinary POSIX error evidence are unchanged.
+
+Automatic unshaped exceptions and nonzero exits retain metadata only, explicitly
+not a full cause: the actual producer must supply a safe report for causal
+coverage. Uncaught exceptions and interruptions leave the final exit code
+unknown (`null`); only an observing process owner can supply that final result.
+Native pre-interpreter errors, actual producer-shaped parser/logging causes and
+cross-process context remain separate integration work.
+
+### Native evidence support
+
+The optional `agent-process-telemetry[command-errors]` provider exposes the
+build-time locator `process_telemetry.command_errors_assets.native_support_files()`.
+It returns five named byte assets: `command-errors.sh`, `command-errors.ps1`,
+`private-paths.sh`, `private-paths.ps1`, and `command-causes.tsv`. A generator
+materializes the complete set together in its own protected, versioned asset
+directory and embeds the resulting absolute helper path. No installed-plugin
+root guessing, application Python, uv, receiver flag or new runtime is involved
+at command entry. Use a provider from the actual containing suite release;
+the presence of an older distribution with the same project name is not
+proof that it supplies this capability.
+
+```bash
+# In the existing owner's failed Python-preflight branch:
+original_result=$?
+source "<owned-assets>/command-errors.sh"
+command_error_write example-command example-source python-unavailable "$original_result"
+exit "$original_result"
+```
+
+```powershell
+# In the existing owner's failed Python-preflight branch:
+$originalResult = $LASTEXITCODE
+. '<owned-assets>\command-errors.ps1'
+Write-CommandErrorEvidence -Command example-command -Source example-source `
+    -Cause python-unavailable -ExitCode $originalResult
+exit $originalResult
+```
+
+Bash accepts `COMMAND SOURCE CAUSE RESULT [DIRECTORY]`, using literal `null`
+when the final result is unknown. PowerShell's nullable `-ExitCode` defaults to
+unknown; `-Directory` is optional. Directory overrides must already be
+owner-qualified local absolute paths. Defaults match the Python SDK's private
+user-local store. The Bash binding requires Linux, Bash with `BASHPID`, GNU `stat`/`date`,
+`flock`, `mkdir`, `mv`, `tail` and `/proc`; Windows uses existing PowerShell
+5.1/Core and native .NET filesystem/security APIs. Unsupported prerequisites
+produce a fixed unavailable-evidence warning, not interpreter acquisition.
+
+Both helpers are best-effort, emit no stdout, and do not replace the primary
+command status. Bash deliberately returns zero so diagnostic degradation does
+not trigger `set -e`; callers must save and explicitly return their original
+result. PowerShell starts no child process and leaves `$LASTEXITCODE` intact.
+Neither helper wraps the application, consumes stdin, changes TTY descriptors,
+installs traps, captures streams, or takes custody of descendants.
+
+The cause catalog is a closed producer-safe vocabulary, not an arbitrary
+message API. Initial causes cover missing Python/uv/entrypoint, selection,
+bootstrap, arguments, explicit error, native failure and interruption.
+Command/source identities remain fixed producer declarations. Raw arguments,
+environment values, paths, exception text and prompts are not accepted as
+cause text. Generic causes do not establish richer causal coverage.
+
+Native writers use `command-error.v1`, fresh per-report correlation IDs, the
+same lock path and kernel custody (Linux flock / Windows byte at 1 GiB), native
+private-path checks, UTF-8 JSONL and SDK-compatible UTC timestamps. Writes
+rotate at the existing 5 MB/day boundary and preserve interrupted tails under
+the existing archive naming scheme. They do not scan/prune history: elapsed-age
+retention remains the existing SDK maintenance owner's work when available.
+There is no maintenance daemon, cross-process invocation-context propagation,
+fsync/power-loss promise or hard-kill completion inference.
+
+Native source integration is separate from availability of these assets.
+Existing generated dispatchers and adopter commands are not automatically
+adopted by this provider API.
+
+The same PowerShell asset additionally exposes `Write-CommandTraceEvidence`.
+It accepts a closed launch/setup code vocabulary, observed UTC time/duration,
+sequence, diagnostic correlation/parent IDs and the SDK's allowlisted metadata
+links. It accepts no free-form message, command arguments, output or prompt.
+The existing private append/rotation owner handles `command-trace.v1` beside
+error records; optional traces use zero-wait lock acquisition and return a
+Boolean without writing either terminal stream. Callers route unavailable
+coverage through their already-owned log and preserve the primary result.
+Observed child setup results use separate child scopes; they do not finish the
+enclosing launcher or establish backend acceptance. Missing completion remains
+unknown. Manager's admitted PowerShell launcher also records fixed mux
+creation/attachment, pane-consumption and direct-handoff stages, with one
+launcher terminal observation. Creation retries retain their separate ordered
+submissions; a failed published submission or lost reply remains incomplete, without
+replay. A pane receipt means argument consumption, and a successful attach or
+launcher return does not establish backend acceptance or session completion.
+Native storage degradation remains optional, not a reason to change those
+outcomes. These are metadata-only producer scopes, not full diagnostic coverage
+of pre-admission, recovery or every command family.
+The Bash error-only helper is unchanged: its native subprocess costs
+make it unsuitable for per-stage success tracing; the existing Bash formatter
+owns that integration instead.
+
+`native_powershell_support()` in `command_errors_assets` describes the script
+and permissions helper in the **already selected interpreter's** filesystem
+packages. It creates no bundle, process or runtime. Zip-only or incomplete
+resources report `available: false`. An independently updated launch planner
+may include this optional versioned metadata; old callers ignore it and old
+providers leave native trace coverage unavailable. Callers must also check the
+actual function surface. `PermissionsPath` selects the qualified
+`agent_procutil/private_paths.ps1`; existing materialized bundles retain their
+adjacent `private-paths.ps1` default.
+
 
 `process_telemetry.diagnostic_logs` is an optional stdlib-only implementation of
 the existing Dispatch JSONL handler, now shared by the actual Bridge and Dispatch
@@ -153,6 +539,9 @@ sync failures are injected, not real disk exhaustion. Actual shared-volume,
 crash/interrupted-driver, storage-failure and other-platform qualification remain
 separate integration work; this API does not automatically wire or admit a
 reproducer case. Neither file expands the required unit-only CI packet.
+The separately selected `tests/native_hook_journal_processes.py` races real,
+independent processes on one hook journal: simultaneous starts against the
+marker cap, writers against a drainer, and a killed lock holder.
 
 Bridge's optional `BufferedDiagnosticLog` uses the **existing** `BufferedSink`
 writer, not another collector or service. Its producer copies bounded primitives
@@ -442,10 +831,12 @@ No runtime installs the extra automatically.
 
 ## Validation
 
-The shared contract tests live in the concrete Bridge consumer's
-`tests/test_process_telemetry.py`; both plugins' existing telemetry suites
-exercise compatibility. Run the targeted suites through the repository test
-runner; thread/process/native work remains outside required unit-only CI.
+The shared callable tests live in the concrete Bridge consumer's
+`tests/test_process_telemetry.py`; the composed policy contract tests live in
+`plugins/agent-bridge/tests/test_consumer_telemetry_policy.py`. Both plugins'
+existing telemetry suites exercise command-route compatibility. Run the
+targeted suites through the repository test runner; thread/process/native work
+remains outside required unit-only CI.
 Tests cover disabled effects, bounded copying, full/contended/blocked/throwing
 sinks, no-wait close, trace/privacy/clock semantics and incomplete summaries.
 With `[otlp]` explicitly installed in the isolated test environment,

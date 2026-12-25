@@ -131,7 +131,7 @@ def _extract_sh_functions(source: Path, *names: str) -> str:
 
 def _run_harness(
     plugin_dir: Path, uv_stub_body: str, extra_script: str
-) -> subprocess.CompletedProcess:
+) -> subprocess.CompletedProcess[str]:
     if _BASH is None or os.name == "nt":
         pytest.skip("a POSIX bash environment is not available")
     fake_bin = plugin_dir / "bin"
@@ -196,7 +196,7 @@ sleep() { :; }
     )
     harness.chmod(0o755)
     return subprocess.run(
-        [_BASH, str(harness)],
+        [str(_BASH), str(harness)],
         capture_output=True,
         text=True,
         env={**os.environ, "PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}"},
@@ -217,6 +217,7 @@ def test_fixture_local_sources_have_canonical_ownership(tmp_path: Path) -> None:
     plugin_dir = _owned_plugin_fixture(tmp_path)
     helper = plugin_dir / "scripts" / "installer_dependency_policy.py"
     spec = importlib.util.spec_from_file_location("fixture_dependency_policy", helper)
+    assert spec is not None and spec.loader is not None
     policy = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(policy)
     roots = policy._anchor_roots()
@@ -261,7 +262,7 @@ def test_fixture_local_sources_have_canonical_ownership(tmp_path: Path) -> None:
             [sys.executable, "-I", str(helper), "--uv", str(uv), "--",
              "--python", sys.executable, str(source), "--quiet"],
             cwd=plugin_dir, capture_output=True, text=True, timeout=20,
-            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0) if os.name == "nt" else 0,
         )
         assert result.returncode == 0, result.stderr
         assert result.stdout.strip() == "INSTALL:0"
@@ -569,9 +570,7 @@ uv() {{
 }}
 """
     extra = """
-if _uv_pip_install_resilient "" --python fake-python --reinstall-package agent-bridge \
-        --reinstall-package agent-procutil --reinstall-package agent-dropin-registry \
-        "$PLUGIN_DIR" --quiet; then
+if _uv_pip_install_resilient "" --python fake-python "$PLUGIN_DIR" --quiet; then
     echo "EXIT:0"
 else
     echo "EXIT:1"

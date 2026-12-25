@@ -166,6 +166,62 @@ does not inherit it just because the underlying function supports it. Advertise
 only versions the wrapper actually accepts, validates and forwards unchanged;
 the worker otherwise parks hinted tasks before invoking an unsupported adapter.
 
+### Requiring page acquisition
+
+The opt-in in-process contract `agent-index.paged-acquisition` v1 adds
+`require_paged_acquisition=True` to `run_reindex`. Omitting it retains legacy
+discovery and reconciliation defaults. Before supplying the keyword, negotiate
+on the actual selected callable, not its module, wrapped function or package:
+
+```python
+from agent_index.indexing.acquisition_requirement import require_execution_v1
+
+require_execution_v1(selected_indexer)
+result = selected_indexer(require_paged_acquisition=True, **consumer_arguments)
+```
+
+The selected callable advertises `paged_acquisition_versions = (1,)`. A wrapper
+must accept, enforce and forward the requirement before advertising support;
+an unsupported older callable refuses at negotiation without invocation.
+This initial contract adds no worker/service/CLI field or provider wire form.
+
+A required incremental round uses `discover_delta_page` with
+`acquisition_page_versions = (1,)`; a required full round uses
+`discover_snapshot_page` with `snapshot_page_versions = (1,)`. A required hinted
+round uses `discover_hints_page` with both change-hints and acquisition-page v1,
+the original exact-source/account claim and unchanged polling cursor. Capability
+declarations belong to those actual methods. Missing, malformed or unsupported
+declarations refuse before source acquisition or pending-manifest application,
+never through `list_paths`, legacy delta/discovery or unpaged hint fallback.
+Required failures propagate rather than being reported as a successful round.
+
+Retained work uses the existing SQLite `PendingCrawls` owner and source hash.
+Existing in-progress page versions 2/4/5 and terminal hinted version 6 retain
+their established meanings. Required incremental/full acquisition records its
+terminal page provenance in version 7 with `page_protocol` equal to
+`incremental`/`full`; legacy/default producers keep their original forms.
+Current readers accept both. A required caller refuses ready v1/v3 manifests
+because they do not prove page provenance, as well as a mismatched retained mode
+or hinted claim. It preserves those bytes and indexed state; complete the
+original policy's pending work before opting in, rather than relabelling or
+discarding it. Required acquisition still resumes its own partial or ready work
+after a failed application and process reopen.
+The policy reuses the pending owner's already-decoded envelope. It does not
+reparse or traverse retained document bodies to verify page provenance.
+
+Expand this engine before migrating a caller. Rollback callers can omit the
+keyword and the expanded engine can still finish v7 work; an older engine's
+strict decoder refuses v7 before application. Finish it with a v7-capable engine
+before rolling back that engine. No existing journal form is retired. This is
+an operation compatibility condition, not an installer/readiness veto or a pin
+to the original executable.
+
+Page selection is not proof of bounded nested HTTP work, whole-manifest memory,
+payload bytes or provider coverage. Existing provider qualification, pending
+scope ownership, polling refresh and separately budgeted repair remain
+independent. In particular, this contract does not enable an unqualified
+connector or make one document's partial response a complete replacement.
+
 ## Verify the actual consumer path
 
 ### Repo filtering in a consumer retrieval facade
@@ -173,14 +229,47 @@ the worker otherwise parks hinted tasks before invoking an unsupported adapter.
 The default SQL repo filter matches generic source identities such as
 `github:owner/repo:issues`. A consumer retaining another canonical naming scheme
 may subclass `ContentStore` and override its pure `repo_filter_sql(repo)` method.
-Escape user-supplied values with the existing SQL literal/pattern helpers and
-keep the consumer's vector post-filter semantics consistent.
+Pass that subclass as `MultiModelStore(..., content_store_type=ConsumerContentStore)`
+and the matching pure `(source, repo) -> bool` callable as `repo_matcher=...`.
+The subclass must retain the base `(db_path, *, table_name)` constructor contract;
+the facade constructs it once and derives the database, table and source domain
+for every registered vector model from that instance. Escape user-supplied
+values with the existing SQL literal/pattern helpers and keep the SQL and Python
+predicates equivalent. Both injections are instance-local and optional; omitted
+arguments preserve the generic identity-first naming policy.
 
 The shared `fts_search` still owns currentness guards, query sanitization,
 source/language filters and execution before the candidate limit. Do not copy
 the FTS loop, replace a process-global helper or fetch an unbounded candidate
-set to filter in Python. `tests/test_consumer_repo_filter.py` exercises the real
-native indexed query with wildcard, quote and backslash controls.
+set to filter in Python. Hydrated vector, similarity, hybrid and cross-model
+paths use the injected matcher, including unavailable/empty-FTS fallback paths.
+In an explicitly selected source-aware store, `SearchEngine.search_authorized`
+uses the content store's SQL policy in native vector, FTS and hydration queries.
+It retains canonical family authorization, language filtering and pre-limit
+selection; the repository policy does not grant access to another family.
+`tests/test_consumer_repo_filter.py` exercises the real native queries with
+wildcard, quote, backslash, metadata and independent-default-instance controls.
+Publish this expanded provider before migrating a consumer; an older provider's
+unknown-keyword error is not permission to silently use the wrong repo policy.
+
+### Instance-local retrieval ranking
+
+`MultiModelStore(..., exact_match_bonus=...)` sets the identifier-only rescue
+bonus for that facade's hybrid, cross-model and authorized-source fusion.
+It uses the same top-rank RRF units as `AGENT_INDEX_EXACT_MATCH_BONUS`; zero
+disables the rescue. Omitting the argument retains that environment-derived
+default. Instances sharing a database can select different bonuses without
+changing process-global state or copying the fusion implementation.
+Direct vector/FTS queries, hybrid vector-only fallbacks and existing single-list
+shortcuts do not apply a bonus. Multi-list fusion can apply it even without an
+FTS branch, including cross-model `search_all` and multi-model authorized
+`mode="vector"` queries.
+The existing per-query `vector_weight` and `fts_weight` arguments on
+`hybrid_search` and `search_all` remain independent.
+
+Publish this expanded constructor before migrating a consumer. A consumer
+retaining its own configuration names should pass their resolved values
+explicitly and qualify its actual native retrieval path.
 
 `tests/test_consumer_runtime.py` qualifies single- and dual-model injected
 consumers through the actual shared engine, native metadata-only reuse,
@@ -193,5 +282,11 @@ point, exact consumed source, retrieval correctness and operation counts. A
 shared fixture, merged PR or published release is not proof that a consumer's
 running system uses this path. Deployment and live indexing retain the
 consumer's separate authorization and safety gates.
+
+Configuration annotation aliases such as `Composition` and `Layer` are not
+runtime prerequisites of the configuration facade. Consumers can retain an earlier
+configuration package exposing the required functional APIs without upgrading
+solely for annotation exports. Real functional API requirements still need
+their own compatibility qualification.
 
 See [architecture](architecture.md) for the engine's current guarantees.

@@ -68,16 +68,16 @@ opt-in, so an unsatisfied required account cannot become a successful skip.
 resources:
   - type: health-job
     state: present
-    platforms: [windows]
+    platforms: [windows, linux]
     maintenance_safe: true
 ```
 
-Converge an already adopted **local** Windows health job through its installed
+Converge an already adopted **local** Windows or Linux health job through its installed
 runtime owner. An absent local opt-in is a no-op, not enrollment. This resource
 accepts only common resource fields and `state`; store/policy, account,
 enabled intent and execution fields cannot be supplied by a package.
-`state: absent` settles/removes the owned task and withdraws local adoption,
-preserving health history and unrelated tasks. Linux enrollment is unsupported.
+`state: absent` settles/removes the owned task or service/timer pair and withdraws
+local adoption, preserving health history and unrelated native jobs.
 Use [`health job configure`](health-report.md#installed-windows-enrollment)
 for local preview/confirmation, and that page for replacement, rollback,
 unknown-outcome custody and status. This job is not the self-update watchdog.
@@ -266,6 +266,7 @@ Converge a package-manager package. Identity is `(manager, id)`, so the same
 | `minimum_version` | no | Schema 5 numeric compatibility floor; preserves any acceptable installed version. Cannot share a declaration with `version` or `pin: true`. |
 | `blocked_versions` | no | Schema 5 known-bad numeric release prefixes; requires `minimum_version`. |
 | `state` | no | `present` (default) or `absent`. |
+| `source` | no | `uv-tool`/`pipx` only: install from `{path: <dir>}` or `{git: <url>, ref: <optional ref>}` instead of the index. See [Installing from a source](#installing-from-a-source). |
 | `pin` | no | Hold at `version` where supported. With a schema-5 compatibility declaration, explicit `false` removes a WinGet pin; omission preserves pin metadata. |
 | `process_guard.names` | no | Exact process image names that defer replacement/removal while running. Windows process probing is supported now; an unavailable/unsupported probe defers safely. |
 | `platforms` | no | Restrict to a subset of `windows` / `linux` / `wsl`. |
@@ -291,6 +292,41 @@ probe platform, or missing probe binary returns `status: deferred` without
 mutation, and reports the reason plus the command that remains pending. If
 installed package state cannot be established, guarded mutation also defers
 instead of assuming that the package is absent.
+
+#### Installing from a source
+
+A `uv-tool` or `pipx` package may declare exactly one `source`, for a
+third-party tool that is not published to an index (or must come from a fork
+or a pinned commit). This is the ordinary `uv tool install` / `pipx install`
+of a source tree; it is not a deployment channel for framework-owned runtimes
+(plugin runtimes keep their own installers, version slots and binstubs), and
+it does not schedule or run the installed tool.
+
+```yaml
+resources:
+  - type: package
+    id: acme-tool              # the installed tool name: detection + uninstall
+    manager: uv-tool
+    source: { path: ../../../tools/acme-tool }
+  - type: package
+    id: other-tool
+    manager: pipx
+    source: { git: https://github.com/acme/other-tool.git, ref: v1.2.0 }
+```
+
+A relative `path` (after `~` expansion) is anchored at the directory of the
+requirement-package file that declares it; `git` installs
+`git+<url>[@<ref>]`. Any other manager rejects `source` at validation, as do
+values starting with `-` and whitespace or `@` in `git`/`ref`. Packages that
+declare different sources for the same identity are a `resource-conflict`
+error.
+
+Installs and updates run `uv tool install --force <spec>` /
+`pipx install --force <spec>`; `id` still names the installed tool, so
+detection and `state: absent` uninstall are unchanged. An installed tool with
+no declared `version` is left as is: declare `version` (or `minimum_version`)
+to force a reinstall from the source when the installed version differs,
+including after moving `ref`.
 
 #### Minimum plus known-bad exclusions
 
@@ -475,14 +511,18 @@ regular unattended maintenance schedule* section for the resolution order.
 | Field | Required | Meaning |
 | --- | --- | --- |
 | `type` | yes | `self-update` |
-| `tier` | yes | `watchdog` or `sweep`. |
+| `tier` | yes | `watchdog`, `ssh`, or `sweep`. |
 | `state` | no | `present` (opted in; default) or `absent` (opted out). |
 | `platforms` | no | Restrict to a subset of `windows` / `linux` / `wsl`. |
 | `gate` | no | Restrict to specific machines (defaults to the package gate). |
 | `owner` | no | Override the collision owner label (defaults to the package name). |
 
-`watchdog` is the narrow hourly dtssh-launcher liveness tier; `sweep` is the
-broader daily pull + repo `update` + **maintenance-safe** restore tier.
+`watchdog` is the narrow hourly dtssh-launcher liveness tier; `ssh` is the
+hourly generic driver-based SSH convergence tier (`agent-ssh status --json`
+followed by one bounded non-interactive `agent-ssh setup --apply --json` when
+drift is reported); `sweep` is the broader daily pull + repo `update` +
+**maintenance-safe** restore tier (which also converges any declared SSH driver
+when a discovered repository provides `machines.yaml`).
 Declaring the resource controls both `agent-machines self-update run` and the
 machine-local scheduler presence reconciled by `agent-machines self-update
 install` and `agent-machines restore --apply` (Windows Scheduled Tasks; Linux /
@@ -500,12 +540,63 @@ scheduler pinned to an old version:
   elevate-and-retry instruction), and a newly opted-out tier is removed without
   a separate install/uninstall step.
 
+Linux queries and mutations use the explicit account manager and preserve
+unverified or busy registrations. Mutation may reload that entire user manager;
+see the [Linux lifecycle boundary](architecture.md#linux-legacy-scheduler-lifecycle).
+An unknown loaded definition is not reported as absent or matching.
+Dry-run previews distinguish failed inspection (no verified action) from a
+reachable manager's unverified definition (a conditional refresh or removal,
+subject to the lifecycle's admission checks).
+
 The watchdog's local dtssh launcher and host-health checks are Windows-only.
 Linux/WSL runs report those two steps as `skipped` without reading Windows
 configuration or launching PowerShell. Outbound `agent-ssh refresh-mesh` still
 runs on either platform, retaining its existing optional-peer/no-mesh skips
 and unreachable-peer failures. A successful watchdog run is not proof of
 local SSH service health on Linux/WSL.
+
+A runtime-phase result marked deferred is incomplete, not successful:
+restore JSON has `ok: false` and `deferred: true`, and both text and JSON modes
+exit `5`. Independent resource/module failures retain exit `2` and take
+precedence over deferral. The sweep propagates restore exit `5` as deferred
+without advancing its last-success timestamp, including an incomplete restore
+after a successful suite-update phase. Existing non-runtime resource deferral
+semantics are unchanged.
+
+The sweep observes the optional automatic-update policy before its suite phase.
+A declared Manager/external owner or explicit disable skips that phase, not
+repository synchronization or independent machine restore. Invalid policy
+remains an error even when the subsequent restore succeeds or defers.
+The production automatic-update transport selects and qualifies the retained
+Engine through the same read-only boundary used for runtime repair, then leaves
+admission and execution with its existing queue and borrowed receiver. An early
+policy observation or a lock around a waiting caller is not lifetime ownership.
+Qualification retains the request's explicit project selector even from a
+neutral scheduled-task working directory. Maintenance restore supplies a
+resolved repository project to its runtime checks when available. The synthetic
+home-scoped user source is not an update project; a real repository with the
+same name remains valid. A user-only selection preserves independent restore
+without inventing a repository target. The same source classification excludes
+the user configuration directory before Git synchronization, not merely before
+update dispatch.
+
+An unaddressed legacy Manager policy does not inhibit a cell-scoped suite
+update. An explicit Manager-root binding still applies, matching the Engine's
+existing automatic-admission scope; actual cell selection remains validated by
+the retained receiver boundary.
+
+Pre-dispatch qualification failures still permit independent restore but cannot
+advance last-success. An attempted failed or unconfirmed update blocks restore;
+its original exit/output and completed project steps remain visible.
+Timeout results retain captured request IDs, log paths and progress streams
+alongside the uncertainty diagnostic. The selected transport uses the existing
+native execution budget with cleanup and response-framing reserves, including
+the POSIX completion supervisor. Selection
+and qualification consume the existing execution allowance rather than restarting
+it for dispatch. Unsettled transport cleanup propagates without another cleanup
+retry at each orchestration layer. Explicit/manual transport, watchdog behavior
+and schedule registration are unchanged. This does not enroll an owner or claim
+installed handover qualification.
 
 ### `fleet-update`
 
@@ -527,13 +618,17 @@ deployed mechanism): `sweep` runs `worktree-manager update` once a day,
 independent of and in parallel with any `self-update` tiers. Declaring the
 resource controls both `agent-machines fleet-update run` and the machine-local
 scheduler presence reconciled by `agent-machines fleet-update install` (Windows
-Scheduled Tasks; Linux/WSL `systemd --user` timers). The registered command
-targets the stable `worktree-manager` binstub (`~/.local/bin/worktree-manager`
-on POSIX, `worktree-manager.cmd` on Windows) -- not the `agent-machines`
-binstub self-update uses -- so the fleet-wide plugin install/update
-orchestration the Worktree Manager already owns runs asynchronously on a
-schedule, rather than only inline during an interactive `worktree-manager
-update` invocation:
+Scheduled Tasks; Linux/WSL `systemd --user` timers). New or reconciled Linux
+timers call the user-local `agent-machines fleet-update run --tier sweep`.
+That command resolves the current machine's declarations again on every run;
+an opted-out tier is a no-op even if the wrapper timer remains registered.
+Explicit `run` and those Linux timers use the
+[compatible execution boundary](architecture.md#compatible-manager-update-executor)
+for selected-Manager negotiation, automatic origin and an aggregate command
+budget. Existing Linux direct actions change only through explicit reconciliation;
+Windows tasks retain the direct `worktree-manager update --auto` action pending
+their separate lifecycle integration. Neither direct action reaches this caller.
+Manager still owns fleet-wide install/update orchestration:
 
 - `run` resolves the selected tier first and is a clean no-op when it is
   opted out.
@@ -541,8 +636,87 @@ update` invocation:
   Scheduled Task registration only for tiers whose resolved state is `present`.
 - `status` / `uninstall` mirror `self-update`'s equivalents.
 
+The optional automatic-update policy is checked before fleet `run` acquires
+its tier lock or records an attempt. A declared Manager/external owner or
+explicit disable defers that legacy run; invalid or unreadable policy is an
+error. Manager negotiation still rechecks ownership at its existing execution
+boundary and retains the aggregate command budget.
+
+Fleet `install` checks the same policy before scheduler inspection and again
+under the policy writer's existing transaction guard. That guard serializes
+registration admission, not updater lifetime. A declared owner/disable blocks
+installation, and a `present` resource is blocked in both dry-run and apply
+instead of re-creating or enabling a competing trigger. Invalid policy is an
+error. This remains blocked if policy changes during admission; transient
+transaction contention instead defers. Transaction setup I/O errors return an
+error before entering the backend, without converting later backend failures
+into an unchanged admission result. No existing artifact is retired implicitly:
+explicit uninstall or an
+`absent` resource retains the canonical scheduler lifecycle and its activity,
+definition and unknown-outcome checks. Independent self-update scheduling
+remains available. Both scheduler resources preserve reconciliation's
+`changed` flag and pending commands on errors and deferrals, including after
+partial mutation.
+
+`fleet-update inventory --json` is a separate, read-only provider for legacy
+handover inspection. It does not resolve or validate requirement packages and
+never stops, loads, unregisters or rewrites a scheduler artifact. Its stable
+response contract is `copilot-extensions.legacy-update-inventory`, version `1`,
+independent of the package version. It includes both `fleet` and `self` sweep
+observations and the optional automatic-update policy's state. Consumers may
+ignore additive fields, but must check `ok`, `adoption_ready` and each artifact's
+`inspection_complete`, `present`, `in_flight`, `retirement_required` and
+`blocks_adoption` before interpreting readiness. Unknowns are JSON `null`,
+not absence.
+
+The additive `automatic_update_capabilities` list describes the executing
+Machines implementation, not a newer payload or another installed peer:
+`self-sweep-automatic-ownership/v1` preserves independent maintenance while
+honoring suite ownership, `runtime-repair-automatic-ownership/v1` requires the
+selected Engine's guarded automatic repair path instead of raw installers,
+and `fleet-registration-automatic-ownership/v1` serializes registration
+admission with the existing policy writer. Consumers needing those semantics
+must require all relevant names. The list does not qualify scheduler evidence,
+declare another Engine's support or make `adoption_ready` an enrollment grant.
+Older version-1 readers may ignore it. A provider rollback without the needed
+declarations is unknown support, not proof that competing maintenance is safe.
+
+On Linux/WSL, inventory uses non-loading account-manager observations and
+captured exact owned definitions. An unloaded fleet definition still requires
+explicit retirement, including the current wrapper. A loaded pair or orphaned
+activation link is incomplete, not proof of inactivity or ownership; enablement
+of a present definition remains unknown. Legacy recorded live processes are
+reported independently of scheduler files. `arguments` carries the captured
+Linux service body, not a parsed command; `execute` remains unknown. Windows and
+other unqualified platforms return incomplete observations without probing their
+scheduler. Exit `0` means observation completed (not necessarily adoption-ready);
+exit `2` means policy or scheduler evidence is incomplete/refused.
+
+This expands the provider only: it neither exposes Manager enrollment nor gates
+incoming installation/update readiness. Older providers lack this command and
+cannot supply this optional contract; consumers must retain a documented safe
+baseline or explain the missing inventory before handover. Rollback does not
+silently convert unsupported inventory into readiness. Existing `status`, `run`,
+`install` and `uninstall` syntax is unchanged; fleet scheduling admission is
+guarded as described above.
+
+The same [Linux lifecycle boundary](architecture.md#linux-legacy-scheduler-lifecycle)
+applies to this independent tier, including non-loading observation and guarded
+manager-wide rebuilds.
+
+For a source rollback to a version that cannot recognize the new wrapper action,
+first use the current `fleet-update uninstall` lifecycle while the tier is idle.
+Then select the older source through its normal installation flow and use that
+version's `fleet-update install` if the tier is still desired. Do not select an
+older lifecycle and assume it can safely overwrite an unknown newer definition.
+These are explicit scheduling/installation operations, not automatic rollback
+or permission to change an installed host.
+
 The created Windows tasks run only when the user is logged on, matching the
 interactive credential/token needs of the dtssh watchdog and restore sweep.
+Both tiers use the [Windows lifecycle boundary](architecture.md#windows-legacy-scheduler-lifecycle):
+complete definition/principal and inactivity checks precede mutation, and
+failures retain possible partial effects rather than claiming no change.
 
 ### `copilot-cli-update`
 
@@ -619,6 +793,7 @@ compatibility data from lower-authority declarations remain effective:
 | power setting conflicting `ac` or `dc` value | highest authority for that power source wins; equal-highest disagreement errors |
 | self-update `present` + `absent` | highest authority wins; equal-highest disagreement errors |
 | fleet-update `present` + `absent` | highest authority wins; equal-highest disagreement errors |
+| package conflicting `source` | error |
 | copilot-cli-update conflicting `auto_update` or `pinned_version` | highest authority wins; equal-highest disagreement errors |
 
 File `format` and `content` are selected from declarations participating in the
@@ -658,6 +833,20 @@ Resources appear in every verb:
   are manifest errors. Excluded resources and modules
   remain visible as `skipped` results with a reason; plain restore behavior is
   otherwise unchanged.
+  An unhealthy runtime's automatic repair uses the selected, retained Engine's
+  isolated runtime phase with `--plugin <plugin> --force-runtime <plugin> --auto
+  --no-manager`, not a raw payload installer or version-gated targeted refresh.
+  Before dispatch, Machines checks that same Engine's read-only inventory for
+  both queued and borrowed automatic-ownership admission support plus the
+  declared isolated runtime phase. This reconciles same-version failures such
+  as missing binstubs. Older or
+  unqualified receivers report a repair error without trying installer fallback;
+  healthy runtime checks need no Engine query. The executor rechecks current
+  automatic-update policy before effects. Independent restore surfaces continue,
+  but failed or unconfirmed repairs prevent successful convergence. This does
+  not enroll an automatic owner or change explicit manual updates.
+  Retained process/Job/pipe cleanup errors receive a bounded settlement attempt;
+  unresolved custody propagates instead of starting more work.
 - `agent-machines restore --json` includes a `resources` list (each result has
   `status: ok|changed|deferred|skipped|error`), a `plan.resources` list, and
   stable `authority_decisions`. Any resource error makes the top-level `ok`
@@ -703,13 +892,13 @@ resources:
     strategy: managed-block
     block: "agent-worktrees mux keybinds (opt-in)"
     content: |
-      # Opt-in intercept: every unprefixed key/mouse event passes straight
-      # through to the inner application; only the prefix (Ctrl+B) is intercepted.
+      # Only the prefix (Ctrl+B) is intercepted; unbound keys reach the application.
       set -g prefix C-b
       unbind-key -a -T root
-      # Re-add mouse-wheel passthrough (cleared by the unbind above).
-      bind-key -T root WheelUpPane   send-keys -M
-      bind-key -T root WheelDownPane send-keys -M
+      # PSMux handles both wheel directions natively, outside the root key table.
+      # Forwarding still depends on the target/application's mouse capabilities.
+      set -g mouse on
+      set -g scroll-enter-copy-mode off
       # Disable Windows Ctrl+V paste interception.
       set -g paste-detection off
 ```
@@ -720,7 +909,7 @@ owns PSMux provisioning. The `managed-block` strategy derives its markers from
 `# <<< agent-worktrees mux keybinds (opt-in) <<<`, which match the block a prior
 imperative `apply-mux-keybinds` script wrote by hand -- so adopting the resource
 takes over the existing block seamlessly and the custom persistence script can
-be deleted. The rest of `~/.psmux.conf` (the user's own `set -g mouse on` and
+be deleted. The rest of `~/.psmux.conf` (the user's own status options and
 any hand edits) is preserved; only the marked block is engine-owned, and it is
 refreshed idempotently on every restore. Setting `state: absent` on the same
 resource removes the block cleanly.

@@ -8,6 +8,7 @@ import os
 import sys
 import time
 from collections.abc import Callable
+from typing import Any, Protocol, cast
 
 from .client import DispatchError
 from .handoff_claim_release import is_handoff_task
@@ -15,11 +16,19 @@ from .loop_commands import _resolve_cli_module
 from .queue_common import worker_id_for
 
 
-def _core():
-    return _resolve_cli_module()
+class _Core(Protocol):
+    def _emit(self, payload: Any) -> int: ...
+    def _browse_peer(self, *args: Any, **kwargs: Any) -> int: ...
+    def _consume_already_spent(self, task_id: str, task: dict[str, Any]) -> int: ...
+    def _consume_retired(self, task_id: str, task: dict[str, Any]) -> int: ...
+    def __getattr__(self, name: str) -> Any: ...
 
 
-def _core_helper(name: str, local):
+def _core() -> _Core:
+    return cast(_Core, _resolve_cli_module())
+
+
+def _core_helper(name: str, local: Any) -> Any:
     """Prefer a monkeypatched ``agent_dispatch.__main__`` helper when present."""
 
     candidate = getattr(_core(), name, None)
@@ -53,7 +62,7 @@ _BOARD_GROUPS = (
 _BOARD_TERMINAL = frozenset({"Submitted", "Completed", "Abandoned"})
 
 
-def _board_group(task: dict) -> str:
+def _board_group(task: dict[str, Any]) -> str:
     """The display group for a task on the picker board (see ``_BOARD_GROUPS``).
 
     A **concluded** status (submitted / completed / abandoned / dead_letter)
@@ -107,13 +116,36 @@ def _browse_peer(args: argparse.Namespace, subcommand: str, *, repo: str | None 
             file=sys.stderr,
         )
         return 2
-    if result.stdout:
-        sys.stdout.write(result.stdout)
     if result.returncode != 0:
+        if result.stdout:
+            sys.stdout.write(result.stdout)
         diagnosis = remote_dispatch.diagnose_remote_failure(
             args.machine, result.returncode, result.stderr
         )
         print(f"agent-dispatch: {diagnosis}", file=sys.stderr)
+        return result.returncode
+    raw_fmt = getattr(args, "out_format", None)
+    if raw_fmt is not None and result.stdout:
+        try:
+            parsed_peer = json.loads(result.stdout)
+        except ValueError:
+            sys.stdout.write(result.stdout)
+            return result.returncode
+        from .cli_convergence import emit_formatted
+
+        cols = (
+            ("id", "status", "target_machine", "title")
+            if subcommand == "inbox"
+            else ("id", "status", "owner", "title")
+        )
+        return emit_formatted(
+            parsed_peer,
+            raw_fmt=raw_fmt,
+            default_emit=_core()._emit,
+            columns=cols,
+        )
+    if result.stdout:
+        sys.stdout.write(result.stdout)
     return result.returncode
 
 def register_list_command(
@@ -144,6 +176,48 @@ def register_list_command(
         help="read another machine's queue over the SSH mesh (peer browse); "
         "default: this machine's local coordinator",
     )
+    from .cli_convergence import add_format_flag
+
+    add_format_flag(p)
+    p.set_defaults(func=handler)
+
+
+def register_doctor_command(
+    sub: argparse._SubParsersAction[argparse.ArgumentParser],
+    *,
+    handler: Callable[[argparse.Namespace], int],
+) -> None:
+    p = sub.add_parser(
+        "doctor",
+        help="diagnose held/suspended/queued-with-a-reservation tasks and "
+        "(with --repair) unbind + re-queue only confirmed-orphaned ones",
+    )
+    p.add_argument(
+        "--task",
+        help="diagnose exactly this one task id (any status), instead of "
+        "sweeping --repo/--label",
+    )
+    p.add_argument(
+        "--repo", help="lane to examine (local name or remote URL); default: calling repo"
+    )
+    p.add_argument("--label", help="only examine tasks carrying this label")
+    p.add_argument("--limit", type=int, default=200)
+    p.add_argument(
+        "--check-live-sessions",
+        action="store_true",
+        help="walk each task's full reservation history and probe embody-session liveness",
+    )
+    p.add_argument(
+        "--stale-lease-seconds",
+        type=float,
+        default=3600.0,
+        help="seconds a started task's lease may sit expired before flagging stale_lease",
+    )
+    p.add_argument(
+        "--repair",
+        action="store_true",
+        help="unbind + re-queue every task diagnosed orphaned_worktree_gone",
+    )
     p.set_defaults(func=handler)
 
 
@@ -172,7 +246,18 @@ def _cmd_list(args: argparse.Namespace) -> int:
         )
     from . import tracking
 
-    return _core()._emit(tracking.enrich_tasks(_core()._enrich(tasks)))
+    enriched = tracking.enrich_tasks(_core()._enrich(tasks))
+    raw_fmt = getattr(args, "out_format", None)
+    if raw_fmt is None:
+        return _core()._emit(enriched)
+    from .cli_convergence import emit_formatted
+
+    return emit_formatted(
+        enriched,
+        raw_fmt=raw_fmt,
+        default_emit=_core()._emit,
+        columns=("id", "status", "owner", "title"),
+    )
 
 def _cmd_doctor(args: argparse.Namespace) -> int:
     """Diagnose held/suspended tasks (Boundary I / #2577; #2884 session-
@@ -224,9 +309,12 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
             if stuck_queued:
                 payload["examined"] += len(stuck_queued)
                 payload["diagnoses"].extend(d.as_dict() for d in stuck_queued)
+        from . import doctor_deploy_lag
+
+        payload["deploy_lag"] = doctor_deploy_lag.gather(c)
     return _core()._emit(payload)
 
-def _board_activity(task: dict, *, now: float | None = None) -> str | None:
+def _board_activity(task: dict[str, Any], *, now: float | None = None) -> str | None:
     """Independent live-execution badge for the picker task board.
 
     Lifecycle ``group`` answers where the task is (Blocked/Queued/Started/etc.).
@@ -237,14 +325,14 @@ def _board_activity(task: dict, *, now: float | None = None) -> str | None:
     if activity not in {"ACTIVE", "STALLED"}:
         return None
     try:
-        observed = float(task.get("activity_updated_at"))
+        observed = float(cast(Any, task.get("activity_updated_at")))
         current = time.time() if now is None else float(now)
     except (TypeError, ValueError):
         return None
     ttl = getattr(_core(), "_BOARD_ACTIVITY_TTL_SECONDS", _BOARD_ACTIVITY_TTL_SECONDS)
     return activity if current - observed <= ttl else None
 
-def _board_sort_key(task: dict) -> tuple:
+def _board_sort_key(task: dict[str, Any]) -> tuple[Any, ...]:
     group_fn = _core_helper("_board_group", _board_group)
     groups = getattr(_core(), "_BOARD_GROUPS", _BOARD_GROUPS)
     grp = group_fn(task)
@@ -257,7 +345,7 @@ def _board_sort_key(task: dict) -> tuple:
         ts = 0.0
     return (prio, -ts)
 
-def _board_keep(task: dict, cutoff: float) -> bool:
+def _board_keep(task: dict[str, Any], cutoff: float) -> bool:
     """Keep an active task always; keep a terminal (completed/abandoned) task only
     when its terminal timestamp is at/after ``cutoff`` (the recency window), so the
     board shows *recently* finished work without unbounded growth."""
@@ -330,9 +418,9 @@ def _cmd_inbox(args: argparse.Namespace) -> int:
             tasks = list(tasks_by_id.values())
             def _relay_fetch_many(
                 refs: list[tuple[str, str]]
-            ) -> dict[tuple[str, str], dict | None]:
+            ) -> dict[tuple[str, str], dict[str, Any] | None]:
                 try:
-                    return c.worktree_status_relays(refs)
+                    return cast("dict[tuple[str, str], dict[str, Any] | None]", c.worktree_status_relays(refs))
                 except DispatchError:
                     return {}
 
@@ -342,7 +430,17 @@ def _cmd_inbox(args: argparse.Namespace) -> int:
                 recent_mins=getattr(args, "recent_mins", 120),
                 relay_fetch_many=_relay_fetch_many,
             )
-        return _core()._emit(inbox)
+        raw_board_fmt = getattr(args, "out_format", None)
+        if raw_board_fmt is None:
+            return _core()._emit(inbox)
+        from .cli_convergence import emit_formatted
+
+        return emit_formatted(
+            inbox,
+            raw_fmt=raw_board_fmt,
+            default_emit=_core()._emit,
+            columns=("id", "group", "status", "target_machine", "title"),
+        )
     # --awaiting-steer widens the fetch to the owned states (a task blocked on
     # operator steering is `claimed`/`started`, not a filterable "held" -- HELD
     # is a derived category), then keeps only the *pickable* (`proposed`) rows
@@ -354,12 +452,23 @@ def _cmd_inbox(args: argparse.Namespace) -> int:
     with _core()._client(args) as c:
         tasks = c.list(repo=None, status=status, label=args.label, limit=args.limit,
                        category=getattr(args, "category", None))
-    from .queue import machine_matches
+    from .queue_common import machine_matches
 
     inbox = [t for t in tasks if machine_matches(t.get("target_machine"), machine)]
     if steer_only:
         inbox = [t for t in inbox if t.get("status") == "proposed" or t.get("awaiting_steer")]
-    return _core()._emit(_core()._enrich(inbox))
+    rows = _core()._enrich(inbox)
+    raw_fmt = getattr(args, "out_format", None)
+    if raw_fmt is None:
+        return _core()._emit(rows)
+    from .cli_convergence import emit_formatted
+
+    return emit_formatted(
+        rows,
+        raw_fmt=raw_fmt,
+        default_emit=_core()._emit,
+        columns=("id", "status", "target_machine", "title"),
+    )
 
 def _cmd_lookup(args: argparse.Namespace) -> int:
     repo = _core()._scope_repo(args)
@@ -375,8 +484,20 @@ def _cmd_find(args: argparse.Namespace) -> int:
         print(_core()._REPO_UNRESOLVED, file=sys.stderr)
         return 2
     with _core()._client(args) as c:
-        return _core()._emit(_core()._enrich(c.find(
-            args.query, repo=repo, limit=args.limit, category=getattr(args, "category", None))))
+        rows = _core()._enrich(
+            c.find(args.query, repo=repo, limit=args.limit, category=getattr(args, "category", None))
+        )
+    raw_fmt = getattr(args, "out_format", None)
+    if raw_fmt is None:
+        return _core()._emit(rows)
+    from .cli_convergence import emit_formatted
+
+    return emit_formatted(
+        rows,
+        raw_fmt=raw_fmt,
+        default_emit=_core()._emit,
+        columns=("id", "status", "owner", "title"),
+    )
 
 def _cmd_sweep(args: argparse.Namespace) -> int:
     repo = _core()._scope_repo(args)
@@ -384,8 +505,20 @@ def _cmd_sweep(args: argparse.Namespace) -> int:
         print(_core()._REPO_UNRESOLVED, file=sys.stderr)
         return 2
     with _core()._client(args) as c:
-        return _core()._emit(_core()._enrich(c.sweep(
-            repo=repo, limit=args.limit, category=getattr(args, "category", None))))
+        rows = _core()._enrich(
+            c.sweep(repo=repo, limit=args.limit, category=getattr(args, "category", None))
+        )
+    raw_fmt = getattr(args, "out_format", None)
+    if raw_fmt is None:
+        return _core()._emit(rows)
+    from .cli_convergence import emit_formatted
+
+    return emit_formatted(
+        rows,
+        raw_fmt=raw_fmt,
+        default_emit=_core()._emit,
+        columns=("id", "status", "owner", "title"),
+    )
 
 def _cmd_watch(args: argparse.Namespace) -> int:
     with _core()._client(args) as c:
@@ -415,13 +548,13 @@ def _cmd_payload(args: argparse.Namespace) -> int:
         return 0
     return _core()._emit(result)
 
-def _task_is_handoff(task: dict) -> bool:
+def _task_is_handoff(task: dict[str, Any]) -> bool:
     """Shared by the initial-snapshot check and the refreshed-re-fetch check
     below so both apply the identical classification rather than drifting apart."""
     return is_handoff_task(task)
 
 def _fence_consumer_session(
-    c, task_id: str, owner: str, *, expected_generation: int | None
+    c: Any, task_id: str, owner: str, *, expected_generation: int | None
 ) -> int | None:
     """Bind this invocation's durable per-session identity exclusively to
     ``task_id`` via a generation-fenced CAS.
@@ -482,7 +615,7 @@ def _fence_consumer_session(
         return 1
     return None
 
-def _consume_already_spent(task_id: str, task: dict) -> int:
+def _consume_already_spent(task_id: str, task: dict[str, Any]) -> int:
     """Refuse to replay a spent handoff baton.
 
     Prints a clear STOP notice (read by the successor agent in place of the
@@ -505,7 +638,7 @@ def _consume_already_spent(task_id: str, task: dict) -> int:
     )
     return 3
 
-def _consume_retired(task_id: str, task: dict) -> int:
+def _consume_retired(task_id: str, task: dict[str, Any]) -> int:
     """Refuse to deliver a retired (abandoned) handoff baton.
 
     A handoff is abandoned for several reasons: a newer handoff for the same

@@ -7,11 +7,12 @@ import json
 import sys
 import uuid
 from pathlib import Path
+from typing import Any
 
 from .loop_commands import _resolve_cli_module
 
 
-def _core():
+def _core() -> Any:
     return _resolve_cli_module()
 
 
@@ -40,14 +41,14 @@ def _cmd_card_set(args: argparse.Namespace) -> int:
         request_input=fields,
     )
     with _core()._client(args) as c:
-        return _core()._emit(c.set_card(args.task_id, worker_id, card=card))
+        return int(_core()._emit(c.set_card(args.task_id, worker_id, card=card)))
 
 def _cmd_card_show(args: argparse.Namespace) -> int:
     """Show a task's current card (plus its steer inbox and any saved draft)."""
     with _core()._client(args) as c:
         task = c.get(args.task_id)
         steers = c.steer_log(args.task_id)
-    return _core()._emit(
+    return int(_core()._emit(
         {
             "task_id": args.task_id,
             "card": task.get("card"),
@@ -58,7 +59,7 @@ def _cmd_card_show(args: argparse.Namespace) -> int:
             "draft_scope": task.get("draft_scope"),
             "steers": steers,
         }
-    )
+    ))
 
 def _cmd_card_draft_save(args: argparse.Namespace) -> int:
     """Persist an operator's not-yet-submitted draft answer (--field k=v ...).
@@ -81,10 +82,10 @@ def _cmd_card_draft_save(args: argparse.Namespace) -> int:
         print(f"agent-dispatch: {exc}", file=sys.stderr)
         return 2
     with _core()._client(args) as c:
-        return _core()._emit(c.save_card_draft(
+        return int(_core()._emit(c.save_card_draft(
             args.task_id, fields=fields,
             **preconditions,
-        ))
+        )))
 
 def _cmd_card_draft_clear(args: argparse.Namespace) -> int:
     """Clear a task's saved draft. Never touches awaiting_steer/status."""
@@ -94,10 +95,10 @@ def _cmd_card_draft_clear(args: argparse.Namespace) -> int:
         print(f"agent-dispatch: {exc}", file=sys.stderr)
         return 2
     with _core()._client(args) as c:
-        return _core()._emit(c.clear_card_draft(args.task_id, **preconditions))
+        return int(_core()._emit(c.clear_card_draft(args.task_id, **preconditions)))
 
 
-def _draft_preconditions(args: argparse.Namespace) -> dict:
+def _draft_preconditions(args: argparse.Namespace) -> dict[str, Any]:
     revision = getattr(args, "expected_revision", None)
     draft = getattr(args, "expected_draft_revision", None)
     queue = getattr(args, "expected_queue_id", None)
@@ -152,16 +153,16 @@ def _cmd_steer(args: argparse.Namespace) -> int:
     return _emit_steer_result(result, args.wake)
 
 
-def _emit_steer_result(result: dict, wake: bool) -> int:
+def _emit_steer_result(result: dict[str, Any], wake: bool) -> int:
     woken = result.pop("steer_woken", None)
     wake_status = result.pop("steer_wake_status", None)
     receipt = result.pop("steer_receipt", None)
     if wake and wake_status is None:
         wake_status = "unsupported"
-    return _core()._emit({"task": result, "woken": woken, "wake_status": wake_status, "receipt": receipt})
+    return int(_core()._emit({"task": result, "woken": woken, "wake_status": wake_status, "receipt": receipt}))
 
 
-def _prepared_request(args: argparse.Namespace) -> dict:
+def _prepared_request(args: argparse.Namespace) -> dict[str, Any]:
     from .steering_requests import validate_prepared_request
     request = validate_prepared_request(json.loads(args.prepared_json))
     if request["task_id"] != args.task_id:
@@ -192,7 +193,7 @@ def _cmd_steer_prepare(args: argparse.Namespace) -> int:
         except ValueError as exc:
             print(f"agent-dispatch: {exc}", file=sys.stderr)
             return 2
-        return _core()._emit(request)
+        return int(_core()._emit(request))
 
 
 def _cmd_steer_receipt(args: argparse.Namespace) -> int:
@@ -205,12 +206,12 @@ def _cmd_steer_receipt(args: argparse.Namespace) -> int:
             print(f"agent-dispatch: {exc}", file=sys.stderr)
             return 2
         with _core()._client(args) as client:
-            return _core()._emit(client.prepared_steer_receipt(request))
+            return int(_core()._emit(client.prepared_steer_receipt(request)))
     if not args.request_id:
         print("agent-dispatch: receipt requires request_id or --prepared-json", file=sys.stderr)
         return 2
     with _core()._client(args) as client:
-        return _core()._emit(client.steer_receipt(args.task_id, args.request_id))
+        return int(_core()._emit(client.steer_receipt(args.task_id, args.request_id)))
 
 def _cmd_steer_take(args: argparse.Namespace) -> int:
     """Consume pending steering for a task the worker owns."""
@@ -218,15 +219,15 @@ def _cmd_steer_take(args: argparse.Namespace) -> int:
     if worker_id is None:
         return 2
     with _core()._client(args) as c:
-        return _core()._emit(
+        return int(_core()._emit(
             c.steer_take(
                 args.task_id,
                 worker_id,
                 all_pending=getattr(args, "all_pending", False),
             )
-        )
+        ))
 
-def register_steering_commands(sub) -> None:
+def register_steering_commands(sub: Any) -> None:
     cp = sub.add_parser(
         "card",
         help="attach/show a task's card -- the glanceable brief a worker posts when it needs operator input",
@@ -328,3 +329,7 @@ def register_steering_commands(sub) -> None:
     stk.add_argument("--worktree", help="override the resolved worktree id")
     stk.add_argument("--all", dest="all_pending", action="store_true", help="atomically consume every pending steer (required after a wake)")
     stk.set_defaults(func=_core()._cmd_steer_take)
+
+    from .worktree_steering_cli import register_worktree_steering_subcommands
+
+    register_worktree_steering_subcommands(sub)

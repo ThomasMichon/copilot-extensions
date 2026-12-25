@@ -8,6 +8,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+from typing import Any
 
 _CLI_MODE_VENUE_BINSTUBS = {
     "codespace": "agent-codespaces",
@@ -16,7 +17,7 @@ _CLI_MODE_VENUE_BINSTUBS = {
 }
 
 
-def _portable_provider_run(argv: list[str], **kwargs):
+def _portable_provider_run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[Any]:
     from agent_procutil import no_window_kwargs
 
     if os.name == "nt" and Path(argv[0]).suffix.lower() == ".ps1":
@@ -85,13 +86,13 @@ def _cmd_create_cli(
         if receiving_support and os.name == "nt":
             resolved = shutil.which(binstub + ".ps1")
         resolved = resolved or shutil.which(binstub)
-    if not resolved and not provider_command:
-        print(
-            f"[FAIL] '{binstub}' not found on PATH -- is it installed?",
-            file=sys.stderr,
-        )
-        sys.exit(1)
-    provider_command = provider_command or [resolved]
+        if not resolved:
+            print(
+                f"[FAIL] '{binstub}' not found on PATH -- is it installed?",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        provider_command = [resolved]
     if receiving_support and os.name == "nt" and Path(provider_command[0]).suffix.lower() in {".cmd", ".bat"}:
         print("[FAIL] Portable receiving requires the provider's native PowerShell shim on Windows.", file=sys.stderr)
         sys.exit(2)
@@ -106,30 +107,43 @@ def _cmd_create_cli(
         argv += ["--worktree-id", worktree_id]
     if prefix in {"codespace", "container", "ssh"}:
         from .local_cache_refresh import _checkout_root
-        from .related_plugins import control_plane_anchors, related_plugins_for_repo
+        from .related_plugins import (
+            control_plane_anchors, declared_related_plugins, related_planning_roots,
+            related_plugins_for_repo,
+        )
         from agent_procutil import no_window_flags
         from plugin_resolve.reflection import selection_cli_args
 
-        roots = control_plane_anchors()
+        controller: Path | None = None
         try:
-            controller = _checkout_root(Path.cwd()).resolve(strict=True)
-            if controller.is_dir() and (controller / ".git").exists():
-                roots = list(dict.fromkeys([controller, *roots]))
+            candidate = _checkout_root(Path.cwd()).resolve(strict=True)
+            if candidate.is_dir() and (candidate / ".git").exists():
+                controller = candidate
         except OSError:
             pass
-        if roots:
+        if controller is not None or control_plane_anchors():
             repository = run_provider(
                 [*provider_command, "namespace-target-repo", name], capture_output=True, text=True,
                 check=True, timeout=90, creationflags=no_window_flags(),
             ).stdout.strip()
             if prefix == "ssh" and repository:
                 argv += ["--expected-repository", repository]
-            for plugin in related_plugins_for_repo(
-                repository, anchors=roots,
-                **({"match_registered_remote": True} if prefix == "ssh" else {}),
-            ) if repository else []:
+            # Read the topology only after the probe, so plugins and roots agree.
+            anchors = [controller, *control_plane_anchors()] if controller is not None else None
+            plan_roots = related_planning_roots(anchors)
+            if repository:
+                plugins = (
+                    declared_related_plugins(
+                        repository, anchors=anchors, match_registered_remote=(prefix == "ssh"),
+                    )
+                    if prefix in {"container", "ssh"}
+                    else related_plugins_for_repo(repository, anchors=anchors)
+                )
+            else:
+                plugins = []
+            for plugin in plugins:
                 argv += selection_cli_args(plugin.selection())
-            for root in roots:
+            for root in plan_roots:
                 argv += ["--plugin-root", str(root)]
     if detach:
         argv.append("--detach")

@@ -4,11 +4,72 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from dataclasses import replace
 import copy
-from typing import TYPE_CHECKING
+from typing import Any, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from .claim_handoffs import ClaimBundle
     from .tracking_claims import ClaimRef, ResourceClaim
+
+
+def parse_bundle(raw: object) -> ClaimBundle:
+    """Retain claim-generation evidence through the existing bundle format."""
+    from . import claim_handoffs as owner
+
+    if not isinstance(raw, dict):
+        raise owner.ClaimHandoffError("claim-handoff registry contains a non-mapping bundle")
+    if raw.get("version") != owner.BUNDLE_VERSION:
+        raise owner.ClaimHandoffError(
+            f"unsupported claim-bundle version: {raw.get('version')!r}",
+        )
+    fields: dict[str, str] = {}
+    for key in ("id", "state", "source", "consumer", "offered_at", "updated_at"):
+        value = raw.get(key)
+        if not isinstance(value, str) or not value:
+            raise owner.ClaimHandoffError("claim-handoff registry contains an incomplete bundle")
+        fields[key] = value
+    if fields["state"] not in owner.STATES:
+        raise owner.ClaimHandoffError(f"invalid claim-bundle state: {fields['state']!r}")
+    source = owner._qualified_ref(fields["source"], "bundle source")
+    owner._qualified_ref(fields["consumer"], "bundle consumer")
+    claims_raw = raw.get("claims")
+    if not isinstance(claims_raw, list) or not claims_raw:
+        raise owner.ClaimHandoffError("claim bundle must contain at least one claim")
+    claims: list[dict[str, Any]] = []
+    refs: set[str] = set()
+    for item in claims_raw:
+        if not isinstance(item, dict):
+            raise owner.ClaimHandoffError("claim bundle contains a non-mapping claim")
+        kind, ref = item.get("kind"), item.get("ref")
+        if not isinstance(kind, str) or not kind or not isinstance(ref, str) or not ref:
+            raise owner.ClaimHandoffError("claim bundle contains an incomplete claim")
+        if ref in refs:
+            raise owner.ClaimHandoffError(f"claim bundle contains duplicate ref: {ref}")
+        values = {key: item.get(key, "active" if key == "state" else "")
+                  for key in ("created_at", "state", "note")}
+        if not all(isinstance(value, str) for value in values.values()):
+            raise owner.ClaimHandoffError(f"claim bundle contains invalid metadata: {ref}")
+        refs.add(ref)
+        snapshot: dict[str, Any] = {"kind": kind, "ref": ref, **values}
+        if "claim_nonce" in item:
+            nonce = item["claim_nonce"]
+            if not isinstance(nonce, str) or not nonce:
+                raise owner.ClaimHandoffError(f"claim bundle contains an invalid claim nonce: {ref}")
+            snapshot["claim_nonce"] = nonce
+        if "producer" in item:
+            snapshot["producer"] = copy.deepcopy(item["producer"])
+        claims.append(snapshot)
+    reason = raw.get("reason", "")
+    if not isinstance(reason, str):
+        raise owner.ClaimHandoffError("claim bundle reason must be a string")
+    return owner.ClaimBundle(
+        bundle_id=fields["id"], state=fields["state"], source=fields["source"],
+        consumer=fields["consumer"], claims=tuple(claims), offered_at=fields["offered_at"],
+        updated_at=fields["updated_at"], reason=reason,
+        source_owner_refs=parse_source_owner_refs(
+            raw.get("source_owner_refs", {}), claims, source,
+            error_type=owner.ClaimHandoffError,
+        ),
+    )
 
 
 def bundle_state(bundle: ClaimBundle, state: str, *, reason: str | None = None) -> ClaimBundle:
@@ -21,7 +82,7 @@ def bundle_state(bundle: ClaimBundle, state: str, *, reason: str | None = None) 
 
 
 def parse_source_owner_refs(
-    raw: object, claims: Sequence[dict], source: ClaimRef, *,
+    raw: object, claims: Sequence[dict[str, Any]], source: ClaimRef, *,
     error_type: type[Exception],
 ) -> tuple[tuple[str, str], ...]:
     from .tracking_claims import parse_claim_ref
@@ -40,7 +101,7 @@ def parse_source_owner_refs(
     return tuple(raw.items())
 
 
-def snapshot_claim(claim: ResourceClaim) -> dict:
+def snapshot_claim(claim: ResourceClaim) -> dict[str, Any]:
     snapshot = claim.to_dict()
     snapshot.pop("handoff_bundle", None)
     snapshot["state"] = claim.state or "active"
@@ -48,7 +109,7 @@ def snapshot_claim(claim: ResourceClaim) -> dict:
 
 
 def validate_producer_uniqueness(
-    claims: Sequence[dict], *, error_type: type[Exception],
+    claims: Sequence[dict[str, Any]], *, error_type: type[Exception],
 ) -> None:
     """Reject ambiguous producer references and tokens without collapsing claims."""
     refs: dict[str, bool] = {}
@@ -83,6 +144,8 @@ def validate_producer_offer(
         return
     if len(producers) != len(claims):
         raise error_type("offer disposable producer claims in a separate bundle")
+    if any(isinstance(c.producer, dict) and c.producer.get("lifetime") == resource_producer.USER_OUTPUT_LIFETIME for c in producers):
+        raise error_type("user-output handoff requires receiving delivery support; not available")
     if any(isinstance(c.producer, dict) and c.producer.get("namespace") == "worktree-scratch" for c in producers):
         raise error_type("native scratch handoff requires receiving settlement support; not available")
     if any(isinstance(claim.producer, dict) and claim.producer.get("lifetime") == "retained-relationship" for claim in producers):
@@ -127,6 +190,8 @@ def validate_supported_claims(
     if producer_claims:
         if len(producer_claims) != len(bundle.claims):
             raise error_type("offer disposable producer claims in a separate bundle")
+        if any(isinstance(c["producer"], dict) and c["producer"].get("lifetime") == resource_producer.USER_OUTPUT_LIFETIME for c in producer_claims):
+            raise error_type("user-output handoff requires receiving delivery support; not available")
         if any(isinstance(c["producer"], dict) and c["producer"].get("namespace") == "worktree-scratch" for c in producer_claims):
             raise error_type("native scratch handoff requires receiving settlement support; not available")
         if any(isinstance(c["producer"], dict) and c["producer"].get("lifetime") == "retained-relationship" for c in producer_claims):

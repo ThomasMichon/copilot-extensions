@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable, Iterable
 import importlib.util
 import io
 import json
@@ -10,10 +11,9 @@ import stat
 import subprocess
 import sys
 from pathlib import Path
+from typing import cast
 
 import pytest
-
-
 REPO = Path(__file__).resolve().parents[1]
 MODULE_PATH = REPO / "tools" / "sync-installer-engine.py"
 HUMAN_CAPABILITY_PATH = (
@@ -26,14 +26,14 @@ sync_installer_engine = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(sync_installer_engine)
 
 
-def _human_admission():
+def _human_admission() -> Callable[[Path], bool]:
     spec = importlib.util.spec_from_file_location("native_human_capability", HUMAN_CAPABILITY_PATH)
+    assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    return module.powershell_human_utf8_supported
+    return cast(Callable[[Path], bool], module.powershell_human_utf8_supported)
 
-
-def test_human_capability_probe_does_not_require_an_installed_runtime():
+def test_human_capability_probe_does_not_require_an_installed_runtime() -> None:
     program = """
 import importlib.util, pathlib, sys
 spec = importlib.util.spec_from_file_location("bare_human_capability", sys.argv[1])
@@ -47,27 +47,130 @@ assert module.powershell_human_utf8_supported(pathlib.Path(sys.argv[2]))
         [sys.executable, "-I", "-S", "-B", "-c", program, str(HUMAN_CAPABILITY_PATH),
          str(REPO / "plugins/agent-worktrees/scripts/install.ps1")],
         capture_output=True, text=True, timeout=15,
-        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
     )
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-def test_human_output_declarations_bind_real_packaged_entrypoints():
+def test_real_packaged_entrypoints_declare_human_output_by_source_line() -> None:
     contract = sync_installer_engine.ier
     source = REPO / "libs" / "installer-engine" / contract.HUMAN_HELPER
     supports = _human_admission()
-    for name in contract.human_output_adopters(REPO, contract.ADOPTERS):
+    adopters = contract.human_output_adopters(REPO, contract.ADOPTERS)
+    for name in adopters:
         script = contract.human_output_entrypoint(REPO / "plugins" / name)
         assert (script.parent / contract.HUMAN_HELPER).read_bytes() == source.read_bytes()
+        # Dev tracks no digest-bound declaration; materialization generates it.
+        assert not script.with_suffix(".human-output.json").exists(), name
         assert supports(script), name
-        declaration = json.loads(script.with_suffix(".human-output.json").read_text("utf-8"))
-        assert declaration == contract.human_output_declaration(script)
+        contract.human_output_declaration(script)
+    declared = sync_installer_engine.materializer.validate_human_output_sources(REPO)
+    assert declared == {(REPO / "plugins" / name).resolve() for name in adopters}
+
+
+def test_check_cli_verifies_the_development_source_form(monkeypatch: pytest.MonkeyPatch) -> None:
+    phases: list[str] = []
+
+    def verify(*, phase: str = "materialized") -> list[str]:
+        phases.append(phase)
+        return []
+
+    monkeypatch.setattr(sync_installer_engine, "verify", verify)
+    monkeypatch.setattr(sys, "argv", ["sync-installer-engine.py", "--check"])
+    assert sync_installer_engine.main() == 0
+    assert phases == ["development"]
+
+
+def test_human_capability_source_prologue_matches_the_generator() -> None:
+    spec = importlib.util.spec_from_file_location("prologue_capability", HUMAN_CAPABILITY_PATH)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    contract = sync_installer_engine.ier
+    assert module.HUMAN_SOURCE_PROLOGUE == (
+        "$ErrorActionPreference = 'Stop'\n\n" + contract.HUMAN_PROLOGUE
+    )
+
+
+@pytest.mark.parametrize("case", (
+    "source", "crlf", "no-helper", "loose-prologue", "two-lines", "stale-declaration",
+    "bound-declaration",
+))
+def test_human_capability_admits_only_exact_source_or_bound_declaration(
+    case: str, tmp_path: Path,
+) -> None:
+    contract = sync_installer_engine.ier
+    supports = _human_admission()
+    script = tmp_path / "install.ps1"
+    prologue = "$ErrorActionPreference = 'Stop'\n\n" + contract.HUMAN_PROLOGUE
+    body = {
+        "loose-prologue": contract.HUMAN_PROLOGUE + "\n$ErrorActionPreference = 'Stop'\n",
+        "two-lines": prologue + "\n" + contract.HUMAN_SOURCE_LINE + "\n",
+    }.get(case, prologue + "\nWrite-Output 'ready'\n")
+    if case == "crlf":
+        body = body.replace("\n", "\r\n")
+    script.write_bytes(body.encode("utf-8"))
+    if case != "no-helper":
+        shutil.copyfile(
+            REPO / "libs" / "installer-engine" / contract.HUMAN_HELPER,
+            tmp_path / contract.HUMAN_HELPER,
+        )
+    if case == "bound-declaration":
+        script.with_suffix(".human-output.json").write_text(
+            contract.human_output_json(script), encoding="utf-8",
+        )
+    if case == "stale-declaration":
+        script.with_suffix(".human-output.json").write_text(
+            contract.human_output_json(script), encoding="utf-8",
+        )
+        script.write_bytes(body.encode("utf-8") + b"Write-Output 'changed'\n")
+    assert supports(script) is (case in {"source", "crlf", "bound-declaration"})
+
+
+def test_undeclared_source_line_is_declared_and_materialized(tmp_path: Path) -> None:
+    contract = sync_installer_engine.ier
+    materializer = sync_installer_engine.materializer
+    root = tmp_path / "repo"
+    engine = root / "libs" / "installer-engine"
+    engine.mkdir(parents=True)
+    shutil.copyfile(REPO / "libs/installer-engine" / contract.HUMAN_HELPER, engine / contract.HUMAN_HELPER)
+    sourcing, plain, malformed = (
+        root / "plugins" / name for name in ("agent-bridge", "agent-ssh", "agent-vault")
+    )
+    prologue = "$ErrorActionPreference = 'Stop'\n\n" + contract.HUMAN_PROLOGUE + "\n"
+    for consumer, text in (
+        (sourcing, prologue),
+        (plain, "$ErrorActionPreference = 'Stop'\n"),
+        (malformed, contract.HUMAN_SOURCE_LINE + "\n"),
+    ):
+        (consumer / "scripts").mkdir(parents=True)
+        (consumer / "scripts/install.ps1").write_text(text, encoding="utf-8")
+    assert materializer.validate_human_output_sources(
+        root, consumers=(sourcing, plain),
+    ) == {sourcing.resolve()}
+    with pytest.raises(ValueError, match="conflicting native human-output assets"):
+        materializer.validate_human_output_sources(root, consumers=(malformed,))
+    dest = tmp_path / "dest"
+    for consumer in (sourcing, plain):
+        shutil.copytree(consumer, dest / "plugins" / consumer.name)
+    materializer.materialize_human_output_declarations(
+        dest, canonical_root=root, human_sources=frozenset({sourcing.resolve()}),
+    )
+    scripts = dest / "plugins" / sourcing.name / "scripts"
+    assert (scripts / contract.HUMAN_HELPER).read_bytes() == (
+        engine / contract.HUMAN_HELPER
+    ).read_bytes()
+    assert (scripts / "install.human-output.json").read_text(encoding="utf-8") == (
+        contract.human_output_json(scripts / "install.ps1")
+    )
+    assert not (dest / "plugins" / plain.name / "scripts/install.human-output.json").exists()
+    assert not (sourcing / "scripts/install.human-output.json").exists()
 
 
 @pytest.mark.parametrize("plugin", (
-    "agent-mcp", "agent-machines", "agent-containers", "budget-guidance", "agent-worktrees",
+    "agent-mcp", "agent-machines", "agent-containers", "agent-worktrees",
 ))
-def test_native_cleanup_ships_its_engine_and_finite_process_supervisor(plugin: str, tmp_path) -> None:
+def test_native_cleanup_ships_its_engine_and_finite_process_supervisor(plugin: str, tmp_path: Path) -> None:
     contract = sync_installer_engine.ier
     consumer = REPO / "plugins" / plugin
     assert consumer in contract.native_adopter_dirs(REPO)
@@ -78,7 +181,7 @@ def test_native_cleanup_ships_its_engine_and_finite_process_supervisor(plugin: s
         ).read_bytes()
 
 
-def test_native_machines_materializes_its_declared_retained_gui_bootstrap(tmp_path):
+def test_native_machines_materializes_its_declared_retained_gui_bootstrap(tmp_path: Path) -> None:
     import materialize_installer_engine
 
     scripts = tmp_path / "plugins" / "agent-machines" / "scripts"
@@ -92,7 +195,20 @@ def test_native_machines_materializes_its_declared_retained_gui_bootstrap(tmp_pa
     assert not (tmp_path / "plugins" / "agent-containers" / "scripts" / launcher.name).exists()
 
 
-def _materialized_consumer(consumer: Path, tmp_path: Path, names) -> Path:
+def test_native_bootstrap_readers_materialize_their_managed_selector(tmp_path: Path) -> None:
+    contract = sync_installer_engine.ier
+    names = ("bootstrap-uv.ps1", "installer-instance-python-version.txt")
+    for index, consumer in enumerate(contract.python_adopter_dirs(REPO)):
+        area = tmp_path / str(index)
+        area.mkdir()
+        candidate = _materialized_consumer(consumer, area, names)
+        for name in names:
+            assert (candidate / "scripts" / name).read_bytes() == (
+                REPO / "libs/installer-engine" / name
+            ).read_bytes(), consumer
+
+
+def _materialized_consumer(consumer: Path, tmp_path: Path, names: Iterable[str]) -> Path:
     import materialize_installer_engine as materializer
 
     candidate = tmp_path / consumer.name
@@ -105,14 +221,24 @@ def _materialized_consumer(consumer: Path, tmp_path: Path, names) -> Path:
     return candidate
 
 
+def test_bridge_materializes_complete_bootstrap_capture_boundary(tmp_path: Path) -> None:
+    consumer = REPO / "plugins" / "agent-bridge"
+    names = ("bootstrap-uv.sh", "bootstrap-capture.ps1", "bootstrap-capture.exe")
+    candidate = _materialized_consumer(consumer, tmp_path, names)
+    for name in names:
+        assert (candidate / "scripts" / name).read_bytes() == (
+            REPO / "libs" / "installer-engine" / name
+        ).read_bytes()
+
+
 @pytest.mark.parametrize("shell", ["pwsh", "powershell"])
-def test_native_deploy_manifest_can_build_without_publishing(tmp_path, shell):
+def test_native_deploy_manifest_can_build_without_publishing(tmp_path: Path, shell: str) -> None:
     executable = shutil.which(shell)
     if not executable:
         pytest.skip(f"{shell} unavailable")
     script = tmp_path / "manifest.ps1"
     helper = REPO / "libs/installer-engine/installer-engine.ps1"
-    def quote(path):
+    def quote(path: Path) -> str:
         return "'" + str(path).replace("'", "''") + "'"
     script.write_text(
         "$ErrorActionPreference = 'Stop'\n"
@@ -135,7 +261,7 @@ def test_native_deploy_manifest_can_build_without_publishing(tmp_path, shell):
     result = subprocess.run(
         [executable, "-NoProfile", "-NonInteractive", "-File", str(script)],
         capture_output=True, text=True, timeout=20,
-        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
     )
     assert result.returncode == 0, result.stdout + result.stderr
     built = json.loads(result.stdout)
@@ -190,6 +316,14 @@ write_deploy_manifest svc plugin "$2" "$3" "$4" '"preserved":"value"' '' 1.2.3
     assert built["preserved"] == "value"
 
 
+def test_diagnostics_assets_are_self_contained_canonical_projections() -> None:
+    pairs = sync_installer_engine.ier.diagnostics_pairs(REPO)
+    assert len(pairs) == 6
+    for source, destination in pairs:
+        assert destination.read_bytes() == source.read_bytes()
+        assert destination.parent.name == "scripts"
+
+
 @pytest.mark.parametrize("shell", ["bash", "pwsh", "powershell"])
 def test_installer_action_identity_uses_existing_progress_helpers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shell: str,
@@ -210,7 +344,7 @@ def test_installer_action_identity_uses_existing_progress_helpers(
     expected = []
     states = []
     for plugin in (
-        "agent-dispatch", "agent-vault", "agent-pull-requests", "agent-ssh", "budget-guidance",
+        "agent-dispatch", "agent-vault", "agent-pull-requests", "agent-ssh",
         "agent-bridge", "agent-index", "agent-logger",
         "agent-containers", "agent-mcp", "agent-machines",
         "agent-worktrees", "agent-codespaces",
@@ -227,7 +361,7 @@ def test_installer_action_identity_uses_existing_progress_helpers(
         source_lines = source.splitlines()
         actions = ["install", "update"] if plugin in {"agent-dispatch", "agent-vault"} \
             else ["install"] if plugin in {
-                "agent-pull-requests", "agent-ssh", "budget-guidance",
+                "agent-pull-requests", "agent-ssh",
             } else []
         cases = [(state, f"{plugin} {action}") for action in actions
                  for state in ("running", "done")]
@@ -236,7 +370,8 @@ def test_installer_action_identity_uses_existing_progress_helpers(
             "agent-worktrees", "agent-codespaces",
         }:
             deferred = "explicit setup" if plugin == "agent-index" else "first use"
-            cases.append(("running", f"{plugin} stamp; runtime deferred to {deferred}"))
+            message = f"{plugin} stamp; runtime deferred to {deferred}"
+            cases.append(("running", message))
         if initializer:
             cases.append(("running", f"{plugin} init"))
         if powershell and plugin == "agent-bridge":
@@ -282,9 +417,9 @@ def test_installer_action_identity_uses_existing_progress_helpers(
         [executable, "-NoProfile", "-NonInteractive", "-File", str(harness)]
         if powershell else [executable, str(harness)]
     )
-    options = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
     standalone = subprocess.run(
-        argv, capture_output=True, text=True, timeout=10, check=False, **options,
+        argv, capture_output=True, text=True, timeout=10, check=False, creationflags=creationflags,
     )
     assert standalone.returncode == 0, standalone.stderr
     assert standalone.stderr == ""
@@ -297,7 +432,7 @@ def test_installer_action_identity_uses_existing_progress_helpers(
     with HumanOperation("installers", stream=output) as operation:
         with native_output() as sink:
             result = subprocess.run(
-                argv, stdout=sink, stderr=sink, timeout=10, check=False, **options,
+                argv, stdout=sink, stderr=sink, timeout=10, check=False, creationflags=creationflags,
             )
         operation.complete("done" if result.returncode == 0 else "failed", f"exit {result.returncode}")
     assert result.returncode == 0
@@ -401,7 +536,7 @@ def test_construction_action_progress_precedes_native_failure(
     monkeypatch.syspath_prepend(str(REPO / "libs" / "update-telemetry" / "src"))
     from update_telemetry.human import HumanOperation, native_output
 
-    options = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
     for action in ("install", "update", "provision"):
         argv = [
             executable, "-NoProfile", "-NonInteractive", "-File", str(fixture),
@@ -411,7 +546,7 @@ def test_construction_action_progress_precedes_native_failure(
         with HumanOperation("installer", stream=output) as operation:
             with native_output() as sink:
                 result = subprocess.run(
-                    argv, stdout=sink, stderr=sink, timeout=10, check=False, **options,
+                    argv, stdout=sink, stderr=sink, timeout=10, check=False, creationflags=creationflags,
                 )
             operation.complete("failed", f"exit {result.returncode}")
         assert result.returncode == 23, output.getvalue()
@@ -433,9 +568,18 @@ def _copy_real_installer_engine(root: Path) -> None:
     canonical = root / "libs" / "installer-engine"
     canonical.mkdir(parents=True)
     origin = REPO / "libs" / "installer-engine"
-    for asset in (*contract.FILES, *contract.support_files(origin)):
-        (canonical / asset).parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(origin / asset, canonical / asset)
+    extras = {
+        name
+        for files in (
+            *contract.STANDALONE_NATIVE_EXTRA_FILES.values(),
+            *contract.NATIVE_SUPPORT_FILES.values(),
+        )
+        for name in files
+    }
+    for asset in (*contract.FILES, *contract.support_files(origin), *sorted(extras)):
+        destination = contract.native_source(canonical, asset)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(contract.native_source(origin, asset), destination)
 
 
 def test_real_engine_fixture_retains_nested_support_assets(
@@ -444,19 +588,23 @@ def test_real_engine_fixture_retains_nested_support_assets(
     contract = sync_installer_engine.ier
     origin = tmp_path / "input"
     canonical = origin / "libs" / "installer-engine"
-    assets = (*contract.FILES, "nested/support.py")
+    native_support = (
+        asset for files in contract.NATIVE_SUPPORT_FILES.values() for asset in files
+    )
+    assets = (*contract.FILES, "nested/support.py", *native_support)
     for asset in assets:
-        path = canonical / asset
+        path = contract.native_source(canonical, asset)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(f"fixture {asset}\n", encoding="utf-8")
     monkeypatch.setattr(contract, "support_files", lambda _: ("nested/support.py",))
+    monkeypatch.setattr(contract, "STANDALONE_NATIVE_EXTRA_FILES", {})
     monkeypatch.setattr(f"{__name__}.REPO", origin)
     destination = tmp_path / "output"
     _copy_real_installer_engine(destination)
     for asset in assets:
-        assert (destination / "libs" / "installer-engine" / asset).read_bytes() == (
-            canonical / asset
-        ).read_bytes()
+        assert contract.native_source(
+            destination / "libs/installer-engine", asset,
+        ).read_bytes() == contract.native_source(canonical, asset).read_bytes()
 
 
 def _real_human_consumer(root: Path, name: str, layout: str) -> Path:
@@ -609,7 +757,7 @@ def test_whole_payload_human_contract(
                         shutil.copyfile(origin, target)
     original = materialize_main.materialize_launch_wrapper_assets
 
-    def later_owner(dest, *, canonical_root):
+    def later_owner(dest: Path, *, canonical_root: Path) -> list[str]:
         result = original(dest, canonical_root=canonical_root)
         # Exercise ordering after the real final asset materializer, including
         # the engine's own installer (which has no installer-engine reference).
@@ -626,7 +774,7 @@ def test_whole_payload_human_contract(
         report = materialize_main.build(destination, source_root=source_root)
     assert not [line for line in report if line.startswith("SKIP")], report
     supports = _human_admission()
-    assert len(names) == 13
+    assert len(names) == 12
     for name in names:
         script = contract.human_output_entrypoint(destination / "plugins" / name)
         assert supports(script), name
@@ -651,7 +799,7 @@ def test_promotion_refreshes_declared_human_helper_preimages(
             root / "libs" / "installer-engine" / name,
         )
     interpreter = Path("libs/agent-procutil/src/agent_procutil/_interpreter.py")
-    (root / interpreter).parent.mkdir(parents=True)
+    (root / interpreter).parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(REPO / interpreter, root / interpreter)
     consumer = _real_human_consumer(root, plugin, "canonical")
     script = contract.human_output_entrypoint(consumer)
@@ -692,13 +840,12 @@ def test_promotion_refreshes_declared_human_helper_preimages(
 @pytest.mark.parametrize(
     ("plugin", "entrypoint"),
     [("agent-bridge", "install.ps1"), ("agent-containers", "init.ps1"),
-     ("agent-mcp", "init.ps1"), ("agent-machines", "init.ps1"),
-     ("budget-guidance", "install.ps1")],
+     ("agent-mcp", "init.ps1"), ("agent-machines", "init.ps1")],
 )
 @pytest.mark.parametrize("asset", ["entrypoint", "declaration", "initializer"])
 def test_same_root_invalid_human_source_fails_before_any_rewrite(
-    tmp_path, monkeypatch, plugin, entrypoint, asset,
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, plugin: str, entrypoint: str, asset: str,
+) -> None:
     import materialize_main
 
     root = tmp_path / "source"
@@ -710,8 +857,11 @@ def test_same_root_invalid_human_source_fails_before_any_rewrite(
         "declaration": Path(entrypoint).with_suffix(".human-output.json").name,
         "initializer": "installer-human-output.ps1",
     }
-    for name in assets.values():
+    for name in (assets["entrypoint"], assets["initializer"]):
         shutil.copyfile(source / name, scripts / name)
+    (scripts / assets["declaration"]).write_text(
+        sync_installer_engine.ier.human_output_json(scripts / entrypoint), encoding="utf-8",
+    )
     canonical = root / "libs" / "installer-engine"
     canonical.mkdir(parents=True)
     shutil.copyfile(source / "installer-human-output.ps1", canonical / "installer-human-output.ps1")
@@ -728,7 +878,7 @@ def test_same_root_invalid_human_source_fails_before_any_rewrite(
 
 
 @pytest.fixture
-def fake_repo(tmp_path, monkeypatch):
+def fake_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     canonical_dir = tmp_path / "libs" / "installer-engine"
     canonical_dir.mkdir(parents=True)
     (canonical_dir / "installer-engine.ps1").write_text("canonical ps1\n", encoding="utf-8")
@@ -747,9 +897,10 @@ def _mk_plugin_scripts(repo: Path, name: str) -> Path:
     return scripts
 
 
-def test_evaluator_bootstrap_delivery_is_scoped_and_byte_identical(fake_repo, monkeypatch):
+def test_evaluator_bootstrap_delivery_is_scoped_and_byte_identical(fake_repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(sync_installer_engine, "ADOPTERS", ())
     monkeypatch.setattr(sync_installer_engine.ier, "STANDALONE_NATIVE_ADOPTERS", ())
+    monkeypatch.setattr(sync_installer_engine.ier, "NATIVE_SUPPORT_FILES", {})
     source = sync_installer_engine.CANONICAL_DIR / sync_installer_engine.BOOTSTRAP_FILE
     source.write_bytes(b"function Resolve-EvaluatorBootstrapPython {}\n")
     for plugin in (*sync_installer_engine.BOOTSTRAP_ADOPTERS, "agent-unrelated"):
@@ -773,8 +924,9 @@ def test_evaluator_bootstrap_delivery_is_scoped_and_byte_identical(fake_repo, mo
         sync_installer_engine.sync()
 
 
-def test_evaluator_bootstrap_refuses_linked_delivery(fake_repo, monkeypatch):
+def test_evaluator_bootstrap_refuses_linked_delivery(fake_repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(sync_installer_engine, "ADOPTERS", ())
+    monkeypatch.setattr(sync_installer_engine.ier, "NATIVE_SUPPORT_FILES", {})
     source = sync_installer_engine.CANONICAL_DIR / sync_installer_engine.BOOTSTRAP_FILE
     source.write_bytes(b"canonical\n")
     scripts = _mk_plugin_scripts(fake_repo, "agent-codespaces")
@@ -792,7 +944,7 @@ def test_evaluator_bootstrap_refuses_linked_delivery(fake_repo, monkeypatch):
     assert foreign.read_bytes() == b"preserve\n"
 
 
-def test_python_engine_ships_and_checks_all_owned_process_files(fake_repo, monkeypatch):
+def test_python_engine_ships_and_checks_all_owned_process_files(fake_repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(sync_installer_engine, "ADOPTERS", ())
     monkeypatch.setattr(sync_installer_engine, "PYTHON_ADOPTERS", ("agent-python",))
     files = (*sync_installer_engine.ier.PYTHON_FILES, *sync_installer_engine.ier.SUPPORT_FILES)
@@ -809,7 +961,7 @@ def test_python_engine_ships_and_checks_all_owned_process_files(fake_repo, monke
 
 
 @pytest.mark.parametrize("plugin", ["agent-pull-requests", "agent-ssh", "agent-codespaces", "agent-bridge"])
-def test_first_use_input_freezer_uses_canonical_projection_owner(plugin, tmp_path):
+def test_first_use_input_freezer_uses_canonical_projection_owner(plugin: str, tmp_path: Path) -> None:
     contract = sync_installer_engine.ier
     consumer = REPO / "plugins" / plugin
     assert consumer in contract.python_adopter_dirs(REPO)
@@ -821,29 +973,32 @@ def test_first_use_input_freezer_uses_canonical_projection_owner(plugin, tmp_pat
         ).read_bytes()
 
 
-def test_unregistered_python_engine_is_rejected(fake_repo, monkeypatch):
+def test_unregistered_python_engine_is_rejected(fake_repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(sync_installer_engine, "ADOPTERS", ())
     scripts = _mk_plugin_scripts(fake_repo, "agent-unregistered")
     (scripts / "installer_engine.py").write_text("stray", encoding="utf-8")
     assert any("unregistered Python" in problem for problem in sync_installer_engine.verify())
 
 
-def test_standalone_native_engine_uses_existing_sync_owner(fake_repo, monkeypatch):
+def test_standalone_native_engine_uses_existing_sync_owner(fake_repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     contract = sync_installer_engine.ier
     monkeypatch.setattr(sync_installer_engine, "ADOPTERS", ())
     monkeypatch.setattr(contract, "STANDALONE_PYTHON_ADOPTERS", ())
     consumer = fake_repo / "libs" / "update-driver"
     consumer.mkdir()
-    for name in contract.SUPPORT_FILES:
-        (sync_installer_engine.CANONICAL_DIR / name).write_text(
+    native_files = contract.native_files(consumer, fake_repo)
+    for name in native_files:
+        if name in contract.FILES:
+            continue
+        contract.native_source(sync_installer_engine.CANONICAL_DIR, name).write_text(
             "canonical native support\n", encoding="utf-8",
         )
-    assert len(sync_installer_engine.verify()) == len(contract.STANDALONE_NATIVE_FILES)
-    assert len(sync_installer_engine.sync()) == len(contract.STANDALONE_NATIVE_FILES)
+    assert len(sync_installer_engine.verify()) == len(native_files)
+    assert len(sync_installer_engine.sync()) == len(native_files)
     assert sync_installer_engine.verify() == []
-    for name in (*contract.STANDALONE_NATIVE_FILES, *contract.SUPPORT_FILES):
+    for name in native_files:
         assert (consumer / "scripts" / name).read_bytes() == (
-            sync_installer_engine.CANONICAL_DIR / name
+            contract.native_source(sync_installer_engine.CANONICAL_DIR, name)
         ).read_bytes()
     (consumer / "scripts" / "installer_dependency_config.py").write_text("drift", encoding="utf-8")
     assert len(sync_installer_engine.verify()) == 1
@@ -852,8 +1007,8 @@ def test_standalone_native_engine_uses_existing_sync_owner(fake_repo, monkeypatc
 
 
 def test_standalone_native_engine_refuses_linked_destination(
-    fake_repo, monkeypatch, native_file_symlink,
-):
+    fake_repo: Path, monkeypatch: pytest.MonkeyPatch, native_file_symlink: Callable[[Path, Path], None],
+) -> None:
     contract = sync_installer_engine.ier
     monkeypatch.setattr(sync_installer_engine, "ADOPTERS", ())
     monkeypatch.setattr(contract, "STANDALONE_PYTHON_ADOPTERS", ())
@@ -890,7 +1045,7 @@ def _write_local_refs(scripts: Path) -> None:
     )
 
 
-def test_verify_passes_when_adopter_is_byte_identical(fake_repo):
+def test_verify_passes_when_adopter_is_byte_identical(fake_repo: Path) -> None:
     scripts = _mk_plugin_scripts(fake_repo, "agent-registered")
     _write_local_refs(scripts)
     (scripts / "installer-engine.ps1").write_text("canonical ps1\n", encoding="utf-8")
@@ -899,14 +1054,14 @@ def test_verify_passes_when_adopter_is_byte_identical(fake_repo):
     assert sync_installer_engine.verify() == []
 
 
-def test_verify_accepts_a_canonical_reference_with_no_local_copy(fake_repo):
+def test_verify_accepts_a_canonical_reference_with_no_local_copy(fake_repo: Path) -> None:
     scripts = _mk_plugin_scripts(fake_repo, "agent-registered")
     _write_canonical_refs(scripts)
 
     assert sync_installer_engine.verify() == []
 
 
-def test_verify_flags_drifted_registered_adopter(fake_repo):
+def test_verify_flags_drifted_registered_adopter(fake_repo: Path) -> None:
     scripts = _mk_plugin_scripts(fake_repo, "agent-registered")
     _write_local_refs(scripts)
     (scripts / "installer-engine.ps1").write_text("drifted content\n", encoding="utf-8")
@@ -917,12 +1072,12 @@ def test_verify_flags_drifted_registered_adopter(fake_repo):
     assert any("differs from" in p and "installer-engine.ps1" in p for p in problems)
 
 
-def test_verify_flags_missing_registered_adopter(fake_repo):
+def test_verify_flags_missing_registered_adopter(fake_repo: Path) -> None:
     # agent-registered is declared in ADOPTERS but never vendored the files.
     assert any("is missing" in p for p in sync_installer_engine.verify())
 
 
-def test_verify_flags_unregistered_adopter_with_a_stray_copy(fake_repo):
+def test_verify_flags_unregistered_adopter_with_a_stray_copy(fake_repo: Path) -> None:
     # The registered adopter is in sync...
     scripts = _mk_plugin_scripts(fake_repo, "agent-registered")
     _write_local_refs(scripts)
@@ -939,7 +1094,7 @@ def test_verify_flags_unregistered_adopter_with_a_stray_copy(fake_repo):
     )
 
 
-def test_verify_flags_unregistered_adopter_with_local_ref_and_no_copy(fake_repo):
+def test_verify_flags_unregistered_adopter_with_local_ref_and_no_copy(fake_repo: Path) -> None:
     scripts = _mk_plugin_scripts(fake_repo, "agent-registered")
     _write_local_refs(scripts)
     (scripts / "installer-engine.ps1").write_text("canonical ps1\n", encoding="utf-8")
@@ -955,7 +1110,7 @@ def test_verify_flags_unregistered_adopter_with_local_ref_and_no_copy(fake_repo)
     )
 
 
-def test_verify_flags_unregistered_adopter_with_trailing_comment_ref_and_no_copy(fake_repo):
+def test_verify_flags_unregistered_adopter_with_trailing_comment_ref_and_no_copy(fake_repo: Path) -> None:
     scripts = _mk_plugin_scripts(fake_repo, "agent-registered")
     _write_local_refs(scripts)
     (scripts / "installer-engine.ps1").write_text("canonical ps1\n", encoding="utf-8")
@@ -978,7 +1133,7 @@ def test_verify_flags_unregistered_adopter_with_trailing_comment_ref_and_no_copy
     )
 
 
-def test_verify_ignores_plugin_with_no_installer_engine_file(fake_repo):
+def test_verify_ignores_plugin_with_no_installer_engine_file(fake_repo: Path) -> None:
     scripts = _mk_plugin_scripts(fake_repo, "agent-registered")
     _write_local_refs(scripts)
     (scripts / "installer-engine.ps1").write_text("canonical ps1\n", encoding="utf-8")
@@ -988,7 +1143,7 @@ def test_verify_ignores_plugin_with_no_installer_engine_file(fake_repo):
     assert sync_installer_engine.verify() == []
 
 
-def test_verify_flags_an_escaping_noncanonical_reference(fake_repo):
+def test_verify_flags_an_escaping_noncanonical_reference(fake_repo: Path) -> None:
     scripts = _mk_plugin_scripts(fake_repo, "agent-registered")
     (scripts / "install.sh").write_text(
         '. "$SCRIPT_DIR/../../../outside/installer-engine.sh"\n',
@@ -1007,7 +1162,7 @@ def test_verify_flags_an_escaping_noncanonical_reference(fake_repo):
     assert any("which is not libs/installer-engine/installer-engine.sh" in p for p in problems)
 
 
-def test_verify_rejects_malformed_local_reference_even_when_copies_exist(fake_repo):
+def test_verify_rejects_malformed_local_reference_even_when_copies_exist(fake_repo: Path) -> None:
     scripts = _mk_plugin_scripts(fake_repo, "agent-registered")
     (scripts / "install.ps1").write_text(
         ". (Join-Path $PSScriptRoot 'missing/installer-engine.ps1')\n",
@@ -1026,7 +1181,7 @@ def test_verify_rejects_malformed_local_reference_even_when_copies_exist(fake_re
     assert any("neither" in p and "installer-engine.ps1" in p for p in problems)
 
 
-def test_verify_rejects_normalized_local_reference_with_missing_intermediate(fake_repo):
+def test_verify_rejects_normalized_local_reference_with_missing_intermediate(fake_repo: Path) -> None:
     scripts = _mk_plugin_scripts(fake_repo, "agent-registered")
     (scripts / "install.sh").write_text(
         '. "$SCRIPT_DIR/missing/../installer-engine.sh"\n',
@@ -1045,7 +1200,7 @@ def test_verify_rejects_normalized_local_reference_with_missing_intermediate(fak
     assert any("neither" in p and "missing\\..\\installer-engine.ps1" in p for p in problems)
 
 
-def test_verify_rejects_mismatched_powershell_quotes(fake_repo):
+def test_verify_rejects_mismatched_powershell_quotes(fake_repo: Path) -> None:
     scripts = _mk_plugin_scripts(fake_repo, "agent-registered")
     (scripts / "install.ps1").write_text(
         ". (Join-Path $PSScriptRoot '..\\..\\..\\libs\\installer-engine\\installer-engine.ps1\")\n",
@@ -1061,7 +1216,7 @@ def test_verify_rejects_mismatched_powershell_quotes(fake_repo):
     assert any("does not source installer-engine" in p for p in problems)
 
 
-def test_verify_rejects_mixed_local_and_canonical_forms(fake_repo):
+def test_verify_rejects_mixed_local_and_canonical_forms(fake_repo: Path) -> None:
     scripts = _mk_plugin_scripts(fake_repo, "agent-registered")
     (scripts / "install.ps1").write_text(
         ". (Join-Path $PSScriptRoot 'installer-engine.ps1')\n",
@@ -1078,7 +1233,7 @@ def test_verify_rejects_mixed_local_and_canonical_forms(fake_repo):
     assert any("mixes installer-engine forms" in p for p in problems)
 
 
-def test_verify_rejects_symlinked_canonical_engine(fake_repo, native_file_symlink):
+def test_verify_rejects_symlinked_canonical_engine(fake_repo: Path, native_file_symlink: Callable[[Path, Path], None]) -> None:
     scripts = _mk_plugin_scripts(fake_repo, "agent-registered")
     _write_canonical_refs(scripts)
     real = fake_repo / "outside"
@@ -1094,7 +1249,7 @@ def test_verify_rejects_symlinked_canonical_engine(fake_repo, native_file_symlin
     assert any("is a symlink -- refusing" in p for p in problems)
 
 
-def test_verify_rejects_symlinked_canonical_engine_in_local_mode(fake_repo, native_file_symlink):
+def test_verify_rejects_symlinked_canonical_engine_in_local_mode(fake_repo: Path, native_file_symlink: Callable[[Path, Path], None]) -> None:
     scripts = _mk_plugin_scripts(fake_repo, "agent-registered")
     _write_local_refs(scripts)
     (scripts / "installer-engine.ps1").write_text("canonical ps1\n", encoding="utf-8")
@@ -1112,7 +1267,7 @@ def test_verify_rejects_symlinked_canonical_engine_in_local_mode(fake_repo, nati
     assert any("is a symlink -- refusing" in p for p in problems)
 
 
-def test_verify_flags_duplicate_engine_source_lines(fake_repo):
+def test_verify_flags_duplicate_engine_source_lines(fake_repo: Path) -> None:
     scripts = _mk_plugin_scripts(fake_repo, "agent-registered")
     (scripts / "install.sh").write_text(
         '. "$SCRIPT_DIR/../../../libs/installer-engine/installer-engine.sh"\n'
@@ -1129,7 +1284,7 @@ def test_verify_flags_duplicate_engine_source_lines(fake_repo):
     assert any("contains 2 installer-engine source lines" in p for p in problems)
 
 
-def test_sync_repairs_missing_local_copy_when_wrappers_are_local(fake_repo):
+def test_sync_repairs_missing_local_copy_when_wrappers_are_local(fake_repo: Path) -> None:
     scripts = _mk_plugin_scripts(fake_repo, "agent-registered")
     _write_local_refs(scripts)
 
@@ -1141,7 +1296,7 @@ def test_sync_repairs_missing_local_copy_when_wrappers_are_local(fake_repo):
     assert (scripts / "installer-engine.sh").read_text(encoding="utf-8") == "canonical sh\n"
 
 
-def test_sync_removes_stale_local_copy_when_wrappers_are_canonical(fake_repo):
+def test_sync_removes_stale_local_copy_when_wrappers_are_canonical(fake_repo: Path) -> None:
     scripts = _mk_plugin_scripts(fake_repo, "agent-registered")
     _write_canonical_refs(scripts)
     (scripts / "installer-engine.ps1").write_text("stale\n", encoding="utf-8")
@@ -1157,7 +1312,7 @@ def test_sync_removes_stale_local_copy_when_wrappers_are_canonical(fake_repo):
 
 @pytest.mark.parametrize("mode", ["canonical", "local"])
 @pytest.mark.parametrize("initial", ["missing", "stale"])
-def test_sync_repairs_python_support_in_both_wrapper_modes(fake_repo, mode, initial):
+def test_sync_repairs_python_support_in_both_wrapper_modes(fake_repo: Path, mode: str, initial: str) -> None:
     scripts = _mk_plugin_scripts(fake_repo, "agent-registered")
     writer = _write_canonical_refs if mode == "canonical" else _write_local_refs
     writer(scripts)
@@ -1196,6 +1351,11 @@ def _promotion_installer_source(
     canonical = root / "libs" / "installer-engine"
     for name in contract.PYTHON_FILES:
         (canonical / name).write_bytes((REPO / "libs" / "installer-engine" / name).read_bytes())
+    # Native aliases can create another registered adopter's source directory.
+    for plugin in contract.ADOPTERS:
+        scripts = root / "plugins" / plugin / "scripts"
+        if scripts.is_dir():
+            _write_canonical_refs(scripts)
     consumers = {root / "plugins" / name for name in (*contract.ADOPTERS, *contract.PYTHON_ADOPTERS)}
     consumers.update(root / name for name in (
         *contract.STANDALONE_PYTHON_ADOPTERS, *contract.STANDALONE_NATIVE_ADOPTERS,
@@ -1217,7 +1377,7 @@ def _promotion_installer_source(
 
 
 @pytest.mark.parametrize("stale", [False, True], ids=["absent", "stale"])
-def test_promotion_materializes_all_declared_installer_consumers_without_source_writes(tmp_path, stale):
+def test_promotion_materializes_all_declared_installer_consumers_without_source_writes(tmp_path: Path, stale: bool) -> None:
     import materialize_installer_engine as materializer
 
     source, candidate = tmp_path / "source", tmp_path / "candidate"
@@ -1226,7 +1386,7 @@ def test_promotion_materializes_all_declared_installer_consumers_without_source_
     shutil.copytree(source, candidate)
     log = materializer.materialize_refs(candidate, canonical_root=source)
     assert not any(line.startswith("SKIP") for line in log), log
-    assert len(consumers) == 15
+    assert len(consumers) == 14
     for consumer in consumers:
         actual = candidate / consumer.relative_to(source) / "scripts" / "installer_engine_commands.py"
         assert actual.read_bytes() == before[Path("libs/installer-engine/installer_engine_commands.py")]
@@ -1268,7 +1428,7 @@ def test_hosted_candidate_verifier_uses_candidate_canonical_helpers(
     )
     program = workflow["jobs"]["promotion-copies"]["steps"][-1]["run"]
     program = program.split("python -B - <<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
-    bindings = [
+    bindings: list[ast.stmt] = [
         node for node in ast.walk(ast.parse(program))
         if isinstance(node, ast.Assign)
         and any(
@@ -1289,7 +1449,7 @@ def test_hosted_candidate_verifier_uses_candidate_canonical_helpers(
 
 
 @pytest.mark.parametrize("change", ["foreign", "directory", "shared-inode"])
-def test_promotion_refuses_foreign_or_nonordinary_derived_slots_before_writes(tmp_path, change):
+def test_promotion_refuses_foreign_or_nonordinary_derived_slots_before_writes(tmp_path: Path, change: str) -> None:
     import materialize_installer_engine as materializer
 
     source, candidate = tmp_path / "source", tmp_path / "candidate"
@@ -1312,7 +1472,7 @@ def test_promotion_refuses_foreign_or_nonordinary_derived_slots_before_writes(tm
 
 @pytest.mark.parametrize("same_root", [True, False], ids=["same-root", "separate-root"])
 @pytest.mark.parametrize("stale", [False, True], ids=["absent", "stale"])
-def test_promotion_refreshes_locally_referenced_native_writers(tmp_path, same_root, stale):
+def test_promotion_refreshes_locally_referenced_native_writers(tmp_path: Path, same_root: bool, stale: bool) -> None:
     import materialize_installer_engine as materializer
 
     source = tmp_path / "source"
@@ -1343,7 +1503,7 @@ def test_promotion_refreshes_locally_referenced_native_writers(tmp_path, same_ro
 
 
 @pytest.mark.parametrize("initial", ["absent", "dev-copy"])
-def test_materialized_vault_copied_recognizer_preserves_foreign_commands(tmp_path, monkeypatch, initial):
+def test_materialized_vault_copied_recognizer_preserves_foreign_commands(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, initial: str) -> None:
     import materialize_installer_engine as materializer
 
     source, candidate = tmp_path / "source", tmp_path / "candidate"
@@ -1352,7 +1512,7 @@ def test_materialized_vault_copied_recognizer_preserves_foreign_commands(tmp_pat
     scripts = source_payload / "scripts"
     actual_scripts = REPO / "plugins/agent-vault/scripts"
     (source_payload / "plugin.json").write_bytes((actual_scripts.parent / "plugin.json").read_bytes())
-    for name in ("install.sh", "install.ps1", "install.human-output.json", "installer-human-output.ps1"):
+    for name in ("install.sh", "install.ps1", "installer-human-output.ps1"):
         (scripts / name).write_bytes((actual_scripts / name).read_bytes())
     if initial == "dev-copy":
         (scripts / "installer_engine_commands.py").write_bytes(
@@ -1410,7 +1570,7 @@ def test_materialized_vault_copied_recognizer_preserves_foreign_commands(tmp_pat
     assert before == {path.relative_to(source): path.read_bytes() for path in source.rglob("*") if path.is_file()}
 
 
-def test_promotion_refuses_linked_derived_slot(tmp_path, native_file_symlink):
+def test_promotion_refuses_linked_derived_slot(tmp_path: Path, native_file_symlink: Callable[[Path, Path], None]) -> None:
     import materialize_installer_engine as materializer
 
     source, candidate = tmp_path / "source", tmp_path / "candidate"
@@ -1425,7 +1585,7 @@ def test_promotion_refuses_linked_derived_slot(tmp_path, native_file_symlink):
     assert outside.read_bytes() == b"# retain foreign bytes\n"
 
 
-def test_promotion_checks_actual_postwrite_bytes_before_reporting_success(tmp_path, monkeypatch):
+def test_promotion_checks_actual_postwrite_bytes_before_reporting_success(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import materialize_installer_engine as materializer
 
     source, candidate = tmp_path / "source", tmp_path / "candidate"
@@ -1437,7 +1597,7 @@ def test_promotion_checks_actual_postwrite_bytes_before_reporting_success(tmp_pa
     original = Path.write_bytes
     written = []
 
-    def corrupt_after_real_write(path, content):
+    def corrupt_after_real_write(path: Path, content: bytes) -> int:
         result = original(path, content)
         if path == target:
             written.append(content)
@@ -1455,7 +1615,7 @@ def test_promotion_checks_actual_postwrite_bytes_before_reporting_success(tmp_pa
 
 @pytest.mark.parametrize("initial", ["absent", "stale", "foreign"])
 @pytest.mark.parametrize("reference", ["local", "canonical"])
-def test_single_consumer_release_wrapper_refreshes_local_reference_assets(tmp_path, initial, reference):
+def test_single_consumer_release_wrapper_refreshes_local_reference_assets(tmp_path: Path, initial: str, reference: str) -> None:
     import materialize_main
     import materialize_installer_engine as materializer
 
@@ -1489,7 +1649,7 @@ def test_single_consumer_release_wrapper_refreshes_local_reference_assets(tmp_pa
                       for path in source.rglob("*") if path.is_file()}, log
 
 
-def test_promotion_checks_postwrite_single_link_identity(tmp_path, monkeypatch):
+def test_promotion_checks_postwrite_single_link_identity(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import materialize_installer_engine as materializer
 
     source, candidate = tmp_path / "source", tmp_path / "candidate"
@@ -1500,7 +1660,7 @@ def test_promotion_checks_postwrite_single_link_identity(tmp_path, monkeypatch):
     original = Path.write_bytes
     written = []
 
-    def share_after_real_write(path, content):
+    def share_after_real_write(path: Path, content: bytes) -> int:
         result = original(path, content)
         if path == target:
             written.append(content)
@@ -1514,7 +1674,7 @@ def test_promotion_checks_postwrite_single_link_identity(tmp_path, monkeypatch):
     assert not any(line.startswith("OK") for line in log), log
 
 
-def test_promotion_rechecks_canonical_drift_after_all_candidate_writes(tmp_path, monkeypatch):
+def test_promotion_rechecks_canonical_drift_after_all_candidate_writes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import materialize_installer_engine as materializer
 
     source, candidate = tmp_path / "source", tmp_path / "candidate"
@@ -1528,12 +1688,12 @@ def test_promotion_rechecks_canonical_drift_after_all_candidate_writes(tmp_path,
     original_write, original_read = Path.write_bytes, Path.read_bytes
     reads, written = [], []
 
-    def observe_read(path):
+    def observe_read(path: Path) -> bytes:
         if path == canonical:
             reads.append(path)
         return original_read(path)
 
-    def change_source_after_last_write(path, content):
+    def change_source_after_last_write(path: Path, content: bytes) -> int:
         result = original_write(path, content)
         if path == last_target:
             written.append(path)
@@ -1551,7 +1711,7 @@ def test_promotion_rechecks_canonical_drift_after_all_candidate_writes(tmp_path,
     assert not any(line.startswith("OK") for line in log), log
 
 
-def test_development_layout_is_not_materialized_copy_qualification(fake_repo, monkeypatch):
+def test_development_layout_is_not_materialized_copy_qualification(fake_repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     contract = sync_installer_engine.ier
     monkeypatch.setattr(contract, "ADOPTERS", sync_installer_engine.ADOPTERS)
     scripts = _mk_plugin_scripts(fake_repo, "agent-registered")
@@ -1565,7 +1725,7 @@ def test_development_layout_is_not_materialized_copy_qualification(fake_repo, mo
     assert sync_installer_engine.verify(phase="development")
 
 
-def test_sync_refuses_symlinked_canonical_engine_in_local_mode(fake_repo, native_file_symlink):
+def test_sync_refuses_symlinked_canonical_engine_in_local_mode(fake_repo: Path, native_file_symlink: Callable[[Path, Path], None]) -> None:
     scripts = _mk_plugin_scripts(fake_repo, "agent-registered")
     _write_local_refs(scripts)
     real = fake_repo / "outside"
@@ -1584,8 +1744,8 @@ def test_sync_refuses_symlinked_canonical_engine_in_local_mode(fake_repo, native
 @pytest.mark.parametrize("name", sync_installer_engine.ier.SUPPORT_FILES)
 @pytest.mark.parametrize("target_state", ["different", "matching", "dangling"])
 def test_sync_refuses_linked_support_without_touching_target(
-    fake_repo, native_file_symlink, mode, name, target_state,
-):
+    fake_repo: Path, native_file_symlink: Callable[[Path, Path], None], mode: str, name: str, target_state: str,
+) -> None:
     scripts = _mk_plugin_scripts(fake_repo, "agent-registered")
     writer = _write_canonical_refs if mode == "canonical" else _write_local_refs
     writer(scripts)

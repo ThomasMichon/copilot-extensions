@@ -14,13 +14,18 @@ sync:
 ```
 
 - **`session_files: essential`** publishes only these files from each
-  session: `events.jsonl`, `workspace.yaml`, `origin.json`, `context.json`,
-  `agent-worktrees.json`, `checkpoints/index.md`, and
+  session: `events.jsonl`, canonical rotated journal segments
+  (`events.<n>.jsonl`, where `<n>` is a positive integer without leading
+  zeros), `usage-evidence.json`, `workspace.yaml`, `origin.json`,
+  `context.json`, `agent-worktrees.json`, `checkpoints/index.md`, and
   `review-annotations.json`. Everything else stays local, including
   `files/`, `rewind-file-snapshots/`, other checkpoints, `session.db`,
-  `instructions/`, provenance sidecars, the session index, and any file kind
-  added later. Change detection uses the same list, so editing an unlisted
-  file publishes nothing.
+  `instructions/`, provenance sidecars, the session index, non-canonical
+  `events.*` filenames, and any file kind added later. Change detection
+  uses the same projection, so editing an unlisted file publishes nothing.
+  When `redact_secrets: true` is also enabled, canonical rotated
+  `events.<n>.jsonl` segments receive the same record-by-record streaming
+  JSONL redaction and whole-file deferral as `events.jsonl`.
 - **`redact_secrets: true`** replaces known secret shapes (access tokens,
   keys, connection strings, credential assignments, PEM private keys) with
   `[REDACTED]` in each *pushed* copy. The local source is never modified.
@@ -54,9 +59,27 @@ sync:
 - **Supported scope.** Only `local` and `onedrive` implement these settings.
   `ssh`, `ssh-tunnel`, and `ingest` refuse to run with either one on (a
   config error; `doctor` reports `[FAIL] session protection`). `rescue-push`
-  and `compact-hub` are refused, and `sync.compact` is skipped during `run`.
-  With `redact_secrets` on, process-log publication and its reclamation are
-  also skipped, because process logs are not redacted.
+  is refused under protection. Cold-session compaction (`sync.compact`,
+  `session-sync compact`, and `session-sync compact-hub` with `targz` or
+  `zip`) is supported with `sync.session_files: essential` (and with
+  `sync.redact_secrets: true` when `sync.session_files: essential` is also
+  set): archives contain only verified projected (and, when enabled,
+  redacted) essential members alongside uncompressed metadata sidecars, and
+  any deferred/withheld essential member fails closed without reclaiming the
+  live copy. Exclusive live-copy reclamation uses OS-level writer exclusion
+  (`CreateFileW` with `dwShareMode=0` on Windows, `fcntl` `F_SETLEASE` write
+  leases with `SIGIO` handling on Linux); on platforms or filesystems where
+  exclusive writer exclusion is unavailable (such as macOS or non-lease FUSE
+  mounts), protected compaction runs an idempotent archive-only path and
+  retains live directories instead of deleting them without exclusion. If a
+  concurrent writer or interruption leaves a retained recovery tree under
+  `.session-sync-reclaim/` (`hold.*` or `staged.*`), `session-sync doctor`
+  warns so you can inspect and recover any newer events before removing that
+  quarantine directory. Combining `sync.redact_secrets: true` with `sync.session_files:
+  all` still skips/refuses compaction because withheld binaries or databases
+  would be lost on live-copy reclamation. With `redact_secrets` on,
+  process-log publication and its reclamation are also skipped, because
+  process logs are not redacted.
 
 > **Old raw copies are not retroactively protected.** Changing either setting
 > forces one full reconcile. For each session still on this machine and

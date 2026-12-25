@@ -25,23 +25,19 @@ description: >
 
 # Working Cross-Repo (good-citizen guide)
 
-Use the exact `argv[0]` from each plugin's session command catalog for the
-interactive operations below. Replace `<agent-worktrees catalog argv[0]>`,
-`<agent-bridge catalog argv[0]>`, `<agent-codespaces catalog argv[0]>`, and
-`<agent-containers catalog argv[0]>` with their raw published paths. Quote each
-path at its shell call site; never search `PATH`.
+Invoke `agent-bridge`, `agent-codespaces`, `agent-containers`, `agent-worktrees` directly on `PATH` (`~/.local/bin`, with `.local/bin/` in the session folder available as a compatibility forwarder when `PATH` was not inherited).
 
 You are in a **control-plane** repo and need to do work in a **different** repo.
 Do it without stepping on other flows, without editing things you shouldn't, and
 without manually reaching across machines when an owning agent can do it. The
 `related` index (see the **`agent-worktrees-related`** skill) plus
-`<agent-worktrees catalog argv[0]> related resolve` give you the plan.
+`agent-worktrees related resolve` give you the plan.
 
 ## The one command to start with
 
 ```bash
-<agent-worktrees catalog argv[0]> related resolve <name>     # or: related resolve   (uses the primary)
-<agent-worktrees catalog argv[0]> related resolve <name> --json
+agent-worktrees related resolve <name>     # or: related resolve   (uses the primary)
+agent-worktrees related resolve <name> --json
 ```
 
 `resolve` reports, for **this machine**: the target's **class** (editing model),
@@ -96,7 +92,7 @@ antidote to balking at a repo's size.
   waypoint if you own or contribute to the repo (see the **`authoring-skills`**
   skill for building one as a map rather than a manual).
 - **The target's `AGENTS.md` is *its* POV; the narrative is *ours*.** The related
-  narrative (`<agent-worktrees catalog argv[0]> related doc <name>`) is this control-plane's view
+  narrative (`agent-worktrees related doc <name>`) is this control-plane's view
   of the target and points at these same waypoints -- read both: the narrative
   for how *we* relate to the repo, the target's `AGENTS.md` for how the repo
   wants to be worked.
@@ -106,22 +102,22 @@ antidote to balking at a repo's size.
 ### 1. Honor the management CLASS (from the global registry)
 
 - **reference** -- *read-only*. Resolve the path with
-  `<agent-worktrees catalog argv[0]> repos find <name>` and read it. **Never edit** a reference
+  `agent-worktrees repos find <name>` and read it. **Never edit** a reference
   repo locally.
 - **singleton** -- edit the **anchor checkout directly**; one flow at a time.
 - **worktree** -- never edit the anchor. Create an isolated worktree, edit and
   commit there, then `push-changes` / `finalize`. To make the worktree from a
-  tool call, use `<agent-worktrees catalog argv[0]> create` (prints the worktree path; cd in and
+  tool call, use `agent-worktrees create` (prints the worktree path; cd in and
   edit in your current session -- no new session, no mux). `<name> --new`
   launches a fresh *interactive* muxed session and is refused without a TTY, so
   it is for humans at a terminal, not agents. A related worktree-class repo
   with a registered local checkout does **not** need full project adoption:
-  use `<agent-worktrees catalog argv[0]> --project <name> create --json` and
+  use `agent-worktrees --project <name> create --json` and
   the same explicit `--project` for subsequent lifecycle commands. Adopt it
   with `register <name>` only when full project membership is intended.
 
 Always read the repo's `CONTRIBUTING.md` / `AGENTS.md` and its narrative
-(`<agent-worktrees catalog argv[0]> related doc <name>`) before changing it -- orient at the root
+(`agent-worktrees related doc <name>`) before changing it -- orient at the root
 `AGENTS.md` waypoint first (see *Orient before you crawl* above).
 
 ### 2. Honor the LOCUS (where work actually happens)
@@ -130,15 +126,15 @@ Always read the repo's `CONTRIBUTING.md` / `AGENTS.md` and its narrative
 - **machine:&lt;key&gt;** and that machine **is** this one -- work here.
 - **machine:&lt;key&gt;** and it is a **different** machine -- **delegate** to it
   via agent-bridge:
-  `<agent-bridge catalog argv[0]> send <key> "<task>"`. Don't clone it locally
+  `agent-bridge send <key> "<task>"`. Don't clone it locally
   just to avoid delegating.
 - **codespace** -- provision/connect via **agent-codespaces** and dispatch via
   agent-bridge:
-  `<agent-codespaces catalog argv[0]> create <cs-repo>` (headless, no TTY -- routes around
+  `agent-codespaces create <cs-repo>` (headless, no TTY -- routes around
   `gh cs create`'s interactive billing/devcontainer prompts via the REST
   fallback; reuses an existing idle box per the pool guard), then
-  `<agent-bridge catalog argv[0]> send codespace:<name> "<task>"` /
-  `<agent-codespaces catalog argv[0]> ssh <name>`.
+  `agent-bridge send codespace:<name> "<task>"` /
+  `agent-codespaces ssh <name>`.
 - **not available on this machine** (per `locus.machines`) -- do **not**
   blind-clone. Follow the locus: delegate to a machine that has it.
 
@@ -146,8 +142,8 @@ Always read the repo's `CONTRIBUTING.md` / `AGENTS.md` and its narrative
 > understanding a repo whose locus is a **CodeSpace / container / another
 > machine** belongs *in that venue*, against the full checkout -- not reassembled
 > from piecemeal remote/ADO-API file reads on this box. Bring the venue up **once**
-> (`<agent-codespaces catalog argv[0]> ssh <name>` /
-> `<agent-containers catalog argv[0]> up <name>`; on a fleet host
+> (`agent-codespaces ssh <name>` /
+> `agent-containers up <name>`; on a fleet host
 > like dev6 reuse an already-provisioned/exited container), then grep/read/build
 > there, or delegate a read-only task to it. `related resolve <name>` prints an
 > **Explore** block with the exact command for the repo's locus; follow it before
@@ -163,10 +159,11 @@ Always read the repo's `CONTRIBUTING.md` / `AGENTS.md` and its narrative
 > *Mind cross-repo plan/effort state on a venue*.
 
 > **A cross-repo PR you open is an obligation on your worktree -- journal it.**
-> A PR opened in *another* repo is **not** auto-journaled the way
-> `<agent-worktrees catalog argv[0]> create-pr` is here, so `finalize` won't
-> know it's still open. Record it as a claim
-> (`claims add pr <pr-url> --owner-ref ...`) and settle it when it merges.
+> Prefer `agent-pull-requests create --repo <owner/repo> ...` (or `<repo> pull-requests create ...`),
+> which auto-journals a `pr`-kind claim onto your claimant worktree. A PR opened
+> outside `agent-pull-requests` in *another* repo is **not** auto-journaled, so
+> `finalize` won't know it's still open — record it explicitly with
+> `agent-worktrees claims add pr <pr-url> --owner-ref ...` and settle it when it merges.
 > Investigating someone *else's* PR in a target repo instead? Use
 > `tracing-claimant-graphs`. Commands and the full model:
 > [`references/venue-and-claims.md`](references/venue-and-claims.md) §
@@ -183,7 +180,7 @@ This keeps each repo's work in the context that owns it.
 ### 4. Never hardcode a checkout PATH
 
 A repo's local path **varies by machine**. Always resolve it with
-`<agent-worktrees catalog argv[0]> repos find <name>` (it falls back to the per-machine
+`agent-worktrees repos find <name>` (it falls back to the per-machine
 `repos srcroot`). Never write a fixed drive path into a doc, skill, or command.
 
 ### 5. Resolve the target's SOURCE, ACCOUNT, and POLICY -- don't assume your home repo's
@@ -192,11 +189,11 @@ A target repo can require a different git/gh identity, remote host, and
 contribution policy than the one you're already using. Never reuse your home
 repo's account or assume ambient `gh auth` applies:
 
-- **Account -- GitHub targets only.** `<agent-worktrees catalog argv[0]> repos
+- **Account -- GitHub targets only.** `agent-worktrees repos
   account-for <owner|owner/name|reponame>` prints the resolved `gh` login for
   a GitHub repo (exact `account:` -> `account_map` -> `default_account` ->
   none/ambient); route every `gh`/API call for it through
-  `<agent-worktrees catalog argv[0]> repos gh <owner|owner/name|reponame> --
+  `agent-worktrees repos gh <owner|owner/name|reponame> --
   <args>`, never a bare `gh <cmd>` or a machine-global `gh auth switch`. A
   bare *registered repo name* resolves through the registry to that entry's
   own policy, not the upstream publisher's username. A non-GitHub remote (Gitea, Azure DevOps)
@@ -205,7 +202,7 @@ repo's account or assume ambient `gh auth` applies:
   still surfaces the resolved account (`explicit` vs `derived`) when one
   applies, alongside the class/locus facts above.
 - **Source/host** -- check the registry entry's actual `remote` (via
-  `<agent-worktrees catalog argv[0]> repos list` / the repo's `repos.yaml`
+  `agent-worktrees repos list` / the repo's `repos.yaml`
   entry) before assuming a target is on GitHub and the account commands above
   apply -- `repos find`/`related resolve` name the local path and class, not
   the provider; don't infer either from habit.
@@ -230,7 +227,7 @@ identity operation on an unfamiliar target.
    contribution flow. Don't crawl the tree to figure out the repo.
 3. Act on the plan:
    - **editing code** -> local (worktree
-     `<agent-worktrees catalog argv[0]> create` / singleton
+     `agent-worktrees create` / singleton
      anchor / reference read-only) or elsewhere via agent-bridge /
      agent-codespaces.
    - **only checking/merging an existing PR, nothing else** -> no new
@@ -243,7 +240,7 @@ identity operation on an unfamiliar target.
 4. Land changes through the **target repo's** own contribution flow (its branch
    naming, PR/merge policy, version-bump rules) -- not this repo's.
    - **Check the target repo's PR flow before you drive one -- every time,
-     never from memory.** `<agent-worktrees catalog argv[0]> get pr-profile`
+     never from memory.** `agent-worktrees get pr-profile`
      reports `direct` (no PR), `pr-human-merge` (PR-gated, a **human**
      approves + merges -- `pr-merge` does not apply), `pr-agent-merge`
      (author signals consent with `pr-merge` and the gate merges), or

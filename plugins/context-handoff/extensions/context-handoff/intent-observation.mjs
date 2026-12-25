@@ -1,7 +1,8 @@
-import { IntentCorpus, classifyIntent, INTENT_RESEARCH_DIRECTIVE } from "./intent-corpus.mjs";
+import { IntentCorpus, classifyIntent, intentReferenceFacts, INTENT_RESEARCH_DIRECTIVE } from "./intent-corpus.mjs";
+import { formatIntentOutline } from "./intent-outline.mjs";
 
 export function registerIntentObservation(session, state, {
-  createCorpus = (cwd) => new IntentCorpus(cwd),
+  createCorpus = (cwd, sessionId) => new IntentCorpus(cwd, { sessionId }),
   readGoal = async () => ({ status: "unbound", goal: null }),
   allowAutomaticReplay = async () => true,
   resolveCwd = (cwd) => cwd,
@@ -14,6 +15,7 @@ export function registerIntentObservation(session, state, {
   let delivery = Promise.resolve();
   let latest = null;
   let failures = 0;
+  const warned = { capture: false, read: false, delivery: false };
   let startupPending = true;
   let scopedSessionId = session.sessionId || state.sessionId || null;
   function resolveScope() {
@@ -22,17 +24,22 @@ export function registerIntentObservation(session, state, {
     const previousCwd = state.cwd || process.cwd();
     const cwd = resolveCwd(previousCwd, sid);
     state.cwd = cwd;
-    state.sessionId ||= sid;
+    state.sessionId = sid;
     scopedSessionId = sid;
+    startupPending = true;
     for (const item of pending.values()) {
       if (!item.input.sessionId && item.cwd === previousCwd) item.cwd = cwd;
     }
   }
-  function corpus(cwd) {
-    if (!corpora.has(cwd)) corpora.set(cwd, createCorpus(cwd));
-    return corpora.get(cwd);
+  const scopeKey = (cwd, sid = session.sessionId || state.sessionId) => JSON.stringify([cwd, sid]);
+  function corpus(cwd, sid = session.sessionId || state.sessionId) {
+    const key = scopeKey(cwd, sid);
+    if (!corpora.has(key)) corpora.set(key, createCorpus(cwd, sid));
+    return corpora.get(key);
   }
-  function warn() {
+  function warn(kind) {
+    if (warned[kind]) return;
+    warned[kind] = true;
     try {
       session.log("[Context Handoff] Intent continuity unavailable; retained inputs will be retried " +
         "at the next lifecycle boundary. Do not assume prompt history was preserved.", { level: "warning" });
@@ -40,16 +47,19 @@ export function registerIntentObservation(session, state, {
   }
   function retry() {
     resolveScope();
+    let failed = false;
     for (const [key, item] of pending) {
       if (item.blocked) continue;
       const { cwd, input } = item;
       if (!input.sessionId) input.sessionId = session.sessionId || state.sessionId || null;
-      try { corpus(cwd).capture(input); pending.delete(key); }
+      try { corpus(cwd, input.sessionId).capture(input); pending.delete(key); }
       catch (error) {
+        failed = true;
         if (error.message === "intent-event-identity-conflict") item.blocked = true;
-        failures++; warn();
+        failures++; warn("capture");
       }
     }
+    if (!failed && pending.size === 0) warned.capture = false;
   }
   function capture(event) {
     if (disposed) return;
@@ -60,7 +70,7 @@ export function registerIntentObservation(session, state, {
     const key = JSON.stringify([cwd, input.sessionId, input.eventId]);
     if (pending.has(key) && JSON.stringify(pending.get(key).input) !== JSON.stringify(input)) {
       failures++;
-      warn();
+      warn("capture");
       return;
     }
     pending.set(key, { cwd, input });
@@ -73,20 +83,23 @@ export function registerIntentObservation(session, state, {
     let goal;
     try {
       goal = session.sessionId || state.sessionId
-        ? await readGoal(cwd)
+        ? await readGoal(cwd, session.sessionId || state.sessionId)
         : { status: "unqualified", goal: null, reason: "session identity is not yet available" };
     }
     catch { goal = { status: "unavailable", goal: null }; }
     try {
       const snapshot = corpus(cwd).snapshot();
       const page = snapshot ? corpus(cwd).page(snapshot.id) : null;
+      warned.read = false;
       const data = { status: pending.size ? "incomplete" : "available", goal, corpus: snapshot, page,
+        sessionId: session.sessionId || state.sessionId,
+        ...intentReferenceFacts(corpus(cwd)),
         pendingInputs: pending.size, failures, directive: INTENT_RESEARCH_DIRECTIVE };
-      cached.set(cwd, data);
+      cached.set(scopeKey(cwd), data);
       return data;
     } catch {
       failures++;
-      warn();
+      warn("read");
       return { status: "unavailable", goal, corpus: null, page: null,
         pendingInputs: pending.size, failures, directive: INTENT_RESEARCH_DIRECTIVE,
         instruction: "Intent storage is unavailable; continue the handoff without claiming history was read." };
@@ -98,10 +111,12 @@ export function registerIntentObservation(session, state, {
     if (!session.sessionId && !state.sessionId) { startupPending = true; return delivery; }
     startupPending = false;
     const cwd = state.cwd || process.cwd();
+    const sid = session.sessionId || state.sessionId;
     delivery = delivery.catch(() => {}).then(async () => {
       if (disposed) return;
       const scopeChanged = () => {
-        if ((state.cwd || process.cwd()) === cwd) return false;
+        if ((state.cwd || process.cwd()) === cwd
+            && (session.sessionId || state.sessionId) === sid) return false;
         startupPending = true;
         return true;
       };
@@ -111,24 +126,19 @@ export function registerIntentObservation(session, state, {
       const data = await facts(cwd);
       if (disposed || scopeChanged()) return;
       const unavailableReference = data.goal?.status === "unavailable" && data.goal?.ref;
-      if (disposed || (!data.corpus?.count && !data.goal?.goal && !data.pendingInputs
+      if (disposed || (!data.corpus?.count && !data.goal?.goal && !data.pendingInputs && !data.references?.length
           && data.status !== "unavailable" && !data.goal?.path && !unavailableReference)) return;
-      const firstPage = data.page;
       const prompt = [
         `<intent-continuity reason="${reason}">`,
-        INTENT_RESEARCH_DIRECTIVE,
-        JSON.stringify(data),
-        firstPage?.next
-          ? "Continue with read_intent_corpus using this snapshot and next cursor until next=null; " +
-            "history is not complete at this page."
-          : "This snapshot has no further pages. Verify the current Goal source before action.",
+        formatIntentOutline(data),
         "</intent-continuity>",
       ].join("\n\n");
       await session.send({ prompt, source: "system", mode: "immediate",
-        displayPrompt: "Canonical Goal and durable intent history" });
+        displayPrompt: "Goal and on-demand recovery pointers" });
+      warned.delivery = false;
       if (disposed || scopeChanged()) return;
       latest = { reason, ...data };
-    }).catch(() => { startupPending = true; failures++; warn(); });
+    }).catch(() => { startupPending = true; failures++; warn("delivery"); });
     return delivery;
   }
   for (const [event, handler] of [
@@ -152,16 +162,20 @@ export function registerIntentObservation(session, state, {
     facts,
     resolveScope,
     emergencyFacts(cwd = state.cwd || process.cwd()) {
-      const data = cached.get(cwd);
+      const key = scopeKey(cwd);
+      const data = cached.get(key);
       return {
         status: "cached-unqualified",
         goal: { status: "unqualified", goal: null,
           ref: data?.goal?.ref ?? null, path: data?.goal?.path ?? null },
         corpus: data?.corpus ?? null, page: data?.page ?? null,
-        corpusPath: corpora.get(cwd)?.home ?? null,
+        corpusPath: corpora.get(key)?.home ?? null,
+        sessionId: session.sessionId || state.sessionId,
+        references: data?.references ?? [],
+        referenceStatus: data?.referenceStatus ?? "unqualified",
         pendingInputs: pending.size, failures, directive: INTENT_RESEARCH_DIRECTIVE,
         instruction: "Emergency cached pointers only; current Goal and corpus freshness are unqualified. " +
-          "Read the bound effort and retained corpus before action; cached pages may omit later inputs.",
+          "Consult relevant sources on demand; cached pages may omit later inputs.",
       };
     },
     replay,

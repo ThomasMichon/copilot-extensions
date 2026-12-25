@@ -11,6 +11,7 @@ import math
 from pathlib import Path
 import sys
 import time
+from typing import Any
 import uuid
 
 from sdk_desktop_observer import ObservationBlocked
@@ -18,21 +19,30 @@ from sdk_desktop_observer import ObservationBlocked
 
 PACKAGE_FILES = (
     "__init__.py", "_async.py", "_caller_owned.py", "_daemon_instance_child.py",
+    "_daemon_instance_bootstrap.py", "_daemon_instance_bootstrap_contract.py",
+    "_daemon_instance_bootstrap_identity.py",
     "_daemon_instance_cli.py", "_daemon_instance_clock.py", "_daemon_instance_identity.py",
+    "_daemon_instance_io.py",
     "_daemon_instance_linux.py", "_daemon_instance_native.py", "_daemon_instance_owner.py",
-    "_daemon_instance_reconcile.py", "_daemon_instance_records.py",
+    "_daemon_instance_prune.py", "_daemon_instance_reconcile.py", "_daemon_instance_records.py",
     "_daemon_instance_shell.py", "_daemon_instance_shell_windows.py",
     "_daemon_instance_store.py", "_darwin_caller_owned.py", "_interactive_groups.py",
     "_interactive_session.py", "_interactive_terminal.py", "_interpreter.py",
-    "_job_scopes.py", "_linux_pidfd.py", "_native_owned.py", "_native_query.py", "_output_relay.py",
+    "_job_scopes.py", "_linux_pidfd.py", "_native_owned.py", "_native_query.py", "_native_types.py",
+    "_output_relay.py",
     "_retirement_channel.py", "_retirement_custodian.py",
-    "_shell_caller_owned.py", "_suspended_handoff.py", "_terminal_offer.py", "_windows_caller_owned.py",
-    "_windows_parent_job.py", "_windows_job_types.py", "async_foreground.py",
-    "daemon.py", "daemon_broker.py", "daemon_instances.py",
-    "diagnostics.py", "interactive.py", "job_activity.py", "linux_daemon_scope.py", "metrics.py", "metrics_accounting.py",
+    "_shell_caller_owned.py", "_spawn_signals.py", "_suspended_handoff.py", "_terminal_offer.py", "_windows_caller_owned.py",
+    "_windows_parent_job.py", "_windows_job_types.py", "_windows_low_integrity.py",
+    "_windows_low_integrity_io.py", "_windows_owned_output.py", "async_foreground.py",
+    "cleanup_diagnostics.py", "command_pipe.py", "daemon.py", "daemon_broker.py", "daemon_instances.py",
+    "daemon_observation.py",
+    "diagnostics.py", "footprint.py", "interactive.py", "job_activity.py", "linux_daemon_scope.py", "log_rotation.py", "managed_python.py", "metrics.py", "metrics_accounting.py",
     "native_child.py", "owned_budget.py", "owned_process.py", "process_retirement.py", "python_cache.py",
     "python_cache_catalog.py", "python_cache_permissions.py", "python_cache_store.py", "retirement_custody.py",
     "python_cache_collect.py", "python_cache_files.py", "python_cache_legacy.py", "python_cache_pyc.py",
+    "python_cache_inventory.py", "python_cache_prefixes.py", "python_cache_processes.py",
+    "python_cache_windows.py",
+    "python_cache_status.py",
     "scratch.py", "startup.py", "streaming.py",
     "windows_broker_cell.py", "windows_broker_entry.py", "windows_broker_installation.py",
     "windows_broker_native.py", "windows_broker_protocol.py", "windows_broker_retention.py",
@@ -65,7 +75,7 @@ SDK_FILES = (
 )
 
 
-def require_sdk_sources(sdk: Path, sources: list[dict], *, runner: Path) -> None:
+def require_sdk_sources(sdk: Path, sources: list[dict[str, Any]], *, runner: Path) -> None:
     """Bind the required fixture, SDK fragments and import package to one root."""
     if not sdk.is_absolute() or sdk.resolve() != sdk:
         raise ObservationBlocked("SDK source root is missing or redirected")
@@ -94,7 +104,7 @@ def bind_sdk_import(sdk: Path) -> Path:
     importlib.invalidate_caches()
     package = importlib.import_module("agent_procutil")
     expected = source / "agent_procutil/__init__.py"
-    if Path(package.__file__).resolve() != expected.resolve():
+    if package.__file__ is None or Path(package.__file__).resolve() != expected.resolve():
         raise ObservationBlocked("SDK worker imported procutil outside its verified source")
     return expected
 
@@ -164,7 +174,7 @@ class ScopedEnrollment:
 
 
 def enroll_scoped_consumer(
-    sdk: Path, case: str, sources: list[dict], deadline: float,
+    sdk: Path, case: str, sources: list[dict[str, Any]], deadline: float,
 ) -> ScopedEnrollment:
     """Enroll only the literal SDK managed-root case through the source owner.
 
@@ -185,7 +195,7 @@ def enroll_scoped_consumer(
 
 
 def verify_scoped_root_packet(
-    packet: dict, enrollment: ScopedEnrollment, identity: dict,
+    packet: dict[str, Any], enrollment: ScopedEnrollment, identity: dict[str, Any],
 ) -> bool:
     """Validate root-only evidence; never promote it to full consumer coverage."""
     expected = {

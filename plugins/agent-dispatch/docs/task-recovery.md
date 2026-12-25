@@ -3,6 +3,59 @@
 Back to [agent-dispatch](../README.md). See also
 [task authority](task-authority.md) and [wake custody](execution-wake-custody.md).
 
+### Isolated proposal records
+
+The Python `proposal_recovery.ProposalIntake` adapter creates one private,
+unowned proposal in a fresh directory. Its callers must own the directory
+and serialize its lifecycle; never point it at a coordinator queue. It records
+the original task ID, creation inputs (including payload text), keyed steer
+inputs and original acceptance receipts in `proposal.records`, independently
+of each generation's task DB and payload files. A write is acknowledged only
+after the independent record commits. Preserve that file with the same privacy
+and retention controls as the task contents; it is not diagnostic telemetry.
+
+To retain a draft across queue loss, read the current task and pass its
+`steering_revision` and `card_draft_revision` as `expected_revision` and
+`expected_draft_revision` to `intake.write_draft(fields, ...)`. Pass `None`
+to clear it. A new accepted steer invalidates the draft; retrying its key
+does not invalidate a later save. Direct queue save/clear calls are not
+recorded by the intake and do not provide this recovery guarantee.
+
+The first successful `write_draft` changes the independent records to a
+draft-aware format. An older reader refuses those records; it cannot safely
+recover even a cleared draft. On rollback, retain the records and use a
+draft-aware reader with a fresh destination. Do not start an empty proposal
+or rewrite the records to suppress the refusal. Unmodified v1 records remain
+readable for their original proposal and steer guarantees.
+
+`recover(records, new_generation)` uses the ordinary queue creator and steering
+consumer to rebuild into an absent directory. It compares every receipt before
+moving the journal writer epoch. An unsuccessful replay leaves the old writer
+epoch in place; keep the incomplete destination aside and retry into a fresh
+directory. A failed sidecar acknowledgment invalidates that intake handle.
+An exact steer retry remains idempotent and a conflicting key refuses.
+No HTTP endpoint, ordinary queue, existing proposal, executable claim,
+consumption, provider wake, or full production history is migrated by this API.
+
+For a quiescent handoff, the current intake owner calls `proposal_transfer.offer`
+after its last acknowledged operation. This relinquishes the intake handle.
+The incoming build calls `receive(records, new_generation, outgoing=current_path)`.
+The records bind the format and path to the outgoing epoch; a different path
+is not an alternate source. Compatible import uses SQLite online backup and
+payload files; an incompatible offer or absent cache DB instead replays logical
+creation and steer records into the new generation. Observe the returned route
+before selecting the incoming generation. This opt-in data handoff does not
+implement uninterrupted service/lease cutover.
+
+`tools/dispatch_installed_handoff.py` takes distinct installed baseline and
+candidate Python executables. For the negative control build a **disposable
+copy** of the candidate project with `CACHE_FORMAT = 2` instead of `1` and a
+distinct fixture-local package version before building its wheel. Install
+each wheel non-editably in its own empty environment, then run with
+`--expect-incompatible`. The driver withholds the outgoing DB and payloads
+in both directions. The positive control keeps both formats at 1. Never
+change the production constant or edit an installed slot to select a test.
+
 ## Inspect before choosing an action
 
 `agent-dispatch task-diagnostics <task-id>` reads one bounded coordinator
@@ -157,7 +210,43 @@ qualified original custody remain explicitly unresolved. An empty history
 cannot produce `not_sent`. No force-clear, new wake, replacement conversation,
 second queue or automatic replay is introduced.
 
-### Explicit original-key settlement
+### Preview a legacy detached waiter
+
+```text
+agent-dispatch --shared legacy-waiter-preview <task-id> --generation <generation> --owner-ref <machine/project/worktree> --original-receipt <retained-launch.json>
+```
+
+This command reports Dispatch's retained waiter, recorded wake custody, and
+any refusal reasons without interpreting the recorded send state as a qualified
+receipt. With a
+retained original `run --detach` JSON result, the CLI sends only its task,
+waiter, and claim identity fields. Dispatch compares them to its retired
+waiter record. `retained_waiter_fields_match` reports agreement with Dispatch's
+record, not validation of the supplied project, record nonce, or claim nonce
+by their workspace owner. `original_claim_binding` is always `unverified`.
+A matching PID does not verify the process incarnation;
+the launch result does not carry the process start token. Omit the receipt to
+see the retained host and resume target without claiming a match. The
+preview compares host labels case-insensitively but does not infer that
+different aliases identify the same machine. Do not reconstruct a launch
+receipt from a current Worktrees claim.
+The client normalizes the receipt and verifies control readiness before
+uploading any receipt fields.
+
+The control-authenticated `POST /tasks/{task_id}/legacy-waiter-preview/{generation}`
+route is read-only. It takes `owner_ref` and an optional normalized `original`
+receipt in the body, rather than a command or argv. It cannot certify current
+workspace ownership, issue a cleanup revision, attest, release a claim, replay
+a wake, or start a process. `workspace_claim: unobserved` is not an absence or
+settlement claim. Target the configured shared coordinator with `--shared`,
+or name a coordinator with `--url` (or `AGENT_DISPATCH_URL` in legacy mode).
+A pinned URL other than the configured shared coordinator requires explicit
+control credentials. Preview does not discover a local endpoint, probe
+fallback listeners, or use ambient HTTP proxies. Python callers must supply
+an explicit transport they trust with the control credential, such as
+`httpx.HTTPTransport(trust_env=False)`.
+
+## Explicit original-key settlement
 
 Passive reconciliation remains the default. Separately authorized recovery may
 select `--settle-native-send` on that same command. Python `reconcile_wake` and

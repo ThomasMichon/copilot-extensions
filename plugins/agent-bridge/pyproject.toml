@@ -3,6 +3,17 @@ requires = ["setuptools>=83.0.0"]
 build-backend = "setuptools.build_meta"
 
 [tool.uv]
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "readiness-isolation.json" },
+    { file = "src/agent_bridge/**/*.css" },
+    { file = "src/agent_bridge/**/*.html" },
+    { file = "src/agent_bridge/**/*.js" },
+    { file = "src/agent_bridge/**/*.json" },
+    { file = "src/agent_bridge/**/*.mjs" },
+    { file = "src/agent_bridge/**/*.sh" },
+    { file = "src/agent_bridge/**/*.py" },
+]
 exclude-newer = "7 days"
 
 [project]
@@ -11,17 +22,21 @@ version = "0.4.1-dev3"
 description = "Persistent inter-agent communication service for Copilot CLI"
 readme = "README.md"
 license = "MIT"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 authors = [
     { name = "Thomas Michon" }
 ]
 dependencies = [
+    "agent-cli-core",
     "agent-copilot-driver-core",
     "agent-configuration-layers",
     "agent-update-driver",
     "agent-repository-policy",
-    "agent-process-telemetry",
-    "fastapi>=0.141.1",
+    "agent-process-telemetry[command]",
+    # fastapi>=0.166.0 avoids the fastapi==0.165.1 TypeError/HTTP 500 in
+    # fastapi/telemetry/_asgi.py:332 under opentelemetry-api>=1.46.0.
+    "fastapi>=0.166.0",
+    "opentelemetry-api>=1.44.0,<1.47.0",
     # Plain uvicorn (not the [standard] extra) so the HTTP path stays pure
     # Python (h11) on every platform. agent-bridge serves low-traffic localhost
     # SSE -- it uses none of [standard]'s optional speedups (httptools, uvloop,
@@ -33,12 +48,12 @@ dependencies = [
     # client uses the explicitly bounded HTTP/2 and WebSocket libraries below.
     "wsproto>=1.2",
     "httpx[http2]>=0.28.1,<1",
-    "websockets>=15,<16",
+    "websockets>=15,<18",
     "pyyaml>=6.0",
     "packaging>=25.0",
     "pydantic>=2.0",
     "typing-extensions>=4.12",
-    "agent-client-protocol>=0.12.0,<1",
+    "agent-client-protocol>=0.12.0,<2",
     "agent-ssh-manager",
     "agent-credential-relay",
     "agent-zdd",
@@ -53,15 +68,19 @@ dependencies = [
     "agent-machine-transport",
     "agent-worktree-identity",
     "agent-venue-copilot",
+    "agent-killswitch",
 ]
 
 [tool.uv.sources]
+agent-cli-core = { path = "../../libs/cli-core", editable = true }
 agent-copilot-driver-core = { path = "../../libs/copilot-driver-core", editable = true }
 agent-configuration-layers = { path = "../../libs/configuration-layers", editable = true }
 agent-repository-policy = { path = "../../libs/repository-policy", editable = true }
 agent-process-telemetry = { path = "../../libs/process-telemetry", editable = true }
 agent-worktree-identity = { path = "../../libs/worktree-identity", editable = true }
 agent-venue-copilot = { path = "../../libs/venue-copilot", editable = true }
+# GUID KillSwitch table (module ``agent_killswitch``) gating incremental behavior.
+agent-killswitch = { path = "../../libs/killswitch", editable = true }
 # Always resolve the vendored lib from the local path, never an index.
 # The distribution is named agent-ssh-manager (not the squatted PyPI name
 # "ssh-manager") to prevent dependency-confusion; the import module stays
@@ -128,14 +147,20 @@ agent-bridge = "agent_bridge.__main__:main"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.data-files]
+"share/copilot-extensions/agent_bridge" = ["readiness-isolation.json"]
+
 [tool.setuptools.package-data]
 # The /ui control surface's page, scripts, and stylesheet (routes/ui.py).
 agent_bridge = [
+    "metadata/*.json",
     "ui_static/*.html", "ui_static/*.js", "ui_static/*.css",
     "receiving_assets/mux/*.sh",
     "receiving_assets/plugins/*/*.json",
     "receiving_assets/plugins/*/bin/*.mjs",
     "receiving_assets/plugins/*/extensions/*/*.mjs",
+    "receiving_assets/plugins/*/extensions/*/*.json",
+    "receiving_assets/plugins/*/extensions/*/*/*.mjs",
     "receiving_assets/plugins/*/src/*/*.py",
 ]
 
@@ -162,3 +187,6 @@ markers = [
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "UP", "S", "B", "A", "RUF"]
 ignore = ["S104"]  # binding to 0.0.0.0 is intentional in some configs
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S101"]

@@ -18,7 +18,15 @@ from __future__ import annotations
 import os
 import platform
 import subprocess
+import sys
+from collections.abc import Callable, Iterator
 from pathlib import Path
+from typing import Any
+
+from .procs_sacred import (
+    is_sacred_process_name as _is_sacred_process_name,
+    registered_sacred_daemon_pids as _registered_sacred_daemon_pids,
+)
 
 __all__ = [
     "checkout_retirement_blocker",
@@ -64,7 +72,7 @@ def _physical_path(path: str, *, strict: bool = False) -> str:
 # POSIX
 # ---------------------------------------------------------------------------
 
-def _iter_processes_posix(*, strict: bool = False):
+def _iter_processes_posix(*, strict: bool = False) -> Iterator[tuple[int, str, str]]:
     """Yield ``(pid, cwd, name)`` for readable processes via ``/proc``."""
     proc = Path("/proc")
     try:
@@ -134,7 +142,9 @@ _RTL_CURRENT_DIRECTORY_OFFSET = 0x38  # UNICODE_STRING DosPath
 _UNICODE_STRING_BUFFER_OFFSET = 8     # PWSTR Buffer within UNICODE_STRING (x64)
 
 
-def _win_kernel32():
+def _win_kernel32() -> Any:
+    if sys.platform != "win32":
+        raise OSError("Windows only")
     import ctypes
     from ctypes import wintypes
 
@@ -166,7 +176,11 @@ def _win_kernel32():
     return k32
 
 
-def _win_enum_pids(*, strict: bool = False):
+def _win_enum_pids(*, strict: bool = False) -> list[int]:
+    if sys.platform != "win32":
+        if strict:
+            raise OSError("Windows only")
+        return []
     import ctypes
     from ctypes import wintypes
 
@@ -191,8 +205,10 @@ def _win_enum_pids(*, strict: bool = False):
         count *= 2  # buffer was full -- grow and retry
 
 
-def _win_read_cwd(k32, pid: int) -> tuple[str, str]:
+def _win_read_cwd(k32: Any, pid: int) -> tuple[str, str]:
     """Return ``(cwd, exe_name)`` for ``pid`` (either may be ``""``)."""
+    if sys.platform != "win32":
+        return "", ""
     import ctypes
     from ctypes import wintypes
 
@@ -264,12 +280,9 @@ def _win_read_cwd(k32, pid: int) -> tuple[str, str]:
 
 
 def _win_parent_pid(pid: int) -> int | None:
-    """Return ``pid``'s parent pid via ``NtQueryInformationProcess``.
-
-    Reads ``PROCESS_BASIC_INFORMATION.InheritedFromUniqueProcessId`` -- the
-    same syscall shape :func:`_win_read_cwd` already makes for cwd, just with
-    the full 6-pointer struct instead of the partial one used there.
-    """
+    """Return ``pid``'s parent pid via ``NtQueryInformationProcess``."""
+    if sys.platform != "win32":
+        return None
     import ctypes
     from ctypes import wintypes
 
@@ -315,6 +328,8 @@ def _win_parent_pid(pid: int) -> int | None:
 def _process_age_seconds_posix(pid: int) -> float | None:
     """Seconds elapsed since ``pid`` started, via ``/proc/<pid>/stat`` +
     ``/proc/uptime`` (both in the kernel's own clock-tick/uptime units)."""
+    if sys.platform == "win32":
+        return None
     try:
         stat = Path(f"/proc/{pid}/stat").read_text(errors="ignore")
         uptime_text = Path("/proc/uptime").read_text(errors="ignore")
@@ -338,8 +353,9 @@ def _process_age_seconds_posix(pid: int) -> float | None:
 
 
 def _win_process_age_seconds(pid: int) -> float | None:
-    """Seconds elapsed since ``pid`` started, via ``GetProcessTimes`` vs
-    ``GetSystemTimeAsFileTime`` (both 100ns-tick Windows ``FILETIME``s)."""
+    """Seconds elapsed since ``pid`` started via ``GetProcessTimes``."""
+    if sys.platform != "win32":
+        return None
     import ctypes
     from ctypes import wintypes
 
@@ -534,7 +550,7 @@ def copilot_relaunch_path(
     return None
 
 
-def _terminate_windows(k32, pid: int) -> bool:
+def _terminate_windows(k32: Any, pid: int) -> bool:
     handle = k32.OpenProcess(_PROCESS_TERMINATE, False, pid)
     if not handle:
         return False
@@ -544,7 +560,7 @@ def _terminate_windows(k32, pid: int) -> bool:
         k32.CloseHandle(handle)
 
 
-def _windows_start_time_from_handle(k32, handle) -> str | None:
+def _windows_start_time_from_handle(k32: Any, handle: Any) -> str | None:
     import ctypes
     from ctypes import wintypes
 
@@ -565,7 +581,7 @@ def _windows_start_time_from_handle(k32, handle) -> str | None:
 
 def _terminate_windows_if_identity(
     pid: int, expected_start_time: str
-) -> dict:
+) -> dict[str, Any]:
     k32 = _win_kernel32()
     handle = k32.OpenProcess(
         _PROCESS_QUERY_LIMITED_INFORMATION | _PROCESS_TERMINATE,
@@ -595,7 +611,7 @@ def _terminate_windows_if_identity(
 
 def _terminate_posix_if_identity(
     pid: int, expected_start_time: str
-) -> dict:
+) -> dict[str, Any]:
     import signal
 
     pidfd_open = getattr(os, "pidfd_open", None)
@@ -637,7 +653,7 @@ def _terminate_posix_if_identity(
 
 def terminate_pid_if_identity(
     pid: int, expected_start_time: str | None, *, exit_timeout: float | None = None,
-) -> dict:
+) -> dict[str, Any]:
     """Terminate only through an OS object bound to the verified process.
 
     Windows verifies creation time and calls ``TerminateProcess`` through the
@@ -648,7 +664,7 @@ def terminate_pid_if_identity(
     if exit_timeout is not None:
         from zdd.diagnostics import terminate_pid_if_identity as terminate_native
 
-        return terminate_native(pid, expected_start_time, exit_timeout=exit_timeout)
+        return dict(terminate_native(pid, expected_start_time, exit_timeout=exit_timeout))
     if pid <= 0 or not expected_start_time:
         return {
             "killed": False, "identity_verified": False,
@@ -732,15 +748,8 @@ def count_processes_named(name: str, *, exclude_pid: int | None = None) -> int:
 
 def processes_with_cwd_under(
     root: str, *, exclude_pids: set[int] | None = None, require_available: bool = False,
-) -> list[dict]:
-    """Find processes whose cwd is at or under ``root``.
-
-    Returns a list of ``{"pid": int, "name": str}`` dicts.  Best-effort: any
-    process that can't be opened or read is silently skipped, and the current
-    process (plus ``exclude_pids``) is never reported.
-    ``require_available`` raises ``OSError`` for unsupported platforms or an
-    unavailable enumeration backend; unreadable individual processes still skip.
-    """
+) -> list[dict[str, Any]]:
+    """Find processes whose cwd is at or under ``root``."""
     system = platform.system()
     if require_available and system not in {"Windows", "Linux"}:
         raise OSError(f"cwd inspection unsupported on {system}")
@@ -749,7 +758,7 @@ def processes_with_cwd_under(
     excluded = {os.getpid()}
     if exclude_pids:
         excluded |= exclude_pids
-    hits: list[dict] = []
+    hits: list[dict[str, Any]] = []
 
     if system == "Windows":
         try:
@@ -799,28 +808,32 @@ def checkout_retirement_blocker(root: str) -> str | None:
 
 def terminate_processes_under(
     root: str, *, exclude_pids: set[int] | None = None,
-) -> list[dict]:
-    """Terminate every process whose cwd is at or under ``root``.
-
-    Returns the list of ``{"pid", "name", "killed": bool}`` that were targeted.
-    Only explicit process-owner teardown may use this API. Preservation-oriented
-    finalize and cleanup inspect holders and defer instead.
-    """
+) -> list[dict[str, Any]]:
+    """Terminate every non-sacred process whose cwd is at or under ``root``."""
     targets = processes_with_cwd_under(root, exclude_pids=exclude_pids)
     if not targets:
         return []
 
+    killer: Callable[[int], bool]
     if platform.system() == "Windows":
         try:
             k32 = _win_kernel32()
         except OSError:
             return [{**t, "killed": False} for t in targets]
-        killer = lambda pid: _terminate_windows(k32, pid)  # noqa: E731
+
+        def _kill_win(pid: int) -> bool:
+            return _terminate_windows(k32, pid)
+
+        killer = _kill_win
     else:
         killer = _terminate_posix
 
-    results: list[dict] = []
+    sacred_pids = _registered_sacred_daemon_pids()
+    results: list[dict[str, Any]] = []
     for t in targets:
+        if _is_sacred_process_name(t.get("name")) or int(t["pid"]) in sacred_pids:
+            results.append({**t, "killed": False, "sacred_skipped": True})
+            continue
         ok = False
         try:
             ok = killer(t["pid"])
@@ -840,7 +853,7 @@ def terminate_processes_under(
 def processes_with_executable_under(
     root: str, *, exclude: str | None = None, exclude_pids: set[int] | None = None,
     protect_ancestors: set[int] | None = None,
-) -> list[dict]:
+) -> list[dict[str, Any]]:
     """Find processes whose resolved **executable** path is at or under
     ``root`` -- unlike :func:`processes_with_cwd_under`, which matches a
     process's *current working directory*, this matches the interpreter/binary
@@ -849,27 +862,14 @@ def processes_with_executable_under(
     (typically the CURRENT runtime slot nested under the same ``versions/``
     root) so a caller can find only *other*, non-current instances.
 
-    ``protect_ancestors``, when given, is a set of pids: a candidate whose
-    parent-pid chain includes one of them is skipped even though its own
-    executable matches ``root``. This is how a live worktree-launcher root
-    (registered via :mod:`launch_registry`) shields its own short-lived
-    ``agent_worktrees resolve``/``activity-log`` subprocess calls from being
-    caught mid-flight by a version-cutover sweep (#4454 follow-up) -- those
-    calls are legitimate, still-running work, not a wedged orphan. The
-    exclusion is bounded by :data:`_PROTECT_ANCESTOR_GRACE_SECONDS`: a
-    descendant older than that reads as genuinely stuck (the #4268 case this
-    sweep exists for) and is reaped regardless of its ancestor.
-
     Returns ``{"pid": int, "name": str, "executable": str}`` dicts.
-    Best-effort: any process that can't be opened or read is silently skipped,
-    matching :func:`processes_with_cwd_under`.
     """
     excluded_pids = {os.getpid()}
     if exclude_pids:
         excluded_pids |= exclude_pids
-    hits: list[dict] = []
+    hits: list[dict[str, Any]] = []
 
-    def _candidates():
+    def _candidates() -> Iterator[tuple[int, str]]:
         if platform.system() == "Windows":
             try:
                 k32 = _win_kernel32()
@@ -916,25 +916,9 @@ def processes_with_executable_under(
 def terminate_processes_under_executable(
     root: str, *, exclude: str | None = None, exclude_pids: set[int] | None = None,
     protect_ancestors: set[int] | None = None,
-) -> list[dict]:
+) -> list[dict[str, Any]]:
     """Terminate every process whose resolved executable is at or under
     ``root`` (excluding ``exclude``, typically the current runtime slot).
-
-    The cutover counterpart to :func:`terminate_processes_under`: a version
-    bump publishes a fresh ``versions/<v>`` slot, but any one-shot CLI verb
-    invocation still mid-flight on the OUTGOING slot has no self-check to
-    retire itself -- only the resident status-monitor loop rechecks
-    ``_runtime_superseded`` each tick (dotfiles#911 is the prior incident for
-    that loop's own case). Left alone, such an invocation can wedge
-    indefinitely on a lock/IPC call and pile up across every deploy it
-    survives (#4268 observed 18 such processes for a
-    single project over roughly two hours). Called from the cutover reap
-    alongside the singleton monitor's own known-pid reap.
-
-    ``protect_ancestors`` is forwarded to :func:`processes_with_executable_under`
-    -- see its docstring. This is the mechanism that keeps a live worktree
-    launcher's own short-lived subprocess calls from being killed mid-flight
-    by this same sweep (#4454 follow-up).
 
     Returns the list of ``{"pid", "name", "executable", "killed": bool}`` that
     were targeted.
@@ -946,17 +930,26 @@ def terminate_processes_under_executable(
     if not targets:
         return []
 
+    killer: Callable[[int], bool]
     if platform.system() == "Windows":
         try:
             k32 = _win_kernel32()
         except OSError:
             return [{**t, "killed": False} for t in targets]
-        killer = lambda pid: _terminate_windows(k32, pid)  # noqa: E731
+
+        def _kill_win_exe(pid: int) -> bool:
+            return _terminate_windows(k32, pid)
+
+        killer = _kill_win_exe
     else:
         killer = _terminate_posix
 
-    results: list[dict] = []
+    sacred_pids = _registered_sacred_daemon_pids()
+    results: list[dict[str, Any]] = []
     for t in targets:
+        if _is_sacred_process_name(t.get("name")) or int(t["pid"]) in sacred_pids:
+            results.append({**t, "killed": False, "sacred_skipped": True})
+            continue
         ok = False
         try:
             ok = killer(t["pid"])

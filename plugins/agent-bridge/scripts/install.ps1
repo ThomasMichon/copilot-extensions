@@ -102,6 +102,7 @@ if ($WheelProfile -or $WheelDirectory -or $WheelPython -or $WheelUv) {
     }
 }
 $NativeWheelSelection = $null
+$driverPython = $null
 
 
 if ($RequireGracefulCutover -and $Action -ne 'update') {
@@ -150,9 +151,30 @@ if ($env:OS -eq 'Windows_NT' -and
             $driverOptions += $name
         }
     }
-    $driverEntry = Enter-NativeInstallerDriver -Payload $driverPayload -Root $driverRoot `
-        -Plugin 'agent-bridge' -Action $Action -Options $driverOptions `
-        -WheelProfile $WheelProfile -WheelDirectory $WheelDirectory -WheelPython $WheelPython -WheelUv $WheelUv
+    $bootstrapOptions = @{}
+    if (-not $WheelProfile -and $Action -in @('install', 'update', 'provision')) {
+        . (Join-Path $PSScriptRoot 'resolve-bootstrap-python.ps1')
+        $bootstrapOptions.BootstrapPython = Resolve-PayloadBootstrapPython -AllowUnprepared
+    }
+    $driverPath = $env:PATH
+    try {
+        if ($Action -eq 'uninstall') {
+            . (Join-Path $PSScriptRoot 'installer-bootstrap.ps1')
+            $driverEntry = Initialize-BridgeBootstrap -Operation Inspect -TimeoutMilliseconds 30000 -InvokeSelected {
+                param($selection, $support, $capture)
+                Enter-NativeInstallerDriver -Payload $driverPayload -Root $driverRoot `
+                    -Plugin 'agent-bridge' -Action $Action -Options $driverOptions `
+                    -BootstrapDirectory $support -BootstrapCapture $capture
+            }
+        } else {
+            $driverEntry = Enter-NativeInstallerDriver -Payload $driverPayload -Root $driverRoot `
+                -Plugin 'agent-bridge' -Action $Action -Options $driverOptions `
+                -WheelProfile $WheelProfile -WheelDirectory $WheelDirectory -WheelPython $WheelPython -WheelUv $WheelUv `
+                @bootstrapOptions
+        }
+    } finally {
+        $env:PATH = $driverPath
+    }
     if (-not $driverEntry.Participant -or $driverEntry.ExitCode -ne 0) { exit $driverEntry.ExitCode }
     $driverPython = $driverEntry.Python
     $driverArguments = $driverEntry.Arguments
@@ -273,30 +295,101 @@ if (-not $env:COPILOT_PLUGIN_INSTALL_STAGED -or
                 # and log. The killed child's stage dir has a dead owner pid, so
                 # the next run's pid-guarded reap cleans it; its half-built slot
                 # has no completion marker, so it is tossed + rebuilt (retry).
-                # Deadline: <NAME>_INSTALL_DEADLINE_SEC, else
-                # COPILOT_PLUGIN_INSTALL_DEADLINE_SEC, else 480s; <=0 disables.
+                # The default bounds output inactivity, not a progressing build
+                # followed by cutover. Explicit deadline overrides retain their
+                # elapsed-time meaning; <=0 disables.
                 $__wdDeadline = 480
                 $__wdEnvVar = (($__selfStageName -replace '[^A-Za-z0-9]+', '_').ToUpper()) + '_INSTALL_DEADLINE_SEC'
                 $__wdRaw = [Environment]::GetEnvironmentVariable($__wdEnvVar)
                 if (-not $__wdRaw) { $__wdRaw = $env:COPILOT_PLUGIN_INSTALL_DEADLINE_SEC }
                 if ($__wdRaw) { [void][int]::TryParse([string]$__wdRaw, [ref]$__wdDeadline) }
+                $__wdExplicit = [bool]$__wdRaw
+                if (Get-Variable -Name 'InstallerWatchdogDefaultApplied' -ValueOnly -ErrorAction SilentlyContinue) {
+                    $__wdExplicit = $false
+                }
                 $__selfStageArgs = (@('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $__selfStagedEntry) + $__selfStageFwd |
                     ForEach-Object {
                         '"' + ([regex]::Replace(
                             [regex]::Replace([string]$_, '(\\*)"', '$1$1\"'), '(\\+)$', '$1$1'
                         )) + '"'
                     }) -join ' '
-                $__wdChild = Start-Process -FilePath $__selfStageExe -PassThru -NoNewWindow `
-                    -WorkingDirectory $env:USERPROFILE `
-                    -ArgumentList $__selfStageArgs
+                $__wdStart = New-Object System.Diagnostics.ProcessStartInfo
+                $__wdStart.FileName = $__selfStageExe
+                $__wdStart.Arguments = $__selfStageArgs
+                $__wdStart.WorkingDirectory = $env:USERPROFILE
+                $__wdStart.UseShellExecute = $false
+                $__wdStart.CreateNoWindow = $true
+                $__wdStart.RedirectStandardOutput = $true
+                $__wdStart.RedirectStandardError = $true
+                $__wdChild = [Diagnostics.Process]::Start($__wdStart)
                 # Windows PowerShell must retain the handle before waiting to preserve ExitCode.
                 $null = $__wdChild.Handle
-                if ($__wdDeadline -gt 0 -and -not $__wdChild.WaitForExit($__wdDeadline * 1000)) {
-                    try { & taskkill.exe /PID $__wdChild.Id /T /F 2>&1 | Out-Null } catch {}
-                    try { Stop-Process -Id $__wdChild.Id -Force -ErrorAction SilentlyContinue } catch {}
+                $__wdClock = [Diagnostics.Stopwatch]::StartNew()
+                $__wdLastOutput = 0L
+                $__wdRootExitAt = -1L
+                $__wdExpired = $false
+                $__wdFailure = $null
+                $__wdOutputCancel = New-Object System.Threading.CancellationTokenSource
+                $__wdPipes = @(
+                    @{ Stream = $__wdChild.StandardOutput.BaseStream; Sink = [Console]::OpenStandardOutput(); Buffer = (New-Object byte[] 8192); Read = $null; Write = $null; Done = $false },
+                    @{ Stream = $__wdChild.StandardError.BaseStream; Sink = [Console]::OpenStandardError(); Buffer = (New-Object byte[] 8192); Read = $null; Write = $null; Done = $false }
+                )
+                try {
+                    foreach ($__wdPipe in $__wdPipes) {
+                        $__wdPipe.Read = $__wdPipe.Stream.ReadAsync($__wdPipe.Buffer, 0, $__wdPipe.Buffer.Length)
+                    }
+                    while ($true) {
+                        foreach ($__wdPipe in $__wdPipes) {
+                            if ($__wdPipe.Write -and $__wdPipe.Write.IsCompleted) {
+                                $null = $__wdPipe.Write.GetAwaiter().GetResult()
+                                $__wdPipe.Write = $null
+                                $__wdLastOutput = $__wdClock.ElapsedMilliseconds
+                                $__wdPipe.Read = $__wdPipe.Stream.ReadAsync($__wdPipe.Buffer, 0, $__wdPipe.Buffer.Length)
+                            }
+                            if (-not $__wdPipe.Done -and -not $__wdPipe.Write -and $__wdPipe.Read.IsCompleted) {
+                                $__wdCount = $__wdPipe.Read.GetAwaiter().GetResult()
+                                if ($__wdCount -eq 0) {
+                                    $__wdPipe.Done = $true
+                                } else {
+                                    $__wdLastOutput = $__wdClock.ElapsedMilliseconds
+                                    $__wdPipe.Write = $__wdPipe.Sink.WriteAsync(
+                                        $__wdPipe.Buffer, 0, $__wdCount, $__wdOutputCancel.Token
+                                    )
+                                }
+                            }
+                        }
+                        if ($__wdChild.HasExited) {
+                            if ($__wdRootExitAt -lt 0) { $__wdRootExitAt = $__wdClock.ElapsedMilliseconds }
+                            # Descendants can retain inherited pipes after the installer has completed.
+                            if (($__wdPipes[0].Done -and $__wdPipes[1].Done) -or
+                                ($__wdClock.ElapsedMilliseconds - $__wdRootExitAt -ge 2000)) { break }
+                        } else {
+                            $__wdElapsed = $__wdClock.ElapsedMilliseconds
+                            if (-not $__wdExplicit) { $__wdElapsed -= $__wdLastOutput }
+                            if ($__wdDeadline -gt 0 -and $__wdElapsed -ge ([long]$__wdDeadline * 1000)) {
+                                $__wdExpired = $true
+                                break
+                            }
+                        }
+                        Start-Sleep -Milliseconds 20
+                    }
+                } catch {
+                    $__wdFailure = $_
+                } finally {
+                    if ($__wdExpired -or $__wdFailure) {
+                        try { & taskkill.exe /PID $__wdChild.Id /T /F 2>&1 | Out-Null } catch {}
+                        try { Stop-Process -Id $__wdChild.Id -Force -ErrorAction SilentlyContinue } catch {}
+                    }
+                    $__wdOutputCancel.Cancel()
+                    foreach ($__wdPipe in $__wdPipes) { $__wdPipe.Stream.Dispose() }
+                    $__wdOutputCancel.Dispose()
+                }
+                if ($__wdFailure) { throw $__wdFailure }
+                if ($__wdExpired) {
                     $__wdLog = Join-Path (Join-Path $env:USERPROFILE ".$__selfStageName") 'reconcile.err.log'
                     try {
-                        Add-Content -LiteralPath $__wdLog -Value ("[{0}] WATCHDOG-KILL {1}: install exceeded {2}s deadline (child pid {3}); killed tree. Slot lacks a completion marker -> will be tossed + retried. Stage: {4}" -f ((Get-Date).ToUniversalTime().ToString('s') + 'Z'), $__selfStageName, $__wdDeadline, $__wdChild.Id, $__selfStageDir)
+                        $__wdKind = if ($__wdExplicit) { 'elapsed-time' } else { 'output-inactivity' }
+                        Add-Content -LiteralPath $__wdLog -Value ("[{0}] WATCHDOG-KILL {1}: install exceeded {2}s {5} deadline (child pid {3}); killed tree. Inspect incoming readiness and selections before retrying. Stage: {4}" -f ((Get-Date).ToUniversalTime().ToString('s') + 'Z'), $__selfStageName, $__wdDeadline, $__wdChild.Id, $__selfStageDir, $__wdKind)
                     } catch {}
                     exit 124
                 }
@@ -360,6 +453,8 @@ function Write-Step { param([string]$Msg) Write-Host "  ...    $Msg" -Foreground
 function Write-Warn { param([string]$Msg) Write-Host "  [WARN] $Msg" -ForegroundColor Yellow }
 
 . (Join-Path $PSScriptRoot '..\..\..\libs\installer-engine\installer-engine.ps1')
+. (Join-Path $PSScriptRoot 'installer-bootstrap.ps1')
+$script:BridgeInstallerSelection = $null
 
 Set-Item -Path Function:Ensure-UvShared -Value ${function:Ensure-Uv}
 Set-Item -Path Function:Invoke-UvPipInstallResilientShared -Value ${function:Invoke-UvPipInstallResilient}
@@ -584,17 +679,9 @@ function Ensure-RuntimeSlotRetention {
 
 function Get-BootstrapPython {
     if ($WheelProfile) { return $WheelPython }
-    <# A python to run the stdlib-only versioned_runtime.py helper BEFORE the
-       slot venv exists (e.g. the pre-build toss). Prefers a signed base python,
-       then python3/python on PATH. Returns $null if none found. #>
-    $sb = Get-SignedBasePython
-    if ($sb) { return $sb }
-    foreach ($cand in 'python3', 'python') {
-        $c = Get-Command $cand -CommandType Application -ErrorAction SilentlyContinue |
-            Where-Object { $_.Source -notmatch 'WindowsApps' } | Select-Object -First 1
-        if ($c) { return $c.Source }
-    }
-    return $null
+    if ($script:driverPython) { return $script:driverPython }
+    if (-not $script:BridgeInstallerSelection) { Initialize-BridgeBootstrap -Operation Inspect }
+    return $script:BridgeInstallerSelection.Python
 }
 
 function Get-SourceRuntimeIdentity {
@@ -624,6 +711,9 @@ function Initialize-SourceRuntime {
         if (-not (Test-Path Env:\COPILOT_EXTENSIONS_RUNTIME_SOURCE_PIN)) { return }
     } catch [System.IO.DirectoryNotFoundException] {
         if (-not (Test-Path Env:\COPILOT_EXTENSIONS_RUNTIME_SOURCE_PIN)) { return }
+    }
+    if (-not $WheelProfile -and -not $script:driverPython -and -not $script:BridgeInstallerSelection) {
+        Initialize-BridgeBootstrap -Operation Inspect
     }
     $script:SourceRuntimeIdentity = Get-SourceRuntimeIdentity
     $script:SrcVersion = ($SourceRuntimeIdentity | ConvertFrom-Json).runtime_version
@@ -682,6 +772,12 @@ function Invoke-UvVenvResilient {
     )
 
     return (Invoke-UvVenvResilientShared -VenvDir $VenvDir -Arguments $Arguments -UvCommand $UvCommand)
+}
+
+function Initialize-BridgeBootstrapPython {
+    if ($WheelProfile) { return }
+    . (Join-Path $PSScriptRoot 'resolve-bootstrap-python.ps1')
+    [void](Resolve-PayloadBootstrapPython -Operation Prepare -TimeoutMilliseconds 600000)
 }
 
 function Ensure-Uv {
@@ -1245,6 +1341,9 @@ function Resolve-VendoredLib {
     if (Test-Path (Join-Path $candidate 'pyproject.toml')) {
         return (Resolve-Path $candidate).Path
     }
+    if (Get-Item -LiteralPath (Join-Path $PluginDir 'runtime-source.json') -Force -ErrorAction SilentlyContinue) {
+        throw "Source-qualified payload is missing its materialized library: $LibName"
+    }
 
     # 2. Relative path (git checkout layout)
     $candidate = Join-Path $PluginDir "..\..\libs\$LibName"
@@ -1252,31 +1351,50 @@ function Resolve-VendoredLib {
         return (Resolve-Path $candidate).Path
     }
 
-    # 3. Git repo registry (~/.git-repos) -- use Python for safe YAML parsing
+    # 3. Optional registry lookup uses only prepared Python and bundled support.
     $gitRepos = Join-Path $env:USERPROFILE '.git-repos'
     if (Test-Path $gitRepos) {
+        $registryCallerPath = $env:PATH
         try {
-            $result = & python3 -c @"
-import pathlib, os
-try:
-    import yaml
-except ImportError:
+            $readerDir = $PSScriptRoot
+            if (-not [IO.File]::Exists((Join-Path $readerDir 'resolve_effective_config.py'))) {
+                $readerDir = Join-Path $PSScriptRoot '../../agent-index/scripts'
+            }
+            foreach ($name in @('resolve_effective_config.py', 'config_schema.py', 'config_yaml.py')) {
+                if (-not [IO.File]::Exists((Join-Path $readerDir $name))) {
+                    throw 'Optional registry reader support is unavailable.'
+                }
+            }
+            $python = Get-BootstrapPython
+            if (-not $python) { throw 'Prepared registry interpreter is unavailable.' }
+            . (Join-Path (Get-BridgeInstallerSupport) 'bootstrap-uv.ps1')
+            $probe = @'
+import pathlib, os, sys
+sys.path.insert(0, sys.argv[1])
+from resolve_effective_config import _load_yaml_mapping
+state, reg = _load_yaml_mapping(pathlib.Path(sys.argv[2]))
+if state != "ready":
     raise SystemExit(1)
-reg = yaml.safe_load(pathlib.Path.home().joinpath('.git-repos').read_text())
 repo = (reg or {}).get('repos', {}).get('copilot-extensions', {})
 if repo:
     p = repo.get('path', os.path.join(reg.get('srcroot', ''), 'copilot-extensions'))
     p = os.path.expanduser(p)
-    lib = os.path.join(p, 'libs', '$LibName')
+    lib = os.path.join(p, 'libs', sys.argv[3])
     if os.path.isfile(os.path.join(lib, 'pyproject.toml')):
         print(lib)
         raise SystemExit(0)
 raise SystemExit(1)
-"@ 2>$null
+'@
+            $nativeError = ''
+            $result = Invoke-Hidden -FilePath $python -ArgList @(
+                '-I', '-S', '-B', '-X', 'utf8', '-c', $probe, $readerDir, $gitRepos, $LibName
+            ) -Environment (Get-UvBootstrapEnvironment) -InputText '' -ErrorOutput ([ref]$nativeError) `
+                -TimeoutMilliseconds 30000 -CleanupMilliseconds 3000 `
+                -CaptureEncoding ([Text.UTF8Encoding]::new($false))
             if ($LASTEXITCODE -eq 0 -and $result) {
                 return $result.Trim()
             }
-        } catch { }
+        } catch { } finally { $env:PATH = $registryCallerPath }
     }
 
     # 4. Common checkout path (repo exists but registry absent/stale)
@@ -1334,11 +1452,29 @@ function Test-ConfigMigrateInstalled {
     return $LASTEXITCODE -eq 0
 }
 
+# Fail closed when a required vendored lib is neither resolvable nor already
+# installed; the single package install resolves them via [tool.uv.sources].
+function Assert-BridgeVendoredLibs {
+    $checks = [ordered]@{
+        'ssh-manager' = 'Test-SshManagerInstalled'
+        'credential-relay' = 'Test-CredentialRelayInstalled'
+        'zdd' = 'Test-ZddInstalled'
+        'single-instance-lease' = 'Test-SingleInstanceLeaseInstalled'
+        'config-migrate' = 'Test-ConfigMigrateInstalled'
+    }
+    foreach ($lib in $checks.Keys) {
+        if (-not (Resolve-VendoredLib -LibName $lib) -and -not (& $checks[$lib])) {
+            throw "Cannot locate $lib library. Reinstall the agent-bridge plugin from the marketplace (copilot plugin install agent-bridge@copilot-extensions), then rerun this installer."
+        }
+    }
+}
+
 function Get-SignedBasePython {
-    <# Return a SAC-trusted (Authenticode-signed) base Python (>=3.10), or $null.
+    <# Return a SAC-trusted (Authenticode-signed) base Python (>=3.11), or $null.
        Smart App Control blocks the unsigned uv-managed Python and console-script
        trampoline; a venv built from a signed base with `--copies` has a signed
-       python.exe that SAC allows. #>
+       python.exe that SAC allows. On ARM64 Windows, native ARM64 interpreters
+       are preferred over x64/x86 emulation. #>
     if ($env:OS -ne 'Windows_NT') { return $null }
     $cached = Get-Variable -Name BridgeSignedBasePython -Scope Script -ValueOnly -ErrorAction SilentlyContinue
     if ($cached -and (Test-Path -LiteralPath $cached)) {
@@ -1347,41 +1483,130 @@ function Get-SignedBasePython {
         } catch { Write-Verbose "Cached Python signature probe failed: $_" }
     }
     $script:BridgeSignedBasePython = $null
+    $hostArch = [Environment]::GetEnvironmentVariable('PROCESSOR_ARCHITEW6432')
+    if (-not $hostArch) { $hostArch = [Environment]::GetEnvironmentVariable('PROCESSOR_ARCHITECTURE') }
+    $isArm64 = ($hostArch -eq 'ARM64')
+    $getPeArch = {
+        param([string]$Path)
+        $fs = $null
+        try {
+            $fs = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
+            $hdr = New-Object byte[] 64
+            if ($fs.Read($hdr, 0, 64) -lt 64 -or $hdr[0] -ne 0x4D -or $hdr[1] -ne 0x5A) { return '' }
+            $peOffset = [BitConverter]::ToInt32($hdr, 0x3C)
+            if ($peOffset -lt 0 -or $peOffset -gt ($fs.Length - 6)) { return '' }
+            [void]$fs.Seek($peOffset, [IO.SeekOrigin]::Begin)
+            $sig = New-Object byte[] 6
+            if ($fs.Read($sig, 0, 6) -lt 6 -or $sig[0] -ne 0x50 -or $sig[1] -ne 0x45 -or $sig[2] -ne 0 -or $sig[3] -ne 0) { return '' }
+            switch ([BitConverter]::ToUInt16($sig, 4)) {
+                0xAA64 { return 'ARM64' }
+                0x8664 { return 'AMD64' }
+                0x014C { return 'X86' }
+                default { return '' }
+            }
+        } catch { return '' } finally { if ($null -ne $fs) { $fs.Dispose() } }
+    }
     $seen = @{}
+    $emulatedFallback = $null
     if (Get-Command py -ErrorAction SilentlyContinue) {
         $launcher = (Get-Command py -ErrorAction Stop).Source
         foreach ($v in '3.13', '3.12', '3.11', '3.10') {
-            $probeError = ''
-            $output = Invoke-Hidden -FilePath $launcher -ArgList @("-$v", '-c', 'import sys;print(sys.executable)') -ErrorOutput ([ref]$probeError)
-            if ($LASTEXITCODE -eq 0 -and $output) {
-                $candidate = $output.Trim()
-                if ($seen.ContainsKey($candidate)) { continue }
-                $seen[$candidate] = $true
-                if (Test-Path -LiteralPath $candidate) {
-                    try {
-                        if ((Get-AuthenticodeSignature $candidate).Status -eq 'Valid') {
-                            $script:BridgeSignedBasePython = $candidate
-                            return $candidate
-                        }
-                    } catch { Write-Verbose "Python signature probe failed: $_" }
+            $selectors = if ($isArm64) { @("-$v-arm64", "-$v") } else { @("-$v") }
+            foreach ($sel in $selectors) {
+                $probeError = ''
+                $output = Invoke-Hidden -FilePath $launcher -ArgList @($sel, '-c', 'import sys;print(sys.executable)') -ErrorOutput ([ref]$probeError)
+                if ($LASTEXITCODE -eq 0 -and $output) {
+                    $candidate = $output.Trim()
+                    if ($seen.ContainsKey($candidate)) { continue }
+                    $seen[$candidate] = $true
+                    if (Test-Path -LiteralPath $candidate) {
+                        try {
+                            if ((Get-AuthenticodeSignature $candidate).Status -eq 'Valid') {
+                                if ($isArm64) {
+                                    $peArch = & $getPeArch $candidate
+                                    if ($peArch -eq 'AMD64' -or $peArch -eq 'X86') {
+                                        if (-not $emulatedFallback) { $emulatedFallback = $candidate }
+                                        continue
+                                    }
+                                }
+                                $script:BridgeSignedBasePython = $candidate
+                                return $candidate
+                            }
+                        } catch { Write-Verbose "Python signature probe failed: $_" }
+                    }
+                } elseif ($probeError) {
+                    Write-Verbose $probeError
                 }
-            } elseif ($probeError) {
-                Write-Verbose $probeError
             }
         }
+    }
+    if ($emulatedFallback) {
+        $script:BridgeSignedBasePython = $emulatedFallback
+        return $emulatedFallback
     }
     return $null
 }
 
 function New-SignedVenv {
-    return [bool](New-SignedVenvShared `
-        -VenvDir $VenvDir `
-        -VenvPython $VenvPython `
-        -PythonVersion '3.10' `
-        -UvCommand 'uv' `
-        -RequireSignedBase ($env:OS -eq 'Windows_NT') `
-        -AllowExisting $true `
-        -WithoutPip)
+    if (-not $script:BridgeInstallerSelection) { Initialize-BridgeBootstrap -Operation Inspect }
+    . (Join-Path (Get-BridgeInstallerSupport) 'bootstrap-uv.ps1')
+    $environment = Get-UvBootstrapEnvironment
+    $environment.UV_CONFIG_FILE = $null
+    $environment.UV_NO_CONFIG = '1'
+    $previous = @{}
+    try {
+        foreach ($name in $environment.Keys) {
+            $previous[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
+            if ($null -eq $environment[$name]) {
+                Remove-Item -LiteralPath "Env:\$name" -ErrorAction SilentlyContinue
+            } else {
+                [Environment]::SetEnvironmentVariable($name, $environment[$name], 'Process')
+            }
+        }
+        return [bool](New-SignedVenvShared `
+            -VenvDir $VenvDir `
+            -VenvPython $VenvPython `
+            -PythonVersion '3.12' `
+            -UvCommand $script:BridgeInstallerSelection.Uv `
+            -RequireSignedBase ($env:OS -eq 'Windows_NT') `
+            -AllowExisting $true `
+            -WithoutPip)
+    } finally {
+        foreach ($name in $previous.Keys) {
+            if ($null -eq $previous[$name]) {
+                Remove-Item -LiteralPath "Env:\$name" -ErrorAction SilentlyContinue
+            } else {
+                [Environment]::SetEnvironmentVariable($name, $previous[$name], 'Process')
+            }
+        }
+    }
+}
+
+function Ensure-UvIndex {
+    if ($WheelProfile -or $env:UV_DEFAULT_INDEX -or $env:UV_INDEX_URL) { return }
+    $helper = Join-Path (Get-BridgeInstallerSupport) 'installer_pip_index.py'
+    if (-not (Test-Path -LiteralPath $helper -PathType Leaf)) {
+        throw 'The index reader is not prepared; use the owning source-preparation flow.'
+    }
+    if (-not $script:BridgeInstallerSelection) { Initialize-BridgeBootstrap -Operation Inspect }
+    $python = Get-BootstrapPython
+    if (-not $python) { throw 'The index reader requires prepared uv-managed bootstrap Python' }
+    $sitePrefix = ''
+    if ($env:VIRTUAL_ENV -and (Test-Path -LiteralPath (Join-Path $env:VIRTUAL_ENV 'pyvenv.cfg'))) {
+        $sitePrefix = $env:VIRTUAL_ENV
+    } elseif ($env:CONDA_PREFIX -and (Test-Path -LiteralPath (Join-Path $env:CONDA_PREFIX 'conda-meta') -PathType Container)) {
+        $sitePrefix = $env:CONDA_PREFIX
+    }
+    $readerArguments = @('-I', '-B', '-X', 'utf8', $helper,
+        '--uv', $script:BridgeInstallerSelection.Uv, '--json')
+    if ($sitePrefix) { $readerArguments += @('--site-prefix', $sitePrefix) }
+    $result = Invoke-NativeCapture { & $python @readerArguments }
+    if ($result.ExitCode -ne 0) { throw "Package index configuration reader failed: $($result.Output)" }
+    $idx = if ($result.Output) { $result.Output | ConvertFrom-Json } else { '' }
+    if ($idx) {
+        $env:UV_DEFAULT_INDEX = $idx
+        Write-Step 'uv index derived from pip config (governed-feed bridge)'
+    }
 }
 
 # #1643: venue providers (agent-codespaces / agent-containers) are PURE
@@ -1783,6 +2008,10 @@ function Write-DeployManifest {
     # $PayloadHash: the transaction's once-computed Get-PayloadHash value, so
     # the manifest records the same content the slot was admitted/built for.
     param([string]$PayloadHash = '')
+    if ($WheelProfile) {
+        . (Join-Path $PSScriptRoot 'resolve-bootstrap-python.ps1')
+        [void](Resolve-PayloadBootstrapPython -RuntimeRoot $InstallDir -PreparedRuntimeOnly)
+    }
     $fields = @{}
     if ($NativeWheelSelection) { $fields['runtime_version'] = $SrcVersion }
     $selectedIdentity = Get-Variable -Name SourceRuntimeIdentity -Scope Script -ValueOnly -ErrorAction SilentlyContinue
@@ -1826,15 +2055,44 @@ function Resolve-DaemonLogonMode {
        whether the user is logged on or not", boot-triggered) or in the default
        at-logon interactive mode. Opt-in only, resolved from (in priority order):
          1. the -NonInteractive switch or AGENT_BRIDGE_NONINTERACTIVE env var;
-         2. an existing task that is already non-interactive, unless an S4U task
+         2. per-machine ~/.copilot-extensions/windows-task-policy.json;
+         3. an existing task that is already non-interactive, unless an S4U task
             never launched (267011), in which case recover to the default;
-         3. an interactive desktop install prompt (skipped over SSH/headless).
+         4. an interactive desktop install prompt (skipped over SSH/headless).
        Sets $Script:UseNonInteractive. Never forces the choice. #>
     $Script:UseNonInteractive = $false
 
     if ($NonInteractive -or ($env:AGENT_BRIDGE_NONINTERACTIVE -in @('1', 'true', 'yes', 'on'))) {
         $Script:UseNonInteractive = $true
         return
+    }
+
+    $bridgePolicyPath = if ($env:COPILOT_EXTENSIONS_WINDOWS_TASK_POLICY) {
+        $env:COPILOT_EXTENSIONS_WINDOWS_TASK_POLICY.Trim()
+    } elseif ($env:USERPROFILE) {
+        Join-Path (Join-Path $env:USERPROFILE '.copilot-extensions') 'windows-task-policy.json'
+    } else { '' }
+    if ($bridgePolicyPath -and (Test-Path -LiteralPath $bridgePolicyPath)) {
+        $bpItem = Get-Item -LiteralPath $bridgePolicyPath -Force -ErrorAction Stop
+        if ($bpItem.PSIsContainer -or ($bpItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $bpItem.Length -gt 16384) {
+            throw 'Windows task policy must be a bounded ordinary file'
+        }
+        $bpDoc = [IO.File]::ReadAllText($bpItem.FullName) | ConvertFrom-Json -ErrorAction Stop
+        if ($bpDoc.schema -cne 'copilot-extensions.windows-task-policy' -or
+            $bpDoc.version -ne 1 -or
+            ($bpDoc.version -isnot [int] -and $bpDoc.version -isnot [long])) {
+            throw 'Unsupported windows-task-policy document'
+        }
+        $bpVal = ([string]$bpDoc.logon_type).Trim().ToLowerInvariant()
+        if ($bpVal -ceq 's4u') {
+            $Script:UseNonInteractive = $true
+            return
+        }
+        if ($bpVal -ceq 'interactive') {
+            $Script:UseNonInteractive = $false
+            return
+        }
+        throw "Unsupported windows-task-policy logon_type: $($bpDoc.logon_type)"
     }
 
     $existing = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
@@ -1961,6 +2219,7 @@ function Get-SchedulingPolicyTask {
 }
 
 function Ensure-ScheduledTask {
+    param([switch]$RefreshLauncher)
     <# Routine-safe scheduled-task step for the `update` path (the decoupled
        model, dotfiles#227).
 
@@ -1983,9 +2242,12 @@ function Ensure-ScheduledTask {
        Deliberate (re)provisioning, mode flips (interactive <-> S4U), and repair of
        a broken/never-ran task are the explicit, elevation-aware `provision`
        action's job (Invoke-Provision -> Register-ScheduledTask_), never a routine
-       update. #>
+       update. RefreshLauncher updates only the plain-file entrypoint and its
+       prepared support during install/update, including content-current paths;
+       task-only scheduling leaves that binding unchanged. #>
     $policy = Get-WindowsScheduledTaskPolicy
     $existing = Get-SchedulingPolicyTask -Policy $policy
+    if ($RefreshLauncher -and $policy -ne 'absent') { Write-BridgeServiceLauncher }
     if ($policy -eq 'absent') {
         if ($existing) {
             Assert-OwnedBridgeTask -Task $existing
@@ -2008,29 +2270,30 @@ function Ensure-ScheduledTask {
     else { Write-Skip 'Bridge scheduling not selected; on-demand service remains available' }
 }
 
-function Register-ScheduledTask_ {
-    param([switch]$ForceTaskRepair)
-    if (-not (Test-Path $LinkPython)) {
-        Write-Warn "agent-bridge venv not found -- skipping scheduled task"
-        return
+function Write-BridgeServiceLauncher {
+    $uv = if ($WheelProfile) { $WheelUv } else {
+        @(Get-Command uv -CommandType Application -ErrorAction Stop)[0].Source
     }
-
-    if ($ForceTaskRepair) {
-        $Script:UseNonInteractive = $false
-    } else {
-        Resolve-DaemonLogonMode
+    if (-not [IO.Path]::IsPathRooted($uv) -or -not [IO.File]::Exists($uv) -or
+        $uv -match '[\r\n\x00]' -or $uv -match '[\\/]WindowsApps[\\/]') {
+        throw 'Bridge service publication requires the prepared uv application.'
     }
-
-    # Create launcher script
+    $binDir = Join-Path $InstallDir 'bin'
+    New-Item -ItemType Directory -Path $binDir -Force -ErrorAction Stop | Out-Null
+    foreach ($helper in @('bootstrap-uv.ps1', 'bootstrap-capture.ps1', 'bootstrap-capture.exe')) {
+        Publish-RuntimeHelperFile -Source (Join-Path $PSScriptRoot $helper) `
+            -Destination (Join-Path $binDir $helper)
+    }
     $launcherPath = Join-Path $InstallDir 'start-agent-bridge.ps1'
     $launcherBody = @"
 param([switch]`$ResolveOnly)
+`$ErrorActionPreference = 'Stop'
 # Start agent-bridge service -- called by scheduled task at logon.
 # Launch via the venv's signed python (-m), never the unsigned console-script
 # trampoline .exe -- Smart App Control blocks unsigned, zero-reputation exes.
 # SINGLE routing point: resolve the active version from the `current-version`
 # marker (the same source of truth the binstub uses), never a pinned path -- so a
-# cutover only rewrites the marker and this launcher (written once) always starts
+# cutover only rewrites the marker and this version-independent launcher starts
 # the current slot. No junction/reparse is traversed (marker is a plain file;
 # versions/<v> is a real dir), so RedirectionGuard/WinError 448 can't bite.
 `$root = '$($InstallDir -replace "'", "''")'
@@ -2061,6 +2324,9 @@ if (`$ResolveOnly) { Write-Output `$launchPy; exit 0 }
 # inherits. We set both, and the scheduled task pins -WorkingDirectory too.
 `$runtimeHome = Split-Path `$pidFile
 Set-Location -LiteralPath `$runtimeHome
+`$env:PYTHONUTF8 = '1'
+Remove-Item Env:PYTHONPATH -ErrorAction SilentlyContinue
+Remove-Item Env:PYTHONHOME -ErrorAction SilentlyContinue
 [Environment]::SetEnvironmentVariable('AGENT_BRIDGE_INSTALL_DIR', `$runtimeHome, 'Process')
 [Environment]::SetEnvironmentVariable('AGENT_BRIDGE_CONFIG_DIR', `$runtimeHome, 'Process')
 [Environment]::SetEnvironmentVariable('AGENT_BRIDGE_CONNECT_LOG', (Join-Path (Join-Path `$runtimeHome 'logs') 'connect.log'), 'Process')
@@ -2072,6 +2338,25 @@ if (Test-Path `$pidFile) {
         if (`$proc -and -not `$proc.HasExited) { exit 0 }
     }
 }
+
+`$preparedUv = '$($uv -replace "'", "''")'
+if (-not [IO.File]::Exists(`$preparedUv)) {
+    throw 'Bridge service requires prepared UV prerequisites; use explicit installation management.'
+}
+. (Join-Path `$root 'bin\bootstrap-capture.ps1')
+. (Join-Path `$root 'bin\bootstrap-uv.ps1')
+`$admissionBudget = Get-UvRuntimeAdmissionBudget
+`$invoke = {
+    param([string]`$FilePath, [string[]]`$ArgList, [hashtable]`$Environment)
+    Invoke-BootstrapOwnedCapture -FilePath `$FilePath -ArgList `$ArgList ``
+        -Environment `$Environment -TimeoutMilliseconds `$admissionBudget.TimeoutMilliseconds ``
+        -CleanupMilliseconds `$admissionBudget.CleanupMilliseconds
+}
+`$selection = Resolve-UvRuntimePython -ExpectedPython `$launchPy -UvPath `$preparedUv -InvokeCaptured `$invoke
+if (`$selection.Status -cne 'selected') {
+    throw 'Bridge service requires prepared UV prerequisites; use explicit installation management.'
+}
+`$launchPy = `$selection.Python
 
 `$cacheArguments = @('-B')
 try {
@@ -2093,17 +2378,25 @@ try {
     -RedirectStandardError `$errFile
 Set-Content -Path `$pidFile -Value `$proc.Id
 "@
-    # Idempotent write: only rewrite the supervisor when its content actually
-    # changes, so a routine update doesn't churn the file (and its mtime) on every
-    # deploy. The supervisor is version-independent (it reads `current-version`),
-    # so in practice it is written once and never changes across version updates.
-    $existingBody = if (Test-Path $launcherPath) {
-        Get-Content -Path $launcherPath -Raw -ErrorAction SilentlyContinue
-    } else { $null }
-    if ($existingBody -ne $launcherBody) {
-        $launcherBody | Set-Content -Path $launcherPath -Encoding UTF8
-    }
+    Publish-RuntimeHelperFile -Content $launcherBody -Destination $launcherPath
+}
 
+function Register-ScheduledTask_ {
+    param([switch]$ForceTaskRepair)
+    if (-not (Test-Path $LinkPython)) {
+        Write-Warn "agent-bridge venv not found -- skipping scheduled task"
+        return
+    }
+    $launcherPath = Join-Path $InstallDir 'start-agent-bridge.ps1'
+    if (-not [IO.File]::Exists($launcherPath) -or
+        (([IO.File]::GetAttributes($launcherPath) -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {
+        throw 'Bridge startup launcher is unavailable; run install/update before task registration.'
+    }
+    if ($ForceTaskRepair) {
+        $Script:UseNonInteractive = $false
+    } else {
+        Resolve-DaemonLogonMode
+    }
     $pwshPath = Join-Path $env:LOCALAPPDATA 'Microsoft\WindowsApps\pwsh.exe'
     if (-not (Test-Path $pwshPath)) {
         $pwshCmd = Get-Command pwsh -ErrorAction SilentlyContinue
@@ -2207,7 +2500,7 @@ Set-Content -Path `$pidFile -Value `$proc.Id
             Set-ScheduledTask @setArgs | Out-Null
             Write-Ok "Scheduled task updated ($modeLabel)"
         } else {
-            if ($principalChange) { Remove-RegisteredTask $TaskName }
+            if ($principalChange -and $ForceTaskRepair) { Remove-RegisteredTask $TaskName }
             Register-ScheduledTask @regArgs -Force | Out-Null
             Write-Ok "Scheduled task registered ($modeLabel)"
         }
@@ -2278,6 +2571,58 @@ function Invoke-MigrationCheck {
 
 # -- Actions -----------------------------------------------------------------
 
+function Publish-RuntimeHelperFile {
+    [CmdletBinding(DefaultParameterSetName='Source')]
+    param(
+        [Parameter(Mandatory, Position=0, ParameterSetName='Source')][string]$Source,
+        [Parameter(Mandatory, ParameterSetName='Content')][string]$Content,
+        [Parameter(Mandatory, Position=1)][string]$Destination
+    )
+    $invalid = [IO.FileAttributes]::Directory -bor [IO.FileAttributes]::ReparsePoint
+    if ($PSCmdlet.ParameterSetName -eq 'Source' -and
+        ([IO.File]::GetAttributes($Source) -band $invalid) -ne 0) {
+        throw "Runtime helper source must be an ordinary file: $Source"
+    }
+    if (Test-Path -LiteralPath $Destination) {
+        if (([IO.File]::GetAttributes($Destination) -band $invalid) -ne 0) {
+            throw "Runtime helper destination must be an ordinary file: $Destination"
+        }
+        if ($PSCmdlet.ParameterSetName -eq 'Content' -and
+            [IO.File]::ReadAllText($Destination) -ceq $Content) { return }
+        if ($PSCmdlet.ParameterSetName -eq 'Source' -and
+            [Convert]::ToBase64String([IO.File]::ReadAllBytes($Destination)) -ceq
+                [Convert]::ToBase64String([IO.File]::ReadAllBytes($Source))) { return }
+    }
+    $temporary = Join-Path (Split-Path -Parent $Destination) (
+        '.' + (Split-Path -Leaf $Destination) + '.' + [Guid]::NewGuid().ToString('N'))
+    $created = $false
+    try {
+        if ($PSCmdlet.ParameterSetName -eq 'Source') {
+            [IO.File]::Copy($Source, $temporary, $false)
+            $created = $true
+        } else {
+            $stream = [IO.File]::Open($temporary, [IO.FileMode]::CreateNew,
+                [IO.FileAccess]::Write, [IO.FileShare]::None)
+            $created = $true
+            try {
+                $bytes = [Text.UTF8Encoding]::new($true).GetPreamble() +
+                    [Text.UTF8Encoding]::new($true).GetBytes($Content)
+                $stream.Write($bytes, 0, $bytes.Length)
+            } finally { $stream.Dispose() }
+        }
+        if (Test-Path -LiteralPath $Destination) {
+            if (([IO.File]::GetAttributes($Destination) -band $invalid) -ne 0) {
+                throw "Runtime helper destination must be an ordinary file: $Destination"
+            }
+            [IO.File]::Replace($temporary, $Destination, [NullString]::Value)
+        } else {
+            [IO.File]::Move($temporary, $Destination)
+        }
+    } finally {
+        if ($created -and [IO.File]::Exists($temporary)) { [IO.File]::Delete($temporary) }
+    }
+}
+
 function Write-Binstubs {
     <# Deploy the agent-bridge CLI binstubs into ~/.local/bin.
 
@@ -2306,30 +2651,6 @@ function Write-Binstubs {
     # the PSF-signed venv python via -m, never the SAC-blocked trampoline .exe.
     # Co-deploy the canonical resolvers so the binstub resolves the interpreter
     # the ONE uniform way (uniform-runtime-resolution, #765).
-    function Publish-RuntimeHelperFile {
-        param([string]$Source, [string]$Destination)
-        $invalid = [IO.FileAttributes]::Directory -bor [IO.FileAttributes]::ReparsePoint
-        if (([IO.File]::GetAttributes($Source) -band $invalid) -ne 0) {
-            throw "Runtime helper source must be an ordinary file: $Source"
-        }
-        $temporary = Join-Path (Split-Path -Parent $Destination) (
-            '.' + (Split-Path -Leaf $Destination) + '.' + [Guid]::NewGuid().ToString('N'))
-        $copied = $false
-        try {
-            [IO.File]::Copy($Source, $temporary, $false)
-            $copied = $true
-            if (Test-Path -LiteralPath $Destination) {
-                if (([IO.File]::GetAttributes($Destination) -band $invalid) -ne 0) {
-                    throw "Runtime helper destination must be an ordinary file: $Destination"
-                }
-                [IO.File]::Replace($temporary, $Destination, [NullString]::Value)
-            } else {
-                [IO.File]::Move($temporary, $Destination)
-            }
-        } finally {
-            if ($copied -and [IO.File]::Exists($temporary)) { [IO.File]::Delete($temporary) }
-        }
-    }
     $binDir = Join-Path $InstallDir 'bin'
     if (-not (Test-Path $binDir)) { New-Item -ItemType Directory -Path $binDir -Force | Out-Null }
     foreach ($r in @('resolve-runtime.ps1', 'resolve-runtime.sh')) {
@@ -2339,7 +2660,7 @@ function Write-Binstubs {
     # Native service callers use the Python resolver without a payload or PATH.
     $scriptsDir = Join-Path $InstallDir 'scripts'
     New-Item -ItemType Directory -Path $scriptsDir -Force -ErrorAction Stop | Out-Null
-    foreach ($r in @('versioned_runtime.py', 'versioned_runtime_leases.py', 'versioned_runtime_construction.py', 'versioned_runtime_source.py', 'versioned_runtime_publication.py')) {
+    foreach ($r in @('versioned_runtime.py', 'versioned_runtime_leases.py', 'versioned_runtime_construction.py', 'versioned_runtime_source.py', 'versioned_runtime_identity.py', 'versioned_runtime_publication.py')) {
         Publish-RuntimeHelperFile (Join-Path $PSScriptRoot $r) (Join-Path $scriptsDir $r)
     }
     if (-not $publishGlobalBinstubs) {
@@ -2384,9 +2705,10 @@ if (-not $_gate -or -not [IO.File]::Exists($_gate) -or -not (
             $AgentRtPy = $null
             . $_resolver -TraceMode ready
             if ($AgentRtPy) {
-                $env:AGENT_BRIDGE_INSTALL_DIR = $_root
-                $env:AGENT_BRIDGE_CONFIG_DIR = $_root
-                $env:AGENT_BRIDGE_CONNECT_LOG = Join-Path $_root 'logs\connect.log'
+                $_appRoot = if ($env:AGENT_RT_ROOT) { $env:AGENT_RT_ROOT } else { $_root }
+                $env:AGENT_BRIDGE_INSTALL_DIR = $_appRoot
+                $env:AGENT_BRIDGE_CONFIG_DIR = $_appRoot
+                $env:AGENT_BRIDGE_CONNECT_LOG = Join-Path $_appRoot 'logs\connect.log'
                 Remove-Item Env:AGENT_BRIDGE_INSTALLATION_ID -ErrorAction SilentlyContinue
                 $_nativeArgs = $args
                 $_argumentMode = Get-Variable PSNativeCommandArgumentPassing -ValueOnly -ErrorAction SilentlyContinue
@@ -2454,6 +2776,8 @@ function Materialize-SnapshotVendoredLibs {
         'copilot-driver-core'  = (Resolve-VendoredLib -LibName 'copilot-driver-core')
         'configuration-layers' = (Resolve-VendoredLib -LibName 'configuration-layers')
         'venue-copilot'        = (Resolve-VendoredLib -LibName 'venue-copilot')
+        'cli-core'             = (Resolve-VendoredLib -LibName 'cli-core')
+        'killswitch'           = (Resolve-VendoredLib -LibName 'killswitch')
         'ssh-manager'          = (Resolve-SshManager)
         'credential-relay'     = (Resolve-CredentialRelay)
         'zdd'                  = (Resolve-Zdd)
@@ -2490,6 +2814,8 @@ function Materialize-SnapshotVendoredLibs {
             'agent-copilot-driver-core'  = 'copilot-driver-core'
             'agent-configuration-layers' = 'configuration-layers'
             'agent-venue-copilot'        = 'venue-copilot'
+            'agent-cli-core'             = 'cli-core'
+            'agent-killswitch'           = 'killswitch'
             'agent-ssh-manager'          = 'ssh-manager'
             'agent-credential-relay'     = 'credential-relay'
             'agent-zdd'                  = 'zdd'
@@ -2532,6 +2858,35 @@ function Materialize-SnapshotInstallerEngine {
         $source = Resolve-SnapshotInstallerEngineSource -Ext $ext
         $destination = Join-Path $scriptsDir $name
         if ([System.IO.Path]::GetFullPath($source) -ne [System.IO.Path]::GetFullPath($destination)) {
+            Copy-Item -LiteralPath $source -Destination $destination -Force
+        }
+    }
+    $support = Get-BridgeInstallerSupport
+    foreach ($name in @(
+        'bootstrap-uv.sh', 'bootstrap-uv.ps1', 'installer-instance-python-version.txt',
+        'bootstrap-capture.ps1', 'bootstrap-capture.exe', 'installer_pip_index.py'
+    )) {
+        $source = Join-Path $support $name
+        $destination = Join-Path $scriptsDir $name
+        if ([IO.Path]::GetFullPath($source) -ne [IO.Path]::GetFullPath($destination)) {
+            Copy-Item -LiteralPath $source -Destination $destination -Force
+        }
+    }
+    $nativeSupport = if ($support -eq $PSScriptRoot) { $support }
+        else { Join-Path $PSScriptRoot '../../../libs/agent-procutil/src/agent_procutil' }
+    foreach ($name in @('native_owned.sh', 'native_capture.sh')) {
+        $source = Join-Path $nativeSupport $name
+        $destination = Join-Path $scriptsDir $name
+        if ([IO.Path]::GetFullPath($source) -ne [IO.Path]::GetFullPath($destination)) {
+            Copy-Item -LiteralPath $source -Destination $destination -Force
+        }
+    }
+    $readerSupport = if ($support -eq $PSScriptRoot) { $support }
+        else { Join-Path $PSScriptRoot '../../agent-index/scripts' }
+    foreach ($name in @('resolve_effective_config.py', 'config_schema.py', 'config_yaml.py')) {
+        $source = Join-Path $readerSupport $name
+        $destination = Join-Path $scriptsDir $name
+        if ([IO.Path]::GetFullPath($source) -ne [IO.Path]::GetFullPath($destination)) {
             Copy-Item -LiteralPath $source -Destination $destination -Force
         }
     }
@@ -2660,109 +3015,18 @@ function Invoke-InstallSlotBuild {
         Write-Skip 'Venv ready'
     }
 
-    # Install package via uv (ssh-manager library first, then agent-bridge)
+    # Install package via uv
     Write-Step 'Installing agent-bridge package...'
     # Pre-strip any locked console-script trampoline so uv can overwrite it
     # (Windows denies overwriting an in-use .exe -- os error 5).
     Remove-ConsoleTrampolines -VenvDir $VenvDir
-    $SshManagerDir = Resolve-SshManager
+    Assert-BridgeVendoredLibs
     $prevEAP = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
-    if ($SshManagerDir) {
-        # A vendored lib's version rarely bumps but its source changes, so force
-        # a clean rebuild: --reinstall-package drops the installed dist and
-        # --refresh-package busts uv's *build cache* (else uv serves a stale
-        # cached wheel for the same version and new modules never land -- the
-        # #186 CodespaceConfigSource regression). Both selectors must name the
-        # `agent-ssh-manager` distribution declared by the vendored pyproject.
-        $sshResult = Invoke-UvPipInstallResilient -SourceDir $SshManagerDir @('--python', $VenvPython, "$SshManagerDir", '--reinstall-package', 'agent-ssh-manager', '--refresh-package', 'agent-ssh-manager', '--quiet')
-        $sshOut = $sshResult.Output
-        if ($sshResult.ExitCode -ne 0) {
-            $ErrorActionPreference = $prevEAP
-            Write-Fail "ssh-manager install failed (exit $($sshResult.ExitCode))"
-            if ($sshOut) { Write-Host ($sshOut | Out-String) }
-            throw 'ssh-manager install failed'
-        }
-    } elseif (Test-SshManagerInstalled) {
-        Write-Step 'ssh-manager already installed in venv (marketplace layout)'
-    } else {
-        throw 'Cannot locate ssh-manager library. Reinstall the agent-bridge plugin from the marketplace (copilot plugin install agent-bridge@copilot-extensions), then rerun this installer.'
-    }
-    # credential-relay (the relay framework agent-bridge runs in its daemon).
-    $CredRelayDir = Resolve-CredentialRelay
-    if ($CredRelayDir) {
-        $crResult = Invoke-UvPipInstallResilient -SourceDir $CredRelayDir @('--python', $VenvPython, "$CredRelayDir", '--reinstall-package', 'agent-credential-relay', '--refresh-package', 'agent-credential-relay', '--quiet')
-        $crOut = $crResult.Output
-        if ($crResult.ExitCode -ne 0) {
-            $ErrorActionPreference = $prevEAP
-            Write-Fail "credential-relay install failed (exit $($crResult.ExitCode))"
-            if ($crOut) { Write-Host ($crOut | Out-String) }
-            throw 'credential-relay install failed'
-        }
-    } elseif (Test-CredentialRelayInstalled) {
-        Write-Step 'credential-relay already installed in venv (marketplace layout)'
-    } else {
-        throw 'Cannot locate credential-relay library. Reinstall the agent-bridge plugin from the marketplace (copilot plugin install agent-bridge@copilot-extensions), then rerun this installer.'
-    }
-    # zdd (zero-downtime cutover primitives: routing table + orchestrator).
-    $ZddDir = Resolve-Zdd
-    if ($ZddDir) {
-        $zddResult = Invoke-UvPipInstallResilient -SourceDir $ZddDir @('--python', $VenvPython, "$ZddDir", '--reinstall-package', 'agent-zdd', '--refresh-package', 'agent-zdd', '--quiet')
-        $zddOut = $zddResult.Output
-        if ($zddResult.ExitCode -ne 0) {
-            $ErrorActionPreference = $prevEAP
-            Write-Fail "zdd install failed (exit $($zddResult.ExitCode))"
-            if ($zddOut) { Write-Host ($zddOut | Out-String) }
-            throw 'zdd install failed'
-        }
-    } elseif (Test-ZddInstalled) {
-        Write-Step 'zdd already installed in venv (marketplace layout)'
-    } else {
-        throw 'Cannot locate zdd library. Reinstall the agent-bridge plugin from the marketplace (copilot plugin install agent-bridge@copilot-extensions), then rerun this installer.'
-    }
-    # single-instance-lease (one active daemon per host: lease + self-retire + reaper).
-    $SilDir = Resolve-SingleInstanceLease
-    if ($SilDir) {
-        $silResult = Invoke-UvPipInstallResilient -SourceDir $SilDir @('--python', $VenvPython, "$SilDir", '--reinstall-package', 'agent-single-instance-lease', '--refresh-package', 'agent-single-instance-lease', '--quiet')
-        $silOut = $silResult.Output
-        if ($silResult.ExitCode -ne 0) {
-            $ErrorActionPreference = $prevEAP
-            Write-Fail "single-instance-lease install failed (exit $($silResult.ExitCode))"
-            if ($silOut) { Write-Host ($silOut | Out-String) }
-            throw 'single-instance-lease install failed'
-        }
-    } elseif (Test-SingleInstanceLeaseInstalled) {
-        Write-Step 'single-instance-lease already installed in venv (marketplace layout)'
-    } else {
-        throw 'Cannot locate single-instance-lease library. Reinstall the agent-bridge plugin from the marketplace (copilot plugin install agent-bridge@copilot-extensions), then rerun this installer.'
-    }
-    # config-migrate (config schema versioning + migration).
-    $CfgMigrateDir = Resolve-ConfigMigrate
-    if ($CfgMigrateDir) {
-        $cmResult = Invoke-UvPipInstallResilient -SourceDir $CfgMigrateDir @('--python', $VenvPython, "$CfgMigrateDir", '--reinstall-package', 'agent-config-migrate', '--refresh-package', 'agent-config-migrate', '--quiet')
-        $cmOut = $cmResult.Output
-        if ($cmResult.ExitCode -ne 0) {
-            $ErrorActionPreference = $prevEAP
-            Write-Fail "config-migrate install failed (exit $($cmResult.ExitCode))"
-            if ($cmOut) { Write-Host ($cmOut | Out-String) }
-            throw 'config-migrate install failed'
-        }
-    } elseif (Test-ConfigMigrateInstalled) {
-        Write-Step 'config-migrate already installed in venv (marketplace layout)'
-    } else {
-        throw 'Cannot locate config-migrate library. Reinstall the agent-bridge plugin from the marketplace (copilot plugin install agent-bridge@copilot-extensions), then rerun this installer.'
-    }
-    # --refresh-package agent-procutil: agent-procutil has no dedicated
-    # install call of its own (resolved transitively while installing
-    # agent-bridge here), so it never gets an explicit cache-bust anywhere
-    # else. uv's local-path build cache is keyed by source path, not source
-    # content -- see the matching install.sh comment / #2863 for the
-    # confirmed incident this class of gap caused.
-    $bridgeResult = Invoke-UvPipInstallResilient @('--python', $VenvPython, "$PluginDir", '--reinstall-package', 'agent-bridge', '--refresh-package', 'agent-bridge', '--reinstall-package', 'agent-procutil', '--refresh-package', 'agent-procutil', '--reinstall-package', 'agent-copilot-driver-core', '--refresh-package', 'agent-copilot-driver-core',
-        '--reinstall-package', 'agent-configuration-layers', '--refresh-package', 'agent-configuration-layers',
-        '--reinstall-package', 'agent-repository-policy', '--refresh-package', 'agent-repository-policy',
-        '--reinstall-package', 'agent-venue-copilot', '--refresh-package', 'agent-venue-copilot',
-        '--reinstall-package', 'agent-plugin-resolve', '--refresh-package', 'agent-plugin-resolve', '--reinstall-package', 'agent-dropin-registry', '--refresh-package', 'agent-dropin-registry', '--reinstall-package', 'agent-plugin-activation', '--refresh-package', 'agent-plugin-activation', '--reinstall-package', 'agent-remote-login-shell', '--refresh-package', 'agent-remote-login-shell', '--reinstall-package', 'agent-machine-transport', '--refresh-package', 'agent-machine-transport', '--reinstall-package', 'agent-worktree-identity', '--refresh-package', 'agent-worktree-identity', '--reinstall-package', 'agent-process-telemetry', '--refresh-package', 'agent-process-telemetry', '--reinstall-package', 'agent-update-driver', '--refresh-package', 'agent-update-driver', '--quiet')
+    # One transaction installs agent-bridge and every vendored lib (resolved
+    # through [tool.uv.sources]); each lib's [tool.uv] cache-keys makes uv
+    # rebuild it whenever its source changes, even without a version bump.
+    $bridgeResult = Invoke-UvPipInstallResilient @('--python', $VenvPython, "$PluginDir", '--quiet')
     $bridgeOut = $bridgeResult.Output
     $installResult = $bridgeResult.ExitCode
     $ErrorActionPreference = $prevEAP
@@ -2785,9 +3049,7 @@ function Invoke-Install {
     Write-Step 'agent-bridge install'
 
     if (-not (Ensure-Uv)) { exit 1 }
-
-    # Check for migration from old installer
-    if (-not $NoService) { Invoke-MigrationCheck }
+    Initialize-BridgeBootstrapPython
 
     # Strict same-content no-op (ce#776/#777): if the target version is already
     # the active slot AND healthy with matching content, do NOT rebuild it -- the
@@ -2801,7 +3063,7 @@ function Invoke-Install {
         Ensure-RuntimeSlotRetention -PayloadHash $preLockHash
         if (-not (Enter-InstallLock)) { throw 'Bridge installer lock is held' }
         try {
-            if (-not $NoService) { Ensure-ScheduledTask }
+            if (-not $NoService) { Ensure-ScheduledTask -RefreshLauncher }
             Write-Ok "agent-bridge $SrcVersion already installed and healthy (content match) -- no-op (no venv rebuild, no restart)."
             Write-DeployManifest -PayloadHash $preLockHash   # re-assert the manifest so version drift clears and this never re-triggers every session
         } finally { Exit-InstallLock }
@@ -2826,7 +3088,7 @@ function Invoke-Install {
     if (Test-SlotContentCurrent -PayloadHash $payloadHash) {
         Ensure-RuntimeSlotRetention -PayloadHash $payloadHash
         Write-Ok "agent-bridge $SrcVersion already installed and healthy after lock wait -- no-op."
-        if (-not $NoService) { Ensure-ScheduledTask }
+        if (-not $NoService) { Ensure-ScheduledTask -RefreshLauncher }
         Write-DeployManifest -PayloadHash $payloadHash
         Exit-InstallLock
         return
@@ -2846,6 +3108,8 @@ function Invoke-Install {
     }
     [void](Invoke-VersionedSlotClean -PayloadHash $payloadHash)
     $admission = if ($script:RuntimeConstructionReuse) { 'reuse' } else { 'construct' }
+    if ($admission -ne 'reuse') { Ensure-UvIndex }
+    if (-not $NoService) { Invoke-MigrationCheck }
 
     # Create directories
     foreach ($dir in @($InstallDir, $LocalBin)) {
@@ -2911,7 +3175,7 @@ function Invoke-Install {
     # unresolved -- which would otherwise re-trigger the reconcile every session.
     Write-DeployManifest -PayloadHash $payloadHash
 
-    if (-not $NoService) { Ensure-ScheduledTask }
+    if (-not $NoService) { Ensure-ScheduledTask -RefreshLauncher }
 
     # Ensure ~/.local/bin is on user PATH
     $userPath = Get-CopilotPersistentEnvironmentVariable -Name 'PATH' -Target 'User'
@@ -2983,7 +3247,23 @@ function Invoke-Provision {
 
         # A never-ran S4U task needs elevation to become interactive. The
         # elevated child re-enters provision, rechecking policy under this lock.
-        $explicitNonInteractive = $NonInteractive -or
+        $policyS4U = $false
+        $bridgePolicyPath = if ($env:COPILOT_EXTENSIONS_WINDOWS_TASK_POLICY) {
+            $env:COPILOT_EXTENSIONS_WINDOWS_TASK_POLICY.Trim()
+        } elseif ($env:USERPROFILE) {
+            Join-Path (Join-Path $env:USERPROFILE '.copilot-extensions') 'windows-task-policy.json'
+        } else { '' }
+        if ($bridgePolicyPath -and (Test-Path -LiteralPath $bridgePolicyPath)) {
+            $bpItem = Get-Item -LiteralPath $bridgePolicyPath -Force -ErrorAction Stop
+            if (-not $bpItem.PSIsContainer -and -not ($bpItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -and $bpItem.Length -le 16384) {
+                $bpDoc = [IO.File]::ReadAllText($bpItem.FullName) | ConvertFrom-Json -ErrorAction Stop
+                if ($bpDoc.schema -ceq 'copilot-extensions.windows-task-policy' -and $bpDoc.version -eq 1 -and
+                    (([string]$bpDoc.logon_type).Trim().ToLowerInvariant() -ceq 's4u')) {
+                    $policyS4U = $true
+                }
+            }
+        }
+        $explicitNonInteractive = $NonInteractive -or $policyS4U -or
             ($env:AGENT_BRIDGE_NONINTERACTIVE -in @('1', 'true', 'yes', 'on'))
         $existing = Get-SchedulingPolicyTask -Policy 'enabled'
         if ($existing -and $existing.State -eq 'Disabled') {
@@ -3061,41 +3341,105 @@ function Invoke-Uninstall {
             }
         }
         $rows = @(Get-CimInstance Win32_Process -ErrorAction Stop)
-        $owned = @()
-        foreach ($row in $rows) {
-            if (-not $row.ExecutablePath -or -not ([string]$row.ExecutablePath).StartsWith(
-                    $root + '\', [StringComparison]::OrdinalIgnoreCase)) { continue }
-            if ([string]$row.CommandLine -notmatch '(?i)(?:^|\s)-m\s+agent_bridge\s+(?:start|service\s+start\s+--direct)\s*$') {
-                throw "Runtime still in use by an unclassified process (pid=$($row.ProcessId))"
-            }
+        $currentSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        $isCurrentUser = {
+            param($row)
             $owner = Invoke-CimMethod -InputObject $row -MethodName GetOwnerSid -ErrorAction Stop
-            if ($owner.ReturnValue -ne 0 -or $owner.Sid -ne [Security.Principal.WindowsIdentity]::GetCurrent().User.Value) {
-                throw 'Bridge daemon user ownership cannot be validated'
+            $owner.ReturnValue -eq 0 -and $owner.Sid -eq $currentSid
+        }
+        # A Bridge daemon may run a uv-store interpreter outside the install root,
+        # so it is found five ways: its image under the root, the active.json
+        # active/previous generations, its serving-launch-<id>.json receipt, the
+        # PID receipt and the endpoint listeners.
+        # Every such process must be this user's daemon, and one outside the root
+        # must also be named by a birth-bound receipt in this root (active.json or
+        # its serving-launch-<id>.json), because the same user may run another
+        # install root's daemon.
+        $field = {
+            param($record, $name)
+            if ($null -ne $record) { $property = $record.PSObject.Properties[$name]; if ($property) { $property.Value } }
+        }
+        $readReceipt = {
+            param($name)
+            $path = Join-Path $root $name
+            if ((Test-Path -LiteralPath $path -PathType Leaf) -and
+                -not ((Get-Item -LiteralPath $path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                Get-Content -LiteralPath $path -Raw | ConvertFrom-Json -ErrorAction Stop
+            }
+        }
+        # A receipt entry names a live row by pid and FILETIME birth (10-tick WMI rounding).
+        $isBornAs = {
+            param($row, $entries)
+            if ($row.CreationDate -isnot [datetime]) { return $false }
+            $born = [decimal]$row.CreationDate.ToFileTimeUtc()
+            foreach ($entry in $entries) {
+                $start = [string](& $field $entry 'process_start_time')
+                if ([string](& $field $entry 'pid') -eq [string]$row.ProcessId -and $start -match '^[0-9]{1,20}$' -and
+                    [Math]::Abs([decimal]$start - $born) -le 10) { return $true }
+            }
+            $false
+        }
+        # A passive successor is named by its own birth-bound serving-launch-<id>.json.
+        $hasServingLaunch = {
+            param($row)
+            if ([string]$row.CommandLine -notmatch '(?i)\s--serving-launch-id[\s=]"?([0-9a-f]{32})"?(?=\s|$)') { return $false }
+            $launchId = $Matches[1]
+            $record = & $readReceipt "serving-launch-$launchId.json"
+            ([string](& $field $record 'launch_id') -eq $launchId) -and (& $isBornAs $row @($record))
+        }
+        $activeUsable = (Test-Path -LiteralPath (Join-Path $root 'active.json')) -and -not (Test-ActiveIsForward)
+        $activeEntries = @()
+        if ($activeUsable) {
+            $record = & $readReceipt 'active.json'
+            $activeEntries = @('active', 'previous' | ForEach-Object { & $field $record $_ } | Where-Object { $null -ne $_ })
+        }
+        $inRootIds = @()
+        $candidateIds = @()
+        foreach ($row in $rows) {
+            # Extended-length ("\\?\") image paths compare like plain ones.
+            $image = [string]$row.ExecutablePath -replace '^\\\\\?\\', ''
+            if ($image.StartsWith($root + '\', [StringComparison]::OrdinalIgnoreCase)) {
+                $inRootIds += [int]$row.ProcessId
+            } elseif (($activeEntries.Count -and (& $isBornAs $row $activeEntries)) -or (& $hasServingLaunch $row)) {
+                # A draining previous generation or a passive successor may hold neither the PID receipt nor the port.
+                $candidateIds += [int]$row.ProcessId
+            }
+        }
+        $candidateIds += $inRootIds
+        if (Test-Path -LiteralPath $PidFile) {
+            $value = (Get-Content -LiteralPath $PidFile -Raw).Trim()
+            if ($value -notmatch '^[1-9][0-9]*$') { throw 'Refusing invalid Bridge PID receipt' }
+            if (@($rows | Where-Object { $_.ProcessId -eq [int]$value }).Count) { $candidateIds += [int]$value }
+        }
+        if ($activeUsable) {
+            foreach ($portNumber in @((Get-ActiveEndpoint).Port, $RelayPort)) {
+                foreach ($listener in @(Get-NetTCPConnection -LocalPort $portNumber -ErrorAction SilentlyContinue |
+                        Where-Object { $_.State -eq 'Listen' })) {
+                    $candidateIds += [int]$listener.OwningProcess
+                }
+            }
+        }
+        $owned = @()
+        foreach ($candidateId in @($candidateIds | Select-Object -Unique)) {
+            $row = @($rows | Where-Object { [int]$_.ProcessId -eq $candidateId }) | Select-Object -First 1
+            # Optional interpreter flags precede -m; start options trail it as --flag, --opt value
+            # or --opt=value, where a value may be double-quoted (e.g. a worktree path with spaces).
+            if (-not $row -or [string]$row.CommandLine -notmatch '(?i)(?:^|\s)-m\s+agent_bridge\s+(?:start|service\s+start\s+--direct)(?:\s+--[\w-]+(?:=(?:"[^"]*"|[^\s"]+)|\s+(?:"[^"]*"|[^\s"-][^\s"]*))?)*\s*$') {
+                throw "Runtime still in use by an unclassified process (pid=$candidateId)"
+            }
+            if (-not (& $isCurrentUser $row)) { throw 'Bridge daemon user ownership cannot be validated' }
+            if ($candidateId -notin $inRootIds -and
+                -not (($activeEntries.Count -and (& $isBornAs $row $activeEntries)) -or (& $hasServingLaunch $row))) {
+                throw "Bridge process does not belong to this install root (pid=$candidateId)"
             }
             $owned += $row
         }
         $ownedIds = @($owned | ForEach-Object { [int]$_.ProcessId })
         foreach ($row in $rows) {
-            if ([int]$row.ParentProcessId -in $ownedIds -and [int]$row.ProcessId -notin $ownedIds) {
-                throw "Bridge still owns a live child/transport (pid=$($row.ProcessId)); refusing uninstall"
-            }
-        }
-        if (Test-Path -LiteralPath $PidFile) {
-            $value = (Get-Content -LiteralPath $PidFile -Raw).Trim()
-            if ($value -notmatch '^[1-9][0-9]*$') { throw 'Refusing invalid Bridge PID receipt' }
-            if (@($rows | Where-Object { $_.ProcessId -eq [int]$value }).Count -and [int]$value -notin $ownedIds) {
-                throw 'Bridge PID receipt names a foreign process; refusing uninstall'
-            }
-        }
-        if ((Test-Path -LiteralPath (Join-Path $InstallDir 'active.json')) -and -not (Test-ActiveIsForward)) {
-            foreach ($portNumber in @((Get-ActiveEndpoint).Port, $RelayPort)) {
-                foreach ($listener in @(Get-NetTCPConnection -LocalPort $portNumber -ErrorAction SilentlyContinue |
-                        Where-Object { $_.State -eq 'Listen' })) {
-                    if ([int]$listener.OwningProcess -notin $ownedIds) {
-                        throw 'Bridge endpoint is owned by an unclassified process; refusing uninstall'
-                    }
-                }
-            }
+            if ([int]$row.ParentProcessId -notin $ownedIds -or [int]$row.ProcessId -in $ownedIds) { continue }
+            # The daemon's own console host exits with it; any other child is live work.
+            if ($row.Name -ieq 'conhost.exe' -and (& $isCurrentUser $row)) { continue }
+            throw "Bridge still owns a live child/transport (pid=$($row.ProcessId)); refusing uninstall"
         }
         return $owned
     }
@@ -3544,98 +3888,18 @@ function Invoke-UpdateSlotBuild {
         }
     }
 
-    # Reinstall package via uv (ssh-manager + credential-relay + agent-bridge)
+    # Reinstall package via uv
     Write-Step 'Updating agent-bridge package...'
     # Pre-strip any locked console-script trampoline so uv can overwrite it
     # (Windows denies overwriting an in-use .exe -- os error 5).
     Remove-ConsoleTrampolines -VenvDir $VenvDir
-    $SshManagerDir = Resolve-SshManager
+    Assert-BridgeVendoredLibs
     $prevEAP = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
-    if ($SshManagerDir) {
-        # Refresh the vendored agent-ssh-manager distribution's build cache
-        # so a same-version source change lands (#186).
-        $sshResult = Invoke-UvPipInstallResilient -SourceDir $SshManagerDir @('--python', $VenvPython, '--reinstall-package', 'agent-ssh-manager', '--refresh-package', 'agent-ssh-manager', "$SshManagerDir", '--quiet')
-        $sshOut = $sshResult.Output
-        if ($sshResult.ExitCode -ne 0) {
-            $ErrorActionPreference = $prevEAP
-            if ($sshOut) { Write-Host ($sshOut | Out-String) }
-            throw "ssh-manager update failed (exit $($sshResult.ExitCode))"
-        }
-    } elseif (Test-SshManagerInstalled) {
-        Write-Step 'ssh-manager already installed in venv (marketplace layout)'
-    } else {
-        throw 'Cannot locate ssh-manager library. Reinstall the agent-bridge plugin from the marketplace (copilot plugin install agent-bridge@copilot-extensions), then rerun this installer.'
-    }
-    # credential-relay: force-reinstall so a local code change propagates even
-    # without a version bump (uv otherwise skips a same-version path dep).
-    $CredRelayDir = Resolve-CredentialRelay
-    if ($CredRelayDir) {
-        $crResult = Invoke-UvPipInstallResilient -SourceDir $CredRelayDir @('--python', $VenvPython, '--reinstall-package', 'agent-credential-relay', '--refresh-package', 'agent-credential-relay', "$CredRelayDir", '--quiet')
-        $crOut = $crResult.Output
-        if ($crResult.ExitCode -ne 0) {
-            $ErrorActionPreference = $prevEAP
-            if ($crOut) { Write-Host ($crOut | Out-String) }
-            throw "credential-relay update failed (exit $($crResult.ExitCode))"
-        }
-    } elseif (Test-CredentialRelayInstalled) {
-        Write-Step 'credential-relay already installed in venv (marketplace layout)'
-    } else {
-        throw 'Cannot locate credential-relay library. Reinstall the agent-bridge plugin from the marketplace (copilot plugin install agent-bridge@copilot-extensions), then rerun this installer.'
-    }
-    # zdd: force-reinstall so a local code change propagates even without a
-    # version bump (uv otherwise skips a same-version path dep).
-    $ZddDir = Resolve-Zdd
-    if ($ZddDir) {
-        $zddResult = Invoke-UvPipInstallResilient -SourceDir $ZddDir @('--python', $VenvPython, '--reinstall-package', 'agent-zdd', '--refresh-package', 'agent-zdd', "$ZddDir", '--quiet')
-        $zddOut = $zddResult.Output
-        if ($zddResult.ExitCode -ne 0) {
-            $ErrorActionPreference = $prevEAP
-            if ($zddOut) { Write-Host ($zddOut | Out-String) }
-            throw "zdd update failed (exit $($zddResult.ExitCode))"
-        }
-    } elseif (Test-ZddInstalled) {
-        Write-Step 'zdd already installed in venv (marketplace layout)'
-    } else {
-        throw 'Cannot locate zdd library. Reinstall the agent-bridge plugin from the marketplace (copilot plugin install agent-bridge@copilot-extensions), then rerun this installer.'
-    }
-    # single-instance-lease: force-reinstall so a local code change propagates.
-    $SilDir = Resolve-SingleInstanceLease
-    if ($SilDir) {
-        $silResult = Invoke-UvPipInstallResilient -SourceDir $SilDir @('--python', $VenvPython, '--reinstall-package', 'agent-single-instance-lease', '--refresh-package', 'agent-single-instance-lease', "$SilDir", '--quiet')
-        $silOut = $silResult.Output
-        if ($silResult.ExitCode -ne 0) {
-            $ErrorActionPreference = $prevEAP
-            if ($silOut) { Write-Host ($silOut | Out-String) }
-            throw "single-instance-lease update failed (exit $($silResult.ExitCode))"
-        }
-    } elseif (Test-SingleInstanceLeaseInstalled) {
-        Write-Step 'single-instance-lease already installed in venv (marketplace layout)'
-    } else {
-        throw 'Cannot locate single-instance-lease library. Reinstall the agent-bridge plugin from the marketplace (copilot plugin install agent-bridge@copilot-extensions), then rerun this installer.'
-    }
-    # config-migrate: force-reinstall so a local code change propagates.
-    $CfgMigrateDir = Resolve-ConfigMigrate
-    if ($CfgMigrateDir) {
-        $cmResult = Invoke-UvPipInstallResilient -SourceDir $CfgMigrateDir @('--python', $VenvPython, '--reinstall-package', 'agent-config-migrate', '--refresh-package', 'agent-config-migrate', "$CfgMigrateDir", '--quiet')
-        $cmOut = $cmResult.Output
-        if ($cmResult.ExitCode -ne 0) {
-            $ErrorActionPreference = $prevEAP
-            if ($cmOut) { Write-Host ($cmOut | Out-String) }
-            throw "config-migrate update failed (exit $($cmResult.ExitCode))"
-        }
-    } elseif (Test-ConfigMigrateInstalled) {
-        Write-Step 'config-migrate already installed in venv (marketplace layout)'
-    } else {
-        throw 'Cannot locate config-migrate library. Reinstall the agent-bridge plugin from the marketplace (copilot plugin install agent-bridge@copilot-extensions), then rerun this installer.'
-    }
-    # --refresh-package agent-procutil: see the matching comment in the
-    # initial-install path above.
-    $bridgeResult = Invoke-UvPipInstallResilient @('--python', $VenvPython, '--reinstall-package', 'agent-bridge', '--refresh-package', 'agent-bridge', '--reinstall-package', 'agent-procutil', '--refresh-package', 'agent-procutil', '--reinstall-package', 'agent-copilot-driver-core', '--refresh-package', 'agent-copilot-driver-core',
-        '--reinstall-package', 'agent-configuration-layers', '--refresh-package', 'agent-configuration-layers',
-        '--reinstall-package', 'agent-repository-policy', '--refresh-package', 'agent-repository-policy',
-        '--reinstall-package', 'agent-venue-copilot', '--refresh-package', 'agent-venue-copilot',
-        '--reinstall-package', 'agent-plugin-resolve', '--refresh-package', 'agent-plugin-resolve', '--reinstall-package', 'agent-dropin-registry', '--refresh-package', 'agent-dropin-registry', '--reinstall-package', 'agent-plugin-activation', '--refresh-package', 'agent-plugin-activation', '--reinstall-package', 'agent-remote-login-shell', '--refresh-package', 'agent-remote-login-shell', '--reinstall-package', 'agent-machine-transport', '--refresh-package', 'agent-machine-transport', '--reinstall-package', 'agent-worktree-identity', '--refresh-package', 'agent-worktree-identity', '--reinstall-package', 'agent-process-telemetry', '--refresh-package', 'agent-process-telemetry', '--reinstall-package', 'agent-update-driver', '--refresh-package', 'agent-update-driver', "$PluginDir", '--quiet')
+    # One transaction installs agent-bridge and every vendored lib (resolved
+    # through [tool.uv.sources]); each lib's [tool.uv] cache-keys makes uv
+    # rebuild it whenever its source changes, even without a version bump.
+    $bridgeResult = Invoke-UvPipInstallResilient @('--python', $VenvPython, "$PluginDir", '--quiet')
     $bridgeOut = $bridgeResult.Output
     $updateResult = $bridgeResult.ExitCode
     $ErrorActionPreference = $prevEAP
@@ -3680,8 +3944,57 @@ function Invoke-ServingRuntimeReconcile {
     }
 }
 
+function Confirm-ServingActivation {
+    param([int]$WaitSeconds = 0)
+    $timeout = $WaitSeconds
+    if ($WaitSeconds -gt 0 -and (Test-Path Env:AGENT_BRIDGE_READINESS_WAIT_TIMEOUT)) {
+        $timeout = [int]$env:AGENT_BRIDGE_READINESS_WAIT_TIMEOUT
+    }
+    $pollMs = 1000
+    if (Test-Path Env:AGENT_BRIDGE_READINESS_POLL_MS) {
+        $pollMs = [int]$env:AGENT_BRIDGE_READINESS_POLL_MS
+    }
+    $timer = [System.Diagnostics.Stopwatch]::StartNew()
+    $output = ''
+    while ($true) {
+        $output = & $LinkPython -m agent_bridge deploy --reconcile-serving --probe-serving --json --health-timeout 180 | Out-String
+        $rc = $LASTEXITCODE
+        $confirmed = $false
+        $retryable = $false
+        try {
+            $result = ConvertFrom-Json -InputObject $output -ErrorAction Stop
+            $isObj = $output.TrimStart().StartsWith('{') -and ($result -is [PSCustomObject])
+            $hasOk = $isObj -and ($result.PSObject.Properties.Name -contains 'ok') -and ($result.ok -is [bool])
+            if ($rc -eq 0 -and $hasOk) {
+                $confirmed = $result.ok -and
+                    (-not ($result.PSObject.Properties.Name -contains 'skipped') -or $result.skipped -ne $true)
+            } elseif ($rc -eq 1 -and $hasOk -and (-not $result.ok)) {
+                $errMsg = if ($result.PSObject.Properties.Name -contains 'error') { [string]$result.error } else { '' }
+                $retryable = -not (
+                    $errMsg.StartsWith('serving protocol version') -or
+                    $errMsg.StartsWith('serving daemon is newer') -or
+                    $errMsg.StartsWith('existing Bridge credential')
+                )
+            }
+        } catch {
+            Write-Warn "Serving activation probe returned invalid JSON: $_"
+        }
+        if ($confirmed) {
+            Write-Ok 'Serving activation confirmed'
+            return
+        }
+        if (-not $retryable -or $timeout -le 0 -or $timer.Elapsed.TotalSeconds -ge $timeout) {
+            break
+        }
+        Start-Sleep -Milliseconds $pollMs
+    }
+    throw "Update activation was not confirmed: $output`nRuntime selection may already have changed; no fallback restart or garbage collection attempted."
+}
+
 function Invoke-RequiredGracefulCutover {
-    $output = & $LinkPython -m agent_bridge deploy --require-live-predecessor --json --health-timeout 180 | Out-String
+    param([switch]$Ordinary)
+    [string[]]$mode = if ($Ordinary) { @() } else { @('--require-live-predecessor') }
+    $output = & $LinkPython -m agent_bridge deploy @mode --json --health-timeout 180 | Out-String
     $rc = $LASTEXITCODE
     $confirmed = $false
     if ($rc -eq 0) {
@@ -3693,19 +4006,22 @@ function Invoke-RequiredGracefulCutover {
                 ($result.ok -is [bool]) -and $result.ok -and
                 (-not ($result.PSObject.Properties.Name -contains 'skipped') -or $result.skipped -ne $true)
         } catch {
-            Write-Warn "Required graceful cutover returned invalid JSON: $_"
+            Write-Warn "Update cutover returned invalid JSON: $_"
         }
     }
     if (-not $confirmed) {
-        throw "Required graceful cutover was not confirmed: $output`nRuntime selection may already have changed; no fallback restart or garbage collection attempted."
+        $label = if ($Ordinary) { 'Update activation' } else { 'Required graceful cutover' }
+        throw "$label was not confirmed: $output`nRuntime selection may already have changed; no fallback restart or garbage collection attempted."
     }
-    Write-Ok 'Required graceful cutover confirmed'
+    if ($Ordinary) { Confirm-ServingActivation }
+    else { Write-Ok 'Required graceful cutover confirmed' }
 }
 
 function Invoke-Update {
     Write-Step 'agent-bridge update'
 
     if (-not (Ensure-Uv)) { exit 1 }
+    Initialize-BridgeBootstrapPython
 
     # Serialize concurrent installers (see Invoke-Install): don't let an
     # overlapping install/update race serving convergence or rebuild the venv.
@@ -3723,7 +4039,7 @@ function Invoke-Update {
         try {
             Ensure-RuntimeSlotRetention -PayloadHash $payloadHash
             if (-not $NoService) {
-                Ensure-ScheduledTask
+                Ensure-ScheduledTask -RefreshLauncher
                 # Slot/import health proves reusable bytes, not the serving version.
                 # This guarded seam never rebuilds, cold-starts or falls back to stop.
                 Invoke-ServingRuntimeReconcile
@@ -3751,6 +4067,8 @@ function Invoke-Update {
     }
     [void](Invoke-VersionedSlotClean -PayloadHash $payloadHash)
     $admission = if ($script:RuntimeConstructionReuse) { 'reuse' } else { 'construct' }
+
+    if ($admission -ne 'reuse') { Ensure-UvIndex }
 
     # Mark the live-service update lifecycle as in-progress (ce#5066) so a
     # local liveness watchdog never force-restarts a daemon that is
@@ -3784,8 +4102,8 @@ function Invoke-Update {
     # daemon is running -- activation always cuts over automatically (no opt-in).
     # It hands off via the installer-internal `agent_bridge deploy` seam (new
     # daemon on a fresh port -> flip routing -> drain + retire the old), so a live
-    # dispatch is never collapsed; it falls back to the classic stop-and-swap only
-    # when the cutover can't run or fails.
+    # dispatch is never collapsed. An unconfirmed cutover fails without a
+    # stop-and-swap fallback or success summary.
     #
     # Legacy layout: the venv is updated IN PLACE, so cutover requires the venv to
     # already exist (we must not rebuild python.exe under a running daemon).
@@ -3943,7 +4261,7 @@ function Invoke-Update {
     # auto-start -- missing tasks require explicit opt-in; absence retires only
     # validated owned tasks. Deliberate (re)provisioning and
     # repair are the explicit, elevation-aware `provision` action's job.
-    Ensure-ScheduledTask
+    Ensure-ScheduledTask -RefreshLauncher
 
     # Bring the new build into service. The zero-downtime path hands off via the
     # ZDD cutover (`agent-bridge deploy`: new daemon on a fresh port -> flip the
@@ -3969,21 +4287,12 @@ function Invoke-Update {
         # Give the cutover a generous health window: a cold fresh-build first start
         # (even after the warm-up above) can outlast the 60s deploy default, which
         # is tuned for warm standalone cutovers -- see #864.
-        if ($RequireGracefulCutover) {
-            Invoke-RequiredGracefulCutover
-        } else {
-            & $LinkPython -m agent_bridge deploy --force --health-timeout 180 2>&1 | ForEach-Object { Write-Host "  $_" }
-        }
-        if ($RequireGracefulCutover -or $LASTEXITCODE -eq 0) {
-            Write-Ok 'Cutover complete (zero-downtime)'
-        } else {
-            Write-Warn 'Cutover failed -- falling back to a stop-and-restart swap'
-            if (Invoke-UpdateDrainStop -Signature $predecessorSignature -TimeoutSec 30) {
-                Invoke-UpdateStart -Signature $predecessorSignature | Out-Null
-            }
-        }
+        if ($RequireGracefulCutover) { Invoke-RequiredGracefulCutover }
+        else { Invoke-RequiredGracefulCutover -Ordinary }
     } else {
-        Invoke-UpdateStart -Signature $predecessorSignature | Out-Null
+        if (Invoke-UpdateStart -Signature $predecessorSignature) {
+            Confirm-ServingActivation -WaitSeconds 180
+        }
     }
 
     # Versioned layout: prune old version slots now that the new one is healthy
@@ -4031,12 +4340,29 @@ function Write-InstallerLifecycle {
     }
 }
 
+if (-not $WheelProfile -and -not $driverPython -and -not $ForceTaskRepair) {
+    if (-not $DryRun -and $Action -in @('install', 'update', 'provision')) {
+        if (-not (Ensure-Uv)) { throw 'UV prerequisite setup failed before installer helper preparation.' }
+        Initialize-BridgeBootstrap -Operation Prepare
+    } elseif ($Action -in @('stamp', 'status') -and (
+        (Test-Path Env:\COPILOT_EXTENSIONS_RUNTIME_SOURCE_PIN) -or
+        (Get-Item -LiteralPath (Join-Path $PluginDir 'runtime-source.json') -Force -ErrorAction SilentlyContinue)
+    )) {
+        Initialize-BridgeBootstrap -Operation Inspect
+    }
+}
 $script:InstallerLifecycleAction = if ($ForceTaskRepair) { '' }
     elseif ($Action -in @('install', 'provision')) { 'install' }
     elseif ($Action -in @('update', 'start', 'stop')) { $Action } else { '' }
 $script:InstallerLifecycleOutcome = 'fail'
 if ($script:InstallerLifecycleAction) { Write-InstallerLifecycle begin }
+$previousBootstrapPython = $env:COPILOT_EXTENSIONS_BOOTSTRAP_PYTHON
 try {
+    if ($WheelProfile) {
+        $env:COPILOT_EXTENSIONS_BOOTSTRAP_PYTHON = $WheelPython
+    } elseif ($driverPython) {
+        $env:COPILOT_EXTENSIONS_BOOTSTRAP_PYTHON = $driverPython
+    }
     if ($Action -ne 'schedule' -and -not $ForceTaskRepair) { Initialize-SourceRuntime }
     if ($WheelProfile) {
         Initialize-NativeWheelRuntime -Python $WheelPython -Profile $WheelProfile `
@@ -4087,8 +4413,12 @@ try {
         $script:InstallerLifecycleOutcome = 'fail'
         throw
     } finally {
-        if ($script:InstallerLifecycleAction) {
-            Write-InstallerLifecycle $script:InstallerLifecycleOutcome
+        try {
+            if ($script:InstallerLifecycleAction) {
+                Write-InstallerLifecycle $script:InstallerLifecycleOutcome
+            }
+        } finally {
+            $env:COPILOT_EXTENSIONS_BOOTSTRAP_PYTHON = $previousBootstrapPython
         }
     }
 }

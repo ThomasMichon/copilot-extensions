@@ -18,12 +18,36 @@ import os
 import re
 import shutil
 import subprocess
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Literal, Protocol, TypedDict, cast, runtime_checkable
+
+from agent_procutil import no_window_kwargs
+
+from .diagnostics import stderr_tail
 
 if TYPE_CHECKING:
     from ..pr_bar import Snapshot
-    from ..pr_contract import PRDiff, PRSnapshot, ReviewNudgeResult, ThreadsResult
+    from ..pr_contract import PRDiff, PRSnapshot, RepoPolicy, ReviewNudgeResult, ThreadsResult
+
+
+class _BinaryCapture(TypedDict):
+    input: bytes | None
+
+
+class _TextCapture(TypedDict):
+    text: Literal[True]
+    encoding: str
+    errors: str
+    input: str | None
+
+
+class _RunBounded(Protocol):
+    def __call__(
+        self, argv: list[str], sanitized: list[str], *, env: dict[str, str],
+        input_text: str | None, timeout: float, max_stdout_bytes: int,
+        max_stderr_bytes: int,
+    ) -> subprocess.CompletedProcess[str]: ...
 
 
 #: Canonical review-verdict vocabulary a caller passes to
@@ -77,9 +101,14 @@ class ProviderError(RuntimeError):
     Defaults to ``False`` (permanent) so existing raise sites are unchanged.
     """
 
-    def __init__(self, message: str, *, transient: bool = False) -> None:
+    def __init__(
+        self, message: str, *, transient: bool = False,
+        error_kind: str = "", details: dict[str, Any] | None = None,
+    ) -> None:
         super().__init__(message)
         self.transient = transient
+        self.error_kind = error_kind
+        self.details: dict[str, Any] = dict(details) if details else {}
 
 
 @dataclass
@@ -132,6 +161,12 @@ class PullResult:
     """
     draft: bool | None = None
     """Provider-observed native draft state, or None when not reported."""
+    target_project: str = ""
+    target_project_id: str = ""
+    target_repository: str = ""
+    target_repository_id: str = ""
+    """Provider-reported project/repository names and IDs the response names,
+    when reported (Azure DevOps reads a PR by organization and number alone)."""
 @runtime_checkable
 class PRProvider(Protocol):
     """Protocol every PR provider implements."""
@@ -337,7 +372,7 @@ class PRProvider(Protocol):
     def get_repo_policy(
         self, repo: str, *, default_branch: str = "", api_base: str = "",
         token: str | None = None,
-    ):
+    ) -> RepoPolicy:
         """Read a repo's live PR-relevant settings (#225) as a ``RepoPolicy``.
 
         The adopt-time research primitive: inspect the provider's ACTUAL settings
@@ -596,7 +631,7 @@ def _unsupported_auto_merge(name: str) -> str:
     )
 
 
-def _unsupported_repo_policy(name: str):
+def _unsupported_repo_policy(name: str) -> RepoPolicy:
     """The default ``get_repo_policy`` for a provider that can't read settings."""
     from ..pr_contract import RepoPolicy
 
@@ -644,36 +679,51 @@ def actor_viewer_permission(
         return ""
     if not getattr(policy, "supported", False):
         return ""
-    return getattr(policy, "viewer_permission", "") or ""
+    permission: str = getattr(policy, "viewer_permission", "") or ""
+    return permission
 
 
-def resolve_token(prcfg) -> str | None:
+def resolve_token(prcfg: object) -> str | None:
     """Resolve a provider token from config.
 
     Order: ``token_command`` (shell, stdout = token) > ``token_env`` (env-var
-    name).  Returns None when neither is configured or both yield nothing --
-    providers that can fall back to their own CLI auth (e.g. ``gh``) treat
-    None as "use the CLI's ambient auth".
+    name). An unsuccessful command raises if the environment cannot supply a
+    fallback. Without a command or environment value, return None so providers
+    such as ``gh`` can use ambient authentication.
     """
     cmd = (getattr(prcfg, "token_command", "") or "").strip()
-    if cmd:
-        try:
-            r = subprocess.run(
-                cmd, shell=True, capture_output=True, text=True, timeout=30,
-            )
-        except (OSError, subprocess.SubprocessError):
-            r = None
-        if r is not None and r.returncode == 0:
-            tok = r.stdout.strip()
-            if tok:
-                return tok
     env = (getattr(prcfg, "token_env", "") or "").strip()
-    if env:
-        return os.environ.get(env) or None
-    return None
+    if cmd:
+        exit_code: int | None = None
+        stderr: str | bytes | None
+        stdout: str | bytes | None
+        try:
+            r: subprocess.CompletedProcess[str] = subprocess.run(
+                cmd, shell=True, capture_output=True, text=True, timeout=30,
+                **no_window_kwargs(),
+            )
+        except subprocess.TimeoutExpired as exc:
+            reason, stderr, stdout = "timed out", exc.stderr, exc.stdout
+        except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
+            reason, stderr, stdout = f"could not run ({type(exc).__name__})", None, None
+        else:
+            exit_code = r.returncode
+            if exit_code == 0 and (token := r.stdout.strip()):
+                return token
+            reason = f"exited with code {exit_code}" if exit_code else "exited with code 0 but returned no token"
+            stderr, stdout = r.stderr, r.stdout
+        if fallback := os.environ.get(env):
+            return fallback
+        tail = stderr_tail(stderr, cmd, stdout)
+        raise ProviderError(
+            f"Token command {reason}" + (f": {tail}" if tail else "."),
+            transient=True, error_kind="token_command_failed",
+            details={"exit_code": exit_code, "stderr": tail},
+        )
+    return os.environ.get(env) or None
 
 
-def account_token_for_slug(slug: str | None, prcfg) -> str | None:
+def account_token_for_slug(slug: str | None, prcfg: object) -> str | None:
     """Resolve the provider token for a repo, honoring its repo-scoped account.
 
     The gh-ops half of the repo-scoped identity layer.  Order:
@@ -733,7 +783,7 @@ def run_cli(
     *,
     env: dict[str, str] | None = None,
     input_text: str | None = None,
-    timeout: int = 120,
+    timeout: float = 120,
     preserve_line_endings: bool = False,
     max_stdout_bytes: int | None = None,
     max_stderr_bytes: int = 8192,
@@ -760,22 +810,38 @@ def run_cli(
       headers. Convert it to ``returncode=124`` at this boundary and never retain
       secret-bearing command metadata in the returned result.
     """
+    from .. import git_acquisition_budget
+
     full_env = {**os.environ, **(env or {})}
     exe = shutil.which(args[0], path=full_env.get("PATH")) or args[0]
     resolved = [exe, *args[1:]]
     sanitized = _sanitize_cli_args(resolved)
+    try:
+        budgeted = git_acquisition_budget.remaining_timeout(timeout)
+    except TimeoutError as exc:
+        return subprocess.CompletedProcess(
+            args=sanitized, returncode=124, stdout="", stderr=str(exc),
+        )
+    if budgeted is not None:
+        timeout = budgeted
     if max_stdout_bytes is not None:
         from .bounded_read_cli import run_bounded
-        return run_bounded(
+        return cast(_RunBounded, run_bounded)(
             resolved, sanitized, env=full_env, input_text=input_text, timeout=timeout,
             max_stdout_bytes=max_stdout_bytes, max_stderr_bytes=max_stderr_bytes,
         )
     try:
-        capture = (
-            {"input": input_text.encode("utf-8") if input_text is not None else None}
-            if preserve_line_endings else
-            {"text": True, "encoding": "utf-8", "errors": "replace", "input": input_text}
-        )
+        capture: _BinaryCapture | _TextCapture
+        if preserve_line_endings:
+            binary_capture: _BinaryCapture = {
+                "input": input_text.encode("utf-8") if input_text is not None else None,
+            }
+            capture = binary_capture
+        else:
+            text_capture: _TextCapture = {
+                "text": True, "encoding": "utf-8", "errors": "replace", "input": input_text,
+            }
+            capture = text_capture
         result = subprocess.run(
             resolved,
             capture_output=True,
@@ -787,8 +853,14 @@ def run_cli(
         return subprocess.CompletedProcess(
             args=sanitized,
             returncode=result.returncode,
-            stdout=result.stdout.decode("utf-8") if preserve_line_endings else result.stdout,
-            stderr=result.stderr.decode("utf-8", errors="replace") if preserve_line_endings else result.stderr,
+            stdout=(
+                cast(bytes, result.stdout).decode("utf-8") if preserve_line_endings
+                else result.stdout
+            ),
+            stderr=(
+                cast(bytes, result.stderr).decode("utf-8", errors="replace")
+                if preserve_line_endings else result.stderr
+            ),
         )
     except UnicodeError:
         return subprocess.CompletedProcess(
@@ -861,15 +933,16 @@ def get_provider(name: str) -> PRProvider:
         module = importlib.import_module(module_name)
     except ImportError as e:  # pragma: no cover - defensive
         raise ProviderError(f"Provider '{name}' is not available: {e}") from e
-    return getattr(module, cls_name)()
+    provider_type = cast(Callable[[], PRProvider], getattr(module, cls_name))
+    return provider_type()
 
 
 def scope_from_create_result(
-    result: dict,
+    result: dict[str, Any],
     *,
     title: str,
     body: str,
-    prcfg,
+    prcfg: object,
     machine: str = "",
 ) -> PRScope:
     """Build a :class:`PRScope` from create_pr's result dict + config.

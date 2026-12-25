@@ -112,7 +112,7 @@ test("attemptWorktreeSync skips a worktree with an in-progress rebase, even when
   }
 });
 
-test("attemptWorktreeSync reports not-a-git-checkout for a plain directory", async () => {
+test("attemptWorktreeSync reports the inspection boundary for a plain directory", async () => {
   const dir = mkdtempSync(join(tmpdir(), "context-handoff-nosync-"));
   try {
     const result = await attemptWorktreeSync(dir);
@@ -122,7 +122,59 @@ test("attemptWorktreeSync reports not-a-git-checkout for a plain directory", asy
     // review finding: checking cleanliness before the lock left a window
     // for a file to become dirty between the check and the locked sync),
     // so a non-git directory now fails at lock-path resolution first.
-    assert.match(result.reason, /not a git checkout|git unavailable|could not resolve a lock path/);
+    assert.match(result.reason, /could not inspect worktree status|could not resolve a lock path/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("attemptWorktreeSync streams status larger than execFile's default buffer", async () => {
+  const dir = initGitRepo();
+  try {
+    const blob = execFileSync("git", ["hash-object", "file.txt"], {
+      cwd: dir, encoding: "utf-8", windowsHide: true,
+    }).trim();
+    const entries = Array.from({ length: 6000 }, (_, index) =>
+      `100644 ${blob}\tmissing-${index}-${"x".repeat(180)}.txt\n`,
+    ).join("");
+    execFileSync("git", ["update-index", "--index-info"], {
+      cwd: dir, input: entries, windowsHide: true,
+    });
+
+    const before = execFileSync("git", ["write-tree"], {
+      cwd: dir, encoding: "utf-8", windowsHide: true,
+    }).trim();
+    const status = execFileSync(
+      "git", ["status", "--porcelain", "--ignored", "--untracked-files=all"],
+      { cwd: dir, maxBuffer: 4 * 1024 * 1024, windowsHide: true },
+    );
+    assert.ok(status.length > 1024 * 1024, "fixture must exceed the old stdout limit");
+    const result = await attemptWorktreeSync(dir);
+    assert.equal(result.attempted, false);
+    assert.equal(result.synced, false);
+    assert.match(result.reason, /uncommitted, untracked, or ignored content/);
+    assert.equal(execFileSync("git", ["write-tree"], {
+      cwd: dir, encoding: "utf-8", windowsHide: true,
+    }).trim(), before, "the failed-closed inspection must not change the index");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("attemptWorktreeSync reports status failure in a valid checkout with a corrupt index", async () => {
+  const dir = initGitRepo();
+  try {
+    const index = execFileSync("git", ["rev-parse", "--git-path", "index"], {
+      cwd: dir, encoding: "utf-8", windowsHide: true,
+    }).trim();
+    writeFileSync(join(dir, index), "invalid index\n");
+    const result = await attemptWorktreeSync(dir);
+    assert.equal(result.attempted, false);
+    assert.equal(result.synced, false);
+    assert.match(result.reason, /could not inspect worktree status/);
+    assert.match(result.reason, /Git status inspection failed \(exit 128\)/);
+    assert.doesNotMatch(result.reason, /not a git checkout or git unavailable/);
+    assert.equal(readFileSync(join(dir, index), "utf-8"), "invalid index\n");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -192,7 +244,7 @@ test("plainGitSync disables rebase.autoStash so a residual dirty-tree race fails
   const source = readFileSync(
     join(
       dirname(fileURLToPath(import.meta.url)),
-      "..", "..", "extensions", "context-handoff", "handoff-core.mjs",
+      "..", "..", "extensions", "context-handoff", "worktree-sync.mjs",
     ),
     "utf-8",
   );
@@ -344,7 +396,7 @@ test("redactGitDiagnostics also redacts an auth header value, per its own source
   const source = readFileSync(
     join(
       dirname(fileURLToPath(import.meta.url)),
-      "..", "..", "extensions", "context-handoff", "handoff-core.mjs",
+      "..", "..", "extensions", "context-handoff", "cli-runner.mjs",
     ),
     "utf-8",
   );
@@ -535,6 +587,30 @@ test("attemptWorktreeSync skips when only an ignored file is present (plain --po
   }
 });
 
+test("attemptWorktreeSync handles ignored status output exceeding one MiB without buffering it", async () => {
+  const dir = initGitRepo();
+  try {
+    writeFileSync(join(dir, ".gitignore"), "*.artifact\n");
+    execFileSync("git", ["add", ".gitignore"], { cwd: dir, windowsHide: true });
+    execFileSync("git", ["commit", "-q", "-m", "ignore artifacts"], { cwd: dir, windowsHide: true });
+    for (let index = 0; index < 7000; index++) {
+      writeFileSync(join(dir, `${String(index).padStart(5, "0")}-${"x".repeat(145)}.artifact`), "");
+    }
+    const status = execFileSync(
+      "git", ["status", "--porcelain", "--ignored", "--untracked-files=all"],
+      { cwd: dir, maxBuffer: 4 * 1024 * 1024, windowsHide: true },
+    );
+    assert.ok(status.length > 1024 * 1024);
+    const result = await attemptWorktreeSync(dir);
+    assert.equal(result.attempted, false);
+    assert.equal(result.synced, false);
+    assert.match(result.reason, /uncommitted, untracked, or ignored content/);
+    assert.ok(existsSync(join(dir, `00000-${"x".repeat(145)}.artifact`)));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("attemptWorktreeSync skips when another sync attempt already holds the worktree lock", async () => {
   // Real regression this guards: the rebase-check-then-sync window is not
   // atomic against a concurrent invocation of THIS SAME function (e.g. the
@@ -614,7 +690,7 @@ test("stale-lock reclaim uses an atomic rename-away, not unlink+create", () => {
   const source = readFileSync(
     join(
       dirname(fileURLToPath(import.meta.url)),
-      "..", "..", "extensions", "context-handoff", "handoff-core.mjs",
+      "..", "..", "extensions", "context-handoff", "worktree-sync.mjs",
     ),
     "utf-8",
   );
@@ -641,7 +717,7 @@ test("acquireLock verifies the claimed content still matches the stale lock it d
   const source = readFileSync(
     join(
       dirname(fileURLToPath(import.meta.url)),
-      "..", "..", "extensions", "context-handoff", "handoff-core.mjs",
+      "..", "..", "extensions", "context-handoff", "worktree-sync.mjs",
     ),
     "utf-8",
   );
@@ -740,7 +816,7 @@ test("withWorktreeSyncLock reports a non-contention acquireLock failure distinct
   const source = readFileSync(
     join(
       dirname(fileURLToPath(import.meta.url)),
-      "..", "..", "extensions", "context-handoff", "handoff-core.mjs",
+      "..", "..", "extensions", "context-handoff", "worktree-sync.mjs",
     ),
     "utf-8",
   );
@@ -767,7 +843,7 @@ test("acquireLock returns an ownership token, and releaseLock atomically claims 
   const source = readFileSync(
     join(
       dirname(fileURLToPath(import.meta.url)),
-      "..", "..", "extensions", "context-handoff", "handoff-core.mjs",
+      "..", "..", "extensions", "context-handoff", "worktree-sync.mjs",
     ),
     "utf-8",
   );
@@ -778,7 +854,7 @@ test("acquireLock returns an ownership token, and releaseLock atomically claims 
   assert.match(acquireBody, /token/);
   const releaseBody = source.slice(
     source.indexOf("function releaseLock("),
-    source.indexOf("// Async-only twin of resolveRuntimePython"),
+    source.indexOf("async function worktreeIsDirty("),
   );
   assert.ok(releaseBody.length > 0, "could not locate releaseLock's body");
   const claimIndex = releaseBody.indexOf("renameSync(lockPath, claimedPath)");
@@ -804,7 +880,7 @@ test("releaseLock restores a foreign lock via linkSync (no-clobber), never renam
   const source = readFileSync(
     join(
       dirname(fileURLToPath(import.meta.url)),
-      "..", "..", "extensions", "context-handoff", "handoff-core.mjs",
+      "..", "..", "extensions", "context-handoff", "worktree-sync.mjs",
     ),
     "utf-8",
   );
@@ -838,7 +914,7 @@ test("releaseLock restores the claim (never just returns) when reading the claim
   const source = readFileSync(
     join(
       dirname(fileURLToPath(import.meta.url)),
-      "..", "..", "extensions", "context-handoff", "handoff-core.mjs",
+      "..", "..", "extensions", "context-handoff", "worktree-sync.mjs",
     ),
     "utf-8",
   );
@@ -874,7 +950,7 @@ test("restoreClaimedLock falls back to a no-clobber exclusive-create write (neve
   const source = readFileSync(
     join(
       dirname(fileURLToPath(import.meta.url)),
-      "..", "..", "extensions", "context-handoff", "handoff-core.mjs",
+      "..", "..", "extensions", "context-handoff", "worktree-sync.mjs",
     ),
     "utf-8",
   );
@@ -905,7 +981,7 @@ test("restoreClaimedLock's exclusive-create fallback treats its own EEXIST as be
   const source = readFileSync(
     join(
       dirname(fileURLToPath(import.meta.url)),
-      "..", "..", "extensions", "context-handoff", "handoff-core.mjs",
+      "..", "..", "extensions", "context-handoff", "worktree-sync.mjs",
     ),
     "utf-8",
   );
@@ -938,7 +1014,7 @@ test("restoreClaimedLock's exclusive-create fallback catches a post-create write
   const source = readFileSync(
     join(
       dirname(fileURLToPath(import.meta.url)),
-      "..", "..", "extensions", "context-handoff", "handoff-core.mjs",
+      "..", "..", "extensions", "context-handoff", "worktree-sync.mjs",
     ),
     "utf-8",
   );
@@ -972,19 +1048,26 @@ test("attemptWorktreeSyncLocked disables rebase.autoStash and repo hooks for the
   const source = readFileSync(
     join(
       dirname(fileURLToPath(import.meta.url)),
-      "..", "..", "extensions", "context-handoff", "handoff-core.mjs",
+      "..", "..", "extensions", "context-handoff", "cli-runner.mjs",
     ),
     "utf-8",
   );
   const helperBody = source.slice(
     source.indexOf("function withUnattendedSyncGitConfig("),
-    source.indexOf("function rebaseInProgress("),
+    source.indexOf("export function isProcessAlive("),
   );
   assert.match(helperBody, /rebase\.autoStash/);
   assert.match(helperBody, /core\.hooksPath/);
-  const lockedBody = source.slice(
-    source.indexOf("async function attemptWorktreeSyncLocked("),
-    source.indexOf("// True if an agent-dispatch coordinator"),
+  const syncSource = readFileSync(
+    join(
+      dirname(fileURLToPath(import.meta.url)),
+      "..", "..", "extensions", "context-handoff", "worktree-sync.mjs",
+    ),
+    "utf-8",
+  );
+  const lockedBody = syncSource.slice(
+    syncSource.indexOf("async function attemptWorktreeSyncLocked("),
+    syncSource.length,
   );
   const callCount = (lockedBody.match(/withUnattendedSyncGitConfig\(/g) || []).length;
   assert.ok(
@@ -1038,7 +1121,7 @@ test("writeLockToken's placeholder is parseable (pid-unknown-pending) so a genui
   const source = readFileSync(
     join(
       dirname(fileURLToPath(import.meta.url)),
-      "..", "..", "extensions", "context-handoff", "handoff-core.mjs",
+      "..", "..", "extensions", "context-handoff", "worktree-sync.mjs",
     ),
     "utf-8",
   );
@@ -1092,7 +1175,7 @@ test("createLockWithToken cleans up (closes the fd, removes the lock) when write
   const source = readFileSync(
     join(
       dirname(fileURLToPath(import.meta.url)),
-      "..", "..", "extensions", "context-handoff", "handoff-core.mjs",
+      "..", "..", "extensions", "context-handoff", "worktree-sync.mjs",
     ),
     "utf-8",
   );
@@ -1137,7 +1220,7 @@ test("waitForWorktreeSyncToSettle re-validates a dead-holder lock's content afte
   const source = readFileSync(
     join(
       dirname(fileURLToPath(import.meta.url)),
-      "..", "..", "extensions", "context-handoff", "handoff-core.mjs",
+      "..", "..", "extensions", "context-handoff", "worktree-sync.mjs",
     ),
     "utf-8",
   );
@@ -1222,7 +1305,7 @@ test("acquireLock treats a failed stat on lock contention as contention, not as 
   const source = readFileSync(
     join(
       dirname(fileURLToPath(import.meta.url)),
-      "..", "..", "extensions", "context-handoff", "handoff-core.mjs",
+      "..", "..", "extensions", "context-handoff", "worktree-sync.mjs",
     ),
     "utf-8",
   );
@@ -1257,7 +1340,7 @@ test("acquireLock never reclaims by age a lock it could not read at all, only on
   const source = readFileSync(
     join(
       dirname(fileURLToPath(import.meta.url)),
-      "..", "..", "extensions", "context-handoff", "handoff-core.mjs",
+      "..", "..", "extensions", "context-handoff", "worktree-sync.mjs",
     ),
     "utf-8",
   );
@@ -1288,7 +1371,7 @@ test("attemptWorktreeSync rechecks for an in-progress rebase immediately before 
   const source = readFileSync(
     join(
       dirname(fileURLToPath(import.meta.url)),
-      "..", "..", "extensions", "context-handoff", "handoff-core.mjs",
+      "..", "..", "extensions", "context-handoff", "worktree-sync.mjs",
     ),
     "utf-8",
   );

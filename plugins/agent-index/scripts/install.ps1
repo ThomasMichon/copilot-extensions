@@ -93,6 +93,18 @@ function Copy-InstallerStageDirectory {
 # === end install-contract:v4 payload-copy ===
 . (Join-Path $PSScriptRoot '..\..\..\libs\installer-engine\installer-engine.ps1')
 
+function Get-BootstrapPython {
+    param([switch]$ExternalOnly)
+    if ($WheelProfile -and $Action -ne 'uninstall') { return $WheelPython }
+    $uvOptions = @{}
+    $bootstrapRoot = if ($InstallDir) { $InstallDir } else { Join-Path $env:USERPROFILE '.agent-index' }
+    $privateUv = Join-Path $bootstrapRoot 'tool\uv.exe'
+    if (-not (Get-Command uv -CommandType Application -ErrorAction SilentlyContinue) -and
+        [IO.File]::Exists($privateUv)) { $uvOptions.UvPath = $privateUv }
+    return Resolve-NativeBootstrapPython -Action $Action -Root $InstallDir `
+        -BootstrapDirectory (Split-Path -Parent $script:InstallerDependencyPolicy) @uvOptions
+}
+
 function Get-FiniteUninstallPython {
     param([Parameter(Mandatory)][string]$InstallRoot)
     $probe = @'
@@ -110,34 +122,18 @@ for value in paths:
         assert all(not actual.is_relative_to(boundary) for boundary in roots)
 print(Path(sys.executable).resolve(strict=True))
 '@
-    $candidates = @()
-    foreach ($name in @('python3', 'python')) {
-        $candidates += @(Get-Command $name -All -CommandType Application -ErrorAction SilentlyContinue |
-            Where-Object { $_.Source -notmatch 'WindowsApps' } | ForEach-Object { $_.Source })
-    }
-    foreach ($launcher in @(Get-Command py -All -CommandType Application -ErrorAction SilentlyContinue |
-            Where-Object { $_.Source -notmatch 'WindowsApps' })) {
-        try {
-            $nativeError = ''
-            $listed = Invoke-Hidden -FilePath $launcher.Source -ArgList @('-0p') -ErrorOutput ([ref]$nativeError)
-            if ($LASTEXITCODE -eq 0) {
-                foreach ($match in [regex]::Matches("$listed", '(?m)([A-Za-z]:[\\/].*python(?:[0-9.]*)?\.exe)"?\s*$')) {
-                    $candidates += $match.Groups[1].Value
-                }
-            }
-        } catch { }
-    }
-    foreach ($candidate in @($candidates | Select-Object -Unique)) {
-        try {
-            $nativeError = ''
-            $selected = Invoke-Hidden -FilePath $candidate -ArgList @(
-                '-I', '-B', '-c', $probe, $InstallRoot, $candidate
-            ) -ErrorOutput ([ref]$nativeError)
-            if ($LASTEXITCODE -eq 0 -and $selected -and [IO.File]::Exists($selected.Trim())) {
-                return $selected.Trim()
-            }
-        } catch { }
-    }
+    try {
+        $InstallDir = $InstallRoot
+        $candidate = Get-BootstrapPython -ExternalOnly
+        if (-not $candidate) { return $null }
+        $nativeError = ''
+        $selected = Invoke-Hidden -FilePath $candidate -ArgList @(
+            '-I', '-B', '-X', 'utf8', '-c', $probe, $InstallRoot, $candidate
+        ) -ErrorOutput ([ref]$nativeError) -CaptureEncoding ([Text.UTF8Encoding]::new($false))
+        if ($LASTEXITCODE -eq 0 -and $selected -and [IO.File]::Exists($selected.Trim())) {
+            return $selected.Trim()
+        }
+    } catch { }
     return $null
 }
 
@@ -146,11 +142,8 @@ function Invoke-IndexFiniteUninstall {
     # This admission also runs before the installer's normal native-helper import.
     . (Join-Path $PSScriptRoot 'versioned_runtime_native.ps1')
     $python = Get-FiniteUninstallPython -InstallRoot $Root
-    if (-not $python) { throw 'Native install and uninstall require an existing external Python 3.11+ outside runtime and prefix closure' }
-    $helper = Join-Path $PSScriptRoot 'installer_engine_uninstall.py'
-    if (-not (Test-Path -LiteralPath $helper -PathType Leaf)) {
-        $helper = Join-Path $PSScriptRoot '..\..\..\libs\installer-engine\installer_engine_uninstall.py'
-    }
+    if (-not $python) { throw 'Index uninstall requires prepared uv-managed Python outside runtime and prefix closure' }
+    $helper = Join-Path (Split-Path -Parent $script:InstallerDependencyPolicy) 'installer_engine_uninstall.py'
     $nativeError = ''
     $output = Invoke-Hidden -FilePath $python -ArgList @(
         '-I', '-B', $helper, '--payload-root', (Split-Path $PSScriptRoot),
@@ -208,13 +201,20 @@ if ($env:OS -eq 'Windows_NT' -and
             $driverOptions += $name
         }
     }
+    $bootstrapOptions = @{}
+    if (-not $WheelProfile -and $Action -ne 'uninstall') {
+        $bootstrapOptions.BootstrapPython = Get-BootstrapPython
+        if (-not $bootstrapOptions.BootstrapPython) {
+            throw 'Native Index installation requires prepared uv-managed Python; run explicit setup first'
+        }
+    }
     $driverEntry = Enter-NativeInstallerDriver -Payload $driverPayload -Root $driverRoot `
         -Plugin 'agent-index' -Action $Action -Options $driverOptions `
-        -WheelProfile $WheelProfile -WheelDirectory $WheelDirectory -WheelPython $WheelPython -WheelUv $WheelUv
+        -WheelProfile $WheelProfile -WheelDirectory $WheelDirectory -WheelPython $WheelPython -WheelUv $WheelUv `
+        @bootstrapOptions
     if (-not $driverEntry.Participant -or $driverEntry.ExitCode -ne 0) { exit $driverEntry.ExitCode }
     $driverPython = $driverEntry.Python
     $driverArguments = $driverEntry.Arguments
-    $script:IndexBootstrapPython = $driverPython
 }
 
 # Preserve the invoking repository across the install-contract self-stage,
@@ -302,6 +302,12 @@ $skipSelfStage = $Action -in @(
     'slot-completion-validate',
     'slot-cutover'
 )
+
+# agent-index provisions a host server venv (lancedb/pyarrow/numpy/fastapi), so
+# the shared 480s watchdog default can expire during cold wheel builds. Keep any
+# explicit operator override authoritative; supply 900s only as default.
+$script:InstallerWatchdogDefaultApplied = $false
+if (-not $env:AGENT_INDEX_INSTALL_DEADLINE_SEC -and -not $env:COPILOT_PLUGIN_INSTALL_DEADLINE_SEC) { $env:AGENT_INDEX_INSTALL_DEADLINE_SEC = '900'; $script:InstallerWatchdogDefaultApplied = $true }
 
 if (-not $skipSelfStage) {
 # === install-contract:v4 self-stage -- keep byte-identical across plugins ===
@@ -396,30 +402,101 @@ if (-not $env:COPILOT_PLUGIN_INSTALL_STAGED -or
                 # and log. The killed child's stage dir has a dead owner pid, so
                 # the next run's pid-guarded reap cleans it; its half-built slot
                 # has no completion marker, so it is tossed + rebuilt (retry).
-                # Deadline: <NAME>_INSTALL_DEADLINE_SEC, else
-                # COPILOT_PLUGIN_INSTALL_DEADLINE_SEC, else 480s; <=0 disables.
+                # The default bounds output inactivity, not a progressing build
+                # followed by cutover. Explicit deadline overrides retain their
+                # elapsed-time meaning; <=0 disables.
                 $__wdDeadline = 480
                 $__wdEnvVar = (($__selfStageName -replace '[^A-Za-z0-9]+', '_').ToUpper()) + '_INSTALL_DEADLINE_SEC'
                 $__wdRaw = [Environment]::GetEnvironmentVariable($__wdEnvVar)
                 if (-not $__wdRaw) { $__wdRaw = $env:COPILOT_PLUGIN_INSTALL_DEADLINE_SEC }
                 if ($__wdRaw) { [void][int]::TryParse([string]$__wdRaw, [ref]$__wdDeadline) }
+                $__wdExplicit = [bool]$__wdRaw
+                if (Get-Variable -Name 'InstallerWatchdogDefaultApplied' -ValueOnly -ErrorAction SilentlyContinue) {
+                    $__wdExplicit = $false
+                }
                 $__selfStageArgs = (@('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $__selfStagedEntry) + $__selfStageFwd |
                     ForEach-Object {
                         '"' + ([regex]::Replace(
                             [regex]::Replace([string]$_, '(\\*)"', '$1$1\"'), '(\\+)$', '$1$1'
                         )) + '"'
                     }) -join ' '
-                $__wdChild = Start-Process -FilePath $__selfStageExe -PassThru -NoNewWindow `
-                    -WorkingDirectory $env:USERPROFILE `
-                    -ArgumentList $__selfStageArgs
+                $__wdStart = New-Object System.Diagnostics.ProcessStartInfo
+                $__wdStart.FileName = $__selfStageExe
+                $__wdStart.Arguments = $__selfStageArgs
+                $__wdStart.WorkingDirectory = $env:USERPROFILE
+                $__wdStart.UseShellExecute = $false
+                $__wdStart.CreateNoWindow = $true
+                $__wdStart.RedirectStandardOutput = $true
+                $__wdStart.RedirectStandardError = $true
+                $__wdChild = [Diagnostics.Process]::Start($__wdStart)
                 # Windows PowerShell must retain the handle before waiting to preserve ExitCode.
                 $null = $__wdChild.Handle
-                if ($__wdDeadline -gt 0 -and -not $__wdChild.WaitForExit($__wdDeadline * 1000)) {
-                    try { & taskkill.exe /PID $__wdChild.Id /T /F 2>&1 | Out-Null } catch {}
-                    try { Stop-Process -Id $__wdChild.Id -Force -ErrorAction SilentlyContinue } catch {}
+                $__wdClock = [Diagnostics.Stopwatch]::StartNew()
+                $__wdLastOutput = 0L
+                $__wdRootExitAt = -1L
+                $__wdExpired = $false
+                $__wdFailure = $null
+                $__wdOutputCancel = New-Object System.Threading.CancellationTokenSource
+                $__wdPipes = @(
+                    @{ Stream = $__wdChild.StandardOutput.BaseStream; Sink = [Console]::OpenStandardOutput(); Buffer = (New-Object byte[] 8192); Read = $null; Write = $null; Done = $false },
+                    @{ Stream = $__wdChild.StandardError.BaseStream; Sink = [Console]::OpenStandardError(); Buffer = (New-Object byte[] 8192); Read = $null; Write = $null; Done = $false }
+                )
+                try {
+                    foreach ($__wdPipe in $__wdPipes) {
+                        $__wdPipe.Read = $__wdPipe.Stream.ReadAsync($__wdPipe.Buffer, 0, $__wdPipe.Buffer.Length)
+                    }
+                    while ($true) {
+                        foreach ($__wdPipe in $__wdPipes) {
+                            if ($__wdPipe.Write -and $__wdPipe.Write.IsCompleted) {
+                                $null = $__wdPipe.Write.GetAwaiter().GetResult()
+                                $__wdPipe.Write = $null
+                                $__wdLastOutput = $__wdClock.ElapsedMilliseconds
+                                $__wdPipe.Read = $__wdPipe.Stream.ReadAsync($__wdPipe.Buffer, 0, $__wdPipe.Buffer.Length)
+                            }
+                            if (-not $__wdPipe.Done -and -not $__wdPipe.Write -and $__wdPipe.Read.IsCompleted) {
+                                $__wdCount = $__wdPipe.Read.GetAwaiter().GetResult()
+                                if ($__wdCount -eq 0) {
+                                    $__wdPipe.Done = $true
+                                } else {
+                                    $__wdLastOutput = $__wdClock.ElapsedMilliseconds
+                                    $__wdPipe.Write = $__wdPipe.Sink.WriteAsync(
+                                        $__wdPipe.Buffer, 0, $__wdCount, $__wdOutputCancel.Token
+                                    )
+                                }
+                            }
+                        }
+                        if ($__wdChild.HasExited) {
+                            if ($__wdRootExitAt -lt 0) { $__wdRootExitAt = $__wdClock.ElapsedMilliseconds }
+                            # Descendants can retain inherited pipes after the installer has completed.
+                            if (($__wdPipes[0].Done -and $__wdPipes[1].Done) -or
+                                ($__wdClock.ElapsedMilliseconds - $__wdRootExitAt -ge 2000)) { break }
+                        } else {
+                            $__wdElapsed = $__wdClock.ElapsedMilliseconds
+                            if (-not $__wdExplicit) { $__wdElapsed -= $__wdLastOutput }
+                            if ($__wdDeadline -gt 0 -and $__wdElapsed -ge ([long]$__wdDeadline * 1000)) {
+                                $__wdExpired = $true
+                                break
+                            }
+                        }
+                        Start-Sleep -Milliseconds 20
+                    }
+                } catch {
+                    $__wdFailure = $_
+                } finally {
+                    if ($__wdExpired -or $__wdFailure) {
+                        try { & taskkill.exe /PID $__wdChild.Id /T /F 2>&1 | Out-Null } catch {}
+                        try { Stop-Process -Id $__wdChild.Id -Force -ErrorAction SilentlyContinue } catch {}
+                    }
+                    $__wdOutputCancel.Cancel()
+                    foreach ($__wdPipe in $__wdPipes) { $__wdPipe.Stream.Dispose() }
+                    $__wdOutputCancel.Dispose()
+                }
+                if ($__wdFailure) { throw $__wdFailure }
+                if ($__wdExpired) {
                     $__wdLog = Join-Path (Join-Path $env:USERPROFILE ".$__selfStageName") 'reconcile.err.log'
                     try {
-                        Add-Content -LiteralPath $__wdLog -Value ("[{0}] WATCHDOG-KILL {1}: install exceeded {2}s deadline (child pid {3}); killed tree. Slot lacks a completion marker -> will be tossed + retried. Stage: {4}" -f ((Get-Date).ToUniversalTime().ToString('s') + 'Z'), $__selfStageName, $__wdDeadline, $__wdChild.Id, $__selfStageDir)
+                        $__wdKind = if ($__wdExplicit) { 'elapsed-time' } else { 'output-inactivity' }
+                        Add-Content -LiteralPath $__wdLog -Value ("[{0}] WATCHDOG-KILL {1}: install exceeded {2}s {5} deadline (child pid {3}); killed tree. Inspect incoming readiness and selections before retrying. Stage: {4}" -f ((Get-Date).ToUniversalTime().ToString('s') + 'Z'), $__selfStageName, $__wdDeadline, $__wdChild.Id, $__selfStageDir, $__wdKind)
                     } catch {}
                     exit 124
                 }
@@ -565,22 +642,9 @@ if ($Action -in @('cell-provision', 'cell-recover', 'slot-cutover')) {
         Write-Fail 'Installation-cell runtime coordinator is unavailable'
         exit 1
     }
-    $cellPython = $null
-    foreach ($candidate in @('python', 'python3', 'py')) {
-        $found = Get-Command $candidate -ErrorAction SilentlyContinue | Select-Object -First 1
-        if (-not $found) { continue }
-        if ($candidate -eq 'py') {
-            $resolved = @(& $found.Source -3 -c 'import sys; print(sys.executable)' 2>$null)
-            if ($LASTEXITCODE -eq 0 -and $resolved.Count -gt 0) {
-                $cellPython = ("$($resolved[-1])").Trim()
-            }
-        } else {
-            $cellPython = $found.Source
-        }
-        if ($cellPython) { break }
-    }
+    $cellPython = Get-BootstrapPython
     if (-not $cellPython) {
-        Write-Fail 'Python 3.10+ is required for installation-cell lifecycle actions'
+        Write-Fail 'Installation-cell lifecycle requires prepared uv-managed Python; run explicit setup first'
         exit 1
     }
     $cellArgs = @(
@@ -639,7 +703,7 @@ if ($Action -in @('cell-provision', 'cell-recover', 'slot-cutover')) {
     Remove-Item Env:PYTHONHOME -ErrorAction SilentlyContinue
     Set-Location -LiteralPath $env:USERPROFILE
     [IO.Directory]::SetCurrentDirectory($env:USERPROFILE)
-    & $cellPython -I -X utf8 @cellArgs
+    & $cellPython -I -B -X utf8 @cellArgs
     exit $LASTEXITCODE
 }
 
@@ -802,95 +866,6 @@ function Invoke-VersionedGc {
 # Vendored under the Copilot CLI installed-plugins dir => marketplace;
 # anything else (a git checkout) => local.
 # === install-contract:v4 marker/toss helpers (#935) ===
-function Get-BootstrapPython {
-    param([switch]$ExternalOnly)
-    if ($WheelProfile) { return $WheelPython }
-    # Source/construction helpers require 3.11; the signed runtime retains
-    # its separate package floor. Construction must not depend on its slot.
-    $probe = @'
-import json,sys
-assert sys.version_info >= (3,11)
-print(json.dumps(sys._base_executable if sys.argv[1] == 'base' else sys.executable))
-'@
-    $mode = if ($ExternalOnly) { 'base' } else { 'executable' }
-    $resolve = {
-        param([string]$Candidate)
-        if (-not $Candidate -or $Candidate -match '[\\/]WindowsApps[\\/]') { return $null }
-        try {
-            $nativeError = ''
-            $output = Invoke-Hidden -FilePath $Candidate -ArgList @(
-                '-I', '-S', '-B', '-c', $probe, $mode
-            ) -ErrorOutput ([ref]$nativeError)
-            if ($LASTEXITCODE -eq 0) {
-                $selected = ($output | Out-String) | ConvertFrom-Json
-                if ($selected -and $selected -notmatch '[\\/]WindowsApps[\\/]' -and
-                    (Test-Path -LiteralPath $selected -PathType Leaf)) { return $selected }
-            }
-        } catch { }
-        return $null
-    }
-    $preferred = Get-Variable IndexBootstrapPython -Scope Script -ValueOnly -ErrorAction SilentlyContinue
-    $selected = & $resolve $preferred
-    if ($selected) { return $selected }
-    $candidates = @()
-    foreach ($name in 'python3', 'python') {
-        $candidates += @(Get-Command $name -All -CommandType Application -ErrorAction SilentlyContinue |
-            Where-Object { $_.Source -notmatch '[\\/]WindowsApps[\\/]' } |
-            ForEach-Object { $_.Source })
-    }
-    foreach ($launcher in @(Get-Command py -All -CommandType Application -ErrorAction SilentlyContinue |
-            Where-Object { $_.Source -notmatch '[\\/]WindowsApps[\\/]' })) {
-        try {
-            $nativeError = ''
-            $listed = Invoke-Hidden -FilePath $launcher.Source -ArgList @('-0p') -ErrorOutput ([ref]$nativeError)
-            $launcherMatches = @()
-            if ($LASTEXITCODE -eq 0) {
-                $launcherMatches = @([regex]::Matches("$listed", '(?m)((?:[A-Za-z]:[\\/]|\\\\).*python(?:[0-9.]*)?\.exe)"?\s*$'))
-            }
-            if ($launcherMatches.Count) {
-                foreach ($match in $launcherMatches) { $candidates += $match.Groups[1].Value }
-            } else {
-                foreach ($version in '3.13', '3.12', '3.11', '3') {
-                    $exe = Invoke-Hidden -FilePath $launcher.Source -ArgList @(
-                        "-$version", '-I', '-S', '-B', '-c', 'import json,sys; print(json.dumps(sys.executable))'
-                    ) -ErrorOutput ([ref]$nativeError)
-                    if ($LASTEXITCODE -eq 0 -and $exe) { $candidates += ($exe | Out-String) | ConvertFrom-Json }
-                }
-            }
-        } catch { }
-    }
-    if ($env:OS -eq 'Windows_NT') {
-        $roots = @($env:ProgramFiles, ${env:ProgramFiles(x86)})
-        if ($env:LOCALAPPDATA) { $roots += Join-Path $env:LOCALAPPDATA 'Programs\Python' }
-        foreach ($root in $roots) {
-            if (-not $root) { continue }
-            $candidates += @(Get-ChildItem -LiteralPath $root -Filter 'Python3*' -Directory -ErrorAction SilentlyContinue |
-                Sort-Object Name -Descending |
-                ForEach-Object { Join-Path $_.FullName 'python.exe' })
-        }
-    }
-    foreach ($candidate in @($candidates | Select-Object -Unique)) {
-        $selected = & $resolve $candidate
-        if ($selected) {
-            $script:IndexBootstrapPython = $selected
-            return $selected
-        }
-    }
-    foreach ($d in @($VenvDir, $LinkDir)) {
-        if ($ExternalOnly) { break }
-        if ($d) {
-            foreach ($rel in 'Scripts\python.exe', 'bin/python') {
-                $p = Join-Path $d $rel
-                if (Test-Path -LiteralPath $p -PathType Leaf) {
-                    $selected = & $resolve $p
-                    if ($selected) { return $selected }
-                }
-            }
-        }
-    }
-    return $null
-}
-
 function Get-PayloadHash(
     [long]$MaxEntries = 100000,
     [long]$MaxPathBytes = 4096,
@@ -1206,7 +1181,7 @@ function Invoke-VersionedSlotClean {
     $py = Get-BootstrapPython -ExternalOnly
     if (-not $py) { throw 'Construction requires a bootstrap Python interpreter' }
     if (-not (Get-Command Start-RuntimeConstruction -ErrorAction SilentlyContinue)) {
-        $helpers = (& $py -I $vr --root $InstallDir construction-shell --shell ps1 | Out-String)
+        $helpers = (& $py -I -B $vr --root $InstallDir construction-shell --shell ps1 | Out-String)
         if ($LASTEXITCODE -ne 0) { throw 'Canonical construction adapter is unavailable' }
         Invoke-Expression $helpers
     }
@@ -1276,25 +1251,33 @@ function Resolve-VendoredLib {
     $gitRepos = Join-Path $env:USERPROFILE '.git-repos'
     if (Test-Path $gitRepos) {
         try {
-            $result = & python3 -c @"
-import pathlib, os
-try:
-    import yaml
-except ImportError:
+            $python = Get-BootstrapPython
+            if ($python) {
+                $probe = @'
+import pathlib, os, sys
+sys.path.insert(0, sys.argv[1])
+from resolve_effective_config import _load_yaml_mapping
+state, reg = _load_yaml_mapping(pathlib.Path(sys.argv[2]))
+if state != "ready":
     raise SystemExit(1)
-reg = yaml.safe_load(pathlib.Path.home().joinpath('.git-repos').read_text())
 repo = (reg or {}).get('repos', {}).get('copilot-extensions', {})
 if repo:
     p = repo.get('path', os.path.join(reg.get('srcroot', ''), 'copilot-extensions'))
     p = os.path.expanduser(p)
-    lib = os.path.join(p, 'libs', '$LibName')
+    lib = os.path.join(p, 'libs', sys.argv[3])
     if os.path.isfile(os.path.join(lib, 'pyproject.toml')):
         print(lib)
         raise SystemExit(0)
 raise SystemExit(1)
-"@ 2>$null
-            if ($LASTEXITCODE -eq 0 -and $result) {
-                return $result.Trim()
+'@
+                $nativeError = ''
+                $result = Invoke-Hidden -FilePath $python -ArgList @(
+                    '-I', '-S', '-B', '-X', 'utf8', '-c', $probe, $PSScriptRoot, $gitRepos, $LibName
+                ) -ErrorOutput ([ref]$nativeError) -TimeoutMilliseconds 30000 -CleanupMilliseconds 3000 `
+                    -CaptureEncoding ([Text.UTF8Encoding]::new($false))
+                if ($LASTEXITCODE -eq 0 -and $result) {
+                    return $result.Trim()
+                }
             }
         } catch { }
     }
@@ -1383,6 +1366,7 @@ function Invoke-DowngradeGuard {
         return
     }
     if (Test-VersionLt -A $source -B $installed) {
+        if ($SelectedWheelReplacement) { return }
         if ($Force) {
             Write-Warn "Downgrade $installed -> $source forced (-Force / AGENT_INDEX_ALLOW_DOWNGRADE)"
             return
@@ -1405,63 +1389,6 @@ function Remove-ConsoleTrampolines {
     }
     Get-ChildItem (Join-Path $scriptsDir 'agent-*.exe.old-*') -ErrorAction SilentlyContinue |
         ForEach-Object { Remove-Item $_.FullName -Force -ErrorAction SilentlyContinue }
-}
-
-function Get-SignedBasePython {
-    <# Return the path to an Authenticode-signed base Python (>=3.10), or $null.
-       A `uv venv` builds the slot python.exe as a uv *trampoline* that resolves
-       its base interpreter lazily; over a NON-interactive SSH logon that
-       resolution fails with "uv trampoline failed to spawn Python child
-       process (entity not found)". The agent-index CLI SSH transport runs
-       `agent-index <sub>` (i.e. this slot python) on the indexer host over SSH,
-       so the slot python MUST be spawnable there. Building the venv from a
-       signed base with `python -m venv --copies` embeds a *real copied*
-       python.exe (no trampoline; Authenticode survives the copy), which is BOTH
-       SSH-invocable AND Smart-App-Control-allowed.
-
-       Candidates are gathered from several sources because none is reliable on
-       its own: the `py` launcher (absent on some Cloud PCs), the well-known
-       all-users / per-user install roots, and any `python`/`python3` on PATH --
-       skipping the WindowsApps App-Execution-Alias 0-byte reparse stub. Each
-       candidate is verified to be a real interpreter >=3.10 (the plugin's
-       requires-python floor) before its signature is checked. #>
-    $cands = @()
-
-    if (Get-Command py -ErrorAction SilentlyContinue) {
-        foreach ($v in '3.13', '3.12', '3.11', '3.10') {
-            $p = (& py "-$v" -c "import sys;print(sys.executable)" 2>$null | Out-String).Trim()
-            if ($LASTEXITCODE -eq 0 -and $p) { $cands += $p }
-        }
-    }
-
-    $roots = @($env:ProgramFiles, ${env:ProgramFiles(x86)})
-    if ($env:LOCALAPPDATA) { $roots += (Join-Path $env:LOCALAPPDATA 'Programs\Python') }
-    foreach ($root in $roots) {
-        if (-not $root) { continue }
-        Get-ChildItem -Path $root -Filter 'Python3*' -Directory -ErrorAction SilentlyContinue |
-            Sort-Object Name -Descending |
-            ForEach-Object {
-                $exe = Join-Path $_.FullName 'python.exe'
-                if (Test-Path $exe) { $cands += $exe }
-            }
-    }
-
-    foreach ($name in 'python', 'python3') {
-        Get-Command $name -All -ErrorAction SilentlyContinue |
-            Where-Object { $_.Path -and $_.Path -notmatch '\\WindowsApps\\' } |
-            ForEach-Object { $cands += $_.Path }
-    }
-
-    foreach ($c in ($cands | Select-Object -Unique)) {
-        if (-not (Test-Path $c)) { continue }
-        $ver = (& $c -c "import sys;print('%d.%d' % sys.version_info[:2])" 2>$null | Out-String).Trim()
-        if (-not ($ver -match '^(\d+)\.(\d+)$')) { continue }
-        if ([int]$Matches[1] -lt 3 -or ([int]$Matches[1] -eq 3 -and [int]$Matches[2] -lt 10)) { continue }
-        try {
-            if ((Get-AuthenticodeSignature $c).Status -eq 'Valid') { return $c }
-        } catch {}
-    }
-    return $null
 }
 
 function Deploy-SetupGatedBinstub {
@@ -1536,7 +1463,22 @@ exit /b %ERRORLEVEL%
 
 function Invoke-IndexUvPipInstall {
     if (-not $script:UvCommand) { throw 'No validated uv executable is available for package installation' }
+    $delayVar = Get-Variable -Name IndexMetadata404RetryDelays -Scope Script -ErrorAction SilentlyContinue
+    $delays = if ($null -ne $delayVar -and $null -ne $delayVar.Value) { @($delayVar.Value) } else { @(5, 15, 30) }
     $result = Invoke-UvPipInstallResilient -UvCommand $script:UvCommand -Arguments $args
+    for ($attempt = 0; $attempt -lt $delays.Count; $attempt++) {
+        if ($result.ExitCode -eq 0) { break }
+        $text = ($result.Output | Out-String)
+        $isMetadata404 = ($text -match '(?i)\.whl\.metadata(?![A-Za-z0-9_])') -and (
+            $text -match '(?i)(?:HTTP\s+status(?:\s+client\s+error)?\s*\(?\s*404\b|HTTP\s+404\b|\b404\s+(?:Not\s+Found|Client\s+Error)\b|\bstatus(?:\s+code)?[:=]?\s*404\b)'
+        )
+        if (-not $isMetadata404) { break }
+        $delay = [int]$delays[$attempt]
+        $warnMsg = "uv resolution hit a transient HTTP 404 on .whl.metadata (feed ingestion lag) -- retrying in ${delay}s (attempt $($attempt + 1)/$($delays.Count))"
+        if (Get-Command Write-Warn -ErrorAction SilentlyContinue) { Write-Warn $warnMsg } else { [Console]::Error.WriteLine($warnMsg) }
+        if ($delay -gt 0) { Start-Sleep -Seconds $delay }
+        $result = Invoke-UvPipInstallResilient -UvCommand $script:UvCommand -Arguments $args
+    }
     $global:LASTEXITCODE = $result.ExitCode
     return $result.Output
 }
@@ -1558,38 +1500,60 @@ function Test-IndexVenv {
 function New-IndexVenv {
     param([string]$Dir, [string]$Python, [string]$PythonCmd,
         [bool]$PreferSignedPython = $true)
-    $signedBase = if ($PreferSignedPython -and $env:OS -eq 'Windows_NT') { Get-SignedBasePython } else { $null }
     $healthy = Test-IndexVenv -Dir $Dir -Python $Python
+    if (-not $script:UvCommand -or -not [IO.Path]::IsPathRooted($script:UvCommand) -or
+        -not (Test-Path -LiteralPath $script:UvCommand -PathType Leaf)) {
+        if ($healthy) { return $true }
+        Write-Warn 'Runtime construction requires the selected uv executable'
+        return $false
+    }
+    $bootstrap = Join-Path (Split-Path -Parent $script:InstallerDependencyPolicy) 'bootstrap-uv.ps1'
+    if (-not (Test-Path -LiteralPath $bootstrap -PathType Leaf)) {
+        throw 'Managed runtime construction requires the selected installer bootstrap assets'
+    }
+    . $bootstrap
+    $selectedUvCommand = $script:UvCommand
+    $childEnvironment = Get-UvBootstrapEnvironment
+    $childEnvironment.UV_CONFIG_FILE = $null
+    $childEnvironment.UV_NO_CONFIG = '1'
+    function Invoke-IndexRuntimeUv {
+        param([Parameter(ValueFromRemainingArguments)][string[]]$UvArguments)
+        $diagnostic = ''
+        $output = Invoke-Hidden -FilePath $selectedUvCommand -ArgList $UvArguments `
+            -Environment $childEnvironment -ErrorOutput ([ref]$diagnostic) `
+            -CaptureEncoding ([Text.UTF8Encoding]::new($false))
+        $code = $LASTEXITCODE
+        if ($output) { $output }
+        if ($diagnostic) { $diagnostic }
+        $global:LASTEXITCODE = $code
+    }
+    # Closed-wheel Python has already passed its independent profile admission.
+    $signedBase = if ($WheelProfile) { $PythonCmd }
+        elseif ($PreferSignedPython -and $env:OS -eq 'Windows_NT') {
+            Get-InstallerManagedSignedBasePython -UvCommand Invoke-IndexRuntimeUv -PythonVersion '3.12'
+        } else { $null }
+    if ($WheelProfile -and -not $signedBase) { return $false }
     $unsigned = $false
-    if ($signedBase -and (Test-Path -LiteralPath $Python)) {
+    if ($signedBase -and -not $WheelProfile -and (Test-Path -LiteralPath $Python)) {
         $unsigned = (Get-AuthenticodeSignature $Python).Status -ne 'Valid'
     }
     if ($healthy -and -not $unsigned) { return $true }
     Write-Step "Building healthy runtime venv: $Dir"
-    if ($Dir -ne $VenvDir -and (Test-Path -LiteralPath $Dir)) {
-        Remove-Item -LiteralPath $Dir -Recurse -Force -ErrorAction Stop
-    }
+    # The versioned construction owner retains partial-slot receipts and cleanup.
     if ($signedBase) {
-        $result = Invoke-NativeCapture { & $signedBase -m venv --copies $Dir }
+        $diagnostic = ''
+        [void](Invoke-Hidden -FilePath $signedBase -ArgList @('-I', '-B', '-m', 'venv', '--copies', $Dir) `
+            -Environment $childEnvironment -ErrorOutput ([ref]$diagnostic))
+        $code = $LASTEXITCODE
         if (Test-IndexVenv -Dir $Dir -Python $Python) { return $true }
-        Write-Warn "Signed-Python venv is unusable (exit $($result.ExitCode)) -- retrying with uv"
-        if ($Dir -eq $VenvDir) { return $false }
-        if (Test-Path -LiteralPath $Dir) { Remove-Item -LiteralPath $Dir -Recurse -Force -ErrorAction Stop }
+        Write-Warn "Selected-Python venv is unusable (exit $code): $diagnostic"
+        if ($WheelProfile -or $Dir -eq $VenvDir) { return $false }
     }
-    if ($script:UvCommand) {
-        $previousLocation = Get-Location
-        try {
-            if ($env:OS -eq 'Windows_NT') { Set-Location "$env:SystemDrive\" }
-            $result = Invoke-UvVenvResilient -UvCommand $script:UvCommand -VenvDir $Dir -Arguments @('--allow-existing', '--python', $PythonCmd)
-        } finally { Set-Location $previousLocation }
-        if ($result.ExitCode -eq 0 -and (Test-IndexVenv -Dir $Dir -Python $Python)) { return $true }
-        Write-Warn "uv venv failed health validation (exit $($result.ExitCode)): $($result.Output)"
-    }
-    if ($PythonCmd) {
-        $result = Invoke-NativeCapture { & $PythonCmd -m venv $Dir }
-        if ($result.ExitCode -ne 0) { Write-Warn $result.Output }
-    }
-    return (Test-IndexVenv -Dir $Dir -Python $Python)
+    $result = Invoke-UvVenvResilient -UvCommand Invoke-IndexRuntimeUv -VenvDir $Dir `
+        -Arguments @('--python', '3.12', '--managed-python', '--no-project', '--allow-existing')
+    if ($result.ExitCode -eq 0 -and (Test-IndexVenv -Dir $Dir -Python $Python)) { return $true }
+    Write-Warn "uv venv failed health validation (exit $($result.ExitCode)): $($result.Output)"
+    return $false
 }
 
 function Test-IndexServerVenv {
@@ -1628,6 +1592,7 @@ function Install-ServerVenv {
     $prevEAP = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {
+    if (Get-Command Write-Step -ErrorAction SilentlyContinue) { Write-Step 'Server venv: preparing virtual environment' }
     try {
     if (-not (New-IndexVenv -Dir $serverVenvDir -Python $serverVenvPython -PythonCmd $PythonCmd)) {
             Write-Warn "Server venv creation failed -- $serverVenvPython not found"
@@ -1638,6 +1603,7 @@ function Install-ServerVenv {
         return $false
     }
 
+    if (Get-Command Write-Step -ErrorAction SilentlyContinue) { Write-Step 'Server venv: installing vendored libraries' }
     foreach ($libName in @('zdd', 'agent-procutil', 'dropin-registry')) {
         $libDir = Resolve-VendoredLib -LibName $libName
         if (-not $libDir) {
@@ -1656,6 +1622,7 @@ function Install-ServerVenv {
     }
     Remove-ConsoleTrampolines -VenvDir $serverVenvDir
 
+    if (Get-Command Write-Step -ErrorAction SilentlyContinue) { Write-Step 'Server venv: installing [store,server] dependencies' }
     $serverPkgSpec = "$PluginDir[store,server]"
     if ($script:UvCommand) {
         $srvOut = Invoke-IndexUvPipInstall --python $serverVenvPython $serverPkgSpec | Out-String
@@ -1668,6 +1635,7 @@ function Install-ServerVenv {
         return $false
     }
     Remove-ConsoleTrampolines -VenvDir $serverVenvDir
+    if (Get-Command Write-Step -ErrorAction SilentlyContinue) { Write-Step 'Server venv: validating host health' }
     if (-not (Test-IndexServerVenv -Dir $serverVenvDir -Python $serverVenvPython)) {
         Write-Warn 'Server venv failed complete host health validation'
         return $false
@@ -1694,7 +1662,7 @@ function Install-Runtime {
     }
     Write-Ok "Directories: $InstallDir"
     $script:UvCommand = Get-IndexUv
-    if (-not $script:UvCommand) { Write-Warn 'uv acquisition failed -- using Python venv/pip fallback' }
+    if (-not $script:UvCommand) { Write-Fail 'Runtime installation requires uv'; exit 1 }
 
     $buildMutex = Enter-IndexBuildLock -VenvPath $VenvDir
     try {
@@ -1717,7 +1685,7 @@ function Install-Runtime {
         $activePython = Join-Path $activeDir 'Scripts\python.exe'
         $activeReady = $false
         if (Test-Path -LiteralPath $activePython -PathType Leaf) {
-            & $activePython (Join-Path $PSScriptRoot 'versioned_runtime.py') --root $InstallDir --link-name '.venv' is-complete $activeVersion *> $null
+            & $activePython -B (Join-Path $PSScriptRoot 'versioned_runtime.py') --root $InstallDir --link-name '.venv' is-complete $activeVersion *> $null
             if ($LASTEXITCODE -eq 0) {
                 $activeReady = Test-RuntimeOrigin `
                     -Python $activePython `
@@ -1749,73 +1717,44 @@ function Install-Runtime {
     $prevEAP = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
 
-    # zdd (zero-downtime cutover primitives: routing table + orchestrator).
+    # Required vendored sources. uv resolves every one of them through
+    # [tool.uv.sources] in the single package install below (each lib's
+    # [tool.uv] cache-keys rebuilds it when its source changes); only the
+    # non-uv fallback preinstalls them one by one.
     $ZddDir = Resolve-Zdd
-    if ($ZddDir) {
-        if ($script:UvCommand) {
-            $zddOut = Invoke-IndexUvPipInstall --python $VenvPython "$ZddDir" --reinstall-package agent-zdd --refresh-package agent-zdd --quiet
-        } else {
-            $zddOut = & $VenvPython -I (Join-Path $PSScriptRoot 'installer_dependency_policy.py') --uv uv -- --python $VenvPython "$ZddDir" 2>&1
-        }
-        if ($LASTEXITCODE -ne 0) {
-            $ErrorActionPreference = $prevEAP
-            Write-Fail "zdd install failed (exit $LASTEXITCODE)"
-            if ($zddOut) { Write-Host ($zddOut | Out-String) }
-            exit 1
-        }
-    } elseif (Test-ZddInstalled) {
-        Write-Skip 'zdd already installed in venv (marketplace layout)'
-    } else {
+    if (-not $ZddDir -and -not (Test-ZddInstalled)) {
         Write-Fail 'Cannot locate zdd library. Reinstall the agent-index plugin from the marketplace (copilot plugin install agent-index@copilot-extensions), then rerun this installer.'
         exit 1
     }
-
-    # agent-procutil is a `uv`-editable canonical reference in a dev
-    # checkout (vendor-pointer-generalization effort: no local copy at
-    # all) and not on PyPI -- pre-install it the same way as zdd above, so
-    # the non-uv (bare-pip) fallback below can still resolve it.
-    $ProcutilDir = Resolve-VendoredLib -LibName 'agent-procutil'
-    if ($ProcutilDir) {
-        if ($script:UvCommand) {
-            $procutilOut = Invoke-IndexUvPipInstall --python $VenvPython "$ProcutilDir" --reinstall-package agent-procutil --refresh-package agent-procutil --quiet
-        } else {
-            $procutilOut = & $VenvPython -I (Join-Path $PSScriptRoot 'installer_dependency_policy.py') --uv uv -- --python $VenvPython "$ProcutilDir" 2>&1
-        }
-        if ($LASTEXITCODE -ne 0) {
-            $ErrorActionPreference = $prevEAP
-            Write-Fail "agent-procutil install failed (exit $LASTEXITCODE)"
-            if ($procutilOut) { Write-Host ($procutilOut | Out-String) }
-            exit 1
-        }
-    }
-    Remove-ConsoleTrampolines -VenvDir $VenvDir
     $DropinDir = Resolve-VendoredLib -LibName 'dropin-registry'
     if (-not $DropinDir) { Write-Fail 'Cannot locate dropin-registry dependency source'; exit 1 }
-    if ($script:UvCommand) {
-        Invoke-IndexUvPipInstall --python $VenvPython "$DropinDir" --quiet | Out-Null
-    } else {
-        & $VenvPython -I (Join-Path $PSScriptRoot 'installer_dependency_policy.py') --uv uv -- --python $VenvPython "$DropinDir" 2>&1 | Out-Null
-    }
-    if ($LASTEXITCODE -ne 0) { Write-Fail 'dropin-registry install failed'; exit 1 }
     # Both roles have a light primary CLI. Only a host receives a complete
     # sibling service runtime; the durable embedding engine remains explicit.
     $installRole = Get-RequiredRuntimeRole
     $pkgSpec = "$PluginDir"
+    $driverPackages = @()
     if ($env:OS -eq 'Windows_NT') {
-        $driverPackages = @()
         foreach ($name in @('zdd', 'agent-procutil', 'single-instance-lease', 'update-driver')) {
             $source = Resolve-VendoredLib -LibName $name
             if (-not $source) { throw "Native installer driver dependency source is unavailable: $name" }
             $driverPackages += $source
         }
-        if ($script:UvCommand) {
-            Invoke-IndexUvPipInstall --python $VenvPython @driverPackages --quiet | Out-Null
-        } else {
-            & $VenvPython -I (Join-Path $PSScriptRoot 'installer_dependency_policy.py') --uv uv -- --python $VenvPython @driverPackages 2>&1 | Out-Null
-        }
-        if ($LASTEXITCODE -ne 0) { throw 'Native installer driver dependencies failed provisioning' }
         $pkgSpec = "$PluginDir[native-installer]"
     }
+    if (-not $script:UvCommand) {
+        $sources = @($ZddDir, (Resolve-VendoredLib -LibName 'agent-procutil'), $DropinDir) + $driverPackages
+        foreach ($source in ($sources | Select-Object -Unique)) {
+            if (-not $source) { continue }
+            $libOut = & $VenvPython -I (Join-Path $PSScriptRoot 'installer_dependency_policy.py') --uv uv -- --python $VenvPython "$source" 2>&1
+            if ($LASTEXITCODE -ne 0) {
+                $ErrorActionPreference = $prevEAP
+                Write-Fail "Vendored library install failed: $source (exit $LASTEXITCODE)"
+                if ($libOut) { Write-Host ($libOut | Out-String) }
+                exit 1
+            }
+        }
+    }
+    Remove-ConsoleTrampolines -VenvDir $VenvDir
     if ($script:UvCommand) {
         $out = Invoke-IndexUvPipInstall --python $VenvPython $pkgSpec | Out-String
     } else {
@@ -1976,14 +1915,13 @@ function Get-ActivationRole {
     } else {
         [Environment]::MachineName.Trim().ToLower()
     }
-    $python = Get-Command python.exe -ErrorAction SilentlyContinue
-    if (-not $python) { $python = Get-Command python -ErrorAction SilentlyContinue }
-    if (-not $python) { return 'unconfigured' }
+    $python = Get-BootstrapPython
+    if (-not $python) { throw 'Activation role requires the prepared managed bootstrap Python' }
     $resolver = Join-Path $PSScriptRoot 'resolve-activation-role.py'
     $previousPreference = $ErrorActionPreference
     try {
         $ErrorActionPreference = 'Continue'
-        $role = (& $python.Source -B -E -X utf8 $resolver --repo $repoRoot --machine $me 2>$null |
+        $role = (& $python -I -B -X utf8 $resolver --repo $repoRoot --machine $me 2>$null |
             Select-Object -Last 1)
         $resolverExitCode = $LASTEXITCODE
     } finally {
@@ -1998,9 +1936,30 @@ function Get-ActivationRole {
 }
 
 function Test-EnginePort {
+    # Match _default_engine_port() and docs/configuration.md across launchers.
     $eh = '127.0.0.1'; $ep = 8421
-    if ($env:AGENT_INDEX_ENGINE_HOST) { $eh = $env:AGENT_INDEX_ENGINE_HOST }
-    if ($env:AGENT_INDEX_ENGINE_PORT) { $ep = [int]$env:AGENT_INDEX_ENGINE_PORT }
+    if (-not [string]::IsNullOrWhiteSpace($env:AGENT_INDEX_ENGINE_HOST)) {
+        $eh = $env:AGENT_INDEX_ENGINE_HOST.Trim()
+    } elseif (-not [string]::IsNullOrWhiteSpace($env:AGENT_INDEX_HOST)) {
+        $eh = $env:AGENT_INDEX_HOST.Trim()
+    }
+    $currentPort = $env:AGENT_INDEX_ENGINE_PORT
+    $legacyPort = $env:AGENT_INDEX_PORT
+    if (-not [string]::IsNullOrWhiteSpace($currentPort)) {
+        $candidate = 0
+        if ($currentPort -match '^\s*([0-9]{1,5})\s*$' -and
+            [int]::TryParse($Matches[1], [ref]$candidate) -and
+            $candidate -ge 1 -and $candidate -le 65535) {
+            $ep = $candidate
+        }
+    } elseif (-not [string]::IsNullOrWhiteSpace($legacyPort)) {
+        $candidate = 0
+        if ($legacyPort -match '^\s*([0-9]{1,5})\s*$' -and
+            [int]::TryParse($Matches[1], [ref]$candidate) -and
+            $candidate -ge 1 -and $candidate -le 65535) {
+            $ep = $candidate
+        }
+    }
     try {
         $c = New-Object System.Net.Sockets.TcpClient
         $iar = $c.BeginConnect($eh, $ep, $null, $null)
@@ -2022,7 +1981,7 @@ function Install-Engine {
     if (-not $py) { throw 'Engine construction requires a bootstrap Python interpreter' }
     if ((Test-Path (Join-Path $EngineHome 'current-version')) -or
         (Test-Path (Join-Path $EngineHome 'last-known-good'))) {
-        $selected = & $py -I $vr --root $EngineHome resolve-python
+        $selected = & $py -I -B $vr --root $EngineHome resolve-python
         if ($LASTEXITCODE -eq 0 -and $selected -and -not $Upgrade) {
             $script:EngineVenvPython = "$selected".Trim()
             $script:EngineVenv = Split-Path (Split-Path $script:EngineVenvPython)
@@ -2031,7 +1990,7 @@ function Install-Engine {
         }
     }
     $script:UvCommand = Get-IndexUv
-    if (-not $script:UvCommand) { Write-Warn 'uv acquisition failed -- using the engine pip fallback' }
+    if (-not $script:UvCommand) { Write-Warn 'Engine installation requires uv'; return $false }
     $engineVersion = $SrcVersion
     if ($Upgrade) { $engineVersion += '.repair-' + [guid]::NewGuid().ToString('N') }
     $script:EngineVenv = Join-Path $EngineHome "versions\$engineVersion"
@@ -2039,7 +1998,7 @@ function Install-Engine {
     $buildMutex = Enter-IndexBuildLock -VenvPath $EngineVenv
     try {
     if (-not (Get-Command Start-RuntimeConstruction -ErrorAction SilentlyContinue)) {
-        $helpers = (& $py -I $vr --root $EngineHome construction-shell --shell ps1 | Out-String)
+        $helpers = (& $py -I -B $vr --root $EngineHome construction-shell --shell ps1 | Out-String)
         if ($LASTEXITCODE -ne 0) { throw 'Canonical engine construction adapter is unavailable' }
         Invoke-Expression $helpers
     }
@@ -2061,36 +2020,16 @@ function Install-Engine {
         return $false
     }
 
-    # zdd is a declared dependency of agent-index but is not on PyPI -- install it
-    # from the vendored lib first so pip can satisfy the requirement.
-    $ZddDir = Resolve-Zdd
-    if ($ZddDir) {
-        if ($script:UvCommand) {
-            Invoke-IndexUvPipInstall --python $EngineVenvPython "$ZddDir" --reinstall-package agent-zdd --refresh-package agent-zdd --quiet |
-                ForEach-Object { Write-Host "  ...    $_" -ForegroundColor DarkGray }
-        } else {
-            & $EngineVenvPython -I (Join-Path $PSScriptRoot 'installer_dependency_policy.py') --uv uv -- --python $EngineVenvPython "$ZddDir" 2>&1 |
-                ForEach-Object { Write-Host "  ...    $_" -ForegroundColor DarkGray }
-        }
-        if ($LASTEXITCODE -ne 0) {
-            $ErrorActionPreference = $prevEAP
-            Write-Warn 'Engine zdd install failed'; return $false
-        }
-    }
-
-    # Local libraries remain source-attributable; all external dependencies
-    # resolve through the same configured-feed seasoning policy.
+    # uv resolves the vendored libs through [tool.uv.sources] in the single
+    # engine transaction below; only the non-uv fallback preinstalls them.
     $engRc = 0
-    $ProcutilDir = Resolve-VendoredLib -LibName 'agent-procutil'
-    if ($ProcutilDir) {
-        if ($script:UvCommand) {
-            Invoke-IndexUvPipInstall --python $EngineVenvPython "$ProcutilDir" --reinstall-package agent-procutil --refresh-package agent-procutil --quiet |
+    if (-not $script:UvCommand) {
+        foreach ($source in @((Resolve-Zdd), (Resolve-VendoredLib -LibName 'agent-procutil'))) {
+            if (-not $source -or $engRc -ne 0) { continue }
+            & $EngineVenvPython -I (Join-Path $PSScriptRoot 'installer_dependency_policy.py') --uv uv -- --python $EngineVenvPython "$source" 2>&1 |
                 ForEach-Object { Write-Host "  ...    $_" -ForegroundColor DarkGray }
-        } else {
-            & $EngineVenvPython -I (Join-Path $PSScriptRoot 'installer_dependency_policy.py') --uv uv -- --python $EngineVenvPython "$ProcutilDir" 2>&1 |
-                ForEach-Object { Write-Host "  ...    $_" -ForegroundColor DarkGray }
+            $engRc = $LASTEXITCODE
         }
-        $engRc = $LASTEXITCODE
     }
 
     # agent-index-engine (plugins/agent-index/server/) -- a SEPARATE, independently
@@ -2108,16 +2047,10 @@ function Install-Engine {
         # rest of the engine install rather than risk silently accepting a
         # stale copy already present in a preserved engine venv.
     } elseif ($script:UvCommand) {
-        $baseOut = Invoke-IndexUvPipInstall --python $EngineVenvPython "$PluginDir"
+        $pipArgs = @('--python', $EngineVenvPython, "$PluginDir", "$PluginDir\server")
+        if ($Upgrade) { $pipArgs += '--upgrade' }
+        $engOut = @(Invoke-IndexUvPipInstall @pipArgs)
         $engRc = $LASTEXITCODE
-        $engOut = @($baseOut)
-        if ($engRc -eq 0) {
-            $pipArgs = @('--python', $EngineVenvPython, "$PluginDir", "$PluginDir\server")
-            if ($Upgrade) { $pipArgs += '--upgrade' }
-            $srvOut = Invoke-IndexUvPipInstall @pipArgs
-            $engRc = $LASTEXITCODE
-            $engOut += @($srvOut)
-        }
         if ($engRc -eq 0 -and $torchIdx) {
             Write-Host "  ...    Resolving CUDA torch and dependencies from the configured CUDA wheel index" -ForegroundColor DarkGray
             $torchOut = Invoke-IndexUvPipInstall --python $EngineVenvPython --index-url $torchIdx  --reinstall-package torch torch
@@ -2157,7 +2090,7 @@ function Install-Engine {
         Publish-FileAtomically -Path (Join-Path $EngineHome $name) `
             -Content ([IO.File]::ReadAllText((Join-Path $PSScriptRoot $name)))
     }
-    & $py -I $vr --root $EngineHome --link-name '.venv' activate $engineVersion --no-link | Out-Host
+    & $py -I -B $vr --root $EngineHome --link-name '.venv' activate $engineVersion --no-link | Out-Host
     if ($LASTEXITCODE -ne 0) { throw 'Completed engine runtime activation failed' }
     Write-Ok "Engine runtime $(if ($Upgrade) { 'updated' } else { 'provisioned' }) (durable venv): $EngineVenv"
     return $true
@@ -2212,22 +2145,50 @@ function Restart-EngineDaemon {
     } elseif (Test-Path $EngineVenvPython) {
         # As in ensure, the current primary CLI manages the independently
         # selected engine interpreter; an engine-only install is not a manager.
-        $managePy = Get-ActiveSlotPython
+        $managementUv = $null
+        $managePy = Get-ActiveSlotPython -SelectedUv ([ref]$managementUv)
         if (-not (Test-Path $managePy)) {
             throw 'Primary index runtime not installed -- explicitly install it before restarting the engine; engine runtime preserved'
         }
         $cacheArgs = @(Get-IndexPythonCacheArgs -Root $InstallDir -Python $managePy)
         if (-not (Test-IndexStartAllowed -Name $EngineTaskName -Refresh)) { Write-Skip 'Engine restart is held'; return }
-        & $managePy -I @cacheArgs -X utf8 -m agent_index engine stop 2>&1 | Out-Host
-        if ($LASTEXITCODE -ne 0) { throw 'Primary index runtime failed to stop the engine' }
-        Start-Sleep -Seconds 1
-        if (-not (Test-IndexStartAllowed -Name $EngineTaskName -Refresh)) { Write-Skip 'Engine restart is held'; return }
-        & $managePy -I @cacheArgs -X utf8 -m agent_index engine start --strict 2>&1 | Out-Host
-        if ($LASTEXITCODE -ne 0) { throw 'Primary index runtime failed to restart the engine' }
+        $previousUv = $env:AGENT_INDEX_UV
+        try {
+            $env:AGENT_INDEX_UV = $managementUv
+            & $managePy -I @cacheArgs -X utf8 -m agent_index engine stop 2>&1 | Out-Host
+            if ($LASTEXITCODE -ne 0) { throw 'Primary index runtime failed to stop the engine' }
+            Start-Sleep -Seconds 1
+            if (-not (Test-IndexStartAllowed -Name $EngineTaskName -Refresh)) { Write-Skip 'Engine restart is held'; return }
+            & $managePy -I @cacheArgs -X utf8 -m agent_index engine start --strict 2>&1 | Out-Host
+            if ($LASTEXITCODE -ne 0) { throw 'Primary index runtime failed to restart the engine' }
+        } finally { $env:AGENT_INDEX_UV = $previousUv }
         Write-Ok 'Engine daemon restarted (user-mode, new engine runtime loaded)'
     } else {
         Write-Skip 'Engine runtime not provisioned -- restart skipped'
     }
+}
+
+function Publish-IndexServiceSupport {
+    param([Parameter(Mandatory)][string]$Root)
+    $uv = if ($WheelProfile) { $WheelUv } else {
+        Ensure-Uv -InstallRoot $InstallDir -AcquireIfMissing $false
+    }
+    if (-not $uv -or -not [IO.Path]::IsPathRooted($uv) -or
+        -not [IO.File]::Exists($uv) -or $uv -match '[\r\n\x00]' -or
+        $uv -match '[\\/]WindowsApps[\\/]') {
+        throw 'Index service publication requires the prepared uv application.'
+    }
+    $bin = Join-Path $Root 'bin'
+    [void][IO.Directory]::CreateDirectory($bin)
+    $bootstrap = Split-Path -Parent $script:InstallerDependencyPolicy
+    foreach ($name in @('bootstrap-uv.ps1', 'bootstrap-capture.ps1', 'bootstrap-capture.exe',
+            'resolve-runtime.ps1', 'service-runtime.ps1')) {
+        $directory = if ($name -in @('resolve-runtime.ps1', 'service-runtime.ps1')) {
+            $PSScriptRoot
+        } else { $bootstrap }
+        Publish-FileAtomically -Path (Join-Path $bin $name) -Source (Join-Path $directory $name)
+    }
+    return $uv
 }
 
 function Write-EngineFiles {
@@ -2235,10 +2196,12 @@ function Write-EngineFiles {
     # not the detached launch manager. Ensure/restart use the primary CLI whose
     # imported procutil owns its broker; the engine slot needs no adoption here.
     if (-not (Test-Path $EngineEnvFile)) {
-        [System.IO.File]::WriteAllText($EngineEnvFile, "# agent-index engine daemon environment`nAGENT_INDEX_ENGINE_HOST=127.0.0.1`nAGENT_INDEX_ENGINE_PORT=8421`n", $utf8NoBom)
+        [System.IO.File]::WriteAllText($EngineEnvFile, "# agent-index engine daemon environment`nAGENT_INDEX_ENGINE_HOST=127.0.0.1`nAGENT_INDEX_ENGINE_PORT=8421`nAGENT_INDEX_PORT=8421`n", $utf8NoBom)
         Write-Ok "Engine env: $EngineEnvFile"
     } else { Write-Skip "Engine env already exists: $EngineEnvFile" }
+    $uv = Publish-IndexServiceSupport -Root $EngineHome
     $engLauncher = @"
+`$ErrorActionPreference = 'Stop'
 `$env:PYTHONUTF8 = '1'
 `$env:AGENT_INDEX_ENGINE_HOME = '$($EngineHome -replace "'","''")'
 `$envFile = '$($EngineEnvFile -replace "'","''")'
@@ -2251,17 +2214,38 @@ if (Test-Path `$envFile) {
         }
     }
 }
-`$python = '$($EngineVenvPython -replace "'","''")'
-`$resolver = '$((Join-Path $EngineHome 'versioned_runtime.py') -replace "'","''")'
-if ((Test-Path -LiteralPath '$(Join-Path $EngineHome 'current-version' | ForEach-Object { $_ -replace "'","''" })') -or
-    (Test-Path -LiteralPath '$(Join-Path $EngineHome 'last-known-good' | ForEach-Object { $_ -replace "'","''" })')) {
-    `$python = & `$python -I `$resolver --root '$($EngineHome -replace "'","''")' resolve-python
-    if (`$LASTEXITCODE -ne 0 -or -not `$python) { throw 'No completed engine runtime is selectable' }
+# Match _default_engine_port() and docs/configuration.md across launchers.
+`$currentPort = `$env:AGENT_INDEX_ENGINE_PORT
+`$legacyPort = `$env:AGENT_INDEX_PORT
+`$resolvedPort = 8421
+if (-not [string]::IsNullOrWhiteSpace(`$currentPort)) {
+    `$candidate = 0
+    if (
+        `$currentPort -match '^\s*([0-9]{1,5})\s*$' -and
+        [int]::TryParse(`$Matches[1], [ref]`$candidate) -and
+        `$candidate -ge 1 -and `$candidate -le 65535
+    ) {
+        `$resolvedPort = `$candidate
+    }
+} elseif (-not [string]::IsNullOrWhiteSpace(`$legacyPort)) {
+    `$candidate = 0
+    if (
+        `$legacyPort -match '^\s*([0-9]{1,5})\s*$' -and
+        [int]::TryParse(`$Matches[1], [ref]`$candidate) -and
+        `$candidate -ge 1 -and `$candidate -le 65535
+    ) {
+        `$resolvedPort = `$candidate
+    }
 }
-& `$python -I -X utf8 -m agent_index engine run
+`$env:AGENT_INDEX_ENGINE_PORT = [string]`$resolvedPort
+`$env:AGENT_INDEX_PORT = `$env:AGENT_INDEX_ENGINE_PORT
+. '$((Join-Path $EngineHome 'bin\service-runtime.ps1') -replace "'","''")' ``
+    -Root '$($EngineHome -replace "'","''")' -Uv '$($uv -replace "'","''")' ``
+    -LegacyPython '$($EngineVenvPython -replace "'","''")'
+& `$IndexServicePython -I -B -X utf8 -m agent_index engine run
 exit `$LASTEXITCODE
 "@
-    [System.IO.File]::WriteAllText($EngineLauncher, $engLauncher, $utf8NoBom)
+    [System.IO.File]::WriteAllText($EngineLauncher, $engLauncher, [Text.UTF8Encoding]::new($true))
 }
 
 function Remove-LogonAutostart {
@@ -2352,18 +2336,47 @@ function Test-AccessDenied {
 
 function New-TaskSpec {
     # Single source of truth for the user-mode daemon task shape (both service
-    # and engine). AtLogon auto-run as the current user, no elevation, unlimited
-    # runtime, battery-safe, auto-restart, and start-when-available so a missed
-    # logon trigger still recovers.
+    # and engine). Defaults to AtLogon Interactive (no elevation); honors
+    # per-machine ~/.copilot-extensions/windows-task-policy.json when s4u is opted in.
     param([string]$LauncherPath)
+    $logonType = 'Interactive'
+    $idxPolicyPath = if ($env:COPILOT_EXTENSIONS_WINDOWS_TASK_POLICY) {
+        $env:COPILOT_EXTENSIONS_WINDOWS_TASK_POLICY.Trim()
+    } elseif ($env:USERPROFILE) {
+        Join-Path (Join-Path $env:USERPROFILE '.copilot-extensions') 'windows-task-policy.json'
+    } else { '' }
+    if ($idxPolicyPath -and (Test-Path -LiteralPath $idxPolicyPath)) {
+        $ipItem = Get-Item -LiteralPath $idxPolicyPath -Force -ErrorAction Stop
+        if ($ipItem.PSIsContainer -or ($ipItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $ipItem.Length -gt 16384) {
+            throw 'Windows task policy must be a bounded ordinary file'
+        }
+        $ipDoc = [IO.File]::ReadAllText($ipItem.FullName) | ConvertFrom-Json -ErrorAction Stop
+        if ($ipDoc.schema -cne 'copilot-extensions.windows-task-policy' -or
+            $ipDoc.version -ne 1 -or
+            ($ipDoc.version -isnot [int] -and $ipDoc.version -isnot [long])) {
+            throw 'Unsupported windows-task-policy document'
+        }
+        $ipVal = ([string]$ipDoc.logon_type).Trim().ToLowerInvariant()
+        if ($ipVal -ceq 's4u') { $logonType = 'S4U' }
+        elseif ($ipVal -ceq 'interactive') { $logonType = 'Interactive' }
+        else { throw "Unsupported windows-task-policy logon_type: $($ipDoc.logon_type)" }
+    }
+    $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+    if ($logonType -ceq 'S4U') {
+        $trigger = @((New-ScheduledTaskTrigger -AtStartup), (New-ScheduledTaskTrigger -AtLogOn))
+        $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType S4U -RunLevel Limited
+    } else {
+        $trigger = New-ScheduledTaskTrigger -AtLogOn
+        $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
+    }
     @{
         # Launch through conhost --headless so Windows Terminal / the DefTerm
         # handoff cannot surface the daemon as a visible window -- -WindowStyle
         # Hidden alone is ignored by DefTerm (proven pattern; see agent-bridge).
         Action    = New-ScheduledTaskAction -Execute 'conhost.exe' -Argument "--headless powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$LauncherPath`""
-        Trigger   = New-ScheduledTaskTrigger -AtLogOn
+        Trigger   = $trigger
         Settings  = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
-        Principal = New-ScheduledTaskPrincipal -UserId ([System.Security.Principal.WindowsIdentity]::GetCurrent().Name) -LogonType Interactive -RunLevel Limited
+        Principal = $principal
     }
 }
 
@@ -2482,9 +2495,14 @@ function Write-ServiceFiles {
         [System.IO.File]::WriteAllText($EnvFile, "# agent-index service environment`nAGENT_INDEX_HOST=127.0.0.1`n# AGENT_INDEX_PORT=0  # unset/0 = OS-assigned dynamic port advertised via rendezvous`n", $utf8NoBom)
         Write-Ok "Service env: $EnvFile"
     } else { Write-Skip "Service env already exists: $EnvFile" }
+    $uv = Publish-IndexServiceSupport -Root $InstallDir
     $launcherContent = @"
+`$ErrorActionPreference = 'Stop'
 `$env:PYTHONUTF8 = '1'
-`$envFile = '$EnvFile'
+. '$((Join-Path $InstallDir 'bin\service-runtime.ps1') -replace "'","''")' ``
+    -Root '$($InstallDir -replace "'","''")' -Uv '$($uv -replace "'","''")'
+`$env:AGENT_INDEX_HOME = `$IndexServiceRoot
+`$envFile = Join-Path `$IndexServiceRoot 'service.env'
 if (Test-Path `$envFile) {
     Get-Content `$envFile | ForEach-Object {
         `$line = `$_.Trim()
@@ -2494,23 +2512,10 @@ if (Test-Path `$envFile) {
         }
     }
 }
-`$_root = '$($InstallDir -replace "'","''")'
-`$_resolver = Join-Path `$_root 'bin\resolve-runtime.ps1'
-`$AgentRtPy = `$null
-if (Test-Path -LiteralPath `$_resolver -PathType Leaf) {
-    `$env:AGENT_RT_ROOT = `$_root
-    . `$_resolver
-}
-`$_py = `$AgentRtPy
-if (`$_py) {
-    & `$_py -I -X utf8 -c 'import agent_index' *> `$null
-    if (`$LASTEXITCODE -ne 0) { `$_py = `$null }
-}
-if (-not `$_py) { [Console]::Error.WriteLine('[agent-index] no complete, importable runtime slot is available.'); exit 1 }
-& `$_py -I -X utf8 -m agent_index start
+& `$IndexServicePython -I -B -X utf8 -m agent_index start
 exit `$LASTEXITCODE
 "@
-    [System.IO.File]::WriteAllText($Launcher, $launcherContent, $utf8NoBom)
+    [System.IO.File]::WriteAllText($Launcher, $launcherContent, [Text.UTF8Encoding]::new($true))
 }
 
 # ── DEFAULT lifecycle: user-mode auto-run (NO scheduled task, NO elevation) ────
@@ -2524,42 +2529,47 @@ function Get-ActiveServicePort {
     try { return [int]((Get-Content $aj -Raw | ConvertFrom-Json).active.port) } catch { return $null }
 }
 
+function Get-IndexManagementPython {
+    param([Parameter(Mandatory)][string]$Python, [ref]$SelectedUv)
+    $uv = if ($WheelProfile) { $WheelUv } else {
+        $command = Get-Command uv -CommandType Application -ErrorAction SilentlyContinue |
+            Select-Object -First 1
+        if ($command) { $command.Source } else { Join-Path $InstallDir 'tool\uv.exe' }
+    }
+    . (Join-Path (Split-Path -Parent $script:InstallerDependencyPolicy) 'bootstrap-uv.ps1')
+    $selection = Resolve-UvRuntimePython -ExpectedPython $Python -UvPath $uv -InvokeCaptured {
+        param($FilePath, $ArgList, $Environment)
+        $nativeError = ''
+        $output = Invoke-Hidden -FilePath $FilePath -ArgList $ArgList `
+            -Environment $Environment -ErrorOutput ([ref]$nativeError) `
+            -CaptureEncoding ([Text.UTF8Encoding]::new($false))
+        return [pscustomobject]@{
+            ExitCode = $LASTEXITCODE; Stdout = [string]$output; Stderr = $nativeError
+        }
+    }
+    if ($selection.Status -cne 'selected') {
+        throw 'Index management requires prepared UV prerequisites; use explicit installation management.'
+    }
+    if ($SelectedUv) { $SelectedUv.Value = $selection.Uv }
+    return $selection.Python
+}
+
 function Get-ActiveSlotPython {
-    # The python of the ACTIVE (current-version marker) slot -- the single source
-    # of truth for "which version serves". Explicit `ensure` can run the
-    # INSTALLED-snapshot's install.ps1, whose $LinkPython/$SrcVersion may be OLDER
-    # than the active marker (a newer version was activated by a different
-    # install.ps1 -- a local/worktree deploy, or a not-yet-reconciled marketplace
-    # update). Deploying $LinkPython there would drag the running service BACKWARD;
-    # deploying the marker slot keeps the active version serving (dotfiles #1504).
-    # Falls back to $LinkPython when the marker/slot is missing (e.g. first install,
-    # before the marker is written).
+    param([ref]$SelectedUv)
+    # Older management snapshots must address the completed active generation.
+    $previousRoot = $env:AGENT_RT_ROOT
     try {
-        $ver = ([IO.File]::ReadAllText((Join-Path $InstallDir 'current-version'))).Trim()
-    } catch { $ver = '' }
-    if ($ver) {
-        $p = Join-Path $InstallDir "versions\$ver\Scripts\python.exe"
-        if (Test-Path -LiteralPath $p) { return $p }
+        $env:AGENT_RT_ROOT = $InstallDir
+        . (Join-Path $PSScriptRoot 'resolve-runtime.ps1') -TraceMode read-only
+        $python = $AgentRtPy
+    } finally { $env:AGENT_RT_ROOT = $previousRoot }
+    if ($python) {
+        if ($SelectedUv) {
+            return (Get-IndexManagementPython -Python $python -SelectedUv $SelectedUv)
+        }
+        return (Get-IndexManagementPython -Python $python)
     }
-    # #742: marker missing/stale -> prefer last-known-good (the last version
-    # `activate()` published) over a raw newest-slot guess, which could bind a
-    # still-installing/never-activated slot mid-swap.
-    try {
-        $lkg = ([IO.File]::ReadAllText((Join-Path $InstallDir 'last-known-good'))).Trim()
-    } catch { $lkg = '' }
-    if ($lkg) {
-        $lp = Join-Path $InstallDir "versions\$lkg\Scripts\python.exe"
-        if (Test-Path -LiteralPath $lp) { return $lp }
-    }
-    # Marker and last-known-good missing/stale: match the binstub's resolution --
-    # fall back to the LATEST built slot under versions\* (a real installed
-    # runtime) before the build's $LinkPython, so a present-but-unmarked runtime
-    # is still found.
-    $latest = Get-ChildItem (Join-Path $InstallDir 'versions') -Directory -ErrorAction SilentlyContinue |
-        Sort-Object Name | ForEach-Object { Join-Path $_.FullName 'Scripts\python.exe' } |
-        Where-Object { Test-Path -LiteralPath $_ } | Select-Object -Last 1
-    if ($latest) { return $latest }
-    return $LinkPython
+    return $null
 }
 
 function Test-ServiceHealthy {
@@ -2581,7 +2591,8 @@ health = _owned_service_status(
 )
 raise SystemExit(0 if health.get('status') == 'ok' else 1)
 '@
-        $result = Invoke-NativeCapture { & $LinkPython -I -B -X utf8 -c $probe $ExpectedVersion }
+        $healthPython = Get-IndexManagementPython -Python $LinkPython
+        $result = Invoke-NativeCapture { & $healthPython -I -B -X utf8 -c $probe $ExpectedVersion }
         if ($result.ExitCode -ne 0 -and $result.Output) { Write-Warn $result.Output }
         return ($result.ExitCode -eq 0)
     }
@@ -2626,7 +2637,7 @@ function Ensure-ServiceRunning {
     $code = Invoke-WithEnvFile -Path $EnvFile -Body {
         if (-not (Test-IndexStartAllowed -Name $TaskName -Refresh)) { Write-Skip 'Service start is held'; return 'held' }
         $ErrorActionPreference = 'Continue'
-        & $activePy -I -X utf8 -m agent_index deploy 2>&1 | Out-Host
+        & $activePy -I -B -X utf8 -m agent_index deploy 2>&1 | Out-Host
         $LASTEXITCODE
     }
     if ($code -eq 'held') { return }
@@ -2646,15 +2657,20 @@ function Ensure-EngineRunning {
     # engine runtime is preserved across updates, so its own CLI may predate
     # options this installer relies on. The management code still launches the
     # engine with the preserved engine interpreter (resolved from the home).
-    $managePy = Get-ActiveSlotPython
+    $managementUv = $null
+    $managePy = Get-ActiveSlotPython -SelectedUv ([ref]$managementUv)
     if (-not (Test-Path $managePy)) { Write-Warn 'Index runtime not installed -- the engine is not started'; return }
     Write-EngineFiles
     # As in Ensure-ServiceRunning, 'Continue' is scoped to the body.
-    $code = Invoke-WithEnvFile -Path $EngineEnvFile -Extra @{ AGENT_INDEX_ENGINE_HOME = $EngineHome } -Body {
+    $code = Invoke-WithEnvFile -Path $EngineEnvFile -Extra @{
+        AGENT_INDEX_ENGINE_HOME = $EngineHome; AGENT_INDEX_UV = $managementUv
+    } -Body {
         if (-not (Test-IndexStartAllowed -Name $EngineTaskName -Refresh)) { Write-Skip 'Engine start is held'; return 'held' }
         if (-not $RequireReady -and (Test-EnginePort)) { return 'serving' }
+        # Admission, not a stale env-file binding, owns this child's UV.
+        $env:AGENT_INDEX_UV = $managementUv
         $ErrorActionPreference = 'Continue'
-        & $managePy -I -X utf8 -m agent_index engine start --strict 2>&1 | Out-Host
+        & $managePy -I -B -X utf8 -m agent_index engine start --strict 2>&1 | Out-Host
         $LASTEXITCODE
     }
     if ($code -eq 'held') { return }
@@ -2697,6 +2713,7 @@ function Invoke-ServiceCutover {
         return
     }
     if (-not (Test-Path $LinkPython)) { throw 'Required service runtime is unavailable; service was not updated' }
+    $deployPython = Get-IndexManagementPython -Python $LinkPython
     Write-ServiceFiles
     Invoke-WithEnvFile -Path $EnvFile -Body {
         if (-not (Test-IndexStartAllowed -Name $TaskName -Refresh)) { Write-Skip 'Service start is held'; return }
@@ -2704,7 +2721,7 @@ function Invoke-ServiceCutover {
         $previousPreference = $ErrorActionPreference
         try {
             $ErrorActionPreference = 'Continue'
-            & $LinkPython -I -X utf8 -m agent_index deploy 2>&1 | Out-Host
+            & $deployPython -I -B -X utf8 -m agent_index deploy 2>&1 | Out-Host
             $deployExit = $LASTEXITCODE
         } finally {
             $ErrorActionPreference = $previousPreference
@@ -2718,12 +2735,25 @@ function Invoke-ServiceCutover {
 }
 
 function Publish-FileAtomically {
-    param([string]$Path, [string]$Content)
+    [CmdletBinding(DefaultParameterSetName='Content')]
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory, ParameterSetName='Content')][string]$Content,
+        [Parameter(Mandatory, ParameterSetName='Source')][string]$Source
+    )
     $Path = [IO.Path]::GetFullPath($Path)
     $temporary = "$Path.tmp-$PID-$([Guid]::NewGuid().ToString('N'))"
     $backup = "$temporary.bak"
     try {
-        [IO.File]::WriteAllText($temporary, $Content, (New-Object Text.UTF8Encoding($false)))
+        if ($PSCmdlet.ParameterSetName -eq 'Source') {
+            $invalid = [IO.FileAttributes]::Directory -bor [IO.FileAttributes]::ReparsePoint
+            if ([IO.File]::GetAttributes($Source) -band $invalid) {
+                throw 'Runtime helper source must be an ordinary file'
+            }
+            [IO.File]::Copy($Source, $temporary, $false)
+        } else {
+            [IO.File]::WriteAllText($temporary, $Content, (New-Object Text.UTF8Encoding($false)))
+        }
         for ($attempt = 1; $true; $attempt++) {
             try {
                 if (Test-Path -LiteralPath $Path) { [IO.File]::Replace($temporary, $Path, $backup) }
@@ -2791,9 +2821,15 @@ function Get-IndexUv {
     }
 }
 
+function Test-IndexSelectedWheel {
+    # install-capability: index-selected-wheel-v1
+    return $WheelProfile -and $NativeWheelSelection.runtime_version -and
+        $env:AGENT_INDEX_ALLOW_DOWNGRADE -ceq "wheel:$($NativeWheelSelection.runtime_version)"
+}
+
 function Test-IndexPublicationFresh {
     param([Parameter(Mandatory)][string]$Version, [bool]$AllowDowngrade = $false)
-    if ($AllowDowngrade) { return $true }
+    if ($AllowDowngrade -or $SelectedWheelReplacement) { return $true }
     foreach ($marker in @('current-version', 'stamped-version')) {
         $path = Join-Path $InstallDir $marker
         if ((Test-Path -LiteralPath $path) -and
@@ -2945,18 +2981,7 @@ function Invoke-Start {
 }
 
 function Invoke-Stop {
-    $stopPython = $LinkPython
-    $resolver = Join-Path $InstallDir 'bin\resolve-runtime.ps1'
-    if (Test-Path -LiteralPath $resolver) {
-        $previousRoot = $env:AGENT_RT_ROOT
-        try {
-            $env:AGENT_RT_ROOT = $InstallDir
-            . $resolver -TraceMode read-only
-            $stopPython = $AgentRtPy
-        } finally {
-            $env:AGENT_RT_ROOT = $previousRoot
-        }
-    }
+    $stopPython = Get-ActiveSlotPython
     if ($stopPython -and (Test-Path -LiteralPath $stopPython)) {
         $cacheArgs = @(Get-IndexPythonCacheArgs -Root $InstallDir -Python $stopPython)
         & $stopPython -I @cacheArgs -X utf8 -m agent_index stop | Out-Host
@@ -3070,11 +3095,13 @@ $ScriptDir = $PSScriptRoot
 . (Join-Path $PSScriptRoot 'source-runtime.ps1')
 $PackageVersion = $SrcVersion
 $script:SourceRuntimeIdentity = $null
+$SelectedWheelReplacement = $false
 if ($Action -in @('install', 'update', 'provision', 'stamp')) {
     Initialize-SourceRuntime
     if ($WheelProfile) {
         Initialize-NativeWheelRuntime -Python $WheelPython -Profile $WheelProfile `
             -Directory $WheelDirectory -Payload $PluginDir -Plugin 'agent-index' -Root $InstallDir
+        $SelectedWheelReplacement = Test-IndexSelectedWheel
     }
     Assert-SourceRuntime
 }
@@ -3083,7 +3110,7 @@ if ($Action -notin @('uninstall', 'stamp', 'engine', 'engine-update') -and
      (Test-Path (Join-Path $EngineHome 'last-known-good')))) {
     $bootstrap = Get-BootstrapPython
     if (-not $bootstrap) { throw 'Engine selection requires a bootstrap interpreter' }
-    $selected = & $bootstrap -I (Join-Path $PSScriptRoot 'versioned_runtime.py') --root $EngineHome resolve-python
+    $selected = & $bootstrap -I -B (Join-Path $PSScriptRoot 'versioned_runtime.py') --root $EngineHome resolve-python
     if ($LASTEXITCODE -ne 0 -or -not $selected) { throw 'No completed engine runtime is selectable' }
     $EngineVenvPython = "$selected".Trim()
     $EngineVenv = Split-Path (Split-Path $EngineVenvPython)

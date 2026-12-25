@@ -38,8 +38,10 @@ import secrets
 import shutil
 import stat
 import time
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from typing import Any
 
 from .cli_tools import load_cli_tools
 from .config import BridgeConfig
@@ -56,21 +58,33 @@ SOURCE_DIGEST_KEY_NAME = "source-digest.key"
 _UNSAFE = re.compile(r"[^A-Za-z0-9._-]+")
 
 
-def server_name_for(cfg: BridgeConfig, override: str | None = None) -> str:
+def server_name_for(
+    cfg: BridgeConfig,
+    override: str | None = None,
+    *,
+    per_repo: bool = False,
+) -> str:
     """Pick the server namespace: an explicit override, the bridge name, else a
-    slug of the upstream URL/command."""
+    slug of the upstream URL/command. When ``per_repo=True`` and ``cfg.owner_repo``
+    is set, prefixes the name with ``<owner_repo>--`` so multiple repositories
+    can materialize same-named bridges without collision."""
     if override:
         return sanitize_stub(override)
+    base: str
     if cfg.name:
-        return sanitize_stub(cfg.name)
-    if cfg.server.url:
+        base = sanitize_stub(cfg.name)
+    elif cfg.server.url:
         host = re.sub(r"^https?://", "", cfg.server.url).split("/")[0]
-        return sanitize_stub(host) or "server"
-    if cfg.server.npm:
-        return sanitize_stub(Path(cfg.server.npm).stem) or "server"
-    if cfg.server.command:
-        return sanitize_stub(Path(cfg.server.command[0]).stem) or "server"
-    return "server"
+        base = sanitize_stub(host) or "server"
+    elif cfg.server.npm:
+        base = sanitize_stub(Path(cfg.server.npm).stem) or "server"
+    elif cfg.server.command:
+        base = sanitize_stub(Path(cfg.server.command[0]).stem) or "server"
+    else:
+        base = "server"
+    if per_repo and cfg.owner_repo:
+        return f"{sanitize_stub(cfg.owner_repo)}--{base}"
+    return base
 
 
 def sanitize_stub(name: str) -> str:
@@ -85,10 +99,10 @@ class MaterializedTool:
 
     stub: str
     tool_name: str
-    definition: dict
+    definition: dict[str, Any]
 
 
-def plan_tools(tools: list[dict]) -> list[MaterializedTool]:
+def plan_tools(tools: list[dict[str, Any]]) -> list[MaterializedTool]:
     """Map raw upstream tools to stubs, resolving on-disk name collisions.
 
     Two upstream tools whose sanitized names collide get a numeric suffix so the
@@ -204,7 +218,7 @@ def _wait_for_source_digest_key(
     path: Path,
     *,
     attempts: int = 50,
-    sleeper=time.sleep,
+    sleeper: Callable[[float], None] = time.sleep,
 ) -> bytes:
     """Wait briefly for a concurrent first-use writer to finish the key."""
     for _ in range(attempts):
@@ -253,6 +267,7 @@ def bridge_source_digest(cfg: BridgeConfig, *, key: bytes | None = None) -> str:
     """Key-hash effective config plus file-backed CLI declarations/helpers."""
     payload = asdict(cfg)
     payload.pop("source_path", None)
+    payload.pop("inherited_path", None)
     digest = hmac.new(
         key or _source_digest_key(),
         json.dumps(
@@ -296,7 +311,9 @@ def build_manifest(
     bridge_ref: str,
     version: str,
     source_digest: str | None = None,
-) -> dict:
+    owner_repo: str | None = None,
+    owner_repo_root: str | None = None,
+) -> dict[str, Any]:
     """The stub->tool map + bridge reference that ``agent-mcp call`` reads."""
     manifest = {
         "schema": 1,
@@ -307,6 +324,10 @@ def build_manifest(
     }
     if source_digest is not None:
         manifest["bridge_source_digest"] = source_digest
+    if owner_repo is not None:
+        manifest["owner_repo"] = owner_repo
+    if owner_repo_root is not None:
+        manifest["owner_repo_root"] = owner_repo_root
     return manifest
 
 
@@ -375,6 +396,8 @@ def write_farm(
     version: str,
     windows: bool = False,
     source_digest: str | None = None,
+    owner_repo: str | None = None,
+    owner_repo_root: str | None = None,
 ) -> None:
     """Build ``<server_dir>`` (bin/ + doc/ + index.md + manifest.json) atomically.
 
@@ -383,6 +406,22 @@ def write_farm(
     e.g. for tests). The tree is assembled in a sibling temp dir and swapped in.
     """
     server_dir = server_dir.resolve()
+    existing_manifest = server_dir / MANIFEST_NAME
+    if owner_repo_root is not None and existing_manifest.is_file():
+        try:
+            existing_data = json.loads(existing_manifest.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            existing_data = None
+        if isinstance(existing_data, dict):
+            recorded_root = existing_data.get("owner_repo_root")
+            if isinstance(recorded_root, str) and recorded_root and (
+                os.path.normcase(os.path.realpath(recorded_root))
+                != os.path.normcase(os.path.realpath(owner_repo_root))
+            ):
+                raise ValueError(
+                    f"refusing to overwrite materialized adapter {server_dir.name!r} "
+                    f"owned by {recorded_root!r} with {owner_repo_root!r}; pass --name to disambiguate"
+                )
     parent = server_dir.parent
     parent.mkdir(parents=True, exist_ok=True)
     tmp = parent / f".{server_dir.name}.tmp-{os.getpid()}"
@@ -391,7 +430,9 @@ def write_farm(
     try:
         _build_and_swap(tmp, server_dir, parent, plan, server=server,
                         bridge_ref=bridge_ref, version=version, windows=windows,
-                        source_digest=source_digest)
+                        source_digest=source_digest,
+                        owner_repo=owner_repo,
+                        owner_repo_root=owner_repo_root)
     finally:
         # On success ``tmp`` was renamed into place (gone); on any failure this
         # removes the half-built tree so temp dirs never accumulate.
@@ -402,7 +443,9 @@ def write_farm(
 def _build_and_swap(tmp: Path, server_dir: Path, parent: Path,
                     plan: list[MaterializedTool], *, server: str, bridge_ref: str,
                     version: str, windows: bool,
-                    source_digest: str | None) -> None:
+                    source_digest: str | None,
+                    owner_repo: str | None = None,
+                    owner_repo_root: str | None = None) -> None:
     bin_dir = tmp / "bin"
     doc_dir = tmp / "doc"
     bin_dir.mkdir(parents=True)
@@ -416,6 +459,8 @@ def _build_and_swap(tmp: Path, server_dir: Path, parent: Path,
                 bridge_ref=bridge_ref,
                 version=version,
                 source_digest=source_digest,
+                owner_repo=owner_repo,
+                owner_repo_root=owner_repo_root,
             ),
             indent=2,
         )

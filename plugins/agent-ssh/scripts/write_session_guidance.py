@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import math
 import os
 import re
 import shutil
@@ -17,12 +18,14 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
+from typing import Any
 
 _SESSION_IDENTIFIER = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,127})$")
 _MAX_INPUT_BYTES = 64 * 1024
 _GUIDANCE_MAX_BYTES = 4 * 1024
-_SUBPROCESS_TIMEOUT_S = 10.0
+_SUBPROCESS_TIMEOUT_S = 15.0
 _GUIDANCE_HEADER = "# Agent SSH session guidance\n\n"
 
 
@@ -55,7 +58,7 @@ def _contributor_argv(root: Path, stem: str) -> list[str] | None:
             python = Path(sys.executable)
             if python.name.casefold() == "pythonw.exe":
                 python = python.with_name("python.exe")
-            return [str(python), "-I", "-X", "utf8", str(script), "snapshot"]
+            return [str(python), "-I", "-X", "utf8", "-B", str(script), "snapshot"]
     if os.name == "nt":
         script = root / "scripts" / f"{stem}.ps1"
         shell = shutil.which("pwsh") or shutil.which("powershell.exe")
@@ -92,6 +95,19 @@ def _run_contributor(
     cwd: Path | None,
     require_cwd: bool = False,
 ) -> str:
+    timeout = _SUBPROCESS_TIMEOUT_S
+    raw_deadline = os.environ.get("COPILOT_EXTENSIONS_GUIDANCE_DEADLINE")
+    if raw_deadline is not None:
+        try:
+            deadline = float(raw_deadline)
+        except ValueError:
+            return ""
+        if not math.isfinite(deadline):
+            return ""
+        # Settle the contributor's Job/session before the outer writer deadline.
+        timeout = min(timeout, deadline - time.perf_counter() - 7.0)
+        if timeout <= 0:
+            return ""
     argv = _contributor_argv(root, stem)
     if argv is None:
         return ""
@@ -103,11 +119,11 @@ def _run_contributor(
             argv,
             input=payload,
             capture_output=True,
-            timeout=_SUBPROCESS_TIMEOUT_S,
+            timeout=timeout,
             check=False,
             env={**os.environ, "PYTHONPATH": ""},
             cwd=cwd,
-            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW") if os.name == "nt" else 0,
         )
     except (OSError, RuntimeError, subprocess.SubprocessError):
         return ""
@@ -116,9 +132,12 @@ def _run_contributor(
     return _additional_context(completed.stdout)
 
 
-def _run_owned_contributor(root: Path, argv: list[str], **kwargs) -> subprocess.CompletedProcess:
+def _run_owned_contributor(
+    root: Path, argv: list[str], **kwargs: Any,
+) -> subprocess.CompletedProcess[bytes]:
     """Own descendants through the timeout, without requiring an installed runtime."""
     timeout = kwargs.pop("timeout")
+    work_deadline = time.perf_counter() + timeout
     payload = kwargs.pop("input")
     kwargs.pop("capture_output")
     kwargs.pop("check")
@@ -143,13 +162,15 @@ def _run_owned_contributor(root: Path, argv: list[str], **kwargs) -> subprocess.
         )
     try:
         try:
-            stdout, stderr = process.communicate(payload, timeout=timeout)
+            stdout, stderr = process.communicate(
+                payload, timeout=max(0.0, work_deadline - time.perf_counter()),
+            )
         except BaseException:
             if job is not None:
                 job.terminate_and_wait(2.0)
             else:
                 try:
-                    os.killpg(process.pid, signal.SIGKILL)
+                    getattr(os, "killpg")(process.pid, getattr(signal, "SIGKILL"))
                 except ProcessLookupError:
                     pass
             process.communicate(timeout=2.0)
@@ -177,7 +198,8 @@ def _is_link_or_reparse(path: Path) -> bool:
     )
 
 
-def write_session_guidance(payload: dict, *, home: Path | None = None) -> bool:
+def write_session_guidance(payload: dict[str, object], *, home: Path | None = None) -> bool:
+    explicit_home = home is not None
     home = home or Path.home()
     session_id = payload.get("sessionId")
     if (
@@ -222,8 +244,22 @@ def write_session_guidance(payload: dict, *, home: Path | None = None) -> bool:
 
     temporary: Path | None = None
     try:
-        copilot_root = home / ".copilot"
-        copilot_root.mkdir(exist_ok=True)
+        copilot_override = os.environ.get("COPILOT_HOME", "").strip() if not explicit_home else ""
+        if copilot_override:
+            if not os.path.isabs(copilot_override):
+                return False
+            copilot_root = Path(copilot_override)
+            cursor = copilot_root
+            while True:
+                if cursor.exists() and _is_link_or_reparse(cursor):
+                    return False
+                if cursor.parent == cursor:
+                    break
+                cursor = cursor.parent
+            copilot_root.mkdir(parents=True, exist_ok=True)
+        else:
+            copilot_root = home / ".copilot"
+            copilot_root.mkdir(exist_ok=True)
         if _is_link_or_reparse(copilot_root):
             return False
 

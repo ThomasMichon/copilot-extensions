@@ -9,9 +9,10 @@ import json
 import os
 import shlex
 import subprocess
-import sys
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any, cast
 
 from .worktree_reporting_contract import row_execution_machine
 
@@ -19,6 +20,7 @@ from . import agent_plugin_runtime, picker_review
 from .engine_sessions import list_worktree_session_snapshot as list_worktree_session_snapshot
 from .engine_progress import error_from_envelope as _error_from_envelope
 from .engine_progress import json_with_failure_detail
+from .engine_update_process import run_engine_passthrough as run_engine_passthrough
 from .engine_posix_process import EngineCleanupError as EngineCleanupError
 from .worktree_rows_contract import (
     _int_field as _int_field,
@@ -50,7 +52,6 @@ ENGINE_ARGV_ENV = "WORKTREE_MANAGER_ENGINE_ARGV"
 #: A generous ceiling: a cold engine self-provisions on first use, and a classify
 #: pass can enumerate many worktrees. Kept bounded so the Manager never hangs.
 _DEFAULT_TIMEOUT = 120
-_REMOTE_ADMISSION_TIMEOUT = 300
 class EngineError(RuntimeError):
     """The engine is absent, failed, or returned invalid JSON.
     ``install_hint`` requests ``worktree-manager setup`` for a missing engine.
@@ -86,6 +87,28 @@ def _engine_override() -> list[str] | None:
     return shlex.split(raw, posix=os.name != "nt")
 
 
+def _follow_engine(argv: list[str]) -> list[str] | str:
+    """``argv``, or the selected footprint's engine when ``argv`` runs the unselected one.
+
+    A command of the footprint ``footprint migrate`` left unselected would write
+    the moved state through its own roots, so the selected root's runtime serves
+    instead. Returns a reason when that runtime is unavailable.
+    """
+    from .footprint_follow import selected_root
+
+    root = selected_root(Path(argv[0]))
+    if root is None:
+        return list(argv)
+    command = agent_plugin_runtime.resolve_root_command(root, ENGINE_BIN.replace("-", "_"))
+    if command is None:
+        return (f"{ENGINE_ARGV_ENV} runs a footprint that is no longer selected and {root} "
+                "has no complete runtime; restart this session")
+    module = command[-2:]
+    tail = next((argv[index + 2:] for index in range(len(argv) - 1)
+                 if argv[index:index + 2] == module), [])
+    return [*command, *tail]
+
+
 def _engine_argv_override() -> list[str] | None:
     """Return the provider-owned exact argv inherited from the launch seam."""
     raw = os.environ.get(ENGINE_ARGV_ENV)
@@ -101,10 +124,20 @@ def _engine_argv_override() -> list[str] | None:
         or any(not isinstance(part, str) or not part for part in parsed)
     ):
         raise EngineError(f"{ENGINE_ARGV_ENV} must be a non-empty JSON string array")
-    return list(parsed)
+    return _engine_argv_followed(parsed)
+
+
+def _engine_argv_followed(argv: list[str]) -> list[str]:
+    followed = _follow_engine(argv)
+    if isinstance(followed, str):
+        raise EngineError(followed)
+    return followed
 
 
 _INHERITED_ENGINE_COMMAND: list[str] | None = None
+# Why the inherited argv cannot follow a footprint migration: engine operations
+# report it rather than fall back to the unselected installation.
+_INHERITED_ENGINE_ERROR: str | None = None
 
 
 def inherited_engine_command() -> list[str] | None:
@@ -118,7 +151,8 @@ def accept_inherited_engine_command() -> str | None:
     Returns a warning when the inherited value was malformed. Recovery commands
     remain usable and the bad value is never inherited by descendants.
     """
-    global _INHERITED_ENGINE_COMMAND
+    global _INHERITED_ENGINE_COMMAND, _INHERITED_ENGINE_ERROR
+    _INHERITED_ENGINE_ERROR = None
     raw = os.environ.pop(ENGINE_ARGV_ENV, None)
     if raw is None:
         _INHERITED_ENGINE_COMMAND = None
@@ -135,8 +169,10 @@ def accept_inherited_engine_command() -> str | None:
     ):
         _INHERITED_ENGINE_COMMAND = None
         return f"{ENGINE_ARGV_ENV} must be a non-empty JSON string array"
-    _INHERITED_ENGINE_COMMAND = list(parsed)
-    return None
+    followed = _follow_engine(parsed)
+    _INHERITED_ENGINE_COMMAND = None if isinstance(followed, str) else followed
+    _INHERITED_ENGINE_ERROR = followed if isinstance(followed, str) else None
+    return _INHERITED_ENGINE_ERROR
 
 
 def installed_engine_command(environment: dict[str, str] | None = None) -> list[str] | None:
@@ -145,9 +181,7 @@ def installed_engine_command(environment: dict[str, str] | None = None) -> list[
     The shared receipt resolver never accepts PATH or a bare command name.
     An explicit recovery environment must not reuse an inherited stale command.
     """
-    return agent_plugin_runtime.resolve_installed_plugin_command(
-        ENGINE_BIN, **({"environment": environment} if environment is not None else {}),
-    )
+    return agent_plugin_runtime.resolve_installed_plugin_command(ENGINE_BIN, environment=environment)
 
 
 #: In-process base-command override (wins over the env). Set by the Picker's
@@ -168,15 +202,25 @@ def engine_base_command() -> list[str] | None:
     Resolution order: the in-process override (demo/tests) → the explicit
     command override → the exact provider argv inherited from the
     agent-worktrees front door → the validated marker-selected provider runtime.
-    A same-named command found through PATH is never used.
+    A same-named command found through PATH is never used. Every engine
+    resolution first waits out a footprint migration's write fence, and the
+    inherited argv follows the selector the migration settled on.
     """
     if _ENGINE_CMD_OVERRIDE:
         return list(_ENGINE_CMD_OVERRIDE)
+    from .footprint_follow import FenceRefused, admit
+
+    try:
+        admit()
+    except FenceRefused as exc:
+        raise EngineError(str(exc)) from exc
     override = _engine_override()
     if override:
         return override
+    if _INHERITED_ENGINE_ERROR:
+        raise EngineError(_INHERITED_ENGINE_ERROR)
     if _INHERITED_ENGINE_COMMAND:
-        return list(_INHERITED_ENGINE_COMMAND)
+        return _engine_argv_followed(_INHERITED_ENGINE_COMMAND)
     inherited = _engine_argv_override()
     if inherited:
         return inherited
@@ -198,7 +242,7 @@ def _run(
     *,
     timeout: int | None = _DEFAULT_TIMEOUT,
     allow_nonzero: bool = False,
-    runner=None,
+    runner: Any = None,
     cwd: str | None = None,
     stream_progress: bool = False,
     environment: dict[str, str] | None = None,
@@ -226,7 +270,7 @@ def _run(
         if runner is not None:
             proc = runner(cmd, timeout)
         else:
-            kwargs = {
+            kwargs: dict[str, Any] = {
                 "capture_output": True, "text": True, "encoding": "utf-8", "timeout": timeout,
                 "check": False, "env": _engine_environment(environment),
                 "stdin": subprocess.DEVNULL,
@@ -260,7 +304,7 @@ def _run(
         if legacy_error is not None:
             raise legacy_error
     if preserve_failure_detail and allow_nonzero:
-        return json_with_failure_detail(proc.stdout, proc.stderr, failed=proc.returncode != 0)
+        return cast(str, cast(Any, json_with_failure_detail)(proc.stdout, proc.stderr, failed=proc.returncode != 0))
     if proc.returncode != 0 and allow_nonzero:
         try:
             json.loads(proc.stdout)
@@ -274,25 +318,23 @@ def _run(
         raise EngineError(
             f"{ENGINE_BIN} {' '.join(args)} failed "
             f"(exit {proc.returncode}): {detail or 'no output'}")
-    return proc.stdout
+    return cast(str, proc.stdout)
 
 
 def run_json(project: str | None, args: list[str], *,
              timeout: int | None = _DEFAULT_TIMEOUT,
              allow_nonzero: bool = False,
-             runner=None,
+             runner: Any = None,
              stream_progress: bool = False,
              environment: dict[str, str] | None = None,
              engine_command: list[str] | None = None,
              preserve_failure_detail: bool = False,
-             max_bytes: int | None = None) -> dict:
+             max_bytes: int | None = None) -> dict[str, Any]:
     """Run a ``--json`` verb; bound its UTF-8 stdout to ``max_bytes``, then parse it."""
     raw = _run(
         project, args, timeout=timeout, allow_nonzero=allow_nonzero, runner=runner,
-        stream_progress=stream_progress,
-        **({"environment": environment} if environment is not None else {}),
-        **({"engine_command": engine_command} if engine_command is not None else {}),
-        **({"preserve_failure_detail": True} if preserve_failure_detail else {}),
+        stream_progress=stream_progress, environment=environment, engine_command=engine_command,
+        preserve_failure_detail=preserve_failure_detail,
     )
     if max_bytes is not None and len(raw.encode("utf-8", errors="surrogatepass")) > max_bytes:
         raise EngineError(
@@ -305,57 +347,6 @@ def run_json(project: str | None, args: list[str], *,
     if not isinstance(obj, dict):
         raise EngineError(f"{ENGINE_BIN} {' '.join(args)} returned non-object JSON")
     return obj
-
-
-def run_engine_passthrough(project: str | None, args: list[str], *,
-                           timeout: int | None = None,
-                           environment: dict[str, str] | None = None,
-                           terminal_aware: bool = False,
-                           headless: bool = False,
-                           engine_command: list[str] | None = None) -> int:
-    """Run an engine verb with **inherited stdio**, returning its exit code.
-
-    Unlike :func:`run_json` (which captures + parses), this streams the engine's
-    live output straight to the user's terminal -- for interactive, non-``--json``
-    verbs the Manager *orchestrates* rather than reads, notably
-    ``agent-worktrees update --no-manager`` (the seam bypass the Manager re-enters
-    through). Raises :class:`EngineError` with ``install_hint`` when the engine
-    binstub is absent.
-    A supplied environment is the complete call-scoped selection and child
-    environment; it bypasses stale inherited command handles.
-    """
-    picker_review.require_writable()
-    base = engine_command if engine_command is not None else (
-        engine_base_command() if environment is None else installed_engine_command(environment)
-    )
-    if base is None:
-        raise EngineError(
-            f"the {ENGINE_BIN} engine is not installed", install_hint=True)
-    cmd = [*base]
-    if project:
-        cmd += ["--project", project]
-    cmd += args
-    from .update_driver_cli import handoff_environment, handoff_launch_options
-
-    handoff = handoff_environment(args)
-    child_environment = _engine_environment() if environment is None else _engine_environment(environment)
-    from agent_procutil import no_window_kwargs
-
-    headless_options = no_window_kwargs() if headless else {}
-    if headless and os.name == "nt":
-        # CREATE_NO_WINDOW needs explicit streams to retain a caller's capture pipes.
-        headless_options.update(stdout=sys.stdout, stderr=sys.stderr)
-    try:
-        return subprocess.run(
-            cmd, timeout=timeout, check=False,
-            **{**handoff_launch_options(child_environment, handoff, update=args[:1] == ["update"]),
-               **(_terminal_aware_launch_options() if terminal_aware else {}),
-               **headless_options},
-        ).returncode
-    except subprocess.TimeoutExpired as e:
-        raise EngineError(f"{ENGINE_BIN} {' '.join(args)} timed out") from e
-    except (OSError, ValueError) as e:
-        raise EngineError(f"could not run {ENGINE_BIN}: {e}") from e
 
 
 def project_binstub_command(project: str) -> Path:
@@ -475,7 +466,7 @@ class Worktree:
     dirty: bool
     status: str | None         # tracking status (active/complete/...)
     path: str | None
-    raw: dict
+    raw: dict[str, Any]
 
     @property
     def id4(self) -> str:
@@ -492,7 +483,7 @@ class Worktree:
         return "".join(bits)
 
 
-def worktree_from_dict(d: dict) -> Worktree:
+def worktree_from_dict(d: dict[str, Any]) -> Worktree:
     """Build the Manager's cross-cutting worktree model from a contract row."""
     return Worktree(
         id=str(d.get("id") or ""),
@@ -531,20 +522,20 @@ class LaunchPlan:
     cmd: list[str]
     work_dir: str | None
     status_path: str | None
-    env: dict
+    env: dict[str, Any]
     worktree_id: str | None
     post_exit: bool
     no_mux: bool                # the *engine's* mux suppression (always set by --json)
     exit_code: int
     seed_claimed: bool          # True only when THIS plan's `cmd` embeds a seed
-    raw: dict
+    raw: dict[str, Any]
 
     @property
     def is_exec(self) -> bool:
         return self.action == "exec"
 
 
-def launch_plan_from_dict(d: dict) -> LaunchPlan:
+def launch_plan_from_dict(d: dict[str, Any]) -> LaunchPlan:
     """Parse one engine launch-plan payload."""
     cmd = d.get("cmd")
     return LaunchPlan(
@@ -564,7 +555,7 @@ def launch_plan_from_dict(d: dict) -> LaunchPlan:
     )
 
 
-def require_agent_hosting(path: str, *, operation: str = "launch") -> dict:
+def require_agent_hosting(path: str, *, operation: str = "launch") -> dict[str, Any]:
     """Require fresh engine policy, including on unadopted source repositories."""
     from .hosting_admission import require_agent_hosting as require
 
@@ -582,6 +573,8 @@ def resolve_launch_plan(
     target_environment: str | None = None,
     target_no_mux: bool = False,
     seed: str | None = None,
+    model_slot: str | None = None,
+    copilot_args: Sequence[str] | None = None,
     launch_attempt_id: str | None = None,
     defer_new_seed: bool | None = None,
     defer_projections: bool = False,
@@ -591,8 +584,8 @@ def resolve_launch_plan(
 
     Exactly one of ``worktree_id`` (resume the worktree), ``new`` (create +
     launch a fresh worktree), or ``base`` (launch the anchor checkout) must be
-    given. ``target_machine`` asks the engine to return an environment-specific
-    remote SSH handoff plan for that same selection. ``seed`` is an optional
+    given. ``target_machine`` packages an environment-specific remote SSH
+    command locally, without calling the selected engine. ``seed`` is an optional
     prompt queued as the session's first (``new=True``) or next
     (``worktree_id`` resume, resume-prompt-durable-seed-and-mux-fix) interactive
     turn. The returned command carries its staged identity; setup supplies
@@ -600,16 +593,13 @@ def resolve_launch_plan(
     Meaningful with either ``new=True`` or a plain resume
     (``worktree_id`` set, ``bare_resume=False``); the engine's own CLI already
     rejects it with ``base=True`` or ``bare_resume=True``. With a target machine,
-    the engine admits intent through that target's daemon before returning an
-    identity-only SSH launch plan.
+    Manager only packages a TTY SSH handoff. The target's ordinary command
+    performs all preparation after the Picker exits.
 
     Prompted New/Resume requests require typed retry staging. An older engine
     must refuse the capability flag before mutation, rather than silently
     dropping preservation. Every launch also requires hosting-policy admission;
     an engine predating that capability is refused without a weaker fallback.
-    Explicitly bounded remote prompted requests allow at least 300 seconds:
-    the outer engine must outlive its 60-second owner-policy check and
-    180-second SSH admission/startup, retaining a transport margin.
 
     Version-skew tolerant: an older engine that does not know ``--bare-resume`` is
     retried as a plain resume (degrade the feature, don't fail) -- the same contract
@@ -626,15 +616,36 @@ def resolve_launch_plan(
         raise EngineError(
             "resolve requires exactly one of worktree_id, new=True, or base=True"
         )
+    from . import model_slots
     from .seed_launch import require_launch_capabilities, require_attempt_plan, require_attempt_target
+    try:
+        resolved_copilot_args = model_slots.validate_passthrough_args(copilot_args)
+        if not resolved_copilot_args and model_slot:
+            slot = model_slots.resolve_slot(model_slot, project=project)
+            if slot is not None:
+                resolved_copilot_args = slot.copilot_args()
+    except ValueError as exc:
+        raise EngineError(str(exc)) from exc
     require_attempt_target(launch_attempt_id, target_machine=target_machine, seed=seed)
+    if target_machine:
+        from .remote_terminal_launch import plan
+
+        try:
+            return launch_plan_from_dict(plan(
+                project, target_machine, target_environment,
+                worktree_id=worktree_id, new=new, base=base, bare_resume=bare_resume,
+                no_mux=target_no_mux, seed=seed,
+                **({"copilot_args": resolved_copilot_args} if resolved_copilot_args else {}),
+            ))
+        except (OSError, ValueError) as exc:
+            raise EngineError(str(exc)) from exc
     from .hosting_admission import require_owner_hosting
 
     def admit_owner() -> None:
         require_owner_hosting(
             project, worktree_id,
             request=lambda owner, argv: run_json(owner, argv, allow_nonzero=True),
-            failure=EngineFeatureUnavailable, support_only=bool(target_machine),
+            failure=EngineFeatureUnavailable,
         )
 
     admit_owner()
@@ -652,24 +663,17 @@ def resolve_launch_plan(
         args += ["--worktree-id", worktree_id or ""]
     if bare_resume:
         args.append("--bare-resume")
-    if target_machine:
-        args += ["--machine", target_machine]
-        if target_environment:
-            args += ["--environment", target_environment]
-        if target_no_mux:
-            args.append("--target-no-mux")
     if seed:
         args += ["--seed", seed]
     if launch_attempt_id is not None:
         args += ["--require-launch-attempt", "--launch-attempt-id", launch_attempt_id]
+    if resolved_copilot_args:
+        args += ["--", *resolved_copilot_args]
 
     try:
         obj = run_json(
             project, args,
-            timeout=(
-                max(timeout, _REMOTE_ADMISSION_TIMEOUT)
-                if target_machine and seed and timeout is not None else timeout
-            ),
+            timeout=timeout,
             stream_progress=True,
             environment={
                 **os.environ,
@@ -691,25 +695,22 @@ def resolve_launch_plan(
                 base=base, target_machine=target_machine,
                 target_environment=target_environment,
                 target_no_mux=target_no_mux, seed=seed,
+                model_slot=model_slot, copilot_args=copilot_args,
                 launch_attempt_id=launch_attempt_id,
                 defer_new_seed=defer_new_seed,
                 defer_projections=defer_projections,
                 bare_resume=False, timeout=timeout)
-        if target_machine and any(
-            flag in detail
-            for flag in ("--machine", "--environment", "--target-no-mux")
-        ):
-            raise EngineFeatureUnavailable(
-                "the installed engine predates remote Picker launch plans"
-            ) from e
         if base and launch_attempt_id is None and (
             "--base" in detail
             or "--json requires --worktree-id or --new" in detail
         ):
             admit_owner()
+            base_args = ["resolve", "--base", "--no-mux"]
+            if resolved_copilot_args:
+                base_args += ["--", *resolved_copilot_args]
             obj = run_json(
                 project,
-                ["resolve", "--base", "--no-mux"],
+                base_args,
                 timeout=timeout,
                 stream_progress=True,
             )
@@ -722,9 +723,6 @@ def resolve_launch_plan(
     if isinstance(obj.get("launch"), dict):
         obj = obj["launch"]
     require_attempt_plan(obj, launch_attempt_id)
-    if target_machine and seed:
-        from .seed_launch import require_remote_seed_plan
-        require_remote_seed_plan(obj, new=new, worktree_id=worktree_id, attempt_id=launch_attempt_id)
     if seed and obj.get("action") == "exec" and (
         obj.get("seed_pending") is not True
         or not isinstance(obj.get("seed_id"), str) or not obj["seed_id"]
@@ -737,7 +735,7 @@ def resolve_launch_plan(
 
 
 def list_worktree_rows(
-    project: str,
+    project: str | None,
     *,
     classify: bool = True,
     mux_details: bool = False,
@@ -746,8 +744,8 @@ def list_worktree_rows(
     worktree_id: str | None = None,
     refresh: bool = False,
     current: bool = True,
-    runner=None,
-) -> list[dict]:
+    runner: Any = None,
+) -> list[dict[str, Any]]:
     """Return raw worktree rows from the provider's JSON list contract.
 
     Current-roster authority is mandatory by default. Optional presentation
@@ -756,7 +754,7 @@ def list_worktree_rows(
     if picker_review.active():
         if not current or refresh:
             raise EngineError(picker_review.MESSAGE)
-        return picker_review.worktree_rows(project, worktree_id=worktree_id)
+        return picker_review.worktree_rows(cast(str, project), worktree_id=worktree_id)
     args = ["list", "--json"]
     if current:
         args.append("--current")
@@ -807,7 +805,7 @@ def list_worktree_rows(
                     timeout=60,
                     runner=runner,
                 )
-            rows = list_worktree_rows(
+            refreshed_rows = list_worktree_rows(
                 project,
                 classify=classify,
                 mux_details=mux_details,
@@ -815,11 +813,11 @@ def list_worktree_rows(
                 fresh=fresh,
                 runner=runner,
             )
-            exact = [row for row in rows if row.get("id") == worktree_id]
+            exact = [row for row in refreshed_rows if row.get("id") == worktree_id]
             if exact:
                 return exact
             matches = [
-                row for row in rows
+                row for row in refreshed_rows
                 if isinstance(row.get("id"), str)
                 and row["id"].endswith(worktree_id)
             ]
@@ -855,8 +853,8 @@ def current_worktree_status(
     path: str | None = None,
     fetch: bool = False,
     project: str | None = None,
-    runner=None,
-) -> dict | None:
+    runner: Any = None,
+) -> dict[str, Any] | None:
     """Cheap, single-worktree status snapshot via ``status-segment --json``.
 
     Prefer this over ``list_worktree_rows(..., worktree_id=...)`` for a
@@ -883,8 +881,8 @@ def find_worktree_for_path(
     path: str,
     *,
     project: str | None = None,
-    runner=None,
-) -> dict | None:
+    runner: Any = None,
+) -> dict[str, Any] | None:
     """Return the raw ``list --json`` row whose worktree contains ``path``.
 
     Cache-only (no ``--classify``) so this is cheap enough to call before the
@@ -896,7 +894,7 @@ def find_worktree_for_path(
     Returns ``None`` when no tracked worktree contains ``path``.
     """
     rows = list_worktree_rows(project, classify=False, cache_only=True, runner=runner)
-    by_path: dict[str, dict] = {}
+    by_path: dict[str, dict[str, Any]] = {}
     for row in rows:
         row_path = row.get("path")
         if not isinstance(row_path, str) or not row_path:
@@ -910,9 +908,9 @@ def find_worktree_for_path(
     except OSError:
         return None
     for candidate in (current, *current.parents):
-        row = by_path.get(str(candidate))
-        if row is not None:
-            return row
+        matching = by_path.get(str(candidate))
+        if matching is not None:
+            return matching
     return None
 
 
@@ -920,8 +918,8 @@ def list_worktree_sessions(
     project: str,
     worktree_id: str,
     *,
-    runner=None,
-) -> list[dict]:
+    runner: Any = None,
+) -> list[dict[str, Any]]:
     """Return one worktree's registered sessions through the provider CLI."""
     obj = list_worktree_session_snapshot(project, worktree_id, runner=runner)
     rows = obj.get("sessions")
@@ -935,8 +933,8 @@ def recent_worktree_messages(
     worktree_id: str,
     *,
     limit: int = 3,
-    runner=None,
-) -> dict:
+    runner: Any = None,
+) -> dict[str, Any]:
     """Return one worktree's recent conversation messages."""
     return run_json(
         project,
@@ -952,7 +950,7 @@ def recent_worktree_messages(
     )
 
 
-def orphaned_obligations(project: str, *, runner=None) -> list[dict]:
+def orphaned_obligations(project: str, *, runner: Any = None) -> list[dict[str, Any]]:
     """Return this machine's durable claims-orphanage for ``project``.
 
     Mirrors ``agent-worktrees claims orphans --json``: obligations re-homed by
@@ -978,7 +976,7 @@ def orphaned_obligations(project: str, *, runner=None) -> list[dict]:
     return [row for row in rows if isinstance(row, dict)]
 
 
-def __getattr__(name: str):
+def __getattr__(name: str) -> Any:
     """Lazily resolve the re-exported `execution_leg_*` names (PEP 562).
 
     Deferring the import to first access (rather than a top-level import)

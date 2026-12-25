@@ -1,0 +1,6 @@
+---
+description: 'Triage assigned promotion failures'
+alwaysApply: true
+---
+
+[owner: copilot-extensions-maintainer] Use `diagnosing-validate-and-promote-failures` within assigned validation or maintenance scope. Inspect each failed job; record cause and impact. Required CI remains a merge gate. Fix forward via `contributing-to-copilot-extensions` only when the change or explicit assignment covers it. Otherwise report the blocker, not an unsolicited issue, PR or forced retry.

@@ -7,6 +7,9 @@ import json
 import subprocess
 import threading
 import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
 
 from ...worktree_feed_contract import CurrentFeed, FeedUnavailable
 from . import derive
@@ -17,7 +20,9 @@ MAX_LINE_CHARS = 80 * 1024
 
 
 class ReadFailure(str):
-    def __new__(cls, message, *, kind):
+    kind: str
+
+    def __new__(cls, message: str, *, kind: str) -> ReadFailure:
         error = super().__new__(cls, message)
         error.kind = kind
         return error
@@ -26,7 +31,7 @@ class ReadFailure(str):
 class _Watchdog:
     """One sleeping watchdog per held source, never a timer thread per row."""
 
-    def __init__(self, kill, timeout: float) -> None:
+    def __init__(self, kill: Callable[[], Any], timeout: float) -> None:
         self._condition = threading.Condition()
         self._deadline = time.monotonic() + timeout
         self._closed = False
@@ -59,13 +64,17 @@ class _Watchdog:
         self._thread.join(timeout=1)
 
 
-def feed_argv(source):
+def feed_argv(source: Any) -> list[str]:
     from . import data_ssh
 
     if not source.local:
-        return data_ssh._edit_remote_cmd(
-            data_ssh._stream_argv(source),
-            lambda command: command.replace(" --stream", " --stream --follow"),
+        stream_argv: Any = data_ssh._stream_argv
+        edit_cmd: Any = data_ssh._edit_remote_cmd
+        return list(
+            edit_cmd(
+                stream_argv(source),
+                lambda command: command.replace(" --stream", " --stream --follow"),
+            )
         )
     from ... import engine_client
 
@@ -80,7 +89,22 @@ def feed_argv(source):
 
 
 class CurrentFeedMixin:
-    def _feed_normalize(self, source, row):
+    _lock: threading.Lock
+    _cancelled: threading.Event
+    _records: dict[str, list[dict[str, Any]]]
+    _state: dict[str, str]
+    _error: dict[str, Any]
+    _feed_complete: dict[str, Any]
+    _feed_backoff: dict[str, float]
+    _all_sources: list[Any]
+    _pinged_only: set[str]
+    _stream_incomplete: dict[str, int]
+    _gen: dict[str, int]
+    _held_sources: set[str]
+    _spawn_stream: Callable[[list[str]], Any]
+    _untrack: Callable[[Any], None]
+
+    def _feed_normalize(self, source: Any, row: dict[str, Any]) -> dict[str, Any]:
         return {
             **derive.norm(
                 row, source.machine, source.env,
@@ -96,7 +120,7 @@ class CurrentFeedMixin:
         }
 
     @staticmethod
-    def _source_read_error(records, availability=None):
+    def _source_read_error(records: list[Any], availability: Any = None) -> str:
         candidates = [availability]
         for record in records:
             if not isinstance(record, dict):
@@ -112,18 +136,20 @@ class CurrentFeedMixin:
                 return ReadFailure("Source availability metadata is invalid", kind="content")
             if candidate.get("status") == "stale":
                 return ReadFailure(
-                    candidate.get("reason") or "Resident refresh is unavailable", kind="content",
+                    str(candidate.get("reason") or "Resident refresh is unavailable"), kind="content",
                 )
         return ""
 
-    def _publish_source_records(self, source, records, *, availability=None):
+    def _publish_source_records(
+        self, source: Any, records: list[dict[str, Any]], *, availability: Any = None
+    ) -> None:
         """Publish a complete roster and its incarnation under the caller's lock."""
         self._records[source.cache_key] = records
         self._state[source.cache_key] = "ready"
         self._error[source.cache_key] = self._source_read_error(records, availability)
         self._feed_complete[source.cache_key] = source.instance_id
 
-    def read_status_for_source(self, source_id):
+    def read_status_for_source(self, source_id: str) -> dict[str, Any]:
         """Presentation evidence only; a read failure never proves host liveness."""
         with self._lock:
             source = next((item for item in self._all_sources if item.cache_key == source_id), None)
@@ -143,10 +169,12 @@ class CurrentFeedMixin:
                 ),
             }
 
-    def _feed_current(self, source, gen) -> bool:
+    def _feed_current(self, source: Any, gen: int) -> bool:
         return not self._cancelled.is_set() and self._gen.get(source.cache_key, 0) == gen
 
-    def _feed_commit(self, source, gen, rows, *, availability=None) -> None:
+    def _feed_commit(
+        self, source: Any, gen: int, rows: list[dict[str, Any]], *, availability: Any = None
+    ) -> None:
         advisory = bool(availability and availability.get("status") == "advisory") or bool(
             rows and rows[0].get("_projection", {}).get("quality") == "advisory"
         )
@@ -181,7 +209,7 @@ class CurrentFeedMixin:
                 self._feed_backoff[source.cache_key] = 0.25
 
     def _feed_error(
-        self, source, gen, reason: str, *, kind: str = "connection", pending: bool = False,
+        self, source: Any, gen: int, reason: str, *, kind: str = "connection", pending: bool = False,
     ) -> None:
         if source.local:
             reason = f"Local resident current-roster read failed: {reason}"
@@ -200,26 +228,63 @@ class CurrentFeedMixin:
                     records.append(self._feed_normalize(source, raw))
                 self._records[source.cache_key] = records
 
-    def _feed_once(self, source, gen) -> str:
-        if source.local:
-            from ... import resident_picker
-            from .data_ssh import _project
+    def _feed_once(self, source: Any, gen: int) -> str:
+        from ... import resident_picker
+        from .data_ssh import _project
 
+        if source.local:
             root = resident_picker.root_for(_project())
             if root is not None:
                 try:
                     return self._feed_once_resident(source, gen, root)
-                except FeedUnavailable as error:
-                    if error.connected or not error.retry:
+                except FeedUnavailable as res_error:
+                    if res_error.connected or not res_error.retry:
                         raise
                     # The CLI owns missing-resident launch and bounded recovery.
-        from .data_ssh import _kill_proc_tree
+        else:
+            from ... import fleet_mirror_transport
+            from . import data_ssh
 
+            origin_env_id = fleet_mirror_transport.origin_env_id_for_source(
+                source, machine_ssh_kind=data_ssh.SOURCE_KIND_MACHINE_SSH
+            )
+            root = resident_picker.root_for(_project()) if origin_env_id is not None else None
+            if root is not None and origin_env_id is not None:
+                mirror_committed = False
+
+                def _on_mirror_snapshot(rows: list[dict[str, Any]], availability: dict[str, Any]) -> None:
+                    nonlocal mirror_committed
+                    self._feed_commit(source, gen, rows, availability=availability)
+                    mirror_committed = True
+
+                try:
+                    result = fleet_mirror_transport.consume_peer_feed(
+                        root,
+                        _project(),
+                        origin_env_id=origin_env_id,
+                        alive=lambda: self._feed_current(source, gen),
+                        startup_timeout=min(float(source.timeout), INITIAL_TIMEOUT),
+                        on_snapshot=_on_mirror_snapshot,
+                    )
+                except (FeedUnavailable, OSError, ValueError) as mirror_exc:
+                    if mirror_committed:
+                        self._feed_error(
+                            source,
+                            gen,
+                            str(mirror_exc) or type(mirror_exc).__name__,
+                            kind="connection",
+                        )
+                    result = None
+                if result is not None:
+                    return result
+        from .data_ssh import _kill_proc_tree as _raw_kill_proc_tree
+
+        kill_proc_tree: Any = _raw_kill_proc_tree
         proc = self._spawn_stream(feed_argv(source))
-        watchdog = _Watchdog(lambda: _kill_proc_tree(proc), source.timeout)
-        stderr = []
+        watchdog = _Watchdog(lambda: kill_proc_tree(proc), source.timeout)
+        stderr: list[str] = []
 
-        def drain_stderr():
+        def drain_stderr() -> None:
             while True:
                 chunk = proc.stderr.read(4096)
                 if not chunk:
@@ -263,23 +328,23 @@ class CurrentFeedMixin:
                     connected=receiver.head is not None or receiver._begin is not None,
                 )
             errors.join(timeout=0.1)
-            error = "".join(stderr).strip()
-            if "unrecognized arguments" in error or "update the engine" in error:
+            stderr_text = "".join(stderr).strip()
+            if "unrecognized arguments" in stderr_text or "update the engine" in stderr_text:
                 raise FeedUnavailable(
                     "engine lacks --follow/worktrees-feed-v1; update the engine",
                     retry=False, connected=True,
                 )
-            raise FeedUnavailable(error or "current-roster feed disconnected without a going-away notice")
+            raise FeedUnavailable(stderr_text or "current-roster feed disconnected without a going-away notice")
         finally:
             watchdog.close()
-            _kill_proc_tree(proc)
+            kill_proc_tree(proc)
             try:
                 proc.wait(timeout=5)
                 errors.join(timeout=1)
             finally:
                 self._untrack(proc)
 
-    def _feed_once_resident(self, source, gen, root) -> str:
+    def _feed_once_resident(self, source: Any, gen: int, root: Path) -> str:
         from ... import resident_transport
         from .data_ssh import _project
 
@@ -301,7 +366,7 @@ class CurrentFeedMixin:
         finally:
             stream.close()
 
-    def _load_current_feed(self, source, gen) -> None:
+    def _load_current_feed(self, source: Any, gen: int) -> None:
         with self._lock:
             if not self._feed_current(source, gen):
                 return

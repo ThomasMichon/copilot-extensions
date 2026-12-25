@@ -7,9 +7,10 @@ import json
 import math
 import sqlite3
 import uuid
+from typing import Any, TypedDict, cast
 
 from .runtime_custody import (
-    RuntimeCustodyError, _normalized_schema, nonblank, operation_triggers, positive,
+    RuntimeAdmission, RuntimeCustodyError, _normalized_schema, nonblank, operation_triggers, positive,
 )
 
 COLUMNS = {
@@ -34,6 +35,7 @@ class InboxConsumer:
     pid: int | None = None
     process_started_at: float | None = None
     portable_launch: str | None = None
+    message_base: int | None = None
 
     def __post_init__(self) -> None:
         nonblank(self.session_id)
@@ -42,6 +44,8 @@ class InboxConsumer:
             positive(self.pid)
         if self.process_started_at is not None:
             observed_time(self.process_started_at)
+        if self.message_base is not None and (type(self.message_base) is not int or self.message_base != 1):
+            raise RuntimeCustodyError("Unsupported retained message base")
         if self.portable_launch is not None:
             try:
                 if str(uuid.UUID(self.portable_launch)) != self.portable_launch:
@@ -53,13 +57,23 @@ class InboxConsumer:
         result = asdict(self)
         if self.portable_launch is None:
             result.pop("portable_launch")
+        # Payload support is per request, not part of durable receiver identity.
+        result.pop("message_base")
         return result
 
 
-def decode_handoff(raw: str) -> dict[str, object]:
+class InboxHandoff(TypedDict):
+    version: int
+    id: str
+    message_id: int
+    consumer: dict[str, Any]
+    admission: str | None
+
+
+def decode_handoff(raw: str) -> InboxHandoff:
     """Reject unknown or ambiguous retained handoff formats rather than retry."""
-    def unique(pairs):
-        result = {}
+    def unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result: dict[str, Any] = {}
         for key, value in pairs:
             if key in result:
                 raise RuntimeCustodyError("Duplicate inbox handoff field")
@@ -79,25 +93,31 @@ def decode_handoff(raw: str) -> dict[str, object]:
         ):
             raise RuntimeCustodyError("Unsupported inbox handoff observations")
         InboxConsumer(**value["consumer"])
-        return value
+        return cast(InboxHandoff, value)
     except (TypeError, ValueError, KeyError) as exc:
         raise RuntimeCustodyError("Malformed retained inbox handoff") from exc
 
 
-def original_handoff(row: sqlite3.Row | dict) -> dict[str, object]:
+def original_handoff(row: sqlite3.Row | dict[str, Any]) -> InboxHandoff:
     """Validate retained row association without acquiring final-send authority."""
     retained = decode_handoff(row["handoff_json"])
     consumer = retained["consumer"]
+    consumer_admission = (
+        "producer_target_json" in row.keys() and row["producer_target_json"] is not None
+        and row["runtime_custody_json"] is None
+    )
+    if consumer_admission and retained["admission"] is not None:
+        RuntimeAdmission.parse(retained["admission"])
     if (
         retained["message_id"] != row["id"]
         or not isinstance(consumer, dict) or consumer["session_id"] != row["session_id"]
-        or retained["admission"] != row["runtime_custody_json"]
+        or (not consumer_admission and retained["admission"] != row["runtime_custody_json"])
     ):
         raise RuntimeCustodyError("Original inbox handoff observations changed")
     return retained
 
 
-def handoff_stage(row: sqlite3.Row | dict) -> str:
+def handoff_stage(row: sqlite3.Row | dict[str, Any]) -> str:
     """SDK acceptance, observed consumption and unknown send outcome stay distinct."""
     if row["consumed_at"] is not None:
         return "consumed"
@@ -110,8 +130,16 @@ def handoff_stage(row: sqlite3.Row | dict) -> str:
 
 def schema_triggers(
     *, exact_native: bool = True, compatible_messages: bool = True,
+    durable_messages: bool = True,
 ) -> dict[str, tuple[str, str]]:
-    triggers = operation_triggers(("live_messages",), compatible_messages=compatible_messages)
+    triggers = operation_triggers(
+        ("live_messages",), compatible_messages=compatible_messages,
+        durable_messages=durable_messages and compatible_messages,
+    )
+    if durable_messages and compatible_messages:
+        from .durable_inbox import schema_triggers as producer_triggers
+
+        triggers.update(producer_triggers())
     for operation in ("INSERT", "UPDATE"):
         name = f"live_messages_control_{operation.lower()}_unsupported"
         triggers[name] = (
@@ -172,29 +200,38 @@ def schema_triggers(
 
 def ensure_schema(
     conn: sqlite3.Connection, *, exact_native: bool = True, compatible_messages: bool = True,
+    durable_messages: bool = True,
 ) -> None:
     """Prepare additive inbox storage only through the writable migration owner."""
     columns = {row[1] for row in conn.execute("PRAGMA table_info(live_messages)")}
     for name, kind in COLUMNS.items():
         if name not in columns:
             conn.execute(f"ALTER TABLE live_messages ADD COLUMN {name} {kind}")
+    if durable_messages and compatible_messages and "producer_target_json" not in columns:
+        conn.execute("ALTER TABLE live_messages ADD COLUMN producer_target_json TEXT")
     for _table, statement in schema_triggers(
         exact_native=exact_native, compatible_messages=compatible_messages,
+        durable_messages=durable_messages,
     ).values():
         conn.execute(statement)
 
 
 def validate_schema(
     conn: sqlite3.Connection, *, exact_native: bool = True, compatible_messages: bool = True,
+    durable_messages: bool = True,
 ) -> None:
     """Require exact prepared custody guards without creating or repairing them."""
     columns = {row[1]: row for row in conn.execute("PRAGMA table_info(live_messages)")}
-    for name, kind in COLUMNS.items():
+    required = {**COLUMNS, **(
+        {"producer_target_json": "TEXT"} if durable_messages and compatible_messages else {}
+    )}
+    for name, kind in required.items():
         row = columns.get(name)
         if row is None or row[2].upper() != kind or row[3] != 0 or row[5] != 0:
             raise RuntimeCustodyError(f"Inbox custody requires writable preparation: {name}")
     for name, (table, statement) in schema_triggers(
         exact_native=exact_native, compatible_messages=compatible_messages,
+        durable_messages=durable_messages,
     ).items():
         row = conn.execute(
             "SELECT type,tbl_name,sql FROM sqlite_master WHERE name=?", (name,),
@@ -225,5 +262,18 @@ def migrate_compatible_messages(conn: sqlite3.Connection) -> None:
     validate_schema(conn, compatible_messages=False)
     name = "live_messages_runtime_admission"
     conn.execute(f"DROP TRIGGER {name}")
-    conn.execute(schema_triggers()[name][1])
-    validate_schema(conn)
+    conn.execute(schema_triggers(durable_messages=False)[name][1])
+    validate_schema(conn, durable_messages=False)
+
+
+def migrate_durable_messages(conn: sqlite3.Connection) -> None:
+    """Expand producer storage without rewriting an existing input or handoff."""
+    conn.execute("BEGIN IMMEDIATE")
+    with conn:
+        validate_schema(conn, durable_messages=False)
+        if "producer_target_json" not in {row[1] for row in conn.execute("PRAGMA table_info(live_messages)")}:
+            conn.execute("ALTER TABLE live_messages ADD COLUMN producer_target_json TEXT")
+        conn.execute("DROP TRIGGER live_messages_runtime_admission")
+        ensure_schema(conn)
+        validate_schema(conn)
+        conn.execute("UPDATE schema_version SET version=?", (50,))

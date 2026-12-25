@@ -1,9 +1,16 @@
 # Worktree PR Workflow (PR mode)
 
-Use the exact `argv[0]` from the agent-worktrees session command catalog for
-every direct runtime operation below. Replace
-`<agent-worktrees catalog argv[0]>` with that path and never search `PATH`.
-Substitute the raw path and quote it at each shell call site.
+> **Prefer `agent-pull-requests <verb>` (or `<repo> pull-requests <verb>`).**
+> Author-side PR creation, updates, status checks, waiting, merging, and
+> post-merge reconciliation have moved to `agent-pull-requests` (see the
+> `pull-requests` skill). Legacy `agent-worktrees` PR verbs referenced below
+> (`create-pr`, `pr-status`, `pr-watch`, `pr-merge`, `pr-ready`, `pr-nudge`,
+> `pr-complete`, `pr-diff`, `pr-comment`, `pr-review`, `pr-abandon`,
+> `pr-research`, `set-pr`, `pr <verb>`, and PR-mode `push-changes`) remain
+> functional as deprecated compatibility aliases and emit a one-line stderr
+> deprecation notice.
+
+Invoke `agent-pull-requests` and `agent-worktrees` directly on `PATH` (`~/.local/bin`, with `.local/bin/` in the session folder available as a compatibility forwarder when `PATH` was not inherited).
 
 Full reference for signing off a worktree through a **pull request** instead of
 direct-push finalization. See [SKILL.md](../SKILL.md) for the overview, the
@@ -45,13 +52,13 @@ contract is fixed, regardless of which repo you're addressing:
 - **The target repo is always an explicit argument** (`owner/name` or ADO
   `project/repo`), never inferred from "whichever repo's checkout I happen
   to be sitting in." Addressing a repo this way needs it **registered**
-  (`<agent-worktrees catalog argv[0]> repos add <name> <path> --remote <url>`)
+  (`agent-worktrees repos add <name> <path> --remote <url>`)
   so its own provider/token/policy can be resolved -- it does **not** need a
   local worktree of it.
 
 ```
-<agent-worktrees catalog argv[0]> pr-watch wait owner/other-repo 42 --timeout 1
-<agent-worktrees catalog argv[0]> pr-merge owner/other-repo 42 --now
+agent-worktrees pr-watch wait owner/other-repo 42 --timeout 1
+agent-worktrees pr-merge owner/other-repo 42 --now
 ```
 
 Both commands refuse, with actionable guidance, instead of silently doing
@@ -111,10 +118,10 @@ Different repos land work differently, and the `pr-*` verbs apply to different
 subsets. Query the repo's **flow profile** up front:
 
 ```
-<agent-worktrees catalog argv[0]> get pr-profile      # direct | pr-human-merge | pr-agent-merge | pr-self-merge
-<agent-worktrees catalog argv[0]> get pr-enabled      # "true" or "false"
-<agent-worktrees catalog argv[0]> get pr-required     # "true" -> direct-to-default-branch is blocked
-<agent-worktrees catalog argv[0]> get pr-provider     # gitea | github | azure-devops (empty in direct mode)
+agent-worktrees get pr-profile      # direct | pr-human-merge | pr-agent-merge | pr-self-merge
+agent-worktrees get pr-enabled      # "true" or "false"
+agent-worktrees get pr-required     # "true" -> direct-to-default-branch is blocked
+agent-worktrees get pr-provider     # gitea | github | azure-devops (empty in direct mode)
 ```
 
 The four configured profiles are provider-generic. A caller's effective flow
@@ -218,6 +225,11 @@ ruleset status contexts across all pages, then requires every declared context
 and configured integration to report a pass. Integration-bound checks need
 exact-head check-run evidence from that app; an unverifiable legacy status
 cannot substitute for a bound check run.
+A complete all-success integration inventory remains valid. Superseding
+retained non-success requires each current required result's link to identify
+one successful check run on that head from an expected app. Missing or
+ambiguous selection identity refuses supersession; an arbitrary same-name
+success cannot replace independent required producers or erase failed history.
 Absent, pending, unsuccessful or unreadable evidence refuses the merge even if
 all *reported* checks look green. Optional checks do not become required.
 The verified PR head is pinned with `--match-head-commit`, and a head/base change
@@ -413,7 +425,7 @@ Put PR *policy* (enabled/required/provider) in the in-repo file when it should
 be identical everywhere -- it then needs no per-machine replication. A
 malformed or absent in-repo file safely falls back to machine-local. Either
 way, query the effective values with
-`<agent-worktrees catalog argv[0]> get pr-*`.
+`agent-worktrees get pr-*`.
 
 ### `pr.enabled` vs `pr.required` -- available vs mandatory
 
@@ -430,7 +442,7 @@ These are two distinct switches:
   -> merge. There is no local bypass — when `pr-required` is `true`, every
   worktree goes through a PR.
 
-If `<agent-worktrees catalog argv[0]> get pr-required` returns `true`, **do not** attempt a
+If `agent-worktrees get pr-required` returns `true`, **do not** attempt a
 direct `push-changes`/`finalize` for unmerged work — it will be refused. Go
 straight to the end-to-end PR loop below.
 
@@ -457,6 +469,15 @@ fits the target repo's configured flow — they are not interchangeable:
   repo explicitly grants this caller role-scoped self-merge authority, use
   the managed `--now` boundary. Unresolved blocking findings, holds, failed or
   missing required CI, conflicts and unknown ownership remain blockers.
+  On GitHub, when the live ruleset shows the acting identity may bypass that
+  required review and Copilot has reviewed the current head, `pr-status`,
+  `pr-watch` and the PR bar report `approved_via_review_bypass` with
+  `approval_basis`, not `needs-review`. A Copilot `APPROVED` review on a green,
+  mergeable head reads `needs-merge` only after a live check proves every
+  declared required check passed on that head; a `COMMENTED` review reads
+  `needs-review-assessment` (assess its findings first); an `APPROVED` review
+  with pending, failing or unreported required CI reads `needs-ci`. Requested changes, holds, WIP, conflicts, head movement and
+  unavailable bypass evidence still withhold the approval.
 - **Human-review repos**: poll for review state and comments (the
   end-to-end loop below); address feedback in the same worktree and
   re-request review; repeat until approved and merged.
@@ -609,7 +630,7 @@ Config drop-ins validate the same deadline before activation; an invalid
 fragment is withdrawn independently without blocking valid peers.
 
 ```
-<agent-worktrees catalog argv[0]> create-pr --title "Concise PR title"
+agent-worktrees create-pr --title "Concise PR title"
 ```
 
 Provide a reviewable description with `--body` or `--body-file`. A repository
@@ -650,7 +671,7 @@ preview or skip). Without `--from-branch`, naming a different, registered
 `--repo` is refused outright -- there is no mechanism to push into it from
 a checkout that isn't its own. If the target repo isn't registered here at
 all (so neither `--repo` nor `--from-branch` can resolve it), use
-`<agent-pull-requests catalog argv[0]> create --repo <repo> --head
+`agent-pull-requests create --repo <repo> --head
 <branch>` instead -- it needs no repo registration, but its branch must
 ALSO already be pushed to that repo; neither command creates or pushes a
 branch for you.
@@ -706,7 +727,7 @@ repo **without** provider credentials configured uses the manual flow unchanged.
 
 **Manual PR metadata is still the author's responsibility.** If another tool
 opens the PR, prepare its UTF-8 description from the managed source worktree
-with `<agent-worktrees catalog argv[0]> attribution-prepare --body-file
+with `agent-worktrees attribution-prepare --body-file
 authored-pr.md`, save the prepared output, and pass it to the existing
 provider's description update flow. The command emits a marker when no body
 file is supplied and does not mutate remote PRs. See
@@ -732,7 +753,7 @@ marker. `push-changes` enforces the same block on every re-push (both the
 snapshot and refspec publish paths), since it republishes a worktree's
 recorded PR branch directly -- including one set via `set-pr --branch`, or
 one that predates this guard. Run
-`<agent-worktrees catalog argv[0]> attribution-audit` to check a repo's configured
+`agent-worktrees attribution-audit` to check a repo's configured
 `head_pattern` for this risk ahead of time.
 
 `push-changes` and an idempotent `create-pr` re-run publish the final pushed
@@ -888,7 +909,7 @@ and re-run validation. There is no blanket rewrite flag.
 > uncommitted work out of its way -- surfacing hours later as what looked
 > like a mysterious, unexplained loss of already-committed work. One worktree
 > checkout, one active git actor, always: give a delegated sub-agent doing
-> PR/git work its own freshly created worktree (`<catalog argv[0]> create
+> PR/git work its own freshly created worktree (`agent-worktrees create
 > --json`), never the path you're concurrently editing in the same session.
 > If you suspect this already happened, `git reflog`/`git fsck --unreachable`
 > recovers a dropped commit; check `git stash list` for displaced work before
@@ -937,13 +958,17 @@ action you request, not a CLI flag.
 After the sub-agent returns the PR URL and number:
 
 ```
-<agent-worktrees catalog argv[0]> set-pr --url <URL> --number <N>
+agent-worktrees set-pr --url <URL> --number <N>
 ```
 
 Inspect tracked PR state any time with
-`<agent-worktrees catalog argv[0]> pr-status [--json]`.
+`agent-worktrees pr-status [--json]`.
 Add `--all` to list every tracked PR (serial/parallel), not just the active
-one. When a worktree tracks several PRs, `set-pr` updates the **active** PR by
+one. Ordinary status also includes recorded ownership, all recorded open
+associations and an explicit route to the full report; `--no-live` keeps that
+view offline. See [ownership evidence and coverage](../../../docs/pr-sweep.md#ordinary-tracked-status)
+for the additive contract and unknown/stale distinctions.
+When a worktree tracks several PRs, `set-pr` updates the **active** PR by
 default; target a specific one with `--pr <number>` or
 `--select-branch <branch>`.
 
@@ -953,9 +978,9 @@ Open a PR as a **draft** when you want it visible (a shareable URL, or a place t
 iterate with `push-changes`) *before* inviting review:
 
 ```
-<agent-worktrees catalog argv[0]> create-pr --draft --title "..."   # opens as a DRAFT
+agent-worktrees create-pr --draft --title "..."   # opens as a DRAFT
 # ... iterate: edit -> commit -> push-changes ...
-<agent-worktrees catalog argv[0]> pr-ready          # draft -> ready-for-review
+agent-worktrees pr-ready          # draft -> ready-for-review
 ```
 
 `--draft` uses the provider's **native** not-ready-for-review state, and
@@ -1002,7 +1027,7 @@ when none are live.
   branch with:
 
   ```
-  <agent-worktrees catalog argv[0]> git sync
+  agent-worktrees git sync
   ```
 
   It drops the just-merged (squashed) commits as already-applied and keeps any
@@ -1010,7 +1035,7 @@ when none are live.
   fresh worktree. See the **`git-collaboration`** skill.
 
   **Confirming the merge is built into `pr-status`.**
-  `<agent-worktrees catalog argv[0]> pr-status`
+  `agent-worktrees pr-status`
   reconciles the active PR against the provider before reporting, so a PR merged
   externally (e.g. via the `auto-merge` label, bypassing `finalize`/`pr-watch`)
   shows `state: merged` instead of a stale `open` -- this is your authoritative
@@ -1033,7 +1058,7 @@ when none are live.
 > *continuation* of its own work.** Reusing the current worktree (sync forward,
 > keep going) is the *only* way to advance serial work, the next stretch of an
 > effort, a follow-up PR, or a finalized worktree. **Do NOT run
-> `<agent-worktrees catalog argv[0]> create`** for any of these; from inside an agent session,
+> `agent-worktrees create`** for any of these; from inside an agent session,
 > create a worktree only when the **operator explicitly requests** it.
 > - **Handoffs are in-place.** A context handoff continues in the **same
 >   worktree** via a **new session** -- the handoff prompt must **never** tell
@@ -1056,7 +1081,7 @@ To address feedback in the **same** worktree: edit, commit on `worktree/{id}`,
 then update the PR branch with:
 
 ```
-<agent-worktrees catalog argv[0]> push-changes
+agent-worktrees push-changes
 ```
 
 In PR mode `push-changes` updates the PR head, never the default branch. Feedback commits
@@ -1089,12 +1114,15 @@ Ordinary `push-changes` accepts only incremental publication or the bounded
 source-owned replay proof described above; an arbitrary squash or rewrite
 does not inherit that permission. To publish an **intentional local rebase
 or squash** outside that proof, run
-`<agent-worktrees catalog argv[0]> push-changes --rewrite-pr`.
+`agent-worktrees push-changes --rewrite-pr`.
 This is not an automatic rebase: it publishes your current committed tip
-as-is, under either head scheme, using the **previously recorded full head
-SHA** as an exact remote lease. It never fetches a new lease to overwrite
-someone else's newer work. A moved/deleted remote head requires inspection
-and reconciliation, not blind retry.
+as-is, under either head scheme. For a verified, exclusively owned
+worktree-scoped PR branch (ending in the worktree's canonical creation suffix),
+it force-pushes directly without requiring a saved-head or remote-head lease,
+after proving the owning worktree, installation-wide exclusivity, exact
+destination, and an open provider PR when numbered. Unattested legacy records
+and custom heads without the worktree suffix retain their exact saved-head
+lease check.
 
 If a verified rebased publication reached the remote before its transport
 acknowledgement was recorded, a later update can recover without rewriting
@@ -1124,10 +1152,11 @@ Suffix-free `feature/*` remains the coordinated shared-branch namespace and
 never qualifies for this exception, even when its host opened an attested PR.
 
 Legacy feature-branch checkouts, unowned `set-pr` associations, shared/default
-and release branches, missing leases, changed destinations and dirty trees
-are refused. Normal pre-push hooks, attribution and head tracking remain
-active. Rewrite authorization strictly scans every adopted project in the
-selected installation, matching the full destination and head ref rather than
+and release branches, missing leases on unattested legacy or custom-head PRs,
+changed destinations and dirty trees are refused. Normal pre-push hooks,
+attribution and head tracking remain active. Rewrite authorization strictly
+scans every adopted project in the selected installation, matching the full
+destination and head ref rather than
 project names. Malformed or unreadable registry/record state and an ambiguous
 same-ref destination refuse the rewrite. Legacy destinations are resolved
 against each owning project's remote configuration, not the caller's remote
@@ -1208,10 +1237,14 @@ Missing acknowledgement or a missing old replay checkpoint alone is not a
 reason to ask for "publication recovery" or "exact-head recovery" approval. See
 [routine publication reconciliation](../../../docs/cli-reference.md#routine-publication-reconciliation)
 for the admission, retention, non-forcing transport and refusal contract.
-For an intentional rebase or squash of the host's own private PR, the existing
-`push-changes --rewrite-pr` command is the host's intent confirmation under its
-normal delegated task, not a request for another operator approval. Its owning
-worktree, exact saved/live lease and exclusive-destination checks must still pass.
+For an intentional rebase or squash of the host's own private PR,
+`push-changes --rewrite-pr` confirms the intent without another operator
+approval. The command uses an unleased force-push only from the verified
+owning worktree to its attested, exclusively owned PR branch with the
+worktree suffix. It still checks the exact destination and that the provider
+PR is open when it is numbered. Legacy records without ownership attestation
+and custom heads without the suffix keep their existing ownership and
+exact-lease checks. Routine publication does not gain unleased authority.
 
 Plain `push-changes` also accepts the owner's own rewrite when replay proof is
 unavailable: after the ordinary ownership checks pass it pushes under an exact
@@ -1222,42 +1255,44 @@ provider refresh of the published head. Owners therefore never
 need an operator form to republish their own rebased PR. See
 [owner rewrite](../../../docs/cli-reference.md#owner-rewrite-of-a-private-pr-branch).
 
-#### Operator-confirmed break glass
+#### Owning-worktree PR history recovery
 
 Prefer source-owning CWD when available. If the original context or historical
 ownership/replay proof cannot be recovered, use the selected recovery worktree
-and project configuration explicitly:
+and project configuration explicitly. Recovery of the author's own existing
+numbered PR from its owning worktree is line-of-business and needs no operator
+approval:
 
 ```text
-<agent-worktrees catalog argv[0]> push-changes <recovery-worktree-id> --config <project-config> --break-glass-reason "<reason>" --json
+agent-worktrees push-changes <recovery-worktree-id> --config <project-config> --break-glass-reason "<reason>" --json
 ```
 
-The unconfirmed invocation refuses and previews the exact existing PR,
-destination fingerprint, immutable source commit, original saved head and
-current provider/ref-agreed expected remote commit, without changing Git refs,
-tracking, audits or the remote. Saved publication authority, action and any
-validated backed-sync proof are also fingerprint-bound. **Stop for real
-per-PR operator sign-off** on that previewed operation. A reason, discovered
-flag, broad policy approval or previous refusal does not authorize the push.
-Only then repeat with the same inputs and
-`--confirm-break-glass <preview-fingerprint>`. Agents must not generate consent
-on their own. A changed source (including an amend), destination, reason,
-saved publication, expected head, action or evidence requires a new preview
-and sign-off.
+The command computes the exact existing PR, destination fingerprint, immutable
+source commit, original saved head and current provider/ref-agreed expected
+remote commit, binds that preview automatically, revalidates it immediately
+before taking effect and then proceeds. Saved publication authority, action and
+any validated backed-sync proof are also fingerprint-bound. Add `--dry-run` to
+see the bound operation and its preview fingerprint (returned as
+`recovery_preview` with `--json`) without changing Git refs,
+tracking, audits or the remote. Passing `--confirm-break-glass
+<preview-fingerprint>` is optional pinning: a changed source (including an
+amend), destination, reason, saved publication, expected head, action or
+evidence makes a pinned call refuse with the new preview. Re-preview and retry;
+never reuse a stale fingerprint.
 
 The preview prefers `settle-publication` when an existing completed backed-sync
 checkpoint independently proves its exact result is already the current
 provider/ref-agreed head. Confirmation then settles only local bookkeeping:
 no push, PR attribution edit or publication of later local work. Equal SHAs or
-patches without that checkpoint are not proof. Otherwise `rewrite` requires
-explicit confirmation of the exact source and agreed live CAS lease. The
-original saved lease is retained as evidence, never silently replaced before
-approval in this override flow; outside routine backed reconciliation, normal
-publication and ordinary `--rewrite-pr` still refuse it.
+patches without that checkpoint are not proof. Otherwise `rewrite` binds the
+exact source and agreed live CAS lease. The original saved lease is retained as
+evidence, never silently replaced in this override flow. Outside routine backed
+reconciliation, normal publication and explicit rewrites that still require a
+saved lease refuse a changed head.
 Corrupt, unreadable or dangling optional checkpoints mark settlement evidence
 `unusable` in the preview and audit. They disable settlement, not an explicit
 rewrite preview; their bytes/available file identity and referenced-ref state
-remain bound to confirmation and are never silently repaired.
+remain bound to the preview and are never silently repaired.
 
 The exception waives historical original-owner, suffix and replay proof, not
 provider authentication, exact source/destination validation, an unchanged
@@ -1277,8 +1312,8 @@ reviewed, merged and no rollback is needed. Inspect without mutation using
 `git show <reported-ref>` or `git diff <published-ref> <source-ref>`. To revisit
 a retained commit, first preserve current work and obtain approval for checkout
 changes, then use `git switch --detach <reported-ref>`. Restoring local content
-does **not** restore the provider head: any remote rollback needs its own new
-preview, current exact lease and per-operation approval. No plain force push.
+does **not** restore the provider head: any remote rollback needs its own
+recovery run against the current exact lease. No plain force push.
 
 Private `agent-worktrees-pr-break-glass-<id>.json` audits live in the selected
 worktree's Git metadata, with original saved publication evidence,
@@ -1319,7 +1354,7 @@ converging. After **each** new review from the bound reviewer lands on your
 head, and before you start fixing it, run:
 
 ```
-<agent-worktrees catalog argv[0]> pr rounds [<owner/name> <n> | <n> | <worktree-id>] [--reviewer <login>] --json
+agent-worktrees pr rounds [<owner/name> <n> | <n> | <worktree-id>] [--reviewer <login>] --json
 ```
 
 `--reviewer` defaults to GitHub Copilot's review account. When the repo's
@@ -1336,14 +1371,14 @@ Act on its exit code:
   carries neither severity nor whether a finding was already dismissed. On
   `done` there is nothing left to fix, so check `pr bar` and merge when it is
   met.
-- **20** (`plateau`) or **21** (`round_cap`) -- **stop starting rounds.** The
+- **20** (`plateau`) -- **stop starting rounds.** The
   loop isn't converging; another round won't fix that. Look for the
   lower-level cause the findings share, or bring in a person. If this work
   runs as an agent-dispatch task, post a steer card on it rather than asking
   in chat, so the decision shows up wherever the operator looks:
 
   ```
-  <agent-dispatch catalog argv[0]> card set <task-id> \
+  agent-dispatch card set <task-id> \
     --title "PR <n>: review loop stopped (<verdict>)" \
     --status "Needs a decision on the remaining findings" --link "<PR url>" \
     --body @rounds.md \
@@ -1354,11 +1389,16 @@ Act on its exit code:
   round) and the remaining findings. Resume only on the operator's answer.
   The answer steers the review loop only: it never waives the repo's merge
   gates (its verdict rules, required approvals, `pr bar`).
+- **21** (`round_cap`) -- **split or narrow the PR.** Land the converged part
+  after it passes the merge gates, and move the remainder to a follow-up PR.
+  Only rounds with open or previously missed findings count toward the cap.
+  Clean reviews and CI-only re-reviews without findings do not count.
 - **12** (`unknown`) -- never permission to continue, and never a stop. Read
   its `reason`: a read that moved under it (the head moved, the PR changed)
-  is transient, so re-run once. Anything else (the reviews couldn't be read,
-  a provider without this read, the same `unknown` again) is not going to
-  clear by retrying: stop and escalate as for a plateau, with the reason.
+  is transient, so re-run once. If the reviewer's finding counts could not
+  be parsed, inspect the review and its threads; do not count it as clean or
+  as a round with findings. If the result stays unknown, escalate as for a
+  plateau, with the reason.
 
 `--max-rounds` and `--plateau-passes` override the defaults (6 and 3) when the
 operator sets a different budget for this PR.
@@ -1366,7 +1406,7 @@ operator sets a different budget for this PR.
 ### Finalizing a PR-mode worktree
 
 ```
-<agent-worktrees catalog argv[0]> finalize
+agent-worktrees finalize
 ```
 
 **`finalize`'s HEAD-reset behavior depends on `pr.strategy`; it is never a

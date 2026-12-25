@@ -1,0 +1,7 @@
+---
+description: 'Keep helpers headless and owned'
+alwaysApply: true
+---
+
+[owner: agent-conduct-guidance] Avoid unnecessary spawns. Keep helpers headless (Windows including WSL: `CREATE_NO_WINDOW` or `windowsHide`; drain both pipes concurrently) and contained.
+Use `spawning-headless-processes` before background, repeated or durable launches. Verify durable survival after caller cleanup, not just startup. Never bypass denied launches. Lease test daemons, verify cleanup and bound record/lock/archive retention while protecting live owners.

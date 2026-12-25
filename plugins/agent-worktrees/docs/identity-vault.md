@@ -12,10 +12,37 @@ The [setting-up-pr-identity skill](../skills/setting-up-pr-identity/SKILL.md)
 drives these commands using the exact worktrees/vault session-catalog argv:
 
 ```text
-<worktrees argv> identity-vault status --vault-argv '<vault argv JSON>' --json
-<worktrees argv> identity-vault setup --vault-argv '<vault argv JSON>' --json
+<worktrees argv> identity-vault setup [--require-encrypted|--no-require-encrypted] --json
+<worktrees argv> identity-vault status --json
 <worktrees argv> identity-vault verify --json
+<worktrees argv> identity-vault decode <token-or-marker> [--json]
 ```
+
+When `--vault-argv` is omitted, `identity-vault setup` automatically discovers
+the installed `agent-vault` peer from the current installation cell (via its
+validated `COPILOT_EXTENSIONS_CONTEXT` receipt in managed mode, or the
+canonical installed plugin payload in legacy or application-footprint mode —
+never via `PATH` lookup or implicit activation) and selects the OS-appropriate
+launcher (`agent-vault` on POSIX, `agent-vault.cmd` on Windows). Pass
+`--vault-argv '<vault argv JSON>'` (and optional `--vault-context <receipt>`)
+only when explicitly overriding the vault runtime.
+
+The vault entry may store either a single base64-encoded 32-byte key (the
+original format) or a multi-key version-1 keyring JSON document
+(`{"version": 1, "active_kid": "...", "keys": {...}}`, encrypting with the
+active key and decrypting across active and prior keys). Passing
+`--require-encrypted` persists strict encrypted PR attribution enforcement in
+the dedicated sidecar `identity-vault-policy.json` (keeping
+`identity-vault.json` at its original 4-key schema so rollbacks to previous
+runtimes continue loading the vault key and publishing `enc=` without
+rejecting `identity-vault.json`). Omitting the flag on re-setup preserves the
+existing setting (including fail-closed recovery); pass
+`--no-require-encrypted` to remove the strict policy sidecar. Rollbacks to
+runtimes that predate `identity-vault-policy.json` retain `enc=` publication
+on healthy caches, while fail-closed cache-miss enforcement on those older
+runtimes requires setting `AGENT_WORKTREES_REQUIRE_ENCRYPTED_IDENTITY=1`.
+`identity-vault decode` decrypts an `enc=` token or full source-attribution
+comment locally using the cached key(s) without unlocking the vault.
 
 The vault database must already be configured and its service must run
 independently of the contained worktrees adapter. If it is stopped, use the

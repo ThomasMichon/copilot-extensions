@@ -60,13 +60,10 @@ function Invoke-StubVenvPython {{
         throw 'Preinstall bypassed canonical dependency policy'
     }}
     # PowerShell consumes the standalone separator when binding a function spy.
-    $pathIndex = if ($haveUv) {{ 9 }} else {{ 8 }}
-    if ($haveUv -and $args[7] -ne '--reinstall-package') {{
-        throw 'Preinstall omitted package reinstall'
-    }}
+    $pathIndex = if ($haveUv) {{ 7 }} else {{ 8 }}
     if ($haveUv) {{
-        if ($args[-2] -ne $PluginDir -or @($args | Where-Object {{$_ -eq '--reinstall-package'}}).Count -ne 8) {{
-            throw 'Root transaction lost workspace refresh inputs'
+        if ($args[-2] -ne $PluginDir -or $args -contains '--reinstall-package') {{
+            throw 'Root transaction must install the plugin closure without cache busts'
         }}
         [Console]::Out.Write('ROOT_INSTALL:' + $args[-2] + '|')
         $global:LASTEXITCODE = 0
@@ -100,7 +97,7 @@ def _make_libs(root: Path) -> None:
     for lib in (
         "dropin-registry", "plugin-resolve", "agent-procutil",
         "remote-login-shell", "machine-transport", "plugin-activation",
-        "installation-context", "installer-readiness",
+        "installation-context", "installer-readiness", "cli-core", "killswitch",
     ):
         lib_dir = root / lib
         lib_dir.mkdir(parents=True)
@@ -110,7 +107,7 @@ def _make_libs(root: Path) -> None:
 @pytest.mark.parametrize("have_uv", [True, False])
 def test_preinstall_loop_resolves_plugin_local_copy_and_orders_correctly(
     have_uv: bool, tmp_path: Path
-):
+) -> None:
     pwsh = shutil.which("pwsh") or shutil.which("powershell")
     if not pwsh:
         pytest.skip("PowerShell is unavailable")
@@ -129,7 +126,7 @@ def test_preinstall_loop_resolves_plugin_local_copy_and_orders_correctly(
         assert not installs
         assert proc.stdout.count("ROOT_INSTALL:") == 1
         return
-    assert len(installs) == 8
+    assert len(installs) == 10
     order = [Path(p).name for p in installs]
     assert "machine-transport" in order
     assert order.index("remote-login-shell") < order.index("machine-transport")
@@ -142,7 +139,7 @@ def test_preinstall_loop_resolves_plugin_local_copy_and_orders_correctly(
 @pytest.mark.parametrize("have_uv", [True, False])
 def test_preinstall_loop_falls_back_to_repo_root_canonical_when_absent(
     have_uv: bool, tmp_path: Path
-):
+) -> None:
     pwsh = shutil.which("pwsh") or shutil.which("powershell")
     if not pwsh:
         pytest.skip("PowerShell is unavailable")
@@ -163,7 +160,7 @@ def test_preinstall_loop_falls_back_to_repo_root_canonical_when_absent(
         assert not installs
         assert proc.stdout.count("ROOT_INSTALL:") == 1
         return
-    assert len(installs) == 8
+    assert len(installs) == 10
     order = [Path(p).name for p in installs]
     assert order.index("remote-login-shell") < order.index("machine-transport")
     assert order.index("installation-context") < order.index("installer-readiness")

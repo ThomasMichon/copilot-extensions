@@ -20,21 +20,24 @@ Usage:
 from __future__ import annotations
 
 import asyncio
+import builtins
 import json
 import logging
 import os
 import shlex
 import subprocess
+import sys
 import uuid
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any
 
 from agent_procutil import no_window_flags
 from plugin_resolve.reflection import selection_spec
 
 from . import lifecycle
-from ._invoke import payload_command_argv
+from ._invoke import current_provider_argv, current_provider_environment, payload_command_argv
 from .config import (
     DISPATCH_ONLY_LABEL,
     DISPATCH_BINDING_LABEL,
@@ -91,12 +94,29 @@ def target_repo_for_cli(name: str) -> int:
     return 0
 
 
-def add_related_plugins(spec: dict, sources: list[str | dict]) -> dict:
-    if sources:
-        if not spec.get("container"):
+def add_related_plugins(spec: dict[str, Any], sources: list[str | dict[str, Any]]) -> dict[str, Any]:
+    if not sources:
+        return spec
+    plugins = [selection_spec(value) for value in sources]
+    venue: dict[str, Any] = raw if isinstance((raw := spec.get("venue")), dict) else {}
+    container = spec.get("container")
+    if isinstance(container, dict) and container:
+        if RESTRICTED_PROFILE in (
+            spec.get("security_profile"), container.get("security_profile"),
+            venue.get("security_profile"), venue.get("effective_security_profile"),
+        ):
             raise RuntimeError("Restricted containers cannot receive host plugin projection")
-        spec["container"]["related_plugins"] = [selection_spec(value) for value in sources]
-    return spec
+        container["related_plugins"] = plugins
+        return spec
+    if (
+        venue.get("transport") == "driver-exec" and not venue.get("dispatch_only")
+        and spec.get("security_profile") == TRUSTED_PROFILE
+        and all(venue.get(k) == TRUSTED_PROFILE for k in ("security_profile", "effective_security_profile"))
+        and all(venue.get(k, TRUSTED_PROFILE) == TRUSTED_PROFILE for k in ("configured_security_profile", "observed_security_profile"))
+    ):
+        venue["related_plugins"] = plugins
+        return spec
+    raise RuntimeError("Restricted containers cannot receive host plugin projection")
 
 
 def host_gh_token() -> str | None:
@@ -152,37 +172,26 @@ def host_copilot_cli_token(
     account: str, config_path: Path | str | None = None
 ) -> str | None:
     """Fetch ``account``'s live github.com OAuth token from this host's own
-    Copilot CLI login (``~/.copilot/config.json``'s ``authTokens``), or None.
-
-    This is a DIFFERENT credential source than :func:`host_gh_token` (which
-    reads ``gh``'s own OAuth store): Copilot CLI keeps its own login state,
-    completely independent of ``gh auth status`` -- an operator can be logged
-    into Copilot CLI as one account while ``gh`` (git/PR identity) stays a
-    different one. This is intentionally NOT vault-managed: it is a tier-3
-    interactive-OAuth token (see the facility's own four-tier auth-model
-    convention, where applicable) that the operator keeps current themselves
-    by running ``copilot login`` as ``account`` on this host; this function
-    only ever reads the live current value, never mints or refreshes one.
-
-    The file is JSONC (``//``-prefixed comment lines); those are stripped
-    before parsing. Returns None on any missing file, parse failure,
-    malformed document shape, or absent/empty entry for ``account`` --
-    callers should fail closed rather than launch a container with no
-    Copilot inference auth.
+    Copilot CLI login (``~/.copilot/config.json``'s ``authTokens``, falling
+    back to Windows Credential Manager when no explicit config path is pinned).
     """
     path = Path(config_path) if config_path is not None else copilot_cli_config_path()
     try:
         raw = path.read_text(encoding="utf-8", errors="ignore")
     except OSError:
+        raw = ""
+    if raw:
+        cleaned = "\n".join(line for line in raw.splitlines() if not line.strip().startswith("//"))
+        try:
+            token = _auth_token_for_account(json.loads(cleaned), account)
+        except json.JSONDecodeError:
+            token = None
+        if token:
+            return token
+    if config_path is not None or os.environ.get("AGENT_CONTAINERS_COPILOT_CLI_CONFIG"):
         return None
-    cleaned = "\n".join(
-        line for line in raw.splitlines() if not line.strip().startswith("//")
-    )
-    try:
-        data = json.loads(cleaned)
-    except json.JSONDecodeError:
-        return None
-    return _auth_token_for_account(data, account)
+    from ._copilot_keyring import windows_copilot_cli_token
+    return windows_copilot_cli_token(account)
 
 
 def copilot_cli_account_missing_hint(account: str, container_name: str) -> str:
@@ -202,7 +211,9 @@ def copilot_cli_account_missing_hint(account: str, container_name: str) -> str:
     )
 
 
-def resolve_copilot_cli_token_or_raise(config, fleet, container_name: str) -> str | None:
+def resolve_copilot_cli_token_or_raise(
+    config: ContainersConfig, fleet: FleetConfig | None, container_name: str,
+) -> str | None:
     """Return ``config.copilot_cli_account_for(fleet)``'s live host token.
 
     None if no account is configured for this fleet (the common case --
@@ -295,7 +306,7 @@ def _import_copilot_cli_token_locked(account: str, token: str, path: Path) -> No
     body_text = "\n".join(lines[body_start:]).strip()
     if not body_text:
         # Genuinely missing/empty file: safe to initialize a new document.
-        data: dict = {}
+        data: dict[str, Any] = {}
     else:
         try:
             data = json.loads(body_text)
@@ -335,7 +346,7 @@ def _import_copilot_cli_token_locked(account: str, token: str, path: Path) -> No
     try:
         fd = os.open(str(tmp_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         created = True
-        if os.name != "nt" and strict_posix_modes(tmp_path):
+        if sys.platform != "win32" and strict_posix_modes(tmp_path):
             os.fchmod(fd, 0o600)
         else:
             enforce_mode(tmp_path, 0o600)
@@ -409,6 +420,11 @@ def build_restricted_spawn_command(
 
 
 AGENT_CONTAINERS_EXEC_COPILOT_ARGS_ENV = "AGENT_CONTAINERS_EXEC_COPILOT_ARGS"
+# Set by agent-bridge for driver-exec venues that declare the portable
+# receiving policy: the Bridge-bound receiving context for the exec wrapper's
+# own portable hosting check (an env var, like the copilot args above, so it
+# survives ``.cmd`` shim reparsing on Windows).
+AGENT_CONTAINERS_EXEC_POLICY_CONTEXT_ENV = "AGENT_CONTAINERS_EXEC_REPOSITORY_POLICY_CONTEXT"
 
 
 def build_restricted_inference_spawn_command(
@@ -545,9 +561,10 @@ def resolve_live_exec_target(
             f"Container '{name}' changed identity during validation; "
             "refusing dispatch"
         )
+    from .external_driver import is_member_ready
     state = getattr(info, "state", "running")
     is_running = bool(getattr(info, "is_running", state == "running"))
-    if not is_running:
+    if not is_running or not is_member_ready(info):
         raise RuntimeError(
             f"Container '{name}' is not ready (state={state!r}); refusing dispatch"
         )
@@ -602,7 +619,10 @@ def resolve_live_exec_target(
     )
 
 
-def _lookup(config: ContainersConfig, name: str, inventory):
+def _lookup(
+    config: ContainersConfig, name: str, inventory: Callable[[ContainersConfig, str], Any],
+    *, inspect_exact: bool = False,
+) -> tuple[bool, Any]:
     """``(scoped, member)``: a driver member from its own fleet, else ``inventory``.
 
     Keeps a healthy selected driver fleet independent of unrelated slow
@@ -613,14 +633,18 @@ def _lookup(config: ContainersConfig, name: str, inventory):
     if any(getattr(f, "driver", None) for f in (getattr(config, "fleets", None) or {}).values()):
         from . import runtime_drivers
 
-        scoped, info = runtime_drivers.scoped_member(config, name)
+        scoped, info = runtime_drivers.scoped_member(config, name, inspect_exact=inspect_exact)
         if scoped:
             return True, info
     return False, inventory(config, name)
 
 
-def _member(config: ContainersConfig, name: str, inventory):
-    return _lookup(config, name, inventory)[1]
+def _member(
+    config: ContainersConfig, name: str, inventory: Callable[[ContainersConfig, str], Any],
+) -> Any:
+    # One named member: inspect it in its owning fleet rather than listing
+    # (and deep-describing) every sibling, which can exceed the driver budget.
+    return _lookup(config, name, inventory, inspect_exact=True)[1]
 
 
 class ContainerResolver:
@@ -660,7 +684,9 @@ class ContainerResolver:
             return None
         return (getattr(info, "repo", None) or getattr(fleet, "repo", None)) or None
 
-    async def resolve_spec(self, name: str) -> dict:
+    async def resolve_spec(
+        self, name: str, *, driver_exec_only: bool = False,
+    ) -> dict[str, Any]:
         """Resolve a container name to a **plain-dict** spawn spec.
 
         The agent_bridge-free core of :meth:`resolve` -- returns
@@ -676,9 +702,13 @@ class ContainerResolver:
         from .dispatch_target import parse, resolve
 
         if parse(name) is not None:
+            if driver_exec_only:
+                raise RuntimeError("Driver-exec-only resolution does not accept prepared dispatch targets")
             return await asyncio.to_thread(resolve, name)
         config = load_config()
-        scoped, info = await asyncio.to_thread(_lookup, config, name, get_container)
+        scoped, info = await asyncio.to_thread(
+            _lookup, config, name, get_container, inspect_exact=True,
+        )
         if info is None and scoped:
             # The owning driver fleet already established absence; never wait
             # on unrelated fleets just to describe it.
@@ -718,7 +748,7 @@ class ContainerResolver:
         # plugins, etc.) on the fleet's trust posture -- a `restricted` fleet is a
         # fail-closed boundary and must never be silently upgraded (venue-parity).
         workspace_folder = fleet.workspace_folder or config.workspace_folder
-        spec = {
+        spec: dict[str, Any] = {
             "type": "command",
             "spawn_command": spawn_cmd,
             "user": user,
@@ -742,6 +772,7 @@ class ContainerResolver:
         forward_gh, relay_enabled = config.credentials_for(fleet)
         if restricted or profile_mismatch:
             forward_gh, relay_enabled = False, False
+        from .external_driver import is_member_ready
         spec["venue"] = {
             "schema_version": VENUE_SCHEMA_VERSION,
             "provider": VENUE_PROVIDER,
@@ -761,6 +792,7 @@ class ContainerResolver:
             "state": getattr(info, "state", "unknown"),
             "ready": (
                 bool(getattr(info, "is_running", False))
+                and is_member_ready(info)
                 and not profile_mismatch
                 and hold_status["state"] == "none"
             ),
@@ -786,14 +818,38 @@ class ContainerResolver:
         plan = None
         if getattr(fleet, "driver", None) and not restricted:
             from . import runtime_drivers
+            from .bound_proxy import proxy_binding
 
             # Fails closed when the driver lacks a capability the fleet needs.
             plan = await asyncio.to_thread(
                 runtime_drivers.launch_plan, fleet, name, relay_enabled,
             )
             spec["venue"]["driver"] = fleet.driver
+            binding = (
+                proxy_binding(config, name, info.fleet, plan.driver)
+                if plan.driver is not None else None
+            )
+            if binding is not None:
+                spec["venue"]["runtime_proxy"] = {
+                    **binding, "provider_command": current_provider_argv(),
+                    "provider_environment": current_provider_environment(),
+                }
             spec["venue"]["transport"] = "ssh" if plan.ssh else "driver-exec"
             spec["venue"]["capabilities"]["session_host"] = plan.ssh
+            if not plan.ssh:
+                # A driver-exec member has no Session Host ``container`` block
+                # (its presence selects the SSH Session Host in agent-bridge),
+                # so the venue itself declares the portable receiving policy
+                # and provider command: the bridge's hosting check then needs
+                # no agent-worktrees inside the member (#13366).
+                spec["venue"]["capabilities"]["driver_exec_env_staging"] = True
+                spec["venue"]["capabilities"]["driver_exec_subdir"] = True
+                spec["venue"]["portable_receiving_policy"] = {"version": 1}
+                spec["venue"]["provider_command"] = payload_command_argv()
+                if (repo := getattr(info, "repo", None) or fleet.repo):
+                    spec["venue"]["repo"] = repo
+        if driver_exec_only and (plan is None or plan.ssh):
+            raise RuntimeError("Namespace resolution requires a driver-exec member; SSH was not prepared")
         if not restricted and (plan is None or plan.ssh):
             from .hosting_policy import guarded_launch
 
@@ -807,7 +863,7 @@ class ContainerResolver:
             validate_session_owner(fleet, (inspection.get("Config") or {}).get("Labels") or {})
             ssh_config = await asyncio.to_thread(
                 prepare_ssh_config,
-                handle,
+                handle or instance_id,
                 user,
             )
             spec["container"] = {
@@ -835,7 +891,7 @@ class ContainerResolver:
 
         return [NamespaceAgentInfo(**spec) for spec in await self.list_specs()]
 
-    async def list_specs(self) -> list[dict]:
+    async def list_specs(self) -> builtins.list[dict[str, Any]]:
         """List fleet containers as **plain-dict** agent specs.
 
         The agent_bridge-free core of :meth:`list` -- the ``namespace-list`` CLI
@@ -874,7 +930,7 @@ class ContainerResolver:
         return agents
 
     async def ensure_ready(self, name: str) -> None:
-        """Ensure the container exists and is running (start if stopped)."""
+        """Ensure the container exists and is running (start if stopped or unready)."""
         from .dispatch_target import parse, resolve
 
         if parse(name) is not None:
@@ -922,10 +978,16 @@ class ContainerResolver:
                     f"Container '{name}' does not satisfy the restricted "
                     f"security policy: {'; '.join(errors)}"
                 )
-        state = await asyncio.to_thread(inspect_state, name)
+        # A driver member's lookup already inspected it live: use that one snapshot.
+        state = (
+            getattr(info, "state", None)
+            if getattr(info, "driver", None)
+            else await asyncio.to_thread(inspect_state, name)
+        )
         if state is None:
             raise RuntimeError(f"Container '{name}' not found")
-        if state == "running":
+        from .external_driver import is_member_ready
+        if state == "running" and is_member_ready(info):
             validate_session_owner(fleet, info.labels)
             return
         reason = lifecycle_blocker(config, info.name, info.labels, getattr(info, "container_id", None))

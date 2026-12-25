@@ -48,10 +48,14 @@ already-known session ID and its stored full worktree ID. ACP aliases, worktree
 suffixes, agent names and latest-session resolution are not accepted.
 
 For owned sessions, the optional project selector must exactly match the stored
-target project, including absence. Represented registrations do not carry a
-qualified project identity: omit `--project`; their source reports `null`.
-This is an explicit weaker binding, not a project inferred from the repository
-name. A missing registration/log is unavailable. Represented history remains
+target project, including absence. A represented source can qualify missing
+project/worktree scope through the existing passive local owner cache when its
+exact native session ID joins one unambiguous owner. Conflicting stored scope,
+paths or native identities refuse; a project is not inferred from a repository
+name or caller assertion. This read does not refresh the cache, repair registration
+or qualify the canonical head. Existing unqualified represented selections retain
+their stored binding, including a `null` project.
+A missing registration/log is unavailable. Represented history remains
 read-only, memory-only and partial; registration expiry/absence does not prove
 session retirement or relationship release.
 
@@ -69,11 +73,12 @@ invalidates old positions rather than reusing numbered events as new evidence.
 Represented log merges/replacement require a fresh snapshot; this interface
 does not silently retarget positions.
 
-Locally hosted remote ACP/SSH/provider sessions can expose the log this Bridge
-already holds. Their transport is retained in source identity. This does not
-establish remote execution/custody or full remote history. An arbitrary
-federated handle is unavailable locally: this slice does not acquire a remote
-carrier, discover owner membership or start an absent remote host.
+Remote ACP, SSH and provider sessions this Bridge holds, including those whose
+agent runs under a Session Host on another machine, can expose the log this
+Bridge already holds. Their transport is retained in source identity. This
+does not establish remote execution/custody or full remote history. An arbitrary federated handle is
+unavailable locally: this slice does not acquire a remote carrier, discover
+owner membership or start an absent remote host.
 
 ## Read protocol
 
@@ -141,7 +146,7 @@ canonical resources.
 | Source | Available evidence | Current execution/concurrency |
 | --- | --- | --- |
 | Local owned ACP callbacks | Reported lifecycle and attributed tool occurrences when the actual raw-event/update producer supplies their fields | Unknown; callback attribution is not a complete current actor census |
-| Locally hosted remote ACP/SSH/provider log | The same bounded semantic records, with its actual transport identity | Unknown; a local hosting log does not establish remote execution |
+| Bridge-held remote ACP/SSH/provider log | The same bounded semantic records, with its actual transport identity | Unknown; a Bridge-held log does not establish remote execution |
 | Represented interactive session | Partial memory-only retained reports at its known registration/log | Unknown; missing records or registration loss do not prove no active work |
 | Retained Worktrees session file | The separate [metadata provider](../../agent-worktrees/docs/session-observations.md) reports retained-file counts and lifecycle | Unknown; file order and a last start/completion do not establish runtime continuity |
 | Arbitrary federated handle or absent producer | Unavailable through this local known-session boundary | Unknown, not zero |

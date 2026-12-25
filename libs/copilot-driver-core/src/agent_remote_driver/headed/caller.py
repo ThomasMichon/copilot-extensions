@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import os
 import secrets
 import signal
 import subprocess
@@ -10,6 +11,7 @@ import time
 from collections.abc import Callable
 
 from agent_procutil import no_window_kwargs
+from agent_procutil.daemon_instances import INSTANCE_ENV, REGISTRY_ENV
 
 from .launcher import prepare_headed_command
 from .receipt import NONCE_ENV, native_child
@@ -29,9 +31,14 @@ def execute(
         state_file=state_file, cwd=cwd,
     )
     nonce = secrets.token_hex(32)
-    child_env = {**environment, NONCE_ENV: nonce}
+    daemon_env = {INSTANCE_ENV, REGISTRY_ENV}
+    child_env = {
+        key: value for key, value in environment.items()
+        if (key.upper() if os.name == "nt" else key) not in daemon_env
+    }
+    child_env[NONCE_ENV] = nonce
 
-    def check(request: dict) -> None:
+    def check(request: dict[str, object]) -> None:
         if (
             request["argv"] != argv or request["session_id"] != session_id
             or request["cwd"] != cwd

@@ -9,6 +9,7 @@
     "server/pyproject.toml"
   ],
   "installerReadiness": "installer-readiness.json",
+  "installerDeadlineSeconds": 900,
   "zeroDowntimeUpdate": true,
   "author": {
     "name": "Thomas Michon"

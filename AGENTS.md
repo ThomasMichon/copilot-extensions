@@ -44,7 +44,7 @@ agent-hosting policy.
 | Change a **CLI or service contract** across independently updated runtimes | `docs/patterns/service-contract-evolution.md` + `CONTRIBUTING.md` (*Contract impact*) |
 | See **what a subject should ultimately be** (intent) | `visions/README.md` |
 | Plan or resume a **stretch of work** | `efforts/README.md` + the **`efforts:planning-efforts`** skill |
-| **Make a change and land it correctly** | the **`copilot-extensions-harness:contributing-to-copilot-extensions`** skill (+ *Contribution Rules* below) |
+| **Make a change and land it correctly** | the **`copilot-extensions-maintainer:contributing-to-copilot-extensions`** skill (+ *Contribution Rules* below) |
 | **Test** a plugin | `TESTING.md` |
 | Decide **where config lives** (repo vs machine) | `docs/configuration.md` |
 | Turn a repo into an **agent harness** | `docs/harness-runbook.md` + the **`customizing-copilot:building-harnesses`** skill |
@@ -52,6 +52,7 @@ agent-hosting policy.
 | **Diagnose** a broken plugin or deploy | the **`copilot-extensions-harness:diagnosing-copilot-extensions`** skill |
 | The **deploy / install contract** | `docs/install-contract.md` |
 | **Declare or install external dependencies** | Seven-day minimum age; `docs/install-contract.md` (*External dependency seasoning*) and `tools/check-dependency-age.py` |
+| **Add or edit a GitHub Actions workflow** | `docs/patterns/github-actions-workflows.md` and `tools/check-workflow-hygiene.py` |
 
 ---
 
@@ -97,16 +98,18 @@ their exact `argv` through attributable session command glossaries.
 the installation-cell migration; machine-global command ownership converges on
 attributable project binstubs.
 
-> agent-bridge sources the `codespace:` / `container:` namespaces from a
-> **filesystem provider registry** — each provider drops a manifest into
-> `~/.agent-bridge/providers.d/` on session start and the daemon drives that
-> provider's binstub **over a process boundary** (it does **not** import the
-> `agent_codespaces` / `agent_containers` packages into its venv). It does
-> **not** own their binstubs — those belong to `~/.agent-codespaces` and
-> `~/.agent-containers` respectively. (The credential relay itself is host-side,
-> run in-process by the bridge from the vendored `credential-relay` lib.)
-> agent-mcp is standalone: it has no bridge resolver and is invoked directly from
-> an agent's `mcp-servers` config.
+> agent-bridge discovers the `codespace:` / `container:` / `dispatch:`
+> namespaces and `agent-logger` cold-store providers **on demand** by walking
+> active plugin roots (`references/bridge-provider.json`,
+> `references/cold-store-provider.json`) behind a TTL + mtime-fingerprint cache
+> (with `~/.agent-bridge/providers.d/` retained as a compatibility surface for
+> operator-authored or standalone manifests—no `sessionStart` drop-in hook).
+> The daemon drives each provider's command **over a process boundary** (it
+> does **not** import the `agent_codespaces` / `agent_containers` packages into
+> its venv) and does **not** own their runtimes. (The credential relay itself
+> is host-side, run in-process by the bridge from the vendored
+> `credential-relay` lib.) agent-mcp is standalone: it has no bridge resolver
+> and is invoked directly from an agent's `mcp-servers` config.
 
 ---
 
@@ -236,8 +239,10 @@ and security.
 Required pull-request CI must remain a fast, change-scoped contract gate; do not
 grow it into the exhaustive portfolio. New subprocess-heavy matrices need a
 focused smoke lane, path gating, and an explicit scheduled/manual full lane.
-Preserve real process boundaries for concurrency tests. `TESTING.md` owns the
-detailed portfolio invariants and execution mechanics.
+Preserve real process boundaries for concurrency tests. Before adding or editing
+any `.github/workflows/*.yml`, apply `docs/patterns/github-actions-workflows.md`
+and run `tools/check-workflow-hygiene.py`. `TESTING.md` owns the detailed
+portfolio invariants and execution mechanics.
 
 ### CLI and Service Contract Evolution
 
@@ -304,6 +309,15 @@ bot to ask for one.
 
 ### Coordinating Across Control Repos
 
+Supporting tooling/harness source stays frozen during another product's task. A tool
+failure does not assign a contribution or authorize an upstream issue/PR.
+Report the error and offer a report; local canonical repair has separate
+authority. An explicit source assignment can follow `CONTRIBUTING.md` and the
+native skill adapters without enabling `copilot-extensions-maintainer`.
+Plugin availability and Maintainer access do not expand that assignment.
+Products may span repositories, including implementation libraries; required
+source changes and fork/PR delivery there do not need another generic prompt.
+
 This repo is public and may be driven from **multiple downstream/control repos**
 at once. Two rules keep them from colliding and keep private context off the
 public face:
@@ -357,13 +371,13 @@ pipeline has nothing to bump, so machines report "already at latest" and
 silently ignore the change.
 
 ```bash
-python tools/changefile.py add --plugin <name> --type patch --comment "<summary>"
+tools/run-python tools/changefile.py add --plugin <name> --type patch --comment "<summary>"
 # one PR touching two plugins with one shared reason:
-python tools/changefile.py add \
+tools/run-python tools/changefile.py add \
   --plugin agent-worktrees --type patch \
   --plugin agent-bridge --type dev \
   --comment "Shared fix for Y"
-python tools/changefile.py list   # see what's pending
+tools/run-python tools/changefile.py list   # see what's pending
 ```
 
 Default bump: **`patch`** (or `dev` for an iterative fixup within an
@@ -395,11 +409,11 @@ cached, source-bound dev venv per plugin in external scratch; uses `uv`, so
 vendored `[tool.uv.sources]` path deps resolve):
 
 ```bash
-python tools/run-plugin-tests.py agent-worktrees        # one plugin, full suite
-python tools/run-plugin-tests.py --changed              # plugins changed vs origin/main
-python tools/run-plugin-tests.py --all                  # every plugin with a suite
-python tools/run-plugin-tests.py agent-worktrees --guards  # just the fast guards
-python tools/run-plugin-tests.py agent-worktrees -k picker  # filter
+tools/run-tests agent-worktrees        # one plugin, full suite
+tools/run-tests --changed              # plugins changed vs origin/main
+tools/run-tests --all                  # every plugin with a suite
+tools/run-tests agent-worktrees --guards  # just the fast guards
+tools/run-tests agent-worktrees -k picker  # filter
 ```
 
 Legacy structural/contract checks are marked `@pytest.mark.guard` (marketplace +
@@ -415,7 +429,7 @@ should default to it over the bare runner:
 
 ```bash
 git add <new/changed files>                          # see prerequisite below
-python tools/run_tests_in_devcontainer.py <plugin>   # same suite, inside a hardened, ephemeral, network-disconnected container
+tools/run-python tools/run_tests_in_devcontainer.py <plugin>   # same suite, inside a hardened, ephemeral, network-disconnected container
 ```
 
 **Prerequisite: `git add` any newly created source/test files first.** The
@@ -467,7 +481,7 @@ covering worktree lifecycle, the status/tracking model, PR flow, and the Textual
 A merge is not authorization to update a shared host. Wait for promotion to
 `main` and the target's explicit rollout authorization, then follow the unified
 repository update flow owned by
-`copilot-extensions-harness:contributing-to-copilot-extensions`. Do not turn
+`copilot-extensions-maintainer:contributing-to-copilot-extensions`. Do not turn
 test validation into a host update, per-plugin reinstall or daemon restart.
 
 ### Local Testing (Before PR Publication)
@@ -496,7 +510,26 @@ explicitly authorized rollout, never implicit test preparation.
 
 ## Code Standards
 
-- **Python 3.10+**, follow the declared MyPy admission level. For Python changes, `python tools/typecheck.py --enforced` pre-validates admitted scopes; see `docs/python-typechecking.md` for explicit preparation, per-project checking and visible pending scope. The migration does not yet qualify all Python or activate required CI.
+- **Running Python: use the wrappers, never a system interpreter.** The root
+  `.python-version` (`3.11`) is the single development pin. Run repository
+  scripts with `tools/run-python <script> [args]` and tests with
+  `tools/run-tests <plugin> [args]` (same form in PowerShell, cmd and sh).
+  The wrappers launch uv-managed CPython of the pinned version through
+  `uv run --no-project --managed-python`, download it on first use, and fail
+  with exit code 1 when `uv` is not on `PATH`. Do not call `python`,
+  `python3` or `py -3`, and do not choose a Python version yourself. Add
+  extra packages with a leading `--with <pkg>`, for example
+  `tools/run-python --with pytest -m pytest -q <path>`.
+- **Pre-uv tier.** Code that runs before uv exists or on hosts the repository
+  does not control (remote `python3` probes over SSH, `docker exec`,
+  CodeSpaces' Python 3.9) must stay Python 3.9 compatible. Entry scripts that
+  run before setup stay POSIX sh or Windows PowerShell 5.1 compatible and
+  install or verify uv before any Python launch. List such Python files in
+  `tools/pre-uv-tier.txt`; CI compiles exactly those files with Python 3.9
+  (`tools/check-pre-uv-tier`). Do not apply that floor to other code.
+- **Package floors.** Package `requires-python` metadata keeps its declared
+  floor (`>=3.11` for every package, matching the `.python-version` pin); follow the
+  declared MyPy admission level. For Python changes, `tools/run-python tools/typecheck.py --enforced` pre-validates admitted scopes; see `docs/python-typechecking.md` for explicit preparation, per-project checking and visible pending scope. The migration does not yet qualify all Python or activate required CI.
 - **uv** for all dependency operations -- never bare `pip`
 - Docstrings for public functions
 - Commit messages: imperative mood, descriptive
@@ -550,5 +583,5 @@ drifted as the suite grew):
 | Per-plugin tests | `plugins/<p>/tests/` |
 | Per-plugin skills | `plugins/<p>/skills/` |
 | Per-plugin installers | `plugins/<p>/scripts/` (`init.*` and/or `install.*`; payload-only plugins may have none) |
-| Session-start hooks | `plugins/<p>/hooks.json` (e.g. `agent-worktrees`) |
+| Session-start hooks | `plugins/<p>/hooks.json` (e.g. `agent-worktrees`); rules in `docs/patterns/hook-architecture.md` |
 | Shared libs (vendored into venvs) | `libs/<lib>/` |

@@ -8,9 +8,9 @@ from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
-from . import owner_observation_contract as c
+from . import app_footprint, owner_observation_contract as c
 from .owner_observation_history import CanonicalObservation
 from .owner_observation_runtime import observed_entry
 from .worktrees_observation_contract import semantic_row
@@ -55,7 +55,7 @@ def compact_change(
     current: CanonicalObservation,
     batch: str,
     journal: str,
-) -> dict:
+) -> dict[str, Any]:
     value = observed_entry(previous, current, batch, journal)
     before = c.utf8(c.encode(previous.facts, c.BODY_BYTES))
     after = c.utf8(c.encode(current.facts, c.BODY_BYTES))
@@ -95,21 +95,21 @@ def authority(
             raise c.ObservationError("resident observation admission closed", owner._reason)
     with closing(
         sqlite3.connect(
-            store.db_path.resolve().as_uri() + "?mode=ro",
+            app_footprint.sqlite_file_uri(store.db_path, "mode=ro"),
             uri=True,
             timeout=0.1,
         )
     ) as conn:
-        return conn.execute(
+        return bool(conn.execute(
             "SELECT generation,writer_id FROM worktrees_projection_owner WHERE singleton=1"
-        ).fetchone() == (store.generation, store._writer_id)
+        ).fetchone() == (store.generation, store._writer_id))
 
 
 def previous_generation(path: Path) -> str | None:
     if path.is_symlink():
         raise c.ObservationError("linked optional observation index refused", "unavailable")
     with closing(
-        sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.1)
+        sqlite3.connect(app_footprint.sqlite_file_uri(path, "mode=ro"), uri=True, timeout=0.1)
     ) as conn:
         exists = conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='owner_observation_owner'"

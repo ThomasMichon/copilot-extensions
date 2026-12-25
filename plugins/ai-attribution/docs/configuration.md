@@ -73,8 +73,12 @@ The hook starts with safe plugin defaults, then reads:
    without shell evaluation. Entries at or beneath the current repository root
    are diagnosed and skipped, so a target repository cannot self-promote its
    own data to operator authority through the environment.
-4. `<session-start-repo>/.github/ai-attribution.conf`, with only
-   repo-delegable keys.
+4. `<session-start-repo>/.copilot-extensions/ai-attribution/config.conf`, with
+   only repo-delegable keys. When that file is absent, the legacy
+   `<session-start-repo>/.github/ai-attribution.conf` is read instead and a
+   deprecation diagnostic names the new path. The session writer also adds
+   that diagnostic to the session guidance file. Any entry at the new path,
+   including a rejected symlink, takes precedence over the legacy file.
 
 Operator values are additive/tightening: accounts and internal hosts
 accumulate, and `disclosure=always` cannot be reset. Target-repo configuration
@@ -144,17 +148,16 @@ carve-out.
 ## Static fallback for launchers without plugin hooks
 
 Some launch paths do not execute plugin hooks. The canonical minimal fallback is
-`../instructions/publication-safety.instructions.md`, declared by
-`../instruction-projections.json`. The `ai-attribution-setup` skill routes
-adopters through the projection sync and scan commands owned by
-`customizing-copilot:reviewing-customizations`; setup guidance must not carry a
-second prose copy.
+the always-applied plugin rule `../rules/publication-safety.mdc`, which Copilot
+CLI loads with the plugin without a hook or a checked-in repository copy. The
+`ai-attribution-setup` skill validates that the rule is loaded; setup guidance
+must not carry a second prose copy.
 
 Do not remove or shrink a fuller pre-existing static publication policy until
-the projected fallback is installed and every known hook-less launch path for
-the adopting repository has been validated. The scanner reports old
-`ai-attribution:static-fallback` regions as legacy and never removes them.
-Once both preconditions hold, remove only redundant prose manually and preserve
+the plugin rule is confirmed loaded and every known hook-less launch path for
+the adopting repository has been validated. Old
+`ai-attribution:static-fallback` regions are legacy and are never removed
+automatically. Once both preconditions hold, remove only redundant prose manually and preserve
 stricter repository-owned invariants.
 
 ## Failure behavior

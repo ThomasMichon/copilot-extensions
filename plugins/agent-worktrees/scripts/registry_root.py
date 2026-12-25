@@ -7,11 +7,10 @@ import importlib.util
 import hashlib
 import json
 import os
-import platform
 import sys
 from pathlib import Path
-from types import ModuleType
-from typing import Mapping
+from types import CodeType, ModuleType
+from typing import Any, Mapping
 
 _PLUGIN_ID = "agent-worktrees"
 _PAYLOAD_ROOT_KEYS = ("AGENT_WORKTREES_PAYLOAD_ROOT", "COPILOT_PLUGIN_ROOT")
@@ -25,7 +24,8 @@ def _legacy_home(environment: Mapping[str, str]) -> Path:
     override = environment.get("AGENT_HOME", "").strip()
     if override:
         return Path(override)
-    if platform.system() == "Windows":
+    # sys.platform avoids platform.system(), which queries WMI on Windows.
+    if sys.platform == "win32":
         return Path(environment.get("USERPROFILE") or Path.home())
     return Path(environment.get("HOME") or Path.home())
 
@@ -80,7 +80,7 @@ def _load_context_helper(payload_root: Path) -> ModuleType:
     module_name = "_agent_worktrees_registry_installation_context"
     previous = sys.modules.get(module_name)
     root_source = helper.read_bytes()
-    compiled = (
+    compiled: dict[str, tuple[str | bytes, str, CodeType]] = (
         getattr(previous, "_registry_compiled_sources", {})
         if previous is not None
         and getattr(previous, "__file__", None) == str(helper)
@@ -88,7 +88,7 @@ def _load_context_helper(payload_root: Path) -> ModuleType:
         else {}
     )
 
-    def compile_source(source, filename, mode):
+    def compile_source(source: str | bytes, filename: str, mode: str) -> CodeType:
         cached = compiled.get(filename)
         if cached is None or cached[:2] != (source, mode):
             cached = (source, mode, compile(source, filename, mode))
@@ -112,8 +112,8 @@ def _load_context_helper(payload_root: Path) -> ModuleType:
         ) from error
     finally:
         module.__dict__.pop("compile", None)
-    module._registry_root_source = root_source
-    module._registry_compiled_sources = compiled
+    module.__dict__["_registry_root_source"] = root_source
+    module.__dict__["_registry_compiled_sources"] = compiled
     return module
 
 
@@ -144,7 +144,7 @@ def resolve_registry_context(
     payload_root: str | os.PathLike[str] | None = None,
     environment: Mapping[str, str] | None = None,
     capture_membership: bool = False,
-) -> dict:
+) -> dict[str, Any]:
     """Return the validated explicit agent-worktrees installation context."""
     environment = environment if environment is not None else os.environ
     context = environment.get("COPILOT_EXTENSIONS_CONTEXT", "").strip()
@@ -163,26 +163,28 @@ def resolve_registry_context(
             "COPILOT_EXTENSIONS_CONTEXT is outside the installation-cell layout"
         ) from error
 
-    manifest_witness = {}
+    manifest_witness: dict[str, str] = {}
     owner = (
         _payload_root(environment, payload_root, manifest_witness=manifest_witness)
         if capture_membership else _payload_root(environment, payload_root)
     )
     helper = _load_context_helper(owner)
-    roots = {}
-    declared = {name: [] for name in ("root", "pluginRoot", "namespaceReceipt")}
+    roots: dict[str, dict[str, str]] = {}
+    declared: dict[str, list[object]] = {
+        name: [] for name in ("root", "pluginRoot", "namespaceReceipt")
+    }
     original_string = getattr(helper, "_string_property", None)
     if capture_membership and callable(original_string):
-        def capture_string(value, name, default=""):
+        def capture_string(value: object, name: str, default: str = "") -> object:
             result = original_string(value, name, default)
             if name in declared:
                 declared[name].append(result)
             return result
 
-        helper._string_property = capture_string
+        helper.__dict__["_string_property"] = capture_string
     original_root = getattr(helper, "_resolve_relative_root", None)
     if capture_membership and callable(original_root):
-        def capture_root(plugin_root, relative, name):
+        def capture_root(plugin_root: Path, relative: str, name: str) -> object:
             resolved_root = original_root(plugin_root, relative, name)
             roots[name] = {
                 "path": str(plugin_root / relative),
@@ -190,10 +192,10 @@ def resolve_registry_context(
             }
             return resolved_root
 
-        helper._resolve_relative_root = capture_root
+        helper.__dict__["_resolve_relative_root"] = capture_root
     try:
-        def resolve():
-            value = helper.resolve_context(
+        def resolve() -> dict[str, Any]:
+            value: dict[str, Any] = helper.resolve_context(
                 context=pointer,
                 plugin_id=_PLUGIN_ID,
                 payload_root=owner,
@@ -201,7 +203,7 @@ def resolve_registry_context(
                 environment=environment,
             )
             source = value.get("source")
-            declared_paths = {}
+            declared_paths: dict[str, str] = {}
             for name, target in (
                 ("root", "payloadRoot"), ("pluginRoot", "pluginRoot"),
                 ("namespaceReceipt", "namespaceReceipt"),
@@ -248,15 +250,17 @@ def resolve_registry_context(
 
         scope = getattr(helper, "_validation_scope", None)
         # Borrow digests of the bytes the original resolver actually validated.
-        resolved = scope(resolve)() if capture_membership and callable(scope) else resolve()
+        resolved: dict[str, Any] = (
+            scope(resolve)() if capture_membership and callable(scope) else resolve()
+        )
         root = Path(resolved["pluginRoot"])
     except Exception as error:
         raise RegistryRootError(str(error)) from error
     finally:
         if capture_membership and callable(original_string):
-            helper._string_property = original_string
+            helper.__dict__["_string_property"] = original_string
         if capture_membership and callable(original_root):
-            helper._resolve_relative_root = original_root
+            helper.__dict__["_resolve_relative_root"] = original_root
     if not root.is_absolute():
         raise RegistryRootError(
             "installation-context validation returned a relative plugin root"

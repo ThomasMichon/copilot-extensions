@@ -1,0 +1,13 @@
+{
+  "comment": "Plan supplementary installables from the composed selection and committed source; the legacy services path refuses registered installables",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    },
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}

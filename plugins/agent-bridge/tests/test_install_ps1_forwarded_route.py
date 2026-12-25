@@ -176,7 +176,8 @@ def test_install_ps1_update_checks_forward_before_lifecycle_actions() -> None:
     assert "Forwarded host bridge route appeared during update -- skipping drain/stop/start" in text
     assert "Active route changed during update -- skipping drain/stop/start" in text
     assert "Forwarded host bridge route still active -- not starting a local daemon" in body
-    assert "Invoke-UpdateDrainStop -Signature $predecessorSignature -TimeoutSec 30" in body
+    assert "Invoke-UpdateDrainStop -Signature $predecessorSignature -TimeoutSec $drainTimeout" in body
+    assert "falling back to a stop-and-restart swap" not in body
     assert "Invoke-UpdateStart -Signature $predecessorSignature" in body
     assert "Invoke-UpdateStart -Signature $predecessorSignature -Message 'Restarting the previous version...'" in body
     assert "Invoke-UpdateStart -Signature $predecessorSignature -Message 'Restarting the previous service...'" in body

@@ -199,30 +199,101 @@ if (-not $env:COPILOT_PLUGIN_INSTALL_STAGED -or
                 # and log. The killed child's stage dir has a dead owner pid, so
                 # the next run's pid-guarded reap cleans it; its half-built slot
                 # has no completion marker, so it is tossed + rebuilt (retry).
-                # Deadline: <NAME>_INSTALL_DEADLINE_SEC, else
-                # COPILOT_PLUGIN_INSTALL_DEADLINE_SEC, else 480s; <=0 disables.
+                # The default bounds output inactivity, not a progressing build
+                # followed by cutover. Explicit deadline overrides retain their
+                # elapsed-time meaning; <=0 disables.
                 $__wdDeadline = 480
                 $__wdEnvVar = (($__selfStageName -replace '[^A-Za-z0-9]+', '_').ToUpper()) + '_INSTALL_DEADLINE_SEC'
                 $__wdRaw = [Environment]::GetEnvironmentVariable($__wdEnvVar)
                 if (-not $__wdRaw) { $__wdRaw = $env:COPILOT_PLUGIN_INSTALL_DEADLINE_SEC }
                 if ($__wdRaw) { [void][int]::TryParse([string]$__wdRaw, [ref]$__wdDeadline) }
+                $__wdExplicit = [bool]$__wdRaw
+                if (Get-Variable -Name 'InstallerWatchdogDefaultApplied' -ValueOnly -ErrorAction SilentlyContinue) {
+                    $__wdExplicit = $false
+                }
                 $__selfStageArgs = (@('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $__selfStagedEntry) + $__selfStageFwd |
                     ForEach-Object {
                         '"' + ([regex]::Replace(
                             [regex]::Replace([string]$_, '(\\*)"', '$1$1\"'), '(\\+)$', '$1$1'
                         )) + '"'
                     }) -join ' '
-                $__wdChild = Start-Process -FilePath $__selfStageExe -PassThru -NoNewWindow `
-                    -WorkingDirectory $env:USERPROFILE `
-                    -ArgumentList $__selfStageArgs
+                $__wdStart = New-Object System.Diagnostics.ProcessStartInfo
+                $__wdStart.FileName = $__selfStageExe
+                $__wdStart.Arguments = $__selfStageArgs
+                $__wdStart.WorkingDirectory = $env:USERPROFILE
+                $__wdStart.UseShellExecute = $false
+                $__wdStart.CreateNoWindow = $true
+                $__wdStart.RedirectStandardOutput = $true
+                $__wdStart.RedirectStandardError = $true
+                $__wdChild = [Diagnostics.Process]::Start($__wdStart)
                 # Windows PowerShell must retain the handle before waiting to preserve ExitCode.
                 $null = $__wdChild.Handle
-                if ($__wdDeadline -gt 0 -and -not $__wdChild.WaitForExit($__wdDeadline * 1000)) {
-                    try { & taskkill.exe /PID $__wdChild.Id /T /F 2>&1 | Out-Null } catch {}
-                    try { Stop-Process -Id $__wdChild.Id -Force -ErrorAction SilentlyContinue } catch {}
+                $__wdClock = [Diagnostics.Stopwatch]::StartNew()
+                $__wdLastOutput = 0L
+                $__wdRootExitAt = -1L
+                $__wdExpired = $false
+                $__wdFailure = $null
+                $__wdOutputCancel = New-Object System.Threading.CancellationTokenSource
+                $__wdPipes = @(
+                    @{ Stream = $__wdChild.StandardOutput.BaseStream; Sink = [Console]::OpenStandardOutput(); Buffer = (New-Object byte[] 8192); Read = $null; Write = $null; Done = $false },
+                    @{ Stream = $__wdChild.StandardError.BaseStream; Sink = [Console]::OpenStandardError(); Buffer = (New-Object byte[] 8192); Read = $null; Write = $null; Done = $false }
+                )
+                try {
+                    foreach ($__wdPipe in $__wdPipes) {
+                        $__wdPipe.Read = $__wdPipe.Stream.ReadAsync($__wdPipe.Buffer, 0, $__wdPipe.Buffer.Length)
+                    }
+                    while ($true) {
+                        foreach ($__wdPipe in $__wdPipes) {
+                            if ($__wdPipe.Write -and $__wdPipe.Write.IsCompleted) {
+                                $null = $__wdPipe.Write.GetAwaiter().GetResult()
+                                $__wdPipe.Write = $null
+                                $__wdLastOutput = $__wdClock.ElapsedMilliseconds
+                                $__wdPipe.Read = $__wdPipe.Stream.ReadAsync($__wdPipe.Buffer, 0, $__wdPipe.Buffer.Length)
+                            }
+                            if (-not $__wdPipe.Done -and -not $__wdPipe.Write -and $__wdPipe.Read.IsCompleted) {
+                                $__wdCount = $__wdPipe.Read.GetAwaiter().GetResult()
+                                if ($__wdCount -eq 0) {
+                                    $__wdPipe.Done = $true
+                                } else {
+                                    $__wdLastOutput = $__wdClock.ElapsedMilliseconds
+                                    $__wdPipe.Write = $__wdPipe.Sink.WriteAsync(
+                                        $__wdPipe.Buffer, 0, $__wdCount, $__wdOutputCancel.Token
+                                    )
+                                }
+                            }
+                        }
+                        if ($__wdChild.HasExited) {
+                            if ($__wdRootExitAt -lt 0) { $__wdRootExitAt = $__wdClock.ElapsedMilliseconds }
+                            # Descendants can retain inherited pipes after the installer has completed.
+                            if (($__wdPipes[0].Done -and $__wdPipes[1].Done) -or
+                                ($__wdClock.ElapsedMilliseconds - $__wdRootExitAt -ge 2000)) { break }
+                        } else {
+                            $__wdElapsed = $__wdClock.ElapsedMilliseconds
+                            if (-not $__wdExplicit) { $__wdElapsed -= $__wdLastOutput }
+                            if ($__wdDeadline -gt 0 -and $__wdElapsed -ge ([long]$__wdDeadline * 1000)) {
+                                $__wdExpired = $true
+                                break
+                            }
+                        }
+                        Start-Sleep -Milliseconds 20
+                    }
+                } catch {
+                    $__wdFailure = $_
+                } finally {
+                    if ($__wdExpired -or $__wdFailure) {
+                        try { & taskkill.exe /PID $__wdChild.Id /T /F 2>&1 | Out-Null } catch {}
+                        try { Stop-Process -Id $__wdChild.Id -Force -ErrorAction SilentlyContinue } catch {}
+                    }
+                    $__wdOutputCancel.Cancel()
+                    foreach ($__wdPipe in $__wdPipes) { $__wdPipe.Stream.Dispose() }
+                    $__wdOutputCancel.Dispose()
+                }
+                if ($__wdFailure) { throw $__wdFailure }
+                if ($__wdExpired) {
                     $__wdLog = Join-Path (Join-Path $env:USERPROFILE ".$__selfStageName") 'reconcile.err.log'
                     try {
-                        Add-Content -LiteralPath $__wdLog -Value ("[{0}] WATCHDOG-KILL {1}: install exceeded {2}s deadline (child pid {3}); killed tree. Slot lacks a completion marker -> will be tossed + retried. Stage: {4}" -f ((Get-Date).ToUniversalTime().ToString('s') + 'Z'), $__selfStageName, $__wdDeadline, $__wdChild.Id, $__selfStageDir)
+                        $__wdKind = if ($__wdExplicit) { 'elapsed-time' } else { 'output-inactivity' }
+                        Add-Content -LiteralPath $__wdLog -Value ("[{0}] WATCHDOG-KILL {1}: install exceeded {2}s {5} deadline (child pid {3}); killed tree. Inspect incoming readiness and selections before retrying. Stage: {4}" -f ((Get-Date).ToUniversalTime().ToString('s') + 'Z'), $__selfStageName, $__wdDeadline, $__wdChild.Id, $__selfStageDir, $__wdKind)
                     } catch {}
                     exit 124
                 }
@@ -295,7 +366,6 @@ function Install-AgentSshPackage {
     param(
         [Parameter(Mandatory = $true)][string]$Python,
         [Parameter(Mandatory = $true)][string]$Source,
-        [string[]]$Dependencies = @(),
         [string]$UvCommand
     )
 
@@ -304,21 +374,8 @@ function Install-AgentSshPackage {
         Push-Location -LiteralPath $Source
         try {
             [IO.Directory]::SetCurrentDirectory($Source)
-            $resolvedVenueCopilot = Resolve-VenueCopilot
-            $dependencyArgs = @('--python', $Python, '--quiet', 'pyyaml>=6.0.3') + $Dependencies
-            if ($resolvedVenueCopilot -and $Dependencies -contains $resolvedVenueCopilot) {
-                $dependencyArgs += @('--reinstall-package', 'agent-venue-copilot')
-            }
-            $resolvedPluginResolve = Resolve-PluginResolve
-            if ($resolvedPluginResolve -and $Dependencies -contains $resolvedPluginResolve) {
-                $dependencyArgs += @('--reinstall-package', 'agent-plugin-resolve', '--refresh-package', 'agent-plugin-resolve')
-            }
-            $depResult = Invoke-UvPipInstallResilient -UvCommand $UvCommand -Arguments $dependencyArgs
-            if ($depResult.ExitCode -ne 0) {
-                if ($depResult.Output) { Write-Host ($depResult.Output | Out-String) }
-                Write-Fail 'Selected dependency installation failed'
-                return $false
-            }
+            # One transaction resolves every vendored lib via [tool.uv.sources];
+            # each lib's [tool.uv] cache-keys rebuilds it when its source changes.
             $pkgResult = Invoke-UvPipInstallResilient -UvCommand $UvCommand -PayloadDirToScrub $Source -Arguments @('--python', $Python, $Source, '--quiet')
             if ($pkgResult.ExitCode -eq 0) { return $true }
             if ($pkgResult.Output) { Write-Host ($pkgResult.Output | Out-String) }
@@ -351,31 +408,50 @@ function Resolve-VendoredLib {
         return (Resolve-Path $candidate).Path
     }
 
-    # 3. Git repo registry (~/.git-repos) -- use Python for safe YAML parsing
+    # 3. Optional registry lookup uses only prepared Python and bundled support.
     $gitRepos = Join-Path $env:USERPROFILE '.git-repos'
     if (Test-Path $gitRepos) {
+        $registryCallerPath = $env:PATH
         try {
-            $result = & python3 -c @"
-import pathlib, os
-try:
-    import yaml
-except ImportError:
+            $readerDir = $PSScriptRoot
+            if (-not [IO.File]::Exists((Join-Path $readerDir 'resolve_effective_config.py'))) {
+                $readerDir = Join-Path $PSScriptRoot '../../agent-index/scripts'
+            }
+            foreach ($name in @('resolve_effective_config.py', 'config_schema.py', 'config_yaml.py')) {
+                if (-not [IO.File]::Exists((Join-Path $readerDir $name))) {
+                    throw 'Optional registry reader support is unavailable.'
+                }
+            }
+            $python = Get-BootstrapPython
+            if (-not $python) { throw 'Prepared registry interpreter is unavailable.' }
+            . (Join-Path (Get-SshInstallerSupport) 'bootstrap-uv.ps1')
+            $probe = @'
+import pathlib, os, sys
+sys.path.insert(0, sys.argv[1])
+from resolve_effective_config import _load_yaml_mapping
+state, reg = _load_yaml_mapping(pathlib.Path(sys.argv[2]))
+if state != "ready":
     raise SystemExit(1)
-reg = yaml.safe_load(pathlib.Path.home().joinpath('.git-repos').read_text())
 repo = (reg or {}).get('repos', {}).get('copilot-extensions', {})
 if repo:
     p = repo.get('path', os.path.join(reg.get('srcroot', ''), 'copilot-extensions'))
     p = os.path.expanduser(p)
-    lib = os.path.join(p, 'libs', '$LibName')
+    lib = os.path.join(p, 'libs', sys.argv[3])
     if os.path.isfile(os.path.join(lib, 'pyproject.toml')):
         print(lib)
         raise SystemExit(0)
 raise SystemExit(1)
-"@ 2>$null
+'@
+            $nativeError = ''
+            $result = Invoke-Hidden -FilePath $python -ArgList @(
+                '-I', '-S', '-B', '-X', 'utf8', '-c', $probe, $readerDir, $gitRepos, $LibName
+            ) -Environment (Get-UvBootstrapEnvironment) -InputText '' -ErrorOutput ([ref]$nativeError) `
+                -TimeoutMilliseconds 30000 -CleanupMilliseconds 3000 `
+                -CaptureEncoding ([Text.UTF8Encoding]::new($false))
             if ($LASTEXITCODE -eq 0 -and $result) {
                 return $result.Trim()
             }
-        } catch { }
+        } catch { } finally { $env:PATH = $registryCallerPath }
     }
 
     # 4. Common checkout path (repo exists but registry absent/stale)
@@ -393,6 +469,7 @@ raise SystemExit(1)
 # checkout has no `$PluginDir\libs\<lib>` copy for any of them.
 function Resolve-SshManager { return (Resolve-VendoredLib -LibName 'ssh-manager') }
 function Resolve-AgentProcutil { return (Resolve-VendoredLib -LibName 'agent-procutil') }
+function Resolve-DropinRegistry { return (Resolve-VendoredLib -LibName 'dropin-registry') }
 function Resolve-VenueCopilot { return (Resolve-VendoredLib -LibName 'venue-copilot') }
 function Resolve-Zdd { return (Resolve-VendoredLib -LibName 'zdd') }
 function Resolve-RemoteLoginShell { return (Resolve-VendoredLib -LibName 'remote-login-shell') }
@@ -401,52 +478,69 @@ function Resolve-MachineTransport { return (Resolve-VendoredLib -LibName 'machin
 function Resolve-PluginResolve { return (Resolve-VendoredLib -LibName 'plugin-resolve') }
 
 function Ensure-UvIndex {
+    param([Parameter(Mandatory)][string]$UvCommand)
     if ($env:UV_INDEX_URL -or $env:UV_DEFAULT_INDEX) { return }
-    $idx = ''
-    foreach ($candidate in @('pip', 'pip3')) {
-        $pipCommand = Get-Command $candidate -ErrorAction SilentlyContinue
-        if (-not $pipCommand) { continue }
-        $result = Invoke-NativeCapture { & $pipCommand.Source config get global.index-url }
-        if ($result.ExitCode -eq 0 -and $result.Output) {
-            $idx = ('' + $result.Output).Trim()
-            if ($idx) { break }
-        }
+    $helper = Join-Path (Get-SshInstallerSupport) 'installer_pip_index.py'
+    if (-not (Test-Path -LiteralPath $helper -PathType Leaf)) {
+        throw 'The index reader is not prepared; use the owning source-preparation flow.'
     }
-    if (-not $idx) {
-        foreach ($path in @(
-            [string]$env:PIP_CONFIG_FILE,
-            (Join-Path $env:USERPROFILE '.config\pip\pip.conf'),
-            (Join-Path $env:USERPROFILE '.pip\pip.conf'),
-            'C:\ProgramData\pip\pip.ini'
-        )) {
-            if (-not $path -or -not (Test-Path $path)) { continue }
-            $line = Select-String -Path $path -Pattern '^\s*index-url\s*=' | Select-Object -First 1
-            if ($line) {
-                $idx = ($line.Line -replace '^\s*index-url\s*=\s*', '').Trim()
-                if ($idx) { break }
-            }
-        }
+    $python = Get-BootstrapPython
+    if (-not $python) { throw 'The index reader requires prepared uv-managed bootstrap Python' }
+    $sitePrefix = ''
+    if ($env:VIRTUAL_ENV -and (Test-Path -LiteralPath (Join-Path $env:VIRTUAL_ENV 'pyvenv.cfg'))) {
+        $sitePrefix = $env:VIRTUAL_ENV
+    } elseif ($env:CONDA_PREFIX -and (Test-Path -LiteralPath (Join-Path $env:CONDA_PREFIX 'conda-meta') -PathType Container)) {
+        $sitePrefix = $env:CONDA_PREFIX
     }
+    if ($sitePrefix -and -not [IO.Path]::IsPathRooted($sitePrefix)) {
+        $sitePrefix = [IO.Path]::GetFullPath((Join-Path (Get-Location).Path $sitePrefix))
+    }
+    $readerArguments = @('-I', '-B', '-X', 'utf8', $helper, '--uv', $UvCommand, '--json')
+    if ($sitePrefix) { $readerArguments += @('--site-prefix', $sitePrefix) }
+    $previousDirectory = [IO.Directory]::GetCurrentDirectory()
+    Push-Location -LiteralPath $PluginDir
+    try {
+        [IO.Directory]::SetCurrentDirectory($PluginDir)
+        $result = Invoke-NativeCapture { & $python @readerArguments }
+    } finally {
+        Pop-Location
+        [IO.Directory]::SetCurrentDirectory($previousDirectory)
+    }
+    if ($result.ExitCode -ne 0) { throw "Package index configuration reader failed: $($result.Output)" }
+    $idx = if ($result.Output) { $result.Output | ConvertFrom-Json } else { '' }
     if ($idx) {
         $env:UV_DEFAULT_INDEX = $idx
         Write-Step 'uv index derived from pip config (governed-feed bridge)'
     }
 }
 
-function Resolve-PythonCommand {
-    foreach ($candidate in @('python', 'python3', 'py')) {
-        $found = Get-Command $candidate -ErrorAction SilentlyContinue
-        if ($found) {
-            $prevEAP = $ErrorActionPreference
-            $ErrorActionPreference = 'Continue'
-            try {
-                $testOut = & $found.Source --version 2>&1
-                if ($LASTEXITCODE -eq 0 -and $testOut -match 'Python') { return $found.Source }
-            } catch { }
-            $ErrorActionPreference = $prevEAP
+function New-SshApplicationVenv {
+    $support = Get-SshInstallerSupport
+    . (Join-Path $support 'bootstrap-uv.ps1')
+    $environment = Get-UvBootstrapEnvironment
+    $environment.UV_CONFIG_FILE = $null
+    $environment.UV_NO_CONFIG = '1'
+    $previous = @{}
+    try {
+        foreach ($name in $environment.Keys) {
+            $previous[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
+            if ($null -eq $environment[$name]) {
+                Remove-Item -LiteralPath "Env:\$name" -ErrorAction SilentlyContinue
+            } else {
+                [Environment]::SetEnvironmentVariable($name, $environment[$name], 'Process')
+            }
+        }
+        return (New-SignedVenv -VenvDir $VenvDir -VenvPython $VenvPython -PythonVersion '3.12' `
+            -UvCommand $uvPath -RequireSignedBase ($env:OS -eq 'Windows_NT') -AllowExisting $true -WithoutPip)
+    } finally {
+        foreach ($name in $previous.Keys) {
+            if ($null -eq $previous[$name]) {
+                Remove-Item -LiteralPath "Env:\$name" -ErrorAction SilentlyContinue
+            } else {
+                [Environment]::SetEnvironmentVariable($name, $previous[$name], 'Process')
+            }
         }
     }
-    return $null
 }
 
 $PluginDir = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
@@ -565,26 +659,13 @@ function Remove-ConsoleTrampolines {
 # anything else (a git checkout) => local.
 # === install-contract:v4 marker/toss helpers (#935) ===
 function Get-BootstrapPython {
-    <# A python to run the stdlib-only versioned_runtime.py helper (#935).
-       Prefers the freshly-built slot venv python ($VenvDir, present at
-       mark-complete before the link is swapped), then the active link's
-       python, then a real base python via the `py` launcher -- avoiding the
-       Windows Store 'python' alias stub. Returns $null if none. #>
     if ($WheelProfile) { return $WheelPython }
-    foreach ($d in @($VenvDir, $LinkDir)) {
-        # Windows venv layout first; `bin/python` is the POSIX layout pwsh sees off Windows.
-        if ($d) { foreach ($rel in 'Scripts\python.exe', 'bin/python') { $p = Join-Path $d $rel; if (Test-Path $p) { return $p } } }
+    if ($Action -eq 'uninstall') {
+        . (Join-Path $PSScriptRoot 'uninstall-runtime.ps1')
+        return Get-UninstallPython
     }
-    if (Get-Command py -ErrorAction SilentlyContinue) {
-        $launcher = (Get-Command py -ErrorAction Stop).Source
-        $exe = (Invoke-Hidden -FilePath $launcher -ArgList @('-3', '-c', 'import sys; print(sys.executable)')).Trim()
-        if ($LASTEXITCODE -eq 0 -and $exe -and (Test-Path $exe)) { return $exe }
-    }
-    foreach ($cand in 'python3', 'python') {
-        $c = Get-Command $cand -ErrorAction SilentlyContinue
-        if ($c -and $c.Source -notmatch 'WindowsApps') { return $c.Source }
-    }
-    return $null
+    if (-not $script:SshInstallerSelection) { Initialize-SshBootstrap -Operation Inspect }
+    return $script:SshInstallerSelection.Python
 }
 
 function Get-PayloadHash {
@@ -781,7 +862,7 @@ function Materialize-SnapshotLibs {
     param([Parameter(Mandatory)][string]$SnapshotDir)
     $libsDir = Join-Path $SnapshotDir 'libs'
     if (-not (Test-Path $libsDir)) { New-Item -ItemType Directory -Path $libsDir -Force | Out-Null }
-    foreach ($lib in @('agent-procutil', 'ssh-manager', 'venue-copilot', 'zdd', 'remote-login-shell', 'fleet-contracts', 'machine-transport', 'plugin-resolve', 'update-driver', 'single-instance-lease')) {
+    foreach ($lib in @('agent-procutil', 'dropin-registry', 'ssh-manager', 'venue-copilot', 'zdd', 'remote-login-shell', 'fleet-contracts', 'machine-transport', 'plugin-resolve', 'update-driver', 'single-instance-lease', 'configuration-layers', 'cli-core', 'killswitch')) {
         $source = Resolve-VendoredLib -LibName $lib
         if (-not $source) { throw "Cannot locate required snapshot library: $lib" }
         $destination = Join-Path $libsDir $lib
@@ -801,7 +882,7 @@ function Materialize-SnapshotLibs {
         $text = [regex]::Replace($text, '(?ms)(^\[tool\.uv\.sources\][ \t]*\r?\n)(.*?)(?=^\[|\z)', {
             param($table)
             $body = $table.Groups[2].Value
-            foreach ($lib in @('agent-procutil', 'ssh-manager', 'venue-copilot', 'zdd', 'remote-login-shell', 'fleet-contracts', 'machine-transport', 'plugin-resolve', 'update-driver', 'single-instance-lease')) {
+            foreach ($lib in @('agent-procutil', 'dropin-registry', 'ssh-manager', 'venue-copilot', 'zdd', 'remote-login-shell', 'fleet-contracts', 'machine-transport', 'plugin-resolve', 'update-driver', 'single-instance-lease', 'configuration-layers', 'cli-core', 'killswitch')) {
                 $pattern = '(?m)^(?![ \t]*#)([^\r\n]*?)path\s*=\s*"\.\./\.\./libs/' + [regex]::Escape($lib) + '"([^\r\n]*)(\r?)$'
                 $body = [regex]::Replace($body, $pattern, {
                     param($entry)
@@ -827,6 +908,30 @@ function Materialize-SnapshotInstallerEngine {
         $source = Resolve-SnapshotInstallerEngineSource -Ext $ext
         $destination = Join-Path $scriptsDir $name
         if ([System.IO.Path]::GetFullPath($source) -ne [System.IO.Path]::GetFullPath($destination)) {
+            Copy-Item -LiteralPath $source -Destination $destination -Force
+        }
+    }
+    $support = Get-SshInstallerSupport
+    foreach ($name in @(
+        'installer_pip_index.py', 'installer_dependency_policy.py', 'installer_dependency_config.py',
+        'resolve_effective_config.py', 'config_schema.py', 'config_yaml.py',
+        'bootstrap-uv.sh', 'bootstrap-uv.ps1', 'installer-instance-python-version.txt',
+        'native_owned.sh', 'native_capture.sh', 'bootstrap-capture.ps1', 'bootstrap-capture.exe'
+    )) {
+        $source = Join-Path $PSScriptRoot $name
+        if (-not [IO.File]::Exists($source)) {
+            $source = if ($name -in @('native_owned.sh', 'native_capture.sh')) {
+                Join-Path $PSScriptRoot "../../../libs/agent-procutil/src/agent_procutil/$name"
+            } elseif ($name -in @('resolve_effective_config.py', 'config_schema.py', 'config_yaml.py')) {
+                Join-Path $PSScriptRoot "../../agent-index/scripts/$name"
+            } else { Join-Path $support $name }
+        }
+        if (-not [IO.File]::Exists($source) -and $name -like 'bootstrap-capture.*') {
+            $source = Join-Path $PSScriptRoot "_bootstrap_python/$name"
+        }
+        if (-not [IO.File]::Exists($source)) { throw "Snapshot installer support is unavailable: $name" }
+        $destination = Join-Path $scriptsDir $name
+        if ([IO.Path]::GetFullPath($source) -ne [IO.Path]::GetFullPath($destination)) {
             Copy-Item -LiteralPath $source -Destination $destination -Force
         }
     }
@@ -906,7 +1011,9 @@ function Test-SnapshotReusable {
         'libs\remote-login-shell\pyproject.toml',
         'libs\fleet-contracts\pyproject.toml',
         'libs\machine-transport\pyproject.toml',
-        'libs\plugin-resolve\pyproject.toml'
+        'libs\plugin-resolve\pyproject.toml',
+        'libs\cli-core\pyproject.toml',
+        'libs\killswitch\pyproject.toml'
     )) {
         if (-not (Test-Path (Join-Path $SnapshotDir $rel))) { return $false }
     }
@@ -1141,6 +1248,16 @@ function Set-SshRuntimeVersion([string]$Version) {
 
 $PackageVersion = $SrcVersion
 $NativeWheelSelection = $null
+. (Join-Path $PSScriptRoot 'installer-bootstrap.ps1')
+$script:SshInstallerSelection = $null
+if (-not $WheelProfile -and -not $DryRun -and $Action -in @('install', 'update', 'provision')) {
+    Initialize-SshBootstrap -Operation Prepare
+} elseif (-not $WheelProfile -and $Action -in @('stamp', 'status') -and (
+    (Test-Path Env:\COPILOT_EXTENSIONS_RUNTIME_SOURCE_PIN) -or
+    (Get-Item -LiteralPath (Join-Path $PluginDir 'runtime-source.json') -Force -ErrorAction SilentlyContinue)
+)) {
+    Initialize-SshBootstrap -Operation Inspect
+}
 Initialize-SourceRuntime
 if ($WheelProfile) {
     $NativeWheelSelection = Get-NativeWheelSelection -Python $WheelPython `
@@ -1195,17 +1312,9 @@ if (-not (Test-Path $PkgSrcDir)) {
     exit 1
 }
 
-$pythonCmd = if ($WheelProfile) { $WheelPython } else { Resolve-PythonCommand }
-if (-not $pythonCmd) {
-    Write-Fail 'Python not found on PATH (need 3.10+)'
-    exit 1
-}
-Write-Ok "Python: $pythonCmd"
-
 if ($WheelProfile) {
     $uvPath = (Get-Command $WheelUv -CommandType Application -ErrorAction Stop).Source
 } else {
-    Ensure-UvIndex
     $uvPath = Ensure-Uv -InstallRoot $InstallDir
 }
 
@@ -1221,7 +1330,7 @@ Write-Ok "Directories: $InstallDir"
 # re-runs this installer only when the deployed version drifts from the payload.
 $BinHookDir = Join-Path $InstallDir 'bin'
 if (-not (Test-Path $BinHookDir)) { New-Item -ItemType Directory -Path $BinHookDir -Force | Out-Null }
-foreach ($h in @('killswitch_mutation.py', 'bootstrap-check.ps1', 'bootstrap-check.sh', 'bootstrap-killswitch-guard.ps1', 'bootstrap-killswitch-guard.sh', 'emit-mesh-pointer.ps1', 'emit-mesh-pointer.sh')) {
+foreach ($h in @('killswitch_mutation.py', 'bootstrap-check.ps1', 'bootstrap-check.sh', 'bootstrap-killswitch-json-query.awk', 'bootstrap-killswitch-uv.sh', 'bootstrap-killswitch-python-version.txt', 'bootstrap-killswitch-guard.ps1', 'bootstrap-killswitch-guard.sh', 'emit-mesh-pointer.ps1', 'emit-mesh-pointer.sh')) {
     $hSrc = Join-Path $PSScriptRoot $h
     if (Test-Path $hSrc) { Copy-Item $hSrc (Join-Path $BinHookDir $h) -Force }
 }
@@ -1229,26 +1338,18 @@ Write-Ok "Session-start hook: $BinHookDir\bootstrap-check.ps1"
 
 [void](Invoke-VersionedSlotClean)
 if (-not $script:RuntimeConstructionReuse) {
+if (-not $WheelProfile) { Ensure-UvIndex -UvCommand $uvPath }
 if ($Force -or -not (Test-Path $VenvPython)) {
     Invoke-VersionedSlotClean
-    if ($uvPath) {
-        if (-not (New-SignedVenv -VenvDir $VenvDir -VenvPython $VenvPython -PythonVersion '3.10' -UvCommand $uvPath -RequireSignedBase ($env:OS -eq 'Windows_NT') -AllowExisting $true -WithoutPip)) {
-            Write-Step 'uv/signed-Python venv creation failed -- falling back to system python -m venv'
-            $fallback = Invoke-NativeCapture { & $pythonCmd -m venv $VenvDir }
-            if ($fallback.ExitCode -ne 0) {
-                if ($fallback.Output) { Write-Host ($fallback.Output | Out-String) }
-                Write-Fail "Failed to create venv at $VenvDir"
-                exit 1
-            }
-        }
+    $created = if ($WheelProfile) {
+        New-SignedVenv -VenvDir $VenvDir -VenvPython $VenvPython -PythonVersion '3.12' `
+            -UvCommand $uvPath -RequireSignedBase ($env:OS -eq 'Windows_NT') -AllowExisting $true -WithoutPip
     } else {
-        Write-Step 'uv unavailable -- falling back to python -m venv'
-        $signedBase = Get-SignedBasePython
-        if ($signedBase) {
-            & $signedBase -m venv --copies $VenvDir 2>&1 | Out-Null
-        } else {
-            & $pythonCmd -m venv $VenvDir 2>&1 | Out-Null
-        }
+        New-SshApplicationVenv
+    }
+    if (-not $created) {
+        Write-Fail "Failed to create managed venv at $VenvDir"
+        exit 1
     }
     if (-not (Test-Path $VenvPython)) {
         Write-Fail "Venv creation failed -- $VenvPython not found"
@@ -1297,25 +1398,18 @@ if (-not $machineTransportDir) {
     Write-Fail 'Cannot locate machine-transport library'
     exit 1
 }
-$vendoredDependencies = @(
-    $agentProcutilDir,
-    (Join-Path $PluginDir 'libs\dropin-registry'),
-    $sshManagerDir,
-    $venueCopilotDir,
-    $zddDir,
-    $remoteLoginShellDir,
-    $fleetContractsDir,
-    $machineTransportDir,
-    (Resolve-PluginResolve)
-)
-if (-not $vendoredDependencies[-1]) {
+$dropinRegistryDir = Resolve-DropinRegistry
+if (-not $dropinRegistryDir) {
+    Write-Fail 'Cannot locate dropin-registry library'
+    exit 1
+}
+if (-not (Resolve-PluginResolve)) {
     Write-Fail 'Cannot locate plugin-resolve library'
     exit 1
 }
 $pkgInstalled = Install-AgentSshPackage `
     -Python $VenvPython `
     -Source $PluginDir `
-    -Dependencies $vendoredDependencies `
     -UvCommand $uvPath
 $ErrorActionPreference = $prevEAP
 if (-not $pkgInstalled) {
@@ -1376,8 +1470,8 @@ if ($sourcePublication) {
         $env:COPILOT_EXTENSIONS_INSTALL_PROJECT_ROOT
     } else { (Get-Location).Path }
     $result = Invoke-Hidden -FilePath (Get-BootstrapPython) -ArgList @(
-        '-I', '-B', '-X', 'utf8', (Join-Path $sourcePath 'scripts/command_binding.py'),
-        '--payload-root', $sourcePath, '--source-payload-root', $sourcePath,
+        '-I', '-B', '-X', 'utf8', (Join-Path $PluginDir 'scripts/command_binding.py'),
+        '--payload-root', $PluginDir, '--source-payload-root', $sourcePath,
         '--plugin-id', 'agent-ssh', '--legacy-root', $InstallDir,
         '--project-root', $publicationProject, '--publish-legacy', '--write-manifest'
     ) -InputText ($manifest | ConvertTo-Json -Depth 8 -ErrorAction Stop)

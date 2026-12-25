@@ -264,6 +264,71 @@ owner-v3 storage and serving adoption. It is read-only and capability-selected;
 unbound/prior hosts remain usable for their existing operations. A returned
 cursor is not an ACK or a handled-review baseline.
 
+### Original active-operation recovery library
+
+The executing core's `review_recovery.recovery_contract()` declares
+`agent-pull-requests.retained-active-review-recovery/v1`. Its source-only
+`ReplayStore.inspect_retained_review` reads a scoped original v1 active
+operation without live execution admission, including after terminal closure
+or reopen. It preserves the immutable intent, original attempt, native receipts
+and unattempted actions. Prepared/mapping and compact representations are not
+selected by this reader.
+
+`review_recovery.reconcile_review` requires the existing owner's actual typed
+protected context and a finite invocation budget. It calls that context's
+original reconciliation method, accepts only attributable native readback and
+records it through the original-attempt receipt transaction. Principal/scope,
+current authority, credential binding and expiry remain checked; matching
+current content or vote cannot confirm an old effect. Unsupported actions stay
+unknown. It never admits an operation, allocates an attempt or enters a sender.
+An uncertain receipt replacement is read through the same owner, not resent.
+No new recovery deadline is attached to an active operation.
+
+The library does not itself select retained-volume adoption, configure a
+protected factory or substitute observation credentials. Existing `inspect`
+and submission defaults remain unchanged.
+
+### Original active-operation inspection
+
+An explicitly selected recorded terminal host can adopt original active v1
+operations using the [existing local transition](../../../services/pr/README.md#original-active-operation-inspection).
+Its capabilities retain the exact terminal body-reading operation list and
+add a separate `retained_active_review_contract`:
+
+```json
+{
+  "protocol": "agent-pull-requests.retained-active-review-inspection/v1",
+  "operations": ["inspect"],
+  "representation": "original_active_v1",
+  "storage_extension": "retained_active_review_version:1",
+  "effects": "none",
+  "reconciliation": false,
+  "max_response_bytes": 1048576
+}
+```
+
+Native and Gateway clients negotiate this declaration before sending the
+existing scoped `inspect` request, selecting that protocol in
+`workspace_contract`. `WorkspaceTools` exposes `pr_workspace_inspect` only when
+that optional contract is supported. A prior body-only client keeps its
+original reads; a missing or incompatible declaration never falls back to
+submission, acquisition or a less restrictive inspection path.
+
+Inspection returns the original intent and action/attempt/receipt state,
+including its permanent `recovery_only` marker, without live execution
+admission. It remains usable after closure/reopen and does not change owner
+bytes. Wrong scope, unimported operations and prepared/compact representations
+refuse. This optional contract configures no protected context and exposes no
+reconcile or receipt-confirmation operation; library readback still requires
+the original actual protected owner.
+
+The negotiated inspection response has a one-MiB bound within the existing
+Gateway channel's response ceiling; ordinary workspace responses keep their
+32-KiB bound. The request size is unchanged. This covers the full bounded
+original intent and action receipts, not only small comment bodies.
+Receipt validation derives each action's allowable growth from the preserved
+operation reservation rather than assuming the default receipt capacity.
+
 ## Optional local comment preparation
 
 An existing host may supply `WorkspaceTools(client, comment_preparer=prepare)`.
@@ -302,6 +367,144 @@ fresh write GUID. Without a retained record, this pure seam cannot discover a
 previous preparation or enforce cross-call uniqueness. Confirmed retries use
 the durable submitted intent, not another preparation call. Durable allocation,
 automatic installed-host adoption and other publisher surfaces remain open.
+
+## Read-only client profiles
+
+The optional `workspace --client-profile NAME` frontdoor constructs the existing
+authenticated ServiceCaller, WorkspaceClient and one-shot facade without a Python
+host embedding. The selected application runtime must already include
+`agent-pull-requests[fleet]` and its `fleet-manager[service-gateway]` dependency
+closure. The ordinary plugin installation does not select that optional extra.
+Missing dependencies report unavailable; a read never installs them, starts a
+service or borrows the watch runtime. Standalone Python applications need no
+Copilot installation or marketplace.
+
+The finite worker uses isolated Python mode in the selected application
+interpreter. The current directory, `PYTHONPATH` and user-site packages cannot
+replace its module or dependencies. Install the optional dependency closure in
+that application runtime rather than injecting source paths.
+
+```text
+agent-pull-requests workspace --client-profile selected capabilities
+agent-pull-requests workspace --client-profile selected load --request request.json
+agent-pull-requests workspace --client-profile selected sync --request -
+agent-pull-requests workspace --client-profile selected materialize --request request.json
+agent-pull-requests workspace --client-profile selected events --request request.json
+```
+
+Only `capabilities`, `load`, `sync`, `materialize` and negotiated `events` are
+exposed. `submit`, `inspect`, `source` and `source-read` refuse before request,
+profile or credential access. Supplying a profile alongside `workspace_host`
+also refuses; it cannot replace an embedding's owner. Without the selector,
+all existing unbound and embedded behavior remains unchanged.
+An ambiguous embedded selection returns exit 4 before worker or stdio access,
+without emitting a response frame.
+
+The existing application root is `AGENT_PULL_REQUESTS_HOME`, or its legacy
+`~/.agent-pull-requests` default. An explicit installation context instead uses
+the canonical installation resolver's active `stateRoot`, validated against the
+selected plugin, payload, cell and governance. A conflicting home override,
+foreign cell, disabled/malformed context or incomplete migration refuses rather
+than falling back to legacy state. No watch runtime-slot capture is required.
+Managed legacy selection follows the installation owner's existing
+`legacy-active` entrypoint decision, including its default-off compatibility
+for an unattributed legacy payload; it does not invent an installation receipt.
+
+The installed console command and `python -m` frontdoors use a dedicated
+fresh-process entry adapter for raw borrowed handles. Importable Python `main()`
+entrypoints do not unwrap caller-owned text or buffered streams: profile
+selection refuses those wrappers without reading or flushing them. This avoids
+discarding prefetched input or placing pending caller output after the worker's
+JSON. Python hosts should use the existing embedding interface rather than call
+the private process-entry adapter inside an already-running interpreter.
+
+The configuration owner adopts the following connection record in that root.
+The paths below are synthetic POSIX examples; Windows references use absolute
+Windows paths with normal JSON escaping. This example does not provision keys,
+tokens, targets, grants, storage or a service:
+
+```json
+{
+  "schema": "agent-pull-requests.workspace-client-profiles",
+  "version": 1,
+  "configuration_owner": {
+    "mode": "application",
+    "plugin": "agent-pull-requests"
+  },
+  "profiles": {
+    "selected": {
+      "gateway_origin": "https://gateway.example",
+      "route_prefix": "/api",
+      "proof_key_file": "/example/private/proof.pem",
+      "access_token_file": "/example/private/access",
+      "gateway_ca": null,
+      "binding": {
+        "fleet": "fleet-a",
+        "gateway": "gateway-a",
+        "slot": "service-a",
+        "namespace": "namespace",
+        "principal": "caller-a",
+        "target": "project",
+        "consumer": "consumer-a",
+        "account": "account-a",
+        "repo": "project/repository"
+      },
+      "scope": {
+        "provider": "azure-devops",
+        "endpoint": "https://dev.azure.com/example",
+        "project_id": "project-id",
+        "repository_id": "repository-id",
+        "principal_id": "reviewer-id"
+      }
+    }
+  }
+}
+```
+
+For an active cell, `configuration_owner.mode` is `namespaced` and the owner
+additionally supplies `marketplace`, exactly matching the canonical receipt's
+`marketplaceId`. This prevents accidental cross-cell profile reuse; it grants no
+permission. Names contain only lowercase ASCII letters, digits, `_` and `-`,
+start with a letter/digit and have at most 64 characters. They are never paths,
+executables, modules or factories. All shown fields are required; unknown or
+duplicate fields, unsupported versions and mismatched owners refuse before
+credential reads or service contact. The record is bounded to 32 KiB.
+
+The proof-key and access-token fields reference externally provisioned absolute
+files through Fleet's existing credential reader. `gateway_ca` is an absolute
+CA-file reference or `null` for platform trust. The token is read afresh for
+each authenticated request. Worktrees still owns target/provider/account
+registration and PR policy; the Gateway and PR host establish actual caller and
+operation permission. Profile labels and expected replay/scope values cannot
+grant or relabel that authority. Request JSON cannot override those inputs.
+No endpoint/account fallback, retry or local observation store is added.
+
+One canonical caller-owned process budget starts before request, profile and
+credential IO: **60 seconds total**, including discovery, chunks, decoding,
+serialization, output and native cleanup. Client request timeouts decrease
+against that same absolute deadline; no request renews it. Request/generation
+limits are unchanged, and output permits JSON escaping expansion. Borrowed
+stdin and stdout remain inside the finite worker, so blocked pipes do not
+escape the deadline. On timeout, exit is nonzero and output may be absent or
+partial; no replacement JSON frame, successful drain or remote rollback is
+inferred. Original unconfirmed physical cleanup retains its process owner.
+The separate prepared-source SDK qualification bounds remain unchanged.
+
+Each invocation negotiates the executing service contract. Older hosts retain
+supported metadata operations without fabricated event support or cursors.
+Materialization selects [bounded chunk groups](workspace-integration.md#negotiated-bounded-chunk-representation)
+only from that peer's optional discovery and qualified serving binding.
+Baseline-only peers keep single-frame reads and honest timeout outcomes.
+The contained source controls exercise fresh-challenge HTTP/WebSocket delivery
+through the finite CLI, including an exactly 16-MiB stored generation (its compact
+wire form omits insignificant JSON whitespace), the 4-MiB pacing regression,
+encoding expansion, mixed-version wire fixtures, rollback and interrupted or
+corrupt groups. These are not installed-old-binary or live-provider qualification.
+Success is response delivery, not cache/journal commit acknowledgement or review
+completion. Event reads do not acknowledge or handle a review. Source release
+is separate from adopting a real profile, preparing its runtime dependencies
+and qualifying real-provider observation; this source feature performs none of
+those operational changes.
 
 ## Exact local source adapter
 

@@ -7,7 +7,7 @@ import logging
 import math
 import os
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -32,6 +32,7 @@ _KNOWN_KEYS = frozenset(
         "kind",
         "repo",
         "task_label",
+        "pr_service",
         "filters",
         "emitter",
         "evaluator",
@@ -41,7 +42,7 @@ _KNOWN_KEYS = frozenset(
         "stale_after_days",
     }
 )
-def _mapping(data: Mapping, key: str) -> dict:
+def _mapping(data: Mapping[str, Any], key: str) -> dict[str, Any]:
     value = data.get(key)
     if not isinstance(value, Mapping):
         raise RegistrarError(
@@ -50,7 +51,7 @@ def _mapping(data: Mapping, key: str) -> dict:
     return dict(value)
 
 
-def _string(data: Mapping, key: str) -> str:
+def _string(data: Mapping[str, Any], key: str) -> str:
     value = data.get(key)
     if not isinstance(value, str) or not value:
         raise RegistrarError(
@@ -59,7 +60,7 @@ def _string(data: Mapping, key: str) -> str:
     return value
 
 
-def _optional_positive_number(data: Mapping, key: str) -> float | None:
+def _optional_positive_number(data: Mapping[str, Any], key: str) -> float | None:
     value = data.get(key)
     if value is None:
         return None
@@ -73,7 +74,7 @@ def _optional_positive_number(data: Mapping, key: str) -> float | None:
     return result
 
 
-def _strings(data: dict, key: str) -> tuple[str, ...]:
+def _strings(data: dict[str, Any], key: str) -> tuple[str, ...]:
     value = data.pop(key, ())
     if not isinstance(value, (list, tuple)) or not all(
         isinstance(item, str) and item for item in value
@@ -84,7 +85,7 @@ def _strings(data: dict, key: str) -> tuple[str, ...]:
     return tuple(dict.fromkeys(value))
 
 
-def _reject_reserved(section: str, data: Mapping, reserved: set[str]) -> None:
+def _reject_reserved(section: str, data: Mapping[str, Any], reserved: set[str]) -> None:
     present = sorted(reserved & set(data))
     if present:
         raise RegistrarError(
@@ -154,7 +155,7 @@ class ReviewerLoopEvaluator:
         evaluator: Any,
         config: ReviewerLoopLifecycleConfig,
         *,
-        clock=None,
+        clock: Callable[[], float] | None = None,
         observation_store_path: str | Path | None = None,
     ) -> None:
         self._evaluator = evaluator
@@ -212,7 +213,7 @@ def _reviewer_loop_payload(task: Mapping[str, Any]) -> Mapping[str, Any] | None:
     return decoded
 
 
-def _reviewer_loop_payload_ref(task: Mapping[str, Any]):
+def _reviewer_loop_payload_ref(task: Mapping[str, Any]) -> Any:
     payload_ref = task.get("payload_ref")
     if not isinstance(payload_ref, str) or not payload_ref:
         return None
@@ -398,7 +399,7 @@ def reviewer_loop_lifecycle_for_task(
 
 
 def active_reviewer_loop_lifecycle_configs(
-    queue,
+    queue: Any,
     *,
     current_machine: str | None,
     current_env: str,
@@ -497,7 +498,7 @@ def _placement_filters(data: object) -> Filters:
     return filters
 
 
-def expand_reviewer_loop(data: Mapping) -> tuple[ProfileDeclaration, ...]:
+def expand_reviewer_loop(data: Mapping[str, Any]) -> tuple[ProfileDeclaration, ...]:
     """Expand one high-level reviewer loop into emitter, evaluator, and pool units.
 
     Child names and the evaluator association default to the loop name. Explicit
@@ -515,6 +516,10 @@ def expand_reviewer_loop(data: Mapping) -> tuple[ProfileDeclaration, ...]:
         )
     if data.get("kind") != "reviewer-loop":
         raise RegistrarError("reviewer-loop kind must be 'reviewer-loop'")
+    if "pr_service" in data and data["pr_service"] is not None:
+        from .pr_reviewer_loops import synthesize_pr_service_reviewer_loop
+
+        data = synthesize_pr_service_reviewer_loop(data)
 
     name = _string(data, "name")
     repo = _string(data, "repo")

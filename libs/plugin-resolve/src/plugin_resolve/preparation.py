@@ -4,12 +4,17 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import functools
 import hashlib
 import io
 import json
+import logging
 import os
 import re
+import shutil
+import stat
 import subprocess
+import sys
 import tarfile
 import tempfile
 import uuid
@@ -18,7 +23,13 @@ from pathlib import Path, PurePosixPath
 from typing import Any, BinaryIO, cast
 
 from .conventions import REMOTE_MARKETPLACE_SOURCE_KINDS, LOCAL_MARKETPLACE_SOURCE_KINDS
-from .marketplace import marketplace_manifest_path
+from .marketplace import load_marketplace, marketplace_manifest_path
+from .promoted_override import (
+    MARKETPLACE_NAME as PROMOTED_MARKETPLACE_NAME,
+    PromotedOverrideError,
+    configured_promoted_footprint_root,
+    resolve_promoted_marketplace_override,
+)
 from .payload import (
     publication_metadata, catalog_metadata, dependencies, plugin_manifest, report_diagnostic,
 )
@@ -35,7 +46,192 @@ from .execution import (
 from .target import bind_target
 from .plugin_auth import plugin_management_environment, redact_plugin_credentials
 
+from .inventory import _cached_origin_url, _require_unlinked_path
+from .remote_identity import normalize_remote
+
 _GIT_SELECTORS = GIT_REPOSITORY_SELECTORS
+_NATIVE_CACHE_MARKER = ".native-cache-complete.json"
+
+
+class _NativeCommandFailure(RuntimeError):
+    """A native plugin command ran against the cache and failed."""
+
+
+def _shareable(definition: dict[str, Any]) -> bool:
+    """Only default-branch GitHub marketplaces are shared across preparations.
+
+    Pinned (ref/sha), path and non-GitHub origins keep the per-preparation temporary cache,
+    so a persisted cache never serves content that differs from what a declaration pins.
+    """
+    origin = definition.get("source")
+    return (
+        set(definition) == {"source"} and isinstance(origin, dict)
+        and set(origin) == {"source", "repo"} and origin["source"] == "github"
+        and isinstance(origin["repo"], str) and bool(origin["repo"])
+    )
+
+
+def _origin_matches(repo: str, url: str | None) -> bool:
+    expected = normalize_remote(f"https://github.com/{repo}.git")
+    actual = normalize_remote(url or "")
+    return expected is not None and actual is not None and expected.casefold() == actual.casefold()
+
+
+def _remove_tree(path: Path) -> None:
+    def writable(function: Callable[..., Any], failed: str, *_: Any) -> None:
+        # Git object files are read-only on Windows.
+        os.chmod(failed, stat.S_IWRITE)
+        function(failed)
+
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=writable)
+    else:
+        shutil.rmtree(path, onerror=writable)
+
+
+def _native_cache_fault(
+    key_dir: Path, definition: dict[str, Any], environment: Mapping[str, str] | None,
+) -> str | None:
+    """Return why a persisted native cache cannot be reused, or None once its identity verifies."""
+    cache = key_dir / "cache"
+    try:
+        if strict_json(key_dir / _NATIVE_CACHE_MARKER) != {"definition": definition}:
+            return "incomplete-or-foreign-cache"
+        clones = 0
+        for clone in sorted((cache / "marketplaces").iterdir()):
+            if not clone.is_dir():
+                continue
+            _require_unlinked_path(cache, clone)
+            _require_unlinked_path(cache, clone / ".git" / "HEAD")
+            if not _origin_matches(definition["source"]["repo"], _cached_origin_url(clone)):
+                return "origin-mismatch"
+            try:
+                # --git-dir pins the clone's own repository: a clone without one must not
+                # resolve through the enclosing repository's HEAD.
+                _git(
+                    clone, "--git-dir", str(clone / ".git"), "rev-parse", "--verify", "--quiet",
+                    "HEAD^{commit}", environment=environment,
+                )
+            except (subprocess.SubprocessError, OSError, ValueError):
+                return "unresolvable-head"
+            clones += 1
+    except (OSError, ValueError):
+        return "unreadable-cache"
+    return None if clones else "no-clone"
+
+
+class _NativeCaches:
+    """Default-branch GitHub marketplace caches persisted in the repository's common Git directory.
+
+    Other origins keep one temporary cache per preparation, deleted when it ends.
+
+    Every worktree of one repository shares a cache per marketplace origin, so a new
+    worktree refreshes (fetches) an unchanged marketplace instead of re-cloning it. A cache
+    is reused only after its recorded identity, origin and HEAD commit verify; otherwise it
+    is discarded, or bypassed with a temporary cache. Each use holds the cache lock only
+    around the native commands that need it, and every degradation is reported.
+    """
+
+    def __init__(
+        self, stack: contextlib.ExitStack, base: Path, environment: Mapping[str, str] | None,
+        outcomes: list[dict[str, Any]],
+    ) -> None:
+        self._stack = stack
+        self._base = base
+        self._environment = environment
+        self._outcomes = outcomes
+        self._refreshed: set[str] = set()
+        self._temporary: dict[str, Path] = {}
+        self._logger = logging.getLogger("plugin-resolve")
+
+    @staticmethod
+    def _key(definition: dict[str, Any]) -> str:
+        # Short on purpose (Windows path budget); the marker records the full definition,
+        # so a collision is discarded as a foreign cache rather than reused.
+        return hashlib.sha256(json.dumps(definition, sort_keys=True).encode()).hexdigest()[:16]
+
+    def _outcome(self, source: str, status: str, reason: str | None = None) -> None:
+        self._outcomes.append({"source": source, "status": status, **({"reason": reason} if reason else {})})
+        if reason:
+            self._logger.warning("%s native marketplace cache: %s (%s)", source, status, reason)
+
+    def _open(
+        self, held: contextlib.ExitStack, key: str, source: str, definition: dict[str, Any],
+    ) -> tuple[Path, bool]:
+        key_dir = self._base / key
+        _require_unlinked_path(self._base, key_dir, allow_missing=True)
+        held.enter_context(checkout_lock(key_dir))
+        root = key_dir / "cache"
+        _require_unlinked_path(self._base, root, allow_missing=True)
+        verified = False
+        if root.exists() and any(root.iterdir()):
+            fault = _native_cache_fault(key_dir, definition, self._environment)
+            if fault is None:
+                verified = True
+            else:
+                (key_dir / _NATIVE_CACHE_MARKER).unlink(missing_ok=True)
+                _remove_tree(root)
+                self._outcome(source, "native-cache-discarded", fault)
+        root.mkdir(parents=True, exist_ok=True)
+        return root, verified
+
+    @contextlib.contextmanager
+    def session(
+        self, source: str, definition: dict[str, Any],
+    ) -> Iterator[tuple[Path, bool, Callable[[], None]]]:
+        """Yield the cache root, whether it needs a refresh first, and a way to invalidate it.
+
+        Entered only when native commands will run; the lock covers just this use.
+        """
+        key = self._key(definition)
+        key_dir = self._base / key
+        with contextlib.ExitStack() as held:
+            root = self._temporary.get(key)
+            persisted = root is None and _shareable(definition)
+            verified = False
+            if persisted:
+                try:
+                    root, verified = self._open(held, key, source, definition)
+                except (OSError, ValueError) as error:
+                    persisted = False
+                    self._outcome(source, "native-cache-unavailable", f"{type(error).__name__}: {error}")
+            if root is None:
+                # Ineligible origin, or the shared cache is unavailable: the original
+                # per-preparation temporary cache, deleted when the preparation ends.
+                root = self._temporary[key] = Path(self._stack.enter_context(
+                    tempfile.TemporaryDirectory(prefix="copilot-venue-cache-"),
+                ))
+            refresh = persisted and verified and key not in self._refreshed
+            if refresh:
+                self._outcome(source, "native-cache-reused")
+
+            def discard() -> None:
+                if persisted:
+                    with contextlib.suppress(OSError):
+                        (key_dir / _NATIVE_CACHE_MARKER).unlink(missing_ok=True)
+                        _remove_tree(key_dir / "cache")
+
+            try:
+                yield root, refresh, discard
+            except (_NativeCommandFailure, subprocess.TimeoutExpired):
+                # A native command ran against this cache and failed: drop it. Credential,
+                # executable and cancellation errors never reach here, so they keep it.
+                discard()
+                raise
+            if not persisted:
+                return
+            if not verified:
+                try:
+                    atomic_json(key_dir / _NATIVE_CACHE_MARKER, {"definition": definition})
+                except OSError as error:
+                    with contextlib.suppress(OSError):
+                        (key_dir / _NATIVE_CACHE_MARKER).unlink(missing_ok=True)
+                    self._outcome(
+                        source, "native-cache-unverified",
+                        f"completion marker not written: {type(error).__name__}: {error}",
+                    )
+                    return
+            self._refreshed.add(key)
 
 
 @contextlib.contextmanager
@@ -79,7 +275,7 @@ def _failure(
         else:
             lines.append(re.sub(r"https?://\S+", "[URL]", line))
     cause = " ".join(lines)[:500] or "no diagnostic was returned"
-    return RuntimeError(f"{operation} failed: {source} (exit {result.returncode}): {cause}")
+    return _NativeCommandFailure(f"{operation} failed: {source} (exit {result.returncode}): {cause}")
 
 
 def _git(repo: Path, *args: str, environment: Mapping[str, str] | None = None) -> str:
@@ -163,6 +359,8 @@ def _install(source: str, definition: dict[str, Any], home: Path, repo: Path,
              check_cancelled: Callable[[], None] = lambda: None,
              runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
              authentication: Callable[[dict[str, Any], Mapping[str, str], Path], dict[str, str]] | None = None,
+             cache_root: Path | None = None,
+             native_cache: Callable[[], contextlib.AbstractContextManager[tuple[Path, bool, Callable[[], None]]]] | None = None,
              ) -> tuple[Path, dict[str, Any], dict[str, Any]]:
     check_cancelled()
     name, marketplace = identity(source)
@@ -224,10 +422,11 @@ def _install(source: str, definition: dict[str, Any], home: Path, repo: Path,
         settings.setdefault("extraKnownMarketplaces", {})[marketplace] = definition
         check_cancelled()
         atomic_json(settings_path, settings)
-    with _installation_workspace(retain_failed=runner is not None) as neutral:
+    with _installation_workspace(retain_failed=runner is not None) as neutral, contextlib.ExitStack() as native_scope:
         if Path(neutral).resolve().is_relative_to(repo.resolve()):
             raise ValueError("Native installation commands require a neutral cwd outside the target checkout")
-        cache_root = Path(neutral) / "cache"
+        if cache_root is None:
+            cache_root = Path(neutral) / "cache"
         env = {
             **_environment(environment), "COPILOT_HOME": str(home),
             "COPILOT_CACHE_HOME": str(cache_root), "COPILOT_AUTO_UPDATE": "false",
@@ -262,14 +461,28 @@ def _install(source: str, definition: dict[str, Any], home: Path, repo: Path,
                 raise _failure(operation, source, result, environment=env)
             check_cancelled()
 
-        if reusable and _installed_metadata(home, source, required=False) is None:
+        # Credentials and the executable are resolved above, so their failures never touch the
+        # shared cache; it is entered only when a native command is about to run.
+        refresh_cache = False
+        invalidate: Callable[[], None] | None = None
+        if native_cache is not None:
+            cache_root, refresh_cache, invalidate = native_scope.enter_context(native_cache())
+            env = {**env, "COPILOT_CACHE_HOME": str(cache_root)}
+        if refresh_cache or (reusable and _installed_metadata(home, source, required=False) is None):
             command(["plugin", "marketplace", "update", marketplace], "Required marketplace refresh")
         if not reusable:
             command(["plugin", "install", source], "Required plugin installation")
-        metadata, entry = cast(
-            tuple[dict[str, Any], dict[str, Any]],
-            _installed_metadata(home, source, cache_root=cache_root),
-        )
+        try:
+            metadata, entry = cast(
+                tuple[dict[str, Any], dict[str, Any]],
+                _installed_metadata(home, source, cache_root=cache_root),
+            )
+        except ValueError:
+            # The shared cache holds an ambiguous, linked or unreadable catalog although the
+            # native commands succeeded: no later preparation may reuse it.
+            if invalidate is not None:
+                invalidate()
+            raise
     if _settings_document(settings_path).get("extraKnownMarketplaces", {}).get(marketplace) != definition:
         raise ValueError(f"Registered marketplace origin changed during installation: {marketplace}")
     manifest = strict_json(payload / "plugin.json") or strict_json(
@@ -301,6 +514,124 @@ def prepare_payload(
     return payload
 
 
+def _is_external_path(candidate: Path, configured_root: Path | None) -> bool:
+    if configured_root is None:
+        return False
+    try:
+        return not candidate.resolve(strict=False).is_relative_to(configured_root.resolve(strict=False))
+    except OSError:
+        return False
+
+
+def _item_has_external_origin(
+    item: dict[str, Any],
+    configured_root: Path | None,
+) -> bool:
+    """True when a request item carries an authored local origin outside the promoted footprint."""
+    if configured_root is None:
+        return False
+    if "inventory" in item or "marketplace" in item:
+        return False
+    ref = item.get("reference")
+    local_src = item.get("local_source")
+    raw_root = (
+        ref.get("marketplace_root")
+        if isinstance(ref, dict)
+        else (local_src.get("marketplace_root") if isinstance(local_src, dict) else None)
+    )
+    return (
+        isinstance(raw_root, str)
+        and bool(raw_root)
+        and _is_external_path(Path(raw_root), configured_root)
+    )
+
+
+def _apply_promoted_marketplace_override(
+    repo: Path,
+    native_settings: RepoPluginSettings,
+    request_plugins: list[dict[str, Any]],
+    request_marketplaces: dict[str, Any],
+    environment: dict[str, str],
+) -> tuple[
+    RepoPluginSettings,
+    dict[str, Any],
+    dict[str, tuple[dict[str, Any] | None, dict[str, Any]]],
+    dict[str, Path],
+]:
+    """Redirect ``copilot-extensions`` declarations to the active promoted generation.
+
+    Evaluates explicit external-checkout exemptions (from the checkout or from a
+    controller's related-plugin request) against the configured footprint root BEFORE
+    validating the active generation, so a broken active generation never aborts an
+    explicitly configured external checkout. Returns ``(native, req_marketplaces,
+    promoted_origins, promoted_roots)`` where ``promoted_origins`` pairs each
+    overridden marketplace's initial authored origin with its promoted definition for
+    fresh-origin verification under ``register_prepared()``'s lock.
+    """
+    promoted_request_items = [
+        item for item in request_plugins
+        if identity(item["source"])[1] == PROMOTED_MARKETPLACE_NAME
+    ]
+    target_uses_promoted = any(
+        identity(source)[1] == PROMOTED_MARKETPLACE_NAME
+        for source in native_settings.enabled_sources()
+    )
+    if not promoted_request_items and not target_uses_promoted:
+        return native_settings, request_marketplaces, {}, {}
+    configured_root = configured_promoted_footprint_root(env=environment)
+    # 1. Check checkout-native external exemption BEFORE validating active generation.
+    existing_local = local_marketplace_path(
+        PROMOTED_MARKETPLACE_NAME, native_settings, repo_dir=repo,
+    )
+    if existing_local is not None and _is_external_path(existing_local, configured_root):
+        return native_settings, request_marketplaces, {}, {}
+    # 2. When the checkout does not enable @copilot-extensions plugins itself and its
+    #    authored origin is absent or remote, preserve controller-supplied external
+    #    local checkouts without validating the active promoted generation.
+    authored_origin = native_settings.marketplaces.get(PROMOTED_MARKETPLACE_NAME)
+    authored_is_remote_or_none = (
+        authored_origin is None
+        or authored_origin.get("source", {}).get("source") in REMOTE_MARKETPLACE_SOURCE_KINDS
+    )
+    if (
+        not target_uses_promoted
+        and authored_is_remote_or_none
+        and promoted_request_items
+        and all(
+            item["source"] not in native_settings.enabled
+            and _item_has_external_origin(item, configured_root)
+            for item in promoted_request_items
+        )
+    ):
+        return native_settings, request_marketplaces, {}, {}
+    override = resolve_promoted_marketplace_override(env=environment)
+    if override is None:
+        return native_settings, request_marketplaces, {}, {}
+    mp = load_marketplace(override.marketplace_dir)
+    if mp is None or mp.name != PROMOTED_MARKETPLACE_NAME:
+        raise PromotedOverrideError(
+            f"Promoted marketplace at {override.marketplace_dir} does not declare "
+            f"marketplace name {PROMOTED_MARKETPLACE_NAME!r}"
+        )
+    if existing_local is not None and _is_external_path(existing_local, override.footprint_root):
+        return native_settings, request_marketplaces, {}, {}
+    initial_origin = native_settings.marketplaces.get(PROMOTED_MARKETPLACE_NAME)
+    definition = override.marketplace_definition()
+    updated_native = RepoPluginSettings(
+        enabled=dict(native_settings.enabled),
+        marketplaces={**native_settings.marketplaces, PROMOTED_MARKETPLACE_NAME: definition},
+    )
+    updated_request_marketplaces = {
+        **request_marketplaces, PROMOTED_MARKETPLACE_NAME: definition,
+    }
+    return (
+        updated_native,
+        updated_request_marketplaces,
+        {PROMOTED_MARKETPLACE_NAME: (initial_origin, definition)},
+        {PROMOTED_MARKETPLACE_NAME: override.footprint_root},
+    )
+
+
 def prepare(
     request: dict[str, Any], *, copilot_command: tuple[str, ...] = ("copilot",),
     diagnostics: list[dict[str, Any]] | None = None,
@@ -327,22 +658,49 @@ def prepare(
     with checkout_lock(state_dir):
         ownership = strict_json(state_dir / "ownership.json")
         native_settings = _operator_settings(repo, ownership)
+    authored_settings = native_settings
+    request_marketplaces = dict(request.get("marketplaces", {}))
+    promoted_origins: dict[str, tuple[dict[str, Any] | None, dict[str, Any]]] = {}
+    promoted_roots: dict[str, Path] = {}
+    if local_mode == "reference":
+        (
+            native_settings,
+            request_marketplaces,
+            promoted_origins,
+            promoted_roots,
+        ) = _apply_promoted_marketplace_override(
+            repo, native_settings, request["plugins"], request_marketplaces, environment,
+        )
     inventory = inventory_paths(repo, environment) if local_mode == "reference" else None
     host_sources = {item["source"] for item in request["plugins"]}
-    marketplaces = {**request.get("marketplaces", {}), **native_settings.marketplaces}
+    marketplaces = {**request_marketplaces, **native_settings.marketplaces}
     host_selection = []
     omitted = set()
     for item in request["plugins"]:
         spec = selection_spec(item)
         _name, marketplace = identity(item["source"])
+        authored_origin = authored_settings.marketplaces.get(marketplace)
         origin = native_settings.marketplaces.get(marketplace)
         selected = None
         if "target_relative" in item and native_settings.enabled.get(item["source"]) is False:
             continue
+        promoted_external_controller = (
+            marketplace in promoted_origins
+            and (
+                authored_origin is None
+                or authored_origin.get("source", {}).get("source") in REMOTE_MARKETPLACE_SOURCE_KINDS
+            )
+            and _item_has_external_origin(item, promoted_roots.get(marketplace))
+        )
         if origin is not None and not (
-            item.get("local_source")
-            and origin.get("source", {}).get("source") in REMOTE_MARKETPLACE_SOURCE_KINDS
-            and item["source"] not in native_settings.enabled
+            item["source"] not in native_settings.enabled
+            and (
+                (
+                    item.get("local_source")
+                    and origin.get("source", {}).get("source") in REMOTE_MARKETPLACE_SOURCE_KINDS
+                )
+                or promoted_external_controller
+            )
         ):
             kind = origin.get("source", {}).get("source")
             if kind not in REMOTE_MARKETPLACE_SOURCE_KINDS | LOCAL_MARKETPLACE_SOURCE_KINDS:
@@ -350,7 +708,7 @@ def prepare(
             required = (
                 native_settings.enabled.get(item["source"], False) if local_mode == "reference"
                 else item["source"] in native_settings.enabled
-            ) or bool(item.get("resolve_on_target"))
+            ) or bool(item.get("resolve_on_target")) or marketplace in promoted_origins
             selected = _plan_item(
                 item, (repo, native_settings), marketplaces,
                 allow_external=True, existing_root=staging,
@@ -462,85 +820,100 @@ def prepare(
     roots = {}
     enabled = {}
     publications = {}
-    for item in selection:
-        check_cancelled()
-        source = item["source"]
-        if source in payloads:
-            continue
-        _name, marketplace = identity(source)
-        if inventory is not None and "marketplace" in item:
-            available = inventory_item(
-                source, *inventory, definition=item["marketplace"],
-                environment=environment, execution_cwd=execution_cwd,
-            )
-            if available is not None:
-                item = {**item, **available}
-        if item.get("resolve_on_target"):
-            if marketplace not in native_settings.marketplaces:
-                if inventory is None:
-                    raise ValueError(f"Required target marketplace is undeclared: {marketplace}")
-                item = {**item, **installed_item(source, *inventory)}
-                item.pop("resolve_on_target")
-            else:
-                item = cast(dict[str, Any], _plan_item(
-                    item, (repo, native_settings), native_settings.marketplaces,
-                    allow_external=True, existing_root=staging,
-                    local_mode=local_mode,
-                ))
-            if item.get("resolve_on_target"):
-                raise ValueError(f"Required target plugin could not be resolved: {source}")
-        if "inventory" in item:
-            payloads[source] = item["inventory"]["payload"]
-            enabled[source] = item["enable"]
-            publications[source] = item
-            continue
-        reference = item.get("reference")
-        if reference is not None:
-            if local_mode != "reference" and not item.get("target_owned") and not item.get("native_local"):
-                raise ValueError("Filesystem references require explicit reference mode")
-            payload = Path(reference["payload"]).resolve(strict=True)
-            root = Path(reference["marketplace_root"]).resolve(strict=True)
-            payload.relative_to(root)
-            roots[marketplace] = str(root)
-            payloads[source] = str(payload)
-            enabled[source] = item["enable"]
-            publications[source] = {
-                **item, "native_marketplace": native_settings.marketplaces.get(marketplace),
-            }
-            continue
-        root = staging / marketplace
-        root.resolve().relative_to(state_dir.resolve())
-        roots[marketplace] = str(root)
-        root.mkdir(parents=True, exist_ok=True)
-        # Per-marketplace install/copy serialization does not hold the checkout
-        # registration lock across a network fetch.
-        with checkout_lock(root):
-            if "local_path" in item:
-                payload = Path(item["local_path"]).resolve(strict=True)
-                payload.relative_to(root.resolve())
-            elif "archive" in item:
-                content = base64.b64decode(item["archive"])
-                if hashlib.sha256(content).hexdigest() != item["digest"]:
-                    raise ValueError("Reflected payload digest mismatch")
-                destination = root / "snapshots" / item["digest"]
-                destination.resolve().relative_to(root.resolve())
-                _unpack(content, destination)
-                payload = destination / item["relative"]
-            else:
-                install_home = _installation_home(staging, source, item["marketplace"])
-                payload, item["catalog"], item["entry"] = _install(
-                    source, item["marketplace"], install_home, repo,
-                    copilot_command,
+    # One native cache per marketplace origin, persisted in the repository's common Git
+    # directory: a fresh cache re-clones the whole marketplace, which dominates install
+    # time, so every worktree's preparation reuses (and refreshes) the verified one.
+    native_caches = contextlib.ExitStack()
+    common_git_dir = Path(_git(repo, "rev-parse", "--git-common-dir", environment=environment))
+    if not common_git_dir.is_absolute():
+        common_git_dir = repo / common_git_dir
+    cache_outcomes: list[dict[str, Any]] = []
+    caches = _NativeCaches(
+        native_caches, common_git_dir.resolve(strict=True) / "copilot-venue-native-cache",
+        environment, cache_outcomes,
+    )
+
+    with native_caches:
+        for item in selection:
+            check_cancelled()
+            source = item["source"]
+            if source in payloads:
+                continue
+            _name, marketplace = identity(source)
+            if inventory is not None and "marketplace" in item:
+                available = inventory_item(
+                    source, *inventory, definition=item["marketplace"],
                     environment=environment, execution_cwd=execution_cwd,
-                    check_cancelled=check_cancelled,
                 )
-            payloads[source] = str(payload)
-            enabled[source] = item["enable"]
-            publications[source] = {
-                **item, "native_marketplace": native_settings.marketplaces.get(marketplace),
-            }
-        manifest = plugin_manifest(payload)
-        item["requirements"] = dependencies(manifest, marketplace)
+                if available is not None:
+                    item = {**item, **available}
+            if item.get("resolve_on_target"):
+                if marketplace not in native_settings.marketplaces:
+                    if inventory is None:
+                        raise ValueError(f"Required target marketplace is undeclared: {marketplace}")
+                    item = {**item, **installed_item(source, *inventory)}
+                    item.pop("resolve_on_target")
+                else:
+                    item = cast(dict[str, Any], _plan_item(
+                        item, (repo, native_settings), native_settings.marketplaces,
+                        allow_external=True, existing_root=staging,
+                        local_mode=local_mode,
+                    ))
+                if item.get("resolve_on_target"):
+                    raise ValueError(f"Required target plugin could not be resolved: {source}")
+            if "inventory" in item:
+                payloads[source] = item["inventory"]["payload"]
+                enabled[source] = item["enable"]
+                publications[source] = item
+                continue
+            reference = item.get("reference")
+            if reference is not None:
+                if local_mode != "reference" and not item.get("target_owned") and not item.get("native_local"):
+                    raise ValueError("Filesystem references require explicit reference mode")
+                payload = Path(reference["payload"]).resolve(strict=True)
+                root = Path(reference["marketplace_root"]).resolve(strict=True)
+                payload.relative_to(root)
+                roots[marketplace] = str(root)
+                payloads[source] = str(payload)
+                enabled[source] = item["enable"]
+                publications[source] = {
+                    **item, "native_marketplace": native_settings.marketplaces.get(marketplace),
+                }
+                continue
+            root = staging / marketplace
+            root.resolve().relative_to(state_dir.resolve())
+            roots[marketplace] = str(root)
+            root.mkdir(parents=True, exist_ok=True)
+            # Per-marketplace install/copy serialization does not hold the checkout
+            # registration lock across a network fetch.
+            with checkout_lock(root):
+                if "local_path" in item:
+                    payload = Path(item["local_path"]).resolve(strict=True)
+                    payload.relative_to(root.resolve())
+                elif "archive" in item:
+                    content = base64.b64decode(item["archive"])
+                    if hashlib.sha256(content).hexdigest() != item["digest"]:
+                        raise ValueError("Reflected payload digest mismatch")
+                    destination = root / "snapshots" / item["digest"]
+                    destination.resolve().relative_to(root.resolve())
+                    _unpack(content, destination)
+                    payload = destination / item["relative"]
+                else:
+                    install_home = _installation_home(staging, source, item["marketplace"])
+                    payload, item["catalog"], item["entry"] = _install(
+                        source, item["marketplace"], install_home, repo,
+                        copilot_command,
+                        environment=environment, execution_cwd=execution_cwd,
+                        check_cancelled=check_cancelled,
+                        native_cache=functools.partial(caches.session, source, item["marketplace"]),
+                    )
+                payloads[source] = str(payload)
+                enabled[source] = item["enable"]
+                publications[source] = {
+                    **item, "native_marketplace": native_settings.marketplaces.get(marketplace),
+                }
+            manifest = plugin_manifest(payload)
+            item["requirements"] = dependencies(manifest, marketplace)
     # Generated settings are repository-local preferences, not product changes.
     check_cancelled()
     exclude = Path(_git(repo, "rev-parse", "--git-path", "info/exclude", environment=environment))
@@ -567,7 +940,12 @@ def prepare(
         environment=environment,
         prepared_context=prepared_context,
         omitted_sources=omitted,
+        promoted_origins=promoted_origins or None,
     )
+    if prepared_context is not None and cache_outcomes:
+        # Reaches the SSH caller through the compiled context; the engine's diagnostics
+        # frame is replayed by the caller's report_diagnostic, which only knows companions.
+        prepared_context["native_cache"] = cache_outcomes
     for source in sorted(omitted):
         diagnostic = {"source": source, "status": "missing-local-allowed"}
         if diagnostics is not None:

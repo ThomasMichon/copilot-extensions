@@ -11,32 +11,35 @@ The only sanctioned full walk of the state root is the explicit
 
 from __future__ import annotations
 
+from typing import Any
+from collections.abc import Callable, Iterable
 import json
 import logging
 import os
 import platform
-from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import yaml
 
-from . import activity, mux_creation
-from .mux_creation import is_psmux as _is_psmux
-from .sessions_pane_args import cleanup_mux_pane_args, file_mux_pane_cmd, prompt_controls
+from . import activity, tracking
+from agent_remote_driver import mux_creation
+from agent_remote_driver.mux_creation import is_psmux as _is_psmux
+from .sessions_pane_args import (
+    cleanup_mux_pane_args as cleanup_mux_pane_args,
+    file_mux_pane_cmd as file_mux_pane_cmd,
+    prompt_controls as prompt_controls,
+)
 from .sessions_pane_retire import (
-    _mux_bin,
-    _mux_last_window_guard,  # noqa: F401 -- re-export for tests
-    _mux_pane_alive,
-    _mux_pane_process_tree,
-    _retire_failed_successor,
-    mux_retire_pane,  # noqa: F401 -- re-export for callers (e.g. pane_reaper, __main__)
+    _mux_bin as _mux_bin,
+    _mux_last_window_guard as _mux_last_window_guard,  # noqa: F401 -- re-export for tests
+    _mux_pane_alive as _mux_pane_alive,
+    _mux_pane_process_tree as _mux_pane_process_tree,
+    _retire_failed_successor as _retire_failed_successor,
+    mux_retire_pane as mux_retire_pane,  # noqa: F401 -- re-export for callers (e.g. pane_reaper, __main__)
 )
 
-try:  # libyaml (C) is dramatically faster; the one sanctioned sweep uses it.
-    from yaml import CSafeLoader as _YamlSafeLoader  # noqa: F401 -- backfill compatibility export
-except ImportError:  # pragma: no cover - pure-Python fallback
-    from yaml import SafeLoader as _YamlSafeLoader  # noqa: F401 -- backfill compatibility export
+_YamlSafeLoader: Any = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
 
 
 @dataclass
@@ -45,6 +48,10 @@ class SessionContext:
 
     active_sessions: dict[str, list[str]] = field(default_factory=dict)
     """normalized_path → list of session_ids with live Copilot processes"""
+
+    unavailable_paths: set[str] = field(default_factory=set)
+    """Worktrees with registered sessions whose ownership could not be observed."""
+    unavailable_reasons: dict[str, list[str]] = field(default_factory=dict)
 
     stale_locks: dict[str, list[int]] = field(default_factory=dict)
     """normalized_path → pids from ``inuse.<pid>.lock`` files whose process is
@@ -136,119 +143,21 @@ def _normalize_path(p: str) -> str:
     return p.rstrip("/\\")
 
 
-def _read_context_pct(entry: Path) -> int | None:
-    """Read context-window utilization % from a session's ``context.json``.
-
-    The context-handoff extension writes this sidecar after each model
-    interaction (the ``session.usage_info`` event carries the exact token
-    counts, which are not present in ``events.jsonl``).  Returns the
-    rounded percentage, or None when the sidecar is absent/unreadable.
-    Never raises.
-    """
-    f = entry / "context.json"
-    try:
-        if not f.exists():
-            return None
-        data = json.loads(f.read_text(encoding="utf-8"))
-    except Exception:
-        return None
-    if not isinstance(data, dict):
-        return None
-    pct = data.get("utilizationPct")
-    if isinstance(pct, bool):
-        return None
-    if isinstance(pct, (int, float)):
-        return max(0, min(100, int(round(pct))))
-    return None
-
-
-def _read_substatus(entry: Path) -> tuple[str, str, bool, str | None, str] | None:
-    """Read the live agent-intent + rest pulse from a session's ``substatus.json``.
-
-    The agent-worktrees live-pulse extension writes this sidecar from native
-    session events (root agent only) -- the ``assistant.intent`` stream is
-    ephemeral and never lands in ``events.jsonl``, so this file is the sole
-    on-disk source. Returns
-    ``(intent, updated_at_iso, idle, rest, rest_at_iso)`` or None when
-    absent/unreadable, where ``rest`` is the graded rest state
-    (``"busy"``/``"idle"``/``"awaiting-operator"``, copilot-extensions#228) or
-    None on a legacy sidecar (then derived from ``idle``). Never raises. This is
-    the derived pulse register; it is deliberately independent of the
-    agent-asserted ``follow_up`` disposition.
-    """
-    f = entry / "substatus.json"
-    try:
-        if not f.exists():
-            return None
-        data = json.loads(f.read_text(encoding="utf-8"))
-    except Exception:
-        return None
-    if not isinstance(data, dict):
-        return None
-    intent = data.get("intent")
-    if not isinstance(intent, str) or not intent.strip():
-        return None
-    updated_at = data.get("updatedAt")
-    updated_at = updated_at if isinstance(updated_at, str) else ""
-    idle = bool(data.get("idle"))
-    rest = data.get("rest")
-    rest = rest if isinstance(rest, str) and rest.strip() else None
-    if rest is None:
-        # Legacy sidecar (no graded rest): derive the coarse state from ``idle``.
-        rest = "idle" if idle else None
-    rest_at = data.get("restAt")
-    rest_at = rest_at if isinstance(rest_at, str) else ""
-    return intent.strip(), updated_at, idle, rest, rest_at
-
-
-# Bounded tail window (bytes) for the extension-free rest inference below. Sized
-# to comfortably contain a recent turn boundary without ever reading the whole
-# (append-only, unbounded) event log.
-_REST_TAIL_WINDOW = 65536
-
-
-def _infer_rest_from_events(entry: Path) -> str | None:
-    """Coarse, extension-free at-rest inference from a BOUNDED events.jsonl tail.
-
-    The live-pulse extension is the crisp rest source (``session.idle`` /
-    ``awaiting-operator``), but it is **non-load-bearing** (copilot-extensions#228):
-    when it is not loaded the backbone must still report a coarse rest. The
-    ephemeral rest events (``session.idle`` and the ``*.requested`` prompts) never
-    land on disk, but the **turn boundaries do** (``assistant.turn_start`` /
-    ``assistant.turn_end``), so the session's own event log yields a coarse
-    busy/idle -- and only that (``awaiting-operator`` stays extension-only).
-
-    **Bounded by design** (the no-unbounded-sweep invariant): reads only the last
-    :data:`_REST_TAIL_WINDOW` bytes via a random-access seek to the tail, never the
-    whole file, and scans raw bytes (no JSON parse). Returns ``"idle"`` when the
-    most recent turn boundary in the window is a ``turn_end`` (the turn finished ->
-    at rest), ``"busy"`` when it is a ``turn_start`` (a turn is in flight), or None
-    when the window carries no turn boundary (unknown -- never guessed, never
-    swept). Never raises.
-    """
-    events = entry / "events.jsonl"
-    try:
-        size = events.stat().st_size
-        if size <= 0:
-            return None
-        with open(events, "rb") as f:
-            f.seek(max(0, size - _REST_TAIL_WINDOW))
-            tail = f.read()
-    except OSError:
-        return None
-    last: str | None = None
-    for line in tail.split(b"\n"):
-        # Trailing hook/usage events are not turn boundaries -- only the turn
-        # markers move the coarse state, so scan for the LAST of those two.
-        if b'"assistant.turn_end"' in line:
-            last = "idle"
-        elif b'"assistant.turn_start"' in line:
-            last = "busy"
-    return last
+from .session_dir_cache import (  # noqa: E402
+    _REST_TAIL_WINDOW as _REST_TAIL_WINDOW,
+    _infer_rest_from_events,
+    _read_context_pct,
+    _read_substatus,
+)
 
 
 def _update_activity(
-    ctx: SessionContext, norm_path: str, entry: Path, updated_at: str
+    ctx: SessionContext,
+    norm_path: str,
+    entry: Path,
+    updated_at: str,
+    *,
+    listing: Any = None,
 ) -> None:
     """Track the most-recent session's activity timestamp + context %.
 
@@ -264,7 +173,12 @@ def _update_activity(
     # session still wins over a newer stale stub -- mirroring
     # ``find_latest_session_id`` (which skips stubs lacking session.db /
     # events.jsonl). Detached sessions are already skipped by every caller.
-    if (entry / "session.db").exists() or (entry / "events.jsonl").exists():
+    has_conversation = (
+        (listing.has_session_db or listing.has_events)
+        if listing is not None
+        else ((entry / "session.db").exists() or (entry / "events.jsonl").exists())
+    )
+    if has_conversation:
         sid_prev = ctx._last_sid_ts.get(norm_path, "")
         if not sid_prev or updated_at > sid_prev:
             ctx._last_sid_ts[norm_path] = updated_at
@@ -274,7 +188,10 @@ def _update_activity(
         return
     ctx._activity_ts[norm_path] = updated_at
     ctx.last_activity[norm_path] = updated_at
-    pct = _read_context_pct(entry)
+    pct = (
+        None if listing is not None and not listing.has_context
+        else _read_context_pct(entry)
+    )
     if pct is not None:
         ctx.context_pct[norm_path] = pct
     elif norm_path in ctx.context_pct:
@@ -283,7 +200,10 @@ def _update_activity(
         del ctx.context_pct[norm_path]
     # The live pulse follows the same newest-session-wins rule as context %: a
     # newer session without a sidecar clears any stale intent from an older one.
-    sub = _read_substatus(entry)
+    sub = (
+        None if listing is not None and not listing.has_substatus
+        else _read_substatus(entry)
+    )
     rest: str | None = None
     rest_at = ""
     if sub is not None:
@@ -300,7 +220,7 @@ def _update_activity(
     # sidecar without a graded rest) fall back to a COARSE busy/idle inferred from
     # a BOUNDED events.jsonl tail -- the non-load-bearing backbone. ``restAt`` is
     # only a real ISO timestamp from the sidecar; the coarse backbone carries none.
-    if rest is None:
+    if rest is None and (listing is None or listing.has_events):
         rest = _infer_rest_from_events(entry)
         rest_at = ""
     if rest is not None:
@@ -316,11 +236,9 @@ def _update_activity(
 
 def _session_state_dir() -> Path:
     """Return the Copilot session-state directory."""
-    if platform.system() == "Windows":
-        home = os.environ.get("USERPROFILE", str(Path.home()))
-    else:
-        home = str(Path.home())
-    return Path(home) / ".copilot" / "session-state"
+    from . import config as cfg
+
+    return cfg.copilot_home() / "session-state"
 
 
 # Marker file Copilot CLI writes into a session-state directory when the
@@ -353,17 +271,20 @@ def _is_detached_session(entry: Path) -> bool:
         return False
 
 
+_default_is_detached_session = _is_detached_session
+
+
 def _is_process_alive(pid: int) -> bool:
     """Check if a process is running."""
     if platform.system() == "Windows":
         import ctypes
 
         PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-        handle = ctypes.windll.kernel32.OpenProcess(  # type: ignore[attr-defined]
+        handle = getattr(ctypes, "windll").kernel32.OpenProcess(
             PROCESS_QUERY_LIMITED_INFORMATION, False, pid
         )
         if handle:
-            ctypes.windll.kernel32.CloseHandle(handle)  # type: ignore[attr-defined]
+            getattr(ctypes, "windll").kernel32.CloseHandle(handle)
             return True
         return False
     else:
@@ -378,7 +299,7 @@ def _is_process_alive(pid: int) -> bool:
 _kernel32 = None
 
 
-def _get_kernel32():
+def _get_kernel32() -> Any:
     """Return a configured kernel32 WinDLL handle, cached after first call."""
     global _kernel32
     if _kernel32 is not None:
@@ -386,7 +307,7 @@ def _get_kernel32():
     import ctypes
     from ctypes import wintypes
 
-    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32 = getattr(ctypes, "WinDLL")("kernel32", use_last_error=True)
     k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
     k32.OpenProcess.restype = wintypes.HANDLE
     k32.QueryFullProcessImageNameW.argtypes = [
@@ -400,33 +321,35 @@ def _get_kernel32():
     return k32
 
 
-def _is_copilot_process(pid: int) -> bool:
-    """Check if a PID belongs to a Copilot CLI process."""
-    if platform.system() == "Windows":
-        import ctypes
-        from ctypes import wintypes
+def _is_copilot_process(
+    pid: int,
+    *,
+    lock_path: Path | None = None,
+    expected_birth: str | int | None = None,
+) -> bool:
+    """Check if a PID belongs to a matching Copilot CLI process."""
+    if platform.system() in {"Darwin", "Windows"}:
+        from . import session_liveness
 
-        kernel32 = _get_kernel32()
-        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
-        if not handle:
-            return False
-        try:
-            buf = ctypes.create_unicode_buffer(1024)
-            size = wintypes.DWORD(len(buf))
-            if kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
-                exe_name = Path(buf.value).name.lower()
-                return "copilot" in exe_name
-            return False
-        finally:
-            kernel32.CloseHandle(handle)
-    else:
-        cmdline_path = Path(f"/proc/{pid}/cmdline")
-        try:
-            content = cmdline_path.read_bytes()
-            return b"copilot" in content
-        except OSError:
-            return False
+        return session_liveness.lock_pid_state(
+            pid, lock_path=lock_path, expected_birth=expected_birth,
+        ) is True
+    cmdline_path = Path(f"/proc/{pid}/cmdline")
+    try:
+        content = cmdline_path.read_bytes()
+        return b"copilot" in content
+    except OSError:
+        return False
+
+
+_default_is_copilot_process = _is_copilot_process
+
+
+def _call_is_copilot_process(pid: int, *, lock_path: Path | None = None) -> bool:
+    """Call ``_is_copilot_process`` with ``lock_path`` while preserving 1-arg test patches."""
+    if _is_copilot_process is _default_is_copilot_process:
+        return _is_copilot_process(pid, lock_path=lock_path)
+    return _is_copilot_process(pid)
 
 
 # picker-cache-first-paint (dotfiles#948): the per-session turn-count sidecar.
@@ -454,57 +377,98 @@ def _count_user_turns(entry: Path) -> int:
 
 
 def _session_entry_lock_state(
-    state_dir: Path, session_id: str,
+    state_dir: Path, session_id: str, worktree_path: str | None = None, *, strict_cwd: bool = False,
 ) -> tuple[int | None, list[int]]:
-    """Return ``(live_pid_or_None, stale_pids)`` for one session's lock dir.
+    """Return matching-CWD live and stale lock PIDs; strict CWD failures raise."""
+    from .push_timeout import ObservationUnavailable
 
-    Shared read of the ``inuse.<pid>.lock`` contract, factored out of
-    :func:`worktree_session_lock_state` (which aggregates it over every
-    session on a record) so :func:`session_id_is_live` (Phase 8,
-    worktree-finality-and-obligations) can answer the SAME question scoped to
-    exactly one session id, without re-deriving the lock-file/PID-liveness
-    logic.
-    """
+    if strict_cwd:
+        from .session_projection import _valid_session_id
+
+        if not _valid_session_id(session_id):
+            raise ObservationUnavailable("Invalid registered session identity")
     sdir = state_dir / session_id
-    if not sdir.is_dir():
+    if not strict_cwd and not sdir.is_dir():
         return None, []
     # Detached parent-continuation runs reuse a foreign cwd -- never a live
     # signal for THIS worktree (mirrors _enrich_session_dir).
     if _is_detached_session(sdir):
         return None, []
     try:
-        lock_files = list(sdir.glob("inuse.*.lock"))
-    except OSError:
+        if strict_cwd:
+            with os.scandir(sdir) as entries:
+                lock_files = [Path(entry.path) for entry in entries
+                              if entry.name.startswith("inuse.") and entry.name.endswith(".lock")]
+        else:
+            lock_files = list(sdir.glob("inuse.*.lock"))
+    except FileNotFoundError:
+        return None, []
+    except OSError as error:
+        if strict_cwd:
+            raise ObservationUnavailable("Registered session locks could not be observed") from error
         return None, []
     stale_pids: list[int] = []
     for lock_file in lock_files:
         parts = lock_file.stem.split(".")
-        if len(parts) < 2:
+        if len(parts) < 2 or (strict_cwd and len(parts) != 2):
+            if strict_cwd:
+                raise ObservationUnavailable("Registered session has an unrecognized lock")
             continue
         try:
             pid = int(parts[1])
         except ValueError:
+            if strict_cwd:
+                raise ObservationUnavailable("Registered session has an unrecognized lock")
             continue
-        # _is_copilot_process is alive-AND-copilot in one call (OpenProcess
-        # fails for a dead pid), so a stale lock from a crashed session does
-        # not count.
-        if _is_copilot_process(pid):
+        if strict_cwd and pid <= 0:
+            raise ObservationUnavailable("Registered session has an unrecognized lock")
+        if strict_cwd and _is_copilot_process is _default_is_copilot_process:
+            from . import session_liveness
+
+            try:
+                state = session_liveness.lock_pid_state(pid, lock_path=lock_file)
+            except Exception as error:
+                raise ObservationUnavailable("Registered session process observation is unavailable") from error
+            if state is None:
+                raise ObservationUnavailable("Registered session process observation is unavailable")
+            live = state
+        else:
+            live = _call_is_copilot_process(pid, lock_path=lock_file)
+            if strict_cwd and not live:
+                from . import session_liveness
+
+                try:
+                    state = session_liveness.lock_pid_state(pid, lock_path=lock_file)
+                except Exception as error:
+                    raise ObservationUnavailable("Registered session process observation is unavailable") from error
+                if state is None:
+                    raise ObservationUnavailable("Registered session process observation is unavailable")
+                live = state
+        if live:
+            if worktree_path is not None:
+                from . import reclaim
+
+                cwd = reclaim._session_cwd(sdir)
+                if strict_cwd and (not cwd or not worktree_path):
+                    raise ObservationUnavailable("Registered session working directory is unavailable")
+                if not reclaim._cwd_under(cwd, worktree_path):
+                    return None, stale_pids
             return pid, stale_pids
         stale_pids.append(pid)
     return None, stale_pids
 
 
-def worktree_session_lock_state(rec) -> tuple[bool, list[int]]:
-    """Return live-binding presence and stale lock PIDs for one worktree.
+_default_session_entry_lock_state = _session_entry_lock_state
 
-    The targeted scan covers only the worktree's registered session directories
-    and their ``inuse.<pid>.lock`` files. It does not read events/workspace data
-    or enumerate the machine process table. A PID owned by a live Copilot is a
-    binding; any other PID is stale lock residue.
 
-    Best-effort: never raises. An unindexed worktree returns ``(False, [])``;
-    the cached ``bound_live`` hint and the full populate cover that case.
+def worktree_session_lock_state(rec: tracking.WorktreeRecord, *, strict: bool = False) -> tuple[bool, list[int]]:
+    """Read registered PID locks and CWDs without conversation/process sweeps.
+    Only live matching-CWD Copilots count; other PIDs are stale lock residue.
+    Best-effort: an unindexed worktree returns ``(False, [])``.
+    Explicit registry repair supplies missing session identities.
     """
+    from .push_timeout import ObservationUnavailable
+
     sessions_list = getattr(rec, "sessions", None)
     if not sessions_list:
         return False, []
@@ -512,27 +476,28 @@ def worktree_session_lock_state(rec) -> tuple[bool, list[int]]:
     if not state_dir.exists():
         return False, []
     stale_pids: list[int] = []
+    unavailable = False
     for entry in sessions_list:
         sid = getattr(entry, "session_id", None)
         if not sid:
             continue
-        pid, stale = _session_entry_lock_state(state_dir, sid)
+        try:
+            pid, stale = _session_entry_lock_state(
+                state_dir, sid, getattr(rec, "worktree_path", "") or "", strict_cwd=strict,
+            )
+        except ObservationUnavailable:
+            unavailable = True
+            continue
         if pid is not None:
             return True, stale_pids
         stale_pids.extend(stale)
+    if unavailable:
+        raise ObservationUnavailable("Registered session working directory is unavailable")
     return False, stale_pids
 
 
-def session_id_is_live(rec, session_id: str) -> bool:
-    """Per-session ACTIVE check, scoped to exactly ``session_id``.
-
-    Unlike :func:`worktree_has_live_session` (any session on this worktree),
-    this answers "is THIS specific session's Copilot process alive" -- the
-    probe the Phase 8 (worktree-finality-and-obligations) sweep session-claim
-    branch needs to corroborate a ``kind="session"`` claim's liveness before
-    treating it as gone. A session id not present on ``rec`` at all is
-    conservatively not-live (``False``).
-    """
+def session_id_is_live(rec: tracking.WorktreeRecord, session_id: str) -> bool:
+    """Check one registered session; unavailable live-session CWD raises."""
     sessions_list = getattr(rec, "sessions", None)
     if not sessions_list or not any(
         getattr(entry, "session_id", None) == session_id for entry in sessions_list
@@ -541,11 +506,13 @@ def session_id_is_live(rec, session_id: str) -> bool:
     state_dir = _session_state_dir()
     if not state_dir.exists():
         return False
-    pid, _stale = _session_entry_lock_state(state_dir, session_id)
+    pid, _stale = _session_entry_lock_state(
+        state_dir, session_id, getattr(rec, "worktree_path", "") or "", strict_cwd=True,
+    )
     return pid is not None
 
 
-def worktree_has_live_session(rec) -> bool:
+def worktree_has_live_session(rec: tracking.WorktreeRecord) -> bool:
     """Cheap ACTIVE check for the picker's cache-only first paint."""
     return worktree_session_lock_state(rec)[0]
 
@@ -561,110 +528,99 @@ def _enrich_session_dir(
     Shared helper for fast-path scanning -- reads workspace.yaml for
     summary, events.jsonl for turn count, and lock files for liveness.
     """
+    from . import cleanup_liveness, reclaim, session_dir_cache, sessions_messages
+    from .push_timeout import ObservationUnavailable
+    from .session_projection import _valid_session_id
+
+    norm_path = _normalize_path(worktree_path)
+    if not _valid_session_id(session_id):
+        cleanup_liveness.record_unavailable(ctx, norm_path, "Invalid registered session identity")
+        return
     entry = session_dir / session_id
-    if not entry.is_dir():
+    try:
+        listing = session_dir_cache.scan_session_dir(entry)
+    except OSError:
+        cleanup_liveness.record_unavailable(ctx, norm_path, "Registered session directory could not be observed")
+        return
+    if listing is None:
         return
 
     # Skip detached parent-continuation sessions (e.g. headless rem-agent /
     # subconscious runs); they reuse the parent's cwd and must not be
     # attributed to this worktree.
-    if _is_detached_session(entry):
+    detached = (
+        listing.detached
+        if _is_detached_session is _default_is_detached_session
+        else _is_detached_session(entry)
+    )
+    if detached:
         return
 
-    norm_path = _normalize_path(worktree_path)
-
-    from . import sessions_messages
+    ws = (
+        session_dir_cache.read_workspace_metadata(
+            entry / "workspace.yaml", stat_result=listing.workspace_stat,
+        )
+        if listing.has_workspace
+        else None
+    )
 
     # Turn count and message activity share the same incremental metadata read.
-    events_file = entry / "events.jsonl"
-    if events_file.exists() or (entry / "substatus.json").exists():
-        turns, message_at = sessions_messages.read(entry)
+    if listing.has_events or listing.has_substatus:
+        turns, message_at = session_dir_cache.read_messages_cached(
+            entry,
+            sessions_messages.read_checked,
+            events_stat=listing.events_stat,
+            substatus_stat=listing.substatus_stat,
+            sidecar_stat=listing.sidecar_stat,
+            stats_known=True,
+        )
         if turns > 0:
-            ctx.turn_count[norm_path] = (
-                ctx.turn_count.get(norm_path, 0) + turns
-            )
+            ctx.turn_count[norm_path] = ctx.turn_count.get(norm_path, 0) + turns
         latest = sessions_messages.newest(ctx.last_message_at.get(norm_path), message_at)
         if latest:
             ctx.last_message_at[norm_path] = latest
 
-    # Summary from workspace.yaml
-    ws_file = entry / "workspace.yaml"
-    if ws_file.exists():
-        try:
-            with open(ws_file, encoding="utf-8") as f:
-                ws_data = yaml.safe_load(f)
-        except Exception:
-            ws_data = None
-
-        if ws_data and isinstance(ws_data, dict):
-            updated_at = str(ws_data.get("updated_at", ""))
-            _update_activity(ctx, norm_path, entry, updated_at)
-
-            _placeholder = ("", "|-", "|", ">-", ">", "null", "Untitled")
-            display_text = ""
-            summary = ws_data.get("summary", "")
-            if isinstance(summary, str) and summary.strip() and summary not in _placeholder:
-                display_text = summary.strip()
-            if not display_text:
-                name = ws_data.get("name", "")
-                if isinstance(name, str) and name.strip() and name not in _placeholder:
-                    display_text = name.strip()
-
-            if display_text:
-                prev_ts = ctx._latest_ts.get(norm_path, "")
-                if not prev_ts or updated_at > prev_ts:
-                    ctx._latest_ts[norm_path] = updated_at
-                    if len(display_text) > 60:
-                        display_text = display_text[:57] + "..."
-                    ctx.latest_summary[norm_path] = display_text
+    # Summary and activity from workspace.yaml
+    if ws is not None and ws.has_mapping:
+        _update_activity(ctx, norm_path, entry, ws.updated_at, listing=listing)
+        if ws.display_text:
+            prev_ts = ctx._latest_ts.get(norm_path, "")
+            if not prev_ts or ws.updated_at > prev_ts:
+                ctx._latest_ts[norm_path] = ws.updated_at
+                ctx.latest_summary[norm_path] = ws.display_text
 
     # Session count
     ctx.session_count[norm_path] = ctx.session_count.get(norm_path, 0) + 1
 
-    # Liveness check via lock files
-    for lock_file in entry.glob("inuse.*.lock"):
-        parts = lock_file.stem.split(".")
-        if len(parts) >= 2:
-            try:
-                lock_pid = int(parts[1])
-            except ValueError:
-                continue
-            if _is_copilot_process(lock_pid):
-                if norm_path not in ctx.active_sessions:
-                    ctx.active_sessions[norm_path] = []
-                ctx.active_sessions[norm_path].append(session_id)
-                break
-            else:
-                # A lock file whose pid is no longer a live Copilot -- residue
-                # from a crashed/killed session. Record it so the Picker can
-                # offer Reclaim (file-only cleanup) instead of stranding the row
-                # or falsely reading it ACTIVE.
-                ctx.stale_locks.setdefault(norm_path, []).append(lock_pid)
+    if not listing.lock_files and _session_entry_lock_state is _default_session_entry_lock_state:
+        return
+
+    cwd = (
+        (ws.cwd if ws is not None else "")
+        if reclaim._session_cwd is reclaim._read_session_cwd
+        else reclaim._session_cwd(entry)
+    )
+    cwd_matches = reclaim._cwd_under(cwd, worktree_path)
+    try:
+        pid, stale = _session_entry_lock_state(session_dir, session_id, worktree_path, strict_cwd=True)
+    except ObservationUnavailable as exc:
+        cleanup_liveness.record_unavailable(ctx, norm_path, str(exc) or "Registered session liveness observation is unavailable")
+        return
+    if pid is not None:
+        ctx.active_sessions.setdefault(norm_path, []).append(session_id)
+    elif cwd_matches and stale:
+        ctx.stale_locks.setdefault(norm_path, []).extend(stale)
 
 
 def scan_sessions_fast(
-    records: list,
+    records: list[tracking.WorktreeRecord],
 ) -> SessionContext:
     """Targeted session scan using the per-worktree session registry.
 
-    Instead of walking all of ``~/.copilot/session-state/``, reads
-    session IDs from each record's ``sessions`` list and random-accesses only
-    those specific directories.
-
-    **Invariant (GH #198):** a routine, looped read path (the ``list`` command a
-    poller drives) must never sweep the whole session-state folder -- only
-    random-access known session ids. A record whose ``sessions`` registry is
-    empty/None (pre-registry, or the register-session hook never fired) is left
-    un-enriched here; its registry is repaired only by an **explicit** backfill
-    (``agent-worktrees backfill-sessions`` / ``doctor``), never by an
-    on-every-list sweep. The prior full-scan fallback made this an
-    O(worktrees x sessions) ``yaml.safe_load`` walk that pinned a CPU core.
-
-    Args:
-        records: List of WorktreeRecord objects (with sessions field).
-
-    Returns:
-        SessionContext with active sessions and latest summaries.
+    Routine reads random-access only registered session IDs (GH #198).
+    Empty/pre-registry records remain un-enriched; explicit backfill or doctor
+    owns registry repair, never an on-every-list session-state sweep.
+    Unavailable ownership stays distinct from a confirmed inactive worktree.
     """
     ctx = SessionContext()
     session_dir = _session_state_dir()
@@ -676,15 +632,6 @@ def scan_sessions_fast(
         if not rec.worktree_path:
             continue
 
-        # sessions=None means pre-registry; an empty list means the registry is
-        # active but no session was recorded for this worktree (e.g. the
-        # register-session hook never fired). Either way there is no
-        # random-access target -- and, per the invariant (GH #198), a routine
-        # read must NOT sweep all of session-state to recover one. The record is
-        # left un-enriched here; an explicit backfill
-        # (``agent-worktrees backfill-sessions`` / ``doctor``) repairs the
-        # registry off the hot path. The prior full-scan fallback made this an
-        # O(worktrees x sessions) yaml.safe_load walk that pinned a CPU core.
         sessions = getattr(rec, "sessions", None)
         if not sessions:
             continue
@@ -720,7 +667,7 @@ def validate_session_id(session_id: str | None) -> str | None:
 
 def find_latest_session_id_fast(
     worktree_path: str,
-    sessions: list | None,
+    sessions: list[tracking.SessionEntry] | None,
 ) -> str | None:
     """Find the most recent Copilot session ID using the registry.
 
@@ -761,7 +708,7 @@ def find_latest_session_id_fast(
         if ws_file.exists():
             try:
                 with open(ws_file, encoding="utf-8") as f:
-                    ws_data = yaml.safe_load(f)
+                    ws_data = yaml.load(f, Loader=_YamlSafeLoader)
                 updated_at = str(ws_data.get("updated_at", "")) if ws_data else ""
             except Exception:
                 updated_at = ""
@@ -794,9 +741,9 @@ def session_has_conversation_data(session_id: str | None) -> bool:
 
 
 def resolve_resume_target(
-    record, *,
+    record: tracking.WorktreeRecord, *,
     conversation_data: Callable[[str], bool] | None = None,
-    latest_session: Callable[[str, list | None], str | None] | None = None,
+    latest_session: Callable[[str, list[tracking.WorktreeRecord] | None], str | None] | None = None,
 ) -> str | None:
     """The concrete session id a resume should reattach to -- freshest first.
 
@@ -835,7 +782,7 @@ def resolve_resume_target(
     )
 
 
-def backfill_sessions(records: list, *, strict: bool = False) -> dict[str, list[str]]:
+def backfill_sessions(records: list[tracking.WorktreeRecord], *, strict: bool = False) -> dict[str, list[str]]:
     """Populate empty session registries from existing session-state data.
 
     Scans ``~/.copilot/session-state/`` once, matches sessions to
@@ -885,12 +832,12 @@ def _has_live_session(entry: Path) -> bool:
                 lock_pid = int(parts[1])
             except ValueError:
                 continue
-            if _is_copilot_process(lock_pid):
+            if _call_is_copilot_process(lock_pid, lock_path=lock_file):
                 return True
     return False
 
 
-def _session_meta(session_dir: Path, session_id: str) -> dict | None:
+def _session_meta(session_dir: Path, session_id: str) -> dict[str, Any] | None:
     """Read one session's display metadata from its session-state directory.
 
     Returns a dict with id, name (summary/title), cwd, branch, created_at,
@@ -907,12 +854,12 @@ def _session_meta(session_dir: Path, session_id: str) -> dict | None:
     if not (entry / "session.db").exists() and not events_file.exists():
         return None
 
-    ws_data: dict = {}
+    ws_data: dict[str, Any] = {}
     ws_file = entry / "workspace.yaml"
     if ws_file.exists():
         try:
             with open(ws_file, encoding="utf-8") as f:
-                loaded = yaml.safe_load(f)
+                loaded = yaml.load(f, Loader=_YamlSafeLoader)
             if isinstance(loaded, dict):
                 ws_data = loaded
         except Exception:
@@ -961,7 +908,7 @@ def session_cwd(session_id: str) -> Path | None:
     return path if path.is_dir() else None
 
 
-def list_worktree_sessions(record) -> list[dict]:
+def list_worktree_sessions(record: tracking.WorktreeRecord) -> list[dict[str, Any]]:
     """Enumerate the Copilot sessions associated with a worktree.
 
     Uses the worktree's session registry (``record.sessions``) and
@@ -976,7 +923,7 @@ def list_worktree_sessions(record) -> list[dict]:
     if not session_dir.exists() or not record.worktree_path:
         return []
 
-    out: list[dict] = []
+    out: list[dict[str, Any]] = []
     seen: set[str] = set()
 
     def _add(sid: str) -> None:
@@ -1033,13 +980,19 @@ def list_worktree_sessions(record) -> list[dict]:
     return out
 
 
-def read_session_transcript(session_id: str) -> list[dict]:
+def read_session_transcript(
+    session_id: str,
+    *,
+    tail: int | None = None,
+) -> list[dict[str, Any]]:
     """Return the renderable events for a single Copilot session.
 
     Reads ``~/.copilot/session-state/<session_id>/events.jsonl`` and
     returns the subset of events that render meaningfully in a transcript
-    view (see ``_RENDERABLE_EVENT_TYPES``).  Returns an empty list if the
-    session or its event log is absent.
+    view (see ``_RENDERABLE_EVENT_TYPES``).  When *tail* is a positive integer,
+    reads backwards from EOF and returns at most the newest *tail* renderable
+    events in chronological order.  Returns an empty list if the session or
+    its event log is absent.
     """
     valid_session_id = validate_session_id(session_id)
     if valid_session_id is None:
@@ -1049,7 +1002,18 @@ def read_session_transcript(session_id: str) -> list[dict]:
     if not events_file.is_file():
         return []
 
-    events: list[dict] = []
+    if tail is not None:
+        if tail <= 0:
+            return []
+        from . import session_tail as session_tail_mod
+
+        return session_tail_mod.read_renderable_transcript_tail(
+            events_file,
+            _RENDERABLE_EVENT_TYPES,
+            tail=tail,
+        )
+
+    events: list[dict[str, Any]] = []
     try:
         with open(events_file, encoding="utf-8", errors="replace") as f:
             for line in f:
@@ -1066,7 +1030,7 @@ def read_session_transcript(session_id: str) -> list[dict]:
         return []
     return events
 
-def _event_text(ev: dict) -> str:
+def _event_text(ev: dict[str, Any]) -> str:
     """Extract the displayable text from a user/assistant message event.
 
     Both carry the turn text under ``data.content``; an assistant turn that is
@@ -1080,14 +1044,14 @@ def _event_text(ev: dict) -> str:
     return content.strip() if isinstance(content, str) else ""
 
 
-def session_message_tail(session_id: str, *, limit: int = 3) -> dict:
+def session_message_tail(session_id: str, *, limit: int = 3) -> dict[str, Any]:
     """Return the last *limit* message-bearing turns for one session as JSON."""
     from . import session_tail as session_tail_mod
 
     return session_tail_mod.session_message_tail(session_id, limit=limit)
 
 
-def recent_worktree_messages(record, *, limit: int = 3) -> dict:
+def recent_worktree_messages(record: tracking.WorktreeRecord, *, limit: int = 3) -> dict[str, Any]:
     """The latest session's last *limit* message-bearing turns as JSON."""
     lim = max(1, int(limit))
     sess_list = list_worktree_sessions(record)
@@ -1142,15 +1106,13 @@ class LiveVerdict:
     ``list-sessions`` + the per-worktree session registry). This verdict is the
     opposite trade: the *truth* for the ONE worktree the operator is about to act
     on, paid for only at (a) Actions-menu open and (b) Enter->Open/Resume. It
-    combines mux presence with the authoritative, **cwd-independent**
-    ``inuse.<pid>.lock`` binding (via :mod:`reclaim`), so it also catches a
-    **bare** (un-muxed) bound Copilot that the mux fleet view cannot see -- the
-    session-registration reality that the picker's cwd-keyed populate scan misses
-    (test-chamber #662/#1416).
+    keeps mux occupancy separate from lock-backed Copilot activity. A live
+    native session lock must have a CWD inside the addressed checkout; a bare
+    Copilot counts, while a mux shell without Copilot does not.
     """
 
     active: bool = False
-    """A live mux session OR a live bound Copilot owns the worktree right now."""
+    """A live lock-backed Copilot session has a matching worktree CWD."""
 
     mux_live: bool = False
     """A ``wt-<id>`` mux session exists."""
@@ -1165,7 +1127,10 @@ class LiveVerdict:
     """A bound Copilot exists with NO mux ancestor (an un-muxed/orphaned one)."""
 
     source: str = "none"
-    """Where liveness came from: ``mux`` | ``lock`` | ``both`` | ``none``."""
+    """Observed signals: ``mux`` | ``lock`` | ``both`` | ``none``.
+
+    A mux-only source does not imply Copilot activity.
+    """
 
     probes_ok: bool = True
     """False when either the mux or the reclaim/lock probe raised and was
@@ -1179,47 +1144,47 @@ class LiveVerdict:
     """False when ``mux_status_many`` failed, independently of lock probes.
     Cold-start prompts also require aggregate ``probes_ok``: an un-muxed
     Copilot forbids them even when mux absence is confirmed."""
+    bound_probe_ok: bool = True
+    unavailable_observations: list[str] = field(default_factory=list)
 
 
-def verify_worktree_active(record, *, strict: bool = False) -> LiveVerdict:
-    """Verify one worktree's mux and registered lock-backed Copilot liveness.
-
-    Lock identity, not cwd, also finds bare Copilots resumed elsewhere.
+def verify_worktree_active(record: tracking.WorktreeRecord, *, strict: bool = False) -> LiveVerdict:
+    """Verify independent mux occupancy and matching-CWD Copilot activity.
     Use this point-in-time probe for individual actions, not fleet population.
-    ``strict=True`` treats unavailable lock/process evidence as unconfirmed.
-    Returns a :class:`LiveVerdict`; probe failures retain successful signals
-    and set ``probes_ok=False`` rather than raising.
+    Probe failures retain successful signals and set ``probes_ok=False``.
     """
-    from . import reclaim
+    from . import cleanup_liveness, reclaim
 
     wt_id = record.worktree_id
-    probes_ok = True
-    mux_probe_ok = True
+    probes_ok = mux_probe_ok = bound_probe_ok = True
+    unavailable: list[str] = []
     try:
         info = mux_status_many([wt_id], strict=True).get(wt_id) or MuxInfo()
     except Exception as exc:
         logging.getLogger(__name__).warning("Could not verify worktree mux presence: %s", exc)
         info = MuxInfo()
-        probes_ok = False
-        mux_probe_ok = False
+        probes_ok = mux_probe_ok = False
+        cleanup_liveness.note_unavailable(unavailable, f"mux presence: {exc}" if str(exc) else "mux presence observation is unavailable")
     mux_live = bool(info.exists)
 
-    live_ids: list[str] = []
-    bare = False
-    try:
-        binding_options = {"strict": True} if strict else {}
-        bound = reclaim.resolve_bound_copilots(
-            worktree_id=wt_id,
-            session_ids=[
-                entry.session_id for entry in (getattr(record, "sessions", None) or ())
-            ],
-            **binding_options,
-        )
-        live_ids = sorted({b["session_id"] for b in bound if b.get("session_id")})
-        bare = any(b.get("homing") == "bare" for b in bound)
-    except Exception as exc:
-        logging.getLogger(__name__).warning("Could not verify registered Copilot bindings: %s", exc)
-        probes_ok = False
+    bound: list[dict[str, Any]] = []
+    groups = [[entry.session_id] for entry in (getattr(record, "sessions", None) or ())] or [[]]
+    for session_ids in groups:
+        try:
+            worktree_path = getattr(record, "worktree_path", "")
+            if not worktree_path:
+                raise ValueError("Worktree working directory is unavailable")
+            binding_options: dict[str, Any] = {"strict": True} if strict else {}
+            bound.extend(reclaim.resolve_bound_copilots(
+                worktree_id=wt_id, worktree_path=worktree_path,
+                session_ids=session_ids, **binding_options,
+            ))
+        except Exception as exc:
+            logging.getLogger(__name__).warning("Could not verify registered Copilot bindings: %s", exc)
+            probes_ok = bound_probe_ok = False
+            cleanup_liveness.note_unavailable(unavailable, str(exc) or "Registered session binding observation is unavailable")
+    live_ids = sorted({b["session_id"] for b in bound if b.get("session_id")})
+    bare = any(b.get("homing") == "bare" for b in bound)
     lock_live = bool(live_ids)
 
     if mux_live and lock_live:
@@ -1232,14 +1197,10 @@ def verify_worktree_active(record, *, strict: bool = False) -> LiveVerdict:
         source = "none"
 
     return LiveVerdict(
-        active=(mux_live or lock_live),
-        mux_live=mux_live,
-        mux_clients=(info.clients or 0),
-        live_session_ids=live_ids,
-        bare=bare,
-        source=source,
-        probes_ok=probes_ok,
-        mux_probe_ok=mux_probe_ok,
+        active=lock_live, mux_live=mux_live, mux_clients=(info.clients or 0),
+        live_session_ids=live_ids, bare=bare, source=source, probes_ok=probes_ok,
+        mux_probe_ok=mux_probe_ok, bound_probe_ok=bound_probe_ok,
+        unavailable_observations=unavailable,
     )
 
 
@@ -1303,21 +1264,17 @@ def worktree_id_from_mux_session(
 def has_mux_session(
     worktree_id: str, *, strict: bool = False, timeout: float = 5,
 ) -> bool:
-    """Probe mux presence; strict callers retain unavailable evidence.
-
-    Windows strict checks cap the caller's timeout at five seconds in total.
-    """
+    """Probe mux presence; Windows caps the timeout at five seconds."""
     import subprocess
     from agent_procutil import no_window_kwargs
 
-    if strict and platform.system() == "Windows":
-        from .psmux_observation import observe
-        return mux_session_name(worktree_id) in observe(timeout=timeout)
     sess_name = mux_session_name(worktree_id)
     if platform.system() == "Windows":
-        from agent_remote_driver.mux_observation import observe_psmux
+        from .psmux_observation import session_status
 
-        return observe_psmux(sess_name, timeout=min(timeout, 5)).presence()
+        return session_status(
+            [worktree_id], strict=strict, timeout=min(timeout, 5),
+        )[worktree_id].exists
     else:
         cmd = ["tmux", "has-session", "-t", f"={sess_name}"]
     try:
@@ -1332,21 +1289,31 @@ def has_mux_session(
         return False
 
 
-def _list_mux_sessions(*, strict: bool = False) -> dict[str, int] | None:
+def _list_mux_sessions(*, strict: bool = False, timeout: float = 5) -> dict[str, int] | None:
     """Return client counts, or None when passive listing is unavailable."""
-    import subprocess
-    from agent_procutil import no_window_kwargs
-    from .mux_list_result import is_empty_tmux_listing, parse_session_counts
-
     if platform.system() == "Windows":
+        import time
         from .psmux_observation import list_session_counts
 
-        return list_session_counts()
-    cmd = ["tmux", "list-sessions", "-F", "#{session_name}:#{session_attached}"]
+        deadline = time.monotonic() + timeout
+        counts = list_session_counts(timeout=timeout)
+        if counts is None and (remaining := deadline - time.monotonic()) > 0.2:
+            counts = list_session_counts(timeout=remaining)
+        return counts
+    import subprocess
+    from agent_procutil import no_window_kwargs
+    from .mux_list_result import is_empty_psmux_listing, is_empty_tmux_listing, parse_session_counts
+
+    binary = _mux_bin()
+    cmd = [binary, "list-sessions", "-F", "#{session_name}:#{session_attached}"]
     try:
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=5, **no_window_kwargs())
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, **no_window_kwargs())
         if result.returncode != 0:
-            return {} if is_empty_tmux_listing(cmd[0], result) else None
+            empty = (
+                is_empty_psmux_listing(result) if _is_psmux(binary)
+                else is_empty_tmux_listing(binary, result)
+            )
+            return {} if empty else None
         if (result.stderr or "").strip():
             return None
         try:
@@ -1403,7 +1370,6 @@ def mux_status_many(worktree_ids: list[str], *, strict: bool = False) -> dict[st
     result: dict[str, MuxInfo] = {}
     if not worktree_ids:
         return result
-
     if platform.system() == "Windows":
         from .psmux_observation import session_status
 
@@ -1418,11 +1384,6 @@ def mux_status_many(worktree_ids: list[str], *, strict: bool = False) -> dict[st
             else:
                 result[wt_id] = MuxInfo(exists=False, clients=0)
     else:
-        if platform.system() == "Windows" and not strict:
-            from .mux_list_result import MuxObservationUnavailable
-            raise MuxObservationUnavailable(
-                "Passive PSMux CLI observation is unsupported; mux presence is unknown",
-            )
         # Fallback: per-worktree has-session (no client count available)
         for wt_id in worktree_ids:
             try:
@@ -1437,14 +1398,17 @@ def mux_status_many(worktree_ids: list[str], *, strict: bool = False) -> dict[st
     return result
 
 
+_DEFAULT_MUX_STATUS_MANY = mux_status_many
+
+
 def mux_status_for_display(worktree_ids: list[str]) -> dict[str, MuxInfo]:
     """Keep independent display facts usable without inventing mux negatives."""
-    from .mux_list_result import MuxObservationUnavailable
-
-    if platform.system() == "Windows":
+    if platform.system() == "Windows" and mux_status_many is _DEFAULT_MUX_STATUS_MANY:
         from .psmux_observation import display_status
 
         return display_status(worktree_ids)
+    from .mux_list_result import MuxObservationUnavailable
+
     try:
         return mux_status_many(worktree_ids)
     except MuxObservationUnavailable:
@@ -1557,13 +1521,23 @@ def restart_worktree_copilot(
     *,
     graceful: bool = True,
     settle_timeout: float = 6.0,
-) -> dict:
+    driver: str | None = None,
+) -> dict[str, Any]:
     """Stop a worktree's interactive Copilot without removing the git worktree."""
-    if not has_mux_session(worktree_id):
+    from . import session_driver
+
+    had_session = has_mux_session(worktree_id)
+    captured = mux_session_env_var(worktree_id, session_driver.ENV_VAR) if had_session and driver is None else None
+    driver_fields, driver_err = session_driver.prepare_restart_driver(
+        worktree_id, had_session=had_session, driver=driver, captured=captured,
+    )
+    if driver_err is not None:
+        return driver_err
+    if not had_session:
         _stamp_mux_live_quiet(worktree_id, False)
         return {
             "worktree_id": worktree_id, "had_session": False,
-            "method": "none", "ok": True,
+            "method": "none", "ok": True, **driver_fields,
         }
     if graceful:
         from . import pane_lifecycle
@@ -1582,19 +1556,19 @@ def restart_worktree_copilot(
                 _stamp_mux_live_quiet(worktree_id, False)
                 return {
                     "worktree_id": worktree_id, "had_session": True,
-                    "method": "graceful", "ok": True,
+                    "method": "graceful", "ok": True, **driver_fields,
                 }
             if method == "hard" and terminate.get("ok"):
                 _stamp_mux_live_quiet(worktree_id, False)
                 return {
                     "worktree_id": worktree_id, "had_session": True,
-                    "method": "hard", "ok": True,
+                    "method": "hard", "ok": True, **driver_fields,
                 }
             if method == "already-gone" and not has_mux_session(worktree_id):
                 _stamp_mux_live_quiet(worktree_id, False)
                 return {
                     "worktree_id": worktree_id, "had_session": False,
-                    "method": "none", "ok": True,
+                    "method": "none", "ok": True, **driver_fields,
                 }
             # ``last-window-skip`` is right for handoff retire, but restart's
             # explicit job is to stop that session, so keep falling back.
@@ -1603,7 +1577,7 @@ def restart_worktree_copilot(
         _stamp_mux_live_quiet(worktree_id, False)
     return {
         "worktree_id": worktree_id, "had_session": True,
-        "method": "hard" if killed else "failed", "ok": killed,
+        "method": "hard" if killed else "failed", "ok": killed, **driver_fields,
     }
 
 
@@ -1651,6 +1625,18 @@ def _mux_named_session_target(session_name: str, mux_bin: str) -> str:
     """Return an exact mux target for an already-known session name."""
     sess = str(session_name)
     return sess if _is_psmux(mux_bin) else f"={sess}"
+
+
+def mux_session_env_var(
+    worktree_id: str, name: str, *, mux: str | None = None, timeout: float = 2.0,
+) -> str | None:
+    """Read one session-local mux variable without consulting the global environment."""
+    from . import session_driver
+
+    mux_bin = _mux_bin(mux)
+    return session_driver.read_mux_session_env(
+        mux_bin, _mux_session_target(worktree_id, mux_bin), name, timeout=timeout,
+    )
 
 
 def current_mux_session(
@@ -1876,7 +1862,7 @@ def mux_new_session(
     env: dict[str, str] | None = None,
     *,
     mux: str | None = None,
-) -> dict:
+) -> dict[str, Any]:
     """Create a detached ``wt-<id>`` session running ``cmd``; return its pane.
 
     Returns ``{ok, session, new_pane, error, created}``. Detached, so the caller does not
@@ -1911,6 +1897,10 @@ def mux_new_session(
     # Stage 2 (mux_session_assigned): the programmatic cutover path's own
     # emitter -- the ordinary-launch path already emits mux_attached (mapped
     # to the same stage) from bin/launch-session.{sh,ps1}.
+    from . import mux_session_options
+
+    selected_mux = argv[0] if argv else mux
+    mux_session_options.apply_mux_session_options(sess, mux=selected_mux)
     activity.log_event(
         "mux_session_assigned", worktree_id=worktree_id, mux_session=sess,
         method="mux_new_session",
@@ -1969,7 +1959,7 @@ def headless_new_session(
     env: dict[str, str] | None = None,
     *,
     seed: str | None = None,
-) -> dict:
+) -> dict[str, Any]:
     """Launch ``cmd`` as a fully detached background process with **no mux at
     all** (context-handoff-overhaul Phase 3 §4.3's non-mux launch primitive).
 
@@ -2004,7 +1994,7 @@ def headless_new_session(
     argv = append_native_arguments(cmd, ["--interactive", seed]) if seed else list(cmd)
 
     full_env = {**os.environ, **(env or {})}
-    kwargs: dict[str, object] = {
+    kwargs: dict[str, Any] = {
         "cwd": work_dir,
         "env": full_env,
         "stdin": subprocess.DEVNULL,
@@ -2202,7 +2192,7 @@ def mux_binding_for_session(
     mux: str | None = None,
     expected_session_name: str | None = None,
     include_incarnation: bool = False,
-) -> dict | None:
+) -> dict[str, Any] | None:
     """Recover a session's mux/worktree identity from its live lock process.
 
     Random-access the exact session directory from the sessionStart payload,
@@ -2240,7 +2230,7 @@ def mux_binding_for_session(
             start_time = locks.process_start_time(pid)
             if (
                 start_time
-                and _is_copilot_process(pid)
+                and _call_is_copilot_process(pid, lock_path=lock_file)
                 and locks.process_start_time(pid) == start_time
             ):
                 live_pid_start_times[pid] = start_time
@@ -2272,7 +2262,7 @@ def mux_binding_for_session(
     ancestry_by_pid: dict[int, set[int]] = {}
     for pid in live_pids:
         ancestry: set[int] = set()
-        seen: set[int] = set()
+        seen = set()
         cur = pid
         while cur in table and cur not in seen and len(seen) < 64:
             seen.add(cur)
@@ -2311,7 +2301,7 @@ def mux_binding_for_session(
     if result.returncode != 0:
         return None
 
-    matches: dict[tuple[str, str, int, int], dict] = {}
+    matches: dict[tuple[str, str, int, int], dict[str, Any]] = {}
     for line in result.stdout.splitlines():
         fields = line.strip().split("|")
         if len(fields) != (4 if include_incarnation else 3):
@@ -2405,7 +2395,7 @@ def mux_new_window(
     prompt_receipt_timeout: float = 8.0,
     prompt_startup_grace: float = 3.5,
     session_name: str | None = None,
-) -> dict:
+) -> dict[str, Any]:
     """Open + select a new window in a mux session running ``cmd``.
 
     ``new-window`` selects the new window by default (no ``-d``), so the

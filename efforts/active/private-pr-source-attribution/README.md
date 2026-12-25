@@ -1,5 +1,15 @@
 # Private PR Source Attribution
 
+## Goal
+
+> We need to make sure we stamp codenames with the 4-digit worktree ids as well. That's likely an oversight. Having both will likely make this more robust. Also, I thought we'd switched to a mode where we encrypt the machine and source worktree id, from both the source worktree AND harness worktree, using a harness-local key from Vault. That vision is there; we should make sure we leverage that capability if we have it.
+
+The current bounded addition is to pair public producer and originating-root
+codenames with their four-character worktree suffixes while reusing the existing
+encrypted identity and shared Vault owner-key capability. Full private identity
+stays inside ciphertext. The original shared-key adoption and independent
+workflow obligations below remain open under their existing owners.
+
 - **Slug:** `private-pr-source-attribution`
 - **Repo:** copilot-extensions
 - **Branch(es):** independent per-slice PRs targeting `dev`
@@ -21,8 +31,20 @@ only protection of each machine's local copy is machine-bound.
 | Participant | Role in this effort | Reached via |
 |-------------|---------------------|-------------|
 | attribution owner | planning, sequential implementation and validation | this effort's managed worktree |
+| short-ID contributor | bounded Phase 7 marker/lookup contribution | #15534 and its pull requests |
 
 ## Coordination
+
+The proposed finite #11348 inactive-event lane below stays with the existing
+repository-specific source-attribution workflow/check owner and metadata
+validator, without changing key/cache, marker-generation or configured-vault
+custody. It is Phase 5 correctness follow-through, not reopening the earned
+enforcement foundation or adding a generic review engine. Preserve every
+incumbent check and the independent configured-consumer/unknown-diagnostic
+conditions. Ordinary reviewed complete P11348/V11348/G11348 delivery and
+permitted current receiving/source/custody readback precede a separate tracking
+judgment; keep #11348 OPEN during the proposal. No workflow retry, dummy edit,
+rule change, credential/key/cache operation, execution or rollout follows.
 
 - **Topology:** independent per-slice PRs
 - **Host (owns PRs):** attribution owner
@@ -37,6 +59,12 @@ only protection of each machine's local copy is machine-bound.
   unknown diagnostics retain their original identities. Local standardized setup
   remains independent of remote Gateway availability. No new transport, key,
   credential, installation or rollout action follows from this intake.
+
+- **Short-ID attribution continuation (#15534):** The short-ID contributor owns
+  only the reviewed marker/lookup compatibility slice in
+  [short-identifiers.md](short-identifiers.md). Existing workflow enforcement,
+  Vault/key/cache and adopter/transport owners retain their unfinished work.
+  No new key, service, remote transport or bulk PR-body rewrite is introduced.
 
 ## Context
 
@@ -105,6 +133,14 @@ remote PR mutation. Adopter labels are optional public invocation configuration.
   machines; never allocate a PR identity key per machine. Retain file-key
   compatibility only as a reference to that same shared key, not independent
   machine key generation.
+
+  Public-safe operator amendment for #15534:
+
+  > We need to make sure we stamp codenames with the 4-digit worktree ids as well. That's likely an oversight. Having both will likely make this more robust. Also, I thought we'd switched to a mode where we encrypt the machine and source worktree id, from both the source worktree AND harness worktree, using a harness-local key from Vault. That vision is there; we should make sure we leverage that capability if we have it.
+
+  The short ID is the existing four-character hexadecimal suffix. The existing
+  contract above governs key scope: installation-local selection and protected
+  caches consume one owner-level Vault key, not separate machine keys.
 - [x] Do not use machine-bound KEKs as the shared identity key. Machine-bound
   protection wraps only the local cached copy of the common vault key.
 - [x] Serve routine PR publication and lookup from a protected local cached key
@@ -132,6 +168,40 @@ remote PR mutation. Adopter labels are optional public invocation configuration.
 - [x] Review and implement the repository-specific required metadata gate,
   automation origins, manual repair guidance and silent operator-only
   exception in [dev-pr-enforcement.md](dev-pr-enforcement.md) (#6295).
+
+#### Finite inactive description-edit lifecycle from #11348
+
+Agent-recommended maintenance of that existing required-context contract.
+
+- [ ] **P11348-1:** Retain the merged #11329 description-edit observation:
+  valid marker preserved, run 42393024015 failed on the original attempt
+  AND one bounded retry with an unrecoverable open-PR retry diagnostic.
+  Retain the signature `Pull request metadata changed or could not be
+  verified; retry the current check.`
+  Correct closed/merged description-event handling without asserting that
+  this post-merge defect invalidated the actual passing pre-merge gates.
+- [ ] **P11348-2:** Keep inactive-event contexts separate from the required
+  commit-scoped `source-attribution` context. A closed-event success OR skip
+  must not clear an open same-head peer's required gate. Preserve departed-
+  head reevaluation and shared-head refusal; do not weaken source admission
+  or add an attribution/CI exception to suppress the diagnostic.
+- [ ] **P11348-3:** Preserve fail-closed current metadata validation for
+  genuinely open events, including an admitted open event whose PR closes
+  during live validation. Qualify the actual workflow/validator lifecycle
+  boundary with its existing owner; earlier static event/context findings
+  and an example's merged state are not a current whole repair.
+
+##### Local Validation for #11348
+
+- [ ] **V11348-1:** Cover closed AND merged description edits, an open peer
+  sharing the head, and an admitted open event closing during validation.
+  Prove the first cases avoid the repairable-open-PR diagnostic without
+  emitting success/skip into the peer's required context; the live-close
+  case remains fail-closed.
+- [ ] **V11348-2:** Preserve departed-head refresh, shared-head refusal,
+  valid marker/current metadata and ordinary open-PR behavior at the owning
+  workflow/validator seam. Use focused synthetic event/API controls and
+  unchanged required gates, not a live dummy edit, blind retry or bypass.
 
 ### Phase 6 — Standardized configured-vault setup
 
@@ -180,7 +250,26 @@ remote PR mutation. Adopter labels are optional public invocation configuration.
   original unknown diagnostic custody before any separately authorized retry;
   neither local fixture success nor a transport failure changes adoption authority.
 
+### Phase 7 - Public short-ID disambiguation (#15534)
+
+- [x] Review the [bounded design and compatibility plan](short-identifiers.md) before implementation; retain existing independent parent gates. Proposal #15536 merged after current-head approval and passing checks.
+- [x] Pair producer/root codenames with their validated short IDs at initial preparation and later managed updates, without publishing private identifier components or changing assigned tracking-store codenames. Source #15546, promotion #15600 and permitted installed preparation/lookup are verified.
+- [x] Preserve bare-codename and old-token compatibility in normal lookup paths, qualify ambiguous/colliding names, and deliver through review, required CI and promotion.
+
 ## Validation Plan
+
+- [x] **S15534:** Resolve the focused publication, root-snapshot, lookup,
+  privacy and version-skew cases in [short-identifiers.md](short-identifiers.md).
+  Verify release and permitted ordinary installed publication/lookup separately;
+  source completion does not close the existing shared-key multi-installation,
+  configured-consumer or workflow obligations.
+
+- [ ] **G11348:** Resolve every P11348/V11348 and continuing Coordination
+  clause: inactive versus required commit contexts, BOTH terminal edit
+  cases, same-head peer and live-close race, current metadata and departure/
+  refusal compatibility. Preserve actual pre-merge credit, existing owners
+  and every key/cache/adoption obligation. Planned receiving is not a
+  repaired workflow, live validation, policy exception or custody release.
 
 - [x] Root identity round trips from a multi-repo ownership chain while public
   marker fields contain no raw origin identifiers.
@@ -221,6 +310,125 @@ obligations, not a preselected encryption implementation or a deployment action.
 No production secret is read or written by the planning slice.
 
 ## Journal
+
+### 2026-12-06 - Short-ID release and installed acceptance
+
+Source #15546 merged as `1cf6a1e13a44eb6129bc2d37dd0cb3c2ada1f5ad`
+after current-head approval, resolution of both compatibility findings and
+passing required checks. Promotion #15600 merged as
+`0ad620df2cf1eec1e1fcec06f81888ae4d285300`; workflow run 47715839890
+completed successfully on its second attempt. A failed merge job was retried
+through the supported failed-job path, retaining successful qualification and
+without changing branch protection or using an administrator override.
+All seven changed behavior blobs in the release matched the reviewed source.
+
+A permitted native Windows installation updated normally to Worktrees
+`1.32.25-dev1`. Fresh-process ordinary preparation emitted the correct
+four-character suffixes for both the producer and originating root, without a
+full private identifier. Ordinary lookup resolved both compound and legacy
+bare handles for each identity. These real-consumer observations complement
+the focused publication, root-snapshot, compatibility and privacy tests already
+recorded below; they are not a fleet-adoption claim.
+
+Phase 7 and S15534 are satisfied. The parent remains Active with 17 unresolved
+items, including configured-Vault consumption, shared-key multi-installation
+proof and the independent metadata-workflow obligations. No key was generated,
+rotated or exported, no other author's metadata was rewritten, and no existing
+owner's resources or unfinished acceptance were transferred.
+
+### 2026-12-06 - Complete compound collision inventory
+
+A subsequent review reproduced successful compound lookups when the tracking
+store skipped an unreadable colliding literal-name record. Both local lookup
+surfaces now share strict compound enumeration; directory enumeration or record
+load failures refuse instead of becoming an apparently unique match. Bare-name
+lookup retains its previous best-effort behavior. The endpoint therefore cannot
+advertise a successful compound result from that incomplete inventory.
+
+Three regressions failed before the correction, covering malformed records,
+record read denial and directory enumeration denial. All 80 focused
+attribution/lookup/tracking tests pass afterward, including the actual endpoint
+and retained bare-name behavior. Whole-file strict typing passes for all three
+changed Python files on Linux and Windows; lint passes. Required CI, review,
+promotion and installed acceptance remain separate gates.
+
+### 2026-12-06 - Compound endpoint review correction
+
+Review of #15546 identified a remote fallback that interpreted an already
+compound-aware response a second time. Reproduction through the actual endpoint
+confirmed both a false match for a repeated suffix and rejection of a unique
+compound selector whose bare name was ambiguous.
+
+The endpoint now advertises its compound behavior in an additive response field.
+The caller trusts capable hits and misses, retaining the two-query adapter only
+for legacy literal-only providers within the same deadline. A capability change
+during that fallback refuses rather than mixing interpretations. All 50 focused
+current/legacy lookup tests pass, including the reproduced cases and genuine
+literal/compound collisions. Whole-file strict typing passed for the three
+changed Python files on both targets, using a fresh, normally prepared checker
+cache after an incomplete existing typeshed cache failed an independent control.
+Python lint and whitespace checks passed. Release and installed acceptance
+remain open.
+
+### 2026-12-06 - Short-ID source implementation and validation
+
+The source now emits a validated four-character allocation suffix with producer
+and originating-root codenames. Root formatting uses the same validated or frozen
+chain snapshot as the root identity, and omits ancestry that cannot be revalidated.
+Assigned tracking-store codenames and encrypted payload schemas are unchanged.
+Normal lookup accepts both bare and compound handles, preserves legacy remote
+queries, and rejects ambiguity or incomplete compound-handle discovery rather
+than silently selecting a different worktree.
+
+The focused six-file Python packet passed all 265 tests. After the final
+root-chain revalidation correction, all 58 root tests passed again. Whole-file
+strict typing passed for the 11 changed Python files on Linux and Windows
+targets, and all 44 admitted projects passed their existing type gates. The
+source-marker Node packet passed 51 tests. Python lint, install-contract,
+documentation-consistency and effort-structure checks passed.
+
+A separate broader packet exposed six unchanged fixture failures:
+`test_attribution_prepare.py` has two records missing the required machine tuple,
+and `test_codename_cli.py` has four patches of a removed `state_root` alias.
+These fixtures were not rewritten in this bounded change. Their failures remain
+visible limitations of that packet, not passing validation or a waiver of required
+CI. The changed publication/preparation path is exercised through the focused
+root-chain consumer tests. No unrelated fixture modernization is claimed.
+
+Review, required CI, promotion, ordinary installed publication/lookup and the
+existing shared-key configured-consumer/adoption gates remain open. No key was
+generated, rotated or exported by this implementation.
+
+### 2026-12-06 - Short-ID proposal reviewed
+
+Proposal #15536 merged after Copilot approved its current head with no open
+findings and the required checks passed. Phase 7 implementation now proceeds
+through the existing marker and lookup boundaries. This clears only the
+proposal gate; compatibility, release, installed-path and the parent's
+independent adoption/workflow acceptance remain open.
+
+### 2026-12-06 - Proposed short-ID disambiguation
+
+#15534 adds a bounded public disambiguator to the existing attribution flow.
+The exact operator wording was preserved and read back; the interpretation
+retains hexadecimal suffixes and the existing shared-owner-key contract.
+The source already captures both immediate producer and safe originating-root
+identity inside the encrypted envelope. Reuse it rather than add another
+encryption system. Existing short handles are not globally unique and remain
+evidence, not authority or current-custody proof.
+
+The proposed representation stays within the existing public-handle grammar
+where possible, with compatible lookup and explicit legacy degradation.
+No implementation, live key/cache operation or rollout is claimed.
+
+### 2026-11-20 UTC - Proposed finite inactive-event correctness receiving
+
+The complete qualified #11348 original is proposed directly in the existing
+Phase 5 Plan, local and actual global Validation, with required-context and
+terminal/open-race semantics retained together. All six new technical rows
+remain unchecked. The [four-source receiving record](../backlog-reconciliation/journal/2026/11.20-source-attribution-and-retirement-fixture-receiving.md)
+retains actual owner boundaries and separate tracking judgments.
+No workflow, marker, rule, cache/key, runtime or resource operation occurred.
 
 ### 2026-11-13 - Configured consumer and adoption evidence retained
 

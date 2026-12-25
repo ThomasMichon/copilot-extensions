@@ -9,13 +9,18 @@ import re
 import subprocess
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
-from .watch_contract import PRSnapshot
-from .native_command import run_observation_command as run_command
 from agent_procutil.owned_process import OwnedCleanupError
+
+from .native_command import run_observation_command as run_command
+from .watch_contract import PRSnapshot
 
 NATIVE_SNAPSHOTS = "native_snapshots/v1"
 CONTINUOUS_NOTIFICATIONS = "continuous_notifications/v1"
+NATIVE_TARGET_MATCH = "native_target_match/v1"
+NATIVE_CAPABILITIES = (NATIVE_SNAPSHOTS, CONTINUOUS_NOTIFICATIONS, NATIVE_TARGET_MATCH)
+_TARGET_MISMATCH = "native target does not match expected provider scope"
 NATIVE_SNAPSHOT_TIMEOUT = 60.0
 _MAX_SNAPSHOT_BYTES = 1_048_576
 _FINGERPRINTS = ("votes", "approvals", "discussions", "policies", "gates")
@@ -32,7 +37,71 @@ def target_id(snapshot: PRSnapshot) -> str:
     return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
 
 
-def _run_native(argv: list[str]) -> subprocess.CompletedProcess:
+def validate_expected_target_id(value: object) -> str:
+    """Require the lowercase SHA-256 form produced by :func:`target_id`."""
+    if not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{64}", value) is None:
+        raise ValueError("invalid expected target identity")
+    return value
+
+
+def check_expected_target(payload: dict[str, Any], native_target: str) -> str | None:
+    """Return why a registration must be refused for its expected target, if it must."""
+    if "expected_target_id" not in payload:
+        return None
+    if not native_target:
+        return "expected target identity requires a native worktrees command"
+    try:
+        expected = validate_expected_target_id(payload["expected_target_id"])
+    except ValueError as exc:
+        return str(exc)
+    return None if expected == native_target else _TARGET_MISMATCH
+
+
+def qualify_native_target(
+    payload: dict[str, Any],
+    native_fetch: Callable[[str, int, str], PRSnapshot] | None,
+    target_matches: Callable[[str, int, str, str], bool] | None = None,
+) -> dict[str, Any]:
+    """Compare a caller's target with this owner's own read; never registers or persists."""
+    try:
+        repo, number = payload.get("repo"), payload.get("number")
+        if not isinstance(repo, str) or not repo.strip() or type(number) is not int or number <= 0:
+            raise ValueError("repo and positive number are required")
+        command = command_path(payload.get("worktrees_command"))
+        expected = validate_expected_target_id(payload.get("expected_target_id"))
+        if native_fetch is None:
+            return {"matched": False, "error": "native snapshot capability is unavailable"}
+        snap = native_fetch(repo, number, command)
+        value = snap.native_snapshot or {}
+        observation = snap.observation or {}
+        # Exactly the endpoint target_id() binds: a present top-level api_base wins, even if empty.
+        raw_base = value["api_base"] if "api_base" in value else observation.get("api_base")
+        if (
+            snap.provider != "azure-devops"
+            or snap.observation is None and not (snap.merged or snap.closed_unmerged)
+            or not isinstance(raw_base, str) or not raw_base.strip()
+        ):
+            return {"matched": False, "error": "native ADO observation capability is unavailable"}
+        actual = target_id(snap)
+        matched = actual == expected
+        # An existing binding for this key would refuse the later registration.
+        conflicting = (
+            matched and target_matches is not None
+            and not target_matches(repo, number, command, actual)
+        )
+    except Exception:
+        return {"matched": False, "error": "native target qualification is unavailable"}
+    error = (
+        "native target changed; cancel the prior binding explicitly" if conflicting
+        else None if matched else _TARGET_MISMATCH
+    )
+    return {
+        "matched": error is None, "target_id": actual, "protocol": NATIVE_TARGET_MATCH,
+        **({} if error is None else {"error": error}),
+    }
+
+
+def _run_native(argv: list[str]) -> subprocess.CompletedProcess[str]:
     return run_command(argv, timeout=NATIVE_SNAPSHOT_TIMEOUT)
 
 
@@ -71,12 +140,26 @@ def decode_snapshot(data: object, repo: str, number: int) -> PRSnapshot:
         raise ValueError("invalid native snapshot reviews")
     if (
         any(name in data and not isinstance(data[name], str)
-            for name in ("api_base", "author", "cursor"))
+            for name in ("api_base", "endpoint", "author", "cursor"))
         or "checks_complete" in data and data["checks_complete"] is not None
         and type(data["checks_complete"]) is not bool
+        or "reviews_complete" in data and data["reviews_complete"] is not None
+        and type(data["reviews_complete"]) is not bool
+        or "updated_at" in data and not isinstance(data["updated_at"], str)
         or "check_failures" in data and (
             not isinstance(data["check_failures"], list)
             or any(not isinstance(failure, dict) for failure in data["check_failures"])
+        )
+        or "check_failures_omitted" in data and (
+            type(data["check_failures_omitted"]) is not int or data["check_failures_omitted"] < 0
+        )
+        or "superseded_check_failures" in data and (
+            not isinstance(data["superseded_check_failures"], list)
+            or any(not isinstance(failure, dict) for failure in data["superseded_check_failures"])
+        )
+        or "superseded_check_failures_omitted" in data and (
+            type(data["superseded_check_failures_omitted"]) is not int
+            or data["superseded_check_failures_omitted"] < 0
         )
     ):
         raise ValueError("invalid native snapshot details")
@@ -85,6 +168,18 @@ def decode_snapshot(data: object, repo: str, number: int) -> PRSnapshot:
         or data["base_sha"] and re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", data["base_sha"]) is None
     ):
         raise ValueError("invalid native snapshot target identity")
+    if "commit_shas" in data and data["commit_shas"] is not None:
+        commits = data["commit_shas"]
+        if (
+            not isinstance(commits, list) or not 1 <= len(commits) <= 250
+            or any(
+                not isinstance(oid, str)
+                or re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", oid) is None
+                for oid in commits
+            )
+            or len(set(commits)) != len(commits)
+        ):
+            raise ValueError("invalid native snapshot commit history")
     if observation is not None:
         if (
             not isinstance(observation, dict)
@@ -125,7 +220,10 @@ def decode_snapshot(data: object, repo: str, number: int) -> PRSnapshot:
                 "head_sha", "base_ref", "base_sha", "mergeable", "checks_state", "title", "draft",
                 "observation",
                 "reviews",
-                "api_base", "author", "cursor", "checks_complete", "check_failures",
+                "api_base", "endpoint", "author", "cursor", "checks_complete", "check_failures",
+                "check_failures_omitted", "superseded_check_failures",
+                "superseded_check_failures_omitted",
+                "reviews_complete", "updated_at", "commit_shas",
             ) if field in data
         },
     )
@@ -133,7 +231,7 @@ def decode_snapshot(data: object, repo: str, number: int) -> PRSnapshot:
 
 def fetch_snapshot(
     repo: str, number: int, command: str, *, prefix: list[str] | None = None,
-    runner: Callable[[list[str]], subprocess.CompletedProcess] | None = None,
+    runner: Callable[[list[str]], subprocess.CompletedProcess[str]] | None = None,
     credential_command: list[str] | None = None,
     config_file: str | None = None,
 ) -> PRSnapshot:

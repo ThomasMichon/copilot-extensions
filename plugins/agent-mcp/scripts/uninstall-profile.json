@@ -1,5 +1,5 @@
 {
-  "version": 3,
+  "version": 4,
   "schema": "copilot-extensions.installed-footprint",
   "plugin": "agent-mcp",
   "revision": 36,
@@ -157,9 +157,9 @@
       }
     }
   },
-  "producers": {
-    "scripts": "66b6594a6b7794d563fb4351d3307139c4fe8a15272042b698cd526d18c63ebf",
-    "src": "d011f264b3d3950f6ad5d56097d1566c9b069e58269eae7e03219331ab5a0bc9"
-  },
+  "producers": [
+    "scripts",
+    "src"
+  ],
   "change": null
 }

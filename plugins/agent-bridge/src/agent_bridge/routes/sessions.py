@@ -14,6 +14,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 
 from .. import elevated
+from ..container_fleet_context import container_fleet_context, retain_fleet_context
 from ..attention_wait import (
     AttentionHistoryChangedError,
     AttentionTokenError,
@@ -36,7 +37,6 @@ from ..result_snapshot import (
     DEFAULT_MAX_TEXT_CHARS,
     MAX_MAX_ITEMS,
     MAX_MAX_TEXT_CHARS,
-    build_owned_result_snapshot,
     expand_owned_result_ref,
 )
 from ..session_manager import (
@@ -46,6 +46,8 @@ from ..session_manager import (
     SessionConflictError,
 )
 from ..result_tokens import ResultHistoryChangedError, ResultTokenError
+from ..result_identity import ResultIdentityChangedError
+from ..native_result_snapshot import build_owned_result_snapshot
 from ..session_status import SessionStatus
 from ..session_start_models import StartSessionRequest
 from ..transport import SpawnTarget
@@ -55,6 +57,8 @@ from ..worktree_head import resolve_head
 from ..preference_requests import apply_request_preferences, reused_preference_source
 from ..dispatch_origin import inspect as inspect_dispatch_origin
 from ..persisted_session_views import persisted_session_info as _persisted_session_info
+from ..subtree_targeting import session_isolation_readback as _isolation_readback
+from ..pending_stop import StopUnconfirmedError
 from ._start_refusals import LocalLaunchPreparationError, start_refusal
 from .event_pages import DEFAULT_PAGE_LIMIT, MAX_PAGE_LIMIT, events_before_page, rows_to_events as _rows_to_events
 from .prompts import (  # noqa: F401 -- preserved public route imports
@@ -207,6 +211,9 @@ def _tool_progress_sse(active: dict[str, Any], now: float) -> str:
     return f": tool_progress {payload}\n\n"
 
 
+_TERMINAL_STATUSES = frozenset({SessionStatus.STOPPED, SessionStatus.ENDED, SessionStatus.FAILED})
+
+
 def _control_sse(code: str, message: str, **details: Any) -> str:
     """Frame a cursor-neutral subscription control signal."""
     payload = {
@@ -245,13 +252,17 @@ async def _sse_event_stream(  # noqa: ANN001
     reaps a session someone is watching. The decrement is in a ``finally``.
     """
     cursor = start
+    # Direct calls may pass FastAPI's Query default; only a real string names a continuity.
+    expected_continuity_id = expected_continuity_id if isinstance(expected_continuity_id, str) else None
+    # A read-only stream naming a continuity is fenced too, but keeps id-less status frames.
+    check_continuity = signal_gaps or expected_continuity_id is not None
     continuity_id = (
         getattr(session.event_log, "continuity_id", None)
-        if signal_gaps
+        if check_continuity
         else None
     )
     if (
-        signal_gaps
+        check_continuity
         and expected_continuity_id is not None
         and expected_continuity_id != continuity_id
     ):
@@ -264,7 +275,26 @@ async def _sse_event_stream(  # noqa: ANN001
         return
 
     if mgr is not None:
-        mgr.add_subscriber(session.session_id)
+        # Count on this exact object: the registry may already hold a replacement.
+        session.subscriber_count += 1
+    reported_status = getattr(getattr(session, "status", None), "value", None)
+    seen_refresh = getattr(session, "refreshed_status", None)
+
+    def _status_notice(delivered: list[Any]) -> str | None:
+        # An inherited refresh's status (e.g. ENDED) need not have a durable event. Report only a
+        # status a refresh applied, once caught up; id-less frames stay off cursor-controlled streams.
+        nonlocal reported_status, seen_refresh
+        for e in delivered:
+            if e.event == "session_state_changed" and e.data.get("status"):
+                reported_status = e.data["status"]
+        refreshed = getattr(session, "refreshed_status", None)
+        if signal_gaps or refreshed is None or refreshed == seen_refresh or session.event_log.latest_id > cursor:
+            return None
+        seen_refresh, status = refreshed, refreshed[1]
+        if status not in _TERMINAL_STATUSES or status is not session.status or status.value == reported_status:
+            return None
+        reported_status = status.value
+        return f"event: session_status\ndata: {json.dumps({'data': {'status': status.value}})}\n\n"
 
     def _shutting_down() -> bool:
         return bool(server is not None and getattr(server, "should_exit", False))
@@ -305,6 +335,9 @@ async def _sse_event_stream(  # noqa: ANN001
                         await wait_task
                     return
             wait_result = wait_task.result()
+            if getattr(session.event_log, "source_unavailable", False) is True:
+                yield _control_sse("source_unavailable", "the inherited event source is no longer available")
+                return
             if (
                 isinstance(wait_result, tuple)
                 and len(wait_result) == 2
@@ -314,10 +347,10 @@ async def _sse_event_stream(  # noqa: ANN001
                 events = wait_result
                 current_continuity_id = (
                     getattr(session.event_log, "continuity_id", None)
-                    if signal_gaps
+                    if check_continuity
                     else None
                 )
-            if signal_gaps and current_continuity_id != continuity_id:
+            if check_continuity and current_continuity_id != continuity_id:
                 if continuity_id is None and cursor == 0 and events:
                     continuity_id = current_continuity_id
                 else:
@@ -329,7 +362,7 @@ async def _sse_event_stream(  # noqa: ANN001
                     )
                     return
             if events:
-                if signal_gaps and events[0].id != cursor + 1:
+                if check_continuity and events[0].id != cursor + 1:
                     yield _control_sse(
                         "replay_gap",
                         "the authoritative event stream is not contiguous",
@@ -339,7 +372,7 @@ async def _sse_event_stream(  # noqa: ANN001
                     )
                     return
                 for evt in events:
-                    if signal_gaps:
+                    if check_continuity:
                         current_continuity_id = getattr(
                             session.event_log, "continuity_id", None
                         )
@@ -365,11 +398,14 @@ async def _sse_event_stream(  # noqa: ANN001
                         "data": evt.data,
                         "timestamp": evt.timestamp,
                     }
-                    if signal_gaps:
+                    if check_continuity:
                         event_payload["continuity_id"] = continuity_id
                     data = json.dumps(event_payload)
                     yield f"id: {evt.id}\nevent: {evt.event}\ndata: {data}\n\n"
                     cursor = evt.id
+            if notice := _status_notice(events):
+                yield notice
+            if events or notice:
                 continue
             # Quiet period -- cursor-neutral liveness beat.
             active = session.event_log.active_tool_call()
@@ -379,97 +415,72 @@ async def _sse_event_stream(  # noqa: ANN001
                 yield ": heartbeat\n\n"
     finally:
         if mgr is not None:
-            mgr.remove_subscriber(session.session_id)
+            session.subscriber_count = max(0, session.subscriber_count - 1)
+            if session.subscriber_count == 0:
+                session.touch()
 
 
 def _session_info(s: Session, manager: SessionManager | None = None) -> SessionInfo:
     """Convert an internal Session to the public SessionInfo model."""
     from datetime import datetime, timezone
     from ..remote_relationships import inspection
+    from ..session_activity import evaluate_session_quiescence
 
     status, at_rest, liveness = s.public_state()
+    q = evaluate_session_quiescence(s, manager)
+    is_stopping = bool(getattr(s, "stopping", False) or s.status == SessionStatus.STOPPING or getattr(s, "_stop_settling", False) or getattr(s, "_stopping_count", 0) > 0)
     return SessionInfo(
-        session_id=s.session_id,
-        name=s.name,
-        agent_name=s.agent_name,
+        session_id=s.session_id, name=s.name, agent_name=s.agent_name,
         caller_id=s.caller_id, caller_session_id=getattr(s, "caller_session_id", None),
-        acp_session_id=s.acp_session_id,
-        durable_session_id=s.acp_session_id or s.session_id,
-        target_dir=s.target.cwd,
+        acp_session_id=s.acp_session_id, durable_session_id=s.acp_session_id or s.session_id,
+        target_dir=s.target.cwd, **_isolation_readback(s.target),
         target_type=cast(Literal["local", "ssh", "command", "remote-acp"], s.target.type),
-        target_host=s.target.host,
-        project=getattr(s.target, "project", None),
-        worktree_id=s.target.worktree_id,
+        target_host=s.target.host, project=getattr(s.target, "project", None), worktree_id=s.target.worktree_id,
         dispatch_origin=inspect_dispatch_origin(manager.db.get_session(s.session_id)) if manager else None,
-        elevated=s.target.elevated,
-        read_only=False,
-        remote_relationship=(
-            inspection(manager, s)
-            if manager is not None and s.target.type == "remote-acp" else None
-        ),
-        status=status,
-        pid=s.pid,
-        turn_count=s.turn_count,
-        context_size=s.context_size,
-        context_used=s.context_used,
-        context_pct=s.context_pct,
+        elevated=s.target.elevated, read_only=False,
+        remote_relationship=(inspection(manager, s) if manager is not None and s.target.type == "remote-acp" else None),
+        status=SessionStatus.IDLE if is_stopping else status, stopping=is_stopping, resume_queued=bool(getattr(s, "resume_queued", False)), pid=s.pid,
+        turn_count=s.turn_count, context_size=s.context_size, context_used=s.context_used, context_pct=s.context_pct,
         usage_model=s.usage_model,
-        last_usage_at=(
-            datetime.fromtimestamp(s.last_usage_at, tz=timezone.utc).isoformat()
-            if s.last_usage_at else None
-        ),
+        last_usage_at=(datetime.fromtimestamp(s.last_usage_at, tz=timezone.utc).isoformat() if s.last_usage_at else None),
         created_at=datetime.fromtimestamp(s.created_at, tz=timezone.utc),
         updated_at=datetime.fromtimestamp(s.updated_at, tz=timezone.utc),
-        last_output_at=(
-            datetime.fromtimestamp(s.last_output_at, tz=timezone.utc).isoformat()
-            if s.last_output_at else None
-        ),
-        last_heartbeat_at=(
-            datetime.fromtimestamp(s.last_heartbeat_at, tz=timezone.utc).isoformat()
-            if s.last_heartbeat_at else None
-        ),
-        liveness=liveness,
-        at_rest=at_rest,
+        last_output_at=(datetime.fromtimestamp(s.last_output_at, tz=timezone.utc).isoformat() if s.last_output_at else None),
+        last_heartbeat_at=(datetime.fromtimestamp(s.last_heartbeat_at, tz=timezone.utc).isoformat() if s.last_heartbeat_at else None),
+        liveness=liveness, at_rest=at_rest,
+        active_background_tasks=q.active_background_tasks, active_background_shells=q.active_background_shells,
+        active_schedules=q.active_schedules, active_subscriptions=q.active_subscriptions,
+        reattach_pending=q.reattach_pending, quiescent=q.quiescent, busy_reasons=q.busy_reasons,
     )
 
 
 # Session states considered "alive"/reusable for caller affinity. Terminal
 # states are excluded -- reusing one would hand back a no-process session.
 def _enforce_worktree_head_guard(
-    worktree_id: str, mgr: SessionManager | None = None,
+    worktree_id: str, mgr: SessionManager | None = None, *, allow_active_anchor: bool = False,
+    head_cache: dict[str, Any] | None = None,
 ) -> None:
-    """Refuse a create into a worktree with an active head or pending handoff.
-
-    Derives the head from agent-worktrees. When occupied, raises
-    ``HTTPException`` 409 enumerating the three deliberate resolutions
-    (reuse / handoff / sunset); the sole take-over mechanism is
-    ``resume ... --force`` (agent-bridge-cold-resume Phase 3). Fails
-    **open**: an untracked worktree or unreadable ground layer yields
-    ``occupied=False``.
-
-    An asserted ``active`` head naming a session id is cross-checked,
-    when ``mgr`` is supplied, against agent-bridge's own live session
-    store: a pointer can go stale (a session ended or never existed
-    here, with no conclude told to the ground layer), leaving a phantom
-    "active" head blocking creation forever. Absent entirely, treat it
-    as unverifiable -- only a known session still blocks.
-    """
+    """Refuse a create into a worktree with an active head or pending handoff."""
     from ..worktree_head import resolve_head
 
-    head = resolve_head(worktree_id)
-    if not head.occupied:
+    head = head_cache.get(worktree_id) if head_cache is not None else None
+    if head is None:
+        head = resolve_head(worktree_id)
+        if head_cache is not None: head_cache[worktree_id] = head
+    if not head.occupied and not head.pending_handoff:
         return
-    if head.active and head.head_session and mgr is not None:
-        known_ids = {session.session_id for session in mgr.list_sessions()}
-        if head.head_session not in known_ids:
+    pending = head.pending_handoff
+    if not pending and head.active and allow_active_anchor:
+        return
+    if not pending and head.active and head.head_session and mgr is not None:
+        from ..placement_admission import known_worktree_session_ids
+
+        if head.head_session not in known_worktree_session_ids(mgr, worktree_id):
             log.warning(
-                "worktree %s head guard: asserted head session %s is absent "
-                "from agent-bridge's own session store; treating as stale "
-                "and permitting the create",
+                "worktree %s head guard: asserted head session %s is absent from agent-bridge; permitting create",
                 worktree_id, head.head_session,
             )
             return
-    pending = head.occupied and not head.active
     raise HTTPException(
         status_code=409,
         detail={
@@ -606,12 +617,17 @@ async def _start_session_admitted(req: StartSessionRequest, request: Request) ->
     if req.caller_id and not req.force_new and req.creation_key is None:
         existing = _find_reusable_session(mgr, agent_name, req.caller_id)
         if existing is not None:
+            from ..subtree_targeting import check_reusable_session_boundaries
+            conflict = check_reusable_session_boundaries(existing, req)
+            if conflict is not None:
+                raise HTTPException(409, conflict)
             existing_source = reused_preference_source(req, existing)
             return StartSessionResponse(
                 session_id=existing.session_id,
                 preference_source=existing_source,
                 name=existing.name,
                 status=existing.status, caller_session_id=getattr(existing, "caller_session_id", None),
+                **_isolation_readback(existing.target),
             )
 
     # Session-lifecycle head guard (agent-fabric
@@ -623,39 +639,40 @@ async def _start_session_admitted(req: StartSessionRequest, request: Request) ->
     # agent-bridge-cold-resume Phase 3). Head is *derived* from
     # agent-worktrees; fails open if unreadable. Sibling of
     # `resume_worktree`'s `live_cli_holds_worktree` liveness guard.
+    route_head_cache: dict[str, Any] = {}
     if req.worktree_id and req.creation_key is None:
-        _enforce_worktree_head_guard(req.worktree_id, mgr)
+        from ..singleton_anchor import repo_name_from_anchor_key
+        await asyncio.to_thread(
+            _enforce_worktree_head_guard, req.worktree_id, mgr, head_cache=route_head_cache,
+            allow_active_anchor=bool(req.anchor_direct and req.anchor_break_glass == "additional-anchor" and repo_name_from_anchor_key(req.worktree_id)),
+        )
 
     if agent_name:
-        # Resolve agent via registry
         if not resolver:
-            raise HTTPException(
-                status_code=500,
-                detail="No agent resolver configured -- topology not loaded",
-            )
+            raise HTTPException(status_code=500, detail="No agent resolver configured -- topology not loaded")
+        from ..placement_admission import PlacementAdmissionError
+        from ..placement_locality import preflight_anchor_target_before_resolve
         try:
-            target = await resolver.resolve_async(
-                agent_name, sender_repo=req.sender_repo,
-                activate=req.worktree_writer is None and req.dispatch_origin is None,
-                **({"allow_elevation": False} if req.dispatch_origin is not None else {}),
-            )
+            await preflight_anchor_target_before_resolve(req, agent_name, resolver)
+        except PlacementAdmissionError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail()) from exc
+        try:
+            async with container_fleet_context(agent_name, req):
+                target = await resolver.resolve_async(
+                    agent_name, sender_repo=req.sender_repo,
+                    activate=req.worktree_writer is None and req.dispatch_origin is None,
+                    **({"allow_elevation": False} if req.dispatch_origin is not None else {}),
+                )
+                target = retain_fleet_context(agent_name, target)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
         except RuntimeError as exc:
-            # A namespace provider (e.g. agent-containers) refused readiness --
-            # "not ready", a stale/mismatched image, a missing fleet config,
-            # etc. This is a real, actionable client-facing condition, not an
-            # unexpected server fault -- previously fell through the bare
-            # `except Exception: raise` below and surfaced as an opaque,
-            # untraceable 500 (#7708).
+            # Provider readiness refusal (e.g. agent-containers not ready, #7708).
             raise HTTPException(status_code=409, detail=str(exc))
         except Exception as exc:
-            # Ambiguous bare name (collision across namespaces): balk with the
-            # enumerated candidates so the caller can disambiguate (#50).
             from ..agent_registry import AmbiguousAgentError
-
             if isinstance(exc, AmbiguousAgentError):
                 raise HTTPException(status_code=409, detail=str(exc))
             raise
@@ -669,7 +686,17 @@ async def _start_session_admitted(req: StartSessionRequest, request: Request) ->
         target = SpawnTarget(
             type="local",
             cwd=req.target_dir or ".",
+            explicit_cwd=bool(req.target_dir),
         )
+    if req.subdir is not None or req.plugin_policy is not None:
+        from .. import subtree_targeting
+
+        try:
+            subtree_targeting.apply_to_spawn_target(
+                target, subdir=req.subdir, plugin_policy=req.plugin_policy,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     if req.parity_fault:
         is_remote = (
@@ -686,35 +713,42 @@ async def _start_session_admitted(req: StartSessionRequest, request: Request) ->
                 "container or CodeSpace target",
             )
 
-    # Per-session env overrides (e.g. BYOK provider selection) merge onto the
-    # agent's declared env, per-session winning (applied by the transport).
     request_env, source = apply_request_preferences(req, request.app.state, target)
-
+    from ..placement_admission import PlacementAdmissionError
+    from ..placement_locality import enforce_anchor_policy_async
     from ..workspace_creation import start_request
-    creation = await start_request(req, mgr, target, agent_name=agent_name, env=request_env, source=source)
+    try:
+        allow_additional_anchor, placement_anchor_dir = await enforce_anchor_policy_async(
+            req, target, resolver, mgr, agent_name=agent_name, head_cache=route_head_cache,
+        )
+    except PlacementAdmissionError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail()) from exc
+    creation = await start_request(
+        req, mgr, target, agent_name=agent_name, env=request_env, source=source,
+        placement_anchor_dir=placement_anchor_dir, allow_additional_anchor=allow_additional_anchor,
+    )
     if creation is not None:
         return creation
-
     try:
         session = await mgr.start_session(
             target, agent_name=agent_name, caller_id=req.caller_id,
             caller_session_id=req.caller_session_id, mcp_servers=req.mcp_servers,
-            copilot_args=req.copilot_args,
-            env_overrides=request_env or None,
-            caller_owner_ref=req.caller_owner_ref,
-            model=req.model, effort=req.effort,
-            parity_fault=req.parity_fault,
+            copilot_args=req.copilot_args, env_overrides=request_env or None,
+            caller_owner_ref=req.caller_owner_ref, model=req.model, effort=req.effort,
+            parity_fault=req.parity_fault, placement_anchor_dir=placement_anchor_dir,
+            allow_additional_anchor=allow_additional_anchor,
+            placement_guarded=target.type == "local",
         )
+    except PlacementAdmissionError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail()) from exc
     except (DaemonDrainingError, LocalLaunchPreparationError) as exc:
         raise start_refusal(exc, agent_name=agent_name, target_dir=target.cwd, log=log) from exc
     except SessionConflictError as exc:
         raise HTTPException(
             status_code=409,
             detail={
-                "error": "session_conflict",
-                "message": str(exc),
-                "existing_session_id": exc.existing_session_id,
-                "agent_name": exc.agent_name,
+                "error": "session_conflict", "message": str(exc),
+                "existing_session_id": exc.existing_session_id, "agent_name": exc.agent_name,
             },
         )
 
@@ -731,6 +765,7 @@ async def _start_session_admitted(req: StartSessionRequest, request: Request) ->
         name=session.name,
         status=session.status,
         parity_fault_result=parity_fault_result, caller_session_id=getattr(session, "caller_session_id", None),
+        **_isolation_readback(session.target),
     )
 
 
@@ -777,28 +812,25 @@ async def get_session(session_id: str, request: Request, worktree_writer: bool =
 
 
 @router.get("/{session_id}/transcript")
-async def get_session_transcript(session_id: str, request: Request) -> dict[str, Any]:
-    """Return a bare (non-worktree-scoped) session's rendered transcript.
-
-    Checks agent-bridge's own live ledger first (a solo session can be a
-    live ACP session with no owning agent to shell into); falls through
-    to the registered cold-store provider only when nothing is live -- so
-    a bare-session consumer (Neuron Forge's `/sessions/:sid`) can retire
-    its direct Permanent Record dependency.
-    """
+async def get_session_transcript(
+    session_id: str, request: Request, tail: int | None = Query(default=None, ge=1, le=5000),
+) -> dict[str, Any]:
+    """Return a bare session's rendered transcript (live ledger first, else cold store)."""
     mgr: SessionManager = request.app.state.session_manager
     session = mgr.get_session(session_id)
     if session is not None:
         status, at_rest, _liveness = session.public_state()
-        rows = mgr.db.get_events_range(session.session_id, 0, None)
+        rows = (
+            mgr.db.get_events_before(session.session_id, 2_147_483_647, tail)
+            if tail is not None
+            else mgr.db.get_events_range(session.session_id, 0, None)
+        )
         return {
             "session_id": session.session_id,
             "events": _rows_to_events(rows),
             "meta": {
-                "worktree_id": session.target.worktree_id,
-                "status": status.value,
-                "read_only": False,
-                "at_rest": at_rest,
+                "worktree_id": session.target.worktree_id, "status": status.value,
+                "read_only": False, "at_rest": at_rest,
             },
         }
     cold = await mgr.fetch_cold_store_session(session_id)
@@ -806,12 +838,10 @@ async def get_session_transcript(session_id: str, request: Request) -> dict[str,
         raise HTTPException(status_code=404, detail=f"Session {session_id} not found")
     return {
         "session_id": session_id,
-        "events": list(cold.events),
+        "events": list(cold.events[-tail:] if tail is not None else cold.events),
         "meta": {
-            "worktree_id": cold.worktree_id,
-            "status": cold.status,
-            "read_only": True,
-            "at_rest": True,
+            "worktree_id": cold.worktree_id, "status": cold.status,
+            "read_only": True, "at_rest": True,
         },
     }
 
@@ -873,11 +903,13 @@ async def get_session_status(
     head_id = mgr.db.get_max_event_id(session_id)
     last_acked = mgr.db.get_cursor(_cursor_key(caller_id), session_id)
 
+    from ..session_activity import evaluate_session_quiescence
+
+    q = evaluate_session_quiescence(session, mgr)
     return {
-        "session_id": session.session_id,
-        "name": session.name,
-        "agent_name": session.agent_name,
+        "session_id": session.session_id, "name": session.name, "agent_name": session.agent_name,
         "caller_id": session.caller_id, "caller_session_id": getattr(session, "caller_session_id", None),
+        "target_dir": session.target.cwd, **_isolation_readback(session.target),
         "status": status.value,
         "at_rest": at_rest,
         "turn_count": session.turn_count,
@@ -887,7 +919,9 @@ async def get_session_status(
         "last_acked_id": last_acked,
         "behind": max(0, head_id - last_acked),
         "active_tool": active,
-        "active_background_tasks": session.active_background_tasks,
+        "active_background_tasks": q.active_background_tasks, "active_background_shells": q.active_background_shells,
+        "active_schedules": q.active_schedules, "active_subscriptions": q.active_subscriptions,
+        "reattach_pending": q.reattach_pending, "quiescent": q.quiescent, "busy_reasons": q.busy_reasons,
         "pending_ask_user": (
             session.client.pending_ask_user() if session.client else []
         ),
@@ -912,6 +946,7 @@ def get_result_snapshot(
     max_text_chars: int = Query(
         default=DEFAULT_MAX_TEXT_CHARS, ge=256, le=MAX_MAX_TEXT_CHARS
     ),
+    native_only: bool = Query(default=False),
 ) -> DelegatedResultSnapshot:
     """Return a bounded, cursor-neutral result snapshot for an owned session."""
     mgr: SessionManager = request.app.state.session_manager
@@ -934,7 +969,10 @@ def get_result_snapshot(
             position=position,
             max_items=max_items,
             max_text_chars=max_text_chars,
+            native_only=native_only,
         )
+    except ResultIdentityChangedError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ResultTokenError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -1020,6 +1058,11 @@ async def wait_for_attention(
 
     deadline = time.monotonic() + timeout_seconds
     while True:
+        if session.event_log.source_unavailable:
+            raise HTTPException(
+                status_code=410,
+                detail={"code": "source_unavailable", "message": "The inherited event source is gone"},
+            )
         after = session.event_log.latest_id
         try:
             result = evaluate_owned_attention(
@@ -1062,7 +1105,7 @@ async def resync_session(session_id: str, request: Request) -> ResyncSessionResp
     except ProviderTargetRefreshError as exc:
         raise HTTPException(
             status_code=502,
-            detail=ProviderTargetRefreshError.public_message,
+            detail=exc.public_message,
         ) from exc
     except RuntimeError as exc:
         raise HTTPException(status_code=500, detail=str(exc))
@@ -1229,23 +1272,24 @@ async def get_events(
 
 @router.get("/{session_id}/events/range")
 async def get_events_range(
-    session_id: str, request: Request, start: int = 0, end: int | None = None
+    session_id: str, request: Request, start: int = 0, end: int | None = None,
+    limit: int | None = Query(default=None, ge=1, le=MAX_PAGE_LIMIT),
+    max_bytes: int | None = Query(default=None, ge=1),
 ) -> Any:
     """Random-access historical read of events by id range (inclusive).
 
-    Returns events with ``start <= id <= end``. Does NOT touch any
-    delivery cursor -- this is the only way to re-read already-consumed
-    content without disturbing the live resume point.
+    Returns ``start <= id <= end``, bounded by ``limit``/``max_bytes`` (then ``has_more``).
+    Touches no delivery cursor: re-reads consumed content without moving the resume point.
     """
     mgr: SessionManager = request.app.state.session_manager
     session = mgr.get_session(session_id)
     if not session:
         raise HTTPException(status_code=404, detail=f"Session {session_id} not found")
-    rows = mgr.db.get_events_range(session.session_id, start, end)
-    return {
-        "session_id": session.session_id,
-        "events": _rows_to_events(rows),
-    }
+    rows, more = mgr.db.get_events_range_bounded(
+        session.session_id, start, end, limit=limit, max_bytes=max_bytes
+    )
+    page = {"session_id": session.session_id, "events": _rows_to_events(rows)}
+    return {**page, "has_more": True} if more else page
 
 
 @router.get("/{session_id}/cursor", response_model=CursorInfo)
@@ -1342,22 +1386,22 @@ async def ack_cursor(
 
 @router.post("/{session_id}/stop", status_code=204)
 async def stop_session(
-    session_id: str, request: Request, force: bool = False, reap_host: bool = False
+    session_id: str, request: Request, force: bool = False, reap_host: bool = False, if_quiescent: bool = False,
 ) -> None:
     """Stop a session, preserving state for resume.
 
-    ``reap_host=true`` additionally FREES the Session-Host child immediately
-    (the same primitive the idle-reaper uses) instead of merely detaching
-    it. A caller that never reattaches over the bridge (e.g. the AI
-    reviewer, which resumes from on-disk session-state + worktree via a
-    fresh child) uses this to reclaim the ~280 MB child on the spot rather
-    than waiting out the idle-reaper TTL -- while the session stays
-    STOPPED and resumable via ``load_session`` replay. Default ``false``
-    keeps the reattach-friendly behavior for fronts like Neuron Forge.
+    ``reap_host=true`` frees the Session-Host child immediately while staying
+    resumable via ``load_session`` replay. ``if_quiescent=true`` (with
+    ``force=false``) refuses with HTTP 409 unless the session is turn-idle and
+    holds zero async obligations (background tasks/shells, schedules, status
+    subscriptions, queued prompts, or unsettled adopted/reattach turns).
     """
     mgr: SessionManager = request.app.state.session_manager
     try:
-        await mgr.stop_session(session_id, force=force, reap_host=reap_host)
+        if if_quiescent:
+            await mgr.stop_session(session_id, force=force, reap_host=reap_host, if_quiescent=True)
+        else:
+            await mgr.stop_session(session_id, force=force, reap_host=reap_host)
     except SessionBusyError as exc:
         raise HTTPException(status_code=409, detail=str(exc))
     except KeyError:
@@ -1414,17 +1458,18 @@ async def recreate_container_for_parity(
 
 @router.post("/{session_id}/interrupt", response_model=SessionInfo)
 async def interrupt_turn(session_id: str, request: Request) -> SessionInfo:
-    """Interrupt the in-flight turn, leaving the session alive and idle.
+    """Interrupt the in-flight turn (a no-op if none), leaving the session alive and idle.
 
-    Cancels the *current turn* (ACP session/cancel) and returns the agent to
-    idle -- distinct from ``/stop`` and ``DELETE`` (which tear the session down).
-    A no-op if nothing is in flight. Returns the session's resulting state.
+    Unlike ``/stop`` and ``DELETE``, it only cancels the current turn (ACP
+    session/cancel). 409 while a Session Host may run a turn no client reattached.
     """
     mgr: SessionManager = request.app.state.session_manager
     try:
         session = await mgr.interrupt_turn(session_id)
     except KeyError:
         raise HTTPException(status_code=404, detail=f"Session {session_id} not found")
+    except StopUnconfirmedError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     return _session_info(session, mgr)
 
 

@@ -25,6 +25,13 @@ forced kill. Registered proxy cleanup runs alongside root retirement and is
 joined before cancellation returns. Proxy writers drain concurrently with
 child retirement, so their two-second allowance does not extend that budget.
 Children without a confirmed exit remain registered to their connection.
+An explicit retiring caller takes the root Job from ambient cleanup, retains
+it after native retirement refusal, pins its members and joins their actual
+exit. Default ambient Job closure is unchanged. A failed cleanup callback or broker close
+does not become a successful cached result; the same callback/server is retried.
+Transient writer-close failure keeps its connection cleanup pending and retries
+that original writer before broker shutdown can complete.
+Unconfirmed retirement is not a successful budgeted cleanup.
 
 ## Features
 
@@ -71,6 +78,40 @@ Children without a confirmed exit remain registered to their connection.
   eligible subscription restoration, reconnect backoff and automatic recovery.
   Existing reconnect/idle-retirement ownership is established before cancellable
   process cleanup so interruption cannot orphan live owners.
+- **Opt-in value-free diagnostics** -- `LocalForward`, `SupervisedRelayForward`
+  and `create_ssh_subprocess` accept `redact_diagnostics=True` (default off;
+  with it off, diagnostics are unchanged). Under the policy their log records,
+  their background tasks' outcomes and every exception leaving their public
+  operations carry no ssh argv, destination, profile, stderr or exception
+  text. A failure leaves as `ssh_manager.redaction.RedactedSSHConnectionError`
+  (`RedactedSSHLaunchError` for a launch), naming only the stage and the
+  original exception type, with no cause, context or traceback chain from the
+  original. Timeouts and the other control-flow types callers match on keep
+  their type as fresh, argument-free instances; `CancelledError` propagates
+  unchanged. While a launch runs, asyncio's debug record of the program it
+  starts shows `<redacted>`, and an agent-procutil Job-helper failure record
+  carries only a fresh, argument-free instance of its exception type. Use it
+  when the destination or its ssh configuration must stay out of logs.
+  `ConnectionManager(redact_diagnostics=True)` applies the same policy to
+  every host it manages; `ensure_connected`, `exec_command` and `disconnect`
+  also accept it per call, and once used for a host key it stays on for that
+  key, so a later reconnect, retry, `disconnect` or `disconnect_all` by
+  another caller stays value-free too. The policy is read as each diagnostic
+  is written, so a call already running when another caller opts the key in
+  is value-free from then on, including its retry warnings and its exit; an
+  ssh launch already under way keeps the mode it started with, and records
+  written before the opt-in are not rewritten. Under it the manager's own log records
+  show `<redacted>` for the host key, destination, ControlPath, argv, command
+  and ssh output, the dial log is not written, its ssh launches use the
+  `create_ssh_subprocess` redaction, a ControlMaster that never comes up
+  fails without reading its stderr, and failures leave as above
+  (`RuntimeError` and `TimeoutError` keep their type as fresh, argument-free
+  instances, including when the ssh launch itself raised them, so they are
+  not retried as connection failures). The ssh process-tree cleanup the
+  manager starts after a failed command is value-free too: its task stores
+  only a fresh, argument-free error, so an event loop that reports it on its
+  own (for example during `asyncio.run()` shutdown) shows no value. Stdio
+  channels and carriers are outside the policy.
 
 ## Usage
 
@@ -93,6 +134,131 @@ running, before its final `CommandResult`. Captured output and stdin behavior
 are preserved. The existing command owner retains timeout/cancellation cleanup;
 the callback does not create another transport, retry policy or process owner.
 
+`direct_stdio_command(host, remote_cmd, port_forwards=(), cwd=None)` returns the argv and
+environment for a stdio SSH client that another owner spawns and keeps. (A
+Session Host is not such an owner: it runs on the machine of the agent it
+hosts and never runs `ssh`.) Nothing is spawned or tracked by the manager: the
+client disables the ControlMaster (`ControlMaster=no`, `ControlPath=none`), so
+it survives `disconnect_all`. `remote_cmd` follows the destination after `--`,
+so OpenSSH never reads it as client options, and `RemoteCommand=none`
+overrides a profile `RemoteCommand` that would otherwise make OpenSSH refuse
+it. The owner must spawn the command in the directory passed as `cwd`
+(default: the current directory at the call): every `ssh -G` check, including
+each `ProxyJump` hop and the `ControlPath` check, runs there, so relative paths
+in the command line or the configuration (`-F`, `IdentityFile`, known-hosts
+files, ...) name the same files when the client starts.
+
+`port_forwards` is deliberately restricted to what a self-contained client needs:
+loopback TCP remote forwards, `-R [bind:]port:host:port` with an optional
+`127.0.0.1` or `[::1]` bind address, a `127.0.0.1` or `[::1]` host and explicit
+ports 1..65535. Local (`-L`) and dynamic (`-D`) forwards, Unix-socket paths,
+wildcard or non-loopback binds, port 0 and any other form raise `ValueError`.
+The client owns exactly these forwards, never the connection's own: a far-side
+port that the connection's configured remote forwards name, or an earlier
+request, is reserved, and requesting it again raises `ValueError`, because the
+duplicate bind would fail and leave the client riding the manager's listener
+only until `disconnect_all`. Configured ports are read as OpenSSH reads them
+(leading zeros and TCP service names included), and a configured forward whose
+listener cannot be read (an unknown service, an out-of-range port, a `${VAR}`
+expansion or an unrecognised entry) makes every request raise `ValueError`.
+
+Forwards the configuration itself declares (the profile file, an `Include` or
+a `Match` block) keep their usual best-effort semantics, as with a plain
+`ssh <alias>`: the client binds them as configured but neither owns nor
+guarantees them, and a listener already held elsewhere (for example by the
+manager's ControlMaster, which reads the same profile) only draws OpenSSH's
+usual warning. The command line is resolved once with `ssh -G` without the
+requested forwards to see them (`ssh -G` folds a declared forward identical to
+a requested one into a single entry, so a resolution that carried the requests
+could hide one), and the client's forwarding options follow from what it
+shows, ahead of every profile option:
+
+- No declared forwards: `ExitOnForwardFailure=yes` and `ClearAllForwardings=no`,
+  so the client ends when a requested forward cannot be established and the
+  profile cannot clear the requested forwards. When forwards are requested and
+  the profile sets `LogLevel QUIET`, the client also gets `LogLevel=FATAL`, so
+  the refusal that ends it is still logged (see below).
+- Declared forwards and no requested ones: `ClearAllForwardings=no`; the
+  forward-failure setting is left to the configuration.
+- Declared and requested forwards on distinct far-side ports: both are kept
+  and the forward-failure setting is left to the configuration. Requested
+  forwards are still owned and reserved, but a requested forward that fails to
+  bind is not detected at launch; it surfaces later, for example as a failed
+  credential request. Declared local, dynamic and socket-path forwards cannot
+  contend with a requested TCP remote port.
+- A declared TCP remote forward on a requested far-side port -- identical to
+  the request or not, whatever its bind address or spelling (`ssh -G` prints
+  the port numerically) -- is refused with `ValueError` under either plan.
+- A configuration that clears all forwarding (`ClearAllForwardings yes`) is
+  kept as configured when nothing is requested, and refused otherwise:
+  clearing hides the forwards the profile declares, so overriding it could
+  silently re-enable them.
+
+The final command line (including any Windows profile resolution) is then
+resolved again and checked against that configuration (`ssh -G`, run locally
+without connecting). The client is refused with `ValueError` unless its
+forwards are exactly the declared forwards the plan kept plus one remote
+forward per requested port, it disables multiplexing, holds the planned
+forwarding options, does not silence every log message while it owns
+requested forwards without declared ones (a `-q` on the command line cannot
+be overridden, so it is refused), and stays a foreground stdio session. A configuration OpenSSH cannot resolve is
+refused too. `ssh -G` evaluates `Match exec` commands, as the client itself
+would. Callers choose listeners that are free on the far side and tell the far
+side where they are.
+
+A route to the destination must be independent too, because a hop that rides
+one of this manager's ControlMasters ends when
+`ConnectionManager.disconnect_all()` closes it. The manager creates its
+sockets only in its private socket directory (`~/.ssh-manager/sockets`), so a
+hop can depend on one only if its own effective `ControlPath` points there.
+On POSIX, proxy routes are therefore kept exactly as configured. Each hop of
+the destination's `ProxyJump` chain, nested jumps included, is resolved with
+`ssh -G` the way OpenSSH's implicit `ssh -W` hop command runs it, and the
+launch is refused with `ValueError` when a hop's `ControlPath` lies inside
+that directory (a symlink to it included) or the chain is longer than eight
+hops or cyclic. A hop that multiplexes over a socket of the user's own keeps
+working when the manager is torn down.
+
+A `ProxyCommand` body is not parsed: an `ssh` that a `ProxyCommand` runs with
+a `ControlPath` inside the manager's socket directory is not detected. That
+requires a configuration that deliberately points into the manager's private
+directory.
+
+On Windows, a `ProxyCommand` or `ProxyJump` must run behind a loopback proxy
+broker owned by the process that launches the SSH client, never as a program
+OpenSSH starts itself (see `create_ssh_subprocess`). A self-contained client is
+spawned by another owner that hosts no such broker. Given `broker_python`, a
+Windows route whose effective configuration selects a `ProxyCommand` or
+`ProxyJump` returns the brokered helper's command line instead (see
+[Windows proxy lifecycle](#windows-proxy-lifecycle)); without it such a route
+raises `ssh_manager.self_contained_launch.ProxiedRouteUnsupportedError` (a
+`ValueError`). On every platform an explicit programmatic `proxy_command` is
+passed to OpenSSH ahead of the configuration, unless `extra_options` selects a
+`ProxyCommand` or `ProxyJump`; `none` therefore disables a route the profile
+selects, and such a Windows launch is accepted. Preparation and
+verification failures (an unresolvable profile, an `ssh` that cannot run or
+does not answer in time) raise `ValueError` without echoing configuration
+values on every platform.
+A client that ends because the server refused a requested forward exits with
+status 255 and logs `Error: remote port forwarding failed for listen port
+<port>` to stderr (`Warning:` instead, at INFO, for a best-effort forward).
+`ssh_manager.forward_failure.failed_requested_forwards(stderr, requested)`
+returns the requested `"-R <spec>"` strings that stderr reports refused, in
+request order, matched by far-side port; `remote_forward_failures(stderr)`
+returns every refusal (port or socket path, fatal or not). Portable OpenSSH
+and Win32-OpenSSH log the same text. The message does not say whether another
+process holds the port or the server forbids the forward. A caller that
+redirects the client's log (`-E`, `-y`) must read it there instead.
+`ssh_manager.forward_ownership.owned_forward_port(forward)` takes the whole
+`"-R <spec>"` string (for example `"-R 20417:127.0.0.1:9857"`, as passed to
+`self_contained_launch`), not the bare spec. It returns the far-side port of an
+accepted forward, or `None` for any other form, including a bare spec.
+`ssh_manager.config_sources.resolve_effective_config(argv, env=..., timeout=...)`
+returns the `ssh -G` key/value pairs for an exact command line. It raises
+`SSHProfileResolutionError` for a command line that already requests `-G`,
+read as OpenSSH reads it: options count after the destination too, up to the
+first remote-command word, unless `--` precedes the destination.
+
 `SSHProfileSource` raises the public `SSHProfileResolutionError` when OpenSSH
 is absent, rejects the selected profile, or returns no effective configuration.
 It remains a `RuntimeError` subclass for existing callers; consumers can
@@ -101,6 +267,16 @@ errors. OS errors and an explicitly bounded resolver's
 `subprocess.TimeoutExpired` retain their existing types.
 
 ## Optional finite reverse-forward selection
+
+For an already-assigned fixed reverse port, `SupervisedRelayForward` accepts
+`remote_bind_host="127.0.0.1"` (also `localhost` or `::1`) to retain the literal
+host required by the Gateway's `permitlisten` grant. The default still omits
+the host, preserving existing consumers. `host_port=<local-port>` selects a
+fixed loopback target independently of the remote port; it cannot be combined
+with `host_port_resolver`. Both selections survive monitor-driven reconnects.
+An explicit bind requires an integer remote port in 1..65535; a fixed target
+requires the same range. These options do not allocate a port, widen a grant
+or turn process-settle observation into authenticated SSH readiness.
 
 `ssh_manager.reverse_candidates.FiniteReverseForward` subclasses the existing
 `SupervisedRelayForward` process and monitor owner; it does not start a second
@@ -225,6 +401,14 @@ quoting and shell semantics.
 Profile-derived Windows `ProxyJump` chains are resolved before transport starts.
 Each hop uses the selected SSH executable and its own configured account, port,
 identity and host trust, behind the same owned byte-transparent broker.
+
+Each Windows launch starts inside a kill-on-close Job. By default a failed
+Job assignment is logged and the process still runs. `require_job=True`
+(default off) makes containment mandatory for the client and for every
+process its broker starts, including ProxyCommand programs and nested
+ProxyJump hops. A process whose assignment fails is killed and settled
+before it ever runs: the launch raises, or the broker refuses that proxy
+connection.
 Comma-separated and profile-nested jumps are supported; cycles, malformed
 specifications and chains exceeding eight hops refuse before a transport starts.
 Hop configuration reads use the existing bounded profile resolver. Resolved
@@ -249,6 +433,20 @@ that plain configuration; partial CLI overrides are not proof of a direct route.
 Native profile matching and explicit overrides remain authoritative; every hop
 uses the selected configuration file. This adds one fresh local root query per
 Windows launch, including plain programmatic configurations.
+Root and hop lookups use caller-owned asynchronous capture. Cancellation or
+timeout joins spawn, whole-tree retirement and pipe completion before the
+launch caller returns. Unconfirmed cleanup retains that caller and its native
+custody for retry. The cached Windows client-version query uses the same
+capture owner, selected environment and working directory. Configuration and
+version lookup allowances remain fifteen and five seconds.
+Concurrent version lookups for the same binary snapshot share the first
+caller's probe through per-client, event-loop-local coordination. Other clients
+can probe concurrently. Cancelling a waiter does not cancel that original
+probe; a failed or cancelled owner leaves the next caller free to retry.
+Coordination ends when its last caller leaves, including across event loops.
+Windows retirement pins the original Job members and waits for their process
+handles, not only an empty active-member count. An unavailable native retirement
+provider refuses before creating a probe.
 With an unchanged profile selection, explicit programmatic fields and proxy
 options remain overrides rather than cached file values. CLI selections take
 precedence; choosing another `-F` file does not resurrect the previous
@@ -277,8 +475,34 @@ intent, not a filename check; an unavailable GUI interpreter is refused rather
 than substituting the ordinary console fallback.
 POSIX transports retain native ProxyCommand execution.
 
+A self-contained client (`direct_stdio_command`) is spawned by an owner that
+hosts no broker. On Windows, passing `broker_python` -- an interpreter that can
+import `ssh_manager` -- makes a proxied route return
+`<python> -P -m ssh_manager.brokered_launch <spec>`
+(`ssh_manager.brokered_launch.brokered_command`). That helper launches the
+verified client through `create_ssh_subprocess` with its own stdin, stdout
+and stderr, so the broker lives in the helper for exactly the client's
+lifetime and the owner exchanges bytes with it as with `ssh`. The helper never
+writes to stdout and exits with the client's status (`128 + N` for a signal);
+a malformed spec exits 2 and a launch failure 255, each with a value-free
+message on stderr. On cancellation, or a POSIX SIGTERM, SIGINT or SIGHUP, it
+stops the client's process tree and closes the broker first. The helper
+takes its streams from the inherited operating system handles, not from
+`sys.stdin` and `sys.stdout`, so a windowless `pythonw.exe` helper works
+with piped stdio. On Windows it launches with `require_job=True`, so the
+client and every broker child run in kill-on-close Jobs the helper holds,
+and ending the helper ends them. A failed assignment exits 255 before
+the client runs. Closing the client's stdin only sends EOF to the remote
+command, so the session ends when that command exits; a command that
+ignores EOF keeps it running. End the helper to stop the session
+unconditionally. The spec carries only the argv and routing fields: no
+environment (the helper and its children inherit the owner's) and no broker
+capability, which the helper generates. Spawn the helper in the launch's
+working directory with its returned environment. Its command line must fit
+the Windows limit, or `brokered_command` raises `ValueError`.
+
 The opt-in actual-client visibility and retirement lane is documented in
-[the testing guide](../../TESTING.md#optional-owned-windows-jump-probes).
+[the testing guide](../../docs/testing/optional-owned-windows-jump-probes.md).
 Source contracts and a selected-client lane do not establish an installed rollout.
 
 ## As a Dependency

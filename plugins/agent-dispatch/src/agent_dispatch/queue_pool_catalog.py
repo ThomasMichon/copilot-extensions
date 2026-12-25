@@ -7,7 +7,7 @@ import math
 import sqlite3
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from .pool_instances import PoolInstanceDefinition, ordered_pool_instances
 from .queue_pool_cohort import (
@@ -18,6 +18,8 @@ from .queue_pool_placement import PoolAssignment
 
 POOL_CATALOG_VERSION = 1
 POOL_PUBLICATION_TTL_SECONDS = 30.0
+POOL_PUBLICATION_HISTORY_RETENTION = 256
+_POOL_HISTORY_PRUNE_BATCH = 1000
 
 
 def _identity(value: object, field: str) -> str:
@@ -46,7 +48,7 @@ def require_pool_queue_identity(conn: sqlite3.Connection, expected: str | None) 
     ).fetchone()["identity"]
     if expected is not None and _identity(expected, "queue identity") != identity:
         raise TaskError("pool publication queue identity changed; refusing another queue")
-    return identity
+    return str(identity)
 
 
 @dataclass(frozen=True)
@@ -170,9 +172,9 @@ class QueuePoolCatalogMixin(QueuePoolCohortMixin):
     def pool_registration_revision(self) -> int:
         """Take this before the owner's registry/declaration/override collection."""
         with self._connect() as conn:
-            return conn.execute(
+            return int(conn.execute(
                 "SELECT registration_revision FROM pool_catalog_clock WHERE singleton = 1"
-            ).fetchone()["registration_revision"]
+            ).fetchone()["registration_revision"])
 
     def begin_pool_publication(
         self, machine: str, env: str, publisher_id: str, *,
@@ -318,10 +320,30 @@ class QueuePoolCatalogMixin(QueuePoolCohortMixin):
                     reason, request, machine, env,
                 ),
             )
-            conn.execute(
-                "INSERT INTO pool_publication_history VALUES (?, ?, ?, ?, ?, ?)",
-                (machine, env, generation, expected_revision + 1, request, ts),
-            )
+            if row["revision"] == 0 or row["request"] != request:
+                conn.execute(
+                    "INSERT INTO pool_publication_history VALUES (?, ?, ?, ?, ?, ?)",
+                    (machine, env, generation, expected_revision + 1, request, ts),
+                )
+            cutoff = conn.execute(
+                "SELECT generation, revision FROM pool_publication_history "
+                "WHERE machine = ? AND env = ? "
+                "ORDER BY generation DESC, revision DESC LIMIT 1 OFFSET ?",
+                (machine, env, POOL_PUBLICATION_HISTORY_RETENTION),
+            ).fetchone()
+            if cutoff is not None:
+                conn.execute(
+                    "DELETE FROM pool_publication_history WHERE rowid IN ("
+                    "SELECT rowid FROM pool_publication_history "
+                    "WHERE machine = ? AND env = ? "
+                    "AND (generation < ? OR (generation = ? AND revision <= ?)) "
+                    "LIMIT ?)",
+                    (
+                        machine, env,
+                        cutoff["generation"], cutoff["generation"], cutoff["revision"],
+                        _POOL_HISTORY_PRUNE_BATCH,
+                    ),
+                )
             conn.execute("UPDATE pool_catalog_clock SET revision = revision + 1 WHERE singleton = 1")
             row = conn.execute(
                 "SELECT * FROM pool_publication_scopes WHERE machine = ? AND env = ?",
@@ -384,6 +406,18 @@ class QueuePoolCatalogMixin(QueuePoolCohortMixin):
         with self._connect() as conn:
             conn.execute("BEGIN")
             return self._pool_catalog_from_conn(conn, now=ts)
+
+    def pool_starvation(
+        self, *, now: float | None = None, task_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Report starved pools, optionally scoped to one exact waiting task."""
+        from .queue_pool_starvation import starved_pools
+        ts = self._now(now)
+        with self._connect() as conn:
+            conn.execute("BEGIN")
+            return starved_pools(
+                conn, self._pool_catalog_from_conn(conn, now=ts).definitions, now=ts, task_id=task_id,
+            )
 
     def task_pool_assignment(self, task_id: str) -> PoolAssignment | None:
         """Inspect retained placement; this does not reserve or accept work."""

@@ -37,7 +37,11 @@ fleets:
 Absent `driver` keeps today's Docker behavior unchanged. `driver: docker` is
 rejected (omit the key instead).
 
-Allowed with `driver`: `size`, `name_prefix`, `workspace_folder`, `exec_user`,
+`max_size` works the same for a driver fleet: when `borrow` finds no free
+member and the fleet is below `max_size`, agent-containers asks the driver to
+`provision` exactly one more `<prefix>-<n>` member and leases it.
+
+Allowed with `driver`: `size`, `max_size`, `name_prefix`, `workspace_folder`, `exec_user`,
 `acp_command`, `environment` (forwarded to `provision`), `forward_gh_token`,
 `relay_enabled`, `copilot_cli_account`, `copilot_auth_mode`.
 
@@ -247,8 +251,15 @@ response.
   its Docker id so the two inventories are recognized as one member.
 - `fleet`: required; must equal the request's `fleet`. The driver persists the
   fleet/instance identity given at `provision` and reports it back.
-- `state`: required. Docker vocabulary: `running` is ready; `exited`,
-  `created` and `paused` are startable.
+- `state`: required. Docker vocabulary: `running` is the running state;
+  `exited`, `created` and `paused` are startable.
+- `ready`: optional boolean. A member is ready only when `state` is `running`
+  and `ready` is `true`. When omitted or `null`, a `running` member is ready
+  unless its `status` is a startable state (`exited`, `created` or `paused`);
+  any other non-boolean value fails with `protocol_error`. `start`,
+  `namespace-ensure-ready`, `namespace-resolve` and direct `exec` honor
+  readiness: the first two invoke `start` on a running member that is not
+  ready, so `start` must restore readiness idempotently.
 - `instance` (defaults to `name`), `status`, `image`, `repo`: optional.
 
 ### Verbs
@@ -309,7 +320,7 @@ process.
 
 | Capability | Effect |
 |---|---|
-| `owns_relay` | The driver guarantees the in-container credential-relay env contract (`LC_GIT_CREDENTIAL_RELAY`, `LC_GIT_CREDENTIAL_RELAY_HOST`, `LC_GIT_CREDENTIAL_RELAY_TOKEN`) itself. agent-containers deploys no relay shims and sets none of those variables, and the resolver publishes `relay_remote_port: null` so agent-bridge adds no reverse forward. |
+| `owns_relay` | The driver guarantees the in-container credential-relay env contract (`LC_GIT_CREDENTIAL_RELAY`, `LC_GIT_CREDENTIAL_RELAY_HOST`, `LC_GIT_CREDENTIAL_RELAY_TOKEN`) itself. agent-containers deploys no relay shims and sets none of those variables, and the resolver publishes `relay_remote_port: null` so agent-bridge adds no reverse forward. On Windows, `provision` and `start` allow explicit daemon breakaway (`CREATE_BREAKAWAY_FROM_JOB`), so host daemons the driver detaches survive driver exit while ordinary descendants remain contained. |
 | `ssh_transport` | Members run `sshd` and `exec-stream` may run `/usr/sbin/sshd -i` as `root`. The trusted OpenSSH transport (and with it the agent-containers relay reverse forward, the `copilot` verb and agent-bridge Session Host) rides on `exec-stream` as its `ProxyCommand`. POSIX hosts only: installer readiness refuses an `ssh_transport` driver fleet on a Windows host, while direct-exec drivers are accepted there. |
 
 Unknown capability keys are ignored. Without `ssh_transport`, ACP dispatch uses
@@ -324,29 +335,41 @@ capabilities.
 
 ## agent-bridge integration
 
-The resolver publishes `venue.driver` for driver-backed members. agent-bridge's
-pre-launch repository-hosting check normally runs `docker inspect`/`docker
-exec` itself; for a venue with `driver` it runs the same Docker-shaped commands
-through `agent-containers runtime-proxy --fleet <venue.fleet> inspect|exec ...`,
-which reaches the member through its driver with the same instance pinning and
-refuses anything that is not a driver member. `--fleet` limits discovery to
-that fleet's driver, so another runtime can neither delay the check nor answer
-for the same id. An agent-bridge without this support fails closed
-(its Docker inspection cannot find the member) rather than skipping the check.
+For deterministic `<prefix>-<n>` names, namespace resolution, exec and target-repository lookup use exact driver inspection instead of inventory. They check every driver fleet that can own the name and refuse conflicting results, including a distinct Docker container with that name. A single inspection does not establish bare ID ownership.
 
-Standalone entry points that receive a member name or instance id in a fresh
-process (`session-host-state`, `session-host-cleanup`, `runtime-proxy`)
-enumerate driver fleets first so the handle routes to its driver; a
-recreated member's previous instance id is inspected through the member name
-and reported as missing.
+For driver members, Bridge sends the Docker-shaped hosting checks through `agent-containers runtime-proxy`. When exactly one configured driver fleet owns the name, the provider advertises `venue.runtime_proxy` version 1. Bridge passes `--fleet`, `--member`, `--expected-runtime`, and the full instance ID. The proxy rechecks ownership, driver registration, and Docker name collisions without listing fleet members. Bridge runs the responding provider with its declared installation and config settings, including unset overrides, and removes `PYTHONPATH` and `PYTHONHOME` as the runtime gate does.
+
+A stale or ambiguous binding fails without retrying as a bare ID. Older Bridge or Containers versions without binding support retain the inventory-based proxy path; `--fleet` limits that inventory to the selected fleet. Bridge versions without proxy support fail the hosting check rather than skipping it.
+
+Driver-exec members (no `ssh_transport`) publish no `container` block, since
+its presence selects agent-bridge's SSH Session Host. Their venue instead
+declares `portable_receiving_policy: {"version": 1}` and `provider_command`
+next to its `instance_id`, `fleet` and `workspace_folder`. For such a venue the
+bridge runs the portable receiving-policy check over `runtime-proxy exec -i`
+before launch, then sets `AGENT_CONTAINERS_EXEC_REPOSITORY_POLICY_CONTEXT` to
+its installation-bound receiving context when it spawns `agent-containers exec`.
+The wrapper then re-runs the same portable check through the driver instead of
+the guest `agent-worktrees agent-policy check`, and adds no guest-side
+`agent-worktrees` launch guard. No `agent-worktrees` is needed inside the
+member. Without that variable, as with an older bridge, the wrapper keeps the
+guest check.
+
+Standalone entry points without a provider binding (`session-host-state`, `session-host-cleanup`, and bare-ID `runtime-proxy`) use inventory to establish routing. A recreated member's previous instance ID is reported as missing.
 
 Driver fleets are listed concurrently under one overall deadline (60s for
-inventory, 20s for targeted discovery, which fits agent-bridge's 30s provider
-inspect). Every protocol call runs as an owned process tree: on timeout the
+inventory and targeted discovery). Bridge allows 70s for external-driver
+provider inspection and context resolution, including startup and identity
+checks. Every protocol call runs as an owned process tree: on timeout the
 driver and all of its descendants are retired and output draining is bounded,
 so a hung driver delays nothing beyond the deadline and leaves nothing
 running. A fleet whose driver fails or misses the deadline is skipped and
 logged; operations addressed to that fleet itself fail.
+
+## Reference staging CLI contract
+
+`agent-containers stage-ref` accepts one regular, non-symlink file up to 256 MiB. The caller must pass the selected `fleet --json` row's `runtime_identity` as `--expected-runtime` together with its `lease` and `container_id`; a null or missing runtime cannot authorize delivery. With `--json`, a verified delivery returns `schema_version: 1`, `container`, `instance_id`, `path`, `size` (bytes) and `sha256` (lowercase hexadecimal). The worker can read the path outside the configured workspace. Without `--json`, the command prints only the path.
+
+The selected CLI advertises support through `stage-ref --help`. Older CLI versions lack this operation, so callers that need it must stop before dispatch if it is unavailable. The driver protocol remains version 1, and existing CLI operations are unchanged. No removal is scheduled.
 
 ## Lifecycle ownership
 
@@ -365,7 +388,7 @@ than one runtime is refused as ambiguous.
 
 Addressing a member by name (exec dispatch, namespace resolution, Session Host
 preparation) first asks only the driver fleet whose deterministic namespace
-(`<prefix>-<n>`) owns that name, within the 20s discovery budget. That answer
+(`<prefix>-<n>`) owns that name, within the 60s discovery budget. That answer
 is final: an unavailable or slow driver fails the request instead of falling
 back to the full inventory, and one bounded `docker inspect` of the name
 refuses it as ambiguous when a distinct Docker container shares it (a

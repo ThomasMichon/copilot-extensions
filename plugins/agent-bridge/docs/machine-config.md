@@ -43,6 +43,14 @@ current lookup clears advertised worktree targeting instead of retaining a
 previous machine name. Binding association and process-incarnation protections
 remain independent.
 
+Profiles can declare the same machine with different display text, readiness,
+capabilities or SSH connection settings. Those differences do not change reporter
+naming. Duplicate declarations must still agree on the machine key, hostname,
+alias, execution platform, physical family, compatibility aliases and SSH
+environment names/aliases. Profile order does not affect that comparison.
+After naming recovers, the next normal heartbeat restores targeting from the
+retained worktree/project association; no registry rewrite or restart is needed.
+
 An explicit configured hostname cannot be overridden by a matching logical
 key, alias or another platform's physical-family association. Legacy native/WSL
 profiles without SSH aliases remain valid naming declarations; this adapter
@@ -260,7 +268,11 @@ the registered keys, including the native Windows entry.
 Bridge startup does not require a source repository, a configured source-project
 machine binding, or Worktrees' `get execution-identity` reader. It matches the
 current hostname against the adopted topology and filters by the actual runtime
-platform, keeping native Windows, WSL and Linux spaces distinct. No match leaves
+platform, keeping native Windows, WSL and Linux spaces distinct. When the OS
+reports a DNS-qualified or mDNS hostname (for example `box.local`) that matches
+nothing, its first label (`box`) is tried as a fallback; a full-name match always
+wins, and the fallback never claims an entry whose explicit `hostname` names a
+different host. No match leaves
 the daemon without a local machine selection; named remote targets remain
 available. Ambiguous matches are reported rather than choosing an arbitrary
 space. Automatic discovery considers all same-platform host-family candidates,
@@ -486,7 +498,19 @@ the remote agent process, where `<relay-port>` is the daemon's live relay port
 1. `{repo}/machines.yaml`
 2. `{repo}/.agent-worktrees/machines.yaml`
 3. `{repo}/config/machines.yaml`
-4. `{repo}/.github/machines.yaml`
+
+`config adopt` does not read `{repo}/.github/machines.yaml`. Move such a file
+to `{repo}/.agent-worktrees/machines.yaml`.
+
+A profile adopted earlier stores the absolute `machines_yaml` path it found.
+After you move the file, update each such profile: run
+`agent-bridge config adopt --repo {repo} --profile <name>` again, or change the
+profile's `machines_yaml` in the agent-bridge `config.yaml`. Re-adoption
+replaces the whole profile, so re-apply any `default_copilot_args`,
+`default_env` or `agents_config` that it set. Until you update the profile,
+`config validate` and the agent roster report the missing file with the new
+location and the re-adopt command. That command quotes the repository path and
+profile name for the local shell: PowerShell on Windows, a POSIX shell elsewhere.
 
 ---
 
@@ -570,7 +594,7 @@ invalidate either profile.
 | `ssh_environment` | No | Which SSH environment to use (e.g., `wsl`, `windows`, `linux`) |
 | `cwd` | No | Working directory on the remote machine |
 | `copilot_path` | No | Path to the `copilot` binary (default: `copilot` on PATH) |
-| `copilot_args` | No | Extra args for `copilot` (e.g., `["--allow-all"]`) |
+| `copilot_args` | No | Extra args for `copilot` (e.g., `["--allow-all"]`). Bridge adds `--allow-all` itself for auto-approved launches (start, resume, recreate, capture and retained-metadata recovery) unless `--allow-all`, `--yolo` or `--allow-all-tools` is already present as an option; it is inserted in option position, ahead of any `--` tail. The added flag is launch-only and never persisted, so sessions with a manual permission callback, recovery operation or held permission keep the prompt path. CodeSpace launches run their configured `acp_command` and do not receive `copilot_args`. |
 | `managed` | No | If `true`, agent is non-spawnable (external lifecycle) |
 | `spawnable_as_target` | No | If `false`, hide this entry from `agent-bridge agents` / `agent-show`; it remains a registry-only **spawn profile** (for example a worktree-bound charter) rather than a first-class direct target. Defaults off automatically for entries that set `project` and opt out of `worktree_discovery`. |
 | `description` | No | Human-readable description |
@@ -658,9 +682,12 @@ agent-bridge sessions
 # Send a follow-up
 agent-bridge send <session-id> "Now run the full test suite"
 
-# End when done
-agent-bridge end <session-id>
+# Stop the process when idle; the conversation stays resumable
+agent-bridge stop <session-id>
 ```
+
+Conclude a session with `end` only during worktree finalization or an explicit
+successor handoff; see [stop and resume](session-stop-and-resume.md).
 
 ### Minimal Setup (Local-Only)
 

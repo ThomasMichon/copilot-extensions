@@ -332,42 +332,37 @@ No manual service restart or stale-runtime process killing is authorized.
 
       The real fix needs a synchronization protocol **shared by the
       backfill and every legacy writer it races against**, not a lock
-      only the backfill takes: during the one-time backfill pass, acquire
-      every lock a legacy writer for that token could take -- `handoff_trace`'s
-      per-project/per-worktree lock first, then `_RecordLock` -- in a
-      fixed, documented order (to avoid introducing a new deadlock
-      between the backfill and a legacy writer that might acquire them in
-      the opposite order), perform the read-current-journal-state-and-write
-      as one atomic operation while holding both, then release in reverse
-      order. **This alone is still not sufficient for `activity.jsonl`'s
-      append** (`log_event()`, unlocked today): holding only the trace
-      lock and `_RecordLock` does not fence an in-flight `log_event()`
-      call that already began before the backfill started -- it can
-      append to the unlocked global file after the backfill's read, then
-      separately block on the trace lock, and append the mirrored trace
-      entry only *after* the backfill has already saved its now-stale
-      slot. Closing this requires one of: (a) give `activity.jsonl`'s
-      append its own lock too, and add it to the same fixed acquisition
-      order the backfill takes (global-log lock, then trace lock, then
-      `_RecordLock`) -- every writer, legacy or backfill, takes the same
-      ordered set; or (b) an explicit producer fence/drain: before taking
-      its snapshot, the backfill signals every legacy writer path for
-      that token to pause (or waits out any already-in-flight `log_event`
-      call via a generation/sequence check), takes the snapshot only once
-      no writer is mid-append, then resumes writers. Pick one and specify
-      it concretely -- "serialize under a lock" is not enough when one of
-      the two sinks being raced has no lock participating in the first
-      place. Define an explicit cutover boundary on top of that: Phase 2's
-      slot-trusting readers must not go live for a given handoff until
-      *after* its backfill has completed under the chosen protocol, so no
-      legacy producer can still mutate journal-only truth inside the
-      window where slots are already being trusted. Add a
-      concurrent-write test: a legacy writer's `log_event()` call begins
-      before the backfill's snapshot and completes its `activity.jsonl`
-      append *after* that snapshot but *before* its trace-store append
-      (the specific gap the chosen protocol must close); confirm the
+      only the backfill takes, and **without holding shared-data locks
+      across multi-file journal replay**. Rather than acquiring
+      `handoff_trace`'s lock and `_RecordLock` around the journal read
+      (which would hold shared locks across slow I/O and still fail to
+      fence an already-in-flight unlocked `activity.jsonl` append),
+      use **option (b), an explicit producer fence/drain** (designed in
+      `phase-1-producer-enrollment.md`): before taking its snapshot,
+      the backfill verifies complete producer-generation enrollment and
+      drains in-flight legacy writers (or checks a generation/sequence
+      fence), replays/computes the backfilled slot state **lock-free**,
+      and commits the slot transition via a short atomic state update
+      under `_RecordLock` / the daemon write path (revalidating the
+      generation fence at commit). **Option (a) — adding a
+      machine-global lock to `activity.jsonl` and nesting three locks
+      (`global-log lock -> trace lock -> _RecordLock`) across journal
+      I/O — is explicitly rejected** under
+      `visions/plugin-services/README.md` (`proportionate-cooperation-safeguards`,
+      `#15438`): shared-data locks must guard short state transitions only and
+      never wrap multi-file scans or slow I/O, which starves hot-path hooks and
+      interactive readers into `state-lock-busy` failures. Define an explicit
+      cutover boundary on top of the producer fence/drain: Phase 2's
+      slot-trusting readers must not go live for a given handoff until *after*
+      its backfill has completed under the chosen protocol, so no legacy
+      producer can still mutate journal-only truth inside the window where slots
+      are already being trusted. Add a concurrent-write test: a legacy writer's
+      `log_event()` call begins before the backfill's snapshot and completes its
+      `activity.jsonl` append *after* that snapshot but *before* its trace-store
+      append (the specific gap the chosen protocol must close); confirm the
       backfilled slot reflects the newer state, never the stale pre-write
-      snapshot, and that no deadlock occurs under contention.
+      snapshot, and that no deadlock or hot-path `state-lock-busy` occurs under
+      contention.
 
 ### Phase 2 — Rewire hot-path consumers onto slots
 - [ ] `__main__._pending_handoff_retire_requests` -- split current-head
@@ -670,10 +665,32 @@ producer-enrollment amendment must clear its own plan review before its
 implementation starts. Phase 1's existing local slot/backfill groundwork
 remains unpublished and is not evidence of production readiness.
 
+**Vision-alignment steering (2026-12-04, `#15438`):** Under
+[`visions/plugin-services/README.md`](../../../visions/plugin-services/README.md)
+(`proportionate-cooperation-safeguards`) and
+[`visions/plugins/agent-worktrees/README.md`](../../../visions/plugins/agent-worktrees/README.md),
+Phase 1's backfill protocol must use option (b) (producer-generation enrollment
+fence/drain + lock-free journal snapshot + short atomic slot commit) and must
+**not** introduce option (a) (a global `activity.jsonl` lock nested with
+`handoff_trace` lock and `_RecordLock` across journal scans/I/O). Shared-data
+locks guard short state transitions only so hot-path `preToolUse`/`postToolUse`/
+`sessionEnd` hooks and interactive readers are never starved into
+`state-lock-busy` timeouts.
+
 ## Journal
 
 - [2026-11-15 - Same-canonical #5664 tracking reconciliation](journal/2026/11.15-tracking-reconciliation.md)
 - [2026-10-24 - Direct retained acceptance from #4127](<journal/2026/10.24 backlog-intake-85-86.md>)
+
+### 2026-12-04 — Vision alignment steering (`#15438`)
+
+- Steered Phase 1 backfill design and Proposal to explicitly reject option (a)'s
+  3-lock chain (`global-log lock -> trace lock -> _RecordLock` held across
+  journal reads/writes) in favor of option (b)'s producer-enrollment fence/drain
+  plus lock-free snapshot and short atomic slot commit, matching
+  `proportionate-cooperation-safeguards` and `visions/plugins/agent-worktrees/README.md`.
+- Preserved all existing Plan, Validation Plan, `#4127` retained clauses, and
+  staged rollout boundaries unchanged.
 
 ### 2026-10-12 — Schema-bounded reads and monitoring eligibility clarified
 

@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Literal, cast
 
 from .dispatch_origin import inspect as inspect_dispatch_origin
-from .models import SessionInfo, SessionStatus
+from .models import SessionInfo
+from .session_status import SessionStatus
 from .transport import SpawnTarget
 
 
@@ -37,6 +38,8 @@ def persisted_session_info(row: dict[str, Any], *, daemon_running: bool) -> Sess
         if context_size and context_used is not None
         else None
     )
+    from .subtree_targeting import session_isolation_readback
+
     last_usage_at = row.get("last_usage_at")
     return SessionInfo(
         session_id=row["id"],
@@ -46,7 +49,8 @@ def persisted_session_info(row: dict[str, Any], *, daemon_running: bool) -> Sess
         acp_session_id=row.get("acp_session_id"),
         durable_session_id=row.get("acp_session_id") or row["id"],
         target_dir=target.cwd,
-        target_type=target.type,
+        **session_isolation_readback(target),
+        target_type=cast(Literal["local", "ssh", "command", "remote-acp"], target.type),
         target_host=target.host,
         project=getattr(target, "project", None),
         worktree_id=target.worktree_id,

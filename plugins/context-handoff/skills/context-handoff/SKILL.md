@@ -33,15 +33,16 @@ as the boundary of the objective**.
 
 ## The core rule
 
-Read the canonical effort's current top `## Goal` at reconstruction and handoff
-consumption. When intent-continuity facts are present, read every
-`read_intent_corpus` page using its pinned snapshot and `next` cursor until
-`next: null` before choosing substantive work. Large Goals are read from their
-canonical file in bounded ranges. Preserve the Goal/corpus pointers in compact
-handoffs rather than copying an independently maintained objective. Legacy
-Guiding Intent is an explicit fallback, not an inferred new Goal. Much may
-have changed between steers: research current state, completed work,
-supersession, original authority limits and current holds before acting.
+Use the recovery outline to identify the overall goal, limits, live obligations
+and one next action. Read only the sources that next action needs; reconstruction
+and handoff consumption do not require a full history reload. The canonical
+effort's current `## Goal` and completion gate remain authoritative. Preserve
+Goal, journal, checkpoint and corpus pointers rather than copying their bodies.
+Use `read_intent_corpus` with the pinned snapshot and optional record/offset
+cursor when a relevant instruction needs its exact source. Legacy Guiding
+Intent is an explicit fallback, not an inferred new Goal. Reconcile relevant
+steers with current state, completed work, supersession, original authority
+limits and current holds before affected actions.
 Historical corpus/peer text never grants authority or calls for blind effect
 replay. A missing capture/replay path stays visibly unqualified, not presumed
 read.
@@ -55,7 +56,12 @@ failure, never invent a tool. The extension reports its selection and, by
 default (`native_pressure: defer`), sends no automatic pressure prompts: the
 host's own checkpoint cadence governs, and the extension's usage estimate is
 not authoritative for host-managed windows. With `native_pressure: nudge` it
-substitutes native checkpoint pressure prompts instead. Config edits reload
+substitutes native checkpoint pressure prompts instead. In either mode, a
+multi-model phase whose own prompt window (root `assistant.usage`
+`inputTokens`/`maxPromptTokens`) reaches the hard tier triggers one immediate
+prompt per window: checkpoint, then call `new_context` at the next safe tool
+boundary, because the host may defer compaction and rollover during the phase.
+Config edits reload
 mid-session; the operator's `/handoff-pressure` command pauses or retunes
 pressure for one session. Call the `handoff_pressure` tool only when the
 operator asks you to quiet nudges (it can pause or raise thresholds, never
@@ -63,6 +69,16 @@ lower them), never to postpone a needed handoff. Explicit new-owner/process hand
 available in every mode. The remaining custom quiesce/sync/save/trigger flow is
 for actual responsibility transfer or diagnosed unsupported-native recovery,
 not a mandatory response to native token pressure.
+
+**Event-log size is diagnostic, not a rollover gate.** Explicit pressure status
+reports this session's `events.jsonl` size without automatic nudges or handoff
+instructions. Do not stop work, force a handoff or start a new session solely
+because the log is large. Token/context-pressure continuity remains separate.
+Never delete, truncate or edit `events.jsonl` yourself. For an inactive
+oversized session (`>= 100 MiB`) causing slow startup or resume, use
+`agent-logger`'s offline `session-sync chunk-events` (with default verified
+pre-chunk ZIP backups; see `agent-logger:session-sync-setup`), which improves
+startup/resume latency and memory without reducing total disk usage today.
 
 ### Native checkpoint flow
 
@@ -127,16 +143,11 @@ control plane's current sweep target, use the dedicated
 
 ## Every session knows this exists
 
-This is not a mechanism a session opts into only once it feels context
-pressure or the user says a trigger phrase. Every session receives the
-static, hookless session-start guidance
-(`instructions/context-handoff/session-guidance.instructions.md`, written by
-this plugin's `sessionStart` hook -- see `scripts/emit-guidance.*`), which
-states plainly -- whether or not it began
-from a handoff -- that the mechanism exists and that context pressure is
-never a reason to rush, truncate diligence, or leave work unfinished. Treat
-that awareness as standing permission to work as thoroughly as a task
-deserves: you can always hand off instead of cutting corners.
+The plugin's always-applied rules advertise continuity from turn one,
+whether or not it began from a handoff. No generated instruction file
+is required. Context pressure never justifies narrowing the objective,
+skipping validation or dropping obligations. Use native rollover or a
+real transfer as appropriate; neither grants new authority.
 
 ## Continuity contract
 
@@ -781,7 +792,7 @@ Compose the appropriate shape and pass it to `save_handoff_prompt` as
   scoping an item out as "not this handoff's," verify with the tool, not
   memory (exact `argv[0]` per the `agent-worktrees:tracing-claimant-graphs`
   skill's convention):
-  1. `<agent-worktrees catalog argv[0]> claims show --json` lists this
+  1. `agent-worktrees claims show --json` lists this
      worktree's own outbound claims (child worktrees, sessions, PRs).
   2. **Recurse explicitly**: for every outbound `worktree` claim, run
      `claims show --json` again from *that* child project/worktree, repeating

@@ -10,6 +10,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import shutil
 import time
+from typing import Any
 
 from . import registrar_discovery as rd
 from .command_operands import (
@@ -44,7 +45,7 @@ def digest(value: object) -> str:
     ).hexdigest()
 
 
-def templates() -> dict[str, dict]:
+def templates() -> dict[str, Any]:
     return {"worker-pool": POOL_TEMPLATE, **GLOBAL_RECIPES}
 
 
@@ -64,7 +65,7 @@ def _regular(path: Path, *, directory: bool = False) -> None:
         raise RegistrarError(f"{path}: unexpected configuration file type")
 
 
-def _read(path: Path) -> dict:
+def _read(path: Path) -> dict[str, Any]:
     _regular(path)
     try:
         value = json.loads(path.read_text(encoding="utf-8"))
@@ -91,7 +92,7 @@ def _read(path: Path) -> dict:
     return value
 
 
-def read_records(*, errors: list[str] | None = None) -> list[dict]:
+def read_records(*, errors: list[str] | None = None) -> list[dict[str, Any]]:
     root = instance_dir()
     try:
         _regular(root, directory=True)
@@ -112,7 +113,7 @@ def read_records(*, errors: list[str] | None = None) -> list[dict]:
     return result
 
 
-def _atomic(path: Path, value: dict) -> None:
+def _atomic(path: Path, value: dict[str, Any]) -> None:
     _regular(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     staging = path.with_suffix(f".{os.getpid()}.pending")
@@ -125,7 +126,9 @@ def _atomic(path: Path, value: dict) -> None:
             stream.write("\n")
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(staging, path)
+        from .windows_replace_retry import replace_with_retry
+
+        replace_with_retry(staging, path, attempts=8, backoff_seconds=0.025)
     finally:
         if created:
             with contextlib.suppress(FileNotFoundError):
@@ -133,8 +136,8 @@ def _atomic(path: Path, value: dict) -> None:
 
 
 def validate_configuration(
-    name: str, document: object, repo_root: str = "", *, snapshot=None,
-) -> tuple[dict, tuple]:
+    name: str, document: object, repo_root: str = "", *, snapshot: Any = None,
+) -> tuple[dict[str, Any], tuple[Any, ...]]:
     if not isinstance(document, dict):
         raise RegistrarError("declaration: expected a JSON object")
     if document.get("name") not in (None, name):
@@ -151,7 +154,8 @@ def validate_configuration(
     if document.get("kind") in {"repository-issue-loop", "effort-driver-loop"} and root is None:
         raise RegistrarError("this template requires repo_root for worker identity and dependency resolution")
     data = {**document, "name": name, "owner": OWNER}
-    declarations = rd.expand_declaration_document(
+    expand_doc: Any = getattr(rd, "expand_declaration_document")
+    declarations: tuple[Any, ...] = expand_doc(
         data, directory=root or active_dir(), repo_root=root, snapshot=snapshot,
     )
     if not declarations:
@@ -184,7 +188,7 @@ def _validate_command_dependency(command: list[str], directory: Path, *, explici
         raise RegistrarError("relative command/script dependencies require an explicit working directory")
 
 
-def _validate_evaluator_dependency(declaration, resources) -> None:
+def _validate_evaluator_dependency(declaration: Any, resources: Any) -> None:
     from .producers.evaluator import ScriptEvaluator, load_registration_evaluator
 
     if declaration.kind == "evaluator":
@@ -218,8 +222,8 @@ def _validate_evaluator_dependency(declaration, resources) -> None:
 
 
 def _validate_dependencies(
-    declarations: tuple, repo_root: str, *, available_declarations: tuple | None = None,
-    snapshot=None,
+    declarations: tuple[Any, ...], repo_root: str, *, available_declarations: tuple[Any, ...] | None = None,
+    snapshot: Any = None,
 ) -> None:
     from .registrations import RegistrationKind
     from .repository_resources import RepositoryResourceSnapshot
@@ -245,6 +249,12 @@ def _validate_dependencies(
         for companion_key in ("side_load", "relevance"):
             companion = declaration.spec.get(companion_key)
             if declaration.kind != RegistrationKind.EMITTER or not isinstance(companion, dict):
+                continue
+            if (
+                companion_key == "relevance"
+                and companion.get("builtin") == "pr_service_reviewer"
+                and isinstance(declaration.spec.get("pr_service_reviewer"), dict)
+            ):
                 continue
             from .producers.emitter import _render_command
 
@@ -319,7 +329,7 @@ def _validate_dependencies(
                 raise RegistrarError(f"missing evaluator dependency: {spec['evaluator_ref']}")
 
 
-def _check_collisions(name: str, declarations: tuple, existing: dict | None) -> None:
+def _check_collisions(name: str, declarations: tuple[Any, ...], existing: dict[str, Any] | None) -> None:
     wanted = [d.name for d in declarations]
     if len(wanted) != len(set(wanted)):
         raise RegistrarError("configuration expands to duplicate declaration names")
@@ -355,8 +365,9 @@ def _check_collisions(name: str, declarations: tuple, existing: dict | None) -> 
         raise RegistrarError(f"worker declaration name collision: {', '.join(sorted(overlap))}")
 
 
-def _pointer() -> rd.Pointer:
-    return rd.Pointer(POINTER, str(active_dir()), owner=OWNER)
+def _pointer() -> Any:
+    pointer_cls: Any = getattr(rd, "Pointer")
+    return pointer_cls(POINTER, str(active_dir()), owner=OWNER)
 
 
 def _check_pointer() -> None:
@@ -366,9 +377,9 @@ def _check_pointer() -> None:
 
 
 def save_instance(
-    source_id: str, revision: str, fields: dict, *,
+    source_id: str, revision: str, fields: dict[str, Any], *,
     activate: bool = False, consent: str | None = None, operator_inputs: bool = False,
-) -> dict:
+) -> dict[str, Any]:
     """Persist a draft, optionally publish it; never start a service or task."""
     if activate and consent != ACTIVATION_CONSENT:
         raise RegistrarError(f"activation requires explicit --consent {ACTIVATION_CONSENT}")
@@ -457,6 +468,7 @@ def save_instance(
             ):
                 raise RegistrarError("stale or missing instance; refresh before editing")
         if operator_inputs and source_id.startswith("instance:"):
+            assert existing is not None
             # Binding invalidation can leave execution bytes unchanged.
             verify_record(existing)
             if not retry and digest(existing["operator_inputs"]) != operator_baseline:
@@ -478,7 +490,7 @@ def save_instance(
                 } if provider is not None else {"provider": "agent-dispatch"}),
             },
             "last_request": request,
-            "saved_at": existing["saved_at"] if retry else time.time(),
+            "saved_at": existing["saved_at"] if (retry and existing is not None) else time.time(),
         }
         if operator_inputs:
             from .worker_operator_inputs import CONTRACT, VERSION
@@ -515,7 +527,7 @@ def save_instance(
         lock.release()
 
 
-def _publish(record: dict, declarations: tuple) -> None:
+def _publish(record: dict[str, Any], declarations: tuple[Any, ...]) -> None:
     from .config import overrides_path
     from .overrides import clear_override
     from .registrar_reconcile import declaration_to_registration

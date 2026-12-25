@@ -51,13 +51,13 @@ Build the plan from declared and live sources in this order:
    role, capabilities, and connection environments.
 
 2. **Inspect declared machine state.**
-   Invoke the exact agent-machines command from the session command catalog:
+   Invoke `agent-machines` from `PATH`:
 
    ```text
-   <agent-machines catalog argv[0]> doctor
-   <agent-machines catalog argv[0]> discover
-   <agent-machines catalog argv[0]> plan
-   <agent-machines catalog argv[0]> validate
+   agent-machines doctor
+   agent-machines discover
+   agent-machines plan
+   agent-machines validate
    ```
 
    The discovered packages, surfaces, resources, and modules are the desired
@@ -120,8 +120,8 @@ apply; never copy their procedures into this skill.
    Re-run validation, preview restore, preserve confirmation gates, then apply:
 
    ```text
-   <agent-machines catalog argv[0]> restore
-   <agent-machines catalog argv[0]> restore --apply
+   agent-machines restore
+   agent-machines restore --apply
    ```
 
    Scope with `--only` only when the operator requested a bounded subsystem or
@@ -137,6 +137,14 @@ apply; never copy their procedures into this skill.
    opt-in `self-update` tiers that keep a reachable, logged-in machine
    converging between sessions. Only declare/install it when the operator
    confirms; a full setup pass is not implicit consent.
+
+7. **Check Windows Dev Drive placement for Copilot state (Windows only).**
+   Review any `storage_advisories` from `agent-machines doctor`.
+   When `COPILOT_HOME` or `COPILOT_CACHE_HOME` resides on a standard NTFS
+   volume instead of a Windows Dev Drive (ReFS), recommend creating or using a
+   Dev Drive and migrating both paths with operator confirmation (creating a
+   Dev Drive and changing user environment variables are human-gated system
+   changes).
 
 ## Human Gates
 
@@ -156,7 +164,7 @@ Do not reinterpret a broad setup request as blanket approval for these actions.
 
 Verify only what the derived plan says should exist:
 
-1. `<agent-machines catalog argv[0]> validate` succeeds.
+1. `agent-machines validate` succeeds.
 2. A final restore preview reports no unexpected drift.
 3. Every selected capability's published readiness command succeeds.
 4. Declared services are healthy and use their configured lifecycle.

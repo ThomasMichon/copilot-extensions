@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, cast
 
 from ..pr_ado_remediation import RemediationError, digest
 from ..pr_thread_resolution import outcome, validate
@@ -13,8 +13,21 @@ from .azure_resolution_evidence import candidate, discussions, native_id
 from .azure_review_permissions import require_review_permissions
 
 
-def _content(row: dict) -> dict:
-    return {key: value for key, value in row.items() if key not in ("status", "lastUpdatedDate")}
+def _content(row: dict[str, Any]) -> dict[str, Any]:
+    body = {key: value for key, value in row.items() if key not in ("status", "lastUpdatedDate")}
+    comments = body.get("comments")
+    if isinstance(comments, list):
+        # Azure DevOps serializes empty usersLiked as [] on GET /threads and
+        # omits it (or returns null) on PATCH /threads/{id}; normalize missing
+        # or null -> [] only on that reaction field so genuine content drift
+        # still fails closed.
+        body["comments"] = [
+            {**comment, "usersLiked": []}
+            if isinstance(comment, dict) and comment.get("usersLiked") is None
+            else comment
+            for comment in comments
+        ]
+    return body
 
 
 class Resolver:
@@ -22,7 +35,7 @@ class Resolver:
 
     def __init__(self, provider: Any, repo: str, number: int, thread: int, *, api_base: str,
                  token: str | None, operation_id: str, expected_candidate: str, expected_thread: str,
-                 state_dir: Path | None = None, reader_factory: Callable = AdoMutator,
+                 state_dir: Path | None = None, reader_factory: Callable[..., Any] = AdoMutator,
                  reopening: bool = False) -> None:
         validate(repo, number, thread, operation_id, expected_candidate, expected_thread)
         self.remediator = Remediator(provider, repo, number, api_base=api_base, token=token,
@@ -32,15 +45,15 @@ class Resolver:
         self.thread = thread
         self.expected_candidate, self.expected_thread = expected_candidate, expected_thread
         self.actor: str | None = None
-        self.observed_candidate: dict | None = None
-        self.observed_thread: dict | None = None
+        self.observed_candidate: dict[str, Any] | None = None
+        self.observed_thread: dict[str, Any] | None = None
         self.consumed_write = False
         self.reopening = reopening
         self.operation = "thread-reopen" if reopening else "thread-resolve"
         self.desired_status = "active" if reopening else "closed"
-        self.desired_values = ("active", 1) if reopening else ("closed", 4)
+        self.desired_values: tuple[Any, ...] = ("active", 1) if reopening else ("closed", 4)
 
-    def result(self, **kwargs: Any) -> dict:
+    def result(self, **kwargs: Any) -> dict[str, Any]:
         return outcome(*self.fields, provider="azure-devops", actor=self.actor,
                        observed_candidate=self.observed_candidate,
                        observed_thread=self.observed_thread, reopening=self.reopening, **kwargs)
@@ -51,7 +64,7 @@ class Resolver:
             raise RemediationError("Actual authenticated native principal is unavailable")
         return native_id(identity.get("id"))
 
-    def snapshot(self) -> tuple[str, dict, dict]:
+    def snapshot(self) -> tuple[str, dict[str, Any], dict[str, Any]]:
         """Bracket complete discussion acquisition; permissions use this same credential."""
         pr, target, _ = self.remediator.active()
         before, iterations = candidate(
@@ -69,11 +82,11 @@ class Resolver:
         if actor != self.actor:
             raise RemediationError("Actual authenticated native principal changed")
 
-        def read(url: str) -> dict:
+        def read(url: str) -> dict[str, Any]:
             body, continuation = self.reader.json(url)
             if continuation:
                 raise RemediationError("Native permission information is incomplete")
-            return body
+            return cast(dict[str, Any], body)
 
         require_review_permissions(read, scope=before, pr=pr)
         after_pr, after_target, _ = self.remediator.active()
@@ -85,7 +98,7 @@ class Resolver:
             raise RemediationError("Native candidate changed during discussion acquisition")
         return target, after, row
 
-    def admission(self, current: tuple[str, dict, dict]) -> None:
+    def admission(self, current: tuple[str, dict[str, Any], dict[str, Any]]) -> None:
         _, observed, row = current
         if observed["fingerprint"] != self.expected_candidate:
             raise RemediationError("Full candidate fingerprint changed")
@@ -100,7 +113,7 @@ class Resolver:
         if not isinstance((row.get("pullRequestThreadContext") or {}).get("iterationContext"), dict):
             raise RemediationError("Selected discussion lacks native iteration association")
 
-    def consumed(self, prior: dict, request_hash: str) -> dict:
+    def consumed(self, prior: dict[str, Any], request_hash: str) -> dict[str, Any]:
         if prior["request_hash"] != request_hash:
             result = self.result(reason="operation-conflict",
                                  error="Operation ID already binds another target, actor or revision")
@@ -122,7 +135,7 @@ class Resolver:
         }
         return result
 
-    def run(self) -> dict:
+    def run(self) -> dict[str, Any]:
         pr, target, _ = self.remediator.target()
         if type(pr.get("pullRequestId")) is not int or pr["pullRequestId"] != self.fields[1]:
             raise RemediationError("Native PR identity differs from the selected target")
@@ -176,8 +189,8 @@ class Resolver:
 
 def resolve(provider: Any, repo: str, number: int, thread: int, *, operation_id: str,
             expected_candidate: str, expected_thread: str, api_base: str, token: str | None,
-            state_dir: Path | None = None, reader_factory: Callable = AdoMutator,
-            reopening: bool = False) -> dict:
+            state_dir: Path | None = None, reader_factory: Callable[..., Any] = AdoMutator,
+            reopening: bool = False) -> dict[str, Any]:
     """Refuse before dispatch, or retain an honest consumed operation outcome."""
     fields = (repo, number, thread, operation_id, expected_candidate, expected_thread)
     owner = None

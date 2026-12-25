@@ -56,15 +56,67 @@ its whole working set rolled back.
   It still validates the entire JSON document, all inspected name fields and
   selected source fields; duplicate/ambiguous entries and containment violations
   remain refusals. No source identity or readiness result is cached.
+  Unicode escape quads use portable length/hex checks, including on older
+  `mawk` without regular-expression interval support; malformed escapes and
+  unpaired surrogates remain errors.
+  Decoded NUL stays distinguishable on awk implementations that drop NUL string
+  bytes: hex queries preserve its `00`, while ordinary scalar/path queries and
+  object keys refuse it instead of aliasing another name.
+- `cold-first-use.ps1` is the opt-in, read-only Windows PowerShell entry for
+  installed GitHub-source payloads at their default legacy root. Dispatch's
+  fixed first-use recipe consumes it before foundation acquisition. It proves
+  the standalone default by requiring absent installation-mode, cell,
+  maintenance, legacy-ownership and runtime-deployment entries; it does not
+  interpret an existing policy. Existing governance, an explicit context or
+  another source form returns `supported: false`, leaving the full SDK and its
+  interpreter prerequisites authoritative. Source declarations are read from
+  every ordinary user/project settings location, checked for duplicate and
+  case-conflicting keys in every object, and bound to the SDK's portable source
+  fingerprint. Nullable source strings use the Python SDK's empty default;
+  NUL-bearing source strings refuse before acquisition. This
+  bounded entry delegates non-ASCII property names, over-deep documents and
+  token-heavy settings to the full SDK; Unicode source-ref values are retained.
+  Framework `__type` metadata also stays with the full SDK: the XML mapping
+  otherwise hides its leading key from duplicate-property inspection.
+  Its syntax fence rejects the Framework reader's trailing-document,
+  trailing-comma and non-JSON-number extensions. Stock
+  .NET JSON reading and hashing require neither Python, UV, compilation nor
+  acquisition. The entry creates no state or process and does not authorize
+  publication: the ordinary Python SDK revalidates the accepted request before
+  installer execution. Only Dispatch currently vendors this optional entry.
+  Vendoring refuses an optional adopter absent from the full-SDK roster before
+  writing any files.
 - `installation-context.ps1` is a thin PowerShell 5.1+/pwsh adapter to the
   same stdlib-only Python SDK. Setup can pass its prepared interpreter through
   `COPILOT_EXTENSIONS_BOOTSTRAP_PYTHON`, an absolute executable path inherited
   only by its child processes. The shared `shell-caller-owned.ps1` also accepts
   an explicit `-Python` argument, which takes precedence. An invalid, missing or
-  unsupported explicit selection fails without trying ambient Python. The
-  compatibility path, when no selection is supplied, still requires Python
-  3.10+ as the first `python` application on PATH; migrating remaining standalone
-  and fresh-terminal callers is not implied by this setup handoff.
+  unsupported explicit selection fails without trying ambient Python.
+  When no selection is supplied, a payload opts into owned resolution by
+  shipping `scripts/resolve-bootstrap-python.ps1`, which exposes
+  `Resolve-PayloadBootstrapPython`. The owning resolver can carry an already
+  completed application environment as an offline handoff or inspect its
+  prepared declared toolchain. A resolver declaring `InstallationRequest`
+  receives the original packet so explicit context/root arguments retain
+  precedence over ambient selection for context-addressed actions. Context-free
+  actions do not inherit an unrelated context. This does not establish SDK admission.
+  This lookup shares the caller's
+  remaining deadline and launches the returned executable directly; it does not
+  put uv between the original caller and its worker. Such adopters must ship
+  their resolver and provider together and establish the handoff or declaration
+  through their explicit installation owner. Bootstrap selection does not
+  replace SDK installation/context admission. A `bootstrap-python-version.txt`
+  request alone is inert data for its own consumer, not resolver adoption.
+  Invocation's `bootstrapLauncher: "uv"` provides another adoption path:
+  its generated `bootstrap-python-launcher.txt` sidecar selects the packaged
+  `_bootstrap_python/select.ps1` adapter to the existing uv provider and native
+  capture owner. The transport applies its remaining deadline and keeps its
+  original direct worker parent. Missing generated support, uv or the declared
+  prepared interpreter fails without PATH-Python fallback or acquisition.
+  Payloads without resolver adoption retain the
+  compatibility requirement: Python 3.10+ as the first `python` application on
+  PATH. Bridge's Windows entry retains its specialized owned resolution;
+  POSIX installation-context shell behavior is unchanged.
   The adapter does not acquire
   an interpreter, verify its publisher or compile native types. It runs Python
   with isolated startup and no site initialization, using an encoded request
@@ -176,7 +228,15 @@ root, and locator only; it does not prove runtime ownership, readiness, or selec
 an installation. An ambient installation-context pointer is deliberately outside
 this source-only API's scope. Missing, conflicting, or unsupported provenance
 raises `InstallationContextError`, never a guessed source. Explicit management
-callers may supply a source descriptor. `resolve_context(...)` composes the same
+callers may supply a source descriptor. An explicit Copilot-home argument takes
+precedence over `COPILOT_HOME`, which takes precedence over the account's
+`.copilot` directory. Python, POSIX and PowerShell readers retain that same
+selection. An inherited home must be absolute; it does not replace the required
+marketplace declaration or relax conflicting-declaration checks. Per-source
+venue installations must carry their actual isolated home when invoking their
+payload's catalog and commands; the readers do not infer an installation home
+from an arbitrary payload path.
+`resolve_context(...)` composes the same
 source resolver with its existing receipt and cell-ownership checks; those checks
 remain mandatory when selecting or managing a cell. Catalog integration is a
 separate consumer change, not implied by this API's presence.
@@ -238,6 +298,11 @@ single UTF-8 BOM emitted by existing PowerShell 5.1 deployment writers.
 Lifecycle manifest reads use that reader without changing protocol receipts or
 `read_json`'s strict language. Duplicate keys, invalid UTF-8 and malformed JSON
 still refuse; digest evidence continues to describe the original file bytes.
+The native `json-query.awk` reader's `string` mode returns a decoded string
+without normalizing its bytes and refuses nonstrings or NUL before shell
+capture. Its explicit `deployment-string` compatibility mode also accepts the
+single legacy deployment BOM. Other modes retain the strict protocol language;
+this scalar read is not installation or executable admission.
 
 ## CLI
 
@@ -793,7 +858,7 @@ No copy of a policy may redirect the resolver to its recorded root.
 The same owner-bound file optionally accepts `runtimeProfiles`, with
 `allowSourceFallback` (a JSON boolean), `backend` (an explicit opaque
 capability reference), and `downloadOrigins` (optional exact HTTPS origins).
-The latter is an array of at most 256 ASCII origins, each at most 2048 characters;
+`downloadOrigins` is an array of at most 256 ASCII origins, each at most 2048 characters;
 it permits no userinfo, wildcard, query, fragment or path beyond a root slash.
 DNS labels and hexadecimal IPv6 literals are validated; ports must be 1-65535.
 Case, default port and root slash are normalized, entries sorted, and duplicates

@@ -51,6 +51,9 @@ def cli_contracts() -> dict[str, Any]:
         "schema": "agent-bridge.cli-contracts",
         "version": 1,
         "contracts": {
+            "agent-bridge.potential-targets": {
+                "version": 1, "capabilities": ["passive-placement-inventory"],
+            },
             "agent-bridge.send": {
                 "version": 1, "capabilities": ["native-send-settlement"],
             },
@@ -64,11 +67,18 @@ def cli_contracts() -> dict[str, Any]:
             },
             "agent-bridge.status": {
                 "version": 1,
-                "capabilities": ["health-json", "exact-session-worktree-writer", "retained-native-recovery"],
+                "capabilities": [
+                    "health-json", "exact-session-worktree-writer", "retained-native-recovery",
+                    "exact-session-absence",
+                ],
             },
             "agent-bridge.resume": {
                 "version": 1,
-                "capabilities": ["exact-worktree-target", "keyed-worktree-writer", "retained-native-recovery"],
+                "capabilities": [
+                    "exact-worktree-target", "keyed-worktree-writer", "retained-native-recovery",
+                    "exact-bridge-workspace-resume",
+                    "bridge-workspace-resume-default",
+                ],
             },
             "bridge-session-current-requests-v1": {
                 "version": 1, "capabilities": ["observe-session-current-requests"],

@@ -3,26 +3,36 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable
 import dataclasses
 import os
 import secrets
 import sys
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING
+from types import ModuleType
+from typing import TYPE_CHECKING, ParamSpec, TypeVar, cast
 
 from . import activity, codename_tracking, git_ops, local_cache_refresh, output, profile_assignment, sessions, tracking, tracking_write
 from . import config as cfg
+from .launch_preflight import LaunchPreflight
 from .resume_seed import (
     RETAINED_HANDOFF_WARNING, cold_start_error, plain_live_open,
     preserve_unconfirmed_seed, seed_for_attempt,
 )
-from .launch_seed_exec import deferred_command
+from .launch_seed_exec import deferred_command, native_resume_correlation
 from .worktree_creation import LaunchSeedStagingFailure
 from .worktree_naming import prospective_session_worktree_id
 
 if TYPE_CHECKING:
-    from .__main__ import LaunchPreflight
+    from .claims_cli import CoordinationReadinessFailure
+    from .creation_allocation import AdmittedAllocation
+    from .creation_identity import IdentityMode
+    from .receiving_allocation import ReceivingAllocation
+    from .state_root import CoordinationReadiness
+
+P = ParamSpec("P")
+R = TypeVar("R")
 
 
 def emit_launch_preflight_error(
@@ -51,10 +61,10 @@ def preflight_launch(
         # until the allocated checkout can be checked at the receiving boundary.
         agent_policy.require(allocation_source if allocation_source is not None else work_dir)
     except AgentHostingError as exc:
-        return _core().LaunchPreflight(policy_error=str(exc))
+        return LaunchPreflight(policy_error=str(exc))
 
     recovery = getattr(args, "recovery", False)
-    preflight = _core().LaunchPreflight()
+    preflight = LaunchPreflight()
     if allocation_source is not None and not recovery:
         from .launch_preflight import new_authoring_preflight
 
@@ -72,77 +82,155 @@ def preflight_launch(
     return dataclasses.replace(preflight, config_root=config_root)
 
 
-def _core():
+def _core() -> ModuleType:
     from . import __main__ as core
 
     return core
 
 
-def _core_helper(name: str, local):
+def _core_helper(name: str, local: Callable[P, R]) -> Callable[P, R]:
     candidate = vars(_core()).get(name)
     if callable(candidate) and candidate is not local:
-        return candidate
+        return cast(Callable[P, R], candidate)
     return local
 
 
-def _build_env(*args, **kwargs):
-    return _core()._build_env(*args, **kwargs)
+def _build_env(
+    profile: cfg.CopilotProfile | None, session_env: dict[str, str] | None = None,
+    work_dir: str | None = None, *, config: cfg.Config | None = None,
+) -> dict[str, str]:
+    return _core_helper("_build_env", _build_env)(
+        profile, session_env, work_dir, config=config,
+    )
 
 
-def _build_launch_cmd(*args, **kwargs):
-    return _core()._build_launch_cmd(*args, **kwargs)
+def _build_launch_cmd(
+    config: cfg.Config, args: argparse.Namespace, work_dir: str,
+    profile: cfg.CopilotProfile | None = None, *, preflight: LaunchPreflight | None = None,
+    fallback_copilot_path: str | None = None,
+    resume_session: str | None = None,
+    session_model: object = None,
+    acp: bool = False,
+) -> list[str]:
+    return _core_helper("_build_launch_cmd", _build_launch_cmd)(
+        config, args, work_dir, profile, preflight=preflight,
+        fallback_copilot_path=fallback_copilot_path,
+        resume_session=resume_session,
+        session_model=session_model,
+        **({"acp": True} if acp else {}),
+    )
 
 
-def _coordination_failure_type():
-    return getattr(_core(), "CoordinationReadinessFailure")
+def _coordination_failure_type() -> type[CoordinationReadinessFailure]:
+    return cast(type["CoordinationReadinessFailure"], getattr(_core(), "CoordinationReadinessFailure"))
 
 
-def _create_worktree_core(*args, **kwargs):
-    return _core()._create_worktree_core(*args, **kwargs)
+def _create_worktree_core(
+    config: cfg.Config, *, profile: cfg.CopilotProfile | None = None,
+    profile_is_explicit: bool = True, no_mux: bool = False,
+    kind: tracking.WorktreeKind = "session", owner: str | None = None,
+    interface: tracking.WorktreeInterface | None = None,
+    origin: tracking.WorktreeOrigin | None = None, name: str | None = None,
+    parent_session: str | None = None, inherit_parent_session: bool = True,
+    caller_worktree: str | None = None, owner_ref: str | None = None,
+    dispatch_attempt: dict[str, object] | None = None,
+    launch_preflight: LaunchPreflight | None = None, recovery: bool = False,
+    bound_agent: str | None = None, no_pair: bool = False,
+    defer_projections: bool = False, pending_seed: str | None = None,
+    pending_seed_id: str | None = None, allocation: tuple[str, str] | None = None,
+    admitted_allocation: AdmittedAllocation | None = None, creation_key: str | None = None,
+    creation_intent: Callable[[dict[str, object]], None] | None = None,
+    identity_mode: IdentityMode = "legacy", build_launch_plan: bool = True,
+    receiving_allocation: ReceivingAllocation | None = None,
+    copilot_args: list[str] | None = None,
+) -> dict[str, object]:
+    return _core_helper("_create_worktree_core", _create_worktree_core)(
+        config, profile=profile, profile_is_explicit=profile_is_explicit, no_mux=no_mux,
+        kind=kind, owner=owner, interface=interface, origin=origin, name=name,
+        parent_session=parent_session, inherit_parent_session=inherit_parent_session,
+        caller_worktree=caller_worktree, owner_ref=owner_ref, dispatch_attempt=dispatch_attempt,
+        launch_preflight=launch_preflight, recovery=recovery, bound_agent=bound_agent,
+        no_pair=no_pair, defer_projections=defer_projections, pending_seed=pending_seed,
+        pending_seed_id=pending_seed_id, allocation=allocation,
+        admitted_allocation=admitted_allocation, creation_key=creation_key,
+        creation_intent=creation_intent, identity_mode=identity_mode,
+        build_launch_plan=build_launch_plan, receiving_allocation=receiving_allocation,
+        **({"copilot_args": copilot_args} if copilot_args else {}),
+    )
 
 
-def _emit_coordination_rejection(*args, **kwargs):
-    return _core()._emit_coordination_rejection(*args, **kwargs)
+def _emit_coordination_rejection(readiness: CoordinationReadiness, *, json_out: bool) -> int:
+    return _core_helper("_emit_coordination_rejection", _emit_coordination_rejection)(
+        readiness, json_out=json_out,
+    )
 
 
-def _emit_parent_context_hint(*args, **kwargs):
-    return _core()._emit_parent_context_hint(*args, **kwargs)
+def _emit_parent_context_hint(
+    record: tracking.WorktreeRecord, *, to_stderr: bool = False,
+) -> None:
+    _core_helper("_emit_parent_context_hint", _emit_parent_context_hint)(
+        record, to_stderr=to_stderr,
+    )
 
 
-def _emit_plan(*args, **kwargs):
-    return _core()._emit_plan(*args, **kwargs)
+def _emit_plan(plan: dict[str, object]) -> None:
+    _core_helper("_emit_plan", _emit_plan)(output.with_launch_trace_support(plan))
 
 
-def _launch_preflight_error(*args, **kwargs):
-    return _core()._launch_preflight_error(*args, **kwargs)
+def _launch_preflight_error(preflight: LaunchPreflight, *, json_output: bool = False) -> int:
+    return _core_helper("_launch_preflight_error", _launch_preflight_error)(
+        preflight, json_output=json_output,
+    )
 
 
-def _perform_remux(*args, **kwargs):
-    return _core()._perform_remux(*args, **kwargs)
+def _perform_remux(
+    *, worktree_id: str | None, session_id: str | None, worktree_path: str | None,
+    force_sudo: bool | None, apply_windows: bool, session_ids: list[str] | None = None,
+) -> dict[str, object]:
+    return _core_helper("_perform_remux", _perform_remux)(
+        worktree_id=worktree_id, session_id=session_id, worktree_path=worktree_path,
+        force_sudo=force_sudo, apply_windows=apply_windows, session_ids=session_ids,
+    )
 
 
-def _preflight_launch(*args, **kwargs):
-    return _core()._preflight_launch(*args, **kwargs)
+def _preflight_launch(
+    config: cfg.Config, args: argparse.Namespace, work_dir: str, *,
+    allocation_source: str | None = None,
+) -> LaunchPreflight:
+    return _core_helper("_preflight_launch", _preflight_launch)(
+        config, args, work_dir, allocation_source=allocation_source,
+    )
 
 
-def _repo_session_env(*args, **kwargs):
-    return _core()._repo_session_env(*args, **kwargs)
+def _repo_session_env(config: cfg.Config, work_dir: str = "") -> dict[str, str]:
+    return _core_helper("_repo_session_env", _repo_session_env)(config, work_dir)
 
 
-def _worktree_to_dict(*args, **kwargs):
-    return _core()._worktree_to_dict(*args, **kwargs)
+def _worktree_to_dict(
+    rec: tracking.WorktreeRecord, *, state_info: git_ops.WorktreeStateInfo | None = None,
+    mux_info: sessions.MuxInfo | None = None, session_ctx: sessions.SessionContext | None = None,
+    bare_orphan_wts: set[str] | None = None, bridge_live_wts: set[str] | None = None,
+    include_profile_assignment_history: bool = False, current_only: bool = False,
+    claim_records: dict[tuple[str, str, str], tracking.WorktreeRecord] | None = None,
+) -> dict[str, object]:
+    return _core_helper("_worktree_to_dict", _worktree_to_dict)(
+        rec, state_info=state_info, mux_info=mux_info, session_ctx=session_ctx,
+        bare_orphan_wts=bare_orphan_wts, bridge_live_wts=bridge_live_wts,
+        include_profile_assignment_history=include_profile_assignment_history,
+        current_only=current_only, claim_records=claim_records,
+    )
 
 
 def _session_bind_project_key() -> str:
-    return getattr(_core(), "_SESSION_BIND_PROJECT")
+    return cast(str, getattr(_core(), "_SESSION_BIND_PROJECT"))
 
 
 def _session_bind_session_key() -> str:
-    return getattr(_core(), "_SESSION_BIND_SESSION")
+    return cast(str, getattr(_core(), "_SESSION_BIND_SESSION"))
 
 
 def _session_bind_worktree_key() -> str:
-    return getattr(_core(), "_SESSION_BIND_WORKTREE")
+    return cast(str, getattr(_core(), "_SESSION_BIND_WORKTREE"))
 
 
 @dataclasses.dataclass(slots=True)
@@ -154,7 +242,7 @@ class ResolveLaunchContext:
     profile: cfg.CopilotProfile | None = None
     profile_is_explicit: bool = True
     record: tracking.WorktreeRecord | None = None
-    launch_preflight: object | None = None
+    launch_preflight: LaunchPreflight | None = None
 
 
 def _resolve_profile(
@@ -220,8 +308,11 @@ def _launch_profile_selection(
         getattr(args, "native_resume_session", None),
         getattr(args, "bridge_acquisition", None),
     }
+    bridge_acp = bool(getattr(args, "bridge", False)) and bool(getattr(args, "json", False))
     if not native_replay and (
-        "--acp" in copilot_args or getattr(record, "resolved_interface", "cli") != "cli"
+        "--acp" in copilot_args
+        or bridge_acp
+        or getattr(record, "resolved_interface", "cli") != "cli"
     ):
         return profile_assignment.LaunchProfileSelection(profile=ordinary_profile)
     if (
@@ -301,8 +392,18 @@ def _dispatch_validate_profile_assignment_config(config: cfg.Config) -> None:
     )(config)
 
 
-def _dispatch_launch_profile_selection(*args, **kwargs):
-    return _core_helper("_launch_profile_selection", _launch_profile_selection)(*args, **kwargs)
+def _dispatch_launch_profile_selection(
+    config: cfg.Config, args: argparse.Namespace, record: tracking.WorktreeRecord | None,
+    *, lane: str, generation_key: str, ordinary_profile: cfg.CopilotProfile | None = None,
+    explicit_profile: cfg.CopilotProfile | None = None, resume_session: str | None = None,
+    predecessor_session: str | None = None, allocate_new: bool = True,
+) -> profile_assignment.LaunchProfileSelection:
+    return _core_helper("_launch_profile_selection", _launch_profile_selection)(
+        config, args, record, lane=lane, generation_key=generation_key,
+        ordinary_profile=ordinary_profile, explicit_profile=explicit_profile,
+        resume_session=resume_session, predecessor_session=predecessor_session,
+        allocate_new=allocate_new,
+    )
 
 
 def _dispatch_reflect_assignment(
@@ -317,6 +418,49 @@ def _dispatch_apply_assignment_env(
     selection: profile_assignment.LaunchProfileSelection,
 ) -> dict[str, str]:
     return _core_helper("_apply_assignment_env", _apply_assignment_env)(env, selection)
+
+
+def prepare_base_admitted_launch(
+    work_dir: str,
+    args: argparse.Namespace,
+    config: cfg.Config,
+    *,
+    checked_profile: str | None = None,
+) -> str | None:
+    """Run ``prepare_admitted_launch`` for base/anchor mode, honoring break-glass/recovery."""
+    try:
+        dry_run = bool(getattr(args, "dry_run", False))
+        defer_proj = bool(getattr(args, "defer_projections", False))
+        if checked_profile is not None:
+            local_cache_refresh.prepare_admitted_launch(
+                work_dir,
+                dry_run=dry_run,
+                defer_projections=defer_proj,
+                config=config,
+                checked_profile=checked_profile,
+            )
+        else:
+            local_cache_refresh.prepare_admitted_launch(
+                work_dir,
+                dry_run=dry_run,
+                defer_projections=defer_proj,
+                config=config,
+            )
+        return None
+    except local_cache_refresh.ToolRosterAdmissionError as exc:
+        from agent_killswitch import breakglass_active
+
+        if not (getattr(args, "recovery", False) or breakglass_active()):
+            return str(exc)
+        output.warn(f"Break-glass/recovery anchor launch proceeding despite failure: {exc}")
+        return None
+    except Exception as exc:
+        from agent_killswitch import breakglass_active
+
+        if not (getattr(args, "recovery", False) or breakglass_active()):
+            raise
+        output.warn(f"Break-glass/recovery anchor launch proceeding despite failure: {exc}")
+        return None
 
 
 def _resolve_base_repo(
@@ -372,15 +516,13 @@ def _resolve_base_repo(
         _emit_plan({"action": "none", "exit_code": 0})
         return 0
 
-    checked_profile = getattr(launch_preflight, "checked_profile", None)
-    try:
-        local_cache_refresh.prepare_admitted_launch(
-            repo.anchor, defer_projections=getattr(args, "defer_projections", False), config=config,
-            **({"checked_profile": checked_profile} if checked_profile is not None else {}),
-        )
-    except local_cache_refresh.ToolRosterAdmissionError as exc:
-        output.err(str(exc))
-        _emit_plan({"action": "error", "error": str(exc), "exit_code": 3})
+    raw_checked = getattr(launch_preflight, "checked_profile", None)
+    checked_profile = raw_checked if isinstance(raw_checked, str) else None
+    if prep_err := prepare_base_admitted_launch(
+        repo.anchor, args, config, checked_profile=checked_profile
+    ):
+        output.err(prep_err)
+        _emit_plan({"action": "error", "error": prep_err, "exit_code": 3})
         return 3
     _emit_plan(
         {
@@ -402,7 +544,7 @@ def _resolve_resume(
     args: argparse.Namespace,
     profile: cfg.CopilotProfile | None = None,
     profile_is_explicit: bool = True,
-    launch_preflight=None,
+    launch_preflight: LaunchPreflight | None = None,
 ) -> int:
     """Resolve launch plan for resuming an existing worktree."""
     return _resolve_resume_context(
@@ -423,6 +565,14 @@ def _resolve_resume_context(context: ResolveLaunchContext) -> int:
     record = context.record
     assert record is not None
 
+    from . import checkout_hydration_auto
+
+    if hydration_error := checkout_hydration_auto.entry_refusal(
+        record, config, preview=bool(getattr(args, "dry_run", False)),
+    ):
+        output.err(hydration_error)
+        _emit_plan({"action": "error", "error": hydration_error, "exit_code": 3})
+        return 3
     admission = _preflight_launch(config, args, record.worktree_path)
     if admission.error:
         return _launch_preflight_error(admission)
@@ -458,7 +608,9 @@ def _resolve_resume_context(context: ResolveLaunchContext) -> int:
         output.err(error)
         _emit_plan({"action": "error", "error": error, "exit_code": 3})
         return 3
+    native_resume = getattr(args, "native_resume_session", None)
     retain_seed = preserve_unconfirmed_seed(args, staged_seed)
+    preserve_seed = retain_seed or bool(native_resume and staged_seed)
     if (interactive and not args.dry_run) or staged_seed:
         if args.dry_run:
             try:
@@ -469,7 +621,7 @@ def _resolve_resume_context(context: ResolveLaunchContext) -> int:
             staged_seed = None
         if staged_seed is not None:
             seed_error = cold_start_error(verdict, staged_seed.kind, preserving=retain_seed)
-            if not seed_error and staged_seed.handoff_id and not retain_seed:
+            if not seed_error and staged_seed.handoff_id and not preserve_seed:
                 seed_error = (
                     "Previous launch-prompt handoff is unconfirmed; the seed is retained "
                     "but will not be automatically submitted twice."
@@ -487,7 +639,7 @@ def _resolve_resume_context(context: ResolveLaunchContext) -> int:
             args.no_mux = False
             args.bare_resume = False
 
-    if retain_seed:
+    if retain_seed or (preserve_seed and staged_seed is not None and staged_seed.handoff_id):
         print(RETAINED_HANDOFF_WARNING, file=sys.stderr)
     bare_resume = getattr(args, "bare_resume", False)
     plan_work_dir = os.path.expanduser("~") if bare_resume else record.worktree_path
@@ -547,7 +699,6 @@ def _resolve_resume_context(context: ResolveLaunchContext) -> int:
             except Exception:
                 pass
 
-    native_resume = getattr(args, "native_resume_session", None)
     resume_target = None
     if not getattr(args, "no_resume", False):
         resume_target = sessions.resolve_resume_target(record)
@@ -571,12 +722,18 @@ def _resolve_resume_context(context: ResolveLaunchContext) -> int:
     if args.dry_run and (warning := getattr(selection, "warning", "")):
         output.warn(warning)
 
+    from . import session_model_state
+
+    effective_resume = native_resume or (None if bare_resume else resume_target)
+    persisted_model = session_model_state.record_selection(record, effective_resume)
     launch_cmd = _build_launch_cmd(
         config,
         args,
         record.worktree_path,
         profile=selection.profile,
         preflight=launch_preflight,
+        resume_session=effective_resume,
+        session_model=persisted_model,
     )
     merged_env = _dispatch_apply_assignment_env(
         _build_env(
@@ -626,7 +783,7 @@ def _resolve_resume_context(context: ResolveLaunchContext) -> int:
         merged_env[_session_bind_worktree_key()] = record.worktree_id
         merged_env[_session_bind_session_key()] = resume_target
 
-    seed_pending = bool(staged_seed and not bare_resume and not retain_seed)
+    seed_pending = bool(staged_seed and not bare_resume and not preserve_seed)
     merged_env["WORKTREE_NO_PROVISION"] = "0" if getattr(args, "first_launch", False) else "1"
     if native_resume and (seed_pending or not no_resume):
         return output._json_error("Native ACP resume cannot consume a launch seed or select CLI history", exit_code=3)
@@ -642,6 +799,7 @@ def _resolve_resume_context(context: ResolveLaunchContext) -> int:
             _emit_plan({"action": "error", "error": str(exc), "exit_code": 3})
             return 3
     if seed_pending:
+        assert staged_seed is not None
         launch_cmd = deferred_command(
             launch_cmd, record.yaml_path, seed_id=staged_seed.seed_id, prepare_native=not args.dry_run,
             environment=merged_env,
@@ -653,6 +811,7 @@ def _resolve_resume_context(context: ResolveLaunchContext) -> int:
             launch_cmd, record.yaml_path, admission_only=True, prepare_native=not args.dry_run,
             preserve_seed_id=staged_seed.seed_id if staged_seed else None,
             native_resume_session=native_resume,
+            correlation=native_resume_correlation(record.yaml_path, record, args),
             environment=merged_env,
             mux=not getattr(args, "no_mux", False),
         )
@@ -678,15 +837,16 @@ def _resolve_resume_context(context: ResolveLaunchContext) -> int:
         "pane_shell_version": 1,
         "post_exit": True,
         "no_mux": getattr(args, "no_mux", False),
+        "mux_join_existing": bool(verdict and verdict.mux_probe_ok and verdict.mux_live),
         "seed_claimed": False,
         "seed_pending": seed_pending,
-        "seed_id": staged_seed.seed_id if seed_pending else None,
-        "seed_kind": staged_seed.kind if seed_pending else None,
+        "seed_id": staged_seed.seed_id if seed_pending and staged_seed is not None else None,
+        "seed_kind": staged_seed.kind if seed_pending and staged_seed is not None else None,
         "project": config.repo_name,
     }
     if selection.assignment is not None:
         plan["profile_assignment"] = profile_assignment.metadata(selection.assignment)
-    if retain_seed and staged_seed is not None:
+    if preserve_seed and staged_seed is not None:
         plan["seed_preserved_id"] = staged_seed.seed_id
         plan["seed_preservation_version"] = 1
     _emit_plan(plan)
@@ -775,12 +935,19 @@ def _resolve_new_context(context: ResolveLaunchContext) -> int:
         _emit_plan({"action": "none", "exit_code": 0})
         return 0
 
+    from .copilot_launch_prefs import non_json_bridge_interface
+
+    bridge_flag = bool(getattr(args, "bridge", False))
+    copilot_args = getattr(args, "copilot_args", None) or []
+    bridge_interface = non_json_bridge_interface(config, args, context.profile) if bridge_flag else None
     try:
         result = _create_worktree_core(
             config,
             profile=context.profile,
             profile_is_explicit=context.profile_is_explicit,
             no_mux=getattr(args, "no_mux", False),
+            kind="bridge" if bridge_flag else "session",
+            interface=bridge_interface,
             parent_session=getattr(args, "parent_session", None),
             caller_worktree=getattr(args, "caller_worktree", None),
             owner_ref=getattr(args, "owner_ref", None),
@@ -789,6 +956,7 @@ def _resolve_new_context(context: ResolveLaunchContext) -> int:
             pending_seed=getattr(args, "seed", None),
             defer_projections=getattr(args, "defer_projections", False),
             identity_mode="tuple-v1",
+            copilot_args=copilot_args or None,
         )
     except LaunchSeedStagingFailure as exc:
         output.err(str(exc))
@@ -816,7 +984,7 @@ def _resolve_new_context(context: ResolveLaunchContext) -> int:
     _emit_plan(
         {
             "action": "exec",
-            **result["launch"],
+            **cast(dict[str, object], result["launch"]),
         }
     )
     return 0

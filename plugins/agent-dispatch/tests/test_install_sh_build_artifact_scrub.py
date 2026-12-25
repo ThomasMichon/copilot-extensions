@@ -94,7 +94,7 @@ def _extract_function(name: str) -> str:
 
 def _run_harness(
     plugin_dir: Path, uv_stub_body: str, extra_script: str, *, have_uv: str = "1"
-) -> subprocess.CompletedProcess:
+) -> subprocess.CompletedProcess[str]:
     engine = _stage_owned_source(
         plugin_dir,
         {
@@ -159,7 +159,6 @@ exit "$code"
         '_warn() { echo "$*" >&2; }\nsleep() { :; }\n'
         f'. "{engine / "installer-engine.sh"}"\n'
         f'VENV_PYTHON="{sys.executable}"\n'
-        '_STALE_CACHE_REFRESH_PACKAGES=(agent-dispatch)\n'
         + _extract_function("_scrub_payload_build_artifacts")
         + "\n\n"
         + _extract_function("_pip_install")
@@ -170,7 +169,7 @@ exit "$code"
     )
     harness.chmod(0o755)
     return subprocess.run(
-        [_BASH, str(harness)],
+        [str(_BASH), str(harness)],
         cwd=plugin_dir,
         capture_output=True,
         text=True,

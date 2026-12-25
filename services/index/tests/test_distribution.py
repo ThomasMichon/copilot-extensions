@@ -2,6 +2,7 @@ from __future__ import annotations
 
 
 import shutil
+import runpy
 import subprocess
 import sys
 import zipfile
@@ -24,11 +25,7 @@ def test_normal_wheel_metadata_and_console_program(distribution_root: Path) -> N
     canonical = source.parent.parent / "libs" / "versioned-runtime" / "versioned_runtime.py"
     primitive = distribution_root / "libs" / "versioned-runtime" / "versioned_runtime.py"
     primitive.parent.mkdir(parents=True)
-    shutil.copy2(canonical, primitive)
-    for name in (
-        "versioned_runtime_leases.py", "versioned_runtime_construction.py", "versioned_runtime_source.py",
-        "versioned_runtime_publication.py",
-    ):
+    for name in runpy.run_path(str(canonical.with_name("standalone_build.py")))["RUNTIME_RESOURCES"]:
         shutil.copy2(canonical.with_name(name), primitive.with_name(name))
     shutil.copy2(canonical.with_name("standalone_build.py"), primitive.with_name("standalone_build.py"))
     shutil.copytree(source / "src", build / "src", ignore=shutil.ignore_patterns("__pycache__"))

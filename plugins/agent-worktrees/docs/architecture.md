@@ -1,12 +1,79 @@
 # Agent Worktrees -- Architecture
 
+For the execution path, see [the worktree in an automated task](../../../docs/agent-lifecycle/worktree.md).
+Worktrees can allocate a checkout before any Copilot process exists. The
+[review snapshots](../../../docs/agent-lifecycle/review-snapshots.md) show
+which records appear at allocation, launch and native session registration.
+
+## Git and resident launch environments
+
+The Git wrapper and checkout-anchor probe select an absolute executable through
+the shared `plugin_resolve.git` resolver. `AGENT_GIT_EXECUTABLE` explicitly
+selects an installation; invalid explicit selection fails rather than falling
+back. Process PATH precedes Windows fresh user/system PATH and Git installation
+registry fallbacks. Positive discovery is reused while the file remains present;
+missing discovery is not retained forever. No Git command is retried after a
+launch failure, timeout or unknown outcome.
+
+The wrapper preserves binary output when binary input is supplied; diagnostic
+`GitError.stderr` remains UTF-8 text with replacement for invalid bytes.
+
+On Windows, future resident-monitor launches build a per-child fresh OS user
+environment. Only explicit `AGENT_`, `COPILOT_`, mux, UV and Python runtime
+selectors are overlaid from the launching context; stale PATH is not.
+The explicit Manager root and non-secret `GH_CONFIG_DIR`/`GH_HOST` selectors
+are also retained. The selected GitHub CLI directory is anchored and retained
+alongside fresh OS PATH so account acquisition and bare-`gh` Git credential
+helpers keep working with portable installations; unrelated launcher PATH
+entries are discarded. Git is resolved before
+refreshing the environment: portable process-PATH-only selections travel as
+an absolute soft discovery hint, while explicit Git configuration retains its
+explicit-selection semantics. A vanished soft hint can be rediscovered.
+Path-valued relative Git selections are anchored before changing the child's
+CWD; bare command names remain searchable. The existing credential and session-ID exclusions apply after that merge,
+including values originating in the OS environment. The one-operation
+`AGENT_CONFIGURATION_CONTEXT` report is also excluded after composition on
+every platform. The resident must read current configuration, not retain its
+installer's report. `COPILOT_EXTENSIONS_CONTEXT` remains intact because it
+selects the installation cell; the configuration reader's existing cell and
+operation-report checks are unchanged. Other POSIX inheritance is unchanged.
+Contained tests retain their existing private roots/environment
+rather than escaping into the production user's roots.
+
+This changes dependency selection and launch context, not registration policy,
+the wire protocol or runtime replacement authority. The native Git/Copilot
+mapping model remains the governing intent; registration-policy work retains
+its separate contributor and acceptance gates.
+
+### Session event-log rotation and tgrep defaults
+
+Copilot keeps a session's `events.jsonl` unbounded unless
+`COPILOT_SESSION_EVENT_LOG_ROTATION_BYTES` is set, and automatically starts a
+per-checkout `tgrep` indexer on large repositories unless `USE_TGREP=false`.
+Copilot launches planned by agent-worktrees default
+`COPILOT_SESSION_EVENT_LOG_ROTATION_BYTES` to `104857600` (100 MiB) when the
+launching environment does not define it, and set `USE_TGREP=false` when the
+launching environment does not define `USE_TGREP` and `agent-index` is active
+for the launch (globally or in the target checkout's Copilot settings). When
+`agent-index` is not active, `USE_TGREP` is left unset unless inherited or
+configured. An inherited value (including an empty string, `0`, or `true`) is
+carried into the launch plan unchanged so an existing tmux server receives it
+instead of its own older value. Repository session environment and profile
+environment entries override either value. agent-bridge applies the same
+defaults to non-project local launches, which do not use this launch planner.
+Sessions that are already running keep the environment they started with.
+
 ## Required-application New admission
 
 An opted-in repository's `require_application_readiness` extends the existing
-native New preflight after knowledge coordination readiness, before allocation
+native New preflight after configured-knowledge validation, before allocation
 and initial structured-request admission. Creation-time rechecking precedes the
 started marker, preserving retained request/allocation identity through refusal.
 Source-only allocation, existing-session and recovery paths remain unchanged.
+An absent knowledge binding permits local New without a pair; an unresolved
+explicit binding still refuses. Personal storage and claim-producing coordination
+retain their independent gates, as described in the
+[worktree lifecycle](worktree-lifecycle.md#creation-starts-from-freshly-resolved-repository-state).
 
 For repositories with a native tool profile, admission uses the profile owner's
 same prospective settings projection read-only. The anchor must already expose
@@ -20,7 +87,7 @@ After New prepares the actual checkout, a second owner observation checks that
 checkout's effective required roster before constructing a launch plan, retaining
 the original checked profile input. This covers differences introduced by the
 selected Git tree, local settings or paired preparation, including deferred
-instruction projection. Refusal preserves the allocated worktree and existing
+launch preparation. Refusal preserves the allocated worktree and existing
 recovery protocol rather than allocating another New identity. Each observation
 has its own bounded selection/read/cleanup budget; allocation and preparation
 are not claimed to fit inside either observation's deadline.
@@ -83,8 +150,8 @@ detail is omitted because owner parse exceptions can contain private bodies.
 The report siblings do not re-read inputs after calling a legacy API, hash
 inputs, introduce a cache, or decide policy. Related overlays retain ordered
 whole-entry replacement for relationship metadata and ignore plugin-provided
-primary markers. An omitted `pr` field retains lower PR defaults; explicit PR
-blocks, including empty blocks, replace them. Explicit
+primary markers. Omitted `pr` and `plugins` fields retain lower defaults;
+explicit `pr` blocks or `plugins` lists, including empty ones, replace them. Explicit
 filesystem plugin discovery retains its compatibility glob; its report exposes
 unobserved directory-membership authority rather than claiming that a successful
 glob establishes completeness.
@@ -177,13 +244,14 @@ Ordinary incremental publications on unrelated branches can overlap at transport
 Explicit `--rewrite-pr` retains its outer publication/installation authority
 locks through transport because destructive ownership changes remain serialized;
 the ordinary transport concurrency guarantee does not apply to that path.
-Same-branch updates retain explicit
-Git expected-object leases and owned-rebase proof, so competing writers are
-accepted or rejected atomically by the remote rather than serialized across the
-whole clone. All pre-push hooks and bounded process-tree timeouts still apply.
+Same-branch updates retain their lease and ownership checks. Only explicit
+rewrites of a verified, exclusively owned worktree-scoped head send `--force`
+without a lease. All pre-push hooks and bounded process-tree timeouts still apply.
 After a successful push, a short locked refresh preserves remote-tracking refs
 only if the named remote still matches the captured destination; a remote
 repoint never credits the old push to the new repository.
+For unleased force pushes, transport and tracking refresh use the same source
+commit ID, resolved before the push if the source is symbolic.
 Captured nonblank URLs and local-path identities retain their exact whitespace.
 Quoted temporary configuration preserves logical remote names containing `=`
 for forwarded hook lookups. The post-push probe
@@ -244,6 +312,47 @@ via init/install scripts (`init.ps1`/`init.sh` → `install.{ps1,sh}`), or via t
 global binstub's first-use `provision` fallback, and provides the
 `agent-worktrees` CLI, session launchers, and per-project binstubs.
 
+### Consolidated `sessionStart` and hot-path boundaries
+
+`agent-worktrees` owns the single runtime `sessionStart` hook across the
+`copilot-extensions` marketplace (`scripts/hook_client.py`):
+
+- **Lifecycle binding and 16 KiB guidance budget:** `hook_client.py` binds the
+  managed session and writes `agent-worktrees`' own session guidance within a
+  16 KiB cap (`fit_guidance_budget` trims trailing prose while preserving the
+  command catalog, machine context, and launch marker).
+- **Static catalog & launcher consolidation:** `session_catalog_consolidator.py`
+  materializes `$SESSION_STATE/.local/bin` launchers across active plugins and
+  writes the consolidated index in process. The seven individual static
+  catalogs are emitted only in compatibility mode.
+- **Concurrent cached/live dynamic sibling guidance:** `session_dynamic_guidance.py`
+  runs enabled sibling `write_session_guidance.py` writers post-lifecycle inside
+  the remaining hook budget using launch-private staging, lock-serialized
+  publication, launch-owner verification, strict source-qualified
+  `enabledPlugins` + `trustedFolders` activation, `perf_counter()` outer-cutoff
+  deadlines, and identity-checked process-tree cleanup. Use `related resolve`
+  for Codespaces delegation and `agent-ssh session-snapshot --json` for local
+  profile evidence on demand. Neither populates a session instruction file.
+  `agent-index` serves warm starts from `<runtime-root>/dynamic-guidance-cache/` with zero
+  subprocesses; live-state plugins (`agent-dispatch`, `ai-attribution`) bypass the outer cache. Handoff continuity uses
+  plugin rules, not a sibling writer.
+- **Helper publication parity:** every script deployed into
+  `~/.agent-worktrees/bin/` must stay synchronized across `install.ps1`,
+  `install.sh`, `src/agent_worktrees/installer.py`,
+  `scripts/runtime_install_publication.py` (`HOOKS`), and
+  `scripts/uninstall-profile.json` (`bin_entries`), enforced by
+  `tests/test_session_dynamic_guidance.py`.
+- **Hot-path lock & shutdown-budget requirements (ongoing convergence):**
+  shared-data locks in `status-monitor` and background reconciliation are
+  required to protect short state transitions only—never Git commands,
+  subprocesses, or directory walks (snapshot under a short lock, compute
+  lock-free, commit atomically; dedicated singleton/cutover leases stay
+  separate)—and persistently failing worktree classifications must be cached
+  and backed off so `preToolUse`, `postToolUse`, and `sessionEnd` hooks are
+  not starved into `state-lock-busy` errors or 1.5 s shutdown-budget aborts.
+  Current legacy paths such as pane reconciliation under `state_lock` and
+  cold-Python `sessionEnd` teardown remain active convergence targets.
+
 ### Installation-cell runtime selection
 
 The payload-local `agent-worktrees` command resolves installation governance
@@ -290,10 +399,12 @@ After full installation and project registration:
 ~/.agent-worktrees/                 # Legacy/default runtime + registry root
   versions/<v>/                     #   Immutable per-version venv slots
   current-version                   #   Plain-text marker -> the active slot
-  bin/                              #   Shell wrappers
-    bootstrap-check.{ps1,sh}        #     Session-start health check
-    provision-check.{ps1,sh}        #     Repo-enabled plugin runtime provision
+  bin/                              #   Shell wrappers & consolidated hook runtime
+    hook_client.py                  #     Lifecycle & policy hook client (16 KiB guidance budget)
+    session_catalog_consolidator.py #     Single-hook static catalog & $SESSION_STATE/.local/bin consolidator
+    session_dynamic_guidance.py     #     Concurrent cached/live dynamic sibling guidance runner
     *guard.py                       #     preToolUse guard scripts
+  dynamic-guidance-cache/           #   Bounded per-(plugin, version, cwd) TTL cache for repo/machine guidance
   projects.yaml                     #   Registry of adopted projects
   repos.yaml                        #   Repos catalog + source roots
   pivots/                           #   Cross-plugin picker pivot manifests
@@ -345,7 +456,8 @@ hooks/extensions consult the session-binding env (see
 
 ## The Worktree Record -- Single-Writer Contract (invariant)
 
-The per-worktree tracking YAML (`~/.{project}/worktrees/{id}.yaml`) is the
+The per-worktree tracking YAML (`worktrees/{id}.yaml` in the resolved project
+state directory; `~/.{project}/worktrees/{id}.yaml` in the legacy layout) is the
 **ground-layer state** of the agent fabric (see the `agent-fabric` vision in
 this repo's `visions/`). Two invariants keep the layers composable -- *enhancing,
 never overriding* one another -- as new orthogonal fields accrue on the record
@@ -629,6 +741,21 @@ currently catches (it flags raw `call_from_thread`, not unmarshalled
 shared-state mutation).
 
 ## Session Lifecycle
+
+The diagram below is the interactive Manager/CLI launch path. Hosted ACP uses
+Bridge and Session Host instead of a terminal pane. A session activation,
+the worktree's current head and the checkout's Git status are separate facts.
+See [startup records and boundaries](../../../docs/agent-lifecycle/startup-boundaries.md)
+for the two paths and [worktree lifecycle](worktree-lifecycle.md#the-lifecycle-at-a-glance)
+for source landing, finalization and cleanup.
+
+The Python launch entry in `manager_launch_cli` bounds project, configuration
+and launch-plan resolution with a watchdog. This includes direct non-mux
+fallback resolution and refresh retries. After a local or interactive SSH
+child is created, the timer is disarmed before waiting for that child; the
+resolution budget is not a session-lifetime limit. Every return or exception
+also cancels the timer. `agent_worktrees.__main__.cmd_launch` remains the
+compatibility entry for callers.
 
 ```
 {project}                         # launch binstub
@@ -947,6 +1074,17 @@ Only definite spawn failure restores a claim. Actual spawn finishes it, while
 terminal or unknown outcomes never authorize automatic replay. Return records
 the actual child code separately from uncertain bookkeeping.
 
+Seed preparation and invocation refusals also append a best-effort
+`launch_seed_failed` activity event with a fixed reason code, known exit code,
+available attempt/operation correlation and exception type or OS error numbers.
+Prompt text, argv, environment values and exception messages are not retained
+in these diagnostics. This survives a closing pane without changing the
+execution-receipt schema or granting retry authority. A headed-core preparation
+error after a seed claim records `unknown` on the original execution and leaves
+the handoff retained; it never restores or resubmits that prompt.
+Failed callbacks retain validated caller-supplied correlation even when no
+execution can be reconstructed; invalid operation identities are omitted.
+
 The provider also advertises `backend_process_receipts` with `direct-v1` and
 `headed-native-child-v1`. The additive headed spawn callback accepts
 `--headed-state-file` and `--headed-session-id`, with the original private
@@ -993,12 +1131,16 @@ Native directory overrides must match the caller's selected execution directory;
 an allowed caller cannot admit a different target through `-C`.
 The core receives directory-bound argv even on resume without an explicit `-C`,
 so historical session metadata cannot restore a different workspace.
-The installation's `launch-attempts/<operation>/` retains the copied runtime
-and native receipt without inventing a worktree record or using the anchor
-claim ledger as launch authority. This path adds no recovery or auth admission.
-The existing private-directory primitives create caller-owned attempt parents,
-attempts and runtime directories before bundle construction, independent of umask;
-unsafe existing paths refuse instead of being chmod-repaired or reused.
+A fresh `copilot-launch-<operation>/` directory under the OS temporary root
+retains the copied runtime and native receipt without inventing a worktree
+record or using the anchor claim ledger as launch authority. This path adds no
+recovery or auth admission. Executable staging uses the existing private-directory
+primitives, independent of umask, and checks its temporary parent against
+cross-user replacement (a normal sticky shared temporary root is supported).
+The installation's storage and `launch-attempts` directory are not used for
+these executable assets. Their existing permission modes and ancestors do not
+gate resume and are not changed. Unusable or replaceable execution staging
+still reports a preparation failure before core execution.
 A missing/incompatible selected runtime or uncertain native receipt never
 replays the original command through a raw-backend fallback. Legacy direct
 script use with no Worktrees runtime selection retains its existing behavior;
@@ -1437,9 +1579,24 @@ Uncertain return observations retain the actual exit code independently.
 Ordinary no-seed native setup uses its retained setup record for this same
 backend path when the selected provider advertises support; custom no-seed
 commands retain their original direct invocation.
-Each native setup/seed/execution phase allows ten seconds for the current
-runtime call, then kills its child tree and retains unconfirmed state without
-retry. This does not change the separate pane lifecycle or mux-query deadlines.
+Native setup and callbacks allow ten seconds for the current runtime call. On
+Windows, `--describe-contract` discovery and JSON `--phase prepare` (both
+headed `headed-live-owner-v1` and non-headed) allow thirty seconds to cover
+Windows cold Python startup (such as ARM64 or Defender scanning) as well as
+headed preparation's copied coordinator build and separately bounded
+fifteen-second support probe. Only preparation options before the native argv
+delimiter (`--`) select this budget (and `--describe-contract` only as the sole
+argument). POSIX retains ten-second finite preparation because its headed
+construction belongs to foreground exec. Expiration or a stalled post-exit
+output drain still kills the finite provider's child tree and retains
+unconfirmed state without retry. Windows records structured timeout diagnostics
+and the timeout reason in the caller's diagnostics and existing setup log
+before returning no reply. A `--describe-contract` timeout (process wait or
+output drain) is never cached as unsupported and never downgrades `--phase
+prepare` or ordinary no-seed native setup to direct or non-headed execution;
+both stop with exit code `3` without starting a backend or retrying. This does
+not change the separate pane lifecycle or mux-query deadlines, nor qualify
+native startup latency.
 Finite receipt and seed direct fallbacks import their canonical registered
 writer, retaining the shared authority checks rather than loading unrelated
 mutation owners. Monitor-path compatibility uses an already-loaded CLI module,
@@ -1485,6 +1642,12 @@ report the previous failure. Foreground return does not prove detached work has
 finished.
 
 ### Current session, conclusion, and succession (the head pointer)
+
+For stopping or recovering Copilot, follow
+[stop and resume](session-stop-and-resume.md). Process exit ends an activation,
+not the conversation or head assignment. Operating policy reserves conclusion
+for worktree finalization or explicit successor handoff; the primitives below
+describe available mechanisms, not permission to conclude dormant sessions.
 
 A worktree is a *series of sessions*, not a single one. Its record carries an
 append-only lifecycle ledger; timestamps describe observations, while monotonic
@@ -1961,6 +2124,19 @@ containers, bridge sessions) so finalizing never orphans unfinished work. (Effor
   logic. Reopening a finalized owner preserves its prior completion history and
   refreshes the caller's lifecycle fields, so a later save cannot restore stale
   finality over an active PR obligation.
+  A direct-push repository, which configures no PR provider, endpoint, target
+  repository or credentials, can still track a hosted Azure DevOps PR by URL
+  (`set-pr`). When the configured policy resolves no target for that PR, the
+  same observation reads it read-only through the existing provider, without
+  inferring or writing a publication setting, and only when the URL's project
+  and repository match the repository's own `origin` remote and the response
+  names that project and repository. Finalization, the nonfinalizing readiness
+  observer and the pull-forward recommendation read it the same way. The
+  observation takes no record lock for its Git and provider reads. Finalization,
+  which persists inside its fence, reads first and then persists each answer
+  only for a PR whose publication authority is unchanged since the read; a busy
+  authority is skipped, never waited for. One reconciliation batch or decision
+  reads each repository's Git remote once.
 - **Ledger CRUD + reclaim.** `agent-worktrees claims {show,add,settle,release}`.
   `claims add --owner-ref <machine/project/worktree_id>` journals onto a
   **cross-project** owner resolved by qualified ref (not the caller's cwd) — for a
@@ -1981,7 +2157,7 @@ containers, bridge sessions) so finalizing never orphans unfinished work. (Effor
   `claims sweep`; finalize never auto-reclaims creator ownership. A
   `finalize --abandon --handoff-to <recipient-or-flow>` re-homes
   still-unsettled obligations to a durable **orphanage** (not dropped);
-  selective `claims cleanup <ref-or-source-worktree>` accepts/reclaims them.
+  selective `claims cleanup --worktree-id <source-worktree>` or `claims cleanup --claim-ref <ref>` accepts/reclaims them.
   Cleanup qualifies the actual receiving project/source record and its unique
   released claim before a destructive callback; the source must be finalized or archived,
   locally proven and free of a pending claim handoff. This also covers a retained
@@ -2272,8 +2448,10 @@ buys -- not a gap to close.
 **Branch-name leak class.** The hidden marker isn't the only surface that can
 leak a private identifier -- the PR head's branch name is public too.
 Whenever `source_attribution` isn't exactly `true`, `create-pr` hard-blocks
-(never just warns) publishing a branch name that embeds the raw worktree id
-or machine name; `attribution-audit` checks a repo's configured
+(never just warns) publishing a branch name that embeds a private worktree ID
+or machine name. A codename-only ID can be used as a public alias when the
+record's codename and publication provenance qualify. Machine names and
+legacy machine-named IDs remain blocked. `attribution-audit` checks a repo's configured
 `head_pattern` for this risk ahead of time. See `docs/config-reference.md`
 (`head_pattern`, `source_attribution`) and `docs/cli-reference.md`
 (`resolve`, `embody`, `create`, `list`) for the field- and flag-level
@@ -2541,9 +2719,8 @@ does.
       "actions": [ { "label": "Abandon", "run": ["agent-dispatch", "abandon",
                      "{task_id}", "--permit"] }, ... ] }
 
-~/.agent-worktrees/pivots/<name>.json     # the materialized shared-registry pointer
-    { "schema_version": 3, "plugin": "agent-dispatch@copilot-extensions",
-      "plugin_root": "<plugin_root>", "template": "<name>.json" }
+~/.agent-worktrees/pivots/<name>.json     # single unversioned registration bridge
+    { "plugin": "agent-dispatch@copilot-extensions", "template": "<name>.json" }
 ```
 
 
@@ -2556,29 +2733,35 @@ does.
   `AGENT_WORKTREES_PIVOTS_DIR` overrides the location (tests, escape hatch).
 - **Attributed materialization** (`ensure_pivots`, #2180): before runtime
   discovery, agent-worktrees resolves plugins that are currently enabled
-  globally or in an adopted project, verifies one current root, and reads each
-  root's shipped `pivots/*.json` template. It publishes a schema-v3 **pointer**
-  runtime manifest containing only `schema_version`, `plugin`, `plugin_root`,
-  and `template` -- deliberately no baked `list`/`actions` content. Every scan
-  re-reads the template fresh from the identity-verified `plugin_root` and
-  re-resolves its commands to canonical absolute paths, so an ordinary
-  template-content or plugin-version-directory change needs no on-disk
-  rewrite of the pointer at all in the common case, and there is exactly
-  **one** file per plugin+template, never a fingerprint-suffixed duplicate.
+  globally or in an adopted project, verifies their active live roots, and
+  validates each root's shipped `pivots/*.json` template. Both readers accept
+  the single stable, unversioned registration bridge at `<name>.json`
+  containing only `plugin` and `template` -- no `schema_version`, no mutable
+  `plugin_root`, no baked `list`/`actions` content, and no hash-suffixed
+  filenames -- resolving `plugin` dynamically through `plugin_activation` on
+  every scan so template edits, version bumps, and footprint moves never
+  require rewriting the bridge file. During Phase 1 (expand-migrate-contract)
+  rollout, materializers preserve any existing unversioned bridge in place
+  while continuing to emit schema-v3 pointers for newly written entries so
+  mixed-version updates and rollbacks to older readers never lose pivots;
+  Phase 2 cuts writers over to the unversioned bridge once bridge-capable
+  readers have rolled out.
   Cached installed payloads alone are never authority. Publication is
   exclusive-create when the slot is empty, or an atomic in-place refresh when
-  the existing file already self-identifies (via its own `schema_version`
-  and `plugin`/`template`) as our own prior artifact; an operator-authored
-  file, or one belonging to a different plugin/template, is never touched.
-  Routine discovery never deletes registry files. (Schema-v2, the superseded
-  fully-baked-manifest shape that this replaced, is still recognized
-  read-only as a migrating advisory entry so pre-existing on-disk files decay
-  gracefully instead of breaking outright.)
-- **Compatibility and diagnostics.** Known schema-v1 suite manifests remain
-  active only while their contributing plugin is enabled and identity-verified,
-  with a `legacy-unattributed` advisory; schema-v2 (superseded fully-baked)
-  manifests are treated the same way. Unknown schema-v1 manifests retain
-  compatibility as report-only unknown legacy entries; unversioned manifests
+  an existing file is our own bridge or a legacy v2/v3/exact-known-v1 artifact
+  for that `(plugin, template)`; an operator-authored or customized file, or
+  one belonging to a different plugin/template, is never touched. Routine
+  discovery never deletes registry files. Hash-suffixed legacy filenames
+  (`<name>.<hash>.json`) are retired as inactive (`identity-mismatch`) and
+  prunable via `doctor --fix --prune-pivots`.
+- **Compatibility and diagnostics.** Known schema-v1 suite manifests and
+  canonical-named legacy schema-v2 manifests remain active only while their
+  contributing plugin is enabled and identity-verified, with a
+  `legacy-unattributed` advisory and strictly lower deduplication precedence
+  than canonical managed bridges; legacy schema-v3 pointers also validate
+  against live roots and migrate in place to the unversioned bridge on the next
+  materializing scan. Unknown schema-v1 manifests retain compatibility as
+  report-only unknown legacy entries; unversioned manifests without bridge keys
   are operator-owned. Operational warnings are capped and fingerprint-
   deduplicated. `agent-worktrees doctor [--json]` reports the same classifier's
   findings exhaustively with exact report-only remedies.
@@ -3549,26 +3732,43 @@ the Picker moved to `worktree-manager/`.
 
 ### Native Windows pre-tool entry
 
-`hooks.json` dispatches through `scripts/pre-tool-hook.ps1` (or its installed
-`bin` copy). A partial installation without that file retains the previous
-standalone Python entry. Existing sessions that cached the old command keep
+For `powershell` and `pwsh` events, `hooks.json` uses a disjoint `exec` entry:
+`cmd` runs `scripts/tool-hook.cmd`, which starts one stdlib-only
+`hook_client.py` with `python -S` and no PowerShell. Without a usable
+interpreter or client it selects `scripts/tool-hook-fallback.ps1`, which runs
+the PowerShell implementation described below. See
+[hook architecture](../../../docs/patterns/hook-architecture.md) for the
+`exec-client` contract.
+
+For the other tool names, `hooks.json` dispatches through
+`scripts/pre-tool-hook.ps1` (or its installed `bin` copy). Its Windows command
+entry and transitive membership/policy path never start Python. A partial installation reports unavailable evaluation,
+without invoking a standalone compatibility client. Existing sessions that cached the old command keep
 using `hook_client.py`; a payload refresh is not proof their command changed.
 
 The declared scripts root, native script and admission-helper filesystem paths
 use `IO.Path.Combine` directly. A prepared native read therefore does not
 initialize `Microsoft.PowerShell.Management` merely to join these fixed child
-paths. Source/context/legacy selection and the original runtime, policy and CWD
-compatibility routes remain unchanged.
+paths. Source/context/legacy selection remains installation-scoped; no runtime
+resolver, installer or service ensure runs in a tool callback.
 
-For the default installation, `view`, `rg` and `glob` can return without Python,
+With current prepared membership, `view`, `rg` and `glob` can return without Python,
 IPC, repository discovery or runtime selection. `hook-read-policy.json` binds
 that exemption to the exact normalized sources of all four guards. Missing,
-changed, linked or unrecognized guard/contract files retain Python policy;
+changed, linked or unrecognized guard/contract files require resident policy;
 installation-context admission is never skipped. Regenerate the contract with
 `python tools/render-hook-read-policy.py` after guard changes. The deployment
 contract tests also exercise each real guard's read decision, not just hashes.
 A hot active pre-tool stop can return natively; invalid/unsupported flag state
 keeps the normal guard path and its diagnostic.
+
+For single `bash`, `powershell` and `pwsh` events outside installation cells,
+the command entry prepares native membership only when the event qualifies for
+the source-bound read proof. Other commands still reach the selected resident,
+which performs its own current membership and policy checks; skipping the
+unused client-side proof does not authorize an invocation. Eligible native reads,
+write tools, batches and every installation-context event retain their complete
+prepared-membership checks. No published fact is cached across callbacks.
 
 Prepared Windows membership also permits a single `powershell` or `pwsh` event
 whose original argument carrier yields exactly one of the no-argument literals
@@ -3606,11 +3806,14 @@ There is no new caller syntax or package-version handshake. Regenerate the
 contract after relevance-source changes too. Eligible events return an empty
 no-op response without runtime selection, policy-worker startup or Management
 module initialization; that is not an explicit permission grant. Protected and
-uncertain events retain the original raw payload, guard decisions and owned
-worker cleanup. Nonmatching PowerShell commands with an object-command or
+uncertain events retain the complete invocation and original guard decisions
+through the selected resident. Nonmatching PowerShell commands with an object-command or
 raw-string carrier can additionally read the bounded contract while declining
 the proof; their source hashes are not scanned merely to reject an undeclared
 command.
+The original anchor guard also applies its own fact-independent no-write shell
+predicate before loading the anchor inventory. Write commands retain the same
+inventory, target and live break-glass checks.
 
 Prepared membership also permits complete all-read native batches of
 `view`, `rg`, `glob` and those exact-literal `powershell`/`pwsh` calls.
@@ -3658,7 +3861,7 @@ is retired and no caller or package-version handshake is added.
 The declaration remains bounded to 4096 bytes. Compiled predicates are local to
 one event and reused across members; the same declaration is loaded once and the
 same shared sources are verified once. Original source/input/member bounds,
-current control/context/admission checks and policy-worker cleanup remain
+current control/context/admission checks remain
 unchanged. This is native source-proof optimization, not a new permission table,
 shell evaluator, runtime rollout or installed/composed-throughput qualification.
 
@@ -3705,8 +3908,8 @@ not a replacement patch parser or validator.
 Argument strings containing literal original header lines retain their raw
 interpretation before JSON decoding, so permissive JSON comments cannot hide
 a target that the original strict guards would inspect as freeform input.
-The entry discovers optional facts support from the loaded admission function;
-an older helper keeps its original call and policy path without that proof.
+The native entry uses the prepared admission function directly. Missing,
+incompatible or stale prepared evidence never invokes the Python admission helper.
 
 The single-read contract hashes four bounded guard sources; all-read batches
 add the two existing normalizer/reader sources (at most 128 KiB per file).
@@ -3718,11 +3921,126 @@ partial helper upgrade from reusing a stale exemption. A future lifecycle- or
 daemon-published generation may replace this repeated check after its own
 freshness/admission contract is qualified; no parallel runtime selector is added.
 
-Other input retains the existing selected-runtime resolver in read-only mode
-for default installations, with the old ambient Python compatibility path when
-no slot is available. Explicit installation contexts retain the existing Python
-validator, not a legacy-root substitute. Python receives UTF-8 input explicitly
-without a CLI/binstub or self-provisioning invocation. Unavailable evaluation
+Other Windows input uses the existing authenticated loopback resident transport.
+Both discovery and the reply must advertise `native-tool-policy-v1`; the request
+binds the advertised resident generation. The elected resident performs managed
+membership and current original-guard evaluation in process, including complete
+native batches, and receives only the caller's named guard/nudge switches, never
+caller-selected installation roots. Its original non-native request form remains
+available to older callers. New callers facing an old, missing, closed, stale or
+incompatible resident report unavailable evaluation without an interpreter
+fallback, retry, service start or provider-version guess. Namespaced Windows
+requests additionally require current prepared installation-context admission;
+they never validate a cold cell by starting the Python SDK or substitute the
+legacy root.
+
+When `sessionId` is absent, transport resolves it from the caller's
+`COPILOT_AGENT_SESSION_ID` before resident admission. Explicit payload values,
+including null, are preserved. Missing caller environment becomes an explicit
+null, never a fallback to the resident's session identity.
+The same boundary resolves an absent `cwd` from payload `workingDirectory`,
+then caller `COPILOT_PROJECT_DIR`. Explicit values, including null, are preserved;
+an absent caller directory becomes null rather than the resident's directory.
+Pre-tool transport reads its own Windows token without requesting elevation and
+forwards that Boolean separately from policy switches. Native cross-repository
+evaluation uses this caller value, never the resident's token; missing or invalid
+values retain non-elevated restrictions. Standalone guard calls keep their existing
+process-token behavior.
+
+Roster collection and serialization use a context-local project selection and
+do not hold the resident's shared policy-admission lock. The authoritative
+projection acquires that lock only for its atomic database commit and in-memory
+publication, after JSON serialization and index/observation preparation.
+Commit takes policy state before activation, matching control transitions;
+activation remains held through post-commit bookkeeping after policy state is
+released. Preparation holds neither lock nor the projection writer lock, and
+commit rejects a changed publisher or lifecycle boundary. Under the lock it
+rechecks lifecycle priority, governance, elected ownership, resident generation,
+and the activation epoch: closed admission, reactivation, or superseded
+ownership rejects publication and retains the prior complete roster without
+renewing its freshness. Concurrent data changes during a sweep (hook mutations,
+native tracking writes, change notifications, dependency updates, or active
+native writers) do not abort an otherwise valid completed publication: the sweep
+still publishes and renews freshness, queues a throttled follow-up sweep for the
+project so updates coalesce without stun-locking (preserving targeted incremental
+paths when only targeted change notifications arrived mid-sweep, and holding
+pending incremental targets while a project is intentionally deferred behind its
+change throttle), and defers explicit point-refresh receipt completion until a
+clean sweep observes no intervening change. Non-roster early wakes (such as
+status-bar segment invalidations, observation wakes, or allocation ticks) never
+fan out full roster publications to fresh projects; hook mutations matched
+against published worktree snapshots enqueue targeted 1-of-N refreshes (including
+symlink aliases and `fallback_cwd` for unknown-scope shell commands) without
+dragging unrelated projects, cold/error observation demand queues a coalesced
+targeted wake for the affected project or worktree, `handoffWake` routes through
+targeted snapshot lookup (falling back to an untargeted resweep when unknown),
+and `RosterPublishCadence` tracks whether each completed publication actually ran
+incrementally so full-publish fallbacks reset the periodic backstop cleanly.
+Explicitly read-only hook, batch and shell traffic leaves the epoch
+unchanged; unknown-scope mutations still mark the epoch changed for follow-up
+and point-refresh deferral, and lifecycle events still fence publication.
+Optional advisory hook files retain their
+separate publisher ownership and never authorize a policy decision.
+An explicit point refresh incorporates its own reconciled record into the
+observation. Its same-thread, same-record notification is delivered directly to
+the bound resident. A temporary save subscriber qualifies the exact YAML record,
+so another record sharing the checkout path cannot inherit its exemption.
+The exemption is provisional until the returned record
+is rechecked under its record lock after save subscribers finish. Verification
+includes every dataclass field, including opaque persisted metadata
+excluded from ordinary record equality; only transient reporting context is ignored.
+Failed reconciliation or a later subscriber write marks the observation changed
+(deferring receipt completion and scheduling a throttled follow-up). Other
+records, other threads and changes after verification behave the same way.
+Point-refresh receipt reads and encoding also run outside the runtime and
+request locks. A short final request-identity check refuses to attach a prepared
+receipt after that request was cleared, replaced or rejected.
+
+Unavailable native policy replies can carry a bounded refusal reason, including
+`state-lock-busy`, `deadline-expired`, `lifecycle-priority`, `lifecycle-runway`
+or `governance-deferred`. The PowerShell pre-tool warning includes recognized
+reasons without converting an unavailable reply into permission. Older replies
+without a reason retain the generic warning; older clients can ignore the
+optional reason and still refuse the same unavailable result.
+
+Native frames do not establish the caller's GitHub account/host authority or a
+caller-owned external-observation scope. The original supersede guard still
+classifies close attempts and honors the forwarded switches, but its identity
+and PR lookups report unavailable instead of using resident credentials or
+starting `gh`. No raw subprocess, timed-out observation descendant or
+compatibility worker is created on this path. Independent denials remain in
+force; unavailable is not permission. Standalone observation ownership is
+unchanged.
+Repeated recovery context is deduplicated per boundary within one request.
+Native result text is limited to 60 KiB of ASCII-escaped standard JSON including
+Windows PowerShell 5's expansion of HTML-sensitive characters, reserving space
+inside the existing response frame and the client reserialization. Confirmed decisions are retained;
+excess context is truncated before a decision reason, with an explicit notice.
+An oversized reason retains its prefix and a truncation notice. Maximum-batch
+controls cover both repeated unavailability and large valid guard responses.
+An expired native request starts no guard work. Evaluation checks the original
+monotonic deadline before each next guard load and decision, including across
+batch members. Exhaustion retains decisions already obtained and marks remaining
+evaluation unavailable. This is cooperative between-guard cancellation, not
+preemption of an in-progress local guard or an extension of the client clock.
+
+The transport has one 500 ms allocation/connect/write/read budget. Pre-tool
+requests retain the existing 2 MiB newline-frame bound; post requests and typed
+responses remain bounded to 64 KiB. Pre-tool requests
+preserve the complete invocation. Post-tool requests discard only `toolResult`
+and `tool_result`, which accounting and target invalidation do not consume.
+An ambiguously delivered post request is not resent and its completion remains
+explicitly unconfirmed. This changes neither the POSIX Python entry nor the
+separately selected SDK pilot below. A source change does not update cached
+commands or prove installed/composed latency.
+
+The prepared post-tool entry validates native membership once for the current
+event and passes that result to its prepared read helper. Direct helper calls
+still perform their own validation by default. This is same-call reuse, not a
+cross-event cache; fact freshness, accounting and demand notification remain
+unchanged.
+
+Unavailable evaluation
 returns bounded recovery `additionalContext` without a fabricated permission
 decision; it is not authorization or proof that policy was satisfied. Confirmed
 protected violations retain their existing deny/ask outcomes.
@@ -3730,28 +4048,19 @@ protected violations retain their existing deny/ask outcomes.
 Native JSON readers reject non-object roots before PowerShell can enumerate
 a singleton array. On PowerShell 6+, the pre-tool reader reuses managed
 admission's same-engine JSON helper instead of initializing the JSON cmdlet
-again. This covers event, stop-state, installation-context and policy-response
-decoding without changing admission or forwarding the decoded event to Python:
-the original raw UTF-8 input still reaches the policy worker. PowerShell 5
-retains its existing plain serializer and metadata behavior. Non-exempt native
-fallback uses the strict entry and checks
-a bounded, typed object response before forwarding diagnostics. Empty,
-malformed and down-level unknown-entry responses report unavailable evaluation
-without a permission decision. Child UTF-8 settings override inherited
-standard-I/O encodings, including during native fallback.
+again. This covers event, stop-state and policy-response decoding without a
+child interpreter. PowerShell 5 retains its existing plain serializer and
+metadata behavior. Empty, malformed and unsupported resident responses report
+unavailable evaluation without a permission decision.
 Strict hot-stop responses explicitly serialize `{}` without loading guards;
 legacy command-hook stop/no-op responses retain their empty-output behavior.
 Stop overrides must be fully qualified drive/UNC paths, and contract identifiers
 must be strings; relative overrides or array-valued identifiers retain policy.
 
-Native fallback uses the same existing caller-owned SDK worker as the resident
-adapter. The event-local wrapper keeps its stdin lifetime channel open, reads
-both outputs asynchronously, and bounds input transfer, process completion and
-output completion within one 28-second deadline. Its optional base64 frame
-preserves raw multiline JSON bytes. Closing the channel on caller death or
-failure cancels the real worker behind a virtual-environment launcher; the SDK
-owns the policy's descendants under its 25-second budget. The shared installer
-native runner is unchanged; no generic installer lifetime behavior is widened.
+### Standalone policy-worker compatibility
+
+The standalone Python entry and opt-in SDK pilot retain their caller-owned
+worker. The native Windows command entries do not select it.
 
 The worker publishes an event-local monotonic settlement deadline 23 seconds
 after receipt, leaving two seconds for response inside its 25-second execution
@@ -3764,7 +4073,7 @@ Cross-repo and supersede observations share the remaining decision clock;
 supersede calls use the public `OwnedExecutionBudget` SDK seam with 64-KiB stdout
 and 4-KiB stderr caps. Each PR observation retains its 15-second individual cap
 but cannot renew the aggregate clock. Confirmed deny takes precedence, and a
-settled late observation timeout preserves an accumulated ask. The native/SDK
+settled late observation timeout preserves an accumulated ask. The standalone/SDK
 28-second adapter and 30-second host limits are unchanged.
 
 SDK acquisition is lazy for supersede observations: an absent SDK cannot
@@ -3781,7 +4090,7 @@ decision with its retained custody and emits only a bounded internal pending
 envelope. The adapter forwards that decision only after the enclosing SDK's
 positive native settlement callback; unknown enclosing cleanup stays pending.
 
-Explicit installation cells are validated through the existing native
+For standalone policy-worker clients, explicit installation cells are validated through the existing native
 installation-context helper before the read-only runtime resolver selects the
 owning slot. A missing/invalid cell or unavailable owning interpreter produces
 nonblocking recovery context, without substituting an ambient Python lacking the
@@ -3800,8 +4109,8 @@ session-liveness assertion or ownership grant. It starts no monitor, scans no
 CLI processes, writes no demand file and does not wake a sweep or add projects
 to refresh. After completed traffic stops, normal empty-sweep retirement resumes.
 Admission closure, accepted-work draining, supersession, governance and explicit
-shutdown keep their existing independent rules. An absent endpoint still uses
-the existing fallback; ordinary missing-endpoint recovery is not supplied by
+shutdown keep their existing independent rules. An absent endpoint retains
+the caller's documented unavailable/fallback behavior; missing-endpoint recovery is not supplied by
 this retention path.
 
 ### Opt-in resident pre-tool pilot
@@ -3813,8 +4122,9 @@ implementation and registers no SDK callback. Setting only
 An invalid selection retains command mode and reports a bounded diagnostic.
 
 Exact `resident` selects the SDK implementation. Both platform command wrappers,
-the direct native entry and cached Python command entry return before input,
-policy, discovery or IPC work. The internal strict Python policy entry remains
+the direct native entry and cached Python command entry yield only with the
+live-process handover proof described below. Otherwise they evaluate the event
+normally. The internal strict Python policy entry remains
 available to the selected resident implementation; it is not a second hook.
 The same mode must be inherited by the host and its extension/command children.
 Changing one child environment or hot-editing a running session is unsupported.
@@ -3824,14 +4134,52 @@ helper support this mode contract. Older helpers ignore the ENV selection and
 can still evaluate policy; keep command mode throughout mixed-version upgrades
 and rollback. Payload availability alone does not prove cached helper currency.
 
-Resident mode needs `AGENT_WORKTREES_RESIDENT_PRE_TOOL_PYTHON` to name an absolute
-existing interpreter from the owning installation's already-resolved runtime.
+Resident mode uses the owning installation's slot interpreter. An explicit
+absolute `AGENT_WORKTREES_RESIDENT_PRE_TOOL_PYTHON` wins; otherwise the
+extension reads the installation runtime's existing `current-version`, then
+`last-known-good`, selector and accepts only a slot with a valid completion
+marker and an unlinked environment. It never guesses the newest slot, and an
+unresolved runtime keeps the policy construction boundary below. This
+interpreter resolution reads files only, so the launch-time selection carries
+no version-scoped path.
 If policy construction fails, the selected SDK hook returns recovery context
 without a permission decision; a failed diagnostic reporter is retained in that
-context. It never enables the command policy as a second implementation. Selection uses
-no discovery RPC, helper process, timer, file marker or second runtime selector.
+context. No handover proof is published, so the command entry stays active.
+Selection uses no discovery RPC, helper process, timer or second runtime selector.
 Native hook discovery is configuration inventory, not proof of live dispatch,
 and is deliberately not used to arbitrate implementations.
+
+`resident-handover.mjs` publishes `agent-worktrees-resident.json` in the existing
+session-state directory under absolute `COPILOT_HOME` (or `~/.copilot`). After a
+valid evaluated pre-tool result, or successful post-tool delivery/fallback, it
+atomically publishes that event kind's flag, session ID, extension PID and
+process-start identity. Lost admission, invalid SDK input, a pre-tool stop, or
+failed/incomplete evaluation withdraws that kind. Boundary/truncation diagnostics
+never establish proof, even when a confirmed deny/ask is preserved in the reply.
+Orderly process exit removes its own proof. Missing session directories are not created.
+The PowerShell, Bash and Python readers accept only a bounded, known-schema,
+same-session proof naming a live process with the same start identity. A stale
+PID, missing/invalid proof or unsupported platform retains normal evaluation.
+PowerShell supports Windows and Linux; Bash/Python prove Linux processes.
+Their fast prefix path requires the CLI's compact, first-key `sessionId`; other
+serializations evaluate normally. Internal strict and local-fallback entries
+never yield to the proof.
+Windows captures the exact native creation FILETIME with one asynchronous,
+windowless PowerShell query after the first successful callback; it never
+estimates process birth from wall time or accepts a tolerance. Until that
+bounded query completes, or if it fails, command hooks remain active. Withdrawal
+and exit cannot resurrect evidence when that pending query completes.
+Withdrawal checks the file's current writer before rewriting either flag;
+a replacement writer's proof is left untouched, and read failures remain
+retryable.
+
+This is process-lifetime fallback, not an atomic per-event ownership transfer.
+The first event may reach both paths before proof publication; there is no
+exactly-once post-tool accounting claim during that transition. A callback
+failure withdraws proof for subsequent events, not retroactively for a command
+entry that already yielded. A disconnected SDK transport in a still-live
+extension process cannot be detected from this proof. Host lifecycle
+qualification remains required before enabling the pilot.
 
 The callback retains its verified read-policy generation in memory and checks
 source metadata before reuse. Partial upgrades, malformed policy and changed
@@ -3839,6 +4187,54 @@ generations retain policy evaluation. Bounded reads retry once for metadata
 that settles during first access. The shared pre-tool stop remains a hot read,
 not a startup-cached boolean. Explicit installation contexts never use the
 default-installation read exemption.
+
+The read exemption covers every tool outside the `hooks.json` preToolUse
+matcher, not only `view`, `rg` and `glob`. Each guard returns no objection for
+those tools, and the exemption stays bound to the attested guard sources.
+
+On Windows a matched event is first evaluated by the selected resident, with the
+same `nativePolicy` request the Windows command hook sends. Discovery, the
+rendezvous and capability checks and the transport bounds are those of the
+resident post-tool path below. The request forwards the same switches as the
+command hook, plus `callerElevated`. That answer comes from one `IsUserAnAdmin`
+probe run with the configured interpreter. It is cached for the process because a
+running token cannot change, and an unknown answer is never guessed. A refusal,
+invalid reply, timeout, missing rendezvous or unknown elevation is unavailable.
+So is a non-deny reply carrying a boundary advisory, such as a guard the resident
+could not evaluate. A non-deny reply whose text was truncated to fit the 60 KiB
+response is treated the same way, because truncation may have removed a later
+boundary. Unavailable evaluation falls through to the strict Python policy below
+for the same event. A deny is accepted as is.
+
+The resident must also be evaluating the caller's own guards. A monitor that
+predates a payload update would otherwise judge events with guard code the
+caller no longer ships. The callback therefore requires the
+`native-tool-policy-revision-v1` capability and sends `policyRevision`. This is
+a SHA-256 over every source a decision can execute (the guards, their imports,
+`hook_client.py`, `hook_pre_policy.py` and `hook_runtime.py`, listed in
+`native_tool_policy.POLICY_SOURCES`), with line endings normalized. The callback
+caches it by file stamps. When the resident constructs its hook policy, before
+the guards are first imported, it records the same revision and the stamps of
+those files. It refuses a request whose revision differs, or whose recorded
+files have been replaced since, and the callback then runs the Python policy.
+`hook_client.py` and `hook_runtime.py` are already loaded when that record is
+taken, so a replacement in that short interval is not detected. The callback has
+already admitted the session with its own membership check. If the resident's
+membership check does not admit a revision-bound request, it refuses with
+`session-not-admitted` rather than returning an empty result for guards it never
+evaluated, and the callback runs the Python policy. The Windows command hook does
+not send `policyRevision`, so its requests keep their existing behaviour,
+including the empty result for a session the resident does not admit. Each accepted
+outcome is therefore either the resident's complete evaluation of the caller's
+guard sources, as the default command hook accepts it, or the full local
+evaluation.
+
+Events that need the caller's own context skip the resident and use the Python
+policy. These are installation contexts (`COPILOT_EXTENSIONS_CONTEXT`),
+`apply_patch`, `multi_edit` and multi-call events. They also include shell
+commands whose arguments contain `close` or a `\u` escape, a superset of the
+commands the supersede guard must observe through `gh`. POSIX keeps the Python
+policy for every matched event.
 
 Non-exempt operations enter `hook_policy_process.py`, which uses the existing
 owning runtime's `agent_procutil.owned_process.run_caller_owned` API to run only
@@ -3897,9 +4293,9 @@ native entry, read contract and native runner. An already-current runtime must
 therefore repair missing or changed bin companions rather than skipping them.
 
 SDK hooks are awaited decisions, not passive event listeners. The host must
-approve registration before a resident-mode session may perform work. A callback
-connection's disappearance does not restore command mode: automatic hot handback
-is not supplied by an environment variable. Use command mode until the host's
+approve registration before a resident-mode session may perform work. Process
+exit or missing proof restores command evaluation, but a callback connection's
+disappearance while its extension remains live does not. Use command mode until the host's
 registration/failure/unload lifecycle is separately qualified; never select
 resident in a retained session as a workaround for missing handback support.
 The selector does not claim atomic reconfiguration or measured speedups. Transition
@@ -3913,3 +4309,62 @@ ACP and other hosts without a qualified extension registration/lifecycle keep
 selects a qualified session launch, not a feature-detection or failover mechanism.
 ACP command-hook compatibility and measured whole-path gains remain transition
 gates, not inferred benefits of moving code into an extension.
+
+### Opt-in resident post-tool path
+
+`AGENT_WORKTREES_POST_TOOL_IMPLEMENTATION` is a separate launch-time choice that
+the extension and the post-tool command entries share. Unset, empty or `command`
+registers no SDK post-tool callback. An invalid value keeps the command hook and
+reports a bounded diagnostic. Exact `resident` registers `onPostToolUse` only
+when `COPILOT_EXTENSIONS_CONTEXT` is empty. The command wrappers, the cached
+`post-tool-hook.ps1` entry and `hook_client.py postToolUse` additionally require
+the same-session live-process handover proof before yielding. `hook_client.py postToolUse
+--local-fallback` is the explicit local advisory entry and never skips.
+
+SDK post-tool callbacks fire for every successful tool, so the callback filters
+to the same tool set as the `hooks.json` matcher. For a matched tool it reads
+the default installation's `status-monitor.lock`, validates its TCP rendezvous
+and `native-tool-policy-v1` capability, and sends one `nativePolicy` request.
+Discovery and advisory roots mirror the command wrappers, which start in the
+home directory, so a relative `AGENT_HOME` never resolves against the
+workspace. On Windows the callback discovers the lock under `AGENT_HOME` when
+set, resolving a relative override against `USERPROFILE`. On POSIX it discovers
+under `$HOME`, as `hook_client.py` does, and the local fallback runs from
+`$HOME` with `AGENT_HOME` unchanged, so its advisory state matches the bash
+wrapper's.
+That request carries the SDK event (`workingDirectory` as `cwd`, with the tool
+result removed) and the forwarded advisory switches the command client sends.
+The monitor's existing post-tool handler performs accounting, target
+invalidation and nudge computation and returns optional `additionalContext`,
+which the callback relays unchanged. No permission decision is involved.
+
+The request, reply and lock reads use the command transport's bounds: a 500 ms
+budget, a 64 KiB message limit, no linked runtime-root ancestors on Windows and a
+stable lock read that never reads more than the lock limit plus one byte. Locks that describe a prepared installation are rejected rather
+than borrowed. A refusal, invalid reply, timeout or missing rendezvous is
+unavailable. On Windows the callback reports it once per reason and returns no
+context; a timed-out request may already have been delivered, so it is never
+replayed. On POSIX the callback runs `hook_client.py postToolUse
+--local-fallback`, the same local advisory the command client runs after a
+refused request. The request and that fallback share one two-second callback
+deadline, which reserves time to stop the fallback process. A fallback that would
+overrun receives SIGTERM, then SIGKILL after a short grace, and the callback
+returns only after the child's exit is observed (or, if exit cannot be confirmed
+within the reserve, reports it as unreaped). The overrun is reported once and
+returns no context, whereas the command
+client's fallback can run until the host's hook timeout. If the callback cannot be constructed, it is registered as a
+no-op and the failure is reported. It publishes no proof, so the command entries
+continue serving this launch.
+
+The callback runs in the extension process: it starts no shell, interpreter or
+helper process on successful native delivery. Handover uses the session file
+above, not a discovery RPC or timer. The
+host still starts the matched command entry's shell, because a hook file has no
+conditional skip, and a proven entry exits before loading its policy script or Python. So
+the shell start remains per matched call, while the post-tool script,
+interpreter and IPC client work move into the extension. It is not the default for the same reasons as resident pre-tool.
+Command skipping depends on the extension loading, ACP and other hosts have no
+qualified extension lifecycle, and the host and its children must inherit one
+launch-time value. Enable it per qualified session launch, together with
+resident pre-tool when that is selected, and keep `command` through mixed-version
+upgrades. Older command helpers ignore the value and would still run.

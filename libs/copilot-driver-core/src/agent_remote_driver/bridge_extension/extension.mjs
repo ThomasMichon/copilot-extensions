@@ -22,7 +22,7 @@
 
 import { existsSync, readFileSync } from "node:fs";
 import { open } from "node:fs/promises";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { homedir } from "node:os";
 import {
   InFlightMessages, MainTurn, PendingInputNotice, REPLAY_MAX_BYTES, adoptSessionId, consumedMessageId,
@@ -30,7 +30,7 @@ import {
   transcriptTail,
 } from "./delivery.mjs";
 import { firstLoadThisSession } from "./announce.mjs";
-import { makeBridgeEndpoint } from "./bridge-endpoint.mjs";
+import { makeBridgeEndpoint, resolveBridgeConfigDir } from "./bridge-endpoint.mjs";
 import {
   metadataRefresher, processIdentity, refreshRegistrationMetadata, resolveMachineAsync, resolveMetadataAsync,
 } from "./metadata.mjs";
@@ -40,7 +40,18 @@ import { isRemoteDriverSource, selectedLoadout } from "./remote-driver.mjs";
 import { PendingQuestions, QUESTION_TYPES, pollQuestions } from "./questions.mjs";
 import { DeliveryAttention, publishDeliveryAttention } from "./delivery-state.mjs";
 
-export async function activateBridgeExtension({ joinSession, pluginRoot }) {
+export async function activateBridgeExtension({
+  joinSession, pluginRoot, nativeConnector, createDeliverySession = (native) => native,
+}) {
+  // Bridge-owned headless ACP children are tracked natively by Session Host
+  // and must not self-register into live_sessions when the CLI loads extensions.
+  if (
+    /^(1|true|yes|on)$/i.test(process.env.AGENT_BRIDGE_ACP_SESSION || "")
+    && process.env.COPILOT_DRIVER_HEADED_CLIENT === undefined
+    && !process.env.AGENT_BRIDGE_REMOTE_DRIVER_ROOT
+  ) {
+    return;
+  }
   // --- Constants ---
   const HEARTBEAT_MS = 30_000; // refresh liveness (updated_at) every 30s
   const HTTP_TIMEOUT_MS = 4_000; // bridge is local; keep it snappy
@@ -58,17 +69,18 @@ export async function activateBridgeExtension({ joinSession, pluginRoot }) {
   const DELIVERY_DEFAULT_ON = !/^(0|false|off|no)$/i.test(
     process.env.AGENT_BRIDGE_DELIVERY || "",
   );
-  // Selected only by an explicit consumer opt-in. Unsupported retained delivery
-  // must hold the original work, never fall through to the legacy ACK path.
+  // Explicit Driver consumers require retained delivery even before discovery.
+  // Ordinary sessions select it from the provider's advertised native contract.
   const HEADED_CLIENT = process.env.COPILOT_DRIVER_HEADED_CLIENT;
   delete process.env.COPILOT_DRIVER_HEADED_CLIENT;
-  const RETAINED_INBOX = retainedDeliverySelected(process.env.AGENT_BRIDGE_RETAINED_INBOX)
+  let RETAINED_INBOX = retainedDeliverySelected(process.env.AGENT_BRIDGE_RETAINED_INBOX)
     || Boolean(process.env.AGENT_BRIDGE_REMOTE_DRIVER_ROOT) || HEADED_CLIENT !== undefined;
   // SDK event types we represent (Phase 5). Everything else is intentionally not
   // forwarded -- the bridge-side translator maps exactly this subset into its
   // event vocabulary; keeping the whitelist here avoids buffering noise.
   const REPRESENT_TYPES = new Set([
     "user.message",
+    "assistant.turn_start",
     "assistant.message",
     "assistant.reasoning",
     "tool.execution_start",
@@ -76,14 +88,13 @@ export async function activateBridgeExtension({ joinSession, pluginRoot }) {
     "assistant.usage",
     "session.usage_info",
     "assistant.turn_end",
+    "assistant.idle",
+    "session.idle",
     "permission.requested",
     ...QUESTION_TYPES,
     "session.compaction_start",
     "session.compaction_complete",
   ]);
-  const CONFIG_DIR = process.env.AGENT_BRIDGE_CONFIG_DIR
-    ? process.env.AGENT_BRIDGE_CONFIG_DIR
-    : join(homedir(), ".agent-bridge"); // marketplace-isolation: allow legacy-compatibility
 
   // --- State ---
   const state = {
@@ -102,6 +113,11 @@ export async function activateBridgeExtension({ joinSession, pluginRoot }) {
     seenEventIds: new Set(), // event ids already enqueued -- dedup the CLI's redelivery
     seenEventOrder: [], // FIFO of ids bounding seenEventIds (evict oldest past cap)
     inboxPoll: null, // delivery inbox poll interval handle
+    inboxWake: null,
+    inboxAgain: false,
+    questionWake: null,
+    lastQuestionReRegisterAt: 0,
+    closing: false,
     deliveryEnabled: DELIVERY_DEFAULT_ON, // /peer MUTE toggle (delivery on by default)
     delivering: false, // guard against overlapping inbox drains
     inFlight: new InFlightMessages(), // delivered but not yet recorded by the CLI
@@ -109,11 +125,14 @@ export async function activateBridgeExtension({ joinSession, pluginRoot }) {
     mainTurn: new MainTurn(), // is the main agent's turn running (not a sub-agent's)?
     lastEventAt: 0, // advanced by the observe-only event handler
     readinessTasks: new Map(),
-    questions: new PendingQuestions(),
+    questions: null,
     questioning: false,
     deliveryAttention: new DeliveryAttention(),
     observingDelivery: false,
   };
+  state.questions = new PendingQuestions({
+    onChange: () => { scheduleQuestionPoll(); },
+  });
 
   function extLog(msg) {
     // Best-effort stderr log (captured by the CLI's extension log).
@@ -125,11 +144,14 @@ export async function activateBridgeExtension({ joinSession, pluginRoot }) {
   }
 
   // --- Bridge discovery (files written by the local daemon) ---
+  // Resolve the active config/runtime root on each lookup so sessions running
+  // across a footprint migration follow the selector without restarting.
   function resolveBaseUrl() {
     const host = "127.0.0.1";
+    const configDir = resolveBridgeConfigDir();
     // 1) active.json routing table (zero-downtime redeploy port flips live here).
     try {
-      const p = join(CONFIG_DIR, "active.json");
+      const p = join(configDir, "active.json");
       if (existsSync(p)) {
         const data = JSON.parse(readFileSync(p, "utf-8"));
         const port = data?.active?.port;
@@ -140,7 +162,7 @@ export async function activateBridgeExtension({ joinSession, pluginRoot }) {
     }
     // 2) static config.yaml port.
     try {
-      const p = join(CONFIG_DIR, "config.yaml");
+      const p = join(configDir, "config.yaml");
       if (existsSync(p)) {
         const m = readFileSync(p, "utf-8").match(/^\s*port:\s*(\d+)/m);
         if (m) return `http://${host}:${m[1]}`;
@@ -155,7 +177,7 @@ export async function activateBridgeExtension({ joinSession, pluginRoot }) {
 
   function resolveToken() {
     try {
-      const p = join(CONFIG_DIR, "auth.yaml");
+      const p = join(resolveBridgeConfigDir(), "auth.yaml");
       if (existsSync(p)) {
         const m = readFileSync(p, "utf-8").match(/^\s*token:\s*(\S+)/m);
         if (m) return m[1].replace(/^["']|["']$/g, "");
@@ -171,6 +193,43 @@ export async function activateBridgeExtension({ joinSession, pluginRoot }) {
   // bridge-endpoint.mjs); state.base/state.token mirror it for the guards below.
   let endpoint = null;
   let retainedInbox = null;
+  let inboxSelection = null;
+  let inboxHealthUntil = 0;
+  let legacyControlsActive = false;
+  const HEALTH_CACHE_MS = 60_000;
+  const CONTROLS_BACKSTOP_MS = 30_000;
+  let lastControlsPollAt = 0;
+  const shutdownController = typeof AbortController === "function" ? new AbortController() : null;
+  let healthCache = null; // { base, fetchedAt, data }
+  let healthInFlight = null;
+
+  async function getCachedHealth() {
+    if (!state.base || !state.token) return null;
+    const base = state.base;
+    const now = Date.now();
+    if (healthCache && healthCache.base === base && now - healthCache.fetchedAt < HEALTH_CACHE_MS) {
+      return healthCache.data;
+    }
+    if (healthInFlight && healthInFlight.base === base) {
+      return healthInFlight.promise;
+    }
+    const promise = (async () => {
+      const data = await bridgeGetJson("/health");
+      if (data && state.base === base) {
+        healthCache = { base, fetchedAt: Date.now(), data };
+      }
+      return data;
+    })().finally(() => {
+      if (healthInFlight?.promise === promise) healthInFlight = null;
+    });
+    healthInFlight = { base, promise };
+    return promise;
+  }
+
+  function bridgeGetJsonCachedHealth(path) {
+    if (path === "/health") return getCachedHealth();
+    return bridgeGetJson(path);
+  }
 
   function ensureBridgeEndpoint() {
     endpoint ??= makeBridgeEndpoint({
@@ -181,11 +240,18 @@ export async function activateBridgeExtension({ joinSession, pluginRoot }) {
     state.token = endpoint.ep.token;
   }
 
-  async function fetchBridge(method, path, body) {
+  async function fetchBridge(method, path, body, options) {
     ensureBridgeEndpoint();
-    const res = await endpoint.call(method, path, body);
+    const prevBase = state.base;
+    const res = await endpoint.call(method, path, body, options);
     state.base = endpoint.ep.base;
     state.token = endpoint.ep.token;
+    if (prevBase && state.base && state.base !== prevBase) {
+      healthCache = null;
+      state.questions.lastEmptyPoll = null;
+      state.questions.capability = null;
+      scheduleQuestionPoll();
+    }
     return res;
   }
 
@@ -211,8 +277,30 @@ export async function activateBridgeExtension({ joinSession, pluginRoot }) {
     }
   }
 
-  async function retainedBridgeRequest(method, path, body) {
-    const response = await fetchBridge(method, path, body);
+  async function selectInbox(fromInbox = false) {
+    if (RETAINED_INBOX || Date.now() < inboxHealthUntil) return true;
+    if (inboxSelection) return inboxSelection;
+    if (legacyControlsActive || state.delivering && !fromInbox) return true;
+    inboxSelection = (async () => {
+      const health = await getCachedHealth();
+      if (!Number.isSafeInteger(health?.protocol_version)) return false;
+      if (health.protocol_version >= 50 && health.capabilities?.compatible_native_inbox === 1
+          && health.capabilities?.native_consumption_inbox === 1) {
+        // Keep legacy settlement running until the provider confirms its ACKs.
+        // Local consumption alone does not release the original server input.
+        if (legacyControlsActive || state.inFlight.pending.size
+            || state.inFlight.unacknowledgedConsumed.size) return true;
+        RETAINED_INBOX = true;
+        extLog("provider selected retained native inbox; legacy ACKs and control effects disabled");
+      }
+      inboxHealthUntil = Date.now() + HEARTBEAT_MS;
+      return true;
+    })().finally(() => { inboxSelection = null; });
+    return inboxSelection;
+  }
+
+  async function retainedBridgeRequest(method, path, body, options) {
+    const response = await fetchBridge(method, path, body, options);
     if (!response.ok) {
       const error = new Error(`bridge ${method} ${path} refused (HTTP ${response.status})`);
       error.status = response.status;
@@ -225,7 +313,9 @@ export async function activateBridgeExtension({ joinSession, pluginRoot }) {
   // load. Registration waits for it -- never readiness: see serializedRegister.
   const lookupMachine = machineLookup(fetchBridge);
   const resolveCurrentMachine = (options) => resolveMachineAsync({ ...options, lookup: lookupMachine });
-  const resolveCurrentMetadata = (options) => resolveMetadataAsync({ ...options, extensionPluginRoot: pluginRoot });
+  const resolveCurrentMetadata = (options) => resolveMetadataAsync({
+    ...options, extensionPluginRoot: pluginRoot, nativeConnector,
+  });
   const metadataReady = resolveCurrentMetadata({ sessionId: state.sessionId, machineResolver: resolveCurrentMachine })
     .then((meta) => {
       state.meta = meta;
@@ -240,6 +330,13 @@ export async function activateBridgeExtension({ joinSession, pluginRoot }) {
   metadataReady.finally(() => { metadataSettled = true; });
   const refreshMetadata = metadataRefresher(state, resolveCurrentMetadata, Date.now, { log: extLog });
   async function heartbeat() {
+    ensureBridgeEndpoint();
+    endpoint.refresh();
+    state.base = endpoint.ep.base;
+    state.token = endpoint.ep.token;
+    if (adoptSessionId(state, session.sessionId)) {
+      for (const entry of state.readinessTasks.values()) entry.controller.abort();
+    }
     if (metadataSettled) {
       refreshMetadata().then((filled) => {
         if (!filled) return undefined;
@@ -247,9 +344,16 @@ export async function activateBridgeExtension({ joinSession, pluginRoot }) {
         return register();
       }).catch(() => {});
     }
-    return register();
+    const ok = await register();
+    if (ok) {
+      scheduleInboxPoll();
+      state.questions.lastEmptyPoll = null;
+      scheduleQuestionPoll();
+    }
+    return ok;
   }
 
+  let lastRegisterRefusal = null;
   const register = serializedRegister(
     state,
     async (id, metadata) => {
@@ -257,34 +361,62 @@ export async function activateBridgeExtension({ joinSession, pluginRoot }) {
       try {
         const body = { session_id: id, ...processIdentity(), ...metadata };
         const res = await fetchBridge("POST", "/api/v1/live-sessions", body);
-        if (res.ok) return true;
-        if (res.status === 409) {
-          const body = await res.json().catch(() => null);
-          if (body?.detail?.reason === "incarnation_mismatch") {
-            extLog(`bridge refused ${id} for this process (another incarnation's row); keeping the registered id`);
-            return "rejected";
-          }
+        if (res.ok) {
+          lastRegisterRefusal = null;
+          return true;
+        }
+        const errBody = await res.json().catch(() => null);
+        const detail = errBody?.detail;
+        const reason = typeof detail === "object" && detail !== null
+          ? (detail.reason || detail.code || null)
+          : (typeof detail === "string" ? detail : null);
+        if (res.status === 409 && reason === "incarnation_mismatch") {
+          extLog(`bridge refused ${id} for this process (another incarnation's row); keeping the registered id`);
+          return "rejected";
+        }
+        const key = `${res.status}:${reason || "unknown"}`;
+        if (key !== lastRegisterRefusal) {
+          lastRegisterRefusal = key;
+          extLog(`live-session registration refused for ${id}: HTTP ${res.status}${reason ? ` (${reason})` : ""}`);
         }
         return false;
       } catch {
         return false; // bridge down/unreachable -> the next heartbeat retries
       }
     },
-    (id) => extLog(`registered live session ${id} with local bridge`),
+    (id) => {
+      extLog(`registered live session ${id} with local bridge`);
+      scheduleInboxPoll();
+      state.questions.lastEmptyPoll = null;
+      scheduleQuestionPoll();
+    },
     { ready: metadataReady, prepare: () => refreshRegistrationMetadata(state, resolveCurrentMachine) },
   );
 
-  async function deregister() {
+  async function deregister(reason = "process_exit") {
     for (const entry of state.readinessTasks.values()) entry.controller.abort();
     // Every id this process registered, once no registration is left in flight
     // (a rename can leave the placeholder's row and the resumed one). An id
-    // folded into its successor is already gone; its DELETE is a no-op. Each
-    // carries this process's identity, so a row another process registered under
-    // the id meanwhile (between these DELETEs) is left alone by the bridge.
+    // folded into its successor is already gone; its shutdown/DELETE is a no-op.
+    // Each carries this process's identity, so a row another process registered
+    // under the id meanwhile is left alone by the bridge.
     const { pid, process_started_at: started } = processIdentity();
     const who = `pid=${encodeURIComponent(pid)}&process_started_at=${encodeURIComponent(started)}`;
     for (const id of await register.close()) {
-      await bridgeFetch("DELETE", `/api/v1/live-sessions/${encodeURIComponent(id)}?${who}`);
+      const encoded = encodeURIComponent(id);
+      const res = await fetchBridge(
+        "POST",
+        `/api/v1/live-sessions/${encoded}/shutdown`,
+        {
+          pid,
+          process_started_at: started,
+          reason,
+          source: "extension",
+        },
+      ).catch(() => null);
+      if (!res || res.status === 404 || res.status === 405) {
+        await bridgeFetch("DELETE", `/api/v1/live-sessions/${encoded}?${who}`);
+      }
     }
   }
 
@@ -301,6 +433,11 @@ export async function activateBridgeExtension({ joinSession, pluginRoot }) {
       if (ordinary === -1) state.receiptOverflow = true;
       state.pendingEvents.splice(ordinary === -1 ? 0 : ordinary, 1);
     }
+  }
+
+  function observeDelivery(data) {
+    if (data.session_id !== state.nativeSessionId) return;
+    enqueueEvents([{ type: "bridge.delivery_observation", data }]);
   }
 
   // Ordinary representation remains best-effort. Retry actual root-input evidence
@@ -335,10 +472,8 @@ export async function activateBridgeExtension({ joinSession, pluginRoot }) {
   // Poll the bridge inbox and deliver pending messages into THIS session via
   // session.send (off the CLI event loop, on the poll timer). Delivery is on by
   // default; this does nothing only while the session is MUTED (/peer).
-  // Best-effort and serialized; acks only AFTER session.send resolves, so an
-  // undelivered message is redelivered next tick rather than lost, and the ack
-  // makes redelivery a no-op on the bridge (idempotent) rather than a double
-  // injection.
+  // Retained providers durably admit the handoff before SDK invocation and
+  // settle consumption only from original native input, never a send reply.
   //
   // buildDeliveredSendOptions (delivery.mjs) always sets an explicit
   // `source: "agent-bridge"`, not cosmetic: SendRequest.source is the runtime's
@@ -352,26 +487,44 @@ export async function activateBridgeExtension({ joinSession, pluginRoot }) {
   // is proven" warns about in docs/delegation-contract.md. Tagging every
   // delivery as an explicit `agent-` source keeps it on its own,
   // correctly-arbitrated lane.
+  function scheduleInboxPoll() {
+    if (state.closing || state.inboxWake !== null) return;
+    state.inboxWake = setTimeout(() => {
+      state.inboxWake = null;
+      pollInbox().catch(() => {});
+    }, 0);
+    state.inboxWake.unref?.();
+  }
+
   async function pollInbox() {
-    if (state.delivering) return;
+    if (state.closing) return;
+    if (state.delivering) {
+      state.inboxAgain = true;
+      return;
+    }
     if (!state.sessionId || !state.base || !state.token) return;
     if (!RETAINED_INBOX && (!state.deliveryEnabled || !state.registered)) return;
     state.delivering = true;
+    state.inboxAgain = false;
     const sid = state.sessionId;
     try {
+      if (!await selectInbox(true)) return;
       if (RETAINED_INBOX) {
-        await retainedInbox.tick(sid, { allowSend: state.deliveryEnabled && state.registered });
+        const outcome = await retainedInbox.tick(sid, { allowSend: state.deliveryEnabled && state.registered });
+        if (outcome === "delivered" && retainedInbox.isLongPolling()) state.inboxAgain = true;
         return;
       }
       await drainInbox(sid, {
         getJson: bridgeGetJson, post: bridgeFetch, session, inFlight: state.inFlight,
         mainTurn: state.mainTurn, log: extLog,
         onPending: (sid, messages) => state.pendingInput.offered(sid, messages),
+        onSubmitted: (sid, id) => state.pendingInput.confirmed(sid, id),
         pluginReadiness: true, isCurrent: () => state.registered && state.sessionId === sid
           && state.nativeSessionId === sid,
       });
     } finally {
       state.delivering = false;
+      if (state.inboxAgain) scheduleInboxPoll();
     }
   }
 
@@ -383,30 +536,52 @@ export async function activateBridgeExtension({ joinSession, pluginRoot }) {
     if (state.controlling) return;
     if (!state.sessionId || !state.registered) return;
     state.controlling = true;
+    lastControlsPollAt = Date.now();
     const sid = state.sessionId;
     try {
+      if (!await selectInbox()) return;
+      legacyControlsActive = !RETAINED_INBOX;
       await drainControls(sid, {
-        getJson: bridgeGetJson, post: bridgeFetch, session, replayHistory, log: extLog,
+        getJson: bridgeGetJsonCachedHealth, post: bridgeFetch, session, replayHistory, log: extLog,
         isCurrent: () => state.registered && state.sessionId === sid,
         readinessTasks: state.readinessTasks, readinessOnly: RETAINED_INBOX,
       });
     } finally {
+      legacyControlsActive = false;
       state.controlling = false;
     }
   }
 
+  function scheduleQuestionPoll() {
+    if (state.closing || state.questionWake !== null) return;
+    state.questionWake = setTimeout(() => {
+      state.questionWake = null;
+      pollQuestionAnswers().catch(() => {});
+    }, 0);
+    state.questionWake.unref?.();
+  }
+
   async function pollQuestionAnswers() {
-    if (state.questioning || !state.registered || state.nativeSessionId !== state.sessionId) return;
+    if (state.closing || state.questioning || !state.registered || state.nativeSessionId !== state.sessionId) return;
     state.questioning = true;
     const sid = state.sessionId;
     try {
       await pollQuestions(sid, {
         questions: state.questions, identity: processIdentity(), session,
         request: retainedBridgeRequest,
+        getHealth: getCachedHealth,
         endpointKey: () => state.base,
         log: extLog,
         isCurrent: () => state.registered && state.sessionId === sid && state.nativeSessionId === sid,
       });
+    } catch (error) {
+      if ((error?.status === 404 || error?.status === 409)
+        && Date.now() - state.lastQuestionReRegisterAt >= 5_000) {
+        state.lastQuestionReRegisterAt = Date.now();
+        healthCache = null;
+        heartbeat().catch(() => {});
+      }
+      throw error;
     } finally {
       state.questioning = false;
     }
@@ -416,7 +591,9 @@ export async function activateBridgeExtension({ joinSession, pluginRoot }) {
   // tail of the session's own transcript (control:replay-history). The bridge
   // lands it before the live events it held meanwhile, and drops duplicates.
   async function replayHistory(sid) {
-    const path = join(homedir(), ".copilot", "session-state", sid, "events.jsonl");
+    const override = typeof process.env.COPILOT_HOME === "string" ? process.env.COPILOT_HOME.trim() : "";
+    const copilotHome = override && isAbsolute(override) ? override : join(homedir(), ".copilot");
+    const path = join(copilotHome, "session-state", sid, "events.jsonl");
     let text;
     const fh = await open(path, "r");
     try {
@@ -429,16 +606,35 @@ export async function activateBridgeExtension({ joinSession, pluginRoot }) {
       await fh.close();
     }
     const events = transcriptTail(text, REPRESENT_TYPES);
-    const ok = await bridgeFetch("POST", `/api/v1/live-sessions/${encodeURIComponent(sid)}/events?replay=true`, { events });
+    const route = `/api/v1/live-sessions/${encodeURIComponent(sid)}/events?replay=true`;
+    let ok;
+    if (RETAINED_INBOX) {
+      const result = await retainedBridgeRequest("POST", route, { events });
+      ok = result?.session_id === sid && result?.replay_accepted === true;
+    } else {
+      ok = await bridgeFetch("POST", route, { events });
+    }
     extLog(`replayed ${events.length} transcript events of ${sid} to the bridge (${ok ? "ok" : "failed"})`);
     return ok;
   }
 
   // --- Extension ---
-  const pendingInputHook = (input, invocation) => state.pendingInput.postTool(
-    input, invocation, state.nativeSessionId,
-    state.deliveryEnabled && state.registered && state.sessionId === state.nativeSessionId,
-  );
+  const pendingInputHook = (input, invocation) => {
+    const notice = state.pendingInput.postTool(
+      input, invocation, state.nativeSessionId,
+      state.deliveryEnabled && state.registered && state.sessionId === state.nativeSessionId,
+    );
+    if (notice) observeDelivery({
+      stage: "hook_notice", source: "pending-input-set-v1",
+      session_id: state.nativeSessionId,
+      ...(RETAINED_INBOX
+        ? { consumer_incarnation: retainedInbox?.consumerIncarnation?.(state.nativeSessionId) } : {}),
+      pending_count: state.pendingInput.pending.size,
+      incomplete: state.pendingInput.incomplete,
+      delivery_path: RETAINED_INBOX ? "retained" : "legacy",
+    });
+    return notice;
+  };
   const session = await joinSession({
     hooks: {
       onPostToolUse: pendingInputHook,
@@ -475,27 +671,43 @@ export async function activateBridgeExtension({ joinSession, pluginRoot }) {
     ],
   });
 
+  adoptSessionId(state, session.sessionId);
+  if (state.nativeSessionId) {
+    state.questions.ensureHydrated(state.nativeSessionId)
+      .then(() => { if (state.questions.pending.size > 0) scheduleQuestionPoll(); })
+      .catch(() => {});
+  }
+
+  retainedInbox = createRetainedInbox({
+    session: createDeliverySession(session), request: retainedBridgeRequest,
+    getHealth: getCachedHealth,
+    receivingApi: "native-sdk-v1",
+    mainTurn: state.mainTurn,
+    replayHistory,
+    cwd: () => state.meta?.cwd, isCurrent: (sid) => state.sessionId === sid,
+    canSend: () => state.deliveryEnabled && state.registered, log: extLog,
+    onPending: (sid, messages) => state.pendingInput.offered(sid, messages),
+    onSubmitted: (sid, id) => state.pendingInput.confirmed(sid, id),
+    onConsumed: (sid, id) => state.pendingInput.confirmed(sid, id),
+    onObservation: observeDelivery,
+    onReadinessControlsPending: () => { pollControls().catch(() => {}); },
+    longPollSignal: shutdownController?.signal ?? null,
+    sourceAllowed: (source) => source === "agent-bridge" || isRemoteDriverSource(source),
+    ...(process.env.AGENT_BRIDGE_RECEIVING_PLUGIN_ROOT
+      ? {
+        portableLaunch: process.env.AGENT_BRIDGE_PORTABLE_ATTEMPT || null,
+        validateSendContext: () => selectedLoadout(session, {
+          pluginRoot: process.env.AGENT_BRIDGE_REMOTE_DRIVER_ROOT,
+          expectedSessionId: process.env.AGENT_BRIDGE_NATIVE_SESSION_ID,
+          cwd: process.cwd(),
+          bridgePluginRoot: process.env.AGENT_BRIDGE_RECEIVING_PLUGIN_ROOT,
+          extensionPluginRoot: pluginRoot,
+          nativeConnector,
+          ...(nativeConnector === undefined ? {} : { extensionPid: process.pid }),
+        }),
+      } : {}),
+  });
   if (RETAINED_INBOX) {
-    retainedInbox = createRetainedInbox({
-      session, request: retainedBridgeRequest,
-      receivingApi: "native-sdk-v1",
-      cwd: () => state.meta?.cwd, isCurrent: (sid) => state.sessionId === sid,
-      canSend: () => state.deliveryEnabled && state.registered, log: extLog,
-      onPending: (sid, messages) => state.pendingInput.offered(sid, messages),
-      onConsumed: (sid, id) => state.pendingInput.confirmed(sid, id),
-      sourceAllowed: (source) => source === "agent-bridge" || isRemoteDriverSource(source),
-      ...(process.env.AGENT_BRIDGE_RECEIVING_PLUGIN_ROOT
-        ? {
-          portableLaunch: process.env.AGENT_BRIDGE_PORTABLE_ATTEMPT || null,
-          validateSendContext: () => selectedLoadout(session, {
-            pluginRoot: process.env.AGENT_BRIDGE_REMOTE_DRIVER_ROOT,
-            expectedSessionId: process.env.AGENT_BRIDGE_NATIVE_SESSION_ID,
-            cwd: process.cwd(),
-            bridgePluginRoot: process.env.AGENT_BRIDGE_RECEIVING_PLUGIN_ROOT,
-            extensionPluginRoot: pluginRoot,
-          }),
-        } : {}),
-    });
     extLog("retained inbox selected explicitly; legacy message ACKs and control effects disabled");
   }
 
@@ -509,12 +721,16 @@ export async function activateBridgeExtension({ joinSession, pluginRoot }) {
       state.lastEventAt = Date.now();
       state.inFlight.observe(event);
       state.pendingInput.observe(event, state.nativeSessionId);
-      state.mainTurn.observe(event);
-      if (!isSubAgentEvent(event) && adoptSessionId(state, event?.sessionId)) {
+      const idle = state.mainTurn.observe(event);
+      if (!isSubAgentEvent(event) && adoptSessionId(state, session.sessionId || event?.sessionId)) {
         for (const entry of state.readinessTasks.values()) entry.controller.abort();
         // A late id, or a resume that renamed this conversation: register it
         // off the event loop (the bridge folds a renamed placeholder into it).
         setTimeout(() => register().catch(() => {}), 0);
+      }
+      if (idle) {
+        retainedInbox?.wake?.();
+        scheduleInboxPoll();
       }
       state.questions.observe(event, state.nativeSessionId);
       state.deliveryAttention.observe(event, state.nativeSessionId);
@@ -523,6 +739,12 @@ export async function activateBridgeExtension({ joinSession, pluginRoot }) {
       // translates) -- so the hot-potato rule holds. Bounded overflow sheds
       // ordinary representation before root-input receipt evidence.
       const type = event?.type;
+      if (type === "session.shutdown" && !isSubAgentEvent(event)) {
+        // Immediate off-loop shutdown notification so bridge/hub/UI drop the
+        // live session without waiting for heartbeat expiry.
+        setTimeout(() => { shutdown("session_shutdown"); }, 0);
+        return;
+      }
       if (type && REPRESENT_TYPES.has(type)) {
         // Redelivery dedup (load-bearing): the CLI runtime delivers each
         // session.event to this handler once per live-session subscription it
@@ -541,6 +763,7 @@ export async function activateBridgeExtension({ joinSession, pluginRoot }) {
             state.seenEventIds.delete(state.seenEventOrder.shift());
           }
         }
+        retainedInbox?.observe(state.nativeSessionId, event);
         // Forward the id so the bridge can dedup too (defense-in-depth) and any
         // consumer has the event's stable identity.
         // The envelope's agentId marks a sub-agent's event (absent for the main
@@ -567,51 +790,67 @@ export async function activateBridgeExtension({ joinSession, pluginRoot }) {
     // that renames it can fold it in. A failed lookup registers without them.
 
     if (!state.token) {
-      extLog("no local agent-bridge auth token found; not registering (ok)");
-    } else {
-      // Initial registration + periodic heartbeat. The heartbeat is the liveness
-      // signal (refreshes updated_at); the bridge reaps rows that go stale, so an
-      // ungraceful CLI exit is handled even if deregister never runs.
-      register().catch((e) => extLog(`initial register failed: ${e.message}`));
-      state.heartbeat = setInterval(() => {
-        heartbeat().catch(() => {});
-      }, HEARTBEAT_MS);
-      // Don't let the heartbeat timer keep the CLI process alive on shutdown.
-      if (state.heartbeat.unref) state.heartbeat.unref();
-      // Decoupled represented-event flusher (Phase 5): drains the queue the event
-      // handler fills, off the CLI event loop, best-effort. Unref'd so it never
-      // pins the process open on exit.
-      state.flusher = setInterval(() => {
-        flushEvents().catch(() => {});
-      }, FLUSH_MS);
-      if (state.flusher.unref) state.flusher.unref();
-      // Delivery inbox poll (Phase 2): checks the bridge for messages to inject.
-      // Always ticking; delivers unless the session is muted (/peer), so the mute
-      // takes effect at runtime with no restart. Off the event loop, unref'd,
-      // best-effort.
-      state.inboxPoll = setInterval(() => {
-        pollInbox().catch(() => {});
-        pollControls().catch(() => {});
-        pollQuestionAnswers().catch(() => {});
-        if (!state.observingDelivery && state.registered) {
-          state.observingDelivery = true;
-          const sid = state.sessionId;
-          publishDeliveryAttention({
-            sid, attention: state.deliveryAttention, identity: processIdentity(),
-            muted: !state.deliveryEnabled, request: retainedBridgeRequest,
-            isCurrent: () => state.registered && state.sessionId === sid && state.nativeSessionId === sid,
-          }).catch(() => {}).finally(() => { state.observingDelivery = false; });
-        }
-      }, INBOX_POLL_MS);
-      if (state.inboxPoll.unref) state.inboxPoll.unref();
+      extLog("no local agent-bridge auth token found; heartbeat will retry registration");
     }
+    // Initial registration + periodic heartbeat. The heartbeat is the liveness
+    // signal (refreshes updated_at); the bridge reaps rows that go stale, so an
+    // ungraceful CLI exit is handled even if deregister never runs.
+    register().catch((e) => extLog(`initial register failed: ${e.message}`));
+    state.heartbeat = setInterval(() => {
+      heartbeat().catch(() => {});
+    }, HEARTBEAT_MS);
+    // Don't let the heartbeat timer keep the CLI process alive on shutdown.
+    if (state.heartbeat.unref) state.heartbeat.unref();
+    // Decoupled represented-event flusher (Phase 5): drains the queue the event
+    // handler fills, off the CLI event loop, best-effort. Unref'd so it never
+    // pins the process open on exit.
+    state.flusher = setInterval(() => {
+      flushEvents().catch(() => {});
+    }, FLUSH_MS);
+    if (state.flusher.unref) state.flusher.unref();
+    // Delivery inbox poll (Phase 2): checks the bridge for messages to inject.
+    // Always ticking; delivers unless the session is muted (/peer), so the mute
+    // takes effect at runtime with no restart. Off the event loop, unref'd,
+    // best-effort.
+    state.inboxPoll = setInterval(() => {
+      pollInbox().catch(() => {});
+      const longPolling = RETAINED_INBOX && state.deliveryEnabled && state.registered
+        && retainedInbox?.isLongPolling?.();
+      if (!longPolling || Date.now() - lastControlsPollAt >= CONTROLS_BACKSTOP_MS) {
+        pollControls().catch(() => {});
+      }
+      pollQuestionAnswers().catch(() => {});
+      if (!state.observingDelivery && state.registered) {
+        state.observingDelivery = true;
+        const sid = state.sessionId;
+        publishDeliveryAttention({
+          sid, attention: state.deliveryAttention, identity: processIdentity(),
+          muted: !state.deliveryEnabled, request: retainedBridgeRequest,
+          getHealth: getCachedHealth,
+          isCurrent: () => state.registered && state.sessionId === sid && state.nativeSessionId === sid,
+        }).catch(() => {}).finally(() => { state.observingDelivery = false; });
+      }
+    }, INBOX_POLL_MS);
+    if (state.inboxPoll.unref) state.inboxPoll.unref();
   } catch (e) {
     extLog(`init error (degrading, session unaffected): ${e.message}`);
   }
 
-  // --- Best-effort deregister on exit (staleness reaping is the real backstop) ---
-  function shutdown() {
+  // --- Best-effort immediate shutdown notify on exit (staleness reaping is backstop) ---
+  let shutdownPromise = null;
+  function shutdown(reason = "process_exit") {
+    if (shutdownPromise) return shutdownPromise;
     try {
+      state.closing = true;
+      shutdownController?.abort();
+      if (state.inboxWake !== null) {
+        clearTimeout(state.inboxWake);
+        state.inboxWake = null;
+      }
+      if (state.questionWake !== null) {
+        clearTimeout(state.questionWake);
+        state.questionWake = null;
+      }
       retainedInbox?.close();
       if (state.heartbeat) {
         clearInterval(state.heartbeat);
@@ -626,19 +865,31 @@ export async function activateBridgeExtension({ joinSession, pluginRoot }) {
         state.inboxPoll = null;
       }
       // One best-effort final drain so the tail's last events aren't lost, then
-      // deregister (staleness reaping is the real backstop for either failing).
+      // explicit shutdown/deregister (staleness reaping is the secondary backstop).
       flushEvents().catch(() => {});
-      deregister().catch(() => {});
+      shutdownPromise = deregister(reason).catch(() => {});
     } catch {
-      /* ignore */
+      shutdownPromise = Promise.resolve();
     }
+    return shutdownPromise;
   }
-  process.once("SIGINT", shutdown);
-  process.once("SIGTERM", shutdown);
-  process.once("beforeExit", shutdown);
+  process.once("SIGINT", () => { shutdown("sigint"); });
+  process.once("SIGTERM", () => { shutdown("sigterm"); });
+  process.once("SIGHUP", () => {
+    const done = shutdown("sighup");
+    const timer = setTimeout(() => {}, 300);
+    timer.unref?.();
+    Promise.race([done, new Promise((resolve) => setTimeout(resolve, 300).unref?.())]).finally(() => {
+      if (process.listenerCount("SIGHUP") === 0) {
+        try { process.kill(process.pid, "SIGHUP"); } catch { /* ignore */ }
+      }
+    });
+  });
+  process.once("beforeExit", () => { shutdown("before_exit"); });
 
   // Announce once per session, not once per extension-host start (announce.mjs).
   if (firstLoadThisSession(state.sessionId)) {
     await session.log("agent-bridge live-session extension loaded");
   }
+  return session;
 }

@@ -94,7 +94,7 @@ The principal paths are:
 | Interactive process log | `~/.copilot/logs/process-<start>-<pid>.log` |
 | Extension child log | `~/.copilot/logs/extensions/*-<child-pid>.log` |
 
-Read bounded tails first. Preserve timestamps and look for:
+Read bounded tails first. Also check the file size of `events.jsonl` (`>= 100 MiB` commonly adds tens of seconds to minutes of startup/resume parse latency and raises memory use). Preserve timestamps and look for:
 
 - `session.start`, `session.resume`, and `session.shutdown`;
 - model warmup completion and `session.info`;
@@ -117,6 +117,7 @@ incomplete-extension-participant race.
 | Extensions are ready and reconciliation drains, but the UI remains on `Loading` or `Resuming` | Post-reconciliation readiness or foreground-session handoff stall |
 | A later retry reaches the prompt with the same state and configuration | Transient startup recurrence; preserve both traces |
 | Last lifecycle is `session.resume` with no clean shutdown and state parsing fails | Persisted-session recovery problem |
+| `events.jsonl` is `>= 100 MiB` and startup or resume spends tens of seconds or minutes parsing before becoming interactive | Oversized session event log; once stopped/idle and operator-authorized, offer offline chunking via `agent-logger`'s `session-sync chunk-events` (dry-run, then `--apply` with default verified ZIP backups; improves startup/resume latency and memory, not total disk usage today — see `agent-logger:session-sync-setup`) |
 | The process is busy extracting or replacing an update package | Update work is extending startup; distinguish delay from deadlock |
 | Pane is gone but the mux server or wrapper remains | Pane/process lifecycle problem, not a loading barrier |
 
@@ -126,15 +127,22 @@ when its timestamp and lifecycle effect explain the missing transition.
 
 ## 5. Use Agent Bridge as a differential
 
-Before stopping anything, inspect the live-session registry with the exact
-payload-local Agent Bridge command:
+Before stopping anything, inspect the unified conversation inventory with the
+exact payload-local Agent Bridge command:
 
 ```powershell
-& "<agent-bridge catalog argv[0]>" --json live-sessions list
-& "<agent-bridge catalog argv[0]>" --json live-sessions resolve --handle <session-or-worktree>
+agent-bridge list --active --all-projects --json
+agent-bridge show <session-or-worktree> --all-projects --json
 ```
 
-Record `status`, `turn_state`, `liveness`, `pid`, `cwd`, and `worktree_id`.
+Record `status`, `hosting`, `control`, `active`/`activity_reason`,
+`disposition.activity`, `controller`, `session_id`, and `worktree_id`. Because
+`list`/`show` omit registration-only process diagnostics (`pid`, `cwd`,
+`turn_state`, `liveness`), read the Bridge's read-only registration endpoint
+(`GET /api/v1/live-sessions/<session-id>`) for represented interactive CLI
+sessions before stopping anything (`agent-bridge status <session-id> --full
+--json` reads managed ACP sessions and cold storage, not represented-only live
+registrations).
 
 - A live registration can receive a bounded `--status-check`; do not send new
   work to a session whose startup state is unclear.

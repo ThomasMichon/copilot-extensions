@@ -96,7 +96,7 @@ test("token thresholds are accepted as a full alternative", () => {
 test("rejects unknown and unsafe configuration", () => {
   assert.throws(
     () => parseContextHandoffConfig("thresholds:\n  mystery_percent: 200000\n"),
-    /expected top-level mode, native_pressure, or thresholds block entries/,
+    /expected top-level mode, native_pressure, thresholds, or event_log block entries/,
   );
   assert.throws(
     () => parseContextHandoffConfig("native_pressure: loud\n"),
@@ -127,6 +127,53 @@ test("native pressure defaults to defer and repo config overrides user config", 
     mkdirSync(join(root, ".context-handoff"));
     writeFileSync(join(root, ".context-handoff", "config.yaml"), "native_pressure: defer\n");
     assert.equal(loadContextHandoffConfig(root, { homeDir: home }).nativePressure, "defer");
+  });
+});
+
+test("event_log thresholds default to 50/100 MB and merge repo over user per key", () => {
+  withRepository((root, home) => {
+    assert.deepEqual(
+      loadContextHandoffConfig(root, { homeDir: home }).eventLog,
+      { advisoryMb: 50, rolloverMb: 100 },
+    );
+    mkdirSync(join(home, ".context-handoff"));
+    writeFileSync(
+      join(home, ".context-handoff", "config.yaml"),
+      "event_log:\n  advisory_mb: 20\n  rollover_mb: 400\n",
+    );
+    mkdirSync(join(root, ".context-handoff"));
+    writeFileSync(
+      join(root, ".context-handoff", "config.yaml"),
+      "mode: auto\nevent_log:\n  rollover_mb: 60  # tighter for this repo\n",
+    );
+    const loaded = loadContextHandoffConfig(root, { homeDir: home });
+    assert.equal(loaded.warning, null);
+    assert.deepEqual(loaded.eventLog, { advisoryMb: 20, rolloverMb: 60 });
+  });
+});
+
+test("rejects invalid event_log configuration", () => {
+  assert.throws(
+    () => parseContextHandoffConfig("event_log:\n  advisory_mb: 1.5\n"),
+    /expected event_log block entries/,
+  );
+  assert.throws(
+    () => parseContextHandoffConfig("event_log:\n  soft_percent: 60\n"),
+    /expected event_log block entries/,
+  );
+  assert.throws(
+    () => parseContextHandoffConfig("event_log:\n  rollover_mb: 10\nevent_log:\n  rollover_mb: 20\n"),
+    /duplicate event_log block/,
+  );
+  withRepository((root, home) => {
+    mkdirSync(join(root, ".context-handoff"));
+    writeFileSync(
+      join(root, ".context-handoff", "config.yaml"),
+      "event_log:\n  advisory_mb: 200\n",
+    );
+    const loaded = loadContextHandoffConfig(root, { homeDir: home });
+    assert.match(loaded.warning, /advisory_mb must be less than rollover_mb/);
+    assert.deepEqual(loaded.eventLog, { advisoryMb: 50, rolloverMb: 100 });
   });
 });
 

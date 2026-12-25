@@ -54,6 +54,7 @@ $OpenSSHDir = Join-Path $env:LOCALAPPDATA 'OpenSSH-Win64'
 $ValidationOpenSSHDir = Join-Path $InstallDir 'validation-OpenSSH'
 $InstallerSrc = $PSCommandPath
 $InstallerDst = Join-Path $InstallDir 'install-host.ps1'
+$OpenSSHPrerequisitesSrc = Join-Path $PSScriptRoot 'openssh-prerequisites.ps1'
 $LauncherSrc = Join-Path $PSScriptRoot 'dtssh-host-launcher.ps1'
 $LauncherDst = Join-Path $InstallDir 'dtssh-host-launcher.ps1'
 $CompanionConfigPath = Join-Path $InstallDir 'dispatch-companion.json'
@@ -494,35 +495,9 @@ function Install-HostIdentityValidationTools {
     if (Get-SshKeygenExe) { return }
 
     Write-Host 'Installing a private ssh-keygen for dtssh host-identity validation...'
-    $arch = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'ARM64' } else { 'Win64' }
-    $asset = "OpenSSH-$arch.zip"
-    $downloadDir = Join-Path $InstallDir 'downloads'
-    New-Item -ItemType Directory -Force -Path $downloadDir | Out-Null
-    $zip = Join-Path $downloadDir "validation-$asset"
-    $release = Invoke-RestMethod 'https://api.github.com/repos/PowerShell/Win32-OpenSSH/releases/latest' -Headers @{ 'User-Agent' = 'agent-ssh-dtssh' }
-    $url = ($release.assets | Where-Object { $_.name -eq $asset } | Select-Object -First 1).browser_download_url
-    if (-not $url) { throw "Could not find $asset in latest Win32-OpenSSH release" }
-    Invoke-WebRequest $url -OutFile $zip
-    $staging = "$ValidationOpenSSHDir.staging-$PID"
-    try {
-        if (Test-Path -LiteralPath $staging) {
-            Remove-Item -LiteralPath $staging -Recurse -Force
-        }
-        New-Item -ItemType Directory -Path $staging | Out-Null
-        Expand-Archive $zip -DestinationPath $staging -Force
-        $landed = Join-Path $staging "OpenSSH-$arch"
-        if (-not (Test-Path -LiteralPath (Join-Path $landed 'ssh-keygen.exe'))) {
-            throw 'The OpenSSH archive did not contain ssh-keygen.exe.'
-        }
-        if (Test-Path -LiteralPath $ValidationOpenSSHDir) {
-            Remove-Item -LiteralPath $ValidationOpenSSHDir -Recurse -Force
-        }
-        Move-Item -LiteralPath $landed -Destination $ValidationOpenSSHDir
-    } finally {
-        if (Test-Path -LiteralPath $staging) {
-            Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue
-        }
-    }
+    [IO.Directory]::CreateDirectory($InstallDir) | Out-Null
+    . $OpenSSHPrerequisitesSrc
+    $null = Install-AgentSshOpenSSH -Destination $ValidationOpenSSHDir
     if (-not (Get-SshKeygenExe)) {
         throw 'ssh-keygen.exe is not available after the validation-tool install'
     }
@@ -533,19 +508,8 @@ function Install-OpenSSHBinaries {
     $sshKeygen = Get-SshKeygenExe
     if (-not $sshd -or -not $sshKeygen) {
         Write-Host "Installing no-admin Win32-OpenSSH binaries for dtssh's dedicated sshd..."
-        $arch = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'ARM64' } else { 'Win64' }
-        $asset = "OpenSSH-$arch.zip"
-        $downloadDir = Join-Path $InstallDir 'downloads'
-        New-Item -ItemType Directory -Force -Path $downloadDir | Out-Null
-        $zip = Join-Path $downloadDir $asset
-        $release = Invoke-RestMethod 'https://api.github.com/repos/PowerShell/Win32-OpenSSH/releases/latest' -Headers @{ 'User-Agent' = 'agent-ssh-dtssh' }
-        $url = ($release.assets | Where-Object { $_.name -eq $asset } | Select-Object -First 1).browser_download_url
-        if (-not $url) { throw "Could not find $asset in latest Win32-OpenSSH release" }
-        Invoke-WebRequest $url -OutFile $zip
-        if (Test-Path $OpenSSHDir) { Remove-Item $OpenSSHDir -Recurse -Force }
-        Expand-Archive $zip -DestinationPath $env:LOCALAPPDATA -Force
-        $landed = Join-Path $env:LOCALAPPDATA "OpenSSH-$arch"
-        if ($landed -ne $OpenSSHDir -and (Test-Path $landed)) { Rename-Item $landed $OpenSSHDir }
+        . $OpenSSHPrerequisitesSrc
+        $null = Install-AgentSshOpenSSH -Destination $OpenSSHDir
         $sshd = Get-SshdExe
         $sshKeygen = Get-SshKeygenExe
     }
@@ -570,6 +534,54 @@ function Get-DevTunnelExe {
     return $null
 }
 
+function Install-ShimFreeDevTunnel {
+    <#
+      Put a real devtunnel.exe beside dtssh.exe when devtunnel otherwise only
+      resolves through a reparse point (the WinGet Links symlink). Windows
+      RedirectionGuard on hardened hosts (for example Dev Box) refuses to start
+      such a link from a non-interactive SSH or service logon ("untrusted mount
+      point"), which breaks every `ssh <alias>` ProxyCommand on the machine.
+      dtssh resolves devtunnel from PATH and the dtssh bin dir is on the User
+      PATH, so the sibling copy wins. Returns the sibling path when it is
+      current, otherwise $null. Never throws: a locked or missing target warns.
+    #>
+    param([Parameter(Mandatory)][string]$BinDir)
+    $sibling = Join-Path $BinDir 'devtunnel.exe'
+    $existing = if (Test-Path -LiteralPath $sibling) { $sibling } else { $null }
+    $other = @(Get-Command devtunnel -CommandType Application -All -ErrorAction SilentlyContinue |
+        Where-Object { $_.Source -and -not [string]::Equals($_.Source, $sibling, [StringComparison]::OrdinalIgnoreCase) }) |
+        Select-Object -First 1
+    if (-not $other) { return $existing }
+    $item = Get-Item -LiteralPath $other.Source -Force -ErrorAction SilentlyContinue
+    if (-not $item -or -not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $existing }
+    # Follow the link text hop by hop: resolving the final target in one call
+    # traverses the link, which RedirectionGuard refuses as well.
+    $target = $item
+    for ($hop = 0; $target -and ($target.Attributes -band [IO.FileAttributes]::ReparsePoint) -and $hop -lt 8; $hop++) {
+        $text = $target.LinkTarget
+        if (-not $text) { $target = $null; break }
+        if (-not [IO.Path]::IsPathRooted($text)) { $text = Join-Path (Split-Path -Parent $target.FullName) $text }
+        $target = Get-Item -LiteralPath $text -Force -ErrorAction SilentlyContinue
+    }
+    if (-not $target -or -not $target.Exists -or ($target.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        Write-Warning "devtunnel resolves only through the link $($item.FullName) and its real binary was not found; over-SSH dtssh connections can fail with 'untrusted mount point'."
+        return $existing
+    }
+    try {
+        # Hashing reads both files, so it stays inside the recoverable boundary:
+        # a failure warns and keeps the existing copy instead of aborting.
+        if ($existing -and (Get-FileHash -LiteralPath $sibling -ErrorAction Stop).Hash -eq (Get-FileHash -LiteralPath $target.FullName -ErrorAction Stop).Hash) {
+            return $sibling
+        }
+        New-Item -ItemType Directory -Path $BinDir -Force | Out-Null
+        Copy-Item -LiteralPath $target.FullName -Destination $sibling -Force
+        Write-Host "Copied devtunnel.exe beside dtssh.exe from $($target.FullName) so it does not run through a WinGet Links link."
+        return $sibling
+    } catch {
+        Write-Warning "Could not refresh devtunnel.exe at ${sibling}: $($_.Exception.Message)"
+        return $existing
+    }
+}
 function Test-DevTunnelLogin {
     # dtssh has no `login --status` subcommand; query the bundled devtunnel CLI.
     param([Parameter(Mandatory)][string]$DtsshPath)
@@ -641,6 +653,10 @@ function Install-Shortcut {
         }
     }
     Copy-Item $LauncherSrc $LauncherDst -Force
+    $prerequisitesDst = Join-Path $InstallDir 'openssh-prerequisites.ps1'
+    if ([IO.Path]::GetFullPath($OpenSSHPrerequisitesSrc) -ne [IO.Path]::GetFullPath($prerequisitesDst)) {
+        Copy-Item -LiteralPath $OpenSSHPrerequisitesSrc -Destination $prerequisitesDst -Force
+    }
     if ([System.IO.Path]::GetFullPath($InstallerSrc) -ne
         [System.IO.Path]::GetFullPath($InstallerDst)) {
         Copy-Item $InstallerSrc $InstallerDst -Force
@@ -676,24 +692,47 @@ function Install-Shortcut {
 
 function Register-LogonTask {
     <#
-      Start the launcher at this user's logon from a per-user scheduled task.
-      Explorer runs Run-key and Startup-folder entries one after another, waiting
-      on each, so on a busy logon a Startup shortcut can fire many minutes after
-      sign-in -- the host stays unreachable all that time. A logon trigger fires
-      as the session starts. The task runs with the user's interactive token in
-      that session, as the shortcut did. A task whose trigger and principal name
-      this user needs no elevation (an any-user logon trigger does); where
-      policy still refuses it, this returns $false and the caller keeps the
-      Startup shortcut.
+      Start the launcher at this user's logon from a per-user scheduled task
+      (or at boot + logon under S4U when opted in via per-machine
+      ~/.copilot-extensions/windows-task-policy.json).
     #>
     param([Parameter(Mandatory)][string]$Execute, [Parameter(Mandatory)][string]$Argument)
     try {
         $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+        $logonType = 'Interactive'
+        $dtsshPolicyPath = if ($env:COPILOT_EXTENSIONS_WINDOWS_TASK_POLICY) {
+            $env:COPILOT_EXTENSIONS_WINDOWS_TASK_POLICY.Trim()
+        } elseif ($env:USERPROFILE) {
+            Join-Path (Join-Path $env:USERPROFILE '.copilot-extensions') 'windows-task-policy.json'
+        } else { '' }
+        if ($dtsshPolicyPath -and (Test-Path -LiteralPath $dtsshPolicyPath)) {
+            $dpItem = Get-Item -LiteralPath $dtsshPolicyPath -Force -ErrorAction Stop
+            if ($dpItem.PSIsContainer -or ($dpItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $dpItem.Length -gt 16384) {
+                throw 'Windows task policy must be a bounded ordinary file'
+            }
+            $dpDoc = [IO.File]::ReadAllText($dpItem.FullName) | ConvertFrom-Json -ErrorAction Stop
+            if ($dpDoc.schema -cne 'copilot-extensions.windows-task-policy' -or
+                $dpDoc.version -ne 1 -or
+                ($dpDoc.version -isnot [int] -and $dpDoc.version -isnot [long])) {
+                throw 'Unsupported windows-task-policy document'
+            }
+            $dpVal = ([string]$dpDoc.logon_type).Trim().ToLowerInvariant()
+            if ($dpVal -ceq 's4u') { $logonType = 'S4U' }
+            elseif ($dpVal -ceq 'interactive') { $logonType = 'Interactive' }
+            else { throw "Unsupported windows-task-policy logon_type: $($dpDoc.logon_type)" }
+        }
+        if ($logonType -ceq 'S4U') {
+            $trigger = @((New-ScheduledTaskTrigger -AtStartup), (New-ScheduledTaskTrigger -AtLogOn -User $user))
+            $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType S4U -RunLevel Limited
+        } else {
+            $trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
+            $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
+        }
         $task = @{
             TaskName  = $LogonTaskName
             Action    = New-ScheduledTaskAction -Execute $Execute -Argument $Argument -WorkingDirectory $InstallDir
-            Trigger   = New-ScheduledTaskTrigger -AtLogOn -User $user
-            Principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
+            Trigger   = $trigger
+            Principal = $principal
             Settings  = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
                 -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew
             Description = 'agent-ssh-dtssh host launcher'
@@ -739,13 +778,34 @@ function Test-LogonTaskCurrent {
     }
     $actions = @($Task.Actions)
     $triggers = @($Task.Triggers)
-    # A disabled task or trigger never fires: it isn't a working launcher to keep.
-    return $Task.Settings.Enabled -and $triggers.Count -eq 1 -and $triggers[0].Enabled -and
+    $desiredLogon = 'Interactive'
+    $dtsshPolicyPath = if ($env:COPILOT_EXTENSIONS_WINDOWS_TASK_POLICY) {
+        $env:COPILOT_EXTENSIONS_WINDOWS_TASK_POLICY.Trim()
+    } elseif ($env:USERPROFILE) {
+        Join-Path (Join-Path $env:USERPROFILE '.copilot-extensions') 'windows-task-policy.json'
+    } else { '' }
+    if ($dtsshPolicyPath -and (Test-Path -LiteralPath $dtsshPolicyPath)) {
+        $dpItem = Get-Item -LiteralPath $dtsshPolicyPath -Force -ErrorAction Stop
+        if (-not $dpItem.PSIsContainer -and -not ($dpItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -and $dpItem.Length -le 16384) {
+            $dpDoc = [IO.File]::ReadAllText($dpItem.FullName) | ConvertFrom-Json -ErrorAction Stop
+            if ($dpDoc.schema -ceq 'copilot-extensions.windows-task-policy' -and $dpDoc.version -eq 1 -and
+                (([string]$dpDoc.logon_type).Trim().ToLowerInvariant() -ceq 's4u')) {
+                $desiredLogon = 'S4U'
+            }
+        }
+    }
+    $logonTrigger = @($triggers | Where-Object { $_.CimClass.CimClassName -eq 'MSFT_TaskLogonTrigger' -and $_.Enabled })
+    $bootTrigger = @($triggers | Where-Object { $_.CimClass.CimClassName -eq 'MSFT_TaskBootTrigger' -and $_.Enabled })
+    $triggersMatch = if ($desiredLogon -ceq 'S4U') {
+        $triggers.Count -eq 2 -and $logonTrigger.Count -eq 1 -and $bootTrigger.Count -eq 1 -and (& $isMe $logonTrigger[0].UserId)
+    } else {
+        $triggers.Count -eq 1 -and $logonTrigger.Count -eq 1 -and (& $isMe $logonTrigger[0].UserId)
+    }
+    return $Task.Settings.Enabled -and $triggersMatch -and
         $actions.Count -eq 1 -and $actions[0].Execute -eq $Execute -and $actions[0].Arguments -eq $Argument -and
         $actions[0].WorkingDirectory -eq $InstallDir -and
-        $triggers[0].CimClass.CimClassName -eq 'MSFT_TaskLogonTrigger' -and
-        (& $isMe $triggers[0].UserId) -and (& $isMe $Task.Principal.UserId) -and
-        "$($Task.Principal.LogonType)" -eq 'Interactive'
+        (& $isMe $Task.Principal.UserId) -and
+        "$($Task.Principal.LogonType)" -eq $desiredLogon
 }
 
 function Get-LogonTask {
@@ -938,6 +998,7 @@ switch ($Action) {
         }
         Install-Dtssh -Force:($Action -eq 'update')
         Install-OpenSSHBinaries
+        Install-ShimFreeDevTunnel -BinDir $DtsshDir | Out-Null
         Assert-Login
         Install-Shortcut
         Write-DispatchCompanionConfig

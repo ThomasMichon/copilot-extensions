@@ -43,12 +43,16 @@ Forwarding and passive cutover reserve that same socket-state directory before
 creating the child, including when an explicit socket lives outside the home.
 Socket/log spellings stay lexical so linked parents cannot be hidden by resolution.
 
-Resident shutdown stops accepting new work and joins accepted connections.
-In-flight `call`/`list` requests and attached sessions retain their existing
-natural-drain boundary; idle connections close. A single shielded cleanup owner
-retains the instance admission and singleton lease until upstream/session,
-listener and background-task teardown settles, including repeated caller
-cancellation and partial control-listener startup failure.
+Resident shutdown stops accepting new work and joins accepted connections
+within a bounded close grace (`close_grace`, default 5 s) before cancelling
+remaining wedged handlers and tearing down `WarmPool` entries under bounded
+drain and close timeouts (`evict_timeout` and `close_timeout`, default 5 s
+each), so a hung upstream cannot stall idle eviction or turn `serve` into an
+immortal process. Health `ping` operations do not reset the idle self-eviction
+clock. A single shielded cleanup owner retains the instance admission and
+singleton lease until upstream/session, listener and background-task teardown
+settles, including repeated caller cancellation and partial control-listener
+startup failure.
 
 Legacy control-channel cutover also requires an observed zero attached-session
 count before retiring its predecessor. `--force` remains accepted for caller
@@ -76,17 +80,29 @@ Pre-attach contention with another selected-generation startup takes the normal
 in-process bridge fallback after rechecking physical selection. It does not
 steal the cutover lease or replay an already-attached session.
 
-Windows setup probes optional Python-launcher versions quietly when choosing a
-signed base interpreter. Unavailable candidates are verbose diagnostics; actual
-venv creation and package-install failures retain their normal error reporting.
+Early standalone installer helpers use the declared managed CPython 3.11.18
+through the existing UV bootstrap, independently of the application's Python
+requirement. Explicit install/init/provision prepares missing prerequisites;
+lazy helpers and source-qualified stamp inspect existing preparation without
+downloads or ambient/application-runtime fallback. Source validation and repeated
+receipt assertions reuse the parent's selection. The admitted Windows native
+driver and explicit closed-wheel interpreter remain independent, preferred
+inputs. Stamp snapshots retain the bootstrap request and capture providers so
+their installer does not depend on the original checkout.
 
-Windows setup requires an existing Python 3.11+ for its construction helpers
-(the runtime package retains its Python 3.10+ minimum). It preserves the native
-driver's selected interpreter and otherwise checks all application candidates
-on PATH, the Python launcher and standard Python install roots, skipping older
-interpreters and WindowsApps aliases. The selected executable also reaches the
-venv fallback, including `uv --python`; signed-base preference is unchanged.
-This selection does not install Python or change PATH.
+Application construction separately requests managed Python 3.11 through the
+shared constructor, preferring signed copies only from that selected managed
+interpreter. It does not probe ambient Python, the Windows launcher or winget,
+and does not fall back to an ambient venv constructor. Construction isolates
+foreign Python/UV selectors and restores the caller's environment afterward.
+Dependency-feed discovery uses the canonical reader in the dependency installer's
+actual working directory, retaining relative configuration and site-prefix
+semantics and explicit UV feed precedence. Completed-slot reuse skips construction
+and feed discovery. Explicit closed-wheel inputs and legacy removal keep their
+separate policies.
+
+The [installer-helper qualification controls](tests/README.md) cover these
+boundaries without installing or removing production runtimes.
 
 The Windows `init.ps1` installer declares its requested UTF-8 human-output
 boundary for the updater's existing timed adapter. Construction-shell and GC
@@ -94,6 +110,25 @@ count diagnostics pass through the existing dual-stream native helper without
 changing native decoding, stdin, arguments or construction ownership. Direct
 installer invocation keeps its original encoding. This declaration does not
 format the MCP bridge, CLI JSON or stdio protocol.
+
+Before foreground application entry, the Bash and PowerShell command gates
+admit their selected completed interpreter through PATH `uv` using prepared-only,
+managed-Python selection. UV cannot download Python, synchronize dependencies or
+choose another application generation on this READY path. Missing UV or capture/
+selection support exits 126 with an explicit-setup diagnostic before application
+entry, without starting a new provisioning attempt. Foreground arguments, stdin,
+both output streams, exit status and isolated readiness remain unchanged. A
+genuinely absent runtime retains its existing first-use provisioning policy.
+
+Ordinary selected-interpreter module dispatch uses the payload-local
+`scripts/command-errors.pyz` owner in that same interpreter. Native gate refusals
+use only fixed causes from its packaged native helper, without Python discovery.
+Canonical command-error discovery can read these bounded records later; Windows
+also has qualified automatic application-entry and error-report scopes. POSIX
+automatic workers remain off. Readiness keeps its original isolated probe.
+Evidence excludes argv, stdin, environment, output and exception values; missing
+optional assets report unavailable coverage and leave the original command's
+streams and result authoritative. Entry return is not MCP/backend acceptance.
 
 1. Enable/install the `agent-mcp` plugin. Session-facing skills receive an exact
    payload-local command through the session command catalog; static MCP
@@ -110,7 +145,7 @@ mcp-servers:
   my-upstream:
     type: stdio
     command: agent-mcp # marketplace-isolation: allow mcp-server-startup
-    args: ['bridge', '--config', '.github/agents/my-upstream.mcp.yaml']
+    args: ['bridge', '--config', '.copilot-extensions/agent-mcp/agents/my-upstream.mcp.yaml']
     tools: ['*']
 ```
 
@@ -130,6 +165,22 @@ session command-catalog context. That surface cannot consume the payload-local
 argv until the host provides a plugin-root-capable MCP launcher contract.
 
 ### Constructing a replacement
+
+POSIX `scripts/init.sh` accepts prepared closed wheels with the complete
+`--wheel-profile`, `--wheel-directory`, `--wheel-python` and `--wheel-uv`
+argument set. All four values must be absolute paths. The supported actions
+are `install`, `init` and `provision`; `--force` requests a separate repair
+generation. The selected profile must match the payload and interpreter.
+Selection or wheel-construction failure stops installation without a source
+fallback. The installer retains MCP's
+`versions/<generation>/.venv` environment and the existing publication owner.
+
+These are explicit installation inputs, not automatic wheel discovery.
+Invocation without them retains the existing source path. `stamp` and
+`uninstall` do not accept wheel inputs. Marketplace self-staging forwards the
+original installer arguments, including custom installation paths and wheel
+inputs. Older installer payloads reject these new options; a caller must use
+the supporting payload rather than infer support from an installed version.
 
 Install/provision uses the maintained footprint to choose compatible incremental
 construction or a fresh immutable candidate through the existing installer
@@ -156,11 +207,13 @@ by itself prove that every old reactivation route has been retired.
 
 Run `scripts/init.ps1 uninstall [-InstallDir PATH]` on Windows or
 `bash scripts/init.sh uninstall [--install-dir PATH]` on Linux. Uninstall uses
-the same transaction lock as install/provision/stamp and requires an existing
-Python 3.10+ interpreter outside the installation. It does not provision a
-runtime, reconcile instances, terminate processes, or stop upstream services.
-Windows also supports a launcher-only `py.exe` installation; uninstall skips
-installed-runtime interpreter candidates. Bash accepts `--install-dir PATH`,
+the same transaction lock as install/provision/stamp and requires prepared UV
+with the declared managed CPython 3.11.18 helper outside the installation's
+executable and prefix closure. Selection is bounded and acquisition-free:
+uninstall never falls back to ambient Python, `py.exe` or the application
+interpreter. Prepare missing prerequisites through explicit setup before removal.
+It does not provision a runtime, reconcile instances, terminate processes, or
+stop upstream services. Bash accepts `--install-dir PATH`,
 not `--install-dir=PATH`; unsupported flags (including `--dry-run`), missing
 values, repeated root selections and conflicting actions are rejected before
 dispatch. Uninstall must be explicit, never inherited from the environment.
@@ -216,13 +269,39 @@ identity-matched fleet, and continues through the CLI surface. It stops only
 when both surfaces fail.
 
 `call` executes the same decorator pipeline as the MCP bridge, including
-conditional `gate`/`input_gate` authorization. `materialize` and one-shot
-`list_tools` discover the raw catalog (with the top-level `tools:` filter), not
-the decorator-shaped catalog; shape-only decorators can therefore yield a wider
-fallback catalog that the agent must document. Request-scoped routing below
-that pipeline applies identically to both surfaces. A credential
+conditional `gate`/`input_gate` authorization. `materialize`, `tools`, and
+one-shot `list_tools` discover the raw catalog (with the top-level `tools:`
+filter), not the decorator-shaped catalog; shape-only decorators can therefore
+yield a wider fallback catalog that the agent must document. Request-scoped
+routing below that pipeline applies identically to both surfaces. A credential
 failure, denied operation, confirmation gate, or unavailable upstream still
 fails honestly.
+
+### Scoped CLI warm reuse and fast tool discovery
+
+Any agent can call an MCP bridge directly from the CLI without cold-spawning
+the upstream server on every call:
+
+```bash
+agent-mcp tools --warm <bridge> [--tool <name>] [--json]
+agent-mcp call  --warm <bridge> <tool> --request-file <args.json>
+agent-mcp warm status [--scope <scope>] [--json]
+agent-mcp warm stop [--scope <scope> | --all] [--json]
+```
+
+- `--warm` (or `AGENT_MCP_CALL_WARM=1` or `--warm-scope <scope>`) ensures an
+  on-demand, idle-exiting warm host under `$AGENT_MCP_HOME/warm/<hash>/`
+  isolated to the resolved scope (explicit `--warm-scope`, `AGENT_MCP_WARM_SCOPE`,
+  `COPILOT_AGENT_SESSION_ID`, or `default`).
+- Scoped warm hosts run with `publish_control=False` and their own per-scope
+  singleton lease, avoiding cross-session identity reuse and global cutover
+  lock contention.
+- Each scoped warm host self-evicts after `--warm-ttl` seconds of inactivity
+  (default 120 s; `ping` does not reset the timer), obeys a bounded maximum
+  lifetime, and optionally stops automatically when `--owner-pid` exits.
+- `agent-mcp tools <bridge>` lists visible tools or describes one `--tool`
+  with its `inputSchema` over the warm host (or cold fallback) without writing
+  a `materialize` shim farm to disk.
 
 Identity-affecting values belong in the bridge config/overlay, not only in
 `mcp-servers.env`, because shell fallback does not inherit frontmatter-only env.
@@ -422,6 +501,15 @@ slower than a mint.
 > re-reads it. http bridges invalidate cached credentials and retry once on a
 > `401`.
 
+> **Credential failures fail fast.** When an http bridge has auth configured
+> (any kind except `none`) and the credential source yields nothing — a command
+> timed out, exited non-zero or printed no token, an env var is unset — the
+> request is **not** sent unauthenticated. It fails locally with
+> `credential unavailable for '<kind>' auth: <reason>` instead of an opaque
+> upstream `401`. The failure is remembered for 30 seconds so queued requests
+> do not each re-run a slow failing source; a `401` invalidate clears it, and
+> `cache: {scope: none}` disables it.
+
 ### Token caching (`auth.cache`) — opt-in, shared across sessions
 
 By default a token injector caches its acquired token **in-process** (re-minted per
@@ -486,12 +574,19 @@ lookup differs):
 
 | Form | Reference | Lives in | Use for |
 |------|-----------|----------|---------|
-| **In-repo `--config`** (preferred) | `bridge --config <path>` | the repo (e.g. `.github/agents/<name>.mcp.yaml`) | **repo-scoped agents** — version-controlled, travels with the repo, no deploy |
+| **In-repo `--config`** (preferred) | `bridge --config <path>` | the repo (e.g. `.copilot-extensions/agent-mcp/agents/<name>.mcp.yaml`) | **repo-scoped agents** — version-controlled, travels with the repo, no deploy |
 | **Named bridge** | `bridge <name>` | `~/.agent-mcp/bridges/<name>.{yaml,yml,json}` | **personal / cross-repo** MCPs not tied to one checkout |
 | **Plugin-shipped** | `bridge <name>` | `<plugin>/agents/<name>.mcp.yaml` (live directory marketplace or copied under `~/.copilot/installed-plugins/*/*/`) | **a plugin that ships its own sub-agent + MCP** — no user-space copy needed |
 
 Prefer the in-repo `--config` form for any agent that ships inside a repo;
 reserve named bridges for MCPs you use across many repos.
+
+In-repo bridge configs live under `.copilot-extensions/agent-mcp/agents/`. The
+former location, `.github/agents/<name>.mcp.yaml`, is deprecated because
+GitHub Copilot owns `.github/`. When an in-repo `--config` names either
+location, agent-mcp reads the new file first. If only the legacy file exists,
+agent-mcp reads it and prints a one-line deprecation notice to stderr. Move the
+file and update the agent's `--config` argument to migrate.
 
 **Plugin-shipped bridges (no install step).** A Copilot CLI plugin can ship its
 bridge config *inside the plugin* at `agents/<name>.mcp.yaml` (or `mcp/…`) and its
@@ -584,7 +679,7 @@ bridge) is not yet performed — set `server.protocol` to match the client inste
 ## Config file
 
 ```yaml
-# .github/agents/ado.mcp.yaml   (in-repo)  ->  agent-mcp bridge --config <path>
+# .copilot-extensions/agent-mcp/agents/ado.mcp.yaml   (in-repo)  ->  agent-mcp bridge --config <path>
 # ~/.agent-mcp/bridges/ado.yaml (named)     ->  agent-mcp bridge ado
 server:                                  # original launch info (lift from .mcp.json)
   type: http
@@ -698,7 +793,7 @@ appended). This applies to every config field, not just the URL.
 Example — the committed config holds the honest gateway default:
 
 ```yaml
-# .github/agents/vei.mcp.yaml   (committed, shared across machines)
+# .copilot-extensions/agent-mcp/agents/vei.mcp.yaml   (committed, shared across machines)
 server:
   type: http
   url: https://gateway.example:1958/vei-search/mcp/
@@ -1116,7 +1211,7 @@ mcp-servers:
   ado-remote-mcp:
     type: stdio
     command: agent-mcp            # marketplace-isolation: allow mcp-server-startup
-    args: ['bridge', '--config', '.github/agents/ado.mcp.yaml']
+    args: ['bridge', '--config', '.copilot-extensions/agent-mcp/agents/ado.mcp.yaml']
     tools: ['*']
 ```
 
@@ -1144,11 +1239,11 @@ path `call`/`bridge` use, one layer at a time, and reports exactly which layer
 failed instead of one opaque top-level error:
 
 ```sh
-agent-mcp diagnose .github/agents/ado.mcp.yaml
+agent-mcp diagnose .copilot-extensions/agent-mcp/agents/ado.mcp.yaml
 ```
 
 ```text
-[1/5] config: OK -- .github/agents/ado.mcp.yaml -> http https://dev.azure.com/...
+[1/5] config: OK -- .copilot-extensions/agent-mcp/agents/ado.mcp.yaml -> http https://dev.azure.com/...
 [2/5] auth: OK
 [3/5] transport-connect: OK
 [4/5] handshake: FAILED -- initialize: HTTP error: <urlopen error [Errno 111] Connection refused>
@@ -1185,8 +1280,8 @@ covers the staged connectivity check; for a lower-level look at the exact
 bridge process the agent will spawn:
 
 ```sh
-agent-mcp validate .github/agents/ado.mcp.yaml
-agent-mcp --log-level debug call .github/agents/ado.mcp.yaml some_tool '{"x":1}'
+agent-mcp validate .copilot-extensions/agent-mcp/agents/ado.mcp.yaml
+agent-mcp --log-level debug call .copilot-extensions/agent-mcp/agents/ado.mcp.yaml some_tool '{"x":1}'
 ```
 
 - **Config/load failures are fail-fast.** `validate` loads the same config path,
@@ -1530,6 +1625,13 @@ answers `call`/`list` requests over a local IPC socket (default handle
   **token** in a `<socket>.endpoint` sidecar (port-discovery); the client reads
   it to dial `127.0.0.1` and presents the token on every request, preserving the
   same single-user gating. This is automatic and needs no configuration.
+- **Frame size** — the data socket accepts lines up to 8 MiB (8,388,608 bytes),
+  including the newline. To lower this limit, set `AGENT_MCP_IPC_MAX_FRAME_BYTES`
+  to an integer from 1,024 to 8,388,608 in both the daemon and client environments,
+  then restart the daemon. A blank or unset value uses the default. Other invalid
+  values log a warning and use the default. An oversized request closes its
+  connection. An oversized warm call result returns an error and does not
+  trigger a cold retry: the tool may already have run.
 - **Transparent** — a running `call` auto-detects the daemon and routes to it;
   when the daemon is absent it **falls back to the stateless one-shot path**.
   So `serve` is an *optional accelerator, never a dependency*. Bypass it with
@@ -1610,6 +1712,10 @@ the payload's source. It uses the packaged installation driver's
 PID lock or age-based process reaper. Historical reconciliation files are left
 untouched. A healthy selected generation is a read-only no-op; an unrelated
 healthy fallback is not readiness for the selected source.
+Both flat interpreters and the canonical physical `.venv` beneath that same
+completed generation qualify. Missing completion, a different selected
+generation/source, or an unrelated fallback still requests provisioning;
+recognizing the nested layout does not bypass the resolver's link checks.
 
 The hook retains its 15-second budget and emits exactly `{}` on stdout.
 Stderr identifies the launched supervisor and its diagnostics under
@@ -1623,6 +1729,29 @@ legacy root on native Windows and qualified Linux. Windows requires setup
 Python 3.10+ as `python` on PATH for the lifetime adapter; cold MCP/UV/Manager
 does not imply a Python-free machine. Commands, explicit initializers, custom
 roots, selected snapshots and macOS are separate adoption boundaries.
+
+PowerShell's separate guidance/catalog hook only inspects the payload's declared
+prepared managed Python through UV; it never acquires an interpreter or falls
+back to ambient Python. It retains its forty-five-second budget and quiet `{}`
+result when preparation or generated support is unavailable. Raw PowerShell
+source must first receive its normal payload materialization; an incomplete
+payload cannot borrow a neighboring checkout's helper. Git Bash enters the
+native Windows wrapper. Linux Bash uses the declared exact managed selector
+under Procutil's existing native child guardian. Its original native parent
+retains the whole selection, interpreter-startup and writer group until
+settlement, including when the selected executable fails before Python starts.
+It never replaces that owner with the selected interpreter.
+The actual hook PID retains custody directly, so hook cancellation cannot
+leave a subshell holding the lifetime writer until the operation deadline.
+The registered Linux Bash command execs the script to preserve that PID;
+the Windows and Darwin command branches retain their preceding invocation.
+The forty-second aggregate budget includes selection; missing generated
+support refuses before UV or writer execution. Input is bounded to 64 KiB;
+three seconds remain for group settlement within the forty-five-second hook.
+Selection never downloads Python.
+Darwin retains its previous helper behavior and is not qualified by this Linux
+ownership path. Bash cache invalidation and full enabled-plugin dispatch latency remain
+separate from this execution boundary.
 
 The Windows installer supports Windows PowerShell 5.1 and PowerShell 7. Native
 arguments, including Python's isolated-mode flag and paths containing spaces,

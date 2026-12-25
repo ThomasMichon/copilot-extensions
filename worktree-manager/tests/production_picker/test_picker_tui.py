@@ -11,10 +11,14 @@ import datetime
 import io
 import json
 from pathlib import Path
+import subprocess
 import sys
 import threading
 import time
 import types
+from collections.abc import Awaitable, Callable, Mapping
+from contextlib import AbstractAsyncContextManager
+from typing import Any, Concatenate, ParamSpec, Protocol, TypeVar, cast
 
 import pytest
 
@@ -24,20 +28,129 @@ import pytest
 # suite with a module-level ImportError.
 pytest.importorskip("textual", reason="textual not installed (optional TUI dep)")
 
+from rich.style import Style  # noqa: E402
+from rich.text import Text  # noqa: E402
+from textual.pilot import Pilot  # noqa: E402
+
 from worktree_manager.production_picker.picker_tui import derive  # noqa: E402
 from worktree_manager.production_picker.picker_tui import capture as pcap  # noqa: E402
 from worktree_manager.production_picker.picker_tui.engine import (  # noqa: E402
     PickerApp,
     PickerScreen,
 )
+from worktree_manager.production_picker.picker_tui.engine_dialogs import (  # noqa: E402
+    CfgMenuScreen,
+    MaintMenuScreen,
+    ProfConfirmScreen,
+    ScopeDlgScreen,
+    SubMenuScreen,
+    TaskMenuScreen,
+)
+from worktree_manager.production_picker.picker_tui.engine_live_screens import (  # noqa: E402
+    MsgViewScreen,
+    ProgressScreen,
+    SessionsViewScreen,
+)
+from worktree_manager.production_picker.picker_tui.engine_regions import (  # noqa: E402
+    _PickerButtons,
+    _PickerNativeData,
+)
+from worktree_manager.production_picker.picker_tui.engine_render_types import Stop  # noqa: E402
+from worktree_manager.production_picker.picker_tui.pivot_manifest import PivotAction  # noqa: E402
 from worktree_manager.production_picker.picker_tui.selection import ListSelection  # noqa: E402
+
+_RunTestParams = ParamSpec("_RunTestParams")
+_Result = TypeVar("_Result")
+_PickerPilot = Pilot[Any]
+_Record = dict[str, Any]
+
+
+class _FixtureSource(types.SimpleNamespace):
+    LOCAL: tuple[str, str]
+    LOCAL_LABEL: str
+    is_local: Callable[[str, str], bool]
+    machines: Callable[[], list[tuple[str, str, str, bool]]]
+    load: Callable[[], list[_Record]]
+
+
+class _TaskSelection(Protocol):
+    def _task_rows(self) -> list[_Record]: ...
+
+    def _selected_task(self) -> _Record | None: ...
+
+    def _pivot_view_actions(self) -> list[PivotAction]: ...
+
+
+class _WorktreeList(Protocol):
+    @property
+    def wt_sel(self) -> ListSelection: ...
+
+    def local_index(self) -> int: ...
+    def list_records(self) -> list[_Record]: ...
+    def cleanup_rows(self) -> list[_Record]: ...
+    def _scope_data(self) -> list[_Record]: ...
+    def _wt_visible_records(self) -> list[_Record]: ...
+    def _wt_track_focus(self) -> None: ...
+    def _reconcile_wt_sel(self) -> None: ...
+    def _process_pending_wt_reconcile(self) -> None: ...
+
+
+class _WorktreeControls(Protocol):
+    """The picker controls exercised directly rather than through Textual."""
+
+    def setup_sync_for_tests(self) -> None: ...
+    def button_set(self) -> list[str]: ...
+    def stops(self) -> list[Stop]: ...
+    def region_heads(self) -> list[Stop]: ...
+    def _left_pivots(self) -> list[int]: ...
+    def _config_pivots(self) -> list[int]: ...
+    def _pivot_machine(self) -> str | None: ...
+    def _kind(self, idx: int | None = None) -> str: ...
+    def _activate(self) -> None: ...
+    def _rotate_machine(self, d: int) -> None: ...
+    def _machine_index_for(self, machine: str, env: str, source_id: str | None = None) -> int | None: ...
+    def new_worktree_row(self, width: int, focus: bool, active_idx: int) -> Text: ...
+    def _submenu_target(self) -> _Record | None: ...
+    def _open_submenu(self) -> None: ...
+    def _open_wt_action_menu(self) -> None: ...
+    def _cleanable(self, rec: _Record) -> bool: ...
+    def _open_cleanup(self, ids: set[str] | None = None) -> None: ...
+    def _run_maint_action(self, act: str, ids: set[str]) -> None: ...
+    def _refresh_after_maint(self, p: _Record) -> None: ...
+    def _advance_progress(self) -> None: ...
+    def _start_stop(self, recs: list[_Record]) -> None: ...
+    def _start_finalize(self, recs: list[_Record]) -> None: ...
+    def _jump_to_worktree(self, wid: str, source_id: str | None = None) -> tuple[bool, str]: ...
+    def _open_worktree_cli(self, wid: str, source_id: str | None = None) -> tuple[bool, str]: ...
+    def _internal_pivot_action(self, verb: str, ctx: _Record) -> tuple[bool, str]: ...
+
+
+def _worktree_list(screen: PickerScreen) -> _WorktreeList:
+    return cast(_WorktreeList, screen)
+
+
+def _worktree_controls(screen: PickerScreen) -> _WorktreeControls:
+    return cast(_WorktreeControls, screen)
+
+
+def _sync_run_bg(
+    _label: str,
+    work: Callable[[], _Result],
+    done: Callable[[_Result], None] | None = None,
+    **_kwargs: object,
+) -> None:
+    result = work()
+    if done is not None:
+        done(result)
 
 
 @pytest.mark.parametrize("auth_state,label", [
     ("auth_required", "Sign in"), ("scope_blocked", "Authorize"),
 ], ids=["missing", "scope"])
 @pytest.mark.parametrize("outcome", ["success", "failure", "cancel"])
-def test_codespaces_view_action_actual_click_and_modal(monkeypatch, auth_state, label, outcome):
+def test_codespaces_view_action_actual_click_and_modal(
+    monkeypatch: pytest.MonkeyPatch, auth_state: str, label: str, outcome: str,
+) -> None:
     from worktree_manager.pivot_progress import PivotProgressScreen
     from worktree_manager.production_picker.picker_tui.pivot_manifest import parse_manifest
 
@@ -46,34 +159,37 @@ def test_codespaces_view_action_actual_click_and_modal(monkeypatch, auth_state, 
         (root / "plugins/agent-codespaces/pivots/agent-codespaces.json").read_text("utf-8"),
     ), name="codespaces-cta", source_path="fixture")
     release = threading.Event()
-    calls = []
+    calls: list[tuple[str, _Record, tuple[str, ...]]] = []
 
     class Runtime:
-        def __init__(self):
+        def __init__(self) -> None:
             self.summary = {"auth_status": auth_state, "auth_account": "example-user",
                             "banner_text": "Authentication required"}
             self.invalidated = 0
             self.refreshed = 0
             self.authorized = False
 
-        def get(self, _scope):
+        def get(self, _scope: object) -> tuple[str, list[_Record], str]:
             return "ready", [], ""
 
-        def get_summary(self, _scope):
+        def get_summary(self, _scope: object) -> dict[str, str]:
             return self.summary
 
-        def ensure(self, _scope):
+        def ensure(self, _scope: object) -> None:
             if self.invalidated and self.authorized:
                 self.refreshed += 1
                 self.summary = {"auth_status": "ready", "auth_account": "example-user"}
 
-        def invalidate(self, scope=None):
+        def invalidate(self, scope: object = None) -> None:
             self.invalidated += 1
 
-        def close(self):
+        def close(self) -> None:
             release.set()
 
-        def run_action_stream(self, action, ctx, progress, should_cancel):
+        def run_action_stream(
+            self, action: PivotAction, ctx: Mapping[str, object],
+            progress: Callable[[float | None, str], None], should_cancel: Callable[[], bool],
+        ) -> tuple[bool, str]:
             calls.append((action.label, dict(ctx), action.run))
             progress(None, "Open https://github.com/login/device\nEnter ABCD-EFGH")
             while not release.wait(0.01):
@@ -84,7 +200,7 @@ def test_codespaces_view_action_actual_click_and_modal(monkeypatch, auth_state, 
 
     runtime = Runtime()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(_fixture_source(), live=False)
         async with app.run_test(size=(118, 40)) as pilot:
             scr = app.query_one(PickerScreen)
@@ -94,13 +210,13 @@ def test_codespaces_view_action_actual_click_and_modal(monkeypatch, auth_state, 
             scr.htab = len(scr.pivots) - 1
             scr.refresh()
             await pilot.pause()
-            assert scr._task_rows() == []
-            assert scr._pivot_view_actions()[0].label == label
+            tasks = cast(_TaskSelection, scr)
+            assert tasks._task_rows() == []
+            assert tasks._pivot_view_actions()[0].label == label
             assert calls == []
-            from rich.style import Style
             from worktree_manager.production_picker.picker_tui.styles import C_BTN, C_BTN_SEL
 
-            buttons = scr.query_one("#nf-buttons").render()
+            buttons = scr.query_one("#nf-buttons", _PickerButtons).render()
             offset = buttons.plain.index(label)
             assert buttons.get_style_at_offset(app.console, offset) in (
                 Style.parse(C_BTN), Style.parse(C_BTN_SEL),
@@ -131,9 +247,12 @@ def test_codespaces_view_action_actual_click_and_modal(monkeypatch, auth_state, 
                     "Failed" if outcome == "failure" else "Cancelled") in text
             assert bool(runtime.refreshed) == (outcome == "success")
             await pilot.click("#view-cancel")
-            await pilot.pause()
+            for _ in range(40):
+                await pilot.pause(0.01)
+                if not isinstance(app.screen, PivotProgressScreen):
+                    break
             assert not isinstance(app.screen, PivotProgressScreen) and scr.is_mounted
-            assert bool(scr._pivot_view_actions()) == (outcome != "success")
+            assert bool(tasks._pivot_view_actions()) == (outcome != "success")
 
     try:
         asyncio.run(run())
@@ -141,7 +260,7 @@ def test_codespaces_view_action_actual_click_and_modal(monkeypatch, auth_state, 
         release.set()
 
 
-def test_nonprogress_view_command_honors_confirmation():
+def test_nonprogress_view_command_honors_confirmation(monkeypatch: pytest.MonkeyPatch) -> None:
     from worktree_manager.production_picker.picker_tui.engine_action_confirm import ActionConfirmScreen
     from worktree_manager.production_picker.picker_tui.pivot_manifest import parse_manifest
 
@@ -154,19 +273,19 @@ def test_nonprogress_view_command_honors_confirmation():
     }, name="confirm-view", source_path="fixture")
 
     class Runtime:
-        def ensure(self, _scope):
+        def ensure(self, _scope: object) -> None:
             pass
 
-        def get(self, _scope):
+        def get(self, _scope: object) -> tuple[str, list[_Record], str]:
             return "ready", [], ""
 
-        def get_summary(self, _scope):
+        def get_summary(self, _scope: object) -> dict[str, str]:
             return {}
 
-        def close(self):
+        def close(self) -> None:
             pass
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(_fixture_source(), live=False)
         async with app.run_test(size=(118, 40)) as pilot:
             scr = app.query_one(PickerScreen)
@@ -174,8 +293,8 @@ def test_nonprogress_view_command_honors_confirmation():
             scr.htabs.append(reg.label)
             scr._pivot_runtimes[reg.name] = Runtime()
             scr.htab = len(scr.pivots) - 1
-            calls = []
-            scr._run_task_action = lambda *args: calls.append(args)
+            calls: list[tuple[object, ...]] = []
+            monkeypatch.setattr(scr, "_run_task_action", lambda *args: calls.append(args))
             scr.refresh()
             await pilot.pause()
             await pilot.click("#nf-buttons", offset=(4, 0))
@@ -195,56 +314,55 @@ def test_nonprogress_view_command_honors_confirmation():
 
 
 @pytest.fixture(autouse=True)
-def _bind_composer_project(_reset_active_project) -> None:
+def _bind_composer_project(_reset_active_project: None) -> None:
     from worktree_manager.production_picker import context
 
     context.set_project("demo")
 
 
-def _quit_modal_open(scr):
+def _quit_modal_open(scr: PickerScreen) -> bool:
     """True when the F4 QuitConfirmScreen modal is on the app's screen stack."""
     from worktree_manager.production_picker.picker_tui.engine import QuitConfirmScreen
     return any(isinstance(s, QuitConfirmScreen) for s in scr.app.screen_stack)
 
 
-def _prof_modal(scr):
+def _prof_modal(scr: PickerScreen) -> ProfConfirmScreen | None:
     """The F4 ProfConfirmScreen instance on the app's screen stack, or None."""
-    from worktree_manager.production_picker.picker_tui.engine import ProfConfirmScreen
     for s in scr.app.screen_stack:
         if isinstance(s, ProfConfirmScreen):
             return s
     return None
 
 
-def _prof_modal_open(scr):
+def _prof_modal_open(scr: PickerScreen) -> bool:
     """True when the F4 ProfConfirmScreen (Profiles Apply confirm) is stacked."""
     return _prof_modal(scr) is not None
 
 
-def _task_menu(scr):
+def _task_menu(scr: PickerScreen) -> TaskMenuScreen | None:
     """The F4 TaskMenuScreen instance on the app's screen stack, or None."""
-    from worktree_manager.production_picker.picker_tui.engine import TaskMenuScreen
     for s in scr.app.screen_stack:
         if isinstance(s, TaskMenuScreen):
             return s
     return None
 
 
-def _task_menu_open(scr):
+def _task_menu_open(scr: PickerScreen) -> bool:
     """True when the F4 TaskMenuScreen (registered-pivot action menu) is stacked."""
     return _task_menu(scr) is not None
 
 
-async def _open_task_menu_and_wait(scr, pilot, *, row: int) -> None:
+async def _open_task_menu_and_wait(scr: PickerScreen, pilot: _PickerPilot, *, row: int) -> None:
     """Render the seeded pivot, focus its native task row, and activate it."""
     scr.refresh()
     await pilot.pause()
-    body = scr.query_one("#nf-body-data")
+    body = scr.query_one("#nf-body-data", _PickerNativeData)
     body.focus()
     body.highlighted = body._stops.index(("T", row))
     await pilot.pause()
     assert body.has_focus and scr.sel == ("T", row)
-    assert scr._selected_task() == scr._task_rows()[row]
+    tasks = cast(_TaskSelection, scr)
+    assert tasks._selected_task() == tasks._task_rows()[row]
     await pilot.press("enter")
     for _ in range(50):
         await pilot.pause()
@@ -252,7 +370,7 @@ async def _open_task_menu_and_wait(scr, pilot, *, row: int) -> None:
             return
 
 
-async def _wait_for_confirm_screen(app, pilot) -> None:
+async def _wait_for_confirm_screen(app: PickerApp, pilot: _PickerPilot) -> None:
     """Poll briefly for ``ActionConfirmScreen`` to actually mount -- the same
     pre-existing load-sensitive mount-timing class ``_open_task_menu_and_wait``
     documents; one ``pilot.pause()`` is not always enough under load."""
@@ -263,117 +381,109 @@ async def _wait_for_confirm_screen(app, pilot) -> None:
             return
 
 
-def _cfg_menu(scr):
+def _cfg_menu(scr: PickerScreen) -> CfgMenuScreen | None:
     """The F4 CfgMenuScreen instance on the app's screen stack, or None."""
-    from worktree_manager.production_picker.picker_tui.engine import CfgMenuScreen
     for s in scr.app.screen_stack:
         if isinstance(s, CfgMenuScreen):
             return s
     return None
 
 
-def _cfg_menu_open(scr):
+def _cfg_menu_open(scr: PickerScreen) -> bool:
     """True when the F4 CfgMenuScreen (⚙ Configuration menu) is stacked."""
     return _cfg_menu(scr) is not None
 
 
-def _maint_menu(scr):
+def _maint_menu(scr: PickerScreen) -> MaintMenuScreen | None:
     """The F4 MaintMenuScreen instance on the app's screen stack, or None."""
-    from worktree_manager.production_picker.picker_tui.engine import MaintMenuScreen
     for s in scr.app.screen_stack:
         if isinstance(s, MaintMenuScreen):
             return s
     return None
 
 
-def _maint_menu_open(scr):
+def _maint_menu_open(scr: PickerScreen) -> bool:
     """True when the F4 MaintMenuScreen (Maintenance actions menu) is stacked."""
     return _maint_menu(scr) is not None
 
 
-def _sub_menu(scr):
+def _sub_menu(scr: PickerScreen) -> SubMenuScreen | None:
     """The F4 SubMenuScreen instance on the app's screen stack, or None."""
-    from worktree_manager.production_picker.picker_tui.engine import SubMenuScreen
     for s in scr.app.screen_stack:
         if isinstance(s, SubMenuScreen):
             return s
     return None
 
 
-def _sub_menu_open(scr):
+def _sub_menu_open(scr: PickerScreen) -> bool:
     """True when the F4 SubMenuScreen (per-worktree action menu) is stacked."""
     return _sub_menu(scr) is not None
 
 
-def _scope_dlg(scr):
+def _scope_dlg(scr: PickerScreen) -> ScopeDlgScreen | None:
     """The F4 ScopeDlgScreen instance on the app's screen stack, or None."""
-    from worktree_manager.production_picker.picker_tui.engine import ScopeDlgScreen
     for s in scr.app.screen_stack:
         if isinstance(s, ScopeDlgScreen):
             return s
     return None
 
 
-def _scope_dlg_open(scr):
+def _scope_dlg_open(scr: PickerScreen) -> bool:
     """True when the F4 ScopeDlgScreen (Clean/Sync or New-worktree options) is stacked."""
     return _scope_dlg(scr) is not None
 
 
-def _prompt_dlg(scr):
+def _prompt_dlg(scr: PickerScreen) -> SubMenuScreen | None:
     """The Actions menu with an inline Resume prompt, or None."""
-    from worktree_manager.production_picker.picker_tui.engine import SubMenuScreen
     for s in scr.app.screen_stack:
         if isinstance(s, SubMenuScreen) and s._can_prompt():
             return s
     return None
 
 
-def _progress_screen(scr):
+def _progress_screen(scr: PickerScreen) -> ProgressScreen | None:
     """The F4 ProgressScreen instance on the app's screen stack, or None."""
-    from worktree_manager.production_picker.picker_tui.engine import ProgressScreen
     for s in scr.app.screen_stack:
         if isinstance(s, ProgressScreen):
             return s
     return None
 
 
-def _progress_open(scr):
+def _progress_open(scr: PickerScreen) -> bool:
     """True when the F4 ProgressScreen (live maintenance/profiles run) is stacked."""
     return _progress_screen(scr) is not None
 
 
-def _msgview_screen(scr):
+def _msgview_screen(scr: PickerScreen) -> MsgViewScreen | None:
     """The F4 MsgViewScreen instance on the app's screen stack, or None."""
-    from worktree_manager.production_picker.picker_tui.engine import MsgViewScreen
     for s in scr.app.screen_stack:
         if isinstance(s, MsgViewScreen):
             return s
     return None
 
 
-def _msgview_open(scr):
+def _msgview_open(scr: PickerScreen) -> bool:
     """True when the F4 MsgViewScreen (recent-messages viewer) is stacked."""
     return _msgview_screen(scr) is not None
 
 
-def _sessionsview_screen(scr):
+def _sessionsview_screen(scr: PickerScreen) -> SessionsViewScreen | None:
     """The SessionsViewScreen instance on the app's screen stack, or None."""
-    from worktree_manager.production_picker.picker_tui.engine import SessionsViewScreen
     for s in scr.app.screen_stack:
         if isinstance(s, SessionsViewScreen):
             return s
     return None
 
 
-def _sessionsview_open(scr):
+def _sessionsview_open(scr: PickerScreen) -> bool:
     """True when the "Sessions" sub-menu (SessionsViewScreen) is stacked."""
     return _sessionsview_screen(scr) is not None
 
 
-def _fixture_source():
+def _fixture_source(*, active_lock: bool = False) -> _FixtureSource:
     derive.NOW = datetime.datetime(2026, 6, 27, 18, 0, 0)
     local = ("anomalous-potato", "Win")
-    raws = [
+    raws: list[_Record] = [
         {"id": "anomalous-potato-win-20260627-aaaa", "title": "Fix the thing",
          "status": "active", "started_at": "2026-06-27T17:00:00",
          "turn_count": 4, "state": "wip", "ahead": 2, "behind": 1,
@@ -387,9 +497,12 @@ def _fixture_source():
          "started_at": "2026-06-25T10:00:00", "turn_count": 9,
          "state": "completed", "pr": {"number": 40, "state": "merged"}},
     ]
-    src = types.SimpleNamespace()
+    if active_lock:
+        raws[0]["session_lock_live"] = True
+        # An own-branch open PR takes display precedence over ACTIVE.
+        raws[0].pop("pr")
+    src = _FixtureSource()
     src.LOCAL = local
-    src.is_local = lambda m, e: (m, e) == src.LOCAL
     src.LOCAL_LABEL = "anomalous-potato · win"
     src.is_local = lambda m, e: (m, e) == local
     src.machines = lambda: [("anomalous-potato Win", "anomalous-potato", "Win", True)]
@@ -399,7 +512,9 @@ def _fixture_source():
     return src
 
 
-async def _wait_for_initial_setup(pilot, scr, *, timeout: float = 5.0):
+async def _wait_for_initial_setup(
+    pilot: _PickerPilot, scr: PickerScreen, *, timeout: float = 5.0
+) -> None:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         current = getattr(scr, "_setup_epoch", 0)
@@ -422,43 +537,67 @@ async def _wait_for_initial_setup(pilot, scr, *, timeout: float = 5.0):
     )
 
 
-async def _wait_for_launch_confirmation(pilot):
+async def _wait_for_launch_confirmation(pilot: _PickerPilot) -> None:
     from worktree_manager.launch_confirmation import _SavingLaunch
 
-    async with asyncio.timeout(10):
+    async def wait_until_saved() -> None:
         while any(isinstance(screen, _SavingLaunch) for screen in pilot.app.screen_stack):
             await pilot.pause(0.01)
+
+    await asyncio.wait_for(wait_until_saved(), timeout=10)
     await pilot.pause()
 
 
+async def _wait_for_picker_result(app: PickerApp, pilot: _PickerPilot) -> None:
+    async def wait_until_saved() -> None:
+        while app.result is None:
+            await pilot.pause(0.01)
+
+    await asyncio.wait_for(wait_until_saved(), timeout=10)
+
+
 @pytest.fixture(autouse=True)
-def _wait_for_non_live_run_test(monkeypatch):
-    original_run_test = PickerApp.run_test
+def _wait_for_non_live_run_test(monkeypatch: pytest.MonkeyPatch) -> None:
+    def wait_for_setup(
+        run_test: Callable[
+            Concatenate[PickerApp, _RunTestParams], AbstractAsyncContextManager[_PickerPilot]
+        ],
+    ) -> Callable[
+        Concatenate[PickerApp, _RunTestParams], AbstractAsyncContextManager[_PickerPilot]
+    ]:
+        def _run_test(
+            app: PickerApp, /, *args: _RunTestParams.args, **kwargs: _RunTestParams.kwargs
+        ) -> AbstractAsyncContextManager[_PickerPilot]:
+            return _ReadyRunTest(app, run_test(app, *args, **kwargs))
 
-    class _ReadyRunTest:
-        def __init__(self, app, inner):
-            self._app = app
-            self._inner = inner
+        return _run_test
 
-        async def __aenter__(self):
-            pilot = await self._inner.__aenter__()
-            if not getattr(self._app, "_live", False):
-                await _wait_for_initial_setup(
-                    pilot,
-                    self._app.query_one(PickerScreen),
-                )
-            return pilot
-
-        async def __aexit__(self, exc_type, exc, tb):
-            return await self._inner.__aexit__(exc_type, exc, tb)
-
-    def _run_test(app, *args, **kwargs):
-        return _ReadyRunTest(app, original_run_test(app, *args, **kwargs))
-
-    monkeypatch.setattr(PickerApp, "run_test", _run_test)
+    monkeypatch.setattr(PickerApp, "run_test", wait_for_setup(PickerApp.run_test))
 
 
-def test_provider_source_tab_scopes_by_canonical_source_id():
+class _ReadyRunTest(AbstractAsyncContextManager[_PickerPilot]):
+    def __init__(
+        self, app: PickerApp, inner: AbstractAsyncContextManager[_PickerPilot]
+    ) -> None:
+        self._app = app
+        self._inner = inner
+
+    async def __aenter__(self) -> _PickerPilot:
+        pilot = await self._inner.__aenter__()
+        if not getattr(self._app, "_live", False):
+            await _wait_for_initial_setup(pilot, self._app.query_one(PickerScreen))
+        return pilot
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: types.TracebackType | None,
+    ) -> bool | None:
+        return await self._inner.__aexit__(exc_type, exc, tb)
+
+
+def test_provider_source_tab_scopes_by_canonical_source_id() -> None:
     src = _fixture_source()
     provider_id = "provider-exec:example:target-1"
     provider_row = derive.norm(
@@ -517,53 +656,53 @@ def test_provider_source_tab_scopes_by_canonical_source_id():
     ]
 
     screen = PickerScreen(src, live=False)
-    screen.setup_sync_for_tests()
+    _worktree_controls(screen).setup_sync_for_tests()
     screen.machine_idx = 2
 
-    assert screen._scope_data() == [provider_row]
-    assert screen.button_set() == []
-    assert ("BTN", 0) not in screen.stops()
-    assert ("BTN", 0) not in screen.region_heads()
-    assert screen._pivot_machine() is None
+    assert _worktree_list(screen)._scope_data() == [provider_row]
+    assert _worktree_controls(screen).button_set() == []
+    assert ("BTN", 0) not in _worktree_controls(screen).stops()
+    assert ("BTN", 0) not in _worktree_controls(screen).region_heads()
+    assert _worktree_controls(screen)._pivot_machine() is None
     assert screen._session_action_verbs(provider_row) == ["Messages", "Refresh"]
     screen.sel = ("M", 0)
-    screen._activate()
+    _worktree_controls(screen)._activate()
     assert screen.sel == ("L", 0)
-    ok, message = screen._open_worktree_cli(
+    ok, message = _worktree_controls(screen)._open_worktree_cli(
         "provider-worktree-ffff",
         provider_id,
     )
     assert ok is False
     assert "read-only" in message
-    ok, message = screen._open_worktree_cli("provider-worktree-ffff")
+    ok, message = _worktree_controls(screen)._open_worktree_cli("provider-worktree-ffff")
     assert ok is False
     assert "ambiguous" in message
 
 
-def test_setup_uses_one_source_snapshot_for_tabs_and_loader():
+def test_setup_uses_one_source_snapshot_for_tabs_and_loader() -> None:
     src = _fixture_source()
     snapshot = (object(),)
-    seen = []
+    seen: list[tuple[str, tuple[object, ...] | None]] = []
     snapshot_calls = 0
 
     class _Loader:
-        def start(self):
+        def start(self) -> None:
             seen.append(("start", None))
 
-        def records(self):
+        def records(self) -> list[_Record]:
             return []
 
-        def counts(self):
+        def counts(self) -> tuple[int, int, int]:
             return (0, 1, 0)
 
-    def source_snapshot():
+    def source_snapshot() -> tuple[object, ...]:
         nonlocal snapshot_calls
         snapshot_calls += 1
         return snapshot
 
-    src.source_snapshot = source_snapshot
-    src.source_tabs = lambda sources: (
-        seen.append(("tabs", sources)) or [{
+    def source_tabs(sources: tuple[object, ...]) -> list[_Record]:
+        seen.append(("tabs", sources))
+        return [{
             "label": "anomalous-potato Win",
             "machine": "anomalous-potato",
             "env": "Win",
@@ -572,20 +711,24 @@ def test_setup_uses_one_source_snapshot_for_tabs_and_loader():
             "source_id": "machine-ssh:anomalous-potato:win",
             "capabilities": {},
         }]
-    )
-    src.make_loader = lambda sources: (
-        seen.append(("loader", sources)) or _Loader()
-    )
+
+    def make_loader(sources: tuple[object, ...]) -> _Loader:
+        seen.append(("loader", sources))
+        return _Loader()
+
+    src.source_snapshot = source_snapshot
+    src.source_tabs = source_tabs
+    src.make_loader = make_loader
 
     screen = PickerScreen(src, live=True)
-    screen.setup_sync_for_tests()
+    _worktree_controls(screen).setup_sync_for_tests()
 
     assert snapshot_calls == 1
     assert ("tabs", snapshot) in seen
     assert ("loader", snapshot) in seen
 
 
-def test_provider_selection_does_not_collide_with_machine_id4():
+def test_provider_selection_does_not_collide_with_machine_id4(monkeypatch: pytest.MonkeyPatch) -> None:
     src = _fixture_source()
     provider_id = "provider-exec:example:target-1"
     provider_row = derive.norm(
@@ -633,70 +776,70 @@ def test_provider_selection_does_not_collide_with_machine_id4():
     ]
 
     screen = PickerScreen(src, live=False)
-    screen.setup_sync_for_tests()
-    screen.ready_source_ids = lambda: {
+    _worktree_controls(screen).setup_sync_for_tests()
+    monkeypatch.setattr(screen, "ready_source_ids", lambda: {
         "machine-ssh:anomalous-potato:win",
         provider_id,
-    }
-    screen.ready_envs = lambda: {("anomalous-potato", "Win")}
+    })
+    monkeypatch.setattr(screen, "ready_envs", lambda: {("anomalous-potato", "Win")})
     screen.machine_idx = 0
-    rows = screen.list_records()
+    rows = _worktree_list(screen).list_records()
     provider_index = rows.index(provider_row)
     screen.sel = ("L", provider_index)
-    screen._wt_track_focus()
+    _worktree_list(screen)._wt_track_focus()
 
-    assert screen.wt_sel == {provider_row["selection_id"]}
-    assert screen._submenu_target() is provider_row
-    assert screen._session_action_verbs(screen._submenu_target()) == [
+    assert _worktree_list(screen).wt_sel == {provider_row["selection_id"]}
+    assert _worktree_controls(screen)._submenu_target() is provider_row
+    assert screen._session_action_verbs(_worktree_controls(screen)._submenu_target()) == [
         "Messages",
         "Refresh",
     ]
 
-    opened = []
-    screen._open_cleanup = lambda *, ids=None: opened.append(ids)
-    screen._run_maint_action("Cleanup", screen.wt_sel.ids)
+    opened: list[set[str] | None] = []
+    monkeypatch.setattr(screen, "_open_cleanup", lambda *, ids=None: opened.append(ids))
+    _worktree_controls(screen)._run_maint_action("Cleanup", _worktree_list(screen).wt_sel.ids)
     assert not opened
     assert screen.debug == "no eligible worktrees for cleanup"
 
 
-def test_maintenance_eliminated_from_nav():
+def test_maintenance_eliminated_from_nav() -> None:
     """#1427: Maintenance is a hidden anchor -- off the left rail and not under
     Configuration; the Worktrees pivot carries bulk Clean/Sync buttons instead."""
     src = _maint_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 40)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _worktree_list(scr).local_index()
             await pilot.pause()
             maint = next(i for i, p in enumerate(scr.pivots)
                          if p["kind"] == "maintenance")
             assert scr.pivots[maint]["placement"] == "hidden"
-            assert maint not in scr._left_pivots()
-            assert maint not in scr._config_pivots()
+            assert maint not in _worktree_controls(scr)._left_pivots()
+            assert maint not in _worktree_controls(scr)._config_pivots()
             # Worktrees pivot now exposes the bulk Clean/Sync buttons.
-            assert scr._kind() == "worktrees"
-            bset = scr.button_set()
+            assert _worktree_controls(scr)._kind() == "worktrees"
+            bset = _worktree_controls(scr).button_set()
             assert "K" in bset and "SY" in bset
 
     asyncio.run(run())
 
 
-def test_worktrees_clean_button_opens_dialog():
+def test_worktrees_clean_button_opens_dialog() -> None:
     """Activating the Clean button on the Worktrees row opens the cleanup
     dialog (the state-quick-select mini-picker), not the old pivot (#1427)."""
     src = _maint_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 40)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _worktree_list(scr).local_index()
             await pilot.pause()
             scr.sel = ("BTN", 0)
-            scr.btn_idx = scr.button_set().index("K")
-            scr._activate()
+            scr.btn_idx = _worktree_controls(scr).button_set().index("K")
+            _worktree_controls(scr)._activate()
             await pilot.pause()
             dlg = _scope_dlg(scr)
             assert dlg is not None                     # cleanup modal open
@@ -707,25 +850,25 @@ def test_worktrees_clean_button_opens_dialog():
     asyncio.run(run())
 
 
-def test_clean_focus_preview_dims_non_cleanable():
+def test_clean_focus_preview_dims_non_cleanable() -> None:
     """Focusing Clean dims worktree rows it would not touch (#1427)."""
     src = _maint_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 40)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _worktree_list(scr).local_index()
             scr.sel = ("BTN", 0)
-            scr.btn_idx = scr.button_set().index("K")
+            scr.btn_idx = _worktree_controls(scr).button_set().index("K")
             await pilot.pause()
-            rows = {getattr(v, "stop", None): v for v in scr.build_body(118)
-                    if getattr(v, "stop", None) and v.stop[0] == "L"}
+            rows = {stop: v for v in scr.build_body(118)
+                    if isinstance(stop := v.stop, tuple) and stop[0] == "L"}
             dimmed = {}
             for stop, vr in rows.items():
-                rec = vr.data
-                is_dim = any("grey35" in str(sp.style) for sp in vr.text.spans)
-                dimmed[rec["id4"]] = (is_dim, scr._cleanable(rec))
+                rec = cast(_Record, vr.data)
+                is_dim = any("grey35" in str(sp.style) for sp in cast(Text, vr.text).spans)
+                dimmed[rec["id4"]] = (is_dim, _worktree_controls(scr)._cleanable(rec))
             # Every non-cleanable, non-selected row is dimmed; cleanable rows are not.
             for _id, (is_dim, cleanable) in dimmed.items():
                 if not cleanable:
@@ -734,22 +877,22 @@ def test_clean_focus_preview_dims_non_cleanable():
     asyncio.run(run())
 
 
-def test_submenu_cleanup_opens_scoped_dialog():
+def test_submenu_cleanup_opens_scoped_dialog() -> None:
     """The per-worktree submenu Cleanup now runs the real op (scoped to that
     worktree), not a mock (#1427)."""
     src = _maint_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 40)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _worktree_list(scr).local_index()
             await pilot.pause()
             # Find a cleanable row and open its submenu.
-            recs = scr.list_records()
-            ci = next(i for i, r in enumerate(recs) if scr._cleanable(r))
+            recs = _worktree_list(scr).list_records()
+            ci = next(i for i, r in enumerate(recs) if _worktree_controls(scr)._cleanable(r))
             scr.sel = ("L", ci)
-            scr._open_submenu()
+            _worktree_controls(scr)._open_submenu()
             await pilot.pause()
             menu = _sub_menu(scr)
             assert menu is not None
@@ -764,21 +907,21 @@ def test_submenu_cleanup_opens_scoped_dialog():
     asyncio.run(run())
 
 
-def test_clean_modal_impact_list_reflects_buckets():
+def test_clean_modal_impact_list_reflects_buckets() -> None:
     """The Clean/Sync dialog is a native ScopeDlgScreen (#88 F4). Its read-only
     impact list names exactly the worktrees the enabled buckets select, and
     toggling a bucket OFF (via the real key pipeline) narrows that set live."""
     src = _maint_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 40)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _worktree_list(scr).local_index()
             await pilot.pause()
             scr.sel = ("BTN", 0)
-            scr.btn_idx = scr.button_set().index("K")
-            scr._activate()                       # open the Clean modal
+            scr.btn_idx = _worktree_controls(scr).button_set().index("K")
+            _worktree_controls(scr)._activate()                       # open the Clean modal
             await pilot.pause()
             dlg = _scope_dlg(scr)
             assert dlg is not None
@@ -787,7 +930,7 @@ def test_clean_modal_impact_list_reflects_buckets():
             assert union                          # bulk default: safe buckets on
             rows = dlg._impact_fn(union)
             id4_by_key = {
-                row["selection_id"]: row["id4"] for row in scr.cleanup_rows()
+                row["selection_id"]: row["id4"] for row in _worktree_list(scr).cleanup_rows()
             }
             assert {r[0] for r in rows} == {id4_by_key[key] for key in union}
             # Toggle the "Unused" bucket OFF through the real pipeline; the union
@@ -808,20 +951,20 @@ def test_clean_modal_impact_list_reflects_buckets():
     asyncio.run(run())
 
 
-def test_clean_modal_confirm_runs_on_union():
+def test_clean_modal_confirm_runs_on_union() -> None:
     """Tabbing to Confirm and pressing Enter dismisses the modal and starts the
     maintenance progress run over the enabled-bucket union."""
     src = _maint_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 40)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _worktree_list(scr).local_index()
             await pilot.pause()
             scr.sel = ("BTN", 0)
-            scr.btn_idx = scr.button_set().index("K")
-            scr._activate()
+            scr.btn_idx = _worktree_controls(scr).button_set().index("K")
+            _worktree_controls(scr)._activate()
             await pilot.pause()
             dlg = _scope_dlg(scr)
             assert dlg is not None
@@ -837,19 +980,19 @@ def test_clean_modal_confirm_runs_on_union():
     asyncio.run(run())
 
 
-def test_clean_modal_cancel_is_noop():
+def test_clean_modal_cancel_is_noop() -> None:
     """Esc on the Clean modal dismisses it without starting any run."""
     src = _maint_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 40)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _worktree_list(scr).local_index()
             await pilot.pause()
             scr.sel = ("BTN", 0)
-            scr.btn_idx = scr.button_set().index("K")
-            scr._activate()
+            scr.btn_idx = _worktree_controls(scr).button_set().index("K")
+            _worktree_controls(scr)._activate()
             await pilot.pause()
             assert _scope_dlg_open(scr)
             await pilot.press("escape")
@@ -860,7 +1003,7 @@ def test_clean_modal_cancel_is_noop():
     asyncio.run(run())
 
 
-def test_progress_screen_confirm_gate_cancel_via_keyboard(monkeypatch):
+def test_progress_screen_confirm_gate_cancel_via_keyboard(monkeypatch: pytest.MonkeyPatch) -> None:
     """#88 F4: the maintenance progress run is a native ProgressScreen. A
     beyond-clean (gated) run opens the modal in its confirm-gate state; Esc
     through the real keyboard pipeline cancels it -- the screen dismisses and the
@@ -870,13 +1013,13 @@ def test_progress_screen_confirm_gate_cancel_via_keyboard(monkeypatch):
 
     monkeypatch.setattr(data_ssh, "machine_key_map", lambda: {})
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False, mock_mode=True)
         async with app.run_test(size=(118, 40)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _worktree_list(scr).local_index()
             await pilot.pause()
-            scr._open_cleanup()                   # bulk -> unused/convo -> gated
+            _worktree_controls(scr)._open_cleanup()                   # bulk -> unused/convo -> gated
             await pilot.pause()
             assert _scope_dlg(scr) is not None
             await pilot.press("tab")              # section 0 -> Confirm button
@@ -894,23 +1037,23 @@ def test_progress_screen_confirm_gate_cancel_via_keyboard(monkeypatch):
     asyncio.run(run())
 
 
-def test_progress_screen_armed_run_advances_and_closes():
+def test_progress_screen_armed_run_advances_and_closes() -> None:
     """#88 F4: an armed (clean-only) run opens the native ProgressScreen live,
     advances the mock walker to done, and Enter through the real keyboard closes
     it -- the screen dismisses and the engine clears the run."""
     src = _maint_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False, mock_mode=True)
         async with app.run_test(size=(118, 40)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _worktree_list(scr).local_index()
             await pilot.pause()
             clean_key = next(
-                row["selection_id"] for row in scr.cleanup_rows()
+                row["selection_id"] for row in _worktree_list(scr).cleanup_rows()
                 if row["id4"] == "cl00"
             )
-            scr._open_cleanup(ids={clean_key})    # clean bucket only -> armed
+            _worktree_controls(scr)._open_cleanup(ids={clean_key})    # clean bucket only -> armed
             await pilot.pause()
             dlg = _scope_dlg(scr)
             assert dlg is not None
@@ -925,7 +1068,7 @@ def test_progress_screen_armed_run_advances_and_closes():
             for _ in range(200):
                 if scr.progress["done"]:
                     break
-                scr._advance_progress()
+                _worktree_controls(scr)._advance_progress()
             assert scr.progress["done"] is True
             await pilot.press("enter")            # close the done run
             await pilot.pause()
@@ -937,31 +1080,31 @@ def test_progress_screen_armed_run_advances_and_closes():
 
 # ── #2228 Phase 2b: unified Worktrees Space-select / Enter-action-menu ────────
 
-def test_worktrees_space_toggles_selection():
+def test_worktrees_space_toggles_selection() -> None:
     """Space on a Worktrees row toggles it in the list multi-select (not the
     old open-submenu behavior)."""
     src = _maint_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 40)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _worktree_list(scr).local_index()
             await pilot.pause()
-            recs = scr.list_records()
+            recs = _worktree_list(scr).list_records()
             assert recs
             wid = recs[0]["selection_id"]
             scr.sel = ("L", 0)
             scr._dispatch_key("space")
-            assert wid in scr.wt_sel
+            assert wid in _worktree_list(scr).wt_sel
             assert not _sub_menu_open(scr)        # Space no longer opens submenu
             scr._dispatch_key("space")
-            assert wid not in scr.wt_sel
+            assert wid not in _worktree_list(scr).wt_sel
 
     asyncio.run(run())
 
 
-def test_worktrees_view_component_renders_body():
+def test_worktrees_view_component_renders_body() -> None:
     """F5 slice 7: the Worktrees-list body is rendered by an encapsulated
     ``WorktreesView`` component, not inlined in ``build_body``. Assert (a) the
     engine exposes a ``worktrees_view`` component; (b) build_body routes the
@@ -972,11 +1115,11 @@ def test_worktrees_view_component_renders_body():
     from worktree_manager.production_picker.picker_tui.engine import WorktreesView
     src = _maint_source()
 
-    async def run():
+    async def run() -> None:
             app = PickerApp(src, live=False)
             async with app.run_test(size=(118, 40)) as pilot:
                 scr = app.query_one(PickerScreen)
-                scr.machine_idx = scr.local_index()
+                scr.machine_idx = _worktree_list(scr).local_index()
                 scr.real_ops = True
                 await pilot.pause()
 
@@ -992,24 +1135,24 @@ def test_worktrees_view_component_renders_body():
                 vrows = scr.build_body(118)
                 stops = [getattr(v, "stop", None) for v in vrows]
                 assert ("BTN", 0) in stops
-                n_rows = len(scr.list_records())
+                n_rows = len(_worktree_list(scr).list_records())
                 assert n_rows > 0
                 assert sum(1 for s in stops if s and s[0] == "L") == n_rows
                 assert any(
-                    getattr(v, "stop", None) and v.stop[0] == "L"
+                    isinstance(v.stop, tuple) and v.stop[0] == "L"
                     and getattr(v, "pin_section", None) is not None
                     for v in vrows)
 
     asyncio.run(run())
 
 
-def _resources_source():
+def _resources_source() -> _FixtureSource:
     """One worktree carrying two held claims (a PR + a child worktree) and one
     released claim, plus a worktree with no claims at all -- exercises #6443/
     upstream #1979's asset-hint tile line and the action-menu asset detail."""
     derive.NOW = datetime.datetime(2026, 6, 27, 18, 0, 0)
     local = ("anomalous-potato", "Win")
-    raws = [
+    raws: list[_Record] = [
         {"id": "anomalous-potato-win-hasassets", "title": "Has assets",
          "status": "active", "started_at": "2026-06-27T17:00:00",
          "resources": [
@@ -1022,7 +1165,7 @@ def _resources_source():
         {"id": "anomalous-potato-win-noassets", "title": "No assets",
          "status": "active", "started_at": "2026-06-27T16:00:00"},
     ]
-    src = types.SimpleNamespace()
+    src = _FixtureSource()
     src.LOCAL = local
     src.is_local = lambda m, e: (m, e) == src.LOCAL
     src.LOCAL_LABEL = "anomalous-potato · win"
@@ -1033,7 +1176,7 @@ def _resources_source():
     return src
 
 
-def test_asset_hint_line_renders_only_held_claim_kinds():
+def test_asset_hint_line_renders_only_held_claim_kinds() -> None:
     """#6443/upstream #1979, superseded by the "Title: Activity" simplification:
     the tile's detail line no longer spells out the per-kind hint at all --
     any held claim (active/at-rest; a released claim doesn't count) collapses
@@ -1043,13 +1186,13 @@ def test_asset_hint_line_renders_only_held_claim_kinds():
     for where the full per-claim detail now lives)."""
     src = _resources_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 40)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _worktree_list(scr).local_index()
             await pilot.pause()
-            recs = {r["title"]: r for r in scr.list_records()}
+            recs = {r["title"]: r for r in _worktree_list(scr).list_records()}
 
             with_assets = recs["Has assets"]
             assert with_assets["asset_hints"]["hints"] == ["PR", "WT"]
@@ -1072,19 +1215,19 @@ def test_asset_hint_line_renders_only_held_claim_kinds():
     asyncio.run(run())
 
 
-def test_sub_menu_header_shows_full_asset_detail():
+def test_sub_menu_header_shows_full_asset_detail() -> None:
     """#6443/upstream #1979: full per-claim detail (kind + ref/note) is
     available in the row's action menu even though the tile line only shows
     bounded type/count hints -- the width-constrained-tile escape hatch."""
     src = _resources_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 40)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _worktree_list(scr).local_index()
             await pilot.pause()
-            recs = scr.list_records()
+            recs = _worktree_list(scr).list_records()
             idx = next(i for i, r in enumerate(recs)
                        if r["title"] == "Has assets")
             scr.sel = ("L", idx)
@@ -1117,7 +1260,7 @@ def test_sub_menu_header_shows_full_asset_detail():
     asyncio.run(run())
 
 
-def _many_claims_source(n=40):
+def _many_claims_source(n: int = 40) -> _FixtureSource:
     """A worktree carrying an unusually large number of held claims -- the
     exact overflow scenario the fold-the-claims-list follow-up fixes: the old
     inline "assets:" header listing would have pushed the Actions menu's
@@ -1133,7 +1276,7 @@ def _many_claims_source(n=40):
              for i in range(n)
          ]},
     ]
-    src = types.SimpleNamespace()
+    src = _FixtureSource()
     src.LOCAL = local
     src.is_local = lambda m, e: (m, e) == src.LOCAL
     src.LOCAL_LABEL = "anomalous-potato · win"
@@ -1144,20 +1287,20 @@ def _many_claims_source(n=40):
     return src
 
 
-def test_sub_menu_header_never_grows_unbounded_with_many_claims():
+def test_sub_menu_header_never_grows_unbounded_with_many_claims() -> None:
     """A worktree with dozens of held claims must not blow the Actions menu's
     header past a handful of fixed lines: the core verb list (and "View
     details" itself) stays reachable without a scrollbar, and the FULL claim
     list is only ever rendered inside the "View details" card."""
     src = _many_claims_source(40)
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 40)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _worktree_list(scr).local_index()
             await pilot.pause()
-            recs = scr.list_records()
+            recs = _worktree_list(scr).list_records()
             idx = next(i for i, r in enumerate(recs) if r["title"] == "Many claims")
             scr.sel = ("L", idx)
             scr._dispatch_key("enter")
@@ -1184,20 +1327,20 @@ def test_sub_menu_header_never_grows_unbounded_with_many_claims():
     asyncio.run(run())
 
 
-def test_worktrees_enter_without_selection_opens_submenu():
+def test_worktrees_enter_without_selection_opens_submenu() -> None:
     """Enter on a row with no multi-selection opens that row's sub-menu (which
     carries Open/Resume) -- the primary flow is preserved."""
     src = _maint_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 40)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _worktree_list(scr).local_index()
             await pilot.pause()
-            assert scr.list_records()
+            assert _worktree_list(scr).list_records()
             scr.sel = ("L", 0)
-            assert not scr.wt_sel
+            assert not _worktree_list(scr).wt_sel
             scr._dispatch_key("enter")
             await pilot.pause()
             menu = _sub_menu(scr)
@@ -1207,22 +1350,22 @@ def test_worktrees_enter_without_selection_opens_submenu():
     asyncio.run(run())
 
 
-def test_worktrees_enter_with_single_selection_opens_submenu():
+def test_worktrees_enter_with_single_selection_opens_submenu() -> None:
     """Enter with exactly ONE worktree selected opens that row's sub-menu
     (Open/Resume/…), not the bulk menu -- the operator must not have to deselect
     it first to act on it (#2258 follow-up, request 1)."""
     src = _maint_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 40)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _worktree_list(scr).local_index()
             await pilot.pause()
-            assert scr.list_records()
+            assert _worktree_list(scr).list_records()
             scr.sel = ("L", 0)
             scr._dispatch_key("space")               # select exactly one row
-            assert len(scr.wt_sel) == 1
+            assert len(_worktree_list(scr).wt_sel) == 1
             scr._dispatch_key("enter")               # -> per-row submenu
             await pilot.pause()
             assert not _maint_menu_open(scr)
@@ -1233,22 +1376,22 @@ def test_worktrees_enter_with_single_selection_opens_submenu():
     asyncio.run(run())
 
 
-def test_worktrees_enter_with_multi_selection_opens_bulk_menu():
+def test_worktrees_enter_with_multi_selection_opens_bulk_menu() -> None:
     """Enter with MORE THAN ONE worktree selected opens the bulk action menu for
     the set, not a per-row submenu."""
     src = _maint_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 40)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _worktree_list(scr).local_index()
             await pilot.pause()
-            recs = scr.list_records()
-            cleanable = [i for i, r in enumerate(recs) if scr._cleanable(r)]
+            recs = _worktree_list(scr).list_records()
+            cleanable = [i for i, r in enumerate(recs) if _worktree_controls(scr)._cleanable(r)]
             if len(cleanable) < 2:
                 return
-            scr.wt_sel.replace({
+            _worktree_list(scr).wt_sel.replace({
                 recs[cleanable[0]]["selection_id"],
                 recs[cleanable[1]]["selection_id"],
             })
@@ -1263,24 +1406,24 @@ def test_worktrees_enter_with_multi_selection_opens_bulk_menu():
     asyncio.run(run())
 
 
-def test_worktrees_bulk_menu_routes_to_scoped_cleanup():
+def test_worktrees_bulk_menu_routes_to_scoped_cleanup() -> None:
     """Choosing Cleanup in the bulk menu opens the Clean dialog scoped to the
     selected set."""
     src = _maint_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 40)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _worktree_list(scr).local_index()
             await pilot.pause()
-            recs = scr.list_records()
-            cleanable = [i for i, r in enumerate(recs) if scr._cleanable(r)]
+            recs = _worktree_list(scr).list_records()
+            cleanable = [i for i, r in enumerate(recs) if _worktree_controls(scr)._cleanable(r)]
             if not cleanable:
                 return
             scr.sel = ("L", cleanable[0])
             scr._dispatch_key("space")
-            scr._open_wt_action_menu()
+            _worktree_controls(scr)._open_wt_action_menu()
             await pilot.pause()
             menu = _maint_menu(scr)
             assert menu is not None
@@ -1296,23 +1439,23 @@ def test_worktrees_bulk_menu_routes_to_scoped_cleanup():
     asyncio.run(run())
 
 
-def test_submenu_offers_finalize_for_convo_unused():
+def test_submenu_offers_finalize_for_convo_unused() -> None:
     """A conversation-only / unused worktree's sub-menu offers Finalize
     (#2258 follow-up, request 3)."""
     src = _maint_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 40)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _worktree_list(scr).local_index()
             await pilot.pause()
-            recs = scr.list_records()
+            recs = _worktree_list(scr).list_records()
             for bucket in ("conversation", "unused"):
                 rec = next(r for r in recs if r["cleanup_bucket"] == bucket)
                 scr.sel = ("L", recs.index(rec))
-                scr.wt_sel.replace({rec["selection_id"]})
-                scr._open_submenu()
+                _worktree_list(scr).wt_sel.replace({rec["selection_id"]})
+                _worktree_controls(scr)._open_submenu()
                 await pilot.pause()
                 menu = _sub_menu(scr)
                 assert menu is not None
@@ -1322,8 +1465,8 @@ def test_submenu_offers_finalize_for_convo_unused():
             # A merged worktree uses the same canonical Finalize path.
             clean = next(r for r in recs if r["cleanup_bucket"] == "clean")
             scr.sel = ("L", recs.index(clean))
-            scr.wt_sel.replace({clean["selection_id"]})
-            scr._open_submenu()
+            _worktree_list(scr).wt_sel.replace({clean["selection_id"]})
+            _worktree_controls(scr)._open_submenu()
             await pilot.pause()
             menu = _sub_menu(scr)
             assert menu is not None
@@ -1332,29 +1475,29 @@ def test_submenu_offers_finalize_for_convo_unused():
     asyncio.run(run())
 
 
-def test_bulk_menu_offers_stop_and_finalize():
+def test_bulk_menu_offers_stop_and_finalize() -> None:
     """The bulk action menu offers Stop when any selected worktree has a live
     mux, and Finalize when any is conversation-only / unused (#2258 follow-up,
     requests 2 + 3)."""
     src = _maint_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 40)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _worktree_list(scr).local_index()
             await pilot.pause()
-            recs = scr.list_records()
+            recs = _worktree_list(scr).list_records()
             convo = next(r for r in recs if r["cleanup_bucket"] == "conversation")
             unused = next(r for r in recs if r["cleanup_bucket"] == "unused")
             active = next(r for r in recs if r["cleanup_bucket"] == "active")
             active["mux_live"] = True             # make it a live session
-            scr.wt_sel.replace({
+            _worktree_list(scr).wt_sel.replace({
                 convo["selection_id"],
                 unused["selection_id"],
                 active["selection_id"],
             })
-            scr._open_wt_action_menu()
+            _worktree_controls(scr)._open_wt_action_menu()
             await pilot.pause()
             menu = _maint_menu(scr)
             assert menu is not None
@@ -1364,22 +1507,22 @@ def test_bulk_menu_offers_stop_and_finalize():
     asyncio.run(run())
 
 
-def test_start_finalize_builds_confirmed_op():
+def test_start_finalize_builds_confirmed_op() -> None:
     """_start_finalize accepts supported rows and builds an
     UNARMED finalize progress run (confirm gate before it executes)."""
     src = _maint_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 40)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _worktree_list(scr).local_index()
             await pilot.pause()
-            recs = scr.list_records()
+            recs = _worktree_list(scr).list_records()
             convo = next(r for r in recs if r["cleanup_bucket"] == "conversation")
             unused = next(r for r in recs if r["cleanup_bucket"] == "unused")
             clean = next(r for r in recs if r["cleanup_bucket"] == "clean")
-            scr._start_finalize([convo, unused, clean])
+            _worktree_controls(scr)._start_finalize([convo, unused, clean])
             assert scr.progress is not None
             assert scr.progress["op"] == "finalize"
             assert scr.progress["verb"] == "Finalize"
@@ -1389,22 +1532,22 @@ def test_start_finalize_builds_confirmed_op():
     asyncio.run(run())
 
 
-def test_start_stop_filters_live_and_arms(monkeypatch):
+def test_start_stop_filters_live_and_arms(monkeypatch: pytest.MonkeyPatch) -> None:
     """_start_stop accepts a list, keeps only live-mux rows, and builds an armed
     restart run (#2258 follow-up, request 2 aggregate). Uses mock mode so no
     real session is restarted."""
     src = _maint_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False, mock_mode=True)
         async with app.run_test(size=(118, 40)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _worktree_list(scr).local_index()
             await pilot.pause()
-            recs = scr.list_records()
+            recs = _worktree_list(scr).list_records()
             recs[0]["mux_live"] = True
             recs[1]["mux_live"] = False
-            scr._start_stop([recs[0], recs[1]])
+            _worktree_controls(scr)._start_stop([recs[0], recs[1]])
             assert scr.progress["op"] == "restart"
             assert scr.progress["verb"] == "Stop"
             assert scr.progress["armed"] is True
@@ -1412,55 +1555,55 @@ def test_start_stop_filters_live_and_arms(monkeypatch):
             # Nothing live -> no-op, no progress dialog.
             scr.progress = None
             recs[2]["mux_live"] = False
-            scr._start_stop([recs[2]])
+            _worktree_controls(scr)._start_stop([recs[2]])
             assert scr.progress is None
 
     asyncio.run(run())
 
 
-def test_worktrees_checkbox_always_shown():
+def test_worktrees_checkbox_always_shown() -> None:
     """NF5-5 (#88): the per-row checkbox glyph is *always* shown (a
     mouse-discoverable multi-select affordance) -- ``☑`` for selected rows and
     ``☐`` otherwise -- rather than hidden until a multi-select set is held."""
     src = _maint_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 40)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _worktree_list(scr).local_index()
             await pilot.pause()
-            recs = scr.list_records()
+            recs = _worktree_list(scr).list_records()
             if len(recs) < 2:
                 return
 
-            def boxes():
-                out = {}
+            def boxes() -> dict[str, str]:
+                out: dict[str, str] = {}
                 for v in scr.build_body(118):
                     stop = getattr(v, "stop", None)
                     if stop and stop[0] == "L":
                         c = v.text.plain[0]
                         if c in "☐☑":
-                            out[v.data["id4"]] = c
+                            out[cast(_Record, v.data)["id4"]] = c
                 return out
 
             # Nothing selected -> every row still shows an (empty) checkbox.
             scr.sel = ("L", 0)
-            scr.wt_sel.clear()
+            _worktree_list(scr).wt_sel.clear()
             b = boxes()
             assert len(b) == len(recs)
             assert all(c == "☐" for c in b.values())
 
             # Select one -> that row shows ☑, the rest ☐.
             target = recs[0]["id4"]
-            scr.wt_sel.replace({recs[0]["selection_id"]})
+            _worktree_list(scr).wt_sel.replace({recs[0]["selection_id"]})
             scr.sel = ("L", 1)
             b = boxes()
             assert b.get(target) == "☑"
             assert all(b[k] == "☐" for k in b if k != target)
 
             # Multiple selected -> multiple ☑, still with focus on a selected row.
-            scr.wt_sel.replace({
+            _worktree_list(scr).wt_sel.replace({
                 recs[0]["selection_id"], recs[1]["selection_id"]
             })
             scr.sel = ("L", 0)
@@ -1473,79 +1616,79 @@ def test_worktrees_checkbox_always_shown():
 
 # ---- Phase 3: keyboard-accessible multi-selection (#2258) ----
 
-def _wt_scr(pilot_body):
+def _wt_scr(pilot_body: Callable[[PickerScreen], Awaitable[None]]) -> None:
     """Boilerplate: build a fixture-backed Worktrees screen on the local tab and
     hand it to ``pilot_body(scr)`` with focus seeded on the first list row."""
     src = _maint_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 40)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _worktree_list(scr).local_index()
             await pilot.pause()
-            assert scr.list_records()
+            assert _worktree_list(scr).list_records()
             await pilot_body(scr)
 
     asyncio.run(run())
 
 
-def test_arrow_moves_focus_and_selection_follows():
+def test_arrow_moves_focus_and_selection_follows() -> None:
     """P3-1: plain Up/Down move focus AND collapse selection to just the focused
     row (single-select tracks focus)."""
-    async def body(scr):
-        ids = [r["selection_id"] for r in scr.list_records()]
+    async def body(scr: PickerScreen) -> None:
+        ids = [r["selection_id"] for r in _worktree_list(scr).list_records()]
         scr.sel = ("L", 0)
-        scr._wt_track_focus()             # seed: focus follows to row 0
-        assert scr.wt_sel == {ids[0]}
+        _worktree_list(scr)._wt_track_focus()             # seed: focus follows to row 0
+        assert _worktree_list(scr).wt_sel == {ids[0]}
         scr._dispatch_key("down")
         assert scr.sel == ("L", 1)
-        assert scr.wt_sel == {ids[1]}     # collapsed to the new focus
+        assert _worktree_list(scr).wt_sel == {ids[1]}     # collapsed to the new focus
         scr._dispatch_key("down")
-        assert scr.wt_sel == {ids[2]}
+        assert _worktree_list(scr).wt_sel == {ids[2]}
         scr._dispatch_key("up")
-        assert scr.wt_sel == {ids[1]}
+        assert _worktree_list(scr).wt_sel == {ids[1]}
 
     _wt_scr(body)
 
 
-def test_arrow_out_of_list_clears_selection():
+def test_arrow_out_of_list_clears_selection() -> None:
     """P3-1: when a plain arrow moves focus off the list, the selection follows
     it to nothing."""
-    async def body(scr):
+    async def body(scr: PickerScreen) -> None:
         scr.sel = ("L", 0)
-        scr._wt_track_focus()
-        assert scr.wt_sel
+        _worktree_list(scr)._wt_track_focus()
+        assert _worktree_list(scr).wt_sel
         scr._dispatch_key("up")              # ("L",0) -> ("BTN",0), leaves the list
         assert scr.sel[0] != "L"
-        assert not scr.wt_sel
+        assert not _worktree_list(scr).wt_sel
 
     _wt_scr(body)
 
 
-def test_shift_arrow_extends_range_from_anchor():
+def test_shift_arrow_extends_range_from_anchor() -> None:
     """P3-2: Shift+Down/Up extend a contiguous range from the anchor row set when
     the gesture began."""
-    async def body(scr):
-        ids = [r["selection_id"] for r in scr.list_records()]
+    async def body(scr: PickerScreen) -> None:
+        ids = [r["selection_id"] for r in _worktree_list(scr).list_records()]
         assert len(ids) >= 4
         scr.sel = ("L", 1)                # anchor seeds here on first shift move
         scr._dispatch_key("shift+down")
         assert scr.sel == ("L", 2)
-        assert scr.wt_sel == {ids[1], ids[2]}
+        assert _worktree_list(scr).wt_sel == {ids[1], ids[2]}
         scr._dispatch_key("shift+down")
-        assert scr.wt_sel == {ids[1], ids[2], ids[3]}
+        assert _worktree_list(scr).wt_sel == {ids[1], ids[2], ids[3]}
         scr._dispatch_key("shift+up")        # shrink back toward the anchor
         assert scr.sel == ("L", 2)
-        assert scr.wt_sel == {ids[1], ids[2]}
+        assert _worktree_list(scr).wt_sel == {ids[1], ids[2]}
 
     _wt_scr(body)
 
 
-def test_shift_arrow_clamps_inside_list():
+def test_shift_arrow_clamps_inside_list() -> None:
     """P3-2: a range gesture never steps focus out of the list."""
-    async def body(scr):
-        n = len(scr.list_records())
+    async def body(scr: PickerScreen) -> None:
+        n = len(_worktree_list(scr).list_records())
         scr.sel = ("L", n - 1)
         scr._dispatch_key("shift+down")      # already at the bottom
         assert scr.sel == ("L", n - 1)
@@ -1553,82 +1696,82 @@ def test_shift_arrow_clamps_inside_list():
     _wt_scr(body)
 
 
-def test_space_is_additive_and_reseats_anchor():
+def test_space_is_additive_and_reseats_anchor() -> None:
     """P3-3: Space toggles the focused row independently (does not collapse the
     rest) and re-seats the range anchor there, so a following Shift+arrow
     extends the contiguous range from *that* row (range-replace, dropping the
     earlier non-contiguous add -- the native list model)."""
-    async def body(scr):
-        ids = [r["selection_id"] for r in scr.list_records()]
+    async def body(scr: PickerScreen) -> None:
+        ids = [r["selection_id"] for r in _worktree_list(scr).list_records()]
         scr.sel = ("L", 0)
         scr._dispatch_key("space")           # additive select row 0
         scr.sel = ("L", 2)
         scr._dispatch_key("space")           # additive select row 2 (row 0 kept)
-        assert scr.wt_sel == {ids[0], ids[2]}
+        assert _worktree_list(scr).wt_sel == {ids[0], ids[2]}
         assert scr.wt_anchor == 2         # Space re-seated the anchor
         scr._dispatch_key("shift+down")      # extend the range from row 2
         assert scr.sel == ("L", 3)
-        assert scr.wt_sel == {ids[2], ids[3]}
+        assert _worktree_list(scr).wt_sel == {ids[2], ids[3]}
 
     _wt_scr(body)
 
 
-def test_ctrl_arrow_moves_focus_only():
+def test_ctrl_arrow_moves_focus_only() -> None:
     """P3-4: Ctrl+Up/Down move focus without disturbing the selection or the
     range anchor."""
-    async def body(scr):
-        ids = [r["selection_id"] for r in scr.list_records()]
+    async def body(scr: PickerScreen) -> None:
+        ids = [r["selection_id"] for r in _worktree_list(scr).list_records()]
         scr.sel = ("L", 0)
         scr._dispatch_key("space")           # build a selection at row 0
         scr._dispatch_key("ctrl+down")       # move focus only
         assert scr.sel == ("L", 1)
-        assert scr.wt_sel == {ids[0]}     # selection untouched
+        assert _worktree_list(scr).wt_sel == {ids[0]}     # selection untouched
         scr._dispatch_key("ctrl+down")
         assert scr.sel == ("L", 2)
-        assert scr.wt_sel == {ids[0]}
+        assert _worktree_list(scr).wt_sel == {ids[0]}
 
     _wt_scr(body)
 
 
-def test_escape_collapses_selection_before_quit():
+def test_escape_collapses_selection_before_quit() -> None:
     """P3-5: Esc with >1 selected collapses to the focused row and does NOT open
     the quit-confirm; a second Esc (nothing to collapse) reaches it (#1429)."""
-    async def body(scr):
-        ids = [r["selection_id"] for r in scr.list_records()]
+    async def body(scr: PickerScreen) -> None:
+        ids = [r["selection_id"] for r in _worktree_list(scr).list_records()]
         scr.sel = ("L", 1)
         scr._dispatch_key("shift+down")
         scr._dispatch_key("shift+down")      # rows 1..3 selected
-        assert len(scr.wt_sel) == 3
+        assert len(_worktree_list(scr).wt_sel) == 3
         scr._dispatch_key("escape")          # collapse, not quit
         assert not _quit_modal_open(scr)
-        assert scr.wt_sel == {ids[scr.sel[1]]}
+        assert _worktree_list(scr).wt_sel == {ids[scr.sel[1]]}
         scr._dispatch_key("escape")          # nothing left to collapse -> quit prompt
         assert _quit_modal_open(scr)
 
     _wt_scr(body)
 
 
-def test_escape_outside_list_clears_to_nothing():
+def test_escape_outside_list_clears_to_nothing() -> None:
     """P3-5: with focus outside the list, Esc collapses a built-up selection to
     nothing (still not a quit)."""
-    async def body(scr):
+    async def body(scr: PickerScreen) -> None:
         scr.sel = ("L", 1)
         scr._dispatch_key("shift+down")
         scr._dispatch_key("shift+down")
-        assert len(scr.wt_sel) == 3
+        assert len(_worktree_list(scr).wt_sel) == 3
         scr.sel = ("BTN", 0)              # tabbed away; selection persists
         scr._dispatch_key("escape")
         assert not _quit_modal_open(scr)
-        assert not scr.wt_sel
+        assert not _worktree_list(scr).wt_sel
 
     _wt_scr(body)
 
 
-def test_tab_preserves_selection_and_remembers_focus():
+def test_tab_preserves_selection_and_remembers_focus() -> None:
     """P3-6: Tab out of and back into the list keeps the selection and restores
     the last-focused row."""
-    async def body(scr):
-        ids = [r["selection_id"] for r in scr.list_records()]
+    async def body(scr: PickerScreen) -> None:
+        ids = [r["selection_id"] for r in _worktree_list(scr).list_records()]
         scr.sel = ("L", 2)
         scr._dispatch_key("space")           # select row 2, focus row 2
         # Tab out to another region, then keep tabbing back around to the list.
@@ -1640,81 +1783,81 @@ def test_tab_preserves_selection_and_remembers_focus():
             seen.add(key)
             scr._dispatch_key("tab")
         assert scr.sel == ("L", 2)        # focus restored
-        assert scr.wt_sel == {ids[2]}     # selection preserved
+        assert _worktree_list(scr).wt_sel == {ids[2]}     # selection preserved
 
     _wt_scr(body)
 
 
-def test_selection_survives_reload_and_focus_rehomes_by_index():
+def test_selection_survives_reload_and_focus_rehomes_by_index() -> None:
     """P3-7: after an operation reloads the list, surviving rows stay selected, a
     deleted row drops from the selection, and focus stays at the equivalent
     index (clamped)."""
     src = _maint_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 40)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _worktree_list(scr).local_index()
             await pilot.pause()
-            recs = scr.list_records()
+            recs = _worktree_list(scr).list_records()
             ids = [r["selection_id"] for r in recs]
             assert len(ids) >= 3
             # Select the first three rows; focus the last of them.
-            scr.wt_sel.replace(set(ids[:3]))
+            _worktree_list(scr).wt_sel.replace(set(ids[:3]))
             scr.sel = ("L", 2)
             # Simulate the operation deleting rows[0] (e.g. a Clean removed it):
             # the reloaded source no longer emits that worktree.
             gone = recs[0]["raw"]["id"]
             base = src.load
             src.load = lambda: [r for r in base() if r["raw"]["id"] != gone]
-            scr._refresh_after_maint({"recs": [{"machine": "anomalous-potato",
+            _worktree_controls(scr)._refresh_after_maint({"recs": [{"machine": "anomalous-potato",
                                                 "env": "Win"}]})
-            survivors = {r["selection_id"] for r in scr.list_records()}
+            survivors = {r["selection_id"] for r in _worktree_list(scr).list_records()}
             assert ids[0] not in survivors               # deleted row is gone
-            assert scr.wt_sel == {ids[1], ids[2]}         # survivors stay selected
-            assert ids[0] not in scr.wt_sel               # dropped from selection
+            assert _worktree_list(scr).wt_sel == {ids[1], ids[2]}         # survivors stay selected
+            assert ids[0] not in _worktree_list(scr).wt_sel               # dropped from selection
             assert scr.sel[0] == "L"                      # focus stayed in the list
-            assert scr.sel[1] < len(scr.list_records())   # and at a valid index
+            assert scr.sel[1] < len(_worktree_list(scr).list_records())   # and at a valid index
 
     asyncio.run(run())
 
 
-def test_reconcile_wt_sel_noop_on_empty_reload():
+def test_reconcile_wt_sel_noop_on_empty_reload() -> None:
     """P3-7: while a live reload is momentarily empty, reconcile is a no-op so a
     transient empty frame never clobbers a built-up selection."""
     src = _maint_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 40)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _worktree_list(scr).local_index()
             await pilot.pause()
-            ids = [r["selection_id"] for r in scr.list_records()]
-            scr.wt_sel.replace(set(ids[:2]))
+            ids = [r["selection_id"] for r in _worktree_list(scr).list_records()]
+            _worktree_list(scr).wt_sel.replace(set(ids[:2]))
             scr.data = []                     # nothing loaded yet
-            scr._reconcile_wt_sel()
-            assert scr.wt_sel == set(ids[:2])  # preserved, not cleared
+            _worktree_list(scr)._reconcile_wt_sel()
+            assert _worktree_list(scr).wt_sel == set(ids[:2])  # preserved, not cleared
 
     asyncio.run(run())
 
 
-def test_live_reconcile_deferred_until_reload_settles():
+def test_live_reconcile_deferred_until_reload_settles() -> None:
     """P3-7: in live mode the post-op reconcile waits for the touched machine to
     finish reloading -- a 'loading' state leaves the selection untouched, and it
     only drops the deleted row once the machine reports 'ready'."""
     src = _maint_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 40)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _worktree_list(scr).local_index()
             await pilot.pause()
-            recs = scr.list_records()
+            recs = _worktree_list(scr).list_records()
             ids = [r["selection_id"] for r in recs]
-            scr.wt_sel.replace(set(ids[:3]))
+            _worktree_list(scr).wt_sel.replace(set(ids[:3]))
             # Fake a live loader whose reload is still in flight.
             state_holder = {"s": "loading"}
             scr.loader = types.SimpleNamespace(
@@ -1722,29 +1865,29 @@ def test_live_reconcile_deferred_until_reload_settles():
             scr._wt_reconcile_after = {("anomalous-potato", "Win")}
 
             # Still loading -> reconcile is deferred, selection intact.
-            scr._process_pending_wt_reconcile()
+            _worktree_list(scr)._process_pending_wt_reconcile()
             assert scr._wt_reconcile_after is not None
-            assert scr.wt_sel == set(ids[:3])
+            assert _worktree_list(scr).wt_sel == set(ids[:3])
 
             # The reload lands with recs[0] removed and the machine ready.
             gone = recs[0]["raw"]["id"]
             scr.data = [r for r in scr.data if (r.get("raw") or {}).get("id") != gone]
             state_holder["s"] = "ready"
-            scr._process_pending_wt_reconcile()
+            _worktree_list(scr)._process_pending_wt_reconcile()
             assert scr._wt_reconcile_after is None
-            assert ids[0] not in scr.wt_sel               # deleted row dropped
-            assert scr.wt_sel == {ids[1], ids[2]}         # survivors kept
+            assert ids[0] not in _worktree_list(scr).wt_sel               # deleted row dropped
+            assert _worktree_list(scr).wt_sel == {ids[1], ids[2]}         # survivors kept
 
     asyncio.run(run())
 
 
-def test_machine_rotate_clears_and_resets_selection():
+def test_machine_rotate_clears_and_resets_selection() -> None:
     """#2258 follow-up: a machine-tab switch clears the whole selection state;
     if focus was in the table it resets to a single-row selection on the top row
     of the new tab, otherwise it just clears."""
     derive.NOW = datetime.datetime(2026, 6, 27, 18, 0, 0)
 
-    def raw(mid, code):
+    def raw(mid: str, code: str) -> _Record:
         return {"id": f"{mid}-{code}", "title": code, "status": "active",
                 "started_at": "2026-06-27T17:00:00", "cleanup_bucket": "clean"}
 
@@ -1763,53 +1906,53 @@ def test_machine_rotate_clears_and_resets_selection():
         + [derive.norm(raw("emancipation-cube-win", "bb00"), "emancipation-cube", "Win")]
     )
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 40)) as pilot:
             scr = app.query_one(PickerScreen)
             scr.t0 = 0                     # all machine tabs ready
             scr.machine_idx = 0            # start on All -> both machines visible
             await pilot.pause()
-            both = {r["selection_id"] for r in scr.list_records()}
+            both = {r["selection_id"] for r in _worktree_list(scr).list_records()}
             assert len(both) == 2
 
             # Focus in the table -> rotate resets to a top-row single-select.
-            scr.wt_sel.replace(both)
+            _worktree_list(scr).wt_sel.replace(both)
             scr.wt_anchor = 1
             scr.sel = ("L", 1)
-            scr._rotate_machine(1)         # All -> anomalous-potato Win
-            recs = scr.list_records()
+            _worktree_controls(scr)._rotate_machine(1)         # All -> anomalous-potato Win
+            recs = _worktree_list(scr).list_records()
             assert scr.sel == ("L", 0)
-            assert scr.wt_sel == {recs[0]["selection_id"]}
+            assert _worktree_list(scr).wt_sel == {recs[0]["selection_id"]}
             assert scr.wt_anchor == 0
 
             # Focus outside the table -> rotate just clears the selection.
-            scr.wt_sel.replace({recs[0]["selection_id"]})
+            _worktree_list(scr).wt_sel.replace({recs[0]["selection_id"]})
             scr.sel = ("BTN", 0)
-            scr._rotate_machine(1)         # anomalous-potato Win -> emancipation-cube Win
-            assert not scr.wt_sel
+            _worktree_controls(scr)._rotate_machine(1)         # anomalous-potato Win -> emancipation-cube Win
+            assert not _worktree_list(scr).wt_sel
             assert scr.wt_anchor is None
 
     asyncio.run(run())
 
 
-def test_worktrees_gutter_always_shows_checkbox():
+def test_worktrees_gutter_always_shows_checkbox() -> None:
     """NF5-5 (#88): the 2-cell checkbox gutter always shows the box glyph (☐/☑)
     at the start of each row, with a 1-space margin, and the columns stay aligned
     whether or not the row is selected (no shift when toggling)."""
     src = _maint_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 40)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _worktree_list(scr).local_index()
             await pilot.pause()
-            recs = scr.list_records()
+            recs = _worktree_list(scr).list_records()
             if len(recs) < 2:
                 return
 
-            def first_l_row():
+            def first_l_row() -> str:
                 for v in scr.build_body(118):
                     stop = getattr(v, "stop", None)
                     if stop and stop[0] == "L":
@@ -1818,13 +1961,13 @@ def test_worktrees_gutter_always_shows_checkbox():
 
             # Unselected: ☐ + margin.
             scr.sel = ("L", 1)
-            scr.wt_sel.clear()
+            _worktree_list(scr).wt_sel.clear()
             unsel = first_l_row()
             assert unsel[0] == "☐"
             assert unsel[1] == " "
 
             # Selected: ☑ + margin, columns unshifted.
-            scr.wt_sel.replace({recs[0]["selection_id"]})
+            _worktree_list(scr).wt_sel.replace({recs[0]["selection_id"]})
             shown = first_l_row()
             assert shown[0] == "☑"
             assert shown[1] == " "
@@ -1833,69 +1976,69 @@ def test_worktrees_gutter_always_shows_checkbox():
     asyncio.run(run())
 
 
-def test_ctrl_space_toggles_selection():
+def test_ctrl_space_toggles_selection() -> None:
     """#2258 follow-up: Ctrl+Space toggles the focused row just like Space, so
     the toggle works while the operator holds Ctrl to move focus. Textual
     delivers Ctrl+Space as 'ctrl+at'."""
     src = _maint_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 40)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _worktree_list(scr).local_index()
             await pilot.pause()
-            recs = scr.list_records()
+            recs = _worktree_list(scr).list_records()
             wid = recs[0]["selection_id"]
             scr.sel = ("L", 0)
-            scr.wt_sel.clear()
+            _worktree_list(scr).wt_sel.clear()
             scr._dispatch_key("ctrl+at")            # canonical Textual key
-            assert wid in scr.wt_sel
+            assert wid in _worktree_list(scr).wt_sel
             scr._dispatch_key("ctrl+at")
-            assert wid not in scr.wt_sel
+            assert wid not in _worktree_list(scr).wt_sel
             scr._dispatch_key("ctrl+space")         # alias also accepted
-            assert wid in scr.wt_sel
+            assert wid in _worktree_list(scr).wt_sel
 
     asyncio.run(run())
 
 
-def test_worktrees_row_highlight_states():
+def test_worktrees_row_highlight_states() -> None:
     """#2258 follow-up: the three visual states — green invert (focused AND
     selected), plain invert (focused only), grey background (selected but not
     focused)."""
     src = _maint_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 40)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _worktree_list(scr).local_index()
             await pilot.pause()
-            recs = scr.list_records()
+            recs = _worktree_list(scr).list_records()
             ids = [r["id4"] for r in recs]
             keys = [r["selection_id"] for r in recs]
 
-            def styles(id4_target):
+            def styles(id4_target: str) -> list[str | Style]:
                 for v in scr.build_body(118):
                     stop = getattr(v, "stop", None)
-                    if stop and stop[0] == "L" and v.data["id4"] == id4_target:
-                        return [s.style for s in v.text.spans]
+                    if stop and stop[0] == "L" and cast(_Record, v.data)["id4"] == id4_target:
+                        return [s.style for s in cast(Text, v.text).spans]
                 return []
 
             # Focused AND selected -> green invert.
             scr.sel = ("L", 0)
-            scr.wt_sel.replace({keys[0]})
+            _worktree_list(scr).wt_sel.replace({keys[0]})
             assert "reverse green3" in styles(ids[0])
 
             # Focused, not selected -> plain (white) invert, not green.
-            scr.wt_sel.clear()
+            _worktree_list(scr).wt_sel.clear()
             scr.sel = ("L", 0)
             s0 = styles(ids[0])
             assert "reverse" in s0
             assert "reverse green3" not in s0
 
             # Selected but focus moved off it -> grey background, no invert.
-            scr.wt_sel.replace({keys[0]})
+            _worktree_list(scr).wt_sel.replace({keys[0]})
             scr.sel = ("L", 1)
             s0 = styles(ids[0])
             assert "on grey30" in s0
@@ -1906,13 +2049,13 @@ def test_worktrees_row_highlight_states():
     asyncio.run(run())
 
 
-def test_configuration_in_pivot_row_via_arrows(monkeypatch):
+def test_configuration_in_pivot_row_via_arrows(monkeypatch: pytest.MonkeyPatch) -> None:
     """The ⚙ Configuration entry rides the View pivot row's horizontal ◀▶ nav
     (operator feedback: treat it as part of the same tab-row as the pivots) --
     NOT a separate Tab region or vertical stop."""
     src = _profiles_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 40)) as pilot:
             scr = app.query_one(PickerScreen)
@@ -1920,13 +2063,13 @@ def test_configuration_in_pivot_row_via_arrows(monkeypatch):
             scr.update_state = "current"          # no update stop in the way
 
             # It is NOT in the Tab cycle, and Tab from the pivots skips it.
-            assert ("CFG", 0) not in scr.region_heads()
+            assert ("CFG", 0) not in _worktree_controls(scr).region_heads()
             scr.sel = ("V", 0)
             scr._dispatch_key("tab")
             assert scr.sel == ("M", 0)            # Tab -> Machine, not Config
 
             # From the last left-rail pivot, ◀▶ steps onto Configuration.
-            lefts = scr._left_pivots()
+            lefts = _worktree_controls(scr)._left_pivots()
             scr.htab = lefts[-1]
             scr.sel = ("V", 0)
             scr._dispatch_key("right")
@@ -1943,33 +2086,33 @@ def test_configuration_in_pivot_row_via_arrows(monkeypatch):
     asyncio.run(run())
 
 
-def test_action_row_caption_tracks_focused_button():
+def test_action_row_caption_tracks_focused_button() -> None:
     """The Worktrees action-row caption reflects the focused button, not always
     'creates on' (operator feedback on #1427)."""
     src = _maint_source()
 
-    def caption_for(scr, code):
-        bset = scr.button_set()
+    def caption_for(scr: PickerScreen, code: str) -> str:
+        bset = _worktree_controls(scr).button_set()
         idx = bset.index(code)
-        row = scr.new_worktree_row(118, True, idx)
+        row = _worktree_controls(scr).new_worktree_row(118, True, idx)
         return row.plain
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 40)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _worktree_list(scr).local_index()
             await pilot.pause()
             assert "creates on" in caption_for(scr, "N")
             assert "cleans" in caption_for(scr, "K")
             assert "synchronizes" in caption_for(scr, "SY")
             # Unfocused row falls back to the New caption.
-            assert "creates on" in scr.new_worktree_row(118, False, 0).plain
+            assert "creates on" in _worktree_controls(scr).new_worktree_row(118, False, 0).plain
 
     asyncio.run(run())
 
 
-def _bridge_source():
+def _bridge_source() -> _FixtureSource:
     """Two machines; a bridge-owned worktree lives on the non-local one, for
     the #1424 jump-to-host flow."""
     derive.NOW = datetime.datetime(2026, 6, 27, 18, 0, 0)
@@ -1982,7 +2125,7 @@ def _bridge_source():
          "status": "active", "started_at": "2026-06-27T17:00:00",
          "kind": "bridge", "turn_count": 1},
     ]
-    src = types.SimpleNamespace()
+    src = _FixtureSource()
     src.LOCAL = ("anomalous-potato", "Win")
     src.is_local = lambda m, e: (m, e) == src.LOCAL
     src.LOCAL_LABEL = "anomalous-potato · win"
@@ -2000,12 +2143,12 @@ def _bridge_source():
     return src
 
 
-def test_jump_to_host_offered_only_for_managed(tmp_path):
+def test_jump_to_host_offered_only_for_managed(tmp_path: Path) -> None:
     """The submenu offers 'Jump to host' for a bridge/system worktree, not a
     plain session worktree (#1424)."""
     src = _bridge_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 40)) as pilot:
             scr = app.query_one(PickerScreen)
@@ -2013,11 +2156,11 @@ def test_jump_to_host_offered_only_for_managed(tmp_path):
             scr.show_hidden = True
             scr.machine_idx = 0            # All
             await pilot.pause()
-            recs = scr.list_records()
+            recs = _worktree_list(scr).list_records()
             bi = next(i for i, r in enumerate(recs) if r.get("kind") == "bridge")
             si = next(i for i, r in enumerate(recs) if r.get("kind") == "session")
             scr.sel = ("L", bi)
-            scr._open_submenu()
+            _worktree_controls(scr)._open_submenu()
             await pilot.pause()
             menu = _sub_menu(scr)
             assert menu is not None
@@ -2025,7 +2168,7 @@ def test_jump_to_host_offered_only_for_managed(tmp_path):
             scr.app.pop_screen()
             await pilot.pause()
             scr.sel = ("L", si)
-            scr._open_submenu()
+            _worktree_controls(scr)._open_submenu()
             await pilot.pause()
             menu = _sub_menu(scr)
             assert menu is not None
@@ -2034,13 +2177,13 @@ def test_jump_to_host_offered_only_for_managed(tmp_path):
     asyncio.run(run())
 
 
-def test_jump_to_host_switches_machine_and_highlights(tmp_path):
+def test_jump_to_host_switches_machine_and_highlights(tmp_path: Path) -> None:
     """Invoking 'Jump to host' switches to the host machine tab, reveals hidden,
     lands selection on the row by stable id, and never exits the picker
     (#1424)."""
     src = _bridge_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 40)) as pilot:
             scr = app.query_one(PickerScreen)
@@ -2048,10 +2191,10 @@ def test_jump_to_host_switches_machine_and_highlights(tmp_path):
             scr.show_hidden = True
             scr.machine_idx = 0            # start on All
             await pilot.pause()
-            recs = scr.list_records()
+            recs = _worktree_list(scr).list_records()
             bi = next(i for i, r in enumerate(recs) if r.get("kind") == "bridge")
             scr.sel = ("L", bi)
-            scr._open_submenu()
+            _worktree_controls(scr)._open_submenu()
             await pilot.pause()
             menu = _sub_menu(scr)
             assert menu is not None
@@ -2060,45 +2203,45 @@ def test_jump_to_host_switches_machine_and_highlights(tmp_path):
             await pilot.press("enter")
             await pilot.pause()
             assert not _sub_menu_open(scr)
-            assert scr.machine_idx == scr._machine_index_for("emancipation-cube", "Win")
+            assert scr.machine_idx == _worktree_controls(scr)._machine_index_for("emancipation-cube", "Win")
             assert scr.show_hidden is True
             assert scr.sel[0] == "L"
-            landed = scr.list_records()[scr.sel[1]]
+            landed = _worktree_list(scr).list_records()[scr.sel[1]]
             assert (landed.get("raw") or {}).get("id") == "emancipation-cube-win-bridge-2222"
             assert app.result is None          # internal nav -- never exited
 
     asyncio.run(run())
 
 
-def test_jump_to_worktree_unknown_id_is_safe(tmp_path):
+def test_jump_to_worktree_unknown_id_is_safe(tmp_path: Path) -> None:
     """A jump to a worktree not in the loaded set is a reported no-op, not a
     crash (guards the #1425 registered-pivot internal action)."""
     src = _bridge_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 40)) as pilot:
             scr = app.query_one(PickerScreen)
             await pilot.pause()
-            ok, msg = scr._jump_to_worktree("does-not-exist")
+            ok, msg = _worktree_controls(scr)._jump_to_worktree("does-not-exist")
             assert ok is False
             assert "not found" in msg
             # And the internal-action dispatcher reports unknown verbs.
-            ok2, msg2 = scr._internal_pivot_action("no-such-verb", {})
+            ok2, msg2 = _worktree_controls(scr)._internal_pivot_action("no-such-verb", {})
             assert ok2 is False
             assert "unknown internal action" in msg2
 
     asyncio.run(run())
 
 
-def test_internal_jump_host_prefers_worktree_id_context():
+def test_internal_jump_host_prefers_worktree_id_context() -> None:
     """picker-venue-pivots Phase 4: a registered pivot row may keep its
     display-side `worktree` token as a short/beacon id while supplying the
     full tracked worktree id separately as `worktree_id`; `jump-host` must
     prefer that stable id for the actual drill-in."""
     src = _bridge_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 40)) as pilot:
             scr = app.query_one(PickerScreen)
@@ -2106,7 +2249,7 @@ def test_internal_jump_host_prefers_worktree_id_context():
             scr.show_hidden = True
             scr.machine_idx = 0
             await pilot.pause()
-            ok, msg = scr._internal_pivot_action(
+            ok, msg = _worktree_controls(scr)._internal_pivot_action(
                 "jump-host",
                 {
                     "id": "codespace-row-id",
@@ -2116,20 +2259,20 @@ def test_internal_jump_host_prefers_worktree_id_context():
             )
             assert ok is True
             assert "jumped to" in msg
-            landed = scr.list_records()[scr.sel[1]]
+            landed = _worktree_list(scr).list_records()[scr.sel[1]]
             assert (landed.get("raw") or {}).get("id") == "emancipation-cube-win-bridge-2222"
 
     asyncio.run(run())
 
 
-def test_jump_to_worktree_clears_a_hiding_filter(tmp_path):
+def test_jump_to_worktree_clears_a_hiding_filter(tmp_path: Path) -> None:
     """PR #2911 review: "Jump to host"/"Jump to caller" must resolve the
     target by stable id against the FULL set, then clear an active "/"
     filter that would otherwise hide it -- not silently fail/land on a
     default just because the destination doesn't match the current query."""
     src = _bridge_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 40)) as pilot:
             scr = app.query_one(PickerScreen)
@@ -2140,23 +2283,23 @@ def test_jump_to_worktree_clears_a_hiding_filter(tmp_path):
             # A query matching only "Local wt" -- "Bridge wt" (the jump
             # target) would otherwise be hidden by it.
             scr.list_view.query = "local"
-            ok, _msg = scr._jump_to_worktree("emancipation-cube-win-bridge-2222")
+            ok, _msg = _worktree_controls(scr)._jump_to_worktree("emancipation-cube-win-bridge-2222")
             assert ok is True
             assert scr.list_view.query == ""   # the hiding filter was cleared
             assert scr.sel[0] == "L"
-            landed = scr._wt_visible_records()[scr.sel[1]]
+            landed = _worktree_list(scr)._wt_visible_records()[scr.sel[1]]
             assert (landed.get("raw") or {}).get("id") == "emancipation-cube-win-bridge-2222"
 
     asyncio.run(run())
 
 
-def test_jump_to_worktree_keeps_filter_when_target_already_visible(tmp_path):
+def test_jump_to_worktree_keeps_filter_when_target_already_visible(tmp_path: Path) -> None:
     """PR #2911 review: a jump whose target already matches the active "/"
     filter must NOT clear the operator's query out from under them -- only a
     query that actually HIDES the target justifies clearing it."""
     src = _bridge_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 40)) as pilot:
             scr = app.query_one(PickerScreen)
@@ -2167,28 +2310,28 @@ def test_jump_to_worktree_keeps_filter_when_target_already_visible(tmp_path):
             # "bridge" matches the jump target itself -- it is already
             # visible under this query, so the query must survive the jump.
             scr.list_view.query = "bridge"
-            ok, _msg = scr._jump_to_worktree("emancipation-cube-win-bridge-2222")
+            ok, _msg = _worktree_controls(scr)._jump_to_worktree("emancipation-cube-win-bridge-2222")
             assert ok is True
             assert scr.list_view.query == "bridge"   # untouched
             assert scr.sel[0] == "L"
-            landed = scr._wt_visible_records()[scr.sel[1]]
+            landed = _worktree_list(scr)._wt_visible_records()[scr.sel[1]]
             assert (landed.get("raw") or {}).get("id") == "emancipation-cube-win-bridge-2222"
 
     asyncio.run(run())
 
 
-def test_open_worktree_cli_exits_with_resume_decision():
+def test_open_worktree_cli_exits_with_resume_decision() -> None:
     """#2253: the ``open-cli`` internal action opens the entry's target worktree
     into a CLI session -- it exits the picker with a standard resume decision for
     that worktree id, so __main__ maps it onto the launch/resume path."""
     src = _bridge_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 40)) as pilot:
             scr = app.query_one(PickerScreen)
             await pilot.pause()
-            ok, msg = scr._internal_pivot_action(
+            ok, msg = _worktree_controls(scr)._internal_pivot_action(
                 "open-cli", {"worktree": "emancipation-cube-win-bridge-2222"})
             assert ok is True
             assert "CLI session" in msg
@@ -2204,36 +2347,36 @@ def test_open_worktree_cli_exits_with_resume_decision():
     asyncio.run(run())
 
 
-def test_open_worktree_cli_unknown_id_is_safe():
+def test_open_worktree_cli_unknown_id_is_safe() -> None:
     """``open-cli`` on a worktree not in the loaded set is a reported no-op
     (never exits the picker, never crashes)."""
     src = _bridge_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 40)) as pilot:
             scr = app.query_one(PickerScreen)
             await pilot.pause()
-            ok, msg = scr._open_worktree_cli("does-not-exist")
+            ok, msg = _worktree_controls(scr)._open_worktree_cli("does-not-exist")
             assert ok is False
             assert "not found" in msg
             assert app.result is None      # never exited
 
     asyncio.run(run())
 
-def test_open_venue_exits_with_open_venue_decision():
+def test_open_venue_exits_with_open_venue_decision() -> None:
     """picker-venue-pivots Phase 3: the "open-venue" internal action opens a
     remote venue row (a CodeSpace/container) into a Copilot session -- it
     exits the picker with an ``open-venue`` decision naming the provider +
     venue, so __main__ maps it onto ``<provider> copilot <venue>``."""
     src = _bridge_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 40)) as pilot:
             scr = app.query_one(PickerScreen)
             await pilot.pause()
-            ok, msg = scr._internal_pivot_action(
+            ok, msg = _worktree_controls(scr)._internal_pivot_action(
                 "open-venue",
                 {"provider": "agent-codespaces", "id": "my-codespace", "title": "my task"},
             )
@@ -2249,26 +2392,20 @@ def test_open_venue_exits_with_open_venue_decision():
     asyncio.run(run())
 
 
-def test_embody_cli_internal_action_exits_with_resume_decision(monkeypatch):
+def test_embody_cli_internal_action_exits_with_resume_decision(monkeypatch: pytest.MonkeyPatch) -> None:
     """Phase 7: the dedicated ``embody-cli`` internal verb runs
     ``agent-dispatch embody --interactive`` and exits into the returned
     worktree's normal resume flow, even before the picker has reloaded a row
     for that fresh worktree."""
-    from worktree_manager.production_picker.picker_tui import engine_worktree_actions
     from worktree_manager.production_picker.picker_tui import tasks as tasks_mod
 
     src = _fixture_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 40)) as pilot:
             scr = app.query_one(PickerScreen)
             await pilot.pause()
-
-            def _sync_run_bg(_label, work, done=None, **_kwargs):
-                result = work()
-                if done is not None:
-                    done(result)
 
             monkeypatch.setattr(scr, "_run_bg", _sync_run_bg)
             monkeypatch.setattr(
@@ -2280,16 +2417,16 @@ def test_embody_cli_internal_action_exits_with_resume_decision(monkeypatch):
             class _Proc:
                 returncode = 0
 
-                def communicate(self, timeout=None):
+                def communicate(self, timeout: float | None = None) -> tuple[str, str]:
                     return ('{"worktree":"fresh-task-worktree","project":"adopted-project"}', "")
 
             monkeypatch.setattr(
-                engine_worktree_actions.subprocess,
+                subprocess,
                 "Popen",
                 lambda *args, **kwargs: _Proc(),
             )
 
-            ok, msg = scr._internal_pivot_action(
+            ok, msg = _worktree_controls(scr)._internal_pivot_action(
                 "embody-cli",
                 {
                     "task_id": "t1",
@@ -2312,7 +2449,7 @@ def test_embody_cli_internal_action_exits_with_resume_decision(monkeypatch):
     asyncio.run(run())
 
 
-def test_launch_in_new_window_offered_only_for_local_open_or_resume_rows():
+def test_launch_in_new_window_offered_only_for_local_open_or_resume_rows() -> None:
     """"Launch in new window" (Phase 9, #5210; a `LaunchRequest.new_window`
     modifier since the retired `copilot --headed`) rides alongside
     Open/Resume, but ONLY for a local row -- a new window pops on THIS
@@ -2355,8 +2492,8 @@ def test_launch_in_new_window_offered_only_for_local_open_or_resume_rows():
 
 
 def test_launch_in_new_window_runs_in_background_without_exiting_picker(
-    monkeypatch,
-):
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Selecting "Launch in new window" (Phase 9, #5210) must call
     `_run_launch` in-process with `LaunchRequest.new_window=True` and report
     through ``self.debug`` -- unlike every other Actions-menu verb, it must
@@ -2372,29 +2509,24 @@ def test_launch_in_new_window_runs_in_background_without_exiting_picker(
 
     src = _fixture_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 40)) as pilot:
             scr = app.query_one(PickerScreen)
             await pilot.pause()
 
-            def _sync_run_bg(_label, work, done=None, **_kwargs):
-                result = work()
-                if done is not None:
-                    done(result)
-
             monkeypatch.setattr(scr, "_run_bg", _sync_run_bg)
             monkeypatch.setattr(picker_context, "project", lambda: "my-project")
-            calls = []
+            calls: list[LaunchRequest] = []
 
-            def fake_run_launch(request):
+            def fake_run_launch(request: LaunchRequest) -> int:
                 calls.append(request)
                 return 0
 
             monkeypatch.setattr(manager_main, "_run_launch", fake_run_launch)
 
             rec = next(
-                r for r in scr.list_records()
+                r for r in _worktree_list(scr).list_records()
                 if (r.get("raw") or {}).get("id") == "anomalous-potato-win-20260627-aaaa"
             )
             scr._wt_submenu_dispatch(rec, ("Launch in new window", False, False))
@@ -2413,35 +2545,31 @@ def test_launch_in_new_window_runs_in_background_without_exiting_picker(
 
 
 def test_launch_in_new_window_failure_is_reported_via_debug_not_raised(
-    monkeypatch,
-):
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from worktree_manager import __main__ as manager_main
+    from worktree_manager.picker_app import LaunchRequest
     from worktree_manager.production_picker import context as picker_context
 
     src = _fixture_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 40)) as pilot:
             scr = app.query_one(PickerScreen)
             await pilot.pause()
 
-            def _sync_run_bg(_label, work, done=None, **_kwargs):
-                result = work()
-                if done is not None:
-                    done(result)
-
             monkeypatch.setattr(scr, "_run_bg", _sync_run_bg)
             monkeypatch.setattr(picker_context, "project", lambda: "my-project")
 
-            def boom(request):
+            def boom(request: LaunchRequest) -> int:
                 print("error: could not open a new window: no visible terminal spawner found")
                 return 1
 
             monkeypatch.setattr(manager_main, "_run_launch", boom)
 
             rec = next(
-                r for r in scr.list_records()
+                r for r in _worktree_list(scr).list_records()
                 if (r.get("raw") or {}).get("id") == "anomalous-potato-win-20260627-aaaa"
             )
             scr._wt_submenu_dispatch(rec, ("Launch in new window", False, False))
@@ -2455,40 +2583,36 @@ def test_launch_in_new_window_failure_is_reported_via_debug_not_raised(
 
 
 def test_launch_in_new_window_does_not_leak_stdout_into_the_live_tui(
-    monkeypatch, capfd,
-):
+    monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str],
+) -> None:
     """`_run_launch` is CLI-shaped and `print()`s its own errors; unlike
     every other call site (which only runs after the TUI has exited),
     `headed_actions` calls it WHILE the Picker is still rendering, so any
     such output must be captured and surfaced via ``self.debug`` instead of
     reaching the real terminal and corrupting the live render."""
     from worktree_manager import __main__ as manager_main
+    from worktree_manager.picker_app import LaunchRequest
     from worktree_manager.production_picker import context as picker_context
 
     src = _fixture_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 40)) as pilot:
             scr = app.query_one(PickerScreen)
             await pilot.pause()
 
-            def _sync_run_bg(_label, work, done=None, **_kwargs):
-                result = work()
-                if done is not None:
-                    done(result)
-
             monkeypatch.setattr(scr, "_run_bg", _sync_run_bg)
             monkeypatch.setattr(picker_context, "project", lambda: "my-project")
 
-            def noisy(request):
+            def noisy(request: LaunchRequest) -> int:
                 print("Creating psmux session: wt-anomalous-potato-win-20260627-aaaa")
                 return 0
 
             monkeypatch.setattr(manager_main, "_run_launch", noisy)
 
             rec = next(
-                r for r in scr.list_records()
+                r for r in _worktree_list(scr).list_records()
                 if (r.get("raw") or {}).get("id") == "anomalous-potato-win-20260627-aaaa"
             )
             scr._wt_submenu_dispatch(rec, ("Launch in new window", False, False))
@@ -2501,7 +2625,7 @@ def test_launch_in_new_window_does_not_leak_stdout_into_the_live_tui(
     asyncio.run(run())
 
 
-def test_resume_prompt_offered_only_for_local_or_remote_cold_resume_rows():
+def test_resume_prompt_offered_only_for_local_or_remote_cold_resume_rows() -> None:
     """Live and sessionless Open never offer a Resume prompt."""
     from worktree_manager.production_picker.picker_tui.engine_worktree_actions import (
         PickerScreenWorktreeActionsMixin as M,
@@ -2541,7 +2665,34 @@ def test_resume_prompt_offered_only_for_local_or_remote_cold_resume_rows():
     assert "Resume prompt…" not in acts
 
 
-def test_resume_prompt_seed_carries_through_to_resume_decision():
+class _WorktreeListTestAccess(Protocol):
+    """The legacy Picker methods driving selection and menus in these tests."""
+
+    def local_index(self) -> int: ...
+    def list_records(self) -> list[_Record]: ...
+    def _open_submenu(self) -> None: ...
+    def _push_wt_submenu(self, rec: _Record) -> None: ...
+
+
+class _MaintenanceTestAccess(Protocol):
+    def cleanup_rows(self) -> list[_Record]: ...
+    def maint_records(self) -> list[_Record]: ...
+    def _maint_ids(self) -> set[str]: ...
+    def _toggle_maint(self, i: int) -> None: ...
+    def _toggle_maint_all(self) -> None: ...
+    def _open_cleanup(self, ids: set[str] | None = None) -> None: ...
+    def _open_sync(self) -> None: ...
+    def _open_maint_menu(self) -> None: ...
+
+
+class _ProfileGridTestAccess(Protocol):
+    def cell_locked(self, ti: int, hi: int) -> bool: ...
+    def grid_dirty(self) -> bool: ...
+    def _toggle_cell(self) -> None: ...
+    def _apply_profiles(self) -> None: ...
+
+
+def test_resume_prompt_seed_carries_through_to_resume_decision() -> None:
     """Selecting "Resume prompt…" opens the lean composer dialog; a typed
     prompt, confirmed, reaches the SAME ordinary resume decision
     ``_resume_decision`` builds for "Resume"/"Open", carried as
@@ -2553,25 +2704,26 @@ def test_resume_prompt_seed_carries_through_to_resume_decision():
 
     src = _fixture_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 40)) as pilot:
             scr = app.query_one(PickerScreen)
+            worktrees: _WorktreeListTestAccess = scr
             await pilot.pause()
 
             rec = next(
-                r for r in scr.list_records()
+                r for r in worktrees.list_records()
                 if (r.get("raw") or {}).get("id") == "anomalous-potato-win-20260627-aaaa"
             )
             rec.update(mux_live=False, sessionless=False)
-            scr._push_wt_submenu(rec)
+            worktrees._push_wt_submenu(rec)
             await pilot.pause()
 
             dlg = _prompt_dlg(scr)
             assert dlg is not None
             assert app.result is None  # the Picker has not exited yet
             dlg.query_one("#q-0", _AutoExpandTextArea).text = "sync, then status"
-            dlg.query_one("#q-0").focus()
+            dlg.query_one("#q-0", _AutoExpandTextArea).focus()
             await pilot.press("enter")   # the textarea's own accept + advance
             await pilot.press("enter")   # confirm
             await _wait_for_launch_confirmation(pilot)
@@ -2584,24 +2736,25 @@ def test_resume_prompt_seed_carries_through_to_resume_decision():
     asyncio.run(run())
 
 
-def test_resume_prompt_cancel_leaves_the_picker_open():
+def test_resume_prompt_cancel_leaves_the_picker_open() -> None:
     """Cancel (Esc) on the composer dialog must NOT exit the Picker -- no
     ``_decide`` call, ``app.result`` stays unset, same contract every other
     cancelable Actions-menu dialog already honors."""
     src = _fixture_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 40)) as pilot:
             scr = app.query_one(PickerScreen)
+            worktrees: _WorktreeListTestAccess = scr
             await pilot.pause()
 
             rec = next(
-                r for r in scr.list_records()
+                r for r in worktrees.list_records()
                 if (r.get("raw") or {}).get("id") == "anomalous-potato-win-20260627-aaaa"
             )
             rec.update(mux_live=False, sessionless=False)
-            scr._push_wt_submenu(rec)
+            worktrees._push_wt_submenu(rec)
             await pilot.pause()
 
             assert _prompt_dlg(scr) is not None
@@ -2614,15 +2767,16 @@ def test_resume_prompt_cancel_leaves_the_picker_open():
     asyncio.run(run())
 
 
-def test_resume_prompt_refuses_live_dispatch_but_retains_confirmed_racing_intent():
+def test_resume_prompt_refuses_live_dispatch_but_retains_confirmed_racing_intent() -> None:
     from worktree_manager.production_picker.picker_tui.field_widgets import _AutoExpandTextArea
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(_fixture_source(), live=False)
         async with app.run_test(size=(118, 40)) as pilot:
             scr = app.query_one(PickerScreen)
+            worktrees: _WorktreeListTestAccess = scr
             await pilot.pause()
-            rec = next(r for r in scr.list_records()
+            rec = next(r for r in worktrees.list_records()
                        if (r.get("raw") or {}).get("id") == "anomalous-potato-win-20260627-aaaa")
             rec.update(mux_live=True)
             scr._wt_submenu_dispatch(rec, ("Resume prompt…", False, False))
@@ -2631,34 +2785,37 @@ def test_resume_prompt_refuses_live_dispatch_but_retains_confirmed_racing_intent
             assert app.result is None
 
             rec.update(mux_live=False, sessionless=False)
-            scr._push_wt_submenu(rec)
+            worktrees._push_wt_submenu(rec)
             await pilot.pause()
             dlg = _prompt_dlg(scr)
             assert dlg is not None
             dlg.query_one("#q-0", _AutoExpandTextArea).text = "must not run"
-            dlg.query_one("#q-0").focus()
+            dlg.query_one("#q-0", _AutoExpandTextArea).focus()
             rec["mux_live"] = True
             await pilot.press("enter")
             await pilot.press("enter")
             await _wait_for_launch_confirmation(pilot)
-            assert app.result["action"] == "resume"
-            assert app.result["options"]["seed_prompt"] == "must not run"
+            decision = cast("_Record", app.result)
+            assert decision["action"] == "resume"
+            assert decision["options"]["seed_prompt"] == "must not run"
 
     asyncio.run(run())
 
 
-def test_open_venue_missing_identity_is_safe():
+def test_open_venue_missing_identity_is_safe() -> None:
     """No provider/venue in ctx (a malformed row) is a reported no-op --
     never a crash, never an exit."""
 
-    src = _bridge_source()
+    bridge_source: Callable[[], types.SimpleNamespace] = _bridge_source
+    src = bridge_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 40)) as pilot:
             scr = app.query_one(PickerScreen)
+            internal_action: Callable[[str, _Record], tuple[bool, str]] = scr._internal_pivot_action
             await pilot.pause()
-            ok, msg = scr._internal_pivot_action("open-venue", {"id": "box-1"})
+            ok, msg = internal_action("open-venue", {"id": "box-1"})
             assert ok is False
             assert "provider" in msg
             assert app.result is None
@@ -2667,26 +2824,33 @@ def test_open_venue_missing_identity_is_safe():
 
 
 @pytest.mark.parametrize("resolve_error", [False, True])
-def test_embody_cli_internal_action_reports_transaction_failure(monkeypatch, resolve_error):
-    from worktree_manager.production_picker.picker_tui import engine_worktree_actions
+def test_embody_cli_internal_action_reports_transaction_failure(
+    monkeypatch: pytest.MonkeyPatch, resolve_error: bool,
+) -> None:
+    import subprocess
+
     from worktree_manager.production_picker.picker_tui import tasks as tasks_mod
 
     monkeypatch.setattr(PickerScreen, "_prewarm_machine_key_map", lambda self: None)
     src = _fixture_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 40)) as pilot:
             scr = app.query_one(PickerScreen)
+            internal_action: Callable[[str, _Record], tuple[bool, str]] = scr._internal_pivot_action
             await pilot.pause()
 
-            def _sync_run_bg(_label, work, done=None, **_kwargs):
+            def _sync_run_bg(
+                _label: str, work: Callable[[], object],
+                done: Callable[[object], None] | None = None, **_kwargs: object,
+            ) -> None:
                 result = work()
                 if done is not None:
                     done(result)
 
             monkeypatch.setattr(scr, "_run_bg", _sync_run_bg)
-            def _resolve(_template, _ctx):
+            def _resolve(_template: object, _ctx: object) -> list[str]:
                 if resolve_error:
                     raise OSError("launcher metadata unreadable")
                 return ["agent-dispatch", "embody", "t1", "--interactive"]
@@ -2696,16 +2860,16 @@ def test_embody_cli_internal_action_reports_transaction_failure(monkeypatch, res
             class _Proc:
                 returncode = 1
 
-                def communicate(self, timeout=None):
+                def communicate(self, timeout: float | None = None) -> tuple[str, str]:
                     return ("", "agent-dispatch: task 't1' is 'started'\n")
 
             monkeypatch.setattr(
-                engine_worktree_actions.subprocess,
+                subprocess,
                 "Popen",
                 lambda *args, **kwargs: _Proc(),
             )
 
-            ok, msg = scr._internal_pivot_action(
+            ok, msg = internal_action(
                 "embody-cli",
                 {
                     "task_id": "t1",
@@ -2724,25 +2888,32 @@ def test_embody_cli_internal_action_reports_transaction_failure(monkeypatch, res
     asyncio.run(run())
 
 
-def test_embody_cli_internal_action_ssh_dispatches_for_remote_machine(monkeypatch):
-    from worktree_manager.production_picker.picker_tui import data_ssh
-    from worktree_manager.production_picker.picker_tui import engine_worktree_actions
-    from worktree_manager.production_picker.picker_tui import tasks as tasks_mod
-    src = _bridge_source()
+def test_embody_cli_internal_action_ssh_dispatches_for_remote_machine(monkeypatch: pytest.MonkeyPatch) -> None:
+    import subprocess
 
-    async def run():
+    from worktree_manager.production_picker.picker_tui import data_ssh
+    from worktree_manager.production_picker.picker_tui import tasks as tasks_mod
+
+    bridge_source: Callable[[], types.SimpleNamespace] = _bridge_source
+    src = bridge_source()
+
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 40)) as pilot:
             scr = app.query_one(PickerScreen)
+            internal_action: Callable[[str, _Record], tuple[bool, str]] = scr._internal_pivot_action
             await pilot.pause()
 
-            def _sync_run_bg(_label, work, done=None, **_kwargs):
+            def _sync_run_bg(
+                _label: str, work: Callable[[], object],
+                done: Callable[[object], None] | None = None, **_kwargs: object,
+            ) -> None:
                 result = work()
                 if done is not None:
                     done(result)
 
             monkeypatch.setattr(scr, "_run_bg", _sync_run_bg)
-            def _unused_local_resolver(_template, _ctx):
+            def _unused_local_resolver(_template: object, _ctx: object) -> list[str]:
                 raise OSError("local launcher must not be inspected for a remote action")
 
             monkeypatch.setattr(tasks_mod, "_resolve_argv", _unused_local_resolver)
@@ -2772,24 +2943,24 @@ def test_embody_cli_internal_action_ssh_dispatches_for_remote_machine(monkeypatc
                     inner,
                 ],
             )
-            captured = {}
+            captured: dict[str, list[str]] = {}
 
             class _Proc:
                 returncode = 0
 
-                def __init__(self, argv):
+                def __init__(self, argv: list[str]) -> None:
                     if argv[0] == "ssh":
                         captured["argv"] = list(argv)
 
-                def communicate(self, timeout=None):
+                def communicate(self, timeout: float | None = None) -> tuple[str, str]:
                     return ('banner text\r\n{"worktree":"remote-task-worktree","project":"peer-project"}', "")
 
-            def _fake_popen(argv, **kwargs):
+            def _fake_popen(argv: list[str], **kwargs: object) -> _Proc:
                 return _Proc(argv)
 
-            monkeypatch.setattr(engine_worktree_actions.subprocess, "Popen", _fake_popen)
+            monkeypatch.setattr(subprocess, "Popen", _fake_popen)
 
-            ok, _msg = scr._internal_pivot_action(
+            ok, _msg = internal_action(
                 "embody-cli",
                 {
                     "task_id": "t1",
@@ -2819,7 +2990,7 @@ def test_embody_cli_internal_action_ssh_dispatches_for_remote_machine(monkeypatc
     asyncio.run(run())
 
 
-def test_task_action_ctx_includes_provider_from_list_cmd():
+def test_task_action_ctx_includes_provider_from_list_cmd() -> None:
     """picker-venue-pivots Phase 3: ``ctx["provider"]`` is the registered
     pivot's own ``list`` argv[0] (e.g. ``"agent-codespaces"``), reused by the
     ``open-venue`` internal action so it never hardcodes a provider list of
@@ -2828,8 +2999,11 @@ def test_task_action_ctx_includes_provider_from_list_cmd():
         PickerScreenPivotActionsMixin,
     )
 
-    inst = PickerScreenPivotActionsMixin.__new__(PickerScreenPivotActionsMixin)
-    inst._pivot_machine_id = lambda: "host"
+    class _PivotActions(PickerScreenPivotActionsMixin):
+        def _pivot_machine_id(self) -> str:
+            return "host"
+
+    inst = _PivotActions.__new__(_PivotActions)
     reg = types.SimpleNamespace(
         id_field="id", title_field="title", worktree_field="worktree",
         placement="left",
@@ -2837,13 +3011,14 @@ def test_task_action_ctx_includes_provider_from_list_cmd():
     )
     rec = {"id": "my-codespace", "title": "my task", "worktree": "3bac"}
 
-    ctx = inst._task_action_ctx(reg, rec)
+    action_ctx: Callable[[types.SimpleNamespace, _Record], _Record] = inst._task_action_ctx
+    ctx = action_ctx(reg, rec)
 
     assert ctx["provider"] == "agent-codespaces"
     assert ctx["id"] == "my-codespace"
 
 
-def test_jump_to_caller_targets_caller_worktree():
+def test_jump_to_caller_targets_caller_worktree() -> None:
     """A bridge worktree with a recorded caller offers 'Jump to caller', which
     navigates to the CALLER worktree (not the bridge itself) (#2178)."""
     derive.NOW = datetime.datetime(2026, 6, 27, 18, 0, 0)
@@ -2869,18 +3044,20 @@ def test_jump_to_caller_targets_caller_worktree():
         + [derive.norm(bridge_raw, "emancipation-cube", "Win")]
     )
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 40)) as pilot:
             scr = app.query_one(PickerScreen)
+            machine_index: Callable[[str, str], int | None] = scr._machine_index_for
+            worktrees: _WorktreeListTestAccess = scr
             scr.t0 = 0
             scr.show_hidden = True
             scr.machine_idx = 0
             await pilot.pause()
-            recs = scr.list_records()
+            recs = worktrees.list_records()
             bi = next(i for i, r in enumerate(recs) if r.get("kind") == "bridge")
             scr.sel = ("L", bi)
-            scr._open_submenu()
+            worktrees._open_submenu()
             await pilot.pause()
             menu = _sub_menu(scr)
             assert menu is not None
@@ -2892,67 +3069,73 @@ def test_jump_to_caller_targets_caller_worktree():
             await pilot.press("enter")
             await pilot.pause()
             # Landed on the CALLER worktree (anomalous-potato tab), not the bridge.
-            assert scr.machine_idx == scr._machine_index_for("anomalous-potato", "Win")
-            landed = scr.list_records()[scr.sel[1]]
+            assert scr.machine_idx == machine_index("anomalous-potato", "Win")
+            landed = worktrees.list_records()[scr.sel[1]]
             assert (landed.get("raw") or {}).get("id") == "anomalous-potato-win-caller-9999"
             assert app.result is None
 
     asyncio.run(run())
 
 
-def test_profiles_hosted_under_configuration():
+def test_profiles_hosted_under_configuration() -> None:
     """Profiles is placed under ⚙ Configuration: off the left cycle, in the
     config set; ⚙ Configuration rides the pivot row's ◀▶ nav, so it is NOT a
     vertical stop (#1426)."""
     src = _profiles_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 40)) as pilot:
             scr = app.query_one(PickerScreen)
+            config_pivots: Callable[[], list[int]] = scr._config_pivots
+            left_pivots: Callable[[], list[int]] = scr._left_pivots
+            vertical_stops: Callable[[], list[tuple[str, int]]] = scr._v_stops
             await pilot.pause()
             prof = next(i for i, p in enumerate(scr.pivots)
                         if p["kind"] == "profiles")
             assert scr.pivots[prof]["placement"] == "config"
-            assert prof in scr._config_pivots()
-            assert prof not in scr._left_pivots()
-            assert ("CFG", 0) not in scr._v_stops()   # rides the pivot row now
+            assert prof in config_pivots()
+            assert prof not in left_pivots()
+            assert ("CFG", 0) not in vertical_stops()   # rides the pivot row now
 
     asyncio.run(run())
 
 
-def test_configuration_menu_opens_profiles():
+def test_configuration_menu_opens_profiles() -> None:
     """Configuration immediately enters Profiles with a horizontal section band."""
     src = _profiles_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 40)) as pilot:
             scr = app.query_one(PickerScreen)
+            activate: Callable[[], None] = scr._activate
+            pivot_kind: Callable[[], str] = scr._kind
+            tab_bar: Callable[[int, bool], Text] = scr.tab_bar
             await pilot.pause()
-            assert scr._kind() == "worktrees"
+            assert pivot_kind() == "worktrees"
             scr.sel = ("CFG", 0)
-            scr._activate()
+            activate()
             await pilot.pause()
             assert not _cfg_menu_open(scr)
-            assert scr._kind() == "profiles"
+            assert pivot_kind() == "profiles"
             assert scr.sel == ("M", 0)
-            assert "Sections" in scr.tab_bar(118, True).plain
+            assert "Sections" in tab_bar(118, True).plain
             await pilot.press("enter")
             await pilot.pause()
             assert not _cfg_menu_open(scr)
-            assert scr._kind() == "profiles"
+            assert pivot_kind() == "profiles"
             assert scr.sel[0] in ("PR", "BTN")   # focused the profiles body
 
     asyncio.run(run())
 
 
-def _maint_source():
+def _maint_source() -> types.SimpleNamespace:
     """Fixture with one worktree per cleanup bucket + one FF-eligible."""
     derive.NOW = datetime.datetime(2026, 6, 27, 18, 0, 0)
     local = ("anomalous-potato", "Win")
 
-    def raw(code, bucket, ff=False):
+    def raw(code: str, bucket: str, ff: bool = False) -> _Record:
         return {"id": f"anomalous-potato-win-{code}", "title": code,
                 "status": "active", "started_at": "2026-06-27T17:00:00",
                 "cleanup_bucket": bucket, "ff_eligible": ff}
@@ -2977,17 +3160,19 @@ def _maint_source():
     return src
 
 
-def test_cleanup_dialog_buckets_and_sync_eligibility():
+def test_cleanup_dialog_buckets_and_sync_eligibility() -> None:
     src = _maint_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 36)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            maintenance_access: _MaintenanceTestAccess = scr
+            worktrees: _WorktreeListTestAccess = scr
+            scr.machine_idx = worktrees.local_index()
             await pilot.pause()
 
-            scr._open_cleanup()
+            maintenance_access._open_cleanup()
             await pilot.pause()
             dlg = _scope_dlg(scr)
             assert dlg is not None
@@ -2997,18 +3182,18 @@ def test_cleanup_dialog_buckets_and_sync_eligibility():
             assert len(opts["Conversation-only"]) == 1    # cv00
             assert len(opts["All eligible"]) == 4         # clean(2)+unused+convo
             # Unsafe buckets are never offered.
-            keys = {w["id4"]: w["selection_id"] for w in scr.cleanup_rows()}
+            keys = {w["id4"]: w["selection_id"] for w in maintenance_access.cleanup_rows()}
             for unsafe in ("dr00", "op00", "ac00"):
                 assert keys[unsafe] not in opts["All eligible"]
             await pilot.press("escape")
             await pilot.pause()
 
-            scr._open_sync()
+            maintenance_access._open_sync()
             await pilot.pause()
             dlg = _scope_dlg(scr)
             assert dlg is not None
             sopts = {o["label"]: o["ids"] for o in dlg._dlg["opts"]}
-            rows = {w["id4"]: w for w in scr.cleanup_rows()}
+            rows = {w["id4"]: w for w in maintenance_access.cleanup_rows()}
             assert sopts["Eligible"] == {
                 rows["el00"]["selection_id"]
             }                                               # only the FF-eligible
@@ -3021,27 +3206,29 @@ def test_cleanup_dialog_buckets_and_sync_eligibility():
     asyncio.run(run())
 
 
-def test_bulk_clean_defaults_to_safe_set_selection_stays_conservative():
+def test_bulk_clean_defaults_to_safe_set_selection_stays_conservative() -> None:
     """The bulk Clean button (no selection) pre-checks the full *safe* cleanable
     set -- Merged & finalized + Unused + Conversation-only -- so one Confirm
     sweeps every prunable worktree. An explicit selection stays conservative:
     only the already-merged bucket is pre-checked."""
     src = _maint_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 36)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            maintenance_access: _MaintenanceTestAccess = scr
+            worktrees: _WorktreeListTestAccess = scr
+            scr.machine_idx = worktrees.local_index()
             await pilot.pause()
 
             # Bulk path (ids=None): the safe buckets default ON, so the
             # pre-checked union is the whole safe cleanable set.
-            scr._open_cleanup()
+            maintenance_access._open_cleanup()
             await pilot.pause()
             dlg = _scope_dlg(scr)
             assert dlg is not None
-            keys = {w["id4"]: w["selection_id"] for w in scr.cleanup_rows()}
+            keys = {w["id4"]: w["selection_id"] for w in maintenance_access.cleanup_rows()}
             on = {o["label"] for o in dlg._dlg["opts"] if o["on"]}
             assert on == {"Merged & finalized", "Unused", "Conversation-only"}
             assert dlg._union() == {
@@ -3052,7 +3239,7 @@ def test_bulk_clean_defaults_to_safe_set_selection_stays_conservative():
 
             # Explicit selection: only the already-merged bucket is pre-checked
             # (the operator already hand-picked the scope).
-            scr._open_cleanup(ids={
+            maintenance_access._open_cleanup(ids={
                 keys["cl00"], keys["un00"], keys["cv00"]
             })
             await pilot.pause()
@@ -3065,46 +3252,52 @@ def test_bulk_clean_defaults_to_safe_set_selection_stays_conservative():
     asyncio.run(run())
 
 
-def test_maintenance_multiselect_and_actions_menu():
+def test_maintenance_multiselect_and_actions_menu() -> None:
     """Maintenance: Space toggles selection, group/select-all quick-pick, and
     Enter opens the actions menu scoped to the selection (#1345)."""
     src = _maint_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 36)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            activate: Callable[[], None] = scr._activate
+            cleanable: Callable[[_Record], bool] = scr._cleanable
+            default_sel: Callable[[], tuple[str, int]] = scr.default_sel
+            maintenance_access: _MaintenanceTestAccess = scr
+            stops: Callable[[], list[tuple[str, int]]] = scr.stops
+            worktrees: _WorktreeListTestAccess = scr
+            scr.machine_idx = worktrees.local_index()
             scr.htab = 1
-            scr.sel = scr.default_sel()
+            scr.sel = default_sel()
             await pilot.pause()
 
             # New maintenance stops exist: Select-all, group headers, rows.
-            kinds = {z for z, _ in scr.stops()}
+            kinds = {z for z, _ in stops()}
             assert {"SA", "GH", "C"} <= kinds
 
-            recs = scr.maint_records()
+            recs = maintenance_access.maint_records()
             assert recs  # grouped, non-empty
 
             # Space on a focused row toggles just that row.
-            crow = next(s for s in scr.stops() if s[0] == "C")
+            crow = next(s for s in stops() if s[0] == "C")
             scr.sel = crow
-            scr._toggle_maint(crow[1])
+            maintenance_access._toggle_maint(crow[1])
             assert len(scr.maint_sel) == 1
 
             # Select-all selects every candidate; again clears.
-            scr._toggle_maint_all()
-            assert scr.maint_sel == scr._maint_ids()
-            scr._toggle_maint_all()
+            maintenance_access._toggle_maint_all()
+            assert scr.maint_sel == maintenance_access._maint_ids()
+            maintenance_access._toggle_maint_all()
             assert not scr.maint_sel
 
             # Enter with nothing selected selects the focused row, opens menu.
             # Focus a row that actually has a maintenance action (cleanable) --
             # a non-actionable selection no longer opens an (empty) menu.
-            recs = scr.maint_records()
-            ci = next(i for i, r in enumerate(recs) if scr._cleanable(r))
+            recs = maintenance_access.maint_records()
+            ci = next(i for i, r in enumerate(recs) if cleanable(r))
             scr.sel = ("C", ci)
-            scr._activate()
+            activate()
             await pilot.pause()
             menu = _maint_menu(scr)
             assert menu is not None
@@ -3130,44 +3323,50 @@ def test_maintenance_multiselect_and_actions_menu():
     asyncio.run(run())
 
 
-def test_maint_menu_no_actionable_selection_does_not_open():
+def test_maint_menu_no_actionable_selection_does_not_open(monkeypatch: pytest.MonkeyPatch) -> None:
     """A selection with no FF-eligible or cleanable worktree no longer opens an
     (empty) actions menu -- it reports a no-op instead (Diagnostics mock gone)."""
     src = _fixture_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 36)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            maintenance_access: _MaintenanceTestAccess = scr
+            worktrees: _WorktreeListTestAccess = scr
+            scr.machine_idx = worktrees.local_index()
             await pilot.pause()
             fake = [{"id4": "x1", "ff_eligible": False},
                     {"id4": "x2", "ff_eligible": False}]
-            scr.maint_records = lambda: fake
-            scr._cleanable = lambda rec: False   # nothing cleanable
+            monkeypatch.setattr(scr, "maint_records", lambda: fake)
+            monkeypatch.setattr(scr, "_cleanable", lambda rec: False)  # nothing cleanable
             scr.maint_sel = ListSelection({"x1", "x2"})
-            scr._open_maint_menu()
+            maintenance_access._open_maint_menu()
             assert not _maint_menu_open(scr)
             assert "no maintenance action" in scr.debug
 
     asyncio.run(run())
 
 
-def test_maintenance_menu_uses_native_optionlist():
+def test_maintenance_menu_uses_native_optionlist() -> None:
     """Maintenance actions retain native OptionList navigation and palette."""
     from textual.widgets import OptionList
 
     # MaintMenuScreen: options mirror the actions; description pane present.
-    async def run_maint():
+    async def run_maint() -> None:
         app = PickerApp(_maint_source(), live=False)
         async with app.run_test(size=(118, 40)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            activate: Callable[[], None] = scr._activate
+            cleanable: Callable[[_Record], bool] = scr._cleanable
+            maintenance_access: _MaintenanceTestAccess = scr
+            worktrees: _WorktreeListTestAccess = scr
+            scr.machine_idx = worktrees.local_index()
             await pilot.pause()
-            recs = scr.maint_records()
-            ci = next(i for i, r in enumerate(recs) if scr._cleanable(r))
+            recs = maintenance_access.maint_records()
+            ci = next(i for i, r in enumerate(recs) if cleanable(r))
             scr.sel = ("C", ci)
-            scr._activate()
+            activate()
             await pilot.pause()
             menu = _maint_menu(scr)
             assert menu is not None
@@ -3179,8 +3378,12 @@ def test_maintenance_menu_uses_native_optionlist():
     asyncio.run(run_maint())
 
 
-def _profiles_source():
+def _profiles_source() -> _FixtureSource:
     """Fixture source exposing config-bound axes + profile IO hooks (no SSH)."""
+    from collections.abc import Iterable
+
+    from worktree_manager.terminal_profiles import TargetSel, self_diagonal
+
     src = _fixture_source()
     src.host_cols = lambda: [
         ("Anomalous-Potato·Win", "Anomalous-Potato", "Win"),
@@ -3188,14 +3391,15 @@ def _profiles_source():
     ]
     src.target_envs = lambda: [("Anomalous-Potato", "Win"), ("Emancipation-Cube", "Win")]
     # In-memory column store keyed by (machine, env).
-    store: dict = {}
-    applied_calls: list = []
+    store: dict[tuple[str, str], set[TargetSel]] = {}
+    applied_calls: list[tuple[str, str, bool]] = []
 
-    def load_col(machine, env):
-        from agent_worktrees.profiles import self_diagonal
+    def load_col(machine: str, env: str) -> set[TargetSel]:
         return set(store.get((machine, env), {self_diagonal(machine, env)}))
 
-    def apply_col(machine, env, sels, *, mirror=True):
+    def apply_col(
+        machine: str, env: str, sels: Iterable[TargetSel], *, mirror: bool = True,
+    ) -> tuple[bool, str]:
         store[(machine, env)] = set(sels)
         applied_calls.append((machine, env, mirror))
         return True, "saved"
@@ -3211,35 +3415,42 @@ def _profiles_source():
     return src
 
 
-def test_profiles_apply_writes_changed_columns():
+def test_profiles_apply_writes_changed_columns() -> None:
     """Toggling a grid cell and Applying runs the per-host progress dialog and
     persists that host's column on close."""
     src = _profiles_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 40)) as pilot:
             scr = app.query_one(PickerScreen)
+            activate: Callable[[], None] = scr._activate
+            active_button: Callable[[], str | None] = scr.active_button
+            advance_progress: Callable[[], None] = scr._advance_progress
+            grid_access: _ProfileGridTestAccess = scr
+            key_progress: Callable[[str], None] = scr._key_progress
             scr.htab = 2
             await pilot.pause()
             # Find a non-locked cell in the Emancipation-Cube column (host index 1) and
             # toggle it on.
             hi = 1
             ti = next(t for t in range(len(scr.targets))
-                      if not scr.cell_locked(t, hi))
+                      if not grid_access.cell_locked(t, hi))
             scr.sel = ("PR", ti)
             scr.pcol = hi
-            scr._toggle_cell()
-            assert scr.grid_dirty()
+            grid_access._toggle_cell()
+            assert grid_access.grid_dirty()
             # Apply via the button -> opens the per-host progress dialog.
             scr.btn_idx = 0
             scr.sel = ("BTN", 0)
-            assert scr.active_button() == "PA"
-            scr._activate()
+            assert active_button() == "PA"
+            activate()
             await pilot.pause()
             # Apply now pushes a confirm ModalScreen showing the add/remove diff.
             assert _prof_modal_open(scr)
-            assert _prof_modal(scr)._cf["changed"]
+            dialog = _prof_modal(scr)
+            assert dialog is not None
+            assert dialog._cf["changed"]
             await pilot.press("enter")         # confirm -> runs the progress
             await pilot.pause()
             assert not _prof_modal_open(scr)
@@ -3249,59 +3460,65 @@ def test_profiles_apply_writes_changed_columns():
             deadline = time.monotonic() + 3.0
             while time.monotonic() < deadline and not scr.executor.is_done():
                 time.sleep(0.02)
-            scr._advance_progress()
+            advance_progress()
             assert scr.progress["done"]
-            scr._key_progress("enter")
+            key_progress("enter")
             await pilot.pause()
         # The Emancipation-Cube column was written and is no longer dirty.
         assert any(m == "Emancipation-Cube" for m, _e, _mir in src._applied_calls)
-        assert not scr.grid_dirty()
+        assert not grid_access.grid_dirty()
 
     asyncio.run(run())
 
 
-def test_profiles_apply_confirm_cancel_is_noop():
+def test_profiles_apply_confirm_cancel_is_noop() -> None:
     """Esc on the Apply confirm dialog cancels without writing or running."""
     src = _profiles_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 40)) as pilot:
             scr = app.query_one(PickerScreen)
+            activate: Callable[[], None] = scr._activate
+            grid_access: _ProfileGridTestAccess = scr
             scr.htab = 2
             await pilot.pause()
             hi = 1
             ti = next(t for t in range(len(scr.targets))
-                      if not scr.cell_locked(t, hi))
+                      if not grid_access.cell_locked(t, hi))
             scr.sel = ("PR", ti)
             scr.pcol = hi
-            scr._toggle_cell()
+            grid_access._toggle_cell()
             scr.btn_idx = 0
             scr.sel = ("BTN", 0)
-            scr._activate()
+            activate()
             await pilot.pause()
             assert _prof_modal_open(scr)
             # Confirm shows the concrete add/remove diff for the changed host.
-            added, removed = _prof_modal(scr)._cf["diffs"][hi]
+            dialog = _prof_modal(scr)
+            assert dialog is not None
+            added, removed = dialog._cf["diffs"][hi]
             assert added or removed
             await pilot.press("escape")        # cancel
             await pilot.pause()
             assert not _prof_modal_open(scr)
         assert scr.progress is None
         assert src._applied_calls == []        # nothing written
-        assert scr.grid_dirty()                # edit preserved, not applied
+        assert grid_access.grid_dirty()                # edit preserved, not applied
 
     asyncio.run(run())
 
 
-def _profiles_source_unavailable():
+def _profiles_source_unavailable() -> _FixtureSource:
     """Profiles fixture where the Emancipation-Cube host column fails to load, as an
     old/unreachable remote does over SSH (#1370)."""
     from worktree_manager.production_picker.picker_tui import profiles_io
     src = _profiles_source()
-    inner = src.load_profile_column
+    from worktree_manager.terminal_profiles import TargetSel
 
-    def load_col(machine, env):
+    inner: Callable[[str, str], set[TargetSel]] = src.load_profile_column
+
+    def load_col(machine: str, env: str) -> object:
         if machine == "Emancipation-Cube":
             return profiles_io.UNAVAILABLE
         return inner(machine, env)
@@ -3310,15 +3527,18 @@ def _profiles_source_unavailable():
     return src
 
 
-def test_profiles_unavailable_column_is_readonly():
+def test_profiles_unavailable_column_is_readonly() -> None:
     """A host column that couldn't load is marked read-only: cells show '?',
     toggling is a no-op, and Apply excludes it (#1370)."""
+    from worktree_manager.production_picker.picker_tui.engine_profiles_view import ProfilesView
+
     src = _profiles_source_unavailable()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 40)) as pilot:
             scr = app.query_one(PickerScreen)
+            grid_access: _ProfileGridTestAccess = scr
             scr.htab = 2
             deadline = time.monotonic() + 3.0
             while time.monotonic() < deadline and not scr._prof_loaded:
@@ -3328,16 +3548,18 @@ def test_profiles_unavailable_column_is_readonly():
             assert 0 not in scr._prof_unavailable
             # Cells in the unavailable column render the "unknown" marker.
             ti = next(t for t in range(len(scr.targets))
-                      if not scr.cell_locked(t, 1))
-            ch, _st = scr.profiles_view._cell_visual(ti, 1, scr.cell_locked(ti, 1))
+                      if not grid_access.cell_locked(t, 1))
+            profiles_view = cast(ProfilesView, scr.profiles_view)
+            cell_visual: Callable[[int, int, bool], tuple[str, str]] = profiles_view._cell_visual
+            ch, _st = cell_visual(ti, 1, grid_access.cell_locked(ti, 1))
             assert ch == "?"
             # Toggling that column is a read-only no-op.
             scr.sel = ("PR", ti)
             scr.pcol = 1
-            scr._toggle_cell()
-            assert not scr.grid_dirty()
+            grid_access._toggle_cell()
+            assert not grid_access.grid_dirty()
             # Apply finds nothing to change (the column is excluded).
-            scr._apply_profiles()
+            grid_access._apply_profiles()
             await pilot.pause()
             assert not _prof_modal_open(scr)
             # The legend keys the agent/shell rows and flags the unavailable col.
@@ -3349,17 +3571,17 @@ def test_profiles_unavailable_column_is_readonly():
 
 
 @pytest.mark.guard
-def test_profiles_view_component_renders_body():
+def test_profiles_view_component_renders_body() -> None:
     """F5 slice 1: the Profiles pivot body is rendered by an encapsulated
     ``ProfilesView`` component, not inlined in ``build_body``. Assert (a) the
     engine exposes a ``profiles_view`` component and the old inline render
     methods are gone; (b) the Profiles pivot's body rows (the ``("PR", i)``
     target stops + the ``("BTN", 0)`` Apply row) are emitted -- i.e. build_body
     routes through the component and it produces the grid."""
-    from worktree_manager.production_picker.picker_tui.engine import ProfilesView
+    from worktree_manager.production_picker.picker_tui.engine_profiles_view import ProfilesView
     src = _profiles_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 40)) as pilot:
             scr = app.query_one(PickerScreen)
@@ -3399,7 +3621,7 @@ def test_profiles_view_component_renders_body():
     asyncio.run(run())
 
 
-def test_maintenance_view_component_renders_body():
+def test_maintenance_view_component_renders_body() -> None:
     """F5 slice 5a: the Maintenance pivot body is rendered by an encapsulated
     ``MaintenanceView`` component, not inlined in ``build_body``. Assert (a) the
     engine exposes a ``maintenance_view`` component and the old inline render
@@ -3408,16 +3630,19 @@ def test_maintenance_view_component_renders_body():
     stops and the Cleanup/Sync button row -- with the group sections still
     pinned (the component opens them via ``add(new_section=...)``)."""
     from worktree_manager.production_picker.picker_tui import engine as eng_mod
-    from worktree_manager.production_picker.picker_tui.engine import MaintenanceView
+    from worktree_manager.production_picker.picker_tui.engine_views import MaintenanceView
     src = _maint_source()
 
-    async def run():
+    async def render_maintenance() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 36)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            default_sel: Callable[[], tuple[str, int]] = scr.default_sel
+            maintenance_access: _MaintenanceTestAccess = scr
+            worktrees: _WorktreeListTestAccess = scr
+            scr.machine_idx = worktrees.local_index()
             scr.htab = 1                          # Maintenance pivot
-            scr.sel = scr.default_sel()
+            scr.sel = default_sel()
             await pilot.pause()
 
             # (a) The component exists; the inline row-render helpers moved off
@@ -3441,7 +3666,8 @@ def test_maintenance_view_component_renders_body():
             assert hasattr(scr.maintenance_view, "maint_records")
             assert hasattr(scr.maintenance_view, "_toggle_maint")
             # The engine method shims still resolve for existing call sites.
-            assert scr.maint_records() == scr.maintenance_view.maint_records()
+            view_records: Callable[[], list[_Record]] = scr.maintenance_view.maint_records
+            assert maintenance_access.maint_records() == view_records()
 
             # (b) build_body routes the Maintenance body through the component,
             # which emits the button row + select-all / group-header / data-row
@@ -3463,28 +3689,28 @@ def test_maintenance_view_component_renders_body():
             # Group sections survive the extraction: at least one data row is
             # pinned to a section the component opened.
             assert any(
-                getattr(v, "stop", None) and v.stop[0] == "C"
+                (stop := v.stop) and stop[0] == "C"
                 and getattr(v, "pin_section", None) is not None
                 for v in vrows)
 
-    asyncio.run(run())
-    """After confirming an Apply, the progress dict carries the add/remove
-    counts the done-state surfaces alongside the restart reminder (#1368)."""
+    asyncio.run(render_maintenance())
+    # The progress dict carries the add/remove counts alongside the restart reminder (#1368).
     src = _profiles_source()
 
-    async def run():
+    async def verify_profile_apply_counts() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 40)) as pilot:
             scr = app.query_one(PickerScreen)
+            grid_access: _ProfileGridTestAccess = scr
             scr.htab = 2
             await pilot.pause()
             hi = 1
             ti = next(t for t in range(len(scr.targets))
-                      if not scr.cell_locked(t, hi))
+                      if not grid_access.cell_locked(t, hi))
             scr.sel = ("PR", ti)
             scr.pcol = hi
-            scr._toggle_cell()
-            scr._apply_profiles()
+            grid_access._toggle_cell()
+            grid_access._apply_profiles()
             await pilot.pause()
             assert _prof_modal_open(scr)
             await pilot.press("enter")
@@ -3492,23 +3718,28 @@ def test_maintenance_view_component_renders_body():
             assert scr.progress["op"] == "profiles"
             assert scr.progress["n_add"] + scr.progress["n_rem"] >= 1
 
-    asyncio.run(run())
+    asyncio.run(verify_profile_apply_counts())
 
 
-def test_profiles_active_row_label_highlighted():
+def test_profiles_active_row_label_highlighted() -> None:
     """The focused target row label carries the same subtle 'on grey23' shading
     the active host column header uses, so both cursor axes read -- not just the
     cell inversion cursor (#1287)."""
+    from rich.text import Text
+
+    from worktree_manager.production_picker.picker_tui.engine_render_types import RenderRow
+
     src = _profiles_source()
 
-    def _label_shaded(vrow):
+    def _label_shaded(vrow: RenderRow) -> bool:
         # The label occupies the first ~30 cells; look for an 'on grey23' span
         # anchored there (distinct from the 'reverse' cell cursor and from a
         # locked cell's later 'grey50 on grey23').
+        text = cast(Text, vrow.text)
         return any("on grey23" in str(sp.style) and sp.start <= 2
-                   for sp in vrow.text.spans)
+                   for sp in text.spans)
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 40)) as pilot:
             scr = app.query_one(PickerScreen)
@@ -3523,12 +3754,12 @@ def test_profiles_active_row_label_highlighted():
     asyncio.run(run())
 
 
-def test_profiles_grid_cell_restored_on_tab():
+def test_profiles_grid_cell_restored_on_tab() -> None:
     """Tabbing out of the Profiles grid and back restores the last-focused
     target row and host column, not the top-left default (#1288)."""
     src = _profiles_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 40)) as pilot:
             scr = app.query_one(PickerScreen)
@@ -3545,8 +3776,12 @@ def test_profiles_grid_cell_restored_on_tab():
     asyncio.run(run())
 
 
+class _PickerTerminalEntrypoint(Protocol):
+    def __call__(self, *, source: object, live: bool) -> _Record | None: ...
+
+
 @pytest.mark.parametrize("output", ["pipe", "absent", "closed"])
-def test_run_tui_picker_redirects_stdout_when_captured(monkeypatch, output):
+def test_run_tui_picker_redirects_stdout_when_captured(monkeypatch: pytest.MonkeyPatch, output: str) -> None:
     """When stdout is captured (launcher) but stderr is a TTY, Textual must
     render to stderr while the real stdout stays reserved for the plan."""
     import io
@@ -3555,40 +3790,42 @@ def test_run_tui_picker_redirects_stdout_when_captured(monkeypatch, output):
     import worktree_manager.production_picker.picker_tui as pkg
     from worktree_manager.production_picker.picker_tui import engine as eng
 
-    seen = {}
+    seen: dict[str, object] = {}
 
     class _FakeApp:
-        def __init__(self, source, live=False, mock_mode=None):
+        def __init__(self, source: object, live: bool = False, mock_mode: bool | None = None) -> None:
             self.result = {"action": "cancel"}
 
-        def run(self):
+        def run(self) -> None:
             seen["during"] = sys.__stdout__
 
     class _Pipe(io.StringIO):
-        def isatty(self):
+        def isatty(self) -> bool:
             return False
 
     class _Tty(io.StringIO):
-        def isatty(self):
+        def isatty(self) -> bool:
             return True
 
-    pipe, tty = _Pipe(), _Tty()
-    if output == "absent":
-        pipe = None
-    elif output == "closed":
+    pipe = _Pipe()
+    tty = _Tty()
+    if output == "closed":
         pipe.close()
+    original_stdout = None if output == "absent" else pipe
     monkeypatch.setattr(sys, "stdin", tty)
-    monkeypatch.setattr(sys, "__stdout__", pipe)
+    monkeypatch.setattr(sys, "__stdout__", original_stdout)
     monkeypatch.setattr(sys, "stderr", tty)
     monkeypatch.setattr(eng, "PickerApp", _FakeApp)
 
-    result = pkg.run_tui_picker(source=object(), live=False)
+    run_tui_picker: _PickerTerminalEntrypoint = pkg.run_tui_picker
+    result = run_tui_picker(source=object(), live=False)
     assert result == {"action": "cancel"}
     assert seen["during"] is tty       # Textual rendered to the terminal
-    assert sys.__stdout__ is pipe      # restored: fd1 free for the JSON plan
+    restored_stdout: object = sys.__stdout__
+    assert restored_stdout is original_stdout  # restored: fd1 free for the JSON plan
 
 
-def test_run_tui_picker_no_redirect_in_real_terminal(monkeypatch):
+def test_run_tui_picker_no_redirect_in_real_terminal(monkeypatch: pytest.MonkeyPatch) -> None:
     """In a normal terminal (stdout is a TTY) no redirect happens."""
     import io
     import sys
@@ -3596,17 +3833,17 @@ def test_run_tui_picker_no_redirect_in_real_terminal(monkeypatch):
     import worktree_manager.production_picker.picker_tui as pkg
     from worktree_manager.production_picker.picker_tui import engine as eng
 
-    seen = {}
+    seen: dict[str, object] = {}
 
     class _FakeApp:
-        def __init__(self, source, live=False, mock_mode=None):
+        def __init__(self, source: object, live: bool = False, mock_mode: bool | None = None) -> None:
             self.result = None
 
-        def run(self):
+        def run(self) -> None:
             seen["during"] = sys.__stdout__
 
     class _Tty(io.StringIO):
-        def isatty(self):
+        def isatty(self) -> bool:
             return True
 
     tty_in, tty_out, tty_err = _Tty(), _Tty(), _Tty()
@@ -3615,11 +3852,12 @@ def test_run_tui_picker_no_redirect_in_real_terminal(monkeypatch):
     monkeypatch.setattr(sys, "stderr", tty_err)
     monkeypatch.setattr(eng, "PickerApp", _FakeApp)
 
-    pkg.run_tui_picker(source=object(), live=False)
+    run_tui_picker: _PickerTerminalEntrypoint = pkg.run_tui_picker
+    run_tui_picker(source=object(), live=False)
     assert seen["during"] is tty_out   # unchanged -- Textual uses stdout
 
 
-def test_run_tui_picker_writes_crash_log(monkeypatch, tmp_path):
+def test_run_tui_picker_writes_crash_log(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """An unhandled exception in the picker is persisted to a crash log (the
     launcher never captures the picker's stderr, so it would otherwise be lost)
     and re-raised so the terminal + exit code are unchanged."""
@@ -3640,21 +3878,22 @@ def test_run_tui_picker_writes_crash_log(monkeypatch, tmp_path):
     class _FakeApp:
         result = None
 
-        def __init__(self, source, live=False, mock_mode=None):
+        def __init__(self, source: object, live: bool = False, mock_mode: bool | None = None) -> None:
             pass
 
-        def run(self):
+        def run(self) -> None:
             raise Boom("kaboom during shift+select")
 
     class _Tty(io.StringIO):
-        def isatty(self):
+        def isatty(self) -> bool:
             return True
 
     monkeypatch.setattr(sys, "stdin", _Tty())
     monkeypatch.setattr(eng, "PickerApp", _FakeApp)
 
+    run_tui_picker: _PickerTerminalEntrypoint = pkg.run_tui_picker
     with pytest.raises(Boom):
-        pkg.run_tui_picker(source=object(), live=True)
+        run_tui_picker(source=object(), live=True)
 
     logs = list((tmp_path / "logs").glob("picker-crash-*.log"))
     assert len(logs) == 1
@@ -3668,7 +3907,7 @@ def test_run_tui_picker_writes_crash_log(monkeypatch, tmp_path):
     "stdin",
     [None, io.StringIO(), object(), types.SimpleNamespace(isatty=True)],
 )
-def test_run_tui_picker_rejects_noninteractive_stdin(monkeypatch, stdin):
+def test_run_tui_picker_rejects_noninteractive_stdin(monkeypatch: pytest.MonkeyPatch, stdin: object) -> None:
     """A closed or redirected stdin must fail instead of busy-looping on EOF."""
     import sys
 
@@ -3676,11 +3915,12 @@ def test_run_tui_picker_rejects_noninteractive_stdin(monkeypatch, stdin):
 
     monkeypatch.setattr(sys, "stdin", stdin)
 
+    run_tui_picker: _PickerTerminalEntrypoint = pkg.run_tui_picker
     with pytest.raises(RuntimeError, match="interactive terminal"):
-        pkg.run_tui_picker(source=object(), live=False)
+        run_tui_picker(source=object(), live=False)
 
 
-def test_run_tui_picker_rejects_closed_stdin(monkeypatch):
+def test_run_tui_picker_rejects_closed_stdin(monkeypatch: pytest.MonkeyPatch) -> None:
     import sys
 
     import worktree_manager.production_picker.picker_tui as pkg
@@ -3689,11 +3929,12 @@ def test_run_tui_picker_rejects_closed_stdin(monkeypatch):
     stdin.close()
     monkeypatch.setattr(sys, "stdin", stdin)
 
+    run_tui_picker: _PickerTerminalEntrypoint = pkg.run_tui_picker
     with pytest.raises(RuntimeError, match="interactive terminal"):
-        pkg.run_tui_picker(source=object(), live=False)
+        run_tui_picker(source=object(), live=False)
 
 
-def test_picker_crash_log_prunes_to_newest(monkeypatch, tmp_path):
+def test_picker_crash_log_prunes_to_newest(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """The crash-log writer keeps only the newest 25 logs so they never grow
     unbounded."""
     import worktree_manager.production_picker.picker_tui as pkg
@@ -3709,11 +3950,11 @@ def test_picker_crash_log_prunes_to_newest(monkeypatch, tmp_path):
     assert len(remaining) == 25
 
 
-def test_bucket_sections_key_off_state():
+def test_bucket_sections_key_off_state() -> None:
     """Active = in-session (ACTIVE); Completed = FINAL (any age); Recent = rest."""
     derive.NOW = datetime.datetime(2026, 6, 27, 18, 0, 0)
 
-    def rec(raw_state, hours):
+    def rec(raw_state: str, hours: int) -> _Record:
         ts = (derive.NOW - datetime.timedelta(hours=hours)).isoformat()
         return derive.norm(
             {"id": f"x-{raw_state}-{hours}", "status": "active",
@@ -3732,7 +3973,7 @@ def test_bucket_sections_key_off_state():
     assert sorted(w["state"] for w in recent) == ["UNUSED", "WIP"]
 
 
-def test_bucket_recent_sorts_by_last_resumed_not_creation_age():
+def test_bucket_recent_sorts_by_last_resumed_not_creation_age() -> None:
     """#3307 Phase 3: Recent orders by most-recently-used
     (``last_resumed_at``), not by ``started_at``/creation age. A worktree
     created weeks ago but resumed an hour ago must sort ABOVE one created
@@ -3752,7 +3993,7 @@ def test_bucket_recent_sorts_by_last_resumed_not_creation_age():
     assert [w["id"] for w in recent] == ["x-old-created", "x-new-created"]
 
 
-def test_bucket_recent_falls_back_to_started_at_when_never_resumed():
+def test_bucket_recent_falls_back_to_started_at_when_never_resumed() -> None:
     """No ``last_resumed_at`` at all (never resumed since creation) falls
     back to ``started_at``, same as the pre-Phase-3 behavior -- so two
     never-resumed rows still sort newest-created-first."""
@@ -3767,13 +4008,13 @@ def test_bucket_recent_falls_back_to_started_at_when_never_resumed():
     assert [w["id"] for w in recent] == ["x-newer", "x-older"]
 
 
-def test_sessionless_flag_only_when_count_known_zero():
+def test_sessionless_flag_only_when_count_known_zero() -> None:
     """#1026: sessionless is flagged only when session_count is present and 0,
     with no turns / mux ownership and not a managed kind."""
     derive.NOW = datetime.datetime(2026, 6, 27, 18, 0, 0)
 
-    def n(**extra):
-        base = {"id": "anomalous-potato-win-zzzz", "status": "active",
+    def n(**extra: object) -> _Record:
+        base: _Record = {"id": "anomalous-potato-win-zzzz", "status": "active",
                 "state": "wip", "started_at": "2026-06-27T17:00:00"}
         base.update(extra)
         return derive.norm(base, "m", "Win")
@@ -3786,7 +4027,7 @@ def test_sessionless_flag_only_when_count_known_zero():
     assert n(session_count=0, kind="bridge")["sessionless"] is False  # managed
 
 
-def test_sess_turns_combines_session_count_and_turn_count():
+def test_sess_turns_combines_session_count_and_turn_count() -> None:
     """#3307 Phase 6, renamed LENGTH (operator feedback 2026-09-29): the
     combined column renders "<session_count>s <turn_count>t", falling back
     to "-" for the session half when ``session_count`` is absent (a
@@ -3795,8 +4036,8 @@ def test_sess_turns_combines_session_count_and_turn_count():
     like a date (the prior "N/M" form's exact complaint)."""
     derive.NOW = datetime.datetime(2026, 6, 27, 18, 0, 0)
 
-    def n(**extra):
-        base = {"id": "anomalous-potato-win-zzzz", "status": "active",
+    def n(**extra: object) -> _Record:
+        base: _Record = {"id": "anomalous-potato-win-zzzz", "status": "active",
                 "state": "wip", "started_at": "2026-06-27T17:00:00"}
         base.update(extra)
         return derive.norm(base, "m", "Win")
@@ -3807,7 +4048,7 @@ def test_sess_turns_combines_session_count_and_turn_count():
     assert n()["sess_turns"] == "-s 0t"                      # neither known
 
 
-def test_pair_marker_names_this_rows_own_role():
+def test_pair_marker_names_this_rows_own_role() -> None:
     """#3307 follow-up: the citadel pair marker names THIS row's own
     pair_role inline (e.g. "⚭knowledge Title") rather than a bare icon --
     naming the SIBLING's repo needs a cross-project lookup not yet built
@@ -3815,8 +4056,8 @@ def test_pair_marker_names_this_rows_own_role():
     somehow absent despite a pair_id (defensive, shouldn't happen)."""
     derive.NOW = datetime.datetime(2026, 6, 27, 18, 0, 0)
 
-    def n(**extra):
-        base = {"id": "anomalous-potato-win-zzzz", "status": "active",
+    def n(**extra: object) -> _Record:
+        base: _Record = {"id": "anomalous-potato-win-zzzz", "status": "active",
                 "state": "wip", "started_at": "2026-06-27T17:00:00",
                 "title": "Implement Retry Logic"}
         base.update(extra)
@@ -3830,7 +4071,7 @@ def test_pair_marker_names_this_rows_own_role():
     assert n()["title"] == "Implement Retry Logic"
 
 
-def _sessionless_source():
+def _sessionless_source() -> types.SimpleNamespace:
     """One normal (owned) worktree + one sessionless orphan (session_count 0)."""
     derive.NOW = datetime.datetime(2026, 6, 27, 18, 0, 0)
     local = ("anomalous-potato", "Win")
@@ -3854,18 +4095,22 @@ def _sessionless_source():
     return src
 
 
-def test_picker_buckets_sessionless_into_unowned():
+def test_picker_buckets_sessionless_into_unowned() -> None:
     """#1026: a worktree with no owning session lands in a distinct 'Unowned'
     section (not Recent), and its sub-menu omits Resume."""
     src = _sessionless_source()
 
-    async def run():
+    async def run() -> None:
+        from worktree_manager.production_picker.picker_tui.engine_render_types import ColumnSpec
+
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 36)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            current_list: Callable[[], tuple[list[ColumnSpec], list[tuple[str, list[_Record]]]]] = scr.current_list
+            worktrees: _WorktreeListTestAccess = scr
+            scr.machine_idx = worktrees.local_index()
             await pilot.pause()
-            _cols, sections = scr.current_list()
+            _cols, sections = current_list()
             labels = [lbl for lbl, _rows in sections]
             unowned = next(rows for lbl, rows in sections if lbl.startswith("Unowned"))
             recent = next(rows for lbl, rows in sections if lbl == "Recent")
@@ -3873,10 +4118,10 @@ def test_picker_buckets_sessionless_into_unowned():
             assert [w["id4"] for w in unowned] == ["orph"[-4:]]
             assert all(not w.get("sessionless") for w in recent)
             # Select the orphan and open its sub-menu -> no Resume offered.
-            recs = scr.list_records()
+            recs = worktrees.list_records()
             oi = next(i for i, w in enumerate(recs) if w.get("sessionless"))
             scr.sel = ("L", oi)
-            scr._open_submenu()
+            worktrees._open_submenu()
             await pilot.pause()
             menu = _sub_menu(scr)
             assert menu is not None
@@ -3885,7 +4130,7 @@ def test_picker_buckets_sessionless_into_unowned():
 
     asyncio.run(run())
 
-def test_reconcile_prs_counts_terminal_transitions(monkeypatch):
+def test_reconcile_prs_counts_terminal_transitions(monkeypatch: pytest.MonkeyPatch) -> None:
     """Group C compatibility wrapper reads the batch summary's PR count."""
     from worktree_manager.production_picker.picker_tui import data_local
 
@@ -3902,36 +4147,42 @@ def test_reconcile_prs_counts_terminal_transitions(monkeypatch):
     assert data_local.reconcile_prs() == 1
 
 
-def test_reconcile_local_batch_uses_group_c_engine_call(monkeypatch):
+def test_reconcile_local_batch_uses_group_c_engine_call(monkeypatch: pytest.MonkeyPatch) -> None:
+    from worktree_manager.production_picker import context, engine_group_c
     from worktree_manager.production_picker.picker_tui import data_local
 
     batch = types.SimpleNamespace(rows=[], summary={"record_count": 1})
-    seen = []
-    monkeypatch.setattr(data_local.context, "project", lambda: "example")
+    seen: list[str] = []
+
+    def reconcile(project: str, **_kwargs: object) -> types.SimpleNamespace:
+        seen.append(project)
+        return batch
+
+    monkeypatch.setattr(context, "project", lambda: "example")
     monkeypatch.setattr(
-        data_local.engine_group_c,
+        engine_group_c,
         "picker_reconcile_local",
-        lambda project, **_kwargs: seen.append(project) or batch,
+        reconcile,
     )
 
     assert data_local.reconcile_local_batch() is batch
     assert seen == ["example"]
 
 
-def test_picker_setup_does_not_spawn_legacy_reconcile_hooks():
+def test_picker_setup_does_not_spawn_legacy_reconcile_hooks() -> None:
     """Phase 3d Step 6 folds local reconcile into the classify load itself."""
     src = _fixture_source()
     calls = {"reconcile": 0, "bound": 0, "load": 0}
     orig_load = src.load
 
-    def load2():
+    def load2() -> list[_Record]:
         calls["load"] += 1
         return orig_load()
 
     src.load = load2
     src.reconcile_local_batch = lambda: calls.__setitem__("reconcile", calls["reconcile"] + 1)
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 36)) as pilot:
             scr = app.query_one(PickerScreen)
@@ -3944,22 +4195,22 @@ def test_picker_setup_does_not_spawn_legacy_reconcile_hooks():
     asyncio.run(run())
 
 
-def test_maybe_repoll_gating(monkeypatch):
+def test_maybe_repoll_gating(monkeypatch: pytest.MonkeyPatch) -> None:
     """#1421: _maybe_repoll fires once per interval, and is suppressed on the
     Profiles tab, during a progress dialog, and when POLL_SECS <= 0."""
     from worktree_manager.production_picker.picker_tui import engine as eng
 
     class FakeLoader:
-        def __init__(self):
+        def __init__(self) -> None:
             self.polls = 0
 
-        def repoll_silent(self, keys=None):
+        def repoll_silent(self, keys: set[tuple[str, str]] | None = None) -> int:
             self.polls += 1
             return 0
 
     loader = FakeLoader()
 
-    def fresh_obj():
+    def fresh_obj() -> types.SimpleNamespace:
         obj = types.SimpleNamespace(
             loader=loader, progress=None, htab=0,
             pivots=[{"kind": "worktrees"}, {"kind": "maintenance"}, {"kind": "profiles"}],
@@ -3971,29 +4222,30 @@ def test_maybe_repoll_gating(monkeypatch):
 
     monkeypatch.setattr(eng, "POLL_SECS", 45.0)
     obj = fresh_obj()
+    maybe_repoll = cast(Callable[[types.SimpleNamespace], None], eng.PickerScreen._maybe_repoll)
 
-    eng.PickerScreen._maybe_repoll(obj)
+    maybe_repoll(obj)
     assert loader.polls == 1                 # due -> fires
-    eng.PickerScreen._maybe_repoll(obj)
+    maybe_repoll(obj)
     assert loader.polls == 1                 # within interval -> no-op
 
     obj._last_poll = time.monotonic() - 1000
     obj.htab = 2                             # Profiles tab -> suppressed
-    eng.PickerScreen._maybe_repoll(obj)
+    maybe_repoll(obj)
     assert loader.polls == 1
 
     obj.htab = 0
     obj.progress = {"done": False}           # dialog up -> suppressed
-    eng.PickerScreen._maybe_repoll(obj)
+    maybe_repoll(obj)
     assert loader.polls == 1
 
     obj.progress = None
     monkeypatch.setattr(eng, "POLL_SECS", 0.0)   # disabled
-    eng.PickerScreen._maybe_repoll(obj)
+    maybe_repoll(obj)
     assert loader.polls == 1
 
 
-def test_bucket_fallback_no_classify_finalized_is_clean_not_wip():
+def test_bucket_fallback_no_classify_finalized_is_clean_not_wip() -> None:
     """An old remote (no --classify -> no state) must not show FINAL + unmerged."""
     # status finalized, no git classification -> no closure descriptor either,
     # so state degrades to MERGED (never FINAL). cleanup_bucket is independent
@@ -4013,7 +4265,7 @@ def test_bucket_fallback_no_classify_finalized_is_clean_not_wip():
     assert derive.BUCKET_DISPO[w2["cleanup_bucket"]] == ""   # no chip
 
 
-def test_held_claims_buckets_have_disposition_chips():
+def test_held_claims_buckets_have_disposition_chips() -> None:
     # The held-claims/held-claims-cross-machine cleanup buckets emitted by
     # agent-worktrees' prune.cleanup_disposition must each have their own
     # disposition-chip entry here -- a held-claims-blocked worktree must
@@ -4029,10 +4281,10 @@ def test_held_claims_buckets_have_disposition_chips():
     assert w["cleanup_bucket"] == "held-claims-cross-machine"
 
 
-def test_tui_renders_local_worktrees():
-    src = _fixture_source()
+def test_tui_renders_local_worktrees() -> None:
+    src = _fixture_source(active_lock=True)
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 36)) as pilot:
             scr = app.query_one(PickerScreen)
@@ -4056,14 +4308,14 @@ def test_tui_renders_local_worktrees():
     asyncio.run(run())
 
 
-def test_topbar_repo_branch_are_data_backed():
+def test_topbar_repo_branch_are_data_backed() -> None:
     """The top bar's repo + default-branch segments come from the data source
     (config), not a hardcoded ``test-chamber`` / ``master``."""
     src = _fixture_source()
     src.REPO = "copilot-extensions"
     src.BRANCH = "main"
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 36)) as pilot:  # noqa: F841
             scr = app.query_one(PickerScreen)
@@ -4081,12 +4333,12 @@ def test_topbar_repo_branch_are_data_backed():
     asyncio.run(run())
 
 
-def test_topbar_drops_repo_branch_when_source_omits_them():
+def test_topbar_drops_repo_branch_when_source_omits_them() -> None:
     """A source without REPO/BRANCH (e.g. a bare fixture) renders no repo or
     branch segment rather than a fabricated one."""
     src = _fixture_source()  # SimpleNamespace -> no REPO/BRANCH attrs
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 36)) as pilot:  # noqa: F841
             scr = app.query_one(PickerScreen)
@@ -4100,24 +4352,24 @@ def test_topbar_drops_repo_branch_when_source_omits_them():
 class _FakeLoader:
     """In-memory loader matching the engine's live contract (no SSH)."""
 
-    def __init__(self, records_by_key, states):
+    def __init__(self, records_by_key: dict[tuple[str, str], list[_Record]], states: dict[tuple[str, str], str]) -> None:
         self._records = records_by_key
         self._states = states
 
-    def start(self):
+    def start(self) -> None:
         pass
 
-    def state(self, machine, env):
+    def state(self, machine: str, env: str) -> str:
         return self._states.get((machine, env), "loading")
 
-    def records(self):
+    def records(self) -> list[_Record]:
         out = []
         for key, recs in self._records.items():
             if self._states.get(key) == "ready":
                 out.extend(recs)
         return out
 
-    def counts(self):
+    def counts(self) -> tuple[int, int, int]:
         vals = list(self._states.values())
         return (
             sum(1 for v in vals if v == "ready"),
@@ -4125,11 +4377,11 @@ class _FakeLoader:
             sum(1 for v in vals if v == "failed"),
         )
 
-    def error(self, machine, env):
+    def error(self, machine: str, env: str) -> str | None:
         return None
 
 
-def _live_fixture_source():
+def _live_fixture_source() -> types.SimpleNamespace:
     derive.NOW = datetime.datetime(2026, 6, 27, 18, 0, 0)
     local = ("Anomalous-Potato", "Win")
     remote = ("Emancipation-Cube", "Win")
@@ -4162,10 +4414,10 @@ def _live_fixture_source():
     return src
 
 
-def test_tui_live_multi_machine():
+def test_tui_live_multi_machine() -> None:
     src = _live_fixture_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=True)
         async with app.run_test(size=(118, 36)) as pilot:
             scr = app.query_one(PickerScreen)
@@ -4194,21 +4446,21 @@ def test_tui_live_multi_machine():
     asyncio.run(run())
 
 
-def test_live_loader_classify_fallback(monkeypatch):
+def test_live_loader_classify_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
     """A remote that rejects --classify is retried without it (older remotes)."""
     import json
 
     from worktree_manager.production_picker.picker_tui import data_ssh
 
-    calls = []
+    calls: list[list[str]] = []
 
     class _Proc:
-        def __init__(self, rc, stdout="", stderr=""):
+        def __init__(self, rc: int, stdout: str = "", stderr: str = "") -> None:
             self.returncode = rc
             self.stdout = stdout
             self.stderr = stderr
 
-    def fake_run(argv, timeout):
+    def fake_run(argv: list[str], timeout: float) -> _Proc:
         calls.append(list(argv))
         joined = " ".join(argv)
         if "--classify" in joined:
@@ -4221,8 +4473,14 @@ def test_live_loader_classify_fallback(monkeypatch):
             },
         }))
 
+    class _RemoteSourceFactory(Protocol):
+        def __call__(
+            self, machine: str, env: str, argv: list[str], /, *, ready: bool,
+        ) -> data_ssh.Source: ...
+
     monkeypatch.setattr(data_ssh, "_run", fake_run)
-    src = data_ssh.Source(
+    remote_source: _RemoteSourceFactory = data_ssh.Source
+    src = remote_source(
         "Emancipation-Cube", "Win",
         ["ssh", "emancipation-cube", "pwsh -NoProfile -Command 'p list --json "
          "--current --classify --mux-details --include-other-platforms'"],
@@ -4237,24 +4495,26 @@ def test_live_loader_classify_fallback(monkeypatch):
     assert src.use_classify is False
 
 
-def test_resume_decision_exits_with_worktree():
+def test_resume_decision_exits_with_worktree() -> None:
     """Enter on a worktree row opens the sub-menu; Open then resumes (#1343)."""
     src = _fixture_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 36)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            activate: Callable[[], None] = scr._activate
+            worktrees: _WorktreeListTestAccess = scr
+            scr.machine_idx = worktrees.local_index()
             scr.real_ops = True
             scr.sel = ("L", 0)
-            scr._activate()                 # opens the sub-menu, no exit
+            activate()                 # opens the sub-menu, no exit
             await pilot.pause()
             menu = _sub_menu(scr)
             assert menu is not None
             assert menu._actions[0] == "Open"
             await pilot.press("enter")      # default-focused Open -> resume
-            await pilot.pause()
+            await _wait_for_picker_result(app, pilot)
         assert app.result is not None
         assert app.result["action"] == "resume"
         assert app.result["worktree_id"]  # real id carried from raw record
@@ -4263,7 +4523,7 @@ def test_resume_decision_exits_with_worktree():
     asyncio.run(run())
 
 
-def test_resume_decision_canonicalizes_an_aliased_local_row():
+def test_resume_decision_canonicalizes_an_aliased_local_row() -> None:
     """Regression: ``_resume_decision`` is the primary "resume an
     already-loaded row" path (``_decide(self._resume_decision(row))``,
     distinct from the synthetic fallback the embodied-task path uses). It
@@ -4276,7 +4536,7 @@ def test_resume_decision_canonicalizes_an_aliased_local_row():
     from worktree_manager.production_picker.picker_tui import engine_maintenance_actions as ema
 
     class _Screen(ema.PickerScreenMaintenanceActionsMixin):
-        pass
+        src: types.SimpleNamespace
 
     screen = _Screen()
     screen.src = types.SimpleNamespace(
@@ -4291,25 +4551,27 @@ def test_resume_decision_canonicalizes_an_aliased_local_row():
         "title": "Aliased local row",
     }
 
-    decision = screen._resume_decision(rec)
+    resume_decision: Callable[[_Record], _Record] = screen._resume_decision
+    decision = resume_decision(rec)
 
     assert decision["is_local"] is True
 
 
-def test_open_submenu_no_mux_toggle():
+def test_open_submenu_no_mux_toggle() -> None:
     """No Mux is an arrow-reachable toggle ROW at the bottom of the verb list
     (#88 NF1 fix): ↓ onto it, Space flips it, ↑ back to Open, Enter -> the resume
     decision carries no_mux. No Tab, no separate checkbox (#1343)."""
     src = _fixture_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 36)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            worktrees: _WorktreeListTestAccess = scr
+            scr.machine_idx = worktrees.local_index()
             scr.real_ops = True
             scr.sel = ("L", 0)
-            scr._open_submenu()
+            worktrees._open_submenu()
             await pilot.pause()
             menu = _sub_menu(scr)
             assert menu is not None
@@ -4326,14 +4588,14 @@ def test_open_submenu_no_mux_toggle():
             for _ in range(menu._nomux_index):
                 await pilot.press("up")
             await pilot.press("enter")
-            await pilot.pause()
+            await _wait_for_picker_result(app, pilot)
         assert app.result["action"] == "resume"
         assert app.result["options"]["no_mux"] is True
 
     asyncio.run(run())
 
 
-def _verb_fixture_source():
+def _verb_fixture_source() -> types.SimpleNamespace:
     """Local source with an ACTIVE (live-mux), a STOPPED (history, no mux), and
     a SESSIONLESS worktree -- for the state-driven submenu verb tests."""
     derive.NOW = datetime.datetime(2026, 6, 27, 18, 0, 0)
@@ -4364,23 +4626,24 @@ def _verb_fixture_source():
     return src
 
 
-def test_submenu_verbs_track_session_liveness():
+def test_submenu_verbs_track_session_liveness() -> None:
     """Active (live mux) -> Open + Stop; stopped -> Resume, no Stop; sessionless
     -> Open only. The primary verb and the presence of Stop follow ``mux_live``
     (#1343)."""
     src = _verb_fixture_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 36)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            worktrees: _WorktreeListTestAccess = scr
+            scr.machine_idx = worktrees.local_index()
             await pilot.pause()
-            recs = scr.list_records()
+            recs = worktrees.list_records()
             by_id4 = {w["id4"]: i for i, w in enumerate(recs)}
 
             scr.sel = ("L", by_id4["live"])
-            scr._open_submenu()
+            worktrees._open_submenu()
             await pilot.pause()
             menu = _sub_menu(scr)
             assert menu is not None
@@ -4392,7 +4655,7 @@ def test_submenu_verbs_track_session_liveness():
             await pilot.pause()
 
             scr.sel = ("L", by_id4["stop"])
-            scr._open_submenu()
+            worktrees._open_submenu()
             await pilot.pause()
             menu = _sub_menu(scr)
             assert menu is not None
@@ -4404,7 +4667,7 @@ def test_submenu_verbs_track_session_liveness():
             await pilot.pause()
 
             scr.sel = ("L", by_id4["none"])
-            scr._open_submenu()
+            worktrees._open_submenu()
             await pilot.pause()
             menu = _sub_menu(scr)
             assert menu is not None
@@ -4416,7 +4679,7 @@ def test_submenu_verbs_track_session_liveness():
     asyncio.run(run())
 
 
-def test_submenu_nomux_offered_for_resume_and_open():
+def test_submenu_nomux_offered_for_resume_and_open() -> None:
     """No-Mux rides the primary launch verb -- Open OR Resume (#4043) -- so the
     toggle row is offered for a stopped worktree's Resume, not just Open. A menu
     with no launch verb (or only Bare resume, which implies a mux-in-HOME) does
@@ -4440,7 +4703,7 @@ def test_submenu_nomux_offered_for_resume_and_open():
     assert SubMenuScreen(rec, ["Bare resume", "Messages"])._has_nomux is False
 
 
-def test_remote_submenu_does_not_offer_ahp():
+def test_remote_submenu_does_not_offer_ahp() -> None:
     from worktree_manager.production_picker.picker_tui.engine import SubMenuScreen
 
     rec = {
@@ -4456,11 +4719,13 @@ def test_remote_submenu_does_not_offer_ahp():
     assert menu._ahp_index is None
 
 
-def test_ahp_owned_worktree_offers_explicit_disposal_action():
+def test_ahp_owned_worktree_offers_explicit_disposal_action() -> None:
     src = _verb_fixture_source()
     screen = PickerScreen(src, live=False)
-    screen.setup_sync_for_tests()
-    rec = screen.list_records()[0]
+    setup_sync: Callable[[], None] = screen.setup_sync_for_tests
+    worktrees: _WorktreeListTestAccess = screen
+    setup_sync()
+    rec = worktrees.list_records()[0]
     rec["execution_leg"] = {
         "provider": "ahp",
         "state": "active",
@@ -4473,52 +4738,57 @@ def test_ahp_owned_worktree_offers_explicit_disposal_action():
     assert "Dispose hosted session" in actions
 
 
-def test_open_submenu_ahp_toggle_is_arrow_reachable():
+def test_open_submenu_ahp_toggle_is_arrow_reachable() -> None:
     src = _verb_fixture_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 36)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            worktrees: _WorktreeListTestAccess = scr
+            scr.machine_idx = worktrees.local_index()
             await pilot.pause()
-            recs = scr.list_records()
+            recs = worktrees.list_records()
             by_id4 = {w["id4"]: i for i, w in enumerate(recs)}
             scr.sel = ("L", by_id4["stop"])
-            scr._open_submenu()
+            worktrees._open_submenu()
             await pilot.pause()
             menu = _sub_menu(scr)
+            assert menu is not None
             assert menu.ahp is False
-            for _ in range(menu._ahp_index):
+            ahp_index = menu._ahp_index
+            assert ahp_index is not None
+            for _ in range(ahp_index):
                 await pilot.press("down")
             await pilot.press("space")
             assert menu.ahp is True
             for _ in range(menu._ahp_index):
                 await pilot.press("up")
             await pilot.press("enter")
-            await pilot.pause()
+            await _wait_for_picker_result(app, pilot)
         assert app.result["options"]["ahp"] is True
         assert "no_mux" not in app.result["options"]
 
     asyncio.run(run())
 
 
-def test_open_submenu_modifiers_can_be_combined():
+def test_open_submenu_modifiers_can_be_combined() -> None:
     """Phase 3b's backend/presentation split is real in the picker: the
     local Resume/Open submenu can enable BOTH No Mux and AHP before launching,
     proving the toggles are independent rather than a single exclusive mode."""
     src = _verb_fixture_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 36)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            worktrees: _WorktreeListTestAccess = scr
+            scr.machine_idx = worktrees.local_index()
             await pilot.pause()
-            recs = scr.list_records()
+            recs = worktrees.list_records()
             by_id4 = {w["id4"]: i for i, w in enumerate(recs)}
             scr.sel = ("L", by_id4["stop"])
-            scr._open_submenu()
+            worktrees._open_submenu()
             await pilot.pause()
             menu = _sub_menu(scr)
             assert menu is not None
@@ -4535,7 +4805,7 @@ def test_open_submenu_modifiers_can_be_combined():
             for _ in range(menu._ahp_index):
                 await pilot.press("up")
             await pilot.press("enter")
-            await pilot.pause()
+            await _wait_for_picker_result(app, pilot)
         assert app.result["action"] == "resume"
         assert app.result["options"]["no_mux"] is True
         assert app.result["options"]["ahp"] is True
@@ -4543,24 +4813,25 @@ def test_open_submenu_modifiers_can_be_combined():
     asyncio.run(run())
 
 
-def test_open_submenu_no_mux_toggle_on_resume():
+def test_open_submenu_no_mux_toggle_on_resume() -> None:
     """#4043: a STOPPED worktree (verb = Resume, no live mux) now offers the
     arrow-reachable No Mux row, and toggling it threads ``no_mux`` into the
     resume decision -- previously the toggle rode Open only, so a stopped
     worktree could not be resumed without the mux wrapper."""
     src = _verb_fixture_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 36)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            worktrees: _WorktreeListTestAccess = scr
+            scr.machine_idx = worktrees.local_index()
             await pilot.pause()
-            recs = scr.list_records()
+            recs = worktrees.list_records()
             by_id4 = {w["id4"]: i for i, w in enumerate(recs)}
 
             scr.sel = ("L", by_id4["stop"])
-            scr._open_submenu()
+            worktrees._open_submenu()
             await pilot.pause()
             menu = _sub_menu(scr)
             assert menu is not None
@@ -4576,29 +4847,30 @@ def test_open_submenu_no_mux_toggle_on_resume():
             for _ in range(menu._nomux_index):
                 await pilot.press("up")
             await pilot.press("enter")
-            await pilot.pause()
+            await _wait_for_picker_result(app, pilot)
         assert app.result["action"] == "resume"
         assert app.result["options"]["no_mux"] is True
 
     asyncio.run(run())
 
 
-def test_submenu_offers_messages_only_with_a_session():
+def test_submenu_offers_messages_only_with_a_session() -> None:
     """The read-only 'Messages' peek is offered for any worktree that could have
     a session (live or stopped), but not for a positively-sessionless one."""
     src = _verb_fixture_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 36)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            worktrees: _WorktreeListTestAccess = scr
+            scr.machine_idx = worktrees.local_index()
             await pilot.pause()
-            by_id4 = {w["id4"]: i for i, w in enumerate(scr.list_records())}
+            by_id4 = {w["id4"]: i for i, w in enumerate(worktrees.list_records())}
 
             for tag in ("live", "stop"):
                 scr.sel = ("L", by_id4[tag])
-                scr._open_submenu()
+                worktrees._open_submenu()
                 await pilot.pause()
                 menu = _sub_menu(scr)
                 assert menu is not None
@@ -4607,7 +4879,7 @@ def test_submenu_offers_messages_only_with_a_session():
                 await pilot.pause()
 
             scr.sel = ("L", by_id4["none"])       # sessionless -> no peek
-            scr._open_submenu()
+            worktrees._open_submenu()
             await pilot.pause()
             menu = _sub_menu(scr)
             assert menu is not None
@@ -4616,7 +4888,7 @@ def test_submenu_offers_messages_only_with_a_session():
     asyncio.run(run())
 
 
-def test_msgview_local_load_populates_and_closes(monkeypatch):
+def test_msgview_local_load_populates_and_closes(monkeypatch: pytest.MonkeyPatch) -> None:
     """Enter on 'Messages' loads the local worktree through the provider CLI."""
     from worktree_manager import engine_client
     from worktree_manager.production_picker import context
@@ -4639,15 +4911,16 @@ def test_msgview_local_load_populates_and_closes(monkeypatch):
 
     src = _verb_fixture_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 36)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            worktrees: _WorktreeListTestAccess = scr
+            scr.machine_idx = worktrees.local_index()
             await pilot.pause()
-            by_id4 = {w["id4"]: i for i, w in enumerate(scr.list_records())}
+            by_id4 = {w["id4"]: i for i, w in enumerate(worktrees.list_records())}
             scr.sel = ("L", by_id4["stop"])
-            scr._open_submenu()
+            worktrees._open_submenu()
             await pilot.pause()
             menu = _sub_menu(scr)
             assert menu is not None
@@ -4680,7 +4953,7 @@ def test_msgview_local_load_populates_and_closes(monkeypatch):
     asyncio.run(run())
 
 
-def test_sessions_verb_gated_on_registered_session_count():
+def test_sessions_verb_gated_on_registered_session_count() -> None:
     """#3307 Phase 7: the "Sessions" sub-menu verb is offered whenever a
     worktree has at least one registered session (``session_count``),
     independent of current liveness -- unlike "Messages" (gated off
@@ -4688,18 +4961,19 @@ def test_sessions_verb_gated_on_registered_session_count():
     browsing. The cold-start ("none", session_count=0) row never offers it."""
     src = _verb_fixture_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 36)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            worktrees: _WorktreeListTestAccess = scr
+            scr.machine_idx = worktrees.local_index()
             await pilot.pause()
-            recs = scr.list_records()
+            recs = worktrees.list_records()
             by_id4 = {w["id4"]: i for i, w in enumerate(recs)}
 
             for key in ("live", "stop"):
                 scr.sel = ("L", by_id4[key])
-                scr._open_submenu()
+                worktrees._open_submenu()
                 await pilot.pause()
                 menu = _sub_menu(scr)
                 assert menu is not None
@@ -4708,7 +4982,7 @@ def test_sessions_verb_gated_on_registered_session_count():
                 await pilot.pause()
 
             scr.sel = ("L", by_id4["none"])
-            scr._open_submenu()
+            worktrees._open_submenu()
             await pilot.pause()
             menu = _sub_menu(scr)
             assert menu is not None
@@ -4717,11 +4991,13 @@ def test_sessions_verb_gated_on_registered_session_count():
     asyncio.run(run())
 
 
-def test_sessionsview_local_load_populates_and_closes(monkeypatch):
+def test_sessionsview_local_load_populates_and_closes(monkeypatch: pytest.MonkeyPatch) -> None:
     """Enter on 'Sessions' loads the worktree's full session registry through
     the provider CLI and renders id/state/started/ended/turns/head -- the
     #3307 Phase 7 dedicated history browse, distinct from Messages' abbreviated
     per-session list."""
+    from rich.text import Text
+
     from worktree_manager import engine_client
     from worktree_manager.production_picker import context
 
@@ -4741,15 +5017,16 @@ def test_sessionsview_local_load_populates_and_closes(monkeypatch):
 
     src = _verb_fixture_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 36)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            worktrees: _WorktreeListTestAccess = scr
+            scr.machine_idx = worktrees.local_index()
             await pilot.pause()
-            by_id4 = {w["id4"]: i for i, w in enumerate(scr.list_records())}
+            by_id4 = {w["id4"]: i for i, w in enumerate(worktrees.list_records())}
             scr.sel = ("L", by_id4["stop"])
-            scr._open_submenu()
+            worktrees._open_submenu()
             await pilot.pause()
             menu = _sub_menu(scr)
             assert menu is not None
@@ -4770,7 +5047,11 @@ def test_sessionsview_local_load_populates_and_closes(monkeypatch):
             ids = [s["id"] for s in scr.sessionsview["sessions"]]
             assert ids == ["sess-head-0001", "sess-pred-0002"]
             await pilot.pause()
-            out = _sessionsview_screen(scr)._panel().renderable.plain
+            view = _sessionsview_screen(scr)
+            assert view is not None
+            rendered = view._panel().renderable
+            assert isinstance(rendered, Text)
+            out = rendered.plain
             assert "sess-head" in out
             assert "sess-pred" in out
             assert "\u25cf" in out          # head marker rendered
@@ -4783,7 +5064,7 @@ def test_sessionsview_local_load_populates_and_closes(monkeypatch):
     asyncio.run(run())
 
 
-def test_wrap_text_wraps_and_hard_splits():
+def test_wrap_text_wraps_and_hard_splits() -> None:
     """Word-wrap respects width, keeps whole words, and hard-splits a word
     longer than the width."""
     wrap = PickerScreen._wrap_text
@@ -4795,29 +5076,29 @@ def test_wrap_text_wraps_and_hard_splits():
     assert wrap("", 10) == [""]
 
 
-def test_submenu_stop_starts_single_item_restart_run(monkeypatch):
+def test_submenu_stop_starts_single_item_restart_run(monkeypatch: pytest.MonkeyPatch) -> None:
     """Enter on 'Stop' launches a one-item op=restart progress run through the
     real maintenance executor path (not a mock note)."""
     monkeypatch.setenv("AGENT_WORKTREES_PICKER_REAL_OPS", "1")
     from worktree_manager.production_picker.picker_tui import maintenance as mnt
 
-    started = {}
+    started: _Record = {}
 
     class _FakeExec:
-        def __init__(self, op, tasks):
+        def __init__(self, op: str, tasks: list[tuple[str, object]]) -> None:
             started["op"] = op
             started["n"] = len(tasks)
 
-        def start(self):
+        def start(self) -> None:
             started["started"] = True
 
-        def state(self, key):
+        def state(self, key: str) -> str:
             return "done"
 
-        def is_done(self):
+        def is_done(self) -> bool:
             return True
 
-        def counts(self):
+        def counts(self) -> tuple[int, int, int]:
             return (started.get("n", 0), 0, 0)
 
     monkeypatch.setattr(mnt, "MaintenanceExecutor", _FakeExec)
@@ -4827,16 +5108,18 @@ def test_submenu_stop_starts_single_item_restart_run(monkeypatch):
 
     src = _verb_fixture_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 36)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            poll_executor: Callable[[], None] = scr._poll_executor
+            worktrees: _WorktreeListTestAccess = scr
+            scr.machine_idx = worktrees.local_index()
             await pilot.pause()
-            recs = scr.list_records()
+            recs = worktrees.list_records()
             i = next(j for j, w in enumerate(recs) if w["id4"] == "live")
             scr.sel = ("L", i)
-            scr._open_submenu()
+            worktrees._open_submenu()
             await pilot.pause()
             menu = _sub_menu(scr)
             assert menu is not None
@@ -4850,29 +5133,31 @@ def test_submenu_stop_starts_single_item_restart_run(monkeypatch):
             assert len(scr.progress["items"]) == 1
             assert started.get("op") == "restart"
             assert started.get("started") is True
-            scr._poll_executor()
+            poll_executor()
             assert scr.progress["done"] is True
             await pilot.pause()
 
     asyncio.run(run())
 
 
-def test_new_worktree_decision_exits():
+def test_new_worktree_decision_exits() -> None:
     """New worktree… opens the merged options+prompt dialog; Create exits
     with a decision directly -- no second screen (Phase A, folded the
     optional seed prompt into this one dialog's own content stack:
     header -> prompt -> options -> buttons)."""
     src = _fixture_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 36)) as pilot:
             scr = app.query_one(PickerScreen)
+            activate: Callable[[], None] = scr._activate
+            active_button: Callable[[], str | None] = scr.active_button
             scr.htab = 0
             scr.btn_idx = 0
             scr.sel = ("BTN", 0)
-            assert scr.active_button() == "N"
-            scr._activate()                 # opens the options dialog (#1346)
+            assert active_button() == "N"
+            activate()                 # opens the options dialog (#1346)
             await pilot.pause()
             dlg = _scope_dlg(scr)
             assert dlg is not None
@@ -4895,7 +5180,7 @@ def test_new_worktree_decision_exits():
     asyncio.run(run())
 
 
-def test_new_worktree_dialog_focus_stops_prompt_list_buttons():
+def test_new_worktree_dialog_focus_stops_prompt_list_buttons() -> None:
     """The merged dialog's content stack is header -> prompt -> options ->
     buttons, with exactly three Tab stops (prompt box, options list,
     buttons) -- Create is the default stop, and Tab cycles forward through
@@ -4910,14 +5195,15 @@ def test_new_worktree_dialog_focus_stops_prompt_list_buttons():
     )
     src = _fixture_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 36)) as pilot:
             scr = app.query_one(PickerScreen)
+            activate: Callable[[], None] = scr._activate
             scr.htab = 0
             scr.btn_idx = 0
             scr.sel = ("BTN", 0)
-            scr._activate()
+            activate()
             await pilot.pause()
             dlg = _scope_dlg(scr)
             assert dlg is not None
@@ -4944,7 +5230,7 @@ def test_new_worktree_dialog_focus_stops_prompt_list_buttons():
 
 
 @pytest.mark.parametrize("remote", [False, True])
-def test_new_worktree_offers_only_supported_options_and_retains_prompt(monkeypatch, remote):
+def test_new_worktree_offers_only_supported_options_and_retains_prompt(monkeypatch: pytest.MonkeyPatch, remote: bool) -> None:
     """New never advertises an unsupported no-bootstrap launch mode."""
     from worktree_manager.production_picker.picker_tui import engine_maintenance_actions as ema
     from worktree_manager.production_picker.picker_tui.field_widgets import (
@@ -4953,15 +5239,17 @@ def test_new_worktree_offers_only_supported_options_and_retains_prompt(monkeypat
     monkeypatch.setattr(ema, "_SEED_PROMPT_ENABLED", True)
     src = _fixture_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 36)) as pilot:
             scr = app.query_one(PickerScreen)
+            open_options: Callable[[], None] = scr._open_optmenu
             target = ("remote-host", "WSL") if remote else src.LOCAL
-            scr.create_target = lambda: target
-            scr._open_optmenu()
+            monkeypatch.setattr(scr, "create_target", lambda: target)
+            open_options()
             await pilot.pause()
             dlg = _scope_dlg(scr)
+            assert dlg is not None
             dlg.query_one("#q-0", _AutoExpandTextArea).text = "fix the flaky test"
             labels = [o["label"] for o in dlg._dlg["opts"]]
             assert labels == ["Anchor repo", "No Mux"] + ([] if remote else ["AHP"])
@@ -4977,7 +5265,7 @@ def test_new_worktree_offers_only_supported_options_and_retains_prompt(monkeypat
     asyncio.run(run())
 
 
-def test_new_worktree_no_mux_preserves_seed_prompt(monkeypatch):
+def test_new_worktree_no_mux_preserves_seed_prompt(monkeypatch: pytest.MonkeyPatch) -> None:
     """Direct launches use the same staged backend-argv handoff as mux."""
     from worktree_manager.production_picker.picker_tui import engine_maintenance_actions as ema
     from worktree_manager.production_picker.picker_tui.field_widgets import (
@@ -4986,16 +5274,18 @@ def test_new_worktree_no_mux_preserves_seed_prompt(monkeypatch):
     monkeypatch.setattr(ema, "_SEED_PROMPT_ENABLED", True)
     src = _fixture_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 36)) as pilot:
             scr = app.query_one(PickerScreen)
+            activate: Callable[[], None] = scr._activate
             scr.htab = 0
             scr.btn_idx = 0
             scr.sel = ("BTN", 0)
-            scr._activate()
+            activate()
             await pilot.pause()
             dlg = _scope_dlg(scr)
+            assert dlg is not None
             dlg.query_one("#q-0", _AutoExpandTextArea).text = "fix the flaky test"
             labels = [o["label"] for o in dlg._dlg["opts"]]
             no_mux = labels.index("No Mux")
@@ -5015,7 +5305,7 @@ def test_new_worktree_no_mux_preserves_seed_prompt(monkeypatch):
     asyncio.run(run())
 
 
-def test_new_worktree_seed_prompt_carries_through(monkeypatch):
+def test_new_worktree_seed_prompt_carries_through(monkeypatch: pytest.MonkeyPatch) -> None:
     """A typed prompt reaches the launch decision with default options."""
     from worktree_manager.production_picker.picker_tui import engine_maintenance_actions as ema
     from worktree_manager.production_picker.picker_tui.field_widgets import (
@@ -5024,16 +5314,17 @@ def test_new_worktree_seed_prompt_carries_through(monkeypatch):
     monkeypatch.setattr(ema, "_SEED_PROMPT_ENABLED", True)
     src = _fixture_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 36)) as pilot:
             scr = app.query_one(PickerScreen)
             scr.htab = 0
             scr.btn_idx = 0
             scr.sel = ("BTN", 0)
-            scr._activate()
+            cast(Callable[[], None], scr._activate)()
             await pilot.pause()
             dlg = _scope_dlg(scr)
+            assert dlg is not None
             dlg.query_one("#q-0", _AutoExpandTextArea).text = "fix the flaky test"
             await pilot.press("enter")          # confirm Create, no options
             await _wait_for_launch_confirmation(pilot)
@@ -5043,20 +5334,20 @@ def test_new_worktree_seed_prompt_carries_through(monkeypatch):
     asyncio.run(run())
 
 
-def test_new_worktree_no_mux_option():
+def test_new_worktree_no_mux_option() -> None:
     """The New-worktree options dialog exposes a No-Mux toggle; enabling it
     carries no_mux=True into the launch decision -- on-demand no-mux for a
     fresh worktree, not just Open/Resume (#1225)."""
     src = _fixture_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 36)) as pilot:
             scr = app.query_one(PickerScreen)
             scr.htab = 0
             scr.btn_idx = 0
             scr.sel = ("BTN", 0)
-            scr._activate()                     # opens the options dialog
+            cast(Callable[[], None], scr._activate)()                     # opens the options dialog
             await pilot.pause()
             dlg = _scope_dlg(scr)
             assert dlg is not None
@@ -5081,19 +5372,20 @@ def test_new_worktree_no_mux_option():
     asyncio.run(run())
 
 
-def test_new_worktree_ahp_option_defaults_off_and_toggles():
+def test_new_worktree_ahp_option_defaults_off_and_toggles() -> None:
     src = _fixture_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 36)) as pilot:
             scr = app.query_one(PickerScreen)
             scr.htab = 0
             scr.btn_idx = 0
             scr.sel = ("BTN", 0)
-            scr._activate()
+            cast(Callable[[], None], scr._activate)()
             await pilot.pause()
             dlg = _scope_dlg(scr)
+            assert dlg is not None
             labels = [o["label"] for o in dlg._dlg["opts"]]
             ahp = labels.index("AHP")
             assert dlg._dlg["opts"][ahp]["on"] is False
@@ -5111,21 +5403,22 @@ def test_new_worktree_ahp_option_defaults_off_and_toggles():
     asyncio.run(run())
 
 
-def test_new_worktree_modifiers_can_be_combined():
+def test_new_worktree_modifiers_can_be_combined() -> None:
     """Create-options AHP and No Mux are independent axes, so a new worktree
     can request the hosted backend without the mux presentation."""
     src = _fixture_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 36)) as pilot:
             scr = app.query_one(PickerScreen)
             scr.htab = 0
             scr.btn_idx = 0
             scr.sel = ("BTN", 0)
-            scr._activate()
+            cast(Callable[[], None], scr._activate)()
             await pilot.pause()
             dlg = _scope_dlg(scr)
+            assert dlg is not None
             labels = [o["label"] for o in dlg._dlg["opts"]]
             no_mux = labels.index("No Mux")
             ahp = labels.index("AHP")
@@ -5146,16 +5439,16 @@ def test_new_worktree_modifiers_can_be_combined():
     asyncio.run(run())
 
 
-def test_remote_new_worktree_options_hide_ahp():
+def test_remote_new_worktree_options_hide_ahp(monkeypatch: pytest.MonkeyPatch) -> None:
     """Remote targets offer native prompts but hide same-machine-only AHP."""
     src = _fixture_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 36)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.create_target = lambda: ("remote-host", "WSL")
-            scr._open_optmenu()
+            monkeypatch.setattr(scr, "create_target", lambda: ("remote-host", "WSL"))
+            cast(Callable[[], None], scr._open_optmenu)()
             await pilot.pause()
             dlg = _scope_dlg(scr)
             assert dlg is not None
@@ -5166,31 +5459,32 @@ def test_remote_new_worktree_options_hide_ahp():
     asyncio.run(run())
 
 
-def test_new_worktree_anchor_option_shows_selected_state():
+def test_new_worktree_anchor_option_shows_selected_state() -> None:
     """Space toggles Anchor repo and makes its selected state explicit."""
     src = _fixture_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 36)) as pilot:
             scr = app.query_one(PickerScreen)
             scr.htab = 0
             scr.btn_idx = 0
             scr.sel = ("BTN", 0)
-            scr._activate()
+            cast(Callable[[], None], scr._activate)()
             await pilot.pause()
             dlg = _scope_dlg(scr)
             assert dlg is not None
+            from rich.text import Text
             from textual.widgets import Static
             prompt = dlg.query_one("#scope-prompt", Static)
-            assert "Selected: none" in prompt.render().plain
+            assert "Selected: none" in cast(Text, prompt.render()).plain
             await pilot.press("tab")            # buttons -> prompt box
             await pilot.press("tab")            # prompt box -> options
             await pilot.press("space")
             await pilot.pause()
             assert dlg._dlg["opts"][0]["label"] == "Anchor repo"
             assert dlg._dlg["opts"][0]["on"] is True
-            assert "Selected: Anchor repo" in prompt.render().plain
+            assert "Selected: Anchor repo" in cast(Text, prompt.render()).plain
             await pilot.press("tab")
             await pilot.press("enter")
             await _wait_for_launch_confirmation(pilot)
@@ -5202,20 +5496,23 @@ def test_new_worktree_anchor_option_shows_selected_state():
 
 
 @pytest.mark.parametrize("target", ["remote", "cross-environment"])
-def test_new_worktree_remote_target_retains_prompt_and_selected_venue(monkeypatch, target):
+def test_new_worktree_remote_target_retains_prompt_and_selected_venue(
+    monkeypatch: pytest.MonkeyPatch,
+    target: str,
+) -> None:
     """Both SSH and cross-environment New use negotiated target admission."""
     from worktree_manager.production_picker.picker_tui import engine_maintenance_actions as ema
     monkeypatch.setattr(ema, "_SEED_PROMPT_ENABLED", True)
     src = _fixture_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 36)) as pilot:
             scr = app.query_one(PickerScreen)
             machine = "remote-host" if target == "remote" else src.LOCAL[0]
             environment = "other-environment"
-            scr.create_target = lambda: (machine, environment)
-            scr._open_optmenu()
+            monkeypatch.setattr(scr, "create_target", lambda: (machine, environment))
+            cast(Callable[[], None], scr._open_optmenu)()
             await pilot.pause()
             dlg = _scope_dlg(scr)
             assert dlg is not None
@@ -5231,8 +5528,10 @@ def test_new_worktree_remote_target_retains_prompt_and_selected_venue(monkeypatc
         assert app.result["machine"] == machine
         assert app.result["env"] == environment and app.result["is_local"] is False
         assert app.result["options"]["seed_prompt"] == "remote fixture prompt"
+        from worktree_manager.picker_app import LaunchRequest
         from worktree_manager.seed_launch import require_supported_seed
-        require_supported_seed(types.SimpleNamespace(
+        require_supported_seed(LaunchRequest(
+            project="demo", worktree_id=None,
             mode="new", machine=machine, environment=environment,
             seed_prompt=app.result["options"]["seed_prompt"],
         ))
@@ -5240,7 +5539,7 @@ def test_new_worktree_remote_target_retains_prompt_and_selected_venue(monkeypatc
     asyncio.run(run())
 
 
-def test_scope_dialog_highlight_is_focus_gated():
+def test_scope_dialog_highlight_is_focus_gated() -> None:
     """#121: an unfocused options list must not paint its cursor highlight -- a
     mere highlighted (not-yet-toggled) Anchor-repo row otherwise reads as a
     selection. The amber block-cursor may only appear while the list holds
@@ -5248,21 +5547,21 @@ def test_scope_dialog_highlight_is_focus_gated():
     src = _fixture_source()
     AMBER = (255, 175, 0)
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 36)) as pilot:
             scr = app.query_one(PickerScreen)
             scr.htab = 0
             scr.btn_idx = 0
             scr.sel = ("BTN", 0)
-            scr._activate()
+            cast(Callable[[], None], scr._activate)()
             await pilot.pause()
             dlg = _scope_dlg(scr)
             assert dlg is not None
             from textual.widgets import SelectionList
             sl = dlg.query_one("#scope-opts", SelectionList)
 
-            def highlight_rgb():
+            def highlight_rgb() -> tuple[int, int, int]:
                 c = sl.get_component_styles(
                     "option-list--option-highlighted").background
                 return (c.r, c.g, c.b)
@@ -5285,7 +5584,7 @@ def test_scope_dialog_highlight_is_focus_gated():
     asyncio.run(run())
 
 
-def test_scope_dialog_uses_native_selectionlist_and_focusgroup():
+def test_scope_dialog_uses_native_selectionlist_and_focusgroup() -> None:
     """#88 NF1: the Clean/Sync + New-worktree options dialog navigates via a
     native Textual ``SelectionList`` (checkbox toggles -- one tab-stop, arrow +
     Space; the framework owns focus + checkbox state) and a ``FocusGroup`` button
@@ -5297,15 +5596,15 @@ def test_scope_dialog_uses_native_selectionlist_and_focusgroup():
     from textual.widgets import SelectionList
     src = _maint_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 40)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _local_picker_index(scr)
             await pilot.pause()
             scr.sel = ("BTN", 0)
-            scr.btn_idx = scr.button_set().index("K")
-            scr._activate()                       # open the Clean modal
+            scr.btn_idx = cast(Callable[[], list[str]], scr.button_set)().index("K")
+            cast(Callable[[], None], scr._activate)()                       # open the Clean modal
             await pilot.pause()
             dlg = _scope_dlg(scr)
             assert dlg is not None
@@ -5322,58 +5621,64 @@ def test_scope_dialog_uses_native_selectionlist_and_focusgroup():
     asyncio.run(run())
 
 
-def _drain(ex, timeout=3.0):
+def _setup_unmounted_picker(screen: PickerScreen) -> None:
+    cast(Callable[[], None], screen.setup_sync_for_tests)()
+
+
+def _drain(is_done: Callable[[], bool], timeout: float = 3.0) -> None:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        if ex.is_done():
+        if is_done():
             return
         time.sleep(0.02)
     raise AssertionError("executor did not finish")
 
 
-def test_maintenance_executor_cleanup_states():
+def test_maintenance_executor_cleanup_states() -> None:
     from worktree_manager.production_picker.picker_tui import maintenance as mnt
 
-    def boom():
+    def boom() -> _Record:
         raise RuntimeError("kaboom")
 
-    tasks = [
+    tasks: list[tuple[mnt.TaskKey, mnt.Task]] = [
         ("a", lambda: {"removed": True, "ok": True}),
         ("b", lambda: {"removed": False, "ok": False, "reason": "unsafe"}),
         ("c", boom),
     ]
     ex = mnt.MaintenanceExecutor("cleanup", tasks)
     ex.start()
-    _drain(ex)
+    _drain(ex.is_done)
     assert ex.state("a") == "done"
     assert ex.state("b") == "failed"
     assert ex.state("c") == "failed"
     assert ex.counts() == (1, 2, 0)
-    assert ex.result("c")["reason"] == "kaboom"
+    result = ex.result("c")
+    assert result is not None
+    assert result["reason"] == "kaboom"
 
 
-def test_maintenance_executor_sync_uptodate_is_success():
+def test_maintenance_executor_sync_uptodate_is_success() -> None:
     from worktree_manager.production_picker.picker_tui import maintenance as mnt
 
-    tasks = [
+    tasks: list[tuple[mnt.TaskKey, mnt.Task]] = [
         ("a", lambda: {"updated": True, "reason": "updated", "behind": 2}),
         ("b", lambda: {"updated": False, "reason": "up-to-date"}),
         ("c", lambda: {"updated": False, "reason": "ahead"}),
     ]
     ex = mnt.MaintenanceExecutor("sync", tasks)
     ex.start()
-    _drain(ex)
+    _drain(ex.is_done)
     assert ex.state("a") == "done"   # fast-forwarded
     assert ex.state("b") == "done"   # already current
     assert ex.state("c") == "failed"  # skipped (ahead)
 
 
-def test_maintenance_executor_restart_states():
+def test_maintenance_executor_restart_states() -> None:
     """restart maps on the primitive's ``ok``: a graceful/hard/none stop is
     success; a failed hard-kill is a failed item."""
     from worktree_manager.production_picker.picker_tui import maintenance as mnt
 
-    tasks = [
+    tasks: list[tuple[mnt.TaskKey, mnt.Task]] = [
         ("a", lambda: {"had_session": True, "method": "graceful", "ok": True}),
         ("b", lambda: {"had_session": True, "method": "hard", "ok": True}),
         ("c", lambda: {"had_session": False, "method": "none", "ok": True}),
@@ -5381,19 +5686,26 @@ def test_maintenance_executor_restart_states():
     ]
     ex = mnt.MaintenanceExecutor("restart", tasks)
     ex.start()
-    _drain(ex)
+    _drain(ex.is_done)
     assert ex.state("a") == "done"   # graceful quit
     assert ex.state("b") == "done"   # hard mux kill
     assert ex.state("c") == "done"   # nothing was running
     assert ex.state("d") == "failed"  # kill failed
 
 
-def test_make_task_local_restart_calls_provider_cli(monkeypatch):
+def test_make_task_local_restart_calls_provider_cli(monkeypatch: pytest.MonkeyPatch) -> None:
     """A local restart task crosses the same JSON process boundary as remote."""
+    from worktree_manager import engine_client
     from worktree_manager.production_picker.picker_tui import maintenance as mnt
-    seen = {}
+    seen: dict[str, object] = {}
 
-    def _fake_json(project, args, *, timeout, allow_nonzero):
+    def _fake_json(
+        project: str | None,
+        args: list[str],
+        *,
+        timeout: float,
+        allow_nonzero: bool,
+    ) -> _Record:
         seen.update(
             project=project,
             args=args,
@@ -5402,7 +5714,7 @@ def test_make_task_local_restart_calls_provider_cli(monkeypatch):
         )
         return {"had_session": True, "method": "graceful", "ok": True}
 
-    monkeypatch.setattr(mnt.engine_client, "run_json", _fake_json)
+    monkeypatch.setattr(engine_client, "run_json", _fake_json)
     src = types.SimpleNamespace(LOCAL=("M", "Win"))
     tasks = mnt.build_tasks(
         "restart",
@@ -5419,7 +5731,7 @@ def test_make_task_local_restart_calls_provider_cli(monkeypatch):
     assert res["ok"] is True
 
 
-def test_build_tasks_rejects_explicit_empty_project():
+def test_build_tasks_rejects_explicit_empty_project() -> None:
     from worktree_manager.production_picker.picker_tui import maintenance as mnt
 
     src = types.SimpleNamespace(LOCAL=("M", "Win"))
@@ -5427,7 +5739,7 @@ def test_build_tasks_rejects_explicit_empty_project():
         mnt.build_tasks("restart", [], src, project="")
 
 
-def test_cleanup_extra_confirm_gate_and_real_executor(monkeypatch):
+def test_cleanup_extra_confirm_gate_and_real_executor(monkeypatch: pytest.MonkeyPatch) -> None:
     """Beyond-clean cleanup requires an extra confirm, then runs the executor."""
     monkeypatch.setenv("AGENT_WORKTREES_PICKER_REAL_OPS", "1")
     from worktree_manager.production_picker.picker_tui import maintenance as mnt
@@ -5435,19 +5747,23 @@ def test_cleanup_extra_confirm_gate_and_real_executor(monkeypatch):
     started = {}
 
     class _FakeExec:
-        def __init__(self, op, tasks):
+        def __init__(
+            self,
+            op: str,
+            tasks: list[tuple[str | None, Callable[[], _Record] | None]],
+        ) -> None:
             started["n"] = len(tasks)
 
-        def start(self):
+        def start(self) -> None:
             started["started"] = True
 
-        def state(self, key):
+        def state(self, key: str | None) -> str:
             return "done"
 
-        def is_done(self):
+        def is_done(self) -> bool:
             return True
 
-        def counts(self):
+        def counts(self) -> tuple[int, int, int]:
             return (started.get("n", 0), 0, 0)
 
     monkeypatch.setattr(mnt, "MaintenanceExecutor", _FakeExec)
@@ -5457,13 +5773,13 @@ def test_cleanup_extra_confirm_gate_and_real_executor(monkeypatch):
 
     src = _fixture_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 36)) as pilot:
             scr = app.query_one(PickerScreen)
             assert scr.real_ops is True
-            scr.machine_idx = scr.local_index()
-            scr._open_cleanup()
+            scr.machine_idx = _local_picker_index(scr)
+            cast(Callable[[], None], scr._open_cleanup)()
             await pilot.pause()
             dlg = _scope_dlg(scr)
             assert dlg is not None
@@ -5500,54 +5816,66 @@ def test_cleanup_extra_confirm_gate_and_real_executor(monkeypatch):
 
 # ---- prefetch cancellation (picker-perf bug: orphaned SSH list workers) ----
 
-def _sleeper_argv(seconds: int):
+def _sleeper_argv(seconds: int) -> list[str]:
     import sys
     return [sys.executable, "-c", f"import time; time.sleep({seconds})"]
 
 
-def test_live_loader_spawn_tracks_and_unregisters():
+def test_live_loader_spawn_tracks_and_unregisters() -> None:
     """``_spawn`` runs a child, returns a CompletedProcess, and leaves no
     tracked process behind once it completes."""
+    import subprocess
     import sys
 
     from worktree_manager.production_picker.picker_tui import data_ssh
 
-    loader = data_ssh.LiveLoader(sources=[])
-    proc = loader._spawn([sys.executable, "-c", "print('hi')"], timeout=15)
+    make_loader = cast(Callable[[list[data_ssh.Source]], data_ssh.LiveLoader], data_ssh.LiveLoader)
+
+    loader = make_loader([])
+    spawn = cast(Callable[[list[str], float], subprocess.CompletedProcess[str]], loader._spawn)
+    proc = spawn([sys.executable, "-c", "print('hi')"], 15)
     assert proc.returncode == 0
     assert "hi" in proc.stdout
     with loader._procs_lock:
         assert loader._procs == []   # unregistered after completion
 
 
-def test_live_loader_spawn_after_cancel_raises():
+def test_live_loader_spawn_after_cancel_raises() -> None:
     """Once cancelled, the loader refuses to spawn new prefetch children."""
+    import subprocess
     import sys
 
     import pytest
 
     from worktree_manager.production_picker.picker_tui import data_ssh
 
-    loader = data_ssh.LiveLoader(sources=[])
-    loader.cancel()
+    make_loader = cast(Callable[[list[data_ssh.Source]], data_ssh.LiveLoader], data_ssh.LiveLoader)
+
+    loader = make_loader([])
+    cast(Callable[[], None], loader.cancel)()
     with pytest.raises(RuntimeError):
-        loader._spawn([sys.executable, "-c", "pass"], timeout=5)
+        spawn = cast(Callable[[list[str], float], subprocess.CompletedProcess[str]], loader._spawn)
+        spawn([sys.executable, "-c", "pass"], 5)
 
 
-def test_live_loader_cancel_kills_inflight_prefetch():
+def test_live_loader_cancel_kills_inflight_prefetch() -> None:
     """The core fix: cancelling the loader kills an in-flight prefetch child so
     it can't orphan into a heavy git-classify after the picker exits."""
+    import subprocess
     import threading
     import time
 
     from worktree_manager.production_picker.picker_tui import data_ssh
 
-    loader = data_ssh.LiveLoader(sources=[])
-    result = {}
+    make_loader = cast(Callable[[list[data_ssh.Source]], data_ssh.LiveLoader], data_ssh.LiveLoader)
 
-    def run():
+    loader = make_loader([])
+    result: dict[str, subprocess.CompletedProcess[str] | Exception] = {}
+    spawn = cast(Callable[[list[str], float], subprocess.CompletedProcess[str]], loader._spawn)
+
+    def run() -> None:
         try:
-            result["proc"] = loader._spawn(_sleeper_argv(30), timeout=30)
+            result["proc"] = spawn(_sleeper_argv(30), 30)
         except Exception as exc:  # pragma: no cover - failure path
             result["err"] = exc
 
@@ -5564,7 +5892,7 @@ def test_live_loader_cancel_kills_inflight_prefetch():
         assert loader._procs, "prefetch child should be tracked while running"
         child = loader._procs[0]
 
-    loader.cancel()
+    cast(Callable[[], None], loader.cancel)()
     t.join(timeout=15)
 
     assert not t.is_alive(), "spawn thread must unblock after cancel kills child"
@@ -5573,7 +5901,7 @@ def test_live_loader_cancel_kills_inflight_prefetch():
         assert loader._procs == [], "tracked child must be removed after cancel"
 
 
-def test_screen_on_unmount_cancels_loader():
+def test_screen_on_unmount_cancels_loader() -> None:
     """Teardown cancels both fleet and standalone provider process owners."""
     from worktree_manager.production_picker.picker_tui import data_local
     from worktree_manager.production_picker.picker_tui.engine import PickerScreen
@@ -5582,82 +5910,88 @@ def test_screen_on_unmount_cancels_loader():
     cancelled = {"fleet": False, "provider": False}
 
     class _FakeLoader:
-        def __init__(self, key):
+        def __init__(self, key: str) -> None:
             self.key = key
 
-        def cancel(self):
+        def cancel(self) -> None:
             cancelled[self.key] = True
 
     screen.loader = _FakeLoader("fleet")
     screen._provider_loader = _FakeLoader("provider")
-    screen.on_unmount()
+    cast(Callable[[], None], screen.on_unmount)()
     assert cancelled == {"fleet": True, "provider": True}
 
 
-def test_provider_runner_cannot_be_created_after_unmount():
+def test_provider_runner_cannot_be_created_after_unmount() -> None:
     from worktree_manager.production_picker.picker_tui import data_local
     from worktree_manager.production_picker.picker_tui.engine import PickerScreen
 
     screen = PickerScreen(data_local, live=False)
-    screen.on_unmount()
+    cast(Callable[[], None], screen.on_unmount)()
 
     with pytest.raises(RuntimeError, match="cancelled"):
-        screen._provider_runner()
+        cast(Callable[[], object], screen._provider_runner)()
 
 
-def test_live_provider_runner_cannot_be_reused_after_unmount():
+def test_live_provider_runner_cannot_be_reused_after_unmount() -> None:
     from worktree_manager.production_picker.picker_tui import data_local
     from worktree_manager.production_picker.picker_tui.engine import PickerScreen
 
     screen = PickerScreen(data_local, live=True)
 
     class _FakeLoader:
-        def cancel(self):
+        def cancel(self) -> None:
             pass
 
-        def _spawn(self, argv, timeout):  # pragma: no cover - must not run
+        def _spawn(self, argv: list[str], timeout: float) -> None:  # pragma: no cover - must not run
             raise AssertionError("cancelled loader must not be reused")
 
     screen.loader = _FakeLoader()
-    screen.on_unmount()
+    cast(Callable[[], None], screen.on_unmount)()
 
     with pytest.raises(RuntimeError, match="cancelled"):
-        screen._provider_runner()
+        cast(Callable[[], object], screen._provider_runner)()
 
 
-def test_update_indicator_focus_glyph_and_refresh():
+def test_update_indicator_focus_glyph_and_refresh(monkeypatch: pytest.MonkeyPatch) -> None:
     """The launcher-stage update state drives the version glyph, the focusable
     refresh stop, and the refresh decision (#1430)."""
     from worktree_manager.production_picker.picker_tui.engine import PickerScreen
 
     src = _fixture_source()
     s = PickerScreen(src, live=False)
-    s.setup_sync_for_tests()
+    _setup_unmounted_picker(s)
     s.htab = 0
     s.frame = 0
 
     # current: informational only -> no focus stop, checkmark glyph.
     s.update_state = "current"
-    assert ("UPD", 0) not in s.stops()
+    assert ("UPD", 0) not in cast(Callable[[], list[tuple[str, int]]], s.stops)()
     assert not s._update_actionable()
-    assert "\u2713" in s._update_seg(False).plain          # ✓
+    segment = s._update_seg(False)
+    assert segment is not None
+    assert "\u2713" in segment.plain          # ✓
 
     # paused: truthful informational state with no refresh action.
     s.update_state = "paused"
-    assert ("UPD", 0) not in s.stops()
+    assert ("UPD", 0) not in cast(Callable[[], list[tuple[str, int]]], s.stops)()
     assert not s._update_actionable()
-    assert "\u2016" in s._update_seg(False).plain          # ‖
+    segment = s._update_seg(False)
+    assert segment is not None
+    assert "\u2016" in segment.plain          # ‖
     assert "Updates paused" in "".join(row.plain for row in s.topbar(118))
 
     # available: focusable refresh stop, refresh glyph.
     s.update_state = "available"
-    assert ("UPD", 0) in s.stops()
+    assert ("UPD", 0) in cast(Callable[[], list[tuple[str, int]]], s.stops)()
     assert s._update_actionable()
-    assert "\u21bb" in s._update_seg(False).plain          # ↻
+    segment = s._update_seg(False)
+    assert segment is not None
+    assert "\u21bb" in segment.plain          # ↻
 
     # checking: a spinner segment, still not a focus target.
     s.update_state = "checking"
-    assert ("UPD", 0) not in s.stops()
+    assert ("UPD", 0) not in cast(Callable[[], list[tuple[str, int]]], s.stops)()
     assert s._update_seg(False) is not None
 
     # idle: no segment at all.
@@ -5665,18 +5999,20 @@ def test_update_indicator_focus_glyph_and_refresh():
     assert s._update_seg(False) is None
 
     # Enter on the refresh icon records an action=refresh decision.
-    captured = {}
-    s._decide = lambda d: captured.update(d)
+    captured: _Record = {}
+    monkeypatch.setattr(s, "_decide", captured.update)
     s.update_state = "available"
     s.sel = ("UPD", 0)
-    s._activate()
+    cast(Callable[[], None], s._activate)()
     assert captured == {"action": "refresh"}
 
 
-def test_orphan_chip_appears_in_status_text_when_orphans_present():
+def test_orphan_chip_appears_in_status_text_when_orphans_present() -> None:
     """Orphan details remain available without a technical counter in chrome."""
+    from rich.text import Text
+
     s = PickerScreen(_fixture_source(), live=False)
-    s.setup_sync_for_tests()
+    _setup_unmounted_picker(s)
     s.htab = 0
     assert s._orphans == []
     assert "orphaned" not in s.status_text(False).plain
@@ -5688,16 +6024,25 @@ def test_orphan_chip_appears_in_status_text_when_orphans_present():
     compact = s.status_text(True).plain
     assert compact.endswith("\u26a0")
     assert "obligation" not in compact
-    assert "o: Doctor" in s.footer(48).plain
+    assert "o: Doctor" in cast(Callable[[int], Text], s.footer)(48).plain
 
 
-def test_poll_orphan_state_fetches_from_source_orphans(monkeypatch):
+class _PollOrphanState(Protocol):
+    def __call__(self, *, force: bool = False) -> None: ...
+
+
+def test_poll_orphan_state_fetches_from_source_orphans(monkeypatch: pytest.MonkeyPatch) -> None:
     """``_poll_orphan_state`` reads the data source's optional ``orphans()``
     hook off the render thread (via ``_run_bg``) and caches the result."""
     s = PickerScreen(_fixture_source(), live=False)
-    s.setup_sync_for_tests()
+    _setup_unmounted_picker(s)
 
-    def _sync_run_bg(_label, work, done=None, **_kwargs):
+    def _sync_run_bg(
+        _label: str,
+        work: Callable[[], list[_Record]],
+        done: Callable[[list[_Record]], None] | None = None,
+        **_kwargs: object,
+    ) -> None:
         result = work()
         if done is not None:
             done(result)
@@ -5705,51 +6050,65 @@ def test_poll_orphan_state_fetches_from_source_orphans(monkeypatch):
     monkeypatch.setattr(s, "_run_bg", _sync_run_bg)
     s.src.orphans = lambda: [{"kind": "codespace", "ref": "cs-9"}]
 
-    s._poll_orphan_state(force=True)
+    cast(_PollOrphanState, s._poll_orphan_state)(force=True)
     assert s._orphans == [{"kind": "codespace", "ref": "cs-9"}]
 
 
-def test_poll_orphan_state_is_a_noop_when_source_lacks_orphans_hook(monkeypatch):
+def test_poll_orphan_state_is_a_noop_when_source_lacks_orphans_hook(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A fixture/provider source with no ``orphans()`` attribute at all (the
     common case -- most tests' ``_fixture_source()`` has none) must never
     raise; the chip simply never appears."""
     s = PickerScreen(_fixture_source(), live=False)
-    s.setup_sync_for_tests()
+    _setup_unmounted_picker(s)
     assert not hasattr(s.src, "orphans")
 
-    def _sync_run_bg(_label, work, done=None, **_kwargs):
+    def _sync_run_bg(
+        _label: str,
+        work: Callable[[], list[_Record]],
+        done: Callable[[list[_Record]], None] | None = None,
+        **_kwargs: object,
+    ) -> None:
         result = work()
         if done is not None:
             done(result)
 
     monkeypatch.setattr(s, "_run_bg", _sync_run_bg)
-    s._poll_orphan_state(force=True)
+    cast(_PollOrphanState, s._poll_orphan_state)(force=True)
     assert s._orphans == []
 
 
-def test_poll_orphan_state_discards_an_older_in_flight_result(monkeypatch):
+def test_poll_orphan_state_discards_an_older_in_flight_result(monkeypatch: pytest.MonkeyPatch) -> None:
     """Each ``_poll_orphan_state`` call starts its own independent
     background thread, so an older (slower) request can finish AFTER a
     newer one. The older request's result must never clobber the newer
     snapshot -- the generation guard in ``_done`` must reject it."""
     s = PickerScreen(_fixture_source(), live=False)
-    s.setup_sync_for_tests()
+    _setup_unmounted_picker(s)
 
-    pending_done = []
+    pending_done: list[tuple[list[_Record], Callable[[list[_Record]], None]]] = []
 
-    def _deferred_run_bg(_label, work, done=None, **_kwargs):
+    def _deferred_run_bg(
+        _label: str,
+        work: Callable[[], list[_Record]],
+        done: Callable[[list[_Record]], None] | None = None,
+        **_kwargs: object,
+    ) -> None:
         # Run `work()` immediately (as the real thread would, eventually),
         # but stash `done` so the TEST controls completion order instead of
         # the real (indeterminate) thread-scheduling order.
         result = work()
+        assert done is not None
         pending_done.append((result, done))
 
     monkeypatch.setattr(s, "_run_bg", _deferred_run_bg)
 
+    poll = cast(_PollOrphanState, s._poll_orphan_state)
     s.src.orphans = lambda: [{"kind": "codespace", "ref": "cs-OLD"}]
-    s._poll_orphan_state(force=True)               # generation 1, queued
+    poll(force=True)                               # generation 1, queued
     s.src.orphans = lambda: [{"kind": "codespace", "ref": "cs-NEW"}]
-    s._poll_orphan_state(force=True)                # generation 2, queued
+    poll(force=True)                               # generation 2, queued
 
     assert len(pending_done) == 2
     # The NEWER request (generation 2) completes first...
@@ -5761,56 +6120,79 @@ def test_poll_orphan_state_discards_an_older_in_flight_result(monkeypatch):
     assert s._orphans == [{"kind": "codespace", "ref": "cs-NEW"}]
 
 
-def test_poll_orphan_state_respects_the_cache_ttl_unless_forced(monkeypatch):
+def test_poll_orphan_state_respects_the_cache_ttl_unless_forced(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     s = PickerScreen(_fixture_source(), live=False)
-    s.setup_sync_for_tests()
-    calls = []
-    s.src.orphans = lambda: (calls.append(1), [])[1]
+    _setup_unmounted_picker(s)
+    calls: list[int] = []
 
-    def _sync_run_bg(_label, work, done=None, **_kwargs):
+    def orphans() -> list[_Record]:
+        calls.append(1)
+        return []
+
+    s.src.orphans = orphans
+
+    def _sync_run_bg(
+        _label: str,
+        work: Callable[[], list[_Record]],
+        done: Callable[[list[_Record]], None] | None = None,
+        **_kwargs: object,
+    ) -> None:
         result = work()
         if done is not None:
             done(result)
 
     monkeypatch.setattr(s, "_run_bg", _sync_run_bg)
-    s._poll_orphan_state()
-    s._poll_orphan_state()   # within the TTL -- no second fetch
+    poll = cast(_PollOrphanState, s._poll_orphan_state)
+    poll()
+    poll()   # within the TTL -- no second fetch
     assert len(calls) == 1
-    s._poll_orphan_state(force=True)
+    poll(force=True)
     assert len(calls) == 2
 
 
-def test_poll_orphan_state_always_fetches_on_a_fresh_low_uptime_clock(monkeypatch):
+def test_poll_orphan_state_always_fetches_on_a_fresh_low_uptime_clock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Regression: a just-booted host/container's ``time.monotonic()`` can
     read well under ``_ORPHAN_POLL_SECS`` (120s). The cache must key off
     "never polled yet" (``None``), not a bare ``0.0`` timestamp -- comparing
     a real small monotonic reading against literal ``0.0`` wrongly looks
     "already fresh" and skips the very first fetch."""
-    from worktree_manager.production_picker.picker_tui import engine_runtime
-
     s = PickerScreen(_fixture_source(), live=False)
-    s.setup_sync_for_tests()
-    calls = []
-    s.src.orphans = lambda: (calls.append(1), [])[1]
+    _setup_unmounted_picker(s)
+    calls: list[int] = []
 
-    def _sync_run_bg(_label, work, done=None, **_kwargs):
+    def orphans() -> list[_Record]:
+        calls.append(1)
+        return []
+
+    s.src.orphans = orphans
+
+    def _sync_run_bg(
+        _label: str,
+        work: Callable[[], list[_Record]],
+        done: Callable[[list[_Record]], None] | None = None,
+        **_kwargs: object,
+    ) -> None:
         result = work()
         if done is not None:
             done(result)
 
     monkeypatch.setattr(s, "_run_bg", _sync_run_bg)
-    monkeypatch.setattr(engine_runtime.time, "monotonic", lambda: 5.0)
+    monkeypatch.setattr(time, "monotonic", lambda: 5.0)
 
-    s._poll_orphan_state()
+    cast(_PollOrphanState, s._poll_orphan_state)()
     assert len(calls) == 1
 
 
-def test_o_key_opens_orphanage_screen_listing_the_cached_entries():
+def test_o_key_opens_orphanage_screen_listing_the_cached_entries() -> None:
     from worktree_manager.production_picker.picker_tui.orphanage import OrphanageScreen
 
     src = _fixture_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 40)) as pilot:
             scr = app.query_one(PickerScreen)
@@ -5830,14 +6212,14 @@ def test_o_key_opens_orphanage_screen_listing_the_cached_entries():
     asyncio.run(run())
 
 
-def test_o_key_is_a_noop_when_nothing_is_orphaned():
+def test_o_key_is_a_noop_when_nothing_is_orphaned() -> None:
     """Never opens an empty/pointless modal -- matches the chip's own
     conditional appearance (``if self._orphans``)."""
     from worktree_manager.production_picker.picker_tui.orphanage import OrphanageScreen
 
     src = _fixture_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 40)) as pilot:
             scr = app.query_one(PickerScreen)
@@ -5852,7 +6234,9 @@ def test_o_key_is_a_noop_when_nothing_is_orphaned():
     asyncio.run(run())
 
 
-def test_manager_update_seg_is_distinct_from_the_engine_update_seg(monkeypatch):
+def test_manager_update_seg_is_distinct_from_the_engine_update_seg(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The Manager's own update-availability state (manager_update_state)
     renders via a SEPARATE segment from the engine/marketplace one
     (update_state) -- conflating the two previously made the topbar's
@@ -5862,7 +6246,7 @@ def test_manager_update_seg_is_distinct_from_the_engine_update_seg(monkeypatch):
     from worktree_manager.production_picker.picker_tui.engine import PickerScreen
 
     s = PickerScreen(_fixture_source(), live=False)
-    s.setup_sync_for_tests()
+    _setup_unmounted_picker(s)
     s.htab = 0
 
     # idle: no segment (matches the engine segment's own idle behavior).
@@ -5871,33 +6255,36 @@ def test_manager_update_seg_is_distinct_from_the_engine_update_seg(monkeypatch):
 
     # current: a plain checkmark, no focus stop (purely informational).
     s.manager_update_state = "current"
-    assert "\u2713" in s._manager_update_seg(False).plain    # ✓
-    assert ("MUP", 0) not in s.stops()
+    seg = s._manager_update_seg(False)
+    assert seg is not None
+    assert "\u2713" in seg.plain                            # ✓
+    assert ("MUP", 0) not in cast(Callable[[], list[tuple[str, int]]], s.stops)()
 
     # available: a short, focusable "↻ Update available" button -- kept
     # terse (no embedded version number or literal command) to match the
     # engine segment's own style and never overflow the topbar.
     s.manager_update_state = "available"
     seg = s._manager_update_seg(False)
+    assert seg is not None
     assert "\u21bb" in seg.plain                            # ↻
     assert "Update available" in seg.plain
     assert "worktree-manager update" not in seg.plain
-    assert ("MUP", 0) in s.stops()
+    assert ("MUP", 0) in cast(Callable[[], list[tuple[str, int]]], s.stops)()
 
     # Enter on the Manager's own update icon records a distinct
     # `action: manager-update` decision (never conflated with `refresh`).
-    captured = {}
-    s._decide = lambda d: captured.update(d)
+    captured: _Record = {}
+    monkeypatch.setattr(s, "_decide", captured.update)
     s.sel = ("MUP", 0)
-    s._activate()
+    cast(Callable[[], None], s._activate)()
     assert captured == {"action": "manager-update"}
 
 
-def test_manager_update_seg_appears_in_the_topbar_next_to_the_version():
+def test_manager_update_seg_appears_in_the_topbar_next_to_the_version() -> None:
     from worktree_manager.production_picker.picker_tui.engine import PickerScreen
 
     s = PickerScreen(_fixture_source(), live=False)
-    s.setup_sync_for_tests()
+    _setup_unmounted_picker(s)
     s.htab = 0
     s.manager_update_state = "current"
     s.update_state = "idle"
@@ -5905,7 +6292,7 @@ def test_manager_update_seg_appears_in_the_topbar_next_to_the_version():
     assert "\u2713" in text
 
 
-def test_manager_and_engine_update_segs_are_distinguishable_when_both_current():
+def test_manager_and_engine_update_segs_are_distinguishable_when_both_current() -> None:
     """The Manager's own update segment and the engine/marketplace update
     segment are two independent "current" verdicts for two genuinely
     different things (the Manager binary itself vs. the engine/marketplace
@@ -5915,7 +6302,7 @@ def test_manager_and_engine_update_segs_are_distinguishable_when_both_current():
     from worktree_manager.production_picker.picker_tui.engine import PickerScreen
 
     s = PickerScreen(_fixture_source(), live=False)
-    s.setup_sync_for_tests()
+    _setup_unmounted_picker(s)
     s.htab = 0
     s.manager_update_state = "current"
     s.update_state = "current"
@@ -5931,7 +6318,7 @@ def test_manager_and_engine_update_segs_are_distinguishable_when_both_current():
     assert text.replace("mgr\u2713", "").count("\u2713") == 1
 
 
-def test_manager_update_seg_stays_short_when_available():
+def test_manager_update_seg_stays_short_when_available() -> None:
     """Regression: the Manager's own "available" text used to name the
     remote version and the literal `worktree-manager update` command inline,
     which regularly overflowed the topbar and forced the version/engine
@@ -5939,7 +6326,7 @@ def test_manager_update_seg_stays_short_when_available():
     from worktree_manager.production_picker.picker_tui.engine import PickerScreen
 
     s = PickerScreen(_fixture_source(), live=False)
-    s.setup_sync_for_tests()
+    _setup_unmounted_picker(s)
     s.htab = 0
     s.manager_update_state = "available"
     s.update_state = "idle"
@@ -5950,7 +6337,7 @@ def test_manager_update_seg_stays_short_when_available():
     assert "v" in text
 
 
-def test_update_icon_is_its_own_region_not_the_pivots():
+def test_update_icon_is_its_own_region_not_the_pivots() -> None:
     """#g5 split-regions bug: the update refresh icon and the View pivots shared
     zone 'V' and double-highlighted. Focusing the update icon ("UPD", 0) must
     leave the pivot row rendered exactly as when it is unfocused, and only the
@@ -5958,11 +6345,11 @@ def test_update_icon_is_its_own_region_not_the_pivots():
     from worktree_manager.production_picker.picker_tui.engine import PickerScreen
 
     s = PickerScreen(_fixture_source(), live=False)
-    s.setup_sync_for_tests()
+    _setup_unmounted_picker(s)
     s.htab = 0
     s.update_state = "available"      # the update icon is a real focus stop
 
-    def htab_styles(sel):
+    def htab_styles(sel: tuple[str, int]) -> list[tuple[int, int, str]]:
         s.sel = sel
         l2 = s.topbar(118)[1]         # the pivot (htabs) row
         return [(sp.start, sp.end, str(sp.style)) for sp in l2.spans]
@@ -5977,14 +6364,19 @@ def test_update_icon_is_its_own_region_not_the_pivots():
     assert pivots_focused != unfocused
 
 
-def test_mock_mode_default_off_explicit_and_env(monkeypatch):
+def test_mock_mode_default_off_explicit_and_env(monkeypatch: pytest.MonkeyPatch) -> None:
     """Mock mode is off by default and never turns on implicitly. It is enabled
     only explicitly: the ``mock_mode`` arg, the canonical env
     ``AGENT_WORKTREES_PICKER_MOCK``, or the deprecated ``..._REAL_OPS=0``.
     ``real_ops`` is exactly ``not mock_mode``."""
     src = _fixture_source()
 
-    def _flags(*, arg=None, mock_env=None, realops_env=None):
+    def _flags(
+        *,
+        arg: bool | None = None,
+        mock_env: str | None = None,
+        realops_env: str | None = None,
+    ) -> tuple[bool, bool]:
         monkeypatch.delenv("AGENT_WORKTREES_PICKER_MOCK", raising=False)
         monkeypatch.delenv("AGENT_WORKTREES_PICKER_REAL_OPS", raising=False)
         if mock_env is not None:
@@ -5992,7 +6384,7 @@ def test_mock_mode_default_off_explicit_and_env(monkeypatch):
         if realops_env is not None:
             monkeypatch.setenv("AGENT_WORKTREES_PICKER_REAL_OPS", realops_env)
 
-        async def _run():
+        async def _run() -> tuple[bool, bool]:
             app = PickerApp(src, live=False, mock_mode=arg)
             async with app.run_test(size=(118, 36)):
                 scr = app.query_one(PickerScreen)
@@ -6014,7 +6406,7 @@ def test_mock_mode_default_off_explicit_and_env(monkeypatch):
     assert _flags(realops_env="1") == (False, True)
 
 
-def test_profiles_apply_real_mode_missing_hook_is_honest(monkeypatch):
+def test_profiles_apply_real_mode_missing_hook_is_honest(monkeypatch: pytest.MonkeyPatch) -> None:
     """In real mode a source with no apply hook does NOT fake success -- it
     reports the gap. (The no-op 'Applied (mock)' only happens in mock mode.)"""
     monkeypatch.delenv("AGENT_WORKTREES_PICKER_MOCK", raising=False)
@@ -6024,7 +6416,7 @@ def test_profiles_apply_real_mode_missing_hook_is_honest(monkeypatch):
     if hasattr(src, "apply_profile_column"):
         del src.apply_profile_column
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)   # real mode
         async with app.run_test(size=(118, 40)):
             scr = app.query_one(PickerScreen)
@@ -6032,7 +6424,7 @@ def test_profiles_apply_real_mode_missing_hook_is_honest(monkeypatch):
             scr._prof_apply = None
             scr.grid = {(0, 0): True}
             scr.applied = {}
-            scr._apply_profiles()
+            cast(Callable[[], None], scr._apply_profiles)()
             assert "unavailable" in scr.debug.lower()
             assert "(mock)" not in scr.debug
             assert scr.applied == {}       # nothing was banked
@@ -6040,20 +6432,20 @@ def test_profiles_apply_real_mode_missing_hook_is_honest(monkeypatch):
     asyncio.run(run())
 
 
-def test_profiles_apply_mock_mode_is_noop(monkeypatch):
+def test_profiles_apply_mock_mode_is_noop(monkeypatch: pytest.MonkeyPatch) -> None:
     """In mock mode profiles Apply is a labelled no-op (no writes)."""
     monkeypatch.delenv("AGENT_WORKTREES_PICKER_MOCK", raising=False)
     monkeypatch.delenv("AGENT_WORKTREES_PICKER_REAL_OPS", raising=False)
     src = _profiles_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False, mock_mode=True)
         async with app.run_test(size=(118, 40)):
             scr = app.query_one(PickerScreen)
             assert scr.mock_mode is True
             scr.grid = {(0, 0): True}
             scr.applied = {}
-            scr._apply_profiles()
+            cast(Callable[[], None], scr._apply_profiles)()
             assert "(mock)" in scr.debug
             assert scr.applied == scr.grid           # banked, but no IO
             assert src._applied_calls == []          # apply hook never called
@@ -6062,16 +6454,24 @@ def test_profiles_apply_mock_mode_is_noop(monkeypatch):
 
 
 
-def _wait_state(loader, machine, env, want, timeout=5.0):
+def _wait_state(
+    state: Callable[[str,
+    str],
+    str],
+    machine: str,
+    env: str,
+    want: str,
+    timeout: float = 5.0,
+) -> str:
     deadline = time.perf_counter() + timeout
-    while loader.state(machine, env) != want:
+    while state(machine, env) != want:
         if time.perf_counter() > deadline:
             break
         time.sleep(0.01)
-    return loader.state(machine, env)
+    return state(machine, env)
 
 
-def test_live_loader_local_streams_without_blocking_start(monkeypatch):
+def test_live_loader_local_streams_without_blocking_start(monkeypatch: pytest.MonkeyPatch) -> None:
     """start() never blocks on the local source: it threads local too, so the
     picker paints and accepts input immediately while the (sometimes
     multi-second) local git-classification streams in just like the remotes.
@@ -6079,45 +6479,53 @@ def test_live_loader_local_streams_without_blocking_start(monkeypatch):
     Regression guard for the freeze where a slow local load held the event-loop
     thread inside on_mount -> no paint, no arrow keys -- until every source
     (including the SSH fan-out) had resolved."""
-    from worktree_manager.production_picker.picker_tui import data_ssh
+    from worktree_manager.production_picker.picker_tui import data_local, data_ssh
 
     monkeypatch.setenv("AGENT_WORKTREES_PICKER_STREAM", "0")
     monkeypatch.setattr(data_ssh, "_ssh_log", lambda *args, **kwargs: None)
     sentinel = [{"id4": "abcd", "machine": "anomalous-potato", "env": "Win"}]
     gate = threading.Event()
 
-    def _slow_local(m=None, e=None, *, classify=True, **source):
+    def _slow_local(
+        m: str | None = None,
+        e: str | None = None,
+        *,
+        classify: bool = True,
+        **source: object,
+    ) -> list[_Record]:
         gate.wait(5)
         return sentinel
 
-    monkeypatch.setattr(data_ssh.data_local, "load", _slow_local)
+    monkeypatch.setattr(data_local, "load", _slow_local)
 
-    local = data_ssh.Source("anomalous-potato", "Win", None, local=True)
-    remote = data_ssh.Source("emancipation-cube", "Win", _sleeper_argv(30),
+    make_source = cast(Callable[..., data_ssh.Source], data_ssh.Source)
+    local = make_source("anomalous-potato", "Win", None, local=True)
+    remote = make_source("emancipation-cube", "Win", _sleeper_argv(30),
                              local=False, alias="emancipation-cube", shell="pwsh")
-    loader = data_ssh.LiveLoader(sources=[local, remote])
+    make_loader = cast(Callable[[list[data_ssh.Source]], data_ssh.LiveLoader], data_ssh.LiveLoader)
+    loader = make_loader([local, remote])
     t0 = time.perf_counter()
-    loader.start()
+    cast(Callable[[], None], loader.start)()
     elapsed = time.perf_counter() - t0
     try:
         # start() returned immediately -- it did NOT wait on the slow local load.
         assert elapsed < 1.0
-        assert loader.state("anomalous-potato", "Win") == "loading"
+        assert cast(Callable[[str, str], str], loader.state)("anomalous-potato", "Win") == "loading"
         # Release the local load; it resolves on its thread and streams in.
         gate.set()
-        assert _wait_state(loader, "anomalous-potato", "Win", "ready") == "ready"
-        assert loader.records() == sentinel
+        assert _wait_state(cast(Callable[[str, str], str], loader.state), "anomalous-potato", "Win", "ready") == "ready"
+        assert cast(Callable[[], list[_Record]], loader.records)() == sentinel
         # The remote is still loading throughout -- never blocked on.
-        assert loader.state("emancipation-cube", "Win") == "loading"
+        assert cast(Callable[[str, str], str], loader.state)("emancipation-cube", "Win") == "loading"
     finally:
         gate.set()
-        loader.cancel()
+        cast(Callable[[], None], loader.cancel)()
 
 
-def test_live_loader_reload_local_refetches(monkeypatch):
+def test_live_loader_reload_local_refetches(monkeypatch: pytest.MonkeyPatch) -> None:
     """reload() re-fetches the local source on a thread so a post-maintenance
     refresh streams back in without blocking the UI (#1421 live re-render)."""
-    from worktree_manager.production_picker.picker_tui import data_ssh
+    from worktree_manager.production_picker.picker_tui import data_local, data_ssh
 
     # The local loader is two-phase (fast classify=False, then full
     # classify=True), so a single load event calls data_local.load more than
@@ -6126,39 +6534,53 @@ def test_live_loader_reload_local_refetches(monkeypatch):
     monkeypatch.setenv("AGENT_WORKTREES_PICKER_STREAM", "0")
     state = {"rows": [{"id4": "a"}]}
 
-    def _load(m=None, e=None, *, classify=True, **source):
+    def _load(
+        m: str | None = None,
+        e: str | None = None,
+        *,
+        classify: bool = True,
+        **source: object,
+    ) -> list[_Record]:
         return list(state["rows"])
 
-    monkeypatch.setattr(data_ssh.data_local, "load", _load)
-    local = data_ssh.Source("anomalous-potato", "Win", None, local=True)
-    loader = data_ssh.LiveLoader(sources=[local])
-    loader.start()
-    assert _wait_state(loader, "anomalous-potato", "Win", "ready") == "ready"
-    assert loader.records() == [{"id4": "a"}]
+    monkeypatch.setattr(data_local, "load", _load)
+    make_source = cast(Callable[..., data_ssh.Source], data_ssh.Source)
+    local = make_source("anomalous-potato", "Win", None, local=True)
+    make_loader = cast(Callable[[list[data_ssh.Source]], data_ssh.LiveLoader], data_ssh.LiveLoader)
+    loader = make_loader([local])
+    cast(Callable[[], None], loader.start)()
+    assert _wait_state(cast(Callable[[str, str], str], loader.state), "anomalous-potato", "Win", "ready") == "ready"
+    assert cast(Callable[[], list[_Record]], loader.records)() == [{"id4": "a"}]
     state["rows"] = [{"id4": "b"}]
-    assert loader.reload("anomalous-potato", "Win") is True
-    assert _wait_state(loader, "anomalous-potato", "Win", "ready") == "ready"
+    assert cast(Callable[[str, str], bool], loader.reload)("anomalous-potato", "Win") is True
+    assert _wait_state(cast(Callable[[str, str], str], loader.state), "anomalous-potato", "Win", "ready") == "ready"
     # Give the reload's two-phase fill a beat to swap the authoritative rows in.
     for _ in range(200):
-        if loader.records() == [{"id4": "b"}]:
+        if cast(Callable[[], list[_Record]], loader.records)() == [{"id4": "b"}]:
             break
         time.sleep(0.01)
-    assert loader.records() == [{"id4": "b"}]
-    assert loader.reload("nope", "X") is False
+    assert cast(Callable[[], list[_Record]], loader.records)() == [{"id4": "b"}]
+    assert cast(Callable[[str, str], bool], loader.reload)("nope", "X") is False
 
 
-def test_live_loader_local_two_phase_fast_then_fill(monkeypatch):
+def test_live_loader_local_two_phase_fast_then_fill(monkeypatch: pytest.MonkeyPatch) -> None:
     """Local tab shows fast provisional rows first (classify=False), then swaps
     in the authoritative git-classified rows (classify=True) -- the perf fix so
     a slow/stalled git classification never blocks the whole tab."""
-    from worktree_manager.production_picker.picker_tui import data_ssh
+    from worktree_manager.production_picker.picker_tui import data_local, data_ssh
 
     monkeypatch.setenv("AGENT_WORKTREES_PICKER_STREAM", "0")
     fast_gate = threading.Event()
     full_gate = threading.Event()
     calls = []
 
-    def _load(m=None, e=None, *, classify=True, **source):
+    def _load(
+        m: str | None = None,
+        e: str | None = None,
+        *,
+        classify: bool = True,
+        **source: object,
+    ) -> list[_Record]:
         calls.append(classify)
         if classify:
             full_gate.wait(5)
@@ -6166,38 +6588,40 @@ def test_live_loader_local_two_phase_fast_then_fill(monkeypatch):
         fast_gate.wait(5)
         return [{"id4": "fast", "state": "?"}]
 
-    monkeypatch.setattr(data_ssh.data_local, "load", _load)
-    local = data_ssh.Source("anomalous-potato", "Win", None, local=True)
-    loader = data_ssh.LiveLoader(sources=[local])
-    loader.start()
+    monkeypatch.setattr(data_local, "load", _load)
+    make_source = cast(Callable[..., data_ssh.Source], data_ssh.Source)
+    local = make_source("anomalous-potato", "Win", None, local=True)
+    make_loader = cast(Callable[[list[data_ssh.Source]], data_ssh.LiveLoader], data_ssh.LiveLoader)
+    loader = make_loader([local])
+    cast(Callable[[], None], loader.start)()
     try:
         # Phase 1 (fast) resolves first -> provisional rows visible, ready.
         fast_gate.set()
-        assert _wait_state(loader, "anomalous-potato", "Win", "ready") == "ready"
-        assert loader.records() == [{"id4": "fast", "state": "?"}]
+        assert _wait_state(cast(Callable[[str, str], str], loader.state), "anomalous-potato", "Win", "ready") == "ready"
+        assert cast(Callable[[], list[_Record]], loader.records)() == [{"id4": "fast", "state": "?"}]
         # Phase 2 (full git classification) then swaps authoritative rows in.
         full_gate.set()
         for _ in range(200):
-            if loader.records() == [{"id4": "full", "state": "WIP"}]:
+            if cast(Callable[[], list[_Record]], loader.records)() == [{"id4": "full", "state": "WIP"}]:
                 break
             time.sleep(0.01)
-        assert loader.records() == [{"id4": "full", "state": "WIP"}]
+        assert cast(Callable[[], list[_Record]], loader.records)() == [{"id4": "full", "state": "WIP"}]
         # Fast pass ran without classification; full pass ran with it.
         assert calls[0] is False and True in calls
     finally:
         fast_gate.set()
         full_gate.set()
-        loader.cancel()
+        cast(Callable[[], None], loader.cancel)()
 
 
-def test_escape_on_main_view_confirms_before_quit(monkeypatch):
+def test_escape_on_main_view_confirms_before_quit(monkeypatch: pytest.MonkeyPatch) -> None:
     """Esc/q on a main pivot view opens the quit-confirm ModalScreen instead of
     instant-quit; Esc/n stays, y quits, Enter acts on the focused button
     (default Stay) (#1429, migrated to a ModalScreen in #88 F4). Driven through
     the real framework pipeline so keys route to the modal, not the picker."""
     src = _fixture_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 36)) as pilot:
             scr = app.query_one(PickerScreen)
@@ -6233,7 +6657,7 @@ def test_escape_on_main_view_confirms_before_quit(monkeypatch):
     asyncio.run(run())
 
 
-def test_nf_compose_is_the_sole_path(monkeypatch):
+def test_nf_compose_is_the_sole_path(monkeypatch: pytest.MonkeyPatch) -> None:
     """NF5-3 (#88): the native compose tree is the *sole display path* -- the env
     toggle (``AGENT_WORKTREES_PICKER_NF``) and the render() fallback are retired.
     PickerScreen always composes its segment/region widgets, regardless of the
@@ -6242,7 +6666,7 @@ def test_nf_compose_is_the_sole_path(monkeypatch):
     from worktree_manager.production_picker.picker_tui.engine import _PickerSegment
     src = _fixture_source()
 
-    async def _composes():
+    async def _composes() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 36)) as pilot:
             await pilot.pause()
@@ -6259,7 +6683,7 @@ def test_nf_compose_is_the_sole_path(monkeypatch):
         asyncio.run(_composes())
 
 
-def test_nf_focus_bridge_tab_moves_between_regions(monkeypatch):
+def test_nf_focus_bridge_tab_moves_between_regions(monkeypatch: pytest.MonkeyPatch) -> None:
     """NF3 (#88): with the toggle on, the chrome + data regions are focusable
     widgets. Native Tab cycles through them via ``region_heads``, and native
     focus stays mirrored onto whatever region ``sel`` names (the focus bridge)."""
@@ -6267,16 +6691,16 @@ def test_nf_focus_bridge_tab_moves_between_regions(monkeypatch):
     monkeypatch.setenv("AGENT_WORKTREES_PICKER_NF", "1")
     src = _fixture_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 24)) as pilot:
             await pilot.pause()
             await pilot.pause()
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _local_picker_index(scr)
             await pilot.pause()
 
-            def zone_widget():
+            def zone_widget() -> str:
                 return scr._widget_for_zone(scr.sel[0])
 
             # Initial focus mirrors the default sel's region.
@@ -6285,19 +6709,19 @@ def test_nf_focus_bridge_tab_moves_between_regions(monkeypatch):
 
             # Tab cycles through every region head; focus tracks sel each step.
             seen = set()
-            for _ in range(len(scr.region_heads()) + 1):
+            for _ in range(len(cast(Callable[[], list[tuple[str, int]]], scr.region_heads)()) + 1):
                 assert app.focused.id == zone_widget(), (scr.sel, app.focused.id)
                 seen.add(scr.sel[0])
                 await pilot.press("tab")
                 await pilot.pause()
             # Every region-head zone was visited and focus never desynced.
-            head_zones = {h[0] for h in scr.region_heads()}
+            head_zones = {h[0] for h in cast(Callable[[], list[tuple[str, int]]], scr.region_heads)()}
             assert head_zones <= seen
 
     asyncio.run(run())
 
 
-def test_size_mb_handles_non_hex_id():
+def test_size_mb_handles_non_hex_id() -> None:
     """NF5 parity (#88): the cleanup pseudo-size ``_size_mb`` must never raise on
     a non-hex ``id4``. Real/demo worktree suffixes are hex (kept byte-identical
     here), but the compose/NF path renders the maintenance size counter eagerly
@@ -6305,17 +6729,18 @@ def test_size_mb_handles_non_hex_id():
     would crash the toggle-ON maintenance pivot."""
     from worktree_manager.production_picker.picker_tui.engine import _size_mb
     # Hex ids keep the exact historical value (120 + int(id,16) % 300).
-    assert _size_mb({"id4": "aaaa"}) == 120 + (0xAAAA % 300)
-    assert _size_mb({"id4": "00ff"}) == 120 + (0x00FF % 300)
+    size_mb = cast(Callable[[dict[str, str]], int], _size_mb)
+    assert size_mb({"id4": "aaaa"}) == 120 + (0xAAAA % 300)
+    assert size_mb({"id4": "00ff"}) == 120 + (0x00FF % 300)
     # Non-hex ids return a stable in-range pseudo-size instead of raising.
     for bad in ("cl00", "un00", "zzzz", ""):
-        v = _size_mb({"id4": bad})
+        v = size_mb({"id4": bad})
         assert 120 <= v < 420
     # Deterministic: same id -> same size.
-    assert _size_mb({"id4": "cl00"}) == _size_mb({"id4": "cl00"})
+    assert size_mb({"id4": "cl00"}) == size_mb({"id4": "cl00"})
 
 
-def test_native_list_body_mounts_and_navigates(monkeypatch):
+def test_native_list_body_mounts_and_navigates(monkeypatch: pytest.MonkeyPatch) -> None:
     """NF5-5 (#88): the data body is a native OptionList (`_PickerNativeData`).
 
     Its data rows are selectable options (column/section header rows are
@@ -6325,22 +6750,22 @@ def test_native_list_body_mounts_and_navigates(monkeypatch):
     from worktree_manager.production_picker.picker_tui.engine import _PickerNativeData
     src = _fixture_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 24)) as pilot:
             await pilot.pause()
             await pilot.pause()
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _local_picker_index(scr)
             await pilot.pause()
-            nl = scr.query_one("#nf-body-data")
+            nl = scr.query_one("#nf-body-data", _PickerNativeData)
             assert isinstance(nl, _PickerNativeData)
             # Data rows are selectable options; header/section rows are disabled.
             l_stops = [s for s in nl._stops if s and s[0] == "L"]
             assert l_stops
             # Tab into the data region focuses the native list, landing sel on a
             # data row.
-            for _ in range(len(scr.region_heads()) + 1):
+            for _ in range(len(cast(Callable[[], list[tuple[str, int]]], scr.region_heads)()) + 1):
                 await pilot.press("tab")
                 await pilot.pause()
                 if app.focused is nl:
@@ -6359,7 +6784,7 @@ def test_native_list_body_mounts_and_navigates(monkeypatch):
     asyncio.run(run())
 
 
-def test_native_list_multiselect_and_activation(monkeypatch):
+def test_native_list_multiselect_and_activation(monkeypatch: pytest.MonkeyPatch) -> None:
     """NF5-5 (#88): under the native OptionList body, the manual model still owns
     multi-select + activation (routed through on_key for non-navigation keys):
     Space toggles the focused row's multi-select, Shift+Down range-selects, and
@@ -6367,32 +6792,33 @@ def test_native_list_multiselect_and_activation(monkeypatch):
     from worktree_manager.production_picker.picker_tui.engine import SubMenuScreen
     src = _fixture_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 24)) as pilot:
             await pilot.pause()
             await pilot.pause()
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _local_picker_index(scr)
             await pilot.pause()
-            nl = scr.query_one("#nf-body-data")
-            for _ in range(len(scr.region_heads()) + 1):
+            nl = scr.query_one("#nf-body-data", _PickerNativeData)
+            for _ in range(len(cast(Callable[[], list[tuple[str, int]]], scr.region_heads)()) + 1):
                 await pilot.press("tab")
                 await pilot.pause()
                 if app.focused is nl:
                     break
             assert scr.sel[0] == "L"
-            assert not scr.wt_sel
+            selection = cast(ListSelection, scr.wt_sel)
+            assert not selection
             # Space toggles the focused row into the multi-select set.
             await pilot.press("space")
             await pilot.pause()
-            assert len(scr.wt_sel) == 1
+            assert len(selection) == 1
             # Shift+Down extends the range.
             await pilot.press("shift+down")
             await pilot.pause()
-            assert len(scr.wt_sel) == 2
+            assert len(selection) == 2
             # Enter activates the (single) focused row -> submenu.
-            scr.wt_sel.clear()
+            selection.clear()
             scr.sel = ("L", 0)
             scr.refresh()
             await pilot.pause()
@@ -6403,11 +6829,19 @@ def test_native_list_multiselect_and_activation(monkeypatch):
     asyncio.run(run())
 
 
-async def _focus_wt_list(app, pilot, scr):
+def _local_picker_index(screen: PickerScreen) -> int:
+    return cast(Callable[[], int], screen.local_index)()
+
+
+def _visible_worktree_records(screen: PickerScreen) -> list[_Record]:
+    return cast(Callable[[], list[_Record]], screen._wt_visible_records)()
+
+
+async def _focus_wt_list(app: PickerApp, pilot: _PickerPilot, scr: PickerScreen) -> _PickerNativeData:
     """Shared test helper: Tab until the native Worktrees list body has focus,
     landing ``scr.sel`` in the ``"L"`` zone."""
-    nl = scr.query_one("#nf-body-data")
-    for _ in range(len(scr.region_heads()) + 1):
+    nl = scr.query_one("#nf-body-data", _PickerNativeData)
+    for _ in range(len(cast(Callable[[], list[tuple[str, int]]], scr.region_heads)()) + 1):
         await pilot.press("tab")
         await pilot.pause()
         if app.focused is nl:
@@ -6415,7 +6849,7 @@ async def _focus_wt_list(app, pilot, scr):
     return nl
 
 
-def test_wt_row_always_visible_covers_every_live_signal():
+def test_wt_row_always_visible_covers_every_live_signal() -> None:
     """PR #2911 review: the record-shape-contract predicate must recognize
     EVERY live-session signal ``_state()``/``_sess()`` treat as ACTIVE, not
     just a subset -- a row live only via one of the less-common signals
@@ -6429,7 +6863,7 @@ def test_wt_row_always_visible_covers_every_live_signal():
     assert derive.wt_row_always_visible({"mux_live": False}) is False
 
 
-def test_wt_row_always_visible_covers_classified_active_state():
+def test_wt_row_always_visible_covers_classified_active_state() -> None:
     """PR #2911 review: a row can classify ``state == "ACTIVE"`` (e.g. a
     canonical raw ``state: "active"``) with none of the live-signal booleans
     set -- the Active section's trustworthiness is this predicate's whole
@@ -6438,7 +6872,7 @@ def test_wt_row_always_visible_covers_classified_active_state():
     assert derive.wt_row_always_visible({"state": "WIP"}) is False
 
 
-def test_command_bar_filters_the_worktrees_list(monkeypatch):
+def test_command_bar_filters_the_worktrees_list(monkeypatch: pytest.MonkeyPatch) -> None:
     """#2228 Phase 4: "/" opens the command bar, typed characters narrow the
     Worktrees list by title (case-insensitive substring), and Enter commits
     the filter (leaves compose mode) without activating a row -- the native
@@ -6447,15 +6881,15 @@ def test_command_bar_filters_the_worktrees_list(monkeypatch):
     from worktree_manager.production_picker.picker_tui.engine import SubMenuScreen
     src = _fixture_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 24)) as pilot:
             await pilot.pause()
             await pilot.pause()
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _local_picker_index(scr)
             await pilot.pause()
-            assert len(scr._wt_visible_records()) == 3
+            assert len(_visible_worktree_records(scr)) == 3
             await _focus_wt_list(app, pilot, scr)
             await pilot.press("/")
             await pilot.pause()
@@ -6464,7 +6898,7 @@ def test_command_bar_filters_the_worktrees_list(monkeypatch):
                 await pilot.press(ch)
                 await pilot.pause()
             assert scr.list_view.query == "fix"
-            assert [w["title"] for w in scr._wt_visible_records()] == ["Fix the thing"]
+            assert [w["title"] for w in _visible_worktree_records(scr)] == ["Fix the thing"]
             await pilot.press("enter")
             await pilot.pause()
             assert scr.cmd_mode is False
@@ -6473,24 +6907,24 @@ def test_command_bar_filters_the_worktrees_list(monkeypatch):
             # The query itself survives leaving compose mode (Enter commits,
             # it doesn't clear -- only Escape clears).
             assert scr.list_view.query == "fix"
-            assert [w["title"] for w in scr._wt_visible_records()] == ["Fix the thing"]
+            assert [w["title"] for w in _visible_worktree_records(scr)] == ["Fix the thing"]
 
     asyncio.run(run())
 
 
-def test_command_bar_escape_clears_filter_before_backing_out(monkeypatch):
+def test_command_bar_escape_clears_filter_before_backing_out(monkeypatch: pytest.MonkeyPatch) -> None:
     """"Esc clears the filter, then backs out" (README interaction model):
     the first Esc after a committed filter clears it and stays on the list;
     only a second Esc (nothing left to clear/collapse) reaches quit-confirm."""
     src = _fixture_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 24)) as pilot:
             await pilot.pause()
             await pilot.pause()
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _local_picker_index(scr)
             await pilot.pause()
             await _focus_wt_list(app, pilot, scr)
             await pilot.press("/")
@@ -6498,17 +6932,17 @@ def test_command_bar_escape_clears_filter_before_backing_out(monkeypatch):
                 await pilot.press(ch)
             await pilot.press("enter")
             await pilot.pause()
-            assert len(scr._wt_visible_records()) == 1
+            assert len(_visible_worktree_records(scr)) == 1
             await pilot.press("escape")
             await pilot.pause()
             assert scr.list_view.query == ""
-            assert len(scr._wt_visible_records()) == 3
+            assert len(_visible_worktree_records(scr)) == 3
             assert not _quit_modal_open(scr)
 
     asyncio.run(run())
 
 
-def test_command_bar_idle_escape_preserves_focus_by_key(monkeypatch):
+def test_command_bar_idle_escape_preserves_focus_by_key(monkeypatch: pytest.MonkeyPatch) -> None:
     """PR #2911 review: the idle-Escape filter-clear path (distinct from the
     composing-Escape path in `_dispatch_key`'s cmd_mode branch) must ALSO
     remap focus by the row's stable key -- clearing the filter re-expands
@@ -6534,13 +6968,13 @@ def test_command_bar_idle_escape_preserves_focus_by_key(monkeypatch):
     src.for_machine = derive.for_machine
     src.load = lambda: [derive.norm(w, *local) for w in raws]
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 24)) as pilot:
             await pilot.pause()
             await pilot.pause()
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _local_picker_index(scr)
             await pilot.pause()
             await _focus_wt_list(app, pilot, scr)
             await pilot.press("/")
@@ -6548,21 +6982,21 @@ def test_command_bar_idle_escape_preserves_focus_by_key(monkeypatch):
                 await pilot.press(ch)
             await pilot.press("enter")
             await pilot.pause()
-            assert [w["title"] for w in scr._wt_visible_records()] == ["Zzz match"]
+            assert [w["title"] for w in _visible_worktree_records(scr)] == ["Zzz match"]
             assert scr.sel == ("L", 0)
             await pilot.press("escape")
             await pilot.pause()
             assert scr.list_view.query == ""
-            assert [w["title"] for w in scr._wt_visible_records()] == ["Alt match", "Zzz match"]
+            assert [w["title"] for w in _visible_worktree_records(scr)] == ["Alt match", "Zzz match"]
             # Zzz match moved from index 0 (filtered) to index 1 (unfiltered) --
             # focus must have followed it there, not stayed at index 0.
-            focused = scr._wt_visible_records()[scr.sel[1]]
+            focused = _visible_worktree_records(scr)[scr.sel[1]]
             assert focused["title"] == "Zzz match"
 
     asyncio.run(run())
 
 
-def test_command_bar_never_hides_a_live_worktree(monkeypatch):
+def test_command_bar_never_hides_a_live_worktree(monkeypatch: pytest.MonkeyPatch) -> None:
     """Cross-effort record-shape contract (README, Phase 4): a filter must
     never silently drop a live worktree just because its title doesn't match
     the query -- an operator mid-session on it must never see it vanish."""
@@ -6586,13 +7020,13 @@ def test_command_bar_never_hides_a_live_worktree(monkeypatch):
     src.for_machine = derive.for_machine
     src.load = lambda: [derive.norm(w, *local) for w in raws]
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 24)) as pilot:
             await pilot.pause()
             await pilot.pause()
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _local_picker_index(scr)
             await pilot.pause()
             await _focus_wt_list(app, pilot, scr)
             await pilot.press("/")
@@ -6600,13 +7034,13 @@ def test_command_bar_never_hides_a_live_worktree(monkeypatch):
                 await pilot.press(ch)
             await pilot.press("enter")
             await pilot.pause()
-            titles = {w["title"] for w in scr._wt_visible_records()}
+            titles = {w["title"] for w in _visible_worktree_records(scr)}
             assert titles == {"Unrelated title", "Fix the thing"}
 
     asyncio.run(run())
 
 
-def test_command_bar_filter_matches_state_and_status_markers(monkeypatch):
+def test_command_bar_filter_matches_state_and_status_markers(monkeypatch: pytest.MonkeyPatch) -> None:
     """worktree-finality-and-obligations Phase 5: the "/" filter must match
     the closure-descriptor-aware derived ``state`` label (e.g. "merged") and
     the raw ``status_markers`` compact tokens (e.g. "c1" for a held claim),
@@ -6639,13 +7073,13 @@ def test_command_bar_filter_matches_state_and_status_markers(monkeypatch):
     src.for_machine = derive.for_machine
     src.load = lambda: [derive.norm(w, *local) for w in raws]
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 24)) as pilot:
             await pilot.pause()
             await pilot.pause()
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _local_picker_index(scr)
             await pilot.pause()
             await _focus_wt_list(app, pilot, scr)
             # Match by derived state label, not title/id text.
@@ -6654,7 +7088,7 @@ def test_command_bar_filter_matches_state_and_status_markers(monkeypatch):
                 await pilot.press(ch)
             await pilot.press("enter")
             await pilot.pause()
-            assert [w["title"] for w in scr._wt_visible_records()] == ["Blocked wt"]
+            assert [w["title"] for w in _visible_worktree_records(scr)] == ["Blocked wt"]
             await pilot.press("escape")
             await pilot.pause()
             # Match by the raw status_markers compact token.
@@ -6663,12 +7097,14 @@ def test_command_bar_filter_matches_state_and_status_markers(monkeypatch):
                 await pilot.press(ch)
             await pilot.press("enter")
             await pilot.pause()
-            assert [w["title"] for w in scr._wt_visible_records()] == ["Blocked wt"]
+            assert [w["title"] for w in _visible_worktree_records(scr)] == ["Blocked wt"]
 
     asyncio.run(run())
 
 
-def test_legend_screen_opens_on_question_mark_and_closes_on_escape(monkeypatch):
+def test_legend_screen_opens_on_question_mark_and_closes_on_escape(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """worktree-finality-and-obligations Phase 5: "?" opens the read-only
     Legend card (state labels, compact markers, maintenance disposition) from
     any zone; Escape closes it, same as WtDetailsScreen/QuitConfirmScreen."""
@@ -6678,13 +7114,13 @@ def test_legend_screen_opens_on_question_mark_and_closes_on_escape(monkeypatch):
 
     src = _fixture_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 24)) as pilot:
             await pilot.pause()
             await pilot.pause()
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _local_picker_index(scr)
             await pilot.pause()
             await pilot.press("?")
             await pilot.pause()
@@ -6709,7 +7145,9 @@ def test_legend_screen_opens_on_question_mark_and_closes_on_escape(monkeypatch):
     asyncio.run(run())
 
 
-def test_command_bar_filter_never_narrows_list_records_or_selection(monkeypatch):
+def test_command_bar_filter_never_narrows_list_records_or_selection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """PR #2911 review: the filter/sort narrowing must apply ONLY to the
     render/navigation view (`current_list_visible`/`_wt_visible_records`) --
     `list_records()` (and everything built on it: selection reconciliation,
@@ -6719,50 +7157,56 @@ def test_command_bar_filter_never_narrows_list_records_or_selection(monkeypatch)
     it's currently hidden by the filter."""
     src = _fixture_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 24)) as pilot:
             await pilot.pause()
             await pilot.pause()
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _local_picker_index(scr)
             await pilot.pause()
             nl = await _focus_wt_list(app, pilot, scr)
             # Select "Old idle wt" (a Recent-section row not matched by "fix").
-            idx = next(i for i, w in enumerate(scr.list_records())
+            list_records = cast(Callable[[], list[_Record]], scr.list_records)
+            idx = next(i for i, w in enumerate(list_records())
                        if w["title"] == "Old idle wt")
-            scr.wt_sel.toggle(scr._row_key(scr.list_records()[idx]))
-            assert len(scr.wt_sel) == 1
+            key = cast(Callable[[_Record], str | None], scr._row_key)(list_records()[idx])
+            assert key is not None
+            selection = cast(ListSelection, scr.wt_sel)
+            selection.toggle(key)
+            assert len(selection) == 1
             await pilot.press("/")
             for ch in "fix":
                 await pilot.press(ch)
             await pilot.press("enter")
             await pilot.pause()
             # The full set is unaffected by the filter...
-            assert len(scr.list_records()) == 3
+            assert len(list_records()) == 3
             # ...and the reload-time reconciliation pass (#2258 P3-7) must not
             # drop the selection just because its row is currently hidden.
-            scr._reconcile_wt_sel()
-            assert len(scr.wt_sel) == 1
+            cast(Callable[[], None], scr._reconcile_wt_sel)()
+            assert len(selection) == 1
             _ = nl
 
     asyncio.run(run())
 
 
-def test_command_bar_space_toggles_the_visible_row_not_a_full_list_index(monkeypatch):
+def test_command_bar_space_toggles_the_visible_row_not_a_full_list_index(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """PR #2911 review: `Space` (``_toggle_wt``) receives a VISIBLE-list
     index (``sel[1]``) -- it must resolve that index against
     ``_wt_visible_records()``, not the full ``list_records()``, or a filter
     that reorders the index space would toggle the WRONG row."""
     src = _fixture_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 24)) as pilot:
             await pilot.pause()
             await pilot.pause()
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _local_picker_index(scr)
             await pilot.pause()
             await _focus_wt_list(app, pilot, scr)
             await pilot.press("/")
@@ -6771,20 +7215,23 @@ def test_command_bar_space_toggles_the_visible_row_not_a_full_list_index(monkeyp
             await pilot.press("enter")
             await pilot.pause()
             # Only "Fix the thing" is visible now, at visible-index 0.
-            assert [w["title"] for w in scr._wt_visible_records()] == ["Fix the thing"]
+            assert [w["title"] for w in _visible_worktree_records(scr)] == ["Fix the thing"]
             scr.sel = ("L", 0)
             await pilot.press("space")
             await pilot.pause()
-            selected = [w for w in scr.list_records()
-                        if scr._row_key(w) in scr.wt_sel.ids]
+            row_key = cast(Callable[[_Record], str | None], scr._row_key)
+            selected = [w for w in cast(Callable[[], list[_Record]], scr.list_records)()
+                        if row_key(w) in scr.wt_sel.ids]
             assert [w["title"] for w in selected] == ["Fix the thing"]
             # And _selected_record() (Enter's per-row target) must agree.
-            assert scr._selected_record()["title"] == "Fix the thing"
+            focused = cast(Callable[[], _Record | None], scr._selected_record)()
+            assert focused is not None
+            assert focused["title"] == "Fix the thing"
 
     asyncio.run(run())
 
 
-def test_command_bar_owns_ctrl_arrow_keys_while_composing(monkeypatch):
+def test_command_bar_owns_ctrl_arrow_keys_while_composing(monkeypatch: pytest.MonkeyPatch) -> None:
     """PR #2911 review: ``BINDING_KEYS`` (Ctrl+Left/Right, the machine-switch
     shortcut) was checked before ``cmd_mode``, so it still bubbled to
     Textual's own binding system while composing -- switching the machine
@@ -6793,13 +7240,13 @@ def test_command_bar_owns_ctrl_arrow_keys_while_composing(monkeypatch):
     bubbling is checked."""
     src = _fixture_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 24)) as pilot:
             await pilot.pause()
             await pilot.pause()
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _local_picker_index(scr)
             await pilot.pause()
             await _focus_wt_list(app, pilot, scr)
             await pilot.press("/")
@@ -6812,7 +7259,7 @@ def test_command_bar_owns_ctrl_arrow_keys_while_composing(monkeypatch):
     asyncio.run(run())
 
 
-def test_command_bar_sort_cycles_worktrees_order(monkeypatch):
+def test_command_bar_sort_cycles_worktrees_order(monkeypatch: pytest.MonkeyPatch) -> None:
     """"s" cycles the Worktrees list's sort key (#2228 Phase 4). The fixture's
     Active section holds one row, so this exercises the Recent section (two
     rows sorted by age by default; alpha by title once cycled)."""
@@ -6835,26 +7282,26 @@ def test_command_bar_sort_cycles_worktrees_order(monkeypatch):
     src.for_machine = derive.for_machine
     src.load = lambda: [derive.norm(w, *local) for w in raws]
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 24)) as pilot:
             await pilot.pause()
             await pilot.pause()
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _local_picker_index(scr)
             await pilot.pause()
             # Default (age): most-recent-first -> Zeta (newer) before Alpha.
-            assert [w["title"] for w in scr._wt_visible_records()] == ["Zeta idle", "Alpha idle"]
+            assert [w["title"] for w in _visible_worktree_records(scr)] == ["Zeta idle", "Alpha idle"]
             await _focus_wt_list(app, pilot, scr)
             await pilot.press("s")
             await pilot.pause()
             assert scr.list_view.sort_label(derive.WT_SORT_KEYS) == "title"
-            assert [w["title"] for w in scr._wt_visible_records()] == ["Alpha idle", "Zeta idle"]
+            assert [w["title"] for w in _visible_worktree_records(scr)] == ["Alpha idle", "Zeta idle"]
 
     asyncio.run(run())
 
 
-def test_command_bar_sort_cycle_preserves_focus_and_anchor(monkeypatch):
+def test_command_bar_sort_cycle_preserves_focus_and_anchor(monkeypatch: pytest.MonkeyPatch) -> None:
     """PR #2911 review: cycling the sort key reorders the rows, so a
     focused/anchored row's numeric INDEX would otherwise point at a
     different row after the reorder. `s` must remap `sel`/`last_l`/
@@ -6878,17 +7325,17 @@ def test_command_bar_sort_cycle_preserves_focus_and_anchor(monkeypatch):
     src.for_machine = derive.for_machine
     src.load = lambda: [derive.norm(w, *local) for w in raws]
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 24)) as pilot:
             await pilot.pause()
             await pilot.pause()
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _local_picker_index(scr)
             await pilot.pause()
             # Default (age) order: Zeta (index 0), Alpha (index 1). Focus and
             # anchor Zeta -- it will move to index 1 once sorted by title.
-            assert [w["title"] for w in scr._wt_visible_records()] == ["Zeta idle", "Alpha idle"]
+            assert [w["title"] for w in _visible_worktree_records(scr)] == ["Zeta idle", "Alpha idle"]
             scr.sel = ("L", 0)
             scr.wt_anchor = 0
             scr.refresh()
@@ -6898,16 +7345,18 @@ def test_command_bar_sort_cycle_preserves_focus_and_anchor(monkeypatch):
             scr.wt_anchor = 0
             await pilot.press("s")
             await pilot.pause()
-            assert [w["title"] for w in scr._wt_visible_records()] == ["Alpha idle", "Zeta idle"]
-            focused = scr._wt_visible_records()[scr.sel[1]]
+            assert [w["title"] for w in _visible_worktree_records(scr)] == ["Alpha idle", "Zeta idle"]
+            focused = _visible_worktree_records(scr)[scr.sel[1]]
             assert focused["title"] == "Zeta idle"
             assert scr.last_l == scr.sel[1]
-            assert scr._wt_visible_records()[scr.wt_anchor]["title"] == "Zeta idle"
+            assert _visible_worktree_records(scr)[scr.wt_anchor]["title"] == "Zeta idle"
 
     asyncio.run(run())
 
 
-def test_command_bar_sort_cycle_remaps_last_l_from_outside_the_list(monkeypatch):
+def test_command_bar_sort_cycle_remaps_last_l_from_outside_the_list(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """PR #2911 review follow-up: ``last_l`` (the Tab-out/in remembered row)
     must remap by stable key even when focus is NOT currently on the list
     (e.g. on a machine/button row) when ``s`` cycles the sort -- it was
@@ -6931,29 +7380,29 @@ def test_command_bar_sort_cycle_remaps_last_l_from_outside_the_list(monkeypatch)
     src.for_machine = derive.for_machine
     src.load = lambda: [derive.norm(w, *local) for w in raws]
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 24)) as pilot:
             await pilot.pause()
             await pilot.pause()
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _local_picker_index(scr)
             await pilot.pause()
             # Zeta remembered as the last-focused row, but focus is now on
             # the machine row -- not "L" -- when the sort cycles.
-            assert [w["title"] for w in scr._wt_visible_records()] == ["Zeta idle", "Alpha idle"]
+            assert [w["title"] for w in _visible_worktree_records(scr)] == ["Zeta idle", "Alpha idle"]
             scr.last_l = 0
             scr.sel = ("M", 0)
             scr.refresh()
             await pilot.pause()
             scr._dispatch_key("s")
-            assert [w["title"] for w in scr._wt_visible_records()] == ["Alpha idle", "Zeta idle"]
-            assert scr._wt_visible_records()[scr.last_l]["title"] == "Zeta idle"
+            assert [w["title"] for w in _visible_worktree_records(scr)] == ["Alpha idle", "Zeta idle"]
+            assert _visible_worktree_records(scr)[scr.last_l]["title"] == "Zeta idle"
 
     asyncio.run(run())
 
 
-def test_command_bar_filter_preserves_focused_row_by_key(monkeypatch):
+def test_command_bar_filter_preserves_focused_row_by_key(monkeypatch: pytest.MonkeyPatch) -> None:
     """PR #2911 review follow-up: typing into the filter reorders/shrinks the
     list, so a focused row's numeric index can end up pointing at a
     DIFFERENT row that happens to now sit at the same position. Focus must
@@ -6977,17 +7426,17 @@ def test_command_bar_filter_preserves_focused_row_by_key(monkeypatch):
     src.for_machine = derive.for_machine
     src.load = lambda: [derive.norm(w, *local) for w in raws]
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 24)) as pilot:
             await pilot.pause()
             await pilot.pause()
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _local_picker_index(scr)
             await pilot.pause()
             # Both are Active (state wip), age order -> Alt match (0), Zzz
             # match (1). Focus Zzz match (index 1).
-            assert [w["title"] for w in scr._wt_visible_records()] == ["Alt match", "Zzz match"]
+            assert [w["title"] for w in _visible_worktree_records(scr)] == ["Alt match", "Zzz match"]
             await _focus_wt_list(app, pilot, scr)
             scr.sel = ("L", 1)
             scr.refresh()
@@ -6999,14 +7448,16 @@ def test_command_bar_filter_preserves_focused_row_by_key(monkeypatch):
             for ch in "zzz":
                 await pilot.press(ch)
                 await pilot.pause()
-            assert [w["title"] for w in scr._wt_visible_records()] == ["Zzz match"]
-            focused = scr._wt_visible_records()[scr.sel[1]]
+            assert [w["title"] for w in _visible_worktree_records(scr)] == ["Zzz match"]
+            focused = _visible_worktree_records(scr)[scr.sel[1]]
             assert focused["title"] == "Zzz match"
 
     asyncio.run(run())
 
 
-def test_command_bar_filter_lands_at_equivalent_index_when_row_vanishes(monkeypatch):
+def test_command_bar_filter_lands_at_equivalent_index_when_row_vanishes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """PR #2911 review: when the focused row itself is filtered OUT (not
     merely moved), focus lands at the equivalent index in the shrunk list
     -- Phase 3's own rule for a deleted row ("focus stays at the equivalent
@@ -7034,15 +7485,15 @@ def test_command_bar_filter_lands_at_equivalent_index_when_row_vanishes(monkeypa
     src.for_machine = derive.for_machine
     src.load = lambda: [derive.norm(w, *local) for w in raws]
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 24)) as pilot:
             await pilot.pause()
             await pilot.pause()
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _local_picker_index(scr)
             await pilot.pause()
-            assert [w["title"] for w in scr._wt_visible_records()] == ["Alt row", "Fix row", "Fix again"]
+            assert [w["title"] for w in _visible_worktree_records(scr)] == ["Alt row", "Fix row", "Fix again"]
             await _focus_wt_list(app, pilot, scr)
             scr.sel = ("L", 0)  # focused on "Alt row"
             scr.refresh()
@@ -7053,14 +7504,16 @@ def test_command_bar_filter_lands_at_equivalent_index_when_row_vanishes(monkeypa
                 await pilot.pause()
             # "Alt row" is filtered OUT entirely -- the equivalent index (0)
             # in the shrunk two-row list is "Fix row", not a reset off the list.
-            assert [w["title"] for w in scr._wt_visible_records()] == ["Fix row", "Fix again"]
+            assert [w["title"] for w in _visible_worktree_records(scr)] == ["Fix row", "Fix again"]
             assert scr.sel == ("L", 0)
-            assert scr._wt_visible_records()[scr.sel[1]]["title"] == "Fix row"
+            assert _visible_worktree_records(scr)[scr.sel[1]]["title"] == "Fix row"
 
     asyncio.run(run())
 
 
-def test_command_bar_last_l_clamps_to_equivalent_index_when_row_vanishes(monkeypatch):
+def test_command_bar_last_l_clamps_to_equivalent_index_when_row_vanishes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """PR #2911 review follow-up: when the REMEMBERED (last_l, Tab-out/in)
     row is filtered out entirely, it must clamp to the equivalent index in
     the shrunk visible list -- not reset to 0 regardless of where it was."""
@@ -7086,15 +7539,15 @@ def test_command_bar_last_l_clamps_to_equivalent_index_when_row_vanishes(monkeyp
     src.for_machine = derive.for_machine
     src.load = lambda: [derive.norm(w, *local) for w in raws]
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 24)) as pilot:
             await pilot.pause()
             await pilot.pause()
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _local_picker_index(scr)
             await pilot.pause()
-            assert [w["title"] for w in scr._wt_visible_records()] == ["Fix first", "Alt row", "Fix third"]
+            assert [w["title"] for w in _visible_worktree_records(scr)] == ["Fix first", "Alt row", "Fix third"]
             # Remember "Alt row" (index 1) as last_l without it being focused.
             scr.last_l = 1
             await _focus_wt_list(app, pilot, scr)
@@ -7107,13 +7560,15 @@ def test_command_bar_last_l_clamps_to_equivalent_index_when_row_vanishes(monkeyp
                 await pilot.pause()
             # "Alt row" is filtered out -- the shrunk two-row list's
             # equivalent index (clamped 1) is "Fix third", not index 0.
-            assert [w["title"] for w in scr._wt_visible_records()] == ["Fix first", "Fix third"]
-            assert scr._wt_visible_records()[scr.last_l]["title"] == "Fix third"
+            assert [w["title"] for w in _visible_worktree_records(scr)] == ["Fix first", "Fix third"]
+            assert _visible_worktree_records(scr)[scr.last_l]["title"] == "Fix third"
 
     asyncio.run(run())
 
 
-def test_command_bar_anchor_clamps_to_equivalent_index_when_row_vanishes(monkeypatch):
+def test_command_bar_anchor_clamps_to_equivalent_index_when_row_vanishes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """PR #2911 review: when the ANCHORED row (wt_anchor, the Shift+arrow
     range-select origin) is filtered out entirely, it must clamp to the
     equivalent index -- not drop to None, which would silently re-seed the
@@ -7141,15 +7596,15 @@ def test_command_bar_anchor_clamps_to_equivalent_index_when_row_vanishes(monkeyp
     src.for_machine = derive.for_machine
     src.load = lambda: [derive.norm(w, *local) for w in raws]
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 24)) as pilot:
             await pilot.pause()
             await pilot.pause()
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _local_picker_index(scr)
             await pilot.pause()
-            assert [w["title"] for w in scr._wt_visible_records()] == ["Fix first", "Alt row", "Fix third"]
+            assert [w["title"] for w in _visible_worktree_records(scr)] == ["Fix first", "Alt row", "Fix third"]
             scr.wt_anchor = 1   # "Alt row"
             await _focus_wt_list(app, pilot, scr)
             scr.sel = ("M", 0)
@@ -7159,27 +7614,27 @@ def test_command_bar_anchor_clamps_to_equivalent_index_when_row_vanishes(monkeyp
             for ch in "fix":
                 await pilot.press(ch)
                 await pilot.pause()
-            assert [w["title"] for w in scr._wt_visible_records()] == ["Fix first", "Fix third"]
+            assert [w["title"] for w in _visible_worktree_records(scr)] == ["Fix first", "Fix third"]
             assert scr.wt_anchor is not None
-            assert scr._wt_visible_records()[scr.wt_anchor]["title"] == "Fix third"
+            assert _visible_worktree_records(scr)[scr.wt_anchor]["title"] == "Fix third"
 
     asyncio.run(run())
 
 
-def test_command_bar_appends_named_printable_keys(monkeypatch):
+def test_command_bar_appends_named_printable_keys(monkeypatch: pytest.MonkeyPatch) -> None:
     """PR #2911 review: a NAMED printable key token (Textual's "slash" for
     "/" is the one this module already documents) must still land in the
     query -- the composer must not silently drop any printable character
     just because its Textual key NAME isn't a bare one-character string."""
     src = _fixture_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 24)) as pilot:
             await pilot.pause()
             await pilot.pause()
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _local_picker_index(scr)
             await pilot.pause()
             await _focus_wt_list(app, pilot, scr)
             await pilot.press("/")
@@ -7192,7 +7647,7 @@ def test_command_bar_appends_named_printable_keys(monkeypatch):
     asyncio.run(run())
 
 
-def test_describe_status_marker_expands_known_tokens():
+def test_describe_status_marker_expands_known_tokens() -> None:
     """Bug-fix phase: raw ``status_markers`` wire tokens must expand to a
     short human phrase for rendering (derive.py's ``status_markers`` string
     itself stays the compact wire format; only the tile's render layer
@@ -7209,7 +7664,7 @@ def test_describe_status_marker_expands_known_tokens():
     assert derive.describe_status_marker("NEW") == ("NEW", False)
 
 
-def test_describe_status_marker_handles_oversized_numeric_token():
+def test_describe_status_marker_handles_oversized_numeric_token() -> None:
     """PR #2897 review: ``compact`` (the source of these tokens) is only
     validated as a ``str`` by ``prune.interpret_descriptor_payload`` -- a
     malformed/remote descriptor could hand a ``C``/``F`` token an absurdly
@@ -7223,7 +7678,7 @@ def test_describe_status_marker_handles_oversized_numeric_token():
     assert is_warn is False
 
 
-def test_truncate_text_is_cell_width_aware():
+def test_truncate_text_is_cell_width_aware() -> None:
     """PR #2897 review: budgeting must measure DISPLAY cells, not characters
     -- a double-width character (e.g. a wide CJK glyph, counted as 2 cells by
     a real terminal) must not be undercounted, or the asset-priority
@@ -7243,7 +7698,7 @@ def test_truncate_text_is_cell_width_aware():
     assert derive.truncate_text("x", 0) == ""
 
 
-def test_status_line_segments_reserve_wide_asset_width_correctly():
+def test_status_line_segments_reserve_wide_asset_width_correctly() -> None:
     """PR #2897 review: a wide-character asset-hint fallback code (e.g. an
     unrecognized resource ``kind`` whose 4-char fallback code happens to be
     double-width) must still get its FULL display width reserved -- a
@@ -7256,7 +7711,7 @@ def test_status_line_segments_reserve_wide_asset_width_correctly():
     assert cell_len(rendered) <= 10
 
 
-def test_native_list_sticky_header(monkeypatch):
+def test_native_list_sticky_header(monkeypatch: pytest.MonkeyPatch) -> None:
     """NF5-5 (#88): the native list pins the current section header above the list
     once that section's own header row has scrolled off the top; it is hidden at
     the top of the list, so the unscrolled layout (and grid parity) is unchanged."""
@@ -7266,7 +7721,7 @@ def test_native_list_sticky_header(monkeypatch):
     from worktree_manager.production_picker.picker_tui import derive
     from worktree_manager.production_picker.picker_tui.engine import _PickerStickyHeader
 
-    def _tall_src():
+    def _tall_src() -> types.SimpleNamespace:
         derive.NOW = datetime.datetime(2026, 6, 27, 18, 0, 0)
         local = ("anomalous-potato", "Win")
         raws = [{"id": f"anomalous-potato-win-2026062{i % 9}-r{i:02d}",
@@ -7282,18 +7737,18 @@ def test_native_list_sticky_header(monkeypatch):
         s.load = lambda: [derive.norm(w, *local) for w in raws]
         return s
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(_tall_src(), live=False)
         async with app.run_test(size=(118, 16)) as pilot:
             await pilot.pause()
             await pilot.pause()
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _local_picker_index(scr)
             scr.sel = ("L", 0)
             scr.refresh()
             await pilot.pause()
             st = scr.query_one("#nf-body-sticky", _PickerStickyHeader)
-            nl = scr.query_one("#nf-body-data")
+            nl = scr.query_one("#nf-body-data", _PickerNativeData)
             # At the top: the sticky header is hidden (no extra row).
             assert st.display is False
             # Scroll down into the section's rows; the header pins.
@@ -7309,7 +7764,7 @@ def test_native_list_sticky_header(monkeypatch):
     asyncio.run(run())
 
 
-def test_native_list_sticky_no_reflow_flicker(monkeypatch):
+def test_native_list_sticky_no_reflow_flicker(monkeypatch: pytest.MonkeyPatch) -> None:
     """#169: once the native list is scrolled, the sticky column-header +
     section-band region stays present at a CONSTANT height across section
     boundaries -- it must not collapse (display False) when a section header
@@ -7322,7 +7777,7 @@ def test_native_list_sticky_no_reflow_flicker(monkeypatch):
     from worktree_manager.production_picker.picker_tui import derive
     from worktree_manager.production_picker.picker_tui.engine import _PickerStickyHeader
 
-    def _multi_section_src():
+    def _multi_section_src() -> types.SimpleNamespace:
         # Mixed statuses / ages so bucket() yields several sections (Active /
         # Recent / Completed), i.e. multiple header rows to scroll past.
         derive.NOW = datetime.datetime(2026, 6, 27, 18, 0, 0)
@@ -7348,18 +7803,18 @@ def test_native_list_sticky_no_reflow_flicker(monkeypatch):
         s.load = lambda: [derive.norm(w, *local) for w in raws]
         return s
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(_multi_section_src(), live=False)
         async with app.run_test(size=(118, 16)) as pilot:
             await pilot.pause()
             await pilot.pause()
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _local_picker_index(scr)
             scr.sel = ("L", 0)
             scr.refresh()
             await pilot.pause()
             st = scr.query_one("#nf-body-sticky", _PickerStickyHeader)
-            nl = scr.query_one("#nf-body-data")
+            nl = scr.query_one("#nf-body-data", _PickerNativeData)
             assert st.display is False   # unscrolled: hidden, no extra row
             nl.focus()
             await pilot.pause()
@@ -7399,7 +7854,7 @@ def test_native_list_sticky_no_reflow_flicker(monkeypatch):
     asyncio.run(run())
 
 
-def test_native_list_sticky_column_header(monkeypatch):
+def test_native_list_sticky_column_header(monkeypatch: pytest.MonkeyPatch) -> None:
     """Phase 9 item 1 (#3307, worktrees-pivot-ux-overhaul): the column-header
     row (``ID STATE AGE ...``) pins above the list, independently of the
     current-section band, once IT has scrolled out of view -- previously only
@@ -7410,7 +7865,7 @@ def test_native_list_sticky_column_header(monkeypatch):
     from worktree_manager.production_picker.picker_tui import derive
     from worktree_manager.production_picker.picker_tui.engine import _PickerStickyHeader
 
-    def _tall_src():
+    def _tall_src() -> types.SimpleNamespace:
         derive.NOW = datetime.datetime(2026, 6, 27, 18, 0, 0)
         local = ("anomalous-potato", "Win")
         raws = [{"id": f"anomalous-potato-win-2026062{i % 9}-r{i:02d}",
@@ -7426,18 +7881,18 @@ def test_native_list_sticky_column_header(monkeypatch):
         s.load = lambda: [derive.norm(w, *local) for w in raws]
         return s
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(_tall_src(), live=False)
         async with app.run_test(size=(118, 16)) as pilot:
             await pilot.pause()
             await pilot.pause()
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _local_picker_index(scr)
             scr.sel = ("L", 0)
             scr.refresh()
             await pilot.pause()
             st = scr.query_one("#nf-body-sticky", _PickerStickyHeader)
-            nl = scr.query_one("#nf-body-data")
+            nl = scr.query_one("#nf-body-data", _PickerNativeData)
             assert nl._colhdr_index is not None   # the pivot has a column header
             nl.focus()
             await pilot.pause()
@@ -7455,7 +7910,7 @@ def test_native_list_sticky_column_header(monkeypatch):
     asyncio.run(run())
 
 
-def test_native_list_focus_top_row_forces_scroll_home(monkeypatch):
+def test_native_list_focus_top_row_forces_scroll_home(monkeypatch: pytest.MonkeyPatch) -> None:
     """Phase 9 item 1 (#3307): moving focus back to the list's topmost row
     force-scrolls the viewport all the way to the top, so the pinned
     column-header/section rows are no longer needed and disappear -- not only
@@ -7467,7 +7922,7 @@ def test_native_list_focus_top_row_forces_scroll_home(monkeypatch):
     from worktree_manager.production_picker.picker_tui import derive
     from worktree_manager.production_picker.picker_tui.engine import _PickerStickyHeader
 
-    def _tall_src():
+    def _tall_src() -> types.SimpleNamespace:
         derive.NOW = datetime.datetime(2026, 6, 27, 18, 0, 0)
         local = ("anomalous-potato", "Win")
         raws = [{"id": f"anomalous-potato-win-2026062{i % 9}-r{i:02d}",
@@ -7483,18 +7938,18 @@ def test_native_list_focus_top_row_forces_scroll_home(monkeypatch):
         s.load = lambda: [derive.norm(w, *local) for w in raws]
         return s
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(_tall_src(), live=False)
         async with app.run_test(size=(118, 16)) as pilot:
             await pilot.pause()
             await pilot.pause()
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _local_picker_index(scr)
             scr.sel = ("L", 0)
             scr.refresh()
             await pilot.pause()
             st = scr.query_one("#nf-body-sticky", _PickerStickyHeader)
-            nl = scr.query_one("#nf-body-data")
+            nl = scr.query_one("#nf-body-data", _PickerNativeData)
             nl.focus()
             await pilot.pause()
             for _ in range(10):
@@ -7514,7 +7969,7 @@ def test_native_list_focus_top_row_forces_scroll_home(monkeypatch):
     asyncio.run(run())
 
 
-def test_native_list_scroll_survives_same_pivot_rebuild(monkeypatch):
+def test_native_list_scroll_survives_same_pivot_rebuild(monkeypatch: pytest.MonkeyPatch) -> None:
     """Scroll-reset-on-repaint (context-handoff bug #4): a same-pivot data
     rebuild -- e.g. the cosmetic live-pulse tick (`pulse` is part of
     ``_PickerNativeData._signature()``) -- must NOT jump the scrolled list back
@@ -7527,7 +7982,7 @@ def test_native_list_scroll_survives_same_pivot_rebuild(monkeypatch):
 
     from worktree_manager.production_picker.picker_tui import derive
 
-    def _multi_section_src():
+    def _multi_section_src() -> types.SimpleNamespace:
         derive.NOW = datetime.datetime(2026, 6, 27, 18, 0, 0)
         local = ("anomalous-potato", "Win")
         raws = []
@@ -7551,17 +8006,17 @@ def test_native_list_scroll_survives_same_pivot_rebuild(monkeypatch):
         s.load = lambda: [derive.norm(w, *local) for w in raws]
         return s
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(_multi_section_src(), live=False)
         async with app.run_test(size=(118, 16)) as pilot:
             await pilot.pause()
             await pilot.pause()
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _fixture_local_index(scr)
             scr.sel = ("L", 0)
             scr.refresh()
             await pilot.pause()
-            nl = scr.query_one("#nf-body-data")
+            nl = scr.query_one("#nf-body-data", _PickerNativeData)
             nl.focus()
             await pilot.pause()
 
@@ -7582,7 +8037,15 @@ def test_native_list_scroll_survives_same_pivot_rebuild(monkeypatch):
     asyncio.run(run())
 
 
-def test_native_list_mouse_wheel_scroll_survives_pulse_tick_while_cursor_unmoved():
+def _fixture_local_index(scr: PickerScreen) -> int:
+    return cast(Callable[[], int], scr.local_index)()
+
+
+def _fixture_list_records(scr: PickerScreen) -> list[_Record]:
+    return cast(Callable[[], list[_Record]], scr.list_records)()
+
+
+def test_native_list_mouse_wheel_scroll_survives_pulse_tick_while_cursor_unmoved() -> None:
     """Follow-up to a live report: arrow down to the bottom of the list, then
     scroll UP with the mouse wheel WITHOUT moving the cursor away from the
     bottom row -- a subsequent same-pivot rebuild (the periodic live-pulse
@@ -7599,7 +8062,7 @@ def test_native_list_mouse_wheel_scroll_survives_pulse_tick_while_cursor_unmoved
 
     from worktree_manager.production_picker.picker_tui import derive
 
-    def _multi_section_src():
+    def _multi_section_src() -> types.SimpleNamespace:
         derive.NOW = datetime.datetime(2026, 6, 27, 18, 0, 0)
         local = ("anomalous-potato", "Win")
         raws = []
@@ -7623,17 +8086,17 @@ def test_native_list_mouse_wheel_scroll_survives_pulse_tick_while_cursor_unmoved
         s.load = lambda: [derive.norm(w, *local) for w in raws]
         return s
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(_multi_section_src(), live=False)
         async with app.run_test(size=(118, 16)) as pilot:
             await pilot.pause()
             await pilot.pause()
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _fixture_local_index(scr)
             scr.sel = ("L", 0)
             scr.refresh()
             await pilot.pause()
-            nl = scr.query_one("#nf-body-data")
+            nl = scr.query_one("#nf-body-data", _PickerNativeData)
             nl.focus()
             await pilot.pause()
 
@@ -7663,7 +8126,7 @@ def test_native_list_mouse_wheel_scroll_survives_pulse_tick_while_cursor_unmoved
     asyncio.run(run())
 
 
-def test_live_column_repaints_when_async_mux_reconcile_lands():
+def test_live_column_repaints_when_async_mux_reconcile_lands() -> None:
     """Render-perf follow-up (#3307, 2026-09-30 operator report): "this column
     shows PROC, even for MUX sessions, suggesting mux-detection isn't
     working". Root cause was never mux *detection* (the reconcile CLI already
@@ -7680,7 +8143,7 @@ def test_live_column_repaints_when_async_mux_reconcile_lands():
 
     from worktree_manager.production_picker.picker_tui import derive
 
-    def _src(raws):
+    def _src(raws: list[_Record]) -> types.SimpleNamespace:
         derive.NOW = datetime.datetime(2026, 6, 27, 18, 0, 0)
         local = ("anomalous-potato", "Win")
         s = types.SimpleNamespace()
@@ -7696,17 +8159,17 @@ def test_live_column_repaints_when_async_mux_reconcile_lands():
            "status": "active", "started_at": "2026-06-27T17:00:00",
            "turn_count": 4, "state": "wip", "session_bound_live": True}
 
-    async def run():
+    async def run() -> None:
         # First paint: the mux reconcile hasn't landed yet -- bound-live only.
         app = PickerApp(_src([dict(raw)]), live=False)
         async with app.run_test(size=(118, 20)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _fixture_local_index(scr)
             await pilot.pause()
-            recs = scr.list_records()
+            recs = _fixture_list_records(scr)
             assert len(recs) == 1
             assert recs[0]["sess"] == "PROC"
-            nl = scr.query_one("#nf-body-data")
+            nl = scr.query_one("#nf-body-data", _PickerNativeData)
             idx, _rec, _li, _alt = nl._l_rows[recs[0]["selection_id"]]
             assert "PROC" in str(nl.get_option_at_index(idx).prompt)
 
@@ -7718,7 +8181,7 @@ def test_live_column_repaints_when_async_mux_reconcile_lands():
             scr.refresh()
             await pilot.pause()
 
-            recs = scr.list_records()
+            recs = _fixture_list_records(scr)
             assert recs[0]["sess"] == "MUX(1)"
             idx, _rec, _li, _alt = nl._l_rows[recs[0]["selection_id"]]
             assert "MUX(1)" in str(nl.get_option_at_index(idx).prompt)
@@ -7727,7 +8190,7 @@ def test_live_column_repaints_when_async_mux_reconcile_lands():
     asyncio.run(run())
 
 
-def test_native_list_no_rowwrap_and_incremental_repaint(monkeypatch):
+def test_native_list_no_rowwrap_and_incremental_repaint(monkeypatch: pytest.MonkeyPatch) -> None:
     """#171 (proper fix): holding up/down must not wrap worktree rows, and each
     nav step must repaint only the changed rows (O(1)), not rebuild the list.
 
@@ -7755,7 +8218,7 @@ def test_native_list_no_rowwrap_and_incremental_repaint(monkeypatch):
     # assertion deterministic (the fixture is live=False).
     monkeypatch.setattr(PickerScreen, "_tick", lambda self: None)
 
-    def _src():
+    def _src() -> types.SimpleNamespace:
         derive.NOW = datetime.datetime(2026, 6, 27, 18, 0, 0)
         local = ("anomalous-potato", "Win")
         raws = []
@@ -7781,25 +8244,25 @@ def test_native_list_no_rowwrap_and_incremental_repaint(monkeypatch):
         s.load = lambda: [derive.norm(w, *local) for w in raws]
         return s
 
-    def _prompts(nl):
+    def _prompts(nl: _PickerNativeData) -> list[str]:
         out = []
         for k in range(nl.option_count):
             p = nl.get_option_at_index(k).prompt
             out.append(p.plain if isinstance(p, _Text) else str(p))
         return out
 
-    async def run():
+    async def run() -> None:
         # Short viewport (height 14) with 30 rows -> the list scrolls, so a
         # native scrollbar WOULD appear (and shrink content) if it weren't hidden.
         app = PickerApp(_src(), live=False)
         async with app.run_test(size=(100, 14)) as pilot:
             await pilot.pause()
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _fixture_local_index(scr)
             scr.sel = ("L", 0)
             scr.refresh()
             await pilot.pause()
-            nl = scr.query_one("#nf-body-data")
+            nl = scr.query_one("#nf-body-data", _PickerNativeData)
             nl.focus()
             await pilot.pause()
 
@@ -7810,7 +8273,7 @@ def test_native_list_no_rowwrap_and_incremental_repaint(monkeypatch):
             rebuilds = {"n": 0}
             real_rebuild = nl._rebuild
 
-            def counting_rebuild():
+            def counting_rebuild() -> None:
                 rebuilds["n"] += 1
                 return real_rebuild()
 
@@ -7825,7 +8288,7 @@ def test_native_list_no_rowwrap_and_incremental_repaint(monkeypatch):
 
             # INVARIANT 2: every move took the incremental fast path.
             assert rebuilds["n"] == 0
-            assert len(scr.wt_sel) == 1
+            assert len(cast(ListSelection, scr.wt_sel)) == 1
 
             # Byte-identical to a full rebuild at the same state.
             monkeypatch.setattr(nl, "_rebuild", real_rebuild)
@@ -7839,7 +8302,7 @@ def test_native_list_no_rowwrap_and_incremental_repaint(monkeypatch):
     asyncio.run(run())
 
 
-def test_native_list_refreshes_on_same_count_content_swap():
+def test_native_list_refreshes_on_same_count_content_swap() -> None:
     """PR #2911 review: a same-cardinality reload that swaps a row's content
     (title/state) must still rebuild the native list -- ``nrows`` alone can't
     see it, so the signature needs a content fingerprint too."""
@@ -7848,7 +8311,7 @@ def test_native_list_refreshes_on_same_count_content_swap():
 
     from worktree_manager.production_picker.picker_tui import derive
 
-    def _src():
+    def _src() -> types.SimpleNamespace:
         derive.NOW = datetime.datetime(2026, 6, 27, 18, 0, 0)
         local = ("anomalous-potato", "Win")
         raws = [{"id": "anomalous-potato-win-20260627-r00", "title": "Original title",
@@ -7863,7 +8326,7 @@ def test_native_list_refreshes_on_same_count_content_swap():
         s.load = lambda: [derive.norm(w, *local) for w in raws]
         return s
 
-    def _find_row(nl, needle):
+    def _find_row(nl: _PickerNativeData, needle: str) -> str | None:
         for i in range(nl.option_count):
             p = nl.get_option_at_index(i).prompt
             text = p.plain if hasattr(p, "plain") else str(p)
@@ -7871,16 +8334,16 @@ def test_native_list_refreshes_on_same_count_content_swap():
                 return text
         return None
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(_src(), live=False)
         async with app.run_test(size=(100, 14)) as pilot:
             await pilot.pause()
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _fixture_local_index(scr)
             scr.sel = ("L", 0)
             scr.refresh()
             await pilot.pause()
-            nl = scr.query_one("#nf-body-data")
+            nl = scr.query_one("#nf-body-data", _PickerNativeData)
             assert _find_row(nl, "Original title") is not None
 
             # Simulate a same-cardinality reload in place: the row count is
@@ -7898,7 +8361,7 @@ def test_native_list_refreshes_on_same_count_content_swap():
     asyncio.run(run())
 
 
-def test_native_list_checkbox_click_toggles(monkeypatch):
+def test_native_list_checkbox_click_toggles(monkeypatch: pytest.MonkeyPatch) -> None:
     """NF5-5 (#88): clicking the checkbox gutter (first cells) of a native-list
     row toggles its multi-select *without* activating it; clicking the row body
     activates (opens the submenu). The mouse multi-select the always-visible
@@ -7906,31 +8369,31 @@ def test_native_list_checkbox_click_toggles(monkeypatch):
     from worktree_manager.production_picker.picker_tui.engine import SubMenuScreen
     src = _fixture_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 24)) as pilot:
             await pilot.pause()
             await pilot.pause()
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _fixture_local_index(scr)
             await pilot.pause()
-            nl = scr.query_one("#nf-body-data")
+            nl = scr.query_one("#nf-body-data", _PickerNativeData)
             li_opt = next(i for i, s in enumerate(nl._stops)
                           if s and s[0] == "L")
 
-            def sub():
+            def sub() -> bool:
                 return any(isinstance(s, SubMenuScreen)
                            for s in app.screen_stack)
 
             # Gutter click toggles multi-select on, no activation.
             await pilot.click(nl, offset=(0, li_opt))
             await pilot.pause()
-            assert len(scr.wt_sel) == 1
+            assert len(cast(ListSelection, scr.wt_sel)) == 1
             assert not sub()
             # Second gutter click toggles it back off, still no activation.
             await pilot.click(nl, offset=(0, li_opt))
             await pilot.pause()
-            assert len(scr.wt_sel) == 0
+            assert len(cast(ListSelection, scr.wt_sel)) == 0
             assert not sub()
             # A click on the row body activates it.
             await pilot.click(nl, offset=(14, li_opt))
@@ -7940,22 +8403,22 @@ def test_native_list_checkbox_click_toggles(monkeypatch):
     asyncio.run(run())
 
 
-def test_build_body_split_recomposes_monolith():
+def test_build_body_split_recomposes_monolith() -> None:
     """NF3 (#88): _build_body_split's chrome + data rows recompose build_body
     byte-for-byte for every pivot -- the untangle is a pure decomposition, so the
     monolith render path stays authoritative and byte-identical."""
     src = _fixture_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 36)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _fixture_local_index(scr)
             await pilot.pause()
             W = 118
             for h in range(len(scr.htabs)):
                 scr.htab = h
-                scr.sel = scr.default_sel()
+                scr.sel = cast(Callable[[], tuple[str, int]], scr.default_sel)()
                 await pilot.pause()
                 chrome, data = scr._build_body_split(W)
                 whole = scr.build_body(W)
@@ -7967,7 +8430,7 @@ def test_build_body_split_recomposes_monolith():
     asyncio.run(run())
 
 
-def test_hidden_worktrees_filtered_and_toggle():
+def test_hidden_worktrees_filtered_and_toggle() -> None:
     """Bridge/system (kind=system) worktrees are hidden by default; Toggle-hidden
     reveals them, and the button appears only when there's something to reveal (#1422)."""
     derive.NOW = datetime.datetime(2026, 6, 27, 18, 0, 0)
@@ -7992,49 +8455,49 @@ def test_hidden_worktrees_filtered_and_toggle():
     assert recs[0]["hidden"] is False
     assert recs[1]["hidden"] is True
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 36)):
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _fixture_local_index(scr)
             # Default: the system worktree is hidden; the toggle button appears.
-            ids = {r["id4"] for r in scr.list_records()}
+            ids = {r["id4"] for r in _fixture_list_records(scr)}
             assert "aaaa" in ids and "ssss" not in ids
-            assert scr._hidden_count() == 1
-            assert "TH" in scr.button_set()
+            assert cast(Callable[[], int], scr._hidden_count)() == 1
+            assert "TH" in cast(Callable[[], list[str]], scr.button_set)()
             # Activate the Toggle-hidden button (index resolved, not hardcoded --
             # Clean/Sync now share the row, #1427) -> reveal.
             scr.sel = ("BTN", 0)
-            scr.btn_idx = scr.button_set().index("TH")
-            scr._activate()
+            scr.btn_idx = cast(Callable[[], list[str]], scr.button_set)().index("TH")
+            cast(Callable[[], None], scr._activate)()
             assert scr.show_hidden is True
-            ids = {r["id4"] for r in scr.list_records()}
+            ids = {r["id4"] for r in _fixture_list_records(scr)}
             assert "ssss" in ids
 
     asyncio.run(run())
 
 
-def test_toggle_hidden_button_absent_when_nothing_hidden():
+def test_toggle_hidden_button_absent_when_nothing_hidden() -> None:
     """With no bridge/system worktrees, the Toggle-hidden button stays off (#1422)."""
     src = _fixture_source()   # no kind=system rows
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 36)):
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
-            assert scr._hidden_count() == 0
-            assert "TH" not in scr.button_set()
+            scr.machine_idx = _fixture_local_index(scr)
+            assert cast(Callable[[], int], scr._hidden_count)() == 0
+            assert "TH" not in cast(Callable[[], list[str]], scr.button_set)()
 
     asyncio.run(run())
 
 
-def test_bridge_and_system_hidden_and_marked_distinctly():
+def test_bridge_and_system_hidden_and_marked_distinctly() -> None:
     """Bridge and system worktrees are both hidden by default and marked
     distinctly in the title ([bridge] vs [system]) (#1424 tracking)."""
     derive.NOW = datetime.datetime(2026, 6, 27, 18, 0, 0)
     local = ("anomalous-potato", "Win")
-    raws = [
+    raws: list[_Record] = [
         {"id": "anomalous-potato-win-aaaa", "title": "Real", "status": "active",
          "started_at": "2026-06-27T17:00:00", "turn_count": 3, "state": "wip"},
         {"id": "anomalous-potato-win-ssss", "title": "daemon", "status": "active",
@@ -8060,22 +8523,22 @@ def test_bridge_and_system_hidden_and_marked_distinctly():
     src.for_machine = derive.for_machine
     src.load = lambda: [derive.norm(w, *local) for w in raws]
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 36)):
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
-            ids = {r["id4"] for r in scr.list_records()}
+            scr.machine_idx = _fixture_local_index(scr)
+            ids = {r["id4"] for r in _fixture_list_records(scr)}
             assert "aaaa" in ids and "ssss" not in ids and "bbbb" not in ids
-            assert scr._hidden_count() == 2          # bridge + system
+            assert cast(Callable[[], int], scr._hidden_count)() == 2          # bridge + system
             scr.show_hidden = True
-            ids = {r["id4"] for r in scr.list_records()}
+            ids = {r["id4"] for r in _fixture_list_records(scr)}
             assert "ssss" in ids and "bbbb" in ids
 
     asyncio.run(run())
 
 
-def test_origin_marks_drive_visibility_and_labels():
+def test_origin_marks_drive_visibility_and_labels() -> None:
     """The two-axis interface/origin marks (#2668) drive Picker visibility and
     the type label, decoupled from ``kind``:
 
@@ -8089,7 +8552,7 @@ def test_origin_marks_drive_visibility_and_labels():
     """
     derive.NOW = datetime.datetime(2026, 6, 27, 18, 0, 0)
     local = ("anomalous-potato", "Win")
-    raws = [
+    raws: list[_Record] = [
         # Operator-owned ACP session (Neuron Forge) -- bridge kind, but user
         # origin, so picker_hidden is False -> shown.
         {"id": "anomalous-potato-win-nfnf", "title": "forge work", "status": "active",
@@ -8126,25 +8589,25 @@ def test_origin_marks_drive_visibility_and_labels():
     src.for_machine = derive.for_machine
     src.load = lambda: [derive.norm(w, *local) for w in raws]
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 36)):
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _fixture_local_index(scr)
             # Default: the NF (user-origin) bridge worktree is visible; the
             # delegate + system ones are hidden behind Toggle-hidden.
-            ids = {r["id4"] for r in scr.list_records()}
+            ids = {r["id4"] for r in _fixture_list_records(scr)}
             assert "nfnf" in ids
             assert "dldl" not in ids and "syst" not in ids
-            assert scr._hidden_count() == 2          # delegate + system
+            assert cast(Callable[[], int], scr._hidden_count)() == 2          # delegate + system
             scr.show_hidden = True
-            ids = {r["id4"] for r in scr.list_records()}
+            ids = {r["id4"] for r in _fixture_list_records(scr)}
             assert "dldl" in ids and "syst" in ids
 
     asyncio.run(run())
 
 
-def test_banner_version_tracks_build_info(monkeypatch):
+def test_banner_version_tracks_build_info(monkeypatch: pytest.MonkeyPatch) -> None:
     """The picker banner version is derived from the real package version
     (``_build_info`` -> package metadata), never a hand-maintained literal.
 
@@ -8158,7 +8621,7 @@ def test_banner_version_tracks_build_info(monkeypatch):
     assert engine._resolve_version() == "9.9.9-devTEST"
 
 
-def test_banner_version_falls_back_when_build_info_blank(monkeypatch):
+def test_banner_version_falls_back_when_build_info_blank(monkeypatch: pytest.MonkeyPatch) -> None:
     """With no build-info version, fall back to installed metadata / ``dev`` --
     never the old frozen ``1.5.3-dev69`` literal."""
     from worktree_manager.production_picker import _build_info
@@ -8169,7 +8632,7 @@ def test_banner_version_falls_back_when_build_info_blank(monkeypatch):
     assert v and v != "1.5.3-dev69"
 
 
-def test_run_detaches_console_stdin(monkeypatch):
+def test_run_detaches_console_stdin(monkeypatch: pytest.MonkeyPatch) -> None:
     """``data_ssh._run`` must give its child an empty stdin, never the console.
 
     Regression for the picker freezing keyboard input until the SSH load
@@ -8181,54 +8644,56 @@ def test_run_detaches_console_stdin(monkeypatch):
 
     from worktree_manager.production_picker.picker_tui import data_ssh
 
-    seen = {}
+    seen: dict[str, object] = {}
 
-    def fake_run(argv, **kwargs):
+    def fake_run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
         seen.update(kwargs)
         return subprocess.CompletedProcess(argv, 0, "{}", "")
 
     monkeypatch.setattr(subprocess, "run", fake_run)
-    data_ssh._run(["ssh", "host", "agent-worktrees list"], timeout=5)
+    run_ssh = cast(Callable[[list[str], int], subprocess.CompletedProcess[str]], data_ssh._run)
+    run_ssh(["ssh", "host", "agent-worktrees list"], 5)
     assert seen.get("stdin") is subprocess.DEVNULL
 
 
-def test_live_loader_spawn_detaches_console_stdin(monkeypatch):
+def test_live_loader_spawn_detaches_console_stdin(monkeypatch: pytest.MonkeyPatch) -> None:
     """The killable prefetch runner (``LiveLoader._spawn``) must also detach
     stdin so a backgrounded ssh load can't swallow keyboard input."""
     import subprocess
 
     from worktree_manager.production_picker.picker_tui import data_ssh
 
-    seen = {}
+    seen: dict[str, object] = {}
 
     class _FakeProc:
         returncode = 0
 
-        def __init__(self, argv, **kwargs):
+        def __init__(self, argv: list[str], **kwargs: object) -> None:
             seen.update(kwargs)
 
-        def communicate(self, timeout=None):
+        def communicate(self, timeout: float | None = None) -> tuple[str, str]:
             return ("{}", "")
 
-        def poll(self):
+        def poll(self) -> int:
             return 0
 
     monkeypatch.setattr(subprocess, "Popen", _FakeProc)
-    loader = data_ssh.LiveLoader(sources=[])
-    loader._spawn(["ssh", "host", "agent-worktrees list"], timeout=5)
+    loader = cast(Callable[[list[data_ssh.Source]], data_ssh.LiveLoader], data_ssh.LiveLoader)([])
+    run_ssh = cast(Callable[[list[str], int], subprocess.CompletedProcess[str]], loader._spawn)
+    run_ssh(["ssh", "host", "agent-worktrees list"], 5)
     assert seen.get("stdin") is subprocess.DEVNULL
 
 
-def test_maintenance_ssh_detaches_console_stdin(monkeypatch):
+def test_maintenance_ssh_detaches_console_stdin(monkeypatch: pytest.MonkeyPatch) -> None:
     """Remote Maintenance ops run while the TUI is up, so their ssh child must
     detach stdin too (same input-theft class as the load fan-out)."""
     import subprocess
 
     from worktree_manager.production_picker.picker_tui import maintenance
 
-    seen = {}
+    seen: dict[str, object] = {}
 
-    def fake_run(argv, **kwargs):
+    def fake_run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
         seen.update(kwargs)
         return subprocess.CompletedProcess(argv, 0, "{}", "")
 
@@ -8237,7 +8702,7 @@ def test_maintenance_ssh_detaches_console_stdin(monkeypatch):
     assert seen.get("stdin") is subprocess.DEVNULL
 
 
-def test_profiles_pivot_survives_empty_host_cols():
+def test_profiles_pivot_survives_empty_host_cols() -> None:
     """Arrowing through the Profiles pivot with **no** configured host columns
     must not crash (issue #149).
 
@@ -8249,13 +8714,13 @@ def test_profiles_pivot_survives_empty_host_cols():
     host_cols)``)."""
     src = _fixture_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 36)) as pilot:
             scr = app.query_one(PickerScreen)
             assert scr.host_cols == []          # precondition: no host columns
             scr.htab = 2                          # Profiles pivot
-            scr.sel = scr.default_sel()           # lands in the PR zone
+            scr.sel = cast(Callable[[], tuple[str, int]], scr.default_sel)()           # lands in the PR zone
             await pilot.pause()                   # render body + footer (no crash)
             for k in ("right", "left", "space", "down", "up", "right"):
                 await pilot.press(k)
@@ -8265,110 +8730,113 @@ def test_profiles_pivot_survives_empty_host_cols():
     asyncio.run(run())
 
 
-def test_run_spawns_ssh_off_console_on_windows(monkeypatch):
+def test_run_spawns_ssh_off_console_on_windows(monkeypatch: pytest.MonkeyPatch) -> None:
     """``data_ssh._run`` must keep the ssh child off our console on Windows so a
     failing ssh can't clear the console VT-input mode and break arrows (#148)."""
     import subprocess
 
     from worktree_manager.production_picker.picker_tui import data_ssh
 
-    seen = {}
+    seen: dict[str, object] = {}
 
-    def fake_run(argv, **kwargs):
+    def fake_run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
         seen.update(kwargs)
         return subprocess.CompletedProcess(argv, 0, "{}", "")
 
     monkeypatch.setattr(
-        data_ssh, "os", types.SimpleNamespace(**{**vars(data_ssh.os), "name": "nt"})
+        data_ssh, "os", types.SimpleNamespace(**{**vars(getattr(data_ssh, "os")), "name": "nt"})
     )
     monkeypatch.setattr(data_ssh, "_CREATE_NO_WINDOW", 0x08000000)
     monkeypatch.setattr(subprocess, "run", fake_run)
-    data_ssh._run(["ssh", "host", "agent-worktrees list"], timeout=5)
-    assert seen.get("creationflags", 0) & 0x08000000
+    run_ssh = cast(Callable[[list[str], int], subprocess.CompletedProcess[str]], data_ssh._run)
+    run_ssh(["ssh", "host", "agent-worktrees list"], 5)
+    assert cast(int, seen.get("creationflags", 0)) & 0x08000000
     assert seen.get("stdin") is subprocess.DEVNULL
 
 
-def test_run_no_creationflags_on_posix(monkeypatch):
+def test_run_no_creationflags_on_posix(monkeypatch: pytest.MonkeyPatch) -> None:
     """On POSIX ``_run`` passes no Windows creationflags (would error)."""
     import subprocess
 
     from worktree_manager.production_picker.picker_tui import data_ssh
 
-    seen = {}
+    seen: dict[str, object] = {}
 
-    def fake_run(argv, **kwargs):
+    def fake_run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
         seen.update(kwargs)
         return subprocess.CompletedProcess(argv, 0, "{}", "")
 
     monkeypatch.setattr(
         data_ssh,
         "os",
-        types.SimpleNamespace(**{**vars(data_ssh.os), "name": "posix"}),
+        types.SimpleNamespace(**{**vars(getattr(data_ssh, "os")), "name": "posix"}),
     )
     monkeypatch.setattr(subprocess, "run", fake_run)
-    data_ssh._run(["ssh", "host", "agent-worktrees list"], timeout=5)
+    run_ssh = cast(Callable[[list[str], int], subprocess.CompletedProcess[str]], data_ssh._run)
+    run_ssh(["ssh", "host", "agent-worktrees list"], 5)
     assert "creationflags" not in seen
 
 
-def test_spawn_spawns_ssh_off_console_on_windows(monkeypatch):
+def test_spawn_spawns_ssh_off_console_on_windows(monkeypatch: pytest.MonkeyPatch) -> None:
     """``LiveLoader._spawn`` must add CREATE_NO_WINDOW on Windows (#148),
     alongside the existing CREATE_NEW_PROCESS_GROUP."""
     import subprocess
 
     from worktree_manager.production_picker.picker_tui import data_ssh
 
-    seen = {}
+    seen: dict[str, object] = {}
 
     class _FakeProc:
         returncode = 0
 
-        def __init__(self, argv, **kwargs):
+        def __init__(self, argv: list[str], **kwargs: object) -> None:
             seen.update(kwargs)
 
-        def communicate(self, timeout=None):
+        def communicate(self, timeout: float | None = None) -> tuple[str, str]:
             return ("{}", "")
 
-        def poll(self):
+        def poll(self) -> int:
             return 0
 
     monkeypatch.setattr(
-        data_ssh, "os", types.SimpleNamespace(**{**vars(data_ssh.os), "name": "nt"})
+        data_ssh, "os", types.SimpleNamespace(**{**vars(getattr(data_ssh, "os")), "name": "nt"})
     )
     monkeypatch.setattr(data_ssh, "_CREATE_NO_WINDOW", 0x08000000)
     monkeypatch.setattr(subprocess, "Popen", _FakeProc)
-    loader = data_ssh.LiveLoader(sources=[])
-    loader._spawn(["ssh", "host", "agent-worktrees list"], timeout=5)
-    assert seen.get("creationflags", 0) & 0x08000000
+    loader = cast(Callable[[list[data_ssh.Source]], data_ssh.LiveLoader], data_ssh.LiveLoader)([])
+    run_ssh = cast(Callable[[list[str], int], subprocess.CompletedProcess[str]], loader._spawn)
+    run_ssh(["ssh", "host", "agent-worktrees list"], 5)
+    assert cast(int, seen.get("creationflags", 0)) & 0x08000000
     assert seen.get("stdin") is subprocess.DEVNULL
 
 
-def test_maintenance_ssh_off_console_on_windows(monkeypatch):
+def test_maintenance_ssh_off_console_on_windows(monkeypatch: pytest.MonkeyPatch) -> None:
     """Remote Maintenance ssh ops must also run off our console on Windows."""
     import subprocess
 
     from worktree_manager.production_picker.picker_tui import maintenance
 
-    seen = {}
+    seen: dict[str, object] = {}
 
-    def fake_run(argv, **kwargs):
+    def fake_run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
         seen.update(kwargs)
         return subprocess.CompletedProcess(argv, 0, "{}", "")
 
     monkeypatch.setattr(
         maintenance,
         "os",
-        types.SimpleNamespace(**{**vars(maintenance.os), "name": "nt"}),
+        types.SimpleNamespace(**{**vars(getattr(maintenance, "os")), "name": "nt"}),
     )
     monkeypatch.setattr(maintenance, "no_window_flags", lambda: 0x08000000)
     monkeypatch.setattr(subprocess, "run", fake_run)
     maintenance._ssh_json(["ssh", "host", "agent-worktrees sync"], timeout=5)
-    assert seen.get("creationflags", 0) & 0x08000000
+    assert cast(int, seen.get("creationflags", 0)) & 0x08000000
     assert seen.get("stdin") is subprocess.DEVNULL
 
 
 # --- Registered (cross-plugin) pivot: TASKS ---------------------------------
 
-def _write_tasks_manifest(directory):
+def _write_tasks_manifest(directory: Path) -> None:
     import json
     manifest = {
         "label": "Tasks",
@@ -8390,7 +8858,7 @@ def _write_tasks_manifest(directory):
     (directory / "agent-dispatch.json").write_text(json.dumps(manifest), encoding="utf-8")
 
 
-def _write_tasks_manifest_with_create(directory, *, confirm=False):
+def _write_tasks_manifest_with_create(directory: Path, *, confirm: bool = False) -> None:
     """A Tasks manifest with a pivot-level ``create_action`` (Phase B,
     picker-new-session-prompt-and-composer) -- one text field (``title``) and
     one textarea field (``prompt``), mirroring the Tasks-pane effort's own
@@ -8416,7 +8884,7 @@ def _write_tasks_manifest_with_create(directory, *, confirm=False):
     (directory / "agent-dispatch.json").write_text(json.dumps(manifest), encoding="utf-8")
 
 
-def _write_tasks_manifest_with_dynamic_create(directory, *, options_py_expr):
+def _write_tasks_manifest_with_dynamic_create(directory: Path, *, options_py_expr: str) -> None:
     """A Tasks manifest whose ``create_action`` has a ``criteria`` field
     sourced from a live ``options_command`` (Phase B item 3): a short Python
     one-liner standing in for ``agent-dispatch registrar vocabulary --json``,
@@ -8444,38 +8912,47 @@ def _write_tasks_manifest_with_dynamic_create(directory, *, options_py_expr):
 
 
 class _FakeRuntime:
-    def __init__(self, rows):
+    from collections.abc import Mapping, Sequence
+
+    from worktree_manager.production_picker.picker_tui.pivot_manifest import PivotAction
+
+    def __init__(self, rows: list[_Record]) -> None:
         self.rows = rows
-        self.actions = []
+        self.actions: list[tuple[str, dict[str, object]]] = []
         self.invalidated = False
 
-    def ensure(self, machine):
+    def ensure(self, machine: str) -> None:
         pass
 
-    def get(self, machine):
+    def get(self, machine: str) -> tuple[str, list[_Record], str]:
         return ("ready", self.rows, "")
 
-    def invalidate(self, machine=None):
+    def invalidate(self, machine: str | None = None) -> None:
         self.invalidated = True
 
-    def run_action(self, action, ctx):
+    def run_action(self, action: PivotAction, ctx: Mapping[str, object]) -> tuple[bool, str]:
         self.actions.append((action.key, dict(ctx)))
         return (True, "done")
 
-    def run_resolved(self, argv, *, preserve_output=False, scopes=()):
+    def run_resolved(
+        self, argv: Sequence[str], *, preserve_output: bool = False,
+        scopes: Sequence[str] | None = (),
+    ) -> tuple[bool, str]:
         # A5 form path: record the already-substituted argv the engine builds.
         self.resolved = list(argv)
         return (True, "done")
 
 
-def _seed_fake_tasks(scr, rows):
+def _seed_fake_tasks(scr: PickerScreen, rows: list[_Record]) -> _FakeRuntime:
     reg = scr.registered_pivots[0]
     rt = _FakeRuntime(rows)
     scr._pivot_runtimes[reg.name] = rt
     return rt
 
 
-def test_registered_pivot_inserted_between_worktrees_and_maintenance(tmp_path, monkeypatch):
+def test_registered_pivot_inserted_between_worktrees_and_maintenance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from worktree_manager.production_picker.picker_tui import pivots as pivots_mod
 
     d = tmp_path / "pivots"
@@ -8485,7 +8962,7 @@ def test_registered_pivot_inserted_between_worktrees_and_maintenance(tmp_path, m
 
     src = _fixture_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 36)) as pilot:
             scr = app.query_one(PickerScreen)
@@ -8494,14 +8971,17 @@ def test_registered_pivot_inserted_between_worktrees_and_maintenance(tmp_path, m
                 "Worktrees", "Tasks", "Maintenance", "Profiles", "Installation & Updates",
                 "Authentication",
             ]
-            assert scr._kind(1) == "registered"
-            assert scr._kind(2) == "maintenance"     # built-ins shifted, not renumbered logic
-            assert scr._kind(3) == "profiles"
+            kind = cast(Callable[[int], str], scr._kind)
+            assert kind(1) == "registered"
+            assert kind(2) == "maintenance"  # built-ins shifted, not renumbered logic
+            assert kind(3) == "profiles"
 
     asyncio.run(run())
 
 
-def test_registered_pivot_lists_and_navigates(tmp_path, monkeypatch):
+def test_registered_pivot_lists_and_navigates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from worktree_manager.production_picker.picker_tui import pivots as pivots_mod
 
     d = tmp_path / "pivots"
@@ -8509,7 +8989,7 @@ def test_registered_pivot_lists_and_navigates(tmp_path, monkeypatch):
     _write_tasks_manifest(d)
     monkeypatch.setenv(pivots_mod.PIVOTS_DIR_ENV, str(d))
 
-    rows = [
+    rows: list[_Record] = [
         {"id": "t1", "title": "First task", "target_worktree": "wt-a",
          "repo_name": "repoA", "labels": ["handoff"]},
         {"id": "t2", "title": "Second task", "target_worktree": None,
@@ -8517,29 +8997,33 @@ def test_registered_pivot_lists_and_navigates(tmp_path, monkeypatch):
     ]
     src = _fixture_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 36)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _fixture_local_index(scr)
             _seed_fake_tasks(scr, rows)
             scr.htab = scr.htabs.index("Tasks")
-            scr.sel = scr.default_sel()
+            scr.sel = cast(Callable[[], tuple[str, int]], scr.default_sel)()
             scr.refresh()
             await pilot.pause()
 
-            actual = scr._task_rows()
+            actual = cast(Callable[[], list[_Record]], scr._task_rows)()
             assert [
                 {key: value for key, value in row.items() if not key.startswith("_manager_")}
                 for row in actual
             ] == rows
             assert all(row["_manager_scope_state"] == "ready" for row in actual)
             # One ('T', i) stop per task; machine sub-nav ('M') present.
-            zones = [z for z, _ in scr.stops()]
+            stops = cast(Callable[[], list[tuple[str, int]]], scr.stops)
+            zones = [z for z, _ in stops()]
             assert zones.count("T") == 2
-            assert ("M", 0) in scr.stops()
+            assert ("M", 0) in stops()
             # Grouped by worktree.
-            groups = dict((g, [i for i, _ in items]) for g, items in scr._task_groups())
+            task_groups = cast(
+                Callable[[], list[tuple[str, list[tuple[int, _Record]]]]], scr._task_groups,
+            )
+            groups = dict((g, [i for i, _ in items]) for g, items in task_groups())
             assert "wt-a" in groups
             # Body renders the task titles.
             plain = pcap.screen_to_text(scr)
@@ -8549,7 +9033,9 @@ def test_registered_pivot_lists_and_navigates(tmp_path, monkeypatch):
     asyncio.run(run())
 
 
-def test_registered_pivot_groups_by_status_group(tmp_path, monkeypatch):
+def test_registered_pivot_groups_by_status_group(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """When the manifest declares ``entry.group`` (the agent-dispatch board's
     status group), the Tasks pivot groups by that field instead of the worktree
     field, and renders the group sections in the provider's first-seen order --
@@ -8578,7 +9064,7 @@ def test_registered_pivot_groups_by_status_group(tmp_path, monkeypatch):
 
     # Rows arrive already ordered by group priority (as --board emits them), each
     # tagged with its status group; two share a group to prove membership.
-    rows = [
+    rows: list[_Record] = [
         {"id": "b1", "title": "blocked one", "group": "Blocked", "target_worktree": "wt-x"},
         {"id": "p1", "title": "proposed one", "group": "Proposed", "target_worktree": None},
         {"id": "s1", "title": "started one", "group": "Started", "target_worktree": "wt-x"},
@@ -8586,18 +9072,21 @@ def test_registered_pivot_groups_by_status_group(tmp_path, monkeypatch):
     ]
     src = _fixture_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 36)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _fixture_local_index(scr)
             _seed_fake_tasks(scr, rows)
             scr.htab = scr.htabs.index("Tasks")
-            scr.sel = scr.default_sel()
+            scr.sel = cast(Callable[[], tuple[str, int]], scr.default_sel)()
             scr.refresh()
             await pilot.pause()
 
-            groups = scr._task_groups()
+            task_groups = cast(
+                Callable[[], list[tuple[str, list[tuple[int, _Record]]]]], scr._task_groups,
+            )
+            groups = task_groups()
             # Grouped by status, NOT worktree, in first-seen (priority) order.
             assert [g for g, _ in groups] == ["Blocked", "Proposed", "Started"]
             members = {g: [r["id"] for _, r in items] for g, items in groups}
@@ -8608,7 +9097,9 @@ def test_registered_pivot_groups_by_status_group(tmp_path, monkeypatch):
     asyncio.run(run())
 
 
-def test_tasks_view_component_renders_body(tmp_path, monkeypatch):
+def test_tasks_view_component_renders_body(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """F5 slice 6: the registered-pivot (Tasks) body is rendered by an
     encapsulated ``TasksView`` component, not inlined in ``build_body``. Assert
     (a) the engine exposes a ``tasks_view`` component and the old inline row
@@ -8625,7 +9116,7 @@ def test_tasks_view_component_renders_body(tmp_path, monkeypatch):
     _write_tasks_manifest(d)
     monkeypatch.setenv(pivots_mod.PIVOTS_DIR_ENV, str(d))
 
-    rows = [
+    rows: list[_Record] = [
         {"id": "t1", "title": "First task", "target_worktree": "wt-a",
          "repo_name": "repoA", "labels": ["handoff"]},
         {"id": "t2", "title": "Second task", "target_worktree": None,
@@ -8633,14 +9124,14 @@ def test_tasks_view_component_renders_body(tmp_path, monkeypatch):
     ]
     src = _fixture_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 36)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _fixture_local_index(scr)
             _seed_fake_tasks(scr, rows)
             scr.htab = scr.htabs.index("Tasks")
-            scr.sel = scr.default_sel()
+            scr.sel = cast(Callable[[], tuple[str, int]], scr.default_sel)()
             scr.refresh()
             await pilot.pause()
 
@@ -8660,7 +9151,7 @@ def test_tasks_view_component_renders_body(tmp_path, monkeypatch):
             assert stops.count(("T", 0)) == 1
             assert any(s == ("T", 1) for s in stops)
             assert any(
-                getattr(v, "stop", None) and v.stop[0] == "T"
+                (stop := getattr(v, "stop", None)) and stop[0] == "T"
                 and getattr(v, "pin_section", None) is not None
                 for v in vrows)
             # Body renders the task titles (through the composed display).
@@ -8671,7 +9162,7 @@ def test_tasks_view_component_renders_body(tmp_path, monkeypatch):
     asyncio.run(run())
 
 
-def _write_codespaces_manifest(directory):
+def _write_codespaces_manifest(directory: Path) -> None:
     """A columns+summary (D1) pivot manifest, modelling the CodeSpaces tab."""
     import json
     manifest = {
@@ -8691,15 +9182,17 @@ def _write_codespaces_manifest(directory):
 class _FakeRuntimeSummary(_FakeRuntime):
     """A fake runtime that also serves a D1 summary dict (get_summary)."""
 
-    def __init__(self, rows, summary):
+    def __init__(self, rows: list[_Record], summary: dict[str, object]) -> None:
         super().__init__(rows)
         self.summary = summary
 
-    def get_summary(self, machine):
+    def get_summary(self, machine: str) -> dict[str, object]:
         return dict(self.summary)
 
 
-def test_registered_pivot_columns_and_summary_render(tmp_path, monkeypatch):
+def test_registered_pivot_columns_and_summary_render(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """D1: a pivot declaring ``columns`` renders a table (column header + one row
     per entry across the declared columns) and its ``summary`` template renders a
     header line filled from the provider's summary dict."""
@@ -8714,19 +9207,19 @@ def test_registered_pivot_columns_and_summary_render(tmp_path, monkeypatch):
         {"name": "feature-a-7qv4", "disposition": "in-use", "cores": 32},
         {"name": "feature-b-x65q", "disposition": "idle", "cores": 32},
     ]
-    summary = {"spent_cores": 32, "total_cores": 64, "headroom_cores": 32}
+    summary: dict[str, object] = {"spent_cores": 32, "total_cores": 64, "headroom_cores": 32}
     src = _fixture_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 36)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _fixture_local_index(scr)
             reg = scr.registered_pivots[0]
             rt = _FakeRuntimeSummary(rows, summary)
             scr._pivot_runtimes[reg.name] = rt
             scr.htab = scr.htabs.index("CodeSpaces")
-            scr.sel = scr.default_sel()
+            scr.sel = cast(Callable[[], tuple[str, int]], scr.default_sel)()
             scr.refresh()
             await pilot.pause()
 
@@ -8748,7 +9241,7 @@ def test_registered_pivot_columns_and_summary_render(tmp_path, monkeypatch):
     asyncio.run(run())
 
 
-def test_registered_pivot_banner_renders(tmp_path, monkeypatch):
+def test_registered_pivot_banner_renders(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """#980: a provider that puts ``banner_text`` in its summary payload gets a
     prominent alert line rendered above the list -- shown even when the entry
     list is EMPTY (the missing-``codespace``-scope case, where the pivot would
@@ -8766,16 +9259,16 @@ def test_registered_pivot_banner_renders(tmp_path, monkeypatch):
         "banner_text": banner, "banner_level": "warn",
     }
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(_fixture_source(), live=False)
         async with app.run_test(size=(118, 36)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _fixture_local_index(scr)
             reg = scr.registered_pivots[0]
             # No entries: the scope-gap case (gh returns an empty roster).
             scr._pivot_runtimes[reg.name] = _FakeRuntimeSummary([], summary)
             scr.htab = scr.htabs.index("CodeSpaces")
-            scr.sel = scr.default_sel()
+            scr.sel = cast(Callable[[], tuple[str, int]], scr.default_sel)()
             scr.refresh()
             await pilot.pause()
 
@@ -8788,11 +9281,13 @@ def test_registered_pivot_banner_renders(tmp_path, monkeypatch):
     asyncio.run(run())
 
 
-def test_banner_line_helper_levels():
+def test_banner_line_helper_levels() -> None:
     """``_banner_line`` renders only when the summary carries ``banner_text``,
     and maps ``banner_level`` to an icon (⚠ warn / ✗ error / ℹ info)."""
     # Resolve the render component that owns _banner_line regardless of its
     # exact class name (it lives beside _summary_line).
+    from rich.text import Text
+
     import worktree_manager.production_picker.picker_tui.engine as eng_mod
     holder = None
     for obj in vars(eng_mod).values():
@@ -8800,29 +9295,49 @@ def test_banner_line_helper_levels():
             holder = obj
             break
     assert holder is not None
-    inst = holder.__new__(holder)
-    assert inst._banner_line({}, 80) is None
-    assert inst._banner_line({"banner_text": ""}, 80) is None
-    warn = inst._banner_line({"banner_text": "scope missing"}, 80)
+    instantiate = cast(Callable[[type[object]], object], holder.__new__)
+    inst = instantiate(holder)
+    banner_line = cast(Callable[[dict[str, str], int], Text | None], getattr(inst, "_banner_line"))
+    assert banner_line({}, 80) is None
+    assert banner_line({"banner_text": ""}, 80) is None
+    warn = banner_line({"banner_text": "scope missing"}, 80)
     assert warn is not None and "\u26a0" in warn.plain and "scope missing" in warn.plain
-    err = inst._banner_line({"banner_text": "boom", "banner_level": "error"}, 80)
+    err = banner_line({"banner_text": "boom", "banner_level": "error"}, 80)
+    assert err is not None
     assert "\u2717" in err.plain
-    info = inst._banner_line({"banner_text": "fyi", "banner_level": "info"}, 80)
+    info = banner_line({"banner_text": "fyi", "banner_level": "info"}, 80)
+    assert info is not None
     assert "\u2139" in info.plain
 
 
-def _column_render_holder():
+class _ColumnRenderer(Protocol):
+    from rich.text import Text
+
+    from worktree_manager.production_picker.picker_tui.pivots import Column
+
+    def _fitted_columns(self, reg: types.SimpleNamespace, width: int) -> tuple[Column, ...]: ...
+
+    def _column_header(self, cols: tuple[Column, ...], width: int, dropped: int) -> Text: ...
+
+    def _column_row(
+        self, cols: tuple[Column, ...], rec: dict[str, str], width: int,
+        selected: bool, worktree_field: str,
+    ) -> Text: ...
+
+
+def _column_render_holder() -> _ColumnRenderer:
     """Resolve the render component owning ``_fitted_columns``/``_column_header``
     (see ``test_banner_line_helper_levels`` for the same resolve-by-shape
     pattern -- avoids hardcoding the exact class name)."""
     import worktree_manager.production_picker.picker_tui.engine as eng_mod
     for obj in vars(eng_mod).values():
         if isinstance(obj, type) and hasattr(obj, "_fitted_columns") and hasattr(obj, "_column_header"):
-            return obj.__new__(obj)
+            instantiate = cast(Callable[[type[object]], object], obj.__new__)
+            return cast(_ColumnRenderer, instantiate(obj))
     raise AssertionError("no _fitted_columns/_column_header holder found")
 
 
-def test_fitted_columns_drops_low_priority_when_narrow():
+def test_fitted_columns_drops_low_priority_when_narrow() -> None:
     """Phase 3 follow-up (#agent-dispatch-tasks-pane-ux-overhaul): narrowing the
     render width below the declared columns' total drops the highest-priority-
     number column(s) first, keeping the flex (``title``) column."""
@@ -8844,7 +9359,7 @@ def test_fitted_columns_drops_low_priority_when_narrow():
     assert len(narrow) < len(reg.columns)
 
 
-def test_column_header_renders_dropped_count_indicator():
+def test_column_header_renders_dropped_count_indicator() -> None:
     """``_column_header``'s ``dropped`` param renders a compact ``+N`` at the
     end of the header row -- distinguishing a genuinely empty column from one
     the fit algorithm merely dropped at a narrow viewport -- and is silently
@@ -8867,7 +9382,7 @@ def test_column_header_renders_dropped_count_indicator():
     assert tight.cell_len == 11
 
 
-def test_column_row_shows_worktree_short_id_not_a_front_truncated_prefix():
+def test_column_row_shows_worktree_short_id_not_a_front_truncated_prefix() -> None:
     """Phase 4 item 1 finding (agent-dispatch-tasks-pane-ux-overhaul): the
     real ``agent-dispatch-board`` emits the claiming worktree's FULL id (e.g.
     ``build-host-1-20260916-140200-a1c4``, ~30+ chars) in ``target_worktree``
@@ -8892,7 +9407,7 @@ def test_column_row_shows_worktree_short_id_not_a_front_truncated_prefix():
     assert "buil" not in cell.plain
 
 
-def test_column_row_falls_back_to_raw_value_for_a_non_worktree_column():
+def test_column_row_falls_back_to_raw_value_for_a_non_worktree_column() -> None:
     """A column whose key isn't the pivot's ``worktree_field`` (or a pivot with
     none) renders the raw value unchanged -- the short-id substitution is
     scoped to exactly the one column it fixes."""
@@ -8908,7 +9423,7 @@ def test_column_row_falls_back_to_raw_value_for_a_non_worktree_column():
     assert cell.plain.strip().startswith("Some task")
 
 
-def test_enrich_pivot_rows_fills_worktree_short_from_the_real_field():
+def test_enrich_pivot_rows_fills_worktree_short_from_the_real_field() -> None:
     """``_enrich_pivot_rows`` must compute ``_worktree_short`` without
     mutating the raw ``worktree_field`` value -- other consumers
     (``_task_action_ctx``'s ``{worktree}`` template substitution, the
@@ -8922,46 +9437,62 @@ def test_enrich_pivot_rows_fills_worktree_short_from_the_real_field():
             holder = obj
             break
     assert holder is not None
-    inst = holder.__new__(holder)
-    inst.data = []
+    instantiate = cast(Callable[[type[object]], object], holder.__new__)
+    inst = instantiate(holder)
+    setattr(inst, "data", [])
     reg = types.SimpleNamespace(worktree_field="target_worktree")
     real_id = "build-host-1-20260916-140200-a1c4"
-    rows = [{"target_worktree": real_id}, {"target_worktree": None}]
+    rows: list[dict[str, str | None]] = [
+        {"target_worktree": real_id}, {"target_worktree": None},
+    ]
 
-    inst._enrich_pivot_rows(reg, rows)
+    enrich_rows = cast(
+        Callable[[types.SimpleNamespace, list[dict[str, str | None]]], None],
+        getattr(inst, "_enrich_pivot_rows"),
+    )
+    enrich_rows(reg, rows)
 
     assert rows[0]["_worktree_short"] == "a1c4"
     assert rows[0]["target_worktree"] == real_id  # untouched
     assert rows[1]["_worktree_short"] == ""
 
 
-def _pickerscreen_holder():
+class _ClaimLookupFixture(Protocol):
+    pivots: list[dict[str, object]]
+    _pivot_runtimes: dict[str, object]
+    _pivot_machine_id: Callable[[], str]
+    _machine_key_map: Callable[[], dict[str, str]]
+
+    def _worktree_claiming_task(self, rec: dict[str, str]) -> tuple[_Record, str | None] | None: ...
+
+
+def _pickerscreen_holder() -> _ClaimLookupFixture:
     """Resolve the ``PickerScreen`` class (shape-resolve, matching
     ``_column_render_holder``'s pattern) so tests don't hardcode a name that
     could shift if the class is renamed/split."""
     import worktree_manager.production_picker.picker_tui.engine as eng_mod
     for obj in vars(eng_mod).values():
         if isinstance(obj, type) and hasattr(obj, "_worktree_claiming_task"):
-            return obj
+            instantiate = cast(Callable[[type[object]], object], obj.__new__)
+            return cast(_ClaimLookupFixture, instantiate(obj))
     raise AssertionError("no _worktree_claiming_task holder found")
 
 
 class _FakeClaimRuntime:
-    def __init__(self, state, rows):
+    def __init__(self, state: str, rows: list[_Record]) -> None:
         self._state, self._rows = state, rows
 
-    def get(self, _machine):
+    def get(self, _machine: str) -> tuple[str, list[_Record], str]:
         return (self._state, self._rows, "")
 
 
-def test_worktree_claiming_task_matches_by_full_id():
+def test_worktree_claiming_task_matches_by_full_id() -> None:
     """Phase 4 REVERSE cross-link (agent-dispatch-tasks-pane-ux-overhaul):
     a Worktrees row whose id exactly matches a cached registered-pivot task
     row's ``worktree_field`` value is found, along with the pivot's own
     declared ``group_field`` (real-review finding: not a hardcoded
     ``"group"`` -- a manifest may name its phase field anything)."""
-    holder = _pickerscreen_holder()
-    inst = holder.__new__(holder)
+    inst = _pickerscreen_holder()
     reg = types.SimpleNamespace(name="agent-dispatch", worktree_field="target_worktree",
                                  group_field="group")
     task_row = {"id": "t1", "target_worktree": "host-win-20260916-233618-927b",
@@ -8974,14 +9505,13 @@ def test_worktree_claiming_task_matches_by_full_id():
     assert inst._worktree_claiming_task(rec) == (task_row, "group")
 
 
-def test_worktree_claiming_task_matches_a_short_fixture_style_id4():
+def test_worktree_claiming_task_matches_a_short_fixture_style_id4() -> None:
     """A cached task row whose ``worktree_field`` is already a short,
     4-char id (the demo preview fixture's style, e.g. ``a1c4``) matches a
     Worktrees row by its ``id4`` -- distinct from a real board's full id,
     which is matched by exact equality instead (see the sibling test
     above)."""
-    holder = _pickerscreen_holder()
-    inst = holder.__new__(holder)
+    inst = _pickerscreen_holder()
     reg = types.SimpleNamespace(name="agent-dispatch", worktree_field="target_worktree",
                                  group_field="group")
     task_row = {"id": "t1", "target_worktree": "927b", "group": "Blocked"}
@@ -8993,15 +9523,14 @@ def test_worktree_claiming_task_matches_a_short_fixture_style_id4():
     assert inst._worktree_claiming_task(rec) == (task_row, "group")
 
 
-def test_worktree_claiming_task_never_conflates_a_trailing_id4_collision():
+def test_worktree_claiming_task_never_conflates_a_trailing_id4_collision() -> None:
     """Real-review finding: two distinct full worktree ids that merely
     SHARE the same trailing 4 hex chars must never be conflated -- a task
     claiming ``other-host-20260101-000000-927b`` is not the task claiming
     THIS worktree (``host-win-20260916-233618-927b``) just because both
     end in ``927b``. Matching must be exact-equality only (full id, or a
     short id4-style value), never a suffix/``endswith`` comparison."""
-    holder = _pickerscreen_holder()
-    inst = holder.__new__(holder)
+    inst = _pickerscreen_holder()
     reg = types.SimpleNamespace(name="agent-dispatch", worktree_field="target_worktree",
                                  group_field="group")
     collision_task = {"id": "t3", "target_worktree": "other-host-20260101-000000-927b",
@@ -9014,11 +9543,10 @@ def test_worktree_claiming_task_never_conflates_a_trailing_id4_collision():
     assert inst._worktree_claiming_task(rec) is None
 
 
-def test_worktree_claiming_task_returns_none_when_unclaimed_or_not_ready():
+def test_worktree_claiming_task_returns_none_when_unclaimed_or_not_ready() -> None:
     """No match (a different worktree's task, or the pivot not yet loaded)
     returns ``None`` rather than a false positive or an exception."""
-    holder = _pickerscreen_holder()
-    inst = holder.__new__(holder)
+    inst = _pickerscreen_holder()
     reg = types.SimpleNamespace(name="agent-dispatch", worktree_field="target_worktree",
                                  group_field="group")
     other_task = {"id": "t2", "target_worktree": "other-host-20260101-000000-aaaa",
@@ -9034,7 +9562,7 @@ def test_worktree_claiming_task_returns_none_when_unclaimed_or_not_ready():
     assert inst._worktree_claiming_task(rec) is None
 
 
-def test_worktree_claiming_task_uses_the_rows_own_machine_not_the_selected_tab():
+def test_worktree_claiming_task_uses_the_rows_own_machine_not_the_selected_tab() -> None:
     """Real-review finding: browsing the cross-machine "All" scope shows
     worktree rows from every machine, but the currently-selected pivot tab
     (``_pivot_machine_id``) names only ONE of them -- always querying that
@@ -9044,15 +9572,14 @@ def test_worktree_claiming_task_uses_the_rows_own_machine_not_the_selected_tab()
     does for the selected tab) instead."""
 
     class _ScopeAwareRuntime:
-        def __init__(self, rows_by_scope):
+        def __init__(self, rows_by_scope: dict[str, list[_Record]]) -> None:
             self._rows_by_scope = rows_by_scope
 
-        def get(self, scope):
+        def get(self, scope: str) -> tuple[str, list[_Record], str]:
             rows = self._rows_by_scope.get(scope)
             return ("ready", rows, "") if rows is not None else ("idle", [], "")
 
-    holder = _pickerscreen_holder()
-    inst = holder.__new__(holder)
+    inst = _pickerscreen_holder()
     reg = types.SimpleNamespace(name="agent-dispatch", worktree_field="target_worktree",
                                  group_field="group", list_cmd=("tasks", "{machine}"))
     remote_task = {"id": "t4", "target_worktree": "remote-win-20260101-000000-abcd",
@@ -9067,7 +9594,7 @@ def test_worktree_claiming_task_uses_the_rows_own_machine_not_the_selected_tab()
     assert inst._worktree_claiming_task(rec) == (remote_task, "group")
 
 
-def test_worktree_claiming_task_uses_account_scope_for_account_scoped_pivots():
+def test_worktree_claiming_task_uses_account_scope_for_account_scoped_pivots() -> None:
     """Real-review finding: an ``account_scoped`` registration's runtime
     caches its rows under the empty scope key (matching
     ``PickerScreen._pivot_scope_key``'s own convention), never per-machine
@@ -9075,15 +9602,14 @@ def test_worktree_claiming_task_uses_account_scope_for_account_scoped_pivots():
     matching task would silently never show its badge."""
 
     class _ScopeAwareRuntime:
-        def __init__(self, rows_by_scope):
+        def __init__(self, rows_by_scope: dict[str, list[_Record]]) -> None:
             self._rows_by_scope = rows_by_scope
 
-        def get(self, scope):
+        def get(self, scope: str) -> tuple[str, list[_Record], str]:
             rows = self._rows_by_scope.get(scope)
             return ("ready", rows, "") if rows is not None else ("idle", [], "")
 
-    holder = _pickerscreen_holder()
-    inst = holder.__new__(holder)
+    inst = _pickerscreen_holder()
     reg = types.SimpleNamespace(name="agent-codespaces", worktree_field="target_worktree",
                                  account_scoped=True, group_field="group")
     task_row = {"id": "cs1", "target_worktree": "host-win-20260916-233618-927b",
@@ -9097,8 +9623,13 @@ def test_worktree_claiming_task_uses_account_scope_for_account_scoped_pivots():
 
 
 @pytest.mark.parametrize("width", [48, 118, 600])
-def test_full_canonical_title_is_only_shortened_at_the_actual_picker_consumer(width):
+def test_full_canonical_title_is_only_shortened_at_the_actual_picker_consumer(width: int) -> None:
+    from rich.text import Text
     from textual.widgets.option_list import Option
+
+    from worktree_manager.production_picker.picker_tui.engine_render_types import (
+        WorktreesView as WorktreesRenderer,
+    )
     from worktree_manager.production_picker.picker_tui.engine_views import WorktreesView
 
     title = "Full identifying title " * 21 + "complete"
@@ -9106,98 +9637,114 @@ def test_full_canonical_title_is_only_shortened_at_the_actual_picker_consumer(wi
         {"id": "fixture-full-title", "title": title, "state": "wip"}, "fixture", "Win",
     )
     view = WorktreesView(types.SimpleNamespace(_worktree_claiming_task=lambda _record: None))
-    line = view._detail_line(record, width)
+    line = cast(WorktreesRenderer, view)._detail_line(record, width)
     option = Option(line)
-    assert option.prompt.cell_len <= width
+    prompt = cast(Text, option.prompt)
+    assert prompt.cell_len <= width
     assert record["title"] == title
     if width < len(title) + 6:
-        assert option.prompt.plain.rstrip().endswith("\u2026")
-        assert title not in option.prompt.plain
+        assert prompt.plain.rstrip().endswith("\u2026")
+        assert title not in prompt.plain
     else:
-        assert title in option.prompt.plain
+        assert title in prompt.plain
 
 
-def test_detail_line_shows_task_phase_badge_for_a_claimed_worktree():
+def test_detail_line_shows_task_phase_badge_for_a_claimed_worktree() -> None:
     """The Worktrees-list detail line renders a `` · <Phase>`` badge, in the
     same task_phase palette the Tasks pivot's own PHASE column uses, when a
     registered pivot's task claims this worktree row -- reading the phase
     from the pivot's OWN declared ``group_field``, not a hardcoded key."""
     import worktree_manager.production_picker.picker_tui.engine as eng_mod
+    from worktree_manager.production_picker.picker_tui.engine_render_types import (
+        WorktreesView as WorktreesRenderer,
+    )
 
     class _Eng:
-        def _worktree_claiming_task(self, _rec):
+        def _worktree_claiming_task(self, _rec: _Record) -> tuple[_Record, str | None] | None:
             return ({"custom_phase_key": "Started"}, "custom_phase_key")
 
-    view = eng_mod.WorktreesView(_Eng())
+    view = cast(WorktreesRenderer, eng_mod.WorktreesView(_Eng()))
     rec = {"title": "Fix the thing", "state": "wip"}
     line = view._detail_line(rec, 80)
 
     assert "Started" in line.plain
 
 
-def test_detail_line_omits_badge_when_the_pivot_declares_no_group_field():
+def test_detail_line_omits_badge_when_the_pivot_declares_no_group_field() -> None:
     """A matched task from a pivot with no declared ``group_field`` shows no
     badge -- there is no real phase value to read, and the raw
     ``worktree_field`` value would be meaningless here (it's just this same
     worktree's own id again)."""
     import worktree_manager.production_picker.picker_tui.engine as eng_mod
+    from worktree_manager.production_picker.picker_tui.engine_render_types import (
+        WorktreesView as WorktreesRenderer,
+    )
 
     class _Eng:
-        def _worktree_claiming_task(self, _rec):
+        def _worktree_claiming_task(self, _rec: _Record) -> tuple[_Record, str | None] | None:
             return ({"target_worktree": "host-win-...-927b"}, None)
 
-    view = eng_mod.WorktreesView(_Eng())
+    view = cast(WorktreesRenderer, eng_mod.WorktreesView(_Eng()))
     rec = {"title": "Fix the thing", "state": "wip"}
     line = view._detail_line(rec, 80)
 
     assert "·" not in line.plain
 
 
-def test_detail_line_omits_badge_for_an_unclaimed_worktree():
+def test_detail_line_omits_badge_for_an_unclaimed_worktree() -> None:
     """No claiming task -> the detail line renders exactly as before (no
     stray `` · `` separator, no layout change)."""
     import worktree_manager.production_picker.picker_tui.engine as eng_mod
+    from worktree_manager.production_picker.picker_tui.engine_render_types import (
+        WorktreesView as WorktreesRenderer,
+    )
 
     class _Eng:
-        def _worktree_claiming_task(self, _rec):
+        def _worktree_claiming_task(self, _rec: _Record) -> tuple[_Record, str | None] | None:
             return None
 
-    view = eng_mod.WorktreesView(_Eng())
+    view = cast(WorktreesRenderer, eng_mod.WorktreesView(_Eng()))
     rec = {"title": "Fix the thing", "state": "wip"}
     line = view._detail_line(rec, 80)
 
     assert "·" not in line.plain
 
 
-def test_detail_line_never_falls_back_to_bare_state():
+def test_detail_line_never_falls_back_to_bare_state() -> None:
     """#3307 follow-up: a row with no live-pulse intent and no disposition
     activity shows no second-line suffix at all -- STATE is its own column
     and must never be duplicated here as a fake "activity"."""
     import worktree_manager.production_picker.picker_tui.engine as eng_mod
+    from worktree_manager.production_picker.picker_tui.engine_render_types import (
+        WorktreesView as WorktreesRenderer,
+    )
 
     class _Eng:
-        def _worktree_claiming_task(self, _rec):
+        def _worktree_claiming_task(self, _rec: _Record) -> tuple[_Record, str | None] | None:
             return None
 
-    view = eng_mod.WorktreesView(_Eng())
+    view = cast(WorktreesRenderer, eng_mod.WorktreesView(_Eng()))
     rec = {"title": "Fix the thing", "state": "wip"}
     line = view._detail_line(rec, 80)
 
     assert line.plain.strip() == "Fix the thing"
 
 
-def test_detail_line_shows_session_head_mismatch_warning():
+def test_detail_line_shows_session_head_mismatch_warning() -> None:
     """#3307 Phase 7 (dotfiles#1298): a worktree flagged
     ``session_head_mismatch`` (the asserted head disagrees with the session
     most-recently touched on disk) shows a visible "head mismatch" warning
     on the detail line -- an unflagged row shows nothing extra."""
     import worktree_manager.production_picker.picker_tui.engine as eng_mod
+    from worktree_manager.production_picker.picker_tui.engine_render_types import (
+        WorktreesView as WorktreesRenderer,
+    )
 
     class _Eng:
-        def _worktree_claiming_task(self, _rec):
+        def _worktree_claiming_task(self, _rec: _Record) -> tuple[_Record, str | None] | None:
             return None
 
-    view = eng_mod.WorktreesView(_Eng())
+    view = cast(WorktreesRenderer, eng_mod.WorktreesView(_Eng()))
     flagged = {"title": "Fix the thing", "state": "wip",
                "session_head_mismatch": True}
     line = view._detail_line(flagged, 80)
@@ -9209,17 +9756,20 @@ def test_detail_line_shows_session_head_mismatch_warning():
     assert "head mismatch" not in view._detail_line(unflagged, 80).plain
 
 
-def test_detail_line_prefers_live_intent_then_activity():
+def test_detail_line_prefers_live_intent_then_activity() -> None:
     """Fallback order: live-pulse intent (fresh session) beats the
     disposition-asserted ``activity`` field, which is shown when no live
     pulse is present."""
     import worktree_manager.production_picker.picker_tui.engine as eng_mod
+    from worktree_manager.production_picker.picker_tui.engine_render_types import (
+        WorktreesView as WorktreesRenderer,
+    )
 
     class _Eng:
-        def _worktree_claiming_task(self, _rec):
+        def _worktree_claiming_task(self, _rec: _Record) -> tuple[_Record, str | None] | None:
             return None
 
-    view = eng_mod.WorktreesView(_Eng())
+    view = cast(WorktreesRenderer, eng_mod.WorktreesView(_Eng()))
     with_both = {"title": "Fix the thing", "state": "wip",
                  "live_pulse": "fresh", "live_intent": "running tests",
                  "activity": "should not show"}
@@ -9231,78 +9781,98 @@ def test_detail_line_prefers_live_intent_then_activity():
     assert "running the retry-budget tests" in view._detail_line(activity_only, 80).plain
 
 
-def test_row_and_detail_line_alt_shading_skips_focused_or_selected():
+def test_row_and_detail_line_alt_shading_skips_focused_or_selected() -> None:
     """#3307 follow-up: the alternating-row background applies to a plain
     row, but never overrides the focus/selection highlight (which already
     carries its own background)."""
+    from rich.text import Text
+
     import worktree_manager.production_picker.picker_tui.engine as eng_mod
+    from worktree_manager.production_picker.picker_tui.engine_render_types import (
+        WorktreesView as WorktreesRenderer,
+    )
     from worktree_manager.production_picker.picker_tui.styles import C_ALT_BG
 
     class _Eng:
         pulse = 0
+        wt_sel: set[str]
 
-        def _checkbox(self, _is_sel):
+        def _checkbox(self, _is_sel: bool) -> None:
             return None
 
-        def _row_key(self, rec):
+        def _row_key(self, rec: dict[str, str]) -> str:
             return rec["id"]
 
-        def _worktree_claiming_task(self, _rec):
+        def _worktree_claiming_task(self, _rec: _Record) -> tuple[_Record, str | None] | None:
             return None
 
     eng = _Eng()
     eng.wt_sel = set()
     view = eng_mod.WorktreesView(eng)
+    renderer = cast(WorktreesRenderer, view)
+    render_row = cast(
+        Callable[[_Record, int, tuple[str, int] | None, int,
+                  list[tuple[str, str, int, str]], None, None, bool], Text],
+        view._row_text,
+    )
     rec = {"id": "wt-1", "id4": "wt-1", "state": "wip", "title": "t",
            "age": "1h", "used": "1h", "sess": "·", "sess_turns": "-/0",
            "claims_summary": ""}
     cols = [("id4", "id", 4, "l")]
 
-    plain_alt = view._row_text(rec, 0, None, 20, cols, None, None, alt=True)
+    plain_alt = render_row(rec, 0, None, 20, cols, None, None, True)
     styles_alt = {span.style for span in plain_alt.spans}
     assert C_ALT_BG in styles_alt
 
-    plain_no_alt = view._row_text(rec, 0, None, 20, cols, None, None, alt=False)
+    plain_no_alt = render_row(rec, 0, None, 20, cols, None, None, False)
     assert C_ALT_BG not in {span.style for span in plain_no_alt.spans}
 
-    focused_alt = view._row_text(rec, 0, ("L", 0), 20, cols, None, None, alt=True)
+    focused_alt = render_row(rec, 0, ("L", 0), 20, cols, None, None, True)
     assert C_ALT_BG not in {span.style for span in focused_alt.spans}
 
-    detail_alt = view._detail_line(rec, 80, alt=True)
+    detail_alt = renderer._detail_line(rec, 80, alt=True)
     assert C_ALT_BG in {span.style for span in detail_alt.spans}
-    detail_no_alt = view._detail_line(rec, 80, alt=False)
+    detail_no_alt = renderer._detail_line(rec, 80, alt=False)
     assert C_ALT_BG not in {span.style for span in detail_no_alt.spans}
 
 
-def test_claims_cell_never_mid_value_truncates():
+def test_claims_cell_never_mid_value_truncates() -> None:
     """#3307 follow-up (operator feedback): a claims_summary value longer
     than the column's declared width is never ellipsis-clipped mid-value --
     only the WHOLE row is truncated, and only if it doesn't fit the
     terminal at all."""
+    from rich.text import Text
+
     from worktree_manager.production_picker.picker_tui.engine_helpers import row_text
+
+    render_row = cast(Callable[[_Record, list[tuple[str, str, int, str]], int, bool], Text], row_text)
 
     long_claim = "container agent-containers-standing-desk"
     rec = {"id4": "abcd", "claims_summary": long_claim}
     cols = [("id4", "id", 4, "l"), ("claims_summary", "claims", 12, "l")]
 
     # Plenty of room: the full value renders, not "container a…".
-    t = row_text(rec, cols, 80, False)
+    t = render_row(rec, cols, 80, False)
     assert long_claim in t.plain
     assert "…" not in t.plain
 
     # No room at all: the WHOLE ROW truncates at the very end (never
     # mid-value -- the claim's own text is never itself sliced with "…"
     # somewhere in its middle).
-    narrow = row_text(rec, cols, 20, False)
+    narrow = render_row(rec, cols, 20, False)
     assert narrow.cell_len <= 20
     assert narrow.plain.endswith("…")
 
 
-def test_claims_cell_renders_real_hyperlinks_from_claims_links():
+def test_claims_cell_renders_real_hyperlinks_from_claims_links() -> None:
     """#3307 follow-up: claims_links (engine-computed [{label,url}]) builds
     a real per-claim hyperlink span, falling back to the plain
     claims_summary string when absent (an older engine or another pivot)."""
+    from rich.text import Text
+
     from worktree_manager.production_picker.picker_tui.engine_helpers import row_text
+
+    render_row = cast(Callable[[_Record, list[tuple[str, str, int, str]], int, bool], Text], row_text)
 
     cols = [("id4", "id", 4, "l"), ("claims_summary", "claims", 20, "l")]
     with_links = {
@@ -9311,17 +9881,17 @@ def test_claims_cell_renders_real_hyperlinks_from_claims_links():
         "claims_links": [{"label": "PR #83",
                            "url": "https://github.com/acme/sample/pull/83"}],
     }
-    t = row_text(with_links, cols, 80, False)
-    link_styles = [span.style for span in t.spans if "link " in str(span.style)]
+    t = render_row(with_links, cols, 80, False)
+    link_styles = [cast(str, span.style) for span in t.spans if "link " in str(span.style)]
     assert any("https://github.com/acme/sample/pull/83" in s for s in link_styles)
 
     without_links = {"id4": "abcd", "claims_summary": "PR #83"}
-    t2 = row_text(without_links, cols, 80, False)
+    t2 = render_row(without_links, cols, 80, False)
     assert "PR #83" in t2.plain
     assert not any("link " in str(span.style) for span in t2.spans)
 
 
-def test_fitted_columns_reserves_room_for_drop_indicator():
+def test_fitted_columns_reserves_room_for_drop_indicator() -> None:
     """Regression: the flex (``title``) column absorbs 100% of any remaining
     width by design, so a caller that simply computed
     ``dropped = len(reg.columns) - len(fitted)`` and rendered ``_column_header``
@@ -9347,7 +9917,9 @@ def test_fitted_columns_reserves_room_for_drop_indicator():
     assert header.cell_len == width
 
 
-def test_registered_pivot_narrow_width_renders_drop_indicator(tmp_path, monkeypatch):
+def test_registered_pivot_narrow_width_renders_drop_indicator(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """End-to-end: a real ``PickerApp`` render of a columns pivot at a width too
     narrow for every declared column shows the ``+N`` drop indicator in the
     rendered header row -- not just in the two unit tests above."""
@@ -9375,16 +9947,16 @@ def test_registered_pivot_narrow_width_renders_drop_indicator(tmp_path, monkeypa
     rows = [{"id": "cs1", "display": "my-feature", "status": "RUNNING", "cores": 32}]
     src = _fixture_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         # A narrow render width forces the fit algorithm to drop columns.
         async with app.run_test(size=(40, 30)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _fixture_local_index(scr)
             reg = scr.registered_pivots[0]
             scr._pivot_runtimes[reg.name] = _FakeRuntime(rows)
             scr.htab = scr.htabs.index("CodeSpaces")
-            scr.sel = scr.default_sel()
+            scr.sel = cast(Callable[[], tuple[str, int]], scr.default_sel)()
             scr.refresh()
             await pilot.pause()
 
@@ -9395,7 +9967,9 @@ def test_registered_pivot_narrow_width_renders_drop_indicator(tmp_path, monkeypa
     asyncio.run(run())
 
 
-def test_screenshot_pivot_selection_and_wait(tmp_path, monkeypatch):
+def test_screenshot_pivot_selection_and_wait(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The snapshot tool can target a specific pivot and wait for its registered
     ``list`` to load, so a headless capture shows the CodeSpaces tab with real
     rows (not the default Worktrees tab, not a 'loading…' spinner)."""
@@ -9444,7 +10018,9 @@ def test_screenshot_pivot_selection_and_wait(tmp_path, monkeypatch):
     assert "32/64 cores" in text
 
 
-def test_registered_pivot_account_scope_and_subtitle(tmp_path, monkeypatch):
+def test_registered_pivot_account_scope_and_subtitle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """An account-scoped columns pivot with a subtitle field: the header counts
     items ('N codespaces', not 'on <machine>') and each row gets a dim second
     metadata line from the subtitle field."""
@@ -9473,18 +10049,18 @@ def test_registered_pivot_account_scope_and_subtitle(tmp_path, monkeypatch):
          "subtitle": "held · claimed by eff-a on dev6"},
         {"id": "free", "display": "free", "disposition": "idle", "subtitle": ""},
     ]
-    summary = {"spent_cores": 32, "total_cores": 64}
+    summary: dict[str, object] = {"spent_cores": 32, "total_cores": 64}
     src = _fixture_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 36)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _fixture_local_index(scr)
             reg = scr.registered_pivots[0]
             scr._pivot_runtimes[reg.name] = _FakeRuntimeSummary(rows, summary)
             scr.htab = scr.htabs.index("CodeSpaces")
-            scr.sel = scr.default_sel()
+            scr.sel = cast(Callable[[], tuple[str, int]], scr.default_sel)()
             scr.refresh()
             await pilot.pause()
 
@@ -9498,7 +10074,9 @@ def test_registered_pivot_account_scope_and_subtitle(tmp_path, monkeypatch):
 
     asyncio.run(run())
 
-def test_registered_pivot_action_menu_runs_and_invalidates(tmp_path, monkeypatch):
+def test_registered_pivot_action_menu_runs_and_invalidates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from worktree_manager.production_picker.picker_tui import pivots as pivots_mod
 
     d = tmp_path / "pivots"
@@ -9510,11 +10088,11 @@ def test_registered_pivot_action_menu_runs_and_invalidates(tmp_path, monkeypatch
              "repo_name": "repoA", "labels": ["handoff"]}]
     src = _fixture_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 36)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _fixture_local_index(scr)
             rt = _seed_fake_tasks(scr, rows)
             scr.htab = scr.htabs.index("Tasks")
             # Focus the first task row.
@@ -9562,7 +10140,9 @@ def test_registered_pivot_action_menu_runs_and_invalidates(tmp_path, monkeypatch
     asyncio.run(run())
 
 
-def test_registered_pivot_action_confirm_gate_cancel_is_noop(tmp_path, monkeypatch):
+def test_registered_pivot_action_confirm_gate_cancel_is_noop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The confirm gate's own Cancel path (#6044): a `confirm: true` task
     action's Cancel choice must not run the action and must leave the
     task menu closed -- the row is untouched."""
@@ -9580,11 +10160,11 @@ def test_registered_pivot_action_confirm_gate_cancel_is_noop(tmp_path, monkeypat
              "repo_name": "repoA", "labels": ["handoff"]}]
     src = _fixture_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 36)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _fixture_local_index(scr)
             rt = _seed_fake_tasks(scr, rows)
             scr.htab = scr.htabs.index("Tasks")
             scr.sel = ("T", 0)
@@ -9611,7 +10191,7 @@ def test_registered_pivot_action_confirm_gate_cancel_is_noop(tmp_path, monkeypat
     asyncio.run(run())
 
 
-def test_progress_action_stream_key_closes_and_cancels():
+def test_progress_action_stream_key_closes_and_cancels(monkeypatch: pytest.MonkeyPatch) -> None:
     """D4 unit: _key_progress on an action-stream run closes a finished run and
     cancels a running one (invoking the recorded cancel callback)."""
     from worktree_manager.production_picker.picker_tui import engine as eng_mod
@@ -9619,12 +10199,12 @@ def test_progress_action_stream_key_closes_and_cancels():
     scr = eng_mod.PickerScreen.__new__(eng_mod.PickerScreen)
     scr.debug = ""
     scr.sel = ("T", 0)
-    scr.stops = lambda: [("T", 0)]
+    monkeypatch.setattr(scr, "stops", lambda: [("T", 0)])
     # Finished run: Enter closes it, clearing progress.
     scr.progress = {"kind": "action-stream", "verb": "Recycle", "done": True,
                     "msg": "recycled", "error": "", "cancel": lambda: None,
                     "items": []}
-    scr._key_progress("enter")
+    cast(Callable[[str], None], scr._key_progress)("enter")
     assert scr.progress is None
     assert "Recycle done" in scr.debug
 
@@ -9634,20 +10214,28 @@ def test_progress_action_stream_key_closes_and_cancels():
                     "msg": "working", "error": "",
                     "cancel": lambda: cancelled.__setitem__("v", True),
                     "items": []}
-    scr._key_progress("escape")
+    cast(Callable[[str], None], scr._key_progress)("escape")
     assert cancelled["v"] is True
     assert scr.progress is None
     assert "cancelled" in scr.debug
 
 
 @pytest.mark.parametrize("outcome", ["success", "failure", "cancel"])
-def test_registered_pivot_progress_action_streams_into_modal(tmp_path, monkeypatch, outcome):
+def test_registered_pivot_progress_action_streams_into_modal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str,
+) -> None:
     """D4 integration: a `progress: true` pivot action streams its NDJSON progress
     into the live ProgressScreen (action-stream kind), reaching done."""
     import json
     import sys
+
+    from rich.panel import Panel
+    from rich.text import Text
+    from textual.widgets import Static
+
     from worktree_manager.production_picker.picker_tui import pivots as pivots_mod
     from worktree_manager.production_picker.picker_tui.engine_live_screens import ProgressScreen
+    from worktree_manager.production_picker.picker_tui.pivot_manifest import PivotAction, RegisteredPivot
 
     script = tmp_path / "recycle.py"
     release = tmp_path / "release"
@@ -9683,28 +10271,39 @@ def test_registered_pivot_progress_action_streams_into_modal(tmp_path, monkeypat
     rows = [{"id": "old", "display": "stale box", "disposition": "stale"}]
     src = _fixture_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 36)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _fixture_local_index(scr)
             scr.htab = scr.htabs.index("Pool")
             await pilot.pause()
-            reg = scr._reg_pivot()
+            reg = cast(Callable[[], RegisteredPivot | None], scr._reg_pivot)()
+            assert reg is not None
             # A real runtime (not the _FakeRuntime) so run_action_stream exists.
             from worktree_manager.production_picker.picker_tui import tasks as tasks_mod
-            results, readers = [], []
+            results: list[tuple[bool, str]] = []
+            readers: list[threading.Thread] = []
 
             class Runtime(tasks_mod.RegisteredPivotRuntime):
-                def run_action_stream(self, *args, **kwargs):
+                def run_action_stream(
+                    self,
+                    action: PivotAction,
+                    ctx: Mapping[str, object],
+                    on_frame: Callable[[float | None, str], None],
+                    should_cancel: Callable[[], bool] | None = None,
+                ) -> tuple[bool, str]:
                     readers.append(threading.current_thread())
-                    result = super().run_action_stream(*args, **kwargs)
+                    result = super().run_action_stream(action, ctx, on_frame, should_cancel)
                     results.append(result)
                     return result
 
             rt = scr._pivot_runtimes[reg.name] = Runtime(reg)
             try:
-                scr._run_task_action(reg, reg.actions[0], rows[0])
+                run_action = cast(
+                    Callable[[RegisteredPivot, PivotAction, _Record], None], scr._run_task_action,
+                )
+                run_action(reg, reg.actions[0], rows[0])
                 for _ in range(200):
                     await pilot.pause()
                     if scr.progress and scr.progress.get("msg") == "draining":
@@ -9712,7 +10311,8 @@ def test_registered_pivot_progress_action_streams_into_modal(tmp_path, monkeypat
                     await asyncio.sleep(0.01)
                 assert isinstance(app.screen, ProgressScreen)
                 assert scr.progress["msg"] == "draining" and not scr.progress["done"]
-                assert "draining" in app.screen.query_one("#progress").content.renderable.plain
+                panel = cast(Panel, app.screen.query_one("#progress", Static).content)
+                assert "draining" in cast(Text, panel.renderable).plain
                 if outcome == "cancel":
                     await pilot.press("escape")
                     assert scr.progress is None and "cancelled" in scr.debug
@@ -9730,7 +10330,8 @@ def test_registered_pivot_progress_action_streams_into_modal(tmp_path, monkeypat
                 if outcome != "cancel":
                     assert scr.progress["pct"] == 100.0
                     assert scr.progress["error"] == ("rejected" if outcome == "failure" else "")
-                    text = app.screen.query_one("#progress").content.renderable.plain
+                    panel = cast(Panel, app.screen.query_one("#progress", Static).content)
+                    text = cast(Text, panel.renderable).plain
                     assert ("rejected" if outcome == "failure" else "recycled") in text
                     assert "Close" in text
                     await pilot.press("enter")
@@ -9746,7 +10347,9 @@ def test_registered_pivot_progress_action_streams_into_modal(tmp_path, monkeypat
     asyncio.run(run())
 
 
-def test_registered_pivot_conditional_actions_filter_by_when(tmp_path, monkeypatch):
+def test_registered_pivot_conditional_actions_filter_by_when(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """D3: a pivot action's `when` gate hides the verb for rows that don't match
     and shows it for rows that do -- so the sub-menu is row-specific."""
     import json
@@ -9779,11 +10382,11 @@ def test_registered_pivot_conditional_actions_filter_by_when(tmp_path, monkeypat
     ]
     src = _fixture_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 36)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _fixture_local_index(scr)
             _seed_fake_tasks(scr, rows)
             scr.htab = scr.htabs.index("Pool")
 
@@ -9808,7 +10411,9 @@ def test_registered_pivot_conditional_actions_filter_by_when(tmp_path, monkeypat
     asyncio.run(run())
 
 
-def test_registered_pivot_create_action_button_appears_and_absent(tmp_path, monkeypatch):
+def test_registered_pivot_create_action_button_appears_and_absent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Phase B engine wiring: a pivot that declares ``create_action`` gets a
     data-driven "New …" button (the BTN stop/row); a pivot that doesn't
     (``_write_tasks_manifest``, no ``create_action`` key) gets none -- the
@@ -9822,15 +10427,15 @@ def test_registered_pivot_create_action_button_appears_and_absent(tmp_path, monk
     monkeypatch.setenv(pivots_mod.PIVOTS_DIR_ENV, str(d))
     src = _fixture_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 36)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _fixture_local_index(scr)
             scr.htab = scr.htabs.index("Tasks")
             await pilot.pause()
-            assert scr.button_set() == ["NC"]
-            assert ("BTN", 0) in scr.stops()
+            assert cast(Callable[[], list[str]], scr.button_set)() == ["NC"]
+            assert ("BTN", 0) in cast(Callable[[], list[tuple[str, int]]], scr.stops)()
 
     asyncio.run(run())
 
@@ -9840,20 +10445,22 @@ def test_registered_pivot_create_action_button_appears_and_absent(tmp_path, monk
     monkeypatch.setenv(pivots_mod.PIVOTS_DIR_ENV, str(d2))
     src2 = _fixture_source()
 
-    async def run_absent():
+    async def run_absent() -> None:
         app = PickerApp(src2, live=False)
         async with app.run_test(size=(118, 36)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _fixture_local_index(scr)
             scr.htab = scr.htabs.index("Tasks")
             await pilot.pause()
-            assert scr.button_set() == []
-            assert ("BTN", 0) not in scr.stops()
+            assert cast(Callable[[], list[str]], scr.button_set)() == []
+            assert ("BTN", 0) not in cast(Callable[[], list[tuple[str, int]]], scr.stops)()
 
     asyncio.run(run_absent())
 
 
-def test_registered_pivot_create_action_opens_and_submits(tmp_path, monkeypatch):
+def test_registered_pivot_create_action_opens_and_submits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The data-driven "New …" button opens ``CreateActionScreen`` built from
     the manifest's static ``create_action.fields``; Confirm substitutes
     ``{field.<name>}`` tokens into ``run`` and executes it via the pivot
@@ -9875,17 +10482,17 @@ def test_registered_pivot_create_action_opens_and_submits(tmp_path, monkeypatch)
     rows = [{"id": "t1", "title": "existing task"}]
     src = _fixture_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 36)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _fixture_local_index(scr)
             rt = _seed_fake_tasks(scr, rows)
             scr.htab = scr.htabs.index("Tasks")
 
             scr.sel = ("BTN", 0)
             await pilot.pause()
-            scr._activate()
+            cast(Callable[[], None], scr._activate)()
             await pilot.pause()
             assert isinstance(app.screen, CreateActionScreen)
             screen = app.screen
@@ -9910,7 +10517,9 @@ def test_registered_pivot_create_action_opens_and_submits(tmp_path, monkeypatch)
     asyncio.run(run())
 
 
-def test_registered_pivot_create_action_resolves_dynamic_options(tmp_path, monkeypatch):
+def test_registered_pivot_create_action_resolves_dynamic_options(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Phase B item 3: a ``create_action`` field declaring ``options_command``
     has its options resolved LIVE (off the render flow, via ``_run_bg``)
     right before the modal opens -- the modal must not appear until the
@@ -9929,17 +10538,17 @@ def test_registered_pivot_create_action_resolves_dynamic_options(tmp_path, monke
     rows = [{"id": "t1", "title": "existing task"}]
     src = _fixture_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 36)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _fixture_local_index(scr)
             _seed_fake_tasks(scr, rows)
             scr.htab = scr.htabs.index("Tasks")
 
             scr.sel = ("BTN", 0)
             await pilot.pause()
-            scr._activate()
+            cast(Callable[[], None], scr._activate)()
             # The subprocess runs off-thread -- give it a bounded number of
             # pump cycles to land its call_from_thread callback, mirroring
             # the project's existing _bg_threads-draining pattern. The
@@ -9962,8 +10571,8 @@ def test_registered_pivot_create_action_resolves_dynamic_options(tmp_path, monke
 
 
 def test_registered_pivot_create_action_dynamic_options_failure_degrades_to_free_text(
-    tmp_path, monkeypatch
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """A failing/empty ``options_command`` must never block the modal from
     opening -- the field degrades to its forced ``allow_other`` free-text
     fallback (empty ``options``), exactly the contract
@@ -9981,17 +10590,17 @@ def test_registered_pivot_create_action_dynamic_options_failure_degrades_to_free
     rows = [{"id": "t1", "title": "existing task"}]
     src = _fixture_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 36)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _fixture_local_index(scr)
             _seed_fake_tasks(scr, rows)
             scr.htab = scr.htabs.index("Tasks")
 
             scr.sel = ("BTN", 0)
             await pilot.pause()
-            scr._activate()
+            cast(Callable[[], None], scr._activate)()
             deadline = time.monotonic() + 15
             while (
                 not isinstance(app.screen, CreateActionScreen) or not app.screen.is_mounted
@@ -10008,7 +10617,60 @@ def test_registered_pivot_create_action_dynamic_options_failure_degrades_to_free
     asyncio.run(run())
 
 
-def test_registered_pivot_create_action_cancel_does_not_submit(tmp_path, monkeypatch):
+class _SectionPickerModel(Protocol):
+    """Typed view of the legacy picker navigation and record mixins."""
+
+    def local_index(self) -> int: ...
+    def list_records(self) -> list[_Record]: ...
+    def stops(self) -> list[tuple[str, int]]: ...
+    def default_sel(self) -> tuple[str, int]: ...
+    def _left_pivots(self) -> list[int]: ...
+    def _config_pivots(self) -> list[int]: ...
+    def _kind(self) -> str: ...
+    def _switch_pivot(self, direction: int) -> None: ...
+    def _rotate_machine(self, direction: int) -> None: ...
+    def _wt_track_focus(self) -> None: ...
+    def _row_key(self, record: _Record) -> str | None: ...
+
+
+def _section_model(screen: PickerScreen) -> _SectionPickerModel:
+    return cast(_SectionPickerModel, screen)
+
+
+class _SectionPickerActions(Protocol):
+    """Typed view of the legacy action dispatch methods this section drives."""
+
+    def _activate(self) -> None: ...
+    def _open_submenu(self) -> None: ...
+    def _activate_config_section(self) -> None: ...
+
+
+def _section_actions(screen: PickerScreen) -> _SectionPickerActions:
+    return cast(_SectionPickerActions, screen)
+
+
+def _section_task_dispatch(
+    screen: PickerScreen,
+) -> tuple[str, Callable[[str, _Record], None]]:
+    from worktree_manager.production_picker.picker_tui.engine_regions import RegionHost
+    from worktree_manager.production_picker.picker_tui.pivot_manifest import PivotAction, RegisteredPivot
+
+    reg = cast(RegionHost, screen)._reg_pivot()
+    assert reg is not None
+    actions = {action.key: action for action in reg.actions}
+    dispatch = cast(
+        Callable[[RegisteredPivot, PivotAction, _Record], None], screen._run_task_action,
+    )
+
+    def run_action(key: str, record: _Record) -> None:
+        dispatch(reg, actions[key], record)
+
+    return reg.name, run_action
+
+
+def test_registered_pivot_create_action_cancel_does_not_submit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Escape (or the Cancel button) dismisses with ``None`` -- the pivot
     runtime never runs anything, mirroring the Bare/No-Mux/Anchor "nothing to
     submit" skip paths elsewhere in this effort."""
@@ -10020,20 +10682,20 @@ def test_registered_pivot_create_action_cancel_does_not_submit(tmp_path, monkeyp
     _write_tasks_manifest_with_create(d)
     monkeypatch.setenv(pivots_mod.PIVOTS_DIR_ENV, str(d))
 
-    rows = [{"id": "t1", "title": "existing task"}]
+    rows: list[_Record] = [{"id": "t1", "title": "existing task"}]
     src = _fixture_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 36)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _section_model(scr).local_index()
             rt = _seed_fake_tasks(scr, rows)
             scr.htab = scr.htabs.index("Tasks")
 
             scr.sel = ("BTN", 0)
             await pilot.pause()
-            scr._activate()
+            _section_actions(scr)._activate()
             await pilot.pause()
             assert isinstance(app.screen, CreateActionScreen)
             await pilot.press("escape")
@@ -10044,7 +10706,9 @@ def test_registered_pivot_create_action_cancel_does_not_submit(tmp_path, monkeyp
     asyncio.run(run())
 
 
-def test_registered_pivot_create_action_confirm_gate(tmp_path, monkeypatch):
+def test_registered_pivot_create_action_confirm_gate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """``create_action.confirm: true`` shows an inline are-you-sure before the
     collected values are actually dismissed/submitted -- Cancel on that
     prompt returns to the fields with nothing lost; Create on it submits."""
@@ -10060,20 +10724,20 @@ def test_registered_pivot_create_action_confirm_gate(tmp_path, monkeypatch):
     _write_tasks_manifest_with_create(d, confirm=True)
     monkeypatch.setenv(pivots_mod.PIVOTS_DIR_ENV, str(d))
 
-    rows = [{"id": "t1", "title": "existing task"}]
+    rows: list[_Record] = [{"id": "t1", "title": "existing task"}]
     src = _fixture_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 36)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _section_model(scr).local_index()
             rt = _seed_fake_tasks(scr, rows)
             scr.htab = scr.htabs.index("Tasks")
 
             scr.sel = ("BTN", 0)
             await pilot.pause()
-            scr._activate()
+            _section_actions(scr)._activate()
             await pilot.pause()
             screen = app.screen
             assert isinstance(screen, CreateActionScreen)
@@ -10119,7 +10783,7 @@ def test_registered_pivot_create_action_confirm_gate(tmp_path, monkeypatch):
     asyncio.run(run())
 
 
-def _write_steering_manifest(directory):
+def _write_steering_manifest(directory: Path) -> None:
     """A Tasks manifest with the A5 steering card + form actions, gated to
     awaiting-steer rows (mirrors the shipped agent-dispatch pivot)."""
     import json
@@ -10143,7 +10807,9 @@ def _write_steering_manifest(directory):
     (directory / "agent-dispatch.json").write_text(json.dumps(manifest), encoding="utf-8")
 
 
-def test_steering_card_and_form_actions_gate_and_drive(tmp_path, monkeypatch):
+def test_steering_card_and_form_actions_gate_and_drive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A5 end-to-end wiring through the real PickerScreen: the card + form verbs
     appear only on an awaiting-steer row; activating them opens the native card
     detail / elicitation modals; submitting the form runs the substituted steer
@@ -10161,7 +10827,7 @@ def test_steering_card_and_form_actions_gate_and_drive(tmp_path, monkeypatch):
     monkeypatch.setenv(pivots_mod.PIVOTS_DIR_ENV, str(d))
     monkeypatch.setenv("AGENT_WORKTREES_STEER_DRAFTS", str(tmp_path / "drafts"))
 
-    rows = [
+    rows: list[_Record] = [
         {"id": "t1", "title": "PR 123", "task_id": "t1", "awaiting_steer": True,
          "card": {"title": "Review PR 123", "status": "recommend post-approved",
                   "body": "The full review.",
@@ -10173,20 +10839,20 @@ def test_steering_card_and_form_actions_gate_and_drive(tmp_path, monkeypatch):
     ]
     src = _fixture_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 36)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _section_model(scr).local_index()
             rt = _seed_fake_tasks(scr, rows)
             scr.htab = scr.htabs.index("Tasks")
-            reg = scr._reg_pivot()
 
             # Awaiting-steer row: Card + Steer are shown (plus Abandon).
             scr.sel = ("T", 0)
             await pilot.pause()
             await _open_task_menu_and_wait(scr, pilot, row=0)
             menu = _task_menu(scr)
+            assert menu is not None
             assert [a.label for a in menu._actions] == ["View card", "Steer", "Abandon"]
             await pilot.press("escape")
             await pilot.pause()
@@ -10196,14 +10862,15 @@ def test_steering_card_and_form_actions_gate_and_drive(tmp_path, monkeypatch):
             await pilot.pause()
             await _open_task_menu_and_wait(scr, pilot, row=1)
             menu = _task_menu(scr)
+            assert menu is not None
             assert [a.label for a in menu._actions] == ["Abandon"]
             await pilot.press("escape")
             await pilot.pause()
 
-            actions = {a.key: a for a in reg.actions}
+            _, run_action = _section_task_dispatch(scr)
 
             # View card -> opens the read-only card modal.
-            scr._run_task_action(reg, actions["card"], rows[0])
+            run_action("card", rows[0])
             await pilot.pause()
             assert isinstance(app.screen, PivotCardScreen)
             await pilot.press("escape")
@@ -10212,7 +10879,7 @@ def test_steering_card_and_form_actions_gate_and_drive(tmp_path, monkeypatch):
 
             # Steer -> opens the redesigned docked form; fill + Confirm runs the
             # {fields}-expanded steer argv (all questions submitted).
-            scr._run_task_action(reg, actions["steer"], rows[0])
+            run_action("steer", rows[0])
             await pilot.pause()
             assert isinstance(app.screen, PivotFormScreen)
             form = app.screen
@@ -10230,7 +10897,9 @@ def test_steering_card_and_form_actions_gate_and_drive(tmp_path, monkeypatch):
     asyncio.run(run())
 
 
-def test_steer_submit_is_offloaded_off_the_render_flow(tmp_path, monkeypatch):
+def test_steer_submit_is_offloaded_off_the_render_flow(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Phase 3c UI-thread boundary: the Confirm subprocess (agent-dispatch
     steer submit) must NOT block the Textual event loop.
 
@@ -10242,6 +10911,7 @@ def test_steer_submit_is_offloaded_off_the_render_flow(tmp_path, monkeypatch):
     the worker finish and apply on the loop.
     """
     import threading
+    from collections.abc import Sequence
 
     from worktree_manager.production_picker.picker_tui import pivots as pivots_mod
     from worktree_manager.production_picker.picker_tui.engine import (
@@ -10254,7 +10924,7 @@ def test_steer_submit_is_offloaded_off_the_render_flow(tmp_path, monkeypatch):
     _write_steering_manifest(d)
     monkeypatch.setenv(pivots_mod.PIVOTS_DIR_ENV, str(d))
     monkeypatch.setenv("AGENT_WORKTREES_STEER_DRAFTS", str(tmp_path / "drafts"))
-    rows = [
+    rows: list[_Record] = [
         {"id": "t1", "title": "PR 123", "task_id": "t1", "awaiting_steer": True,
          "card": {"title": "Review PR 123", "status": "rec", "body": "b",
                   "request_input": [
@@ -10265,28 +10935,30 @@ def test_steer_submit_is_offloaded_off_the_render_flow(tmp_path, monkeypatch):
     src = _fixture_source()
 
     class _GatedRuntime(_FakeRuntime):
-        def __init__(self, rows):
+        def __init__(self, rows: list[_Record]) -> None:
             super().__init__(rows)
             self.gate = threading.Event()
-            self.resolved = None
+            self.delivery_argv: list[str] | None = None
 
-        def run_resolved(self, argv, *, preserve_output=False, scopes=()):
+        def run_resolved(
+            self, argv: Sequence[str], *, preserve_output: bool = False,
+            scopes: Sequence[str] | None = (),
+        ) -> tuple[bool, str]:
             self.gate.wait(5)          # block as a slow coordinator round-trip would
-            self.resolved = list(argv)
+            self.delivery_argv = list(argv)
             return (True, "done")
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 36)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _section_model(scr).local_index()
             scr.htab = scr.htabs.index("Tasks")
             await pilot.pause()
-            reg = scr._reg_pivot()
+            name, run_action = _section_task_dispatch(scr)
             rt = _GatedRuntime(rows)
-            scr._pivot_runtimes[reg.name] = rt
-            actions = {a.key: a for a in reg.actions}
-            scr._run_task_action(reg, actions["steer"], rows[0])
+            scr._pivot_runtimes[name] = rt
+            run_action("steer", rows[0])
             await pilot.pause()
             assert isinstance(app.screen, PivotFormScreen)
             form = app.screen
@@ -10297,16 +10969,16 @@ def test_steer_submit_is_offloaded_off_the_render_flow(tmp_path, monkeypatch):
             # Offloaded: the blocking submit has NOT run (gate closed), and the
             # loop was not frozen by the 5s wait -- the footer shows the animated
             # busy spinner (_busy_label set) instead of a static line.
-            assert rt.resolved is None, "submit ran inline on the UI thread (froze)"
+            assert rt.delivery_argv is None, "submit ran inline on the UI thread (froze)"
             assert scr._busy_label is not None
             # Release the gate; the worker finishes and applies on the loop.
             rt.gate.set()
             for _ in range(200):
                 await pilot.pause()
                 await asyncio.sleep(0.02)
-                if rt.resolved is not None:
+                if rt.delivery_argv is not None:
                     break
-            assert rt.resolved == [
+            assert rt.delivery_argv == [
                 str(Path(sys.executable).absolute()), "steer", "submit", "t1",
                 "--field", "feedback=ship it",
                 "--field", "decision=revise",
@@ -10315,7 +10987,9 @@ def test_steer_submit_is_offloaded_off_the_render_flow(tmp_path, monkeypatch):
     asyncio.run(run())
 
 
-def test_steer_confirm_shows_blocking_progress_overlay_until_delivered(tmp_path, monkeypatch):
+def test_steer_confirm_shows_blocking_progress_overlay_until_delivered(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Operator report, 2026-10-07: Confirm used to dismiss straight back to
     the list with only a footer status line as evidence of an in-flight
     delivery -- a slow/hung coordinator round-trip was indistinguishable
@@ -10326,9 +11000,11 @@ def test_steer_confirm_shows_blocking_progress_overlay_until_delivered(tmp_path,
     background worker finishes.
     """
     import threading
+    from collections.abc import Sequence
 
     from worktree_manager.production_picker.picker_tui import pivots as pivots_mod
     from worktree_manager.production_picker.picker_tui.engine import (
+        PivotFormScreen,
         ProgressScreen,
         _AutoExpandTextArea,
     )
@@ -10338,7 +11014,7 @@ def test_steer_confirm_shows_blocking_progress_overlay_until_delivered(tmp_path,
     _write_steering_manifest(d)
     monkeypatch.setenv(pivots_mod.PIVOTS_DIR_ENV, str(d))
     monkeypatch.setenv("AGENT_WORKTREES_STEER_DRAFTS", str(tmp_path / "drafts"))
-    rows = [
+    rows: list[_Record] = [
         {"id": "t1", "title": "PR 123", "task_id": "t1", "awaiting_steer": True,
          "card": {"title": "Review PR 123", "status": "rec", "body": "b",
                   "request_input": [
@@ -10349,37 +11025,40 @@ def test_steer_confirm_shows_blocking_progress_overlay_until_delivered(tmp_path,
     src = _fixture_source()
 
     class _GatedRuntime(_FakeRuntime):
-        def __init__(self, rows):
+        def __init__(self, rows: list[_Record]) -> None:
             super().__init__(rows)
             self.gate = threading.Event()
-            self.resolved = None
+            self.delivery_argv: list[str] | None = None
 
-        def run_resolved(self, argv, *, preserve_output=False, scopes=()):
+        def run_resolved(
+            self, argv: Sequence[str], *, preserve_output: bool = False,
+            scopes: Sequence[str] | None = (),
+        ) -> tuple[bool, str]:
             self.gate.wait(5)
-            self.resolved = list(argv)
+            self.delivery_argv = list(argv)
             return (True, "delivered to coordinator")
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 36)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _section_model(scr).local_index()
             scr.htab = scr.htabs.index("Tasks")
             await pilot.pause()
-            reg = scr._reg_pivot()
+            name, run_action = _section_task_dispatch(scr)
             rt = _GatedRuntime(rows)
-            scr._pivot_runtimes[reg.name] = rt
-            actions = {a.key: a for a in reg.actions}
-            scr._run_task_action(reg, actions["steer"], rows[0])
+            scr._pivot_runtimes[name] = rt
+            run_action("steer", rows[0])
             await pilot.pause()
             form = app.screen
+            assert isinstance(form, PivotFormScreen)
             form.query_one("#q-0", _AutoExpandTextArea).text = "ship it"
             await pilot.pause()
             form._confirm()
             await pilot.pause()
 
             # The overlay is up WHILE the submission is still gated (in-flight).
-            assert rt.resolved is None
+            assert rt.delivery_argv is None
             assert isinstance(app.screen, ProgressScreen)
             assert scr.progress is not None
             assert scr.progress["done"] is False
@@ -10388,7 +11067,7 @@ def test_steer_confirm_shows_blocking_progress_overlay_until_delivered(tmp_path,
             for _ in range(200):
                 await pilot.pause()
                 await asyncio.sleep(0.02)
-                if rt.resolved is not None and scr.progress is not None and scr.progress["done"]:
+                if rt.delivery_argv is not None and scr.progress is not None and scr.progress["done"]:
                     break
 
             # Still up (not auto-dismissed) once delivery succeeds, showing
@@ -10406,13 +11085,18 @@ def test_steer_confirm_shows_blocking_progress_overlay_until_delivered(tmp_path,
     asyncio.run(run())
 
 
-def test_steer_confirm_failure_replaces_progress_overlay_with_error_screen(tmp_path, monkeypatch):
+def test_steer_confirm_failure_replaces_progress_overlay_with_error_screen(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """On a failed delivery the in-flight progress overlay hands off to the
     richer, full-detail ``SubmitErrorScreen`` (draft-recovery guidance an
     action-stream run's own terse inline error can't carry) instead of
     showing the bare 'failed' state itself."""
+    from collections.abc import Sequence
+
     from worktree_manager.production_picker.picker_tui import pivots as pivots_mod
     from worktree_manager.production_picker.picker_tui.engine import (
+        PivotFormScreen,
         ProgressScreen,
         SubmitErrorScreen,
         _AutoExpandTextArea,
@@ -10423,7 +11107,7 @@ def test_steer_confirm_failure_replaces_progress_overlay_with_error_screen(tmp_p
     _write_steering_manifest(d)
     monkeypatch.setenv(pivots_mod.PIVOTS_DIR_ENV, str(d))
     monkeypatch.setenv("AGENT_WORKTREES_STEER_DRAFTS", str(tmp_path / "drafts"))
-    rows = [
+    rows: list[_Record] = [
         {"id": "t1", "title": "PR 123", "task_id": "t1", "awaiting_steer": True,
          "card": {"title": "Review PR 123", "status": "rec", "body": "b",
                   "request_input": [
@@ -10434,23 +11118,26 @@ def test_steer_confirm_failure_replaces_progress_overlay_with_error_screen(tmp_p
     src = _fixture_source()
 
     class _FailingRuntime(_FakeRuntime):
-        def run_resolved(self, argv, *, preserve_output=False, scopes=()):
+        def run_resolved(
+            self, argv: Sequence[str], *, preserve_output: bool = False,
+            scopes: Sequence[str] | None = (),
+        ) -> tuple[bool, str]:
             return (False, "coordinator unreachable: connection refused")
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 36)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _section_model(scr).local_index()
             scr.htab = scr.htabs.index("Tasks")
             await pilot.pause()
-            reg = scr._reg_pivot()
+            name, run_action = _section_task_dispatch(scr)
             rt = _FailingRuntime(rows)
-            scr._pivot_runtimes[reg.name] = rt
-            actions = {a.key: a for a in reg.actions}
-            scr._run_task_action(reg, actions["steer"], rows[0])
+            scr._pivot_runtimes[name] = rt
+            run_action("steer", rows[0])
             await pilot.pause()
             form = app.screen
+            assert isinstance(form, PivotFormScreen)
             form.query_one("#q-0", _AutoExpandTextArea).text = "ship it"
             await pilot.pause()
             form._confirm()
@@ -10469,7 +11156,7 @@ def test_steer_confirm_failure_replaces_progress_overlay_with_error_screen(tmp_p
     asyncio.run(run())
 
 
-def test_run_bg_logs_when_waking_the_render_flow_fails(caplog):
+def test_run_bg_logs_when_waking_the_render_flow_fails(caplog: pytest.LogCaptureFixture) -> None:
     """`_run_bg` must never let a worker's outcome vanish with zero signal.
 
     The outcome (`_apply`) is always posted into the screen's `Inbox` --
@@ -10487,15 +11174,19 @@ def test_run_bg_logs_when_waking_the_render_flow_fails(caplog):
     import threading as _threading
     import time as _time
 
+    from textual.message import Message
     from worktree_manager.production_picker.picker_tui import engine as engine_mod
     from worktree_manager.production_picker.picker_tui.inbox import Inbox
 
     class _BrokenOwner:
-        def post_message(self, message):
+        def post_message(self, message: Message) -> bool:
             raise RuntimeError("owner already torn down")
 
     class _Screen:
-        pass
+        inbox: Inbox
+        _busy_label: str | None
+        _bg_cancel: _threading.Event
+        _bg_threads: set[_threading.Thread]
 
     screen = _Screen()
     screen.inbox = Inbox(_BrokenOwner())
@@ -10503,10 +11194,12 @@ def test_run_bg_logs_when_waking_the_render_flow_fails(caplog):
     screen._bg_cancel = _threading.Event()
     screen._bg_threads = set()
 
+    run_bg = cast(
+        Callable[[_Screen, str, Callable[[], tuple[bool, str]]], None],
+        engine_mod.PickerScreen._run_bg,
+    )
     with caplog.at_level(_logging.WARNING, logger="agent-worktrees.picker"):
-        engine_mod.PickerScreen._run_bg(
-            screen, "steer", lambda: (True, "ok"),
-        )
+        run_bg(screen, "steer", lambda: (True, "ok"))
         deadline = _time.monotonic() + 2
         while screen._bg_threads and _time.monotonic() < deadline:
             _time.sleep(0.02)
@@ -10524,7 +11217,9 @@ def test_run_bg_logs_when_waking_the_render_flow_fails(caplog):
     assert len(screen.inbox.pending_slots()) == 1
 
 
-def test_run_bg_drops_quietly_when_the_picker_already_cancelled_it(caplog):
+def test_run_bg_drops_quietly_when_the_picker_already_cancelled_it(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     """When ``on_unmount`` has already set ``_bg_cancel`` (the picker itself is
     tearing down -- a launch decision, cancel, or quit), a worker still
     finishing its blocking ``work()`` at that moment must NOT attempt to post
@@ -10539,15 +11234,18 @@ def test_run_bg_drops_quietly_when_the_picker_already_cancelled_it(caplog):
     from worktree_manager.production_picker.picker_tui import engine as engine_mod
 
     class _FakeApp:
-        def __init__(self):
+        def __init__(self) -> None:
             self.called = False
 
-        def call_from_thread(self, fn):
+        def call_from_thread(self, fn: Callable[[], None]) -> None:
             self.called = True
             fn()
 
     class _Screen:
-        pass
+        app: _FakeApp
+        _busy_label: str | None
+        _bg_cancel: _threading.Event
+        _bg_threads: set[_threading.Thread]
 
     screen = _Screen()
     app = _FakeApp()
@@ -10557,10 +11255,12 @@ def test_run_bg_drops_quietly_when_the_picker_already_cancelled_it(caplog):
     screen._bg_cancel.set()  # picker already tore down before work() finished
     screen._bg_threads = set()
 
+    run_bg = cast(
+        Callable[[_Screen, str, Callable[[], tuple[bool, str]]], None],
+        engine_mod.PickerScreen._run_bg,
+    )
     with caplog.at_level(_logging.DEBUG, logger="agent-worktrees.picker"):
-        engine_mod.PickerScreen._run_bg(
-            screen, "steer", lambda: (True, "ok"),
-        )
+        run_bg(screen, "steer", lambda: (True, "ok"))
         deadline = _time.monotonic() + 2
         while screen._bg_threads and _time.monotonic() < deadline:
             _time.sleep(0.02)
@@ -10572,7 +11272,9 @@ def test_run_bg_drops_quietly_when_the_picker_already_cancelled_it(caplog):
 
 
 @pytest.mark.parametrize("cancel", [False, True])
-def test_actions_menu_liveness_verify_is_offloaded(tmp_path, monkeypatch, cancel):
+def test_actions_menu_liveness_verify_is_offloaded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cancel: bool,
+) -> None:
     """Phase 3c UI-thread boundary: the worktree Actions menu opens
     IMMEDIATELY from cached liveness (never frozen).
 
@@ -10599,14 +11301,16 @@ def test_actions_menu_liveness_verify_is_offloaded(tmp_path, monkeypatch, cancel
     calls = {"n": 0}
     input_thread = threading.get_ident()
 
-    def _cold_tracking_dir(project=None):
+    def _cold_tracking_dir(project: str | None = None) -> Path:
         assert threading.get_ident() != input_thread
         gate.wait(5)
         return tdir
 
     monkeypatch.setattr(_cfg, "tracking_dir", _cold_tracking_dir)
 
-    def _gated_verify(project, *, worktree_ids=None, timeout=None):
+    def _gated_verify(
+        project: str, *, worktree_ids: list[str] | None = None, timeout: float | None = None,
+    ) -> types.SimpleNamespace:
         calls["n"] += 1
         return types.SimpleNamespace(
             rows=[{
@@ -10621,15 +11325,15 @@ def test_actions_menu_liveness_verify_is_offloaded(tmp_path, monkeypatch, cancel
 
     monkeypatch.setattr(_engine_group_c, "picker_reconcile_local", _gated_verify)
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 36)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _section_model(scr).local_index()
             scr.refresh()
             await pilot.pause()
             scr.sel = ("L", 0)
-            scr._open_submenu()
+            _section_actions(scr)._open_submenu()
             await pilot.pause()
             # Open-first: the menu is ALREADY open (from cached verbs) and marked
             # loading while the gated verify runs on the worker -- the loop was not
@@ -10656,7 +11360,8 @@ def test_actions_menu_liveness_verify_is_offloaded(tmp_path, monkeypatch, cancel
             for _ in range(200):
                 await pilot.pause()
                 await asyncio.sleep(0.02)
-                if _sub_menu(scr) is not None and not _sub_menu(scr)._loading:
+                updated_menu = _sub_menu(scr)
+                if updated_menu is not None and not updated_menu._loading:
                     break
             menu = _sub_menu(scr)
             assert menu is not None
@@ -10667,7 +11372,9 @@ def test_actions_menu_liveness_verify_is_offloaded(tmp_path, monkeypatch, cancel
     asyncio.run(run())
 
 
-def test_actions_worker_finishes_quietly_after_resume_exits(tmp_path, monkeypatch):
+def test_actions_worker_finishes_quietly_after_resume_exits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A slow menu probe may finish after Resume has detached the picker screen."""
     from worktree_manager.production_picker import project_config as _cfg
     from worktree_manager.production_picker import context as _context
@@ -10682,10 +11389,12 @@ def test_actions_worker_finishes_quietly_after_resume_exits(tmp_path, monkeypatc
     monkeypatch.setattr(_context, "project", lambda: "example")
     gate = threading.Event()
     started = threading.Event()
-    thread_errors = []
+    thread_errors: list[BaseException | None] = []
     original_excepthook = threading.excepthook
 
-    def _gated_verify(project, *, worktree_ids=None, timeout=None):
+    def _gated_verify(
+        project: str, *, worktree_ids: list[str] | None = None, timeout: float | None = None,
+    ) -> types.SimpleNamespace:
         started.set()
         gate.wait()
         return types.SimpleNamespace(
@@ -10699,8 +11408,8 @@ def test_actions_worker_finishes_quietly_after_resume_exits(tmp_path, monkeypatc
             summary={},
         )
 
-    def _capture_thread_error(args):
-        if args.thread.name == "pivot-action:Actions":
+    def _capture_thread_error(args: threading.ExceptHookArgs) -> None:
+        if args.thread is not None and args.thread.name == "pivot-action:Actions":
             thread_errors.append(args.exc_value)
             return
         original_excepthook(args)
@@ -10708,20 +11417,21 @@ def test_actions_worker_finishes_quietly_after_resume_exits(tmp_path, monkeypatc
     monkeypatch.setattr(_engine_group_c, "picker_reconcile_local", _gated_verify)
     monkeypatch.setattr(threading, "excepthook", _capture_thread_error)
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         worker = None
         try:
             async with app.run_test(size=(118, 36)) as pilot:
                 scr = app.query_one(PickerScreen)
-                scr.machine_idx = scr.local_index()
+                model = _section_model(scr)
+                scr.machine_idx = model.local_index()
                 scr.real_ops = True
                 await pilot.pause()
-                recs = scr.list_records()
+                recs = model.list_records()
                 stop_index = next(i for i, rec in enumerate(recs) if rec["id4"] == "stop")
                 scr.data[stop_index]["raw"] = {"id": wt_id}
                 scr.sel = ("L", stop_index)
-                scr._open_submenu()
+                _section_actions(scr)._open_submenu()
                 assert await asyncio.to_thread(started.wait, 1)
                 worker = next(
                     thread for thread in scr._bg_threads
@@ -10748,7 +11458,9 @@ def test_actions_worker_finishes_quietly_after_resume_exits(tmp_path, monkeypatc
     asyncio.run(run())
 
 
-def test_registered_pivot_switch_pivot_cycles_left_rail(tmp_path, monkeypatch):
+def test_registered_pivot_switch_pivot_cycles_left_rail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from worktree_manager.production_picker.picker_tui import pivots as pivots_mod
 
     d = tmp_path / "pivots"
@@ -10758,7 +11470,7 @@ def test_registered_pivot_switch_pivot_cycles_left_rail(tmp_path, monkeypatch):
 
     src = _fixture_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 36)) as pilot:
             scr = app.query_one(PickerScreen)
@@ -10766,19 +11478,20 @@ def test_registered_pivot_switch_pivot_cycles_left_rail(tmp_path, monkeypatch):
             # Profiles is under ⚙ Configuration and Maintenance is eliminated
             # (a hidden anchor, #1427), so only Worktrees + the registered pivot
             # ride the left rail.
-            left = scr._left_pivots()
+            model = _section_model(scr)
+            left = model._left_pivots()
             assert len(left) == 2
             kinds = []
             for _ in range(len(left)):
-                kinds.append(scr._kind())
-                scr._switch_pivot(1)
+                kinds.append(model._kind())
+                model._switch_pivot(1)
             assert kinds == ["worktrees", "registered"]
             assert scr.htab == 0                    # wrapped back to Worktrees
             # The left cycle never lands on the config-hosted or hidden pivots.
             seen = set()
             for _ in range(6):
-                seen.add(scr._kind())
-                scr._switch_pivot(1)
+                seen.add(model._kind())
+                model._switch_pivot(1)
             assert "profiles" not in seen
             assert "maintenance" not in seen
 
@@ -10787,11 +11500,11 @@ def test_registered_pivot_switch_pivot_cycles_left_rail(tmp_path, monkeypatch):
 
 # --- cross-plugin worktree-row actions (#B) ---------------------------------
 
-def test_worktree_action_matches_when_filter():
+def test_worktree_action_matches_when_filter() -> None:
     """`when` gates a contributed worktree action to matching records."""
     from worktree_manager.production_picker.picker_tui import pivots
 
-    def act(when):
+    def act(when: dict[str, object] | None) -> pivots.WorktreeAction:
         return pivots.WorktreeAction(key="k", label="L", run=("x",),
                                      source="s", when=when)
 
@@ -10808,18 +11521,23 @@ def test_worktree_action_matches_when_filter():
                                               {"mux_live": False})
 
 
-def _write_wt_actions(directory, actions):
+def _write_wt_actions(directory: Path, actions: list[dict[str, object]]) -> None:
     import json
     directory.mkdir(parents=True, exist_ok=True)
     (directory / "bridge.json").write_text(
         json.dumps({"worktree_actions": actions}), encoding="utf-8")
 
 
-def test_contributed_worktree_action_in_submenu_and_runs(tmp_path, monkeypatch):
+def test_contributed_worktree_action_in_submenu_and_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A manifest with only `worktree_actions` (no list pivot) augments a
     worktree's Enter sub-menu; `when` filters; Enter runs it with a substituted
     context and never shadows a built-in verb (#B)."""
+    from typing import TypedDict
+
     from worktree_manager.production_picker.picker_tui import tasks
+    from worktree_manager.production_picker.picker_tui.pivot_actions import WorktreeAction
 
     pv = tmp_path / "pivots"
     _write_wt_actions(pv, [
@@ -10832,9 +11550,13 @@ def test_contributed_worktree_action_in_submenu_and_runs(tmp_path, monkeypatch):
     monkeypatch.setenv("AGENT_WORKTREES_PLUGINS_DIR", str(tmp_path / "plugins"))
     (tmp_path / "plugins").mkdir()
 
-    captured = {}
+    class _Capture(TypedDict, total=False):
+        label: str
+        ctx: dict[str, object]
 
-    def fake_run(action, ctx):
+    captured: _Capture = {}
+
+    def fake_run(action: WorktreeAction, ctx: Mapping[str, object]) -> tuple[bool, str]:
         captured["label"] = action.label
         captured["ctx"] = dict(ctx)
         return (True, "sent")
@@ -10843,19 +11565,20 @@ def test_contributed_worktree_action_in_submenu_and_runs(tmp_path, monkeypatch):
 
     src = _fixture_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 40)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            model = _section_model(scr)
+            scr.machine_idx = model.local_index()
             await pilot.pause()
             assert scr.wt_actions, "worktree actions discovered"
 
             # Focus a non-final worktree row and open its sub-menu.
-            row = next(i for i, r in enumerate(scr.list_records())
+            row = next(i for i, r in enumerate(model.list_records())
                        if r["state"] != "FINAL")
             scr.sel = ("L", row)
-            scr._open_submenu()
+            _section_actions(scr)._open_submenu()
             await pilot.pause()
             menu = _sub_menu(scr)
             assert menu is not None
@@ -10878,18 +11601,23 @@ def test_contributed_worktree_action_in_submenu_and_runs(tmp_path, monkeypatch):
     asyncio.run(run())
 
 
-def _write_config_sections(directory, sections):
+def _write_config_sections(directory: Path, sections: list[dict[str, object]]) -> None:
     import json
     directory.mkdir(parents=True, exist_ok=True)
     (directory / "net.json").write_text(
         json.dumps({"config_sections": sections}), encoding="utf-8")
 
 
-def test_contributed_config_section_in_cfgmenu_and_runs(tmp_path, monkeypatch):
+def test_contributed_config_section_in_cfgmenu_and_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A manifest with only `config_sections` (no list pivot) augments the ⚙
     Configuration menu after built-in Profiles; Enter runs it with a substituted
     context and never displaces Profiles (#B slice 2)."""
+    from typing import TypedDict
+
     from worktree_manager.production_picker.picker_tui import tasks
+    from worktree_manager.production_picker.picker_tui.pivot_actions import ConfigSection
 
     pv = tmp_path / "pivots"
     _write_config_sections(pv, [
@@ -10901,9 +11629,14 @@ def test_contributed_config_section_in_cfgmenu_and_runs(tmp_path, monkeypatch):
     monkeypatch.setenv("AGENT_WORKTREES_PLUGINS_DIR", str(tmp_path / "plugins"))
     (tmp_path / "plugins").mkdir()
 
-    captured = {}
+    class _Capture(TypedDict, total=False):
+        label: str
+        source: str
+        ctx: dict[str, object]
 
-    def fake_run(section, ctx):
+    captured: _Capture = {}
+
+    def fake_run(section: ConfigSection, ctx: Mapping[str, object]) -> tuple[bool, str]:
         captured["label"] = section.label
         captured["source"] = section.source
         captured["ctx"] = dict(ctx)
@@ -10913,27 +11646,29 @@ def test_contributed_config_section_in_cfgmenu_and_runs(tmp_path, monkeypatch):
 
     src = _profiles_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 40)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            model = _section_model(scr)
+            actions = _section_actions(scr)
+            scr.machine_idx = model.local_index()
             await pilot.pause()
             assert scr.config_sections, "config sections discovered"
 
             scr.sel = ("CFG", 0)
-            scr._activate()
+            actions._activate()
             await pilot.pause()
             assert not _cfg_menu_open(scr)
-            labels = [scr.htabs[index] for index in scr._config_pivots()]
+            labels = [scr.htabs[index] for index in model._config_pivots()]
             assert labels[0] == "Profiles"
             assert labels[1:] == ["SSH", "MCP", "Installation & Updates", "Authentication"]
 
             await pilot.press("right")
             await pilot.pause()
-            assert scr._kind() == "config_section"
+            assert model._kind() == "config_section"
             assert not captured             # browsing a one-shot section is inert
-            scr._activate_config_section()
+            actions._activate_config_section()
             for _ in range(50):
                 await pilot.pause()
                 if captured:
@@ -10946,20 +11681,24 @@ def test_contributed_config_section_in_cfgmenu_and_runs(tmp_path, monkeypatch):
             await pilot.press("left")
             await pilot.pause()
             assert not _cfg_menu_open(scr)
-            assert scr._kind() == "profiles"
+            assert model._kind() == "profiles"
 
     asyncio.run(run())
 
 
-def test_contributed_config_section_confirm_gate(tmp_path, monkeypatch):
+def test_contributed_config_section_confirm_gate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A contributed config section's `confirm: true` (#6044) gates its run
     behind an ActionConfirmScreen are-you-sure -- Cancel leaves it unrun,
     Confirm runs it."""
+
     from worktree_manager.production_picker.picker_tui import tasks
     from worktree_manager.production_picker.picker_tui.engine import (
         ActionConfirmScreen,
         FocusGroup,
     )
+    from worktree_manager.production_picker.picker_tui.pivot_actions import ConfigSection
 
     pv = tmp_path / "pivots"
     _write_config_sections(pv, [
@@ -10969,27 +11708,32 @@ def test_contributed_config_section_confirm_gate(tmp_path, monkeypatch):
     monkeypatch.setenv("AGENT_WORKTREES_PLUGINS_DIR", str(tmp_path / "plugins"))
     (tmp_path / "plugins").mkdir()
 
-    ran = []
-    monkeypatch.setattr(
-        tasks, "run_config_section",
-        lambda section, ctx: ran.append(section.label) or (True, "opened"))
+    ran: list[str] = []
+
+    def run_section(section: ConfigSection, ctx: Mapping[str, object]) -> tuple[bool, str]:
+        ran.append(section.label)
+        return (True, "opened")
+
+    monkeypatch.setattr(tasks, "run_config_section", run_section)
 
     src = _profiles_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 40)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            model = _section_model(scr)
+            actions = _section_actions(scr)
+            scr.machine_idx = model.local_index()
             await pilot.pause()
 
             scr.sel = ("CFG", 0)
-            scr._activate()
+            actions._activate()
             await pilot.pause()
             while scr.htabs[scr.htab] != "SSH":
-                scr._rotate_machine(1)
+                model._rotate_machine(1)
                 await pilot.pause()
-            scr._activate_config_section()
+            actions._activate_config_section()
             await _wait_for_confirm_screen(app, pilot)
             # confirm:true -- SSH must NOT have run yet; the cfg menu is gone,
             # replaced by the confirm gate.
@@ -11006,7 +11750,7 @@ def test_contributed_config_section_confirm_gate(tmp_path, monkeypatch):
             assert ran == []
 
             # This time confirm the section's explicit action.
-            scr._activate_config_section()
+            actions._activate_config_section()
             await _wait_for_confirm_screen(app, pilot)
             assert isinstance(app.screen, ActionConfirmScreen)
             await pilot.press("left")        # Cancel -> Confirm
@@ -11018,15 +11762,19 @@ def test_contributed_config_section_confirm_gate(tmp_path, monkeypatch):
     asyncio.run(run())
 
 
-def test_contributed_worktree_action_confirm_gate(tmp_path, monkeypatch):
+def test_contributed_worktree_action_confirm_gate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A contributed worktree action's `confirm: true` (#6044) gates its run
     behind an ActionConfirmScreen are-you-sure -- Cancel leaves it unrun,
     Confirm runs it."""
+
     from worktree_manager.production_picker.picker_tui import tasks
     from worktree_manager.production_picker.picker_tui.engine import (
         ActionConfirmScreen,
         FocusGroup,
     )
+    from worktree_manager.production_picker.picker_tui.pivot_actions import WorktreeAction
 
     pv = tmp_path / "pivots"
     _write_wt_actions(pv, [
@@ -11037,25 +11785,29 @@ def test_contributed_worktree_action_confirm_gate(tmp_path, monkeypatch):
     monkeypatch.setenv("AGENT_WORKTREES_PLUGINS_DIR", str(tmp_path / "plugins"))
     (tmp_path / "plugins").mkdir()
 
-    ran = []
-    monkeypatch.setattr(
-        tasks, "run_worktree_action",
-        lambda action, ctx: ran.append(action.label) or (True, "sent"))
+    ran: list[str] = []
+
+    def run_action(action: WorktreeAction, ctx: Mapping[str, object]) -> tuple[bool, str]:
+        ran.append(action.label)
+        return (True, "sent")
+
+    monkeypatch.setattr(tasks, "run_worktree_action", run_action)
 
     src = _fixture_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 40)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            model = _section_model(scr)
+            scr.machine_idx = model.local_index()
             await pilot.pause()
             assert scr.wt_actions
 
-            row = next(i for i, r in enumerate(scr.list_records())
+            row = next(i for i, r in enumerate(model.list_records())
                        if r["state"] != "FINAL")
             scr.sel = ("L", row)
-            scr._open_submenu()
+            _section_actions(scr)._open_submenu()
             await pilot.pause()
             menu = _sub_menu(scr)
             assert menu is not None
@@ -11080,7 +11832,7 @@ def test_contributed_worktree_action_confirm_gate(tmp_path, monkeypatch):
 
 
 @pytest.mark.guard
-def test_palette_no_stray_shade_literals():
+def test_palette_no_stray_shade_literals() -> None:
     """Item E guardrail (#85): the render methods route de-emphasized text
     through the named ``C_*`` palette, not bare shade codes. Assert no routed
     shade literal survives inside a ``style=`` context outside the palette
@@ -11105,7 +11857,7 @@ def test_palette_no_stray_shade_literals():
 
 
 @pytest.mark.guard
-def test_manual_overlay_seam_is_retired():
+def test_manual_overlay_seam_is_retired() -> None:
     """Item F1 (#85) consolidated the modal overlays into one registry so
     dispatch + render shared a single source of truth; F4 then migrated every
     overlay to a native Textual ``ModalScreen`` and (this slice) **retired the
@@ -11117,7 +11869,7 @@ def test_manual_overlay_seam_is_retired():
     guards.)"""
     src = _fixture_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 40)) as pilot:
             scr = app.query_one(PickerScreen)
@@ -11128,12 +11880,14 @@ def test_manual_overlay_seam_is_retired():
             assert not hasattr(scr, "_active_overlay")
 
             # (b) A nav key drives the main-view selection directly.
-            scr.machine_idx = scr.local_index()
+            model = _section_model(scr)
+            scr.machine_idx = model.local_index()
             await pilot.pause()
-            assert scr.list_records()
+            assert model.list_records()
+            assert isinstance(scr.wt_sel, ListSelection)
             scr.wt_sel.clear()
             scr.sel = ("L", 0)
-            stops = scr.stops()
+            stops = model.stops()
             assert ("L", 0) in stops
             idx = stops.index(("L", 0))
             scr._dispatch_key("down")
@@ -11143,10 +11897,12 @@ def test_manual_overlay_seam_is_retired():
 
 
 @pytest.mark.guard
-def test_canonical_key_folds_framework_aliases():
+def test_canonical_key_folds_framework_aliases() -> None:
     """Item F2 (#88): framework key-name aliases fold to one canonical token;
     unaliased keys pass through unchanged."""
-    from worktree_manager.production_picker.picker_tui.engine import canonical_key
+    from worktree_manager.production_picker.picker_tui.engine import canonical_key as legacy_canonical_key
+
+    canonical_key = cast(Callable[[str], str], legacy_canonical_key)
 
     assert canonical_key("left_square_bracket") == "["
     assert canonical_key("right_square_bracket") == "]"
@@ -11156,26 +11912,29 @@ def test_canonical_key_folds_framework_aliases():
         assert canonical_key(k) == k
 
 
-def test_ctrl_space_alias_toggles_like_space():
+def test_ctrl_space_alias_toggles_like_space() -> None:
     """_dispatch_key canonicalizes 'ctrl+at' up front, so Ctrl+Space toggles a
     worktree row exactly as Space does -- proving the fold reaches downstream
     matching (#88 F2)."""
     src = _fixture_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 40)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            model = _section_model(scr)
+            scr.machine_idx = model.local_index()
             await pilot.pause()
-            assert scr._kind() == "worktrees" and scr.list_records()
-            scr.wt_sel.clear()
+            assert model._kind() == "worktrees" and model.list_records()
+            selection = scr.wt_sel
+            assert isinstance(selection, ListSelection)
+            selection.clear()
             scr.sel = ("L", 0)
-            assert len(scr.wt_sel) == 0
+            assert len(selection) == 0
             scr._dispatch_key("ctrl+at")            # the framework alias for C-Space
-            assert len(scr.wt_sel) == 1          # toggled the row ON like Space
+            assert len(selection) == 1          # toggled the row ON like Space
             scr._dispatch_key("ctrl+space")         # the canonical name
-            assert len(scr.wt_sel) == 0          # toggled it back OFF
+            assert len(selection) == 0          # toggled it back OFF
 
     asyncio.run(run())
 
@@ -11201,7 +11960,7 @@ def test_ctrl_space_alias_toggles_like_space():
 # the current ``sel`` so the key routes to the right region widget deterministically.
 # ---------------------------------------------------------------------------
 
-async def _nf_settle(pilot, scr):
+async def _nf_settle(pilot: Pilot[object], scr: PickerScreen) -> None:
     """Deterministic focus/mount barrier before driving real key events (#4217).
 
     Wait (bounded) for the deferred ``_nf_initial_focus`` to arm ``_nf_mounted``,
@@ -11216,41 +11975,45 @@ async def _nf_settle(pilot, scr):
     await pilot.pause()
 
 
-def test_kbd_real_pipeline_space_toggles_row():
+def test_kbd_real_pipeline_space_toggles_row() -> None:
     """Space through the real pipeline toggles the focused worktree row."""
     src = _fixture_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 40)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            model = _section_model(scr)
+            scr.machine_idx = model.local_index()
             await pilot.pause()
-            assert scr._kind() == "worktrees" and scr.list_records()
-            scr.wt_sel.clear()
+            assert model._kind() == "worktrees" and model.list_records()
+            selection = scr.wt_sel
+            assert isinstance(selection, ListSelection)
+            selection.clear()
             scr.sel = ("L", 0)
             await _nf_settle(pilot, scr)
             await pilot.press("space")
             await pilot.pause()
-            assert len(scr.wt_sel) == 1          # real event toggled it ON
+            assert len(selection) == 1          # real event toggled it ON
             await pilot.press("space")
             await pilot.pause()
-            assert len(scr.wt_sel) == 0          # and back OFF
+            assert len(selection) == 0          # and back OFF
 
     asyncio.run(run())
 
 
-def test_kbd_real_pipeline_down_up_moves_within_list():
+def test_kbd_real_pipeline_down_up_moves_within_list() -> None:
     """↓/↑ through the real pipeline move the focus index within the list."""
     src = _fixture_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 40)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            model = _section_model(scr)
+            scr.machine_idx = model.local_index()
             await pilot.pause()
-            if len(scr.list_records()) < 2:
+            if len(model.list_records()) < 2:
                 return
             scr.sel = ("L", 0)
             await _nf_settle(pilot, scr)
@@ -11264,17 +12027,17 @@ def test_kbd_real_pipeline_down_up_moves_within_list():
     asyncio.run(run())
 
 
-def test_kbd_real_pipeline_bracket_pivot_roundtrip():
+def test_kbd_real_pipeline_bracket_pivot_roundtrip() -> None:
     """The pivot-rotate shortcut (]/[) survives the real pipeline (incl. the
     left_square_bracket/right_square_bracket framework aliases) and round-trips
     back to the starting pivot."""
     src = _fixture_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 40)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _section_model(scr).local_index()
             await pilot.pause()
             start = scr.htab
             await _nf_settle(pilot, scr)
@@ -11287,19 +12050,21 @@ def test_kbd_real_pipeline_bracket_pivot_roundtrip():
     asyncio.run(run())
 
 
-def test_kbd_real_pipeline_enter_opens_submenu_escape_closes():
+def test_kbd_real_pipeline_enter_opens_submenu_escape_closes() -> None:
     """Enter on a worktree row opens its overlay and Escape closes it -- proving
     the modal overlay captures REAL key events end-to-end (the property F4's
     ModalScreen conversion must preserve)."""
     src = _fixture_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 40)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            model = _section_model(scr)
+            scr.machine_idx = model.local_index()
             await pilot.pause()
-            assert scr.list_records()
+            assert model.list_records()
+            assert isinstance(scr.wt_sel, ListSelection)
             scr.wt_sel.clear()
             scr.sel = ("L", 0)
             await _nf_settle(pilot, scr)
@@ -11313,19 +12078,20 @@ def test_kbd_real_pipeline_enter_opens_submenu_escape_closes():
     asyncio.run(run())
 
 
-def test_kbd_real_pipeline_escape_opens_quit_confirm_and_n_cancels():
+def test_kbd_real_pipeline_escape_opens_quit_confirm_and_n_cancels() -> None:
     """With nothing to collapse, Escape through the real pipeline pushes the
     quit-confirm ModalScreen (F4); 'n' dismisses it -- the top-level guard
     against an accidental exit, validated end-to-end through Textual's screen
     stack."""
     src = _fixture_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 40)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _section_model(scr).local_index()
             await pilot.pause()
+            assert isinstance(scr.wt_sel, ListSelection)
             scr.wt_sel.clear()
             scr.sel = ("BTN", 0)
             await _nf_settle(pilot, scr)
@@ -11340,19 +12106,20 @@ def test_kbd_real_pipeline_escape_opens_quit_confirm_and_n_cancels():
 
 
 @pytest.mark.guard
-def test_kbd_real_pipeline_ctrl_shift_rotates_pivot_via_binding():
+def test_kbd_real_pipeline_ctrl_shift_rotates_pivot_via_binding() -> None:
     """Ctrl+Shift+←/→ is owned by Textual BINDINGS (F3), no longer the manual
     dispatcher. Driven through the real pipeline it must still rotate the pivot
     (and round-trip) -- proving the binding action fires end-to-end (#88)."""
     src = _fixture_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 40)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            model = _section_model(scr)
+            scr.machine_idx = model.local_index()
             await pilot.pause()
-            if len(scr._left_pivots()) < 2:
+            if len(model._left_pivots()) < 2:
                 return                            # nothing to rotate between
             start = scr.htab
             await _nf_settle(pilot, scr)
@@ -11367,7 +12134,7 @@ def test_kbd_real_pipeline_ctrl_shift_rotates_pivot_via_binding():
 
 
 @pytest.mark.guard
-def test_kbd_real_pipeline_binding_gated_by_overlay():
+def test_kbd_real_pipeline_binding_gated_by_overlay() -> None:
     """A global binding must NOT fire while a modal overlay owns the keyboard.
     With the per-worktree action menu (a native ModalScreen, #88 F4) on the
     screen stack, *it* -- not the base PickerScreen -- is the active screen, so
@@ -11377,14 +12144,16 @@ def test_kbd_real_pipeline_binding_gated_by_overlay():
     dispatcher."""
     src = _fixture_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 40)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            model = _section_model(scr)
+            scr.machine_idx = model.local_index()
             await pilot.pause()
-            if len(scr._left_pivots()) < 2 or not scr.list_records():
+            if len(model._left_pivots()) < 2 or not model.list_records():
                 return
+            assert isinstance(scr.wt_sel, ListSelection)
             scr.wt_sel.clear()
             scr.sel = ("L", 0)
             await _nf_settle(pilot, scr)
@@ -11405,7 +12174,7 @@ def test_kbd_real_pipeline_binding_gated_by_overlay():
 
 
 
-def test_msgview_overlay_lists_full_session_ids_and_titles():
+def test_msgview_overlay_lists_full_session_ids_and_titles() -> None:
     """The recent-messages overlay lists each session's FULL id + title so the
     operator can copy an id out (terminal selection) for a manual
     ``copilot --resume <id>`` (session-lifecycle diagnostic legibility). The
@@ -11414,11 +12183,11 @@ def test_msgview_overlay_lists_full_session_ids_and_titles():
     full_head = "11111111-2222-3333-4444-555555555555"
     full_old = "66666666-7777-8888-9999-000000000000"
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 40)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _section_model(scr).local_index()
             await pilot.pause()
             rec = {"raw": {"id": "anomalous-potato-win-20260627-aaaa"},
                    "machine": "anomalous-potato", "env": "Win",
@@ -11437,8 +12206,11 @@ def test_msgview_overlay_lists_full_session_ids_and_titles():
             # The viewer is a native MsgViewScreen now (#88 F4): its panel
             # renders the engine-owned msgview state. Inspect the panel text
             # directly (PickerScreen.render no longer draws the overlay).
-            from worktree_manager.production_picker.picker_tui.engine import MsgViewScreen
-            out = MsgViewScreen(scr)._panel().renderable.plain
+            from rich.text import Text
+
+            renderable = MsgViewScreen(scr)._panel().renderable
+            assert isinstance(renderable, Text)
+            out = renderable.plain
             # Full ids are present (untruncated) for terminal copy.
             assert full_head in out
             assert full_old in out
@@ -11452,7 +12224,7 @@ def test_msgview_overlay_lists_full_session_ids_and_titles():
     asyncio.run(run())
 
 
-def test_global_binding_keys_bubble_without_crashing():
+def test_global_binding_keys_bubble_without_crashing() -> None:
     """Regression: the manual key dispatcher must NOT be named ``handle_key``
     -- that shadows Textual's ``Widget.handle_key`` coroutine, which ``_on_key``
     awaits to run the BINDINGS system. When a global BINDING key (Ctrl+←/→,
@@ -11462,11 +12234,11 @@ def test_global_binding_keys_bubble_without_crashing():
     the real key pipeline must dispatch cleanly."""
     src = _fixture_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 40)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _section_model(scr).local_index()
             await pilot.pause()
             # These route through Textual's native binding dispatch (the path
             # that crashed). None may raise.
@@ -11480,34 +12252,31 @@ def test_global_binding_keys_bubble_without_crashing():
     asyncio.run(run())
 
 
-def test_tick_services_deferred_nav_refresh():
+def test_tick_services_deferred_nav_refresh() -> None:
     """Held-arrow flood guard (dotfiles#948 follow-up): a cursor move marks the
     chrome dirty (``_nav_dirty``) instead of refreshing synchronously per key;
     the render tick coalesces it into a single refresh (and clears the flag), so
     key-repeat can never flood the SSH/tmux link with full-screen repaints."""
     src = _fixture_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 40)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _section_model(scr).local_index()
             await pilot.pause()
             scr._nav_dirty = True
-            calls = []
-            orig = scr.refresh
-            scr.refresh = lambda *a, **k: calls.append(1)
-            try:
+            calls: list[int] = []
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(scr, "refresh", lambda *a, **k: calls.append(1))
                 scr._tick()
-            finally:
-                scr.refresh = orig
             assert calls, "tick did not service the deferred nav refresh"
             assert scr._nav_dirty is False
 
     asyncio.run(run())
 
 
-def test_submit_error_screen_survives_a_bracketed_error_detail():
+def test_submit_error_screen_survives_a_bracketed_error_detail() -> None:
     """A live crash (operator report, 2026-10-05): ``SubmitErrorScreen`` used
     to pass its raw ``detail`` string straight to ``Static()``, whose default
     ``markup=True`` parses it as Rich/Textual markup. A submission failure's
@@ -11525,11 +12294,11 @@ def test_submit_error_screen_survives_a_bracketed_error_detail():
 
     src = _fixture_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 40)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _section_model(scr).local_index()
             await pilot.pause()
             await app.push_screen(
                 SubmitErrorScreen(
@@ -11548,7 +12317,34 @@ def test_submit_error_screen_survives_a_bracketed_error_detail():
     asyncio.run(run())
 
 
-def test_tick_pure_cosmetic_pulse_narrows_segment_refresh_to_chrome_and_body():
+def _track_section_refreshes(
+    screen: PickerScreen, segments: tuple[str, ...], touched: set[str], patch: pytest.MonkeyPatch,
+) -> None:
+    from typing import TypeVar
+
+    from textual.widget import Widget
+
+    _Result = TypeVar("_Result")
+
+    def track(
+        segment: str, original: Callable[_RunTestParams, _Result],
+    ) -> Callable[_RunTestParams, _Result]:
+        def tracked(*args: _RunTestParams.args, **kwargs: _RunTestParams.kwargs) -> _Result:
+            touched.add(segment)
+            return original(*args, **kwargs)
+
+        return tracked
+
+    for segment in segments:
+        if segment == "nf-body-data":
+            data = screen.query_one(f"#{segment}", _PickerNativeData)
+            patch.setattr(data, "refresh_data", track(segment, data.refresh_data))
+        else:
+            widget = screen.query_one(f"#{segment}", Widget)
+            patch.setattr(widget, "refresh", track(segment, widget.refresh))
+
+
+def test_tick_pure_cosmetic_pulse_narrows_segment_refresh_to_chrome_and_body() -> None:
     """pivot-streaming-transport Phase 4: a cosmetic-only idle tick (no busy
     state, no pending nav -- the ``frame % 5 == 0`` branch firing alone) must
     refresh ONLY the two segments that can actually depend on the clock-driven
@@ -11561,33 +12357,17 @@ def test_tick_pure_cosmetic_pulse_narrows_segment_refresh_to_chrome_and_body():
     all_segments = ("nf-title", "nf-pivots", "nf-chrome", "nf-machine",
                      "nf-buttons", "nf-body-data", "nf-footer")
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 40)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            scr.machine_idx = _section_model(scr).local_index()
             await pilot.pause()
 
-            widgets = {seg_id: scr.query_one(f"#{seg_id}") for seg_id in all_segments}
-            touched = set()
-
-            def _make_tracker(seg_id, widget, attr):
-                original = getattr(widget, attr)
-
-                def _tracked(*a, **k):
-                    touched.add(seg_id)
-                    return original(*a, **k)
-                return _tracked
-
-            def _patch_all():
-                for seg_id, widget in widgets.items():
-                    attr = "refresh_data" if seg_id == "nf-body-data" else "refresh"
-                    monkeypatch_targets.append((widget, attr, getattr(widget, attr)))
-                    object.__setattr__(widget, attr, _make_tracker(seg_id, widget, attr))
-
-            monkeypatch_targets = []
-            _patch_all()
+            touched: set[str] = set()
+            patch = pytest.MonkeyPatch()
             try:
+                _track_section_refreshes(scr, all_segments, touched, patch)
                 # Pure cosmetic pulse: no busy condition, no pending nav, only
                 # the periodic frame%5==0 branch can fire.
                 scr._busy_label = None
@@ -11610,13 +12390,12 @@ def test_tick_pure_cosmetic_pulse_narrows_segment_refresh_to_chrome_and_body():
                     f"busy-driven tick unexpectedly narrowed segments: {touched}")
             finally:
                 scr._busy_label = None
-                for widget, attr, original in monkeypatch_targets:
-                    object.__setattr__(widget, attr, original)
+                patch.undo()
 
     asyncio.run(run())
 
 
-def test_tick_narrowed_cause_never_marks_the_whole_screen_region_dirty():
+def test_tick_narrowed_cause_never_marks_the_whole_screen_region_dirty() -> None:
     """pivot-streaming-transport Phase 4 (correction over #5418/#5433):
     narrowing WHICH child segment widgets get refreshed is, on its own,
     provably unable to change Textual's full-vs-incremental compositor
@@ -11632,11 +12411,12 @@ def test_tick_narrowed_cause_never_marks_the_whole_screen_region_dirty():
     adds it, exactly like before Phase 4."""
     src = _fixture_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 40)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            model = _section_model(scr)
+            scr.machine_idx = model.local_index()
             await pilot.pause()
             full_region = scr.outer_size.region
 
@@ -11655,7 +12435,7 @@ def test_tick_narrowed_cause_never_marks_the_whole_screen_region_dirty():
             # Pure nav (narrowed): same guarantee.
             scr._dirty_regions.clear()
             scr.sel = ("L", 1)
-            scr._wt_track_focus()
+            model._wt_track_focus()
             scr._nav_dirty = True
             scr.frame = 1
             scr._tick()
@@ -11678,7 +12458,7 @@ def test_tick_narrowed_cause_never_marks_the_whole_screen_region_dirty():
     asyncio.run(run())
 
 
-def test_native_data_content_repaint_patches_one_row_without_a_full_rebuild():
+def test_native_data_content_repaint_patches_one_row_without_a_full_rebuild() -> None:
     """pivot-streaming-transport Phase 4: a background reconcile that changes
     one row's ``sess`` (LIVE column -- e.g. a mux attachment landing
     asynchronously, same id order, same state) must patch just that row via
@@ -11690,9 +12470,12 @@ def test_native_data_content_repaint_patches_one_row_without_a_full_rebuild():
     import datetime
     import types
 
-    from worktree_manager.production_picker.picker_tui import derive
+    from textual.visual import VisualType
 
-    def _multi_row_src():
+    from worktree_manager.production_picker.picker_tui import derive
+    from worktree_manager.production_picker.picker_tui.deferred_row import DeferredRow
+
+    def _multi_row_src() -> types.SimpleNamespace:
         derive.NOW = datetime.datetime(2026, 6, 27, 18, 0, 0)
         local = ("anomalous-potato", "Win")
         raws = [
@@ -11711,26 +12494,27 @@ def test_native_data_content_repaint_patches_one_row_without_a_full_rebuild():
         s.load = lambda: [derive.norm(w, *local) for w in raws]
         return s
 
-    async def run():
+    async def run() -> None:
         src = _multi_row_src()
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 40)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            model = _section_model(scr)
+            scr.machine_idx = model.local_index()
             await pilot.pause()
-            nl = scr.query_one("#nf-body-data")
+            nl = scr.query_one("#nf-body-data", _PickerNativeData)
 
-            rebuild_calls = []
+            rebuild_calls: list[int] = []
             original_rebuild = nl._rebuild
 
-            def _tracked_rebuild():
+            def _tracked_rebuild() -> None:
                 rebuild_calls.append(1)
-                return original_rebuild()
+                original_rebuild()
 
-            patch_calls = []
+            patch_calls: list[int] = []
             original_patch = nl.replace_option_prompt_at_index
 
-            def _tracked_patch(index, prompt):
+            def _tracked_patch(index: int, prompt: VisualType) -> _PickerNativeData:
                 patch_calls.append(index)
                 return original_patch(index, prompt)
 
@@ -11739,11 +12523,14 @@ def test_native_data_content_repaint_patches_one_row_without_a_full_rebuild():
             try:
                 # Capture row 2's key BEFORE mutating it, from the current,
                 # already-rendered data (not a post-hoc search by new value).
-                row2_before = next(r for r in scr.list_records()
+                row2_before = next(r for r in model.list_records()
                                     if r.get("id4", "").endswith("0002"))
-                rid2 = scr._row_key(row2_before)
+                rid2 = model._row_key(row2_before)
+                assert rid2 is not None
                 idx2_before = nl._l_rows[rid2][0]
-                assert "-" in nl.get_option_at_index(idx2_before).prompt.plain
+                before_prompt = nl.get_option_at_index(idx2_before).prompt
+                assert isinstance(before_prompt, DeferredRow)
+                assert "-" in before_prompt.plain
 
                 # Content-only change: row 2's mux attachment lands
                 # asynchronously (sess flips "-" -> "MUX(1)"), state
@@ -11753,7 +12540,7 @@ def test_native_data_content_repaint_patches_one_row_without_a_full_rebuild():
                 # / `self.data[i] = row`), not the raw source -- `live=False`
                 # never re-invokes `src.load()` on its own.
                 row2_live = next(w for w in scr.data
-                                  if scr._row_key(w) == rid2)
+                                  if model._row_key(w) == rid2)
                 row2_live["mux_session"] = True
                 row2_live["mux_attached"] = True
                 row2_live["mux_clients"] = 1
@@ -11768,8 +12555,9 @@ def test_native_data_content_repaint_patches_one_row_without_a_full_rebuild():
                     f"expected title/detail patches at index {idx2_before}, "
                     f"got {patch_calls}")
                 idx2 = nl._l_rows[rid2][0]
-                option = nl.get_option_at_index(idx2)
-                assert "MUX(1)" in option.prompt.plain, (
+                prompt = nl.get_option_at_index(idx2).prompt
+                assert isinstance(prompt, DeferredRow)
+                assert "MUX(1)" in prompt.plain, (
                     "the patched row's displayed text doesn't reflect the "
                     "new sess value -- the content-repaint fast path ran "
                     "but didn't actually update what's on screen")
@@ -11792,7 +12580,7 @@ def test_native_data_content_repaint_patches_one_row_without_a_full_rebuild():
     asyncio.run(run())
 
 
-def test_tick_pure_nav_narrows_segment_refresh_to_body_and_footer():
+def test_tick_pure_nav_narrows_segment_refresh_to_body_and_footer() -> None:
     """pivot-streaming-transport Phase 4: a pure in-list nav tick (``_nav_
     dirty`` set, no busy condition) must refresh ONLY ``nf-body-data`` and
     ``nf-footer`` -- the two segments empirically confirmed (a headless
@@ -11812,30 +12600,18 @@ def test_tick_pure_nav_narrows_segment_refresh_to_body_and_footer():
     all_segments = ("nf-title", "nf-pivots", "nf-chrome", "nf-machine",
                      "nf-buttons", "nf-body-data", "nf-footer")
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 40)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            model = _section_model(scr)
+            scr.machine_idx = model.local_index()
             await pilot.pause()
 
-            widgets = {seg_id: scr.query_one(f"#{seg_id}") for seg_id in all_segments}
-            touched = set()
-
-            def _make_tracker(seg_id, widget, attr):
-                original = getattr(widget, attr)
-
-                def _tracked(*a, **k):
-                    touched.add(seg_id)
-                    return original(*a, **k)
-                return _tracked
-
-            monkeypatch_targets = []
-            for seg_id, widget in widgets.items():
-                attr = "refresh_data" if seg_id == "nf-body-data" else "refresh"
-                monkeypatch_targets.append((widget, attr, getattr(widget, attr)))
-                object.__setattr__(widget, attr, _make_tracker(seg_id, widget, attr))
+            touched: set[str] = set()
+            patch = pytest.MonkeyPatch()
             try:
+                _track_section_refreshes(scr, all_segments, touched, patch)
                 # Pure nav: a real in-list cursor move (through the actual
                 # production call path, not a hand-set flag) sets
                 # `_nav_dirty`; no busy condition. No `await` happens between
@@ -11845,7 +12621,7 @@ def test_tick_pure_nav_narrows_segment_refresh_to_body_and_footer():
                 # tasks at an await point.
                 scr._busy_label = None
                 scr.sel = ("L", 1)
-                scr._wt_track_focus()
+                model._wt_track_focus()
                 scr._nav_dirty = True
                 scr.frame = 1  # not a multiple of 5 -- isolates the nav path
                 touched.clear()
@@ -11856,7 +12632,7 @@ def test_tick_pure_nav_narrows_segment_refresh_to_body_and_footer():
                 # A second, steady-state nav move (wt_sel already tracks
                 # focus from the move above) narrows identically.
                 scr.sel = ("L", 2)
-                scr._wt_track_focus()
+                model._wt_track_focus()
                 scr._nav_dirty = True
                 scr.frame = 2
                 touched.clear()
@@ -11874,13 +12650,14 @@ def test_tick_pure_nav_narrows_segment_refresh_to_body_and_footer():
                     f"busy+nav tick unexpectedly narrowed segments: {touched}")
             finally:
                 scr._busy_label = None
-                for widget, attr, original in monkeypatch_targets:
-                    object.__setattr__(widget, attr, original)
+                patch.undo()
 
     asyncio.run(run())
 
 
-def test_registered_pivot_grouped_columns_and_task_correlation(tmp_path, monkeypatch):
+def test_registered_pivot_grouped_columns_and_task_correlation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A grouped, account-scoped columns pivot: rows render under a
     section header, and the claiming worktree id is correlated to the owning
     worktree's title (the TASK column) via the Picker's worktree records."""
@@ -11907,7 +12684,7 @@ def test_registered_pivot_grouped_columns_and_task_correlation(tmp_path, monkeyp
     (d / "agent-codespaces.json").write_text(_json.dumps(manifest), encoding="utf-8")
     monkeypatch.setenv(pivots_mod.PIVOTS_DIR_ENV, str(d))
 
-    rows = [
+    rows: list[_Record] = [
         {"id": "cs1", "display": "my-feature", "status": "RUNNING",
          "worktree": "3bac", "group": "web-cs @ acct1"},
         {"id": "cs2", "display": "other", "status": "STALE",
@@ -11915,15 +12692,16 @@ def test_registered_pivot_grouped_columns_and_task_correlation(tmp_path, monkeyp
     ]
     src = _fixture_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 36)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            model = _section_model(scr)
+            scr.machine_idx = model.local_index()
             scr.data = [{"id4": "3bac", "title": "Add browser-mint to auth"}]
             scr._pivot_runtimes[scr.registered_pivots[0].name] = _FakeRuntime(rows)
             scr.htab = scr.htabs.index("CodeSpaces")
-            scr.sel = scr.default_sel()
+            scr.sel = model.default_sel()
             scr.refresh()
             await pilot.pause()
 
@@ -11935,11 +12713,12 @@ def test_registered_pivot_grouped_columns_and_task_correlation(tmp_path, monkeyp
     asyncio.run(run())
 
 
-def test_palette_style_reuses_worktree_state_palette():
+def test_palette_style_reuses_worktree_state_palette() -> None:
     from worktree_manager.production_picker.picker_tui.engine import (
         C_STATE,
-        _palette_style,
+        _palette_style as legacy_palette_style,
     )
+    _palette_style = cast(Callable[[str, str], str], legacy_palette_style)
     # The 'state' palette REUSES the Worktrees C_STATE colours.
     assert _palette_style("state", "RUNNING") == C_STATE["ACTIVE"]
     assert _palette_style("state", "stale") == C_STATE["WIP"]   # case-insensitive
@@ -11951,14 +12730,15 @@ def test_palette_style_reuses_worktree_state_palette():
     assert _palette_style("state", "???") == ""
 
 
-def test_palette_style_task_phase_distinguishes_paused_from_suspended():
+def test_palette_style_task_phase_distinguishes_paused_from_suspended() -> None:
     """Phase 7 follow-up (2026-09-29): a durable operator-set pause hold
     ("Paused") must render with its own colour, never the same as a
     system-Suspended task's teal or a Blocked task's amber."""
     from worktree_manager.production_picker.picker_tui.engine import (
         C_STATE,
-        _palette_style,
+        _palette_style as legacy_palette_style,
     )
+    _palette_style = cast(Callable[[str, str], str], legacy_palette_style)
     assert _palette_style("task_phase", "PAUSED") == C_STATE["ORPHAN"]
     assert _palette_style("task_phase", "paused") == C_STATE["ORPHAN"]
     assert _palette_style("task_phase", "SUSPENDED") == C_STATE["CONVO"]
@@ -11970,7 +12750,9 @@ def test_palette_style_task_phase_distinguishes_paused_from_suspended():
     )
 
 
-def test_codespaces_state_column_is_colour_coded(tmp_path, monkeypatch):
+def test_codespaces_state_column_is_colour_coded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The CodeSpaces STATE column renders each status in the reused Worktrees
     palette (a RUNNING cell carries the ACTIVE colour in the ANSI capture)."""
     import json as _json
@@ -11991,23 +12773,25 @@ def test_codespaces_state_column_is_colour_coded(tmp_path, monkeypatch):
     (d / "agent-codespaces.json").write_text(_json.dumps(manifest), encoding="utf-8")
     monkeypatch.setenv(pivots_mod.PIVOTS_DIR_ENV, str(d))
 
-    rows = [{"id": "cs1", "display": "feat", "status": "RUNNING"}]
+    rows: list[_Record] = [{"id": "cs1", "display": "feat", "status": "RUNNING"}]
     src = _fixture_source()
 
-    def _rgb(style):
+    def _rgb(style: str) -> str:
         from rich.style import Style
         c = Style.parse(style).color
+        assert c is not None
         t = c.get_truecolor()
         return f"{t.red};{t.green};{t.blue}"
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 36)) as pilot:
             scr = app.query_one(PickerScreen)
-            scr.machine_idx = scr.local_index()
+            model = _section_model(scr)
+            scr.machine_idx = model.local_index()
             scr._pivot_runtimes[scr.registered_pivots[0].name] = _FakeRuntime(rows)
             scr.htab = scr.htabs.index("CodeSpaces")
-            scr.sel = scr.default_sel()
+            scr.sel = model.default_sel()
             scr.refresh()
             await pilot.pause()
             ansi = pcap.screen_to_ansi(scr)
@@ -12027,7 +12811,7 @@ def test_codespaces_state_column_is_colour_coded(tmp_path, monkeypatch):
 # harness) by manipulating the tracked activity timestamp directly.
 
 
-def test_idle_timeout_exits_with_no_result_when_stale(monkeypatch):
+def test_idle_timeout_exits_with_no_result_when_stale(monkeypatch: pytest.MonkeyPatch) -> None:
     """A Picker whose last recorded input activity is older than the
     configured idle timeout self-exits with no launch decision -- the same
     outcome as the user confirming "quit" without selecting anything."""
@@ -12036,7 +12820,7 @@ def test_idle_timeout_exits_with_no_result_when_stale(monkeypatch):
     monkeypatch.setattr(eng, "IDLE_TIMEOUT_SECS", 60.0)
     src = _fixture_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 40)):
             app._last_input_activity = time.monotonic() - 3600
@@ -12046,19 +12830,19 @@ def test_idle_timeout_exits_with_no_result_when_stale(monkeypatch):
     asyncio.run(run())
 
 
-def test_idle_timeout_does_not_exit_when_recently_active(monkeypatch):
+def test_idle_timeout_does_not_exit_when_recently_active(monkeypatch: pytest.MonkeyPatch) -> None:
     """A Picker with recent activity must never be exited by the idle check,
     regardless of how frequently the periodic timer polls it."""
     from worktree_manager.production_picker.picker_tui import engine as eng
 
     monkeypatch.setattr(eng, "IDLE_TIMEOUT_SECS", 60.0)
     src = _fixture_source()
-    exited = []
+    exited: list[bool] = []
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 40)):
-            app.exit = lambda *a, **k: exited.append(True)
+            monkeypatch.setattr(app, "exit", lambda *a, **k: exited.append(True))
             app._last_input_activity = time.monotonic()
             app._check_idle_timeout()
 
@@ -12066,7 +12850,7 @@ def test_idle_timeout_does_not_exit_when_recently_active(monkeypatch):
     assert exited == []
 
 
-def test_idle_timeout_disabled_by_nonpositive_value(monkeypatch):
+def test_idle_timeout_disabled_by_nonpositive_value(monkeypatch: pytest.MonkeyPatch) -> None:
     """`AGENT_WORKTREES_PICKER_IDLE_TIMEOUT_SECONDS <= 0` disables the check
     entirely, mirroring `_poll_secs`'s own disable idiom -- a Picker must
     never self-exit no matter how long it sits with no configured timeout."""
@@ -12074,12 +12858,12 @@ def test_idle_timeout_disabled_by_nonpositive_value(monkeypatch):
 
     monkeypatch.setattr(eng, "IDLE_TIMEOUT_SECS", 0.0)
     src = _fixture_source()
-    exited = []
+    exited: list[bool] = []
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 40)):
-            app.exit = lambda *a, **k: exited.append(True)
+            monkeypatch.setattr(app, "exit", lambda *a, **k: exited.append(True))
             app._last_input_activity = time.monotonic() - 10_000_000
             app._check_idle_timeout()
 
@@ -12087,13 +12871,13 @@ def test_idle_timeout_disabled_by_nonpositive_value(monkeypatch):
     assert exited == []
 
 
-def test_real_key_press_resets_idle_activity_clock():
+def test_real_key_press_resets_idle_activity_clock() -> None:
     """A genuine key event -- what the App's own `on_event` override is
     supposed to treat as activity -- must push the tracked timestamp forward,
     proving the idle clock is wired to real input and not just app startup."""
     src = _fixture_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 40)) as pilot:
             app._last_input_activity = time.monotonic() - 10_000
@@ -12104,14 +12888,14 @@ def test_real_key_press_resets_idle_activity_clock():
     asyncio.run(run())
 
 
-def test_background_poll_timer_does_not_count_as_activity():
+def test_background_poll_timer_does_not_count_as_activity() -> None:
     """The screen's own frequent internal repaint tick (`_tick`, 100ms) must
     NOT reset the idle-activity clock -- only real input events may, or the
     idle timeout could never fire in a picker just sitting open and
     rendering."""
     src = _fixture_source()
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(src, live=False)
         async with app.run_test(size=(118, 40)) as pilot:
             scr = app.query_one(PickerScreen)
@@ -12126,7 +12910,7 @@ def test_background_poll_timer_does_not_count_as_activity():
     asyncio.run(run())
 
 
-def test_idle_timeout_secs_env_override(monkeypatch):
+def test_idle_timeout_secs_env_override(monkeypatch: pytest.MonkeyPatch) -> None:
     """`AGENT_WORKTREES_PICKER_IDLE_TIMEOUT_SECONDS` overrides the default,
     and a malformed value degrades to the documented default rather than
     raising -- mirroring `_poll_secs`'s own malformed-value behavior."""

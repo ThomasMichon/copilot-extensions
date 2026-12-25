@@ -4,21 +4,28 @@ from __future__ import annotations
 
 import argparse
 import json
+from collections.abc import Callable
 from pathlib import Path
 import sys
+from typing import Any
 
 from .pr_ado_remediation import RemediationError
 from .providers.base import ProviderError
 
 
-def _file(path):
+def _file(path: str | Path) -> str:
     file = Path(path)
     if file.stat().st_size > 65536:
         raise RemediationError("Input file exceeds 64 KiB")
     return file.read_text(encoding="utf-8")
 
 
-def dispatch(argv: list[str], *, state_dir=None, remediator_factory=None) -> int | None:
+def dispatch(
+    argv: list[str],
+    *,
+    state_dir: Path | None = None,
+    remediator_factory: Callable[..., Any] | None = None,
+) -> int | None:
     if not argv or argv[0] not in ("reply", "requeue"):
         return None
     verb = argv[0]
@@ -43,14 +50,13 @@ def dispatch(argv: list[str], *, state_dir=None, remediator_factory=None) -> int
     except SystemExit as exc:
         return int(exc.code or 0)
     try:
-        from .pr_read_context import load_read_config
-        from .pr_config import resolve_repo_config_for_slug
+        from .pr_read_context import load_read_config, resolve_read_repo_config
         from .providers import account_token_for_slug, get_provider
         from .providers.azure_remediation import Remediator
 
         config = load_read_config(Path(args.config) if args.config else None)
-        resolution = resolve_repo_config_for_slug(config, args.repo)
-        if not resolution.resolved:
+        resolution = resolve_read_repo_config(config, args.repo, explicit=bool(args.config))
+        if not resolution.resolved or resolution.repo_config is None:
             raise RemediationError(resolution.error or "Target PR binding is unresolved")
         binding = resolution.repo_config.pr
         if binding.provider != "azure-devops":
@@ -71,7 +77,11 @@ def dispatch(argv: list[str], *, state_dir=None, remediator_factory=None) -> int
         print(json.dumps(result))
         return 0 if result["state"] == "verified" else 1
     except (RemediationError, ProviderError, ValueError, OSError) as exc:
-        message = str(exc) if isinstance(exc, (ValueError, ProviderError)) else "Local remediation state/input is unavailable"
+        message = (
+            str(exc)
+            if isinstance(exc, (ValueError, ProviderError))
+            else "Local remediation state/input is unavailable"
+        )
         if args.json:
             print(json.dumps({"state": "refused_or_unknown", "error": message}))
         else:

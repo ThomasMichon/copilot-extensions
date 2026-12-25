@@ -12,6 +12,96 @@
   #11081 (guarded native telemetry adoption), #11119 (local hourly health store),
   #11157 (passive owner observations)
 
+## Goal
+
+**Root goal:** Agent Machines provides an out-of-band hourly machine-health
+history, supported portable preferences and telemetry/service reports that
+remain useful when interactive agents, SSH or Gateway access are unavailable.
+This is the delivery outcome, not the current implementation or rollout slice.
+
+**Root source:** the operator's
+[standing heartbeat intent](inception-transcript.md#standing-heartbeat-intent),
+preserved verbatim:
+
+> We should come up with a scheme by which each machine emits periodic health checks into a designated slot on OneDrive. Keep 7-days worth of history, once an hour (for 24x7 total update slots). We need to know health of SSH, Gateway visibility, auth status, active agent count, etc. Lack of an update indicates an outage, liekly due to a machine restarting or going offline. Then we need to report any diagosed errors within those hourly blocks. OneDrive can be used as a high-latency multicast broadcaster so all machines know the status of all others, even if SSH or the Gateway are down. This is a good addendum to the Telemetry and Logging visions in Copilot Extensions. Since we already rely on OneDrive as the default Vault carrier, we can also treat it as a Health Heartbeat carrier, and a user-side Preferences carrier.
+
+The later requests and narrowing remain in [Request](#request) and its linked
+capture. This charter does not reinterpret suspected outages as proven causes,
+require a Vault runtime, or enlarge any activation or publication authority.
+
+**Kind:** completion. The implementation request sets a finite capability
+delivery goal; it does not assign this agent an indefinite monitoring service.
+
+### Acceptance
+
+- Preserve 168 absolute UTC hourly slots and source ages through the explicitly
+  selected carrier, with actual peer receipt and useful last-known reports
+  independent of interactive agents, SSH and Gateway availability. Missing,
+  delayed and conflicted observations remain explicit, not invented uptime.
+- Distinguish SSH direction and proof age, Gateway visibility, authorization,
+  credential readiness and logical active agents through their existing owners;
+  unsupported or missing evidence stays unknown, and diagnoses remain separate
+  from symptoms and hypotheses.
+- Exchange the four supported nonsecret preference domains through their native
+  configuration owners, including canonical harness-to-knowledge defaults and
+  per-machine overrides, without silently binding, activating or remediating.
+- Aggregate genuine retained telemetry and versioned installable-service hourly
+  contributions into bounded diagnostic, performance and reliability reports.
+  Preserve privacy, independent schema/transport qualification and local-only
+  operation; add no essential resident collector.
+- Resolve every [Plan](#plan) and [Validation Plan](#validation-plan) item with
+  its required review, source, release, installed, platform, native execution
+  and carrier/peer evidence, or an explicit transfer to a named tracked
+  objective. Existing scope and activation gates remain independent.
+
+### Finalization criterion
+
+The acceptance above and every Plan/Validation Plan item are resolved or
+explicitly transferred under the effort lifecycle, the effort is marked Done,
+and its delivery and resource obligations are settled through their owners.
+Only then may its worktrees be finalized. A merged child PR, installed report,
+single successful hourly run or restart is not that finish line.
+
+### Now
+
+The installed local Windows collection/report slice has recorded verification.
+The Linux retained finite-action foundation, native enrollment and pair-recovery
+source and bounded native fixture are merged. The real-user-manager packet now
+passes closed installed CLI execution, two finite calendar cycles,
+replacement/rollback and exact cleanup. Its first native run exposed an empty
+no-job readback value; #13794 merged the source fix and regression checks.
+The next opt-in packet now proves disabled-pair publisher-exit recovery,
+persistent late-start coalescing, actual unwritable-store staging refusal and
+the unchanged manager startup deadline; #13803 merged that qualification.
+The three-case packet merged in #13815 proves a second start during actual collection,
+the installed action's own child deadline and fresh-CLI fencing until the
+original owner settles a faulted native-client acknowledgement. Actual
+native-client death remains unqualified; acknowledgement injection is not
+process-death evidence. No provisioning or production enrollment is included.
+The [owner-bounded probe amendment](domain-probes.md) defines one outbound
+SSH owner -> local slot -> age-qualified report flow. Agent SSH provides the
+explicit direct-key-file operation and selected-runtime declaration. The bounded
+Windows unresponsive-peer control is qualified. The opt-in positive-authentication
+packet now passes on Windows and Linux: actual fixed-action completion,
+strict-host-key and denied-key refusals, input preservation, copied-wheel
+execution and exact process/listener settlement. Native qualification exposed
+inherited Windows POSIX descriptor state; the provider now removes only that
+foreign table from its child environment, preserving unrelated values.
+The copied package is not proof of a live selected installation or rollout.
+Complete selected-runtime qualification before collection-policy adoption and
+the complete age-qualified report flow.
+The remaining native-death, installed-provider and adoption gates stay explicit.
+Receiver selection and broader carrier, preference and domain gates remain open.
+Preserve current operator holds and the local-only result; do not infer new
+receiving, binding, credential or rollout authority.
+
+### Return
+
+After each narrower research, fix, validation or maintenance slice, return to
+the first unmet outcome in this effort's Plan and Validation Plan. Resume a held
+operation only after its applicable authoritative release, not because a child
+phase finished or a session restarted.
+
 ## Guiding Intent
 
 Make machine outages diagnosable without making monitoring another essential
@@ -149,6 +239,30 @@ attendance or block publication, CI or an enrollment decision. No admin/CI
 bypass or fabricated visual pass is permitted. Independent deployment and
 enrollment authority/holds remain unchanged.
 
+A subsequent explicit operator answer selects an existing Linux test venue and
+approves bounded fixture-only native unit creation, execution and removal there.
+Use its already-running user manager, unique isolated service/timer names, finite
+leases and exact cleanup. This excludes `sudo`, lingering, provisioning, existing
+units/services, credentials, carrier writes, rollout and production enrollment.
+The exact private venue selector and approval response remain in adopter records;
+this grant does not release receiving or carrier-selection holds.
+
+A subsequent explicit answer permits test-only preparation in a new private
+timestamped directory: a pinned source packet, private test tools/dependencies
+and the canonical fixture. Global installs, shell/profile changes, `sudo`,
+host provisioning and existing-service changes remain excluded. This preparation
+authority does not broaden the already-approved finite fixture-unit scope.
+
+A later explicit answer approves the authenticated-command SSH fixture on the
+selected Windows and Linux test venues, including bounded fixture revisions
+and retries. Only disposable test keys in private temporary folders, an
+already-installed native SSH server on loopback for at most 60 seconds per
+test, the provider's fixed `exit 0`, and exact process/listener cleanup are
+covered. Production credentials, existing SSH configuration/services, installs,
+elevation, rollout, carrier and receiving changes remain excluded; missing
+native prerequisites are reported rather than installed. Exact private venue
+selectors and the original approval remain with the adopter.
+
 ## Plan
 
 ### Phase 1 - Reviewed architecture and design
@@ -219,6 +333,8 @@ enrollment authority/holds remain unchanged.
   local staging authority and one shared admission/deadline.
 - [ ] Refine diagnosed-outage controls with operator input; retain symptoms,
   hypotheses and confirmed causes separately.
+- [x] Review the [owner-bounded domain-probe amendment](domain-probes.md)
+  before expanding the SSH provider or collection policy.
 - [ ] Implement bounded domain probes and the 168-slot store, using exact
   existing owners and no remediation or new resident process.
 - [x] Add independently enrolled Windows native execution through Agent Machines
@@ -230,6 +346,9 @@ enrollment authority/holds remain unchanged.
 - [x] Qualify isolated Windows scheduler execution, results, launch mechanism,
   overlap, deadlines, Unicode paths and exact cleanup; merge the reviewed source.
   Keep installed-runtime retention/replacement and production enrollment separate.
+- [x] Review the [installed Linux enrollment amendment](local-collection.md#installed-linux-job-enrollment).
+- [ ] Prove the Linux retained runtime and native pair lifecycle before any separately
+  authorized Linux adoption; mocked adapter checks do not qualify systemd.
 - [ ] Qualify the selected carrier's delayed delivery, weekly slot reuse,
   conflicts, offline catch-up and reader-side outage reporting.
 - [ ] Obtain activation authority for the selected cohort, prove actual hourly
@@ -247,6 +366,8 @@ enrollment authority/holds remain unchanged.
   report cost and bound storage, scan work, runtime and scheduled overlap.
 - [ ] Outages: exercise the [design controls](design.md#outage-derived-controls),
   including a live process with an unresponsive SSH path and an impaired carrier.
+- [ ] Domain probes: prove the [SSH provider and complete consumer controls](domain-probes.md#dependency-ordered-delivery-and-validation),
+  including no mutation, shared deadlines, mixed versions and preserved proof age.
 - [ ] Platforms: portable unit contracts plus isolated Windows/Linux native
   one-shot, scheduling, launch-mechanism and cleanup qualification before
   enrollment; record opportunistic visual coverage separately without an
@@ -271,6 +392,263 @@ semantics; Manager renders cached reports; Worktrees contributes observations.
 The [owner comparison](architecture.md#owner-decision) explains this choice.
 
 ## Journal
+
+### 2026-11-21 - Native SSH authentication and copied-provider qualification
+- The source packet passes 29 focused Windows controls in 47.63 seconds and
+  29 Linux controls in 42.23 seconds. Extending it to a copied wheel passes
+  the two native Windows cases in 53.96 seconds and all 29 Linux controls in
+  42.77 seconds. Preparation and exact cleanup are additional runner costs.
+- The explicitly approved fixture uses disposable test keys, an existing
+  native server on a finite loopback port and the provider's unchanged fixed
+  action. No existing SSH profiles, authorization, services or production
+  credentials are changed. Every observation preserves its inputs; native
+  settlement and listener closure are asserted even after assertion failure.
+- A sanitized native-client control distinguished prompt strict-host-key
+  refusal from the provider's timeout with inherited Windows descriptor
+  state. The provider now applies the existing SSH owner's child-only
+  descriptor exclusion; a focused regression preserves unrelated environment
+  values and the original parent environment.
+- Earlier fixture failures exposed an overly broad temporary-directory ACL
+  and synthetic environment username, both corrected through existing native
+  owners. A fresh-process assertion also rejected the runner's editable
+  package as installed proof. The final package check builds a copied wheel,
+  verifies its import origin and capability resource, and completes the real
+  action from that isolated package.
+- These are native-source and copied-package results, not release, live
+  selected-runtime adoption, collection-policy migration or rollout.
+  The parent domain, platform, carrier and preference gates remain open.
+
+### 2026-11-21 - Bounded SSH observation provider source
+- Merged #13830 as `43bcb8131b59cbeeca03911241ee3f2f5179c77d` after
+  exact-head Copilot approval with no active findings, resolved threads and
+  all required/provider checks green. A concurrent base-branch change refused
+  the first merge attempt; refreshed live gates permitted the managed retry.
+- The provider observes one explicit literal direct key-file route with
+  strict existing-host-key verification, no ambient config/helper evaluation,
+  bounded owned execution and content-minimized outbound proof. Malformed
+  identity, profile and known-hosts paths refuse before filesystem access.
+- Sixty-two focused cases pass in 13.45 seconds, or 118.97 seconds including
+  preparation and exact cleanup. The actual Windows SSH client reaches a
+  private live SSH-banner fixture and times out without inventing authenticated
+  proof or changing its files. Strict Python 3.10 checking passes for both
+  platform targets; lint, install-contract and documentation checks pass.
+- Successful native authentication, Linux native and installed-runtime support
+  remain unqualified. No collection-policy migration, existing route/job,
+  credential, carrier, receiving or rollout change is included. Re-read the
+  parent Goal and Plan/Validation items; qualify the provider before adopting
+  the v3 collector. The umbrella issue remains open.
+
+### 2026-11-21 - Owner-bounded domain-probe plan reviewed
+- Merged #13823 as `d2996337f8c4ea8cef97dec026196e1fcbccaa4a` after
+  exact-head Copilot approval with no findings and all provider checks green.
+  Documentation consistency and whitespace checks passed. This is reviewed
+  intent only: the SSH observation contract, v3 collection policy and complete
+  consumer flow are not implemented or activated.
+- Re-read the parent Goal and open Plan/Validation items after merge. Continue
+  with the SSH provider first; no live route, existing job, credential,
+  receiving, carrier or rollout changes follow from this source gate.
+
+### 2026-11-21 - Actual overlap, child deadline and settlement acknowledgement
+- Merged #13815 as `133e3217ba9ab9ba8453e5eb6896aa6ac2ffd69b` after
+  exact-head Copilot approval with no findings and all provider checks green.
+  The rebased three-case packet passed in 76.17 seconds, or 82.95 seconds
+  including preparation and exact cleanup, after upstream retained-helper
+  changes. Twelve affected helper controls and both strict platform targets
+  also passed again.
+- A superseded direct source-attribution failure was reconciled using the
+  documented PR-scoped metadata workflow. Its replacement passed before merge;
+  no source push, CI bypass or review bypass beyond normal Maintainer
+  self-merge authority was used. The umbrella issue remains open.
+- Three focused native cases pass in 75.38 seconds, or 82.61 seconds including
+  runner preparation and exact cleanup. The previous seven settled cases were
+  not rerun without changed behavior. Twenty-two portable/listener controls
+  pass, with eleven explicit platform/optional-producer skips; strict checks
+  cover all three touched Python files on Linux and Windows, and lint and all
+  thirteen installation contracts pass.
+- While the real installed collector waits for a loopback response, a second
+  native start preserves its active PID and invocation. Exactly one request and
+  one successful observation revision result. The finite timer remains loaded
+  for result readback, with both triggers outside this manual check.
+- Stalling only the disposable installed collection child's entry exercises the
+  unchanged production action and native deadlines. The action returns 124,
+  the manager reports exit failure rather than its own startup timeout, the
+  child is gone and the store bytes remain unchanged.
+- A real successful native reload with deliberately withheld settlement
+  acknowledgement retains the durable fence. A fresh installed CLI refuses,
+  and the reference owner reports its pending transaction. Original-owner
+  cleanup then permits fresh-CLI disabled recovery and final reference release.
+  This is fault-injected acknowledgement qualification, not actual client death.
+- Initial fixture assumptions about unloaded result retention and reading
+  references during a pending transaction were corrected without weakening
+  production readback or recovery fences. Failed and successful runs all retain
+  their exact cleanup evidence. No parent platform, hourly, carrier or preference
+  acceptance item closes, and no activation or receiving hold changes.
+
+### 2026-11-21 - Native interruption, storage and late-start controls
+- Merged #13803 as `77fbc8d0c7a29556d5418d985bcdbbf603ca34ec` after
+  exact-head Copilot approval, no review findings and all required CI green.
+  The complete rebased seven-case native packet passed in 224.66 seconds, or
+  230 seconds including preparation and exact cleanup. Twelve portable
+  controls, strict Linux/Windows checks, lint and all installation contracts
+  passed; Windows native skips are not Linux evidence.
+- Two real publisher-exit cases pass through fresh installed CLI processes after
+  the first unit file is durably published. Convergence completes the approved
+  disabled pair and retains its runtime reference; explicit removal clears the
+  partial pair and reference. Exact final cleanup settles both.
+- A real unwritable store with a requested loopback observation reports native
+  exit failure without modifying store bytes. The unchanged manager startup
+  deadline terminates a fixture-only pre-start child; no collection is falsely
+  reported and exact pair cleanup succeeds. Both cases pass.
+- A stopped persistent timer misses both finite absolute UTC triggers, then
+  resumes as exactly one collection and one observed hour. No per-trigger
+  replay or historical uptime is invented; cleanup releases the pair.
+- Initial fixture assertions incorrectly expected disabled recovery to roll
+  back, and an empty collection policy made the first storage control a no-op.
+  Corrected the expected consent-preserving state and required real observation
+  staging. These were test-preparation failures, not product regressions;
+  their evidence and successful exact cleanups remain distinct.
+- This is not active-collection overlap, a collector-child deadline or unknown
+  native-client cleanup recovery qualification. Those and actual hourly,
+  carrier and broader domain/preference acceptance remain open.
+
+### 2026-11-21 - Real Linux installed packet qualified
+- Merged #13794 as `306bab03cd7c0fb33e7370d1e905f8566d5a6767` after
+  exact-head Copilot approval, no review findings and all required CI green.
+  The complete rebased execution packet passed both native cases in 78.55
+  seconds, or 83.93 seconds including runner preparation and cleanup. Refreshed
+  focused tests, strict Linux/Windows checks, lint and installation contracts
+  also passed. Source merge is not release availability or rollout.
+- The first native run failed at initial readback before unit creation:
+  the real user manager reports no pending job as an empty `Job` property.
+  The adapter incorrectly accepted only zero. Exact read-only reconciliation
+  confirmed both failed-preflight pairs absent and inactive.
+- Accept empty or zero no-job values while retaining refusal of queued or
+  unrecognized values. Eighty focused adapter, enrollment and finite-fixture
+  controls pass. The unchanged native assertions then pass both installed
+  cases in 78.39 seconds, with 83.47 seconds including runner preparation and
+  cleanup.
+- The packet proves normal disabled installed CLI enrollment/collection/removal,
+  two absolute UTC calendar cycles, retained execution after build-input
+  removal, failed replacement with confirmed rollback, successful replacement
+  and successor execution. Both exact pair cleanup receipts report no
+  configuration, active instance or unconfirmed native cleanup.
+- Retain the initial failure and successful candidate evidence separately.
+  A preparation retry refused an already-used JUnit directory before collection;
+  run-specific evidence paths resolved it without changing native assertions.
+  Interruption recovery, late-start/overlap, deadline/storage failures and
+  actual hourly publication remain open. No production enrollment, carrier
+  publication or receiving authority follows from this fixture result.
+
+### 2026-11-20 - Selected native test route available
+- Restored the selected test route through its existing setup and connectivity
+  owners, retaining the existing identity and preserving unrelated SSH profiles.
+  Authenticated native commands and the existing user manager pass readback.
+- Distinguished a redirected Windows caller-context stall from the healthy
+  route; qualified native SSH controls and the normal consumer in a fresh
+  invocation context both complete. This is not a deployed caller-code fix.
+- The route prerequisite is resolved, not the Linux installed-job acceptance.
+  Native fixture execution, cleanup and remaining platform/failure/hourly
+  evidence still need qualification. No production enrollment, carrier or
+  receiving gate is released.
+
+### 2026-11-19 - Linux fixture source merged; execution boundary remains open
+- Merged #13424 as `a19894bde47f026a21da8798b88f07f95915425c` after
+  exact-head Copilot approval, resolved threads and required CI. A newer
+  metadata-triggered CI run had to finish before managed completion; no CI gate
+  was bypassed.
+- Review corrections include the shipped retained-runtime archive, retry of
+  only transient pending native jobs within the unchanged polling deadline,
+  and explicit host-state opt-in for the approved config/evidence paths.
+  Eleven focused controls pass; the two Linux-native cases remain skipped.
+- Reconciled the accepted squash history only after verifying all local
+  additions/removals exactly match the merged patch, preserving unrelated
+  upstream documentation. The real Linux execution boundary remains
+  unavailable; no platform, carrier or parent acceptance item closes.
+
+### 2026-11-19 - Bounded Linux native fixture prepared
+- Prepared an opt-in closed installed-CLI and real-user-manager packet with
+  isolated installation-owned units, two absolute UTC trigger instants,
+  interpreter expiry and exact reference-settled cleanup. Persistent per-case
+  recovery records remain outside disposable runner storage.
+- Eleven focused controls pass, including actual retained-helper construction,
+  interpreter expiry acceptance/refusal and bounded pending-job polling;
+  both Linux-native cases skip on the source validation platform.
+  Whole-file strict Linux/Windows checks, lint and installation contracts pass.
+- The configured native route did not establish access. Real Linux execution,
+  interruption, failure and hourly acceptance remain open; preparing this
+  reproducible flow is not native qualification or rollout. No parent Plan or
+  Validation Plan item closes, and existing holds remain unchanged.
+
+### 2026-11-19 - Linux enrollment source merged; native qualification remains open
+- Merged #13316 as `623c9b776b40244577ce88d79d84440ffe8e8142` after
+  exact-head required CI and a clean owner-authored Comment verdict. All five
+  inline findings were resolved; the additional stop-time drift and interrupted
+  publication observations were addressed in the source.
+- Final focused validation passed 118 portable enrollment/native-adapter controls,
+  including the existing Windows enrollment set, plus 41 actor-free composition
+  controls, strict Linux/Windows checks and lint. These are source controls,
+  not actual systemd or Linux process-death qualification.
+- Recovery separates synchronous publication custody, native client cleanup and
+  queued manager work. Withdrawal does not require collection readiness; exact
+  unit contents and identities survive drift refusal. Unknown native cleanup
+  retains its fence and runtime references.
+- The next platform gate remains the normal installed CLI in an isolated real
+  user manager: closed retained execution, fresh enrollment, replacement and
+  rollback, two periodic cycles, failure controls and exact cleanup. No parent
+  Plan or Validation Plan item closes from this source merge. Target authority,
+  carrier selection, publication, receiving and peer-receipt gates are unchanged.
+
+### 2026-11-18 - Linux enrollment and pair-recovery source controls
+- Extended the existing enrollment/reference transaction with explicit
+  Linux version-2 state, derived local UID and an installation-owned user
+  service/timer adapter. Windows version-1 state and task semantics remain
+  isolated; no consent is inferred from a different platform.
+- Portable controls exercise preview, normal CLI, unchanged active actions,
+  immutable selection, compatible replacement/rollback, interrupted pair
+  publication, deliberate withdrawal and unknown manager/cgroup settlement.
+  The existing 41 actor-free composition controls pass without adding native
+  actors or expanding that packet's node admission.
+- Updated the consumer and resource guides to name support and limitations.
+  Real user-manager/installed execution, accelerated native cycles, clean-room
+  first adoption and target rollout remain unqualified. This source milestone
+  closes no parent platform or carrier acceptance item and changes no
+  receiving, credential or deployment authority.
+
+### 2026-11-18 - Linux retained finite-action foundation
+- #13298 merged as `79aaaef34fe837ad3f81d4671416dc1998616d9e` after exact-head
+  Copilot approval with no active findings and green required CI. The source
+  adds immutable pair rendering, finite Linux execution and bounded installed
+  capability reading; native enrollment still refuses.
+- Focused controls cover executable-path escaping, canonical interpreter
+  selection, actual immutable metadata hardlinks, file replacement, support
+  loss and owned budgets. Strict changed-file checks pass for both platform
+  targets; these are not native systemd or installed Linux qualification.
+- The open Linux Plan and platform Validation items remain open. Continue with
+  platform-isolated enrollment state and the native pair adapter under the
+  reviewed amendment, then prove the real installed/user-manager flow before
+  any separately authorized adoption. No receiving, service or rollout change
+  was performed.
+
+### 2026-11-17 - Completion charter made explicit
+- #12948 merged after current-head Copilot approval with no findings and green
+  required CI. The Goal now preserves the original operator wording and names
+  the completion kind, acceptance, finalization criterion, current slice and
+  return to unmet parent outcomes.
+- This documentation change does not complete an implementation or validation
+  item, change an owner, activate a carrier or release a receiving-selection
+  hold. Continue from the existing Plan and Validation Plan under unchanged
+  authority rather than treating charter maintenance as the delivery outcome.
+- Selected the existing Linux platform gap as the next source-side slice.
+  Inert definitions exist, but installed selection, account/schema validation
+  and resource convergence are Windows-only. Proposed reuse of the enrollment
+  transaction and runtime-reference owners with a Linux native adapter; the
+  amendment must clear review before implementation. No Linux registration,
+  runtime installation, carrier write or receiving change was performed.
+- #12979 merged as `43e7dabf568f901842f1989ec13ae96f49ffd7ea` after exact-head
+  Copilot approval with no findings and green required CI. Pulled forward onto
+  the reviewed design. Linux runtime selection, platform-isolated enrollment
+  state, native implementation and real-user-manager qualification are next;
+  the platform acceptance is not satisfied by this design review.
 
 ### 2026-11-05 - Inception and source inventory
 - Claimed #10873 after deduplicating heartbeat/capture work.

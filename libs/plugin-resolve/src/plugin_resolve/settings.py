@@ -50,18 +50,19 @@ def _load_json(path: Path) -> dict[str, Any] | None:
         return None
 
 
-def read_repo_settings(repo_dir: str | Path) -> RepoPluginSettings:
-    """Merge a repo's plugin settings across both conventions (native preferred).
+COMMITTED_SETTINGS_RELS: tuple[tuple[str, ...], ...] = tuple(
+    rel for rel in SETTINGS_RELS if rel[-1] != "settings.local.json"
+)
 
-    Reads ``SETTINGS_RELS`` in order (Claude first, native last) and folds each
-    file's ``enabledPlugins`` / ``extraKnownMarketplaces`` in with **last-file-wins**
-    semantics -- so native overrides Claude, and ``settings.local.json`` overrides
-    ``settings.json`` within a convention. Fail-safe -> empty settings.
-    """
+
+def _read_settings(
+    repo_dir: str | Path,
+    rels: tuple[tuple[str, ...], ...],
+) -> RepoPluginSettings:
     base = Path(repo_dir)
     enabled: dict[str, bool] = {}
     marketplaces: dict[str, dict[str, Any]] = {}
-    for rel in SETTINGS_RELS:
+    for rel in rels:
         data = _load_json(base.joinpath(*rel))
         if not data:
             continue
@@ -76,6 +77,22 @@ def read_repo_settings(repo_dir: str | Path) -> RepoPluginSettings:
                 if isinstance(k, str) and isinstance(v, dict):
                     marketplaces[k] = v
     return RepoPluginSettings(enabled=enabled, marketplaces=marketplaces)
+
+
+def read_repo_settings(repo_dir: str | Path) -> RepoPluginSettings:
+    """Merge a repo's plugin settings across both conventions (native preferred).
+
+    Reads ``SETTINGS_RELS`` in order (Claude first, native last) and folds each
+    file's ``enabledPlugins`` / ``extraKnownMarketplaces`` in with **last-file-wins**
+    semantics -- so native overrides Claude, and ``settings.local.json`` overrides
+    ``settings.json`` within a convention. Fail-safe -> empty settings.
+    """
+    return _read_settings(repo_dir, SETTINGS_RELS)
+
+
+def read_committed_repo_settings(repo_dir: str | Path) -> RepoPluginSettings:
+    """Merge only committed (non-``.local``) repo plugin settings across both conventions."""
+    return _read_settings(repo_dir, COMMITTED_SETTINGS_RELS)
 
 
 def split_source(source: str) -> tuple[str, str]:

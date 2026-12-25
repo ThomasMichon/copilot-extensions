@@ -14,9 +14,13 @@ Every function fails safe: missing / malformed manifests yield ``None`` / empty.
 
 from __future__ import annotations
 
+import collections
+import copy
 import json
 import os
 import stat
+import threading
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -28,6 +32,39 @@ from .conventions import (
 )
 
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+_CACHE_MAX = 128
+_SETTLE_NS = 1_000_000_000
+_StatKey = tuple[int, int, int, int, int]
+_cache_lock = threading.Lock()
+_json_cache: collections.OrderedDict[str, tuple[_StatKey, dict[str, Any]]] = collections.OrderedDict()
+_manifest_name_cache: collections.OrderedDict[str, tuple[_StatKey, str | None]] = collections.OrderedDict()
+
+
+def _cache_enabled() -> bool:
+    """Use stat-keyed caching only on POSIX where ``st_ctime_ns`` tracks inode changes."""
+    return os.name != "nt"
+
+
+def _stat_key(st: os.stat_result) -> _StatKey:
+    return (st.st_ino, st.st_dev, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
+
+
+def _is_settled(st: os.stat_result, now_ns: int) -> bool:
+    return (now_ns - max(st.st_mtime_ns, st.st_ctime_ns)) >= _SETTLE_NS
+
+
+def clear_caches() -> None:
+    """Clear bounded in-process marketplace/manifest caches (primarily for tests)."""
+    with _cache_lock:
+        _json_cache.clear()
+        _manifest_name_cache.clear()
+
+
+def _safe_deepcopy_dict(data: dict[str, Any]) -> dict[str, Any] | None:
+    try:
+        return copy.deepcopy(data)
+    except RecursionError:
+        return None
 
 
 @dataclass(frozen=True)
@@ -54,13 +91,71 @@ class Marketplace:
 
 
 def _load_json(path: Path) -> dict[str, Any] | None:
-    try:
-        if not path.is_file():
+    cache_key = os.path.normcase(os.path.abspath(str(path)))
+    use_cache = _cache_enabled()
+    stat_key: _StatKey | None = None
+    now_ns = time.time_ns() if use_cache else 0
+    if use_cache:
+        try:
+            st = path.stat()
+        except OSError:
+            with _cache_lock:
+                _json_cache.pop(cache_key, None)
             return None
-        data = json.loads(path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else None
+        if not stat.S_ISREG(st.st_mode):
+            with _cache_lock:
+                _json_cache.pop(cache_key, None)
+            return None
+        stat_key = _stat_key(st)
+        if _is_settled(st, now_ns):
+            cached_val: dict[str, Any] | None = None
+            with _cache_lock:
+                cached = _json_cache.get(cache_key)
+                if cached is not None and cached[0] == stat_key:
+                    _json_cache.move_to_end(cache_key)
+                    cached_val = cached[1]
+            if cached_val is not None:
+                copied = _safe_deepcopy_dict(cached_val)
+                if copied is not None:
+                    return copied
+                with _cache_lock:
+                    _json_cache.pop(cache_key, None)
+    try:
+        if not use_cache and not path.is_file():
+            return None
+        with path.open("r", encoding="utf-8") as handle:
+            st_read = os.fstat(handle.fileno())
+            text = handle.read()
+        data = json.loads(text)
     except Exception:
+        if use_cache:
+            with _cache_lock:
+                _json_cache.pop(cache_key, None)
         return None
+    if not isinstance(data, dict):
+        if use_cache:
+            with _cache_lock:
+                _json_cache.pop(cache_key, None)
+        return None
+    if (
+        use_cache
+        and stat.S_ISREG(st_read.st_mode)
+        and _stat_key(st_read) == stat_key
+        and _is_settled(st_read, now_ns)
+    ):
+        stored = _safe_deepcopy_dict(data)
+        with _cache_lock:
+            if stored is not None:
+                _json_cache[cache_key] = (stat_key, stored)
+                _json_cache.move_to_end(cache_key)
+                while len(_json_cache) > _CACHE_MAX:
+                    _json_cache.popitem(last=False)
+            else:
+                _json_cache.pop(cache_key, None)
+    elif use_cache:
+        with _cache_lock:
+            _json_cache.pop(cache_key, None)
+    return data
 
 
 def marketplace_manifest_path(marketplace_dir: str | Path) -> Path | None:
@@ -148,23 +243,67 @@ def _is_reparse(info: os.stat_result) -> bool:
 
 
 def _plugin_manifest_name(plugin_dir: Path) -> str | None:
+    use_cache = _cache_enabled()
     for rel in PLUGIN_MANIFEST_RELS:
         path = plugin_dir.joinpath(*rel)
+        cache_key = os.path.normcase(os.path.abspath(str(path))) if use_cache else ""
         try:
             info = path.lstat()
         except OSError:
+            if use_cache:
+                with _cache_lock:
+                    _manifest_name_cache.pop(cache_key, None)
             continue
         if (
             not stat.S_ISREG(info.st_mode)
             or stat.S_ISLNK(info.st_mode)
             or _is_reparse(info)
         ):
+            if use_cache:
+                with _cache_lock:
+                    _manifest_name_cache.pop(cache_key, None)
             return None
-        data = _load_json(path)
-        if data is None:
+        stat_key = _stat_key(info) if use_cache else None
+        now_ns = time.time_ns() if use_cache else 0
+        if use_cache and stat_key is not None and _is_settled(info, now_ns):
+            with _cache_lock:
+                cached = _manifest_name_cache.get(cache_key)
+                if cached is not None and cached[0] == stat_key:
+                    _manifest_name_cache.move_to_end(cache_key)
+                    return cached[1]
+        try:
+            with path.open("r", encoding="utf-8") as handle:
+                st_read = os.fstat(handle.fileno())
+                text = handle.read()
+            data = json.loads(text)
+        except Exception:
+            if use_cache:
+                with _cache_lock:
+                    _manifest_name_cache.pop(cache_key, None)
+            return None
+        if not isinstance(data, dict):
+            if use_cache:
+                with _cache_lock:
+                    _manifest_name_cache.pop(cache_key, None)
             return None
         manifest_name = data.get("name")
-        return manifest_name.strip() if isinstance(manifest_name, str) else None
+        result = manifest_name.strip() if isinstance(manifest_name, str) else None
+        if (
+            use_cache
+            and stat_key is not None
+            and stat.S_ISREG(st_read.st_mode)
+            and _stat_key(st_read) == stat_key
+            and _is_settled(st_read, now_ns)
+        ):
+            with _cache_lock:
+                _manifest_name_cache[cache_key] = (stat_key, result)
+                _manifest_name_cache.move_to_end(cache_key)
+                while len(_manifest_name_cache) > _CACHE_MAX:
+                    _manifest_name_cache.popitem(last=False)
+        elif use_cache:
+            with _cache_lock:
+                _manifest_name_cache.pop(cache_key, None)
+        return result
     return None
 
 

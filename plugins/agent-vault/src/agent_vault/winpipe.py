@@ -18,30 +18,72 @@ Everything here is a no-op / unavailable off Windows (guarded on
 
 from __future__ import annotations
 
-import asyncio
 import ctypes
 import json
+import logging
 import sys
 from collections.abc import Callable
+from threading import local
+from typing import TYPE_CHECKING, Any, Literal, cast
+
+if TYPE_CHECKING:
+    import asyncio
 
 IS_WINDOWS = sys.platform == "win32"
+log = logging.getLogger("agent-vault.winpipe")
 
 # Win32 constants
 _GENERIC_READ = 0x80000000
 _GENERIC_WRITE = 0x40000000
+_WRITE_OWNER = 0x00080000
 _OPEN_EXISTING = 3
+_FILE_FLAG_OVERLAPPED = 0x40000000
 _ERROR_PIPE_BUSY = 231
+_ERROR_IO_PENDING = 997
+_ERROR_SEM_TIMEOUT = 121
+_WAIT_OBJECT_0 = 0x00000000
+_WAIT_TIMEOUT = 0x00000102
+_INFINITE = 0xFFFFFFFF
+_DEFAULT_CONNECT_TIMEOUT_S = 5.0
 _INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+_SE_KERNEL_OBJECT = 6
+_LABEL_SECURITY_INFORMATION = 0x00000010
+_SDDL_REVISION_1 = 1
+_MEDIUM_INTEGRITY_SACL_SDDL = "S:(ML;;NW;;;ME)"
+PipeError = Literal["access_denied", "timeout", "unreachable"]
+_pipe_state = local()
 
 
-def _kernel32():
+class _OVERLAPPED(ctypes.Structure):
+    _fields_ = [
+        ("Internal", ctypes.c_void_p),
+        ("InternalHigh", ctypes.c_void_p),
+        ("Offset", ctypes.c_uint32),
+        ("OffsetHigh", ctypes.c_uint32),
+        ("hEvent", ctypes.c_void_p),
+    ]
+
+
+def classify_pipe_error(code: int | None) -> PipeError:
+    if code == 5:  # ERROR_ACCESS_DENIED
+        return "access_denied"
+    if code in (_ERROR_PIPE_BUSY, _ERROR_SEM_TIMEOUT):
+        return "timeout"
+    return "unreachable"
+
+
+def last_pipe_error() -> PipeError | None:
+    return getattr(_pipe_state, "error", None)
+
+
+def _kernel32() -> Any:
     """Return kernel32 with the handful of signatures this module uses set.
 
     Setting ``restype``/``argtypes`` matters on 64-bit Windows: a HANDLE is a
     pointer, and the default ``c_int`` restype would *truncate* it and corrupt
     the comparison against ``INVALID_HANDLE_VALUE``.
     """
-    k32 = ctypes.windll.kernel32
+    k32 = cast(Any, ctypes).windll.kernel32
     k32.CreateFileW.restype = ctypes.c_void_p
     k32.CreateFileW.argtypes = [
         ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
@@ -59,9 +101,70 @@ def _kernel32():
         ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32,
         ctypes.POINTER(ctypes.c_uint32), ctypes.c_void_p,
     ]
+    k32.CreateEventW.restype = ctypes.c_void_p
+    k32.CreateEventW.argtypes = [
+        ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_wchar_p,
+    ]
+    k32.ResetEvent.restype = ctypes.c_int
+    k32.ResetEvent.argtypes = [ctypes.c_void_p]
+    k32.WaitForSingleObject.restype = ctypes.c_uint32
+    k32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    k32.GetOverlappedResult.restype = ctypes.c_int
+    k32.GetOverlappedResult.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32), ctypes.c_int,
+    ]
+    k32.CancelIo.restype = ctypes.c_int
+    k32.CancelIo.argtypes = [ctypes.c_void_p]
+    cancel_ex = getattr(k32, "CancelIoEx", None)
+    if cancel_ex is not None:
+        cancel_ex.restype = ctypes.c_int
+        cancel_ex.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
     k32.CloseHandle.restype = ctypes.c_int
     k32.CloseHandle.argtypes = [ctypes.c_void_p]
     return k32
+
+
+def _cancel_overlapped(
+    k32: Any, handle: Any, overlapped: _OVERLAPPED, transferred: ctypes.c_uint32,
+) -> None:
+    """Cancel pending overlapped I/O and wait for kernel completion before freeing buffers."""
+    cancel_ex = getattr(k32, "CancelIoEx", None)
+    if cancel_ex is not None:
+        cancel_ex(handle, ctypes.byref(overlapped))
+    else:
+        k32.CancelIo(handle)
+    k32.GetOverlappedResult(handle, ctypes.byref(overlapped), ctypes.byref(transferred), 1)
+
+
+def _wait_overlapped(
+    k32: Any,
+    handle: Any,
+    event: Any,
+    overlapped: _OVERLAPPED,
+    transferred: ctypes.c_uint32,
+    deadline: float | None,
+) -> tuple[bool, int | None]:
+    import time
+
+    if deadline is None:
+        wait_ms = _INFINITE
+    else:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            _cancel_overlapped(k32, handle, overlapped, transferred)
+            return False, _ERROR_SEM_TIMEOUT
+        wait_ms = max(1, int(remaining * 1000))
+    rc = k32.WaitForSingleObject(event, wait_ms)
+    if rc == _WAIT_OBJECT_0:
+        if k32.GetOverlappedResult(handle, ctypes.byref(overlapped), ctypes.byref(transferred), 0):
+            return True, None
+        return False, int(k32.GetLastError())
+    if rc == _WAIT_TIMEOUT:
+        _cancel_overlapped(k32, handle, overlapped, transferred)
+        return False, _ERROR_SEM_TIMEOUT
+    err = int(k32.GetLastError())
+    _cancel_overlapped(k32, handle, overlapped, transferred)
+    return False, err
 
 
 def pipe_absent(pipe_path: str) -> bool:
@@ -71,62 +174,208 @@ def pipe_absent(pipe_path: str) -> bool:
     kernel = _kernel32()
     if kernel.WaitNamedPipeW(pipe_path, 1):
         return False
-    return kernel.GetLastError() == 2
+    return bool(kernel.GetLastError() == 2)
 
 
-def pipe_send(pipe_path: str, request: dict, timeout: float | None = 5.0) -> dict | None:
+def pipe_send(
+    pipe_path: str, request: dict[str, Any], timeout: float | None = 5.0,
+) -> dict[str, Any] | None:
     """Send a newline-framed JSON request over a Windows named pipe; parse reply.
 
-    Returns the decoded response dict, or ``None`` on any failure (unreachable
-    pipe, timeout, protocol error) so callers can fall through to another
-    transport. Off Windows this always returns ``None``.
+    When ``timeout`` is provided, enforces it across the entire open + write +
+    read exchange using overlapped I/O. When ``timeout is None``, keeps the
+    default connect-open timeout while allowing unbounded response waits (e.g.
+    interactive unlock prompts). Returns the decoded response dict, or ``None``
+    on any failure. Off Windows this always returns ``None``.
     """
+    _pipe_state.error = None
     if not IS_WINDOWS:
         return None
     import time
 
     k32 = _kernel32()
-    deadline = time.monotonic() + (timeout if timeout is not None else 5.0)
+    now = time.monotonic()
+    connect_deadline = now + (timeout if timeout is not None else _DEFAULT_CONNECT_TIMEOUT_S)
+    io_deadline: float | None = (now + float(timeout)) if timeout is not None else None
     handle = None
+    event = None
     try:
         while True:
             handle = k32.CreateFileW(
-                pipe_path, _GENERIC_READ | _GENERIC_WRITE, 0, None, _OPEN_EXISTING, 0, None
+                pipe_path,
+                _GENERIC_READ | _GENERIC_WRITE,
+                0,
+                None,
+                _OPEN_EXISTING,
+                _FILE_FLAG_OVERLAPPED,
+                None,
             )
             if handle and handle != _INVALID_HANDLE_VALUE:
                 break
             err = k32.GetLastError()
-            if err == _ERROR_PIPE_BUSY and time.monotonic() < deadline:
-                k32.WaitNamedPipeW(pipe_path, 200)
-                continue
+            remaining = connect_deadline - time.monotonic()
+            if err == _ERROR_PIPE_BUSY and remaining > 0:
+                if k32.WaitNamedPipeW(pipe_path, min(200, max(1, int(remaining * 1000)))):
+                    continue
+                err = k32.GetLastError()
+                if err == _ERROR_SEM_TIMEOUT and time.monotonic() < connect_deadline:
+                    continue
+            _pipe_state.error = classify_pipe_error(err)
+            return None
+
+        event = k32.CreateEventW(None, 1, 0, None)
+        if not event:
+            _pipe_state.error = classify_pipe_error(k32.GetLastError())
             return None
 
         data = (json.dumps(request) + "\n").encode()
-        written = ctypes.c_uint32(0)
-        if not k32.WriteFile(handle, data, len(data), ctypes.byref(written), None):
-            return None
+        offset = 0
+        while offset < len(data):
+            if io_deadline is not None and time.monotonic() >= io_deadline:
+                _pipe_state.error = "timeout"
+                return None
+            k32.ResetEvent(event)
+            ov = _OVERLAPPED()
+            ov.hEvent = event
+            written = ctypes.c_uint32(0)
+            chunk = data[offset:]
+            ok = bool(
+                k32.WriteFile(handle, chunk, len(chunk), ctypes.byref(written), ctypes.byref(ov)),
+            )
+            if not ok:
+                err = int(k32.GetLastError())
+                if err == _ERROR_IO_PENDING:
+                    ok, err = _wait_overlapped(k32, handle, event, ov, written, io_deadline)
+                if not ok:
+                    _pipe_state.error = classify_pipe_error(err)
+                    return None
+            if written.value == 0:
+                _pipe_state.error = "unreachable"
+                return None
+            offset += written.value
 
         buf = ctypes.create_string_buffer(4096)
         out = b""
         while b"\n" not in out:
+            if io_deadline is not None and time.monotonic() >= io_deadline:
+                _pipe_state.error = "timeout"
+                return None
+            k32.ResetEvent(event)
+            ov = _OVERLAPPED()
+            ov.hEvent = event
             read = ctypes.c_uint32(0)
-            if not k32.ReadFile(handle, buf, 4096, ctypes.byref(read), None) or read.value == 0:
+            ok = bool(k32.ReadFile(handle, buf, 4096, ctypes.byref(read), ctypes.byref(ov)))
+            if not ok:
+                err = int(k32.GetLastError())
+                if err == _ERROR_IO_PENDING:
+                    ok, err = _wait_overlapped(k32, handle, event, ov, read, io_deadline)
+                if not ok:
+                    _pipe_state.error = classify_pipe_error(err)
+                    if _pipe_state.error == "timeout":
+                        return None
+                    break
+            if read.value == 0:
                 break
             out += buf.raw[: read.value]
         if not out:
             return None
-        return json.loads(out.decode().strip())
+        return cast(dict[str, Any], json.loads(out.decode().strip()))
     except Exception:
         return None
     finally:
         if handle and handle != _INVALID_HANDLE_VALUE:
             k32.CloseHandle(handle)
+        if event:
+            k32.CloseHandle(event)
+
+
+def _apply_medium_integrity_label(pipe_path: str) -> bool:
+    """Lower a Windows named pipe's Mandatory Integrity Label to Medium.
+
+    When the daemon starts under an elevated (High-integrity) token such as an
+    administrative SSH shell, Windows stamps newly created named pipes with a
+    High Mandatory Integrity Label (``NO_WRITE_UP``), causing same-user
+    Medium-integrity clients to fail with ``ERROR_ACCESS_DENIED`` (Error 5).
+    Opens the pipe explicitly with ``WRITE_OWNER`` (required by Windows for
+    ``LABEL_SECURITY_INFORMATION``) and updates only the mandatory integrity
+    label, leaving the existing DACL unchanged.
+    """
+    if not IS_WINDOWS or not pipe_path:
+        return False
+    windll = getattr(ctypes, "windll", None)
+    if windll is None:
+        return False
+    k32 = _kernel32()
+    advapi32: Any = windll.advapi32
+    advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
+        ctypes.c_wchar_p,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.c_void_p,
+    ]
+    advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = ctypes.c_int
+    advapi32.GetSecurityDescriptorSacl.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_int),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_int),
+    ]
+    advapi32.GetSecurityDescriptorSacl.restype = ctypes.c_int
+    advapi32.SetSecurityInfo.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+    ]
+    advapi32.SetSecurityInfo.restype = ctypes.c_uint32
+    k32.LocalFree.argtypes = [ctypes.c_void_p]
+    k32.LocalFree.restype = ctypes.c_void_p
+
+    handle = k32.CreateFileW(
+        pipe_path, _WRITE_OWNER, 0, None, _OPEN_EXISTING, 0, None,
+    )
+    if not handle or handle == _INVALID_HANDLE_VALUE:
+        return False
+    sd = ctypes.c_void_p()
+    try:
+        if not advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            _MEDIUM_INTEGRITY_SACL_SDDL,
+            _SDDL_REVISION_1,
+            ctypes.byref(sd),
+            None,
+        ):
+            return False
+        try:
+            present = ctypes.c_int(0)
+            sacl = ctypes.c_void_p()
+            defaulted = ctypes.c_int(0)
+            if not advapi32.GetSecurityDescriptorSacl(
+                sd, ctypes.byref(present), ctypes.byref(sacl), ctypes.byref(defaulted),
+            ) or not present.value:
+                return False
+            rc = advapi32.SetSecurityInfo(
+                ctypes.c_void_p(handle),
+                _SE_KERNEL_OBJECT,
+                _LABEL_SECURITY_INFORMATION,
+                None,
+                None,
+                None,
+                sacl,
+            )
+            return bool(rc == 0)
+        finally:
+            k32.LocalFree(sd)
+    finally:
+        k32.CloseHandle(handle)
 
 
 async def start_pipe_server(
     pipe_path: str,
     connected_cb: Callable[[asyncio.StreamReader, asyncio.StreamWriter], object],
-) -> list:
+) -> list[Any]:
     """Start an asyncio named-pipe server, bridging each client to ``connected_cb``.
 
     ``connected_cb(reader, writer)`` mirrors the ``asyncio.start_server`` callback
@@ -136,6 +385,8 @@ async def start_pipe_server(
     """
     if not IS_WINDOWS:
         raise RuntimeError("named pipes are Windows-only")
+    import asyncio
+
     loop = asyncio.get_event_loop()
     serve = getattr(loop, "start_serving_pipe", None)
     if serve is None:
@@ -143,7 +394,7 @@ async def start_pipe_server(
 
     # Retain references to in-flight handler tasks so they aren't GC'd mid-run
     # (the server closures keep this set alive for the server's lifetime).
-    pending: set = set()
+    pending: set[asyncio.Future[Any]] = set()
 
     def factory() -> asyncio.Protocol:
         reader = asyncio.StreamReader()
@@ -157,4 +408,10 @@ async def start_pipe_server(
 
         return asyncio.StreamReaderProtocol(reader, _on_connect)
 
-    return await serve(factory, pipe_path)
+    servers = cast(list[Any], await serve(factory, pipe_path))
+    try:
+        if not _apply_medium_integrity_label(pipe_path):
+            log.debug("Could not apply Medium integrity label to %s", pipe_path)
+    except Exception as exc:
+        log.debug("Applying Medium integrity label to %s failed: %s", pipe_path, exc)
+    return servers

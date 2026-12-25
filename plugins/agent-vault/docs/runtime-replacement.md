@@ -3,6 +3,56 @@
 Parent: [Architecture](architecture.md). User-facing setup and commands:
 [agent-vault](../README.md).
 
+## Retained holder client selection (source only)
+
+`retained_holder_update.py` is a default-off client qualification seam for
+[#17013](https://github.com/ThomasMichon/copilot-extensions/issues/17013).
+No CLI, installer, scheduler, endpoint or resident uses it yet. The default
+does not inspect a holder, run a candidate read or publish a selection.
+
+The adapter supplies a snapshot of the installed client selection (immutable
+slot identity and monotonic revision) and the currently qualified native
+holder. The proof describes the authenticated process incarnation, installation,
+policy epoch, native serving context, current primary readability and advertised
+`agent-vault.retained-holder` versions; v1 is the only modeled reader version.
+This proof comes from the existing native owner and the actual running peer,
+not the candidate's output, package metadata, an arbitrary endpoint or a
+healthy ping alone. The helper does not implement native owner or cache
+protection checks, and does not define a wire frame or advertise v1 itself.
+
+Before publication, an adapter runs the completed candidate through its pinned
+cache-only consumer against that exact holder. It returns only a status for an
+approved eligible primary-cache read, bound to the exact candidate slot, holder
+proof and negotiated version. A test of localhost reachability, a replica hit,
+an unverified read, a prompt or a live lookup is not this evidence. The
+adapter must validate the actual consumer result, not accept a candidate's
+self-reported metadata. No value or unlock material crosses into the selector.
+
+The publication owner atomically compares the expected selection revision and
+holder evidence with current state and publishes only the client slot. The
+owner must keep cache reads independent of this selection lock. A changed
+selection (including a change away and back), holder or policy refuses
+publication; a lost publication result is explicitly unconfirmed, with no
+automatic retry or rollback. A rollback to a previously installed client
+must pass the same current check; it cannot roll back the cache or the holder.
+The test adapter demonstrates that contract in memory. Native compare and
+publication, immutable candidate construction, persistent recovery, platform
+probes and holder lifecycle remain integration work.
+
+Availability during a real full suite update is not established by this slice.
+Adopt provider-first: qualify a native holder, add compatible opt-in clients,
+then verify the installation and consumer update path before retiring legacy
+behavior. An old peer without proof cannot be selected in this path. Existing
+unconfigured readers and installers retain their current behavior. A later
+holder replacement has its own admission, continuity and retirement gate;
+this helper cannot start, stop, replace or respawn a process.
+
+The [strict primary coverage probe](cache-observation.md#metadata-and-qualification)
+provides a nonactivating check on one verified native service and its approved
+cache targets. A passing probe is evidence of primary coverage for that receiver
+only; still verify the actual cache-only consumer and the publication/retirement
+boundaries independently.
+
 ## Incoming-first serving
 
 `service_generation.py` owns endpoint and work custody;
@@ -14,9 +64,35 @@ the advertised primary endpoint.
 
 The Windows updater constructs and selects the incoming runtime, then invokes
 its selected-generation ensure operation. It does not stop the predecessor or
-depend on its IPC contract to start the new process. The scheduled launcher
-continues resolving the current slot; `IgnoreNew` task behavior cannot substitute
-for ensuring the selected generation independently.
+depend on its IPC contract to start the new process. A headless updater can
+request the limited interactive Vault task when it permits parallel launches,
+so its foreground predecessor does not suppress the successor invocation.
+The launcher still resolves the current slot, and the per-generation and
+credential-work leases prevent multiple serving owners. With a legacy
+serialized task, the headless request fails with the migration requirement
+instead of treating the predecessor as ready or starting in the wrong session.
+
+Disabled Windows task autostart does not suppress explicit incoming-generation
+management from the cache-capable desktop. The installer publishes the native
+launcher without enabling or starting the disabled task. Recognized legacy
+service actions under the addressed installation are redirected to that stable
+launcher while task state and other preferences remain intact; unrelated/custom
+registrations are preserved. Installer `start` uses the selected generation owner
+directly instead of accepting an ordinary CLI availability ping.
+
+POSIX install/update require successful native manager reconciliation and
+matching selected-generation credential-work readiness, not `is-active` alone.
+An existing unit's enrollment is retained; only a fresh unit is enabled by
+default. Linked unit destinations are preserved and reported as failures.
+Without systemd, service-enabled setup reports the unavailable manager instead
+of creating a daemon outside installer stop/status management. Client-only
+setup and ordinary CLI on-demand behavior remain separate. Explicit POSIX
+`start` resolves the installed runtime read-only and
+uses the existing service-publication owner with that interpreter when
+replacement is needed, refreshing a retained old-slot unit before native
+manager restart. The successor remains under the same unit's stop/status lifecycle.
+Failed incoming readiness is a failure, not a successful start. Client-only setup
+still performs no service work.
 
 Explicit Windows stop uses the installed runtime's canonical read-only
 resolver, independently of the installer payload's prospective version.
@@ -32,6 +108,9 @@ Generation detection supports both direct `versions/<slot>` environments and
 wheel-application `versions/<slot>/.venv` environments. Both read the same slot's
 build-generation marker and obey its current-version selection; a nested
 environment is not a development invocation.
+Management rechecks selection before probing or launching and after readiness.
+A process that loses selection cannot certify success from its own healthy
+endpoint or continue waiting as if it still owned the requested generation.
 
 The wheel-application installer calls the hidden `__source-start` receiver.
 It requires the executing package inside its physical, selected, completed
@@ -64,7 +143,11 @@ treats only not-found as absent; busy, denied and unknown outcomes preserve the
 incumbent. Successfully restored transports are not rebound on later retries.
 
 One shared OS lease, keyed by the durable Vault home, excludes concurrent
-credential work across generations. A published endpoint can answer health
+credential work across participating generations. This lease, not discovery-PID
+liveness, predecessor provenance or an auth-handoff receipt, determines writer
+admission. An unowned discovery predecessor cannot veto an incoming generation
+that has acquired the lease; inability to prove cleanup authority remains a
+separate diagnostic and never authorizes signalling that PID. A published endpoint can answer health
 requests while waiting for that lease, but reports `accepting_work=false`.
 Credential requests receive a retriable transition refusal; CLI and installer
 readiness do not mistake endpoint reachability for credential readiness.
@@ -91,8 +174,8 @@ password-expiration checks.
 The old build observes a different, live, selected build and closes its work
 admission. It settles already-admitted native requests, optionally transfers
 compatible auth state, and releases the credential-work lease before transport
-cleanup. A native-authenticated release receipt allows the newcomer to take
-that shared lease without waiting for final process exit. No late credential
+cleanup. The newcomer can acquire that shared lease without waiting for final
+process exit or a native-authenticated release receipt. No late credential
 request can reactivate the donor. Its cleanup preserves the successor's
 endpoint and PID publication. Confirmed retirement commits forward even if the
 successor subsequently disappears; it does not reactivate a displaced writer.
@@ -148,8 +231,17 @@ Its lifecycle retries only custodian settlement, never native retirement or
 an ambiguous resume. The worker holds an ambiguously closed pin until original
 process exit instead of guessing whether another resume is safe. Shutdown closes
 work admission and waits for settlement, not a discarded handle or false success.
-Pending recovery prevents new writer acquisition or further cold
-attempts, but never suppresses successor detection: an already-ready generation
+
+Incoming writer admission is independent of cleanup of that finite custodian
+and the original predecessor's lifetime. Unsettled custody does not veto an
+otherwise selected incoming writer acquiring the exclusive credential-work
+lease. A live original still holding that lease blocks admission; PID liveness
+alone does not. The custodian reference is retained and settlement continues;
+shutdown still waits for full cleanup. Neither a
+health response nor the exited discovery predecessor can override another
+generation's occupied writer lease.
+Pending recovery prevents further cold attempts, but neither new writer
+acquisition nor successor detection: an already-ready generation
 still closes admission, drains admitted work and transfers its writer before
 waiting for its retained pins during shutdown.
 
@@ -157,11 +249,24 @@ Health's additive `predecessor_retirement` and
 `writer_predecessor_retirement` report `grace`, `exited`,
 `cold-retired` or a specific `refused-*` outcome independently of
 `accepting_work`. A healthy incoming service is not rolled back for refused
-cleanup. Without a valid release receipt, credential admission still needs
-original-predecessor exit and acquisition of the shared writer lease.
-Unavailable owner/exit proof can therefore leave credential readiness unresolved;
-neither code publication nor a requested termination is reported as full
-replacement success. Interrupted requests have unknown outcomes, not permission
+cleanup. Credential admission requires acquisition of the shared writer lease;
+unavailable owner/exit proof does not independently block readiness. A bare
+discovery PID never defers admission. An identity-captured predecessor service
+that has neither exited nor sent a release receipt may predate the lease, so the
+incoming generation holds the lease but defers mutable work until that
+predecessor exits, sends the receipt or is retired (`exited`/`cold-retired`).
+Grace expiry alone does not end the exclusion: a refused retirement, such as
+`refused-live-workers`, keeps credential work disabled so a pre-lease writer
+with live database work is never overlapped. A generation superseded while
+that exclusion is outstanding keeps its writer lease, and sends no release
+receipt, until the pre-lease writer exits or is retired, so the exclusion
+carries across further replacements. If a later generation must force-exit
+that intermediate generation after its own grace expires, the original
+pre-lease writer's identity is not yet carried forward; that residual remains
+part of the authoritative-replacement target. A release receipt received before endpoint
+publication completes is retained even if publication must be retried. Neither code publication nor
+a requested termination is reported as full replacement success.
+Interrupted requests have unknown outcomes, not permission
 for blind mutation replay.
 
 ## Versioned, private auth handoff
@@ -175,8 +280,15 @@ The version-1 private frame accepts an optional boolean
 donor establishes settled writer custody; missing or malformed values do not.
 The sender includes it only after closing admission, settling credential work
 and releasing its lease. Prior readers tolerate and ignore the additive field;
-prior senders omit it. Both mixed directions retain auth transfer and the
-original process-exit gate. No CLI syntax or auth-payload version is retired.
+prior senders omit it. Both mixed directions retain auth transfer and shared
+writer-lease exclusion. A donor releases its lease before sending auth state, so
+lease acquisition does not end reception: while the private receive is still
+pending and the donor is alive, the incoming generation defers closing the
+handoff until the later of the predecessor grace deadline and a short settle
+window after its own lease acquisition, so a donor that releases after grace
+expiry can still deliver auth state. Older incoming readers may still
+require original process exit when no receipt is available. No CLI syntax or
+auth-payload version is retired.
 
 Each fixed Unix bind atomically records its installation, native owner birth
 and socket device/inode in a private `legacy-unix-owner.json` under the run

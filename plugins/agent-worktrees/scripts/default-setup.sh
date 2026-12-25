@@ -43,7 +43,7 @@ COPILOT_ARGS=()
 native_value_option() {
     case "$1" in
         -C|-i|--interactive|-p|--prompt|--model|--reasoning-effort|\
-        --context|--auto-tier|--agent|-n|--name|--session-id|\
+        --fusion-tier|--context|--auto-tier|--agent|-n|--name|--session-id|\
         --log-dir|--extension-sdk-path|--log-level|--stream|--output-format|\
         --add-dir|--attachment|--disable-mcp-server|--add-github-mcp-toolset|\
         --add-github-mcp-tool|--plugin-dir|--additional-mcp-config|--mcp-github-auth|\
@@ -118,16 +118,26 @@ fi
 # the legacy $HOME/.agent-worktrees fallback so a contextual install's own
 # resolve-runtime.sh (and RUNTIME_PYTHON derived from it) is used, not a
 # possibly-nonexistent legacy path.
-_awresolve="${AGENT_WORKTREES_LAUNCH_RUNTIME_ROOT:-$HOME/.agent-worktrees}/bin/resolve-runtime.sh"
+_aw_launch_root="${AGENT_WORKTREES_LAUNCH_RUNTIME_ROOT:-${AGENT_RT_ROOT:-}}"
+if [[ -z "$_aw_launch_root" ]]; then
+    _aw_launch_root="$HOME/.agent-worktrees" # footprint-path: allow legacy-default-root
+    _aw_ds_sel="$HOME/.copilot-extensions/install-footprint"
+    if [[ -f "$_aw_ds_sel" && ! -L "$_aw_ds_sel" ]]; then
+        if printf 'new' | cmp -s - "$_aw_ds_sel" 2>/dev/null \
+            || printf 'new\n' | cmp -s - "$_aw_ds_sel" 2>/dev/null \
+            || printf 'new\r\n' | cmp -s - "$_aw_ds_sel" 2>/dev/null; then
+            _aw_launch_root="$HOME/.copilot-extensions/apps/agent-worktrees"
+        fi
+    fi
+fi
+_awresolve="$_aw_launch_root/bin/resolve-runtime.sh"
 if [[ -n "${AGENT_WORKTREES_LAUNCH_RUNTIME_ROOT:-}" && -z "$RUNTIME_PYTHON" ]]; then
     AW_PY=""
 fi
 if [[ -f "$_awresolve" ]]; then
     _aw_saved_root_set="${AGENT_RT_ROOT+x}"
     _aw_saved_root="${AGENT_RT_ROOT-}"
-    if [[ -n "${AGENT_WORKTREES_LAUNCH_RUNTIME_ROOT:-}" ]]; then
-        AGENT_RT_ROOT="$AGENT_WORKTREES_LAUNCH_RUNTIME_ROOT"
-    fi
+    AGENT_RT_ROOT="$_aw_launch_root"
     . "$_awresolve"
     if [[ -n "$_aw_saved_root_set" ]]; then AGENT_RT_ROOT="$_aw_saved_root"; else unset AGENT_RT_ROOT; fi
     unset _aw_saved_root_set _aw_saved_root
@@ -289,6 +299,15 @@ _exec_copilot_backend() {
     exec "$@" ${COPILOT_ARGS[@]+"${COPILOT_ARGS[@]}"}
 }
 
+_native_user_copilot() {
+    local release=""
+    if [[ -r /proc/sys/kernel/osrelease ]]; then
+        IFS= read -r release </proc/sys/kernel/osrelease || return 1
+    fi
+    [[ -n "${WSL_DISTRO_NAME:-}" || "$release" == *[Mm]icrosoft* ]] \
+        && [[ -f "$HOME/.local/bin/copilot" && -x "$HOME/.local/bin/copilot" ]]
+}
+
 if [[ -n "$COPILOT_PATH_OVERRIDE" ]]; then
     if command -v "$COPILOT_PATH_OVERRIDE" &>/dev/null; then
         _log_copilot_invoked
@@ -297,6 +316,9 @@ if [[ -n "$COPILOT_PATH_OVERRIDE" ]]; then
         echo "ERROR: Configured Copilot executable not found: $COPILOT_PATH_OVERRIDE" >&2
         exit 1
     fi
+elif _native_user_copilot; then
+    _log_copilot_invoked
+    _exec_copilot_backend "$HOME/.local/bin/copilot"
 elif command -v copilot &>/dev/null; then
     _log_copilot_invoked
     _exec_copilot_backend copilot

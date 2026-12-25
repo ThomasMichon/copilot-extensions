@@ -32,7 +32,7 @@ is merged and cleaned up automatically.
 
 ## Prerequisites
 
-- **Python 3.10+** on PATH
+- **Python 3.11+** on PATH
 - **Git 2.15+** (worktree support)
 - **Copilot CLI** installed (`copilot` or `gh copilot`)
 
@@ -50,21 +50,46 @@ copilot plugin install agent-worktrees@copilot-extensions
 
 ### 2. Bootstrap the runtime
 
-`copilot plugin install` vendors the plugin **payload** (source, skills, hooks,
-and the live-pulse extension) into `~/.copilot/installed-plugins/`.
-agent-worktrees is also a **Python package**
-(`plugins/agent-worktrees/src/agent_worktrees`); the init script below deploys
-its **runtime** — it builds a venv with `uv venv` and installs the package with
-`uv pip install <plugin_dir>` into a versioned slot under
-`~/.agent-worktrees/versions/<v>/` (published by the `current-version` marker),
-then drops the marker-routed `agent-worktrees` binstub in `~/.local/bin`. (`uv`
-is bootstrapped automatically if missing; nothing here uses `uvx`/`pipx`.)
+`copilot plugin install` vendors the plugin **payload** (skills, hooks, and
+extensions) into `~/.copilot/installed-plugins/`. `agent-worktrees` is also a
+**Python application**:
 
-The global `agent-worktrees` binstub also has a first-use provisioning fallback:
-if no runtime slot exists but the installed payload is discoverable, it runs the
-lean `install.{ps1,sh} provision` path and then dispatches. For normal ongoing
-updates, use `agent-worktrees update`; it refreshes payloads and reconciles
-runtimes rather than requiring hand-run `copilot plugin update` plus init.
+- **Managed new-footprint onboarding (recommended for fresh machines):** run
+  `install/new-footprint/bootstrap.{sh,ps1}` with `--force-new-footprint` /
+  `-ForceNewFootprint` and `--repo <owner/harness>` / `-Repo <owner/harness>`
+  naming a harness repository that enables `agent-worktrees@copilot-extensions`
+  (omitting `--repo` / `-Repo` on a fresh machine installs Worktree Manager
+  alone; requires **Git** and **`uv`** on `PATH`; see
+  [`docs/new-footprint-bootstrap.md`](../../../docs/new-footprint-bootstrap.md)).
+  It installs from a **promoted footprint** (promoted `main` release or an
+  opted-in local promoted footprint via `tools/local_promoted_footprint.py`)
+  into `~/.copilot-extensions/apps/agent-worktrees/versions/<slot>/.venv/`,
+  stores the suite registry under `~/.copilot-extensions/registry/`, and places
+  `agent-worktrees` + per-project `<repo>` binstubs on `PATH` in
+  `~/.local/bin/`. Existing legacy (`~/.agent-worktrees/`) hosts can migrate
+  in place with `worktree-manager footprint migrate`
+  ([`docs/footprint-migration.md`](../../../docs/footprint-migration.md)).
+- **Standalone / legacy-footprint init (compatibility path):** on unmigrated
+  (`legacy`) machines or standalone single-plugin setups, the init script below
+  deploys the runtime into `~/.agent-worktrees/versions/<v>/` (published by the
+  `current-version` marker) and drops the `agent-worktrees` binstub in
+  `~/.local/bin`. (`uv` is bootstrapped automatically if missing; nothing here
+  uses `uvx`/`pipx`.)
+
+For normal ongoing updates on either footprint, use your harness project's
+`<repo> update` (for example `my-project update`; `worktree-manager update` or
+`agent-worktrees update` when no project binstub exists): it refreshes payloads
+and reconciles runtimes from the selected promoted footprint rather than
+requiring hand-run `copilot plugin update` plus init. Verify afterwards from a
+local `copilot-extensions` checkout root with
+`python3 tools/runtime_smoke_test.py`.
+
+For an isolated native plugin installation, carry its owning `COPILOT_HOME`
+when invoking its payload catalog and commands. Source and context resolution
+use an explicit Copilot-home argument first, then the inherited native
+`COPILOT_HOME`, then the account's default `.copilot` directory. Missing or
+conflicting source declarations remain errors; do not copy provenance records
+or move the payload to make it look like a different installation.
 
 On Windows, stamping and first-use provisioning respect the selected update
 authority. If the update driver is busy, first use releases its provisioning lock

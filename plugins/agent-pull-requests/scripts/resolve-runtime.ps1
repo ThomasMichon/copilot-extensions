@@ -18,6 +18,39 @@ param([ValidateSet('normal', 'read-only', 'ready')][string]$TraceMode = 'normal'
 
 $AgentRtPy = $null
 $_rtRoot = $env:AGENT_RT_ROOT
+if ($_rtRoot -and $env:AGENT_RT_FOLLOW -ne '0' -and -not $env:COPILOT_EXTENSIONS_CONTEXT) {
+  $_rtProf = if ($env:USERPROFILE) { $env:USERPROFILE } else { $HOME }
+  if ($_rtProf) {
+    $_rtProfNorm = $_rtProf.TrimEnd('\', '/')
+    $_rtRootNorm = $_rtRoot.TrimEnd('\', '/')
+    $_rtParent = (Split-Path -Parent $_rtRootNorm)
+    $_rtLeaf = Split-Path -Leaf $_rtRootNorm
+    if (
+      $_rtParent -and $_rtLeaf -and $_rtLeaf.StartsWith('.') -and
+      $_rtLeaf -ine '.agent-ssh' -and $_rtLeaf -ine '.agent-ssh-service' -and
+      [string]::Equals(
+        $_rtParent.TrimEnd('\', '/').Replace('/', '\'),
+        $_rtProfNorm.Replace('/', '\'),
+        [StringComparison]::OrdinalIgnoreCase
+      )
+    ) {
+      $_rtSuite = Join-Path $_rtProfNorm '.copilot-extensions'
+      $_rtSelPath = Join-Path $_rtSuite 'install-footprint'
+      $_rtSel = ''
+      $_rtSelItem = Get-Item -LiteralPath $_rtSelPath -Force -ErrorAction SilentlyContinue
+      if ($_rtSelItem -and -not $_rtSelItem.PSIsContainer -and -not ($_rtSelItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        try { $_rtSel = [IO.File]::ReadAllText($_rtSelPath) } catch { $_rtSel = '' }
+      }
+      if ($_rtSel -ceq 'new' -or $_rtSel -ceq "new`n" -or $_rtSel -ceq "new`r`n") {
+        $_rtAppCandidate = Join-Path (Join-Path $_rtSuite 'apps') $_rtLeaf.Substring(1)
+        if ([IO.File]::Exists((Join-Path $_rtAppCandidate 'current-version'))) {
+          $_rtRoot = $_rtAppCandidate
+          $env:AGENT_RT_ROOT = $_rtAppCandidate
+        }
+      }
+    }
+  }
+}
 if ($_rtRoot) {
   $_rtDeferredTrace = [System.Collections.Generic.List[string]]::new()
   $_rtTraceSource = ''

@@ -10,8 +10,8 @@ import stat
 import sys
 import time
 from collections import defaultdict
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -116,6 +116,9 @@ class ManagedFragment:
     file_identity: FileIdentity
     metadata: FragmentMetadata | None = None
 
+    def matches_document(self, text: str) -> bool:
+        return self.document_digest == _digest(text)
+
     def to_dict(self) -> dict[str, object]:
         out: dict[str, object] = {
             "entry": self.path,
@@ -140,6 +143,7 @@ class FragmentRegistryReport:
     blocked_aliases: frozenset[str]
     unscoped_blocking: bool = False
     indeterminate_aliases: frozenset[str] = frozenset()
+    claims: Mapping[str, FragmentClaims] = field(default_factory=dict)
 
     @property
     def active_aliases(self) -> frozenset[str]:
@@ -263,6 +267,20 @@ def _indeterminate(
     )
 
 
+def _indeterminate_or_retain(
+    path: Path | str,
+    previous: ManagedFragment | None,
+    current: ManagedFragment,
+    *,
+    target: str | None = None,
+    detail: str | None = None,
+) -> EntryDecision[ManagedFragment]:
+    if _same_document(previous, current):
+        finding = _finding(path, "entry-indeterminate", status="indeterminate", target=target, detail=detail)
+        return EntryDecision.advisory(current, finding)
+    return _indeterminate(path, target=target, detail=detail)
+
+
 def _parse_metadata(line: str) -> FragmentMetadata:
     if not line.startswith(ssh_profile.METADATA_PREFIX):
         raise ValueError("missing schema-v1 metadata")
@@ -280,6 +298,8 @@ def _parse_metadata(line: str) -> FragmentMetadata:
         raise ValueError("metadata registry path is required")
     if not isinstance(module, str) or not module:
         raise ValueError("metadata module path is required")
+    if module.startswith(ssh_profile.BUILTIN_MODULE_PREFIX):
+        ssh_profile.parse_builtin_module_ref(module)
     return FragmentMetadata(
         transport=transport,
         registry=registry,
@@ -529,35 +549,31 @@ def _classify_fragment(
         ("registry", metadata.registry),
         ("module", metadata.module),
     ):
-        source, reason, detail = _source_file(source_text)
-        if reason == "entry-indeterminate":
-            if _same_document(previous, current):
-                finding = _finding(
-                    path,
-                    "entry-indeterminate",
-                    status="indeterminate",
-                    target=source_text,
-                    detail=f"{role} source could not be inspected: {detail}",
+        lookup_text = source_text
+        if role == "module" and source_text.startswith(ssh_profile.BUILTIN_MODULE_PREFIX):
+            builtin_name = ssh_profile.parse_builtin_module_ref(source_text)
+            if builtin_name != transport:
+                return (
+                    _inactive(
+                        path,
+                        "identity-mismatch",
+                        target=source_text,
+                        detail=(
+                            f"built-in module reference {source_text!r} does not "
+                            f"match fragment transport {transport!r}"
+                        ),
+                    ),
+                    claims,
                 )
-                return EntryDecision.advisory(current, finding), claims
-            return (
-                _indeterminate(
-                    path,
-                    target=source_text,
-                    detail=f"{role} source could not be inspected: {detail}",
-                ),
-                claims,
-            )
+            try:
+                lookup_text = str(ssh_profile.resolve_builtin_module(source_text))
+            except RuntimeError as exc:
+                return _indeterminate_or_retain(path, previous, current, target=source_text, detail=f"{role} source could not be resolved: {exc}"), claims
+        source, reason, detail = _source_file(lookup_text)
+        if reason == "entry-indeterminate":
+            return _indeterminate_or_retain(path, previous, current, target=source_text, detail=f"{role} source could not be inspected: {detail}"), claims
         if reason is not None:
-            return (
-                _inactive(
-                    path,
-                    reason,
-                    target=source_text,
-                    detail=f"{role} source is invalid: {detail}",
-                ),
-                claims,
-            )
+            return _inactive(path, reason, target=source_text, detail=f"{role} source is invalid: {detail}"), claims
         assert source is not None
         sources[role] = source
 
@@ -566,16 +582,7 @@ def _classify_fragment(
         module_text = _read_text(sources["module"])
     except OSError as exc:
         target = str(getattr(exc, "filename", "") or metadata.registry)
-        if _same_document(previous, current):
-            finding = _finding(
-                path,
-                "entry-indeterminate",
-                status="indeterminate",
-                target=target,
-                detail=str(exc),
-            )
-            return EntryDecision.advisory(current, finding), claims
-        return _indeterminate(path, target=target, detail=str(exc)), claims
+        return _indeterminate_or_retain(path, previous, current, target=target, detail=str(exc)), claims
     except UnicodeError as exc:
         return (
             _inactive(
@@ -621,11 +628,17 @@ def _classify_fragment(
         )
 
     try:
+        rendered_module_ref: Path | str = (
+            metadata.module
+            if metadata.module.startswith(ssh_profile.BUILTIN_MODULE_PREFIX)
+            else sources["module"]
+        )
         expected = ssh_profile.render_fragment(
             registry,
             module,
             registry_path=sources["registry"],
-            module_path=sources["module"],
+            module_path=rendered_module_ref,
+            normalize_module=False,
         )
     except (KeyError, TypeError, ValueError) as exc:
         return (
@@ -711,7 +724,9 @@ def warning_state_file() -> Path:
         candidate = Path(runtime_root).expanduser()
         if candidate.is_absolute():
             return candidate.resolve() / "fragment-warning-state.json"
-    return Path.home() / ".agent-ssh" / "fragment-warning-state.json"
+    # Footprint migration leaves agent-ssh in place (SSH_CARRIERS); keep the
+    # legacy warning journal default so direct calls and wrappers share history.
+    return Path.home() / ".agent-ssh" / "fragment-warning-state.json"  # footprint-path: allow ssh-carriers-retained-in-place
 
 
 class PersistentWarningTracker:
@@ -772,7 +787,7 @@ class PersistentWarningTracker:
 
     def select(
         self,
-        findings,
+        findings: Iterable[Finding],
         *,
         now: float | None = None,
     ) -> WarningBatch:
@@ -987,7 +1002,27 @@ def scan_fragment_registry(
         blocked_aliases=frozenset(blocked_aliases),
         unscoped_blocking=unscoped_blocking,
         indeterminate_aliases=frozenset(indeterminate_aliases),
+        claims=claims,
     )
+
+
+def publication_predecessor(
+    path: Path, proposed: set[str], *, targeted: bool, require_complete_siblings: bool = False,
+) -> ManagedFragment | None:
+    """Inspect ownership only. The writer syntax-checks the actual candidate before replace."""
+    report = scan_fragment_registry(path.parent, syntax_check=lambda _path, _aliases: None)
+    if report.snapshot.authority is ScanAuthority.INDETERMINATE:
+        raise ValueError("Managed fragment ownership could not be inspected")
+    for entry, claim in report.claims.items():
+        if Path(entry) == path:
+            continue
+        if require_complete_siblings and not claim.complete:
+            raise ValueError("Cannot refresh while a sibling fragment's alias ownership is incomplete")
+        if proposed.intersection(alias.casefold() for alias in claim.aliases):
+            raise ValueError("A proposed alias belongs to another transport")
+    if targeted and (report.findings or report.unscoped_blocking):
+        raise ValueError("Targeted publication requires complete managed route ownership")
+    return report.entries.get(str(path))
 
 
 class FragmentRegistry:

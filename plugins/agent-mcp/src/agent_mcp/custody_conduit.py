@@ -8,15 +8,18 @@ import math
 import socket
 import time
 from pathlib import Path
+from typing import Any, cast
 
-from . import execution_context, sockio
+from . import execution_context, sockio, source_serving
 from .checkpoint import Binding
 from .config import load_config
 from .custody_contract import CONTRACT, supports, supports_trace_binding
 from .request_context import capture_context, supports_context
 
 
-def _exchange(connection, token, request, deadline):
+def _exchange(
+    connection: socket.socket, token: str | None, request: dict[str, Any], deadline: float,
+) -> dict[str, Any]:
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise TimeoutError("custody handshake deadline expired")
@@ -33,7 +36,10 @@ def _exchange(connection, token, request, deadline):
     return reply
 
 
-def _qualify_host(connection, token, root, deadline, required_trace_bookkeeping):
+def _qualify_host(
+    connection: socket.socket, token: str | None, root: Path,
+    deadline: float, required_trace_bookkeeping: int,
+) -> dict[str, Any]:
     if connection.family in (socket.AF_INET, socket.AF_INET6) and (
         not isinstance(token, str) or not token
     ):
@@ -44,8 +50,8 @@ def _qualify_host(connection, token, root, deadline, required_trace_bookkeeping)
         reply.get("ok") is not True or reply.get("pong") is not True
         or not supports(reply.get("custody_host")) or not supports_context(reply)
         or reply.get("ready") is not True or reply.get("draining") is not False
-        or not isinstance(advertised, str) or not Path(advertised).is_absolute()
-        or Path(advertised).resolve() != root
+        or not isinstance(advertised, str)
+        or not source_serving.same_directory(Path(advertised), root)
     ):
         raise execution_context.SharingUnavailable("custody host did not qualify")
     if required_trace_bookkeeping and not supports_trace_binding(reply.get("custody_host")):
@@ -53,7 +59,10 @@ def _qualify_host(connection, token, root, deadline, required_trace_bookkeeping)
     return reply
 
 
-def probe(handle, runtime_root, *, required_trace_bookkeeping=0, timeout=2):
+def probe(
+    handle: str | Path, runtime_root: str | Path, *,
+    required_trace_bookkeeping: int = 0, timeout: float = 2,
+) -> None:
     """Read live keeper support without preparing a session or starting software."""
     root = Path(runtime_root).resolve()
     deadline = time.monotonic() + timeout
@@ -66,7 +75,10 @@ def probe(handle, runtime_root, *, required_trace_bookkeeping=0, timeout=2):
         sockio._close(connection)
 
 
-def attach(handle, bridge, runtime_root, *, timeout=10, required_trace_bookkeeping=0):
+def attach(
+    handle: str | Path, bridge: str, runtime_root: str | Path, *,
+    timeout: float = 10, required_trace_bookkeeping: int = 0,
+) -> socket.socket:
     """Adopt only known installation custody; never replay application bytes.
 
     The returned socket uses the existing ``sockio.pump`` unchanged. No normal
@@ -85,7 +97,7 @@ def attach(handle, bridge, runtime_root, *, timeout=10, required_trace_bookkeepi
         raise ValueError("custody adoption requires a bridge and bounded timeout")
     root = root.resolve()
     cfg = load_config(bridge, repository_root=Path.cwd())
-    binding = Binding.issue(trace_bookkeeping=required_trace_bookkeeping)
+    binding: Any = cast(Any, Binding).issue(trace_bookkeeping=required_trace_bookkeeping)
     identity = binding.identity(cfg)
     context = capture_context(bridge)
     deadline = time.monotonic() + timeout

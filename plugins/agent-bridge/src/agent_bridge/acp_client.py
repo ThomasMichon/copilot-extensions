@@ -17,22 +17,17 @@ import time
 import signal
 import sys
 import uuid
-from collections.abc import Callable
-from typing import TYPE_CHECKING, Any
+from collections.abc import Awaitable, Callable
+from functools import partial
+from typing import TYPE_CHECKING, Any, cast
 
 from acp import PROTOCOL_VERSION
 from acp.client.connection import ClientSideConnection
 from acp.schema import (
     AcceptElicitationResponse,
-    AgentMessageChunk,
-    AgentPlanUpdate,
-    AgentThoughtChunk,
-    CancelElicitationResponse,
-    ConfigOptionUpdate,
-    DeclineElicitationResponse,
-    EnvVariable,
-    HttpHeader,
-    HttpMcpServer,
+    AgentMessageChunk, AgentPlanUpdate, AgentThoughtChunk, AllowedOutcome,
+    CancelElicitationResponse, ConfigOptionUpdate, DeclineElicitationResponse,
+    DeniedOutcome, EnvVariable, HttpHeader, HttpMcpServer,
     Implementation,
     McpServerStdio,
     PermissionOption,
@@ -51,15 +46,11 @@ from . import __version__
 from .acp_callbacks import _BridgeClientImpl
 from .acp_current_requests import CurrentRequests
 from .acp_subagents import (
-    BG_TASK_AGENT_ID_RE as _BG_TASK_AGENT_ID_RE,
-    BG_TASK_INACTIVE_STATUSES as _BG_TASK_INACTIVE_STATUSES,
-    BG_TASK_LAUNCH_RE as _BG_TASK_LAUNCH_RE,
-    BG_TASK_STATUS_RE as _BG_TASK_STATUS_RE,
     SubagentAttribution,
-    background_task_text,
     client_capabilities,
     subagent_event_meta,
 )
+from .session_activity import SessionActivityTracker
 from .procgroup import safe_killpg, terminate_windows_tree
 from .remote_acp_client import RemoteAcpClientMixin
 from .acp_preferences import (
@@ -138,8 +129,11 @@ def build_mcp_servers(
                 HttpHeader(name=str(k), value=str(v))
                 for k, v in (spec.get("headers") or {}).items()
             ]
-            cls = HttpMcpServer if kind == "http" else SseMcpServer
-            servers.append(cls(type=kind, name=name, url=url, headers=headers))
+            servers.append(
+                HttpMcpServer(type="http", name=name, url=url, headers=headers)
+                if kind == "http"
+                else SseMcpServer(type="sse", name=name, url=url, headers=headers)
+            )
         else:
             raise ValueError(
                 f"unknown MCP server type {kind!r} for {name!r} "
@@ -183,13 +177,16 @@ async def _terminate_process_tree(proc: asyncio.subprocess.Process) -> None:
 class ToolCallRecord:
     """Tracks a single tool call during a turn."""
 
-    __slots__ = ("content", "kind", "status", "title", "tool_call_id")
+    __slots__ = ("content", "kind", "raw_input", "status", "title", "tool_call_id")
 
-    def __init__(self, tool_call_id: str, title: str, kind: str, status: str) -> None:
+    def __init__(
+        self, tool_call_id: str, title: str, kind: str, status: str, *, raw_input: Any = None,
+    ) -> None:
         self.tool_call_id = tool_call_id
         self.title = title
         self.kind = kind
         self.status = status
+        self.raw_input = raw_input
         self.content: list[str] = []
 
     def to_dict(self) -> dict[str, Any]:
@@ -229,7 +226,8 @@ def _host_copilot_model_settings() -> dict[str, str]:
     model. Degrade-safe: returns ``{}`` on any error (missing file / bad JSON).
     """
     try:
-        path = os.path.join(os.path.expanduser("~"), ".copilot", "settings.json")
+        override = os.environ.get("COPILOT_HOME", "").strip()
+        path = os.path.join(override if override and os.path.isabs(override) else os.path.join(os.path.expanduser("~"), ".copilot"), "settings.json")
         with open(path, encoding="utf-8") as handle:
             data = json.load(handle)
     except Exception:
@@ -272,7 +270,7 @@ def resolve_acp_model_config() -> dict[str, str]:
 
 
 
-class AcpClient(RemoteAcpClientMixin, AcpHostStreamsMixin, AcpPreferencesMixin, AcpPromptMixin):
+class AcpClient(RemoteAcpClientMixin, AcpHostStreamsMixin, AcpPreferencesMixin, AcpPromptMixin):  # type: ignore[misc]
     """Wraps a single Copilot CLI subprocess running in ACP mode.
 
     Handles the ACP protocol (initialize, session/new, session/prompt)
@@ -310,6 +308,7 @@ class AcpClient(RemoteAcpClientMixin, AcpHostStreamsMixin, AcpPreferencesMixin, 
         launch_preferences: dict[str, str] | None = None,
         confirmed_preferences: dict[str, str] | None = None,
         provider_intent: bool = False,
+        local_target_settings: bool = False,
     ) -> None:
         self._on_event = on_event
         self._on_permission = on_permission
@@ -324,9 +323,10 @@ class AcpClient(RemoteAcpClientMixin, AcpHostStreamsMixin, AcpPreferencesMixin, 
             preference_source, context_override, target_preferences,
             launch_preferences, confirmed_preferences, provider_intent,
         )
+        self._local_target_settings = local_target_settings
 
         self._process: asyncio.subprocess.Process | None = None
-        self._connection: ClientSideConnection | None = None
+        self._connection: ClientSideConnection | None = None  # type: ignore[assignment]
         self._acp_session_id: str | None = None
         self._native_turn_transport: NativeTurnTransport | AcquisitionHostTransport | None = None
         self._acquisition_launch: LocalLaunchOwner | None = None
@@ -341,14 +341,9 @@ class AcpClient(RemoteAcpClientMixin, AcpHostStreamsMixin, AcpPreferencesMixin, 
         self._tool_calls: dict[str, ToolCallRecord] = {}
         self._prompt_complete = False
 
-        # Background sub-agent tracking. Keyed by Copilot agent_id; value is the
-        # tool_call_id of the launching `task` call (or "" if unknown). An entry
-        # is present from the moment we see "started in background with
-        # agent_id: <id>" until we observe that id reach an inactive status
-        # (completed/failed/idle/...). See acp_subagents. Used to keep the
-        # Copilot process alive while sub-agents are doing real work so a
-        # teardown does not kill the PR daemon or another waited-on session.
-        self._background_tasks: dict[str, str] = {}
+        # In-process async activity tracking (background sub-agents, attached
+        # background shells, and native scheduled prompts). See session_activity.
+        self._activity = SessionActivityTracker(self._emit)
         # Sub-agent attribution from Copilot's raw session-event feed.
         self._subagent_attr = SubagentAttribution(
             self._emit, lambda: not (self._loading_session and self._suppress_replay),
@@ -428,7 +423,7 @@ class AcpClient(RemoteAcpClientMixin, AcpHostStreamsMixin, AcpPreferencesMixin, 
         # ``is_running`` report the child as unreachable so the session's
         # liveness derives ``disconnected`` and the reattach driver fires (P1).
         self._host_transport_alive = True
-        self._connection_loss_error: str | None = None
+        self._connection_loss_error: str | None = None  # type: ignore[assignment]
         # Set when the transport is marked lost, so an in-flight ``send_prompt``
         # can be woken instead of hanging forever awaiting a reply from a dead
         # reader -- the wedged-``running`` root cause (issue #22).
@@ -492,24 +487,28 @@ class AcpClient(RemoteAcpClientMixin, AcpHostStreamsMixin, AcpPreferencesMixin, 
             self._emit("host_child_exit", {"exit_code": exit_code})
 
     @property
-    def active_background_tasks(self) -> list[str]:
-        """Copilot agent_ids of background sub-agents still doing live work.
+    def _background_tasks(self) -> dict[str, str]:
+        return self._activity.background_tasks
 
-        An id appears here from launch ("started in background with
-        agent_id: <id>") until it is first seen in an inactive status
-        (completed/failed/idle/...). Sorted for stable output.
-        """
-        return sorted(self._background_tasks)
+    @_background_tasks.setter
+    def _background_tasks(self, value: dict[str, str]) -> None:
+        self._activity.background_tasks = value
+
+    @property
+    def active_background_tasks(self) -> list[str]:
+        return self._activity.active_background_tasks
+
+    @property
+    def active_background_shells(self) -> list[str]:
+        return self._activity.active_background_shells
+
+    @property
+    def active_schedules(self) -> list[str]:
+        return self._activity.active_schedule_ids
 
     @property
     def has_active_background_tasks(self) -> bool:
-        """True while any background sub-agent is still running.
-
-        Teardown gates on this so the Copilot process -- and the in-process
-        sub-agents it hosts -- survives while a conversation waits on the PR
-        daemon or another agent session.
-        """
-        return bool(self._background_tasks)
+        return self._activity.has_any_active
 
     # -- Lifecycle -----------------------------------------------------------
 
@@ -574,7 +573,7 @@ class AcpClient(RemoteAcpClientMixin, AcpHostStreamsMixin, AcpPreferencesMixin, 
             timing_callback("session_new_mcp_build", time.monotonic() - started)
         started = time.monotonic()
         self._subagent_attr.reset()
-        method = self._connection.new_session
+        method: Callable[..., Awaitable[Any]] = self._connection.new_session
         if acquisition_launch is not None:
             method = acquisition_launch.native_method(self, "new", method)
         result = await lifecycle_rpc(self,
@@ -590,14 +589,13 @@ class AcpClient(RemoteAcpClientMixin, AcpHostStreamsMixin, AcpPreferencesMixin, 
         # copilot ignores the ``--model`` launch flag in ``--acp`` mode, so the
         # model is chosen here against the advertised select options.
         started = time.monotonic()
-        await self._apply_model_config(
-            getattr(result, "config_options", None),
-            **({"before_effect": lambda: acquisition_launch.require_configuration(self)}
-               if acquisition_launch is not None else {}),
+        new_before: Callable[[], None] | None = (
+            partial(acquisition_launch.require_configuration, self) if acquisition_launch is not None else None
         )
+        await self._apply_model_config(getattr(result, "config_options", None), before_effect=new_before)
         if timing_callback is not None:
             timing_callback("session_new_model_config", time.monotonic() - started)
-        return result.session_id
+        return cast(str, result.session_id)
 
     def adopt_session(self, acp_session_id: str) -> None:
         """Adopt an existing ACP session id without creating/loading it.
@@ -663,7 +661,7 @@ class AcpClient(RemoteAcpClientMixin, AcpHostStreamsMixin, AcpPreferencesMixin, 
             if timing_callback is not None:
                 timing_callback("session_load_mcp_build", time.monotonic() - started)
             started = time.monotonic()
-            method = self._connection.load_session
+            method: Callable[..., Awaitable[Any]] = self._connection.load_session
             if acquisition_launch is not None:
                 method = acquisition_launch.native_method(self, "load", method)
             if recovery_operation is not None:
@@ -685,13 +683,12 @@ class AcpClient(RemoteAcpClientMixin, AcpHostStreamsMixin, AcpPreferencesMixin, 
         # Re-assert the model/effort on resume: a reloaded session may report
         # the agent's default in its config options (dotfiles#790).
         started = time.monotonic()
-        await self._apply_model_config(
-            getattr(result, "config_options", None), resuming=True,
-            **({"before_effect": lambda: acquisition_launch.require_configuration(self)}
-               if acquisition_launch is not None else
-               {"before_effect": lambda: recovery_operation.require_native(self, session_id)}
-               if recovery_operation is not None else {}),
+        load_before: Callable[[], None] | None = (
+            partial(acquisition_launch.require_configuration, self) if acquisition_launch is not None else (
+                partial(recovery_operation.require_native, self, session_id) if recovery_operation is not None else None
+            )
         )
+        await self._apply_model_config(getattr(result, "config_options", None), resuming=True, before_effect=load_before)
         if timing_callback is not None:
             timing_callback("session_load_model_config", time.monotonic() - started)
 
@@ -699,11 +696,13 @@ class AcpClient(RemoteAcpClientMixin, AcpHostStreamsMixin, AcpPreferencesMixin, 
 
 
     @idle_operation
-    async def cancel_prompt(self) -> None:
-        """Cancel the current prompt via ACP session/cancel."""
+    async def cancel_prompt(self, *, force: bool = False) -> None:
+        """Cancel the current prompt via ACP session/cancel; ``force`` sends the
+        (idempotent) cancel even when this client saw no turn in flight.
+        """
         if self._remote_transport is not None:
             self._remote_cancel_answers(deliver_cancel=True)
-        if self._connection and self._acp_session_id and not self._prompt_complete:
+        if self._connection and self._acp_session_id and (force or not self._prompt_complete):
             await self._connection.cancel(session_id=self._acp_session_id)
 
     @idle_operation
@@ -719,7 +718,7 @@ class AcpClient(RemoteAcpClientMixin, AcpHostStreamsMixin, AcpPreferencesMixin, 
         # Cancel any pending permission
         if self._pending_permission_future and not self._pending_permission_future.done():
             self._pending_permission_future.set_result(
-                RequestPermissionResponse(outcome={"outcome": "cancelled"})
+                RequestPermissionResponse(outcome=DeniedOutcome(outcome="cancelled"))
             )
             self._pending_permission_future = None
 
@@ -756,13 +755,17 @@ class AcpClient(RemoteAcpClientMixin, AcpHostStreamsMixin, AcpPreferencesMixin, 
         # The process (and the in-process sub-agents it hosted) is gone; drop
         # any background-task tracking so a discarded client never reports
         # stale active tasks.
-        self._background_tasks.clear()
+        self._activity.clear()
         self._subagent_attr.reset()
 
     # -- Event emission ------------------------------------------------------
 
     def _emit(self, event_type: str, data: dict[str, Any]) -> None:
         """Push event to the session's callback."""
+        if event_type == "native_turn_started":
+            self._activity.native_turn_active = True
+        elif event_type == "native_turn_ended":
+            self._activity.native_turn_active = False
         if self._on_event:
             try:
                 self._on_event(event_type, data)
@@ -840,9 +843,8 @@ class AcpClient(RemoteAcpClientMixin, AcpHostStreamsMixin, AcpPreferencesMixin, 
             return
 
         if isinstance(update, ConfigOptionUpdate):
-            if (
-                self.preference_source == "target-settings" and self._preferences_ready
-                and not self._loading_session
+            if not self._loading_session and (
+                self.preference_source != "target-settings" or self._preferences_ready
             ):
                 self._remember_preferences(getattr(update, "config_options", None))
 
@@ -887,30 +889,49 @@ class AcpClient(RemoteAcpClientMixin, AcpHostStreamsMixin, AcpPreferencesMixin, 
                     self._emit("plan_update", {"title": title})
 
         elif isinstance(update, ToolCallStart):
+            raw_input = getattr(update, "raw_input", None)
             tc = ToolCallRecord(
                 tool_call_id=update.tool_call_id,
                 title=update.title or "",
                 kind=getattr(update, "kind", "other") or "other",
                 status=getattr(update, "status", "pending") or "pending",
+                raw_input=raw_input,
             )
             self._tool_calls[update.tool_call_id] = tc
+            self._activity.pending_tool_starts[tc.tool_call_id] = (tc.title, raw_input)
             self._emit("tool_call_start", {
                 "tool_call_id": tc.tool_call_id,
                 "title": tc.title,
                 "kind": tc.kind,
-                "raw_input": getattr(update, "raw_input", None),
+                "raw_input": raw_input,
                 **self._subagent_attr.tool_call_fields(update),
             })
 
         elif isinstance(update, ToolCallProgress):
             status = getattr(update, "status", None)
+            progress_title = getattr(update, "title", None)
+            progress_raw_input = getattr(update, "raw_input", None)
             existing = self._tool_calls.get(update.tool_call_id)
+            if existing is None and update.tool_call_id in self._activity.pending_tool_starts:
+                p_title, p_raw_in = self._activity.pending_tool_starts[update.tool_call_id]
+                existing = ToolCallRecord(
+                    tool_call_id=update.tool_call_id,
+                    title=p_title,
+                    kind="other",
+                    status=str(status or "in_progress"),
+                    raw_input=p_raw_in,
+                )
+                self._tool_calls[update.tool_call_id] = existing
             if existing:
                 if status:
                     existing.status = status
-                content = getattr(update, "content", None)
-                if content:
-                    for c in content:
+                if isinstance(progress_title, str) and progress_title:
+                    existing.title = progress_title
+                if progress_raw_input is not None:
+                    existing.raw_input = progress_raw_input
+                progress_content = getattr(update, "content", None)
+                if progress_content:
+                    for c in progress_content:
                         text = getattr(getattr(c, "content", None), "text", None)
                         if text:
                             existing.content.append(text)
@@ -922,21 +943,37 @@ class AcpClient(RemoteAcpClientMixin, AcpHostStreamsMixin, AcpPreferencesMixin, 
             # (json.dumps), and SSE fan-out, and the per-event commit backpressures
             # the ACP read loop -- stalling a remote agent over SSH (dotfiles #99).
             terminal = bool(status) and str(status).lower() in _TERMINAL_TOOL_STATUSES
+            if not terminal and (progress_title or progress_raw_input is not None):
+                prev_t, prev_in = self._activity.pending_tool_starts.get(update.tool_call_id, ("", None))
+                self._activity.pending_tool_starts[update.tool_call_id] = (
+                    progress_title if isinstance(progress_title, str) and progress_title else prev_t,
+                    progress_raw_input if progress_raw_input is not None else prev_in,
+                )
             raw_output = getattr(update, "raw_output", None) if terminal else None
-            self._emit("tool_call_update", {
+            update_payload: dict[str, Any] = {
                 "tool_call_id": update.tool_call_id,
                 "status": status,
                 "content": list(existing.content) if (terminal and existing) else [],
                 "raw_output": raw_output,
                 **self._subagent_attr.tool_call_fields(update, settled=terminal),
-            })
+            }
+            if isinstance(progress_title, str) and progress_title:
+                update_payload["title"] = progress_title
+            if progress_raw_input is not None:
+                update_payload["raw_input"] = progress_raw_input
+            self._emit("tool_call_update", update_payload)
             # A `task` tool's launch/completion is only legible in its terminal
             # text output, so scan it once the call has settled.
             if terminal:
+                eff_title = existing.title if existing else (progress_title if isinstance(progress_title, str) else "")
+                eff_raw_in = existing.raw_input if (existing and existing.raw_input is not None) else progress_raw_input
                 self._scan_background_tasks(
                     update.tool_call_id,
                     existing.content if existing else None,
                     raw_output,
+                    tool_title=eff_title,
+                    raw_input=eff_raw_in,
+                    tool_status=str(status) if status is not None else None,
                 )
 
         elif isinstance(update, UsageUpdate):
@@ -958,61 +995,22 @@ class AcpClient(RemoteAcpClientMixin, AcpHostStreamsMixin, AcpPreferencesMixin, 
         tool_call_id: str,
         content: list[str] | None,
         raw_output: Any,
+        *,
+        tool_title: str = "",
+        raw_input: Any = None,
+        tool_status: str | None = None,
     ) -> None:
-        """Track background sub-agents from a settled `task` tool's output.
-
-        Copilot exposes no structured background-task signal, so the launch and
-        completion of a background sub-agent are recovered from the `task`
-        tool's human-readable result text (see acp_subagents):
-
-          * launch     -> "...started in background with agent_id: <id>..."
-          * completion -> a later read_agent/task-wait result naming the same
-                          ``agent_id: <id>`` with an inactive ``status:`` (or an
-                          "Agent is idle" line).
-
-        Launch wins ties: a single tool result never both starts and finishes
-        the same id, and the launch phrase has no ``status:`` field, so the two
-        branches are mutually exclusive in practice.
-        """
+        """Track background sub-agents, background shells, and native schedules."""
         if self._remote_transport is not None and self._loading_session:
             return
-        text = background_task_text(content, raw_output)
-        if not text:
-            return
-
-        launched = False
-        for match in _BG_TASK_LAUNCH_RE.finditer(text):
-            agent_id = match.group(1)
-            if agent_id not in self._background_tasks:
-                self._background_tasks[agent_id] = tool_call_id
-                launched = True
-                log.info("background sub-agent started: %s", agent_id)
-                self._emit("background_task_started", {
-                    "agent_id": agent_id,
-                    "tool_call_id": tool_call_id,
-                    "active_background_tasks": self.active_background_tasks,
-                })
-        if launched:
-            return
-
-        # Completion: a status line for an already-tracked agent_id reaching an
-        # inactive state. A `task` result can mention an id without a status
-        # (e.g. a launch confirmation handled above); only act on a status.
-        status_match = _BG_TASK_STATUS_RE.search(text)
-        if not status_match:
-            return
-        status = status_match.group(1).lower()
-        if status not in _BG_TASK_INACTIVE_STATUSES:
-            return
-        for id_match in _BG_TASK_AGENT_ID_RE.finditer(text):
-            agent_id = id_match.group(1)
-            if self._background_tasks.pop(agent_id, None) is not None:
-                log.info("background sub-agent finished (%s): %s", status, agent_id)
-                self._emit("background_task_finished", {
-                    "agent_id": agent_id,
-                    "status": status,
-                    "active_background_tasks": self.active_background_tasks,
-                })
+        self._activity.scan_settled_tool(
+            tool_call_id,
+            content,
+            raw_output,
+            tool_title=tool_title,
+            raw_input=raw_input,
+            tool_status=tool_status,
+        )
 
     async def _handle_permission_request(
         self,
@@ -1034,7 +1032,7 @@ class AcpClient(RemoteAcpClientMixin, AcpHostStreamsMixin, AcpPreferencesMixin, 
                 "title": title,
                 "options": option_dicts,
             })
-            return await self._on_permission(session_id, options, tool_call)
+            return cast(RequestPermissionResponse, await self._on_permission(session_id, options, tool_call))
 
         if self.auto_approve:
             allow_option = next(
@@ -1053,7 +1051,7 @@ class AcpClient(RemoteAcpClientMixin, AcpHostStreamsMixin, AcpPreferencesMixin, 
             })
 
             return RequestPermissionResponse(
-                outcome={"outcome": "selected", "optionId": option_id}
+                outcome=AllowedOutcome(outcome="selected", option_id=option_id)
             )
 
         # Manual mode -- emit a correlated event and block. The correlation is
@@ -1086,7 +1084,7 @@ class AcpClient(RemoteAcpClientMixin, AcpHostStreamsMixin, AcpPreferencesMixin, 
         try:
             result = await future
             outcome = getattr(result, "outcome", None)
-            if hasattr(outcome, "model_dump"):
+            if outcome is not None and hasattr(outcome, "model_dump"):
                 outcome = outcome.model_dump(by_alias=True, mode="json")
             self._emit("permission_resolved", {
                 "request_id": request_id,
@@ -1115,7 +1113,7 @@ class AcpClient(RemoteAcpClientMixin, AcpHostStreamsMixin, AcpPreferencesMixin, 
     def resolve_permission(self, request_id: str, option_id: str) -> bool:
         """Resolve the current manual permission request with one offered option."""
         if self._remote_transport is not None:
-            return self._remote_answer_permission(request_id, option_id)
+            return bool(self._remote_answer_permission(request_id, option_id))  # type: ignore[no-untyped-call]
         if not self.has_pending_permission(request_id):
             return False
         if option_id not in self._pending_permission_options:
@@ -1123,7 +1121,7 @@ class AcpClient(RemoteAcpClientMixin, AcpHostStreamsMixin, AcpPreferencesMixin, 
         assert self._pending_permission_future is not None
         self._pending_permission_future.set_result(
             RequestPermissionResponse(
-                outcome={"outcome": "selected", "optionId": option_id}
+                outcome=AllowedOutcome(outcome="selected", option_id=option_id)
             )
         )
         return True
@@ -1209,7 +1207,7 @@ class AcpClient(RemoteAcpClientMixin, AcpHostStreamsMixin, AcpPreferencesMixin, 
         answered, withdrawn, or unknown tool call).
         """
         if self._remote_transport is not None:
-            return self._remote_answer_form(tool_call_id, content, action, request_id)
+            return bool(self._remote_answer_form(tool_call_id, content, action, request_id))  # type: ignore[no-untyped-call]
         fut = self._pending_elicitations.get(tool_call_id)
         if fut is None or fut.done():
             return False

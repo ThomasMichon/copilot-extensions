@@ -490,10 +490,12 @@ def _get_declarations(
     key: str,
     copilot_home: Path,
     project_root: Path | None,
+    environment: Mapping[str, str] | None = None,
+    durable_home: str | os.PathLike[str] | None = None,
 ) -> list[dict[str, Any]]:
-    settings_paths: list[tuple[Path, str, Path]] = [
-        (copilot_home / "settings.json", "user", copilot_home),
-        (copilot_home / "settings.local.json", "user-local", copilot_home),
+    settings_paths: list[tuple[Path, str, Path, bool]] = [
+        (copilot_home / "settings.json", "user", copilot_home, False),
+        (copilot_home / "settings.local.json", "user-local", copilot_home, False),
     ]
     if project_root is not None:
         for relative in (
@@ -503,10 +505,15 @@ def _get_declarations(
             ".github/copilot/settings.local.json",
         ):
             settings_paths.append(
-                (project_root / relative, f"project:{project_root}", project_root)
+                (
+                    project_root / relative,
+                    f"project:{project_root}",
+                    project_root,
+                    relative == ".github/copilot/settings.local.json",
+                )
             )
     declarations: list[dict[str, Any]] = []
-    for path, label, base in settings_paths:
+    for path, label, base, is_project_copilot_local in settings_paths:
         if not path.is_file():
             continue
         settings = read_json(path)
@@ -524,11 +531,20 @@ def _get_declarations(
             _fail(f"Marketplace '{key}' has no source in '{path}'.")
         if _POWERSHELL_PATHS.get():
             descriptor = _powershell_source_descriptor(descriptor)
+        raw_path_text = _string_property(descriptor, "path")
+        raw_declared_path: Path | None = None
+        if raw_path_text.strip():
+            candidate_raw = Path(raw_path_text)
+            raw_declared_path = (
+                candidate_raw if candidate_raw.is_absolute() else base / candidate_raw
+            )
         declarations.append(
             {
                 "source": normalize_source(descriptor, base),
                 "declaredIn": label,
                 "settingsPath": canonical_path(path),
+                "isProjectCopilotLocal": is_project_copilot_local,
+                "rawDeclaredPath": raw_declared_path,
             }
         )
     if not declarations:
@@ -544,6 +560,29 @@ def _get_declarations(
         )
         for item in declarations
     }
+    if len(identities) != 1 and key == _PROMOTED_MARKETPLACE_KEY:
+        raw_root, footprint_root, allowed_dirs, durable_root = _promoted_overlay_context(
+            environment, durable_home,
+        )
+        if allowed_dirs:
+            filtered = [
+                item
+                for item in declarations
+                if not _is_verified_promoted_overlay(
+                    item, raw_root, footprint_root, allowed_dirs, durable_root,
+                )
+            ]
+            filtered_identities = {
+                (
+                    item["source"].kind,
+                    item["source"].canonical,
+                    item["source"].ref,
+                )
+                for item in filtered
+            }
+            if filtered and len(filtered_identities) == 1:
+                declarations = filtered
+                identities = filtered_identities
     if len(identities) != 1:
         locations = ", ".join(str(item["settingsPath"]) for item in declarations)
         _fail(
@@ -557,6 +596,8 @@ def _resolve_installed_evidence(
     payload: Path,
     copilot_home: Path,
     project_root: Path | None,
+    environment: Mapping[str, str] | None = None,
+    durable_home: str | os.PathLike[str] | None = None,
 ) -> dict[str, Any] | None:
     installed = canonical_path(copilot_home / "installed-plugins")
     try:
@@ -569,7 +610,9 @@ def _resolve_installed_evidence(
             f"<copilot-home>/installed-plugins/<key>/<plugin>: {payload}"
         )
     key, plugin_id = relative.parts
-    declarations = _get_declarations(key, copilot_home, project_root)
+    declarations = _get_declarations(
+        key, copilot_home, project_root, environment, durable_home,
+    )
     return {
         "source": declarations[0]["source"],
         "pluginId": plugin_id,
@@ -744,12 +787,13 @@ def resolve_payload_source(
     source_descriptor: Mapping[str, Any] | None = None,
     marketplace_key: str | None = None,
     environment: Mapping[str, str] | None = None,
+    durable_home: str | os.PathLike[str] | None = None,
 ) -> dict[str, Any]:
     """Resolve payload provenance without reading or creating installation cells."""
 
     environment = environment if environment is not None else os.environ
     home = Path(environment.get("HOME") or Path.home())
-    copilot_value = Path(copilot_home or home / ".copilot")
+    copilot_value = Path(copilot_home or environment.get("COPILOT_HOME") or home / ".copilot")
     if not _path_is_fully_qualified(copilot_value):
         _fail("--copilot-home must be absolute.")
     copilot = canonical_path(copilot_value)
@@ -784,7 +828,9 @@ def resolve_payload_source(
             "locator": None,
         }
     else:
-        evidence = _resolve_installed_evidence(payload, copilot, project)
+        evidence = _resolve_installed_evidence(
+            payload, copilot, project, environment, durable_home,
+        )
         if evidence is None:
             evidence = _resolve_legacy_snapshot_evidence(payload, plugin_id)
         if evidence is None:

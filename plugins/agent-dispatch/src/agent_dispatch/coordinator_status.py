@@ -2,24 +2,27 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, AsyncIterator
 
-from fastapi import FastAPI, Request
+from fastapi import Depends, FastAPI, Query, Request
 from fastapi.responses import StreamingResponse
 
 from . import __version__
+from .coordinator_auth import _make_control_auth
 from .coordinator_loops import DrainGate, LoopHealth
 from .events import EventBus, sse_format
 from .queue import TaskQueue
+from .control_authority import ControlTokenLike, as_control_authority
 from .coordinator_task_recovery import RECOVERY_CONTRACT
 from .coordinator_pool_catalog import pool_catalog_contract
 from .coordinator_standing import standing_capability
+from .delegated_waiter_contract import TRANSITIONS
 from .task_relevance_contract import relevance_contract
 from .queue_pool_placement import pool_placement_contract
 from .queue_spawn_conclusion import CLAIM_HELD_REARM_CAPABILITY
 
 
-def _slot_descriptor(app_state: Any) -> dict:
+def _slot_descriptor(app_state: Any) -> dict[str, Any]:
     """Render this coordinator's own slot-ownership view for ``/health``."""
     import os as _os
 
@@ -69,12 +72,16 @@ def register_status_routes(
     queue: TaskQueue,
     bus: EventBus,
     *,
-    control_token: str | None = None,
+    control_token: ControlTokenLike = None,
     data_auth_required: bool = False,
     cohort_source_owned: bool = False,
 ) -> None:
     @app.get("/health")
-    def health(request: Request, repo: str | None = None) -> dict:
+    def health(request: Request, repo: str | None = None) -> dict[str, Any]:
+        from .consumer_telemetry import ConsumerTelemetry, capability
+        from .diagnostic_logs import file_logging_status
+
+        consumer = getattr(request.app.state, "consumer_telemetry", None)
         gate: DrainGate = request.app.state.drain_gate
         loop_health: dict[str, LoopHealth] = getattr(
             request.app.state, "loop_health", {}
@@ -83,6 +90,11 @@ def register_status_routes(
         return {
             "status": "draining" if gate.draining else "ok",
             "version": __version__,
+            "diagnostic_logging": file_logging_status(),
+            "consumer_telemetry_contract": capability(),
+            "consumer_telemetry": (
+                consumer.status() if consumer is not None else ConsumerTelemetry().status()
+            ),
             "runtime_config_identity": getattr(request.app.state, "runtime_config_identity", None),
             "runtime_behavior_identity_v1": getattr(request.app.state, "runtime_behavior_identity_v1", None),
             "data_auth_required": data_auth_required,
@@ -114,10 +126,19 @@ def register_status_routes(
             "steer_idempotency_key": True,
             "steering_acceptance": 1,
             "steering_request_context": 1,
+            "worktree_steering": 1,
+            "worktree_steering_exact_take": 1,
             "card_draft_cas": 1,
             "card_draft_scope": 1,
             "task_categories": 1,
+            "task_execution_intent": 1,
+            "task_creation_intent": 1,
             "exact_dedup_lookup": 1,
+            "fenced_hold": 1,
+            "handoff_claim_contract": (
+                "context-handoff-creator-claim/v1"
+                if as_control_authority(control_token).configured else None
+            ),
             "pool_catalog_transport": pool_catalog_contract(
                 control_token, source_owned=cohort_source_owned,
             ),
@@ -138,15 +159,47 @@ def register_status_routes(
             "pool_cohort": {"version": 1, "revision": queue.pool_configured_cohort().revision},
             "task_recovery": RECOVERY_CONTRACT,
             "task_relevance": relevance_contract(control_token),
+            "pool_starvation": 1,
+            "pool_starvation_exact_task": 1,
+            "control_readiness": 1,
             "delegated_run_waiters": {
                 "protocol": "delegated_run_waiters/v1",
                 "coordinator_id": queue.run_waiter_coordinator_id(),
+                "transitions": sorted(TRANSITIONS), "repo_spaces": 1, "release_exclusive": 1,
             },
         }
 
+    control_readiness_auth = _make_control_auth(
+        control_token,
+        lambda *_args: None,
+        operation="control-readiness",
+        rejection_event="control_readiness.rejected",
+        code_prefix="control_readiness",
+        unavailable_message="control readiness requires configured control authority",
+        forbidden_message="control readiness probe requires control authority",
+    )
+
+    @app.get("/control-readiness", dependencies=[Depends(control_readiness_auth)])
+    def control_readiness() -> dict[str, Any]:
+        return {
+            "schema": "agent-dispatch.control-readiness/v1",
+            "ready": True,
+            "authorized": True,
+            "read_only": True,
+            "operation": "control-readiness",
+        }
+
+    @app.get("/pool-starvation")
+    def pool_starvation(
+        task_id: str | None = Query(default=None, min_length=1, max_length=128),
+    ) -> dict[str, Any]:
+        if task_id is None:
+            return {"pools": queue.pool_starvation()}
+        return {"task_id": task_id, "pools": queue.pool_starvation(task_id=task_id)}
+
     @app.get("/events")
     async def events_stream(ready_frame: bool = False) -> StreamingResponse:
-        async def gen():
+        async def gen() -> AsyncIterator[str]:
             # Opt-in via the request only (never unconditional): an
             # already-installed old client never sends ``ready_frame=1`` and
             # therefore never receives this frame from any daemon, old or

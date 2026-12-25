@@ -206,30 +206,101 @@ if (-not $env:COPILOT_PLUGIN_INSTALL_STAGED -or
                 # and log. The killed child's stage dir has a dead owner pid, so
                 # the next run's pid-guarded reap cleans it; its half-built slot
                 # has no completion marker, so it is tossed + rebuilt (retry).
-                # Deadline: <NAME>_INSTALL_DEADLINE_SEC, else
-                # COPILOT_PLUGIN_INSTALL_DEADLINE_SEC, else 480s; <=0 disables.
+                # The default bounds output inactivity, not a progressing build
+                # followed by cutover. Explicit deadline overrides retain their
+                # elapsed-time meaning; <=0 disables.
                 $__wdDeadline = 480
                 $__wdEnvVar = (($__selfStageName -replace '[^A-Za-z0-9]+', '_').ToUpper()) + '_INSTALL_DEADLINE_SEC'
                 $__wdRaw = [Environment]::GetEnvironmentVariable($__wdEnvVar)
                 if (-not $__wdRaw) { $__wdRaw = $env:COPILOT_PLUGIN_INSTALL_DEADLINE_SEC }
                 if ($__wdRaw) { [void][int]::TryParse([string]$__wdRaw, [ref]$__wdDeadline) }
+                $__wdExplicit = [bool]$__wdRaw
+                if (Get-Variable -Name 'InstallerWatchdogDefaultApplied' -ValueOnly -ErrorAction SilentlyContinue) {
+                    $__wdExplicit = $false
+                }
                 $__selfStageArgs = (@('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $__selfStagedEntry) + $__selfStageFwd |
                     ForEach-Object {
                         '"' + ([regex]::Replace(
                             [regex]::Replace([string]$_, '(\\*)"', '$1$1\"'), '(\\+)$', '$1$1'
                         )) + '"'
                     }) -join ' '
-                $__wdChild = Start-Process -FilePath $__selfStageExe -PassThru -NoNewWindow `
-                    -WorkingDirectory $env:USERPROFILE `
-                    -ArgumentList $__selfStageArgs
+                $__wdStart = New-Object System.Diagnostics.ProcessStartInfo
+                $__wdStart.FileName = $__selfStageExe
+                $__wdStart.Arguments = $__selfStageArgs
+                $__wdStart.WorkingDirectory = $env:USERPROFILE
+                $__wdStart.UseShellExecute = $false
+                $__wdStart.CreateNoWindow = $true
+                $__wdStart.RedirectStandardOutput = $true
+                $__wdStart.RedirectStandardError = $true
+                $__wdChild = [Diagnostics.Process]::Start($__wdStart)
                 # Windows PowerShell must retain the handle before waiting to preserve ExitCode.
                 $null = $__wdChild.Handle
-                if ($__wdDeadline -gt 0 -and -not $__wdChild.WaitForExit($__wdDeadline * 1000)) {
-                    try { & taskkill.exe /PID $__wdChild.Id /T /F 2>&1 | Out-Null } catch {}
-                    try { Stop-Process -Id $__wdChild.Id -Force -ErrorAction SilentlyContinue } catch {}
+                $__wdClock = [Diagnostics.Stopwatch]::StartNew()
+                $__wdLastOutput = 0L
+                $__wdRootExitAt = -1L
+                $__wdExpired = $false
+                $__wdFailure = $null
+                $__wdOutputCancel = New-Object System.Threading.CancellationTokenSource
+                $__wdPipes = @(
+                    @{ Stream = $__wdChild.StandardOutput.BaseStream; Sink = [Console]::OpenStandardOutput(); Buffer = (New-Object byte[] 8192); Read = $null; Write = $null; Done = $false },
+                    @{ Stream = $__wdChild.StandardError.BaseStream; Sink = [Console]::OpenStandardError(); Buffer = (New-Object byte[] 8192); Read = $null; Write = $null; Done = $false }
+                )
+                try {
+                    foreach ($__wdPipe in $__wdPipes) {
+                        $__wdPipe.Read = $__wdPipe.Stream.ReadAsync($__wdPipe.Buffer, 0, $__wdPipe.Buffer.Length)
+                    }
+                    while ($true) {
+                        foreach ($__wdPipe in $__wdPipes) {
+                            if ($__wdPipe.Write -and $__wdPipe.Write.IsCompleted) {
+                                $null = $__wdPipe.Write.GetAwaiter().GetResult()
+                                $__wdPipe.Write = $null
+                                $__wdLastOutput = $__wdClock.ElapsedMilliseconds
+                                $__wdPipe.Read = $__wdPipe.Stream.ReadAsync($__wdPipe.Buffer, 0, $__wdPipe.Buffer.Length)
+                            }
+                            if (-not $__wdPipe.Done -and -not $__wdPipe.Write -and $__wdPipe.Read.IsCompleted) {
+                                $__wdCount = $__wdPipe.Read.GetAwaiter().GetResult()
+                                if ($__wdCount -eq 0) {
+                                    $__wdPipe.Done = $true
+                                } else {
+                                    $__wdLastOutput = $__wdClock.ElapsedMilliseconds
+                                    $__wdPipe.Write = $__wdPipe.Sink.WriteAsync(
+                                        $__wdPipe.Buffer, 0, $__wdCount, $__wdOutputCancel.Token
+                                    )
+                                }
+                            }
+                        }
+                        if ($__wdChild.HasExited) {
+                            if ($__wdRootExitAt -lt 0) { $__wdRootExitAt = $__wdClock.ElapsedMilliseconds }
+                            # Descendants can retain inherited pipes after the installer has completed.
+                            if (($__wdPipes[0].Done -and $__wdPipes[1].Done) -or
+                                ($__wdClock.ElapsedMilliseconds - $__wdRootExitAt -ge 2000)) { break }
+                        } else {
+                            $__wdElapsed = $__wdClock.ElapsedMilliseconds
+                            if (-not $__wdExplicit) { $__wdElapsed -= $__wdLastOutput }
+                            if ($__wdDeadline -gt 0 -and $__wdElapsed -ge ([long]$__wdDeadline * 1000)) {
+                                $__wdExpired = $true
+                                break
+                            }
+                        }
+                        Start-Sleep -Milliseconds 20
+                    }
+                } catch {
+                    $__wdFailure = $_
+                } finally {
+                    if ($__wdExpired -or $__wdFailure) {
+                        try { & taskkill.exe /PID $__wdChild.Id /T /F 2>&1 | Out-Null } catch {}
+                        try { Stop-Process -Id $__wdChild.Id -Force -ErrorAction SilentlyContinue } catch {}
+                    }
+                    $__wdOutputCancel.Cancel()
+                    foreach ($__wdPipe in $__wdPipes) { $__wdPipe.Stream.Dispose() }
+                    $__wdOutputCancel.Dispose()
+                }
+                if ($__wdFailure) { throw $__wdFailure }
+                if ($__wdExpired) {
                     $__wdLog = Join-Path (Join-Path $env:USERPROFILE ".$__selfStageName") 'reconcile.err.log'
                     try {
-                        Add-Content -LiteralPath $__wdLog -Value ("[{0}] WATCHDOG-KILL {1}: install exceeded {2}s deadline (child pid {3}); killed tree. Slot lacks a completion marker -> will be tossed + retried. Stage: {4}" -f ((Get-Date).ToUniversalTime().ToString('s') + 'Z'), $__selfStageName, $__wdDeadline, $__wdChild.Id, $__selfStageDir)
+                        $__wdKind = if ($__wdExplicit) { 'elapsed-time' } else { 'output-inactivity' }
+                        Add-Content -LiteralPath $__wdLog -Value ("[{0}] WATCHDOG-KILL {1}: install exceeded {2}s {5} deadline (child pid {3}); killed tree. Inspect incoming readiness and selections before retrying. Stage: {4}" -f ((Get-Date).ToUniversalTime().ToString('s') + 'Z'), $__selfStageName, $__wdDeadline, $__wdChild.Id, $__selfStageDir, $__wdKind)
                     } catch {}
                     exit 124
                 }
@@ -349,13 +420,45 @@ if ($SrcVersion) {
 $PackageVersion = $SrcVersion
 $SourceSelected = $false
 $SourceRuntimeIdentity = '{}'
+. (Join-Path $PSScriptRoot 'installer-bootstrap.ps1')
+$script:ContainersInstallerSelection = $null
+if (-not $WheelProfile -and $Action -in @('install', 'init', 'provision')) {
+    Initialize-ContainersBootstrap -Operation Prepare
+} elseif ($Action -eq 'stamp' -and (
+    (Test-Path Env:\COPILOT_EXTENSIONS_RUNTIME_SOURCE_PIN) -or
+    (Test-Path -LiteralPath (Join-Path $PluginDir 'runtime-source.json')))) {
+    Initialize-ContainersBootstrap -Operation Inspect
+}
 function Get-SourceRuntimePython {
     if ($WheelProfile) { return $WheelPython }
-    $py = @('python3', 'python', 'py') | ForEach-Object {
-        Get-Command $_ -ErrorAction SilentlyContinue
-    } | Where-Object { $_.Source -and $_.Source -notmatch 'WindowsApps' } | Select-Object -First 1
-    if (-not $py) { throw 'Source runtime selection requires a bootstrap Python interpreter' }
-    return $py.Source
+    if (-not $script:ContainersInstallerSelection) { Initialize-ContainersBootstrap -Operation Inspect }
+    return $script:ContainersInstallerSelection.Python
+}
+
+function Get-InstallerBootstrapPython {
+    # The installer is an installation-authority context: unlike ordinary
+    # commands, it may prepare the declared managed bootstrap Python before
+    # binding the global command, so installation-context helpers do not fail
+    # with managed-python-not-prepared. Returns $null when no selection is needed.
+    if ($env:COPILOT_EXTENSIONS_BOOTSTRAP_PYTHON) { return $null }
+    if ($WheelProfile) { return $WheelPython }
+    $selection = Get-Variable -Name ContainersInstallerSelection -Scope Script -ErrorAction SilentlyContinue
+    if ($selection -and $selection.Value) { return $selection.Value.Python }
+    if (-not (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'bootstrap-python-launcher.txt') -PathType Leaf)) {
+        return $null
+    }
+    $selector = Join-Path $PSScriptRoot '_bootstrap_python\select.ps1'
+    if (-not (Test-Path -LiteralPath $selector -PathType Leaf)) {
+        throw 'Declared command bootstrap selector is unavailable; update the owning plugin.'
+    }
+    $operation = if ($Action -eq 'stamp') { 'Inspect' } else { 'Prepare' }
+    $selected = @(& $selector -Operation $operation -TimeoutMilliseconds 600000 | Where-Object { $_ })
+    $python = if ($selected.Count) { ([string]$selected[-1]).Trim() } else { '' }
+    if (-not $python -or -not [IO.Path]::IsPathRooted($python) -or
+        -not (Test-Path -LiteralPath $python -PathType Leaf)) {
+        throw 'Command bootstrap Python preparation did not return an existing absolute interpreter path.'
+    }
+    return $python
 }
 
 function Get-SourceRuntimeVersion {
@@ -458,12 +561,16 @@ function Deploy-SelfProvisioningBinstub {
         1..5 | ForEach-Object { $durable = Split-Path -Parent $durable }
         $bindingArgs += @('-Context', $boundContext, '-DurableHome', $durable)
     }
+    $bindingEnvironment = @{}
+    $bootstrapPython = Get-InstallerBootstrapPython
+    if ($bootstrapPython) { $bindingEnvironment.COPILOT_EXTENSIONS_BOOTSTRAP_PYTHON = $bootstrapPython }
     $nativeError = ''
     $previousOutputEncoding = [Console]::OutputEncoding
     try {
         # The native helper's machine JSON is UTF-8, including on Windows PS5.
         [Console]::OutputEncoding = $utf8NoBom
-        $decisionJson = Invoke-Hidden -FilePath (Get-Process -Id $PID).Path -ArgList $bindingArgs -ErrorOutput ([ref]$nativeError)
+        $decisionJson = Invoke-Hidden -FilePath (Get-Process -Id $PID).Path -ArgList $bindingArgs `
+            -Environment $bindingEnvironment -ErrorOutput ([ref]$nativeError)
     } finally {
         [Console]::OutputEncoding = $previousOutputEncoding
     }
@@ -525,8 +632,9 @@ if [[ -z "$_payload" || ! -f "$_payload/scripts/runtime-gate.sh" ]]; then
                 exit 126
             fi
             if [[ -n "$AGENT_RT_PY" ]]; then
-                export AGENT_CONTAINERS_HOME="$_root"
-                export AGENT_CONTAINERS_STATE_DIR="$_root"
+                _app_root="${AGENT_RT_ROOT:-$_root}"
+                export AGENT_CONTAINERS_HOME="$_app_root"
+                export AGENT_CONTAINERS_STATE_DIR="$_app_root"
                 exec "$AGENT_RT_PY" -m agent_containers "$@"
             fi
         fi
@@ -584,8 +692,9 @@ if (-not $_gate -or -not [IO.File]::Exists($_gate)) {
                 exit 126
             }
             if ($AgentRtPy) {
-                $env:AGENT_CONTAINERS_HOME = $_root
-                $env:AGENT_CONTAINERS_STATE_DIR = $_root
+                $_appRoot = if ($env:AGENT_RT_ROOT) { $env:AGENT_RT_ROOT } else { $_root }
+                $env:AGENT_CONTAINERS_HOME = $_appRoot
+                $env:AGENT_CONTAINERS_STATE_DIR = $_appRoot
                 $_nativeArgs = $args
                 $_argumentMode = Get-Variable PSNativeCommandArgumentPassing -ValueOnly -ErrorAction SilentlyContinue
                 if (-not $_argumentMode -or $_argumentMode -eq 'Legacy') {
@@ -780,31 +889,7 @@ if (-not (Test-Path $PkgSrcDir)) {
     exit 1
 }
 
-$hasWinget = $null -ne (Get-Command winget -ErrorAction SilentlyContinue)
-
-# Find a Python interpreter (skip Windows Store aliases that aren't real)
-$pythonCmd = if ($WheelProfile) { $WheelPython } else { $null }
-foreach ($candidate in $(if ($WheelProfile) { @() } else { @('python', 'python3', 'py') })) {
-    $found = Get-Command $candidate -ErrorAction SilentlyContinue
-    if ($found) {
-        $prevEAP = $ErrorActionPreference
-        $ErrorActionPreference = 'Continue'
-        try {
-            $testOut = & $found.Source --version 2>&1
-            if ($LASTEXITCODE -eq 0 -and $testOut -match 'Python') {
-                $pythonCmd = $found.Source
-            }
-        } catch { }
-        $ErrorActionPreference = $prevEAP
-        if ($pythonCmd) { break }
-    }
-}
-if (-not $pythonCmd) {
-    Write-Fail 'Python not found on PATH (need 3.10+)'
-    Write-Host '  Install Python from https://python.org or via winget:' -ForegroundColor DarkGray
-    Write-Host '    winget install Python.Python.3.13' -ForegroundColor DarkGray
-    exit 1
-}
+$pythonCmd = Get-SourceRuntimePython
 Write-Ok "Python: $pythonCmd"
 
 if (Get-Command docker -ErrorAction SilentlyContinue) {
@@ -829,19 +914,6 @@ if (Get-Command docker -ErrorAction SilentlyContinue) {
     Write-Step 'docker CLI not found -- agent-containers fleet operations unavailable on this machine (non-fatal)'
 }
 
-# Check for uv -- install via winget if missing
-if (-not $WheelProfile -and -not (Get-Command uv -ErrorAction SilentlyContinue)) {
-    if ($hasWinget) {
-        Write-Step 'uv not found -- installing via winget...'
-        $prevEAP = $ErrorActionPreference
-        $ErrorActionPreference = 'Continue'
-        & winget install --id astral-sh.uv --accept-source-agreements --accept-package-agreements 2>&1 | Out-Null
-        $ErrorActionPreference = $prevEAP
-        $env:PATH = (Get-CopilotPersistentEnvironmentVariable -Name 'PATH' -Target 'Machine') + ';' + (Get-CopilotPersistentEnvironmentVariable -Name 'PATH' -Target 'User')
-        if (Get-Command uv -ErrorAction SilentlyContinue) { Write-Ok 'uv installed' }
-    }
-}
-
 # -- 1. Create directories ---------------------------------------------
 
 foreach ($dir in @($InstallDir, $LocalBin)) {
@@ -853,30 +925,13 @@ Write-Ok "Directories: $InstallDir"
 
 # -- 2. Provision the selected immutable profile (uv pip install or pip) --
 
-$signedBase = $null
-if (-not $WheelProfile -and $env:OS -eq 'Windows_NT' -and (Get-Command py -ErrorAction SilentlyContinue)) {
-    foreach ($v in '3.13', '3.12', '3.11') {
-        $probePreference = $ErrorActionPreference
-        try {
-            $ErrorActionPreference = 'Continue'
-            $cand = (& py "-$v" -c "import sys;print(sys.executable)" 2>$null | Out-String).Trim()
-            $probeExit = $LASTEXITCODE
-        } finally {
-            $ErrorActionPreference = $probePreference
-        }
-        if ($probeExit -eq 0 -and $cand -and (Test-Path $cand)) {
-            if ((Get-AuthenticodeSignature $cand).Status -eq 'Valid') { $signedBase = $cand; break }
-        }
-    }
-}
-if ($signedBase) { $pythonCmd = $signedBase }
 $profileArgs = @(
     '-I',
     (Join-Path $PSScriptRoot 'runtime_profile.py'),
     '--root', $InstallDir, '--payload', $PluginDir, '--python', $pythonCmd
 )
-$uv = Get-Command $(if ($WheelProfile) { $WheelUv } else { 'uv' }) -ErrorAction SilentlyContinue
-if ($uv) { $profileArgs += @('--uv', $uv.Source) }
+$uv = if ($WheelProfile) { $WheelUv } else { $script:ContainersInstallerSelection.Uv }
+$profileArgs += @('--uv', $uv)
 if ($Profile) { $profileArgs += @('--profile', $Profile) }
 if ($WheelProfile) { $profileArgs += @('--wheel-profile', $WheelProfile, '--wheel-directory', $WheelDirectory) }
 $profileArgs += @('--expected-source-version', $SrcVersion)
@@ -934,6 +989,7 @@ if ($kind -eq 'local') {
     $git = if ($SourceSelected) { $sourceManifestGit } else { Get-GitInfo -Path $repoRoot }
     $commit = $git.commit; $branch = $git.branch; $dirty = $git.dirty
 }
+$manifestSourcePath = if ($env:COPILOT_PLUGIN_STAGED_FROM) { $env:COPILOT_PLUGIN_STAGED_FROM } else { $PluginDir }
 $manifest = [ordered]@{
     schema_version = 3
     service        = 'agent-containers'
@@ -941,7 +997,7 @@ $manifest = [ordered]@{
     deployed_by    = "$($env:COMPUTERNAME.ToLower())-windows"
     source         = [ordered]@{
         kind    = $kind
-        path    = ($PluginDir -replace '\\', '/')
+        path    = ($manifestSourcePath -replace '\\', '/')
         repo    = 'copilot-extensions'
         plugin  = 'agent-containers'
         version = $ver

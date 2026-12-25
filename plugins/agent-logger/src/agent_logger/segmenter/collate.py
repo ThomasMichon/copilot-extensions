@@ -31,41 +31,74 @@ Segmented mode writes numbered files to --output-dir:
 events.jsonl is streamed one line at a time and turns are written as they
 complete, so memory stays bounded by one turn (plus the --max-total budget in
 single-file mode) rather than by the transcript size.
+
+The events -> Markdown conversion itself lives in the reusable
+:mod:`agent_logger.segmenter.digest` engine (shared with ``ramp-up-session``);
+this module adds session resolution, the persistent digest store, manifests,
+and the CLI. Engine names are re-exported here for existing importers.
 """
 
 from __future__ import annotations
 
 import argparse
-import contextlib
-import json
 import os
 import sys
-from collections.abc import Iterable
-from dataclasses import dataclass
 from datetime import datetime, timezone
+from io import TextIOWrapper
 from pathlib import Path
-from typing import Any, TextIO
+from typing import Any, cast
 
 from agent_logger import sessions
 from agent_logger.config import load_config
-from agent_logger.secret_patterns import SECRET_PATTERNS, redact  # noqa: F401
+from agent_logger.secret_patterns import SECRET_PATTERNS as SECRET_PATTERNS
+from agent_logger.secret_patterns import redact as redact
+from agent_logger.segmenter.digest import (  # noqa: F401 -- re-exported
+    ANALYTICS_SCHEMA as ANALYTICS_SCHEMA,
+    ANALYTICS_SCHEMA_VERSION as ANALYTICS_SCHEMA_VERSION,
+    DEFAULT_MAX_TOOL_OUTPUT as DEFAULT_MAX_TOOL_OUTPUT,
+    DEFAULT_MAX_TOTAL as DEFAULT_MAX_TOTAL,
+    DEFAULT_SEGMENT_SIZE as DEFAULT_SEGMENT_SIZE,
+    DIGEST_ANALYTICS_FILE as DIGEST_ANALYTICS_FILE,
+    DIGEST_CONTEXT_FILE as DIGEST_CONTEXT_FILE,
+    AnalysisCollector as AnalysisCollector,
+    TurnStats as TurnStats,
+    build_session_digest as build_session_digest,
+    clear_digest_dir as clear_digest_dir,
+    fmt_ts as fmt_ts,
+    format_checkpoints as format_checkpoints,
+    format_digest as format_digest,
+    format_metadata as format_metadata,
+    format_turn as format_turn,
+    format_turn_stats as format_turn_stats,
+    read_checkpoints as read_checkpoints,
+    read_rewind_index as read_rewind_index,
+    read_workspace as read_workspace,
+    render_session_digest as render_session_digest,
+    write_segments as write_segments,
+)
 from agent_logger.segmenter.platform import detect_machine
 from agent_logger.segmenter.turn_stream import (  # noqa: F401 -- re-exported
-    SKIP_EVENT_TYPES,
-    SKIP_TOOL_NAMES,
-    TurnStream,
-    parse_events,
-    strip_system_tags,
-    truncate,
+    DEFAULT_PROFILE as DEFAULT_PROFILE,
+    SKIP_EVENT_TYPES as SKIP_EVENT_TYPES,
+    SKIP_TOOL_NAMES as SKIP_TOOL_NAMES,
+    VALID_PROFILES as VALID_PROFILES,
+    TurnStream as TurnStream,
+    parse_events as parse_events,
+    strip_system_tags as strip_system_tags,
+    truncate as truncate,
+    validate_profile as validate_profile,
 )
+
+# Pre-extraction private names, kept for existing importers.
+_format_metadata = format_metadata
+_format_checkpoints = format_checkpoints
+_format_turn_stats = format_turn_stats
+_format_turn = format_turn
 
 # ---------------------------------------------------------------------------
 # Defaults
 # ---------------------------------------------------------------------------
 
-DEFAULT_MAX_TOOL_OUTPUT = 600      # chars per tool result body
-DEFAULT_MAX_TOTAL = 120_000        # overall output budget (~30k tokens)
-DEFAULT_SEGMENT_SIZE = 80_000      # ~20k tokens per segment file
 DEFAULT_BACKFILL_COUNT = 3         # how many previous sessions to link/backfill
 
 
@@ -89,7 +122,13 @@ SESSION_STATE_SUBDIR = "session-state"
 # ---------------------------------------------------------------------------
 
 def find_copilot_dir() -> Path:
-    """Locate ~/.copilot (USERPROFILE on Windows, HOME elsewhere)."""
+    """Locate Copilot CLI home ($COPILOT_HOME, else ~/.copilot)."""
+    override = os.environ.get("COPILOT_HOME", "").strip()
+    if override and os.path.isabs(override):
+        p = Path(override)
+        if p.is_dir():
+            return p
+        raise FileNotFoundError(f"Cannot find COPILOT_HOME directory {p}")
     home = os.environ.get("USERPROFILE") or os.environ.get("HOME") or ""
     p = Path(home) / COPILOT_STATE_DIR_NAME
     if p.is_dir():
@@ -160,9 +199,9 @@ def resolve_session_dir(spec: str) -> Path:
     candidate = state_root / spec
     if candidate.is_dir():
         return candidate
-    ref = sessions.resolve_ref(spec, state_root, *session_archive_stores())
-    if ref is not None and ref.is_archive:
-        return sessions.materialize_path(ref)
+    resolved_ref = sessions.resolve_ref(spec, state_root, *session_archive_stores())
+    if resolved_ref is not None and resolved_ref.is_archive:
+        return sessions.materialize_path(resolved_ref)
     raise FileNotFoundError(f"Session directory not found: {candidate}")
 
 
@@ -266,11 +305,14 @@ def write_manifest(
     nas_root: Path,
     since: str | None = None,
     cutoff: str | None = None,
+    *,
+    profile: str = DEFAULT_PROFILE,
 ) -> Path:
     """Write manifest.yaml to the digest directory.
 
     Returns the path to the written manifest.
     """
+    validate_profile(profile)
     created_at = session_start.get("start_time") or workspace.get("created_at", "")
     now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     branch = session_start.get("branch") or workspace.get("branch", "")
@@ -289,8 +331,10 @@ def write_manifest(
         f"cutoff: {_yaml_escape(cutoff or '')}",
         f"checkpoint_count: {len(checkpoints)}",
         f"turn_count: {turn_count}",
-        "segments:",
     ]
+    if profile != DEFAULT_PROFILE:
+        lines.append(f"profile: {_yaml_escape(profile)}")
+    lines.append("segments:")
     for seg in segments:
         lines.append(f'  - "{seg}"')
 
@@ -302,7 +346,7 @@ def write_manifest(
             prev_created = prev.get("created_at", "")
             # Check NAS for existing full digest
             prev_nas_dir = nas_root / machine / prev_id
-            has_full = _has_full_digest(prev_nas_dir)
+            has_full = _has_full_digest(prev_nas_dir, profile=profile)
             lines.append(f"  - id: {_yaml_escape(prev_id)}")
             lines.append(f"    machine: {_yaml_escape(prev_machine)}")
             lines.append(f"    created_at: {_yaml_escape(prev_created)}")
@@ -320,34 +364,43 @@ def _sanitize_ts(ts: str) -> str:
     return ts.replace(":", "-")
 
 
-def _digest_dir_name(since: str | None, cutoff: str | None) -> str:
-    """Derive the digest subdirectory name from the time window.
+def _digest_dir_name(
+    since: str | None,
+    cutoff: str | None,
+    profile: str = DEFAULT_PROFILE,
+) -> str:
+    """Derive the digest subdirectory name from the time window and profile.
 
     Returns 'full' when no --since is given (even if cutoff is set, the
     digest starts from session start), or 'since-{ts}' / 'since-{ts}__until-{ts}'
-    for windowed digests.
+    for windowed digests. Non-default profiles append ``--{profile}`` so they
+    never overwrite a canonical log digest.
     """
+    validate_profile(profile)
     if not since:
-        return "full"
-    parts = [f"since-{_sanitize_ts(since)}"]
-    if cutoff:
-        parts.append(f"until-{_sanitize_ts(cutoff)}")
-    return "__".join(parts)
+        base = "full"
+    else:
+        parts = [f"since-{_sanitize_ts(since)}"]
+        if cutoff:
+            parts.append(f"until-{_sanitize_ts(cutoff)}")
+        base = "__".join(parts)
+    if profile != DEFAULT_PROFILE:
+        return f"{base}--{profile}"
+    return base
 
 
-def _has_full_digest(session_dir: Path) -> bool:
-    """Check if a session directory contains a full digest.
+def _has_full_digest(session_dir: Path, profile: str = DEFAULT_PROFILE) -> bool:
+    """Check if a session directory contains a full digest for ``profile``.
 
-    Supports both the new layout (full/ subdir) and legacy flat layout
-    (manifest.yaml at the session root).
+    Supports both the new layout (``full/`` or ``full--<profile>/`` subdir)
+    and legacy flat layout (``manifest.yaml`` at the session root for ``log``).
     """
-    # New layout
-    full_dir = session_dir / "full"
+    validate_profile(profile)
+    full_name = _digest_dir_name(None, None, profile=profile)
+    full_dir = session_dir / full_name
     if full_dir.is_dir() and (full_dir / "manifest.yaml").exists():
         return True
-    # Legacy flat layout
-    if (session_dir / "manifest.yaml").exists():
-        # Check it's not an index.yaml-only dir — legacy has segments too
+    if profile == DEFAULT_PROFILE and (session_dir / "manifest.yaml").exists():
         return any(f.name.endswith("-turns.md") for f in session_dir.iterdir() if f.is_file())
     return False
 
@@ -369,9 +422,7 @@ def _read_index(session_dir: Path) -> list[dict[str, Any]]:
         elif line.startswith("    ") and ":" in line and current:
             k, v = line.strip().split(":", 1)
             v = v.strip().strip('"')
-            if v in ("true", "false"):
-                v = v == "true"
-            current[k.strip()] = v
+            current[k.strip()] = (v == "true") if v in ("true", "false") else v
     if current:
         entries.append(current)
     return entries
@@ -397,7 +448,12 @@ def _write_index(session_persist_dir: Path, session_id: str) -> Path:
             if ":" in line and not line.startswith(" "):
                 k, v = line.split(":", 1)
                 meta[k.strip()] = v.strip().strip('"')
-        is_full = sub.name == "full"
+        manifest_full = meta.get("is_full_session")
+        is_full = (
+            manifest_full == "true"
+            if manifest_full in ("true", "false")
+            else sub.name == "full"
+        )
         entries.append({
             "dir": sub.name,
             "since": meta.get("since", ""),
@@ -433,17 +489,21 @@ def write_to_nas(
     backfill: bool = True,
     backfill_count: int = DEFAULT_BACKFILL_COUNT,
     since: str | None = None,
+    *,
+    profile: str = DEFAULT_PROFILE,
 ) -> tuple[Path, Path]:
     """Write a session digest (segments + manifest) to the persistent store.
 
     Digests are stored in subdirectories keyed by time window:
-      {machine}/{session-id}/full/          — no --since
-      {machine}/{session-id}/since-{ts}/    — windowed digest
+      {machine}/{session-id}/full/             — no --since (profile='log')
+      {machine}/{session-id}/full--analysis/   — no --since (profile='analysis')
+      {machine}/{session-id}/since-{ts}/       — windowed digest
 
     Returns (session_dir, digest_dir).
     """
+    validate_profile(profile)
     nas_session_dir = nas_root / machine / session_id
-    digest_name = _digest_dir_name(since, cutoff)
+    digest_name = _digest_dir_name(since, cutoff, profile=profile)
     nas_digest_dir = nas_session_dir / digest_name
     nas_digest_dir.mkdir(parents=True, exist_ok=True)
 
@@ -452,34 +512,28 @@ def write_to_nas(
         if f.is_file():
             f.unlink()
 
-    # Read session artifacts; turns are streamed straight into segment files.
-    workspace = read_workspace(session_dir)
-    checkpoints = read_checkpoints(session_dir)
-    snapshots = read_rewind_index(session_dir)
-    stream = TurnStream(session_dir, cutoff, max_tool_output, since=since)
-
-    # Write segments
-    segments = write_segments(
-        workspace=workspace,
-        session_start=stream.session_start,
-        checkpoints=checkpoints,
-        turns=stream,
-        snapshots=snapshots,
-        cutoff_time=cutoff,
-        output_dir=nas_digest_dir,
+    # Collate the session; turns are streamed straight into segment files.
+    # ``TurnStream`` is resolved from this module so callers/tests may swap it.
+    digest = build_session_digest(
+        session_dir,
+        nas_digest_dir,
+        since=since,
+        cutoff=cutoff,
         segment_size=segment_size,
         max_tool_output=max_tool_output,
-        since_time=since,
+        clean=False,
+        stream_factory=TurnStream,
+        profile=profile,
     )
 
     # Find previous sessions (auto-scoped to same worktree/repo)
     previous = find_previous_sessions(session_dir, count=backfill_count)
 
-    # Backfill previous sessions that lack full digests
+    # Backfill previous sessions that lack full digests for this profile
     if backfill:
         for prev in previous:
             prev_nas_dir = nas_root / machine / prev["id"]
-            if _has_full_digest(prev_nas_dir):
+            if _has_full_digest(prev_nas_dir, profile=profile):
                 continue
             print(f"Backfilling session {prev['id'][:8]}...", file=sys.stderr)
             try:
@@ -492,6 +546,7 @@ def write_to_nas(
                     max_tool_output=max_tool_output,
                     segment_size=segment_size,
                     backfill=False,
+                    profile=profile,
                 )
             except Exception as e:
                 print(f"Warning: backfill failed for {prev['id'][:8]}: {e}", file=sys.stderr)
@@ -501,15 +556,16 @@ def write_to_nas(
         output_dir=nas_digest_dir,
         session_id=session_id,
         machine=machine,
-        workspace=workspace,
-        session_start=stream.session_start,
-        segments=segments,
-        checkpoints=checkpoints,
-        turn_count=stream.turn_count,
+        workspace=digest.workspace,
+        session_start=digest.session_start,
+        segments=digest.files,
+        checkpoints=digest.checkpoints,
+        turn_count=digest.turn_count,
         previous_sessions=previous,
         nas_root=nas_root,
         since=since,
         cutoff=cutoff,
+        profile=profile,
     )
 
     # Update session-level index.yaml
@@ -518,359 +574,11 @@ def write_to_nas(
     return nas_session_dir, nas_digest_dir
 
 
-def fmt_ts(iso: str | None) -> str:
-    """Format an ISO timestamp to a readable form."""
-    if not iso:
-        return "unknown"
-    try:
-        dt = datetime.fromisoformat(iso.replace("Z", "+00:00"))
-        return dt.strftime("%Y-%m-%d %H:%M:%S UTC")
-    except Exception:
-        return iso
-
-
-# ---------------------------------------------------------------------------
-# Readers
-# ---------------------------------------------------------------------------
-
-def read_workspace(session_dir: Path) -> dict[str, str]:
-    """Parse workspace.yaml (simple key: value format)."""
-    ws_file = session_dir / "workspace.yaml"
-    if not ws_file.exists():
-        return {}
-    result: dict[str, str] = {}
-    for line in ws_file.read_text(encoding="utf-8").splitlines():
-        if ":" in line:
-            k, v = line.split(":", 1)
-            result[k.strip()] = v.strip()
-    return result
-
-
-def read_checkpoints(session_dir: Path) -> list[dict[str, str]]:
-    """Read checkpoint markdown files, returning list of {filename, content}."""
-    cp_dir = session_dir / "checkpoints"
-    if not cp_dir.is_dir():
-        return []
-    results = []
-    for f in sorted(cp_dir.iterdir()):
-        if f.name == "index.md" or not f.suffix == ".md":
-            continue
-        try:
-            results.append({
-                "filename": f.name,
-                "content": f.read_text(encoding="utf-8"),
-            })
-        except Exception:
-            pass
-    return results
-
-
-def read_rewind_index(session_dir: Path) -> list[dict[str, Any]]:
-    """Read rewind-snapshots/index.json for per-turn metadata."""
-    idx_file = session_dir / "rewind-snapshots" / "index.json"
-    if not idx_file.exists():
-        return []
-    try:
-        data = json.loads(idx_file.read_text(encoding="utf-8"))
-        return data.get("snapshots", [])
-    except Exception:
-        return []
-
-
-# ---------------------------------------------------------------------------
-# Output formatters
-# ---------------------------------------------------------------------------
-
-def _format_metadata(
-    workspace: dict[str, str],
-    session_start: dict[str, Any],
-    cutoff_time: str | None,
-    since_time: str | None = None,
-) -> list[str]:
-    """Render the metadata block as lines."""
-    parts: list[str] = []
-    sid = session_start.get("session_id") or workspace.get("id", "unknown")
-    parts.append("# Session Digest\n")
-    parts.append("## Metadata\n")
-    parts.append(f"- **Session ID:** `{sid}`")
-    _start = fmt_ts(session_start.get("start_time") or workspace.get("created_at"))
-    parts.append(f"- **Session start:** {_start}")
-    if since_time:
-        parts.append(f"- **Digest since:** {fmt_ts(since_time)}")
-    if cutoff_time:
-        parts.append(f"- **Digest cutoff:** {fmt_ts(cutoff_time)}")
-    _branch = session_start.get("branch") or workspace.get("branch", "unknown")
-    parts.append(f"- **Branch:** {_branch}")
-    _cwd = session_start.get("cwd") or workspace.get("cwd", "unknown")
-    parts.append(f"- **Working dir:** {_cwd}")
-    head = session_start.get("head_commit", "")
-    if head:
-        parts.append(f"- **Head commit:** `{head[:12]}`")
-    summary = workspace.get("summary", "")
-    if summary:
-        parts.append(f"- **Auto-summary:** {summary}")
-    cli_ver = session_start.get("version", "")
-    if cli_ver:
-        parts.append(f"- **CLI version:** {cli_ver}")
-    parts.append("")
-    return parts
-
-
-def _format_checkpoints(checkpoints: list[dict[str, str]]) -> list[str]:
-    """Render checkpoints as lines."""
-    if not checkpoints:
-        return []
-    parts: list[str] = []
-    parts.append("## Checkpoints (pre-compaction summaries)\n")
-    parts.append("These are curated summaries written by the CLI before context")
-    parts.append("compaction. They capture work done up to that point.\n")
-    for i, cp in enumerate(checkpoints, 1):
-        parts.append(f"### Checkpoint {i}: {cp['filename']}\n")
-        parts.append(cp["content"])
-        parts.append("")
-    return parts
-
-
-@dataclass
-class TurnStats:
-    """Running turn and tool-call counts for the stats section."""
-
-    turns: int = 0
-    tool_calls: int = 0
-    failed_tool_calls: int = 0
-
-    def add(self, turn: dict[str, Any]) -> None:
-        tool_calls = turn.get("tool_calls", [])
-        self.turns += 1
-        self.tool_calls += len(tool_calls)
-        self.failed_tool_calls += sum(
-            1 for tc in tool_calls if tc.get("success") is False
-        )
-
-    @classmethod
-    def of(cls, turns: Iterable[dict[str, Any]]) -> TurnStats:
-        stats = cls()
-        for turn in turns:
-            stats.add(turn)
-        return stats
-
-
-def _format_turn_stats(
-    stats: TurnStats,
-    checkpoints: list[dict[str, str]],
-    snapshots: list[dict[str, Any]],
-) -> list[str]:
-    """Render session stats from precomputed turn counts."""
-    parts: list[str] = []
-    parts.append("## Session Stats\n")
-    parts.append(f"- **Turns:** {stats.turns}")
-    parts.append(f"- **Tool calls:** {stats.tool_calls}")
-    if stats.failed_tool_calls:
-        parts.append(f"- **Failed tool calls:** {stats.failed_tool_calls}")
-    parts.append(f"- **Checkpoints:** {len(checkpoints)}")
-    parts.append(f"- **Rewind snapshots:** {len(snapshots)}")
-    parts.append("")
-    return parts
-
-
-def _format_turn(turn: dict[str, Any], index: int) -> str:
-    """Render a single turn as a Markdown string."""
-    parts: list[str] = []
-    parts.append(f"### Turn {index}")
-    if turn.get("timestamp"):
-        parts.append(f"*{fmt_ts(turn['timestamp'])}*\n")
-
-    user_msg = turn.get("user_message", "").strip()
-    if user_msg:
-        parts.append("**User:**\n")
-        parts.append(user_msg)
-        parts.append("")
-
-    for msg in turn.get("assistant_messages", []):
-        msg = msg.strip()
-        if msg:
-            parts.append("**Assistant:**\n")
-            parts.append(msg)
-            parts.append("")
-
-    tool_calls = turn.get("tool_calls", [])
-    if tool_calls:
-        parts.append("**Tool usage:**\n")
-        for tc in tool_calls:
-            status = "✓" if tc.get("success") else ("✗" if tc.get("success") is False else "?")
-            parts.append(f"- `{tc['tool']}` [{status}] — {tc.get('args', '')}")
-            result = tc.get("result")
-            if result and tc.get("success") is False:
-                parts.append(f"  ```\n  {result}\n  ```")
-            elif result and len(result) > 20:
-                parts.append("  <details><summary>Result preview</summary>\n")
-                parts.append(f"  ```\n  {result}\n  ```")
-                parts.append("  </details>")
-        parts.append("")
-
-    return "\n".join(parts)
-
-
-def format_digest(
-    workspace: dict[str, str],
-    session_start: dict[str, Any],
-    checkpoints: list[dict[str, str]],
-    turns: Iterable[dict[str, Any]],
-    snapshots: list[dict[str, Any]],
-    cutoff_time: str | None,
-    max_total: int,
-    since_time: str | None = None,
-) -> str:
-    """Render the full digest as a single string (stdout mode).
-
-    ``turns`` may be a lazy iterable such as a :class:`TurnStream`. Rendered
-    turn text is kept only until it alone exceeds ``max_total`` (the output is
-    then certain to be truncated inside the transcript); remaining turns are
-    still consumed so the metadata reflects the whole window. The header is
-    rendered after the last turn, so ``session_start`` is read only then.
-    """
-    stats = TurnStats()
-    turn_texts: list[str] = []
-    turn_chars = 0
-    for i, turn in enumerate(turns, 1):
-        stats.add(turn)
-        if max_total < 0 or turn_chars <= max_total:
-            text = _format_turn(turn, i)
-            turn_texts.append(text)
-            turn_chars += len(text) + 1  # + the "\n" joining it to the previous part
-    truncated_early = max_total >= 0 and turn_chars > max_total
-
-    parts: list[str] = []
-    parts.extend(_format_metadata(workspace, session_start, cutoff_time, since_time))
-    parts.extend(_format_checkpoints(checkpoints))
-
-    parts.append("## Conversation Transcript\n")
-    if checkpoints:
-        parts.append("*Note: Checkpoints above cover earlier work. The transcript")
-        parts.append("below includes the full session for completeness, but checkpoint")
-        parts.append("content is authoritative for the periods they cover.*\n")
-
-    parts.extend(turn_texts)
-
-    if not truncated_early:
-        parts.extend(_format_turn_stats(stats, checkpoints, snapshots))
-
-    output = "\n".join(parts)
-    if len(output) > max_total:
-        output = output[:max_total] + f"\n\n... [digest truncated at {max_total} chars]"
-    return output
-
-
-def write_segments(
-    workspace: dict[str, str],
-    session_start: dict[str, Any],
-    checkpoints: list[dict[str, str]],
-    turns: Iterable[dict[str, Any]],
-    snapshots: list[dict[str, Any]],
-    cutoff_time: str | None,
-    output_dir: Path,
-    segment_size: int,
-    max_tool_output: int,
-    since_time: str | None = None,
-) -> list[str]:
-    """Write segmented digest files to output_dir.
-
-    Returns a list of created file paths (relative to output_dir).
-
-    Layout:
-      00-context.md   — metadata + checkpoints + stats (written last, on success)
-      01-turns.md     — first batch of turns
-      02-turns.md     — next batch, etc.
-
-    Turns are never split mid-turn. Each segment file is ≤ segment_size
-    chars (soft limit — a single huge turn may exceed it).
-
-    ``turns`` may be a lazy iterable such as a :class:`TurnStream`: each turn
-    is appended to its segment file as soon as it is produced, so only one
-    turn is held in memory. ``00-context.md`` is written after the last turn,
-    so ``session_start`` is read only then, and its presence marks a complete
-    digest. If the run fails or is interrupted, segments already closed are
-    kept as partial progress; the still-open segment and any ``00-context.md``
-    are removed and the original exception propagates.
-    """
-    output_dir.mkdir(parents=True, exist_ok=True)
-    stats = TurnStats()
-    segment_names: list[str] = []
-    seg_fh: TextIO | None = None
-    seg_chars = 0
-    ctx_file = output_dir / "00-context.md"
-
-    try:
-        # ── Turn segments ──
-        for i, turn in enumerate(turns, 1):
-            stats.add(turn)
-            turn_text = _format_turn(turn, i)
-            turn_len = len(turn_text)
-
-            # If adding this turn would exceed the segment size, flush first
-            if seg_fh is not None and seg_chars + turn_len > segment_size:
-                seg_fh.close()
-                seg_fh = None
-
-            if seg_fh is None:
-                seg_num = len(segment_names) + 1
-                fname = f"{seg_num:02d}-turns.md"
-                seg_fh = open(output_dir / fname, "w", encoding="utf-8")
-                segment_names.append(fname)
-                seg_fh.write(f"# Transcript Segment {seg_num}\n\n")
-                seg_chars = 0
-            else:
-                seg_fh.write("\n")
-            seg_fh.write(turn_text)
-            seg_chars += turn_len
-
-        if seg_fh is not None:
-            seg_fh.close()
-            seg_fh = None
-
-        # ── Context file (the completion marker, written last) ──
-        ctx_parts: list[str] = []
-        ctx_parts.extend(_format_metadata(workspace, session_start, cutoff_time, since_time))
-        ctx_parts.extend(_format_checkpoints(checkpoints))
-        ctx_parts.extend(_format_turn_stats(stats, checkpoints, snapshots))
-
-        # Add segment inventory so each reader knows the full picture
-        total_turns = stats.turns
-        ctx_parts.append("## Segment Inventory\n")
-        ctx_parts.append(f"The conversation transcript ({total_turns} turns) has been split")
-        ctx_parts.append("into numbered segment files in this directory. Each segment")
-        ctx_parts.append("contains a consecutive batch of turns. Read them in order to")
-        ctx_parts.append("reconstruct the full session.\n")
-
-        ctx_file.write_text("\n".join(ctx_parts), encoding="utf-8")
-    except BaseException:
-        # Closed segments hold whole turns and are kept. The open segment and
-        # the context file (the completion marker) are removed so an
-        # interrupted run never reads as a complete digest.
-        unfinished = [ctx_file]
-        if seg_fh is not None:
-            with contextlib.suppress(OSError):
-                seg_fh.close()
-            unfinished.append(output_dir / segment_names.pop())
-        for path in unfinished:
-            with contextlib.suppress(OSError):
-                path.unlink(missing_ok=True)
-        if segment_names:
-            print(
-                f"collate: interrupted; kept {len(segment_names)} completed segment(s) in "
-                f"{output_dir}; digest incomplete (no 00-context.md)",
-                file=sys.stderr,
-            )
-        raise
-
-    return ["00-context.md", *segment_names]
-
-
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(
         prog="collate-session",
         description="Collate Copilot CLI session artifacts into a structured digest.",
@@ -912,6 +620,16 @@ def main() -> None:
         default=DEFAULT_SEGMENT_SIZE,
         help=f"Max chars per transcript segment (default: {DEFAULT_SEGMENT_SIZE})",
     )
+    parser.add_argument(
+        "--profile",
+        choices=VALID_PROFILES,
+        default=DEFAULT_PROFILE,
+        help=(
+            "Digest profile: 'log' (default, compact prose) or 'analysis' "
+            "(per-turn usage, tool timing/failures/retry streaks, subagent/skill/"
+            "compaction markers, and 00-analytics.json sidecar in segmented mode)"
+        ),
+    )
     # NAS output options
     parser.add_argument(
         "--nas",
@@ -933,7 +651,7 @@ def main() -> None:
         action="store_true",
         help="Skip backfilling previous sessions that lack digests",
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     try:
         session_dir = resolve_session_dir(args.session)
@@ -941,8 +659,8 @@ def main() -> None:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
 
-    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    cast(TextIOWrapper, sys.stdout).reconfigure(encoding="utf-8", errors="replace")
+    cast(TextIOWrapper, sys.stderr).reconfigure(encoding="utf-8", errors="replace")
 
     session_id = session_dir.name
 
@@ -964,6 +682,7 @@ def main() -> None:
                 segment_size=args.segment_size,
                 backfill=not args.no_backfill,
                 since=args.since,
+                profile=args.profile,
             )
             nas_ok = True
             print(f"Digest written to: {nas_digest_dir}")
@@ -974,35 +693,23 @@ def main() -> None:
             print("nas_status: unreachable")
 
     if args.output_dir:
-        # Segmented mode — write files to local directory
+        # Segmented mode — write files to local directory (stale files cleaned)
         out_dir = Path(args.output_dir)
-        # Clean stale files from previous runs
-        if out_dir.exists():
-            for f in out_dir.iterdir():
-                if f.is_file() and (f.name.endswith(".md") or f.name == "manifest.yaml"):
-                    f.unlink()
-        workspace = read_workspace(session_dir)
-        checkpoints = read_checkpoints(session_dir)
-        snapshots = read_rewind_index(session_dir)
-        stream = TurnStream(session_dir, args.cutoff, args.max_tool_output, since=args.since)
-        out_dir = Path(args.output_dir)
-        files = write_segments(
-            workspace=workspace,
-            session_start=stream.session_start,
-            checkpoints=checkpoints,
-            turns=stream,
-            snapshots=snapshots,
-            cutoff_time=args.cutoff,
-            output_dir=out_dir,
+        files = build_session_digest(
+            session_dir,
+            out_dir,
+            since=args.since,
+            cutoff=args.cutoff,
             segment_size=args.segment_size,
             max_tool_output=args.max_tool_output,
-            since_time=args.since,
-        )
+            stream_factory=TurnStream,
+            profile=args.profile,
+        ).files
         print(f"Wrote {len(files)} segment(s) to {out_dir.resolve()}:")
-        for f in files:
-            fpath = out_dir / f
+        for filename in files:
+            fpath = out_dir / filename
             size = fpath.stat().st_size
-            print(f"  {f}  ({size:,} bytes)")
+            print(f"  {filename}  ({size:,} bytes)")
 
     if args.nas and nas_ok:
         print("nas_status: ok")
@@ -1011,19 +718,14 @@ def main() -> None:
 
     if not (args.nas or args.output_dir):
         # Single-file mode — write to stdout
-        workspace = read_workspace(session_dir)
-        checkpoints = read_checkpoints(session_dir)
-        snapshots = read_rewind_index(session_dir)
-        stream = TurnStream(session_dir, args.cutoff, args.max_tool_output, since=args.since)
-        digest = format_digest(
-            workspace=workspace,
-            session_start=stream.session_start,
-            checkpoints=checkpoints,
-            turns=stream,
-            snapshots=snapshots,
-            cutoff_time=args.cutoff,
+        digest = render_session_digest(
+            session_dir,
+            since=args.since,
+            cutoff=args.cutoff,
+            max_tool_output=args.max_tool_output,
             max_total=args.max_total,
-            since_time=args.since,
+            stream_factory=TurnStream,
+            profile=args.profile,
         )
         print(digest)
 

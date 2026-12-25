@@ -19,6 +19,42 @@
 # Trace contract: normal/read-only/ready-v1
 AGENT_RT_PY=""
 _rt_root="${AGENT_RT_ROOT:-}"
+if [ -n "$_rt_root" ] && [ "${AGENT_RT_FOLLOW:-}" != "0" ] && [ -z "${COPILOT_EXTENSIONS_CONTEXT:-}" ]; then
+  _rt_prof="${HOME:-${USERPROFILE:-}}"
+  _rt_prof="${_rt_prof%/}"
+  _rt_norm="${_rt_root%/}"
+  if [ -n "$_rt_prof" ]; then
+    case "$_rt_norm" in
+      "$_rt_prof"/.*)
+        _rt_leaf="${_rt_norm#"$_rt_prof"/}"
+        case "$_rt_leaf" in
+          */*|.agent-ssh|.agent-ssh-service) ;;
+          .*)
+            _rt_suite="$_rt_prof/.copilot-extensions"
+            if [ -f "$_rt_suite/install-footprint" ] && [ ! -L "$_rt_suite/install-footprint" ]; then
+              _rt_fsel=""
+              IFS= read -r _rt_fsel < "$_rt_suite/install-footprint" 2>/dev/null || true
+              _rt_is_new=0
+              if [ "$_rt_fsel" = "new" ]; then
+                _rt_is_new=1
+              elif [ "${#_rt_fsel}" -eq 4 ] && [ "$_rt_fsel" = "new$(printf '\r')" ]; then
+                _rt_is_new=1
+              fi
+              if [ "$_rt_is_new" -eq 1 ]; then
+                _rt_app_cand="$_rt_suite/apps/${_rt_leaf#.}"
+                if [ -f "$_rt_app_cand/current-version" ]; then
+                  _rt_root="$_rt_app_cand"
+                  AGENT_RT_ROOT="$_rt_app_cand"
+                  export AGENT_RT_ROOT
+                fi
+              fi
+            fi
+            ;;
+        esac
+        ;;
+    esac
+  fi
+fi
 if [ -n "$_rt_root" ]; then
   _rt_trace_buffer=""
   _rt_ver=""

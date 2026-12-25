@@ -10,15 +10,17 @@ from pathlib import PurePosixPath, PureWindowsPath
 import shlex
 import subprocess
 from datetime import datetime
+from typing import Any
 
 from agent_procutil.owned_process import run_owned
 from machine_transport.registry import find_machine_entry, machine_identity_names
 
 from . import config as cfg, machine_identity
 from .pr_sweep import SCHEMA, VERSION, utc_now
+from .pr_ownership import validate_ownership
 
 
-def targets(config: cfg.Config, fleet: bool) -> list[dict]:
+def targets(config: cfg.Config, fleet: bool) -> list[dict[str, Any]]:
     local = f"{config.machine}/{config.platform}"
     selected = {
         local: {"cell": local, "local": True, "available": True, "shell": "", "alias": ""},
@@ -64,7 +66,9 @@ def targets(config: cfg.Config, fleet: bool) -> list[dict]:
     return list(selected.values())
 
 
-def select_targets(cells: list[dict], include: list[str], exclude: list[str]) -> list[dict]:
+def select_targets(
+    cells: list[dict[str, Any]], include: list[str], exclude: list[str],
+) -> list[dict[str, Any]]:
     names = {cell["cell"] for cell in cells}
     unknown = (set(include) | set(exclude)) - names
     if unknown:
@@ -78,7 +82,9 @@ def select_targets(cells: list[dict], include: list[str], exclude: list[str]) ->
     ]
 
 
-def validate_command_map(commands: object, cells: list[dict]) -> dict[str, dict[str, str]]:
+def validate_command_map(
+    commands: object, cells: list[dict[str, Any]],
+) -> dict[str, dict[str, str]]:
     if not isinstance(commands, dict):
         raise ValueError("Cell commands must be an object keyed by configured cell")
     names = {cell["cell"] for cell in cells}
@@ -103,10 +109,26 @@ def validate_command_map(commands: object, cells: list[dict]) -> dict[str, dict[
     return commands
 
 
-def remote_command(shell: str, command: str, project: str, repo: str) -> str:
+def remote_command(
+    shell: str,
+    command: str,
+    project: str,
+    repo: str,
+    *,
+    match_patch_id: bool = False,
+    base_refs: tuple[str, ...] = (),
+) -> str:
+    extra_base_args: list[str] = []
+    if match_patch_id:
+        for ref in base_refs:
+            if ref and not ref.startswith("-") and not any(c in ref for c in "\0\r\n"):
+                extra_base_args.extend(["--base-ref", ref])
     arguments = [
         "-p", project, "claims", "find", "pr", "--repo", repo,
-        "--state", "all", "--sweep-observation", "--json",
+        "--state", "all", "--sweep-observation",
+        *(("--match-patch-id",) if match_patch_id else ()),
+        *extra_base_args,
+        "--json",
     ]
     if shell.lower() in ("pwsh", "powershell", "pwsh.exe", "powershell.exe"):
         def quoted(value: str) -> str:
@@ -127,7 +149,7 @@ def remote_command(shell: str, command: str, project: str, repo: str) -> str:
     return f"{shell} -lc {shlex.quote(script)}"
 
 
-def validate_observation(payload: object, *, repo: str) -> dict:
+def validate_observation(payload: object, *, repo: str) -> dict[str, Any]:
     if (
         not isinstance(payload, dict) or payload.get("schema") != SCHEMA
         or type(payload.get("version")) is not int or payload["version"] != VERSION
@@ -155,16 +177,33 @@ def validate_observation(payload: object, *, repo: str) -> dict:
             or (claim.get("number") is not None and type(claim["number"]) is not int)
         ):
             raise ValueError("The selected cell returned invalid claim data")
+    for row in [*payload["roots"], *payload["claims"]]:
+        if isinstance(row, dict) and "ownership" in row:
+            validate_ownership(row["ownership"])
+        if isinstance(row, dict) and "sessions" in row:
+            if (
+                not isinstance(row["sessions"], list)
+                or any(not isinstance(item, str) for item in row["sessions"])
+            ):
+                raise ValueError("The selected cell returned invalid session list data")
+    if "git_signals" in payload:
+        from .pr_sweep_signals import validate_git_signals
+
+        validate_git_signals(payload["git_signals"])
     return payload
 
 
 def observe_remote(
-    cell: dict, command: str, *, project: str, repo: str, timeout: float,
-) -> dict:
+    cell: dict[str, Any], command: str, *, project: str, repo: str, timeout: float,
+    match_patch_id: bool = False, base_refs: tuple[str, ...] = (),
+) -> dict[str, Any]:
     if not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("The cell observation timeout must be finite and positive")
     try:
-        remote = remote_command(cell["shell"], command, project, repo)
+        remote = remote_command(
+            cell["shell"], command, project, repo,
+            match_patch_id=match_patch_id, base_refs=base_refs,
+        )
     except ValueError as error:
         return {
             "cell": cell["cell"], "status": "unsupported",
@@ -180,9 +219,14 @@ def observe_remote(
     except (OSError, subprocess.SubprocessError, RuntimeError, UnicodeError) as error:
         return {"cell": cell["cell"], "status": "failed", "checked_utc": utc_now(), "error": str(error)}
     if result.returncode:
+        unsupported = result.returncode == 2 and (
+            "--sweep-observation" in result.stderr
+            or "--match-patch-id" in result.stderr
+            or "--base-ref" in result.stderr
+        )
         return {
             "cell": cell["cell"],
-            "status": "unsupported" if result.returncode == 2 and "--sweep-observation" in result.stderr else "failed",
+            "status": "unsupported" if unsupported else "failed",
             "checked_utc": utc_now(),
             "error": result.stderr.strip() or f"Cell read exited {result.returncode}",
         }

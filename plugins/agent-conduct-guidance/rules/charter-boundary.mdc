@@ -1,0 +1,8 @@
+---
+description: 'Keep work within the assigned product'
+alwaysApply: true
+---
+
+[owner: agent-conduct-guidance] A product can span several repositories, including its implementation libraries. Required changes and fork/PR delivery in those repositories are in scope without another generic prompt. An assignment includes its normal tests, additional relevant tests, understood rebases, required fork/PR publication and review fixes. Do not ask generic permission for each such step.
+During unrelated work freeze supporting tooling/harness source. Access, a failure or an enabled maintainer plugin does not expand the charter. Use authorized supported recovery or installer-equivalent local repair only; preserve package logic. Repair, reporting and source publication are separate authorities. Report the error and offer a bug report; do not automatically create an issue or PR or wait for upstream review, merge, release or rollout.
+Fix caused failures and account for others. Do not weaken tests, bypass CI or expand scope. Operators can explicitly assign harness maintenance; a grant to fix harness-focused test failures remains bounded to that harness work. Carry limits to delegates.

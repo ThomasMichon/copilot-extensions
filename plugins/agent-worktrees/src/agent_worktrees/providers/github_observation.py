@@ -2,16 +2,21 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from email.utils import parsedate_to_datetime
 import json
 import re
-from email.utils import parsedate_to_datetime
+from typing import Any
 from urllib.parse import quote
 
 from .base import ProviderError, PullResult
 from .observation_credentials import github_endpoint
 
 
-def observe_branch(provider, repo, branch, *, api_base="", token=None, run):
+def observe_branch(
+    provider: Any, repo: str, branch: str, *, api_base: str = "",
+    token: str | None = None, run: Callable[..., Any],
+) -> dict[str, str]:
     owner, separator, name = repo.partition("/")
     if not owner or not separator or not name or "/" in name:
         raise ProviderError("Branch observation needs an exact owner/repository")
@@ -47,12 +52,15 @@ def observe_branch(provider, repo, branch, *, api_base="", token=None, run):
     return {"repository": repo, "branch": branch, "head_sha": sha.lower()}
 
 
-def observe_head(provider, repo, number, *, api_base="", token=None, run):
+def observe_head(
+    provider: Any, repo: str, number: int, *, api_base: str = "",
+    token: str | None = None, run: Callable[..., Any],
+) -> PullResult:
     """Read the exact head and GitHub's HTTP Date in one response."""
     host = provider.authority_endpoint(api_base)
     proc = run(
         ["gh", "api", "--hostname", host, "--include", f"/repos/{repo}/pulls/{number}"],
-        env=provider._env(token),
+        env=provider._env(token, host=host),
     )
     if proc.returncode != 0:
         detail = proc.stderr.strip() or proc.stdout.strip()

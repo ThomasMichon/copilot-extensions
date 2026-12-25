@@ -3,7 +3,7 @@ name: tracing-claimant-graphs
 description: >
   Walk the cross-repo claimant graph backwards from a worktree, or forwards
   from a PR, to find the root owner that spawned it and whether that owner is
-  still alive. `claims <id> --json` -> `owner_ref` names the worktree that
+  still alive. `claims show --worktree-id <id> --json` -> `owner_ref` names the worktree that
   created a given worktree; `claimant-liveness <owner_ref> --json` reports if
   that owner is still live, so you can chain hops to a root or a dead end.
   Use when asked to:
@@ -22,8 +22,7 @@ description: >
 
 # Tracing claimant graphs
 
-Every worktree created through the blessed paths (`<agent-worktrees catalog
-argv[0]> create`, or bridge dispatch) journals an **outbound claim on its
+Every worktree created through the blessed paths (`agent-worktrees create`, or bridge dispatch) journals an **outbound claim on its
 creator** at birth: the created worktree's own claim record carries an
 `owner_ref` of the form `machine/project/worktree_id[#session]` naming the
 worktree (in *any* coordinated project, not just the same repo) that spawned
@@ -34,22 +33,46 @@ opened from a **different repo's** worktree than the one you're standing in.
 Use this whenever the question is "who is actually behind this", not "let me
 create/finalize my own claim" (that's the `worktree` skill).
 
+## Agent-bound vs. owned/driven worktrees
+
+Session binding and upstream ownership are separate facts (see
+[worktree-lifecycle.md](../../docs/worktree-lifecycle.md#agent-bound-vs-owneddriven-worktrees)):
+
+- **Agent-bound worktree:** has its own head session
+  (`reciprocal_relation.binding.state` is `bound-here` or `handed-off`). It
+  may be a **root** (no `owner_ref`) or a **hybrid agent-bound child** that has
+  both a head session and an upstream `owner_ref` / active `controllers` entry
+  (such as a dispatched worker). When auditing agent-bound worktrees, inspect
+  both their upstream `owner_ref` (who depends on them) and their outbound
+  `claims` (what they hold).
+- **Owned / driven (headless) worktree:** has no own head session (`unbound` or
+  `terminal`). It exists only because another worktree or session created or
+  drives it indirectly (such as a paired companion or cross-repo child
+  checkout). Because `claims show` omits controller records and a
+  controller-owned child can have an empty `owner_ref`, inspect both `owner_ref`
+  and active `controllers` / `controller_findings` from `list --json` (following
+  `controller_ref` or tracing `controller_session_id`), and leave unresolved
+  responsibility unknown rather than assuming a root.
+
 ## The two hops
 
 1. **Worktree -> owner.** From the worktree that did the work (in its own
    project, not necessarily this one):
    ```
-   <agent-worktrees catalog argv[0]> claims <worktree-id> --json
+   agent-worktrees claims show --worktree-id <worktree-id> --json
    ```
-   Read `.owner_ref` from the result. An empty/absent `owner_ref` means this
-   worktree has no recorded creator -- it's either a root (started directly by
+   Check the selected executable's `claims --help` for
+   `explicit-worktree-selector-v1` first; an older runtime uses
+   `claims <worktree-id> --json`. A failed read leaves ownership unknown.
+   Read `.owner_ref` only from a successful ledger response. An empty/null
+   `owner_ref` means this worktree has no recorded creator -- it's either a root (started directly by
    a human/script) or was created out-of-band without journaling (see the
    `worktree` skill's *resources you create out-of-band* section).
 
 2. **Owner -> liveness.** Take that `owner_ref` and check whether the session
    that created it is still around:
    ```
-   <agent-worktrees catalog argv[0]> claimant-liveness "<owner_ref>" --json
+   agent-worktrees claimant-liveness "<owner_ref>" --json
    ```
    `{"alive": true}` means the root session is still live -- the PR is still
    being actively driven; the right move is usually to let it be, or engage
@@ -66,18 +89,36 @@ create/finalize my own claim" (that's the `worktree` skill).
 worktree C in repo X was created from worktree B in repo Y, which was created
 from worktree A in repo Z). Repeat step 1 against the owner project's own
 worktree list until you reach a worktree with no further `owner_ref` -- that's
-the root. Resolve each project's local path first with `<agent-worktrees
-catalog argv[0]> repos find <project>` (never hardcode it); step 1's `claims`
+the root. Resolve each project's local path first with `agent-worktrees repos find <project>` (never hardcode it); step 1's `claims`
 command must be run against (or naming a worktree id inside) that project.
 
 ## Quick recipe
 
-```
-aw='<agent-worktrees catalog argv[0]>'
+```bash
+aw='agent-worktrees'
 wt_id='<worktree-id-that-opened-the-pr>'
 proj='<its-project-name>'
 
-owner=$("$aw" claims "$wt_id" --json | jq -r '.owner_ref')
+if ! claims_help=$("$aw" --project "$proj" claims --help); then
+  echo "cannot determine the selected runtime's claims support" >&2
+  exit 1
+fi
+case "$claims_help" in
+  *explicit-worktree-selector-v1*)
+    claims_args=(show --worktree-id "$wt_id") ;;
+  *)
+    claims_args=("$wt_id") ;;
+esac
+if ! ledger=$("$aw" --project "$proj" claims "${claims_args[@]}" --json); then
+  echo "claims read failed; owner is unknown" >&2
+  exit 1
+fi
+if ! owner=$(printf '%s\n' "$ledger" | jq -er \
+    'if has("owner_ref") and (.owner_ref == null or (.owner_ref | type) == "string")
+     then .owner_ref // "" else error("invalid owner_ref") end'); then
+  echo "claims response is invalid; owner is unknown" >&2
+  exit 1
+fi
 if [ -z "$owner" ] || [ "$owner" = "null" ]; then
   echo "no recorded owner -- $wt_id is a root (or was created out-of-band)"
 else
@@ -93,12 +134,14 @@ every registered project, which ones are behind a **currently open** PR in
 some other repo" -- has a dedicated command:
 
 ```
-<agent-worktrees catalog argv[0]> claims find pr [--repo <owner/repo>] \
+agent-worktrees claims find pr [--repo <owner/repo>] \
   [--state open|closed|merged|all] [--live] [--json]
 ```
 
-- Scans **every project registered on this machine** (not just the current
-  one, and from any directory: it needs no project context) for worktrees
+- Scans the union of **adopted projects and registered repositories on this
+  machine**, including source-only repositories without adopting or enabling
+  agents in them. Duplicate registration is scanned once. It needs no current
+  project context and searches existing tracking stores for worktrees
   whose PR history (`prs`) names `--repo` (every repo when it's omitted),
   filtered by the locally tracked `--state` (default `open`).
 - `--json` always carries a versioned per-project envelope, `{"schema": 1,
@@ -110,7 +153,7 @@ some other repo" -- has a dedicated command:
   store can't be read is `failed` (the others still list), and `unreadable`
   counts record files that couldn't be loaded. With `--repo` it also keeps the
   `repo`, `state`, `live_checked` and `matches` keys. Exit 3 when the project
-  registry itself can't be read; with `--repo`, 1 when nothing matches;
+  or repository registry itself can't be read; with `--repo`, 1 when nothing matches;
   otherwise 0. `--live` needs `--repo`.
 - **Without `--live`** this is fast but a *candidate* list only: a
   worktree's locally tracked PR state can read `"open"` long after the PR
@@ -141,7 +184,7 @@ equivalent machine-alias doc for this facility) and merge results yourself.
 match that matters enough to act on, confirm it two more ways before
 treating it as settled:
 
-1. **Trace the two-hop recipe above** (`claims <id>` -> `owner_ref` ->
+1. **Trace the two-hop recipe above** (`claims show --worktree-id <id>` -> `owner_ref` ->
    `claimant-liveness`) from the *worktree that opened the PR* (the match's
    `worktree_id`), not the PR's target repo -- confirms the claiming
    worktree's own root is still alive.
@@ -175,7 +218,7 @@ Implemented for
   here) is possible.
 - **A root worktree already `finalized` locally is not the same as "dead".**
   `finalized` means the worktree's content landed and its checkout may be
-  pruned; check `<agent-worktrees catalog argv[0]> list --json` for that
+  pruned; check `agent-worktrees list --json` for that
   worktree's `status` in addition to `claimant-liveness`, since a finalized
   root that already merged its own PR is a normal, healthy outcome -- not an
   orphaned obligation.
@@ -184,7 +227,7 @@ Implemented for
   journaled by hand) has no claimant to trace at all.
 - **A worktree can be fully pruned from the local claim store while its
   originating session's own state folder still exists.** Confirmed live:
-  `claims <worktree-id>` can return `"error": "worktree not found"` for a
+  `claims show --worktree-id <worktree-id>` can return `"error": "worktree not found"` for a
   worktree that opened a real, merged PR only ten days earlier -- pruning
   runs on its own schedule, independent of the PR's lifecycle. When that
   happens, `claims find pr` also won't surface the PR at all (there's no

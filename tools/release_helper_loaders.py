@@ -7,6 +7,7 @@ import sys
 from collections import Counter
 from copy import deepcopy
 from pathlib import PurePosixPath
+from typing import NoReturn, cast
 
 from promotion_unit_contract import UnitEvidenceError, relative_file
 
@@ -19,14 +20,14 @@ _PRIVATE_BOUNDARIES = _ACTOR_PRIVATE | _RETAINED_PRIVATE
 _SENSITIVE = _UNSUPPORTED | _PRIVATE_BOUNDARIES | {
     "spec_from_file_location", "module_from_spec", "exec_module", "_load_module",
 }
-_ADAPTER = ast.parse(
+_ADAPTER = cast(ast.FunctionDef, ast.parse(
     "def _load_module(path, name):\n"
     "    spec = importlib.util.spec_from_file_location(name, path)\n"
     "    module = importlib.util.module_from_spec(spec)\n"
     "    assert spec.loader is not None\n"
     "    spec.loader.exec_module(module)\n"
     "    return module\n"
-).body[0]
+).body[0])
 _TOOL_ROOT = ast.parse('tool_root = (trusted_source or scratch) / "tools"').body[0]
 _ACTOR_SOURCE = "libs/installer-engine/installer_engine_process.py"
 _RETAINED_ACTOR_SHA256 = "689db795d0e738890462073d22aa6dac2a31f93be1c74b1d2fe483d1513ec4e7"
@@ -35,7 +36,11 @@ _RETAINED_STREAMING_ACTOR_SHA256 = "e35bbcb5168b98f4c2a9a1eaae287b6d671acf857135
 _RETAINED_PROGRESS_ACTOR_SHA256 = "7023003b6250a95a222ddf8db8ebd0182ce3b5ab687141fe24fb7de9a9207e74"
 _RETAINED_SCOPE_ACTOR_SHA256 = "b059d417bbb02f9018c22c86c00d62680d8ffbbf332db1ca478a5794f0896c71"
 _RETAINED_PROGRESS_SCOPE_ACTOR_SHA256 = "68c3d6ef5428d83748ec42aa0b9d62f501f36169818994c4275fa7f6598c7d60"
-_RESOURCE_ADAPTER = ast.parse(
+_RETAINED_PURE_COMPONENT_ACTOR_SHA256 = "1ba21cb3914ad97408bcd8e92d6fe9f36cb70f7eee53924b17a7336e2d6cc181"
+_RETAINED_DIAGNOSTICS_ACTOR_SHA256 = "42b4d4b69890c1f4d3313c1192733ea9632a84d8a505bf3ae66a2c1325fb3818"
+_RETAINED_OPTIONAL_ARCHIVE_ACTOR_SHA256 = "0ab4b8397a535026869799247d6601ecc77be6e23b6602d366e91bb1bb6698a8"
+_RETAINED_PRIVATE_SCOPE_ACTOR_SHA256 = "2364d090919b94804cc7f2d057137193eaa94201056ab712ff1516fa0b6acc69"
+_RESOURCE_ADAPTER = cast(ast.FunctionDef, ast.parse(
     "def _load_resource(name, path):\n"
     "    spec = importlib.util.spec_from_file_location(name, path)\n"
     "    if spec is None or spec.loader is None:\n"
@@ -44,7 +49,7 @@ _RESOURCE_ADAPTER = ast.parse(
     "    sys.modules[name] = module\n"
     "    spec.loader.exec_module(module)\n"
     "    return module\n"
-).body[0]
+).body[0])
 # Product/runtime actors are not repository implementation edges. These are
 # the only resource calls admitted through the exact private adapter above.
 _EXTERNAL_RUNTIME_LOADS = tuple(
@@ -57,7 +62,7 @@ _OWNED_RUNTIME_MAIN = ast.parse(
     "_supervise_windows(args, args.command[1:])", mode="eval",
 ).body
 _MAIN_GUARD = ast.parse('__name__ == "__main__"', mode="eval").body
-_SUPERVISOR_ARGS = ast.parse("def _supervise_windows(args, argv): pass").body[0].args
+_SUPERVISOR_ARGS = cast(ast.FunctionDef, ast.parse("def _supervise_windows(args, argv): pass").body[0]).args
 _DYNAMIC_OPERATIONS = {
     "importlib.import_module", "builtins.__import__", "runpy.run_path",
     "runpy.run_module", "builtins.exec", "builtins.eval",
@@ -91,7 +96,7 @@ def _dump_ast(tree: ast.AST) -> str:
             and getattr(node, "type_params", None) == []
         ):
             # Python 3.12 added this empty field; nonempty type parameters stay pinned.
-            node._fields = tuple(field for field in node._fields if field != "type_params")
+            setattr(node, "_fields", tuple(field for field in node._fields if field != "type_params"))
     options = {"show_empty": True} if sys.version_info >= (3, 13) else {}
     return ast.dump(normalized, **options)
 
@@ -111,23 +116,26 @@ def _spelling(node: ast.AST) -> str:
     return ""
 
 
-def _scope_nodes(scope: ast.AST):
+def _scope_nodes(scope: ast.AST) -> list[ast.AST]:
     """Keep bindings in their lexical scope, including definition-time inputs."""
-    yield scope
-    for child in ast.iter_child_nodes(scope):
+    nodes: list[ast.AST] = [scope]
+    stack: list[ast.AST] = list(ast.iter_child_nodes(scope))
+    while stack:
+        child = stack.pop()
+        nodes.append(child)
         if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
-            yield child
             for field, value in ast.iter_fields(child):
                 if field == "body":
                     continue
                 if isinstance(value, ast.AST):
-                    yield from ast.walk(value)
+                    nodes.extend(ast.walk(value))
                 elif isinstance(value, list):
                     for item in value:
                         if isinstance(item, ast.AST):
-                            yield from ast.walk(item)
+                            nodes.extend(ast.walk(item))
         else:
-            yield from _scope_nodes(child)
+            stack.extend(ast.iter_child_nodes(child))
+    return nodes
 
 
 class _Discovery:
@@ -136,7 +144,30 @@ class _Discovery:
         self.relative = relative_file(relative)
         if ":" in relative:
             raise UnitEvidenceError(f"noncanonical release implementation path: {relative}")
-        self.parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+        parents: dict[ast.AST, ast.AST] = {}
+        sensitive_loads: list[ast.AST] = []
+        file_rebound = False
+        stack: list[ast.AST] = [tree]
+        while stack:
+            node = stack.pop()
+            if isinstance(node, ast.Name):
+                if isinstance(node.ctx, (ast.Store, ast.Del)) and node.id == "__file__":
+                    file_rebound = True
+                elif isinstance(node.ctx, ast.Load) and node.id in _SENSITIVE:
+                    sensitive_loads.append(node)
+            elif isinstance(node, ast.Attribute):
+                if isinstance(node.ctx, ast.Load) and node.attr in _SENSITIVE:
+                    sensitive_loads.append(node)
+            elif isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and node.name == "__file__":
+                file_rebound = True
+            elif isinstance(node, ast.MatchMapping) and node.rest == "__file__":
+                file_rebound = True
+            for child in ast.iter_child_nodes(node):
+                parents[child] = node
+                stack.append(child)
+        self.parents = parents
+        self._file_rebound = file_rebound
+        self._sensitive_loads = sensitive_loads
         self.result: set[str] = set()
         self.handled: set[ast.Call] = set()
         self.actor_adapter: ast.FunctionDef | None = None
@@ -162,7 +193,7 @@ class _Discovery:
             self.fail(self.tree, "installed runtime actor signature or body changed")
         self.installed_actor = definitions[0]
 
-    def fail(self, node: ast.AST, reason: str):
+    def fail(self, node: ast.AST, reason: str) -> NoReturn:
         raise UnitEvidenceError(
             f"unsupported file-loading release implementation: {self.relative}:"
             f"{getattr(node, 'lineno', 0)}: {reason}"
@@ -185,8 +216,21 @@ class _Discovery:
                 _RETAINED_PROGRESS_ACTOR_SHA256,
                 _RETAINED_SCOPE_ACTOR_SHA256,
                 _RETAINED_PROGRESS_SCOPE_ACTOR_SHA256,
+                _RETAINED_PURE_COMPONENT_ACTOR_SHA256,
+                _RETAINED_DIAGNOSTICS_ACTOR_SHA256,
+                _RETAINED_OPTIONAL_ARCHIVE_ACTOR_SHA256,
+                _RETAINED_PRIVATE_SCOPE_ACTOR_SHA256,
             }:
                 self.fail(self.tree, "retained runtime actor source shape changed")
+            if fingerprint in {
+                _RETAINED_DIAGNOSTICS_ACTOR_SHA256,
+                _RETAINED_OPTIONAL_ARCHIVE_ACTOR_SHA256,
+                _RETAINED_PRIVATE_SCOPE_ACTOR_SHA256,
+            }:
+                self.actor_adapter = next(
+                    node for node in self.tree.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "_load_resource"
+                )
             # This exact actor transports a complete source bundle, not file
             # loader edges. Foreign modules still cannot access its private seams.
             self.actor_calls.update(
@@ -212,7 +256,7 @@ class _Discovery:
             )
         ):
             self.fail(self.tree, "private runtime boundary requires unique top-level functions")
-        adapter, supervisor = adapters[0], supervisors[0]
+        adapter, supervisor = cast(ast.FunctionDef, adapters[0]), cast(ast.FunctionDef, supervisors[0])
         if (
             ast.dump(ast.Module(body=adapter.body, type_ignores=[]))
             != ast.dump(ast.Module(body=_RESOURCE_ADAPTER.body, type_ignores=[]))
@@ -287,7 +331,7 @@ class _Discovery:
                 return current in value and value.index(binding) < value.index(current)
         return False
 
-    def binding(self, call: ast.Call, writes: Counter) -> tuple[str, ast.AST]:
+    def binding(self, call: ast.Call, writes: Counter[str]) -> tuple[str, ast.AST]:
         parent = self.parents.get(call)
         if isinstance(parent, ast.Assign) and parent.value is call and len(parent.targets) == 1:
             target = parent.targets[0]
@@ -356,7 +400,7 @@ class _Discovery:
         return aliases[root] + (separator + suffix if separator else "")
 
     def dynamic_modules(
-        self, nodes: list[ast.AST], writes: Counter,
+        self, nodes: list[ast.AST], writes: Counter[str],
         imports: dict[str, set[str]], inherited: dict[str, set[str]] | None,
     ) -> dict[str, set[str]]:
         """Refuse tools-only dynamic graphs while preserving parent-owned exec."""
@@ -421,7 +465,7 @@ class _Discovery:
         self, scope: ast.AST, inherited: dict[str, str],
         inherited_dynamic: dict[str, set[str]] | None = None,
     ) -> None:
-        nodes = list(_scope_nodes(scope))
+        nodes = _scope_nodes(scope)
         writes = Counter(
             node.id for node in nodes
             if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del))
@@ -507,6 +551,7 @@ class _Discovery:
             and scope.name == "_load_module" and self.parents.get(scope) is self.tree
         )
         if adapter:
+            scope = cast(ast.FunctionDef, scope)
             if (
                 ast.dump(ast.Module(body=scope.body, type_ignores=[]))
                 != ast.dump(ast.Module(body=_ADAPTER.body, type_ignores=[]))
@@ -652,24 +697,15 @@ class _Discovery:
                 self.scope(child, aliases, dynamic_origins)
 
     def run(self) -> set[str]:
-        if any(
-            isinstance(node, ast.Name) and node.id == "__file__"
-            and isinstance(node.ctx, (ast.Store, ast.Del))
-            or isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar))
-            and node.name == "__file__"
-            or isinstance(node, ast.MatchMapping) and node.rest == "__file__"
-            for node in ast.walk(self.tree)
-        ):
+        if self._file_rebound:
             self.fail(self.tree, "self-file identity is rebound")
         self.runtime_boundary()
         self.installed_runtime_boundary()
         self.scope(self.tree, {})
-        for node in ast.walk(self.tree):
-            if isinstance(node, (ast.Name, ast.Attribute)) and isinstance(node.ctx, ast.Load):
-                if getattr(node, "id", getattr(node, "attr", "")) in _SENSITIVE:
-                    parent = self.parents.get(node)
-                    if not isinstance(parent, ast.Call) or parent.func is not node or parent not in self.handled:
-                        self.fail(node, "unsupported loader reference or alias")
+        for node in self._sensitive_loads:
+            parent = self.parents.get(node)
+            if not isinstance(parent, ast.Call) or parent.func is not node or parent not in self.handled:
+                self.fail(node, "unsupported loader reference or alias")
         return self.result
 
 

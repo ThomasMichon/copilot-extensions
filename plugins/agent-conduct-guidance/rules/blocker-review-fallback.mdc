@@ -1,0 +1,6 @@
+---
+description: 'Check blockers before escalating and take unblocked paths'
+alwaysApply: true
+---
+
+[owner: agent-conduct-guidance] Before declaring a blocker use `reviewing-blockers-skeptically`: check authorized alternatives cheaply, take any unblocked diagnostic, source or PR path immediately, and report scope, evidence, attempts and the single missing action. Explicit stop orders, access/policy denials and unapproved Tier 1 destructive or live effects are hard stops -- never route around them. Broken bookkeeping, missing receipts or partial inventories are not hard stops: decouple and proceed on the unblocked path while filing the defect separately. Continue independent work.

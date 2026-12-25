@@ -28,9 +28,12 @@ import importlib.util
 import json
 import os
 import re
+import stat
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 from types import ModuleType
+from typing import Any
 
 import agent_procutil
 
@@ -73,7 +76,7 @@ def legacy_plugin_root(
     return _state_home(environment) / f".{plugin_id}"
 
 
-def _version_key(version: str):
+def _version_key(version: str) -> tuple[Any, ...]:
     supported = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)(?:-dev(\d+))?", version)
     if supported:
         major, minor, patch, dev = supported.groups()
@@ -89,16 +92,18 @@ def _version_key(version: str):
     return (0, tuple((1, int(t)) if t.isdigit() else (0, t) for t in tokens))
 
 
-def _runtime_candidates(root: Path) -> list[Path]:
-    """Every plausible immutable version slot under ``root``, marker-first.
+def _iter_runtime_candidates(root: Path) -> Iterator[Path]:
+    """Yield plausible immutable version slots under ``root``, marker-first.
 
-    Generic over ``root``: works identically for a legacy ``~/.<plugin>``
-    root and a namespaced cell-scoped plugin root, since both lay out
-    ``current-version`` / ``last-known-good`` markers and ``versions/<ver>/``
-    slots the same way.
+    Marker-selected slots (``current-version``, then ``last-known-good``) are
+    yielded lazily before scanning ``versions/`` so the common valid-marker
+    path never enumerates or resolves historical version directories.
     """
     versions = root / "versions"
-    candidates: list[Path] = []
+    try:
+        versions_root = versions.resolve()
+    except (OSError, ValueError):
+        return
 
     def contained_slot(version: str) -> Path | None:
         if (
@@ -109,7 +114,6 @@ def _runtime_candidates(root: Path) -> list[Path]:
         try:
             if Path(version).name != version:
                 return None
-            versions_root = versions.resolve()
             candidate = (versions / version).resolve()
         except (OSError, ValueError):
             return None
@@ -117,6 +121,7 @@ def _runtime_candidates(root: Path) -> list[Path]:
             return None
         return candidate
 
+    seen: set[str] = set()
     for marker_name in ("current-version", "last-known-good"):
         try:
             version = (root / marker_name).read_text(encoding="utf-8").strip()
@@ -124,7 +129,10 @@ def _runtime_candidates(root: Path) -> list[Path]:
             version = ""
         candidate = contained_slot(version)
         if candidate is not None:
-            candidates.append(candidate)
+            key = os.path.normcase(str(candidate))
+            if key not in seen:
+                seen.add(key)
+                yield candidate
     try:
         fallback = sorted(
             (path for path in versions.iterdir() if path.is_dir()),
@@ -132,20 +140,26 @@ def _runtime_candidates(root: Path) -> list[Path]:
             reverse=True,
         )
     except OSError:
-        fallback = []
-    candidates.extend(
-        candidate
-        for path in fallback
-        if (candidate := contained_slot(path.name)) is not None
-    )
-    out: list[Path] = []
-    seen: set[str] = set()
-    for candidate in candidates:
-        key = os.path.normcase(str(candidate.resolve()))
+        return
+    for path in fallback:
+        candidate = contained_slot(path.name)
+        if candidate is None:
+            continue
+        key = os.path.normcase(str(candidate))
         if key not in seen:
             seen.add(key)
-            out.append(candidate)
-    return out
+            yield candidate
+
+
+def _runtime_candidates(root: Path) -> list[Path]:
+    """Every plausible immutable version slot under ``root``, marker-first.
+
+    Generic over ``root``: works identically for a legacy ``~/.<plugin>``
+    root and a namespaced cell-scoped plugin root, since both lay out
+    ``current-version`` / ``last-known-good`` markers and ``versions/<ver>/``
+    slots the same way.
+    """
+    return list(_iter_runtime_candidates(root))
 
 
 class _MissingType:
@@ -155,7 +169,7 @@ class _MissingType:
 
 
 _NOT_LOADED = _MissingType()
-_LOADED_INSTALLATION_CONTEXT: "ModuleType | _MissingType" = _NOT_LOADED
+_LOADED_INSTALLATION_CONTEXT: "ModuleType | _MissingType | None" = _NOT_LOADED
 
 
 def _load_installation_context() -> ModuleType | None:
@@ -172,8 +186,8 @@ def _load_installation_context() -> ModuleType | None:
     if no policy existed, which is the resolver's own stated default.
     """
     global _LOADED_INSTALLATION_CONTEXT
-    if _LOADED_INSTALLATION_CONTEXT is not _NOT_LOADED:
-        return _LOADED_INSTALLATION_CONTEXT  # type: ignore[return-value]
+    if not isinstance(_LOADED_INSTALLATION_CONTEXT, _MissingType):
+        return _LOADED_INSTALLATION_CONTEXT
     path = Path(__file__).with_name("_installation_context.py")
     module: ModuleType | None
     if not path.is_file():
@@ -266,7 +280,7 @@ def _durable_home(ic: ModuleType, environment: dict[str, str]) -> Path | None:
         )
     except Exception:
         return None
-    return profile / ".copilot-extensions"
+    return Path(profile) / ".copilot-extensions"
 
 
 def _paths_equal(left: object, right: object) -> bool:
@@ -279,7 +293,7 @@ def _paths_equal(left: object, right: object) -> bool:
 
 def _namespaced_resolution(
     plugin_id: str, *, environment: dict[str, str] | None = None,
-) -> dict | None:
+) -> dict[str, Any] | None:
     """The raw ``resolve_installation_mode`` result for an explicit
     ``COPILOT_EXTENSIONS_CONTEXT`` naming ``plugin_id``, after validating the
     receipt via ``validate_context_receipt`` -- or ``None`` when there is no
@@ -373,7 +387,7 @@ def _namespaced_plugin_root(
         or not _paths_equal(resolution.get("runtimeRoot"), plugin_root)
     ):
         return None
-    return Path(plugin_root)
+    return Path(str(plugin_root))
 
 
 def _namespaced_transition_blocks_legacy(
@@ -426,14 +440,15 @@ def _validated_legacy_root(root: Path, plugin_id: str) -> Path | None:
 def _slot_python(slot: Path) -> Path | None:
     from .self_install import _runtime_installer
 
-    return _runtime_installer().runtime.slot_python(slot.parent.parent, slot.name)
+    python: Path | None = _runtime_installer().runtime.slot_python(slot.parent.parent, slot.name)
+    return python
 
 
 def _select_complete_slot(root: Path) -> Path | None:
     """The first marker-selected slot under ``root`` that is both marked
     complete AND actually has its interpreter present, skipping a
     complete-but-damaged slot in favor of the next candidate."""
-    for slot in _runtime_candidates(root):
+    for slot in _iter_runtime_candidates(root):
         if not (slot / ".install-complete.json").is_file():
             continue
         if _slot_python(slot) is not None:
@@ -468,8 +483,119 @@ def _policy_is_invalid(environment: dict[str, str] | None = None) -> bool:
     return policy.get("state") in {"invalid", "unsupported"}
 
 
-def resolve_installed_plugin_slot(
+_APPLICATION_DECLARATION_LIMIT = 4 << 20
+_CURRENT_VERSION_LIMIT = 4096
+
+
+def _read_ordinary_regular_bytes(path: Path, *, root: Path, limit: int) -> bytes | None:
+    """Read an ordinary regular file under ``root`` within ``limit`` bytes."""
+    from ._dual_layout_fs import check_ordinary_path
+
+    check_ordinary_path(path, root=root)
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+        return None
+    with path.open("rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            return None
+        data = stream.read(limit + 1)
+    return data if len(data) <= limit else None
+
+
+def _validated_application_declaration(
+    app_slot: Path, plugin_id: str, version: str, *, root: Path,
+) -> bool:
+    """Confirm ``app_slot/application.json`` proves ownership for ``plugin_id``."""
+    raw = _read_ordinary_regular_bytes(
+        app_slot / "application.json", root=root, limit=_APPLICATION_DECLARATION_LIMIT,
+    )
+    if raw is None:
+        return False
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, TypeError):
+        return False
+    if not isinstance(data, dict) or data.get("name") != plugin_id:
+        return False
+    if "construction" in data:
+        construction = data["construction"]
+        if not isinstance(construction, dict):
+            return False
+        if "runtime_version" in construction:
+            declared_version = construction["runtime_version"]
+            if (
+                not isinstance(declared_version, str)
+                or re.fullmatch(
+                    re.escape(declared_version) + r"(?:[.+]repair\.[0-9a-f]{32})?",
+                    version,
+                )
+                is None
+            ):
+                return False
+    if "commands" in data:
+        commands = data["commands"]
+        if not isinstance(commands, list) or plugin_id not in commands:
+            return False
+    return True
+
+
+def _resolve_shared_application_slot(
     plugin_id: str, *, environment: dict[str, str] | None = None,
+) -> tuple[bool, Path | None]:
+    """Resolve a directly selected shared application slot when ``install-footprint`` is ``new``.
+
+    Returns ``(handled, slot)``. When ``handled`` is ``True``, the caller must
+    return ``slot`` directly and must not fall back to a legacy root.
+    """
+    from ._dual_layout_fs import check_ordinary_path
+    from .application_footprints import install_footprint
+    from .footprint_follow import recovery_hold
+
+    home = _state_home(environment)
+    try:
+        if recovery_hold(home) is not None:
+            return True, None
+        if install_footprint(home) != "new":
+            return False, None
+        suite = home / ".copilot-extensions"
+        if os.path.lexists(suite / "marketplaces"):
+            return True, None
+        app = suite / "apps" / plugin_id
+        check_ordinary_path(app, root=suite)
+        manifest_path = app / "deploy-manifest.json"
+        has_manifest = os.path.lexists(manifest_path)
+        if has_manifest:
+            check_ordinary_path(manifest_path, root=suite)
+            if _validated_legacy_root(app, plugin_id) is None:
+                return True, None
+        marker_bytes = _read_ordinary_regular_bytes(
+            app / "current-version", root=app, limit=_CURRENT_VERSION_LIMIT,
+        )
+        if marker_bytes is None:
+            return True, None
+        version = marker_bytes.decode("utf-8").strip()
+        if not re.fullmatch(r"[0-9][A-Za-z0-9._+-]*", version):
+            return True, None
+        app_slot = app / "versions" / version
+        complete = app_slot / ".install-complete.json"
+        check_ordinary_path(complete, root=app)
+        decl_path = app_slot / "application.json"
+        if os.path.lexists(decl_path):
+            if not _validated_application_declaration(app_slot, plugin_id, version, root=app):
+                return True, None
+        elif not has_manifest:
+            return True, None
+        if not stat.S_ISREG(complete.lstat().st_mode) or _slot_python(app_slot) is None:
+            return True, None
+        return True, app_slot
+    except (OSError, UnicodeDecodeError, ValueError):
+        return True, None
+
+
+def resolve_installed_plugin_slot(
+    plugin_id: str, *,
+    environment: dict[str, str] | None = None,
+    allow_shared_application: bool = False,
 ) -> Path | None:
     """The exact marker-selected immutable runtime slot for ``plugin_id``.
 
@@ -493,7 +619,11 @@ def resolve_installed_plugin_slot(
     resolution entirely, fail-closed, rather than silently degrading to
     legacy.
     An explicitly supplied environment with a context never falls back to a
-    shared slot when that context cannot select a valid cell.
+    shared slot when that context cannot select a valid cell. Read-only
+    consumers may opt in to a selected shared application footprint without
+    a migration map (verified via ``versions/<ver>/application.json`` or
+    ``deploy-manifest.json``); a missing, damaged or unowned selected app
+    fails closed.
     """
     _validate_plugin_id(plugin_id)
     if _policy_is_invalid(environment):
@@ -501,11 +631,23 @@ def resolve_installed_plugin_slot(
     namespaced_root = _namespaced_plugin_root(plugin_id, environment=environment)
     if namespaced_root is not None:
         return _select_complete_slot(namespaced_root)
-    if environment is not None and environment.get("COPILOT_EXTENSIONS_CONTEXT"):
+    env = os.environ if environment is None else environment
+    if (environment is not None or allow_shared_application) and env.get("COPILOT_EXTENSIONS_CONTEXT"):
         return None
     if _namespaced_transition_blocks_legacy(plugin_id, environment=environment):
         return None
     legacy_root = legacy_plugin_root(plugin_id, environment=environment)
+    from .footprint_follow import selected_root
+
+    followed = selected_root(legacy_root, home=_state_home(environment))
+    if followed is not None:
+        # ``footprint migrate`` moved this application: its selected root
+        # serves, and an incomplete one fails closed, never the outgoing slot.
+        return _select_complete_slot(followed)
+    if allow_shared_application:
+        handled, app_slot = _resolve_shared_application_slot(plugin_id, environment=environment)
+        if handled:
+            return app_slot
     if _validated_legacy_root(legacy_root, plugin_id) is not None:
         slot = _select_complete_slot(legacy_root)
         if slot is not None:
@@ -513,25 +655,39 @@ def resolve_installed_plugin_slot(
     return None
 
 
-def resolve_installed_plugin_invocation(
-    plugin_id: str, module: str | None = None, *, environment: dict[str, str] | None = None,
-) -> tuple[list[str], Path] | None:
-    """Resolve a complete runtime command and its state root in one selection."""
-    slot = resolve_installed_plugin_slot(plugin_id, environment=environment)
-    if slot is None:
-        return None
+def _slot_command(slot: Path, module: str) -> list[str] | None:
     python = _slot_python(slot)
     if python is None:
         return None
-    root = slot.parent.parent
-    return [
-        str(python), *python_cache_args(root, runtime=slot), "-m", module or plugin_id.replace("-", "_"),
-    ], root
+    return [str(python), *python_cache_args(slot.parent.parent, runtime=slot), "-m", module]
+
+
+def resolve_installed_plugin_invocation(
+    plugin_id: str, module: str | None = None, *,
+    environment: dict[str, str] | None = None, allow_shared_application: bool = False,
+) -> tuple[list[str], Path] | None:
+    """Resolve a complete runtime command and its state root in one selection."""
+    slot = resolve_installed_plugin_slot(
+        plugin_id, environment=environment, allow_shared_application=allow_shared_application,
+    )
+    if slot is None:
+        return None
+    command = _slot_command(slot, module or plugin_id.replace("-", "_"))
+    return None if command is None else (command, slot.parent.parent)
+
+
+def resolve_root_command(root: Path, module: str) -> list[str] | None:
+    """The complete runtime command of one explicit application root, without provisioning."""
+    slot = _select_complete_slot(root)
+    return None if slot is None else _slot_command(slot, module)
 
 
 def resolve_installed_plugin_command(
-    plugin_id: str, module: str | None = None, *, environment: dict[str, str] | None = None,
+    plugin_id: str, module: str | None = None, *,
+    environment: dict[str, str] | None = None, allow_shared_application: bool = False,
 ) -> list[str] | None:
     """The installed Python command with owner-scoped cache, without provisioning."""
-    invocation = resolve_installed_plugin_invocation(plugin_id, module, environment=environment)
+    invocation = resolve_installed_plugin_invocation(
+        plugin_id, module, environment=environment, allow_shared_application=allow_shared_application,
+    )
     return invocation[0] if invocation is not None else None

@@ -7,6 +7,9 @@ typed access to machine metadata, SSH environments, and readiness state.
 from __future__ import annotations
 
 import logging
+import os
+import re
+import shlex
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -195,13 +198,54 @@ def parse_machines_yaml(
     return machines
 
 
+_PLAIN_POWERSHELL_ARGUMENT = re.compile(r"[A-Za-z0-9_./\\:][A-Za-z0-9_./\\:-]*")
+
+
+def _shell_argument(value: str, *, windows: bool) -> str:
+    """Quote ``value`` as one argument: PowerShell single quotes on Windows, else POSIX."""
+    if not windows:
+        return shlex.quote(value)
+    if _PLAIN_POWERSHELL_ARGUMENT.fullmatch(value):
+        return value
+    return "'" + value.replace("'", "''") + "'"
+
+
+def retired_machines_yaml_hint(
+    path: str | Path, profile: str | None = None, *, windows: bool | None = None,
+) -> str:
+    """Explain how to replace a saved path to a retired ``.github/machines.yaml``.
+
+    Returns an empty string for any other path. Bridge profiles store the absolute
+    path chosen at adoption, so moving the file leaves the saved path dangling.
+    The suggested re-adopt command is quoted for the local shell: PowerShell when
+    ``windows`` (default: this host is Windows), otherwise a POSIX shell.
+    """
+    p = Path(path).expanduser()
+    if p.name != "machines.yaml" or p.parent.name != ".github":
+        return ""
+    if windows is None:
+        windows = os.name == "nt"
+    repo = p.parent.parent
+    target = repo / ".agent-worktrees" / "machines.yaml"  # marketplace-isolation: allow registry
+    repo_arg = _shell_argument(repo.as_posix(), windows=windows)
+    profile_arg = _shell_argument(profile, windows=windows) if profile else "<profile>"
+    return (
+        f"; .github/machines.yaml is no longer supported. Move the file to "
+        f"{target.as_posix()}, then re-adopt the profile with `agent-bridge config adopt "
+        f"--repo {repo_arg} --profile {profile_arg}` (re-adoption "
+        "replaces the profile, so re-apply any default_copilot_args, default_env or "
+        "agents_config it set) or change the profile's machines_yaml in the agent-bridge "
+        "config.yaml to the new path"
+    )
+
+
 def load_machines_yaml(
     path: str | Path, *, strict: bool = False,
 ) -> dict[str, MachineConfig]:
     """Load and parse a machines.yaml file."""
     p = Path(path).expanduser()
     if not p.exists():
-        message = f"machines.yaml not found at {p}"
+        message = f"machines.yaml not found at {p}{retired_machines_yaml_hint(p)}"
         if strict:
             raise TopologyLoadError(message)
         log.warning(message)

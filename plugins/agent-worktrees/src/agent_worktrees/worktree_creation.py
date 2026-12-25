@@ -12,13 +12,8 @@ re-exports every name defined here (several sibling modules --
 ``resolve_launch_cli.py``, ``worktree_ops_cli.py`` -- already call
 ``_create_worktree_core`` via their own ``_core()`` proxy) so every existing
 caller and every test's ``monkeypatch.setattr(m, "<name>", ...)`` keep working
-unchanged. Every cross-call between the functions below -- and every call out
-to a helper that still lives in ``__main__.py`` proper (launch-plan building,
-launch preflight, worktree-record serialization) -- goes through ``_core()``
-(the live ``__main__`` module object) rather than a bare local name, so a
-test's monkeypatch on ``m.<name>`` is observed no matter which function in
-this band makes the call, exactly as the handoff-cutover slice's own
-``_core()`` idiom already established for this same file.
+unchanged. Cross-calls use ``_core()`` (the live ``__main__`` module), preserving
+the existing monkeypatch seams for launch planning, preflight and serialization.
 """
 
 from __future__ import annotations
@@ -31,33 +26,48 @@ import sys
 import uuid
 from datetime import datetime
 from pathlib import Path
+from types import ModuleType
+from typing import Any, cast
 
 from lazy_cli_dispatch import self_override as _self_override
 from agent_procutil.owned_process import OwnedCleanupError
 
 from . import (
-    activity,
-    application_admission,
+    activity, application_admission, job_orchestration_cli,
     codename_tracking,
     creation_diagnostics,
     git_ops,
     local_cache_refresh,
     permissions,
     profile_assignment,
+    promoted_footprint_overlay,
+    session_id_allocation,
+    session_model_state,
     state_root as state_root_mod,
     tracking,
+    tracking_write,
 )
 from . import config as cfg
 from .launch_progress import step
+from .worktree_naming import pair_stub
 from .creation_allocation import AdmittedAllocation, creation_parameters
 from .creation_failures import LaunchSeedStagingFailure as LaunchSeedStagingFailure
 from .creation_identity import IdentityMode, new_machine_identity, require_same_machine_identity, validate_mode
+from . import paired_retained_checkout
+from . import paired_knowledge_publication
+
+_stamp_and_compose_paired_knowledge = paired_knowledge_publication.stamp_and_compose
 from .worktree_machine_identity import WorktreeMachineIdentity
 from .receiving_allocation import ReceivingAllocation
 from .creation_owner_claim import _journal_owner_reciprocal_claim as _journal_owner_reciprocal_claim
+from .creation_contracts import (
+    ConfigPlatform, CreationCleanupContext, CreationIntent, CreationRecordOptions,
+    ReceivingCreationOptions, TrackingCreation,
+)
+from .launch_preflight import LaunchPreflight
 
 
-def _core():
+def _core() -> ModuleType:
     from . import __main__ as core
 
     return core
@@ -94,7 +104,7 @@ def _paired_knowledge_allocation_preflight(config: cfg.Config) -> None:
     from . import repos as repos_mod
 
     entry = repos_mod.find_repo(res.repo)
-    is_worktree_class = bool(entry) and repos_mod.normalize_class(entry.repo_class) in (
+    is_worktree_class = entry is not None and repos_mod.normalize_class(entry.repo_class) in (
         "worktree", "knowledge",
     )
     if not is_worktree_class:
@@ -113,7 +123,7 @@ def _carve_paired_knowledge(
     config: cfg.Config,
     *,
     harness_id: str,
-    timestamp: str,
+    timestamp: str | None,
     suffix: str,
     plat: str,
     plat_short: str,
@@ -121,27 +131,22 @@ def _carve_paired_knowledge(
     legacy_machine: str | None = None,
     revalidate_creation: Callable[[], None] | None = None,
     retained_pair_path: Path | None = None,
-) -> dict | None:
-    """Carve/stamp the citadel knowledge-repo PAIR for a stateless harness (#957).
+    prepared_source: tuple[str, str, str, git_ops.WorktreeBaseResult] | None = None,
+    retained_branch_head: str | None = None,
+) -> dict[str, Any] | None:
+    """Allocate and cross-stamp the stateless harness's bound companion.
 
-    When the launch repo is a **stateless harness bound to a knowledge repo**
-    (``resolve_state_root`` reports ``requires_external`` + ``bound``), the
-    knowledge repo's state is carved and tracked **together** with the harness
-    worktree so the agent never has to remember to carve it separately:
+    A worktree-capable companion receives a branch, record, codename and
+    reciprocal owner reference; other classes retain anchor-kind pairing.
+    Disabled, unbound or inapplicable pairing returns ``None``.
 
-    * **Worktree-class knowledge repo** -> carve its own worktree (shared
-      ``<ts>-<suffix>`` pair stub, parallel ``worktree/<id>`` branch), write its
-      tracking record cross-stamped back to the harness, and return the
-      ``pair_*`` stamp (``pair_kind="worktree"``) for the HARNESS record.
-    * **Non-worktree-class knowledge repo** (singleton / reference) -> no second
-      worktree; return an ``anchor`` pairing stamp so the pair is recorded and
-      ``state-root --pair`` resolves to the knowledge anchor.
+    ``prepared_source`` binds the prepared anchor/remote/default branch so
+    recovery can fetch before record locks. Otherwise preparation runs here.
+    The optional callback revalidates before effects and under the codename lock.
 
-    Returns the ``pair_*`` dict to stamp on the harness record, or ``None`` when
-    no pairing applies (a normal self-hosted repo, or an unbound harness).
-    **Fail-safe:** any error degrades to ``None`` (the harness carve is never
-    affected) with a one-line stderr note. Set ``AGENT_WORKTREES_NO_PAIR`` to
-    disable the carve-both behavior entirely.
+    Return the harness's ``pair_*`` stamp for its canonical publication and
+    composition tail. Allocation errors propagate to the caller, which retains
+    responsibility for any partial effects.
     """
     core = _core()
     if os.environ.get("AGENT_WORKTREES_NO_PAIR"):
@@ -159,13 +164,14 @@ def _carve_paired_knowledge(
 
     knowledge_name = res.repo
     knowledge_anchor = res.path
-    pair_id = f"{timestamp}-{suffix}"
+    pair_id = pair_stub(harness_id, timestamp, suffix)
     execution_machine = (
         machine_identity.execution_machine if machine_identity is not None else legacy_machine or config.machine
     )
-    harness_ref = tracking.format_claim_ref(execution_machine, config.repo_name or "?", harness_id)
+    tracking_creation = cast(TrackingCreation, tracking)
+    harness_ref = tracking_creation.format_claim_ref(execution_machine, config.repo_name or "?", harness_id)
     entry = repos_mod.find_repo(knowledge_name)
-    is_worktree_class = bool(entry) and repos_mod.normalize_class(entry.repo_class) in (
+    is_worktree_class = entry is not None and repos_mod.normalize_class(entry.repo_class) in (
         "worktree", "knowledge",
     )
     remote = git_ops.resolve_remote_name(
@@ -173,17 +179,27 @@ def _carve_paired_knowledge(
         cwd=knowledge_anchor,
     )
     default_branch = (entry.default_branch or "main") if entry else "main"
-    prepared = core._prepare_worktree_source(
-        knowledge_anchor,
-        remote=remote,
-        default_branch=default_branch,
-        fast_forward_anchor=getattr(config, "auto_fast_forward", True),
-        label=f"paired knowledge repo '{knowledge_name}'",
-    )
+    if retained_branch_head is not None:
+        paired_retained_checkout.require_head(retained_branch_head)
+        if revalidate_creation is None or retained_pair_path is None:
+            raise ValueError("retained companion adoption requires existing-task recovery admission")
+        prepared = None
+    elif prepared_source is not None:
+        if prepared_source[:3] != (knowledge_anchor, remote, default_branch):
+            raise ValueError("prepared companion repository policy changed before allocation")
+        prepared = prepared_source[3]
+    else:
+        prepared = core._prepare_worktree_source(
+            knowledge_anchor,
+            remote=remote,
+            default_branch=default_branch,
+            fast_forward_anchor=getattr(config, "auto_fast_forward", True),
+            label=f"paired knowledge repo '{knowledge_name}'",
+        )
 
     if not is_worktree_class:
         # Non-worktree-class knowledge -> operate on the anchor (no 2nd carve).
-        anchor_ref = tracking.format_claim_ref(
+        anchor_ref = tracking_creation.format_claim_ref(
             execution_machine,
             knowledge_name,
             os.path.basename(knowledge_anchor.rstrip("/\\")) or "anchor",
@@ -207,7 +223,7 @@ def _carve_paired_knowledge(
         config, harness_id, res, retained_pair_path,
     )
     knowledge_wt_path = str(Path(knowledge_wt_root) / knowledge_id)
-    knowledge_ref = tracking.format_claim_ref(execution_machine, knowledge_name, knowledge_id)
+    knowledge_ref = tracking_creation.format_claim_ref(execution_machine, knowledge_name, knowledge_id)
     knowledge_tracking_path = cfg.project_dir(knowledge_name) / "worktrees"
 
     # pr-attribution-codenames Phase 2 (#2838): assign the paired knowledge worktree's own
@@ -299,8 +315,8 @@ def _carve_paired_knowledge(
         paired_allocation_location.require_receiver_root(
             res, knowledge_wt_root, retained=original_path is not None,
         )
-        knowledge_codename = codename_tracking.assign_new_codename(
-            knowledge_tracking_path, knowledge_wordlist
+        knowledge_codename = session_id_allocation.knowledge_codename(
+            harness_id, knowledge_tracking_path, knowledge_wordlist
         )
 
         Path(knowledge_wt_root).mkdir(parents=True, exist_ok=True)
@@ -308,14 +324,21 @@ def _carve_paired_knowledge(
             f"Creating paired knowledge worktree on branch {knowledge_branch}...",
             file=sys.stderr,
         )
-        git_ops.create_worktree(
-            knowledge_anchor,
-            knowledge_wt_path,
-            knowledge_branch,
-            prepared.start_point,
-        )
+        if retained_branch_head is not None:
+            paired_retained_checkout.adopt(
+                knowledge_anchor, knowledge_wt_path, knowledge_branch, retained_branch_head,
+            )
+        else:
+            assert prepared is not None
+            create_checkout = paired_retained_checkout.create if prepared_source is not None else git_ops.create_worktree
+            create_checkout(
+                knowledge_anchor,
+                knowledge_wt_path,
+                knowledge_branch,
+                prepared.start_point,
+            )
 
-        tracking.create_new_record(
+        tracking_creation.create_new_record(
             worktree_id=knowledge_id,
             branch=knowledge_branch,
             worktree_path=knowledge_wt_path,
@@ -333,6 +356,7 @@ def _carve_paired_knowledge(
             codename_source=fresh_policy_kwargs["codename_source"],
         )
     permissions.ensure_trusted_folder(knowledge_wt_path)
+    promoted_footprint_overlay.sync_checkout_overlay(knowledge_wt_path, ensure_trust=False)
     # Permission cloning remains independent from folder trust.
     try:
         permissions.clone_permissions(knowledge_anchor, knowledge_wt_path)
@@ -348,37 +372,6 @@ def _carve_paired_knowledge(
         "pair_id": pair_id, "pair_role": "harness", "pair_ref": knowledge_ref,
         "pair_kind": "worktree",
     }
-
-
-def _stamp_and_compose_paired_knowledge(
-    config: cfg.Config,
-    record: tracking.WorktreeRecord,
-    worktree_path: str,
-    pair_stamp: dict | None,
-) -> dict | None:
-    """Persist a new pair before composing its launch-time plugin overlay."""
-    if not pair_stamp:
-        return None
-    record.pair_id = pair_stamp.get("pair_id")
-    record.pair_role = pair_stamp.get("pair_role")
-    record.pair_ref = pair_stamp.get("pair_ref")
-    record.pair_kind = pair_stamp.get("pair_kind")
-    from . import paired_claims
-    paired_claims.ensure_claim(record, save=False)
-    tracking.save_record(record)
-
-    from . import knowledge_plugins
-
-    try:
-        return knowledge_plugins.compose_from_pair(cwd=worktree_path, config=config)
-    except knowledge_plugins.KnowledgePluginError as exc:
-        # The pair is already durable. Keep create's resource identity usable
-        # and let the normal launcher retry its strict pre-Copilot preflight.
-        print(
-            f"paired-knowledge plugin composition failed; the launch preflight will retry: {exc}",
-            file=sys.stderr,
-        )
-        return {"action": "error", "error": str(exc)}
 
 
 @step("Synchronizing repository source")
@@ -399,9 +392,12 @@ def _prepare_worktree_source(
         fast_forward_anchor=fast_forward_anchor,
     )
     if prepared.fetch_error:
+        outcome = (
+            f"policy refresh failed for {label}; using refreshed"
+            if prepared.fetched else f"fetch failed for {label}; using last-known"
+        )
         print(
-            f"Note: fetch failed for {label}; using last-known "
-            f"'{prepared.start_point}' ({prepared.fetch_error}).",
+            f"Note: {outcome} '{prepared.start_point}' ({prepared.fetch_error}).",
             file=sys.stderr,
         )
     if prepared.anchor.updated:
@@ -423,7 +419,7 @@ def _prepare_worktree_source(
         )
     if prepared.start_point != f"{remote}/{default_branch}":
         print(
-            f"Note: '{remote}/{default_branch}' not found for {label}; "
+            f"Note: '{remote}/{default_branch}' not available for {label}; "
             f"branching from '{prepared.start_point}' instead.",
             file=sys.stderr,
         )
@@ -444,7 +440,7 @@ def _creation_parent_session(
 
 def _complete_created_pair(
     config: cfg.Config, record: tracking.WorktreeRecord, *,
-    timestamp: str, suffix: str, no_pair: bool,
+    timestamp: str | None, suffix: str, no_pair: bool,
 ) -> bool:
     """Use the same deterministic companion identity on creation and recovery."""
     from .creation_pair_completion import complete_created_pair
@@ -456,6 +452,7 @@ def _complete_created_pair(
     )
 
 
+@tracking_write.foreground_completion()
 def _create_worktree_core(
     config: cfg.Config,
     *,
@@ -472,9 +469,11 @@ def _create_worktree_core(
     caller_worktree: str | None = None,
     owner_ref: str | None = None,
     dispatch_attempt: dict[str, object] | None = None,
-    launch_preflight: object | None = None,
+    launch_preflight: LaunchPreflight | None = None,
     recovery: bool = False,
     bound_agent: str | None = None,
+    sparse_paths: list[str] | None = None,
+    sparse_mode: str | None = None, sparse_spec: Any = None,
     no_pair: bool = False,
     defer_projections: bool = False,
     pending_seed: str | None = None,
@@ -482,11 +481,13 @@ def _create_worktree_core(
     allocation: tuple[str, str] | None = None,
     admitted_allocation: AdmittedAllocation | None = None,
     creation_key: str | None = None,
-    creation_intent: Callable[[dict], None] | None = None,
+    creation_intent: CreationIntent | None = None,
     identity_mode: IdentityMode = "legacy",
     build_launch_plan: bool = True,
     receiving_allocation: ReceivingAllocation | None = None,
-) -> dict:
+    copilot_args: list[str] | None = None,
+    acp_launch: bool = False,
+) -> dict[str, Any]:
     """Create a new worktree and return a dict with worktree info + launch plan.
 
     Performs the side-effects (fetch, git worktree add, tracking YAML,
@@ -538,6 +539,8 @@ def _create_worktree_core(
             or creation_key is not None and creation_key != receiving_allocation.key
         ):
             raise ValueError("receiving creation requires its journaled owner and sessionless operation")
+    from . import sparse_checkout
+    resolved_sparse = sparse_spec if sparse_spec is not None else sparse_checkout.resolve_sparse_spec(config.default_repo.anchor, sparse_paths=sparse_paths, sparse_mode=sparse_mode)
     if creation_key is not None:
         from . import creation_replay, creation_requests
 
@@ -545,7 +548,7 @@ def _create_worktree_core(
             from .receiving_creation_recovery import original_no_pair
 
             no_pair = original_no_pair(config, creation_key, no_pair)
-        options = {
+        options: ReceivingCreationOptions = {
             "profile": profile, "profile_is_explicit": profile_is_explicit,
             "no_mux": no_mux, "kind": kind, "owner": owner, "interface": interface,
             "origin": origin, "name": name, "parent_session": parent_session,
@@ -553,17 +556,34 @@ def _create_worktree_core(
             "caller_worktree": caller_worktree, "owner_ref": owner_ref,
             "dispatch_attempt": dispatch_attempt, "launch_preflight": launch_preflight,
             "recovery": recovery, "bound_agent": bound_agent,
+            "sparse_paths": list(resolved_sparse.effective_patterns()) if resolved_sparse is not None else None,
+            "sparse_mode": resolved_sparse.mode if resolved_sparse is not None else None,
             "no_pair": no_pair, "pending_seed": pending_seed,
             "defer_projections": defer_projections,
             "pending_seed_id": pending_seed_id, "allocation": allocation,
             "identity_mode": identity_mode, "admitted_allocation": admitted_allocation,
             "build_launch_plan": build_launch_plan,
-            **({"receiving_allocation": receiving_allocation}
-               if receiving_allocation is not None else {}),
         }
+        if receiving_allocation is not None:
+            options["receiving_allocation"] = receiving_allocation
+        if copilot_args:
+            options["copilot_args"] = list(copilot_args)
+        seed_facts = (
+            session_model_state.yaml_fields(
+                session_model_state.selection_from_cli_args(copilot_args)
+            )
+            if copilot_args else {}
+        )
+        facts = creation_requests.allocation_facts(config, **options)
+        if seed_facts:
+            facts = {**facts, "model_selection": seed_facts}
+        options["sparse_paths"] = None
+        options["sparse_mode"] = None
         return creation_requests.create(
-            config, creation_key, creation_requests.allocation_facts(config, **options),
-            lambda reserve: _create_worktree_core(config, **options, creation_intent=reserve),
+            config, creation_key, facts,
+            lambda reserve: _create_worktree_core(
+                config, **options, sparse_spec=resolved_sparse, creation_intent=reserve,
+            ),
             validate_record=lambda record: require_record_mutation(record, config),
             validate_replay=lambda record, receipt: creation_replay.require_completed_record(
                 record, config, receipt,
@@ -602,7 +622,7 @@ def _create_worktree_core(
             "stateless harness bound to it (see its knowledge_repo config) "
             "creates its own worktree; work there instead."
         )
-    plat = cfg.detect_platform()
+    plat = cast(ConfigPlatform, cfg).detect_platform()
 
     if admitted_allocation is not None:
         timestamp, suffix = admitted_allocation.timestamp, admitted_allocation.suffix
@@ -618,11 +638,12 @@ def _create_worktree_core(
         admitted=admitted_allocation,
     )
     if owner_ref and receiving_allocation is None:
-        parsed_owner = tracking.parse_claim_ref(owner_ref)
+        parsed_owner = cast(TrackingCreation, tracking).parse_claim_ref(owner_ref)
         if parsed_owner is None or not parsed_owner.is_qualified:
             raise RuntimeError(
                 f"--owner-ref must be qualified as machine/project/worktree_id (got {owner_ref!r})"
             )
+        assert parsed_owner.machine is not None
         from .execution_spaces import require_owner_identity
         from .legacy_wsl_record_locality import resolve_legacy_wsl_owner_ref
 
@@ -644,10 +665,12 @@ def _create_worktree_core(
     fake_args = None
     if launches_copilot or pending_seed:
         fake_args = argparse.Namespace(
-            copilot_args=[],
+            copilot_args=list(copilot_args or []),
             recovery=recovery,
             no_mux=no_mux,
             no_resume=False,
+            bridge=(kind == "bridge" or interface == "acp"),
+            json=acp_launch,
             profile=(profile.name if profile is not None and profile_is_explicit else None),
         )
         launch_preflight = launch_preflight or core._preflight_launch(
@@ -656,6 +679,7 @@ def _create_worktree_core(
             worktree_path,
             allocation_source=repo.anchor,
         )
+        assert launch_preflight is not None
         if launch_preflight.error:
             raise core.LaunchPreflightError(launch_preflight.error)
 
@@ -669,18 +693,15 @@ def _create_worktree_core(
     # `_carve_paired_knowledge`'s own preflight/revalidation stay in place as defense in
     # depth for the narrower TOCTOU window between here and its own carve.
     #
-    # Pairing applies to every `kind == "session"` worktree regardless of `origin`
-    # (#catch-22 follow-up to #3207): a delegate/system-origin dispatch worker needs its
-    # own paired knowledge sibling exactly as much as an interactive operator does --
-    # reciprocal disposal (see `terminal_conclusion.conclude_disposable_worktree`) is what
-    # lets a dispatch attempt's conclusion release both halves together, so origin is no
-    # longer a reason to skip the carve. `no_pair` is the intentional, explicit per-call
-    # opt-out for a registrar/pool with no bound knowledge repo to hand its workers.
-    if kind == "session" and not no_pair:
+    # Pairing applies to every agent-hosting kind (`session` and `bridge`,
+    # excluding daemon-owned `system`) regardless of `origin`: reciprocal
+    # disposal releases both halves together, while `no_pair` is the explicit
+    # per-call opt-out for a registrar/pool with no bound knowledge repo.
+    from .paired_allocation_location import PAIRABLE_KINDS
+    if kind in PAIRABLE_KINDS and not no_pair:
         with step("Validating paired worktree policy", worktree_id=worktree_id):
             core._paired_knowledge_allocation_preflight(config)
 
-    # Ensure root exists
     Path(repo.worktree_root).mkdir(parents=True, exist_ok=True)
 
     with step("Preparing worktree source", worktree_id=worktree_id):
@@ -771,8 +792,8 @@ def _create_worktree_core(
             admitted_allocation.require_current(fresh_config)
         elif machine_identity is not None:
             require_same_machine_identity(fresh_config, machine_identity)
-        new_codename = codename_tracking.assign_new_codename(
-            tracking_path, codename_tracking.wordlist_for_repo(fresh_wordlist_config)
+        new_codename = session_id_allocation.codename_for(
+            worktree_id, tracking_path, codename_tracking.wordlist_for_repo(fresh_wordlist_config)
         )
 
         # Creator ownership is established before the resource exists, and
@@ -808,7 +829,7 @@ def _create_worktree_core(
                         "execution_origin": creation_replay.execution_origin(config),
                         "pairing": (
                             receiving_creation_recovery.pairing_facts(config)
-                            if kind == "session" and not no_pair else None
+                            if kind in PAIRABLE_KINDS and not no_pair else None
                         ),
                     }}
                 creation_intent({
@@ -829,60 +850,40 @@ def _create_worktree_core(
             )
             with step("Creating Git worktree", worktree_id=worktree_id, creation_advisory=True):
                 git_ops.create_worktree(
-                    repo.anchor,
-                    worktree_path,
-                    branch,
-                    prepared.start_point,
+                    repo.anchor, worktree_path, branch, prepared.start_point,
+                    **({"sparse": resolved_sparse} if resolved_sparse is not None else {}),
                 )
 
-            # Write tracking YAML
-            record = tracking.create_new_record(
-                worktree_id=worktree_id,
-                branch=branch,
-                worktree_path=worktree_path,
+            record_options: CreationRecordOptions = {}
+            if machine_identity is not None:
+                record_options["machine_identity"] = machine_identity
+            if receiving_allocation is not None:
+                record_options["receiving_allocation"] = receiving_allocation
+            record = cast(TrackingCreation, tracking).create_new_record(
+                worktree_id=worktree_id, branch=branch, worktree_path=worktree_path,
                 repo=config.repo_name,
                 machine=machine_identity.machine if machine_identity is not None else config.machine,
-                **({"machine_identity": machine_identity} if machine_identity is not None else {}),
-                platform_name=plat,
-                tracking_path=tracking_path,
-                kind=kind,
-                owner=owner,
-                interface=interface,
-                origin=origin,
-                codename=new_codename,
-                codename_source=fresh_codename_source,
+                platform_name=plat, tracking_path=tracking_path,
+                kind=kind, owner=owner, interface=interface, origin=origin,
+                codename=new_codename, codename_source=fresh_codename_source,
                 dispatch_attempt=(
                     tracking.DispatchAttempt(
                         task_id=str(dispatch_attempt["task_id"]),
                         reservation_key=str(dispatch_attempt["reservation_key"]),
-                        attempt=int(dispatch_attempt["attempt"]),
+                        attempt=int(cast("str | int", dispatch_attempt["attempt"])),
                         driver=str(dispatch_attempt["driver"]),
                         supervisor=str(dispatch_attempt["supervisor"]),
                         creator_machine=machine_identity.execution_machine if machine_identity is not None else config.machine,
                         cohort=cohort,
                     )
-                    if dispatch_attempt is not None
-                    else None
+                    if dispatch_attempt is not None else None
                 ),
-                # #1029: link the new worktree back to the session that spawned it, so a
-                # later resume (esp. a PR/feedback worktree with no sessions of its own)
-                # restores context instead of cold-starting.
-                parent_session=core._creation_parent_session(
-                    parent_session,
-                    inherit_ambient=inherit_parent_session,
-                ),
-                # #2178: for a bridge spawn, record the caller worktree so the Picker can
-                # jump back to it.
-                caller_worktree=caller_worktree or None,
-                # resource-claims: the qualified backward owner link, for a worktree
-                # spun up as another worktree's outbound resource (stamped by `run` /
-                # an explicit --owner-ref). Absent = unclaimed.
-                owner_ref=owner_ref or None,
-                bound_agent=bound_agent or None,
-                pending_seed=None,
-                creation_nonce=receiving_nonce,
-                **({"receiving_allocation": receiving_allocation}
-                   if receiving_allocation is not None else {}),
+                # #1029 / #2178 / resource-claims: parent session, caller, and owner links.
+                parent_session=core._creation_parent_session(parent_session, inherit_ambient=inherit_parent_session),
+                caller_worktree=caller_worktree or None, owner_ref=owner_ref or None,
+                bound_agent=bound_agent or None, **sparse_checkout.record_kwargs(resolved_sparse),
+                model_selection=session_model_state.selection_from_cli_args(copilot_args) if copilot_args else None,
+                pending_seed=None, creation_nonce=receiving_nonce, **record_options,
             )
         finally:
             if owner_guard is not None:
@@ -910,6 +911,8 @@ def _create_worktree_core(
             print("Added worktree path to trustedFolders.", file=sys.stderr)
         if build_launch_plan and permissions.ensure_extension_permission_approvals(worktree_path):
             print("Pre-approved facility extension permissions for worktree path.", file=sys.stderr)
+        if build_launch_plan:
+            promoted_footprint_overlay.sync_checkout_overlay(worktree_path, ensure_trust=True)
         checked_profile = getattr(launch_preflight, "checked_profile", None)
         tool_options = {"checked_profile": checked_profile} if checked_profile is not None else {}
         local_cache_refresh.prepare_tool_roster(worktree_path, config=config, **tool_options)
@@ -922,7 +925,8 @@ def _create_worktree_core(
             )
         if launches_copilot:
             application_admission.require_received_applications(config, worktree_path, launch_preflight)
-        result = {"worktree": core._worktree_to_dict(record)}
+        wt_out = core._worktree_to_dict(record)
+        result = {"worktree": job_orchestration_cli.with_emergent_worktree(wt_out)}
         if receiving_allocation is not None:
             from .receiving_creation_recovery import note_ready
 
@@ -968,11 +972,12 @@ def _create_worktree_core(
             result["launch"]["profile_assignment"] = profile_assignment.metadata(selection.assignment)
         return result
     except OwnedCleanupError as exc:
-        exc.worktree = {
+        cleanup_context = cast(CreationCleanupContext, exc)
+        cleanup_context.worktree = {
             "id": record.worktree_id, "path": record.worktree_path,
             "branch": record.branch, "repo": record.repo,
         }
-        exc.seed_id = seed_id
+        cleanup_context.seed_id = seed_id
         if add_note := getattr(exc, "add_note", None):
             add_note(f"Worktree {record.worktree_id} was allocated at {record.worktree_path}; "
                      "cleanup remains unconfirmed. Retain cleanup custody; do not retry New.")

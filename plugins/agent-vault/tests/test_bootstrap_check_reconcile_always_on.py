@@ -32,19 +32,19 @@ if (
     _BASH = None
 
 
-def test_hook_scripts_exist():
+def test_hook_scripts_exist() -> None:
     assert _PS1.is_file()
     assert _SH.is_file()
 
 
-def test_ps1_has_no_opt_in_gate():
+def test_ps1_has_no_opt_in_gate() -> None:
     text = _PS1.read_text(encoding="utf-8")
     assert "optInKey" not in text
     assert "optedIn" not in text
     assert "background reconcile SKIPPED" not in text
 
 
-def test_sh_has_no_opt_in_gate():
+def test_sh_has_no_opt_in_gate() -> None:
     text = _SH.read_text(encoding="utf-8")
     assert "optInKey" not in text
     assert "optedIn" not in text
@@ -86,17 +86,33 @@ def _make_fake_plugin(root: Path, name: str) -> Path:
         "bootstrap-check.sh", "bootstrap-check.ps1",
         "runtime-environment.sh", "runtime-environment.ps1",
         "bootstrap-killswitch-guard.sh", "bootstrap-killswitch-guard.ps1",
+        "bootstrap-killswitch-json-query.awk",
         "runtime-activation.sh", "runtime-activation.ps1", "runtime-activation.py",
-        "versioned_runtime_native.ps1",
+        "versioned_runtime_native.ps1", "installer_provider_roots.py",
     ):
         shutil.copyfile(_PLUGIN_ROOT / "scripts" / filename, scripts_dir / filename)
+    for filename in ("bootstrap-uv.sh", "installer-instance-python-version.txt"):
+        shutil.copyfile(
+            _PLUGIN_ROOT.parents[1] / "libs/installer-engine" / filename,
+            scripts_dir / filename,
+        )
+    if os.name == "nt":
+        shutil.copyfile(
+            _PLUGIN_ROOT.parents[1] / "libs/installer-engine/bootstrap-uv.ps1",
+            scripts_dir / "bootstrap-uv.ps1",
+        )
+    for source in (_PLUGIN_ROOT / "scripts").glob("versioned_runtime*.py"):
+        shutil.copyfile(source, scripts_dir / source.name)
     shutil.copytree(
         _PLUGIN_ROOT / "scripts" / "configuration-layers",
         scripts_dir / "configuration-layers",
     )
     source = plugin_dir / "src" / "agent_vault"
     source.mkdir(parents=True)
-    for filename in ("__init__.py", "config.py", "configuration.py", "configuration_scope.py", "invocation.py", "_peer_launch.py"):
+    for filename in (
+        "__init__.py", "config.py", "configuration.py", "configuration_scope.py",
+        "default_owner.py", "invocation.py", "_peer_launch.py", "repo_discovery.py",
+    ):
         shutil.copyfile(_PLUGIN_ROOT / "src" / "agent_vault" / filename, source / filename)
     (root / ".agent-vault.json").write_text('{"enabled":true}', encoding="utf-8")
     (scripts_dir / "install.sh").write_text(
@@ -148,9 +164,7 @@ def _make_fake_plugin(root: Path, name: str) -> Path:
 def _clean_env(overrides: dict[str, str]) -> dict[str, str]:
     """A subprocess env with the Windows Store's python3.exe alias stub (a
     no-op unless Python is installed via the Store) removed from PATH -- it
-    can shadow the real interpreter ahead of it, which would make bash's
-    ``command -v python3`` resolve to a dud and silently short-circuit this
-    hook before it ever reaches the gate under test."""
+    must not shadow the native interpreter used by retained fixture peers."""
     env = {
         key: value for key, value in os.environ.items()
         if not key.startswith(("AGENT_VAULT_", "VAULT_"))
@@ -168,14 +182,19 @@ def _clean_env(overrides: dict[str, str]) -> dict[str, str]:
         parts = env["PATH"].split(os.pathsep)
         env["PATH"] = os.pathsep.join(p for p in parts if "WindowsApps" not in p)
     env.update(overrides)
+    if "HOME" in overrides and "COPILOT_HOME" not in overrides:
+        env["COPILOT_HOME"] = str(Path(overrides["HOME"]) / ".copilot")
     env.setdefault("AGENT_VAULT_CONFIG", str(Path(env["HOME"]) / "absent-global.json"))
     return env
 
 
-def test_clean_environment_retains_only_explicit_vault_inputs(tmp_path, monkeypatch):
+def test_clean_environment_retains_only_explicit_vault_inputs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("COPILOT_HOME", str(tmp_path / "foreign-profile"))
     for key in ("KPDB", "VAULT_GROUP", "AGENT_VAULT", "AGENT_VAULT_ENDPOINT"):
         monkeypatch.setenv(key, "foreign-fixture-selection")
     environment = _clean_env({"HOME": str(tmp_path)})
+    assert environment["COPILOT_HOME"] == str(tmp_path / ".copilot")
+    assert _clean_env({"HOME": str(tmp_path), "COPILOT_HOME": "explicit-profile"})["COPILOT_HOME"] == "explicit-profile"
     assert not {"KPDB", "VAULT_GROUP", "AGENT_VAULT", "AGENT_VAULT_ENDPOINT"} & environment.keys()
     assert _clean_env({"HOME": str(tmp_path), "KPDB": "selected-fixture.kdbx"})["KPDB"] == (
         "selected-fixture.kdbx"
@@ -183,9 +202,10 @@ def test_clean_environment_retains_only_explicit_vault_inputs(tmp_path, monkeypa
 
 
 @pytest.mark.skipif(os.name == "nt" or _BASH is None, reason="POSIX bootstrap; Windows uses PowerShell")
-def test_sh_reconciles_without_any_opt_in_config(tmp_path):
+def test_sh_reconciles_without_any_opt_in_config(tmp_path: Path) -> None:
     """No .copilot-extensions/config.yaml at all -- reconcile must still
     proceed unconditionally now that the opt-in gate is gone."""
+    assert _BASH is not None
     home = tmp_path / "home"
     home.mkdir()
     project = tmp_path / "project"
@@ -215,10 +235,11 @@ def test_sh_reconciles_without_any_opt_in_config(tmp_path):
 
 
 @pytest.mark.skipif(os.name == "nt" or _BASH is None, reason="POSIX bootstrap; Windows uses PowerShell")
-def test_sh_reconciles_even_with_stale_opt_in_key_present(tmp_path):
+def test_sh_reconciles_even_with_stale_opt_in_key_present(tmp_path: Path) -> None:
     """A leftover `background_reconcile_<plugin>: false` from before this
     gate's removal must not resurrect the old skip behavior -- the key is
     now inert."""
+    assert _BASH is not None
     home = tmp_path / "home"
     home.mkdir()
     project = tmp_path / "project"

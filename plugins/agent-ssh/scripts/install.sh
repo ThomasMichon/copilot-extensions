@@ -23,7 +23,7 @@ PLUGIN_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 # at all for any of them.
 _resolve_vendored_lib() {
     local lib_name="$1"
-    local candidate
+    local candidate python reader_dir capture
 
     # 1. Vendored inside agent-ssh (marketplace install layout)
     candidate="$PLUGIN_DIR/libs/$lib_name"
@@ -43,25 +43,46 @@ _resolve_vendored_lib() {
         return 0
     fi
 
-    # 3. Git repo registry (~/.git-repos) -- use Python for safe YAML parsing
+    # 3. Optional registry lookup uses only prepared Python and bundled support.
+    reader_dir="$SCRIPT_DIR"
+    [[ -f "$reader_dir/resolve_effective_config.py" ]] ||
+        reader_dir="$SCRIPT_DIR/../../agent-index/scripts"
+    capture="$SCRIPT_DIR/native_capture.sh"
+    [[ -f "$capture" ]] ||
+        capture="$SCRIPT_DIR/../../../libs/agent-procutil/src/agent_procutil/native_capture.sh"
     if [[ -f "$HOME/.git-repos" ]]; then
-        candidate="$(python3 -c "
-import pathlib, os
-try:
-    import yaml
-except ImportError:
+        candidate="$(
+            # Only the installer parent owns these transaction locks and settlement.
+            trap - EXIT
+            exec 5>&- 6>&- 7>&- 8>&- 9>&-
+            unset BASH_ENV ENV
+            [[ -f "$reader_dir/resolve_effective_config.py" &&
+                -f "$reader_dir/config_schema.py" && -f "$reader_dir/config_yaml.py" &&
+                -f "$capture" ]] || exit 1
+            python="$(_bootstrap_python)" || exit
+            . "$capture" || exit
+            if capture_native_process 30 "$python" -I -S -B -X utf8 -c '
+import pathlib, os, sys
+sys.path.insert(0, sys.argv[1])
+from resolve_effective_config import _load_yaml_mapping
+state, reg = _load_yaml_mapping(pathlib.Path(sys.argv[2]))
+if state != "ready":
     raise SystemExit(1)
-reg = yaml.safe_load(pathlib.Path.home().joinpath('.git-repos').read_text())
-repo = (reg or {}).get('repos', {}).get('copilot-extensions', {})
+repo = (reg or {}).get("repos", {}).get("copilot-extensions", {})
 if repo:
-    p = repo.get('path', os.path.join(reg.get('srcroot', ''), 'copilot-extensions'))
+    p = repo.get("path", os.path.join(reg.get("srcroot", ""), "copilot-extensions"))
     p = os.path.expanduser(p)
-    lib = os.path.join(p, 'libs', '$lib_name')
-    if os.path.isfile(os.path.join(lib, 'pyproject.toml')):
+    lib = os.path.join(p, "libs", sys.argv[3])
+    if os.path.isfile(os.path.join(lib, "pyproject.toml")):
         print(lib)
         raise SystemExit(0)
 raise SystemExit(1)
-" 2>/dev/null)" && {
+' "$reader_dir" "$HOME/.git-repos" "$lib_name"; then
+                printf '%s' "$__native_capture_output"
+            else
+                exit $?
+            fi
+        )" 2>/dev/null && {
             echo "$candidate"
             return 0
         }
@@ -78,6 +99,7 @@ raise SystemExit(1)
 }
 _resolve_ssh_manager() { _resolve_vendored_lib ssh-manager; }
 _resolve_agent_procutil() { _resolve_vendored_lib agent-procutil; }
+_resolve_dropin_registry() { _resolve_vendored_lib dropin-registry; }
 _resolve_venue_copilot() { _resolve_vendored_lib venue-copilot; }
 _resolve_zdd() { _resolve_vendored_lib zdd; }
 _resolve_remote_login_shell() { _resolve_vendored_lib remote-login-shell; }
@@ -86,9 +108,13 @@ _resolve_machine_transport() { _resolve_vendored_lib machine-transport; }
 _resolve_plugin_resolve() { _resolve_vendored_lib plugin-resolve; }
 
 _install_agent_ssh_package() {
-    local agent_procutil_dir ssh_manager_dir venue_copilot_dir zdd_dir remote_login_shell_dir fleet_contracts_dir machine_transport_dir plugin_resolve_dir
+    local agent_procutil_dir dropin_registry_dir ssh_manager_dir venue_copilot_dir zdd_dir remote_login_shell_dir fleet_contracts_dir machine_transport_dir plugin_resolve_dir
     agent_procutil_dir="$(_resolve_agent_procutil)" || {
         _fail 'Cannot locate agent-procutil library'
+        return 1
+    }
+    dropin_registry_dir="$(_resolve_dropin_registry)" || {
+        _fail 'Cannot locate dropin-registry library'
         return 1
     }
     ssh_manager_dir="$(_resolve_ssh_manager)" || {
@@ -120,24 +146,9 @@ _install_agent_ssh_package() {
         return 1
     }
     if [[ -n "${UV_CMD:-}" ]]; then
-        local lib_out pkg_out
-        if ! lib_out=$(invoke_uv_pip_install_resilient "$UV_CMD" --python "$VENV_PYTHON" \
-            --reinstall-package agent-venue-copilot --quiet \
-            --reinstall-package agent-plugin-resolve --refresh-package agent-plugin-resolve \
-            "pyyaml>=6.0.3" \
-            "$agent_procutil_dir" \
-            "$PLUGIN_DIR/libs/dropin-registry" \
-            "$ssh_manager_dir" \
-            "$venue_copilot_dir" \
-            "$zdd_dir" \
-            "$remote_login_shell_dir" \
-            "$fleet_contracts_dir" \
-            "$machine_transport_dir" \
-            "$plugin_resolve_dir"); then
-            [[ -n "$lib_out" ]] && printf '%s\n' "$lib_out" >&2
-            _fail 'Selected dependency installation failed'
-            return 1
-        fi
+        local pkg_out
+        # One transaction resolves every vendored lib via [tool.uv.sources];
+        # each lib's [tool.uv] cache-keys rebuilds it when its source changes.
         if pkg_out=$(INSTALLER_ENGINE_PAYLOAD_DIR_TO_SCRUB="$PLUGIN_DIR" invoke_uv_pip_install_resilient "$UV_CMD" --python "$VENV_PYTHON" "$PLUGIN_DIR" --quiet); then
             return 0
         fi
@@ -209,7 +220,11 @@ if [[ -z "${COPILOT_PLUGIN_INSTALL_STAGED:-}" ||
     __ss_payload="$(cd "$__ss_self_dir/.." && pwd)"
     case "$(printf '%s' "$__ss_payload" | tr '\\' '/')" in
         */.copilot/installed-plugins/*)
-            __ss_name="$(sed -n 's/.*"name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$__ss_payload/plugin.json" 2>/dev/null | head -1)"
+            if declare -F _install_self_stage_plugin_name _install_self_stage_directory >/dev/null; then
+                __ss_name="$(_install_self_stage_plugin_name)"
+            else
+                __ss_name="$(sed -n 's/.*"name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$__ss_payload/plugin.json" 2>/dev/null | head -1)"
+            fi
             if [[ -n "$__ss_name" ]]; then
                 case "${OSTYPE:-}:$PWD" in
                     msys*:*/.copilot/installed-plugins/*|cygwin*:*/.copilot/installed-plugins/*)
@@ -224,7 +239,11 @@ if [[ -z "${COPILOT_PLUGIN_INSTALL_STAGED:-}" ||
                 fi
                 __ss_root="$HOME/.$__ss_name/.install-stage"
                 __ss_stage="$__ss_root/$(date -u +%Y%m%dT%H%M%S)-$$"
-                if mkdir -p "$__ss_stage" && cp -a "$__ss_payload" "$__ss_stage/"; then
+                if { if declare -F _install_self_stage_directory >/dev/null; then
+                         _install_self_stage_directory "$__ss_stage"
+                     else
+                         mkdir -p "$__ss_stage"
+                     fi; } && cp -a "$__ss_payload" "$__ss_stage/"; then
                     __ss_staged_payload="$__ss_stage/$(basename "$__ss_payload")"
                     __ss_entry="$__ss_staged_payload/scripts/$(basename "${BASH_SOURCE[0]}")"
                     # Reap prior stage dirs; NEVER touch a live one. Remove only a
@@ -243,7 +262,7 @@ if [[ -z "${COPILOT_PLUGIN_INSTALL_STAGED:-}" ||
                     # COPILOT_PLUGIN_INSTALL_DEADLINE_SEC, else 480s; <=0 disables.
                     __ss_deadline=480
                     __ss_dl_var="$(printf '%s' "$__ss_name" | sed 's/[^A-Za-z0-9][^A-Za-z0-9]*/_/g' | tr '[:lower:]' '[:upper:]')_INSTALL_DEADLINE_SEC"
-                    __ss_dl_raw="${!__ss_dl_var:-}"
+                    __ss_dl_raw="$(printenv "$__ss_dl_var" 2>/dev/null || true)"
                     if [[ -z "$__ss_dl_raw" ]]; then __ss_dl_raw="${COPILOT_PLUGIN_INSTALL_DEADLINE_SEC:-}"; fi
                     if [[ "$__ss_dl_raw" =~ ^-?[0-9]+$ ]]; then __ss_deadline="$__ss_dl_raw"; fi
                     export COPILOT_PLUGIN_INSTALL_STAGED=1
@@ -435,16 +454,14 @@ _versioned_activate() {
 # === end install-contract:v3 versioned-venv ===
 
 _bootstrap_python() {
-    # A python to run the stdlib-only versioned_runtime.py helper BEFORE the slot
-    # venv exists (e.g. the pre-build toss). Prefers the current `venv` link's
-    # python, then python3/python on PATH. Prints nothing + returns 1 if none
-    # found (#935).
-    if [[ -x "$LINK_DIR/bin/python" ]]; then echo "$LINK_DIR/bin/python"; return 0; fi
-    local __c
-    for __c in python3 python; do
-        if command -v "$__c" >/dev/null 2>&1; then command -v "$__c"; return 0; fi
-    done
-    return 1
+    if [[ "${ACTION:-}" == uninstall ]]; then
+        . "$SCRIPT_DIR/uninstall-runtime.sh"
+        _uninstall_python
+        return
+    fi
+    [[ -n "${SSH_BOOTSTRAP_PYTHON:-}" ]] ||
+        _initialize_ssh_bootstrap Inspect || return
+    printf '%s\n' "$SSH_BOOTSTRAP_PYTHON"
 }
 
 _payload_hash() {
@@ -516,16 +533,7 @@ _versioned_mark_complete() {
 }
 
 _source_python() {
-    local candidate
-    for candidate in python3 python; do
-        if command -v "$candidate" >/dev/null 2>&1 &&
-                "$candidate" -I -c 'import sys; assert sys.version_info >= (3, 10)' >/dev/null 2>&1; then
-            command -v "$candidate"
-            return 0
-        fi
-    done
-    _fail 'Source runtime selection requires a bootstrap Python interpreter'
-    return 1
+    _bootstrap_python
 }
 
 _source_runtime_identity() {
@@ -586,19 +594,38 @@ _git_info() {
 # Mirror pip's configured index to uv on a governed box (public PyPI TLS-blocked).
 _ensure_uv_index() {
     [[ -n "${UV_INDEX_URL:-}${UV_DEFAULT_INDEX:-}" ]] && return 0
-    local idx=""
-    if command -v pip >/dev/null 2>&1; then idx="$(pip config get global.index-url 2>/dev/null | tr -d '[:space:]' || true)"; fi
-    if [[ -z "$idx" ]] && command -v pip3 >/dev/null 2>&1; then idx="$(pip3 config get global.index-url 2>/dev/null | tr -d '[:space:]' || true)"; fi
-    if [[ -z "$idx" ]]; then
-        local f
-        for f in "${PIP_CONFIG_FILE:-}" "$HOME/.config/pip/pip.conf" "$HOME/.pip/pip.conf" /etc/pip.conf /etc/xdg/pip/pip.conf; do
-            [[ -n "$f" && -f "$f" ]] || continue
-            idx="$(sed -n 's/^[[:space:]]*index-url[[:space:]]*=[[:space:]]*//p' "$f" | head -n1 | tr -d '[:space:]')"
-            [[ -n "$idx" ]] && break
-        done
+    local support py idx site_prefix=""
+    support="$(_ssh_installer_support)" || return
+    [[ -f "$support/installer_pip_index.py" ]] || {
+        _fail 'The index reader is not prepared; use the owning source-preparation flow.'
+        return 1
+    }
+    if [[ -n "${VIRTUAL_ENV:-}" && -f "$VIRTUAL_ENV/pyvenv.cfg" ]]; then
+        site_prefix="$VIRTUAL_ENV"
+    elif [[ -n "${CONDA_PREFIX:-}" && -d "$CONDA_PREFIX/conda-meta" ]]; then
+        site_prefix="$CONDA_PREFIX"
     fi
+    if [[ -n "$site_prefix" && "$site_prefix" != /* ]]; then
+        site_prefix="$PWD/$site_prefix"
+    fi
+    py="$(_bootstrap_python)" || return
+    idx="$(cd -- "$PLUGIN_DIR" && "$py" -I -B -X utf8 "$support/installer_pip_index.py" \
+        --uv "$UV_CMD" --site-prefix "$site_prefix" </dev/null)" || return
     if [[ -n "$idx" ]]; then export UV_DEFAULT_INDEX="$idx"; _step "uv index derived from pip config (governed-feed bridge)"; fi
 }
+
+_create_application_venv() (
+    local support
+    support="$(_ssh_installer_support)" || return
+    . "$support/bootstrap-uv.sh" || return
+    unset UV_CONFIG_FILE BASH_ENV ENV
+    export UV_NO_CONFIG=1
+    invoke_uv_bootstrap_environment "$BASH" --noprofile --norc -c '
+        . "$1/installer-engine.sh" || exit
+        _warn() { printf "%s\n" "$1" >&2; }
+        new_signed_venv "$2" "$3" 3.12
+    ' ssh-application-construction "$support" "$UV_CMD" "$VENV_DIR"
+)
 _resolve_snapshot_installer_engine_source() {
     local ext="$1"
     local local_engine="$SCRIPT_DIR/installer-engine.$ext"
@@ -613,7 +640,7 @@ _materialize_snapshot_vendored_libs() {
     local snapshot_dir="$1"
     mkdir -p "$snapshot_dir/libs"
     local lib source destination
-    for lib in agent-procutil ssh-manager venue-copilot zdd remote-login-shell fleet-contracts machine-transport plugin-resolve update-driver single-instance-lease; do
+    for lib in agent-procutil dropin-registry ssh-manager venue-copilot zdd remote-login-shell fleet-contracts machine-transport plugin-resolve update-driver single-instance-lease configuration-layers cli-core killswitch; do
         source="$(_resolve_vendored_lib "$lib")" || {
             _fail "Cannot locate required snapshot library: $lib"
             return 1
@@ -634,7 +661,7 @@ _materialize_snapshot_vendored_libs() {
     local manifest
     for manifest in "$snapshot_dir/pyproject.toml" "$snapshot_dir"/libs/*/pyproject.toml; do
         if ! awk '
-        BEGIN { split("agent-procutil ssh-manager venue-copilot zdd remote-login-shell fleet-contracts machine-transport plugin-resolve update-driver single-instance-lease", libs, " ") }
+        BEGIN { split("agent-procutil dropin-registry ssh-manager venue-copilot zdd remote-login-shell fleet-contracts machine-transport plugin-resolve update-driver single-instance-lease configuration-layers cli-core killswitch", libs, " ") }
         /^\[/ { sources = ($0 ~ /^\[tool\.uv\.sources\][[:space:]]*$/) }
         sources && $0 !~ /^[[:space:]]*#/ {
             for (i in libs) {
@@ -663,6 +690,33 @@ _materialize_snapshot_installer_engine() {
         destination="$snapshot_dir/scripts/installer-engine.$ext"
         if [[ "$(cd "$(dirname "$source")" && pwd)/$(basename "$source")" != "$(cd "$(dirname "$destination")" && pwd)/$(basename "$destination")" ]]; then
             cp -f "$source" "$destination"
+        fi
+    done
+    local name support
+    support="$(_ssh_installer_support)" || return 1
+    for name in installer_pip_index.py installer_dependency_policy.py installer_dependency_config.py \
+        resolve_effective_config.py config_schema.py config_yaml.py \
+        bootstrap-uv.sh bootstrap-uv.ps1 installer-instance-python-version.txt \
+        native_owned.sh native_capture.sh bootstrap-capture.ps1 bootstrap-capture.exe; do
+        source="$SCRIPT_DIR/$name"
+        if [[ ! -f "$source" ]]; then
+            case "$name" in
+                native_owned.sh|native_capture.sh)
+                    source="$SCRIPT_DIR/../../../libs/agent-procutil/src/agent_procutil/$name" ;;
+                resolve_effective_config.py|config_schema.py|config_yaml.py)
+                    source="$SCRIPT_DIR/../../agent-index/scripts/$name" ;;
+                *) source="$support/$name" ;;
+            esac
+        fi
+        if [[ ! -f "$source" && "$name" == bootstrap-capture.* ]]; then
+            source="$SCRIPT_DIR/_bootstrap_python/$name"
+        fi
+        [[ -f "$source" ]] || {
+            _fail "Snapshot installer support is unavailable: $name"; return 1;
+        }
+        destination="$snapshot_dir/scripts/$name"
+        if [[ "$source" != "$destination" ]]; then
+            cp -f "$source" "$destination" || return 1
         fi
     done
     local install_sh="$snapshot_dir/scripts/install.sh"
@@ -800,7 +854,9 @@ _snapshot_is_reusable() {
         "libs/remote-login-shell/pyproject.toml" \
         "libs/fleet-contracts/pyproject.toml" \
         "libs/machine-transport/pyproject.toml" \
-        "libs/plugin-resolve/pyproject.toml"
+        "libs/plugin-resolve/pyproject.toml" \
+        "libs/cli-core/pyproject.toml" \
+        "libs/killswitch/pyproject.toml"
     do
         [[ -f "$current_snapshot/$rel" ]] || return 1
     done
@@ -993,6 +1049,16 @@ _enter_install_lock() {
 # === end install-transaction lock ===
 
 PACKAGE_VERSION="$SRC_VERSION"
+. "$SCRIPT_DIR/installer-bootstrap.sh"
+case "$ACTION:${DRY_RUN:-0}" in
+    install:0|update:0|provision:0) _initialize_ssh_bootstrap Prepare || exit $? ;;
+    stamp:*|status:*)
+        if [[ -n "${COPILOT_EXTENSIONS_RUNTIME_SOURCE_PIN+x}" ||
+            -e "$PLUGIN_DIR/runtime-source.json" || -L "$PLUGIN_DIR/runtime-source.json" ]]; then
+            _initialize_ssh_bootstrap Inspect || exit $?
+        fi
+        ;;
+esac
 _initialize_source_runtime || exit 1
 if [[ "$ACTION" == uninstall ]]; then
     source "$SCRIPT_DIR/uninstall-runtime.sh"
@@ -1139,23 +1205,7 @@ if [[ ! -d "$PKG_SRC_DIR" ]]; then
     exit 1
 fi
 
-PYTHON_CMD=""
-for candidate in python3 python; do
-    if command -v "$candidate" >/dev/null 2>&1; then
-        if "$candidate" --version 2>&1 | grep -qi python; then
-            PYTHON_CMD="$candidate"
-            break
-        fi
-    fi
-done
-if [[ -z "$PYTHON_CMD" ]]; then
-    _fail 'Python not found on PATH (need 3.10+)'
-    exit 1
-fi
-_ok "Python: $PYTHON_CMD"
-
-_ensure_uv_index
-UV_CMD="$(ensure_uv "$INSTALL_DIR" tool 1 || true)"
+UV_CMD="$SSH_INSTALLER_UV"
 
 mkdir -p "$INSTALL_DIR" "$LOCAL_BIN"
 _ok "Directories: $INSTALL_DIR"
@@ -1165,30 +1215,20 @@ _ok "Directories: $INSTALL_DIR"
 # re-runs this installer only when the deployed version drifts from the payload.
 BIN_HOOK_DIR="$INSTALL_DIR/bin"
 mkdir -p "$BIN_HOOK_DIR"
-for h in killswitch_mutation.py bootstrap-check.ps1 bootstrap-check.sh bootstrap-killswitch-guard.ps1 bootstrap-killswitch-guard.sh emit-mesh-pointer.ps1 emit-mesh-pointer.sh; do
+for h in killswitch_mutation.py bootstrap-check.ps1 bootstrap-check.sh bootstrap-killswitch-json-query.awk bootstrap-killswitch-uv.sh bootstrap-killswitch-python-version.txt bootstrap-killswitch-guard.ps1 bootstrap-killswitch-guard.sh emit-mesh-pointer.ps1 emit-mesh-pointer.sh; do
     [ -f "$SCRIPT_DIR/$h" ] && cp -f "$SCRIPT_DIR/$h" "$BIN_HOOK_DIR/$h"
 done
 _ok "Session-start hook: $BIN_HOOK_DIR/bootstrap-check.sh"
 
 _versioned_slot_clean || exit 1
 if [[ "$_RUNTIME_CONSTRUCTION_REUSE" != 1 ]]; then
+_ensure_uv_index || exit 1
 if [[ "$FORCE" -eq 1 || ! -x "$VENV_PYTHON" ]]; then
     _versioned_slot_clean
-    if [[ -n "$UV_CMD" ]]; then
-        if ! new_signed_venv "$UV_CMD" "$VENV_DIR" "3.10"; then
-            _step 'uv venv creation failed -- falling back to python -m venv'
-            "$PYTHON_CMD" -m venv "$VENV_DIR" >/dev/null 2>&1 || {
-                _fail "Failed to create venv at $VENV_DIR"
-                exit 1
-            }
-        fi
-    else
-        _step 'uv unavailable -- falling back to python -m venv'
-        "$PYTHON_CMD" -m venv "$VENV_DIR" >/dev/null 2>&1 || {
-            _fail "Failed to create venv at $VENV_DIR"
-            exit 1
-        }
-    fi
+    _create_application_venv || {
+        _fail "Failed to create managed venv at $VENV_DIR"
+        exit 1
+    }
     if [[ ! -x "$VENV_PYTHON" ]]; then
         _fail "Venv creation failed -- $VENV_PYTHON not found"
         exit 1
@@ -1245,8 +1285,8 @@ if [[ -n "${COPILOT_EXTENSIONS_RUNTIME_SOURCE_PIN:-}" ]]; then
     fi
     py="$(_source_python)" || exit 1
     if ! printf '%s\n' "$manifest_json" |
-        "$py" -I -B -X utf8 "$SOURCE_PATH/scripts/command_binding.py" \
-            --payload-root "$SOURCE_PATH" --source-payload-root "$SOURCE_PATH" \
+        "$py" -I -B -X utf8 "$PLUGIN_DIR/scripts/command_binding.py" \
+            --payload-root "$PLUGIN_DIR" --source-payload-root "$SOURCE_PATH" \
             --plugin-id agent-ssh --legacy-root "$INSTALL_DIR" \
             --project-root "${COPILOT_EXTENSIONS_INSTALL_PROJECT_ROOT:-$PWD}" \
             --publish-legacy --write-manifest >/dev/null; then

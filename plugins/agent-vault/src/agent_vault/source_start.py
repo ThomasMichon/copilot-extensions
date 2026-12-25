@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import importlib.util
 import os
 from pathlib import Path
@@ -50,15 +51,27 @@ def require_selected_slot() -> None:
         raise ValueError("application startup requires canonical complete construction")
 
 
-def command(_args) -> int:
-    from .service_generation import ensure_selected
-
+def command(args: argparse.Namespace) -> int:
     try:
         require_selected_slot()
-        if not configuration.runtime_enabled():
-            print("Agent Vault is inactive; runtime activation requires enabled=true.", file=sys.stderr)
-            return 2
-        if not ensure_selected():
+        if args.no_service:
+            return 0
+        from .service_generation import ensure_selected
+
+        try:
+            enabled = configuration.runtime_activation()
+        except configuration.ActivationUnresolved as error:
+            print(
+                f"Error: Agent Vault configuration could not be resolved: {error}",
+                file=sys.stderr,
+            )
+            return 3
+        if not enabled:
+            # The documented contract: the runtime stays inactive until
+            # configuration opts in, so activation succeeds and starts nothing.
+            print("Agent Vault stays inactive: configuration does not opt in (enabled=false).")
+            return 0
+        if not ensure_selected(timeout=300.0):
             print("Error: selected Vault generation is not ready for credential work.", file=sys.stderr)
             return 1
         require_selected_slot()

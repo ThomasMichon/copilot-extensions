@@ -301,11 +301,186 @@ if (-not [string]::IsNullOrWhiteSpace($ahpTokenFile)) {
     }
 }
 
+function Add-AwNativePromptArguments {
+    param(
+        [string[]]$Command,
+        [string[]]$Additions
+    )
+    $result = [string[]]@($Command)
+    if ($null -eq $Additions -or $Additions.Count -eq 0) { return ,$result }
+    $nativeValueOptions = [Collections.Generic.HashSet[string]]::new(
+        [string[]]@(
+            '-C', '-i', '--interactive', '-p', '--prompt', '--model', '--reasoning-effort',
+            '--fusion-tier', '--context', '--auto-tier', '--agent', '-n', '--name', '--session-id',
+            '--log-dir', '--extension-sdk-path', '--log-level', '--stream', '--output-format',
+            '--add-dir', '--attachment', '--disable-mcp-server', '--add-github-mcp-toolset',
+            '--add-github-mcp-tool', '--plugin-dir', '--additional-mcp-config', '--mcp-github-auth',
+            '--max-autopilot-continues', '--mode', '--environment-host', '--environment-compute-id',
+            '--dynamic-retrieval', '--enable-mcp-server', '--max-ai-credits', '--usage-output-file'
+        ),
+        [StringComparer]::Ordinal
+    )
+    function Insert-AwNativeArgs([string[]]$Arguments, [string[]]$Extra) {
+        $idx = 0
+        while ($idx -lt $Arguments.Count) {
+            $tok = $Arguments[$idx]
+            if ($tok -ceq '--') { break }
+            if ($nativeValueOptions.Contains($tok)) {
+                if ($idx + 1 -ge $Arguments.Count) {
+                    throw "Prepared native option $tok requires a value"
+                }
+                $idx += 2
+            } else {
+                $idx += 1
+            }
+        }
+        $out = [Collections.Generic.List[string]]::new($Arguments.Count + $Extra.Count)
+        for ($j = 0; $j -lt $idx; $j++) { $out.Add($Arguments[$j]) }
+        foreach ($item in $Extra) { $out.Add($item) }
+        for ($j = $idx; $j -lt $Arguments.Count; $j++) { $out.Add($Arguments[$j]) }
+        return ,([string[]]$out.ToArray())
+    }
+    $setupIdx = -1
+    for ($i = 1; $i -lt $result.Count; $i++) {
+        if (
+            [string]::Equals($result[$i - 1], '-File', [StringComparison]::OrdinalIgnoreCase) -and
+            [string]::Equals([IO.Path]::GetFileName($result[$i]), 'default-setup.ps1', [StringComparison]::OrdinalIgnoreCase)
+        ) {
+            $setupIdx = $i
+            break
+        }
+    }
+    if ($setupIdx -ge 0) {
+        for ($k = $setupIdx + 1; $k -lt $result.Count; $k++) {
+            if ([string]::Equals($result[$k], '-NativeArgumentsJson', [StringComparison]::OrdinalIgnoreCase)) {
+                if ($k + 1 -ge $result.Count) {
+                    throw 'Prepared native argument envelope is missing its payload'
+                }
+                $doc = [System.Text.Json.JsonDocument]::Parse($result[$k + 1])
+                try {
+                    if ($doc.RootElement.ValueKind -ne [System.Text.Json.JsonValueKind]::Object) {
+                        throw 'Invalid prepared native argument envelope'
+                    }
+                    $argsProp = $doc.RootElement.GetProperty('args')
+                    if ($argsProp.ValueKind -ne [System.Text.Json.JsonValueKind]::Array) {
+                        throw 'Invalid prepared native argument envelope'
+                    }
+                    $nativeList = [Collections.Generic.List[string]]::new()
+                    foreach ($el in $argsProp.EnumerateArray()) {
+                        if ($el.ValueKind -ne [System.Text.Json.JsonValueKind]::String) {
+                            throw 'Invalid prepared native argument envelope'
+                        }
+                        $nativeList.Add($el.GetString())
+                    }
+                    [string[]]$updated = Insert-AwNativeArgs $nativeList.ToArray() $Additions
+                    $ms = [IO.MemoryStream]::new()
+                    $writer = [System.Text.Json.Utf8JsonWriter]::new($ms)
+                    try {
+                        $writer.WriteStartObject()
+                        foreach ($prop in $doc.RootElement.EnumerateObject()) {
+                            if ($prop.Name -ceq 'args') {
+                                $writer.WritePropertyName('args')
+                                $writer.WriteStartArray()
+                                foreach ($item in $updated) { $writer.WriteStringValue($item) }
+                                $writer.WriteEndArray()
+                            } else {
+                                $prop.WriteTo($writer)
+                            }
+                        }
+                        $writer.WriteEndObject()
+                        $writer.Flush()
+                        $result[$k + 1] = [Text.Encoding]::UTF8.GetString($ms.ToArray())
+                    } finally {
+                        $writer.Dispose()
+                        $ms.Dispose()
+                    }
+                } finally {
+                    $doc.Dispose()
+                }
+                return ,$result
+            }
+        }
+    }
+    for ($i = 0; $i -lt $result.Count; $i++) {
+        $stem = [IO.Path]::GetFileNameWithoutExtension($result[$i])
+        if (-not (
+            [string]::Equals($stem, 'pwsh', [StringComparison]::OrdinalIgnoreCase) -or
+            [string]::Equals($stem, 'powershell', [StringComparison]::OrdinalIgnoreCase)
+        )) { continue }
+        for ($t = $i + 1; $t -lt ($result.Count - 1); $t++) {
+            if ([string]::Equals($result[$t], '-File', [StringComparison]::OrdinalIgnoreCase)) { break }
+            if (
+                [string]::Equals($result[$t], '-Command', [StringComparison]::OrdinalIgnoreCase) -or
+                [string]::Equals($result[$t], '-c', [StringComparison]::OrdinalIgnoreCase)
+            ) {
+                if ($result[$t + 1].StartsWith('& ')) {
+                    $source = $result[$t + 1]
+                    $tokenMatches = [regex]::Matches($source, "'((?:[^']|'')*)'")
+                    $vals = [Collections.Generic.List[string]]::new()
+                    foreach ($m in $tokenMatches) {
+                        $vals.Add(($m.Groups[1].Value -replace "''", "'"))
+                    }
+                    $rebuilt = '& ' + (($vals | ForEach-Object { "'" + ($_ -replace "'", "''") + "'" }) -join ' ')
+                    if ($vals.Count -eq 0 -or $rebuilt -cne $source) {
+                        throw 'Invalid prepared PowerShell invocation'
+                    }
+                    $tail = if ($vals.Count -gt 1) { [string[]]$vals.GetRange(1, $vals.Count - 1).ToArray() } else { [string[]]@() }
+                    [string[]]$updatedTail = Insert-AwNativeArgs $tail $Additions
+                    $all = @($vals[0]) + $updatedTail
+                    $result[$t + 1] = '& ' + (($all | ForEach-Object { "'" + ($_ -replace "'", "''") + "'" }) -join ' ')
+                    return ,$result
+                }
+                break
+            }
+        }
+    }
+    $start = 0
+    while ($start -lt $result.Count) {
+        $hostStem = [IO.Path]::GetFileNameWithoutExtension($result[$start])
+        if (-not (
+            [string]::Equals($hostStem, 'pwsh', [StringComparison]::OrdinalIgnoreCase) -or
+            [string]::Equals($hostStem, 'powershell', [StringComparison]::OrdinalIgnoreCase)
+        )) { break }
+        $fileIdx = -1
+        for ($j = $start + 1; $j -lt ($result.Count - 1); $j++) {
+            if ([string]::Equals($result[$j], '-File', [StringComparison]::OrdinalIgnoreCase)) {
+                $fileIdx = $j + 1
+                break
+            }
+            if (
+                [string]::Equals($result[$j], '-Command', [StringComparison]::OrdinalIgnoreCase) -or
+                [string]::Equals($result[$j], '-c', [StringComparison]::OrdinalIgnoreCase)
+            ) { break }
+        }
+        if (
+            $fileIdx -lt 0 -or
+            -not [string]::Equals([IO.Path]::GetFileName($result[$fileIdx]), 'launch-command.ps1', [StringComparison]::OrdinalIgnoreCase)
+        ) { break }
+        $next = $fileIdx + 1
+        if ($next -lt $result.Count -and $result[$next] -ceq '--recovery') { $next++ }
+        if ($next -lt $result.Count -and $result[$next] -ceq '--') {
+            $start = $next + 1
+            continue
+        }
+        break
+    }
+    if (
+        $start -lt $result.Count -and
+        [string]::Equals([IO.Path]::GetFileNameWithoutExtension($result[$start]), 'copilot', [StringComparison]::OrdinalIgnoreCase)
+    ) {
+        $tail = if ($start + 1 -lt $result.Count) { [string[]]$result[($start + 1)..($result.Count - 1)] } else { [string[]]@() }
+        [string[]]$updatedTail = Insert-AwNativeArgs $tail $Additions
+        return ,[string[]](@($result[0..$start]) + $updatedTail)
+    }
+    return ,[string[]](@($result) + $Additions)
+}
+
 # Native interactive handoff seed. psmux cannot preserve a multi-word pane argv
 # element, so handoff-cutover sends UTF-8 base64 + a receipt token as space-free
 # wrapper control arguments. Decode after psmux has reconstructed this argv,
-# append the real Copilot flag as a PowerShell array element, then acknowledge
-# before the child starts.
+# inject the real Copilot flag at the prepared native boundary (preserving any
+# default-setup.ps1 -NativeArgumentsJson envelope), then acknowledge before the
+# child starts.
 if (-not [string]::IsNullOrWhiteSpace($initialPromptB64)) {
     try {
         $initialPrompt = [Text.Encoding]::UTF8.GetString(
@@ -320,7 +495,7 @@ if (-not [string]::IsNullOrWhiteSpace($initialPromptB64)) {
         # Use the long form: when the child is a PowerShell script launcher,
         # short -i is consumed by PowerShell's parameter binder and rejected as
         # an ambiguous common-parameter abbreviation before ValueFromRemainingArguments.
-        $rest += @('--interactive', $initialPrompt)
+        [string[]]$rest = Add-AwNativePromptArguments $rest @('--interactive', $initialPrompt)
         $receiptDir = Split-Path -Parent $receiptPath
         New-Item -ItemType Directory -Path $receiptDir -Force -ErrorAction Stop | Out-Null
         $receiptTmp = "$receiptPath.$PID.tmp"
@@ -423,8 +598,32 @@ try {
     # `.ps1` runs its "edit" file association -- opening the stub in Notepad
     # instead of executing it. Running `python.exe -m agent_worktrees` is a real
     # executable and is executed, not opened.
-    $_r = Join-Path $env:USERPROFILE '.agent-worktrees\bin\resolve-runtime.ps1'
-    $awPy = if (Test-Path -LiteralPath $_r) { . $_r; $AwPy } else { $null }
+    $_rtRoot = if ($env:AGENT_RT_ROOT) {
+        $env:AGENT_RT_ROOT
+    } else {
+        $_paneHome = if ($env:AGENT_HOME -and $env:AGENT_HOME -match '^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+(?:[\\/]|$))') {
+            $env:AGENT_HOME
+        } else {
+            $env:USERPROFILE
+        }
+        $_fpSel = Join-Path (Join-Path $_paneHome '.copilot-extensions') 'install-footprint'
+        if ((Test-Path -LiteralPath $_fpSel -PathType Leaf) -and ([IO.File]::ReadAllText($_fpSel).Trim().ToLowerInvariant() -eq 'new')) {
+            Join-Path $_paneHome '.copilot-extensions\apps\agent-worktrees'
+        } else {
+            Join-Path $_paneHome '.agent-worktrees' # footprint-path: allow legacy-fallback
+        }
+    }
+    $_r = Join-Path $_rtRoot 'bin\resolve-runtime.ps1'
+    $awPy = if (Test-Path -LiteralPath $_r) {
+        $_prevRtRoot = $env:AGENT_RT_ROOT
+        try {
+            $env:AGENT_RT_ROOT = $_rtRoot
+            . $_r
+            $AwPy
+        } finally {
+            $env:AGENT_RT_ROOT = $_prevRtRoot
+        }
+    } else { $null }
     if ($awPy) {
         $env:PYTHONPATH = ''  # package is installed in the venv (no lib/ shadow)
         $awArgs = @('-m', 'agent_worktrees', 'activity-log', 'pane_exited',

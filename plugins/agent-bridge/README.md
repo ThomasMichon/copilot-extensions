@@ -2,6 +2,100 @@
 
 [Configuration reference](docs/configuration.md)
 
+### Single-attempt decisions
+
+`POST /api/v1/decisions/ask-once` is an authenticated explicit read of the
+configured decision backend. Its JSON body uses `context`, `questions` and
+optional `model` like `/api/v1/decisions/ask`, with `timeout_ms` from 250 to
+2500 (default 2500). The deadline includes time queued behind another request,
+startup and I/O. The service sends at most one decision request; it never
+retries or chooses a fallback model. Invalid input is rejected before
+starting the decision client.
+
+A timeout or upstream stream failure may leave subprocess cleanup running.
+The resident client keeps that stream fenced until cleanup settles; subsequent
+requests do not resume a partially read frame. Normal Bridge shutdown also
+joins the original cleanup and reports an unconfirmed shutdown as a warning.
+The deadline applies to the inference response, not to process retirement
+or to the host's independent shutdown or takeover deadline.
+
+### `[DATA]` / `[PROC]` CLI Convergence (`agent-cli-core`)
+
+Behind KillSwitch GUID `6c2e94b1-8d37-4f52-a190-3e7b5c8d2a14` (and subsystem
+`agent-bridge`):
+- **`[DATA]` streaming (`--format {table,json,jsonl}` & `feed`):** `sessions`
+  supports `--format {table,json,jsonl}`, and `feed <session_id> [--after <id>]
+  [--limit <n>] [--follow]` (or `session feed ...`) streams structured turn
+  events as NDJSON/JSON/table.
+- **`[PROC]` previews, idempotency, & `$CE_JOB_ID` capture:** `create`, `send`,
+  `stop`, and `end` support `--dry-run` plans; `send --key <k>` enforces
+  OS-locked SQLite-WAL receipt replay and parameter-mismatch rejection; and
+  `create` records `$CE_JOB_ID` emergent `bridge-session` artifacts.
+- **Noun-verb & `MIGRATION_MAP` re-learning:** `session <verb>` routes to
+  canonical session commands, while legacy aliases (`list-sessions`,
+  `session-list`, `session-peek`, `session-send`, `session-stop`) emit
+  `[CLI-RELEARN]` on `stderr` and forward automatically.
+
+The payload's required-context dispatcher retains terminal entry failures through
+the [shared native command evidence owner](../../libs/process-telemetry/README.md#native-error-only-support).
+The payload-local five-resource closure is loaded only after failure, in the
+existing shell process. No application streams, arguments, stdin, environment
+or opaque exception values are archived. Causes are fixed classifications;
+an unhandled PowerShell exception has an unknown recorded exit result, while
+the original exception still determines the process result. Missing assets or
+unavailable storage leave the primary error/result intact and add an unavailable
+evidence hint. Successful dispatch adds no diagnostic process or storage work.
+The [shared reader](../../libs/payload-invocation/README.md#command-error-entry-support)
+discovers these records from a fresh process. POSIX retains `exec`: after
+successful kernel replacement, error observation belongs to the receiving
+runtime. This does not claim capture of every receiving-runtime report,
+legacy/service entry, hard kill or failed kernel replacement.
+
+`list` provides a project-scoped conversation inventory, including dormant
+session-backed worktrees. Use `list --active --all-projects --json` (local
+host), `list --active --fleet --json` (fleet-wide), or repeatable `--host`
+selectors for fleet discovery; the legacy `live-sessions` CLI listing is
+retired in favor of `list` and `show`. Both preserve source failures and
+host-qualified routes. See [conversation inventory](docs/target-inventory.md#conversation-inventory).
+
+`show ID --json` selects one conversation from that same inventory by its exact
+workspace, native-session, registration or managed-session identity. Project,
+machine, namespace and explicit-host scope match `list`. It preserves partial
+source evidence and refuses ambiguous matches; it never creates, resumes or
+hydrates a conversation. Inspection requires `bridge_inventory: 2` for
+alias-preserving identity support; version 1 remains supported for `list`.
+
+Plain `send ID PROMPT`, `read ID` and `wait ID` use that exact, project-scoped
+identity by default, without ensuring a service or resuming a dormant session.
+Use `--legacy-selector` for prior ordinary profile/session matching and effects.
+Explicit specialized delivery, history, receipt and attention options retain
+their existing operations; `--bridge` explicitly forces exact selection.
+Unsupported exact-provider contracts refuse without automatic legacy fallback.
+See [ordinary selector defaults and legacy support](docs/target-inventory.md#ordinary-selector-defaults-and-legacy-support).
+
+`sessions` lists the union of managed sessions, extension registrations,
+Session Hosts and workspaces, including local registered repositories that do
+not expose an agent. `--json sessions` preserves the legacy managed-record array;
+`--json sessions --all-sources` selects the typed catalog envelope.
+`sessions --owned-only` selects the managed-only text view. The HTTP sessions
+API is unchanged. Source availability
+and cold workspaces are not proof of a functioning native receiver.
+`targets --json` provides the service's target inventory without local
+completion. Neither listing launches a conversation. Workspace-handle operations can
+hydrate missing Bridge metadata from the authoritative head; dormant raw sends
+require explicit resume. See
+[target discovery and hydration](docs/retained-acquisition-writer.md#target-inventory-and-metadata-only-lookup).
+
+For a known local PSMux instance, `targets --discover-mux SESSION INCARNATION --json`
+adds `sources.pinned_mux` to the listing. Supply the session and `$id:created`
+from the workspace owner, not a Bridge registration. Set `PSMUX_DATA_DIR` to
+that owner's absolute data directory and `COPILOT_DRIVER_PSMUX_NAMESPACE` to
+the matching namespace. The CLI probes its own runtime's Driver for
+`psmux-observe-pinned` before reading. An older or unavailable reader yields
+unavailable evidence, never an unpinned query. A match observes only the mux:
+the agent route stays unresolved and no target handle is added. This local
+option cannot be combined with `--refresh`; the daemon API is unchanged.
+
 Exact-session `status/inspect --json` provides
 [layered read-only inspection](docs/transport-diagnostics.md#exact-session-inspection)
 through the standalone Core without attaching another controller or adding a
@@ -18,6 +112,12 @@ Native `uninstall` removes explicitly named runtime slots, snapshots, selectors,
 generated resolver files and deployment metadata, rather than treating the
 installation root as disposable. Configuration, databases, authentication,
 sessions, logs, route/PID receipts and unknown files are retained by default.
+Removal admission uses the prepared managed installer helper, including UV cached
+under the addressed installation's `tool` directory. It never acquires prerequisites
+or falls back to PATH Python; the executable and its prefix closure must remain
+outside the removed runtime. Missing prerequisites refuse removal, including dry-run.
+The existing POSIX STOP admission still requires Linux `/proc` and pidfds; macOS
+retains that refusal after interpreter admission rather than bypassing process custody.
 `--purge` / `-Purge` remains explicit and retains transaction coordination.
 Dry runs do not stop processes or remove files. Unattributed processes,
 foreign manifests, linked roots and live child transports refuse removal.
@@ -52,6 +152,33 @@ targets share one policy catalog; enabled plugins can contribute inert target
 requirements while adopters retain instance and credential-source bindings.
 
 Supports **Windows** and **Linux/WSL** (macOS planned).
+
+The POSIX systemd unit starts the installation-local `bin/start-agent-bridge`
+binstub, not a version-pinned console script. It uses the canonical
+current/last-known-good/completed-slot resolver, then asks prepared UV to select
+that exact application interpreter without downloads or ambient Python.
+The generated binstub retains the setup-selected UV directory for a manager
+whose login-independent PATH omits it; it does not search for Python or acquire UV.
+Installation/update publish the complete executable atomically; stamping does
+not rewrite the service entrypoint or erase its prepared UV binding.
+Missing prerequisites fail before application code; explicit installation
+management owns preparation. The binstub execs the worker in place, preserving
+systemd's main PID and `KillMode=process` session-host survival. Windows scheduled
+startup retains its existing launcher pending separate migration.
+The unit emits `WorkingDirectory` as a systemd scalar, not a quoted shell word.
+A final `/.` preserves roots ending in a backslash or space without triggering
+unit-file line continuation or whitespace trimming.
+During UV selection, the shared native-child owner retains the selector group
+for at most five minutes and retires it if the launcher exits. After selection,
+the same process adopts and settles that child through the prepared custody
+archive before execing the worker; no selector guardian remains with the
+application, and older runtime slots need not provide the custody implementation.
+Selection channels and logs are unlinked after their owned descriptors open,
+so both successful starts and rejected selections leave no temporary files.
+The producer resolves its private temporary directory physically before native
+admission, supporting symlinked temporary parents without depending on `CDPATH`.
+Uninstall admission preserves literal POSIX backslashes in installation roots;
+separator and drive normalization applies only on Windows.
 
 Ordinary ACP launches honor Copilot's native live update preference; Bridge does
 not add `--no-auto-update` unconditionally. Explicit caller opt-outs remain
@@ -111,13 +238,70 @@ progress-aware startup negotiation or a change to the shared SSH transport.
 The delegated writer-generation observation in `/health` remains read-only.
 Linked slots and failed slot-path inspection produce an unknown generation,
 not a certified build or an unhandled traversal error. Observation never
-starts or repairs the delegated writer.
+starts or repairs the delegated writer. The serving watchdog polls
+`/health?probe=liveness`, which answers constant fields from the event loop
+and performs no writer, slot or carrier observation, so an idle daemon no
+longer repeats that filesystem work on every watchdog tick.
+
+Standalone installer helpers use the prepared managed interpreter declared by
+`installer-instance-python-version.txt`, not an installed application, signed
+base or PATH Python. Explicit setup retains the existing UV prerequisite owner
+before preparing that helper; inspection never acquires prerequisites.
+POSIX root normalization is native and preserves lexical path semantics before
+Python is available. The Windows native driver's selected interpreter and
+closed-wheel input remain their existing owners' bindings. Windows checkout snapshots
+retain the standalone helper/support closure. See the
+[bootstrap qualification guide](https://github.com/ThomasMichon/copilot-extensions/blob/dev/plugins/agent-bridge/tests/README.md) for the finite source controls;
+these are not installed-service or full-adoption evidence.
+
+Standalone application construction uses the shared managed/signed constructor
+with its own Python requirement and the prepared UV selection, isolating foreign
+interpreter and UV project selectors while restoring the caller's environment.
+Package-index discovery uses the canonical configuration reader rather than
+ambient pip. It preserves the package caller's working directory, explicit UV
+configuration and active-environment pip configuration. Completed-slot reuse
+does not need package-index discovery.
 
 Windows installation captures unavailable optional Python-launcher versions as
 verbose diagnostics, not install failures. Signed-base discovery stops at the
 first accepted candidate and reuses it only within that installer process,
 checking its existence and Authenticode signature on each use. An unsuccessful
 lookup is not cached, and required native-operation failures remain visible.
+
+On Windows, the installation-context helper and session writer first use the
+installer-selected, completed Bridge environment as an offline bootstrap
+handoff. A namespaced receipt pointer locates its canonical Bridge installation
+without using receipt contents as admission or falling back to the legacy root.
+Explicit SDK context/root arguments take precedence over ambient hints.
+Context-free SDK actions ignore unrelated ambient context hints.
+Without a context or prepared legacy helper, a bounded lookup of existing
+installation receipts can locate the owning payload's cell; ambiguous matches
+are never guessed. The declared uv fallback remains available. This locator
+does not replace SDK admission.
+Helpers run only isolated stdlib; the SDK still validates installation
+and context ownership before application dispatch. Cold helpers use the exact
+uv-managed CPython declared in `payload-invocation.json`. Neither path selects
+the first Python on PATH, downloads Python or synchronizes dependencies.
+Missing both prepared inputs is an actionable prerequisite failure.
+Session-guidance rendering explicitly uses context-free bootstrap selection, so
+stale or foreign inherited context cannot block its payload-local catalog.
+Context-addressed SDK calls retain their strict installation checks.
+Raw receipt inputs receive the SDK's single environment-token expansion;
+already-normalized status and probe paths are not expanded again.
+
+Windows selector subprocesses use the packaged, ahead-of-time bootstrap capture
+host before the Python worker exists. Its strict Job remains owned by the
+original PowerShell caller; caller death or bounded cleanup retires selectors
+and their descendants. No compiler runs during installation or invocation.
+The selector host does not replace SDK admission or the worker's own lifetime.
+
+Explicit install/update/provision prepares the cold declaration after native
+admission and the initialized uv prerequisite owner. Closed-wheel installation
+instead carries its supplied Python only within the transaction, restores the
+caller's selection and validates the completed runtime handoff before publishing
+success. It performs no additional interpreter download. An initially cold
+source driver retains its documented Python 3.11+ seed requirement. POSIX,
+remote-carrier launchers and installed hosts are not migrated by this source fix.
 
 Both installers identify install/update with one ordinary progress line instead
 of a blank/banner/blank block. Standalone output retains the action name; an
@@ -150,6 +334,19 @@ existing default, and never installs a broker as a spawn fallback. This source
 integration does not establish full cold-construction, desktop or rollout
 qualification.
 
+Persistent Bridge service starts, command-triggered ensures and watchdog
+replacements require an independently owned daemon lifetime. If the canonical
+Windows durable launch refuses, they propagate that failure rather than retrying
+inside the caller's cleanup Job. A failed watchdog launch records
+`replacement-failed`, not `replacement-scheduled`, and the frontend keeps
+serving: it may be merely slow, so the watchdog retries after a doubling wait
+(capped at 300s) and resets that wait and its decline count after any healthy
+probe. After four consecutive declines with no healthy probe, the frontend
+hard-exits to release its singleton lock; nothing then serves until a later
+ensure restarts it. Direct starts and passive generations
+retain the same strict policy. Contained test mode remains deliberately
+contained and does not qualify production caller-exit survival.
+
 Source-qualified application startup resolves an unset installation-root override
 from its installed physical slot. Before selection/publication it hydrates
 session metadata without restart or open-turn mutations and registers HTTP
@@ -176,6 +373,15 @@ This bypasses caller configuration, legacy recovery and force-reaping, and
 refuses legacy daemons without an authoritative effective-config snapshot.
 Production capture/attestation is not yet wired; ordinary explicit cutover is
 unchanged. Anonymous health and authenticated control remain distinct contracts.
+
+A direct supervised start over a forwarded `active.json` row probes the
+forward's `/health` under a short deadline first. A ready bridge skips the
+local start (exit 0). An unanswered forward written within the grace window
+exits 1 so `Restart=on-failure` retries. An older unanswered forward is moved
+to `active.json.stale-forward` only after this process owns the daemon
+singleton, and the local daemon then starts; if another daemon holds this or
+any other port's daemon lease, the row is kept and the start exits 1. A daemon self-retires in
+favor of a forward only when that forward answers `/health`.
 
 An installer `update` reusing the selected completed slot separately checks the
 daemon actually serving. Healthy/current serving is a no-op; a healthy, adopted
@@ -284,6 +490,21 @@ relay activation do not overwrite durable policy. Captures remain immutable,
 repr-redacted private bytes with opaque random identities; private comparisons
 invalidate the binding when captured state changes, without publishing a hash
 of credential values.
+
+The represented manager is the legacy `SessionManager` only. A current Core V2
+facade refuses this optional capture: its separate registry and actor state are
+not represented by the existing snapshot. Private restoration explicitly
+constructs the represented legacy manager without probing or creating a Core V2
+registry, even when the recipient's ordinary-launch default enables Core V2.
+Ordinary launch defaults and installer replacement remain unchanged.
+
+Capture, private manager construction, writable adoption and candidate
+attestation check the actual retained SQLite connection, not just `db_path`.
+Its main-file name must match the advertised database, its query-only policy
+must match the owner, and no uncaptured attached or temporary schema may exist.
+Missing or closed connections refuse rather than being reopened. Prepared
+file-identity checks remain separate; this is not native database-handle custody
+or complete application adoption.
 
 An explicit `include_resolver=True` expands coverage to the serving resolver's
 current topology, agent credentials/configuration, exact local identity, applied
@@ -652,6 +873,17 @@ is retained rather than replaced with an unresolved target-side lookup.
 Native CLI dispatch resolves the caller's repository root from nested working
 directories and searches it before configured anchors for both related selections
 and reflected payloads, even when that checkout has no venue-provider config.
+Container, SSH and local Dev Box preparation (including container and SSH CLI
+mode) read related selections from the
+Worktrees owner's layered `agent-worktrees related list --json --repo <root>`
+view for each searched root, in order. That view applies the owner's precedence
+across plugin-contributed, canonical, harness, machine and knowledge layers.
+The first root whose view has a matching entry decides the selection, and an
+empty selection there is authoritative. A layered selection replaces the
+committed-file selections recorded in the hosting metadata. A root whose owner is unavailable,
+refuses, times out or omits `plugins` falls back to that root's committed
+`.agent-worktrees/related.yaml`. CodeSpace plans read the committed files
+directly.
 
 The existing Bridge-owned request provenance records whether controller
 context was explicit or inherited from affinity. An inherited ID remains
@@ -811,6 +1043,28 @@ before resolving the existing child. This does not enable keyed remote
 embodiment or relocate a foreign caller's origin ledger.
 
 ### Namespace reader observations
+
+On POSIX, a `namespace-list` read whose provider command is a payload runtime
+gate declaring the [launch-plan contract](../../docs/patterns/uniform-runtime-resolution.md#admitted-launch-plans)
+replays that gate's admitted final launch instead of re-running the gate's
+installation-context, slot-selection and uv admission chain on every poll.
+Replay starts after two consecutive gate passes report the same plan while a
+fingerprint of every admission input is unchanged (the reported
+installation-context checks re-evaluated in process, gate files, runtime-slot
+markers, interpreter, uv and the bridge environment). Any difference, error or
+unreadable input sends the read back through the gate; a changed input that
+leaves the plan unchanged costs one gate pass. A planning call's own gate pass
+runs unobserved, so CPU observations, when enabled, cover only the observed
+launch. Replayed reads emit no gate boot-trace records. Windows and
+non-payload commands always use the gate.
+
+Namespace reader CPU observation is an opt-in diagnostic. It is off by default
+because each sampled read walks the host process table; set
+`AGENT_BRIDGE_READER_CPU_OBSERVATION=1` (`true`/`yes`/`on` also accepted) in
+the bridge daemon's environment to enable it. When disabled, `namespace-list`
+reads keep the same owned-command timeout and kill semantics but start no
+sampler thread and emit neither event below. The rest of this section
+describes the enabled behavior.
 
 Only CLI `namespace-list` reads use optional procutil CPU metrics. Agent Bridge
 opts into the metrics backend; other procutil consumers remain stdlib-only.
@@ -1066,6 +1320,22 @@ Fresh execution refuses `--no-experimental` before prerequisite, registration
 or mux effects because the broker requires its launch-injected extension;
 retained reuse does not change the original session's options.
 
+`build_mux_launch(..., prefer_native_connector=True)` opts a new portable attempt
+into capability-selected Driver connector composition. Its default remains
+`False`. Both the exact Core's `headed_connectors` declaration and the selected
+support archive must offer `driver-native-v1`; an older Core or payload retains
+the legacy launch. Invalid capability shapes refuse before mux creation. The
+original attempt retains the choice, request identity and Core digest, so
+retries or rollback cannot silently change an already selected sender.
+A preferred pane with a missing retained selection refuses instead of falling
+back to the legacy extensions.
+For a selected composed launch, Bridge's SDK facade is passive and the staged
+Driver connector owns its coordination hooks, `/peer` and native observation.
+Delivery uses the same headed adapter as ACP, retaining native-consumption
+receipts, startup and takeover fences. This does not disable installed plugins
+or change other sessions; native loadout qualification and global migration
+remain separate from the optional source path.
+
 After a frontend restart, agent-bridge first reattaches from its local HostIndex.
 If that row was lost but the session DB survived, it inspects the far-side
 record for an already-running CodeSpace, validates boot/PID identity, rebuilds
@@ -1302,6 +1572,7 @@ the services it stopped. Ordinary standalone behavior is unchanged.
 | [Architecture](docs/architecture.md) | Service design, API reference, deployment |
 | [Delegated-agent contract](docs/delegation-contract.md) | Current-to-target lifecycle, identity, attention, and idempotency semantics |
 | [Machine Configuration](docs/machine-config.md) | Topology setup -- machines.yaml, agents config |
+| [Federation hub caller credentials](docs/federation-hub-auth.md) | Independent caller admission and private stdin delivery |
 
 ## Skills
 
@@ -1338,6 +1609,15 @@ headlessly by default; `--cli` resumes it in the owner's existing mux launch
 path. It never substitutes a fresh conversation or takes over a live
 conflicting execution leg. See the [resume command contract](skills/agent-bridge/references/cli-commands.md#session-management)
 for protocol compatibility, native identity and uncertain-launch behavior.
+Ordinary `resume ID` first selects a project-scoped workspace conversation
+and pins its native identity through the released exact-resume operation.
+It preserves the existing ACP default and explicit `--cli` choice, never ensures
+a daemon and never falls back to another selector. `--bridge` explicitly
+selects this default; `--legacy-selector` selects the original session/profile
+contract. Original strict, hosting-fenced, writer/recovery and takeover controls
+retain their existing specialized paths. Explicit `--bridge` still supports
+the compatible strict and hosting options. See
+[exact workspace resume](docs/target-inventory.md#exact-workspace-resume).
 Retained `complete`, `completed` and `finalized` checkouts may resume the same
 owner-asserted head; those lifecycle labels do not imply a changed directory.
 Exact workspace/head checks and owner-fenced launch admission still apply.
@@ -1352,3 +1632,18 @@ owner's remaining obligations.
 | Windows | Scheduled task | At-logon (15s delay) |
 | Linux/WSL | systemd user unit | Enabled |
 | macOS | Planned | -- |
+### Independent native admission evidence
+
+For private recovery fixtures, `native_receipt_records.NativeReceiptRecords`
+provides an opt-in Python interface alongside the ordinary native send path.
+Prepare a fresh owner-private directory and retain it across generations.
+`submit_once` accepts only `no_resume=True`: it commits the original request
+digest before its one possible submission. A repeated request can only return
+the recorded receipt or query the original holder's receipt-only path.
+`inspect` reads independent evidence without a running Bridge; `None` is
+unknown, not proof that a prompt was never admitted. The record contains no
+prompt text and must not be used to reconstruct a runnable turn or lease.
+Protect and retain it for the full retry lifetime: starting with a new empty
+store is not a retry of the original operation. Ordinary CLI sends do not
+silently opt in. `tools/bridge_installed_receipt.py` exercises this contract
+with two non-editable fixture wheels and no live agent session.

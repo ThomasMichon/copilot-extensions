@@ -37,11 +37,17 @@ import json
 import math
 import os
 import subprocess
+from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING
+from types import ModuleType
+from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
+    from .catalog import Prereq
+    from .engine_client import LaunchPlan, Worktree
+    from .picker_app import LaunchRequest
     from .runtime_source import ResolvedSource
+    from .update_events import UpdateRun
 
 from . import __version__
 from .catalog import load_catalog
@@ -58,7 +64,7 @@ from .harness_state import (
     user_enabled_plugins,
 )
 from .model import Model, build_model, coverage, effective_prereqs
-from .relocated_launch import _relocated_launch_script, _run_relocated_mux_launch
+from .relocated_launch import _relocated_launch_script, _run_relocated_mux_launch, dispatch_remote_launch
 from .self_install import self_install
 from .self_install import status as self_status
 from .self_install_runtime import local_bin_hint
@@ -76,7 +82,7 @@ def _print_intro() -> None:
     print_startup_status()
 
 
-def _fmt_prereq(pr) -> str:
+def _fmt_prereq(pr: Prereq) -> str:
     bits = [pr.name]
     if pr.min:
         bits.append(f">={pr.min}")
@@ -258,8 +264,8 @@ def _cmd_projects(rest: list[str]) -> int:
             print("usage: worktree-manager projects --json", file=sys.stderr)
             return 2
         try:
-            projects = build_project_ownership()
-            print(json.dumps({"version": 1, "projects": [asdict(p) for p in projects]}))
+            ownership = build_project_ownership()
+            print(json.dumps({"version": 1, "projects": [asdict(p) for p in ownership]}))
         except (OSError, ValueError, TypeError, AttributeError) as error:
             print(json.dumps({"version": 1, "state": "unavailable", "error": str(error)}))
             return 1
@@ -341,7 +347,9 @@ def _cmd_repos(rest: list[str]) -> int:
     return 0
 
 
-def _parse_flagged_args(rest: list[str], *, flags_with_value: set[str], flags_bool: set[str]):
+def _parse_flagged_args(
+    rest: list[str], *, flags_with_value: set[str], flags_bool: set[str],
+) -> tuple[list[str], dict[str, str | bool | None]]:
     """Minimal flag parser shared by ``terminal-fragment``/``profiles``.
 
     Returns ``(positionals, values)`` where ``values`` maps each
@@ -349,7 +357,7 @@ def _parse_flagged_args(rest: list[str], *, flags_with_value: set[str], flags_bo
     ``None``) and each ``flags_bool`` name to ``True``/``False``.
     """
     positionals: list[str] = []
-    values: dict[str, object] = {f: None for f in flags_with_value}
+    values: dict[str, str | bool | None] = {f: None for f in flags_with_value}
     values.update({f: False for f in flags_bool})
     i = 0
     while i < len(rest):
@@ -410,7 +418,7 @@ def _cmd_terminal_fragment(rest: list[str]) -> int:
         flags_bool={"explain", "doctor", "migrate_selections", "deploy", "live"},
     )
     project = positionals[0] if positionals else None
-    machine = _resolve_terminal_fragment_machine(project, values["machine"])
+    machine = _resolve_terminal_fragment_machine(project, cast(str | None, values["machine"]))
     if not machine:
         print("error: could not resolve this machine's key -- pass --machine <key> "
               "or a <project> whose config.yaml records one")
@@ -457,7 +465,7 @@ def _cmd_terminal_fragment(rest: list[str]) -> int:
     return 0
 
 
-def _terminal_fragment_doctor(tf, machine: str, project: str | None) -> int:
+def _terminal_fragment_doctor(tf: ModuleType, machine: str, project: str | None) -> int:
     """Read-only report of Windows Terminal state drift vs. the fragment.
 
     Ported from agent-worktrees' own ``_terminal_fragment_doctor``. Never
@@ -517,7 +525,9 @@ def _terminal_fragment_doctor(tf, machine: str, project: str | None) -> int:
     return 0
 
 
-def _terminal_fragment_deploy(tf, machine: str, project: str | None, *, live: bool) -> int:
+def _terminal_fragment_deploy(
+    tf: ModuleType, machine: str, project: str | None, *, live: bool,
+) -> int:
     """``terminal-fragment <project> --deploy [--live]`` -- print the deploy
     plan; only ``--live`` actually writes anything.
 
@@ -584,7 +594,7 @@ def _cmd_profiles(rest: list[str]) -> int:
         flag_rest, flags_with_value={"machine", "set"},
         flags_bool={"json", "mirror", "live"},
     )
-    machine = _resolve_terminal_fragment_machine(project, values["machine"])
+    machine = _resolve_terminal_fragment_machine(project, cast(str | None, values["machine"]))
     if not machine:
         print("error: could not resolve this machine's key -- pass --machine <key> "
               "or a <project> whose config.yaml records one")
@@ -622,7 +632,7 @@ def _cmd_profiles(rest: list[str]) -> int:
         print(f"error: unknown action {action!r} (expected 'get' or 'apply')")
         return 2
 
-    raw = values["set"]
+    raw = cast(str | None, values["set"])
     if raw is None:
         print("error: profiles apply requires --set '<json-array>'")
         return 2
@@ -674,7 +684,7 @@ def _cmd_profiles(rest: list[str]) -> int:
     return 0
 
 
-def _worktree_row(w) -> str:
+def _worktree_row(w: Worktree) -> str:
     """One rendered worktree line: id4 · machine · repo · STATE sync · title."""
     state = (w.state or "-").upper()
     dirty = " DIRTY" if w.dirty and "DIRTY" not in state else ""
@@ -1009,14 +1019,17 @@ def _cmd_picker(rest: list[str]) -> int:
     return 0
 
 
-def _remote_machine_env(decision: dict) -> tuple[str | None, str | None]:
+def _remote_machine_env(decision: Mapping[str, Any]) -> tuple[str | None, str | None]:
     """(machine, environment) for a remote decision, else (None, None) for local."""
     if decision.get("is_local", True):
         return None, None
-    return decision.get("machine") or None, decision.get("env") or None
+    return cast(str | None, decision.get("machine") or None), cast(str | None, decision.get("env") or None)
 
 
-def _run_production_picker(project: str, *, initial_decision=None, front_door=False) -> int:
+def _run_production_picker(
+    project: str, *, initial_decision: Mapping[str, Any] | None = None,
+    front_door: bool = False,
+) -> int:
     """Run the transplanted production UX and act on its launch decision.
 
     ``"refresh"``/``"manager-update"`` apply an update and loop back to
@@ -1028,8 +1041,9 @@ def _run_production_picker(project: str, *, initial_decision=None, front_door=Fa
     )
 
     from . import picker_app
-    from .production_picker import runner
+    from .production_picker import context as picker_context, runner
 
+    decision: Mapping[str, Any] | None
     while True:
         # Boost only around the interactive TUI session itself, never across
         # a launch dispatch below: a dispatched decision (resume/restore/...)
@@ -1041,7 +1055,9 @@ def _run_production_picker(project: str, *, initial_decision=None, front_door=Fa
         else:
             raise_current_process_priority()
             try:
-                decision = runner.run(project, **({"front_door": True} if front_door else {}))
+                decision = cast(Mapping[str, Any] | None, (
+                    runner.run(project, front_door=True) if front_door else runner.run(project)
+                ))
             except runner.ProjectSelectionError as error:
                 print(f"error: {error}")
                 return 2
@@ -1053,7 +1069,7 @@ def _run_production_picker(project: str, *, initial_decision=None, front_door=Fa
         if not decision:
             return 0
         if not project:
-            project = str(decision.get("project") or runner.context.project())
+            project = str(decision.get("project") or picker_context.project())
         action = str(decision.get("action") or "")
         options = decision.get("options")
         opts = dict(options) if isinstance(options, dict) else {}
@@ -1137,6 +1153,11 @@ def _run_production_picker(project: str, *, initial_decision=None, front_door=Fa
                 print("error: AHP is supported only for same-machine launches.")
                 return 1
             machine, environment = _remote_machine_env(decision)
+            raw_copilot_args = opts.get("copilot_args")
+            copilot_args = (
+                tuple(str(arg) for arg in raw_copilot_args)
+                if isinstance(raw_copilot_args, (list, tuple)) else ()
+            )
             return _run_launch(picker_app.LaunchRequest(
                 project=str(decision.get("project") or project),
                 worktree_id=None,
@@ -1147,6 +1168,8 @@ def _run_production_picker(project: str, *, initial_decision=None, front_door=Fa
                 environment=environment,
                 seed_prompt=str(opts.get("seed_prompt") or "") or None,
                 attempt_id=decision.get("attempt_id"),
+                model_slot=str(opts.get("model_slot") or "") or None,
+                copilot_args=copilot_args,
             ))
         if action in ("refresh", "manager-update"):
             # Apply the update, then loop back to reopen the Picker rather
@@ -1156,11 +1179,16 @@ def _run_production_picker(project: str, *, initial_decision=None, front_door=Fa
             cmd_update_request(["--project", project])
             continue
         if action == "open-venue":
-            from . import launch_observations, launcher
+            from . import launch_observations, relocated_launch
             attempt_id = decision.get("attempt_id")
-            return launch_observations.run_attempt(attempt_id, lambda: launch_observations.launch(
-                attempt_id, lambda: launcher.open_venue(decision.get("provider", ""), decision.get("venue", "")),
-            ))
+            return launch_observations.run_attempt(
+                attempt_id,
+                lambda: relocated_launch.dispatch_venue_launch(
+                    decision.get("provider", ""),
+                    decision.get("venue", ""),
+                    attempt_id=attempt_id,
+                ),
+            )
         print(f"error: Picker returned an unsupported decision: {action!r}")
         return 1
 
@@ -1205,7 +1233,7 @@ def _restore_production_picker_session(
                     "a machine and environment."
                 )
                 return launch_observations.refuse(attempt_id)
-            argv = data_ssh.remote_op_argv(
+            argv = cast(Callable[[str, str, str, str], list[str] | None], data_ssh.remote_op_argv)(
                 machine,
                 environment,
                 "remux",
@@ -1214,7 +1242,7 @@ def _restore_production_picker_session(
             if argv is None:
                 print("error: the selected source does not support session restore.")
                 return launch_observations.refuse(attempt_id)
-            result = maintenance._ssh_json(argv)
+            result = cast(Callable[[list[str]], dict[str, Any]], maintenance._ssh_json)(argv)
     except LaunchAttemptError:
         print("error: could not retain restore observation; no further restore step was authorized.")
         return 1
@@ -1258,10 +1286,12 @@ def _restore_production_picker_session(
     return _run_launch(request)
 
 
-def _resolve_for(req, *, defer_projections: bool = False) -> "tuple[object | None, int]":
+def _resolve_for(
+    req: LaunchRequest, *, defer_projections: bool = False,
+) -> tuple[LaunchPlan | None, int]:
     """Resolve through the engine process boundary and retain Manager evidence."""
     from .launch_observations import resolve_for
-    return resolve_for(req, defer_projections=defer_projections)
+    return cast(tuple["LaunchPlan | None", int], resolve_for(req, defer_projections=defer_projections))
 
 
 def _is_windows() -> bool:
@@ -1269,12 +1299,12 @@ def _is_windows() -> bool:
     return os.name == "nt"
 
 
-def _run_launch(req) -> int:
+def _run_launch(req: LaunchRequest) -> int:
     from .launch_observations import run_attempt
     return run_attempt(getattr(req, "attempt_id", None), lambda: _execute_launch(req))
 
 
-def _execute_launch(req) -> int:
+def _execute_launch(req: LaunchRequest) -> int:
     """Resolve + execute the operator's launch/resume (real engine)."""
     _terminal_launch.validate()
     from . import engine_client, launch_observations, launcher
@@ -1306,7 +1336,7 @@ def _execute_launch(req) -> int:
         return code
     if plan.action == "none":
         launch_observations.observe(attempt_id, "refused", exit_code=plan.exit_code)
-        return plan.exit_code
+        return int(plan.exit_code)
     new_window = bool(getattr(req, "new_window", False))
     if plan.action == "remote":
         if new_window:
@@ -1315,9 +1345,7 @@ def _execute_launch(req) -> int:
         if use_ahp:
             print("error: AHP is supported only for same-machine launches")
             return launch_observations.refuse(attempt_id)
-        return launch_observations.launch(
-            attempt_id, lambda: launcher.launch(plan, want_mux=not getattr(req, "no_mux", False)),
-        )
+        return dispatch_remote_launch(plan, attempt_id=attempt_id, want_mux=not getattr(req, "no_mux", False))
     if not backend_checked:
         try:
             use_ahp = launcher.uses_ahp(req, str(getattr(plan, "worktree_id", None) or ""))
@@ -1443,52 +1471,9 @@ def _flag_value(rest: list[str], flag: str) -> str | None:
 
 
 def _cmd_source(rest: list[str]) -> int:
-    """Show or manage the self-update **source** (git repo + ref/branch).
+    from .source_cli import cmd_source
 
-    The source override is a user-level config file
-    (``~/.worktree-manager/config.toml`` ``[source]``) — not an env var — so the
-    updater can durably track a **fork** or a **canary branch** for future
-    updates. ``set`` persists an override; ``reset`` clears it.
-    """
-    from . import source_config as sc
-
-    action = rest[0] if rest else "show"
-
-    if action == "set":
-        repo = _flag_value(rest, "--repo")
-        ref = _flag_value(rest, "--ref")
-        if repo is None and ref is None:
-            print("usage: worktree-manager source set [--repo URL] [--ref BRANCH]")
-            print("  (provide at least one of --repo / --ref)")
-            return 2
-        sc.set_source(repo=repo, ref=ref)
-    elif action == "reset":
-        # --repo / --ref clear just that field; neither clears both.
-        sc.reset_source(repo="--repo" in rest, ref="--ref" in rest)
-    elif action in ("show", "--help", "-h"):
-        pass
-    else:
-        print(f"unknown source subcommand: {action!r}")
-        print("usage: worktree-manager source [show | set [--repo URL] [--ref BRANCH] | reset [--repo] [--ref]]")
-        return 2
-
-    cfg_repo, cfg_ref = sc.configured_source()
-    print()
-    print(f"  {_BANNER} — source")
-    print()
-    print(f"    repo:  {sc.resolved_repo()}"
-          f"{'' if cfg_repo else '  (default)'}")
-    print(f"    ref:   {sc.resolved_ref()}"
-          f"{'' if cfg_ref else '  (default)'}")
-    print(f"    config: {sc.config_path()}"
-          f"{'' if (cfg_repo or cfg_ref) else '  (none — using defaults)'}")
-    print()
-    if not (cfg_repo or cfg_ref):
-        print("  Track a fork / canary branch for future self-updates, e.g.:")
-        print("    worktree-manager source set --repo <fork-url> --ref canary")
-        print("  Clear with `worktree-manager source reset`.")
-        print()
-    return 0
+    return cmd_source(rest, banner=_BANNER)
 
 
 def _extract_project(rest: list[str]) -> tuple[str | None, list[str]]:
@@ -1500,13 +1485,23 @@ def _extract_project(rest: list[str]) -> tuple[str | None, list[str]]:
 
 def _cmd_update(rest: list[str]) -> int:
     """Delegate update admission while retaining the existing CLI callback seam."""
+    from .automatic_updates_cli import guarded_update
+
+    return guarded_update(rest, _cmd_update_recorded)
+
+
+def _cmd_update_recorded(
+    rest: list[str], trigger: str = "manual", automatic_trigger: str | None = None,
+) -> int:
     from .update_orchestration import execute_update
 
-    return execute_update(rest, _cmd_update_steps)
+    return execute_update(
+        rest, _cmd_update_steps, trigger=trigger, automatic_trigger=automatic_trigger,
+    )
 
 
 def _cmd_update_steps(
-    rest: list[str], run, *, fresh_manager: bool = False,
+    rest: list[str], run: UpdateRun, *, fresh_manager: bool = False,
     environment: dict[str, str] | None = None,
     runtime_source: ResolvedSource | None = None,
 ) -> int:
@@ -1520,11 +1515,15 @@ def _cmd_update_steps(
 
 def main(argv: list[str] | None = None) -> int:
     _terminal_launch.validate_or_exit()
+    args = list(sys.argv[1:] if argv is None else argv)
+    from .footprint_follow import admit_command
+
+    if (refused := admit_command(args, "worktree-manager")) is not None:
+        return refused
     inherited_warning = accept_inherited_engine_command()
     if inherited_warning:
         print(f"worktree-manager: ignoring invalid provider handoff: "
               f"{inherited_warning}", file=sys.stderr)
-    args = list(sys.argv[1:] if argv is None else argv)
     if args and args[0] in ("--version", "-V"):
         if _terminal_launch.answer_query(args):
             return 0
@@ -1546,6 +1545,9 @@ def main(argv: list[str] | None = None) -> int:
     if args and args[0] == "launch-attempts":
         from .launch_history_cli import main as launch_history
         return launch_history(args[1:])
+    if args and args[0] == "terminal":
+        from .terminal_bridge_cli import main as terminal_bridge
+        return terminal_bridge(args[1:])
     if args and args[0] == "terminal-fragment":
         return _cmd_terminal_fragment(args[1:])
     if args and args[0] == "profiles":
@@ -1571,11 +1573,9 @@ def main(argv: list[str] | None = None) -> int:
         return historical_cleanup(args[1:])
     if args and args[0] == "doctor":
         from . import doctor_cli
-
         return doctor_cli.cmd_doctor(args[1:])
     if args and args[0] in ("setup", "register"):
         from .setup_cli import cmd_setup
-
         return cmd_setup(args[1:], banner=_BANNER, register=args[0] == "register")
     if args and args[0] == "self-install":
         return _cmd_self_install(args[1:])
@@ -1583,21 +1583,57 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_source(args[1:])
     if args and args[0] == "runtime-source":
         from .runtime_source_cli import main as runtime_source
-
         return runtime_source(args[1:])
+    if args and args[0] == "automatic-updates":
+        from .automatic_updates_observation_cli import main as automatic_updates
+        return automatic_updates(args[1:])
     if args and args[0] == "update":
         from .update_driver_cli import cmd_update_request
         return cmd_update_request(args[1:])
+    if args and args[0] == "_post-update-reconcile":
+        if len(args) != 1:
+            print("error: _post-update-reconcile takes no arguments", file=sys.stderr)
+            return 2
+        from .update_orchestration import _POST_UPDATE_RECONCILE_ACTION, reconcile_post_update
+
+        messages: list[str] = []
+        reconcile_post_update(messages.append)
+        print(json.dumps({
+            "action": _POST_UPDATE_RECONCILE_ACTION,
+            "ok": True,
+            "messages": messages,
+        }))
+        return 0
+    if args and args[0] == "footprint":
+        from .footprint_migration import main as footprint
+        return footprint(args[1:])
+    if args and args[0] == "supplementary":
+        from .supplementary_install import main as supplementary
+        return supplementary(args[1:])
+    if args and args[0] == "killswitch":
+        from .killswitch_cli import cmd_killswitch
+        return cmd_killswitch(args[1:])
+    from .killswitch_cli import (
+        agent_session_blocks_interactive_tui,
+        consume_force_tty,
+        refuse_agent_picker_launch,
+    )
+
+    args, force_tty = consume_force_tty(args)
     if args and args[0] == "--project":
         if len(args) != 2 or not args[1]:
             print("error: --project needs exactly one project name")
             return 2
+        if agent_session_blocks_interactive_tui(force_tty=force_tty):
+            return refuse_agent_picker_launch(args[1])
         return _cmd_picker([args[1]])
     if not args:
         from .production_picker.picker_tui import _interactive_stdin
 
-        if _interactive_stdin(sys.stdin) and (
-            _interactive_stdin(sys.stdout) or _interactive_stdin(sys.stderr)
+        if (
+            not agent_session_blocks_interactive_tui(force_tty=force_tty)
+            and _interactive_stdin(sys.stdin)
+            and (_interactive_stdin(sys.stdout) or _interactive_stdin(sys.stderr))
         ):
             return _run_production_picker("", front_door=True)
     _print_intro()

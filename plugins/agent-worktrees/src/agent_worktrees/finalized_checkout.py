@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 import subprocess
 
-from . import git_ops, tracking
+from . import display_observation_memo, git_ops, tracking
 
 
 def snapshot(path: str) -> dict[str, str]:
@@ -35,7 +35,11 @@ def matches(record: tracking.WorktreeRecord) -> bool:
     ):
         return False
     try:
-        return snapshot(record.worktree_path) == stamp
+        if not display_observation_memo.active():
+            return snapshot(record.worktree_path) == stamp
+        # Reused only inside the resident roster's display scope.
+        observed = display_observation_memo.snapshot(record.worktree_path, record.worktree_id, snapshot)
+        return observed == stamp
     except (git_ops.GitError, OSError, ValueError, subprocess.TimeoutExpired):
         return False
 

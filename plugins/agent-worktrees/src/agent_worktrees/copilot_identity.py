@@ -67,7 +67,9 @@ class IdentityResult:
 
 
 def _copilot_home() -> Path:
-    return Path.home() / ".copilot"
+    from . import config as cfg
+
+    return cfg.copilot_home()
 
 
 def _copilot_config_path() -> Path:

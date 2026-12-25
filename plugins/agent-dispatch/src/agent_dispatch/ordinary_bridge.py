@@ -3,29 +3,45 @@
 from __future__ import annotations
 
 import json
-import subprocess
+import re
+import subprocess as subprocess
 import logging
 import time
 from dataclasses import asdict
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
-from .bridge import BridgeCarriedSessionBusy, BridgeUnavailable
+import httpx
+from agent_killswitch import tripped
+
+from .bridge import BridgeCarriedSessionBusy as BridgeCarriedSessionBusy, BridgeUnavailable
 from .procutil import agent_bridge_launch_prefix, no_window_kwargs
 from .queue_records import SpawnReservation, TaskError
 from .ordinary_agent_facts import (
     identity, native_conflict, sessionless, validate_created, validate_resumed,
 )
-from .ordinary_agent_storage import record_created_agent, record_resumed_agent
+from .ordinary_agent_storage import (
+    record_created_agent as record_created_agent, record_resumed_agent as record_resumed_agent,
+)
+from .ordinary_invocation import KEYED_NATIVE_PROTOCOL as KEYED_NATIVE_PROTOCOL
+
+# Mirrors agent_bridge.protocol.KEYED_WORKSPACE_NO_PAIR_PROTOCOL_VERSION.
+KEYED_WORKSPACE_NO_PAIR_PROTOCOL = 53
 
 if TYPE_CHECKING:
+    from fastapi import FastAPI
     from .client import DispatchClient
+
+# Change KillSwitches (docs/INVARIANTS.md); tripping either restores the prior behavior.
+CREATE_TIMEOUT_KILLSWITCH_GUID = "f3ede658-4898-4235-b28f-026522121e6c"
+TERMINAL_HOLD_KILLSWITCH_GUID = "59a7377d-e3e2-49f7-8bd9-5fcf54c19471"
 
 
 def reserve_for_backend(
-    client: DispatchClient, task: dict, supervisor_id: str, *, ordinary: bool,
+    client: DispatchClient, task: dict[str, Any], supervisor_id: str, *, ordinary: bool,
     restricted: bool = False, instance: tuple[str, str, str] | None = None,
     startup_timeout: float = 600, pool_driver: str | None = None,
-) -> dict:
+) -> dict[str, Any]:
     """Record the selected ordinary backend before its nontransactional create."""
     if instance is not None and task.get("source") != "ci-repair":
         from .supervisor_pool_allocator import reserve
@@ -55,7 +71,16 @@ class CreatedAgentUnrecorded(BridgeCarriedSessionBusy):
     """Creation may have occurred but storage is unproven; retain the reservation."""
 
 
-def _json_result(result: subprocess.CompletedProcess[str]) -> dict:
+_TERMINAL_CREATION_CODE = re.compile(r"""["']code["']\s*:\s*["'](creation_conflict|creation_terminal)["']""")
+
+
+def _terminal_creation_conflict_code(stderr: str | None, stdout: str | None) -> str | None:
+    """Return an explicit terminal creation refusal code; bare HTTP 409 replays stay retryable."""
+    match = _TERMINAL_CREATION_CODE.search(f"{stderr or ''}\n{stdout or ''}")
+    return match.group(1) if match else None
+
+
+def _json_result(result: subprocess.CompletedProcess[str]) -> dict[str, Any]:
     # Ordinary create/resume can emit progress lines before their JSON result.
     text = result.stdout
     for offset, character in enumerate(text):
@@ -69,11 +94,11 @@ def _json_result(result: subprocess.CompletedProcess[str]) -> dict:
     raise BridgeCarriedSessionBusy("ordinary bridge returned no complete JSON result")
 
 
-def register_routes(app: Any, queue: Any, bus: Any) -> None:
+def register_routes(app: FastAPI, queue: Any, bus: Any) -> None:
     from fastapi import HTTPException
 
     @app.post("/spawn-reservations/{key}/created-agent")
-    def record_created(key: str, body: dict[str, Any]) -> dict:
+    def record_created(key: str, body: dict[str, Any]) -> dict[str, Any]:
         if (
             not {"task_generation", "agent_info"} <= set(body)
             or set(body) - {"task_generation", "agent_info", "worktree_record", "startup_invocation", "execution_machine"}
@@ -92,7 +117,7 @@ def register_routes(app: Any, queue: Any, bus: Any) -> None:
         return result
 
     @app.post("/spawn-reservations/{key}/resumed-agent")
-    def record_resumed(key: str, body: dict[str, Any]) -> dict:
+    def record_resumed(key: str, body: dict[str, Any]) -> dict[str, Any]:
         if (
             not {"task_generation", "session_info", "worktree_record"} <= set(body)
             or set(body) - {"task_generation", "session_info", "worktree_record", "startup_invocation", "execution_machine"}
@@ -112,7 +137,7 @@ def register_routes(app: Any, queue: Any, bus: Any) -> None:
         return result
 
 
-def record_session_info(queue: Any, key: str, session_info: dict) -> SpawnReservation:
+def record_session_info(queue: Any, key: str, session_info: dict[str, Any]) -> SpawnReservation:
     """Store the ordinary send result without inventing agent execution state."""
     with queue._connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -120,9 +145,13 @@ def record_session_info(queue: Any, key: str, session_info: dict) -> SpawnReserv
         if not row or not row["agent_info"]:
             raise TaskError("ordinary send result requires stored created-agent facts")
         info = json.loads(row["agent_info"])
+        from .ordinary_control_adoption import HISTORY
+        from .ordinary_control_invocation import CONTROL
+        if HISTORY in info and CONTROL not in info:
+            raise TaskError("original ordinary send belongs to the retained predecessor control epoch")
         if session_info.get("session_id") != info["session_id"]:
             raise TaskError("ordinary send result does not match retained agent")
-        invocation = info.get("startup_invocation")
+        invocation = info[CONTROL]["invocation"] if CONTROL in info else info.get("startup_invocation")
         if invocation is not None and (
             session_info.get("version") != 1
             or session_info.get("invocation_key") != invocation["invocation_key"]
@@ -153,7 +182,7 @@ def legacy_bound(queue: Any, task_id: str, worktree: str | None) -> bool:
 
 
 def carry_agent(conn: Any, task: Any, worktree: str | None, session: str | None,
-                ownership: str | None, retired: bool, *, creation_key: str) -> tuple:
+                ownership: str | None, retired: bool, *, creation_key: str) -> tuple[Any, ...]:
     """Carry stored identity after a retry, including tasks without exclusivity."""
     row = conn.execute(
         "SELECT * FROM spawn_reservations WHERE creation_key=? AND agent_info IS NOT NULL "
@@ -174,9 +203,9 @@ def carry_agent(conn: Any, task: Any, worktree: str | None, session: str | None,
     return row["worktree"], row["session_handle"], "reused", json.dumps(info, sort_keys=True)
 
 
-def reconcile_created(supervisor: Any, reservation: dict, task: dict) -> int:
+def reconcile_created(supervisor: Any, reservation: dict[str, Any], task: dict[str, Any]) -> int:
     """Recover an ordinary startup using existing reservation/liveness fences."""
-    from .client import DispatchError
+    from .client_errors import DispatchError
     log = logging.getLogger(__name__)
     if (
         reservation.get("reserved_by") != supervisor.supervisor_id
@@ -218,13 +247,18 @@ def reconcile_created(supervisor: Any, reservation: dict, task: dict) -> int:
 
 
 def start(
-    task: dict, *, client: Any, agent: str, prompt: str,
+    task: dict[str, Any], *, client: Any, agent: str, prompt: str,
     project: str | None = None, charter: str | None = None,
-    timeout: float = 180, no_pair: bool = False, worktree_writer: dict | None = None,
-) -> dict:
-    """Create without a prompt, durably store, then send to the retained handle."""
+    timeout: float = 180, no_pair: bool = False, worktree_writer: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Create without a prompt, durably store, then send to the retained handle.
+
+    ``bridge create`` may cold-launch an agent, so it gets at least 360 seconds
+    (unless ``CREATE_TIMEOUT_KILLSWITCH_GUID`` is tripped) while other bridge calls keep ``timeout``.
+    """
+    create_timeout = timeout if tripped(CREATE_TIMEOUT_KILLSWITCH_GUID) else max(timeout, 360.0)
     prefix = agent_bridge_launch_prefix()
-    from .client import DispatchError
+    from .client_errors import DispatchError
     if not prefix:
         raise BridgeUnavailable("ordinary agent-bridge capability is unavailable")
     key = task.get("spawn_reservation_key")
@@ -247,15 +281,16 @@ def start(
     )
 
     def run(
-        argv: list[str], *, prompt_input: str | None = None, read_only: bool = False,
-        execution_prefix: list[str] | None = None,
+        arguments: list[str], *, prompt_input: str | None = None, read_only: bool = False,
+        execution_prefix: list[str] | None = None, timeout_override: float | None = None,
     ) -> subprocess.CompletedProcess[str]:
         from .ordinary_bridge_diagnostics import run as observed_run
 
         diagnostics.secrets["BRIDGE_INPUT_SECRET"] = prompt_input or ""
         return observed_run(
-            execution_prefix or prefix, argv, diagnostics=diagnostics, runner=subprocess.run,
-            prompt_input=prompt_input, read_only=read_only, timeout=timeout,
+            execution_prefix or prefix, arguments, diagnostics=diagnostics, runner=subprocess.run,
+            prompt_input=prompt_input, read_only=read_only,
+            timeout=timeout if timeout_override is None else timeout_override,
         )
 
     try:
@@ -307,8 +342,11 @@ def start(
     if execution_machine is not None:
         from .client_pool_placement import _validate_contract
         try:
-            _validate_contract(client.pool_placement_contract(), driver="ordinary-bridge")
+            contract = _validate_contract(client.pool_placement_contract(), driver="ordinary-bridge")
             if not info:
+                from .ordinary_pool_allocation import original_owned, require_support
+                if original_owned(reservation, "ordinary-bridge", reservation.get("worktree_ownership") or "created"):
+                    require_support(contract)
                 from .ordinary_assignment import current_task
                 current_task(client, task)
         except (DispatchError, TaskError, ValueError, AttributeError) as exc:
@@ -326,8 +364,6 @@ def start(
         )
     from .workspace_binding import bind_allocation
     from .spawn_factories import SpawnPreparationRetained
-    if execution_machine is None and no_pair:
-        raise BridgeUnavailable("legacy ordinary Bridge create cannot express the no-pair allocation override")
     if execution_machine is not None and not info:
         from .ordinary_pool_startup import prepare_owned_workspace
         try:
@@ -371,7 +407,7 @@ def start(
         except SpawnPreparationRetained as exc:
             raise CreatedAgentUnrecorded(str(exc)) from exc
 
-    def resumed_info(session_id: str) -> dict:
+    def resumed_info(session_id: str) -> dict[str, Any]:
         if writer_admission is not None:
             response = writer_admission.inspect_session(run, info)
         else:
@@ -385,9 +421,15 @@ def start(
         return {**response, "fact_kind": "resumed"}
 
     from .ordinary_assignment import current_task, read_owner
-    def assignment_record() -> dict:
+    def assignment_record(*, allow_native: str | None = None) -> dict[str, Any]:
         current_task(client, task)
-        record = read_owner(reservation, task["id"], timeout=timeout)
+        from .ordinary_control_invocation import CONTROL
+        if allow_native is None and info and CONTROL in info:
+            allow_native = identity(info).native
+        record = read_owner(
+            reservation, task["id"], timeout=timeout,
+            **({"allow_native": allow_native} if allow_native is not None else {}),
+        )
         if writer_admission is not None:
             writer_admission.check_record(record)
         if reservation.get("worktree_path") is None:
@@ -435,6 +477,10 @@ def start(
         from .bridge_remote import normalize_host
         if (
             not isinstance(readback, dict) or not same_facts(readback.get("startup_invocation"), invocation)
+            or "current_control_invocation" in info and (
+                not same_facts(readback.get("current_control_invocation"), info["current_control_invocation"])
+                or "retained_control_history" not in readback
+            )
             or writer_admission is not None and (
                 writer_requirement(readback.get(REQUIREMENT)) != writer_admission.requirement
             )
@@ -442,6 +488,7 @@ def start(
                 not isinstance(stored.get("execution_machine"), str)
                 or normalize_host(stored["execution_machine"]) != normalize_host(execution_machine)
             )
+            or owned_creation and stored.get("creation_nonce") != invocation["binding"]["creation_nonce"]
         ):
             raise CreatedAgentUnrecorded("ordinary invocation storage/read-back capability is unproven")
         info["startup_invocation"] = invocation
@@ -450,7 +497,43 @@ def start(
         with diagnostics.stage("ordinary_store_readback"):
             _store_info()
 
+    def restore_control() -> dict[str, Any]:
+        nonlocal info, assigned
+        from .ordinary_resume_control import deliver, resume
+        from .ordinary_control_invocation import CONTROL, prepare
+
+        try:
+            if writer_admission is None:
+                raise TaskError("ordinary control recovery requires its original writer")
+            if CONTROL in info:
+                observed = deliver(run, client, task, reservation, info, observe_only=True)
+                if observed is not None:
+                    return observed
+            original_info = info
+            current_task(client, task)
+            current = resume(
+                run, client, reservation, original_info, writer_admission,
+                read_record=lambda: assignment_record(allow_native=identity(original_info).native),
+            )
+            current["startup_invocation"] = original_info["startup_invocation"]
+            if CONTROL in original_info:
+                current[CONTROL] = original_info[CONTROL]
+            else:
+                current[CONTROL] = prepare(task, reservation, current)
+            info, assigned = current, True
+            store_info()
+            delivered = deliver(run, client, task, reservation, info)
+            if delivered is None:
+                raise TaskError("ordinary current-control delivery is unconfirmed")
+            return delivered
+        except (TaskError, DispatchError, TypeError, OSError, subprocess.TimeoutExpired,
+                BridgeCarriedSessionBusy) as exc:
+            raise CreatedAgentUnrecorded(f"ordinary control recovery retained: {exc}") from exc
+
     if info:
+        from .ordinary_control_adoption import HISTORY
+        if HISTORY in info:
+            return restore_control()
         try:
             actual = identity(info)
             if actual.project != project:
@@ -493,7 +576,7 @@ def start(
             return {"session": f"local-body:{session_id}", "worktree": actual.worktree,
                     "native_session_id": actual.native, "mode": "acp", "session_info": response}
         if response.get("reason") != "native_receipt_missing":
-            raise BridgeCarriedSessionBusy("ordinary receipt history is unavailable")
+            return restore_control()
         if reservation.get("conversation_retired") is not False:
             raise BridgeUnavailable("retained ordinary agent has retired or unknown conversation authority")
         try:
@@ -515,8 +598,8 @@ def start(
                     resume_args += ["--worktree-writer-file", "-"]
                 resumed = run(
                     resume_args,
-                    **({"prompt_input": json.dumps(writer_admission.requirement)}
-                       if writer_admission is not None else {}),
+                    prompt_input=(json.dumps(writer_admission.requirement)
+                                  if writer_admission is not None else None),
                 )
                 response = _json_result(resumed)
                 if resumed.returncode or response.get("session_id") != session_id:
@@ -585,10 +668,17 @@ def start(
             if owned_creation:
                 current_task(client, task)
             target = f"{project}@{agent}" if project and "@" not in agent else agent
-            from .ordinary_invocation import KEYED_NATIVE_PROTOCOL
+            use_bridge_no_pair = bool(no_pair and not assigned)
+            required_protocol = (
+                max(KEYED_NATIVE_PROTOCOL, KEYED_WORKSPACE_NO_PAIR_PROTOCOL)
+                if use_bridge_no_pair
+                else KEYED_NATIVE_PROTOCOL
+            )
             argv = ["--json", "create", target, "--require-agent-hosting",
                     "--creation-key", reservation["creation_key"],
-                    "--min-daemon-protocol", str(KEYED_NATIVE_PROTOCOL)]
+                    "--min-daemon-protocol", str(required_protocol)]
+            if use_bridge_no_pair:
+                argv.append("--no-pair")
             if assigned:
                 argv += ["--worktree-id", reservation["worktree"]]
             if charter:
@@ -610,9 +700,25 @@ def start(
                     argv += ["--worktree-writer-file", "-"]
                     writer_input = json.dumps(writer_admission.requirement)
                 from .session_origin import create as create_with_origin
-                created = create_with_origin(run, reservation, argv, prompt_input=writer_input)
+                created = create_with_origin(
+                    partial(run, timeout_override=create_timeout), reservation, argv, prompt_input=writer_input,
+                )
                 if created.returncode:
-                    raise CreatedAgentUnrecorded(created.stderr or created.stdout or "ordinary bridge create failed")
+                    detail = created.stderr or created.stdout or "ordinary bridge create failed"
+                    code = _terminal_creation_conflict_code(created.stderr, created.stdout)
+                    if code and not tripped(TERMINAL_HOLD_KILLSWITCH_GUID):
+                        # Retrying the same creation key can never succeed; hold the
+                        # task so reconciliation stops deferring it every reserving_timeout.
+                        try:
+                            client.set_hold(
+                                task["id"], reason=f"ordinary bridge keyed creation refused ({code}): {detail[:200]}",
+                                actor="ordinary-bridge", expected_status=task.get("status"),
+                                expected_generation=task.get("generation"),
+                                expected_reservation_key=reservation.get("key"), preserve_existing=True,
+                            )
+                        except (DispatchError, TaskError, AttributeError, ValueError, httpx.HTTPError, OSError):
+                            logging.getLogger(__name__).exception("could not hold task %s after %s", task["id"], code)
+                    raise CreatedAgentUnrecorded(detail)
                 info = _json_result(created)
                 validate_created(info, project=project)
                 if owned_creation:
@@ -660,14 +766,17 @@ def start(
     }
 
 
-def observe(handle: dict, *, timeout: float = 180) -> subprocess.CompletedProcess[str]:
+def observe(handle: dict[str, Any], *, timeout: float = 180) -> subprocess.CompletedProcess[str]:
     """Wait after durable send publication; observation never reallocates an agent."""
+    from .bridge_continuation_cli import observation_environment
+
     prefix = agent_bridge_launch_prefix()
     if not prefix:
         raise BridgeUnavailable("ordinary send was accepted; Bridge observation capability is unavailable")
     session_id = handle["session"].removeprefix("local-body:")
     try:
         return subprocess.run([*prefix, "wait", session_id, "--json"], capture_output=True,
-                              text=True, check=False, timeout=timeout, **no_window_kwargs())
+                              text=True, check=False, timeout=timeout,
+                              env=observation_environment(), **no_window_kwargs())
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise BridgeUnavailable(f"ordinary send was accepted; observation failed for {session_id}: {exc}") from exc

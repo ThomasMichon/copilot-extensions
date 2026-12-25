@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-import base64
 import copy
 import asyncio
+from collections.abc import Awaitable, Callable
+from typing import Any, TypedDict
 
 from fleet_manager.gateway_service_channel import BODY_BYTES, CONTROL_RATE, TransportError
 
@@ -15,12 +16,28 @@ from .workspace_selection import needs_owned_edits, selection_contract, supports
 from .review_comment_observation import contract as comment_observation_contract, supports as supports_comment_observation
 from .workspace_comment_mapping import supports as supports_mapping, valid_result as valid_mapping_result
 from .workspace_operations import (
-    CHUNK_BYTES, MAX_GENERATION_BYTES, PROTOCOL, NativeWorkspaceClient, encoded, materialize,
+    CHUNK_BYTES, PROTOCOL, NativeWorkspaceClient, encoded, materialize,
     needs_prepared_review, prepared_review_contract, supports_prepared_review,
     _stock_preparation,
 )
 from .workspace_terminal_read import PROTOCOL as TERMINAL_PROTOCOL, supports as supports_terminal
 from . import workspace_terminal_mapping as terminal_mapping
+from . import workspace_retained_review as retained_review
+from .review_workspace import MAX_GENERATION_BYTES
+from . import workspace_bulk
+
+Document = dict[str, Any]
+Checkpoint = Callable[[], None]
+
+
+class _WireOptions(TypedDict, total=False):
+    checkpoint: Checkpoint
+    bulk: bool
+
+
+class _ReadOptions(TypedDict, total=False):
+    checkpoint: Checkpoint
+    _bulk: bool
 
 
 class WorkspaceClientError(ReplayClientError):
@@ -30,7 +47,10 @@ class WorkspaceClientError(ReplayClientError):
 class WorkspaceClient:
     """No retry/fallback, local journal, credential source or service activation."""
 
-    def __init__(self, caller, *, route_prefix, binding: ReplayBinding, scope, read_admission=None):
+    def __init__(
+        self, caller: Any, *, route_prefix: str, binding: ReplayBinding, scope: Document,
+        read_admission: Callable[[], Awaitable[None]] | None = None,
+    ) -> None:
         # Reuse the existing path/binding validator; do not duplicate auth.
         ReplayClient(
             caller, route_prefix=route_prefix, target=binding.target,
@@ -39,23 +59,41 @@ class WorkspaceClient:
         self._caller, self._binding = caller, binding
         from fleet_manager.gateway_service_caller import ServiceCaller
         binder = getattr(ServiceCaller, "_bind_source_request", None)
-        self._source_request = binder(caller) if callable(binder) and type(caller) is ServiceCaller else None
+        self._source_request: Any = binder(caller) if callable(binder) and type(caller) is ServiceCaller else None
         from .review_workspace import _scope
         self._scope = _scope({**scope, "number": 1})
         self._scope.pop("number")
         self._path = route_prefix + "/v2/review/" + binding.target
-        self._capabilities = None
+        self._capabilities: Document | None = None
         self._discovery_epoch = 0
         self._ensure_lock = asyncio.Lock()
         if read_admission is not None and not callable(read_admission):
             raise ValueError("invalid existing transport read-admission callback")
         self._read_admission = read_admission
 
-    async def _exchange(self, operation, payload, *, checkpoint=None):
+    async def _exchange(
+        self, operation: str, payload: Document, *, checkpoint: Checkpoint | None = None,
+        bulk: bool = False,
+    ) -> Document:
         terminal = self._capabilities is not None and self._capabilities["protocol"] == TERMINAL_PROTOCOL
-        selection = self._capabilities["terminal_read_contract"]["protocol"] if terminal else None
+        selection = (
+            self._capabilities["terminal_read_contract"]["protocol"]
+            if terminal and self._capabilities is not None else None
+        )
         if operation == "retained-comment" and terminal_mapping.selected(self._capabilities):
             selection = terminal_mapping.SELECTION
+        if operation == "inspect" and retained_review.selected(self._capabilities):
+            selection = retained_review.SELECTION
+        response_limit = (
+            retained_review.RESPONSE_BYTES
+            if operation == "inspect" and selection == retained_review.SELECTION else BODY_BYTES
+        )
+        headers: tuple[tuple[str, str], ...] = (("Content-Type", "application/json"),)
+        if operation == "capabilities" or bulk:
+            headers += (("Accept", workspace_bulk.MEDIA_TYPE),)
+        if bulk:
+            assert self._capabilities is not None
+            response_limit = self._capabilities[workspace_bulk.FIELD]["response_bytes"]
         data = encoded({
             "binding": self._binding.document(), "request": payload,
             **({"workspace_contract": selection}
@@ -73,8 +111,8 @@ class WorkspaceClient:
             args = (submit,) if callable(submit) else ()
             response = await request(
                 *args, "POST", self._path + "/" + operation,
-                request_headers=(("Content-Type", "application/json"),),
-                body=data, response_limit=BODY_BYTES,
+                request_headers=headers,
+                body=data, response_limit=response_limit,
             )
         except TransportError as error:
             raise WorkspaceClientError(error.code, http_status=error.status,
@@ -104,12 +142,14 @@ class WorkspaceClient:
                 "invalid_workspace_response", outcome_unknown=operation in ("submit", "allocate"),
             ) from None
 
-    async def capabilities(self, *, checkpoint=None):
+    async def capabilities(self, *, checkpoint: Checkpoint | None = None) -> Document:
         self._discovery_epoch += 1
         epoch = self._discovery_epoch
         self._capabilities = None
-        value = await self._exchange("capabilities", {}, **(
-            {"checkpoint": checkpoint} if checkpoint is not None else {}))
+        options: _WireOptions = {}
+        if checkpoint is not None:
+            options["checkpoint"] = checkpoint
+        value = await self._exchange("capabilities", {}, **options)
         terminal = value.get("protocol") == TERMINAL_PROTOCOL
         if (
             value.get("generation_versions") != [1]
@@ -120,6 +160,15 @@ class WorkspaceClient:
             or any(not isinstance(name, str) for name in value["operations"])
         ):
             raise WorkspaceClientError("unsupported_workspace_contract")
+        if workspace_bulk.FIELD in value and not workspace_bulk.supports(
+            value[workspace_bulk.FIELD],
+        ):
+            value.pop(workspace_bulk.FIELD)
+            unavailable = value.get("unavailable_operations")
+            value["unavailable_operations"] = {
+                **(unavailable if isinstance(unavailable, dict) else {}),
+                "bulk_materialization": "unsupported_workspace_bulk_contract",
+            }
         if "events" in value["operations"] and not terminal:
             from .conversation_journal import PROTOCOL as CONVERSATION_PROTOCOL
             if value.get("conversation_contract") != {
@@ -127,7 +176,11 @@ class WorkspaceClient:
                 "ingest": "trusted_owner_only", "bodies": False, "acknowledges": False,
             }:
                 value["operations"] = [name for name in value["operations"] if name != "events"]
-                value["unavailable_operations"] = {"events": "unsupported_conversation_contract"}
+                unavailable = value.get("unavailable_operations")
+                value["unavailable_operations"] = {
+                    **(unavailable if isinstance(unavailable, dict) else {}),
+                    "events": "unsupported_conversation_contract",
+                }
         if "receipt" in value["operations"] and not supports_prepared_review(value.get("prepared_review_contract")):
             value["operations"] = [name for name in value["operations"] if name != "receipt"]
             unavailable = value.get("unavailable_operations")
@@ -167,7 +220,7 @@ class WorkspaceClient:
         self._capabilities = copy.deepcopy(value)
         return value
 
-    async def ensure_capabilities(self, *, checkpoint=None):
+    async def ensure_capabilities(self, *, checkpoint: Checkpoint | None = None) -> Document:
         """Share negotiation for overlapping tool calls; explicit refresh stays separate."""
         async with self._ensure_lock:
             if checkpoint is not None:
@@ -179,14 +232,23 @@ class WorkspaceClient:
                 return await self.capabilities(**({"checkpoint": checkpoint} if checkpoint is not None else {}))
             return copy.deepcopy(self._capabilities)
 
-    async def exchange(self, operation, payload, *, checkpoint=None):
+    async def exchange(
+        self, operation: str, payload: Document, *, checkpoint: Checkpoint | None = None,
+        _bulk: bool = False,
+    ) -> Document:
+        if _bulk and (
+            operation != "chunk" or self._capabilities is None
+            or not workspace_bulk.supports(self._capabilities.get(workspace_bulk.FIELD))
+        ):
+            raise WorkspaceClientError("workspace_capability_required", outcome_unknown=False)
         if operation == "capabilities":
             if payload != {}:
                 raise WorkspaceClientError("invalid_workspace_capability_request")
             return await self.capabilities(**({"checkpoint": checkpoint} if checkpoint is not None else {}))
         compact_mapping = operation == "retained-comment" and terminal_mapping.selected(self._capabilities)
+        retained_inspect = operation == "inspect" and retained_review.selected(self._capabilities)
         if self._capabilities is None or (
-            operation not in self._capabilities["operations"] and not compact_mapping
+            operation not in self._capabilities["operations"] and not compact_mapping and not retained_inspect
         ):
             raise WorkspaceClientError("workspace_capability_required", outcome_unknown=False)
         if needs_prepared_review(operation, payload) and not compact_mapping:
@@ -208,8 +270,12 @@ class WorkspaceClient:
             self._capabilities.get("owned_edit_selection_contract"),
         ):
             raise WorkspaceClientError("owned_edit_selection_contract_required", outcome_unknown=False)
-        value = await self._exchange(operation, payload, **(
-            {"checkpoint": checkpoint} if checkpoint is not None else {}))
+        options: _WireOptions = {}
+        if checkpoint is not None:
+            options["checkpoint"] = checkpoint
+        if _bulk:
+            options["bulk"] = True
+        value = await self._exchange(operation, payload, **options)
         if (
             value.get("scope") != {**self._scope, "number": payload.get("number")}
             or not isinstance(value.get("result"), dict)
@@ -239,6 +305,8 @@ class WorkspaceClient:
             terminal_mapping.valid_result(value, payload) if compact_mapping else valid_mapping_result(value, payload)
         ):
             raise WorkspaceClientError("invalid_retained_comment_response", outcome_unknown=False)
+        if retained_inspect and not retained_review.valid_result(value, payload):
+            raise WorkspaceClientError("invalid_retained_review_response", outcome_unknown=False)
         if operation == "allocate":
             from .review_selection_store import ReviewSelectionStore
             try:
@@ -255,11 +323,11 @@ class WorkspaceClient:
                 raise WorkspaceClientError("invalid_selection_response", outcome_unknown=True) from None
         return value
 
-    def preparation_contract(self):
+    def preparation_contract(self) -> Document:
         version = 2 if self._source_supported() else 1
         return {"schema": "agent-pull-requests.client-preparation", "version": version, "io": "loop-with-prepare"}
 
-    def _source_supported(self):
+    def _source_supported(self) -> bool:
         if (
             self._source_request is None or self._caller._access is not self._source_request[0]
             or self._read_admission is not None or not _stock_preparation(self, _SOURCE_PREPARATION_METHODS)
@@ -268,13 +336,19 @@ class WorkspaceClient:
         selected = self._source_request[2]
         return _stock_preparation(self._caller, (("request", selected.__func__),))
 
-    async def materialize(self, number, generation_id, *, prepare=None, checkpoint=None):
-        def source_binding():
+    async def materialize(
+        self, number: int, generation_id: str, *,
+        prepare: Callable[[Callable[[], Document]], Awaitable[Document]] | None = None,
+        checkpoint: Checkpoint | None = None,
+    ) -> Document:
+        def source_binding() -> None:
             submit = getattr(getattr(checkpoint, "__self__", None), "_submit_native", None)
             if callable(submit) and not WorkspaceClient._source_supported(self):
                 raise WorkspaceClientError("workspace_native_completion_unavailable", outcome_unknown=False)
         source_binding()
-        options = {"checkpoint": checkpoint} if checkpoint is not None else {}
+        options: _ReadOptions = {}
+        if checkpoint is not None:
+            options["checkpoint"] = checkpoint
         lookup = await self.exchange("lookup", {"number": number, "generation_id": generation_id}, **options)
         source_binding()
         descriptor = lookup["result"].get("descriptor")
@@ -293,7 +367,8 @@ class WorkspaceClient:
         except ValueError:
             raise WorkspaceClientError("invalid_workspace_descriptor") from None
         chunks = {}
-        for offset in range(0, descriptor["bytes"], CHUNK_BYTES):
+        offset = 0
+        while offset < descriptor["bytes"]:
             source_binding()
             if checkpoint is not None:
                 checkpoint()
@@ -304,25 +379,30 @@ class WorkspaceClient:
             else:
                 await self._read_admission()
             source_binding()
+            read_options = options.copy()
+            if (
+                self._capabilities is not None
+                and workspace_bulk.supports(self._capabilities.get(workspace_bulk.FIELD))
+            ):
+                read_options["_bulk"] = True
             value = await self.exchange("chunk", {
                 "number": number, "generation_id": generation_id, "offset": offset,
-            }, **options)
-            chunks[offset] = value["result"]
-            # Reject corruption immediately rather than retain another full
-            # invalid generation while waiting for later pages.
-            result = chunks[offset]
+            }, **read_options)
             if (
-                result.get("descriptor") != descriptor or type(result.get("offset")) is not int
-                or result["offset"] != offset or not isinstance(result.get("data"), str)
+                workspace_bulk.FIELD in value["result"] or "chunks" in value["result"]
+            ) and not (
+                self._capabilities is not None
+                and workspace_bulk.supports(self._capabilities.get(workspace_bulk.FIELD))
             ):
-                raise WorkspaceClientError("workspace_chunk_changed")
+                raise WorkspaceClientError("workspace_bulk_not_negotiated")
             try:
-                block = base64.b64decode(result["data"], validate=True)
-            except ValueError:
-                raise WorkspaceClientError("workspace_chunk_invalid") from None
-            if len(block) != min(CHUNK_BYTES, descriptor["bytes"] - offset):
-                raise WorkspaceClientError("workspace_chunk_incomplete")
-        def assemble():
+                frames = workspace_bulk.checked_frames(value["result"], descriptor, offset)
+            except ValueError as error:
+                raise WorkspaceClientError(str(error)) from None
+            for frame in frames:
+                chunks[offset] = frame
+                offset += min(CHUNK_BYTES, descriptor["bytes"] - offset)
+        def assemble() -> Document:
             try:
                 return materialize(descriptor, chunks.__getitem__)
             except (ValueError, KeyError):

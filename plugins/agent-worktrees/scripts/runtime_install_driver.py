@@ -7,12 +7,36 @@ import importlib.util
 import json
 import math
 import os
+import shutil
 import stat
 from pathlib import Path
 import subprocess
 import sys
 from contextlib import contextmanager
 from functools import wraps
+from collections.abc import Callable, Iterator
+from types import ModuleType
+from typing import TYPE_CHECKING, Any, ParamSpec, TypeVar, TypedDict, cast
+
+if TYPE_CHECKING:
+    from installer_wheel_snapshot import WheelInstallInputs
+    from runtime_install_governance import Governance
+    from versioned_runtime_source import SourceIdentity
+    from update_driver.core import Request
+    from update_driver.participant import BorrowedCustody
+
+P = ParamSpec("P")
+T = TypeVar("T")
+
+
+class ConstructionOptions(TypedDict, total=False):
+    wheel_inputs: WheelInstallInputs
+    local_packages: tuple[str, ...]
+    extras: tuple[str, ...]
+
+
+class ValidationOptions(TypedDict, total=False):
+    validate_candidate: Callable[[Path], None]
 
 SCRIPTS = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS))
@@ -31,7 +55,7 @@ TRANSIENT_KEYS = (
 )
 
 
-def native_construction_options(plugin: Path, inputs) -> tuple[str, dict]:
+def native_construction_options(plugin: Path, inputs: WheelInstallInputs) -> tuple[str, ConstructionOptions]:
     from install_source import wheel_selection
 
     selection = wheel_selection(plugin, "agent-worktrees", inputs)
@@ -42,10 +66,92 @@ def native_construction_options(plugin: Path, inputs) -> tuple[str, dict]:
     }
 
 
-def selected_repair(root: Path, version: str, previous: str | None, source_identity, governance) -> str:
+def source_provenance(
+    payload: Path, version: str, source_identity: SourceIdentity | None = None,
+    *, runtime_source: ModuleType, refusal: type[Exception],
+) -> dict[str, str]:
+    def git(*arguments: str) -> str | None:
+        result = subprocess.run(
+            ["git", "-C", str(payload), *arguments],
+            capture_output=True, text=True, timeout=30,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW") if os.name == "nt" else 0,
+        )
+        if result.returncode != 0:
+            if not any(text in result.stderr for text in ("not a git repository", "cannot use bare repository")):
+                raise refusal(f"Source provenance lookup failed: {result.stderr}")
+            return None
+        return result.stdout.strip()
+
+    provenance = {"version": version, "source": payload.as_posix(), "commit": "unknown", "branch": "unknown"}
+    kind = "marketplace" if "/.copilot/installed-plugins/" in payload.as_posix() else "local"
+    dirty = None
+    if source_identity is not None:
+        provenance["commit"] = source_identity.source_commit
+    # A payload staged inside a .git directory or a bare repository has no work
+    # tree of its own; reporting the enclosing repository's HEAD would be wrong.
+    elif shutil.which("git") is not None and git("rev-parse", "--is-inside-work-tree") == "true":
+        provenance["commit"] = git("rev-parse", "HEAD") or "unknown"
+        provenance["branch"] = git("rev-parse", "--abbrev-ref", "HEAD") or "unknown"
+        if kind == "local" and provenance["commit"] != "unknown":
+            status = git("status", "--porcelain", "--", str(payload))
+            dirty = None if status is None else bool(status)
+    provenance["deployment_source"] = json.dumps({
+        "kind": kind, "path": payload.as_posix(), "repo": "copilot-extensions",
+        "plugin": "agent-worktrees", "version": version,
+        "commit": provenance["commit"] if kind == "local" else None,
+        "branch": provenance["branch"] if kind == "local" else None, "dirty": dirty,
+        **runtime_source.manifest_fields(source_identity),
+    })
+    return provenance
+
+
+def selected_version(root: Path, runtime: ModuleType) -> str | None:
+    python = cast(Path | None, runtime.resolve_python(root))
+    if python is None or not python.is_absolute() or ".." in python.parts:
+        return None
+    environment = python.parent.parent
+    version = environment.parent.name if environment.name == ".venv" else environment.name
+    return version if runtime.slot_python(root, version) == python else None
+
+
+def selector_snapshot(root: Path) -> dict[str, bytes | None]:
+    result: dict[str, bytes | None] = {}
+    for name in ("current-version", "last-known-good"):
+        try:
+            result[name] = (root / name).read_bytes()
+        except FileNotFoundError:
+            result[name] = None
+    return result
+
+
+def installed_identity(slot: Path, runtime: ModuleType, refusal: type[Exception]) -> dict[str, Any]:
+    python = runtime.slot_python(slot.parent.parent, slot.name)
+    if python is None:
+        raise refusal("Retained runtime has no interpreter for deployment evidence")
+    probe = (
+        "import json,pathlib,sys; from importlib.metadata import version; "
+        "from agent_worktrees import _build_info; "
+        "assert pathlib.Path(_build_info.__file__).resolve().is_relative_to("
+        "pathlib.Path(sys.prefix).resolve()); "
+        "print(json.dumps({'package_version':version('agent-worktrees'),"
+        "'build_info':_build_info.BUILD_INFO}))"
+    )
+    result = subprocess.run(
+        [str(python), "-I", "-B", "-c", probe],
+        executable=str(python) if os.name == "nt" else None,
+        capture_output=True, text=True, timeout=30, check=True,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW") if os.name == "nt" else 0,
+    )
+    return cast(dict[str, Any], json.loads(result.stdout))
+
+
+def selected_repair(
+    root: Path, version: str, previous: str | None,
+    source_identity: SourceIdentity | None, governance: Governance,
+) -> str:
     """Choose the selected repair; the constructor still admits its exact inputs."""
     import re
-    import installer_engine as engine
+    import versioned_runtime as runtime
 
     if not previous or re.fullmatch(
         re.escape(version) + r"(?:[.+]repair\.[0-9a-f]{32})?", previous,
@@ -56,8 +162,8 @@ def selected_repair(root: Path, version: str, previous: str | None, source_ident
         manifest.get("runtime_source") == (source_identity.document() if source_identity is not None else None)
         and manifest.get("runtime_version") == previous
         and isinstance(manifest.get("venv"), str)
-        and Path(manifest["venv"]) == engine.runtime.version_dir(root, previous)
-        and engine.runtime.is_complete(root, previous)
+        and Path(manifest["venv"]) == runtime.version_dir(root, previous)
+        and runtime.is_complete(root, previous)
     ):
         return previous
     return version
@@ -70,7 +176,7 @@ def positive_input_timeout(value: str) -> float:
     return seconds
 
 
-def bootstrap(payload: Path, *, stamp: bool = False):
+def bootstrap(payload: Path, *, stamp: bool = False) -> ModuleType:
     required = {"agent-update-driver", "agent-single-instance-lease", "agent-procutil", "agent-zdd"}
     if stamp:
         base = payload / "scripts" / "_runtime_admission" / "libs"
@@ -105,7 +211,7 @@ def bootstrap(payload: Path, *, stamp: bool = False):
 
 
 @contextmanager
-def custody(*, required: bool = False):
+def custody(*, required: bool = False) -> Iterator[BorrowedCustody | None]:
     from update_driver import core, borrowed_custody, participant, participant_environment
     from update_driver.participant import ENVIRONMENT_KEY
 
@@ -124,7 +230,7 @@ def custody(*, required: bool = False):
 
 
 @contextmanager
-def required_custody():
+def required_custody() -> Iterator[BorrowedCustody | None]:
     if os.name != "nt" or os.environ.get("COPILOT_EXTENSIONS_TEST_CONTAINED") == "1":
         yield None
     else:
@@ -134,9 +240,9 @@ def required_custody():
             yield owner
 
 
-def owned(function):
+def owned(function: Callable[P, T]) -> Callable[P, T]:
     @wraps(function)
-    def execute(*args, **kwargs):
+    def execute(*args: P.args, **kwargs: P.kwargs) -> T:
         with required_custody():
             return function(*args, **kwargs)
 
@@ -149,6 +255,41 @@ def child_environment() -> dict[str, str]:
     return {**os.environ, **inherited}
 
 
+def refusal_result(version: str, error: Exception, *, committed: bool) -> dict[str, Any]:
+    return {
+        "runtime_version": version,
+        "installation_refused": {
+            "version": 1, "settled": True, "publication_committed": committed, "error": str(error),
+        },
+    }
+
+
+def result_exit_code(result: dict[str, Any]) -> int:
+    refusal = result.get("installation_refused")
+    if "installation_refused" not in result:
+        return 0
+    if (
+        not isinstance(refusal, dict)
+        or set(refusal) != {"version", "settled", "publication_committed", "error"}
+        or type(refusal["version"]) is not int or refusal["version"] != 1
+        or refusal["settled"] is not True
+        or type(refusal["publication_committed"]) is not bool
+        or not isinstance(refusal["error"], str) or not refusal["error"]
+        or not isinstance(result.get("runtime_version"), str) or not result["runtime_version"]
+    ):
+        raise ValueError("Invalid settled installation refusal")
+    return 1
+
+
+def read_result(path: Path, code: int, argv: list[str]) -> dict[str, Any]:
+    if code not in (0, 1) or not path.is_file():
+        raise subprocess.CalledProcessError(code or 1, argv)
+    result = json.loads(path.read_text(encoding="utf-8"))
+    if result_exit_code(result) != code:
+        raise subprocess.CalledProcessError(code or 1, argv)
+    return cast(dict[str, Any], result)
+
+
 def adopt_broker(root: Path, slot: Path) -> None:
     """Adopt before publication or callbacks, with the complete slot retained."""
     if os.name != "nt" or os.environ.get("COPILOT_EXTENSIONS_TEST_CONTAINED") == "1":
@@ -157,6 +298,7 @@ def adopt_broker(root: Path, slot: Path) -> None:
     from update_driver import core
 
     with custody(required=True) as owner:
+        owner = cast("BorrowedCustody", owner)
         owner.assert_owned()
         python = runtime.slot_python(root, slot.name)
         if python is None:
@@ -168,7 +310,7 @@ def adopt_broker(root: Path, slot: Path) -> None:
         ]
         process = subprocess.Popen(
             command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, encoding="utf-8", creationflags=subprocess.CREATE_NO_WINDOW,
+            text=True, encoding="utf-8", creationflags=getattr(subprocess, "CREATE_NO_WINDOW"),
             env=child_environment(),
         )
         try:
@@ -186,7 +328,7 @@ def adopt_broker(root: Path, slot: Path) -> None:
         owner.assert_owned()
 
 
-def _settle(wait):
+def _settle(wait: Callable[[], T]) -> T:
     while True:
         try:
             return wait()
@@ -196,11 +338,12 @@ def _settle(wait):
 
 def _source_digest(payload: Path) -> str:
     import installer_engine as engine
+    import versioned_runtime as runtime
 
-    return engine.runtime.fingerprint_source(engine._source_files(engine._package_roots(payload)))
+    return runtime.fingerprint_source(engine._source_files(engine._package_roots(payload)))
 
 
-def _admission_digest(args) -> str:
+def _admission_digest(args: argparse.Namespace) -> str:
     if args.action != "stamp":
         return _source_digest(args.payload)
     import versioned_runtime_source as source
@@ -220,10 +363,10 @@ def _admission_digest(args) -> str:
                 ".pytest_cache", ".mypy_cache", "tests"}
     files = []
 
-    def scan_error(error):
+    def scan_error(error: OSError) -> None:
         raise error
 
-    def require_ordinary(path, *, directory):
+    def require_ordinary(path: Path, *, directory: bool) -> None:
         info = path.lstat()
         if (
             not (stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode))
@@ -251,10 +394,10 @@ def _admission_digest(args) -> str:
             files.append(path)
     if not files:
         raise RuntimeError("Worktrees stamp source is empty")
-    return source._runtime().fingerprint_source(files)
+    return cast(str, source._runtime().fingerprint_source(files))
 
 
-def _native_arguments(args) -> list[str]:
+def _native_arguments(args: argparse.Namespace) -> list[str]:
     values = ["-Action", args.action, "-InstallDir", str(args.root.resolve())]
     for option in (
         "project_name", "bootstrap_python", "owner", "install_source", "input_timeout",
@@ -271,7 +414,7 @@ def _native_arguments(args) -> list[str]:
     return values
 
 
-def _uninstall_policy():
+def _uninstall_policy() -> ModuleType:
     spec = importlib.util.spec_from_file_location("_worktrees_uninstall_policy", SCRIPTS / "uninstall-state.py")
     if spec is None or spec.loader is None:
         raise RuntimeError("Worktrees uninstall policy is unavailable")
@@ -280,7 +423,7 @@ def _uninstall_policy():
     return policy
 
 
-def _uninstall_runtime(args, owner) -> int:
+def _uninstall_runtime(args: argparse.Namespace, owner: BorrowedCustody) -> int:
     from update_driver.windows_broker import remove
 
     if args.action != "uninstall":
@@ -306,9 +449,9 @@ def _uninstall_runtime(args, owner) -> int:
     return 0
 
 
-def _selected_snapshot_current(args) -> bool:
-    selected = getattr(args, "selected_snapshot", None)
-    absent = getattr(args, "expect_no_snapshot", False)
+def _selected_snapshot_current(args: argparse.Namespace) -> bool:
+    selected = cast(Path | None, getattr(args, "selected_snapshot", None))
+    absent = cast(bool, getattr(args, "expect_no_snapshot", False))
     if selected is None and not absent:
         return True
     pointer = args.root / "payload-dir"
@@ -320,6 +463,7 @@ def _selected_snapshot_current(args) -> bool:
         return False
     if absent:
         return False
+    assert selected is not None
     try:
         if (
             not stat.S_ISREG(info.st_mode)
@@ -329,16 +473,17 @@ def _selected_snapshot_current(args) -> bool:
         current = Path(pointer.read_text(encoding="utf-8-sig").strip())
         if not current.is_absolute() or not selected.is_absolute():
             return False
-        return current.resolve(strict=True) == selected.resolve(strict=True) == args.payload.resolve(strict=True)
+        return current.resolve(strict=True) == selected.resolve(strict=True) == cast(Path, args.payload).resolve(strict=True)
     except (OSError, RuntimeError, ValueError):
         return False
 
 
-def _execute(args) -> int:
+def _execute(args: argparse.Namespace) -> int:
     from update_driver import ParticipantError, core
 
     with custody(required=True) as owner:
-        request = core.status(owner.request_id, root=owner.root)
+        owner = cast("BorrowedCustody", owner)
+        request = cast("Request", core.status(owner.request_id, root=owner.root))
         arguments = _native_arguments(args)
         if request.state != "running":
             raise RuntimeError("Native installer has no running execution owner")
@@ -371,7 +516,7 @@ def _execute(args) -> int:
              "-ExecutionPolicy", "Bypass", "-File", str(args.payload / "scripts" / "install.ps1"),
              *arguments],
             env=environment, stdout=sys.stdout, stderr=sys.stderr,
-            creationflags=subprocess.CREATE_NO_WINDOW,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW"),
         )
         try:
             code = process.wait()
@@ -381,16 +526,19 @@ def _execute(args) -> int:
         try:
             owner.assert_owned()
         except ParticipantError as error:
-            error.add_note(
-                f"Native Worktrees installer child exited {code}; transaction custody is unconfirmed",
-            )
+            note = f"Native Worktrees installer child exited {code}; transaction custody is unconfirmed"
+            add_note = getattr(error, "add_note", None)
+            if callable(add_note):
+                add_note(note)
+            else:
+                print(note, file=sys.stderr, flush=True)
             raise
         if code:
             print(f"Native Worktrees installer failed (exit {code})", file=sys.stderr, flush=True)
         return code
 
 
-def _foreground(args, driver) -> int:
+def _foreground(args: argparse.Namespace, driver: ModuleType) -> int:
     if any(os.environ.get(key) for key in (
         "COPILOT_EXTENSIONS_COMMAND_LIFECYCLE", "COPILOT_EXTENSIONS_RUNTIME_PUBLICATION",
     )):
@@ -452,7 +600,7 @@ def _foreground(args, driver) -> int:
     if hasattr(sys.stderr, "reconfigure"):
         # The durable log already contains native Windows line endings.
         sys.stderr.reconfigure(newline="")
-    result = driver.wait(request.id, output=sys.stderr)
+    result = cast("Request", driver.wait(request.id, output=sys.stderr))
     if result.state != "completed" or result.exit_code is None:
         raise RuntimeError(f"Native Worktrees installation did not complete: {result.state}")
     return result.exit_code

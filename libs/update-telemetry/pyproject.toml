@@ -11,7 +11,7 @@ version = "0.1.0-dev1"
 description = "Shared update-run telemetry (JSONL events, folded status file, exit codes) across Copilot CLI plugins"
 readme = "README.md"
 license = "MIT"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 authors = [
     { name = "Thomas Michon" }
 ]
@@ -21,6 +21,10 @@ authors = [
 dependencies = []
 
 [tool.uv]
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "src/update_telemetry/**/*.py" },
+]
 exclude-newer = "7 days"
 
 [tool.setuptools.packages.find]

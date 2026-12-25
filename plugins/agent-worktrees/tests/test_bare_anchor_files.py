@@ -43,8 +43,8 @@ def _read(path: Path) -> str:
 
 
 @pytest.fixture
-def home(tmp_path: Path, monkeypatch) -> Path:
-    monkeypatch.setattr(repos.Path, "home", lambda: tmp_path)
+def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    monkeypatch.setattr("agent_worktrees.repos.Path.home", lambda: tmp_path)
     monkeypatch.setenv("AGENT_HOME", str(tmp_path))
     return tmp_path
 
@@ -181,14 +181,17 @@ def test_case_only_rename_refreshes(upstream: Path, tmp_path: Path) -> None:
     assert "NOTES.md" in {p.name for p in anchor.iterdir()}
 
 
-def _lock_index_after_precheck(monkeypatch, anchor: Path) -> Path:
+def _lock_index_after_precheck(monkeypatch: pytest.MonkeyPatch, anchor: Path) -> Path:
     """Simulate another git process taking the index lock between the
     (real) pre-checks and the refresh."""
     lock = anchor / ".git" / "index.lock"
     real = bare_anchor_files.precheck
 
-    def precheck_then_lock(path: str, old: str, new: str, *, no_hooks: bool = False):
-        result = real(path, old, new, no_hooks=no_hooks)
+    def precheck_then_lock(
+        path: str, old: str, new: str, *, branch: str | None = None, no_hooks: bool = False,
+        base_out: list[str] | None = None,
+    ) -> str | None:
+        result = real(path, old, new, branch=branch, no_hooks=no_hooks, base_out=base_out)
         if Path(path).resolve() == anchor.resolve():
             lock.write_text("", encoding="utf-8")
         return result
@@ -214,7 +217,7 @@ def test_held_index_lock_refuses_before_ref_moves(upstream: Path, tmp_path: Path
 
 
 def test_refresh_failure_leaves_ref_moved_and_reports(
-    upstream: Path, tmp_path: Path, monkeypatch
+    upstream: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     anchor = _make_anchor(upstream, tmp_path / "anchor")
     old = _ref(anchor)
@@ -232,20 +235,346 @@ def test_refresh_failure_leaves_ref_moved_and_reports(
     assert _read(anchor / "README.md") == "v1\n"
 
 
-def test_stale_index(upstream: Path, tmp_path: Path) -> None:
+def test_clean_behind_index_recovers_on_ff(upstream: Path, tmp_path: Path) -> None:
+    """A clean index matching an ancestor of HEAD (for example from an earlier
+    ref-only sync) advances safely alongside the ref on fast-forward."""
     anchor = _make_anchor(upstream, tmp_path / "anchor")
-    middle = _commit(upstream, "second", {"README.md": "v2\n"})
-    _commit(upstream, "third", {"README.md": "v3\n"})
-    # A ref-only advance (as earlier syncs did) leaves the index behind HEAD.
+    middle = _commit(upstream, "second", {"README.md": "v2\n", "docs/MID.md": "mid\n"})
+    latest = _commit(upstream, "third", {"README.md": "v3\n", "docs/NEW.md": "new\n"})
     _git(anchor, "fetch", "--quiet", "origin")
     _git(anchor, "update-ref", "refs/heads/main", middle)
 
     state, detail = bare_anchor_sync.sync_bare_anchor(str(anchor), "main")
 
+    assert (state, detail) == ("synced", "main; files=refreshed")
+    assert _ref(anchor) == latest
+    assert _read(anchor / "README.md") == "v3\n"
+    assert _read(anchor / "docs" / "MID.md") == "mid\n"
+    assert _read(anchor / "docs" / "NEW.md") == "new\n"
+    assert _anchor_git(anchor, "status", "--porcelain") == ""
+
+
+def test_clean_behind_index_recovers_when_ref_already_current(
+    upstream: Path, tmp_path: Path,
+) -> None:
+    """When an earlier ref-only sync already reached origin/main, the next sync
+    still catches the clean materialized files up to HEAD."""
+    anchor = _make_anchor(upstream, tmp_path / "anchor")
+    latest = _commit(upstream, "second", {"README.md": "v2\n", "docs/NEW.md": "new\n"})
+    _git(anchor, "fetch", "--quiet", "origin")
+    _git(anchor, "update-ref", "refs/heads/main", latest)
+
+    state, detail = bare_anchor_sync.sync_bare_anchor(str(anchor), "main")
+
+    assert (state, detail) == ("synced", "main; files=refreshed")
+    assert _ref(anchor) == latest
+    assert _read(anchor / "README.md") == "v2\n"
+    assert _read(anchor / "docs" / "NEW.md") == "new\n"
+    assert _anchor_git(anchor, "status", "--porcelain") == ""
+
+
+def test_behind_index_with_dirty_worktree_refuses(upstream: Path, tmp_path: Path) -> None:
+    anchor = _make_anchor(upstream, tmp_path / "anchor")
+    middle = _commit(upstream, "second", {"README.md": "v2\n"})
+    _commit(upstream, "third", {"README.md": "v3\n"})
+    _git(anchor, "fetch", "--quiet", "origin")
+    _git(anchor, "update-ref", "refs/heads/main", middle)
+    (anchor / "README.md").write_text("local edit\n", encoding="utf-8")
+
+    state, detail = bare_anchor_sync.sync_bare_anchor(str(anchor), "main")
+
+    assert (state, _ref(anchor)) == ("skipped", middle)
+    assert detail.endswith("files=dirty")
+    assert _read(anchor / "README.md") == "local edit\n"
+
+
+def test_behind_index_with_collision_refuses(upstream: Path, tmp_path: Path) -> None:
+    anchor = _make_anchor(upstream, tmp_path / "anchor")
+    middle = _commit(upstream, "second", {"build.log": "upstream\n"}, force=True)
+    latest = _commit(upstream, "third", {"README.md": "v3\n"})
+    # Alter README.md's stat mtime BEFORE the ref-only advance so both mtime
+    # and POSIX ctime predate the reflog move while still differing from the
+    # index's cached stat (which would cause a real-index refresh to rewrite it).
+    old_ns = (anchor / "README.md").lstat().st_mtime_ns - 5_000_000_000
+    os.utime(anchor / "README.md", ns=(old_ns, old_ns))
+    _git(anchor, "fetch", "--quiet", "origin")
+    _git(anchor, "update-ref", "refs/heads/main", middle)
+    (anchor / "build.log").write_text("local ignored\n", encoding="utf-8")
+    orig_index_ns = (anchor / ".git" / "index").lstat().st_mtime_ns
+
+    state, detail = bare_anchor_sync.sync_bare_anchor(str(anchor), "main")
+
+    assert (state, _ref(anchor)) == ("skipped", middle)
+    assert detail.endswith("files=collision")
+    assert _read(anchor / "build.log") == "local ignored\n"
+    assert (anchor / ".git" / "index").lstat().st_mtime_ns == orig_index_ns
+
+    # Removing the obstructing file and retrying must recover cleanly instead
+    # of failing with stale-index.
+    (anchor / "build.log").unlink()
+    state2, detail2 = bare_anchor_sync.sync_bare_anchor(str(anchor), "main")
+    assert (state2, detail2) == ("synced", "main; files=refreshed")
+    assert _ref(anchor) == latest
+    assert _read(anchor / "README.md") == "v3\n"
+    assert _read(anchor / "build.log") == "upstream\n"
+
+
+def test_stale_index(upstream: Path, tmp_path: Path) -> None:
+    """Staged edits in the anchor's index match no ancestor of HEAD and fail
+    closed as stale-index."""
+    anchor = _make_anchor(upstream, tmp_path / "anchor")
+    old = _ref(anchor)
+    _commit(upstream, "second", {"README.md": "v2\n"})
+    (anchor / "README.md").write_text("staged local edit\n", encoding="utf-8")
+    _anchor_git(anchor, "add", "README.md")
+
+    state, detail = bare_anchor_sync.sync_bare_anchor(str(anchor), "main")
+
     assert state == "skipped"
     assert detail.endswith("files=stale-index")
-    assert _ref(anchor) == middle
+    assert _ref(anchor) == old
+    assert _read(anchor / "README.md") == "staged local edit\n"
+
+
+def test_staged_revert_to_parent_refuses_as_stale_index(
+    upstream: Path, tmp_path: Path,
+) -> None:
+    """An intentional staged revert of HEAD back to its parent commit leaves
+    index and files matching that parent, but must NOT be overwritten -- even
+    when upstream is already current or when HEAD previously arrived via
+    update-ref."""
+    parent = _git(upstream, "rev-parse", "HEAD")
+    head_b = _commit(upstream, "second", {"README.md": "v2\n"})
+    anchor = _make_anchor(upstream, tmp_path / "anchor")
+    # Case 1: cloned at B (no ref-only sync), then staged revert to parent A.
+    _anchor_git(anchor, "checkout", parent, "--", "README.md")
+
+    # Upstream already current at B: must report stale-index and keep revert.
+    state, detail = bare_anchor_sync.sync_bare_anchor(str(anchor), "main")
+    assert (state, detail) == ("synced", "main; files=stale-index")
+    assert _ref(anchor) == head_b
     assert _read(anchor / "README.md") == "v1\n"
+
+    # Fast-forward available to C: must refuse and keep revert.
+    _commit(upstream, "third", {"README.md": "v3\n"})
+    state2, detail2 = bare_anchor_sync.sync_bare_anchor(str(anchor), "main")
+    assert (state2, _ref(anchor)) == ("skipped", head_b)
+    assert detail2.endswith("files=stale-index")
+    assert _read(anchor / "README.md") == "v1\n"
+
+
+def test_staged_revert_after_ref_only_advance_refuses_via_mtime(
+    upstream: Path, tmp_path: Path,
+) -> None:
+    """Even after an earlier plumbing update-ref from A to B, rewriting
+    working-tree files back to A AFTER the reflog move fails closed."""
+    anchor = _make_anchor(upstream, tmp_path / "anchor")
+    parent = _ref(anchor)
+    head_b = _commit(upstream, "second", {"README.md": "v2\n"})
+    _git(anchor, "fetch", "--quiet", "origin")
+    _git(anchor, "update-ref", "refs/heads/main", head_b)
+    log_path = anchor / ".git" / "logs" / "refs" / "heads" / "main"
+    ref_ns = log_path.lstat().st_mtime_ns
+    # Advance the reverted file's mtime past the reflog move so the test does
+    # not depend on filesystem timestamp granularity.
+    _anchor_git(anchor, "checkout", parent, "--", "README.md")
+    future_ns = ref_ns + 5_000_000_000
+    os.utime(anchor / "README.md", ns=(future_ns, future_ns))
+
+    state, detail = bare_anchor_sync.sync_bare_anchor(str(anchor), "main")
+
+    assert (state, detail) == ("synced", "main; files=stale-index")
+    assert _ref(anchor) == head_b
+    assert _read(anchor / "README.md") == "v1\n"
+
+
+def test_staged_revert_between_two_ref_advances_refuses(
+    upstream: Path, tmp_path: Path,
+) -> None:
+    """After A->B ref-only advance at T1, a staged revert back to A at T_rev,
+    and a second B->C ref-only advance at T2, the cutoff is T1 (not T2), so
+    recovery refuses as stale-index and preserves the revert."""
+    anchor = _make_anchor(upstream, tmp_path / "anchor")
+    commit_a = _ref(anchor)
+    commit_b = _commit(upstream, "second", {"README.md": "v2\n"})
+    commit_c = _commit(upstream, "third", {"README.md": "v3\n"})
+    _git(anchor, "fetch", "--quiet", "origin")
+    _git(anchor, "update-ref", "refs/heads/main", commit_b)
+    _anchor_git(anchor, "checkout", commit_a, "--", "README.md")
+    _git(anchor, "update-ref", "refs/heads/main", commit_c)
+
+    log_path = anchor / ".git" / "logs" / "refs" / "heads" / "main"
+    t1 = 1_700_000_100
+    t_rev = 1_700_000_200
+    t2 = 1_700_000_300
+    lines = log_path.read_text(encoding="utf-8").splitlines()
+    lines[-2] = f"{commit_a} {commit_b} Test <t@example.com> {t1} +0000"
+    lines[-1] = f"{commit_b} {commit_c} Test <t@example.com> {t2} +0000"
+    log_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    os.utime(anchor / "README.md", (t_rev, t_rev))
+    os.utime(log_path, (t2, t2))
+
+    state, detail = bare_anchor_sync.sync_bare_anchor(str(anchor), "main")
+
+    assert (state, detail) == ("synced", "main; files=stale-index")
+    assert _ref(anchor) == commit_c
+    assert _read(anchor / "README.md") == "v1\n"
+
+
+def test_mode_only_staged_revert_refuses_on_posix(
+    upstream: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """On POSIX, a mode-only staged revert (chmod) advances ctime without
+    changing mtime; recovery checks ctime too and fails closed."""
+    anchor = _make_anchor(upstream, tmp_path / "anchor")
+    commit_a = _ref(anchor)
+    commit_b = _commit(upstream, "second", {"README.md": "v2\n"})
+    _git(anchor, "fetch", "--quiet", "origin")
+    _git(anchor, "update-ref", "refs/heads/main", commit_b)
+
+    log_path = anchor / ".git" / "logs" / "refs" / "heads" / "main"
+    ref_ns = log_path.lstat().st_mtime_ns
+    old_ns = ref_ns - 10_000_000_000
+    new_ns = ref_ns + 10_000_000_000
+    real_lstat = os.lstat
+    target_path = str(anchor / "README.md")
+
+    class _FakeStat:
+        def __init__(self, st_mtime_ns: int, st_ctime_ns: int) -> None:
+            self.st_mtime_ns = st_mtime_ns
+            self.st_ctime_ns = st_ctime_ns
+
+    def fake_lstat(p: str | os.PathLike[str]) -> object:
+        if os.path.normcase(os.fspath(p)) == os.path.normcase(target_path):
+            return _FakeStat(old_ns, new_ns)
+        return real_lstat(p)
+
+    monkeypatch.setattr(bare_anchor_files, "_USE_CTIME", True)
+    monkeypatch.setattr(os, "lstat", fake_lstat)
+
+    assert not bare_anchor_files._files_predate_advance(
+        str(anchor), commit_a, commit_b, ref_ns, old_ns,
+    )
+    # Equal timestamp (coarse-resolution filesystem ambiguity) also fails closed.
+    assert not bare_anchor_files._files_predate_advance(
+        str(anchor), commit_a, commit_b, ref_ns, ref_ns,
+    )
+
+
+def test_future_dated_reflog_entry_is_clamped_to_reflog_mtime(
+    upstream: Path, tmp_path: Path,
+) -> None:
+    """A future-dated reflog timestamp cannot push the cutoff past the reflog
+    file's own mtime and overwrite a later staged revert."""
+    anchor = _make_anchor(upstream, tmp_path / "anchor")
+    commit_a = _ref(anchor)
+    commit_b = _commit(upstream, "second", {"README.md": "v2\n"})
+    _git(anchor, "fetch", "--quiet", "origin")
+    _git(anchor, "update-ref", "refs/heads/main", commit_b)
+    log_path = anchor / ".git" / "logs" / "refs" / "heads" / "main"
+    real_ns = log_path.lstat().st_mtime_ns
+    lines = log_path.read_text(encoding="utf-8").splitlines()
+    future_s = real_ns // 1_000_000_000 + 86_400
+    lines[-1] = f"{commit_a} {commit_b} Test <t@example.com> {future_s} +0000"
+    log_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    os.utime(log_path, ns=(real_ns, real_ns))
+
+    _anchor_git(anchor, "checkout", commit_a, "--", "README.md")
+    revert_ns = real_ns + 5_000_000_000
+    os.utime(anchor / "README.md", ns=(revert_ns, revert_ns))
+    os.utime(anchor / ".git" / "index", ns=(revert_ns, revert_ns))
+
+    state, detail = bare_anchor_sync.sync_bare_anchor(str(anchor), "main")
+
+    assert (state, detail) == ("synced", "main; files=stale-index")
+    assert _ref(anchor) == commit_b
+    assert _read(anchor / "README.md") == "v1\n"
+
+
+def test_index_only_staged_revert_after_ref_advance_refuses(
+    upstream: Path, tmp_path: Path,
+) -> None:
+    """After a ref-only A->B advance, re-staging the still-materialized A file
+    (reset + add, or update-index --chmod) rewrites .git/index without changing
+    README.md's mtime; recovery must still fail closed as stale-index."""
+    anchor = _make_anchor(upstream, tmp_path / "anchor")
+    head_b = _commit(upstream, "second", {"README.md": "v2\n"})
+    _git(anchor, "fetch", "--quiet", "origin")
+    _git(anchor, "update-ref", "refs/heads/main", head_b)
+
+    log_path = anchor / ".git" / "logs" / "refs" / "heads" / "main"
+    ref_ns = log_path.lstat().st_mtime_ns
+    # Re-stage without altering README.md's timestamp, then ensure index mtime
+    # is strictly newer than the reflog advance.
+    _anchor_git(anchor, "reset", "HEAD", "--", "README.md")
+    _anchor_git(anchor, "add", "README.md")
+    future_ns = ref_ns + 5_000_000_000
+    os.utime(anchor / ".git" / "index", ns=(future_ns, future_ns))
+
+    state, detail = bare_anchor_sync.sync_bare_anchor(str(anchor), "main")
+
+    assert (state, detail) == ("synced", "main; files=stale-index")
+    assert _ref(anchor) == head_b
+    assert _read(anchor / "README.md") == "v1\n"
+
+
+def test_already_current_ancestor_refresh_failure_reports_resolved_base(
+    upstream: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When the ref is already current at B but index catch-up from A fails
+    after precheck, the diagnostic includes A so manual recovery matches."""
+    anchor = _make_anchor(upstream, tmp_path / "anchor")
+    base_a = _ref(anchor)
+    head_b = _commit(upstream, "second", {"README.md": "v2\n"})
+    _git(anchor, "fetch", "--quiet", "origin")
+    _git(anchor, "update-ref", "refs/heads/main", head_b)
+
+    lock = _lock_index_after_precheck(monkeypatch, anchor)
+    try:
+        state, detail = bare_anchor_sync.sync_bare_anchor(str(anchor), "main")
+    finally:
+        lock.unlink(missing_ok=True)
+
+    assert state == "synced"
+    assert base_a[:12] in detail
+    assert bare_anchor_files.status_of(detail) == "refresh-failed"
+
+
+def test_ancestor_refresh_failure_reports_resolved_base_and_recovers(
+    upstream: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When recovery from ancestor A fails after advancing the ref from B to C,
+    the diagnostic names A (not B) so the documented read-tree recovery works."""
+    anchor = _make_anchor(upstream, tmp_path / "anchor")
+    base_a = _ref(anchor)
+    head_b = _commit(upstream, "second", {"README.md": "v2\n", "docs/MID.md": "mid\n"})
+    head_c = _commit(upstream, "third", {"README.md": "v3\n", "docs/NEW.md": "new\n"})
+    _git(anchor, "fetch", "--quiet", "origin")
+    _git(anchor, "update-ref", "refs/heads/main", head_b)
+
+    lock = _lock_index_after_precheck(monkeypatch, anchor)
+    try:
+        state, detail = bare_anchor_sync.sync_bare_anchor(str(anchor), "main")
+    finally:
+        lock.unlink(missing_ok=True)
+
+    assert state == "synced"
+    assert _ref(anchor) == head_c
+    assert f"advanced from {base_a[:12]}" in detail
+    assert bare_anchor_files.status_of(detail) == "refresh-failed"
+
+    # Follow the documented command using the reported `<from>` (base_a).
+    ran = subprocess.run(
+        [
+            "git", "--git-dir", str(anchor / ".git"), "-c", "core.bare=false",
+            "--work-tree", str(anchor), "read-tree", "-m", "-u", base_a[:12], "main",
+        ],
+        capture_output=True, text=True, check=False,
+    )
+    assert ran.returncode == 0, ran.stderr
+    assert _read(anchor / "README.md") == "v3\n"
+    assert _read(anchor / "docs" / "NEW.md") == "new\n"
+    assert _anchor_git(anchor, "status", "--porcelain") == ""
 
 
 def test_pure_bare_none(upstream: Path, tmp_path: Path) -> None:
@@ -289,12 +618,14 @@ def test_linked_worktree_untouched(upstream: Path, tmp_path: Path) -> None:
 def test_status_of_extracts_files_token() -> None:
     assert bare_anchor_files.status_of("main; files=refreshed") == "refreshed"
     assert bare_anchor_files.status_of("x; files=refresh-failed:fatal: boom") == "refresh-failed"
-    assert bare_anchor_files.status_of("x; files=refresh-failed:bad files=dirty") == "refresh-failed"
+    assert (
+        bare_anchor_files.status_of("x; files=refresh-failed:bad files=dirty") == "refresh-failed"
+    )
     assert bare_anchor_files.status_of("main") is None
 
 
 def test_repos_cli_sync_warns_on_blocked_anchor_files(
-    home: Path, upstream: Path, tmp_path: Path, monkeypatch
+    home: Path, upstream: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from agent_worktrees import output, repos_cli
 
@@ -313,7 +644,9 @@ def test_repos_cli_sync_warns_on_blocked_anchor_files(
 
     lock = _lock_index_after_precheck(monkeypatch, locked)
     try:
-        rc = repos_cli.cmd_repos_dispatch(["sync", "dirty-anchor", "clean-anchor", "locked-anchor"])
+        rc = repos_cli.cmd_repos_dispatch(
+            ["sync", "dirty-anchor", "clean-anchor", "locked-anchor"],
+        )
     finally:
         lock.unlink(missing_ok=True)
 
@@ -343,7 +676,7 @@ def _decoy(tmp_path: Path) -> Path:
     return repo
 
 
-def _decoy_state(decoy: Path) -> tuple:
+def _decoy_state(decoy: Path) -> tuple[str, bytes, str, list[str], str]:
     git_dir = decoy / ".git"
     return (
         _git(decoy, "for-each-ref", "--format=%(refname) %(objectname)"),
@@ -354,14 +687,14 @@ def _decoy_state(decoy: Path) -> tuple:
     )
 
 
-def _point_git_at(monkeypatch, decoy: Path) -> None:
+def _point_git_at(monkeypatch: pytest.MonkeyPatch, decoy: Path) -> None:
     monkeypatch.setenv("GIT_DIR", str(decoy / ".git"))
     monkeypatch.setenv("GIT_WORK_TREE", str(decoy))
     monkeypatch.setenv("GIT_INDEX_FILE", str(decoy / ".git" / "index"))
 
 
 def test_sync_ignores_inherited_git_selectors(
-    upstream: Path, tmp_path: Path, monkeypatch
+    upstream: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     anchor = _make_anchor(upstream, tmp_path / "anchor")
     decoy = _decoy(tmp_path)
@@ -381,7 +714,7 @@ def test_sync_ignores_inherited_git_selectors(
 
 @pytest.mark.parametrize("step", ["refresh", "precheck", "current_status"])
 def test_anchor_files_ignore_inherited_git_selectors(
-    upstream: Path, tmp_path: Path, monkeypatch, step: str
+    upstream: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, step: str,
 ) -> None:
     anchor = _make_anchor(upstream, tmp_path / "anchor")
     decoy = _decoy(tmp_path)
@@ -394,6 +727,7 @@ def test_anchor_files_ignore_inherited_git_selectors(
         _git(anchor, "update-ref", "refs/heads/main", new, old)
     before = _decoy_state(decoy)
 
+    result: str | None
     with monkeypatch.context() as m:
         _point_git_at(m, decoy)
         if step == "refresh":
@@ -411,21 +745,23 @@ def test_anchor_files_ignore_inherited_git_selectors(
 
 
 def test_documented_recovery_command_works_from_any_directory(
-    upstream: Path, tmp_path: Path, monkeypatch
+    upstream: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The `refresh-failed` recovery in the CLI reference must name the
     anchor's git dir, so it works without first changing into the anchor."""
     doc = Path(__file__).resolve().parents[1] / "docs" / "cli-reference.md"
     row = next(ln for ln in doc.read_text(encoding="utf-8").splitlines()
                if ln.startswith("| `refresh-failed:"))
-    command = re.search(r"then run `(git [^`]+)`", row).group(1)
+    match = re.search(r"then run `(git [^`]+)`", row)
+    assert match is not None
+    command = match.group(1)
 
     anchor = _make_anchor(upstream, tmp_path / "anchor")
     old = _ref(anchor)
     lock = _lock_index_after_precheck(monkeypatch, anchor)
     _commit(upstream, "second", {"README.md": "v2\n"})
     try:
-        state, detail = bare_anchor_sync.sync_bare_anchor(str(anchor), "main")
+        _state, detail = bare_anchor_sync.sync_bare_anchor(str(anchor), "main")
     finally:
         lock.unlink(missing_ok=True)
     assert bare_anchor_files.status_of(detail) == "refresh-failed"
@@ -480,7 +816,9 @@ def test_bare_anchor_sync_uses_the_named_remote(upstream: Path, tmp_path: Path) 
     assert _ref(anchor) == new
 
 
-def test_is_bare_ignores_an_inherited_git_dir(upstream: Path, tmp_path: Path, monkeypatch) -> None:
+def test_is_bare_ignores_an_inherited_git_dir(
+    upstream: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     anchor = _make_anchor(upstream, tmp_path / "anchor")
     monkeypatch.setenv("GIT_DIR", str(upstream / ".git"))
 

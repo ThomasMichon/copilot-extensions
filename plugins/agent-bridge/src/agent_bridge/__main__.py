@@ -15,7 +15,8 @@ import shutil
 import subprocess
 import sys
 from datetime import datetime
-from typing import Any
+from collections.abc import Sequence
+from typing import TYPE_CHECKING, Any, cast
 
 from agent_procutil import (
     no_window_kwargs as _no_window_kwargs,
@@ -23,7 +24,6 @@ from agent_procutil import (
     windowless_daemon_kwargs as _windowless_daemon_kwargs,
 )
 
-from . import _peer_launch as _peer_launch_module
 from .install_paths import (
     effective_config_dir,
     install_dir as _install_dir,
@@ -31,10 +31,14 @@ from .install_paths import (
     systemd_unit_name,
 )
 
+if TYPE_CHECKING:
+    from .client import BridgeClient
+    from .models import PhasedTimeouts
+    from .render import StreamRenderer
+
 no_window_kwargs = _no_window_kwargs
 spawn_daemon = _spawn_daemon
 windowless_daemon_kwargs = _windowless_daemon_kwargs
-_peer_launch = _peer_launch_module
 install_dir = _install_dir
 
 if __name__ == "__main__":
@@ -57,7 +61,7 @@ def _exit_bridge_outage(exc: Exception) -> None:
     sys.exit(1)
 
 
-def _connection_identity(client, session_id: str) -> dict[str, Any]:
+def _connection_identity(client: BridgeClient, session_id: str) -> dict[str, Any]:
     ident: dict[str, Any] = {"session_id": session_id}
     try:
         s = client.get_session(session_id)
@@ -128,7 +132,7 @@ def _age_str(iso: str | None) -> str:
     return f"{secs // 3600}h{(secs % 3600) // 60}m"
 
 
-def _liveness_line(s: dict) -> str | None:
+def _liveness_line(s: dict[str, Any]) -> str | None:
     liveness = s.get("liveness")
     if not liveness:
         return None
@@ -139,22 +143,26 @@ def _liveness_line(s: dict) -> str | None:
         return f"STALLED - no output for {out_age} (channel alive)"
     if liveness == "disconnected":
         return "DISCONNECTED - transport down"
-    return liveness
+    return cast(str, liveness)
 
 
-def _get_client(*, ensure: bool = True, require_available: bool = False):
+def _get_client(
+    *, ensure: bool = True, require_available: bool = False, propagate_errors: bool = False,
+) -> BridgeClient:
     from .client import BridgeClient, BridgeClientError, BridgeConnectionError
 
-    if ensure and _ensure_daemon() is False and require_available:
+    if ensure and (globals().get("_ensure_daemon") or __getattr__("_ensure_daemon"))() is False and require_available:
         raise BridgeConnectionError("Bridge is unavailable before native prompt submission")
     client = BridgeClient.from_config()
     try:
         client.assert_client_supported()
     except BridgeClientError as exc:
+        if propagate_errors:
+            raise
         print(f"[FAIL] {exc.detail}", file=sys.stderr)
         sys.exit(3)
     except BridgeConnectionError:
-        if require_available:
+        if require_available or propagate_errors:
             raise
     return client
 
@@ -214,8 +222,8 @@ def _set_project_override(project: str | None) -> None:
 
 
 _PROJECT_CONSUMING_VERBS = frozenset({
-    "agents", "agent-show", "create", "machines", "send",
-    "observe-session", "session-observation-history", "observe-owner",
+    "agents", "agent-show", "create", "machines", "send", "list", "show",
+    "observe-session", "session-observation-history", "observe-owner", "potential-targets",
 })
 
 
@@ -228,6 +236,35 @@ def _guard_project_scope(parser: argparse.ArgumentParser, args: argparse.Namespa
     command = getattr(args, "command", None)
     if command in _PROJECT_CONSUMING_VERBS:
         return
+    if command in {"read", "wait"}:
+        from .bridge_observation_cli import selected
+
+        if selected(args):
+            return
+    if command == "resume":
+        from .bridge_resume_cli import selected as resume_selected
+
+        try:
+            if resume_selected(args):
+                return
+        except argparse.ArgumentTypeError as error:
+            parser.error(str(error))
+    if command == "stop":
+        from .bridge_stop_cli import selected as stop_selected
+
+        try:
+            if stop_selected(args):
+                return
+        except argparse.ArgumentTypeError as error:
+            parser.error(str(error))
+    if command == "end":
+        from .bridge_end_cli import selected as end_selected
+
+        try:
+            if end_selected(args):
+                return
+        except argparse.ArgumentTypeError as error:
+            parser.error(str(error))
     parser.error(
         f"--project {args.project!r} is not meaningful for '{command or '(no command)'}': "
         f"it scopes only the project-addressed verbs ({'/'.join(sorted(_PROJECT_CONSUMING_VERBS))}). Remove --project, or use one of those verbs."
@@ -262,11 +299,11 @@ def _sender_repo() -> str | None:
 def _caller_id_for(args: argparse.Namespace) -> str | None:
     explicit = getattr(args, "caller", None)
     if explicit:
-        return explicit
+        return cast(str, explicit)
     return _get_caller_id()
 
 
-def _phased_timeouts():
+def _phased_timeouts() -> PhasedTimeouts:
     from .models import PhasedTimeouts
 
     try:
@@ -295,7 +332,7 @@ def _startup_request_timeout(*, resume: bool = False, fresh_fallback: bool = Fal
     return one_round * rounds
 
 
-def _make_renderer(args: argparse.Namespace):
+def _make_renderer(args: argparse.Namespace) -> StreamRenderer:
     from .render import StreamRenderer
 
     expand = set(getattr(args, "expand", None) or [])
@@ -327,165 +364,93 @@ _COMING_UP_SETTLE_TIMEOUT = 180.0
 _COMING_UP_POLL_INTERVAL = 2.0
 
 
-from .config_cli import (  # noqa: F401
-    _cmd_config_adopt,
-    _cmd_config_migrate,
-    _cmd_config_remove,
-    _cmd_config_show,
-    _cmd_config_validate,
-    _cmd_doctor,
-    _print_registry_findings,
-    register_config_commands,
-)
-from .inventory_cli import (  # noqa: F401
-    _cmd_agent_show,
-    _cmd_agents,
-    _cmd_live_sessions,
-    _cmd_machines,
-    _launch_cli_mode_session,
-    _listing_project,
-    _live_session_summary_line,
-    _report_topology_errors,
-    register_inventory_commands,
-)
-from .service_process_cli import (  # noqa: F401
-    _acquire_ensure_lock,
-    _cmd_service,
-    _daemon_launch_argv,
-    _ensure_daemon,
-    _ensure_retired_daemon_exited,
-    _force_kill_agent_bridge_tree,
-    _kill_pid,
-    _launch_bridge_daemon,
-    _pid_from_lock,
-    _pid_is_agent_bridge,
-    _pid_on_port,
-    _print_reconcile_status,
-    _reap_abandoned_passive,
-    _reconcile_service_marker,
-    _release_ensure_lock,
-    _service_start,
-    _service_stop,
-    _spawn_detached_argv,
-    _spawn_detached_daemon,
-    _spawn_watchdog_replacement,
-    _systemd_available,
-    _wait_for_ensure_owner,
-    _watchdog_dead,
-    _win_task_exists,
-    register_service_control_commands,
-)
-from .service_process_state import (  # noqa: F401
-    _active_endpoint,
-    _active_endpoint_is_forward,
-    _active_endpoint_port,
-    _active_route,
-    _configured_port,
-    _listening_ports_for_pid,
-    _matching_routed_version,
-    _read_pid_file,
-    _reconcile_live_dynamic_daemon,
-    _same_endpoint,
-    _service_health_on_port,
-    _service_is_running,
-    _service_pid,
-    _service_port,
-    _service_process_is_live,
-    _undrain_service_at,
-    _wait_for_service_start,
-)
-from .service_start_cli import (  # noqa: F401
-    _ask_user_fields,
-    _bind_listen_socket,
-    _cmd_acp_connect,
-    _cmd_carrier,
-    _cmd_elevated,
-    _cmd_installer_readiness,
-    _cmd_remote,
-    _cmd_session_host_agent,
-    _cmd_session_status,
-    _cmd_start,
-    _cmd_status,
-    _cmd_token,
-    _cmd_version,
-    _dynamic_bind_requested,
-    register_service_start_commands,
-)
-from .session_lifecycle_cli import (  # noqa: F401
-    _agent_bridge_owner_root,
-    _agent_worktrees_launch_prefix,
-    _cmd_agent,
-    _cmd_answer,
-    _cmd_end,
-    _cmd_handoff,
-    _cmd_handoff_check,
-    _cmd_handoff_request,
-    _cmd_resume,
-    _cmd_stop,
-    register_session_lifecycle_commands,
-)
-from .session_maintenance_cli import (  # noqa: F401
-    _cmd_drain,
-    _cmd_gc,
-    _cmd_peek,
-    _cmd_session_usage,
-    _cmd_sessions,
-    _cmd_undrain,
-    _peek_iso,
-    register_session_maintenance_commands,
-)
-from .session_start_cli import (  # noqa: F401
-    _await_coming_up_settled,
-    _conflict_session_id,
-    _find_caller_session,
-    _render_head_guard_refusal,
-    _report_unavailable_read_target,
-    _resolve_read_target,
-    _resolve_read_worktree_session,
-    _reuse_existing,
-    _session_failure_detail,
-    _session_status_name,
-    _start_agent_session,
-    _wait_for_idle,
-    _wait_for_worktree_read_target,
-)
-from .session_streaming_cli import (  # noqa: F401
-    _cmd_attention_wait,
-    _cmd_read,
-    _cmd_result,
-    _cmd_wait,
-    _contract_changed_result,
-    _render_attention_result,
-    _stream_feed,
-    _turn_settled,
-    register_session_streaming_commands,
-)
-from .session_targeting_cli import (  # noqa: F401
-    _AgentSessionConflict,
-    _busy_session_message,
-    _caller_worktree_handle,
-    _cmd_create,
-    _cmd_send,
-    _deliver_to_live_session,
-    _live_message_delivery,
-    _live_message_kind,
-    _live_reply_to,
-    _live_sender_label,
-    _mark_resume_if_behind,
-    _match_agents,
-    _read_prompt_from_file,
-    _resolve_prompt,
-    _resolve_target,
-    _submit_and_stream,
-    _write_session_id_file,
-    register_session_targeting_commands,
-)
-from .venue_cli import (  # noqa: F401
-    _cmd_deploy,
-    _cmd_parity,
-    _fault_frontend_restart_hostindex_loss,
-    register_venue_commands,
-)
+_LAZY_SUBMODULES: dict[str, tuple[str, str | None]] = {
+    "_peer_launch": ("_peer_launch", None),
+    "_kill_pid": ("service_process_cli", "_kill_pid"),
+    **{name: ("config_cli", name) for name in (
+        "_cmd_config_adopt", "_cmd_config_migrate", "_cmd_config_remove",
+        "_cmd_config_show", "_cmd_config_validate", "_cmd_doctor",
+        "_print_registry_findings", "register_config_commands",
+    )},
+    **{name: ("inventory_cli", name) for name in (
+        "_cmd_agent_show", "_cmd_agents", "_cmd_live_sessions", "_cmd_machines",
+        "_launch_cli_mode_session", "_listing_project", "_live_session_summary_line",
+        "_report_topology_errors", "register_inventory_commands",
+    )},
+    **{name: ("service_process_cli", name) for name in (
+        "_acquire_ensure_lock", "_cmd_service", "_daemon_launch_argv", "_ensure_daemon",
+        "_ensure_retired_daemon_exited", "_force_kill_agent_bridge_tree",
+        "_launch_bridge_daemon", "_pid_from_lock", "_pid_is_agent_bridge",
+        "_pid_on_port", "_print_reconcile_status", "_reap_abandoned_passive",
+        "_reconcile_service_marker", "_release_ensure_lock", "_service_start",
+        "_service_stop", "_spawn_detached_argv", "_spawn_detached_daemon",
+        "_spawn_watchdog_replacement", "_systemd_available", "_wait_for_ensure_owner",
+        "_watchdog_dead", "_win_task_exists", "register_service_control_commands",
+    )},
+    **{name: ("service_process_state", name) for name in (
+        "_active_endpoint", "_active_endpoint_is_forward", "_active_endpoint_port",
+        "_active_route", "_configured_port", "_listening_ports_for_pid",
+        "_matching_routed_version", "_read_pid_file", "_reconcile_live_dynamic_daemon",
+        "_same_endpoint", "_service_health_on_port", "_service_is_running",
+        "_service_pid", "_service_port", "_service_process_is_live",
+        "_undrain_service_at", "_wait_for_service_start",
+    )},
+    **{name: ("service_start_cli", name) for name in (
+        "_ask_user_fields", "_bind_listen_socket", "_cmd_acp_connect", "_cmd_carrier",
+        "_cmd_elevated", "_cmd_installer_readiness", "_cmd_remote",
+        "_cmd_session_host_agent", "_cmd_session_status", "_cmd_start", "_cmd_status",
+        "_cmd_token", "_cmd_version", "_dynamic_bind_requested",
+        "register_service_start_commands",
+    )},
+    **{name: ("session_lifecycle_cli", name) for name in (
+        "_agent_bridge_owner_root", "_agent_worktrees_launch_prefix", "_cmd_agent",
+        "_cmd_answer", "_cmd_end", "_cmd_handoff", "_cmd_handoff_check",
+        "_cmd_handoff_request", "_cmd_resume", "_cmd_stop",
+        "register_session_lifecycle_commands",
+    )},
+    **{name: ("session_maintenance_cli", name) for name in (
+        "_cmd_drain", "_cmd_gc", "_cmd_peek", "_cmd_session_usage", "_cmd_sessions",
+        "_cmd_undrain", "_peek_iso", "register_session_maintenance_commands",
+    )},
+    **{name: ("session_start_cli", name) for name in (
+        "_await_coming_up_settled", "_conflict_session_id", "_find_caller_session",
+        "_render_head_guard_refusal", "_report_unavailable_read_target",
+        "_resolve_read_target", "_resolve_read_worktree_session", "_reuse_existing",
+        "_session_failure_detail", "_session_status_name", "_start_agent_session",
+        "_wait_for_idle", "_wait_for_worktree_read_target",
+    )},
+    **{name: ("session_streaming_cli", name) for name in (
+        "_cmd_attention_wait", "_cmd_read", "_cmd_result", "_cmd_wait",
+        "_contract_changed_result", "_render_attention_result", "_stream_feed",
+        "_turn_settled", "register_session_streaming_commands",
+    )},
+    **{name: ("session_targeting_cli", name) for name in (
+        "_AgentSessionConflict", "_busy_session_message", "_caller_worktree_handle",
+        "_cmd_create", "_cmd_send", "_deliver_to_live_session",
+        "_live_message_delivery", "_live_message_kind", "_live_reply_to",
+        "_live_sender_label", "_mark_resume_if_behind", "_match_agents",
+        "_read_prompt_from_file", "_resolve_prompt", "_resolve_target",
+        "_submit_and_stream", "_write_session_id_file",
+        "register_session_targeting_commands",
+    )},
+    **{name: ("venue_cli", name) for name in (
+        "_cmd_deploy", "_cmd_parity", "_fault_frontend_restart_hostindex_loss",
+        "register_venue_commands",
+    )},
+}
+
+
+def __getattr__(name: str) -> Any:
+    entry = _LAZY_SUBMODULES.get(name)
+    if entry is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    import importlib
+
+    module_name, attr_name = entry
+    module = importlib.import_module(f".{module_name}", __package__)
+    value = module if attr_name is None else getattr(module, attr_name)
+    globals()[name] = value
+    return value
 
 
 class _LazyVersionAction(argparse.Action):
@@ -495,21 +460,26 @@ class _LazyVersionAction(argparse.Action):
     front, forcing the ``importlib.metadata`` lookup on every invocation
     regardless of subcommand)."""
 
-    def __init__(self, option_strings, dest=argparse.SUPPRESS,
-                 default=argparse.SUPPRESS, help=None):
+    def __init__(
+        self, option_strings: Sequence[str], dest: str = argparse.SUPPRESS,
+        default: Any = argparse.SUPPRESS, help: str | None = None,
+    ) -> None:
         super().__init__(
             option_strings=option_strings, dest=dest, default=default,
             nargs=0, help=help,
         )
 
-    def __call__(self, parser, namespace, values, option_string=None):
+    def __call__(
+        self, parser: argparse.ArgumentParser, namespace: argparse.Namespace,
+        values: str | Sequence[Any] | None, option_string: str | None = None,
+    ) -> None:
         from . import __version__
 
         parser._print_message(f"{parser.prog} {__version__}\n", sys.stdout)
         parser.exit()
 
 
-def build_parser() -> argparse.ArgumentParser:
+def _base_parser() -> tuple[argparse.ArgumentParser, argparse._SubParsersAction[Any]]:
     parser = argparse.ArgumentParser(prog="agent-bridge", description="Persistent inter-agent communication service")
     parser.add_argument(
         "--version",
@@ -525,34 +495,96 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="REPO",
         help="Scope project-addressed verbs to REPO instead of the caller's cwd project. For send/create the remote worktree resolve targets REPO; for agents/machines the displayed catalog is filtered to REPO. Injected by the `<repo> <slug>` router.",
     )
-    sub = parser.add_subparsers(dest="command")
-    from . import attention_cli, owner_membership_cli, session_observation_cli
+    return parser, parser.add_subparsers(dest="command")
+
+
+def _select_fast_read_verb(tokens: Sequence[str]) -> str | None:
+    """Return the read-only verb when argv can use a lean subparser."""
+    idx = 0
+    n = len(tokens)
+    while idx < n:
+        tok = tokens[idx]
+        if tok in ("-h", "--help", "--version"):
+            return None
+        if tok in ("--project", "-p"):
+            idx += 2
+            continue
+        if tok.startswith("--project=") or tok == "--json":
+            idx += 1
+            continue
+        if tok.startswith("-"):
+            return None
+        return tok if tok in ("list", "show", "potential-targets", "sessions", "status", "version") else None
+    return None
+
+
+def _build_fast_read_parser(verb: str) -> argparse.ArgumentParser:
+    parser, sub = _base_parser()
+    if verb in ("list", "show", "potential-targets"):
+        from .bridge_listing_cli import register as register_bridge_listing
+
+        register_bridge_listing(sub)
+        return parser
+    if verb == "sessions":
+        from .cli_convergence import augment_bridge_parser
+        from .session_maintenance_cli import register_session_maintenance_commands
+
+        register_session_maintenance_commands(sub)
+        augment_bridge_parser(sub)
+        return parser
+    from .service_start_cli import register_service_start_commands
+
+    register_service_start_commands(sub)
+    return parser
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser, sub = _base_parser()
+    from . import attention_cli, owner_membership_cli, pending_queue_cli, session_observation_cli
     attention_cli.register_attention_commands(sub)
+    pending_queue_cli.register_commands(sub)
     session_observation_cli.register_commands(sub)
     owner_membership_cli.register_commands(sub)
-    register_service_start_commands(sub)
-    register_config_commands(sub)
-    register_venue_commands(sub)
-    register_service_control_commands(sub)
-    register_inventory_commands(sub)
-    register_session_maintenance_commands(sub)
-    register_session_targeting_commands(sub)
-    register_session_streaming_commands(sub)
-    register_session_lifecycle_commands(sub)
+    __getattr__("register_service_start_commands")(sub)
+    __getattr__("register_config_commands")(sub)
+    __getattr__("register_venue_commands")(sub)
+    __getattr__("register_service_control_commands")(sub)
+    __getattr__("register_inventory_commands")(sub)
+    from .bridge_listing_cli import register as register_bridge_listing
+    register_bridge_listing(sub)
+    __getattr__("register_session_maintenance_commands")(sub)
+    __getattr__("register_session_targeting_commands")(sub)
+    __getattr__("register_session_streaming_commands")(sub)
+    __getattr__("register_session_lifecycle_commands")(sub)
     from .acquisition_cli import register as register_acquisition
     register_acquisition(sub)
     from .relationship_cli import register as register_relationship
     register_relationship(sub)
     from .receiving_cli import register as register_receiving_support
     register_receiving_support(sub)
+    from .cli_convergence import augment_bridge_parser
+    augment_bridge_parser(sub)
     return parser
 
 
+_DEFAULT_BUILD_PARSER = build_parser
+
+
 def main(argv: list[str] | None = None) -> None:
-    parser = build_parser()
+    from .cli_convergence import maybe_handle_dry_run, rewrite_legacy_argv
+    from .posix_fd_state import scrub_posix_fd_state
+
+    # An SSH-hosted carrier/daemon must not pass sshd's descriptor carrier on.
+    scrub_posix_fd_state()
+    argv = rewrite_legacy_argv(argv)
+    effective_tokens = sys.argv[1:] if argv is None else argv
+    fast_verb = _select_fast_read_verb(effective_tokens) if build_parser is _DEFAULT_BUILD_PARSER else None
+    parser = _build_fast_read_parser(fast_verb) if fast_verb is not None else build_parser()
     args = parser.parse_args(argv)
     _set_project_override(getattr(args, "project", None))
     _guard_project_scope(parser, args)
+    if maybe_handle_dry_run(args):
+        return
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(name)s] %(levelname)s: %(message)s")
 

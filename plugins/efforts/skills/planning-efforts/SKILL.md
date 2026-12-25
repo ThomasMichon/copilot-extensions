@@ -21,11 +21,7 @@ description: >
 
 # Planning Efforts
 
-Use the exact `argv[0]` from the agent-worktrees session command catalog for
-state-root and worktree operations below. Replace
-`<agent-worktrees catalog argv[0]>` with the raw path and quote it at each
-shell call site on POSIX; in PowerShell invoke it as
-`& "<agent-worktrees catalog argv[0]>" <args>`.
+Invoke `agent-worktrees` directly on `PATH` (`~/.local/bin`, with `.local/bin/` in the session folder available as a compatibility forwarder when `PATH` was not inherited).
 
 An **effort** is a planning folder under `efforts/` representing a stretch of
 work. It is the workspace *around* tracked work — deliberately not named
@@ -57,7 +53,7 @@ registered as an agent-worktrees harness. If `agent-worktrees` is installed,
 ask it whether this repo redirects personal state to a bound knowledge repo:
 
 ```bash
-<agent-worktrees catalog argv[0]> state-root        # optional; prints the effort home when available
+agent-worktrees state-root        # optional; prints the effort home when available
 ```
 
 - **Command unavailable** → use the current repo root as the effort home.
@@ -67,7 +63,7 @@ ask it whether this repo redirects personal state to a bound knowledge repo:
 - **Non-zero exit** → if the repo requires an external state root, stop and bind
   the knowledge repo first; otherwise use the current repo root.
 
-`<agent-worktrees catalog argv[0]> state-root --json` gives the full resolution (`source`, `repo`,
+`agent-worktrees state-root --json` gives the full resolution (`source`, `repo`,
 `stateless`, `requires_external`, `bound`) when you need to explain where the
 effort landed. All `efforts/` paths below are relative to the resolved effort
 home.
@@ -90,20 +86,16 @@ If no addendum exists, the effort home has not adopted efforts yet — use the
 
 ## Bind the active worktree when agent-worktrees is available
 
-The efforts plugin remains standalone, but an agent-worktrees-managed worktree
-can durably bind its current objective to one canonical effort. Use the exact
-`argv[0]` from the agent-worktrees session command catalog for every
-`effort-focus` operation below. Replace
-`<agent-worktrees catalog argv[0]>` with that raw path and quote it at the shell
-call site on POSIX; in PowerShell invoke it as
-`& "<agent-worktrees catalog argv[0]>" <args>`.
+The efforts plugin remains standalone, but an `agent-worktrees`-managed worktree
+can durably bind its current objective to one canonical effort via `agent-worktrees`
+on `PATH`.
 
 After the effort's Participants/Coordination and Plan/Validation Plan are filled
 in, use the participant exactly as its table label and the slice exactly as its
 Plan heading:
 
 ```
-<agent-worktrees catalog argv[0]> effort-focus bind efforts/active/<slug>/README.md \
+agent-worktrees effort-focus bind efforts/active/<slug>/README.md \
   --participant "<declared participant>" \
   --slice "<declared phase or slice>"
 ```
@@ -114,7 +106,7 @@ Plan heading:
   unbound. Never invent a participant/slice merely to satisfy the command, and
   never hand-edit the worktree record.
 - **A binding already exists** → inspect it with
-  `<agent-worktrees catalog argv[0]> effort-focus show --json`. Reuse it when it
+  `agent-worktrees effort-focus show --json`. Reuse it when it
   names this objective; pass
   `--replace` only when the effort records an explicit replacement or slice
   transition.
@@ -212,15 +204,23 @@ another authorized avenue progresses. Explicit all-work holds remain binding.
 
 - Fill **Context** (background + sourced issues/plans), **Plan** (phased,
   checklisted), and **Validation Plan**.
-- **Keep the README a lean map (budget ~40 KB);** agents re-enter it after every
-  new context window, resumption and merge. One-line Plan items (state, summary,
-  link); journal PR-by-PR history instead of growing a checkbox. Extract a large
-  phase body to a sibling `<effort-folder>/<phase>.md` read only when working
-  that phase. Link out *and* back; no orphan sub-docs.
-- **Journal in dated files early.** Once the inline Journal passes ~100 lines,
-  move entries to `<effort-folder>/journal/<YYYY>/MM.DD <title>.md` (one per day
-  or notable entry) and keep the README Journal section a **thin chronological
-  index** linking them newest-first. Link out *and* back; no orphan entries.
+- **Keep the README a lean map (hard target `<= 150 lines`);** agents re-enter it
+  after every new context window, resumption, and merge. Pin the canonical
+  `## Goal` at the top, keep Plan items one line each (state, summary, link),
+  and extract detailed design specs to `docs/` or sibling `<effort-folder>/<phase>.md`
+  files read only when working that phase. Link out *and* back; no orphan sub-docs.
+- **Journal in dated files early.** Keep inline Journal entries brief; once past
+  ~30 lines, move entries to `<effort-folder>/journal/<YYYY>/MM.DD <title>.md`
+  and keep the README Journal section a **thin chronological index**.
+- **Goal-binding & detour cap (anti-spaghetti rule):** Before starting a slice or
+  opening a PR, verify which exact `Plan` / `Validation Plan` checkbox it closes.
+  Cap inline detours at **depth 1 (`<= 15 minutes`)**; if a review comment or
+  incidental discovery calls for a new CLI verb, guard, or subsystem outside the
+  root Goal, file/park an issue instead of expanding the effort inline.
+- **Prefer native checkpoints over `effort-agendas`:** Use the lean Effort
+  `README.md` checklist plus native `session_artifacts` (`checkpoint.md`) for
+  in-session state; `driving-effort-agendas` (`agenda_cli.py`) is deprecated for
+  new efforts.
 - **Never prescribe whole-tree re-reads** in a plan step ("read the entire parent
   effort"); name the sections or sub-docs the step needs.
 - **Be validation-driven:** every effort carries an implementation plan *and* a
@@ -249,7 +249,7 @@ gate before executing:
    approves; auto-merge merges it.
 3. **Sync forward** — pull the worktree onto the merged (squashed) default branch
    so execution builds *on top of* the reviewed plan. In an agent-worktrees repo,
-   use `<agent-worktrees catalog argv[0]> git sync` (see the
+   use `agent-worktrees git sync` (see the
    `agent-worktrees:git-collaboration` skill); otherwise
    use the repo's normal pull-forward command. Then begin executing the Plan.
 
@@ -321,27 +321,12 @@ An assignment to finish the full effort retains that full acceptance gate.
 
 In particular, **opening or pushing a reviewable change is not a stopping
 point** — it's mid-flight. Once a PR (or equivalent reviewable gate) exists,
-stay on it: watch for the verdict, and act on it immediately — once the
-target repo's own documented verdict/merge gate is satisfied (read that
-repo's own CONTRIBUTING-equivalent doc for what "satisfied" actually means
-there; many repos' automated reviewers never render a literal `Approve` on
-certain PRs — e.g. a repo owner's own self-merge PRs — and define a
-different passing shape instead, such as a clean non-blocking review with no
-Medium/High finding left open), merge; otherwise address requested changes
-and re-push, or resolve a conflict — through to merge, then continue with
-the effort's next Plan item. Do not assume "wait for Approve" as a universal
-rule, and do not trust a generic tooling field (e.g. a raw `eligible`/
-`reason` pair) over that repo's own documented verdict-shape when the two
-disagree (`agent-worktrees`'s own `pr-workflow.md` reference, "Default
-conduct: drive every PR you open through to merge," covers this in more
-detail, including a precedent (`ThomasMichon/copilot-extensions#3638`)
-where exactly this confusion stalled *merging* an already-converged PR for
-roughly 90 minutes past the point the target repo's own docs already called
-done — a separate problem from why that PR's review took 25 rounds to
-converge in the first place, which was carried-over review findings not
-clearing after being fixed, not this verdict/bypass confusion).
-Journal the outcome as you go so the next slice starts from a durable record,
-not from memory of what "should" happen next.
+stay on it: watch for the verdict, act on requested changes or conflicts, and
+merge as soon as the target repo's own documented verdict and CI gates pass
+(read its `CONTRIBUTING.md`; some repos accept a clean non-blocking review with
+zero Medium/High findings rather than a literal `Approve` — follow the repo's
+documented rule rather than a generic `eligible` flag). Journal the outcome,
+then immediately continue with the effort's next Plan item.
 
 **Stop short of driving further only for a genuine blocker:**
 
@@ -423,7 +408,7 @@ change that realizes it.
    the ranges you need. The prose stays authoritative; the digest says where to
    look. A small README may be read whole.
 2. When agent-worktrees is available, inspect
-   `<agent-worktrees catalog argv[0]> effort-focus show --json` and bind this
+   `agent-worktrees effort-focus show --json` and bind this
    effort/slice if it is not already the worktree's active focus.
 3. Pick up from the last incomplete checklist item / Journal entry. The effort
    is self-contained by design — a fresh agent session resumes from its files.
@@ -452,58 +437,38 @@ change that realizes it.
    *what happened*, not living documentation.
 7. Land the archive change through the repo's normal review and merge gate.
 8. From the still-bound managed worktree, release with
-   `<agent-worktrees catalog argv[0]> effort-focus release --completed`, then
+   `agent-worktrees effort-focus release --completed`, then
    finalize the worktree. The command verifies `Status: Done` and every resolved
    Plan/Validation Plan checkbox on the effort README, whether it is still at the
    active path or already at the standard flat or by-repo dated archive path. If
    responsibility moves instead, name the receiving tracked objective with
-   `<agent-worktrees catalog argv[0]> effort-focus release --transfer
+   `agent-worktrees effort-focus release --transfer
    "<issue/effort>"`.
 
 ## Anti-patterns
 
 - ❌ Acting before reading the repo's addendum (you'll use the wrong grouping /
   participants).
-- ❌ New planning docs outside `efforts/` for fresh planning work → start an
-  effort.
-- ❌ Paraphrasing the premise instead of capturing the **Request** verbatim.
-- ❌ Writing or updating an effort README from operator input without
-  validating the capture against the operator's actual words before moving
-  on — silently dropping a constraint, softening a decision into an open
-  question, or adding unrequested scope.
-- ❌ Letting agent-recommended Plan/Validation Plan/Context items blend in,
-  undemarcated, with operator-requested ones.
-- ❌ Letting a multi-round verbatim Request balloon inline instead of
-  summarizing the gist and moving the full exchange to
-  `inception-transcript.md`.
-- ❌ Letting the conversation, not the README, hold effort state.
-- ❌ Journaling a real **private/internal** repo or system name, a private
-  cross-org reference, or unabstracted incident narrative into a
-  public-facing effort — abstract the specifics or route the precise record
-  to a private knowledge repo instead. (A fully-qualified reference to a
-  genuinely *public* repo remains expected traceability, not a leak.)
+- ❌ New planning docs outside `efforts/` for fresh planning work, or naming an
+  effort `feature-*` / `bug-*` / `task-*`.
+- ❌ Paraphrasing the premise instead of capturing **Request** verbatim, or
+  failing to re-validate the capture against the operator's actual words.
+- ❌ Letting agent-recommended items blend in undemarcated with operator requests,
+  or letting a multi-round Request balloon inline instead of moving full history
+  to `inception-transcript.md`.
+- ❌ Letting the conversation, not the README, hold effort state — or letting the
+  README balloon past ~150 lines instead of extracting phase sub-docs (`<effort-folder>/<phase>.md`).
+- ❌ Journaling a real **private/internal** repo/system name, cross-org reference,
+  or unabstracted incident narrative into a public-facing effort (abstract it or
+  route to a private knowledge repo; public cross-repo refs remain valid).
 - ❌ Clearing `follow_up` manually while an open effort remains bound, or
   dropping the binding without verified completion or a named transfer.
-- ❌ Cross-repo issues linking this repo's effort paths.
-- ❌ Duplicating the *same* effort in two repos with no canonical source — in a
-  hybrid split, the **public generalized** effort is canonical and the private,
-  fuller one links to it (don't let two copies drift into two sources of truth).
-- ❌ Authoring an effort **here** for work that is genuinely *about a target repo
-  that has adopted `efforts/`* — build it in the target (as a good citizen) or
-  use the hybrid split, rather than reflexively keeping it local.
-- ❌ Naming an effort `feature-*` / `bug-*` / `task-*`.
-- ❌ Putting participant-specific mechanics in the core schema — keep them in
-  `## Participants` and the addendum, so the pattern stays portable.
-- ❌ Starting execution before the plan clears its review gate when automated
-  review is available (submit the effort PR → merge → sync forward → *then*
-  execute).
-- ❌ Recording an in-flight PR the current commit is itself opening (a catch-22) —
-  record a PR only once it has merged.
-- ❌ Thrashing the effort with a PR per checkbox — batch edits to direction
-  changes, phase boundaries, or commits that need pushing anyway.
-- ❌ Letting the README balloon with every phase's full detail inline — extract
-  large phases/slices to linked sibling sub-docs (`<effort-folder>/<phase>.md`) and keep the
-  Plan a map, so a resuming agent loads only the phase it is working.
-- ❌ Stopping after opening or pushing a reviewable change and waiting to be
-  re-prompted — stay on it through review, consent, and merge before moving on
-  or ending the turn.
+- ❌ Cross-repo issues linking this repo's effort paths, or duplicating an effort
+  across two repos with no canonical source (prefer building in an adopted target
+  or using the public-canonical hybrid split).
+- ❌ Putting participant-specific mechanics in the core schema rather than
+  `## Participants` and the addendum.
+- ❌ Starting execution before clearing an available automated review gate,
+  recording an in-flight PR in the commit that opens it, or thrashing a PR per checkbox.
+- ❌ Stopping after opening or pushing a PR instead of driving it through review
+  and merge before moving on.

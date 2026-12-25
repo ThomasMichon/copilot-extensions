@@ -35,12 +35,15 @@ SUPPORT_FILES = (
     "installer_engine_uninstall_controllers.py",
     "installer_engine_commands.py", "installer_engine_stop.py",
     "installer_engine_process.py",
+    "bootstrap-protected-install.sh",
+    "bootstrap-uv.sh", "bootstrap-uv.ps1", "installer-instance-python-version.txt",
 )
 _NATIVE_BEGIN = "# native-executable:begin"
 _NATIVE_END = "# native-executable:end"
 PYTHON_FILES = (
     "installer_engine.py", "installer_engine_health.py", "runtime_launcher.py", "installer_driver.py",
-    "install_source.py", "runtime_application_install.py",
+    "install_source.py", "runtime_application_install.py", "runtime_application_artifacts.py",
+    "runtime_application_qualification.py",
     "installer_wheel_inputs.py",
     "installer_wheel_snapshot.py",
     "installer_wheel_acquisition.py",
@@ -49,28 +52,109 @@ PYTHON_FILES = (
     "installer_packaging_seed.py",
     "installer_source_build.py",
     "installer_source_wheel_cache.py",
+    "installer_provider_roots.py",
+    "installer_protected_source.py",
+    "installer_native_executable.py",
 )
 PYTHON_ADOPTERS = (
     "agent-worktrees", "agent-vault", "agent-pull-requests", "agent-ssh",
     "agent-codespaces", "agent-logger", "agent-bridge",
     "agent-dispatch", "agent-mcp", "agent-index",
-    "budget-guidance", "agent-machines", "agent-containers",
+    "agent-machines", "agent-containers",
 )
 STANDALONE_PYTHON_ADOPTERS = ("worktree-manager", "libs/update-driver")
 STANDALONE_NATIVE_ADOPTERS = (
     "libs/update-driver", "plugins/agent-mcp", "plugins/agent-machines",
-    "plugins/agent-containers", "plugins/budget-guidance", "plugins/agent-worktrees",
+    "plugins/agent-containers", "plugins/agent-worktrees",
 )
 STANDALONE_NATIVE_FILES = (*FILES, *SUPPORT_FILES)
 STANDALONE_NATIVE_EXTRA_FILES = {
-    "plugins/agent-machines": ("runtime_launcher.py",),
-    "plugins/agent-worktrees": ("bootstrap-uv.ps1",),
+    "libs/update-driver": ("bootstrap-capture.ps1", "bootstrap-capture.exe"),
+    "plugins/agent-worktrees": ("native_capture.sh",),
+    "plugins/agent-mcp": (
+        "native_owned.sh", "native_capture.sh", "bootstrap-capture.ps1", "bootstrap-capture.exe",
+        "installer_pip_index.py",
+    ),
+    "plugins/agent-containers": (
+        "native_capture.sh", "bootstrap-capture.ps1", "bootstrap-capture.exe",
+        "installer_pip_index.py",
+    ),
+    "plugins/agent-machines": (
+        "runtime_launcher.py", "native_capture.sh", "bootstrap-capture.ps1", "bootstrap-capture.exe",
+        "installer_pip_index.py",
+    ),
 }
+NATIVE_SOURCE_ALIASES: dict[str, dict[str, str]] = {}
+NATIVE_SUPPORT_FILES = {
+    "plugins/agent-pull-requests": (
+        "bootstrap-uv.sh", "native_owned.sh", "native_capture.sh",
+        "bootstrap-uv.ps1", "bootstrap-capture.ps1", "bootstrap-capture.exe",
+    ),
+    "plugins/agent-ssh": (
+        "native_capture.sh", "installer_pip_index.py",
+        "resolve_effective_config.py", "config_schema.py", "config_yaml.py",
+    ),
+    "plugins/agent-logger": (
+        "bootstrap-uv.sh", "native_owned.sh", "native_capture.sh",
+        "bootstrap-uv.ps1", "bootstrap-capture.ps1", "bootstrap-capture.exe",
+        "installer_pip_index.py",
+    ),
+    "plugins/agent-codespaces": (
+        "bootstrap-uv.sh", "native_owned.sh", "native_capture.sh",
+        "bootstrap-uv.ps1", "bootstrap-capture.ps1", "bootstrap-capture.exe",
+        "installer_pip_index.py",
+    ),
+    "plugins/agent-bridge": (
+        "bootstrap-uv.sh", "bootstrap-uv.ps1", "bootstrap-capture.ps1", "bootstrap-capture.exe",
+        "native_owned.sh", "native_capture.sh", "installer_pip_index.py",
+        "resolve_effective_config.py", "config_schema.py", "config_yaml.py",
+    ),
+    "plugins/agent-vault": (
+        "installer_pip_index.py", "bootstrap-uv.sh", "installer-instance-python-version.txt",
+        "native_owned.sh", "native_capture.sh",
+        "bootstrap-uv.ps1", "bootstrap-capture.ps1", "bootstrap-capture.exe",
+    ),
+    "plugins/agent-dispatch": ("installer_pip_index.py",),
+    "plugins/agent-index": (
+        "installer_pip_index.py", "bootstrap-uv.sh", "native_owned.sh", "native_capture.sh",
+        "bootstrap-uv.ps1", "bootstrap-capture.ps1", "bootstrap-capture.exe",
+    ),
+}
+
+
+def native_source(canonical_dir: Path, name: str) -> Path:
+    """Resolve native support from its existing canonical implementation owner."""
+    if name in {"native_owned.sh", "native_capture.sh"}:
+        return canonical_dir.parent / "agent-procutil/src/agent_procutil" / name
+    if name in {"resolve_effective_config.py", "config_schema.py", "config_yaml.py"}:
+        return canonical_dir.parent.parent / "plugins/agent-index/scripts" / name
+    return canonical_dir / name
 
 
 def native_files(consumer: Path, repo: Path) -> tuple[str, ...]:
     relative = consumer.relative_to(repo).as_posix()
+    if relative in NATIVE_SUPPORT_FILES:
+        return NATIVE_SUPPORT_FILES[relative]
     return (*STANDALONE_NATIVE_FILES, *STANDALONE_NATIVE_EXTRA_FILES.get(relative, ()))
+DIAGNOSTICS_ADOPTERS = ("agent-worktrees",)
+DIAGNOSTICS_FILES = ("installer-diagnostics.ps1", "installer-diagnostics-native.cs",
+                    "installer-diagnostics.sh",
+                     "installer_diagnostics.py", "installer_diagnostics_files.py")
+
+
+def diagnostics_pairs(repo: Path) -> list[tuple[Path, Path]]:
+    adopters = tuple(name for name in DIAGNOSTICS_ADOPTERS
+                     if os.path.lexists(repo / "plugins" / name))
+    pairs = [
+        (repo / "libs" / "installer-engine" / name, repo / "plugins" / plugin / "scripts" / name)
+        for plugin in adopters for name in DIAGNOSTICS_FILES
+    ]
+    pairs.extend(
+        (repo / "libs" / "update-telemetry" / "src" / "update_telemetry" / "redact.py",
+         repo / "plugins" / plugin / "scripts" / "installer_diagnostics_redact.py")
+        for plugin in adopters
+    )
+    return pairs
 
 
 def standalone_python_adopter_dirs(repo: Path) -> tuple[Path, ...]:
@@ -85,7 +169,10 @@ def python_adopter_dirs(repo: Path, *, plugins: tuple[str, ...] | None = None) -
 
 
 def native_adopter_dirs(repo: Path) -> tuple[Path, ...]:
-    return tuple(repo / name for name in STANDALONE_NATIVE_ADOPTERS if os.path.lexists(repo / name))
+    return tuple(
+        repo / name for name in (*STANDALONE_NATIVE_ADOPTERS, *NATIVE_SUPPORT_FILES)
+        if os.path.lexists(repo / name)
+    )
 
 
 INSTALLER_SCRIPTS = ("install.ps1", "install.sh")
@@ -114,7 +201,6 @@ HUMAN_STANDALONE_ENTRYPOINTS = {
     "agent-containers": "init.ps1",
     "agent-mcp": "init.ps1",
     "agent-machines": "init.ps1",
-    "budget-guidance": "install.ps1",
 }
 
 

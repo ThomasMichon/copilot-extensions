@@ -5,7 +5,7 @@
 - **Scope:** leaf (a child of the
   [agent-dispatch](../README.md) plugin vision)
 - **Status:** Draft
-- **Last revised:** 2026-10-25
+- **Last revised:** 2026-12-01
 - **Reality docs:** [`docs/architecture.md`](../../../../docs/architecture.md) ·
   `plugins/agent-dispatch/` · `plugins/agent-worktrees/`
 
@@ -14,7 +14,8 @@
 A reviewer loop turns one target change into one durable collaboration between
 its submitter and a reviewer. The submitter improves the change; the reviewer
 renders timely, explicit verdicts and actionable feedback; the loop preserves
-their shared context until the change lands or is deliberately abandoned.
+their shared context until the change lands, is abandoned, or meets the
+review flow's explicit inactivity policy.
 
 The review is not a sequence of disposable jobs. It is one long-lived dispatch
 task embodied by one worktree-identified reviewer in any supported fabric venue
@@ -159,6 +160,21 @@ resumes the same reviewer to inspect only what changed. Approval continues
 toward policy-allowed landing, while conflicts or unmet checks remain explicit
 shared blockers.
 
+### operator-directed-maintainer-replacement
+
+A reviewer acting under the target repository's Maintainer `land=self` policy
+may create a replacement for another contributor's open PR only when the
+current operator directly names the source PR and explicitly directs the
+replacement or closure. Preserve the contributor's credit and link the source
+PR. Unless the operator directs otherwise, keep the source open through the
+replacement's required review, checks, and merge, then close only that named
+source PR. The close goes through the host's normal permission check, which
+may approve it automatically under the host's settings. That approval is not
+operator direction: the agent still needs the operator's direct instruction
+for that PR, and a repository can configure such closes to be refused. A
+refused or declined close leaves the PR open. This does not
+bypass the repository's review, CI, branch-protection, or merge rules.
+
 ## Behaviors
 
 ### reuse-before-replacement
@@ -230,11 +246,29 @@ to card merely for ordinary unanswered waiting.
 
 ### settle-and-release
 
-Merge or deliberate abandonment records the review's terminal resolution,
-retires its reviewer session, and releases its worktree allocation through the
-parent vision's reclamation guarantees. If the target later becomes reviewable
-again after terminal settlement, it begins a new review generation rather than
-reviving a released lineage.
+A verdict ends a round, not the assignment. The task suspends; its worker
+stops and frees a slot. The next revision resumes the same task, worktree and
+conversation. The reviewer does not submit the task just because it posted an
+approval or requested changes. Suspension must not lose a ready landing
+action: when policy assigns landing to the reviewer, a ready-to-merge signal
+resumes that same reviewer without waiting for another author edit. Where
+the author or automation owns landing, it remains their action.
+
+The reviewer flow, not core Dispatch, determines when review work is over.
+It verifies that the target merged, was abandoned, or meets its stale-PR
+policy (for example, more than seven days without an author update). A stale
+verdict, a worker timeout or missing forge data is not a stale PR.
+
+On merge the assigned reviewer wakes for closeout. Before submitting it
+settles downstream claims and finalizes its work: it may hard-reset and
+remove its **own disposable candidate checkout**, not the driver's assigned
+worktree or an author's branch. Any edits the reviewer owns as deliverables
+must land through the normal PR flow. The driver's worktree is now cleanable
+on acceptance but still assigned; rejection resumes the same reviewer there,
+recreating disposable state as needed. Only a completed or abandoned task, or an
+explicit release for reassignment, may give up its worktree. A forge merge
+is not itself task completion. If the target becomes reviewable again after
+terminal settlement, it begins a new review generation.
 
 ## Non-Goals / Boundaries
 
@@ -245,12 +279,14 @@ reviving a released lineage.
 - Retry policy does not permit overlapping reviewers or duplicate verdicts.
 - Reviewer automation does not edit a contributor-owned branch unless the
   repository policy and contributor authorization explicitly permit it.
-- Reviewer or backlog automation never closes, supersedes, or replaces
-  another author's open pull request with a competing PR under its own
-  identity -- including when the original branch cannot be updated (a fork,
-  or a protected/deleted branch). The correct response is constructive review
-  feedback and a recorded blocked-on-external-work outcome (or steering card)
-  for a maintainer to reconcile, never unilaterally landing a replacement.
+- **Default: no unattended supersession.** Reviewer or backlog automation
+  does not close, supersede, or replace another author's open pull request on
+  its own -- including when the original branch cannot be updated (a fork, or
+  a protected/deleted branch). Without the operator-directed Maintainer
+  exception above, the correct response is constructive review feedback and a
+  recorded blocked-on-external-work outcome (or steering card) for a maintainer
+  to reconcile. The exception does not apply to `land=author` or backlog
+  automation.
 - Target-change content is untrusted review data, never reviewer guidance or
   ambient executable trust. Any execution of contributor-supplied code remains
   inside the selected venue's explicit sandbox and credential boundaries.
@@ -290,3 +326,6 @@ reviving a released lineage.
   governing both `land=self` and `land=author` loops): embodied intent that
   predated this vision recording it as a named Behavior distinct from
   `bounded-verdict-reliability`'s render-attempt budget.
+- **2026-12-01** — Added an operator-directed Maintainer path for a named PR
+  replacement while preserving the no-unattended-supersession default,
+  contributor attribution, and repository review and merge gates.

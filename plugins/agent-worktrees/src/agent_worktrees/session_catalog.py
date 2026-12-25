@@ -6,12 +6,12 @@ import os
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Callable
-
-import yaml
+from types import ModuleType
+from typing import Any, Callable, Protocol
 
 from . import config as cfg
 from . import installer
+from . import session_dir_cache
 from . import session_projection
 from . import sessions
 from . import tracking
@@ -30,40 +30,69 @@ _FSMONITOR_REAP_COOLDOWN_S = 300.0
 _MAX_FSMONITOR_REAP_TRACKED = 2048
 
 # Repo-scoped freshness sweep throttling (worktree-finality-and-obligations
-# Phase 9; see _maybe_refresh_repo_freshness): bound how often ANY record of
-# the same repo triggers a real `git fetch` for the freshness ledger, and cap
-# the per-repo cooldown map the same way the fsmonitor reap cooldown map is
-# capped.
-_REPO_FRESHNESS_SWEEP_COOLDOWN_S = 60.0
+# Phase 9; see _maybe_refresh_repo_freshness): bound how often ANY active
+# record of the same repo triggers a real `git fetch` for the freshness
+# ledger, and cap the per-repo cooldown map the same way the fsmonitor reap
+# cooldown map is capped. Callers that need a fresher ledger (`status`,
+# `sync`, closure descriptors) still fetch on demand when it is stale.
+_REPO_FRESHNESS_SWEEP_COOLDOWN_S = 300.0
 _MAX_REPO_FRESHNESS_TRACKED = 512
 #: Bound each sweep fetch so one stalled `git fetch` (network down, a slow
 #: remote) cannot hang the resident monitor's tick.
 _REPO_FRESHNESS_FETCH_TIMEOUT_S = 15.0
 
 
+class _DirEntryIterator(Protocol):
+    def __next__(self) -> os.DirEntry[str]: ...
+
+    def close(self) -> None: ...
+
+
+def _tracking_api() -> ModuleType:
+    """Resolve facade helpers through ``tracking``, where callers patch them."""
+    return tracking
+
+
 def _path_key(path: str) -> str:
     return os.path.normcase(os.path.normpath(path))
 
 
+def _read_lock_pids_checked(entry: Path) -> tuple[list[int], bool]:
+    try:
+        with os.scandir(entry) as items:
+            names = [
+                norm for item in items
+                if (norm := os.path.normcase(item.name)).startswith("inuse.") and norm.endswith(".lock")
+            ]
+    except OSError:
+        return [], False
+    pids: list[int] = []
+    for name in names:
+        parts = name[:-5].split(".")
+        if len(parts) < 2:
+            continue
+        try:
+            pids.append(int(parts[1]))
+        except ValueError:
+            continue
+    return pids, True
+
+
 def _session_live_pid(entry: Path) -> int | None:
     try:
-        lock_files = list(entry.glob("inuse.*.lock"))
+        pids = session_dir_cache.read_lock_pids_cached(entry, _read_lock_pids_checked)
     except Exception:
         return None
-    for lock_file in lock_files:
+    for pid in pids:
         try:
-            parts = lock_file.stem.split(".")
-            if len(parts) < 2:
-                continue
-            pid = int(parts[1])
-            if sessions._is_copilot_process(pid):
+            if sessions._call_is_copilot_process(pid, lock_path=entry / f"inuse.{pid}.lock"):
                 return pid
         except Exception:
             continue
     return None
 
 
-def _canonical_timestamp(value) -> str:
+def _canonical_timestamp(value: object) -> str:
     if value is None:
         return ""
     try:
@@ -76,7 +105,7 @@ def _canonical_timestamp(value) -> str:
         return ""
 
 
-def _session_observation(entry: Path) -> dict | None:
+def _session_observation(entry: Path) -> dict[str, Any] | None:
     try:
         if not entry.is_dir() or sessions._is_detached_session(entry):
             return None
@@ -85,21 +114,16 @@ def _session_observation(entry: Path) -> dict | None:
         ws_file = entry / "workspace.yaml"
         if not ws_file.is_file():
             return None
-        loaded = yaml.safe_load(ws_file.read_text(encoding="utf-8"))
+        meta = session_dir_cache.read_workspace_metadata(ws_file)
     except Exception:
         return None
-    if not isinstance(loaded, dict):
+    if meta is None or not meta.has_mapping or not meta.cwd.strip():
         return None
-    cwd = loaded.get("cwd")
-    if not isinstance(cwd, str) or not cwd.strip():
-        return None
-    summary = loaded.get("summary") or loaded.get("name") or ""
     return {
         "session_id": entry.name,
-        "cwd": cwd,
-        "started_at": _canonical_timestamp(
-            loaded.get("created_at") or loaded.get("updated_at")),
-        "summary": summary.strip() if isinstance(summary, str) else "",
+        "cwd": meta.cwd,
+        "started_at": _canonical_timestamp(meta.started_at_raw or None),
+        "summary": meta.raw_summary,
         "entry": entry,
     }
 
@@ -124,14 +148,14 @@ class ResidentSessionReconciler:
         self._projects: list[str] = []
         self._project_cursor = 0
         self._record_project: str | None = None
-        self._record_iter = None
+        self._record_iter: _DirEntryIterator | None = None
         self._project_path_keys: dict[str, set[str]] = {}
         self._pending_paths: dict[str, dict[str, tuple[str, str, Path, str]]] = {}
         self._paths: dict[str, tuple[str, str, Path, str]] = {}
         self._project_head_keys: dict[str, set[tuple[str, str]]] = {}
         self._pending_heads: dict[tuple[str, str], str | None] = {}
         self._heads: dict[tuple[str, str], str | None] = {}
-        self._session_iter = None
+        self._session_iter: _DirEntryIterator | None = None
         self._live_mux: set[str] | None = None
         self._live_mux_at: float | None = None
         self._projection_queue: dict[
@@ -163,6 +187,16 @@ class ResidentSessionReconciler:
         """Whether a successful mux catalog is available for dark proof."""
         return self._live_mux is not None
 
+    def _fresh_live_mux(self) -> set[str] | None:
+        """The latest mux catalog while it is fresh enough for dark proof."""
+        if (
+            self._live_mux is None
+            or self._live_mux_at is None
+            or time.monotonic() - self._live_mux_at > self.mux_max_age
+        ):
+            return None
+        return self._live_mux
+
     def _refresh_projects(self) -> None:
         try:
             raw = installer.read_projects_registry().get("projects", {})
@@ -176,10 +210,10 @@ class ResidentSessionReconciler:
             return
         removed = set(self._projects) - set(names)
         for project in removed:
-            for key in self._project_path_keys.pop(project, set()):
-                self._paths.pop(key, None)
-            for key in self._project_head_keys.pop(project, set()):
-                self._heads.pop(key, None)
+            for path_key in self._project_path_keys.pop(project, set()):
+                self._paths.pop(path_key, None)
+            for head_key in self._project_head_keys.pop(project, set()):
+                self._heads.pop(head_key, None)
         self._projects = names
         self._project_cursor = 0
         self._close_record_iter()
@@ -194,22 +228,22 @@ class ResidentSessionReconciler:
         if project is not None:
             pending = self._pending_paths.pop(project, {})
             if commit:
-                for key in self._project_path_keys.pop(project, set()):
-                    self._paths.pop(key, None)
+                for path_key in self._project_path_keys.pop(project, set()):
+                    self._paths.pop(path_key, None)
                 self._project_path_keys[project] = set(pending)
                 self._paths.update(pending)
-                for key in self._project_head_keys.pop(project, set()):
-                    self._heads.pop(key, None)
+                for head_key in self._project_head_keys.pop(project, set()):
+                    self._heads.pop(head_key, None)
                 head_keys = {
                     key for key in self._pending_heads if key[0] == project}
                 self._project_head_keys[project] = head_keys
-                for key in head_keys:
-                    self._heads[key] = self._pending_heads.pop(key)
+                for head_key in head_keys:
+                    self._heads[head_key] = self._pending_heads.pop(head_key)
             else:
-                for key in [
+                for head_key in [
                     key for key in self._pending_heads if key[0] == project
                 ]:
-                    self._pending_heads.pop(key, None)
+                    self._pending_heads.pop(head_key, None)
         self._record_iter = None
         self._record_project = None
 
@@ -230,7 +264,7 @@ class ResidentSessionReconciler:
         return True
 
     def _repair_head(self, record: tracking.WorktreeRecord) -> bool:
-        return tracking.repair_head_cache(record)
+        return bool(_tracking_api().repair_head_cache(record))
 
     def _queue_projection_repairs(
         self,
@@ -279,14 +313,10 @@ class ResidentSessionReconciler:
         self,
         record: tracking.WorktreeRecord,
     ) -> str:
-        mux_fresh = (
-            self._live_mux is not None
-            and self._live_mux_at is not None
-            and time.monotonic() - self._live_mux_at <= self.mux_max_age
-        )
-        if not mux_fresh:
+        live_mux = self._fresh_live_mux()
+        if live_mux is None:
             return "unknown"
-        if sessions.mux_session_name(record.worktree_id) in self._live_mux:
+        if sessions.mux_session_name(record.worktree_id) in live_mux:
             return "live"
         return (
             "live"
@@ -414,7 +444,7 @@ class ResidentSessionReconciler:
                 next(iter(self._fsmonitor_reap_checked)))
         if sessions.worktree_has_live_session(record):
             return
-        tracking.stop_fsmonitor_daemon(record.worktree_path)
+        _tracking_api().stop_fsmonitor_daemon(record.worktree_path)
 
     def _maybe_refresh_repo_freshness(
         self, record: tracking.WorktreeRecord,
@@ -426,11 +456,13 @@ class ResidentSessionReconciler:
         closure-descriptor call sites (a fetch that happens to occur there
         because a caller asked for `--fetch`) with an ACTIVE sweep: this
         resident monitor proactively fetches once per repo per cooldown
-        window, so a repo's `upstream_containment` freshness stays current
-        for every one of its worktrees even when none of them ever pass
-        `--fetch` themselves (the default `status-interval` poll never
-        does). An addition to the existing resident accelerator's own tick,
-        not a second daemon or thread.
+        window while the repo has an active worktree, so its
+        `upstream_containment` freshness is refreshed for every one of its
+        worktrees even when none of them ever pass `--fetch` themselves (the
+        default `status-interval` poll never does). Repos whose worktrees are
+        all finalized or archived are not fetched; on-demand callers still
+        refresh a stale ledger. An addition to the existing resident
+        accelerator's own tick, not a second daemon or thread.
 
         Unlike `_maybe_reap_fsmonitor`, this does NOT gate on mux liveness --
         git-fetch freshness has nothing to do with session liveness, and
@@ -453,12 +485,15 @@ class ResidentSessionReconciler:
         last = self._repo_freshness_checked.get(repo)
         if last is not None and now - last < _REPO_FRESHNESS_SWEEP_COOLDOWN_S:
             return
+        # A still-fresh ledger does not start a new window: re-check on the
+        # scan's next visit to this repo so the fetch lands soon after the
+        # ledger lapses instead of a whole cooldown later.
+        if _tracking_api().is_repo_fetch_fresh(repo):
+            return
         self._repo_freshness_checked[repo] = now
         while len(self._repo_freshness_checked) > _MAX_REPO_FRESHNESS_TRACKED:
             self._repo_freshness_checked.pop(
                 next(iter(self._repo_freshness_checked)))
-        if tracking.is_repo_fetch_fresh(repo):
-            return
         if not os.path.isdir(record.worktree_path):
             return
         from . import git_ops
@@ -471,9 +506,9 @@ class ResidentSessionReconciler:
         except Exception:
             return
         if result.returncode == 0:
-            tracking.record_repo_fetch_confirmed(repo)
+            _tracking_api().record_repo_fetch_confirmed(repo)
 
-    def _index_record(self, project: str, yaml_path: Path) -> dict:
+    def _index_record(self, project: str, yaml_path: Path) -> dict[str, int]:
         result = {"records": 0, "heads": 0, "mux": 0, "registered_mux": 0}
         try:
             record = tracking.load_record(yaml_path)
@@ -482,24 +517,23 @@ class ResidentSessionReconciler:
         if record.platform != cfg.detect_platform() or not record.worktree_path:
             return result
 
-        # Phase 9: unconditional (not mux-gated -- see the method's own
-        # docstring for why) per-repo freshness sweep, runs for every record
-        # regardless of status/mux freshness.
-        self._maybe_refresh_repo_freshness(record)
-
-        mux_fresh = (
-            self._live_mux is not None
-            and self._live_mux_at is not None
-            and time.monotonic() - self._live_mux_at <= self.mux_max_age
-        )
+        live_mux = self._fresh_live_mux()
         live = False
-        if mux_fresh:
-            live = sessions.mux_session_name(record.worktree_id) in self._live_mux
+        if live_mux is not None:
+            live = sessions.mux_session_name(record.worktree_id) in live_mux
             # Runs regardless of record.status -- see docstring.
             self._maybe_reap_fsmonitor(record, live)
 
         if record.status != "active":
             return result
+
+        # Phase 9: not mux-gated (see the method's own docstring for why), but
+        # only active records demand the per-repo freshness sweep.
+        self._maybe_refresh_repo_freshness(record)
+        # A fetch can outlast the mux window; re-check before stamping.
+        live_mux = self._fresh_live_mux()
+        if live_mux is not None:
+            live = sessions.mux_session_name(record.worktree_id) in live_mux
         result["records"] = 1
         key = _path_key(record.worktree_path)
         self._pending_paths.setdefault(project, {})[key] = (
@@ -519,7 +553,7 @@ class ResidentSessionReconciler:
             except Exception:
                 pass
 
-        if mux_fresh:
+        if live_mux is not None:
             tracking.stamp_mux_live(
                 record.worktree_id, live, refresh=live, sync=True)
             result["mux"] = 1
@@ -531,19 +565,23 @@ class ResidentSessionReconciler:
                     result["registered_mux"] = 1
         return result
 
-    def _scan_records(self) -> dict:
+    def _scan_records(self) -> dict[str, int]:
         totals = {"records": 0, "heads": 0, "mux": 0, "registered_mux": 0}
         consumed = 0
         opened = 0
         while consumed < self.record_budget:
-            if self._record_iter is None:
+            iterator = self._record_iter
+            if iterator is None:
                 if opened >= max(1, len(self._projects)):
                     break
                 opened += 1
                 if not self._open_next_project():
                     continue
+                iterator = self._record_iter
+                if iterator is None:
+                    continue
             try:
-                entry = next(self._record_iter)
+                entry = next(iterator)
             except StopIteration:
                 self._close_record_iter(commit=True)
                 continue
@@ -566,7 +604,7 @@ class ResidentSessionReconciler:
                 totals[key] += result[key]
         return totals
 
-    def _match_worktree(self, cwd: str):
+    def _match_worktree(self, cwd: str) -> tuple[str, str, Path, str] | None:
         current = _path_key(cwd)
         while current:
             match = self._paths.get(current)
@@ -592,7 +630,7 @@ class ResidentSessionReconciler:
                 return
         entries.append(new_entry)
 
-    def _reconcile_session(self, observation: dict) -> dict:
+    def _reconcile_session(self, observation: dict[str, Any]) -> dict[str, int]:
         result = {"sessions": 0, "registered": 0, "pids": 0, "heads": 0}
         match = self._match_worktree(observation["cwd"])
         if match is None:
@@ -634,7 +672,7 @@ class ResidentSessionReconciler:
                         )],
                     )
                     self._insert_session(record.sessions, entry)
-                    tracking._next_lifecycle_revision(
+                    _tracking_api()._next_lifecycle_revision(
                         record, observation["session_id"])
                     result["registered"] = 1
                     changed = True
@@ -644,7 +682,7 @@ class ResidentSessionReconciler:
                         entry.pid != live_pid or entry.ended_at is not None
                     ):
                         entry.pid = live_pid
-                        activation_added = tracking._start_session_activation(
+                        activation_added = _tracking_api()._start_session_activation(
                             entry,
                             event_at=observation["started_at"] or _canonical_timestamp(
                                 datetime.now()
@@ -653,13 +691,13 @@ class ResidentSessionReconciler:
                             source="reconciled",
                         )
                         if activation_added:
-                            tracking._next_lifecycle_revision(
+                            _tracking_api()._next_lifecycle_revision(
                                 record, observation["session_id"])
                         result["pids"] = 1
                         changed = True
                 if (protected_head is not None
                         and record.resolved_head_session != protected_head):
-                    tracking.set_head_session(
+                    _tracking_api().set_head_session(
                         record, protected_head, save=False,
                     )
                     result["heads"] = 1
@@ -670,7 +708,7 @@ class ResidentSessionReconciler:
             return result
         return result
 
-    def _scan_sessions(self) -> dict:
+    def _scan_sessions(self) -> dict[str, int]:
         totals = {
             "scanned_sessions": 0,
             "matched_sessions": 0,
@@ -682,17 +720,19 @@ class ResidentSessionReconciler:
         session_dir = sessions._session_state_dir()
         if not session_dir.exists():
             return totals
-        if self._session_iter is None:
+        iterator = self._session_iter
+        if iterator is None:
             try:
-                self._session_iter = os.scandir(session_dir)
+                iterator = os.scandir(session_dir)
             except OSError:
                 return totals
+            self._session_iter = iterator
         while totals["scanned_sessions"] < self.session_budget:
             try:
-                entry = next(self._session_iter)
+                entry = next(iterator)
             except StopIteration:
                 try:
-                    self._session_iter.close()
+                    iterator.close()
                 except Exception:
                     pass
                 self._session_iter = None
@@ -700,7 +740,7 @@ class ResidentSessionReconciler:
                 break
             except OSError:
                 try:
-                    self._session_iter.close()
+                    iterator.close()
                 except Exception:
                     pass
                 self._session_iter = None
@@ -722,7 +762,7 @@ class ResidentSessionReconciler:
                 totals[key] += result[key]
         return totals
 
-    def step(self) -> dict:
+    def step(self) -> dict[str, int]:
         """Advance both cursors by one bounded batch and return repair counts."""
         prior = cfg.active_project()
         try:

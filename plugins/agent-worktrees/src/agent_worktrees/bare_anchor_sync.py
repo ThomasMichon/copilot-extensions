@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import shlex
+import subprocess
 import uuid
 
 from . import bare_anchor_files, git_ops
@@ -27,7 +28,8 @@ def _display_command(argv: list[str]) -> str:
 def is_bare(path: str | os.PathLike[str]) -> bool:
     """Whether ``path`` is a bare repository (no work tree of its own)."""
     probe = git_ops.git(
-        "rev-parse", "--is-bare-repository", cwd=path, check=False, isolated_repository=True,
+        "rev-parse", "--is-bare-repository", cwd=os.fspath(path), check=False,
+        isolated_repository=True,
     )
     return probe.returncode == 0 and probe.stdout.strip() == "true"
 
@@ -36,7 +38,7 @@ def _branch_selection(
     anchor: str | os.PathLike[str], default_branch: str | None, *, bare: bool,
 ) -> tuple[str, str | None]:
     args = ("branch", "--show-current") if bare else ("rev-parse", "--abbrev-ref", "HEAD")
-    probe = git_ops.git(*args, cwd=anchor, check=False, isolated_repository=True)
+    probe = git_ops.git(*args, cwd=os.fspath(anchor), check=False, isolated_repository=True)
     current = probe.stdout.strip() if probe.returncode == 0 else ""
     if not current or current == "HEAD":
         return "", "detached HEAD"
@@ -86,8 +88,8 @@ def sync_bare_anchor(
     explicit one, not instead of it, so even our own explicit refspec alone
     would not stop it from also force-writing straight into
     ``refs/heads/*`` and clobbering the branch before any check here runs --
-    the configured refspec is temporarily cleared for the fetch and restored
-    after) -- then moves the branch ref forward with an atomic
+    so the fetch passes ``--refmap=`` to ignore configured refspecs, plus
+    ``--no-tags``) -- then moves the branch ref forward with an atomic
     compare-and-swap ``update-ref`` once confirmed to be a strict
     fast-forward, mirroring
     ``agent_machines.self_update._fast_forward_bare_repo``.
@@ -110,7 +112,7 @@ def sync_bare_anchor(
 
     # Inherited GIT_DIR/GIT_WORK_TREE/GIT_INDEX_FILE must never redirect the
     # ref move or the fetch to another repository: always act on `path`.
-    def _git(*args: str):
+    def _git(*args: str) -> subprocess.CompletedProcess[str]:
         return git_ops.git(
             *args, cwd=path, check=False, isolated_repository=True, no_hooks=no_hooks,
         )
@@ -130,30 +132,18 @@ def sync_bare_anchor(
     # Git applies a remote's configured fetch refspec(s) IN ADDITION TO an
     # explicit one given on the command line, not instead of it -- so a
     # mirror-style `+refs/*:refs/*` remote would still force-write straight
-    # into refs/heads/<target> even though we only asked for scratch_ref.
-    # Save and temporarily clear any configured refspec(s) for this fetch so
-    # ours is the only one that can land anywhere, then restore them.
-    saved_refspecs = _git(
-        "config", "--get-all", f"remote.{remote}.fetch",
-    ).stdout.splitlines()
-    _git("config", "--unset-all", f"remote.{remote}.fetch")
+    # into refs/heads/<target>. `--refmap=` (ignore_refmaps) makes our
+    # scratch_ref refspec the only one that can land anywhere, without
+    # touching the repo's config; the shared fetch transport keeps
+    # credential-aware auth (dotfiles#2069) and the network hard timeout.
     try:
-        # Route the fetch through the same credential-aware auth-config
-        # resolution `git_ops.fetch` uses (dotfiles#2069), but with our own
-        # explicit refspec into `scratch_ref` only.
-        fetched = git_ops.git(
-            *git_ops._auth_config_args(remote, cwd=path),
-            "fetch", "--quiet", "--no-tags", remote,
-            f"+refs/heads/{target}:{scratch_ref}",
-            cwd=path, check=False, timeout=180, isolated_repository=True,
-            auth_acquisition=True, no_hooks=no_hooks,
+        git_ops._fetch_refspecs(
+            remote, cwd=path, refspec=(f"+refs/heads/{target}:{scratch_ref}",),
+            isolated_repository=True, no_hooks=no_hooks, ignore_refmaps=True, no_tags=True,
         )
-    finally:
-        for refspec in saved_refspecs:
-            _git("config", "--add", f"remote.{remote}.fetch", refspec)
-    if fetched.returncode != 0:
+    except git_ops.GitError as exc:
         _cleanup_scratch()
-        return ("error", fetched.stderr.strip() or "git fetch failed")
+        return ("error", exc.stderr or str(exc))
 
     new_sha = _git("rev-parse", "--verify", scratch_ref).stdout.strip()
     if not new_sha:
@@ -161,31 +151,49 @@ def sync_bare_anchor(
         return ("skipped", f"{remote}/{target} not found after fetch")
     if new_sha == old_sha:
         _cleanup_scratch()
-        return (
-            "synced",
-            f"{target}; files={bare_anchor_files.current_status(path, old_sha, no_hooks=no_hooks)}",
-        )
+        status = bare_anchor_files.current_status(path, old_sha, no_hooks=no_hooks)
+        if status == bare_anchor_files.STALE_INDEX:
+            resolved: list[str] = []
+            refusal = bare_anchor_files.precheck(
+                path, old_sha, old_sha, branch=target, no_hooks=no_hooks, base_out=resolved,
+            )
+            if refusal:
+                return ("synced", f"{target}; files={refusal}")
+            base_sha = resolved[0] if resolved else old_sha
+            status = bare_anchor_files.refresh(path, base_sha, old_sha, no_hooks=no_hooks)
+            if status.startswith(bare_anchor_files.REFRESH_FAILED):
+                return (
+                    "synced",
+                    f"{target} ref at {old_sha[:12]} (index from {base_sha[:12]}) "
+                    f"but anchor files were not refreshed; files={status}",
+                )
+        return ("synced", f"{target}; files={status}")
     ancestry = _git("merge-base", "--is-ancestor", old_sha, new_sha)
     if ancestry.returncode != 0:
         _cleanup_scratch()
         return ("skipped", "not fast-forwardable (diverged)")
-    refusal = bare_anchor_files.precheck(path, old_sha, new_sha, no_hooks=no_hooks)
+    resolved = []
+    refusal = bare_anchor_files.precheck(
+        path, old_sha, new_sha, branch=target, no_hooks=no_hooks, base_out=resolved,
+    )
     if refusal:
         _cleanup_scratch()
         return (
             "skipped",
             f"{target} not fast-forwarded: anchor files cannot advance safely; files={refusal}",
         )
+    base_sha = resolved[0] if resolved else old_sha
     updated = _git("update-ref", f"refs/heads/{target}", new_sha, old_sha)
     _cleanup_scratch()
     if updated.returncode != 0:
         return ("error", updated.stderr.strip() or "git update-ref failed")
-    files = bare_anchor_files.refresh(path, old_sha, new_sha, no_hooks=no_hooks)
+    files = bare_anchor_files.refresh(path, base_sha, new_sha, no_hooks=no_hooks)
     if files.startswith(bare_anchor_files.REFRESH_FAILED):
-        # The ref already moved; the CLI reports the stale files as a warning.
+        # The ref already moved; report the resolved index base so the
+        # documented `read-tree -m -u <from> <branch>` command matches the index.
         return (
             "synced",
-            f"{target} ref advanced from {old_sha[:12]} but anchor files were not refreshed; "
+            f"{target} ref advanced from {base_sha[:12]} but anchor files were not refreshed; "
             f"files={files}",
         )
     return ("synced", f"{target}; files={files}")

@@ -1,0 +1,323 @@
+{
+  "version": 2,
+  "programs": [
+    {
+      "path": "plugins/copilot-extensions-maintainer/tests/test_copilot_mention_guard.py",
+      "function": "test_git_timeout_reaps_the_actual_child",
+      "selector": "python-c",
+      "index": 0,
+      "origins": {},
+      "transport": "unicode-python-c",
+      "role": "git-timeout",
+      "classification": "portable-parameterized-source-not-native-input",
+      "sites": 1
+    },
+    {
+      "path": "plugins/copilot-extensions-maintainer/tests/test_copilot_mention_guard.py",
+      "function": "test_hook_exits_with_blocked_file_reader",
+      "selector": "assignment:wrapper",
+      "index": 0,
+      "origins": {},
+      "transport": "unicode-python-c",
+      "role": "blocked-reader",
+      "classification": "portable-parameterized-source-not-native-input",
+      "sites": 1
+    },
+    {
+      "path": "plugins/copilot-extensions-maintainer/tests/test_test_runner_containment.py",
+      "function": "test_run_contained_returns_child_exit_code_and_preserves_output",
+      "selector": "python-c",
+      "index": 0,
+      "origins": {},
+      "transport": "unicode-python-c",
+      "role": "exit-seven",
+      "classification": "portable-parameterized-source-not-native-input",
+      "sites": 1
+    },
+    {
+      "path": "plugins/copilot-extensions-maintainer/tests/test_test_runner_containment.py",
+      "function": "test_timeout_reaps_recursive_descendant",
+      "selector": "assignment:script",
+      "index": 0,
+      "origins": {
+        "pid_file": "tmp_path / 'descendant.pid'"
+      },
+      "transport": "unicode-python-c",
+      "role": "recursive-parent",
+      "classification": "portable-parameterized-source-not-native-input",
+      "sites": 1
+    },
+    {
+      "path": "plugins/copilot-extensions-maintainer/tests/test_test_runner_containment.py",
+      "function": "test_timeout_reaps_descendant_requesting_detachment",
+      "selector": "assignment:script",
+      "index": 0,
+      "origins": {
+        "pid_file": "tmp_path / 'detached-descendant.pid'",
+        "procutil_src": "REPO / 'libs' / 'agent-procutil' / 'src'"
+      },
+      "transport": "unicode-python-c",
+      "role": "detached-parent",
+      "classification": "portable-parameterized-source-not-native-input",
+      "sites": 1
+    },
+    {
+      "path": "plugins/copilot-extensions-maintainer/tests/test_test_runner_containment.py",
+      "function": "test_temp_budget_stops_tree",
+      "selector": "assignment:script",
+      "index": 0,
+      "origins": {},
+      "transport": "unicode-python-c",
+      "role": "temp-budget",
+      "classification": "portable-parameterized-source-not-native-input",
+      "sites": 1
+    },
+    {
+      "path": "plugins/copilot-extensions-maintainer/tests/test_test_runner_containment.py",
+      "function": "test_process_budget_stops_tree",
+      "selector": "assignment:script",
+      "index": 0,
+      "origins": {},
+      "transport": "unicode-python-c",
+      "role": "process-budget",
+      "classification": "portable-parameterized-source-not-native-input",
+      "sites": 1
+    },
+    {
+      "path": "plugins/copilot-extensions-maintainer/tests/test_test_runner_containment.py",
+      "function": "test_memory_budget_stops_tree",
+      "selector": "assignment:script",
+      "index": 0,
+      "origins": {},
+      "transport": "unicode-python-c",
+      "role": "memory-budget",
+      "classification": "portable-parameterized-source-not-native-input",
+      "sites": 1
+    },
+    {
+      "path": "plugins/copilot-extensions-maintainer/tests/test_test_runner_containment.py",
+      "function": "test_injected_pytest_policy_loads_and_enforces_declarations",
+      "selector": "write-text",
+      "index": 0,
+      "origins": {},
+      "transport": "windows-write-text-utf8-epoch",
+      "role": "invalid-policy-epoch",
+      "classification": "portable-parameterized-source-not-native-input",
+      "sites": 1
+    },
+    {
+      "path": "plugins/copilot-extensions-maintainer/tests/test_test_runner_containment.py",
+      "function": "test_injected_pytest_policy_loads_and_enforces_declarations",
+      "selector": "write-text",
+      "index": 1,
+      "origins": {},
+      "transport": "windows-write-text-utf8-epoch",
+      "role": "valid-policy-epoch",
+      "classification": "portable-parameterized-source-not-native-input",
+      "sites": 1
+    },
+    {
+      "path": "plugins/copilot-extensions-maintainer/tests/test_test_runner_containment.py",
+      "function": "test_timeout_reaps_recursive_descendant",
+      "selector": "nested:script",
+      "index": 0,
+      "origins": {
+        "pid_file": "tmp_path / 'descendant.pid'"
+      },
+      "transport": "nested-parent-constant",
+      "role": "nested-recursive",
+      "classification": "static-parent-constant-relation-only",
+      "sites": 0
+    },
+    {
+      "path": "plugins/copilot-extensions-maintainer/tests/test_test_runner_containment.py",
+      "function": "test_timeout_reaps_descendant_requesting_detachment",
+      "selector": "nested:script",
+      "index": 0,
+      "origins": {
+        "pid_file": "tmp_path / 'detached-descendant.pid'",
+        "procutil_src": "REPO / 'libs' / 'agent-procutil' / 'src'"
+      },
+      "transport": "nested-parent-constant",
+      "role": "nested-detached",
+      "classification": "static-parent-constant-relation-only",
+      "sites": 0
+    },
+    {
+      "path": "plugins/copilot-extensions-maintainer/tests/test_test_runner_containment.py",
+      "function": "test_process_budget_stops_tree",
+      "selector": "nested:script",
+      "index": 0,
+      "origins": {},
+      "transport": "nested-parent-constant",
+      "role": "nested-process",
+      "classification": "static-parent-constant-relation-only",
+      "sites": 0
+    },
+    {
+      "path": "plugins/copilot-extensions-maintainer/scripts/emit-contribution-boundary.sh",
+      "function": "quoted-heredoc",
+      "selector": "quoted-heredoc",
+      "index": 0,
+      "origins": {},
+      "transport": "quoted-shell-utf8",
+      "role": "quoted-shell",
+      "classification": "static-shell-body-unobserved",
+      "sites": 0
+    }
+  ],
+  "data_writes": [
+    {
+      "path": "plugins/copilot-extensions-maintainer/tests/test_copilot_mention_guard.py",
+      "function": "_enable_harness"
+    },
+    {
+      "path": "plugins/copilot-extensions-maintainer/tests/test_copilot_mention_guard.py",
+      "function": "test_body_file_with_mention_is_denied"
+    },
+    {
+      "path": "plugins/copilot-extensions-maintainer/tests/test_copilot_mention_guard.py",
+      "function": "test_body_file_equals_form_with_mention_is_denied"
+    },
+    {
+      "path": "plugins/copilot-extensions-maintainer/tests/test_copilot_mention_guard.py",
+      "function": "test_api_input_file_with_mention_is_denied"
+    },
+    {
+      "path": "plugins/copilot-extensions-maintainer/tests/test_copilot_mention_guard.py",
+      "function": "test_api_input_file_without_mention_is_allowed"
+    },
+    {
+      "path": "plugins/copilot-extensions-maintainer/tests/test_copilot_mention_guard.py",
+      "function": "test_api_input_equals_form_with_mention_is_denied"
+    },
+    {
+      "path": "plugins/copilot-extensions-maintainer/tests/test_copilot_mention_guard.py",
+      "function": "test_api_input_unparseable_json_is_denied_fail_closed"
+    },
+    {
+      "path": "plugins/copilot-extensions-maintainer/tests/test_copilot_mention_guard.py",
+      "function": "test_readable_body_file_is_still_scanned_normally"
+    },
+    {
+      "path": "plugins/copilot-extensions-maintainer/tests/test_copilot_mention_guard.py",
+      "function": "test_oversized_body_file_is_denied_fail_closed"
+    },
+    {
+      "path": "plugins/copilot-extensions-maintainer/tests/test_copilot_mention_guard.py",
+      "function": "test_api_long_field_form_file_ref_is_scanned"
+    },
+    {
+      "path": "plugins/copilot-extensions-maintainer/tests/test_copilot_mention_guard.py",
+      "function": "test_target_repo_survives_a_git_suffix"
+    },
+    {
+      "path": "plugins/copilot-extensions-maintainer/tests/test_copilot_mention_guard.py",
+      "function": "test_target_repo_allows_a_dot_in_the_repo_name"
+    },
+    {
+      "path": "plugins/copilot-extensions-maintainer/tests/test_copilot_mention_guard.py",
+      "function": "test_local_relevance_preserves_file_input_without_literal_mention"
+    },
+    {
+      "path": "plugins/copilot-extensions-maintainer/tests/test_copilot_mention_guard.py",
+      "function": "_guarded_workspace"
+    },
+    {
+      "path": "plugins/copilot-extensions-maintainer/tests/test_copilot_mention_guard.py",
+      "function": "_guarded_workspace"
+    },
+    {
+      "path": "plugins/copilot-extensions-maintainer/tests/test_copilot_mention_guard.py",
+      "function": "_guarded_workspace"
+    },
+    {
+      "path": "plugins/copilot-extensions-maintainer/tests/test_copilot_mention_guard.py",
+      "function": "_guarded_workspace"
+    },
+    {
+      "path": "plugins/copilot-extensions-maintainer/tests/test_copilot_mention_guard.py",
+      "function": "_guarded_workspace"
+    },
+    {
+      "path": "plugins/copilot-extensions-maintainer/tests/test_copilot_mention_guard.py",
+      "function": "_guarded_workspace"
+    },
+    {
+      "path": "plugins/copilot-extensions-maintainer/tests/test_copilot_mention_guard.py",
+      "function": "_guarded_workspace"
+    },
+    {
+      "path": "plugins/copilot-extensions-maintainer/tests/test_copilot_mention_guard.py",
+      "function": "_guarded_workspace"
+    },
+    {
+      "path": "plugins/copilot-extensions-maintainer/tests/test_copilot_mention_guard.py",
+      "function": "_guarded_workspace"
+    },
+    {
+      "path": "plugins/copilot-extensions-maintainer/tests/test_copilot_mention_guard.py",
+      "function": "test_extension_entrypoint_activates_and_denies_mention"
+    },
+    {
+      "path": "plugins/copilot-extensions-maintainer/tests/test_copilot_mention_guard.py",
+      "function": "test_active_killswitch_returns_before_reading_input"
+    },
+    {
+      "path": "plugins/copilot-extensions-maintainer/tests/test_copilot_mention_guard.py",
+      "function": "test_only_project_adopters_reach_repository_policy"
+    },
+    {
+      "path": "plugins/copilot-extensions-maintainer/tests/test_copilot_mention_guard.py",
+      "function": "_python_shims"
+    },
+    {
+      "path": "plugins/copilot-extensions-maintainer/tests/test_copilot_mention_guard.py",
+      "function": "_python_shims"
+    },
+    {
+      "path": "plugins/copilot-extensions-maintainer/tests/test_copilot_mention_guard.py",
+      "function": "test_extension_preserves_policy_and_killswitch_contract"
+    },
+    {
+      "path": "plugins/copilot-extensions-maintainer/tests/test_copilot_mention_guard.py",
+      "function": "test_extension_preserves_policy_and_killswitch_contract"
+    },
+    {
+      "path": "plugins/copilot-extensions-maintainer/tests/test_copilot_mention_guard.py",
+      "function": "test_hot_killswitch_restores_mention_guard"
+    },
+    {
+      "path": "plugins/copilot-extensions-maintainer/tests/test_copilot_mention_guard.py",
+      "function": "test_only_project_adopters_reach_repository_policy"
+    },
+    {
+      "path": "plugins/copilot-extensions-maintainer/tests/test_copilot_mention_guard.py",
+      "function": "test_relative_body_reads_use_resolved_workspace"
+    },
+    {
+      "path": "plugins/copilot-extensions-maintainer/tests/test_copilot_mention_guard.py",
+      "function": "test_relative_body_reads_use_resolved_workspace"
+    },
+    {
+      "path": "plugins/copilot-extensions-maintainer/tests/test_copilot_mention_guard.py",
+      "function": "test_only_project_adopters_reach_repository_policy"
+    },
+    {
+      "path": "plugins/copilot-extensions-maintainer/tests/test_copilot_mention_guard.py",
+      "function": "test_only_project_adopters_reach_repository_policy"
+    },
+    {
+      "path": "plugins/copilot-extensions-maintainer/tests/test_copilot_mention_guard.py",
+      "function": "test_only_project_adopters_reach_repository_policy"
+    },
+    {
+      "path": "plugins/copilot-extensions-maintainer/tests/test_maintainer_completion_workflow.py",
+      "function": "test_configuration_changes_cannot_silently_authorize_a_writer"
+    },
+    {
+      "path": "plugins/copilot-extensions-maintainer/tests/test_reviewer_source.py",
+      "function": "_policy"
+    }
+  ]
+}

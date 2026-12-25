@@ -1,0 +1,825 @@
+"""Current-footprint preparation shares release verification, not layout export."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+from typing import Any
+from unittest.mock import Mock
+
+import pytest
+
+import bootstrap_manager_release as release
+import artifact_release_discovery as discovery
+import local_install_source as source
+from promotion_source_history import PIPELINE_STATE_PATH
+
+
+@pytest.fixture(autouse=True)
+def published_source(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        source.preparation, "_git",
+        lambda *_args, **_kwargs: PIPELINE_STATE_PATH,
+    )
+
+
+def test_source_before_wheel_channel_preserves_legacy_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(source.preparation, "_git", lambda *_args, **_kwargs: "")
+    monkeypatch.setattr(
+        discovery, "discover_promoted_source",
+        lambda *_args, **_kwargs: pytest.fail("no release provenance"),
+    )
+    with pytest.raises(release.ReleaseInputsUnavailable, match="predates"):
+        release.prepare_snapshot(
+            tmp_path, "a" * 40, "example/repository", tmp_path / "output",
+            tmp_path / "uv", time.monotonic() + 60, component="worktree-manager",
+        )
+    assert not (tmp_path / "output").exists()
+
+
+@pytest.mark.parametrize("artifacts", [None, []])
+def test_missing_release_inputs_are_typed_before_source_preparation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, artifacts: list[dict[str, Any]] | None,
+) -> None:
+    monkeypatch.setattr(
+        discovery, "discover_promoted_source",
+        lambda *_args, **_kwargs: None if artifacts is None else ({"artifacts": artifacts}, {}),
+    )
+    monkeypatch.setattr(source, "compose", lambda *_args, **_kwargs: pytest.fail("no artifact"))
+    with pytest.raises(release.ReleaseInputsUnavailable):
+        release.prepare_snapshot(
+            tmp_path, "a" * 40, "example/repository", tmp_path / "output",
+            tmp_path / "uv", time.monotonic() + 60, component="worktree-manager",
+        )
+
+
+def test_ambiguous_release_is_failure_not_unavailability(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        discovery, "discover_promoted_source", lambda *_args, **_kwargs: (
+            {"artifacts": [{"component": "worktree-manager"}] * 2}, {},
+        ),
+    )
+    with pytest.raises(ValueError, match="ambiguous") as caught:
+        release.prepare_snapshot(
+            tmp_path, "a" * 40, "example/repository", tmp_path / "output",
+            tmp_path / "uv", time.monotonic() + 60, component="worktree-manager",
+        )
+    assert not isinstance(caught.value, release.ReleaseInputsUnavailable)
+
+
+@pytest.mark.parametrize("failure", [None, "absent", "verification"])
+def test_snapshot_entry_does_not_export_or_hide_verification_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    failure: str | None,
+) -> None:
+    deadline = time.monotonic() + 60
+    snapshot = tmp_path / "output/profile/snapshot"
+    calls: list[str] = []
+
+    def prepare(
+        checkout: Path, commit: str, repository: str, output: Path, uv: Path,
+        budget: float, **options: Any,
+    ) -> Path:
+        assert (checkout, commit, repository, output, uv, budget) == (
+            tmp_path, "a" * 40, "example/repository", tmp_path / "output", tmp_path / "uv", deadline,
+        )
+        assert options == {"component": "worktree-manager", "extras": ()}
+        calls.append("snapshot")
+        if failure:
+            error = release.ReleaseInputsUnavailable if failure == "absent" else ValueError
+            raise error("controlled release outcome")
+        return snapshot
+
+    monkeypatch.setattr(release, "prepare_snapshot", prepare)
+    monkeypatch.setattr(release, "prepare", lambda *_args, **_kwargs: pytest.fail("no footprint export"))
+    arguments = [
+        "--checkout", str(tmp_path), "--commit", "a" * 40,
+        "--repository", "example/repository", "--output", str(tmp_path / "output"),
+        "--component", "worktree-manager", "--snapshot",
+        "--uv", str(tmp_path / "uv"), "--deadline", str(deadline),
+    ]
+    if failure == "verification":
+        with pytest.raises(ValueError, match="controlled release outcome"):
+            release.main(arguments)
+    else:
+        assert release.main(arguments) == (3 if failure else 0)
+        output = capsys.readouterr()
+        if failure:
+            assert output.out == "" and "unavailable" in output.err
+        else:
+            assert json.loads(output.out) == {"snapshot": str(snapshot)}
+    assert calls == ["snapshot"]
+
+
+@pytest.mark.parametrize(("components", "flags", "expected"), [
+    (["chat-service"], [], {"chat-service": ()}),
+    (["chat-service"], ["--chat-host"], {"chat-service": ("service",)}),
+    (["agent-index", "chat-service"], ["--index-host", "--chat-host"],
+     {"agent-index": ("server", "store"), "chat-service": ("service",)}),
+    (["agent-index", "chat-service"], ["--index-host"],
+     {"agent-index": ("server", "store"), "chat-service": ()}),
+])
+def test_host_flags_select_only_their_component_extras(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    components: list[str], flags: list[str], expected: dict[str, tuple[str, ...]],
+) -> None:
+    import application_footprint
+
+    seen: dict[str, tuple[str, ...]] = {}
+
+    def prepare(*_args: Any, component: str, extras: tuple[str, ...]) -> Path:
+        seen[component] = extras
+        return tmp_path / component
+
+    monkeypatch.setattr(release, "prepare_snapshot", prepare)
+    monkeypatch.setattr(application_footprint, "export", lambda *_args, **_kwargs: "footprint")
+    arguments = [
+        "--checkout", str(tmp_path), "--commit", "a" * 40,
+        "--repository", "example/repository", "--output", str(tmp_path / "output"),
+        "--uv", str(tmp_path / "uv"), "--deadline", str(time.monotonic() + 60), *flags,
+    ]
+    for component in components:
+        arguments.extend(["--component", component])
+    assert release.main(arguments) == 0
+    assert seen == expected
+    assert capsys.readouterr().out.strip() == "footprint"
+
+
+@pytest.mark.parametrize(("flag", "component", "message"), [
+    ("--chat-host", "agent-index", "--chat-host requires chat-service"),
+    ("--index-host", "chat-service", "--index-host requires agent-index"),
+])
+def test_host_flag_requires_its_component(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    flag: str, component: str, message: str,
+) -> None:
+    monkeypatch.setattr(release, "prepare_snapshot", lambda *_a, **_k: pytest.fail("refused first"))
+    with pytest.raises(SystemExit) as caught:
+        release.main([
+            "--checkout", str(tmp_path), "--commit", "a" * 40,
+            "--repository", "example/repository", "--output", str(tmp_path / "output"),
+            "--uv", str(tmp_path / "uv"), "--component", component, flag,
+        ])
+    assert caught.value.code == 2
+    assert message in capsys.readouterr().err
+    assert not (tmp_path / "output").exists()
+
+
+@pytest.mark.parametrize(("runner", "frozen", "message"), [
+    ("self-hosted", True, "only for GitHub-hosted runners"),
+    (None, True, "only for GitHub-hosted runners"),
+    ("github-hosted", False, "--toolchain-source requires a component roster and --frozen-seeds"),
+])
+def test_public_toolchain_is_refused_off_hosted_runners_and_outside_frozen_preparation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    runner: str | None, frozen: bool, message: str,
+) -> None:
+    import application_footprint
+
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    if runner is None:
+        monkeypatch.delenv("RUNNER_ENVIRONMENT", raising=False)
+    else:
+        monkeypatch.setenv("RUNNER_ENVIRONMENT", runner)
+    monkeypatch.setattr(release, "prepare_snapshot", lambda *_a, **_k: pytest.fail("refused first"))
+    monkeypatch.setattr(application_footprint, "prepare_frozen", lambda *_a, **_k: pytest.fail("refused first"))
+    with pytest.raises(SystemExit) as caught:
+        release.main([
+            "--checkout", str(tmp_path), "--commit", "a" * 40,
+            "--repository", "example/repository", "--output", str(tmp_path / "output"),
+            "--uv", str(tmp_path / "uv"), "--component", "worktree-manager",
+            *(["--frozen-seeds", "b" * 40, "c" * 40] if frozen else []),
+            "--toolchain-source", "seasoned-public",
+        ])
+    assert caught.value.code == 2
+    assert message in capsys.readouterr().err
+    assert not (tmp_path / "output").exists()
+
+
+@pytest.mark.parametrize(("flags", "policy"), [
+    ([], "governed"), (["--toolchain-source", "seasoned-public"], "seasoned-public"),
+])
+def test_frozen_preparation_builds_with_the_selected_toolchain_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    flags: list[str], policy: str,
+) -> None:
+    import application_footprint
+
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.setenv("RUNNER_ENVIRONMENT", "github-hosted")
+    seen: dict[str, Any] = {}
+
+    def prepare(*_args: Any, **options: Any) -> dict[str, str]:
+        seen.update(options)
+        return {"worktree-manager": str(tmp_path / "snapshot")}
+
+    monkeypatch.setattr(application_footprint, "prepare_frozen", prepare)
+    monkeypatch.setattr(application_footprint, "export_prepared", lambda *_a, **_k: "footprint")
+    assert release.main([
+        "--checkout", str(tmp_path), "--commit", "a" * 40,
+        "--repository", "example/repository", "--output", str(tmp_path / "output"),
+        "--uv", str(tmp_path / "uv"), "--deadline", str(time.monotonic() + 60),
+        "--component", "worktree-manager", "--frozen-seeds", "b" * 40, "c" * 40, *flags,
+    ]) == 0
+    assert seen["source_policy"] == policy
+    assert capsys.readouterr().out.strip() == "footprint"
+
+
+@pytest.mark.parametrize("binary", [False, True])
+@pytest.mark.parametrize("stream", ["stdout", "stderr"])
+@pytest.mark.parametrize("warning", [
+    "could not mint the configured account token", "using ambient auth",
+])
+def test_scoped_github_reader_refuses_ambient_account_fallback(
+    monkeypatch: pytest.MonkeyPatch, binary: bool, stream: str, warning: str,
+) -> None:
+    seen: list[tuple[list[str], bool]] = []
+
+    def run(command: list[str], **options: Any) -> subprocess.CompletedProcess[Any]:
+        seen.append((command, options["text"]))
+        output = warning if stream == "stdout" else "private result"
+        error = warning if stream == "stderr" else ""
+        return subprocess.CompletedProcess(
+            command, 1 if stream == "stdout" else 0,
+            output.encode("utf-8") if binary else output,
+            error.encode("utf-8") if binary else error,
+        )
+
+    monkeypatch.setattr(subprocess, "run", run)
+    with pytest.raises(ValueError, match="Repository-scoped GitHub authentication is unavailable"):
+        reader = release._github_runner(["scoped-engine", "repos", "gh", "example/repository", "--"])
+        if binary:
+            reader(["api", "user"], binary=True)
+        else:
+            reader(["api", "user"])
+    assert seen == [
+        (["scoped-engine", "repos", "gh", "example/repository", "--", "api", "user"], not binary),
+    ]
+
+
+def test_scoped_binary_reader_does_not_decode_or_inspect_the_asset_body(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for padding in (0, 128 << 10):
+        asset = b"PK\x03\x04" + b"\0" * padding + b"using ambient auth\xff"
+        monkeypatch.setattr(
+            subprocess, "run",
+            lambda command, **_options: subprocess.CompletedProcess(command, 0, asset, b""),
+        )
+        reader = release._github_runner(["scoped-engine", "repos", "gh", "example/repository", "--"])
+        assert reader(["api", "asset"], binary=True).stdout == asset
+
+
+def test_scoped_text_reader_preserves_successful_response_content(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    content = json.dumps({"description": "could not mint; using ambient auth"})
+    monkeypatch.setattr(
+        subprocess, "run",
+        lambda command, **_options: subprocess.CompletedProcess(command, 0, content, ""),
+    )
+    reader = release._github_runner(["scoped-engine", "repos", "gh", "example/repository", "--"])
+    assert reader(["api", "metadata"]).stdout == content
+
+
+def test_release_discovery_and_attestation_share_scoped_client(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = Mock()
+    seen: list[Path] = []
+
+    def discover(_directory: Path, **options: Any) -> None:
+        assert options["runner"] is client
+        options["verify_subject"](tmp_path / "subject", repository="example/repository")
+        return None
+
+    def verify(path: Path, **options: Any) -> None:
+        assert options == {"repository": "example/repository", "runner": client}
+        seen.append(path)
+
+    monkeypatch.setattr(discovery, "discover_promoted_source", discover)
+    monkeypatch.setattr(release, "verify_attestation_subject", verify)
+    with pytest.raises(release.ReleaseInputsUnavailable):
+        release.prepare_snapshot(
+            tmp_path, "a" * 40, "example/repository", tmp_path / "output",
+            tmp_path / "uv", time.monotonic() + 60, component="worktree-manager", runner=client,
+        )
+    assert seen == [tmp_path / "subject"]
+
+
+def test_prepare_snapshot_atomically_claims_output_after_preparing_parents(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    output = tmp_path / "nested" / "snapshot-out"
+    owner = source.preparation_process.procutil_module("_daemon_instance_owner")
+    real_prepare_parent = source.preparation._private_output_directory
+    real_mkdir_private = owner.mkdir_private
+    events: list[tuple[str, Path]] = []
+
+    def intercept_parent(path: Path) -> None:
+        events.append(("parent", path))
+        real_prepare_parent(path)
+        # Simulate a concurrent preparation winning the output directory before claim.
+        output.mkdir()
+        (output / "concurrent.txt").write_text("other-attempt", encoding="utf-8")
+
+    def intercept_claim(path: Path, *, exist_ok: bool = False) -> None:
+        events.append(("claim", path))
+        real_mkdir_private(path, exist_ok=exist_ok)
+
+    monkeypatch.setattr(source.preparation, "_private_output_directory", intercept_parent)
+    monkeypatch.setattr(owner, "mkdir_private", intercept_claim)
+    monkeypatch.setattr(
+        discovery, "discover_promoted_source",
+        lambda *_args, **_kwargs: pytest.fail("concurrent existing output must fail before discovery"),
+    )
+    with pytest.raises(FileExistsError):
+        release.prepare_snapshot(
+            tmp_path, "a" * 40, "example/repository", output,
+            tmp_path / "uv", time.monotonic() + 60, component="worktree-manager",
+        )
+    assert events == [("parent", output.parent), ("claim", output.parent), ("claim", output)]
+    assert (output / "concurrent.txt").read_text(encoding="utf-8") == "other-attempt"
+    assert not (output / "release").exists()
+
+
+def test_copied_snapshot_entry_recognizes_source_before_wheel_channel(tmp_path: Path) -> None:
+    from materialize_launch_wrapper_assets import materialize_into
+
+    root = Path(__file__).resolve().parents[1]
+    package = tmp_path / "package"
+    package.mkdir()
+    report = materialize_into(
+        source_consumer_dir=root / "worktree-manager",
+        dest_consumer_dir=package / "_runtime_assets", canonical_root=root, dest_root=package,
+    )
+    assert report and all(row.startswith("OK ") for row in report), report
+    checkout = tmp_path / "source"
+    checkout.mkdir()
+    (checkout / "README.md").write_text("Legacy source fixture\n")
+
+    def git(*arguments: str) -> str:
+        result = subprocess.run(
+            ["git", "-c", "core.fsmonitor=false", "-C", str(checkout), *arguments],
+            check=True, capture_output=True, text=True, timeout=15,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        return result.stdout.strip()
+
+    git("init", "--quiet")
+    git("add", "README.md")
+    git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+        "commit", "--quiet", "-m", "Legacy source")
+    entry = package / "_runtime_assets/scripts/runtime-input-provider/tools/bootstrap_manager_release.py"
+    environment = {
+        key: value for key, value in os.environ.items()
+        if key.upper() not in {"PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV"}
+    }
+    result = subprocess.run(
+        [
+            sys.executable, "-I", "-B", str(entry),
+            "--checkout", str(checkout), "--commit", git("rev-parse", "HEAD"),
+            "--repository", "example/repository", "--component", "worktree-manager",
+            "--snapshot", "--output", str(tmp_path / "output"),
+            "--uv", str(tmp_path / "unused-uv"), "--deadline", str(time.monotonic() + 30),
+        ],
+        cwd=tmp_path, env=environment, capture_output=True, text=True, timeout=30,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    assert result.returncode == 3, result.stdout + result.stderr
+    assert result.stdout == "" and "predates the published wheel channel" in result.stderr
+    assert not (tmp_path / "output").exists()
+
+
+def _make_local_promoted_folder(
+    root: Path, *, commit: str = "a" * 40, tree: str = "b" * 40, gen_id: str = "gen-001",
+    with_marketplace: bool = True,
+) -> tuple[Path, Path]:
+    gen = root / "generations" / gen_id
+    (gen / "apps" / "worktree-manager").mkdir(parents=True)
+    (gen / "wheels" / "worktree-manager").mkdir(parents=True)
+    (gen / "source" / ".github" / "plugin").mkdir(parents=True)
+    (gen / "source" / ".github" / "plugin" / "marketplace.json").write_text(
+        json.dumps({"name": "copilot-extensions", "plugins": []}), encoding="utf-8",
+    )
+    if with_marketplace:
+        (gen / "marketplace" / ".github" / "plugin").mkdir(parents=True)
+        (gen / "marketplace" / ".github" / "plugin" / "marketplace.json").write_text(
+            json.dumps({"name": "copilot-extensions", "plugins": [{"name": "efforts", "source": "./plugins/efforts"}]}),
+            encoding="utf-8",
+        )
+        (gen / "marketplace" / "plugins" / "efforts").mkdir(parents=True)
+        (gen / "marketplace" / "plugins" / "efforts" / "plugin.json").write_text(
+            json.dumps({"name": "efforts", "runtimeScope": "none"}), encoding="utf-8",
+        )
+        (gen / "marketplace" / "plugins" / "efforts" / "scripts").mkdir(parents=True)
+        helper_sh = gen / "marketplace" / "plugins" / "efforts" / "scripts" / "run.sh"
+        helper_sh.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+        if os.name != "nt":
+            helper_sh.chmod(0o755)
+    install_source = {
+        "schema": "copilot-extensions.install-source",
+        "version": 1,
+        "kind": "source",
+        "source_commit": commit,
+        "source_tree": tree,
+        "projects": {"standalone:worktree-manager": {"wheels": "wheels/worktree-manager"}},
+    }
+    (gen / "install-source.json").write_text(json.dumps(install_source), encoding="utf-8")
+    gen_manifest = {
+        "schema": "copilot-extensions.promoted-footprint",
+        "version": 1,
+        "kind": "local-promotion",
+        "source_commit": commit,
+        "source_tree": tree,
+        "apps": ["worktree-manager"],
+        "wheels_dir": "wheels",
+    }
+    (gen / "promoted-footprint.json").write_text(json.dumps(gen_manifest), encoding="utf-8")
+    root_manifest = {
+        **gen_manifest,
+        "generation_dir": f"generations/{gen_id}",
+        "wheels_dir": f"generations/{gen_id}/wheels",
+    }
+    (root / "promoted-footprint.json").write_text(json.dumps(root_manifest), encoding="utf-8")
+    return root, gen
+
+
+def test_local_promoted_footprint_consumes_local_wheels_without_github(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    import application_footprint
+    import local_install_profile as profiles
+
+    commit = "1" * 40
+    folder, gen = _make_local_promoted_folder(tmp_path / "local-promoted", commit=commit)
+    monkeypatch.setattr(
+        discovery, "discover_promoted_source",
+        lambda *_a, **_k: pytest.fail("local promoted footprint must not query GitHub releases"),
+    )
+    monkeypatch.setattr(
+        source, "compose",
+        lambda *_a, **_k: pytest.fail("local promoted footprint must not compose from Git"),
+    )
+    monkeypatch.setattr(
+        source.preparation, "_git",
+        lambda *_a, **_k: pytest.fail("local promoted footprint must not invoke Git"),
+    )
+
+    seen_profiles: list[tuple[Path, str, tuple[str, ...]]] = []
+
+    def fake_prepare_lock(
+        snapshot: Path, out: Path, *, uv: str, deadline: float,
+        prepare_profile: bool = False, component: str = "worktree-manager",
+        extras: tuple[str, ...] = (),
+    ) -> dict[str, Any]:
+        assert snapshot == gen
+        assert prepare_profile is True
+        seen_profiles.append((snapshot, component, extras))
+        snap = out / "snapshot"
+        snap.mkdir(parents=True)
+        return {"snapshot": str(snap)}
+
+    monkeypatch.setattr(profiles, "prepare_registry_lock", fake_prepare_lock)
+    monkeypatch.setattr(
+        application_footprint, "export_prepared",
+        lambda snapshots, out, *, published_applications, deadline: out / "footprint",
+    )
+
+    # 1. --snapshot mode via CLI
+    assert release.main([
+        "--local-promoted-footprint", str(folder), "--commit", commit,
+        "--component", "worktree-manager", "--snapshot",
+        "--output", str(tmp_path / "out-snap"), "--uv", str(tmp_path / "uv"),
+        "--deadline", str(time.monotonic() + 60),
+    ]) == 0
+    assert json.loads(capsys.readouterr().out) == {
+        "snapshot": str(tmp_path / "out-snap" / "profile" / "snapshot"),
+    }
+
+    # 2. --component mode via CLI (with --published-applications)
+    assert release.main([
+        "--local-promoted-footprint", str(folder), "--commit", commit,
+        "--component", "worktree-manager", "--published-applications",
+        "--output", str(tmp_path / "out-comp"), "--uv", str(tmp_path / "uv"),
+        "--deadline", str(time.monotonic() + 60),
+    ]) == 0
+    assert capsys.readouterr().out.strip() == str(tmp_path / "out-comp" / "footprint")
+
+    # 3. Default Manager footprint mode via CLI
+    assert release.main([
+        "--local-promoted-footprint", str(folder),
+        "--output", str(tmp_path / "out-default"), "--uv", str(tmp_path / "uv"),
+        "--deadline", str(time.monotonic() + 60),
+    ]) == 0
+    assert capsys.readouterr().out.strip() == str(tmp_path / "out-default" / "footprint")
+
+    # 4. --marketplace mode via CLI exports marketplace/ (including payload-only plugins)
+    assert release.main([
+        "--local-promoted-footprint", str(folder), "--commit", commit,
+        "--marketplace", "--output", str(tmp_path / "out-market"),
+        "--deadline", str(time.monotonic() + 60),
+    ]) == 0
+    assert (tmp_path / "out-market" / "plugins" / "efforts" / "plugin.json").is_file()
+    exported_script = tmp_path / "out-market" / "plugins" / "efforts" / "scripts" / "run.sh"
+    assert exported_script.is_file()
+    if os.name != "nt":
+        assert exported_script.stat().st_mode & 0o111
+    assert len(seen_profiles) == 3
+
+    # 5. --snapshots batched portfolio mode with --application-extras (e.g. Containers provider-exec)
+    (gen / "apps" / "agent-containers").mkdir(parents=True)
+    gen_manifest_path = gen / "promoted-footprint.json"
+    gen_manifest = json.loads(gen_manifest_path.read_text(encoding="utf-8"))
+    gen_manifest["apps"] = ["worktree-manager", "agent-containers"]
+    gen_manifest_path.write_text(json.dumps(gen_manifest), encoding="utf-8")
+    root_manifest_path = folder / "promoted-footprint.json"
+    root_manifest = json.loads(root_manifest_path.read_text(encoding="utf-8"))
+    root_manifest["apps"] = ["worktree-manager", "agent-containers"]
+    root_manifest_path.write_text(json.dumps(root_manifest), encoding="utf-8")
+    assert release.main([
+        "--local-promoted-footprint", str(folder), "--commit", commit,
+        "--component", "worktree-manager", "--component", "agent-containers",
+        "--snapshots",
+        "--application-extras", json.dumps({"agent-containers": ["provider-exec"]}),
+        "--output", str(tmp_path / "out-batch"), "--uv", str(tmp_path / "uv"),
+        "--deadline", str(time.monotonic() + 60),
+    ]) == 0
+    assert json.loads(capsys.readouterr().out) == {
+        "worktree-manager": str(tmp_path / "out-batch" / "profiles" / "worktree-manager" / "snapshot"),
+        "agent-containers": str(tmp_path / "out-batch" / "profiles" / "agent-containers" / "snapshot"),
+    }
+    assert seen_profiles[-2:] == [
+        (gen, "worktree-manager", ()),
+        (gen, "agent-containers", ("provider-exec",)),
+    ]
+
+
+def test_local_promoted_footprint_rejects_mismatch_raw_source_and_conflicting_flags(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    folder, gen = _make_local_promoted_folder(tmp_path / "local-promoted", commit="1" * 40)
+
+    # Commit mismatch fails closed.
+    with pytest.raises(ValueError, match="differs from requested"):
+        release.prepare_local_snapshot(
+            folder, tmp_path / "out-mismatch", tmp_path / "uv", time.monotonic() + 60,
+            component="worktree-manager", expected_commit="2" * 40,
+        )
+
+    # Raw source directory fails closed.
+    raw = tmp_path / "raw-source"
+    (raw / ".changefiles").mkdir(parents=True)
+    with pytest.raises(ValueError, match="raw source footprint"):
+        release.prepare_local(
+            raw, tmp_path / "out-raw", tmp_path / "uv", time.monotonic() + 60,
+        )
+
+    # Missing install-source.json fails closed.
+    (gen / "install-source.json").unlink()
+    with pytest.raises(ValueError, match="missing install-source.json"):
+        release.prepare_local_snapshot(
+            folder, tmp_path / "out-missing-src", tmp_path / "uv", time.monotonic() + 60,
+            component="worktree-manager",
+        )
+
+    # Incompatible CLI combinations fail with usage error.
+    with pytest.raises(SystemExit) as caught:
+        release.main([
+            "--local-promoted-footprint", str(folder), "--checkout", str(tmp_path),
+            "--output", str(tmp_path / "out-conflict"),
+        ])
+    assert caught.value.code == 2
+    assert "cannot be combined" in capsys.readouterr().err
+
+
+def test_local_promoted_footprint_translates_standalone_service_app_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import application_footprint
+    import local_install_profile as profiles
+
+    commit = "5" * 40
+    folder, gen = _make_local_promoted_folder(tmp_path / "local-svc", commit=commit)
+    (gen / "apps" / "agent-chat-service").mkdir(parents=True)
+    gen_manifest = json.loads((gen / "promoted-footprint.json").read_text(encoding="utf-8"))
+    gen_manifest["apps"] = ["worktree-manager", "agent-chat-service"]
+    gen_manifest["applications"] = {
+        "worktree-manager": {"component": "worktree-manager", "project_key": "worktree-manager"},
+        "agent-chat-service": {"component": "chat-service", "project_key": "standalone:chat-service"},
+    }
+    (gen / "promoted-footprint.json").write_text(json.dumps(gen_manifest), encoding="utf-8")
+    root_manifest = json.loads((folder / "promoted-footprint.json").read_text(encoding="utf-8"))
+    root_manifest["apps"] = gen_manifest["apps"]
+    root_manifest["applications"] = gen_manifest["applications"]
+    (folder / "promoted-footprint.json").write_text(json.dumps(root_manifest), encoding="utf-8")
+
+    prepared_components: list[tuple[str, tuple[str, ...]]] = []
+
+    def fake_prepare_lock(
+        snapshot: Path, out: Path, *, uv: str, deadline: float,
+        prepare_profile: bool = False, component: str = "worktree-manager",
+        extras: tuple[str, ...] = (),
+    ) -> dict[str, Any]:
+        assert snapshot == gen
+        prepared_components.append((component, extras))
+        snap = out / "snapshot"
+        snap.mkdir(parents=True)
+        return {"snapshot": str(snap)}
+
+    monkeypatch.setattr(profiles, "prepare_registry_lock", fake_prepare_lock)
+    monkeypatch.setattr(
+        application_footprint, "export_prepared",
+        lambda snapshots, out, *, published_applications, deadline: out / "footprint",
+    )
+    release.prepare_local(
+        folder, tmp_path / "out-svc", tmp_path / "uv", time.monotonic() + 60,
+        components=("worktree-manager", "agent-chat-service", "chat-service"),
+        extras={"agent-chat-service": ("service",)},
+        expected_commit=commit,
+    )
+    assert prepared_components == [("worktree-manager", ()), ("chat-service", ("service",))]
+
+
+def test_direct_generation_lease_blocks_concurrent_pruning(tmp_path: Path) -> None:
+    import _local_promoted_footprint_fs as local_fs
+
+    commit = "7" * 40
+    folder, gen = _make_local_promoted_folder(tmp_path / "local-promoted", commit=commit, gen_id="gen-a")
+    (folder / "generations" / ".gen-a.retired").write_text("0.0\n", encoding="utf-8")
+
+    with release.lease_local_generation(gen, deadline=time.monotonic() + 60, expected_commit=commit) as (
+        leased_root, manifest,
+    ):
+        assert leased_root == gen
+        assert manifest["source_commit"] == commit
+        # Concurrent pruning with expired retention cannot delete the leased direct generation.
+        local_fs.prune_inactive_entries(folder, active_generation="gen-other", retain_retired_seconds=0.0)
+        assert gen.is_dir()
+
+    # After the lease is released, pruning removes the expired generation.
+    local_fs.prune_inactive_entries(folder, active_generation="gen-other", retain_retired_seconds=0.0)
+    assert not gen.exists()
+
+
+def test_constant_target_lease_allows_concurrent_readers_and_blocks_exclusive_writer(tmp_path: Path) -> None:
+    import _local_promoted_footprint_fs as local_fs
+
+    commit = "8" * 40
+    folder = tmp_path / "constant-promoted"
+    (folder / "apps" / "worktree-manager").mkdir(parents=True)
+    (folder / "wheels" / "worktree-manager").mkdir(parents=True)
+    (folder / "source").mkdir(parents=True)
+    (folder / "install-source.json").write_text(
+        json.dumps({"source_commit": commit, "source_tree": "9" * 40, "projects": {}}),
+        encoding="utf-8",
+    )
+    (folder / "promoted-footprint.json").write_text(
+        json.dumps({
+            "schema": "copilot-extensions.promoted-footprint",
+            "version": 1,
+            "kind": "local-promotion",
+            "source_commit": commit,
+            "source_tree": "9" * 40,
+            "apps": ["worktree-manager"],
+            "wheels_dir": "wheels",
+            "source_dir": "source",
+            "install_source": "install-source.json",
+        }),
+        encoding="utf-8",
+    )
+
+    with release.lease_local_generation(folder, deadline=time.monotonic() + 60, expected_commit=commit) as (
+        leased_root, manifest,
+    ):
+        assert leased_root == folder
+        assert manifest["source_commit"] == commit
+        # Second concurrent shared reader succeeds without deadlocking.
+        with release.lease_local_generation(folder, deadline=time.monotonic() + 60, expected_commit=commit) as (
+            nested_root, _,
+        ):
+            assert nested_root == folder
+        # Exclusive writer cannot acquire the rw lease while a shared reader holds it.
+        with pytest.raises(Exception):
+            with local_fs.hold_footprint_lease(folder, exclusive=True, deadline=time.monotonic() + 0.15):
+                pass
+
+    # Once released, exclusive writer acquires cleanly.
+    with local_fs.hold_footprint_lease(folder, exclusive=True, deadline=time.monotonic() + 5.0) as exclusive_root:
+        assert exclusive_root == folder
+
+
+def test_prepare_paths_emit_real_stderr_progress_without_polluting_stdout(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Multi-app preparation paths emit per-component start/ready/export progress
+    to stderr while keeping stdout strictly machine-readable."""
+    import application_footprint
+    import local_install_profile as profiles
+
+    commit = "9" * 40
+    folder, gen = _make_local_promoted_folder(tmp_path / "local-prog", commit=commit)
+
+    def fake_prepare_lock(
+        snapshot: Path, out: Path, *, uv: str, deadline: float,
+        prepare_profile: bool = False, component: str = "worktree-manager",
+        extras: tuple[str, ...] = (),
+    ) -> dict[str, Any]:
+        del snapshot, uv, deadline, prepare_profile, component, extras
+        snap = out / "snapshot"
+        snap.mkdir(parents=True)
+        return {"snapshot": str(snap)}
+
+    monkeypatch.setattr(profiles, "prepare_registry_lock", fake_prepare_lock)
+    monkeypatch.setattr(
+        application_footprint, "export_prepared",
+        lambda snapshots, out, *, published_applications, deadline: out / "footprint",
+    )
+
+    rc = release.main([
+        "--local-promoted-footprint", str(folder),
+        "--commit", commit,
+        "--output", str(tmp_path / "out-local"),
+        "--uv", str(tmp_path / "uv"),
+        "--component", "worktree-manager",
+        "--component", "agent-worktrees",
+    ])
+    assert rc == 0
+    captured = capsys.readouterr()
+    assert captured.out.strip() == str(tmp_path / "out-local" / "footprint")
+    assert "[prepare] (1/2) worktree-manager" in captured.err
+    assert "[prepare] (1/2) worktree-manager: ready" in captured.err
+    assert "[prepare] (2/2) agent-worktrees" in captured.err
+    assert "[prepare] (2/2) agent-worktrees: ready" in captured.err
+    assert "[prepare] exporting footprint (2 application(s))" in captured.err
+
+    # Also verify --snapshots JSON stdout remains pure JSON while stderr emits progress.
+    rc_snaps = release.main([
+        "--local-promoted-footprint", str(folder),
+        "--commit", commit,
+        "--output", str(tmp_path / "out-snaps"),
+        "--uv", str(tmp_path / "uv"),
+        "--snapshots",
+        "--component", "worktree-manager",
+        "--component", "agent-worktrees",
+    ])
+    assert rc_snaps == 0
+    captured_snaps = capsys.readouterr()
+    parsed = json.loads(captured_snaps.out)
+    assert set(parsed) == {"worktree-manager", "agent-worktrees"}
+    assert "[prepare] (1/2) worktree-manager" in captured_snaps.err
+    assert "[prepare] (2/2) agent-worktrees: ready" in captured_snaps.err
+    assert gen.is_dir()
+
+
+def test_observe_profile_progress_stops_at_first_missing_milestone(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """When a sequential profile worker stalls on one component, each scan probes
+    only the next missing milestone instead of scanning unstarted components."""
+    import source_preparation_process as spp
+
+    profiles_root = tmp_path / "profiles"
+    (profiles_root / "app-0").mkdir(parents=True)
+    components = tuple(f"app-{i}" for i in range(16))
+
+    probed: list[Path] = []
+    orig_is_dir = Path.is_dir
+    orig_is_file = Path.is_file
+
+    def counting_is_dir(self: Path) -> bool:
+        probed.append(self)
+        return orig_is_dir(self)
+
+    def counting_is_file(self: Path) -> bool:
+        probed.append(self)
+        return orig_is_file(self)
+
+    monkeypatch.setattr(Path, "is_dir", counting_is_dir)
+    monkeypatch.setattr(Path, "is_file", counting_is_file)
+
+    with spp.observe_profile_progress(
+        profiles_root, components, enabled=True, poll_interval=None,
+    ) as scan:
+        for _ in range(5):
+            scan()
+
+    err = capsys.readouterr().err
+    assert "[prepare] (1/16) app-0" in err
+    assert "lock resolved" not in err
+    # Tick 1 probes app-0 (True) + app-0/pylock.toml (False); ticks 2..5 probe only app-0/pylock.toml.
+    assert probed == [
+        profiles_root / "app-0",
+        *(profiles_root / "app-0" / "pylock.toml" for _ in range(5)),
+    ]

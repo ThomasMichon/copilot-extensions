@@ -19,11 +19,27 @@ plugin lives in its internal marketplace. If removing personal and
 organizational assumptions would change the capability's purpose, this is not
 its destination.
 
+### Assignment and procedure availability
+
+Consumer diagnosis lives in `copilot-extensions-harness`; optional source
+procedures live in `copilot-extensions-maintainer`. Neither plugin assigns work
+or grants publication authority. During another product's task, supporting
+tooling/harness source stays frozen: diagnose within scope, use authorized canonical local
+repair, report the error and offer a bug report. Do not automatically create an
+upstream issue or PR, or wait for an upstream fix.
+
+An explicit source contribution can use this guide and the checkout's native
+skill adapters without installing or enabling the optional maintainer plugin.
+It includes normal relevant tests, understood rebases and required fork/PR
+delivery without repeated generic permission requests. A product can span
+repositories, including implementation libraries. Required fork/PR delivery in
+those repositories does not need another generic prompt. Rollout is separate.
+
 ## Contribution flow (PR-required)
 
 ### Conceptual direction review
 
-The public [Maintainer's Vision Adherence Review](plugins/copilot-extensions-harness/references/maintainer-vision-adherence-review.md)
+The public [Maintainer's Vision Adherence Review](plugins/copilot-extensions-maintainer/references/maintainer-vision-adherence-review.md)
 explains the conceptual lens for vision alignment, architectural coherence and
 proportionate planning. Substantial work benefits from PR -> effort -> vision
 citations; targeted architecture-neutral fixes do not need a new campaign.
@@ -40,11 +56,14 @@ not waive the metadata requirement.
 For a managed source, the minimal format is:
 
 ```html
-<!-- agent-worktrees:source codename=<assigned-public-handle> -->
+<!-- agent-worktrees:source codename=<assigned-public-handle>-<4hex> -->
 ```
 
-Use the worktree's actual assigned public codename, not a fabricated label.
-Optional `root` is another assigned public handle; optional `enc` is the
+Use the worktree's actual assigned public codename and validated four-character
+allocation suffix, not a fabricated label. Older bare codenames remain accepted;
+records without a safe suffix or room within the 64-character limit retain
+their bare handle. Optional `root` pairs the originating worktree's frozen public
+handle with its own suffix from the same validated chain. Optional `enc` is the
 base64 AWI1 envelope produced by the shared-key attribution tools. Handles are
 lowercase alphanumeric segments joined by hyphens, at most 64 characters.
 Encryption is optional; never publish raw machine, worktree or session fields
@@ -100,7 +119,13 @@ description/base edits and metadata changes, so a body-only repair needs no
 dummy commit. Its required-context rollout occurs only after the trusted
 workflow has reached `main` and is verified; old green checks from earlier
 workflow versions do not substitute for this distinct requirement.
-GitHub attaches check results to commits, not individual PRs. Multiple open
+The result is a commit status, not a check run: a check run created through
+the API with `GITHUB_TOKEN` is attached to an arbitrary GitHub Actions check
+suite on the commit and stops counting toward a required check once that
+workflow reruns on the same commit. An earlier failed or unfinished
+`source-attribution` check run on the head is completed with the same decision
+once the status is published, because GitHub requires both to pass. GitHub attaches statuses to commits, not
+individual PRs. Multiple open
 `dev` PRs sharing one head commit therefore fail this check, even when each
 description is valid. Publish a distinct head commit for each PR before retrying.
 When a peer moves, closes, or retargets away from `dev`, its departure refreshes
@@ -108,11 +133,19 @@ the remaining PRs on the old head; they need no unrelated description edit.
 If a direct refresh's superseded failure remains after valid metadata is stable,
 an authorized workflow dispatcher can run `workflow-lockdown-guard.yml` on `main`
 with only `pull_request_number=<number>`. This reevaluates that open `dev` PR
-and reconciles only this owner's direct check series, not workflow jobs or
-independent same-name producers. Do not combine it with promotion inputs or omit
+and republishes its `source-attribution` status (the latest status per context
+wins), not workflow jobs or independent same-name producers. Do not combine it with promotion inputs or omit
 the selector for a scoped repair: omission retains the existing global refresh.
 This route becomes available only after its source is promoted to `main`;
-a successful read-only metadata job alone does not repair historical direct checks.
+a successful read-only metadata job alone does not repair the status.
+The scoped repair publishes pending, then its decision, and reads the latest
+status back; a concurrent replacement fails closed. Lost or unclassified write
+responses are never replayed. These operations retain the existing request
+budget and reserved failure fencing.
+The path-gated `source-attribution-units.yml` workflow runs the explicit
+in-memory Node packet with coverage and no GitHub mutations. Locally, install
+the committed parser lock with `npm --prefix .github/actions ci --ignore-scripts`
+and run `node --test .github/actions/required-pr-attribution*.test.cjs`.
 
 **PRs target `dev`, not `main`.** `main` is regenerated wholesale by a CI
 promotion pipeline (`.github/workflows/validate-and-promote.yml`,
@@ -242,7 +275,44 @@ with no outstanding reviewer change request, hold, draft or conflict, use
 `pr-merge <#> --now`. A live provider-confirmed review-rule exception is part
 of this repository's expected Maintainer flow. It does not waive blocking
 feedback or checks, authorize raw bypass commands, or grant an unlisted actor
-Maintainer rights. Contributor PRs retain their separate human-acceptance gate.
+Maintainer rights. Contributor PRs retain their separate Maintainer-acceptance
+gate (fulfilled by a Maintainer agent or Maintainer account).
+
+**This is an agent-reviewed repository — never wait for a human reviewer.**
+Every contributor (Maintainer and Contributor alike) should expect review only
+from GitHub Copilot code review or a Maintainer agent, **never a human**, even
+if GitHub Copilot's review overview (`### 🔵 Needs a closer look`) states that
+*"a human reviewer should verify..."*, *"human review is needed..."*, or
+*"warrants human review"*. That advisory overview prose with zero open
+Medium/High findings (`**No open issues**`) is **never** a human-review merge
+gate. Apply the author-aware Copilot verdict rules below (owner-authored PRs
+accept `Approve` or a clean `Comment` with zero open Medium/High findings;
+other Maintainers and Contributors follow the `Approve` review loop), verify
+the four required checks (`PR gate (required check)`, `maintainer-approval`,
+`source-attribution`, `workflow-lockdown-guard`) on the exact current `HEAD`,
+ignore empty GitHub `reviewDecision: ""` / zero `APPROVED` counts once
+`maintainer-approval` is `SUCCESS`, and ignore `mergeStateStatus: UNSTABLE`
+caused solely by non-required optional checks.
+
+The `maintainer-approval` check states that policy for the current head: it
+passes for a Contributor PR only after a Maintainer approves the exact current
+head, and for a Maintainer's PR once Copilot has reviewed the current head.
+Because GitHub holds Copilot's own `pull_request_review` triggers for Actions
+approval, `maintainer-approval` catches up unread reviews automatically on
+every `Pull request signal` and `CI` workflow completion (and on an optional
+`repository_dispatch` webhook event or its scheduled backstop). If Copilot has
+**already** posted a review on the exact current `HEAD` and
+`maintainer-approval` still reports *"waiting for a Copilot review"* after a
+couple of minutes during a quiet period, dispatch it **once** from `main`
+(never `--ref dev`, and never in a polling/retry loop):
+
+```bash
+gh workflow run maintainer-approval.yml --ref main -f pull_request_number=<PR>
+```
+
+Once it is a required check (see [docs/pipelines.md § Author-aware
+`maintainer-approval` check](docs/pipelines.md#author-aware-maintainer-approval-check)),
+read it rather than `reviewDecision`/`REVIEW_REQUIRED`.
 
 > **TL;DR (the shared stopping rule both the author and reviewer converge
 > on for Copilot's own verdict — a separate gate from required status checks
@@ -319,7 +389,7 @@ Copilot gate. A comment merely "waited out" is not clean evidence.
 >
 > This is a bigger gap than verdict *shape* alone: without
 > `MAINTAINER_REVIEW_PAT` (see [docs/pipelines.md § Review automation](docs/pipelines.md#3-review-automation)), the automatic request never
-> reaches Copilot at all for a non-owner Maintainer's PR — `requestReviewers`
+> reaches Copilot at all for a non-owner collaborator's PR — `requestReviewers`
 > silently no-ops under the default `GITHUB_TOKEN`, with no exception and no
 > timeline event, so no verdict ever arrives to have a shape. Routing the
 > automatic request through a licensed human account instead of the bot
@@ -505,13 +575,17 @@ boundary; local reachability alone is not authorization. Trust authorized agents
 to make reasonable decisions within their delegated scope.
 
 For additional hardening, name the concrete threat or failure, the affected
-boundary or operation, and why the benefit outweighs complexity, latency, recovery and
-interoperability costs. An imagined equally privileged hostile local agent is
-not sufficient justification by itself. Keep economical evidence: cheap revision
-identifiers can prevent stale actions, and hashes or receipts can detect real
-corruption or establish reliable ownership. Do not add exact-hash/exact-head
-attestation or chained receipts to routine already-authorized IPC without a
-specific need that simpler checks cannot meet.
+boundary or operation, and why the benefit outweighs complexity, latency, CPU,
+lock-contention, recovery, and interoperability costs. An imagined equally
+privileged hostile local agent is not sufficient justification by itself, and
+"safety" checks that cause timeouts, lock starvation, or process-spawn storms
+break reliability rather than protect it. Keep economical evidence: cheap
+revision identifiers can prevent stale actions, and hashes or receipts can
+detect real corruption or establish reliable ownership. Do not add
+exact-hash/exact-head attestation, uncached per-call re-scans, coarse locks
+held across I/O or subprocesses, or chained receipts to routine
+already-authorized paths without a specific need that simpler checks cannot
+meet.
 
 This is a design and review criterion, not permission to remove existing checks.
 Preserve authorization, consent, privacy, destructive/data-loss safeguards,
@@ -520,6 +594,18 @@ correctness, and release/review/CI gates. Any proposed safeguard change needs
 its own scoped rationale and validation under the existing contribution rules.
 Explain tradeoffs with public-safe reasoning and reproducible test flows, not
 mandatory public execution artifacts.
+
+Across multi-part networked boundaries (local daemons, SSH links, remote
+Session Hosts, containers, CodeSpaces, peer bridges), do not design for
+perfect cross-network atomicity or distributed "positive-proof" release chains.
+Handle anti-retry protection through **caller-supplied deduplication /
+idempotency keys** and explicit **tolerance for parallel and duplicate
+requests** (converging concurrent creates/ensures on one target, deduplicating
+matching keys while queueing distinct concurrent prompts, and keeping stop and
+reattach idempotent), paired with **live rediscovery** from target registration
+files after disconnects.
+Prefer bounded, recoverable convergence over fail-closed locks that wait
+indefinitely for a distributed proof an unreachable peer cannot supply.
 
 ### Give the reviewer your context, not just your diff
 
@@ -588,20 +674,107 @@ closure event is not by itself evidence that an agent called an issue-close API.
 
 ### Performance impact (launch, hook and repeated-work changes)
 
-Include a Performance impact statement for launch/callback/hook/repeated-scan
-or process-producing changes: caller/frequency, workload cardinality, blocking
-stages, process/network/tree/history work, evidence reuse/invalidation and
-reproducible measurement. Follow
+Include a Performance impact statement for launch/callback/hook/repeated-scan,
+state-lock, or process-producing changes: caller/frequency, workload
+cardinality, blocking stages, process/network/tree/history work, lock scope,
+evidence reuse/invalidation/backoff, and reproducible measurement. Follow
 [performance measurement](docs/patterns/performance-measurement.md).
+Avoid adding slowness in the name of safety:
+- Never hold a shared-state, record, or SQLite critical-section lock across
+  subprocesses, Git, network I/O, or directory walks (snapshot under a short
+  lock, compute lock-free, commit atomically or with CAS); keep dedicated
+  singleton, cutover, and installation ownership leases separate from hot-path
+  state locks.
+- Cache repeated discovery, slot resolution, and classification results behind
+  TTL + mtime/generation fingerprints, and apply backoff to persistently
+  failing or timing-out targets instead of spinning on every poll cycle.
+- Batch lookups into one cached or published map read instead of spawning one
+  CLI subprocess per repo, worktree, or provider; consolidate cross-plugin
+  `sessionStart` work into `agent-worktrees`' single pass rather than adding
+  per-plugin hooks; and avoid multi-hop shell wrapper chains
+  (`cmd -> pwsh -> python`) on hot or polling paths.
+- Keep `preToolUse`/`postToolUse` narrow and keep `sessionEnd` well inside the
+  host's 1.5 s shutdown budget.
 Pure work-count checks belong in required unit CI; native cold/warm composition
 belongs to an explicitly selected integration lane. Report unavailable
 measurements honestly rather than inferring a pass from unit tests, watchdogs
 or process counts. Diagnostic instrumentation must not add blocking transport
-or per-event process work.
+or per-event process work. The performance pattern's
+[standalone command-error boundary](docs/patterns/performance-measurement.md#standalone-command-error-boundary)
+defines a bounded, error-only native-persistence exception; it does not apply
+to hooks, callbacks, event loops or resident services. Hook changes also
+follow [hook architecture](docs/patterns/hook-architecture.md): hooks run
+native shell, read files that services publish and never wait on Python;
+`tools/check-hook-architecture.py` enforces the no-new-Python rule.
+
+### Static ambient guidance (plugin rules)
+
+Static, plugin-owned standing policy ships as a plugin rule:
+`plugins/<plugin>/rules/<topic>.mdc` with a single-line `description` and
+`alwaysApply: true`. Copilot CLI loads it with the plugin at session start, so
+it needs no hook, writer or consumer-repo copy. Rules without
+`alwaysApply: true` stay disabled until a user enables them, and invalid
+frontmatter skips the rule with only a warning.
+
+- Static instruction projection into consumer repositories is retired. Do not
+  add instruction templates, projection declarations, checked-in selectors or
+  reviewed fallback copies. Add a `sessionStart` writer only for computed
+  facts, and state that reason in the PR description.
+- Never ship the same policy in a rule and another channel; a migration removes
+  the superseded template or hook in the same change.
+- `tools/check-plugin-rules.py` validates every shipped rule in CI; run it when
+  adding or changing a rule.
+
+The full specification is
+`plugins/customizing-copilot/skills/authoring-skills/references/plugin-rules.md`.
+
+### No same-PR hash pins (repository invariant)
+
+Opening a PR must never require computing a hash of files in the PR's own tree
+and committing that hash in the same PR. Such pins make every unrelated edit to
+a pinned file touch a shared file, so concurrent PRs conflict even when they
+change different sources. Reviewers reject new systems and extensions of
+existing ones that work this way.
+
+- **Bind evidence to commits, not to stored digests.** A test run, build or
+  qualification records the commit SHA or tree it ran on. Changes since a
+  previous run come from `git diff` between recorded commits; equal content
+  between two trees comes from Git object IDs (`git ls-tree`, `git diff`).
+- **Lock in hashes only after merge.** A system that must record digests
+  (release evidence, compatibility captures, cross-repository pins) writes them
+  from a post-merge workflow or its own sync PR, never as a contributor step.
+- **Recorded hashes are change triggers only.** A mismatch starts a refresh or
+  re-qualification workflow. It never fails a contributor's PR and never asks
+  the contributor to update the hash.
+- **Allowed:** digests of external inputs (downloaded packages, action
+  pins), digests of CI outputs (artifacts, packets) and Git's own object IDs.
+
+Existing systems that still need same-PR pins are tracked as exceptions in
+`efforts/2026/12/13 conflict-free-submissions/README.md` and are being retired.
+Do not add to them beyond what an existing exception already requires.
+
+### Shared files that make PRs conflict
+
+Two PRs that change different sources should merge without conflict. A file
+that unrelated changes must all edit breaks that. Reviewers reject new ones:
+
+- **No enumerations a directory or glob can express.** Select by directory
+  membership, a glob or a declaration that lives beside the files it covers,
+  and derive any combined list at build or test time. Do not add a central
+  manifest, registry or index that every new test, script or asset must also
+  edit.
+- **No minified or multi-concern data files.** Write checked-in JSON or YAML
+  that people or tools maintain with one entry per line in a stable order. Do
+  not write it as a single line or a blob that mixes unrelated concerns, where
+  any two edits collide.
+- **One file per record.** Append-only histories such as effort journal
+  entries go in one file each (for example `journal/YYYY/MM.DD <topic>.md`),
+  not in a shared list. Split large documents that many PRs edit into
+  per-topic pages behind an index, as `TESTING.md` is.
 
 ### Documentation impact (required before opening a PR)
 
-Dependency changes also run `python tools/check-dependency-age.py`: external
+Dependency changes also run `tools/run-python tools/check-dependency-age.py`: external
 literal floors/pins must be at least seven days old, across build, runtime,
 development and optional declarations. A weekly update schedule alone is not
 an age check. Installation must independently enforce the configured-feed
@@ -657,6 +830,12 @@ impact** statement in the PR description and follow
 4. Name focused parser/process or transport tests for both mixed-version
    directions, new/new behavior, rollback and truthful incompatibility errors.
    Do not add exhaustive matrices to required PR CI.
+
+Retained message retirement additionally documents and tests conversion or
+explicit terminal rejection for each supported stored revision; never strand
+an inbox or block valid receiver enrollment on payload compatibility. Preserve
+original correlation, idempotency and uncertain effects. See the
+[retained message contract](plugins/agent-bridge/docs/retained-sdk-consumer.md#message-contracts-migration-and-rejection).
 
 Reviewers treat an unsupported mandatory new invocation, a silent downgrade of
 required behavior, or an omitted/inaccurate assessment as unfinished work.
@@ -1047,7 +1226,10 @@ binstub in `~/.local/bin/`.
   when it is, it was never itself the *reason* — it was only the trigger that
   surfaced a reason that must stand on its own regardless of whether that
   review ever happened.
-- Python 3.10+, type hints encouraged
+- Python 3.11+ package floor, type hints encouraged. The development pin is
+  `.python-version` (3.11): run scripts with `tools/run-python` and tests with
+  `tools/run-tests`, never a system `python`. Files listed in
+  `tools/pre-uv-tier.txt` must stay Python 3.9 compatible (see `AGENTS.md`).
 - **Linter: [ruff](https://docs.astral.sh/ruff/).** Each plugin configures its
   own `[tool.ruff]` in `pyproject.toml`. Run the full pass with `ruff check .`
   (and `ruff format` for formatting). The repo carries pre-existing style debt,
@@ -1124,7 +1306,7 @@ binstub in `~/.local/bin/`.
     `customizing-copilot:componentizing-modules` skill (a runbook for
     identifying seams, extracting them, and re-validating — including the
     `--refresh-baseline` step once a baselined file shrinks below its prior
-    ceiling). Use `python tools/rank-module-size.py` to find which
+    ceiling). Use `tools/run-python tools/rank-module-size.py` to find which
     already-grandfathered files are the biggest offenders (it folds identical
     vendored copies — e.g. the `installation-context`/`versioned-runtime`
     sync targets — into one row so the ranking reflects distinct real work,
@@ -1198,7 +1380,7 @@ enable `--strict` until the producing phases in #1096 have removed the baseline.
 ### Test Portfolio Discipline
 
 For explicitly requested Windows evidence without local test execution, use
-the [owner-only hosted escape hatch](TESTING.md#owner-only-hosted-windows-escape-hatch).
+the [owner-only hosted escape hatch](docs/testing/owner-only-hosted-windows-escape-hatch.md).
 Prefer focused files and selectors; it neither changes required CI nor
 substitutes for the selected flow's native acceptance criteria.
 
@@ -1208,6 +1390,13 @@ Actual-Git, multi-process, native, installer, service and end-to-end integration
 belongs to periodic containers, not a smoke fallback or publication prerequisite.
 Unknown impact selects admitted units only; unknown test eligibility starts
 outside the gate.
+
+A test enters the required packet by living in `tools/promotion_unit_tests/`
+(directly, or as a thin file re-exporting original cases); no inventory file
+lists it. A re-exporting file names the cases that need a subprocess, thread
+or Git storage, or that use unittest `subTest`, in its own
+`PROMOTION_UNIT_EXCLUSIONS`, with a reason. Editing
+production source the packet reads needs no other file change.
 
 `TESTING.md` owns the packet, evidence and periodic-routing mechanics. The
 [promotion burndown](efforts/active/dev-branch-release-pipeline/promotion-burndown.md)
@@ -1388,7 +1577,7 @@ fresh edit without a full rebuild:
   is not part of any plugin's `tests/` dir, so `tools/run-plugin-tests.py`
   never runs it; point `PYTHONPATH` at the copy you want to validate and
   invoke pytest against the shared lib's own `tests/` directory directly.
-- **`--reinstall`:** `python tools/run-plugin-tests.py <plugin> --reinstall`
+- **`--reinstall`:** `tools/run-tests <plugin> --reinstall`
   forces a real rebuild from the current vendored source, for a true
   integration-level check of that plugin's own suite.
 

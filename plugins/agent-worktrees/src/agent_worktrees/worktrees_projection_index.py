@@ -7,6 +7,7 @@ import sqlite3
 from collections import defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass
+from typing import Any
 
 INDEX_SCHEMA = """
 CREATE TABLE IF NOT EXISTS worktrees_projection_scope (
@@ -105,13 +106,17 @@ class _Alias:
 
 
 def _aliases(groups: dict[str, list[str]], *, short: bool) -> dict[str, _Alias]:
-    result = {}
+    result: dict[str, _Alias] = {}
     for selector, ids in groups.items():
+        if len(ids) == 1:
+            wid = ids[0]
+            result[selector] = _Alias(wid, 1, wid[-12:] if short else wid)
+            continue
         shown = sorted(wid[-12:] if short else wid for wid in ids)[:_PREVIEW_LIMIT]
         preview = ", ".join(shown)
         if len(ids) > _PREVIEW_LIMIT:
             preview += f", ... ({len(ids) - _PREVIEW_LIMIT} more)"
-        result[selector] = _Alias(ids[0] if len(ids) == 1 else None, len(ids), preview)
+        result[selector] = _Alias(None, len(ids), preview)
     return result
 
 
@@ -122,16 +127,49 @@ class _Scope:
     ready: bool
 
 
+@dataclass(frozen=True)
+class IndexDiff:
+    """Precomputed SQLite delta between two ``SelectionIndex`` snapshots."""
+
+    removed_scopes: tuple[str, ...]
+    changed_scopes: tuple[tuple[str, int, int], ...]
+    removed_members: tuple[tuple[str, str], ...]
+    upserted_members: tuple[tuple[str, str, int], ...]
+    removed_selectors: tuple[tuple[str, str], ...]
+    upserted_selectors: tuple[tuple[str, str, str | None, int, str], ...]
+
+    @property
+    def deleted_any(self) -> bool:
+        return bool(self.removed_scopes or self.removed_members or self.removed_selectors)
+
+
 class SelectionIndex:
     """Immutable after construction; costs of alias/filter assembly are writes."""
 
-    def __init__(self, rows: Iterable[dict]) -> None:
+    def __init__(
+        self,
+        rows: Iterable[dict[str, Any]],
+        *,
+        previous: SelectionIndex | None = None,
+    ) -> None:
         memberships: dict[str, list[str]] = defaultdict(list)
         unready: set[str] = set()
         codenames: dict[str, list[str]] = defaultdict(list)
-        all_scope = Selection().scope
+        scope_keys: dict[tuple[str | None, str | None, bool], str] = {}
+
+        def _scope_key(
+            status: str | None, platform: str | None, include_missing: bool,
+        ) -> str:
+            cache_key = (status, platform, include_missing)
+            cached = scope_keys.get(cache_key)
+            if cached is None:
+                cached = Selection(status, platform, include_missing).scope
+                scope_keys[cache_key] = cached
+            return cached
+
+        all_scope = _scope_key(None, None, True)
         memberships[all_scope] = []
-        memberships[Selection(include_missing=False).scope] = []
+        memberships[_scope_key(None, None, False)] = []
         for row in rows:
             wid = row["id"]
             if row.get("codename"):
@@ -140,9 +178,9 @@ class SelectionIndex:
             platforms = {None, row.get("platform")}
             for status in statuses:
                 for platform in platforms:
-                    scope = Selection(status, platform).scope
+                    scope = _scope_key(status, platform, True)
                     memberships[scope].append(wid)
-                    scope = Selection(status, platform, False).scope
+                    scope = _scope_key(status, platform, False)
                     memberships.setdefault(scope, [])
                     if row.get("status") == "archived":
                         continue
@@ -151,7 +189,13 @@ class SelectionIndex:
                     elif row["checkout_present"]:
                         memberships[scope].append(wid)
         self.scopes: dict[str, _Scope] = {}
+        prev_scopes = previous.scopes if previous is not None else None
         for scope, ids in memberships.items():
+            ids_tuple = tuple(ids)
+            prev_scope = prev_scopes.get(scope) if prev_scopes is not None else None
+            if prev_scope is not None and prev_scope.ids == ids_tuple:
+                self.scopes[scope] = _Scope(ids_tuple, prev_scope.aliases, scope not in unready)
+                continue
             groups: dict[str, list[str]] = defaultdict(list)
             for wid in ids:
                 for offset in range(len(wid)):
@@ -160,7 +204,7 @@ class SelectionIndex:
             # Exact identity has precedence over even an ambiguous suffix.
             for wid in ids:
                 aliases[wid] = _Alias(wid, 1, wid[-12:])
-            self.scopes[scope] = _Scope(tuple(ids), aliases, scope not in unready)
+            self.scopes[scope] = _Scope(ids_tuple, aliases, scope not in unready)
         self.codenames = _aliases(codenames, short=False)
 
     def select(self, selection: Selection) -> tuple[str, ...]:
@@ -182,27 +226,143 @@ class SelectionIndex:
         alias = scope.aliases.get(wid)
         return () if alias is None else (alias.resolve(wid),)
 
-    def persist(self, conn: sqlite3.Connection, project: str) -> None:
-        for table in ("scope", "member", "selector"):
-            conn.execute(f"DELETE FROM worktrees_projection_{table} WHERE project=?", (project,))
-        conn.executemany(
-            "INSERT INTO worktrees_projection_scope VALUES (?, ?, ?, ?)",
-            ((project, key, int(scope.ready), len(scope.ids))
-             for key, scope in self.scopes.items()),
+    def diff(self, previous: SelectionIndex) -> IndexDiff:
+        """Compute the exact SQLite row delta from ``previous`` off any lock."""
+        removed_scopes = tuple(key for key in previous.scopes if key not in self.scopes)
+        changed_scopes = tuple(
+            (key, int(scope.ready), len(scope.ids))
+            for key, scope in self.scopes.items()
+            if (prev_s := previous.scopes.get(key)) is None
+            or prev_s.ready != scope.ready
+            or len(prev_s.ids) != len(scope.ids)
         )
-        conn.executemany(
-            "INSERT INTO worktrees_projection_member VALUES (?, ?, ?, ?)",
-            ((project, key, wid, ordinal) for key, scope in self.scopes.items()
-             for ordinal, wid in enumerate(scope.ids)),
+        removed_members: list[tuple[str, str]] = []
+        upserted_members: list[tuple[str, str, int]] = []
+        for key, scope in self.scopes.items():
+            prev_scope = previous.scopes.get(key)
+            if prev_scope is not None and prev_scope.ids == scope.ids:
+                continue
+            if prev_scope is None:
+                upserted_members.extend((key, wid, ordinal) for ordinal, wid in enumerate(scope.ids))
+                continue
+            prev_ord = {wid: idx for idx, wid in enumerate(prev_scope.ids)}
+            new_ids = set(scope.ids)
+            removed_members.extend((key, wid) for wid in prev_ord if wid not in new_ids)
+            upserted_members.extend(
+                (key, wid, ordinal)
+                for ordinal, wid in enumerate(scope.ids)
+                if prev_ord.get(wid) != ordinal
+            )
+
+        removed_selectors: list[tuple[str, str]] = []
+        upserted_selectors: list[tuple[str, str, str | None, int, str]] = []
+
+        def _collect_aliases(
+            scope_key: str,
+            prev_aliases: dict[str, _Alias] | None,
+            new_aliases: dict[str, _Alias],
+        ) -> None:
+            if prev_aliases is new_aliases:
+                return
+            if prev_aliases is None:
+                upserted_selectors.extend(
+                    (scope_key, selector, alias.worktree_id, alias.count, alias.preview)
+                    for selector, alias in new_aliases.items()
+                )
+                return
+            removed_selectors.extend(
+                (scope_key, selector) for selector in prev_aliases if selector not in new_aliases
+            )
+            upserted_selectors.extend(
+                (scope_key, selector, alias.worktree_id, alias.count, alias.preview)
+                for selector, alias in new_aliases.items()
+                if prev_aliases.get(selector) != alias
+            )
+
+        for key, scope in self.scopes.items():
+            prev_scope = previous.scopes.get(key)
+            _collect_aliases(key, None if prev_scope is None else prev_scope.aliases, scope.aliases)
+        _collect_aliases(_CODENAME_SCOPE, previous.codenames, self.codenames)
+        return IndexDiff(
+            removed_scopes=removed_scopes,
+            changed_scopes=changed_scopes,
+            removed_members=tuple(removed_members),
+            upserted_members=tuple(upserted_members),
+            removed_selectors=tuple(removed_selectors),
+            upserted_selectors=tuple(upserted_selectors),
         )
-        conn.executemany(
-            "INSERT INTO worktrees_projection_selector VALUES (?, ?, ?, ?, ?, ?)",
-            ((project, key, selector, alias.worktree_id, alias.count, alias.preview)
-             for key, aliases in (
-                 *((key, scope.aliases) for key, scope in self.scopes.items()),
-                 (_CODENAME_SCOPE, self.codenames),
-             ) for selector, alias in aliases.items()),
-        )
+
+    def persist(
+        self,
+        conn: sqlite3.Connection,
+        project: str,
+        *,
+        previous: SelectionIndex | None = None,
+        diff: IndexDiff | None = None,
+    ) -> bool:
+        """Persist selector/member/scope tables; returns True when rows were deleted."""
+        delta = diff if diff is not None else (self.diff(previous) if previous is not None else None)
+        if delta is None:
+            for table in ("scope", "member", "selector"):
+                conn.execute(f"DELETE FROM worktrees_projection_{table} WHERE project=?", (project,))
+            conn.executemany(
+                "INSERT INTO worktrees_projection_scope VALUES (?, ?, ?, ?)",
+                ((project, key, int(scope.ready), len(scope.ids))
+                 for key, scope in self.scopes.items()),
+            )
+            conn.executemany(
+                "INSERT INTO worktrees_projection_member VALUES (?, ?, ?, ?)",
+                ((project, key, wid, ordinal) for key, scope in self.scopes.items()
+                 for ordinal, wid in enumerate(scope.ids)),
+            )
+            conn.executemany(
+                "INSERT INTO worktrees_projection_selector VALUES (?, ?, ?, ?, ?, ?)",
+                ((project, key, selector, alias.worktree_id, alias.count, alias.preview)
+                 for key, aliases in (
+                     *((key, scope.aliases) for key, scope in self.scopes.items()),
+                     (_CODENAME_SCOPE, self.codenames),
+                 ) for selector, alias in aliases.items()),
+            )
+            return True
+
+        if delta.removed_scopes:
+            scope_params = [(project, key) for key in delta.removed_scopes]
+            for table in ("scope", "member", "selector"):
+                conn.executemany(
+                    f"DELETE FROM worktrees_projection_{table} WHERE project=? AND scope=?",
+                    scope_params,
+                )
+        if delta.changed_scopes:
+            conn.executemany(
+                "INSERT OR REPLACE INTO worktrees_projection_scope VALUES (?, ?, ?, ?)",
+                ((project, key, ready, count) for key, ready, count in delta.changed_scopes),
+            )
+        if delta.removed_members:
+            conn.executemany(
+                "DELETE FROM worktrees_projection_member "
+                "WHERE project=? AND scope=? AND worktree_id=?",
+                ((project, key, wid) for key, wid in delta.removed_members),
+            )
+        if delta.upserted_members:
+            conn.executemany(
+                "INSERT OR REPLACE INTO worktrees_projection_member VALUES (?, ?, ?, ?)",
+                ((project, key, wid, ordinal) for key, wid, ordinal in delta.upserted_members),
+            )
+        if delta.removed_selectors:
+            conn.executemany(
+                "DELETE FROM worktrees_projection_selector "
+                "WHERE project=? AND scope=? AND selector=?",
+                ((project, key, selector) for key, selector in delta.removed_selectors),
+            )
+        if delta.upserted_selectors:
+            conn.executemany(
+                "INSERT OR REPLACE INTO worktrees_projection_selector VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    (project, key, selector, wid, count, preview)
+                    for key, selector, wid, count, preview in delta.upserted_selectors
+                ),
+            )
+        return delta.deleted_any
 
 
 def _durable_alias(

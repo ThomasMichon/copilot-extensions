@@ -1,5 +1,5 @@
 """``agent-machines fleet-update`` CLI verbs, split out of ``__main__.py``
-(module-size cap) -- registers the ``fleet-update run|install|status|
+(module-size cap) -- registers the ``fleet-update run|install|status|inventory|
 uninstall`` subcommands and their resolve/dispatch logic.
 
 Deliberately self-contained (does not import ``__main__.py``, avoiding a
@@ -26,6 +26,9 @@ from . import reconcile as _reconcile
 from . import resources as _resources
 from . import validator as _validator
 from .manifest import RequirementPackage
+from .fleet_update_tasks import ScheduledTaskReconcileResult
+from .automatic_update_ownership import read_update_ownership
+from .legacy_update_inventory import inventory_legacy_updates
 
 
 def _resolve_machine_identity(args: argparse.Namespace) -> _identity.MachineIdentity:
@@ -38,12 +41,15 @@ def _resolve_machine_identity(args: argparse.Namespace) -> _identity.MachineIden
         else:
             candidate = Path(selector).expanduser()
             if candidate.is_dir():
-                topology_repos.append(candidate)
+                try:
+                    topology_repos.append(_layout.resolve_cwd_repo(candidate)[2])
+                except _layout.NotGitRepositoryError:
+                    topology_repos.append(candidate)
     else:
         topology_repos.extend(candidate.path for candidate in _discover.candidate_repos())
         try:
-            topology_repos.append(_layout.resolve_cwd_repo()[1])
-        except _layout.NotGitRepositoryError:
+            topology_repos.append(_layout.resolve_cwd_repo()[2])
+        except (_layout.NotGitRepositoryError, _layout.GitProbeError):
             pass
     return _identity.resolve_machine(
         getattr(args, "machine", None),
@@ -113,7 +119,7 @@ def _resolve_fleet_update_resources(
 def _selected_fleet_update_tiers(args: argparse.Namespace) -> list[str]:
     selected = getattr(args, "tier", None)
     if not selected:
-        return sorted(_fleet_update.TIER_SPECS)
+        return sorted(_fleet_update_state.TIER_SPECS)
     return list(dict.fromkeys(selected))
 
 
@@ -144,7 +150,7 @@ def cmd_install(args: argparse.Namespace) -> int:
         resource = selected_resources.get(tier)
         if not _fleet_update_state.tier_enabled(resource):
             results.append(
-                _fleet_update.ScheduledTaskReconcileResult(
+                ScheduledTaskReconcileResult(
                     tier=tier,
                     desired_state="absent",
                     status="skipped",
@@ -170,6 +176,45 @@ def cmd_install(args: argparse.Namespace) -> int:
             print(f"{result.tier}: {result.status}")
             print(f"  {result.detail}")
     return 0 if all(result.ok or result.status == "skipped" for result in results) else 2
+
+
+def cmd_inventory(args: argparse.Namespace) -> int:
+    """Inspect legacy update paths independently of requirement-package readiness."""
+    ownership = read_update_ownership()
+    external_handoff = args.external_handoff
+    artifacts = (
+        inventory_legacy_updates(external_handoff=True) if external_handoff
+        else inventory_legacy_updates()
+    )
+    ok = ownership.state != "refused" and all(
+        item.inspection_complete and item.present is not None and item.in_flight is not None
+        for item in artifacts
+    )
+    payload = {
+        "schema": "copilot-extensions.legacy-update-inventory",
+        "version": 1,
+        "automatic_update_capabilities": [
+            "self-sweep-automatic-ownership/v1",
+            "runtime-repair-automatic-ownership/v1",
+            "fleet-registration-automatic-ownership/v1",
+        ],
+        "ok": ok,
+        "ownership": {
+            "state": ownership.state, "detail": ownership.detail, "path": str(ownership.path),
+        },
+        "legacy_artifacts": [item.to_dict() for item in artifacts],
+        "adoption_ready": ok and not any(item.blocks_adoption for item in artifacts),
+    }
+    if external_handoff:
+        payload["purpose"] = "external-handoff"
+    if args.json:
+        print(json.dumps(payload, indent=2))
+    else:
+        print(ownership.detail)
+        for item in artifacts:
+            print(f"{item.identity}: {item.detail}")
+        print(f"adoption-ready={'yes' if payload['adoption_ready'] else 'no'}")
+    return 0 if ok else 2
 
 
 def cmd_status(args: argparse.Namespace) -> int:
@@ -233,7 +278,7 @@ def cmd_uninstall(args: argparse.Namespace) -> int:
     return 0 if all(result.ok or result.status == "skipped" for result in results) else 2
 
 
-def register_parser(sub: argparse._SubParsersAction) -> None:
+def register_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     """Wire the ``fleet-update`` subcommand tree onto agent-machines' parser."""
     fleet_update = sub.add_parser(
         "fleet-update",
@@ -249,12 +294,20 @@ def register_parser(sub: argparse._SubParsersAction) -> None:
     fleet_update_run.add_argument(
         "--tier",
         required=True,
-        choices=sorted(_fleet_update.TIER_SPECS),
+        choices=sorted(_fleet_update_state.TIER_SPECS),
         help="the unattended fleet-update tier to run",
     )
     fleet_update_run.add_argument("--machine", help="override the target machine name")
     fleet_update_run.add_argument("--json", action="store_true", help="emit JSON")
     fleet_update_run.set_defaults(func=cmd_run)
+    inventory = fleet_update_sub.add_parser(
+        "inventory",
+        help="Observe legacy update triggers and in-flight evidence without package validation.",
+    )
+    inventory.add_argument("--json", action="store_true", help="emit JSON")
+    inventory.add_argument("--external-handoff", action="store_true",
+                           help="verify an idle guarded self-sweep for external ownership")
+    inventory.set_defaults(func=cmd_inventory)
     for subcommand, func, help_text in (
         ("install", cmd_install, "Register opted-in fleet-update Scheduled Tasks."),
         ("status", cmd_status, "Inspect fleet-update opt-in and Scheduled Task state."),
@@ -264,7 +317,7 @@ def register_parser(sub: argparse._SubParsersAction) -> None:
         current.add_argument(
             "--tier",
             action="append",
-            choices=sorted(_fleet_update.TIER_SPECS),
+            choices=sorted(_fleet_update_state.TIER_SPECS),
             help="restrict to one unattended fleet-update tier (repeatable)",
         )
         current.add_argument("--machine", help="override the target machine name")

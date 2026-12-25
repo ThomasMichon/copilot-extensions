@@ -39,15 +39,15 @@ class IngestTarget(Target):
 
     def _url(self) -> str:
         """rsync destination: ``rsync://host/module/path`` or ``host::module/path``."""
-        return self.options.get("url", "").rstrip("/")
+        return str(self.options.get("url", "")).rstrip("/")
 
     def _password_file(self) -> str:
-        return self.options.get("password_file", "")
+        return str(self.options.get("password_file", ""))
 
     def _notify_url(self) -> str:
-        return self.options.get("notify_url", "")
+        return str(self.options.get("notify_url", ""))
 
-    def _rsync_env(self) -> dict:
+    def _rsync_env(self) -> dict[str, str]:
         env = dict(os.environ)
         pw = self._password_file()
         if pw:
@@ -69,6 +69,19 @@ class IngestTarget(Target):
                 detail=(
                     "identity-admission unsupported for the ingest target: "
                     "no receiver-side atomic admission check exists yet"
+                ),
+            )
+        from agent_logger.sync.usage_evidence_protection import (
+            find_sharded_usage_evidence_session,
+        )
+
+        sharded_sid = find_sharded_usage_evidence_session(source, include_sessions)
+        if sharded_sid is not None:
+            return PushResult(
+                ok=False,
+                detail=(
+                    f"sharded v2 usage-evidence in session '{sharded_sid}' is not "
+                    f"supported by the {self.name} target (use local or onedrive)"
                 ),
             )
         url = self._url()
@@ -127,21 +140,28 @@ class IngestTarget(Target):
                 # rsync diagnostics can also carry arbitrary (non-UTF-8)
                 # filename bytes, so use replacement rather than strict
                 # decoding -- a malformed byte must never crash the push.
-                decode_kwargs = (
-                    {"encoding": "utf-8", "errors": "replace"}
-                    if runtime.use_wsl
-                    else {"text": True}
-                )
                 try:
-                    proc = subprocess.run(
-                        cmd,
-                        capture_output=True,
-                        timeout=_TIMEOUT,
-                        env=self._rsync_env(),
-                        check=False,
-                        **decode_kwargs,
-                        **NO_WINDOW_KWARGS,
-                    )
+                    if runtime.use_wsl:
+                        proc = subprocess.run(
+                            cmd,
+                            capture_output=True,
+                            timeout=_TIMEOUT,
+                            env=self._rsync_env(),
+                            check=False,
+                            encoding="utf-8",
+                            errors="replace",
+                            **NO_WINDOW_KWARGS,
+                        )
+                    else:
+                        proc = subprocess.run(
+                            cmd,
+                            capture_output=True,
+                            timeout=_TIMEOUT,
+                            env=self._rsync_env(),
+                            check=False,
+                            text=True,
+                            **NO_WINDOW_KWARGS,
+                        )
                 except (OSError, subprocess.TimeoutExpired) as exc:
                     return PushResult(ok=False, detail=f"rsync failed: {exc}")
                 if proc.returncode != 0:

@@ -14,13 +14,13 @@ import shutil
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from plugin_activation import resolve_active_plugins
 from .configuration_preview import validate_preview_actions
 from .form_drafts import parse_draft
 from .form_requests import validate_request_placement
 
-from .harness_state import build_projects
+from .harness_state import build_projects, copilot_home
 if TYPE_CHECKING:
     from .production_picker.picker_tui.pivot_create_action import CreateAction
 
@@ -149,7 +149,7 @@ class ContractReport:
     contributions: tuple[PluginContribution, ...]
     findings: tuple[ContractFinding, ...]
 
-    def to_dict(self) -> dict:
+    def to_dict(self) -> dict[str, Any]:
         return {
             "contract_version": self.contract_version,
             "project": self.project,
@@ -169,8 +169,7 @@ def installed_plugins_dir(
         return Path(env)
     if env := os.environ.get("AGENT_WORKTREES_PLUGINS_DIR"):
         return Path(env)
-    home = home_dir or Path(os.environ.get("USERPROFILE") or os.path.expanduser("~"))
-    return home / ".copilot" / "installed-plugins"
+    return copilot_home(home_dir) / "installed-plugins"
 
 
 def _as_argv(value: object, *, where: str) -> tuple[str, ...]:
@@ -263,9 +262,9 @@ def _parse_actions(
             raise ContractError(f"`{path}.request` requires a form action")
         if kind not in ("command", "internal", "form", "card"):
             raise ContractError(f"`{path}.kind` is unsupported")
-        internal = None
-        form = None
-        card = None
+        internal: str | None = None
+        form: dict[str, Any] | None = None
+        card: dict[str, Any] | None = None
         if kind == "internal":
             verb = item.get("verb")
             if not isinstance(verb, str) or not verb.strip():
@@ -446,6 +445,7 @@ def parse_manifest(
             return value
 
         badges = entry.get("badges", [])
+        badge_fields: tuple[str, ...]
         if isinstance(badges, str):
             badge_fields = (badges,)
         elif isinstance(badges, Sequence):
@@ -560,13 +560,13 @@ def _probe_commands(
             view_actions.append(replace(action, available=available))
         pivot = replace(pivot, view_actions=tuple(view_actions))
 
-    worktree_actions = []
-    for action in contribution.worktree_actions:
-        command = action.run[0]
+    worktree_actions: list[WorktreeActionContract] = []
+    for wt_action in contribution.worktree_actions:
+        command = wt_action.run[0]
         available = shutil.which(command) is not None
         if not available:
-            missing.append(f"worktree action {action.key}: {command}")
-        worktree_actions.append(replace(action, available=available))
+            missing.append(f"worktree action {wt_action.key}: {command}")
+        worktree_actions.append(replace(wt_action, available=available))
 
     config_sections = []
     for section in contribution.config_sections:
@@ -630,6 +630,7 @@ def discover_contracts(
             checkout = Path(match.anchor)
     activation = resolve_active_plugins(
         home=home_dir or Path(os.environ.get("USERPROFILE") or os.path.expanduser("~")),
+        copilot_home=copilot_home(home_dir),
         include_projects=False,
         project_root=checkout,
     )
@@ -798,7 +799,7 @@ def discover_contracts(
         else:
             label_key = ""
             prior = None
-        if prior and prior.pivot:
+        if prior and prior.pivot and contribution.pivot:
             findings.extend((
                 ContractFinding(
                     code="duplicate-pivot-label",

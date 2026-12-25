@@ -7,6 +7,14 @@ The **SSH connectivity layer** for the agent fabric. It provides a standalone
 and defines the transport-provider contract used by direct and tunnel
 transports.
 
+Native command-admission failures use the packaged command-evidence helper.
+The selected application runs through its same-interpreter archive, preserving
+foreground streams and results. Windows entry/report scopes are supported;
+the POSIX automatic report worker stays disabled. Missing evidence assets warn
+and preserve the original path without acquiring a runtime. Evidence contains
+fixed producer metadata, not SSH targets, arguments, input or diagnostic values,
+and does not establish remote acceptance.
+
 The payload carries canonical installer-engine Python helpers for the shared
 installation driver's fixed legacy `stamp`/`provision` recipe. Those files are
 maintained by `tools/sync-installer-engine.py`, not a separate SSH copier.
@@ -15,8 +23,13 @@ the canonical dependency materializer. First stamp and manifest-selected drift
 submit fixed native actions before holding any outer provisioning lock. The
 15-second hook returns exactly `{}`; stderr identifies its launched supervisor
 and log, not durable acceptance. The ordinary request receipt and result in that
-log remain authoritative. Healthy and namespaced hooks remain no-ops; companion
-registration and session guidance keep their independent hooks.
+log remain authoritative. Healthy and namespaced hooks remain no-ops.
+Current profile evidence is queried separately from setup.
+POSIX drift detection reads the selected source path and version from one
+native JSON snapshot, without Python or UV. The invoked payload owns that
+reader; the manifest-selected payload still owns version comparison and driver
+submission. Malformed, ambiguous or NUL metadata refuses instead of selecting
+another source. PowerShell already reads the manifest natively.
 
 Managed publication, disabled self-provisioning, pinned reads, nested owners,
 unavailable sources and unsupported retained/custom sources refuse before queue
@@ -30,16 +43,65 @@ Their fixed SSH-only `stamp-provision` request holds the same queue custody
 across stamping and provisioning from the exact selected snapshot, including
 caller loss between those steps. The primary delegates to its own tagged
 snapshot dispatcher rather than today's installed payload. Healthy commands
-still dispatch directly with their original arguments and exit outcomes;
+admit their exact selected application interpreter through prepared-only
+`uv python find --no-project --managed-python --no-python-downloads`, then
+dispatch with their original arguments, stdio and exit outcomes. Missing UV,
+selection support or native capture refuses before application execution; it
+does not acquire prerequisites or submit a first-use request.
+The native installation-context evaluator and first-use policy are unchanged;
 cold custom roots/cells and missing/skewed support refuse without an outer
 provision lock, status writes or a foreground fallback. Explicit installers and
 network-backed retained-source qualification under #5379 remain separate.
+
+The backend-free [command controls](tests/README.md) cover raw and materialized
+payloads without opening connections or modifying SSH configuration.
+
+Standalone early installer helpers select the exact managed installer Python
+through the existing UV bootstrap owner, not ambient Python, launcher
+registrations or the application runtime. Explicit `install`, `update` and
+`provision` prepare prerequisites before source-receipt validation; `stamp`
+and lazy helper selection inspect existing preparation without acquisition.
+Source-qualified `status` retains its existing receipt validation and can
+refuse when preparation is missing; status does not install prerequisites.
+The independent closed-wheel interpreter remains authoritative. Raw and
+materialized layouts use the same request and bounded native capture, with
+isolated Python and bytecode writes disabled. Source-qualified stamp/status
+select once in the installer parent and reuse that selection across receipt
+checks. Raw stamp snapshots retain the bootstrap request, providers and native
+capture closure so later provisioning does not need the checkout.
+
+Standalone library discovery retains vendored, checkout, `~/.git-repos` and
+common-checkout precedence. The optional registry reader uses the prepared
+installer interpreter and source-bundled Index YAML support, not an installed
+Index runtime, ambient Python or PyYAML. It preserves quoted/escaped Unicode
+paths, `srcroot` and home expansion without changing the registry or caller
+environment. Missing preparation or reader support skips that optional lookup;
+it never acquires prerequisites. Source-qualified missing libraries still
+refuse before external discovery. Both marketplace materialization and raw
+checkout stamping retain the reader's complete local support closure.
+
+Standalone application construction uses the shared managed Python 3.11
+constructor independently of the exact installer-helper request. Inherited
+Python/UV selection and project configuration cannot redirect that construction;
+missing preparation fails without falling back to ambient Python or pip.
+Completed-slot reuse skips construction and feed discovery. Fresh dependency
+installation uses the canonical pip-index reader with the prepared helper and
+the package installer's actual source working directory, retaining explicit UV
+configuration, caller site-prefix settings and relative configuration semantics.
+Closed-wheel inputs and the existing staging, transaction and publication
+owners are unchanged.
 
 The installer's `uninstall` action serializes with install/update. It removes
 only explicitly named runtime code and selectors, retaining configuration,
 authentication, forward keepers, host/workspace settings, warning state, unknown
 entries, transaction locks and `.install-stage` coordination. It requires a
 matching deployment owner and an installer-engine with entry-list removal.
+Removal and preview select the existing exact UV-managed installer interpreter
+through bounded capture, independently of the application runtime. Missing UV,
+prepared Python or bootstrap support refuses without downloading, acquiring
+dependencies or using ambient Python/launcher registrations. Executable,
+prefix, base-prefix and base-executable paths must remain outside the removal
+root, including resolved links.
 Linked roots and configured SSH reconnect closures refuse before removal;
 unowned binstubs remain untouched. The canonical uninstall engine holds runtime, snapshot and
 redirect-publication custody throughout finite native cleanup. Persistent
@@ -76,6 +138,11 @@ The profile core manages SSH aliases. Once `ssh <name>` works, sibling plugins s
 as agent-bridge or agent-codespaces can use that OpenSSH surface, but agent-ssh
 does not import their runtimes or require them to be installed.
 
+An independently acquired bootstrap can also
+[prepare a local native Gateway identity](docs/gateway-transport.md#local-native-identity-preparation)
+without enrollment or transport activation. The operation retains distinct
+client/host keys on resume and exports only their public descriptor.
+
 On Windows, `verify` and `refresh-mesh` resolve the selected client's profile and
 use the shared owned SSH launcher, including its jump/proxy chain. The transport
 wait is finite, and timeout/cancellation awaits the existing cleanup owner.
@@ -85,8 +152,60 @@ transport instead of falling back to the legacy launcher.
 Windows probe timeouts must be positive integers; zero does not request an
 unbounded subprocess.
 POSIX probe behavior is unchanged.
-See [native qualification](../../TESTING.md#optional-owned-windows-jump-probes);
+See [native qualification](../../docs/testing/optional-owned-windows-jump-probes.md);
 source changes do not silently replace an installed runtime.
+
+### Bounded direct-route health observations
+
+`observe` is a separate, explicit operation; `verify` keeps its existing
+behavior. It reads one absolute closed profile fragment and an existing
+host-key file, without profile refresh, warning-state writes, provisioning,
+login, key acceptance or credential refresh:
+
+```text
+agent-ssh observe --alias worker-a --profile <absolute-fragment> --known-hosts <absolute-known-hosts> --timeout-ms 5000 --json
+```
+
+The fragment must contain exact `Host` blocks. The selected block requires
+literal `HostName`, `User` and absolute `IdentityFile`; it may also contain
+`Port`, `IdentitiesOnly yes` and `StrictHostKeyChecking yes`. `Include`, `Match`,
+global/wildcard rules, duplicate options and selected proxy/helper/forwarding
+directives are unsupported. Paths do not expand environment or SSH tokens.
+This intentionally supports direct key-file routes only, not the full
+interactive profile language.
+
+The client bypasses ambient SSH configuration, agents, hardware-key providers,
+password prompts, persistent control connections and forwarding. It uses
+strict existing-host-key verification and the fixed remote action `exit 0`.
+On Windows, its child environment excludes OpenSSH's inherited POSIX descriptor
+table; it preserves unrelated variables and does not change the caller's environment.
+One shared monotonic budget, between 100 and 5,000 milliseconds, includes selection,
+execution and native settlement; stdout and stderr are each limited to 16 KiB
+and never exported. Filesystem stalls remain a qualification failure, not a
+hard real-time guarantee.
+
+The closed `agent-ssh.health.observation` v1 result carries only outcome/reason,
+outbound direction and successful proof time. A failed attempt has no
+authenticated proof timestamp; a generic client failure is not a credential
+diagnosis. Exit 0 means authenticated success, 1 means no proof, and 3 means
+native cleanup is unconfirmed. The Python API preserves the original
+`OwnedCleanupError` and its cleanup owner. An enclosing collector must retain
+its own containment/custody fence on exit 3, not retry or continue launching
+children. Native custody support is required before execution.
+
+The [opt-in native health fixture](../../docs/testing/select-the-evidence-first.md)
+uses disposable keys and a caller-contained loopback listener. It covers the
+real action, strict-host-key and denied-key refusals, copied-wheel execution,
+input preservation and exact settlement without selecting production routes.
+
+`health-observation-v1.json` is package data in the selected runtime, not a
+package-version or current-payload inference. Consumers must discover support
+provider-first before sending this new syntax; missing legacy metadata is
+unsupported optional coverage, never a fallback to `verify`.
+No hourly collection, policy migration, job registration or activation occurs.
+The [implementation effort](../../efforts/active/machine-health-heartbeats/domain-probes.md)
+retains successful native authentication, mixed-version consumer and installed
+qualification obligations separately.
 
 ### Session topology and profile evidence
 
@@ -109,7 +228,13 @@ chain or claim route/connectivity health: both remain `unobserved`, and
 `ssh.ready` remains declared state. A generated fragment can exist without
 being selected by OpenSSH.
 
-The output-free session-start writer combines the attributable command catalog
+Current Worktrees no longer requests this snapshot at launch. Use
+`agent-ssh session-snapshot --json` from the intended caller with
+`AGENT_SSH_NO_SELFPROVISION=1` scoped to that process. A missing runtime
+is a diagnostic, not a request to install. Older Worktrees versions may
+still invoke the compatibility writer; a previous file is not current evidence.
+
+The compatibility writer combines the attributable command catalog
 with a bounded snapshot in the exact session's guidance file. It uses the
 payload's existing runtime with self-provisioning disabled; an absent, older
 or refused runtime produces an explicit unavailable status. Resume replaces
@@ -118,6 +243,10 @@ POSIX or strict, non-breakaway Job on Windows, including nested runtimes.
 The Windows writer loads the process primitive from this payload's shipped
 `agent-procutil` dependency (or the canonical in-repository development source),
 not an ambient Python package. It does not install that dependency at launch.
+The writer, snapshot helpers and nested optional-peer reads explicitly disable
+Python bytecode writes, including isolated interpreters that ignore environment
+cache controls. Cold reads preserve every admitted payload entry; they do not
+exclude cache files from integrity checks or reseal the installed payload.
 If the combined 4 KiB budget is exceeded, a fitting command
 catalog is preserved and snapshot omission is explicit. Run the catalog's
 `session-snapshot --json` command for the full current report; use the
@@ -130,6 +259,15 @@ approved peer names, finite reverse-listener ports and public host pins through
 an existing Gateway SSH alias. It retains source-independent local inputs and
 uses the same profile writer; it does not enroll peers, fetch keys, open a
 connection or start another controller.
+
+An independently acquired payload can also prepare
+[portable Windows OpenSSH prerequisites](docs/gateway-transport.md#windows-native-executable-prerequisites)
+without installing or activating dtssh or the broader suite.
+
+### `[DATA]` / `[PROC]` CLI convergence
+
+Read commands (`mesh-status`, `doctor`, `status`, `explore`) accept `--format {table,json,jsonl}` for line-oriented NDJSON pipelines. Mutating commands (`emit-profile`, `refresh-mesh`, `setup`, `driver-dependencies`, `copilot-config set`) accept `--dry-run` to validate inputs and emit a structured `DryRunPlan` without host writes. Noun-verb forms (`profile emit`, `mesh status`, `host verify`, `host explore`, `host restore`) and `MIGRATION_MAP` aliases (`check`, `probe`, `list-hosts`, `audit`) remain KillSwitch-gated under `4a8b2e71-9c35-4f10-b6d4-1e7a9c2f5b80`.
+
 
 The optional `fleet` extra adds the
 [Fleet policy/public-directory provider](../../fleet-manager/docs/gateway-ssh-provider.md).
@@ -352,6 +490,17 @@ carrier from its process environment. Those descriptors belong to an existing
 SSH process chain, not a fresh sshd. All other variables remain inherited;
 stop/health calls and ordinary SSH descendant/re-exec chains are unchanged.
 
+Dispatch runs the companion logic from the registered, identity-verified plugin
+payload, so a plugin update reaches the companion through Dispatch's normal
+companion generation cutover. When `start` finds a healthy host that another
+owner started (for example `restore-host`), it adopts that host instead of
+restarting it, and records the adoption in
+`%LOCALAPPDATA%\agent-ssh-dtssh\dispatch-companion.adoption.json`. The companion
+never stops a host it adopted: `stop` releases the adoption, the old generation
+exits, and the host and its relayed sessions keep running; the next generation
+adopts the same host. A stale record (its companion is gone) is discarded and
+`stop` stops the host as usual.
+
 `mesh-status [--json]` is a read-only view of a calling repository's
 `machines.yaml`. In addition to SSH readiness and environments, it shows the
 optional static machine metadata shared with agent-worktrees and agent-bridge:
@@ -361,8 +510,8 @@ fields describe topology, not live machine state.
 
 Both `mesh-status` and `refresh-mesh` resolve "the calling repository" from the
 process's current working directory. Within the Git toplevel they search, in
-order, `machines.yaml`, `.agent-worktrees/machines.yaml`,
-`config/machines.yaml`, and `.github/machines.yaml`, matching Bridge's existing
+order, `machines.yaml`, `.agent-worktrees/machines.yaml` and
+`config/machines.yaml`, matching Bridge's existing
 conventional-location priority. They never borrow topology from outside that
 Git repository or from a nearer subdirectory. Without Git, parent walking
 remains available but stops at a `.git` directory or worktree file.
@@ -382,11 +531,39 @@ empty mesh. The selected conventional source has the same validation behavior;
 invalid higher-priority input never falls through to a lower-priority file.
 An absent conventional source and an explicitly empty `machines: {}` remain
 successful no-ops. Refresh validates the source before transport discovery,
-profile publication or reachability probes. This source-discovery behavior
-does not yet add direct-profile refresh or knowledge-repository resolution.
+profile publication or reachability probes. This source-discovery behavior does not add knowledge-repository resolution.
+
+For direct SSH, pass the **current client's** provider-rendered
+[normalized registry](contract/registry-record.schema.json) at a durable path
+outside the OpenSSH Include directory:
+
+```bash
+agent-ssh refresh-mesh --direct-registry path/to/direct.json --dry-run
+agent-ssh refresh-mesh --direct-registry path/to/direct.json --apply
+```
+
+The explicit direct input selects `builtin:direct` instead of dtssh discovery
+and cannot be combined with `--path`. It previews by default; `--apply` is
+required to publish. The registry supplies the exact aliases, destination
+settings and originating client's `identity_file` paths. The command does not
+look up target keys, invoke a provider recipe, probe reachability or manage
+keys, trust, server state or maintenance enrollment. Use `--config-d` and
+`--ssh-config` for an isolated publication.
+
+Direct refresh retains an existing fragment's registry and module ownership,
+refuses missing aliases rather than retiring them, and leaves matching
+fragment bytes untouched on repeated runs. The root config must already
+contain the managed global Include; initial adoption is separate. Refresh
+never edits the root config. Preview checks the registry and ownership;
+publication checks candidate syntax with OpenSSH, then compares the exact
+provider input bytes and rechecks the root Include before replacing the
+fragment. If the provider republishes during that window, prepare a fresh
+preview. Check
+effective aliases and authorize changes separately before publishing on a live
+client.
 
 `refresh-mesh [--path machines.yaml] [--config-d dir] [--timeout N] [--json]`
-reconciles this machine's *outbound* reach into the mesh: it re-runs the
+without a direct registry reconciles this machine's *outbound* dtssh reach: it re-runs the
 transport's own discovery (e.g. `dtssh discover` for the dtssh transport) to
 capture live tunnel/host ids, re-renders this machine's managed
 `config.d` fragment from that live state, and probes reachability of every
@@ -485,7 +662,7 @@ safe deletion.
 
 ### Exact-session snapshots
 
-Session guidance invokes a thin native snapshot launcher instead of nesting
+The compatibility writer invokes a thin native snapshot launcher instead of nesting
 the interactive shell dispatchers. Installation decisions still belong to the
 packaged installation-context APIs; completed interpreters are selected by the
 owning payload's versioned-runtime API. Explicit contexts retain active
@@ -517,9 +694,15 @@ Worktrees runtime also remains unavailable, so independent local profile
 inspection still runs. A present but incomplete explicit same-cell installation
 remains a refusal. An unresolved owning payload never selects a PATH substitute.
 
-The contributor deadline remains **10 seconds**. Optional-peer resolution and
-execution share the original **5-second** budget inside one interruptible
+The standalone contributor ceiling is **15 seconds**. An inherited
+`COPILOT_EXTENSIONS_GUIDANCE_DEADLINE` still shortens it, with seven seconds
+reserved for cleanup. The consolidated Worktrees `sessionStart` runner caps
+the SSH writer at ten seconds, leaving at most three seconds for a contributor;
+the standalone ceiling does not extend that hook. Optional-peer resolution and
+execution share a **10-second** ceiling inside one interruptible
 caller-owned worker, including inventory, receipt and filesystem resolution.
+If the contributor's effective deadline expires first, current snapshot
+evidence is unavailable; local profile delivery is not guaranteed in that case.
 Captured caller metadata only restricts fresh canonical validation in that
 worker; it cannot grant authority or select another owner. Both process boundaries
 retain caller-owned descendant cleanup. Snapshots perform no connection probes,
@@ -563,7 +746,7 @@ evidence, not installed-release or cold/tail qualification.
 
 For sustained host contention, use the existing runner's opt-in
 `--test-profile busy-host-functional` with only the complete snapshot runtime
-and/or Windows visibility test files. [SSH split gates](../../TESTING.md#ssh-snapshot-split-gates-under-load)
+and/or Windows visibility test files. [SSH split gates](../../docs/testing/optional-busy-host-codespaces-functional-qualification.md#ssh-snapshot-split-gates-under-load)
 separates native functional evidence from strict production-timeout/cleanup
 controls and unresolved latency qualification. The profile does not change
 production deadlines or require a focused window or quiet host.

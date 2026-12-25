@@ -1,9 +1,9 @@
 # Declarative Fleet Gateway - Vision
 
 - **Subject:** A reusable, live-configured Gateway for declared services and outbound role channels
-- **Scope:** leaf
+- **Scope:** branch
 - **Status:** Active
-- **Last revised:** 2026-11-04
+- **Last revised:** 2026-12-15
 
 ## Purpose & Intent
 
@@ -38,6 +38,8 @@ grant implied by a connected machine.
 - **Reusable distribution and adapters:** the core, configuration language and
   base container are portable; optional ingress adapters and platform wrappers
   compose their own supported lifecycle and trust boundaries.
+- **Inbound-first SSH adoption:** [standalone SSH bootstrap](ssh-bootstrap/README.md) establishes first reach before full harness setup and converges admitted public membership through the existing connectivity owners.
+- **Entra user authority:** [Entra Gateway user authority](entra/README.md) connects an adopter-selected Entra application to the common user-caller verifier without a new issuer or machine enrollment.
 
 ## Features
 
@@ -211,6 +213,28 @@ inert. Gateway provisioning, machine enrollment, local profile convergence and
 authenticated mesh readiness remain separately observable outcomes. A later
 machine joins the same declared fleet without a private implementation fork,
 copied identity cache or another installer.
+
+### declarative-gateway-ssh-driver
+
+Gateway SSH ships as a released, installable `agent-ssh` driver sub-module of
+`fleet-manager` rather than a private script collection or downstream harness
+plugin. An adopter installs the released `fleet-manager`, `agent-ssh`, and the
+selected machine-provider plugin, declares one supported development machine as
+the Fleet Gateway through its provider adapter, and sets each participating
+machine's `ssh.driver` to that released module. Normal setup and update then
+converge every declared member's enrollment, local authorization, canonical
+aliases, and declared host-mediated or reverse-relayed targets (such as
+containers reached through the Gateway or an explicit `via` relation) through
+`agent-ssh` as the sole profile writer.
+
+Membership, aliases, and profile targets derive from the declared machine
+registry and the Gateway directory rather than fixed in-code peer tables or
+one-time cutover files. An authorized peer that lacks enrollment is enrolled
+under the configured admission policy or reported explicitly, never silently
+dropped. Member supervision recovers from transient disconnects and host
+sleep/hibernation without tearing down healthy local listeners, and driver
+status checks actual supervisor health and profile currency so missing or stale
+Gateway profiles are reported as not ready rather than skipped.
 
 ## Behaviors
 

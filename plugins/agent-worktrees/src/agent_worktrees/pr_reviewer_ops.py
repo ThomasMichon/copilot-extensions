@@ -13,7 +13,7 @@ docstring for the reasoning.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from . import config as cfg, pr_ops, tracking
 from .config import Config
@@ -21,16 +21,21 @@ from .pr_nudge_ops import _provider_mismatch_error
 
 if TYPE_CHECKING:
     from .pr_selected_publication import Publication
+    from .tracking import PRRecord
 
 
-def _resolve_active_pr(worktree_id: str, config: Config | None):
+def _resolve_active_pr(
+    worktree_id: str, config: Config | None,
+) -> tuple[
+    dict[str, Any], PRRecord | None, str, str, str, Config | None, dict[str, Any] | None,
+]:
     """Shared resolution: tracked record -> reconciled active PR -> provider
     inputs. Returns ``(base, active_or_none, provider_name, target_repo,
     api_base, config, error_dict_or_none)``. ``error_dict_or_none`` is set
     (at which point callers should return it, merged with ``base``) on any
     failure to resolve down to a live, non-terminal tracked PR.
     """
-    base: dict = {"worktree_id": worktree_id}
+    base: dict[str, Any] = {"worktree_id": worktree_id}
     record = pr_ops._load_record_or_none(worktree_id)
     if record is None:
         return (base, None, "", "", "", config,
@@ -59,14 +64,15 @@ def _resolve_active_pr(worktree_id: str, config: Config | None):
     return base, active, provider_name, target_repo, api_base, config, None
 
 
-def pr_diff(worktree_id: str, *, config: Config | None = None) -> dict:
+def pr_diff(worktree_id: str, *, config: Config | None = None) -> dict[str, Any]:
     """Read the active tracked PR's current unified diff."""
     base, active, provider_name, target_repo, api_base, config, err = (
         _resolve_active_pr(worktree_id, config)
     )
     if err is not None:
         return {**base, **err}
-    out: dict = {**base, "has_pr": True, "number": active.number, "repo": target_repo}
+    assert active is not None and active.number is not None and config is not None
+    out: dict[str, Any] = {**base, "has_pr": True, "number": active.number, "repo": target_repo}
     try:
         from . import providers
 
@@ -85,7 +91,7 @@ def pr_diff(worktree_id: str, *, config: Config | None = None) -> dict:
 def pr_comment(
     worktree_id: str, body: str, *, config: Config | None = None,
     publication: Publication | None = None,
-) -> dict:
+) -> dict[str, Any]:
     """Post a general comment on the active tracked PR."""
     if publication is not None:
         from .pr_selected_publication import publish
@@ -98,7 +104,8 @@ def pr_comment(
     )
     if err is not None:
         return {**base, **err}
-    out: dict = {**base, "has_pr": True, "number": active.number, "repo": target_repo}
+    assert active is not None and active.number is not None and config is not None
+    out: dict[str, Any] = {**base, "has_pr": True, "number": active.number, "repo": target_repo}
     try:
         from . import providers
 
@@ -114,34 +121,92 @@ def pr_comment(
     return out
 
 
+def _verify_live_head(
+    provider: Any,
+    provider_name: str,
+    repo: str,
+    number: int,
+    *,
+    api_base: str,
+    token: str | None,
+    expected_head: str,
+) -> str:
+    """Verify the provider's live PR head SHA matches ``expected_head``."""
+    expected = expected_head.strip()
+    if not expected:
+        return (
+            f"{provider_name}: PR {repo}#{number} expected_head must not be blank; "
+            "refusing review submission."
+        )
+    pull = provider.get_pull(repo, number, api_base=api_base, token=token)
+    live_head = (pull.head_sha or "").strip() if pull is not None else ""
+    if not live_head or live_head.casefold() != expected.casefold():
+        return (
+            f"{provider_name}: PR {repo}#{number} head moved: expected "
+            f"{expected!r}, observed {live_head!r}; refusing review submission."
+        )
+    return ""
+
+
 def pr_review(
     worktree_id: str, *, event: str, body: str = "", config: Config | None = None,
-    publication: Publication | None = None,
-) -> dict:
+    publication: Publication | None = None, expected_head: str = "",
+) -> dict[str, Any]:
     """Publish a review verdict on the active tracked PR."""
     if publication is not None:
         from .pr_selected_publication import publish
 
         return publish(
             worktree_id, publication=publication, command="pr-review",
-            body=body, event=event, config=config,
+            body=body, event=event, config=config, expected_head=expected_head,
         )
     base, active, provider_name, target_repo, api_base, config, err = (
         _resolve_active_pr(worktree_id, config)
     )
     if err is not None:
         return {**base, **err}
-    out: dict = {**base, "has_pr": True, "number": active.number, "repo": target_repo,
-                 "event": event.upper()}
+    assert active is not None and active.number is not None and config is not None
+    out: dict[str, Any] = {**base, "has_pr": True, "number": active.number, "repo": target_repo,
+                           "event": event.upper()}
+    if provider_name == "azure-devops" and not expected_head.strip():
+        return {
+            **out,
+            "error": (
+                "legacy Azure DevOps pr-review requires expected_head to prevent "
+                "voting on a moved head; use `agent-pull-requests review --expected-head <sha>`"
+            ),
+        }
+    if expected_head and not expected_head.strip():
+        return {
+            **out,
+            "error": (
+                f"{provider_name}: PR {target_repo}#{active.number} expected_head "
+                "must not be blank; refusing review submission."
+            ),
+        }
     try:
         from . import providers
 
         provider = providers.get_provider(provider_name)
         token = providers.account_token_for_slug(target_repo, config.default_repo.pr)
-        error = provider.submit_review(
-            target_repo, active.number, event=event, body=body,
-            api_base=api_base, token=token,
-        )
+        if provider_name == "azure-devops":
+            ado_provider: Any = provider
+            error = ado_provider.submit_review(
+                target_repo, active.number, event=event, body=body,
+                api_base=api_base, token=token, expected_head=expected_head,
+            )
+        else:
+            error = ""
+            if expected_head:
+                error = _verify_live_head(
+                    provider, provider_name, target_repo, active.number,
+                    api_base=api_base, token=token, expected_head=expected_head,
+                )
+            if not error:
+                error = provider.submit_review(
+                    target_repo, active.number, event=event, body=body,
+                    api_base=api_base, token=token,
+                )
     except Exception as exc:
         return {**out, "error": str(exc)}
     if error:

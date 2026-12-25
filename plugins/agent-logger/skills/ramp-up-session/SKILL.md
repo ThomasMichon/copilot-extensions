@@ -16,24 +16,19 @@ description: >
 
 # Session Ramp-Up
 
-> **Before you start — payload-local readiness.**
-> Use command ids `ramp-up-session` and `read-session-digest` from the
-> agent-logger session command catalog. Invoke each exact `argv`; never search
-> `PATH`, scan installed marketplaces, or invoke the legacy venv path. The first
-> call provisions the shared runtime.
-> If either catalog entry is absent or unavailable, fail closed and ask the
-> operator to select this payload explicitly through the host's plugin
-> management surface.
+> **Readiness (`PATH`-first).** Invoke the plugin CLI directly on `PATH` (`~/.local/bin`, with `.local/bin/` in the session folder retained as a compatibility forwarder when `PATH` was not inherited).
 
 Resume the *work* of a session that can no longer be resumed the normal way.
 Every Copilot session records its raw event stream at
 `~/.copilot/session-state/<id>/events.jsonl`; this skill turns that stream into
 a compact takeover brief and hands your current session the torch.
 
-It reuses the segmenter engine wholesale — `ramp-up-session` is a thin front
-end over the same `collate-session` machinery, adding only worktree-scoped
-session discovery. The collated digest is written **ephemerally** (to
-`$TEMP/session-digest/<id>/`), never to the persistent digest store.
+It reuses the segmenter engine wholesale — `ramp-up-session` and
+`collate-session` share one events → Markdown digest engine
+(`agent_logger.segmenter.digest`); ramp-up adds only worktree-scoped session
+discovery and its takeover-brief charter. The collated digest is written
+**ephemerally** (to `$TEMP/session-digest/<id>/`), never to the persistent
+digest store.
 
 ## When to use
 
@@ -82,6 +77,23 @@ infers whole-lifetime efficiency from samples. The coordinator keeps synthesis
 and intervention authority; this is not an automatic fleet-audit trigger.
 The takeover steps below do not apply to that mode.
 
+### Bounded live remote-session reads (`--live`)
+
+To audit an **active** local or remote session incrementally without writing an
+ephemeral digest directory or waking the session, invoke `ramp-up-session` in
+live mode:
+
+```bash
+<ramp_argv0> --machine <host> --session <uuid> --live [--since <line:N|ISO>] [--max-chars <N>] --json
+```
+
+When `--machine` names another host, `--session` now delegates over SSH to that
+host alongside `--live`, `--since`, and `--max-chars`. The returned JSON digest
+is strictly bounded by `--max-chars` and includes recent turns/tool outcomes
+since the cursor, any unresolved `ask_user` / elicitation prompt verbatim with
+its schema options and defaults, extracted PR references, checkpoint delta, and
+a `cursor` token (`line:<N>`) for incremental follow-up reads.
+
 **Ramping in reads a potentially huge transcript. Do it in a sub-agent, not in
 your own context.** A dormant session can carry hundreds of turns; pulling that
 into the main session defeats the purpose (you'd flood the very context you're
@@ -107,9 +119,9 @@ focus) in the prompt, e.g.:
 Ramp into the dormant session for worktree <SUFFIX> [on machine <NAME>].
 [Optionally: session <UUID>.]
 Focus: <what to resume, if the operator said>.
-ramp_argv0: <agent-logger catalog "ramp-up-session" argv[0]>
-digest_argv0: <agent-logger catalog "read-session-digest" argv[0]>
-[effort_argv0: <agent-worktrees catalog argv[0]>, for a local worktree when available]
+ramp_argv0: ramp-up-session
+digest_argv0: read-session-digest
+[effort_argv0: agent-worktrees, for a local worktree when available]
 Return the bounded Ramp-Up Briefing.
 ```
 
@@ -142,7 +154,7 @@ and pass it to the sub-agent as `effort_argv0`. After the base worktree/session
 metadata is known, the sub-agent runs:
 
 ```
-<agent-worktrees catalog argv[0]> effort-focus show --json
+agent-worktrees effort-focus show --json
 ```
 
 from the resolved worktree. A valid open binding makes the cited effort README
@@ -176,8 +188,8 @@ If the operator hasn't said which worktree, ask.
 ### 2. List candidates (optional but recommended)
 
 ```
-<agent-logger catalog "ramp-up-session" argv[0]> <suffix> --list
-<agent-logger catalog "ramp-up-session" argv[0]> <suffix> --machine <name> --list
+ramp-up-session <suffix> --list
+ramp-up-session <suffix> --machine <name> --list
 ```
 
 A bare suffix is hunted down in the local session store by matching worktree
@@ -195,10 +207,10 @@ Ramp up the most recent session (omit `--list`), or a specific one with
 `--session <id>`:
 
 ```
-<agent-logger catalog "ramp-up-session" argv[0]> <suffix>
-<agent-logger catalog "ramp-up-session" argv[0]> <suffix> --machine <name>
-<agent-logger catalog "ramp-up-session" argv[0]> <suffix> --session <id>
-<agent-logger catalog "ramp-up-session" argv[0]> <suffix> --tail-turns 10
+ramp-up-session <suffix>
+ramp-up-session <suffix> --machine <name>
+ramp-up-session <suffix> --session <id>
+ramp-up-session <suffix> --tail-turns 10
 ```
 
 The brief contains:
@@ -227,10 +239,10 @@ The full transcript was collated ephemerally. Read more with the existing
 digest reader (no deployment-specific paths, temp-store aware):
 
 ```
-<agent-logger catalog "read-session-digest" argv[0]> <id> context
-<agent-logger catalog "read-session-digest" argv[0]> <id> list
-<agent-logger catalog "read-session-digest" argv[0]> <id> segment <N>
-<agent-logger catalog "read-session-digest" argv[0]> <id> grep --pattern <regex>
+read-session-digest <id> context
+read-session-digest <id> list
+read-session-digest <id> segment <N>
+read-session-digest <id> grep --pattern <regex>
 ```
 
 Use `grep` to find the last decision, an error, a file path, or the task the

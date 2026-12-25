@@ -1,0 +1,8 @@
+---
+description: 'Preserve worktree head, claims and unmerged work'
+alwaysApply: true
+---
+
+[owner: agent-worktrees] If head is uncertain, `agent-worktrees bind-session --worktree-dir "$PWD"`; verify head before proceeding. For stuck cutovers use `handoffs-check --worktree-id <id> --json` first; never hand-kill panes. Treat a slow `embody` `session_wait: timeout` as unconfirmed: inspect the live pane (`psmux`/`tmux` `capture-pane`) and `head-session` (avoid `list --mux-details`) before classifying failure or retrying. On per-candidate exit-3 fences, record the hold class (dependency/operator/supersede/resource) and continue to the next eligible candidate; `used/max` capacity (for example `3/5`) means `max - used` (`2`) free slots.
+If the finalize obligation gate blocks, inspect `claims show` and preview `claims sweep`; never force-release. See `tracing-claimant-graphs` and `worktree`'s `references/obligations.md`. Drive owned PRs through review and merge; only confirmed merge/closure settles a PR claim, not unknown state.
+Deliver useful WIP. Archives are not completion. Closing an unmerged PR, discarding work, resetting off unmerged commits or abandoning requires explicit operator direction; preserve other owners and outstanding obligations.

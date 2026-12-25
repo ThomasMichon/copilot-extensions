@@ -1,15 +1,63 @@
 # agent-dispatch
 
+Start with [how an automated task runs](../../docs/agent-lifecycle/README.md)
+for the cross-plugin map, or the [Dispatch state model](#state-model) for
+the difference between a task, a reservation and a worker.
+
+### `[DATA]` / `[PROC]` CLI Convergence (`agent-cli-core`)
+
+Behind KillSwitch GUID `3f7a1c84-5e29-4b10-9d63-8a4e2f7c1b50` (and subsystem
+`agent-dispatch`):
+- **`[DATA]` streaming (`--format {table,json,jsonl}`):** `list`, `inbox`,
+  `find`, `sweep`, `show`, and `events` emit NDJSON (`jsonl`), human tables
+  (`table`), or default pretty JSON (`json`).
+- **`[PROC]` previews & idempotency:** `create`, `propose`, `claim`, `bind`,
+  `complete`, `yield`, `release`, and `abandon` support `--dry-run` plans;
+  `create --key <k>` enforces OS-locked SQLite-WAL receipt replay with
+  coordinator `lookup_dedup` reconciliation (`created: false` on replay); and
+  `bind <id> --allocate` binds a task and records outbound claims on
+  `$CE_PARENT_CLAIM_REF` plus `$CE_JOB_ID` emergent artifacts.
+- **Noun-verb & `MIGRATION_MAP` re-learning:** `task <verb>` routes to canonical
+  task commands, while legacy aliases (`enqueue`, `task-list`, `task-create`,
+  etc.) emit `[CLI-RELEARN]` on `stderr` and forward automatically.
+
 See the [configuration reference](docs/configuration.md) for coordinator
 environment, reusable registrar/identity fields and configuration boundaries.
 Windows scheduling is optional and separate from service capability; see
 [scheduling and classic-lane readiness](docs/windows-scheduling.md).
+
+Payload-local and installed compatibility command gates admit their selected
+completed application environment through prepared-only exact UV selection.
+The PowerShell gate uses the existing bounded native capture owner, independent
+of the declared bootstrap interpreter. Missing UV or admission support refuses
+application entry without acquisition or a new self-provision attempt. Current,
+last-known-good and newest-complete selection, configuration-only telemetry,
+readiness isolation and native argument/stdio/exit behavior remain unchanged.
+
+The native gates record failures through the packaged command-evidence helper;
+ordinary module forwarding uses the same selected interpreter and packaged
+archive. Readiness retains its isolated probe. Windows application entry and
+error-report scopes are supported; the POSIX automatic report worker stays
+disabled. Missing evidence assets warn and retain the original dispatch path,
+not runtime acquisition. These records establish local observations, never
+coordinator or backend acceptance.
+
+The POSIX focus-guidance contributor reuses the payload's declared, prepared
+managed bootstrap interpreter for its isolated JSON readers. It never searches
+PATH for Python or acquires an interpreter. Missing prerequisites retain its
+quiet unavailable result; the existing opt-in, native PowerShell contributor
+and session-writer deadline remain unchanged.
 
 `telemetry hourly --hour YYYY-MM-DDTHH:00:00Z` exports a bounded, privacy-reduced
 hour from the existing retained telemetry namespace without starting the
 coordinator, capture or a schedule. Its selected runtime ships the optional
 [hourly reporting declaration and protocol](../../libs/process-telemetry/hourly-reporting.md);
 unknown coverage is not service health or an active-agent count.
+
+The optional [consumer telemetry command](docs/consumer-telemetry-command.md)
+routes existing lifecycle and producer-fence observations to an independently
+owned receiver through explicit coordinator admission. It preserves legacy
+sinks and does not install a daemon or choose a backend.
 
 Sustained role charters that may use Dispatch as one adapter, such as
 sustained pull-request review (`agent-roles:review-pull-requests`) and fleet
@@ -60,6 +108,13 @@ It preserves failure and attachment history and never rearms completed work.
 For bounded task evidence and distinct assignment-detach, Proposed/Queued
 reset and original-wake reconciliation, see [task recovery](docs/task-recovery.md).
 These controls do not stop agents, erase unknown sends or authorize live recovery.
+
+Task-backed context handoffs retain an exact creator binding in existing task
+metadata. Their nonblocking terminal hook and explicit `handoff-claim` retry use
+the actual task owner and guarded native settlement; unbound legacy tasks stay
+protected. Native claim commands explicitly select the qualified creator's
+project; they never derive it from where the coordinator was started. See the
+[creator-claim contract](../context-handoff/docs/creator-claim-closeout.md).
 
 The optional [execution handoff construction APIs](docs/execution-handoff.md)
 define the effect-adapter boundary and durable queue-level admission closure.
@@ -197,6 +252,12 @@ slot. Current-version, last-known-good and complete-slot fallback order is
 unchanged. UTF-8 markers may include a Windows BOM; redirected slots and
 environment directories are refused. This does not change daemon cutover.
 
+The legacy PowerShell session-start check also recognizes a healthy current
+nested environment without a root `.venv` link. It uses the canonical resolver
+in read-only mode and accepts only that exact selected nested path; incomplete,
+stale or fallback-only selections do not suppress reconciliation. Existing flat
+and root-link handling is unchanged.
+
 Runtime identity also recognizes flat or nested `.venv` reconstructed slots
 with an exact package-qualified repair suffix, as well as Source profile and
 repair suffixes. An installed standalone wrapper supplies the package
@@ -309,9 +370,11 @@ The passive application lane requires a profiled nested `.venv`; ordinary Source
 layouts retain their existing handoff. Preparation attests machine/environment,
 interval and legacy-source mode, which startup must match to its captured plan.
 Startup strictly captures `service.env` before planning either service and reuses
-that snapshot. A confirmed-dead/reused same-generation coordinator can be withdrawn
-through guarded routing CAS; unavailable identity, a cutover breadcrumb or existing
-previous-generation custody still requires owner-led recovery.
+that snapshot. Source startup can withdraw a confirmed dead or PID-reused
+coordinator of any version through guarded routing CAS, without contacting or
+signaling the stale endpoint. It rechecks the exact record and process identity
+inside the guard. A cutover breadcrumb or retained previous generation requires
+owner-led recovery instead; an unknown process identity never authorizes withdrawal.
 Native exit is checked separately from creation time: a retained Windows process
 handle can keep the original birth token queryable after the process has exited.
 Unavailable mutable status reads retain custody and retry only within the existing
@@ -415,6 +478,29 @@ without repair or fallback to another installation. Older admission/resolver
 helpers produce an explicit readiness error instead of running an unchecked
 installer.
 
+On POSIX, the coordinator unit and both supervisor modes enter the installed
+runtime gate. Warm invocation asks PATH `uv` to select the exact completed
+environment chosen by the runtime resolver, without downloads or project/config
+discovery. It then executes that interpreter in place, preserving the
+supervisor's native main-PID ownership; `uv run` would introduce another process.
+Service launch never provisions a missing runtime. Use explicit installation
+management to prepare it and the service's uv prerequisite. This covers `serve`,
+`supervise serve`, and the bare/option-driven legacy `supervise` loop.
+Supervisor client subcommands (`register`, `status`, `list`, `remove`,
+`daemon-status`, and `override`) retain the ordinary first-use publication
+policy above. Native uninstall recognizes both the new root-bound coordinator
+gate command and historical completed-runtime registrations; effective-unit
+ownership, drop-in and foreign-root refusal remain unchanged.
+
+The POSIX cold policy gate and session-start metadata/readiness readers inspect
+their declared prepared uv-managed bootstrap Python through the same packaged
+selector. They never run ambient `python`/`python3`, download Python, or borrow
+the application runtime. Missing prerequisites refuse before cold provisioning
+or background reconciliation; session-start still emits its JSON object.
+Only an unmaterialized source installer may use its canonical repository
+bootstrap support. Installed commands retain the helper and selector locally.
+This changes interpreter selection, not reconciliation-lock ownership.
+
 PowerShell first-use callers retry native Windows sharing violations and POSIX
 `EAGAIN` while another owner holds the provisioning lock, then reuse the
 owner's healthy runtime without running another installer. Other I/O errors
@@ -451,7 +537,7 @@ part of required unit-only PR CI.
 Scoped-stamp ownership and healthy retained-command controls are in
 `libs/payload-invocation/tests/test_dispatch_scoped_publication.py`, also exposed
 by the explicit `dispatch-binding` manual portfolio described in
-[TESTING.md](../../TESTING.md#optional-dispatch-scoped-stamp-binding).
+[the testing guide](../../docs/testing/optional-dispatch-scoped-stamp-binding.md).
 
 The legacy global wrappers remain explicit compatibility and management
 boundaries for callers that do not inherit session catalogs: coordinator and
@@ -618,17 +704,57 @@ On Windows, set `AGENT_DISPATCH_BASE_PYTHON` to an absolute base `python.exe`
 path in the **updater process** to explicitly choose a Dispatch-only interpreter.
 The installer requires a valid Python Software Foundation Authenticode signature
 and probes the executable in isolation for supported 64-bit CPython 3.10+.
-It uses that base before PATH or launcher discovery, without changing the global
-Python default, PATH, or other plugins' interpreter selection.
+It uses that base for runtime construction without changing the global Python
+default, PATH, or other plugins' interpreter selection.
 
 Source-validation and construction helpers separately require Python 3.11+.
-The Windows installer retains native admission's executable for these helpers,
-or qualifies compatible PATH applications, launcher registrations/version
-selectors and standard Python installation roots, excluding WindowsApps
-aliases. An explicit signed 3.10+ choice still controls the runtime venv; it
-does not lower the helper floor. Without an explicit runtime choice, venv
-fallbacks carry the qualified helper base, including `uv --python`. Failure to
-find a compatible helper is explicit and never changes global PATH or Python.
+The Windows installer retains explicit wheel or native admission bindings and
+qualifies a compatible explicit runtime base. Otherwise it uses the existing
+prepared uv-managed bootstrap owner, not PATH applications, launcher registrations,
+standard installation roots or an unselected runtime venv. This lookup does not
+acquire Python or create a runtime, and its external-only fallback requires the
+physical managed base outside the runtime root. Bootstrap assets follow the
+already-selected installer engine: canonical in an unmaterialized source
+checkout, payload-local after composition. An incomplete packaged asset set
+cannot borrow repository support. An explicit signed 3.10+ choice
+still controls the runtime venv; it does not lower the helper floor. The default
+runtime request is independent of that helper's version. Missing preparation refuses explicitly without changing global
+PATH or Python.
+
+Windows runtime construction preserves an explicit signed base or wheel binding.
+Without that binding it requests managed Python 3.10 through the existing
+resilient uv owner, preferring a signed copy only from that managed request.
+It never consults the ambient Python launcher or falls back to another
+interpreter after construction failure. Child-only bootstrap normalization keeps
+foreign Python/project/virtualenv selectors and uv configuration from changing
+that request; managed storage and offline policy remain effective. The versioned
+owner retains partial-slot receipts, cleanup and completed-runtime reuse.
+Completed Windows candidates bypass uv acquisition and construction while still
+passing their existing health and publication gates.
+
+The POSIX installer uses that selected engine's declared prepared managed Python
+for source fingerprints, construction-control helpers and lifecycle recording.
+It does not borrow the active runtime or search PATH Python, and inspection
+cannot download an interpreter. Missing packaged bootstrap assets cannot fall
+back to repository files. New POSIX runtime environments
+use the shared resilient uv constructor with an explicit managed Python 3.10
+request, separate from the prepared 3.11+ installer helper. Project/virtualenv
+selectors and uv configuration cannot override that request; configured managed
+storage and offline policy remain effective. Failure does not fall back to PATH
+Python or `python -m venv`. The versioned construction owner still controls
+candidate cleanup, receipts and completed-runtime reuse.
+
+POSIX index discovery uses that same prepared helper and the canonical data-only
+pip configuration reader, never ambient `pip` or `pip3`. Explicit uv index and
+effective project/configuration selection retain precedence; an active venv or
+Conda prefix contributes its site pip configuration without executing it.
+Malformed selected configuration refuses installation before construction.
+
+On Windows, successful implicit selections are reused only within the current installer
+invocation and matching bootstrap directory, runtime root and admission mode.
+A repeated read still probes the selected interpreter; cached external/removal
+reads recheck the physical base against the runtime root. Explicit bindings and
+invalid runtime preferences retain their priority over that local reuse.
 
 After a qualified candidate publishes, Dispatch atomically stores the choice in
 `base-python.json` under its runtime root. Later updates use that preference
@@ -637,8 +763,8 @@ precedence. Missing, invalid or untrusted selected interpreters and malformed or
 reparse-point preference files fail closed instead of reverting to another
 interpreter. A completed candidate using a different base is rejected without
 rebuilding it in place. Failed or superseded builds do not save a new preference.
-With neither an explicit choice nor a stored preference, existing discovery and
-fallback behavior is unchanged. Dependency seasoning, configured resolver feeds,
+With neither an explicit choice nor a stored preference, construction's existing
+fallback policy is unchanged. Dependency seasoning, configured resolver feeds,
 required MCP installation and import-health gates apply to every selected base.
 Saving a preference is not proof of a successful coordinator cutover.
 
@@ -842,36 +968,28 @@ q.reconcile_liveness()
 
 ### State model
 
-**Current implementation.** The states below describe the worker-claim lifecycle. Supervised spawn
-reservation is a separate operation before the embodied worker claims the task;
-it does not itself move the task to `claimed`. The
-[pool-owned assignment/startup target](docs/spawn-supervisor.md#assignment-lifecycle-current-versus-target)
-and its linked repair plan are not implemented by this state diagram.
-
-```
-proposed -> queued -> claimed -> started -> submitted -> completed
-                ^         |          |            |            (terminal)
-                +-- decline/yield ---+            |
-                ^                                  +-- confirm
-                +-- owner-gone (liveness GC requeue, attempts++)
-started -> suspended -> started
-               |                                   (resume; same owner)
-               +-----------> queued                (release; replacement)
-               +-----------> submitted             (condition resolved)
-   (any non-terminal except completed) -------> abandoned     (terminal, permission-gated)
-```
+The task records the job; a spawn reservation records one attempt to provide
+its worker. In the **legacy path**, reserving does not claim the task. In
+**configured-pool placement**, the same transaction reserves capacity and
+changes the task to `claimed` before a worker or native session exists.
+Neither path treats launch or prompt delivery as worker acceptance.
+The [task and reservation diagrams](../../docs/agent-lifecycle/dispatch.md)
+show their separate transitions. The [PR review snapshots](../../docs/agent-lifecycle/review-snapshots.md)
+show how they join in the queue.
 
 - **proposed** -- written but not yet claimable (a draft handoff / undecided idea).
 - **queued** -- claimable.
-- **claimed** -- held by a worker (may evaluate before committing).
+- **claimed** -- held for evaluation by a worker, or assigned to a pool and
+  awaiting the selected worker's acceptance.
 - **started** -- under active implementation.
 - **suspended** -- previously started but dormant and non-claimable; retains the
   same owner/session, worktree identity, generation, progress, and card while
   clearing active lease/activity.
-- **submitted** -- the worker's provisional completion claim. A task reaches
-  this state only when `require_verification=true`; it then waits for a
-  whole-goal evaluator (or an operator override) to decide whether the stated
-  goal is actually complete or should be abandoned.
+- **submitted** -- the worker's provisional completion claim. With
+  `require_verification=true` it stays here while waiting for a
+  whole-goal evaluator or an operator decision. A successful evaluator rejection
+  restores `started` to the same worker and session and queues feedback and a
+  wake. It does not create, retire or advance a reservation.
 - **completed** / **abandoned** -- terminal (abandon requires permission).
   Liveness GC moves a held task whose owner has gone past the attempts cap to
   **abandoned**, clearing its ownership and completion metadata. The legacy
@@ -902,8 +1020,8 @@ started -> suspended -> started
   for bounded attempts, holds and capacity-preserving exhaustion.
   For a non-pool interactive owner, `resume <id>` restores **suspended → started** under
   the same owner and atomically enqueues its durable wake. A supervised owner
-  without a captured interactive inbox instead releases to **queued** and
-  settles its reservation for safe re-embodiment. `release <id>`
+  headless owner without a captured native session instead remains **suspended**
+  with `resume_requested` set on the normal wake path. `release <id>`
   explicitly clears ownership and moves **suspended → queued**. Suspended tasks
   do not participate in liveness GC or claiming. Intentional waits do not spend
   recovery attempts; an explicitly requested pool recovery has its own bounded
@@ -927,9 +1045,9 @@ started -> suspended -> started
   preserved owner without waking a process or fabricating an active turn.
 - A steer submitted while suspended is stored and requests affirmative recovery
   for a pool assignment, without bypassing a hold. For non-pool tasks it either
-  resumes an interactive task to **started** with a durable wake, or releases a task without a captured inbox to
-  **queued** for re-embodiment, in the same transaction. A replacement body
-  consumes pending steering immediately after it starts. The HTTP request never
+  resumes an interactive task to **started**, or leaves a headless task
+  **suspended** with `resume_requested` set for its supervisor. Steering is
+  retained for the worker. The HTTP request never
   calls the bridge. The coordinator service drains interactive wakes
   asynchronously, retries with exponential backoff across restarts, and uses
   the stable wake id as the bridge idempotency key. Task
@@ -1140,7 +1258,24 @@ credential. Keep it out of process arguments; set it directly, or resolve it
 `AGENT_DISPATCH_SHARED_CONTROL_TOKEN_COMMAND` for `--shared`) -- a fetch
 command (e.g. a credential/vault CLI) so the secret need not persist in the
 environment, mirroring `AGENT_DISPATCH_SHARED_TOKEN_COMMAND`'s pattern for the
-ordinary shared bearer. A
+ordinary shared bearer. On the client side, a successful command result is
+reused from process memory only for `AGENT_DISPATCH_TOKEN_CACHE_TTL` seconds
+(default 300; `0` re-runs the command on every use), so a long-lived loop does
+not re-run the fetch per operation; failures are never cached, and a `401`/`403`
+evicts the credentials the rejected request carried. A CLI invocation runs the
+command only when its first request actually needs control authority, so
+commands that never send control headers (for example an emitter tick that only
+acquires its lease and creates tasks) never run it; a tick whose spec enables
+`relevance` still runs it for receipt reconciliation. The coordinator never fetches the control token at
+startup: a configured command only marks control authority as *configured*
+(enabling pool publication, periodic relevance and the advertised
+capabilities), and the secret is resolved on first use by a single
+background fetch -- no request ever waits on it. A successful fetch is
+cached; a failed fetch is never cached and is retried after a bounded backoff
+(5s doubling to 60s), so a vault that is briefly unavailable when the service
+starts never crashes or degrades it -- control-authorized requests return a
+retryable `503` ("control authority temporarily unavailable") until the fetch
+succeeds, then recover without a restart. A
 tokenless local coordinator still refuses to manage scopes until a control
 token is explicitly configured. Each successful new transition mints a
 high-entropy `producer_capability`, stores only its SHA-256 hash, and returns
@@ -1407,7 +1542,13 @@ declaration, repository, or template is edited, and no daemon is started.
 
 `agent-dispatch emitter tick|serve SPEC --holder HOST` is the diagnostic/direct
 surface used by the supervised child. Normal deployments declare the emitter
-rather than wiring cron, a Scheduled Task, or another external timer.
+rather than wiring cron, a Scheduled Task, or another external timer. `serve`
+runs each tick in a fresh `tick` process, so that process's interpreter and
+import cost (plus the spec's own command) is paid on every interval. A tick
+that only acquires its lease and creates tasks never sends control headers, so
+it never runs a control-token command; a spec with `relevance` enabled also
+reconciles receipts with control authority, so its ticks still run the
+configured command once each.
 
 ### Registered repository resources
 
@@ -1482,6 +1623,19 @@ not an inferred migration; an unavailable legacy target requires provenance
 verification before replacement. Legacy setup writers cannot downgrade a named
 pointer back to a checkout path; changing a named target requires an explicit
 registered repository name.
+
+`agent-dispatch registrar remove <name>` drops the pointer and withdraws the
+`declared:<owner>:<declaration>` coordinator registrations its declarations
+materialized (exactly its effective owner, so owner `pointer:a` never matches
+`pointer:a:b`), so a removed source stops running even when the supervisor
+daemon that published those rows has since restarted. Only rows published for
+the local supervise machine are withdrawn (`--machine <m>` overrides it); rows
+of the same owner on another machine are reported on stderr and left for that
+machine. Unrelated registrations are untouched; withdrawal is skipped while
+another pointer still shares the same owner. `--owner <owner>` withdraws
+orphans left by an earlier remove, and `--keep-registrations` removes only the
+pointer. An unreachable coordinator never blocks pointer removal: it warns on
+stderr, while a partial withdrawal exits non-zero with the rerun command.
 
 Named resources require the optional agent-worktrees integration's
 `repos find <name> --registered-only --json` contract. Missing, malformed or
@@ -1867,7 +2021,7 @@ supply:
 | `issue-reproducer` | `kind: repository-issue-loop` | The same common loop defaults as `repository-issue-loop`, plus `worker_identity: issue-reproducer`, `require_verification: true`, and `evaluator_ref: issue-reproducer`. The built-in identity handles the shared reproduction-only shape (attempt reproduction with relevant repo/stack strategies, attach durable evidence, and leave either a reproducible marker or a not-reproducible outcome plus strike marker). The *exact* evidence/comment schema, reproducible/not-reproducible tags, and strike-marker convention stay repository-specific and are enforced by a consumer-supplied trusted evaluator registration under that `evaluator_ref`; this package deliberately does not hardcode one repo's issue-process vocabulary into every adopter. |
 | `effort-builder` | `kind: repository-issue-loop` | The same common loop defaults as `repository-issue-loop`, plus `worker_identity: effort-builder`, `require_verification: true`, and `evaluator_ref: effort-builder`. The built-in identity handles the shared planning-only shape: take a bounded set of already-triaged related issues (for example a filtered query result or an explicit `issue_numbers` set), group them into one coherent tracked effort, create or join that effort, assign every selected issue to it, and stop once the effort's own tracking artifact has reached the repository's review gate. The *exact* effort-assignment marker and review-gate evidence stay repository-specific and are enforced by a consumer-supplied trusted evaluator registration under that `evaluator_ref`; this package deliberately does not hardcode one repo's effort schema into every adopter. |
 | `effort-driver` | `kind: effort-driver-loop` | `worker_identity: effort-driver`, `require_verification: true`, and `evaluator_ref: effort-driver`. Unlike the forge-backed `repository-issue-loop` family, discovery is repo-local: the emitter recursively sweeps `<state_root>/efforts/active/**/README.md` for active effort READMEs, so either a flat `efforts/active/<slug>/README.md` layout or one nested an extra level deep (for example `efforts/active/<repo>/<slug>/README.md`, when one state root serves several repos) is discovered the same way -- an effort's identity is always its immediate parent folder name, regardless of how deep that folder sits, with no separate nesting-depth config knob. A slug found at more than one path is rejected as an authoring conflict (rename one) rather than picked arbitrarily. Discovery still requires an explicit `effort_slugs` selector so it drives only already-assigned efforts, never every draft in the tree by default. The built-in identity handles the shared execution-only shape: drive an already-assigned effort relentlessly through its remaining PRs and tightly-coupled bug fixes until it reaches archive state. The *exact* archive-state evidence, PR-proof shape, and constituent-issue-resolution contract stay repository-specific and are enforced by a consumer-supplied trusted evaluator registration under that `evaluator_ref`; this package deliberately does not hardcode one repo's effort archive schema into every adopter. |
-| `reviewer` | `kind: reviewer-loop` | `pool.body.type: headless` plus a default `pool.body.charter`: a generalized (no `{repo}`/`{pr}` placeholders -- those vary per discovered PR and live in that PR's own task, not this static charter) standing-reviewer charter covering the `land=self`/`land=author` landing models, suspend/resume, never superseding another author's PR, and stagnation handling. |
+| `reviewer` | `kind: reviewer-loop` | `pool.body.type: headless` plus a default `pool.body.charter`: a generalized (no `{repo}`/`{pr}` placeholders -- those vary per discovered PR and live in that PR's own task, not this static charter) standing-reviewer charter covering the `land=self`/`land=author` landing models, suspend/resume, the no-unattended-supersession default and its operator-directed Maintainer exception, and stagnation handling. |
 | `conflict-resolution` | `kind: reviewer-loop` | Same pool defaults as `reviewer`, with a charter specialized to taking a stuck, conflict-producer-opened PR the last mile: rebase, resolve, force-push back over the same PR head, never open a second PR. |
 
 A declaration can still override any of these defaults outright (an
@@ -1923,6 +2077,19 @@ remaining provider boundaries:
   forge-facing webhook receiver plus the worker's direct verdict-posting /
   merge-or-close action path are still GitHub-shaped, and no live Azure
   DevOps or Gitea trigger/poll producer is wired yet.
+- `global:pr-reviewer` pairs `reviewer-loop` with a `pr_service:` block that
+  synthesizes a built-in `pr_service_reviewer` emitter and companion
+  `PRServiceReviewerEvaluator` inside `agent-dispatch` for both GitHub and Gitea
+  repositories, leaving `pool.body.charter` free for the consuming repo's own
+  role/charter overlay. `agent-pull-requests` remains strictly unaware of
+  `agent-dispatch`: the emitter subscribes directly to the `agent-pull-requests`
+  HTTP master endpoint (`agent-pull-requests.repository-cache/v1`:
+  `capabilities`, `subscribe`, `events`, `acknowledge`, `next-actions`, and
+  `audit`) and owns all task creation, retained-task steering, retained
+  relevance observation, and whole-goal submission verification directly through
+  `DispatchClient`. When pointed at an older HTTP master that has not yet
+  enabled `subscriptions`, the emitter degrades gracefully to cursor-pinned
+  `next-actions` polling unless `require_subscription: true` is declared.
 - For `global:backlog-triager`, `global:issue-reproducer`,
   `global:effort-builder`, and `global:effort-driver`, the shared recipe stops
   at the reusable lifecycle contract. The consuming repo still supplies its own
@@ -2710,6 +2877,21 @@ back at the request limit, so the check was skipped rather than risk
 analyzing an incomplete page. Neither verdict is ever auto-repaired -- see
 [ThomasMichon/copilot-extensions#2884](https://github.com/ThomasMichon/copilot-extensions/issues/2884).
 
+Every run also adds an advisory `deploy_lag` block comparing four versions:
+the running coordinator (`/health`), this host's selected runtime (the
+`current-version` marker), this host's installed plugin payload
+(`plugin.json` under `AGENT_DISPATCH_PAYLOAD_ROOT`, else
+`COPILOT_PLUGIN_ROOT`) and, when a release-channel reader is available, the
+channel's latest version. `restart_pending: behind` means the coordinator is
+older than the runtime (checked only when `/health` identifies a process on
+this host that this installation's routing table records; a shared, failover
+or other-installation coordinator reports `unknown`);
+`install_pending: behind` means a payload update awaits runtime installation;
+`update_pending: behind` means a newer channel release exists. Versions are
+ordered with PEP 440 rules; an unreadable version, or two builds of one
+release with different source identities, is `unknown`, never `current`.
+Doctor takes no restart or update action itself.
+
 ### Recovering a shadowed live session (`agent-dispatch reattach`)
 
 `doctor --check-live-sessions` can *find* an `earlier_attempt_live` session
@@ -2764,6 +2946,18 @@ agent-bridge so the live session picks the new task straight back up --
 explicitly told to pass that recovery-handle worker id on every owner-gated
 command going forward, since it won't resolve from the resumed session's own
 CWD identity.
+
+Local and fleet resume prompts use the same published startup-bound Bridge
+continuation form, with hosting enforcement and the prompt on stdin. Fleet
+delivery keeps one SSH command and its existing wall timeout. It uses the
+pre-existing startup timeout options supported by prior Bridge CLIs, not the
+new `--legacy-selector` flag or an effectful fallback after ordinary send fails.
+The same continuation producer supplies startup sends after worktree resume
+and reclaim; their caller cursor identities remain unchanged. Synchronous
+ordinary/acquisition observations retain the prior wait contract through
+child-scoped `AGENT_BRIDGE_LEGACY_OBSERVATION=1`. Their existing arguments,
+output, cursor and wall timeout are unchanged, including on an older CLI that
+ignores this configuration. No worker project is inferred from the controller.
 
 **Known limitation:** `abandon --override-live` (see below) leaves the
 source task's own reservation active; supervisor reconciliation may treat a
@@ -3128,17 +3322,10 @@ downgraded. CLI and fleet backends retain their existing transport; no mode is
 silently switched. The headless `--no-pair` allocation override is refused
 because ordinary Bridge create does not expose it.
 
-An optional **routing assignment** may be attached to a reservation before
-launch. Agent-dispatch is the single writer for this append-only provenance:
-purpose, literal selected model, demonstrated/candidate state, selection reason,
-execution surface, trial/decision references, session linkage, lifecycle
-events, terminal disposition, and optional unique opaque provider-event
-references. The record contains no prompt, source body, credential, or monetary
-value; external accounting systems may join provider events without
-double-counting them.
-
-Routing provenance is not candidate admission by itself. Existing spawn callers
-remain unchanged, and no routing record is required for legacy tasks.
+Routing-assignment provenance is retired. Until its sunset date, the
+coordinator answers the earlier routing-assignment routes as deprecated no-ops
+for older clients. See
+[Retired routing-assignment provenance](docs/spawn-supervisor.md#retired-routing-assignment-provenance-deprecated).
 
 ### Supervising a lane (`agent-dispatch supervise`)
 
@@ -3165,7 +3352,12 @@ agent-dispatch reservations fail <key>                # release a confirmed-dead
 cap on live or launching worker processes, not on durable tasks. Queued tasks
 are unlimited. Suspended tasks and tasks blocked on a card can become cold:
 their headless bridge process is stopped while the task, owner, progress, card
-and spawn handle remain durable. Unresolved startup or cooling still occupies
+and spawn handle remain durable. A managed supervisor waits a grace window
+(default 300 seconds, `AGENT_DISPATCH_DORMANT_GRACE_SECONDS`) after it first
+sees a task suspended before stopping its body, so a quick wake reuses the live
+session; a supervisor restart, a new body incarnation, a new task generation,
+or any new suspension (the task's durable `suspended_at`, so even a resume and
+re-suspend between two sweeps) restarts that window. Unresolved startup or cooling still occupies
 capacity. Steering requests the preserved body's resume where supported;
 replacement paths consume the saved guidance. The coordinator-held
 [startup/cooling fence](docs/spawn-startup-fencing.md) excludes stale physical
@@ -3499,6 +3691,12 @@ configuration over token flags where process arguments may be observable.
   one. Other local client verbs lazy-start a detached coordinator unless
   `AGENT_DISPATCH_NO_AUTOSTART` is set, a remote `--url`/`--shared` is used, or
   the caller is in WSL (the Windows host owns the coordinator).
+- `agent-dispatch control-readiness` explicitly probes configured control
+  authority against the dedicated read-only `GET /control-readiness` guard
+  without starting a coordinator, reading `service.env`, mutating queue state,
+  or echoing credentials. It reports redacted source (`direct`, `command`,
+  `missing`), presence/authorization, server control availability, and a safe
+  diagnostic, exiting `0` only when verified authorized.
 - `scripts/install.{sh,ps1} status` reports the deployed version/manifest, the
   coordinator service, and every supervisor profile. `agent-dispatch logs`
   discovers the **local** installation's active, archived and known native/

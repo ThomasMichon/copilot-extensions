@@ -1,6 +1,72 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# ---------------------------------------------------------------------------
+# Terminal-agnostic remote SSH attachment wrapper (zero Python held open).
+# Registers a live attachment lease in local status-monitor before running ssh
+# and releases it in an EXIT trap so detach/exit leaves no stale pane label.
+# ---------------------------------------------------------------------------
+_aw_run_remote_with_lease() {
+    local wt_id="" origin_env_id="" machine="" env_label="" tab_title=""
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --) shift; break ;;
+            --worktree-id)   wt_id="${2:-}"; shift 2 ;;
+            --origin-env-id) origin_env_id="${2:-}"; shift 2 ;;
+            --machine)       machine="${2:-}"; shift 2 ;;
+            --env)           env_label="${2:-}"; shift 2 ;;
+            --tab-title)     tab_title="${2:-}"; shift 2 ;;
+            *) shift ;;
+        esac
+    done
+    if [[ $# -eq 0 ]]; then
+        printf 'error: --remote-attach requires a command after --\n' >&2
+        return 2
+    fi
+    local att_id=""
+    if [[ -n "$wt_id" ]] && command -v agent-worktrees >/dev/null 2>&1; then
+        local candidate_id
+        if [[ -r /proc/sys/kernel/random/uuid ]]; then
+            candidate_id="att-$(tr -d '-' < /proc/sys/kernel/random/uuid | cut -c1-16)"
+        else
+            candidate_id="att-$(printf '%x-%x' "$(date +%s 2>/dev/null || echo 0)" "$$")"
+        fi
+        local reg_args=(
+            terminal --timeout 1.5 attach-register
+            --worktree-id "$wt_id"
+            --wrapper-pid "$$"
+            --attachment-id "$candidate_id"
+            --json
+        )
+        [[ -n "$origin_env_id" ]] && reg_args+=(--origin-env-id "$origin_env_id")
+        [[ -n "$machine" ]]       && reg_args+=(--machine "$machine")
+        [[ -n "$env_label" ]]     && reg_args+=(--env "$env_label")
+        [[ -n "$tab_title" ]]     && reg_args+=(--tab-title "$tab_title")
+        att_id="$candidate_id"
+        agent-worktrees "${reg_args[@]}" >/dev/null 2>&1 || true
+    fi
+    _AW_ACTIVE_REMOTE_ATT_ID="$att_id"
+    _aw_release_remote_lease() {
+        if [[ -n "${_AW_ACTIVE_REMOTE_ATT_ID:-}" ]] && command -v agent-worktrees >/dev/null 2>&1; then
+            agent-worktrees terminal --timeout 1.5 attach-release \
+                --attachment-id "$_AW_ACTIVE_REMOTE_ATT_ID" --json >/dev/null 2>&1 || true
+            _AW_ACTIVE_REMOTE_ATT_ID=""
+        fi
+    }
+    trap _aw_release_remote_lease EXIT
+    local rc=0
+    "$@" || rc=$?
+    _aw_release_remote_lease
+    trap - EXIT
+    return "$rc"
+}
+
+if [[ "${1:-}" == "--remote-attach" ]]; then
+    shift
+    _aw_run_remote_with_lease "$@"
+    exit $?
+fi
+
 _MANAGER_POLICY_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)" || _MANAGER_POLICY_DIR=""
 
 # ---------------------------------------------------------------------------
@@ -328,7 +394,8 @@ run_recovery() {
         CANDIDATES+=("$AGENT_WORKTREES_LAUNCH_RECOVERY_ANCHOR")
     fi
     if [[ -n "$LAUNCH_PROJECT" && -z "${COPILOT_EXTENSIONS_CONTEXT:-}" ]]; then
-        CONFIG="$HOME/.$LAUNCH_PROJECT/config.yaml"
+        case "${AGENT_HOME:-}" in /*) _CFG_HOME="$AGENT_HOME" ;; *) _CFG_HOME="$HOME" ;; esac
+        CONFIG="$_CFG_HOME/.$LAUNCH_PROJECT/config.yaml"
         if [[ -f "$CONFIG" ]]; then
             CONFIG_ANCHOR=$(sed -nE 's/^[[:space:]]+anchor:[[:space:]]+["'"'"']?([^"'"'"']+)["'"'"']?[[:space:]]*$/\1/p' "$CONFIG" | head -n 1)
             [[ -n "$CONFIG_ANCHOR" ]] && CANDIDATES+=("$CONFIG_ANCHOR")
@@ -357,6 +424,39 @@ run_recovery() {
 # Runtime resolution (junction-free, marker-only). Prefer the `current-version`
 # marker -> versions/<ver>/bin/python; fall back to the newest slot only -- the
 # `.venv` symlink is retired (#1106).
+_fallback_follow_selector() {
+    local suite="$1" fline="" fextra="" cr
+    if [[ ! -e "$suite/install-footprint" && ! -L "$suite/install-footprint" ]]; then
+        printf legacy
+        return 0
+    fi
+    [[ -f "$suite/install-footprint" && ! -L "$suite/install-footprint" ]] || return 0
+    {
+        IFS= read -r fline || [[ -n "$fline" ]] || return 0
+        if IFS= read -r fextra || [[ -n "$fextra" ]]; then
+            return 0
+        fi
+    } < "$suite/install-footprint" 2>/dev/null || return 0
+    cr="$(printf '\r')"
+    case "$fline" in
+        new|"new$cr") printf new ;;
+        legacy|"legacy$cr") printf legacy ;;
+    esac
+}
+
+_normalize_posix_path() {
+    local p="$1" prefix=""
+    case "$p" in
+        ///*) ;;
+        //*) prefix="//"; p="${p#//}" ;;
+    esac
+    while [[ "$p" == *//* ]]; do p="${p//\/\//\/}"; done
+    p="${prefix}${p}"
+    while [[ "$p" != "/" && "$p" != "//" && "$p" == */ ]]; do p="${p%/}"; done
+    printf '%s' "$p"
+}
+
+case "${AGENT_HOME:-}" in /*) _AGENT_HOME="$(_normalize_posix_path "$AGENT_HOME")" ;; *) _AGENT_HOME="$(_normalize_posix_path "${HOME:-}")" ;; esac
 if [[ -n "${COPILOT_EXTENSIONS_CONTEXT:-}" ]]; then
     RUNTIME_DIR="${AGENT_WORKTREES_LAUNCH_RUNTIME_ROOT:-}"
     CONTEXT_ROOT="$(dirname -- "$COPILOT_EXTENSIONS_CONTEXT")"
@@ -371,22 +471,173 @@ else
     # specific install-folder override every plugin's own resolve-runtime.sh
     # already honors (see below); default here too so this pre-check (which
     # locates resolve-runtime.sh itself) stays consistent with it.
-    RUNTIME_DIR="${AGENT_RT_ROOT:-$HOME/.agent-worktrees}"
+    if [[ -n "${AGENT_RT_ROOT:-}" ]]; then
+        RUNTIME_DIR="$AGENT_RT_ROOT"
+    else
+        if [[ "$(_fallback_follow_selector "$_AGENT_HOME/.copilot-extensions")" == "new" ]]; then
+            RUNTIME_DIR="$_AGENT_HOME/.copilot-extensions/apps/agent-worktrees"
+        else
+            RUNTIME_DIR="$_AGENT_HOME/.agent-worktrees" # footprint-path: allow legacy-fallback
+        fi
+    fi
 fi
-AW_PY=""
-if [[ -f "$RUNTIME_DIR/bin/resolve-runtime.sh" ]]; then
-    # shellcheck source=../scripts/resolve-runtime.sh
-    source "$RUNTIME_DIR/bin/resolve-runtime.sh"
-fi
-PYTHON="$AW_PY"
+
+_fallback_fence_active() {
+    local fdir="$1" fpid="" fexp="" fid="" fextra=""
+    [[ -f "$fdir/fence" ]] || return 0
+    { read -r fpid fexp fid fextra; } < "$fdir/fence" 2>/dev/null || true
+    case "$fpid" in ''|*[!0-9]*) return 0 ;; esac
+    case "$fexp" in ''|*[!0-9]*) return 0 ;; esac
+    [[ -n "$fid" && -z "$fextra" ]] || return 0
+    (( $(date +%s 2>/dev/null || echo 0) < fexp )) || return 0
+    [[ "${COPILOT_FOOTPRINT_FENCE_OWNER:-}" != "$fid" ]] || return 0
+    kill -0 "$fpid" 2>/dev/null || [[ -d "/proc/$fpid" ]] || return 0
+    printf '%s' "$fid"
+}
+
+_fallback_process_started() {
+    local target_pid="$1" pstat="" pstart="-"
+    if [[ "$(uname -s 2>/dev/null)" == "Linux" ]]; then
+        pstat="$(cat "/proc/$target_pid/stat" 2>/dev/null || true)"
+        pstart="$(printf '%s' "${pstat##*) }" | cut -d ' ' -f 20 2>/dev/null || true)"
+        case "$pstart" in ''|*[!0-9]*) pstart="-" ;; esac
+    fi
+    printf '%s' "$pstart"
+}
+
+_fallback_resolve_root() {
+    local root="$1"
+    _FALLBACK_EFFECTIVE_ROOT="$root"
+    if [[ "${AGENT_RT_FOLLOW:-}" == "0" || -z "${HOME:-}" ]]; then
+        return 0
+    fi
+    local home_norm suite fdir root_norm side=""
+    home_norm="$(_normalize_posix_path "$HOME")"
+    root_norm="$(_normalize_posix_path "$root")"
+    suite="$home_norm/.copilot-extensions"
+    fdir="$suite/footprint-migration"
+    case "$root_norm" in
+        "$home_norm/.agent-worktrees") side="legacy" ;; # footprint-path: allow legacy-fallback
+        "$suite/apps/agent-worktrees") side="new" ;;
+    esac
+    if [[ -z "$side" || ! -d "$fdir" ]]; then
+        return 0
+    fi
+    local fence_id
+    fence_id="$(_fallback_fence_active "$fdir")"
+    if [[ -n "$fence_id" ]]; then
+        local self_pid="${BASHPID:-$$}"
+        {
+            mkdir -p "$fdir/fence-waiters" &&
+            printf '%s %s\n' "$fence_id" "$(_fallback_process_started "$$")" > "$fdir/fence-waiters/$$" &&
+            { [[ "$self_pid" == "$$" ]] || printf '%s %s\n' "$fence_id" "$(_fallback_process_started "$self_pid")" > "$fdir/fence-waiters/$self_pid"; }
+        } 2>/dev/null || true
+        local fence_wait=60
+        case "${AGENT_RT_FENCE_WAIT:-}" in
+            ''|*[!0-9]*) ;;
+            *) (( AGENT_RT_FENCE_WAIT < 60 )) && fence_wait="$AGENT_RT_FENCE_WAIT" ;;
+        esac
+        local deadline=$(( $(date +%s 2>/dev/null || echo 0) + fence_wait ))
+        while [[ -n "$fence_id" ]] && (( $(date +%s 2>/dev/null || echo 0) < deadline )); do
+            sleep 0.25 2>/dev/null || sleep 1
+            fence_id="$(_fallback_fence_active "$fdir")"
+        done
+        rm -f "$fdir/fence-waiters/$$" 2>/dev/null || true
+        [[ "$self_pid" == "$$" ]] || rm -f "$fdir/fence-waiters/$self_pid" 2>/dev/null || true
+        if [[ -n "$fence_id" ]]; then
+            printf '%s\n' "footprint migration $fence_id is copying state; retry shortly" >&2
+            return 1
+        fi
+    fi
+    local fsel
+    fsel="$(_fallback_follow_selector "$suite")"
+    if [[ -z "$fsel" && -e "$fdir/recovery" ]]; then
+        local rid=""
+        { read -r rid; } < "$fdir/recovery" 2>/dev/null || true
+        rid="$(printf '%s' "$rid" | tr -d ' \t\r')"
+        [[ -n "$rid" ]] || rid="?"
+        printf '%s\n' "footprint migration $rid left the install-footprint selector unreadable; repair it before retrying" >&2
+        return 1
+    fi
+    if [[ -n "$fsel" ]] && grep -q '^  "schema": "copilot-extensions.footprint-follow",$' "$fdir/selected.json" 2>/dev/null; then
+        if [[ "$fsel" == "new" && "$side" == "legacy" ]]; then
+            _FALLBACK_EFFECTIVE_ROOT="$suite/apps/agent-worktrees"
+        elif [[ "$fsel" == "legacy" && "$side" == "new" ]]; then
+            _FALLBACK_EFFECTIVE_ROOT="$home_norm/.agent-worktrees" # footprint-path: allow legacy-fallback
+        fi
+    fi
+    return 0
+}
+
+_resolve_direct_slot_python() {
+    local root="$1" effective_root selector_name ver slot env_dir sub candidate marker_path
+    _FALLBACK_EFFECTIVE_ROOT=""
+    _fallback_resolve_root "$root" || return 1
+    effective_root="$_FALLBACK_EFFECTIVE_ROOT"
+    for selector_name in current-version last-known-good; do
+        [[ -f "$effective_root/$selector_name" && ! -L "$effective_root/$selector_name" ]] || continue
+        ver="$(tr -d ' \t\r\n' < "$effective_root/$selector_name" 2>/dev/null || true)"
+        [[ "$ver" =~ ^[0-9][0-9A-Za-z._+-]*$ ]] || continue
+        slot="$effective_root/versions/$ver"
+        [[ -d "$slot" && ! -L "$slot" ]] || continue
+        [[ ! -L "$slot/.venv" ]] || continue
+        marker_path="$slot/.install-complete.json"
+        [[ -f "$marker_path" && ! -L "$marker_path" ]] || continue
+        awk -v expected="$ver" '
+            NR != 1 { bad = 1 }
+            NR == 1 {
+                if ($0 !~ /^\{"version": "[^"\\]+", "completed_at": "[^"\\]+", "pid": (0|[1-9][0-9]*)(, "payload_hash": "[^"\\]+")?\}$/) {
+                    bad = 1; next
+                }
+                version = $0
+                sub(/^\{"version": "/, "", version)
+                sub(/".*$/, "", version)
+            }
+            END { exit !(NR == 1 && !bad && version == expected) }
+        ' "$marker_path" 2>/dev/null || continue
+        for env_dir in "$slot/.venv" "$slot"; do
+            for sub in bin/python Scripts/python.exe; do
+                candidate="$env_dir/$sub"
+                if [[ -f "$candidate" && -x "$candidate" ]]; then
+                    printf '%s\n' "$candidate"
+                    return 0
+                fi
+            done
+        done
+    done
+    return 1
+}
 
 resolve_runtime_python() {
     AW_PY=""
-    [[ -f "$RUNTIME_DIR/bin/resolve-runtime.sh" ]] || return 1
-    source "$RUNTIME_DIR/bin/resolve-runtime.sh"
-    [[ -n "$AW_PY" ]] || return 1
-    printf '%s\n' "$AW_PY"
+    AGENT_RT_PY=""
+    AW_FENCED=""
+    if [[ -f "$RUNTIME_DIR/bin/resolve-runtime.sh" ]]; then
+        local _had_rt_root=0 _prior_rt_root=""
+        if [[ "${AGENT_RT_ROOT+x}" == "x" ]]; then
+            _had_rt_root=1
+            _prior_rt_root="$AGENT_RT_ROOT"
+        fi
+        AGENT_RT_ROOT="$RUNTIME_DIR"
+        export AGENT_RT_ROOT
+        # shellcheck source=../scripts/resolve-runtime.sh
+        source "$RUNTIME_DIR/bin/resolve-runtime.sh"
+        if [[ "$_had_rt_root" == "1" ]]; then
+            AGENT_RT_ROOT="$_prior_rt_root"
+            export AGENT_RT_ROOT
+        else
+            unset AGENT_RT_ROOT
+        fi
+        local _resolved="${AW_PY:-${AGENT_RT_PY:-}}"
+        [[ -n "$_resolved" ]] || return 1
+        printf '%s\n' "$_resolved"
+        return 0
+    fi
+    _resolve_direct_slot_python "$RUNTIME_DIR"
 }
+
+AW_PY="$(resolve_runtime_python || true)"
+PYTHON="$AW_PY"
 
 _aw_mux_core() {
     local mode="$1"
@@ -791,9 +1042,23 @@ if [[ "$ACTION" == "remote" ]]; then
     SSH_ALIAS=$(echo "$JSON" | "$PYTHON" -c "import sys,json; print(json.load(sys.stdin).get('ssh_alias',''))")
     REMOTE_CMD=$(echo "$JSON" | "$PYTHON" -c "import sys,json; print(json.load(sys.stdin).get('remote_command',''))")
     DISPLAY_NAME=$(echo "$JSON" | "$PYTHON" -c "import sys,json; print(json.load(sys.stdin).get('display_name',''))")
+    REMOTE_WT_ID=$(echo "$JSON" | "$PYTHON" -c "import sys,json; print(json.load(sys.stdin).get('worktree_id') or '')")
+    REMOTE_ORIGIN=$(echo "$JSON" | "$PYTHON" -c "import sys,json; print(json.load(sys.stdin).get('origin_env_id') or '')")
+    REMOTE_MACHINE=$(echo "$JSON" | "$PYTHON" -c "import sys,json; print(json.load(sys.stdin).get('target_machine') or '')")
+    REMOTE_ENV=$(echo "$JSON" | "$PYTHON" -c "import sys,json; print(json.load(sys.stdin).get('target_env') or '')")
+    REMOTE_TITLE=$(echo "$JSON" | "$PYTHON" -c "import sys,json; print(json.load(sys.stdin).get('tab_title') or '')")
     setup_log INFO "Handing off to remote machine: $DISPLAY_NAME via $SSH_ALIAS"
     echo "Connecting to $DISPLAY_NAME..."
-    # exec ssh with TTY allocation; the remote binstub takes over
+    if [[ -n "$REMOTE_WT_ID" ]]; then
+        _aw_run_remote_with_lease \
+            --worktree-id "$REMOTE_WT_ID" \
+            --origin-env-id "$REMOTE_ORIGIN" \
+            --machine "$REMOTE_MACHINE" \
+            --env "$REMOTE_ENV" \
+            --tab-title "$REMOTE_TITLE" \
+            -- ssh -t "$SSH_ALIAS" "$REMOTE_CMD"
+        exit $?
+    fi
     exec ssh -t "$SSH_ALIAS" "$REMOTE_CMD"
 fi
 
@@ -1204,7 +1469,7 @@ print(str(leg.get('state', '')) if isinstance(leg, dict) and leg.get('provider')
         # global ~/.tmux.conf; instead we stamp these onto each session we
         # create/join, scoped to that session (`tmux set -t`, no -g), leaving
         # your personal config and any ad-hoc tmux sessions untouched.
-        _AW_SESSION_OPTS="$HOME/.agent-worktrees/bin/session-options.sh"
+        _AW_SESSION_OPTS="${RUNTIME_DIR:-$HOME/.agent-worktrees}/bin/session-options.sh"
         if [[ -r "$_AW_SESSION_OPTS" ]]; then
             # shellcheck source=/dev/null
             source "$_AW_SESSION_OPTS"

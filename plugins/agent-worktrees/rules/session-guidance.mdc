@@ -1,0 +1,7 @@
+---
+description: 'Discover worktrees, related repos and execution identity'
+alwaysApply: true
+---
+
+Prefer `agent-worktrees` on PATH for managed checkouts and claims. From your worktree, use `agent-worktrees --help` or `<verb> --help`: `get execution-identity`, `related list`, `related resolve <name>`, `status`, `claims show`, `get pr-profile`. Use `agent-pull-requests` for PRs; `finalize` only after delivery and obligation checks.
+Read `instructions/agent-worktrees/session-guidance.instructions.md` in the already-disclosed session folder if present for authoritative session facts. Its absence is not an error.

@@ -8,11 +8,12 @@ ordinary isolated-build path.
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 import ast
 import hashlib
+import importlib.util
 import json
 import math
 import os
@@ -22,25 +23,135 @@ import shutil
 import stat
 import sys
 import time
-import tomllib
+if sys.version_info >= (3, 11):
+    import tomllib
+else:
+    from installer_dependency_policy import _toml_parser
+    tomllib = _toml_parser()
 from types import ModuleType
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, BinaryIO, TypedDict, cast
+import subprocess
+import versioned_runtime as runtime
 
 from installer_dependency_policy import (
+    DependencyPolicyError, RetainedUVInstall, _bundled_dbus_next, _contained,
     _argument_pairs, _native_retained_path, _private_retained_root, _temporary_inputs,
     _write_toml, retain_uv_install,
 )
 from installer_source_wheel_cache import cached_source_wheel
 from installer_wheel_inputs import (
     WheelDeadlineError, WheelError, WheelLimits, _check_deadline, inspect_archive,
+    _ordinary,
 )
-from installer_wheel_snapshot import _digest, _open, _ordinary, _unchanged
+from installer_wheel_snapshot import (
+    WheelInstallInputs, WheelReuseInputs, _digest as _snapshot_digest,
+    _open as _snapshot_open, _unchanged as _snapshot_unchanged,
+)
+
+_open = cast(Callable[[Path], BinaryIO], _snapshot_open)
+_unchanged = cast(Callable[..., os.stat_result], _snapshot_unchanged)
+_digest = cast(Callable[..., tuple[str, int]], _snapshot_digest)
+_Tree = dict[str, tuple[str, int]]
 
 if TYPE_CHECKING:
     from installer_engine import FrozenInputs
 
 
-def _build_tools_root(reported, tooling):
+_ProgressOptions = TypedDict("_ProgressOptions", {"on_progress": Callable[[], None]}, total=False)
+
+
+def _package_roots(plugin: Path, *, closed_wheels: bool = False) -> tuple[Path, ...]:
+    if type(closed_wheels) is not bool:
+        raise ValueError("Closed-wheel source selection must be a boolean")
+    pending: list[tuple[Path, str | None]] = [(plugin, None)]
+    roots: set[Path] = set()
+    names: dict[str, Path] = {}
+    while pending:
+        declared, expected_name = pending.pop()
+        if declared.is_symlink():
+            raise ValueError(f"Runtime package input is a symlink: {declared}")
+        root = declared.resolve(strict=True)
+        manifest = root / "pyproject.toml"
+        if not stat.S_ISREG(manifest.lstat().st_mode):
+            raise ValueError(f"Runtime package manifest is not a regular file: {manifest}")
+        data = tomllib.loads(manifest.read_text(encoding="utf-8"))
+        project = data.get("project", {})
+        if not isinstance(project, dict):
+            raise ValueError(f"Runtime package project metadata must be a table: {manifest}")
+        name = project.get("name")
+        if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", name):
+            raise ValueError(f"Runtime package has no ordinary distribution name: {manifest}")
+        key = re.sub(r"[-_.]+", "-", name).lower()
+        if expected_name is not None and key != re.sub(r"[-_.]+", "-", expected_name).lower():
+            raise ValueError(f"Runtime dependency {expected_name} resolves to {name}: {manifest}")
+        if root in roots:
+            continue
+        if key in names and names[key] != root:
+            raise ValueError(f"Runtime input declares two sources for {name}: {names[key]}, {root}")
+        names[key] = root
+        roots.add(root)
+        tool = data.get("tool", {})
+        if not isinstance(tool, dict):
+            raise ValueError(f"Runtime package tool metadata must be a table: {manifest}")
+        uv = tool.get("uv", {})
+        if not isinstance(uv, dict):
+            raise ValueError(f"Runtime package uv metadata must be a table: {manifest}")
+        sources = uv.get("sources", {})
+        if not isinstance(sources, dict):
+            raise ValueError(f"Runtime package sources must be a table: {manifest}")
+        if closed_wheels:
+            # Retain this application's original metadata and files. Its runtime
+            # dependencies come exclusively from the independently inspected wheels.
+            continue
+        for dependency, source in sources.items():
+            if not isinstance(source, dict):
+                raise ValueError(f"Unsupported runtime source for {dependency}: {manifest}")
+            if "path" not in source:
+                raise ValueError(f"Unsupported nonlocal runtime source for {dependency}: {manifest}")
+            path = source["path"]
+            if not isinstance(path, str) or not path:
+                raise ValueError(f"Runtime dependency path is invalid for {dependency}: {manifest}")
+            child = root / path
+            if child.is_file():
+                child = _contained(child, (root,))
+                if not cast(Callable[[str, str, Path], bool], _bundled_dbus_next)(key, dependency, child):
+                    raise DependencyPolicyError("local UV artifacts cannot prove release age")
+                # The admitted artifact is already covered by its owning package's files.
+                continue
+            pending.append((child, dependency))
+    return tuple(sorted(roots))
+
+
+def _construction_hash(files: tuple[Path, ...], extras: tuple[str, ...],
+    local_packages: tuple[str, ...] | None = None,
+    *, on_progress: Callable[[], None] | None = None,
+    file_hashes: dict[Path, str] | None = None    ) -> str:
+
+    progress: _ProgressOptions = {"on_progress": on_progress} if on_progress is not None else {}
+    source_hash = runtime.fingerprint_source(
+        files, file_hashes=file_hashes, **progress,
+    )
+    if not extras and local_packages is None:
+        return source_hash
+    profile: dict[str, object] = {"source_hash": source_hash, "extras": extras}
+    if local_packages is not None:
+        profile["local_packages"] = local_packages
+    return hashlib.sha256(json.dumps({
+        "schema": "installer-engine.dependency-profile", "version": 1,
+        **profile,
+    }, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def _wheel_construction_hash(source_hash: str, wheels: WheelInstallInputs | WheelReuseInputs | None) -> str:
+    if wheels is None:
+        return source_hash
+    return hashlib.sha256(json.dumps({
+        "schema": "installer-engine.closed-wheel-inputs", "version": 1,
+        "source_hash": source_hash, "wheel_inputs": wheels.receipt(),
+    }, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def _build_tools_root(reported: str, tooling: Path) -> Path:
     """Compare physical containment without changing the native I/O spelling."""
     from versioned_runtime import _normalize_windows_extended_path
 
@@ -81,10 +192,14 @@ def _selected_extras(plugin: Path, extras: tuple[str, ...]) -> tuple[str, ...]:
 
 def revalidate_input_content(engine: ModuleType, inputs: FrozenInputs) -> None:
     if (
-        engine._package_roots(inputs.plugin) != inputs.packages
+        engine._package_roots(
+            inputs.plugin, **({"closed_wheels": True} if inputs.closed_wheel_source else {}),
+        ) != inputs.packages
         or engine._wheel_construction_hash(
             engine._construction_hash(
-                engine._source_files(inputs.packages), inputs.extras, inputs.local_packages,
+                engine._source_input_files(
+                    inputs.packages, closed_wheel_source=inputs.closed_wheel_source,
+                ), inputs.extras, inputs.local_packages,
             ),
             inputs.wheel_inputs,
         ) != inputs.payload_hash
@@ -97,6 +212,53 @@ def check_dev_owner(runtime: ModuleType, root: Path, owner: str) -> None:
         claim = runtime.read_dev_claim(root, strict=True)
         if claim is None or claim["owner"] != owner:
             raise RuntimeError("Development construction requires this owner's explicit dev claim")
+
+
+def _package_name(root: Path) -> str:
+    name = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))["project"]["name"]
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def frozen_procutil(inputs: FrozenInputs) -> ModuleType:
+    for root in inputs.packages:
+        data = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
+        if data["project"]["name"] == "agent-procutil":
+            return _load_procutil(root / "src" / "agent_procutil" / "__init__.py")
+    raise ValueError("Runtime inputs do not declare the canonical agent-procutil dependency")
+
+
+def _load_procutil(path: Path) -> ModuleType:
+    namespace = "_installer_procutil_" + hashlib.sha256(str(path).encode("utf-8")).hexdigest()
+    spec = importlib.util.spec_from_file_location(namespace, path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Cannot load frozen installer process ownership: {path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    try:
+        spec.loader.exec_module(module)
+    except BaseException:
+        for name in tuple(sys.modules):
+            if name == namespace or name.startswith(namespace + "."):
+                sys.modules.pop(name, None)
+        raise
+    return module
+
+
+@contextmanager
+def retained_inputs(
+    inputs: FrozenInputs, uv: Path, python: Path, *, refresh: bool,
+    timeout: float, engine: ModuleType,
+) -> Iterator[FrozenInputs]:
+    with ExitStack() as owner:
+        with engine._source_phase("retention", timeout, {}) as progress:
+            def completed() -> None:
+                engine._source_deadline(progress)
+                progress.renew()
+
+            frozen = owner.enter_context(engine._retained_input_graph(
+                inputs, uv, python, refresh=refresh, on_progress=completed,
+            ))
+        yield frozen
 
 
 @contextmanager
@@ -114,10 +276,14 @@ def retained_input_graph(
             frozen = engine.freeze_inputs(
                 inputs.plugin, root / "source", deadline=inputs.wheel_inputs.deadline,
                 on_progress=on_progress,
+                **({"closed_wheel_source": True} if inputs.closed_wheel_source else {}),
             )
             if engine._wheel_construction_hash(
                 engine._construction_hash(
-                    engine._source_files(frozen.packages, on_progress=on_progress), inputs.extras,
+                    engine._source_input_files(
+                        frozen.packages, closed_wheel_source=inputs.closed_wheel_source,
+                        on_progress=on_progress,
+                    ), inputs.extras,
                     inputs.local_packages, on_progress=on_progress,
                 ),
                 inputs.wheel_inputs,
@@ -129,20 +295,27 @@ def retained_input_graph(
                     retained_hash=frozen.payload_hash, extras=inputs.extras,
                     local_packages=inputs.local_packages, wheel_inputs=inputs.wheel_inputs,
                     application=inputs.application,
+                    closed_wheel_source=inputs.closed_wheel_source,
                 )
                 return
             with engine.retain_closed_wheel_install(
-                str(uv), inputs.wheel_inputs.snapshot, python=python,
+                str(uv), cast(WheelInstallInputs, inputs.wheel_inputs).snapshot, python=python,
             ) as transaction:
                 yield engine.FrozenInputs(
                     frozen.plugin, frozen.packages, inputs.payload_hash, transaction,
                     frozen.payload_hash, inputs.extras, inputs.local_packages, inputs.wheel_inputs,
+                    closed_wheel_source=inputs.closed_wheel_source,
                 )
         return
     files = engine._source_files(inputs.packages, on_progress=on_progress)
-    environment = dict(os.environ)
-    for name in ("PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV"):
-        environment.pop(name, None)
+    environment = {
+        key: value for key, value in os.environ.items()
+        if key.upper() not in ("PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV", "UV_NO_CACHE", "UV_LINK_MODE")
+    }
+    environment["UV_NO_CACHE"] = "0"
+    from installer_engine_health import clamp_same_volume_uv_cache, resolve_uv_working_directory
+    retention_cwd = resolve_uv_working_directory(inputs.plugin.resolve(), environment)
+    environment = clamp_same_volume_uv_cache(environment, python, cwd=retention_cwd)
     selected = engine._installed_packages(inputs)
     with engine.retain_uv_install(
         str(Path(engine._select_uv_executable(str(Path.cwd() / uv))).resolve(strict=True)),
@@ -225,8 +398,8 @@ class SourceWheelInputs:
     archives: tuple[Path, ...]
     io_timeout: float
 
-    def receipt(self) -> dict:
-        return json.loads(self.canonical)
+    def receipt(self) -> dict[str, Any]:
+        return cast(dict[str, Any], json.loads(self.canonical))
 
     def verify(self, *, deadline: float | _SourceProgress | None = None) -> None:
         started = time.monotonic()
@@ -245,7 +418,7 @@ class SourceWheelInputs:
                 raise WheelError("retained source wheel changed during installation")
             progress.renew()
 
-    def origins(self) -> dict:
+    def origins(self) -> dict[str, str]:
         paths = {path.name: path for path in self.archives}
         return {
             name: paths[record["filename"]].as_uri() + "#"
@@ -254,7 +427,7 @@ class SourceWheelInputs:
         }
 
 
-def _canonical(value) -> bytes:
+def _canonical(value: object) -> bytes:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
 
 
@@ -292,13 +465,16 @@ def _source_progress(deadline: float | _SourceProgress) -> None:
         deadline.renew()
 
 
-def _digest_file(path: Path, limit: int, deadline: float | _SourceProgress, *, before=None) -> str:
+def _digest_file(
+    path: Path, limit: int, deadline: float | _SourceProgress, *,
+    before: os.stat_result | None = None, allow_hardlinks: bool = False,
+) -> str:
     if before is None:
-        before = _ordinary(path)
+        before = _ordinary(path, allow_hardlinks=allow_hardlinks)
     with _open(path) as stream:
-        opened = _unchanged(path, before, stream)
+        opened = _unchanged(path, before, stream, allow_hardlinks=allow_hardlinks)
         digest, _size = _digest(stream, limit, _source_deadline(deadline))
-        _unchanged(path, before, stream, opened=opened)
+        _unchanged(path, before, stream, opened=opened, allow_hardlinks=allow_hardlinks)
     return digest
 
 
@@ -310,7 +486,9 @@ def _ignored_source(relative: Path, excluded: set[str]) -> bool:
     } or name.endswith((".egg-info", ".dist-info", ".pyc", ".pyo"))
 
 
-def _manifest_digest(path: Path, limit: int, deadline: float | _SourceProgress, *, before=None) -> str:
+def _manifest_digest(
+    path: Path, limit: int, deadline: float | _SourceProgress, *, before: os.stat_result | None = None,
+) -> str:
     if before is None:
         before = _ordinary(path)
     if before.st_size > limit:
@@ -328,9 +506,10 @@ def _manifest_digest(path: Path, limit: int, deadline: float | _SourceProgress, 
 def _tree(
     root: Path, deadline: float | _SourceProgress, *,
     installed: bool = False, excluded: set[str] | None = None,
-) -> dict:
+) -> _Tree:
     excluded = excluded or set()
-    files, total = [], 0
+    files: list[tuple[Path, Path, os.stat_result]] = []
+    total = 0
     for directory, children, names in os.walk(root, followlinks=False):
         for name in list(children):
             path = Path(directory) / name
@@ -353,23 +532,23 @@ def _tree(
                 not installed and _ignored_source(relative, excluded)
             ):
                 continue
-            info = _ordinary(path)
+            info = _ordinary(path, allow_hardlinks=installed)
             if len(files) >= _MAX_SOURCE_FILES or info.st_size > _MAX_SOURCE_BYTES - total:
                 raise WheelError("source wheel input tree exceeds its byte or file budget")
             files.append((path, relative, info))
             total += info.st_size
             _source_progress(deadline)
 
-    def read(item):
+    def read(item: tuple[Path, Path, os.stat_result]) -> tuple[str, tuple[str, int]]:
         path, relative, info = item
         digest = (
             _manifest_digest(path, info.st_size, deadline, before=info)
             if not installed and relative == Path("pyproject.toml")
-            else _digest_file(path, info.st_size, deadline, before=info)
+            else _digest_file(path, info.st_size, deadline, before=info, allow_hardlinks=installed)
         )
         return relative.as_posix(), (digest, stat.S_IMODE(info.st_mode))
 
-    result = {}
+    result: _Tree = {}
     with ThreadPoolExecutor(max_workers=4, thread_name_prefix="source-wheel-input") as pool:
         for offset in range(0, len(files), 4):
             _source_deadline(deadline)
@@ -397,16 +576,20 @@ def _static_setup(package: Path) -> bool:
     ))
 
 
-def _eligibility(inputs) -> tuple[list[dict], str | None]:
-    transaction = inputs.transaction
+def _eligibility(inputs: FrozenInputs) -> tuple[list[dict[str, Any]], str | None]:
+    transaction = cast(RetainedUVInstall, inputs.transaction)
     environment = transaction.environment
     if any(
         name.upper().startswith(("UV_BUILD_", "UV_NO_BUILD", "UV_NO_BINARY", "UV_CONFIG_SETTINGS"))
         or name.upper() in {
-            "UV_CONSTRAINT", "UV_OVERRIDE", "UV_REQUIREMENT", "UV_NO_CACHE",
+            "UV_CONSTRAINT", "UV_OVERRIDE", "UV_REQUIREMENT",
             "UV_REFRESH", "UV_REFRESH_PACKAGE", "UV_REINSTALL", "UV_REINSTALL_PACKAGE",
         }
-        for name in environment
+        or (
+            name.upper() == "UV_NO_CACHE"
+            and value.strip().lower() not in ("", "0", "false", "no", "off")
+        )
+        for name, value in environment.items()
     ):
         return [], "custom-build-environment"
     config = tomllib.loads(Path(environment["UV_CONFIG_FILE"]).read_text(encoding="utf-8"))
@@ -449,7 +632,7 @@ def _eligibility(inputs) -> tuple[list[dict], str | None]:
 
 def _compact(
     package: Path, packages: tuple[Path, ...], output: Path, deadline: float | _SourceProgress,
-) -> dict:
+) -> _Tree:
     """Remove nested vendored projects, not files belonging to this project."""
     excluded = {
         path.relative_to(package).as_posix()
@@ -458,7 +641,7 @@ def _compact(
     native_package = Path(_native_retained_path(package))
     count, total = 0, 0
 
-    def ignore(directory, names):
+    def ignore(directory: str, names: list[str]) -> list[str]:
         ignored = []
         for name in names:
             path = Path(directory) / name
@@ -468,7 +651,7 @@ def _compact(
                 raise WheelError("compact source inputs must not be linked")
         return ignored
 
-    def copy(source, destination):
+    def copy(source: str, destination: str) -> str:
         nonlocal count, total
         path = Path(source)
         before = _ordinary(path)
@@ -499,11 +682,11 @@ def _compact(
     return _tree(output, deadline)
 
 
-def _tool_tree(root: Path, deadline: float | _SourceProgress) -> dict:
+def _tool_tree(root: Path, deadline: float | _SourceProgress) -> _Tree:
     return _tree(root, deadline, installed=True)
 
 
-def _wheel_record(path: Path, name: str, deadline: float | _SourceProgress) -> dict:
+def _wheel_record(path: Path, name: str, deadline: float | _SourceProgress) -> dict[str, Any]:
     with _open(path) as stream:
         facts = inspect_archive(stream, limits=_LIMITS, deadline=_source_deadline(deadline))
     if (
@@ -525,7 +708,9 @@ def _wheel_record(path: Path, name: str, deadline: float | _SourceProgress) -> d
 
 
 @contextmanager
-def _source_phase(name: str, timeout: float, elapsed: dict[str, float]):
+def _source_phase(
+    name: str, timeout: float, elapsed: dict[str, float],
+) -> Iterator[_SourceProgress]:
     if type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0:
         raise WheelError(f"source wheel phase={name} requires a positive finite process allowance")
     started = time.monotonic()
@@ -551,7 +736,10 @@ def _source_phase(name: str, timeout: float, elapsed: dict[str, float]):
 
 
 @contextmanager
-def retained_source_wheels(inputs, root: Path, uv: Path, base_python: Path, *, run, timeout: float):
+def retained_source_wheels(
+    inputs: FrozenInputs, root: Path, uv: Path, base_python: Path, *,
+    run: Callable[..., subprocess.CompletedProcess[str]], timeout: float,
+) -> Iterator[FrozenInputs]:
     """Substitute only fully built, content-bound local archives in a held install.
 
     ``run`` is the constructor's owned-child runner, already bound to its
@@ -569,7 +757,7 @@ def retained_source_wheels(inputs, root: Path, uv: Path, base_python: Path, *, r
         return
     runner = run
 
-    def run(argv, **options):
+    def run_with_progress(argv: list[str], **options: Any) -> subprocess.CompletedProcess[str]:
         result = runner(
             argv, timeout=_source_deadline(progress) - time.monotonic(),
             on_progress=progress.renew, **options,
@@ -577,7 +765,8 @@ def retained_source_wheels(inputs, root: Path, uv: Path, base_python: Path, *, r
         progress.renew()
         return result
 
-    transaction = inputs.transaction
+    run = run_with_progress
+    transaction = cast(RetainedUVInstall, inputs.transaction)
     uv = Path(transaction.argv[0]).resolve(strict=True)
     base_python = base_python.resolve(strict=True)
     builder = Path(__file__).resolve(strict=True)
@@ -588,7 +777,7 @@ def retained_source_wheels(inputs, root: Path, uv: Path, base_python: Path, *, r
         )
         yield inputs
         return
-    elapsed = {}
+    elapsed: dict[str, float] = {}
     with _source_phase("preparation", timeout, elapsed) as progress:
         cache_arguments = [
             argument for option, value in _argument_pairs(transaction.argv[3:])
@@ -620,10 +809,10 @@ def retained_source_wheels(inputs, root: Path, uv: Path, base_python: Path, *, r
             "UV_NO_CONFIG": "1", "UV_OFFLINE": "1", "UV_CACHE_DIR": cache,
             "PYTHONDONTWRITEBYTECODE": "1",
         })
-        tool_sets = {}
+        tool_sets: dict[tuple[str, ...], tuple[Path, Path, _Tree, dict[str, Any]]] = {}
         tools_seconds = 0.0
 
-        def acquire_tools(requirements):
+        def acquire_tools(requirements: tuple[str, ...]) -> tuple[Path, Path, dict[str, Any]]:
             nonlocal tools_seconds
             tools_started = time.monotonic()
             tooling = workspace / ("tools-" + str(len(acquired)))
@@ -632,10 +821,21 @@ def retained_source_wheels(inputs, root: Path, uv: Path, base_python: Path, *, r
                 environment=transaction.environment, cwd=transaction.cwd,
             )
             python = tooling / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+            from installer_engine_health import clamp_same_volume_uv_cache
+            tools_env = {
+                k: v for k, v in transaction.environment.items()
+                if k.upper() not in ("UV_NO_CACHE", "UV_LINK_MODE")
+            } | {"UV_NO_CACHE": "0"}
+            tools_cwd = str(transaction.cwd) if transaction.cwd is not None else None
+            tools_env = clamp_same_volume_uv_cache(tools_env, python, fallback_cache=cache, cwd=tools_cwd)
+            if "UV_CACHE_DIR" not in tools_env:
+                tools_env = clamp_same_volume_uv_cache(
+                    tools_env, python, fallback_cache=workspace / "uv-cache", cwd=tools_cwd,
+                )
             with retain_uv_install(
-                str(uv), ["--python", str(python), "--only-binary", ":all:", "--link-mode", "copy",
+                str(uv), ["--python", str(python), "--only-binary", ":all:", "--link-mode", "hardlink",
                           *requirements, *cutoffs],
-                env=transaction.environment, cwd=transaction.cwd, deadline=_source_deadline(progress),
+                env=tools_env, cwd=transaction.cwd, deadline=_source_deadline(progress),
             ) as admitted:
                 run(list(admitted.argv), environment=admitted.environment, cwd=admitted.cwd)
             observed = run(
@@ -651,7 +851,8 @@ def retained_source_wheels(inputs, root: Path, uv: Path, base_python: Path, *, r
             return python, tools_root, target
 
         built = 0
-        archives, records = {}, {}
+        archives: dict[Path, Path] = {}
+        records: dict[str, Any] = {}
         selected = tuple(package for package, data in zip(inputs.packages, manifests) if (
             inputs.local_packages is None
             or re.sub(r"[-_.]+", "-", data["project"]["name"]).lower() in inputs.local_packages
@@ -661,7 +862,7 @@ def retained_source_wheels(inputs, root: Path, uv: Path, base_python: Path, *, r
             for package in selected
         }
         requirement_groups = dict.fromkeys(requirements_by_package.values())
-        acquired = {}
+        acquired: dict[tuple[str, ...], tuple[Path, Path, dict[str, Any]]] = {}
         with _source_phase("acquisition", timeout, elapsed) as progress:
             for requirements in requirement_groups:
                 acquired[requirements] = acquire_tools(requirements)
@@ -680,7 +881,9 @@ def retained_source_wheels(inputs, root: Path, uv: Path, base_python: Path, *, r
                     })).hexdigest(),
                 }
 
-                def build_tools(requirements):
+                def build_tools(
+                    requirements: tuple[str, ...],
+                ) -> tuple[Path, Path, _Tree, dict[str, Any]]:
                     nonlocal tools_seconds
                     tools_started = time.monotonic()
                     python, tools_root, target = acquired[requirements]
@@ -700,11 +903,11 @@ def retained_source_wheels(inputs, root: Path, uv: Path, base_python: Path, *, r
                     })
                     name = re.sub(r"[-_.]+", "-", manifests[inputs.packages.index(package)]["project"]["name"]).lower()
 
-                    def verify_source():
+                    def verify_source() -> None:
                         if _tree(compact, progress) != source or _tool_tree(tools_root, progress) != tool_content:
                             raise WheelError("source or installed build tools changed before wheel cache publication")
 
-                    def build(output):
+                    def build(output: Path) -> Path:
                         nonlocal built
                         if _compact(package, inputs.packages, compact, progress) != source:
                             raise WheelError("source changed before its wheel build")
@@ -740,9 +943,9 @@ def retained_source_wheels(inputs, root: Path, uv: Path, base_python: Path, *, r
                         target = output / wheels[0].name
                         shutil.copyfile(wheels[0], target)
                         built += 1
-                        return target
+                        return cast(Path, target)
 
-                    def validate(path):
+                    def validate(path: Path) -> None:
                         _wheel_record(path, name, progress)
                         verify_source()
 
@@ -756,7 +959,7 @@ def retained_source_wheels(inputs, root: Path, uv: Path, base_python: Path, *, r
                 for _python, tools_root, tool_content, _common in tool_sets.values():
                     if _tool_tree(tools_root, progress) != tool_content:
                         raise WheelError("installed build tools changed during source construction")
-                arguments = []
+                arguments: list[str] = []
                 selected_manifests = {package / "pyproject.toml" for package in selected}
                 for option, value in _argument_pairs(transaction.argv[3:]):
                     if option in ("-r", "--requirements") and Path(value) in selected_manifests:

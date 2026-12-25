@@ -3,23 +3,27 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import asdict
 import json
 import os
 from pathlib import Path
 import secrets
+import subprocess
 import sys
+from typing import Any, cast
 from uuid import uuid4
 
 from . import agent_policy, config as cfg, launch_attempt, launch_execution, locks
-from . import tracking_write
+from . import launch_failure, tracking_write
 
 _ERRORS = (ValueError, OSError, TimeoutError, tracking_write.AmbiguousWriteOutcome, tracking_write.ResidentRecoveryHeld)
+_PREPARATION_ERRORS = (*_ERRORS, RuntimeError, ImportError, subprocess.SubprocessError)
 NUL_REPLY_SCHEMA = "agent-worktrees.native-seed-reply.v1"
 
 
-def nul_reply(prepared: dict) -> bytes:
+def nul_reply(prepared: dict[str, Any]) -> bytes:
     """Literal UTF-8 fields for a finite Bash reader, never shell source."""
     environment = prepared["environment"]
     fields = [
@@ -63,7 +67,7 @@ def prepare(
     native_resume_session: str | None = None, pid: int | None = None,
     process_start_time: str | None = None,
     headed: bool = False,
-) -> dict:
+) -> dict[str, Any]:
     """Claim once before native spawn; only argv crosses the in-memory pipe."""
     from . import launch_admission, launch_seed_exec
 
@@ -83,12 +87,23 @@ def prepare(
         preserve_seed_id=preserve_seed_id, native_resume_session=native_resume_session,
     ):
         raise ValueError("Backend launch policy refused preparation")
+    standalone_native = native_resume_session is not None and correlation is None
     execution = launch_execution.Execution(
         record_path, correlation or launch_execution.Correlation(uuid4().hex, uuid4().hex),
     )
     execution.append("execution-requested")
+    planned_status = (
+        execution.planned_status
+        if native_resume_session is None or standalone_native
+        else launch_seed_exec.read_resolution_planned_status(
+            record_path,
+            cast(str, execution.subject["attempt_id"]),
+            cast(str, execution.subject["resolution_id"]),
+        )
+    )
     try:
-        _retain_planned_status(record_path, execution)
+        if planned_status is not None:
+            _retain_planned_status(record_path, execution, status=planned_status)
     except (*_ERRORS, KeyboardInterrupt):
         execution.observed("unknown")
         raise
@@ -100,6 +115,7 @@ def prepare(
                 record_path, command, invoke=invoke, seed_id=seed_id,
                 admission_only=admission_only, preserve_seed_id=preserve_seed_id,
                 native_resume_session=native_resume_session, execution=execution,
+                planned_status=planned_status,
             )
         if execution.failed:
             raise ValueError("Backend handoff observation is unconfirmed")
@@ -119,30 +135,49 @@ def prepare(
         except (*_ERRORS, KeyboardInterrupt):
             execution.observed("unknown")
             raise
-    result = {
-        "version": 1, "argv": prepared.argv, "environment": prepared.environment,
+    # Native exec needs correlation even when admission cannot claim a prompt.
+    environment = {
+        **(prepared.environment or {}),
+        launch_execution.NATIVE_HINT_ENV: execution.environment(invoke=True)[launch_execution.NATIVE_HINT_ENV],
+    }
+    result: dict[str, Any] = {
+        "version": 1, "argv": prepared.argv, "environment": environment,
         "attempt_id": execution.subject["attempt_id"],
         "resolution_id": execution.subject["resolution_id"],
         "operation_id": execution.subject["operation_id"],
         "parent_id": execution.subject["parent_id"],
         **({"setup_seed_id": prepared.setup_seed_id} if setup else {}),
     }
-    if headed and (selected := _headed_command(prepared.argv)) is not None:
-        from agent_remote_driver.headed.launcher import prepare_headed_command
-        from agent_remote_driver.headed.receipt import NONCE_ENV
+    try:
+        if headed and (selected := _headed_command(prepared.argv)) is not None:
+            from agent_procutil.daemon_instances import INSTANCE_ENV, REGISTRY_ENV
+            from agent_remote_driver.headed.launcher import prepare_headed_command
+            from agent_remote_driver.headed.receipt import NONCE_ENV
 
-        argv, session_id = selected
-        attempt = record_path.parent / "launch-attempts" / result["attempt_id"] / result["operation_id"]
-        state_file = attempt / "headed.json"
-        result["argv"] = prepare_headed_command(
-            argv, session_id=session_id, attempt_directory=attempt,
-            state_file=state_file, cwd=os.getcwd(),
+            argv, session_id = selected
+            attempt = record_path.parent / "launch-attempts" / result["attempt_id"] / result["operation_id"]
+            state_file = attempt / "headed.json"
+            result["argv"] = prepare_headed_command(
+                argv, session_id=session_id, attempt_directory=attempt,
+                state_file=state_file, cwd=os.getcwd(),
+            )
+            daemon_env = {INSTANCE_ENV, REGISTRY_ENV}
+            source_env = prepared.environment or os.environ
+            result["environment"] = {
+                key: value for key, value in source_env.items()
+                if (key.upper() if os.name == "nt" else key) not in daemon_env
+            }
+            result["environment"][NONCE_ENV] = secrets.token_hex(32)
+            result["headed"] = {
+                "version": 1, "argv": argv, "session_id": session_id,
+                "state_file": str(state_file), "cwd": os.getcwd(),
+            }
+    except (*_PREPARATION_ERRORS, KeyboardInterrupt) as exc:
+        execution.observed("unknown")
+        launch_failure.observe(
+            record_path, "headed-preparation-failed-handoff-retained", execution=execution, error=exc,
         )
-        result["environment"] = {**(prepared.environment or os.environ), NONCE_ENV: secrets.token_hex(32)}
-        result["headed"] = {
-            "version": 1, "argv": argv, "session_id": session_id,
-            "state_file": str(state_file), "cwd": os.getcwd(),
-        }
+        raise
     return result
 
 
@@ -226,13 +261,15 @@ def _planned_status_path(record_path: Path, attempt_id: str, operation_id: str) 
     return receipt.with_name(receipt.name.removesuffix(".execution.json") + ".planned-status.json")
 
 
-def _retain_planned_status(record_path: Path, execution: launch_execution.Execution) -> None:
+def _retain_planned_status(
+    record_path: Path, execution: launch_execution.Execution, *, status: str | None = None,
+) -> None:
     """Persist the preparation-time status for separate native admission callbacks."""
     path = _planned_status_path(
-        record_path, execution.subject["attempt_id"], execution.subject["operation_id"],
+        record_path, cast(str, execution.subject["attempt_id"]), cast(str, execution.subject["operation_id"]),
     )
     launch_attempt._mkdir(path.parent)
-    launch_attempt._write(path, {"version": 1, "status": execution.planned_status})
+    launch_attempt._write(path, {"version": 1, "status": execution.planned_status if status is None else status})
 
 
 def _read_planned_status(record_path: Path, attempt_id: str, operation_id: str) -> str | None:
@@ -252,9 +289,15 @@ def _read_planned_status(record_path: Path, attempt_id: str, operation_id: str) 
     return value["status"]
 
 
-def _status_refused(status: str, planned_status: str | None) -> bool:
+def _status_refused(
+    status: str, planned_status: str | None, *, kind: str | None = None,
+) -> bool:
+    from . import tracking
+
     if status not in _TERMINAL_STATUSES:
         return False
+    if kind in tracking.MANAGED_KINDS:
+        return True
     return not (planned_status == status and status in _RESUMABLE_STATUSES)
 
 
@@ -265,7 +308,7 @@ def admission(
     native_resume_session: str | None = None, require_cold_stop: bool = True,
     planned_status: str | None = None,
     head_fence: ExitStack | None = None,
-):
+) -> Iterator[Callable[[], None]]:
     """Keep the original creation fence until the exec or retained owner releases it."""
     from . import launch_admission, tracking
 
@@ -292,7 +335,7 @@ def _admission_check(
     *, admission_only: bool = False, preserve_seed_id: str | None = None,
     native_resume_session: str | None = None, require_cold_stop: bool = True,
     planned_status: str | None = None,
-):
+) -> Callable[[], None]:
     from . import launch_seed_exec, launch_seed_state, tracking
 
     if not require_cold_stop and (not admission_only or native_resume_session is not None):
@@ -314,11 +357,12 @@ def _admission_check(
             prepared = launch_seed_exec._prepare(
                 record_path, ["admission-check"], invoke=False, seed_id=None, admission_only=True,
                 preserve_seed_id=preserve_seed_id, native_resume_session=native_resume_session,
+                planned_status=planned,
             )
             if isinstance(prepared, int):
                 raise ValueError("Original admission-only launch intent changed before creation")
         current = tracking.load_record(record_path)
-        if _status_refused(current.status, planned):
+        if _status_refused(current.status, planned, kind=getattr(current, "kind", None)):
             raise ValueError(
                 f"Original headed launch intent changed before creation: "
                 f"worktree status is {current.status!r}"
@@ -344,7 +388,7 @@ def _require_process(pid: int | None, process_start_time: str | None) -> None:
 
 def _load(
     record_path: Path, correlation: launch_execution.Correlation, operation_id: str,
-) -> tuple[launch_execution.Execution, dict]:
+) -> tuple[launch_execution.Execution, dict[str, Any]]:
     agent_policy.require_record(record_path)
     execution = launch_execution.Execution(record_path, correlation)
     saved = launch_execution.read(record_path.parent, correlation.attempt_id, operation_id)
@@ -357,7 +401,7 @@ def _load(
     return execution, saved
 
 
-def _receipt(record_path: Path, saved: dict) -> dict | None:
+def _receipt(record_path: Path, saved: dict[str, Any]) -> dict[str, Any] | None:
     claims = [event["details"] for event in saved["events"] if event["phase"] == "seed-claimed"]
     if not claims:
         return None
@@ -445,6 +489,7 @@ def interrupted(
     execution.append("unknown")
 
 
+@tracking_write.foreground_completion()
 def main() -> int:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -490,7 +535,11 @@ def main() -> int:
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
+    correlation = None
     try:
+        correlation = launch_execution.Correlation(
+            args.launch_attempt_id, args.launch_resolution_id, args.launch_parent_id,
+        ) if any((args.launch_attempt_id, args.launch_resolution_id, args.launch_parent_id)) else None
         if args.backend_mode != "direct-v1" and (
             args.phase not in {"prepare", "exec"}
             or args.output_format != "json" or args.environment_reply != "full"
@@ -515,9 +564,6 @@ def main() -> int:
             for value in (str(args.record), *command):
                 value.encode("utf-8")
         require_current_runtime(args.root)
-        correlation = launch_execution.Correlation(
-            args.launch_attempt_id, args.launch_resolution_id, args.launch_parent_id,
-        ) if any((args.launch_attempt_id, args.launch_resolution_id, args.launch_parent_id)) else None
         if args.phase in {"prepare", "setup"}:
             setup = args.phase == "setup"
             if (
@@ -616,9 +662,12 @@ def main() -> int:
                     result["attempt_id"], result["resolution_id"], result["parent_id"],
                 ), result["operation_id"])
                 raise
-    except (*_ERRORS, KeyboardInterrupt):
-        print("Native backend handoff is unconfirmed; do not automatically retry.", file=sys.stderr)
-        return 3
+    except (*_PREPARATION_ERRORS, KeyboardInterrupt) as exc:
+        return launch_failure.refuse(
+            args.record, f"native-{args.phase}-unconfirmed",
+            "Native backend handoff is unconfirmed; do not automatically retry.", error=exc,
+            correlation=correlation, operation_id=args.operation_id,
+        )
     if args.output_format == "nul":
         sys.stdout.buffer.write(encoded)
         sys.stdout.buffer.flush()

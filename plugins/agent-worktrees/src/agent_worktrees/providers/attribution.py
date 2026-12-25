@@ -1,8 +1,8 @@
 """Optional source-worktree attribution markers for PR bodies/comments.
 
 By default (codename-attribution-by-default), a PR opened by agent-worktrees
-carries a public-safe marker naming **only** the worktree's assigned codename
-(see the third mode below) -- no machine, worktree-id, session, or head SHA.
+carries a public-safe marker naming **only** the worktree's approved public
+alias (see the third mode below) -- no raw identity fields.
 When a closed-circuit repo instead opts in with ``pr.source_attribution:
 true``, the marker carries the raw **source worktree** (+ machine / session /
 head SHA) -- this must stay off for a public repo, since hidden PR metadata
@@ -18,8 +18,10 @@ The marker is a single HTML comment, invisible in rendered Markdown:
 The default third mode, ``pr.source_attribution: codename`` (effort
 ``pr-attribution-codenames`` Phase 4), is for a public repo that still wants
 author-side traceability: it emits :func:`build_codename_marker` instead --
-**only** the worktree's assigned codename, no machine/worktree-id/session/
-head. The codename decodes to nothing on its own; the author resolves it back
+**only** the worktree's assigned public codename, optionally with its
+allocation suffix. That alias can equal a codename-only worktree ID, but the
+marker never includes raw machine, worktree, session, or head fields. The
+codename decodes to nothing on its own; the author resolves it back
 to a worktree locally (``resolve --codename``) or, on another machine, via an
 automated cross-machine SSH scan (Phase 3, ``codename_reverse_lookup.py``) --
 a match on a different machine reports it (fails closed) rather than
@@ -34,6 +36,7 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from ..config import SourceAttribution
+    from ..tracking import WorktreeRecord
 
 _MARKER_RE = re.compile(
     r"<!--\s*agent-worktrees:source\s+(?P<fields>.*?)\s*-->",
@@ -45,12 +48,15 @@ _FIELD_RE = re.compile(r"(\w+)=(\S+)")
 def build_marker(
     worktree_id: str,
     *,
+    agent_worktree: str = "",
     machine: str = "",
     session: str = "",
     head: str = "",
 ) -> str:
     """Build the hidden source-attribution comment for a PR body."""
     parts = [f"worktree={worktree_id}"]
+    if agent_worktree and agent_worktree != worktree_id:
+        parts.append(f"agent_worktree={agent_worktree}")
     if machine:
         parts.append(f"machine={machine}")
     if session:
@@ -256,6 +262,8 @@ def validate_effective_head(
     worktree_id: str,
     machine: str | tuple[str, ...],
     source_attribution: "SourceAttribution",
+    record: WorktreeRecord | None = None,
+    source_attribution_configured: bool = False,
 ) -> None:
     """Block an effective PR head that would leak a private identifier.
 
@@ -263,7 +271,7 @@ def validate_effective_head(
     however it was chosen (an explicit ``--branch``, a reused existing-PR
     branch, or a rendered ``head_pattern`` template). When
     *source_attribution* is not exactly ``True`` (i.e. it is ``False`` or
-    ``"codename"``), ``head`` must not contain the raw *worktree_id*, any of
+    ``"codename"``), ``head`` must not contain a private *worktree_id*, any of
     the given *machine* name(s) (a single string, or a tuple to cover both
     the *current* config machine and a worktree's originally-*recorded*
     machine -- a renamed/migrated machine can otherwise leave an old
@@ -273,7 +281,9 @@ def validate_effective_head(
     ref, but a config bug must not silently leak one). The *worktree_id* and
     *machine* containment checks are case-insensitive (case-folded), since a
     branch or hostname is commonly re-cased somewhere along the path and the
-    identifier still leaks either way. Raises :class:`BranchLeakError` naming
+    identifier still leaks either way. An exact codename-only ID with
+    publishable recorded provenance is already a public alias.
+    Raises :class:`BranchLeakError` naming
     the offending reason(s); callers must surface this as a hard error and
     refuse to push, never warn-and-continue.
 
@@ -287,7 +297,9 @@ def validate_effective_head(
     head_folded = head.casefold()
     machines = (machine,) if isinstance(machine, str) else tuple(machine)
     reasons: list[str] = []
-    if worktree_id and worktree_id.casefold() in head_folded:
+    if worktree_id and worktree_id.casefold() in head_folded and not _public_id(
+        worktree_id, record, source_attribution == "codename" and source_attribution_configured,
+    ):
         reasons.append(f"raw worktree id {worktree_id!r}")
     for candidate in dict.fromkeys(m for m in machines if m):
         if candidate.casefold() in head_folded:
@@ -309,6 +321,23 @@ def validate_effective_head(
             f"this repo accepts that exposure, or choose a --branch/"
             f"head_pattern that does not embed a private identifier."
         )
+
+
+def _public_id(
+    worktree_id: str, record: WorktreeRecord | None, source_attribution_configured: bool,
+) -> bool:
+    from ..codename import is_valid_handle
+    from ..worktree_naming import parse_codename_session_worktree_id
+
+    named = parse_codename_session_worktree_id(worktree_id)
+    return bool(
+        named and is_valid_handle(worktree_id) and record is not None
+        and record.worktree_id == worktree_id and record.codename == named[0]
+        and may_publish_codename(
+            codename_source=record.codename_source,
+            source_attribution_configured=source_attribution_configured,
+        )
+    )
 
 
 def head_pattern_leak_risk(head_pattern: str) -> list[str]:

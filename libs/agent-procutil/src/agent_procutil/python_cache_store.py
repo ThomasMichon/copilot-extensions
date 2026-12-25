@@ -8,19 +8,25 @@ import sys
 import uuid
 from functools import lru_cache
 from pathlib import Path
+from types import ModuleType
+from typing import Any, Callable
 
 SCHEMA = "copilot-extensions.python-bytecode"
 
 
 @lru_cache(maxsize=8)
-def component(name: str):
+def component(name: str) -> ModuleType:
     """Resolve a declared companion from this independently installed package."""
+    module: ModuleType
     if name == "python_cache_permissions":
-        from . import python_cache_permissions as module
+        from . import python_cache_permissions as permissions_mod
+        module = permissions_mod
     elif name == "_daemon_instance_owner":
-        from . import _daemon_instance_owner as module
+        from . import _daemon_instance_owner as owner_mod
+        module = owner_mod
     elif name == "python_cache_catalog":
-        from . import python_cache_catalog as module
+        from . import python_cache_catalog as catalog_mod
+        module = catalog_mod
     else:
         raise ValueError("unknown Python cache companion")
     return module
@@ -50,8 +56,9 @@ def _local_appdata() -> Path:
     from ctypes import wintypes
     import uuid
 
-    shell = ctypes.WinDLL("shell32", use_last_error=True)
-    ole = ctypes.WinDLL("ole32")
+    win_dll: Any = getattr(ctypes, "WinDLL")
+    shell = win_dll("shell32", use_last_error=True)
+    ole = win_dll("ole32")
     shell.SHGetKnownFolderPath.argtypes = [
         ctypes.c_void_p, wintypes.DWORD, wintypes.HANDLE, ctypes.POINTER(wintypes.LPWSTR),
     ]
@@ -65,6 +72,8 @@ def _local_appdata() -> Path:
     if error:
         raise OSError("Local AppData is unavailable")
     try:
+        if result.value is None:
+            raise OSError("Local AppData is unavailable")
         return Path(result.value)
     finally:
         ole.CoTaskMemFree(ctypes.cast(result, ctypes.c_void_p))
@@ -72,7 +81,12 @@ def _local_appdata() -> Path:
 
 def user_cache() -> Path:
     """Resolve the OS user-cache base without a current-directory fallback."""
-    if os.name == "nt":
+    override = os.environ.get("COPILOT_EXTENSIONS_CACHE_HOME", "").strip()
+    if override:
+        if not os.path.isabs(override):
+            raise ValueError("COPILOT_EXTENSIONS_CACHE_HOME must be absolute")
+        base = Path(override)
+    elif os.name == "nt":
         configured = os.environ.get("LOCALAPPDATA", "")
         base = Path(configured) if configured and os.path.isabs(configured) else _local_appdata()
     elif sys.platform == "darwin":
@@ -86,7 +100,12 @@ def user_cache() -> Path:
 
 
 def _directory(
-    path: Path, permissions, *, private: bool = False, ancestor: bool = False, check_budget=None,
+    path: Path,
+    permissions: Any,
+    *,
+    private: bool = False,
+    ancestor: bool = False,
+    check_budget: Callable[[], None] | None = None,
 ) -> None:
     check_budget = check_budget or (lambda: None)
     check_budget()
@@ -98,7 +117,7 @@ def _directory(
     permissions.check(path, private=private, ancestor=ancestor)
 
 
-def _publish_record(record: Path, encoded: bytes, *, private_owner) -> None:
+def _publish_record(record: Path, encoded: bytes, *, private_owner: Any) -> None:
     temporary = record.with_name(".owner-" + uuid.uuid4().hex)
     descriptor = private_owner.open_private(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
     try:
@@ -114,13 +133,19 @@ def _publish_record(record: Path, encoded: bytes, *, private_owner) -> None:
         temporary.unlink()
 
 
-def installation_root(root: Path, *, create: bool = False, check_budget=None) -> Path:
+def installation_root(
+    root: Path,
+    *,
+    create: bool = False,
+    check_budget: Callable[[], None] | None = None,
+) -> Path:
     """Resolve the installation's shared cache metadata, optionally preparing it."""
     check_budget = check_budget or (lambda: None)
     check_budget()
     location = user_cache()
-    permissions = component("python_cache_permissions") if create else None
+    permissions: Any = component("python_cache_permissions") if create else None
     if create:
+        assert permissions is not None
         _directory(location, permissions, check_budget=check_budget)
         for parent in location.parents:
             check_budget()
@@ -133,7 +158,13 @@ def installation_root(root: Path, *, create: bool = False, check_budget=None) ->
     return location
 
 
-def prepare(root: Path, target: Path, identity: str, *, read_record) -> Path:
+def prepare(
+    root: Path,
+    target: Path,
+    identity: str,
+    *,
+    read_record: Callable[[Path], bytes],
+) -> Path:
     """Create/reuse one matching private namespace outside the runtime."""
     permissions = component("python_cache_permissions")
     root_text, target_text = normalized(root), normalized(target)

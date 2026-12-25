@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+import sys
 from argparse import Namespace
 from pathlib import Path
 from typing import Any
@@ -98,7 +99,8 @@ def cmd_resource_relationship(args: Namespace) -> int:
         if args.operation == "capabilities":
             output._json_output({
                 "schema": relationship.SCHEMA, "version": relationship.VERSION,
-                "operations": ["reserve", "bind", "inspect", "close"],
+                "operations": ["reserve", "bind", "compare-and-bind", "inspect", "close"],
+                "compare_and_bind": 1,
                 "lifetime": relationship.LIFETIME, "metadata_version": relationship.METADATA_VERSION,
                 "handoff": False, "ref_encoding": "namespace:l1.base64url",
                 "inspect_absence": True,
@@ -111,6 +113,7 @@ def cmd_resource_relationship(args: Namespace) -> int:
                 "writer_scope": "executing-process",
                 "retained_session_writes": 1,
                 "retained_native_activation": 1,
+                "retained_hosted_activation": 1 if sys.platform.startswith("linux") else 0,
                 "retained_native_resume": 1,
                 "writer_contract": relationship.writer_contract(),
                 "writer_identity": relationship.writer_identity(),

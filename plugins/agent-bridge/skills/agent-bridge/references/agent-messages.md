@@ -1,8 +1,6 @@
 # Agent messages — recognizing and answering peer traffic
 
-Use the exact `argv[0]` from the agent-bridge session command catalog for the
-interactive `send` operations below. Replace
-`<agent-bridge catalog argv[0]>` with that path and never search `PATH`.
+Invoke `agent-bridge` directly on `PATH` (`~/.local/bin`, with `.local/bin/` in the session folder available as a compatibility forwarder when `PATH` was not inherited).
 
 The fabric can deliver a message **into a live interactive session** (yours, or a
 peer's) via agent-bridge. When that happens, the message arrives as a normal user
@@ -53,8 +51,8 @@ the recipient has answered. Read the peer's busy state, pending messages, and
 recent output separately:
 
 ```bash
-<agent-bridge catalog argv[0]> send <worktree-handle> "what's the status of the rebase?" --json
-<agent-bridge catalog argv[0]> read <worktree-handle> --message-id 12 --max-items 5 --max-text-chars 2000 --json
+agent-bridge send <worktree-handle> "what's the status of the rebase?" --json
+agent-bridge read <worktree-handle> --message-id 12 --max-items 5 --max-text-chars 2000 --json
 ```
 
 - `receipt.stage` distinguishes `admitted` (stored in the bridge inbox),
@@ -89,7 +87,10 @@ recent output separately:
   [delegation contract](../../../docs/delegation-contract.md#exact-live-cli-inbox-admission-and-observation)).
   A binding conflict on a retry or receipt read means the caller's binding
   differs from the original, not that delivery failed; never resend under a
-  new key to work around it.
+  new key to work around it. A capable receiver submits its own queued,
+  not-yet-submitted messages when its session goes idle. Before submitting,
+  it checks the msg-id against its own input, so a sender never needs to
+  replay a message to get it delivered.
 - `--kind` sets intent: `--notify` (informational, no answer expected) or
   `--status-check` (asks the receiver for a terse status ack, not new work), vs
   the default `prompt` (a work directive). Prefer readback for observation rather
@@ -122,6 +123,12 @@ silently dropping the reply fields. An unavailable qualified peer is never
 interpreted as an agent to create: restore its registration or resume its
 existing session through the normal owner flow. An offline address does not
 promise that a message was queued for a future successor.
+An unread owner source on the caller does not block routing a qualified send
+to its named host. If the hosting Bridge returns 503 `owner_source_unavailable`,
+it could not resolve the address. The lookup does not refresh its cache.
+Use the exact conversation ID with `--host` if known, or have the owner
+read its inventory. Reconcile any original send with an unknown outcome
+before retrying it.
 If the caller's qualified identity is still unresolved, the remote call can
 return its waited reply, but omits an automatic local-only side-channel address
 rather than letting another bridge interpret the caller's worktree handle as
@@ -143,7 +150,7 @@ Send back to the `reply-to` address with the **same verb
 you use for any agent** — no special tool:
 
 ```bash
-<agent-bridge catalog argv[0]> send <reply-to> "your reply text"
+agent-bridge send <reply-to> "your reply text"
 ```
 
 The payload-local `send` operation recognizes the qualified peer address

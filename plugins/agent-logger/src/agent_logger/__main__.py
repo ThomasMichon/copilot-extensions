@@ -44,6 +44,61 @@ def _cmd_corpus_inventory(args: argparse.Namespace) -> int:
     return 0 if result["complete"] else 1
 
 
+def _cmd_corpus_audit(args: argparse.Namespace) -> int:
+    from pathlib import Path
+
+    from agent_logger.corpus_audit import audit_corpus
+
+    try:
+        result = audit_corpus(
+            Path(args.root),
+            source_filter=args.source,
+            min_settle_hours=args.min_settle_hours,
+            ignore_stale_locks=args.ignore_stale_locks,
+            writers_quiesced=args.writers_quiesced,
+        )
+    except (OSError, ValueError) as exc:
+        print(f"agent-logger corpus audit: {exc}", file=sys.stderr)
+        return 2
+    print(json.dumps(result, indent=2, sort_keys=True, ensure_ascii=True))
+    return 0 if not result["errors"] else 1
+
+
+def _cmd_corpus_normalize(args: argparse.Namespace) -> int:
+    from pathlib import Path
+
+    from agent_logger.corpus_normalize import normalize_corpus
+
+    actions: list[str] | None = None
+    if args.actions is not None:
+        actions = [a.strip() for a in args.actions.split(",") if a.strip()]
+        if not actions:
+            print(
+                "agent-logger corpus normalize: --actions requires at least one action name",
+                file=sys.stderr,
+            )
+            return 2
+    try:
+        result = normalize_corpus(
+            Path(args.root),
+            apply=args.apply,
+            source_filter=args.source,
+            actions=actions,
+            min_settle_hours=args.min_settle_hours,
+            ignore_stale_locks=args.ignore_stale_locks,
+            writers_quiesced=args.writers_quiesced,
+            journal_path=Path(args.journal) if args.journal else None,
+        )
+    except (OSError, ValueError) as exc:
+        print(f"agent-logger corpus normalize: {exc}", file=sys.stderr)
+        return 2
+    print(json.dumps(result, indent=2, sort_keys=True, ensure_ascii=True))
+    had_errors = bool(result["errors"]) or any(
+        k.startswith("error") and v > 0 for k, v in result["outcome_counts"].items()
+    )
+    return 1 if had_errors else 0
+
+
 def _load_aggregate_plan() -> ResolvedPlan:
     home = home_dir()
     machine = default_machine_identity()
@@ -115,8 +170,11 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
             else "invalid"
         )
         print(f"aggregate configuration: {state}")
-        for finding in plan.as_dict()["findings"]:
-            print(f"- {finding['code']}: {finding['message']}")
+        findings = plan.as_dict().get("findings")
+        if isinstance(findings, list):
+            for finding in findings:
+                if isinstance(finding, dict):
+                    print(f"- {finding.get('code')}: {finding.get('message')}")
     return 0 if plan.authorized else 2
 
 
@@ -475,10 +533,20 @@ def _cmd_config_migrate(_args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_source_start(args: argparse.Namespace) -> int:
+    """New-footprint application start callback."""
+    from agent_logger.application_start import cmd_source_start
+
+    return cmd_source_start(args)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="agent-logger", description=__doc__)
     parser.add_argument("-V", "--version", action="store_true", help="print version and exit")
     sub = parser.add_subparsers(dest="command")
+
+    p_source_start = sub.add_parser("__source-start", help=argparse.SUPPRESS)
+    p_source_start.set_defaults(func=_cmd_source_start)
 
     p_version = sub.add_parser("version", help="print version")
     p_version.set_defaults(func=_cmd_version)
@@ -613,7 +681,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     o_corpus.set_defaults(func=_cmd_origin_backfill_corpus)
 
-    p_corpus = sub.add_parser("corpus", help="explicit read-only synced-corpus inspection")
+    p_corpus = sub.add_parser(
+        "corpus", help="synced-corpus inspection, audit, and safe normalization"
+    )
     corpus_sub = p_corpus.add_subparsers(dest="corpus_command", required=True)
     corpus_inventory = corpus_sub.add_parser(
         "inventory", help="count all primary session refs without chronicling filters"
@@ -623,6 +693,79 @@ def build_parser() -> argparse.ArgumentParser:
         "--include-sessions", action="store_true", help="include source-qualified session IDs"
     )
     corpus_inventory.set_defaults(func=_cmd_corpus_inventory)
+
+    corpus_audit = corpus_sub.add_parser(
+        "audit",
+        help="read-only audit of corpus layouts, archives, sidecars, overlaps, and rotated chains",
+    )
+    corpus_audit.add_argument("--root", required=True, help="synced corpus source root")
+    corpus_audit.add_argument("--source", help="filter to a single source key")
+    corpus_audit.add_argument(
+        "--min-settle-hours",
+        type=float,
+        default=24.0,
+        help="minimum age in hours for a live source to be considered settled (default 24)",
+    )
+    corpus_audit.add_argument(
+        "--ignore-stale-locks",
+        action="store_true",
+        help="allow settled synced sessions carrying old inuse.*.lock copies",
+    )
+    corpus_audit.add_argument(
+        "--writers-quiesced",
+        action="store_true",
+        help="attest that remote/local sync writers are quiesced for live-overlap retirement",
+    )
+    corpus_audit.add_argument("--json", action="store_true", help="output JSON (default)")
+    corpus_audit.set_defaults(func=_cmd_corpus_audit)
+
+    corpus_norm = corpus_sub.add_parser(
+        "normalize",
+        help="dry-run by default; --apply runs settled-source, verified normalization",
+    )
+    corpus_norm.add_argument("--root", required=True, help="synced corpus source root")
+    norm_mode = corpus_norm.add_mutually_exclusive_group()
+    norm_mode.add_argument(
+        "-n",
+        "--dry-run",
+        action="store_true",
+        help="preview normalization actions without mutating storage (default)",
+    )
+    norm_mode.add_argument(
+        "--apply",
+        action="store_true",
+        help="apply safe normalization actions (mutually exclusive with --dry-run)",
+    )
+    corpus_norm.add_argument("--source", help="filter to a single source key")
+    corpus_norm.add_argument(
+        "--actions",
+        help="comma-separated action subset (default: all safe actions)",
+    )
+    corpus_norm.add_argument(
+        "--min-settle-hours",
+        type=float,
+        default=24.0,
+        help="minimum age in hours for a live source to be considered settled (default 24)",
+    )
+    corpus_norm.add_argument(
+        "--ignore-stale-locks",
+        action="store_true",
+        help="allow retiring settled live overlaps carrying old inuse.*.lock copies",
+    )
+    corpus_norm.add_argument(
+        "--writers-quiesced",
+        action="store_true",
+        help="attest that remote/local sync writers are quiesced before mutating storage",
+    )
+    corpus_norm.add_argument(
+        "--journal",
+        help=(
+            "append-only JSONL normalization journal path "
+            "(default: <root>/.corpus-normalize-journal.jsonl)"
+        ),
+    )
+    corpus_norm.add_argument("--json", action="store_true", help="output JSON (default)")
+    corpus_norm.set_defaults(func=_cmd_corpus_normalize)
 
     p_chronicle = sub.add_parser(
         "chronicle", help="background chronicling -- the orchestrator daemon"
@@ -662,15 +805,22 @@ def build_parser() -> argparse.ArgumentParser:
     )
     t_sync.set_defaults(func=_cmd_tenants_sync)
 
+    from agent_logger.analytics_cli import register_analytics
+    from agent_logger.cli_convergence import augment_logger_parser
     from agent_logger.usage_cli import register_usage
 
+    register_analytics(sub)
     register_usage(sub)
+    augment_logger_parser(sub)
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
+    from agent_logger.cli_convergence import dispatch_logger_command, rewrite_legacy_argv
+
+    effective = rewrite_legacy_argv(argv)
     parser = build_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(effective)
 
     if getattr(args, "version", False):
         return _cmd_version(args)
@@ -680,7 +830,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     try:
-        return args.func(args)
+        return dispatch_logger_command(args)
     except RepositoryConfigError as exc:
         print(f"agent-logger: invalid repository configuration: {exc}", file=sys.stderr)
         return 2

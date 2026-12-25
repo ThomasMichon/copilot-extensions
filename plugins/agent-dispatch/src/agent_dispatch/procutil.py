@@ -56,6 +56,10 @@ class _ProcessTreeOptions(TypedDict, total=False):
     start_new_session: bool
 
 
+class _TextEncodingOptions(TypedDict, total=False):
+    encoding: str
+
+
 class _DispatchDaemonOptions(TypedDict):
     instance: DaemonInstanceSpec
     cwd: Path
@@ -177,6 +181,32 @@ def _slot_python(root: Path, version: str) -> Path | None:
     return None
 
 
+_SELECTION_SLOT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]*")
+
+
+def _read_selection_field(root: Path, field: str) -> str | None:
+    """Read a validated slot field from atomic ``current-selection`` without following links."""
+    marker = root / "current-selection"
+    try:
+        info = marker.lstat()
+    except OSError:
+        return None
+    if marker.is_symlink() or getattr(info, "st_file_attributes", 0) & 0x400:
+        return None
+    try:
+        raw = marker.read_text(encoding="utf-8-sig")
+    except (OSError, ValueError):
+        return None
+    for line in raw.splitlines():
+        key, sep, val = line.partition("=")
+        if sep and key == field:
+            slot = val.strip()
+            if slot and _SELECTION_SLOT_RE.fullmatch(slot) and not slot.endswith("."):
+                return slot
+            return None
+    return None
+
+
 def _read_marker(root: Path, name: str) -> str | None:
     """Read a plain-text marker file (``current-version`` / ``last-known-good``)."""
     try:
@@ -226,12 +256,15 @@ def resolve_runtime_python(root: Path) -> Path | None:
     RedirectionGuard blocks) and **never** falls back to a PATH python -- returns
     ``None`` when no runtime is installed so the caller degrades deliberately.
     """
-    p = _slot_python(root, _read_marker(root, "current-version") or "")
-    if p is not None:
-        return p
-    p = _slot_python(root, _read_marker(root, "last-known-good") or "")
-    if p is not None:
-        return p
+    for slot in (
+        _read_selection_field(root, "CURRENT_SLOT"),
+        _read_selection_field(root, "ROLLBACK_SLOT"),
+        _read_marker(root, "current-version"),
+        _read_marker(root, "last-known-good"),
+    ):
+        p = _slot_python(root, slot or "")
+        if p is not None:
+            return p
     versions = _list_versions(root)  # newest last
     for ver in reversed(versions):
         if (root / "versions" / ver / ".install-complete.json").is_file():
@@ -282,7 +315,8 @@ def resolve_own_runtime_python() -> str:
         and Path(__file__).resolve().is_relative_to(prefix.resolve())
     ):
         root = Path(paths[2])
-        resolved = _slot_python(root, _read_marker(root, "current-version") or "")
+        slot = _read_selection_field(root, "CURRENT_SLOT") or _read_marker(root, "current-version") or ""
+        resolved = _slot_python(root, slot)
         if resolved is None:
             raise RuntimeError("Selected Dispatch application interpreter is unavailable")
         return str(resolved)
@@ -319,8 +353,18 @@ def agent_pull_requests_launch_prefix() -> list[str] | None:
             return None
         from .peer_launch import launch_prefix
         return launch_prefix("agent-dispatch", install_dir(), explicit_context, "agent-pull-requests")
-    python = resolve_runtime_python(Path.home() / ".agent-pull-requests")
-    return [str(python), "-I", "-m", "agent_pull_requests"] if python is not None else None
+    from .install_paths import sibling_install_dir, uses_application_install_dir
+
+    own_root = install_dir()
+    root = sibling_install_dir("agent-pull-requests", own_root)
+    python = resolve_runtime_python(root)
+    if python is None:
+        return None
+    if uses_application_install_dir(own_root):
+        from ._app_sibling_launch import launch_prefix as app_launch_prefix
+
+        return app_launch_prefix(root, python, "agent_pull_requests", isolated=True)
+    return [str(python), "-I", "-m", "agent_pull_requests"]
 
 
 def sibling_absent(plugin_id: str) -> bool:
@@ -353,9 +397,16 @@ def _sibling_runtime_launch_prefix(
         from .peer_launch import launch_prefix
 
         return launch_prefix("agent-dispatch", install_dir(), explicit_context, plugin_id)
-    root = Path.home() / f".{plugin_id}"
+    from .install_paths import sibling_install_dir, uses_application_install_dir
+
+    own_root = install_dir()
+    root = sibling_install_dir(plugin_id, own_root)
     py = resolve_runtime_python(root)
     if py is not None:
+        if uses_application_install_dir(own_root) and plugin_id == "agent-bridge":
+            from ._app_sibling_launch import launch_prefix as app_launch_prefix
+
+            return app_launch_prefix(root, py, module)
         return [str(py), "-m", module]
     if os.name != "nt":
         exe = shutil.which(path_command)
@@ -431,6 +482,7 @@ def run_background_capture(
     cwd: str | os.PathLike[str] | None = None,
     max_output: int | None = None,
     input_text: str | None = None,
+    encoding: str | None = None,
 ) -> subprocess.CompletedProcess[str] | None:
     """Run a short-lived captured process tree without a headed Windows console.
 
@@ -457,6 +509,9 @@ def run_background_capture(
     prior behavior) -- a caller spawning a specific sibling plugin (e.g.
     :func:`run_agent_worktrees_capture`) should instead pass an explicitly
     scrubbed environment (:func:`agent_worktrees_environment`).
+
+    ``encoding`` selects the text codec for both captured streams and stdin.
+    Omitted/``None`` preserves each existing capture path's encoding default.
     """
     if input_text is not None and max_output is not None:
         raise ValueError("bounded streaming capture does not support stdin")
@@ -473,11 +528,22 @@ def run_background_capture(
             timeout, cleanup_reserve=min(2.0, timeout / 2),
         )
         try:
-            return _run_owned(
-                args, timeout=timeout, input_text=input_text,
+            result = _run_owned(
+                args, timeout=timeout,
+                input_text=input_text.encode(encoding) if encoding is not None else input_text,
+                binary=encoding is not None,
                 capture_limits=(sys.maxsize, sys.maxsize), budget=budget,
                 env=dict(env) if env is not None else None, cwd=cwd,
             )
+            if encoding is None:
+                return result
+            # The owned binary path settles its Job and pipe workers before
+            # strict decoding, so codec errors cannot strand a live child.
+            stdout, stderr = (
+                data.decode(encoding).replace("\r\n", "\n").replace("\r", "\n")
+                for data in (result.stdout, result.stderr)
+            )
+            return subprocess.CompletedProcess(args, result.returncode, stdout, stderr)
         except OwnedCleanupError:
             # Unconfirmed cleanup retains exact Job/process custody; never
             # disguise it as an ordinary unavailable/timeout result.
@@ -486,12 +552,16 @@ def run_background_capture(
             return None
     try:
         spawn_time = time.monotonic()
+        text_options: _TextEncodingOptions = {}
+        if encoding is not None:
+            text_options["encoding"] = encoding
         proc = subprocess.Popen(  # noqa: S603 -- fixed module argv
             args,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
             text=True,
+            **text_options,
             env=dict(env) if env is not None else None,
             cwd=cwd,
             **_process_tree_kwargs(),
@@ -830,9 +900,12 @@ def spawn_dispatch_daemon(
         if str(arg).startswith("-"):
             break
         words.append(str(arg))
+    service_name = (
+        "agent-dispatch-supervisor" if words[:1] == ["supervise"] else "agent-dispatch"
+    )
     options: _DispatchDaemonOptions = {
         "instance": DaemonInstanceSpec(
-            "agent-dispatch", root, Path(__file__).resolve(),
+            service_name, root, Path(__file__).resolve(),
             lifecycle="finite-worker" if finite_worker else "resident",
         ),
         "cwd": cwd or root,

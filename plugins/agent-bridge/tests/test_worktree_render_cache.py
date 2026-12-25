@@ -8,44 +8,46 @@ import time
 from collections.abc import Coroutine
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 from unittest.mock import MagicMock
 
 import httpx
 import pytest
 from fastapi import FastAPI
 
-from agent_bridge.agent_registry import AgentConfig
+from agent_bridge.agent_registry import AgentConfig, AgentResolver
 from agent_bridge.client import BridgeClient
 from agent_bridge.routes.worktree_entry import WorktreeEntry
 from agent_bridge.routes import worktrees as wt
 from agent_bridge.routes import worktree_refresh as refresh
 
-def resolver(*names: str):
-    return SimpleNamespace(agents={
+def resolver(*names: str) -> AgentResolver:
+    return cast(AgentResolver, SimpleNamespace(agents={
         name: AgentConfig(name=name, project="sample")
         for name in names
-    })
+    }))
 
 
-def entry(name="local", ident="w1"):
-    return wt._WorktreeEntry(
+def entry(name: str="local", ident: str="w1") -> WorktreeEntry:
+    return WorktreeEntry(
         id=ident, agent_name=name, machine=name, path="/sample",
         branch="topic", status="active", mux_session=True, mux_attached=False,
     )
 
 
 @pytest.mark.guard
-def test_stable_row_owner_preserves_the_complete_serialized_fixture():
+def test_stable_row_owner_preserves_the_complete_serialized_fixture() -> None:
     fixture = json.loads((
         Path(__file__).parents[1] / "contract" / "fixtures" / "http" / "current"
         / "worktree-render-worktree_entry-generation-36.json"
     ).read_text(encoding="utf-8"))
-    assert entry().to_dict() == fixture["rendered_row"]
-    assert wt._WorktreeEntry is WorktreeEntry
+    assert json.dumps(entry().to_dict(), sort_keys=True) == json.dumps(
+        {**fixture["rendered_row"], "live_session_ids": None}, sort_keys=True,
+    )
+    assert getattr(wt, "_WorktreeEntry") is WorktreeEntry
 
 
-def route_client(cache, monkeypatch):
+def route_client(cache: wt.WorktreeDiscoveryCache, monkeypatch: pytest.MonkeyPatch) -> httpx.AsyncClient:
     app = FastAPI()
     app.include_router(wt.router)
     monkeypatch.setattr(wt, "get_cache", lambda: cache)
@@ -56,14 +58,14 @@ def route_client(cache, monkeypatch):
 
 @pytest.mark.guard
 @pytest.mark.asyncio
-async def test_real_route_cold_render_under_two_seconds(monkeypatch):
+async def test_real_route_cold_render_under_two_seconds(monkeypatch: pytest.MonkeyPatch) -> None:
     cache = wt.WorktreeDiscoveryCache()
     cache._resolver = resolver("local")
     blocked = asyncio.Event()
     started = asyncio.Event()
     calls = []
 
-    async def read(name, cfg, res, *, epoch=None, classify=True, fresh=False):
+    async def read(name: str, cfg: AgentConfig, res: AgentResolver, *, epoch: int | None=None, classify: bool=True, fresh: bool=False) -> list[WorktreeEntry]:
         calls.append(classify)
         started.set()
         await blocked.wait()
@@ -96,7 +98,7 @@ async def test_real_route_cold_render_under_two_seconds(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_real_route_large_published_warm_snapshot_under_two_seconds(monkeypatch):
+async def test_real_route_large_published_warm_snapshot_under_two_seconds(monkeypatch: pytest.MonkeyPatch) -> None:
     cache = wt.WorktreeDiscoveryCache()
     cache._resolver = resolver("local")
     release = asyncio.Event()
@@ -106,7 +108,7 @@ async def test_real_route_large_published_warm_snapshot_under_two_seconds(monkey
     })
     calls = 0
 
-    async def source(*args, **kwargs):
+    async def source(*args: Any, **kwargs: Any) -> tuple[str | None, str]:
         nonlocal calls
         calls += 1
         if calls > 1:
@@ -134,7 +136,7 @@ async def test_real_route_large_published_warm_snapshot_under_two_seconds(monkey
 
 
 @pytest.mark.asyncio
-async def test_warm_source_generation_and_failed_peer_preserve_inventory(monkeypatch):
+async def test_warm_source_generation_and_failed_peer_preserve_inventory(monkeypatch: pytest.MonkeyPatch) -> None:
     cache = wt.WorktreeDiscoveryCache()
     cache._resolver = resolver("local", "peer")
     for name, cfg in cache._resolver.agents.items():
@@ -144,7 +146,7 @@ async def test_warm_source_generation_and_failed_peer_preserve_inventory(monkeyp
         "peer": json.dumps({"version": 1, "worktrees": [entry("peer", "p1").to_dict()]}),
     }
 
-    async def source(project, args, *, timeout=None):
+    async def source(project: str, args: Any, *, timeout: float | None=None) -> tuple[str | None, str]:
         return bodies[project], ""
 
     monkeypatch.setattr(wt, "_run_local_ex", source)
@@ -178,14 +180,14 @@ async def test_warm_source_generation_and_failed_peer_preserve_inventory(monkeyp
 
 
 @pytest.mark.asyncio
-async def test_live_route_real_ten_second_wait_and_cancelled_caller_keep_holder(monkeypatch):
+async def test_live_route_real_ten_second_wait_and_cancelled_caller_keep_holder(monkeypatch: pytest.MonkeyPatch) -> None:
     cache = wt.WorktreeDiscoveryCache()
     cache._resolver = resolver("local")
     blocked = asyncio.Event()
     started = asyncio.Event()
     calls = 0
 
-    async def read(*args, **kwargs):
+    async def read(*args: Any, **kwargs: Any) -> list[WorktreeEntry]:
         nonlocal calls
         calls += 1
         started.set()
@@ -197,6 +199,7 @@ async def test_live_route_real_ten_second_wait_and_cancelled_caller_keep_holder(
         abandoned = asyncio.create_task(client.get("/api/v1/worktrees?refresh=true"))
         await started.wait()
         holder = cache._refresh.task
+        assert holder is not None
         abandoned.cancel()
         with pytest.raises(asyncio.CancelledError):
             await abandoned
@@ -224,12 +227,12 @@ async def test_live_route_real_ten_second_wait_and_cancelled_caller_keep_holder(
 
 @pytest.mark.guard
 @pytest.mark.asyncio
-async def test_provider_swap_before_scheduled_holder_starts_warms_replacement(monkeypatch):
+async def test_provider_swap_before_scheduled_holder_starts_warms_replacement(monkeypatch: pytest.MonkeyPatch) -> None:
     cache = wt.WorktreeDiscoveryCache()
     cache._resolver = resolver("old")
     calls = []
 
-    async def read(name, cfg, res, *, epoch=None, classify=True, fresh=False):
+    async def read(name: str, cfg: AgentConfig, res: AgentResolver, *, epoch: int | None=None, classify: bool=True, fresh: bool=False) -> list[WorktreeEntry]:
         calls.append(name)
         return [entry(name, name)]
 
@@ -249,14 +252,14 @@ async def test_provider_swap_before_scheduled_holder_starts_warms_replacement(mo
 
 
 @pytest.mark.asyncio
-async def test_provider_replacement_and_bounded_shutdown_fence_publication(monkeypatch):
+async def test_provider_replacement_and_bounded_shutdown_fence_publication(monkeypatch: pytest.MonkeyPatch) -> None:
     cache = wt.WorktreeDiscoveryCache()
     cache._resolver = resolver("local")
     started = asyncio.Event()
     release = asyncio.Event()
     calls = 0
 
-    async def read(*args, **kwargs):
+    async def read(*args: Any, **kwargs: Any) -> list[WorktreeEntry]:
         nonlocal calls
         calls += 1
         started.set()
@@ -286,7 +289,7 @@ async def test_provider_replacement_and_bounded_shutdown_fence_publication(monke
 @pytest.mark.guard
 @pytest.mark.asyncio
 @pytest.mark.parametrize("live", [False, True])
-async def test_single_replacement_render_warms_after_retired_holder_without_overlap(monkeypatch, live):
+async def test_single_replacement_render_warms_after_retired_holder_without_overlap(monkeypatch: pytest.MonkeyPatch, live: bool) -> None:
     cache = wt.WorktreeDiscoveryCache()
     cache._resolver = resolver("old")
     started = asyncio.Event()
@@ -294,7 +297,7 @@ async def test_single_replacement_render_warms_after_retired_holder_without_over
     calls = []
     active = 0
 
-    async def read(name, cfg, res, *, epoch=None, classify=True, fresh=False):
+    async def read(name: str, cfg: AgentConfig, res: AgentResolver, *, epoch: int | None=None, classify: bool=True, fresh: bool=False) -> list[WorktreeEntry]:
         nonlocal active
         active += 1
         assert active == 1
@@ -305,7 +308,7 @@ async def test_single_replacement_render_warms_after_retired_holder_without_over
         active -= 1
         return [entry(name, name)]
 
-    async def no_backfill(*args):
+    async def no_backfill(*args: Any) -> None:
         pass
 
     monkeypatch.setattr(cache, "_crawl_agent", read)
@@ -339,14 +342,14 @@ async def test_single_replacement_render_warms_after_retired_holder_without_over
 @pytest.mark.guard
 @pytest.mark.asyncio
 @pytest.mark.parametrize("close", [False, True])
-async def test_repeated_replacement_retains_queued_chain_until_actual_completion(close):
+async def test_repeated_replacement_retains_queued_chain_until_actual_completion(close: bool) -> None:
     owner = refresh.WorktreeRefreshOwner()
     owner.bind(("old",), ["old"], available=True)
     started = asyncio.Event()
     release = asyncio.Event()
     calls = []
 
-    async def read(epoch):
+    async def read(epoch: int) -> None:
         calls.append(epoch)
         if len(calls) == 1:
             started.set()
@@ -354,12 +357,15 @@ async def test_repeated_replacement_retains_queued_chain_until_actual_completion
         owner.published(epoch, {name: None for name in owner.sources})
 
     holder = owner.ensure(read)
+    assert holder is not None
     await started.wait()
     owner.bind(("middle",), ["middle"], available=True)
     middle = owner.ensure(read, live=True)
+    assert middle is not None
     owner.bind(("new",), ["new"], available=True)
     assert owner.needs_refresh()
     newest = owner.ensure(read)
+    assert newest is not None
     assert newest is not middle
     assert owner.ensure(read) is newest
     assert owner.task is holder
@@ -382,13 +388,13 @@ async def test_repeated_replacement_retains_queued_chain_until_actual_completion
 
 @pytest.mark.guard
 @pytest.mark.asyncio
-async def test_source_routing_change_fences_the_existing_holder(monkeypatch):
+async def test_source_routing_change_fences_the_existing_holder(monkeypatch: pytest.MonkeyPatch) -> None:
     cache = wt.WorktreeDiscoveryCache()
     cache._resolver = resolver("local")
     started = asyncio.Event()
     release = asyncio.Event()
 
-    async def source(*args, **kwargs):
+    async def source(*args: Any, **kwargs: Any) -> list[WorktreeEntry]:
         started.set()
         await release.wait()
         return [entry()]
@@ -401,6 +407,7 @@ async def test_source_routing_change_fences_the_existing_holder(monkeypatch):
     cache._resolver.agents["local"].ssh_environment = "alternate"
     cache.render_snapshot()
     queued = cache._refresh._live_task
+    assert queued is not None
     assert cache._refresh.epoch > epoch
     assert cache._refresh.task is holder
     release.set()
@@ -410,13 +417,13 @@ async def test_source_routing_change_fences_the_existing_holder(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_legacy_cold_route_still_blocks_and_fast_refresh_meets_goal(monkeypatch):
+async def test_legacy_cold_route_still_blocks_and_fast_refresh_meets_goal(monkeypatch: pytest.MonkeyPatch) -> None:
     cache = wt.WorktreeDiscoveryCache()
     cache._resolver = resolver("local")
     started = asyncio.Event()
     release = asyncio.Event()
 
-    async def read(*args, **kwargs):
+    async def read(*args: Any, **kwargs: Any) -> list[WorktreeEntry]:
         started.set()
         await release.wait()
         return []
@@ -436,7 +443,7 @@ async def test_legacy_cold_route_still_blocks_and_fast_refresh_meets_goal(monkey
 
 
 @pytest.mark.asyncio
-async def test_unavailable_stale_and_empty_sources_are_distinct(monkeypatch):
+async def test_unavailable_stale_and_empty_sources_are_distinct(monkeypatch: pytest.MonkeyPatch) -> None:
     cache = wt.WorktreeDiscoveryCache()
     assert cache.render_snapshot()["freshness"] == "unavailable"
     cache._resolver = resolver()
@@ -444,12 +451,14 @@ async def test_unavailable_stale_and_empty_sources_are_distinct(monkeypatch):
     assert cache._refresh.metadata()["completeness"] == "complete"
     cache._resolver = resolver("local")
 
-    async def read(*args, **kwargs):
+    async def read(*args: Any, **kwargs: Any) -> list[WorktreeEntry]:
         return [entry()]
 
     monkeypatch.setattr(cache, "_crawl_agent", read)
     await cache.crawl(cache._resolver)
-    cache._refresh.sources["local"].updated -= 40
+    updated = cache._refresh.sources["local"].updated
+    assert updated is not None
+    cache._refresh.sources["local"].updated = updated - 40
     assert cache._refresh.metadata()["freshness"] == "stale"
 
 
@@ -465,13 +474,13 @@ async def test_unavailable_stale_and_empty_sources_are_distinct(monkeypatch):
     ('{}', "source-malformed"),
     ('null', "source-malformed"),
 ])
-def test_invalid_inventory_is_not_confirmed_empty(raw, diagnostic):
+def test_invalid_inventory_is_not_confirmed_empty(raw: str, diagnostic: str) -> None:
     with pytest.raises(refresh.DiscoveryReadError, match=diagnostic):
         refresh.validate_inventory(raw)
 
 
 @pytest.mark.guard
-def test_unsupported_option_detection_does_not_confuse_usage_with_rejection():
+def test_unsupported_option_detection_does_not_confuse_usage_with_rejection() -> None:
     stderr = "usage: sample list [--fresh]\nerror: unrecognized arguments: --classify"
     assert refresh.is_classify_unsupported(stderr)
     assert not refresh.is_option_unsupported(stderr, "--fresh")
@@ -481,12 +490,12 @@ def test_unsupported_option_detection_does_not_confuse_usage_with_rejection():
 
 
 @pytest.mark.asyncio
-async def test_native_source_budgets_and_optional_classify_fallback_unchanged(monkeypatch):
+async def test_native_source_budgets_and_optional_classify_fallback_unchanged(monkeypatch: pytest.MonkeyPatch) -> None:
     cache = wt.WorktreeDiscoveryCache()
     source = resolver("local")
     calls = []
 
-    async def run(project, args, *, timeout=None):
+    async def run(project: str, args: Any, *, timeout: float | None=None) -> tuple[str | None, str]:
         calls.append((args, timeout))
         if "--classify" in args:
             return None, "unrecognized arguments: --classify"
@@ -506,27 +515,32 @@ async def test_native_source_budgets_and_optional_classify_fallback_unchanged(mo
 @pytest.mark.parametrize("response", [
     None, {}, {"machines": [{"name": "example"}], "topology_errors": ["invalid"]},
 ])
-def test_machine_inventory_facade_preserves_rows_and_diagnostics(response: Any) -> None:
+def test_machine_inventory_facade_preserves_rows_and_diagnostics(
+    response: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     client = BridgeClient(base_url="http://test", token="example")
-    client._request = MagicMock(return_value=response)
+    request = MagicMock(return_value=response)
+    monkeypatch.setattr(client, "_request", request)
     rows = response.get("machines", []) if response else []
     errors = response.get("topology_errors", []) if response else []
     assert client.list_machines_with_diagnostics() == (rows, errors)
     assert client.list_machines() == rows
-    assert client._request.call_args.args == ("GET", "/api/v1/machines")
+    assert request.call_args.args == ("GET", "/api/v1/machines")
 
 
 @pytest.mark.guard
 @pytest.mark.parametrize("version", [0, 35, 36, 37])
 @pytest.mark.parametrize("live", [False, True])
-def test_client_version_gate_and_unknown_legacy_metadata(version, live):
+def test_client_version_gate_and_unknown_legacy_metadata(
+    version: int, live: bool, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     client = BridgeClient(base_url="http://test", token="example")
     client._daemon_proto = (version, 1)
     request = MagicMock(return_value={
         "groups": {"local": []},
         **({"discovery": {"version": 1, "completeness": "complete"}} if version >= 37 else {}),
     })
-    client._request = request
+    monkeypatch.setattr(client, "_request", request)
     result = client.refresh_worktrees() if live else client.list_worktrees_for_render()
     assert request.call_args.kwargs["params"] == (
         {"refresh" if live else "render": "true"} if version >= 37 else None
@@ -544,22 +558,26 @@ def test_client_version_gate_and_unknown_legacy_metadata(version, live):
     None, {}, {"version": 2, "completeness": "complete"},
     {"version": True, "completeness": "complete"},
 ])
-def test_client_unknown_metadata_generation_is_not_current_evidence(metadata):
+def test_client_unknown_metadata_generation_is_not_current_evidence(
+    metadata: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     client = BridgeClient(base_url="http://test", token="example")
     client._daemon_proto = (37, 1)
-    client._request = MagicMock(return_value={"groups": {}, "discovery": metadata})
+    monkeypatch.setattr(
+        client, "_request", MagicMock(return_value={"groups": {}, "discovery": metadata}),
+    )
     result = client.list_worktrees_for_render()
     assert result["discovery"]["freshness"] == "unknown"
     assert result["discovery"]["completeness"] == "unknown"
 
 
 @pytest.mark.asyncio
-async def test_explicit_live_refresh_bypasses_manager_result_cache(monkeypatch):
+async def test_explicit_live_refresh_bypasses_manager_result_cache(monkeypatch: pytest.MonkeyPatch) -> None:
     cache = wt.WorktreeDiscoveryCache()
     cache._resolver = resolver("local")
     calls = []
 
-    async def source(project, args, *, timeout=None):
+    async def source(project: str, args: Any, *, timeout: float | None=None) -> tuple[str | None, str]:
         calls.append(args)
         ident = "live" if "--fresh" in args else "cached"
         return json.dumps({"version": 1, "worktrees": [{"id": ident}]}), ""
@@ -574,7 +592,7 @@ async def test_explicit_live_refresh_bypasses_manager_result_cache(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_live_refresh_queues_once_behind_cached_holder_without_overlap(monkeypatch):
+async def test_live_refresh_queues_once_behind_cached_holder_without_overlap(monkeypatch: pytest.MonkeyPatch) -> None:
     cache = wt.WorktreeDiscoveryCache()
     cache._resolver = resolver("local")
     started = asyncio.Event()
@@ -582,7 +600,7 @@ async def test_live_refresh_queues_once_behind_cached_holder_without_overlap(mon
     calls = []
     active = 0
 
-    async def source(name, cfg, res, *, epoch=None, classify=True, fresh=False):
+    async def source(name: str, cfg: AgentConfig, res: AgentResolver, *, epoch: int | None=None, classify: bool=True, fresh: bool=False) -> list[WorktreeEntry]:
         nonlocal active
         active += 1
         assert active == 1
@@ -615,12 +633,12 @@ async def test_live_refresh_queues_once_behind_cached_holder_without_overlap(mon
 
 
 @pytest.mark.asyncio
-async def test_old_manager_cannot_claim_a_live_refresh_and_remains_renderable(monkeypatch):
+async def test_old_manager_cannot_claim_a_live_refresh_and_remains_renderable(monkeypatch: pytest.MonkeyPatch) -> None:
     cache = wt.WorktreeDiscoveryCache()
     cache._resolver = resolver("local")
     calls = 0
 
-    async def source(project, args, *, timeout=None):
+    async def source(project: str, args: Any, *, timeout: float | None=None) -> tuple[str | None, str]:
         nonlocal calls
         calls += 1
         if "--fresh" in args:
@@ -641,14 +659,14 @@ async def test_old_manager_cannot_claim_a_live_refresh_and_remains_renderable(mo
 
 
 @pytest.mark.asyncio
-async def test_shutdown_retains_cache_holder_and_queued_live_wait_until_completion(monkeypatch):
+async def test_shutdown_retains_cache_holder_and_queued_live_wait_until_completion(monkeypatch: pytest.MonkeyPatch) -> None:
     cache = wt.WorktreeDiscoveryCache()
     cache._resolver = resolver("local")
     release = asyncio.Event()
     started = asyncio.Event()
     calls = []
 
-    async def source(name, cfg, res, *, epoch=None, classify=True, fresh=False):
+    async def source(name: str, cfg: AgentConfig, res: AgentResolver, *, epoch: int | None=None, classify: bool=True, fresh: bool=False) -> list[WorktreeEntry]:
         calls.append(fresh)
         started.set()
         await release.wait()
@@ -674,7 +692,7 @@ async def test_shutdown_retains_cache_holder_and_queued_live_wait_until_completi
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("rejected", ["--fresh", "--classify"])
-async def test_retired_source_option_verdict_cannot_poison_replacement(monkeypatch, rejected):
+async def test_retired_source_option_verdict_cannot_poison_replacement(monkeypatch: pytest.MonkeyPatch, rejected: str) -> None:
     cache = wt.WorktreeDiscoveryCache()
     cache._resolver = resolver("local")
     cache._resolver.agents["local"].project = "old"
@@ -682,7 +700,7 @@ async def test_retired_source_option_verdict_cannot_poison_replacement(monkeypat
     release = asyncio.Event()
     calls = []
 
-    async def source(project, args, *, timeout=None):
+    async def source(project: str, args: Any, *, timeout: float | None=None) -> tuple[str | None, str]:
         calls.append(project)
         if project == "old" and len(calls) == 1:
             started.set()
@@ -727,7 +745,7 @@ async def test_resolver_swap_before_child_start_preserves_holder_epoch(
 
     def swap_before_start(
         *args: Any, **kwargs: Any,
-    ) -> Coroutine[Any, Any, list[wt._WorktreeEntry]]:
+    ) -> Coroutine[Any, Any, list[WorktreeEntry]]:
         read = original(*args, **kwargs)
         cache._resolver = replacement
         cache._sync_sources(replacement)

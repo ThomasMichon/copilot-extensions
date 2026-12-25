@@ -6,9 +6,10 @@ import asyncio
 import logging
 from collections.abc import Callable
 
-from .queue import TaskError, TaskQueue
+from .queue import TaskQueue
+from .queue_records import TaskError
 from .coordinator_execution_wakes import deliver_execution_wake
-from .queue_execution_custody import ExecutionSendUnresolved, PoolLaneUnavailable
+from .queue_execution_custody import ExclusiveKeyUnavailable, ExecutionSendUnresolved, PoolLaneUnavailable
 from .queue_run_waiter_transition_cleanup import CLAIM_RELEASE_SENDER
 
 DeliverWake = Callable[[str, str, str, str, str, str | None], bool]
@@ -98,7 +99,8 @@ async def drain_run_waiter_wakes(
             try:
                 await asyncio.to_thread(
                     queue.defer_execution_wake, wake, detail=str(exc),
-                    retry_after=retry_base if isinstance(exc, PoolLaneUnavailable) else None,
+                    retry_after=(max(retry_base, 15.0) if isinstance(exc, ExclusiveKeyUnavailable)
+                                 else retry_base if isinstance(exc, PoolLaneUnavailable) else None),
                 )
             except TaskError:
                 log.info("run-waiter wake delivery ownership changed for %s", wake.id)

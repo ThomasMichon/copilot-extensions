@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
 
@@ -21,7 +22,7 @@ class RequestEnvelope(AcquisitionRequest):
 @router.get("/{delivery_id}")
 async def inspect_acquisition(
     delivery_id: str, request: Request, worktree_writer: bool = False,
-) -> dict:
+) -> dict[str, Any]:
     state = request.app.state
     runtime = getattr(state, "acquisition_runtime", None) or AcquisitionRuntime(
         state.session_manager, state.resolver, state.db, state,
@@ -72,3 +73,9 @@ async def acquire_session(body: RequestEnvelope, request: Request) -> Acquisitio
         if "acquisition launch fence held" not in str(exc):
             raise
         raise HTTPException(409, detail={"code": "launch_gate_held"}) from exc
+    except Exception as exc:
+        from ..placement_admission import PlacementAdmissionError
+
+        if isinstance(exc, PlacementAdmissionError):
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail()) from exc
+        raise

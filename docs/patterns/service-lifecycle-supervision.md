@@ -115,6 +115,21 @@ move already-running processes.
   to a 10-minute renewable lease and 4-hour maximum; interactive tests must
   declare an explicit pause-tolerant policy. Renewal follows the test lifecycle
   owner, not a Copilot turn or a cooperative session-end hook.
+- **Automatic bounded pruning of finished instance records, sidecars, and
+  structured diagnostic archives is a standing requirement.** Every long-lived
+  daemon or process manager that writes per-instance tracking records must
+  automatically prune finished/dead process records and aged orphaned `.lock`
+  sidecars on completion, startup, and a bounded periodic cadence — enforcing
+  both a retention TTL and a hard max-retained count cap in bounded batches,
+  strictly preserving live PIDs and active locks, and skipping corrupt
+  individual records rather than aborting maintenance. Relying solely on manual
+  or installer-time reconciliation allows finished records and orphan locks to
+  accumulate unboundedly and thrash read-side observation caches. Structured
+  diagnostic logs must likewise enforce resilient corrupt-archive quarantine so
+  a single malformed or NUL-corrupted rotated segment can never latch pruning
+  into permanent failure. Use
+  `agent_procutil.daemon_instances.prune_finished_instances` and
+  `process_telemetry.diagnostic_logs.DiagnosticLog` rather than ad hoc sweeps.
 - **Normal install/update reconciliation is a cleanup backstop.** Reuse the
   instance owner's finite, identity-checked cleanup operation, including on
   healthy/reuse paths, without turning import/status/resolver/session startup

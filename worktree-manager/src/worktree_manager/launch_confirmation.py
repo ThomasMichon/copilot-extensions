@@ -7,11 +7,12 @@ import threading
 from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import dataclass, field
+from typing import Any
 from uuid import uuid4
 
-from textual.app import ComposeResult
-from textual.screen import ModalScreen
-from textual.widgets import Static
+from textual.app import ComposeResult  # type: ignore[import-not-found]
+from textual.screen import ModalScreen  # type: ignore[import-not-found]
+from textual.widgets import Static  # type: ignore[import-not-found]
 
 from .launch_attempts import LaunchAttempts
 from .production_picker.picker_tui.background import run_background
@@ -23,34 +24,44 @@ log = logging.getLogger(__name__)
 
 @dataclass
 class _Confirmation:
-    intent: dict = field(repr=False)
-    decision: dict = field(repr=False)
+    intent: dict[str, Any] = field(repr=False)
+    decision: dict[str, Any] = field(repr=False)
     attempt_id: str = field(default_factory=lambda: uuid4().hex)
 
 
-def new_decision(dlg: dict, prompt: str, *, is_local: bool) -> dict:
+def new_decision(
+    dlg: dict[str, Any], prompt: str, *, is_local: bool, model_slot: object = None,
+) -> dict[str, Any]:
     """Freeze the New dialog's selected options and execution target."""
     on = {option["label"] for option in dlg["opts"] if option["on"]}
     machine, environment = dlg.get("target", (None, None))
+    options: dict[str, Any] = {
+        "anchor": "Anchor repo" in on,
+        "no_mux": "No Mux" in on,
+        "ahp": "AHP" in on,
+        "local_model": "Local model" in on,
+        "seed_prompt": prompt,
+    }
+    if model_slot is not None:
+        slot_id = getattr(model_slot, "id", None)
+        copilot_args = getattr(model_slot, "copilot_args", None)
+        if isinstance(slot_id, str) and slot_id:
+            options["model_slot"] = slot_id
+        if callable(copilot_args):
+            options["copilot_args"] = list(copilot_args())
     return {
         "action": "new", "machine": machine, "env": environment, "is_local": is_local,
-        "options": {
-            "anchor": "Anchor repo" in on,
-            "no_mux": "No Mux" in on,
-            "ahp": "AHP" in on,
-            "local_model": "Local model" in on,
-            "seed_prompt": prompt,
-        },
+        "options": options,
     }
 
 
 def confirm_before_effect(
-    owner,
+    owner: Any,
     project: str,
-    decision: dict,
+    decision: dict[str, Any],
     *,
     surface: str,
-    saved: Callable[[dict], None],
+    saved: Callable[[dict[str, Any]], None],
     prompt: str | None = None,
     refusal: str | None = None,
     refusal_code: str = "unsupported",
@@ -125,7 +136,7 @@ def confirm_before_effect(
     return True
 
 
-class _SavingLaunch(ModalScreen[str | None]):
+class _SavingLaunch(ModalScreen[str | None]):  # type: ignore[misc]
     CSS = """
     _SavingLaunch { align: center middle; background: $background 55%; }
     _SavingLaunch Static {

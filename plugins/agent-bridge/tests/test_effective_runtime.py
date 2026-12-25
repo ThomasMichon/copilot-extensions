@@ -3,23 +3,32 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from collections.abc import Iterator
 import os
 from pathlib import Path
 import threading
 from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 from fastapi import FastAPI
 from zdd.private_protocol import PrivateIPCError, Refusal
 
 from agent_bridge.db import Database
-from agent_bridge.effective_runtime import RuntimeOrigins, ServingRuntimeCapture
+from agent_bridge.effective_runtime import CapturedRuntime, RuntimeOrigins, ServingRuntimeCapture
 from agent_bridge.models import ServiceConfig
 from agent_bridge.session_manager import session_manager_from_config
 
+ServingFixture = tuple[FastAPI, RuntimeOrigins, ServingRuntimeCapture]
+
+
+def private_runtime(snapshot: CapturedRuntime) -> dict[str, Any]:
+    return cast(dict[str, Any], snapshot.private_payload()["runtime"])
+
 
 @pytest.fixture
-def serving(tmp_path, monkeypatch):
+def serving(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[ServingFixture]:
+    monkeypatch.setenv("AGENT_BRIDGE_CORE_V2", "0")
     monkeypatch.setenv("CAPTURE_FIXTURE_SECRET", "fixture-sensitive-value")
     monkeypatch.setenv("UNREQUESTED_FIXTURE_SECRET", "not-in-capture")
     actual_db = Database(tmp_path / "actual.db")
@@ -40,13 +49,13 @@ def serving(tmp_path, monkeypatch):
     actual_db.close()
 
 
-def test_actual_database_manager_overrides_and_declared_environment(serving):
+def test_actual_database_manager_overrides_and_declared_environment(serving: ServingFixture) -> None:
     app, _origins, capture = serving
     manager = app.state.session_manager
     manager._idle_reap_ttl_seconds = 123
     manager._thresholds.warning = 42
     captured = capture.capture()
-    private = captured.private_payload()["runtime"]
+    private = private_runtime(captured)
     assert private["coverage"] == "config-manager-v1"
     assert private["config"]["db_path"] == str(app.state.db.db_path)
     assert private["config"]["idle_reap_ttl_seconds"] == 123
@@ -63,7 +72,9 @@ def test_actual_database_manager_overrides_and_declared_environment(serving):
     assert app.state.config.idle_reap_ttl_seconds != 123
 
 
-def test_binding_stable_until_private_state_changes(serving, monkeypatch):
+def test_binding_stable_until_private_state_changes(
+    serving: ServingFixture, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     app, _origins, capture = serving
     first = capture.capture()
     assert capture.capture() is first
@@ -78,7 +89,7 @@ def test_binding_stable_until_private_state_changes(serving, monkeypatch):
     assert capture.capture().identity != second.identity
 
 
-def test_passive_port_and_deferred_relay_do_not_overwrite_policy(serving):
+def test_passive_port_and_deferred_relay_do_not_overwrite_policy(serving: ServingFixture) -> None:
     app, origins, capture = serving
     first = capture.capture()
     app.state.passive = True
@@ -87,19 +98,19 @@ def test_passive_port_and_deferred_relay_do_not_overwrite_policy(serving):
     app.state.config.enable_credential_relay = False
     app.state.session_manager._draining = True
     assert capture.capture() is first
-    assert first.private_payload()["runtime"]["config"]["enable_credential_relay"] is True
+    assert private_runtime(first)["config"]["enable_credential_relay"] is True
     disabled_policy = ServingRuntimeCapture(app, replace(origins, relay_policy=False))
-    assert disabled_policy.capture().private_payload()["runtime"]["config"][
+    assert private_runtime(disabled_policy.capture())["config"][
         "enable_credential_relay"
     ] is False
 
 
-def test_payload_and_repr_are_detached_and_redacted(serving):
+def test_payload_and_repr_are_detached_and_redacted(serving: ServingFixture) -> None:
     app, _origins, capture = serving
     captured = capture.capture()
-    copied = captured.private_payload()
-    copied["runtime"]["config"]["bind"] = "changed-fixture"
-    assert captured.private_payload()["runtime"]["config"]["bind"] != "changed-fixture"
+    copied = private_runtime(captured)
+    copied["config"]["bind"] = "changed-fixture"
+    assert private_runtime(captured)["config"]["bind"] != "changed-fixture"
     app.state.config.bind = "different-fixture"
     assert not capture.matches(captured)
     for value in ("fixture-auth-value", "fixture-sensitive-value", "not-in-capture"):
@@ -107,9 +118,9 @@ def test_payload_and_repr_are_detached_and_redacted(serving):
         assert value not in captured.identity
 
 
-def test_missing_origins_or_uninitialized_application_refuses(tmp_path):
+def test_missing_origins_or_uninitialized_application_refuses(tmp_path: Path) -> None:
     with pytest.raises(PrivateIPCError, match=Refusal.AUTHORITY.value):
-        ServingRuntimeCapture(FastAPI(), None)
+        ServingRuntimeCapture(FastAPI(), cast(RuntimeOrigins, None))
     capture = ServingRuntimeCapture(
         FastAPI(), RuntimeOrigins(
             tmp_path / "config", tmp_path / "install", tmp_path / "python", True, 0, (),
@@ -119,14 +130,16 @@ def test_missing_origins_or_uninitialized_application_refuses(tmp_path):
         capture.capture()
 
 
-def test_inconsistent_database_owner_refuses(serving):
+def test_inconsistent_database_owner_refuses(serving: ServingFixture) -> None:
     app, _origins, capture = serving
     app.state.db = SimpleNamespace(db_path=Path("/other-database"))
     with pytest.raises(PrivateIPCError, match=Refusal.AUTHORITY.value):
         capture.capture()
 
 
-def test_uncovered_remote_acp_policy_refuses_instead_of_silently_dropping_it(serving):
+def test_uncovered_remote_acp_policy_refuses_instead_of_silently_dropping_it(
+    serving: ServingFixture,
+) -> None:
     app, _origins, capture = serving
     app.state.session_manager._remote_acp_targets["synthetic"] = object()
     with pytest.raises(PrivateIPCError, match=Refusal.AUTHORITY.value):
@@ -134,7 +147,7 @@ def test_uncovered_remote_acp_policy_refuses_instead_of_silently_dropping_it(ser
 
 
 @pytest.mark.skipif(os.name != "nt", reason="native Windows interpreter image")
-def test_executing_interpreter_uses_native_image_not_venv_redirector():
+def test_executing_interpreter_uses_native_image_not_venv_redirector() -> None:
     from agent_bridge.launch_runtime import executing_executable
     from zdd.private_windows_native import Native
 
@@ -143,7 +156,7 @@ def test_executing_interpreter_uses_native_image_not_venv_redirector():
     assert executing_executable() == image
 
 
-def test_invalid_secret_settings_are_only_fixed_refusals(serving):
+def test_invalid_secret_settings_are_only_fixed_refusals(serving: ServingFixture) -> None:
     app, _origins, capture = serving
     app.state.session_manager._idle_reap_ttl_seconds = float("nan")
     with pytest.raises(PrivateIPCError) as caught:
@@ -154,20 +167,20 @@ def test_invalid_secret_settings_are_only_fixed_refusals(serving):
 
 
 @pytest.mark.parametrize("environment", [("DUP", "DUP"), ("A=B",), ("NULL\0KEY",)])
-def test_invalid_required_environment_declaration(environment):
+def test_invalid_required_environment_declaration(environment: tuple[str, ...]) -> None:
     with pytest.raises(PrivateIPCError, match=Refusal.AUTHORITY.value):
         RuntimeOrigins(Path("/config"), Path("/install"), Path("/python"), True, 0, environment)
 
 
-def test_passive_bind_does_not_erase_persistent_port_policy(serving):
+def test_passive_bind_does_not_erase_persistent_port_policy(serving: ServingFixture) -> None:
     app, origins, _capture = serving
     app.state.passive = True
     app.state.config.port = 54321
     capture = ServingRuntimeCapture(app, replace(origins, port_policy=12345))
-    assert capture.capture().private_payload()["runtime"]["config"]["port"] == 12345
+    assert private_runtime(capture.capture())["config"]["port"] == 12345
 
 
-def test_expanded_capture_uses_actual_serving_resolver(serving):
+def test_expanded_capture_uses_actual_serving_resolver(serving: ServingFixture) -> None:
     from agent_bridge.agent_registry_common import AgentConfig
     from agent_bridge.agent_registry_resolver import AgentResolver
     from agent_bridge.resolver_runtime import restore_resolver
@@ -178,7 +191,7 @@ def test_expanded_capture_uses_actual_serving_resolver(serving):
     app.state.topology_ready = True
     capture = ServingRuntimeCapture(app, origins, include_resolver=True)
     first = capture.capture()
-    private = first.private_payload()["runtime"]
+    private = private_runtime(first)
     assert private["coverage"] == "config-manager-resolver-v1"
     restored = restore_resolver(private["resolver"])
     assert set(restored.agents) == {"actual"}
@@ -187,7 +200,7 @@ def test_expanded_capture_uses_actual_serving_resolver(serving):
     assert capture.capture().identity != first.identity
 
 
-def test_expanded_capture_refuses_placeholder_or_mismatched_resolver(serving):
+def test_expanded_capture_refuses_placeholder_or_mismatched_resolver(serving: ServingFixture) -> None:
     from agent_bridge.agent_registry_resolver import AgentResolver
 
     app, origins, _capture = serving
@@ -202,11 +215,13 @@ def test_expanded_capture_refuses_placeholder_or_mismatched_resolver(serving):
         capture.capture()
 
 
-def test_capture_checks_application_thread_not_resolver_construction_thread(serving):
+def test_capture_checks_application_thread_not_resolver_construction_thread(
+    serving: ServingFixture,
+) -> None:
     from agent_bridge.agent_registry_resolver import AgentResolver
 
     app, origins, _capture = serving
-    constructed = []
+    constructed: list[AgentResolver] = []
     worker = threading.Thread(target=lambda: constructed.append(AgentResolver({}, {})))
     worker.start()
     worker.join(timeout=2)
@@ -215,10 +230,10 @@ def test_capture_checks_application_thread_not_resolver_construction_thread(serv
     app.state.session_manager.set_resolver(app.state.resolver)
     app.state.topology_ready = True
     capture = ServingRuntimeCapture(app, origins, include_resolver=True)
-    assert capture.capture().private_payload()["runtime"]["resolver"]["agents"] == {}
-    outcomes = []
+    assert private_runtime(capture.capture())["resolver"]["agents"] == {}
+    outcomes: list[Refusal] = []
 
-    def capture_on_worker():
+    def capture_on_worker() -> None:
         try:
             capture.capture()
         except PrivateIPCError as exc:
@@ -231,7 +246,9 @@ def test_capture_checks_application_thread_not_resolver_construction_thread(serv
     assert outcomes == [Refusal.AUTHORITY]
 
 
-def test_expanded_relay_capture_requires_declared_sensitive_environment(serving):
+def test_expanded_relay_capture_requires_declared_sensitive_environment(
+    serving: ServingFixture,
+) -> None:
     from credential_relay.registry import RelayBuilder
     from credential_relay.sources.injected_token import InjectedTokenSource
 
@@ -242,7 +259,7 @@ def test_expanded_relay_capture_requires_declared_sensitive_environment(serving)
     app.state.ready = True
     capture = ServingRuntimeCapture(app, origins, include_relay=True)
     first = capture.capture()
-    private = first.private_payload()["runtime"]
+    private = private_runtime(first)
     assert private["coverage"] == "config-manager-relay-v1"
     assert private["relay"]["sources"][0]["env_var"] == "CAPTURE_FIXTURE_SECRET"
     app.state.credential_relay.policy.allowed_hosts.append("different.test")
@@ -254,7 +271,9 @@ def test_expanded_relay_capture_requires_declared_sensitive_environment(serving)
         missing_declaration.capture()
 
 
-def test_unrecorded_deferred_relay_refuses_but_explicit_disabled_policy_survives(serving):
+def test_unrecorded_deferred_relay_refuses_but_explicit_disabled_policy_survives(
+    serving: ServingFixture,
+) -> None:
     app, origins, _capture = serving
     app.state.ready = True
     app.state.credential_relay = None
@@ -262,4 +281,4 @@ def test_unrecorded_deferred_relay_refuses_but_explicit_disabled_policy_survives
     with pytest.raises(PrivateIPCError, match=Refusal.AUTHORITY.value):
         capture.capture()
     disabled = ServingRuntimeCapture(app, replace(origins, relay_policy=False), include_relay=True)
-    assert disabled.capture().private_payload()["runtime"]["relay"] is None
+    assert private_runtime(disabled.capture())["relay"] is None
