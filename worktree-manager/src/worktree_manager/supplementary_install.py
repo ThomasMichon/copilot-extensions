@@ -252,16 +252,21 @@ def _merge_receipts(ctx: Context, entries: Mapping[str, Mapping[str, Any]]) -> N
 
     ctx.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     with config_write_lock(ctx.receipts_path):
-        receipts = load_receipts(ctx)
-        for key, entry in entries.items():
-            for other_id, other in receipts.items():
-                if other_id != key and (
-                    other.get("name") == entry.get("name")
-                    or set(other.get("commands", [])) & set(entry.get("commands", []))
-                ):
-                    raise ValueError(f"{key} conflicts with concurrently recorded {other_id}; re-plan")
-        receipts.update({key: dict(entry) for key, entry in entries.items()})
-        _write_receipts(ctx, receipts)
+        merge_receipts_locked(ctx, entries)
+
+
+def merge_receipts_locked(ctx: Context, entries: Mapping[str, Mapping[str, Any]]) -> None:
+    """``_merge_receipts`` for a caller that already holds the receipt lock."""
+    receipts = load_receipts(ctx)
+    for key, entry in entries.items():
+        for other_id, other in receipts.items():
+            if other_id != key and (
+                other.get("name") == entry.get("name")
+                or set(other.get("commands", [])) & set(entry.get("commands", []))
+            ):
+                raise ValueError(f"{key} conflicts with concurrently recorded {other_id}; re-plan")
+    receipts.update({key: dict(entry) for key, entry in entries.items()})
+    _write_receipts(ctx, receipts)
 
 
 def _write_receipts(ctx: Context, receipts: Mapping[str, Mapping[str, Any]]) -> None:
@@ -627,18 +632,24 @@ def install(
         ordered = _topological(closure, plan.items)
         from . import supplementary_ownership as ownership
 
-        # Installed dependencies stay leased until this attempt's receipts are published, so a
-        # concurrent retirement cannot remove them underneath it.
-        publishes = any(plan.items[key].action in {"install", "recover"} for key in ordered)
-        reused = [key for key in ordered if publishes and plan.items[key].action == "reused"]
-        held, busy = ownership.lease(ctx, reused, deadline - clock()) if reused else (None, "")
-        if busy:
-            if clock() + _RETRY_DELAY >= deadline:
-                report["result"] = "failed"
-                report["error"] = f"{busy} until the deadline; nothing was installed"
-                return EXIT_FAILED, report
-            sleep(_RETRY_DELAY)
-            continue
+        # The attempt leases what it builds on and publishes, and publishes recovered receipts
+        # in the same locked step, so a concurrent retirement cannot remove them underneath it.
+        actions = {key: plan.items[key].action for key in ordered}
+        publishing = [key for key, action in actions.items() if action in {"install", "recover"}]
+        held: str | None = None
+        if publishing:
+            recovered = {} if stage else _recovered(ctx, [plan.items[key] for key in publishing])
+            held, busy = ownership.lease(
+                ctx, installed=[key for key, action in actions.items() if action == "reused"],
+                publishing=publishing, recovered=recovered, lifetime=deadline - clock(),
+            )
+            if held is None:
+                if clock() + _RETRY_DELAY >= deadline:
+                    report["result"] = "failed"
+                    report["error"] = f"{busy} until the deadline; nothing was installed"
+                    return EXIT_FAILED, report
+                sleep(_RETRY_DELAY)
+                continue
         try:
             code = _attempt(
                 ctx, harness, repositories, plan, ordered, report, stage=stage, deadline=deadline,
@@ -656,21 +667,25 @@ def install(
         sleep(_RETRY_DELAY)
 
 
+def _recovered(ctx: Context, items: Sequence[Item]) -> dict[str, dict[str, Any]]:
+    """Receipts to re-publish for selected generations recovered without one."""
+    entries: dict[str, dict[str, Any]] = {}
+    for item in items:
+        if item.action != "recover":
+            continue
+        found = selected_declaration(ctx, item.name)
+        if found is None:
+            raise ValueError(f"selected generation of {item.name} disappeared; re-plan")
+        entries[item.id] = _receipt(item, str(found[1]["construction"]["runtime_version"]), found[0], found[1])
+    return entries
+
+
 def _attempt(
     ctx: Context, harness: Path, repositories: Sequence[Path], plan: Plan, ordered: list[str],
     report: dict[str, object], *, stage: bool, deadline: float, produce: Produce, export: Export,
     construct: Construct, qualify: Qualify, clock: Callable[[], float],
 ) -> int | None:
-    """Recover and build one planned closure; ``None`` means construction was busy."""
-    recover = [plan.items[key] for key in ordered if plan.items[key].action == "recover"]
-    if recover and not stage:
-        entries = {}
-        for item in recover:
-            found = selected_declaration(ctx, item.name)
-            if found is None:
-                raise ValueError(f"selected generation of {item.name} disappeared; re-plan")
-            entries[item.id] = _receipt(item, str(found[1]["construction"]["runtime_version"]), found[0], found[1])
-        _merge_receipts(ctx, entries)
+    """Build one planned, leased closure; ``None`` means construction was busy."""
     # Reused and recovered dependencies are installed inputs: never produced or activated again.
     build = [plan.items[key] for key in ordered if plan.items[key].action == "install"]
     if not build:

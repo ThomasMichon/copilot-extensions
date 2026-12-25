@@ -183,13 +183,17 @@ Dependents retire before their providers: a provider stays while any installed
 receipt depends on it (from the receipt's recorded dependencies or its
 readable registration) or has dependencies that cannot be determined. A receipt
 that changed concurrently fails only that installable. Before removing, retire
-claims the provider under the receipt lock and re-checks the latest receipts and
-any installation in progress: a dependent published by an overlapping install
-from another selection, or an install that is building on the provider, retains
-it. An install leases the installed dependencies it builds on until its receipts
-are published and waits (bounded by its deadline) while one of them is being
-retired. Claims and leases expire on their own if their owner crashes; neither
-holds the lock across removal or construction. Removal is application-owned: the selected generation's
+claims the receipt under the receipt lock and re-checks the latest receipts,
+installations in progress and other retirements: a dependent published by an
+overlapping install from another selection, an install that builds on or
+republishes it, or another live retirement claim retains it (`--dry-run` makes
+the same read-only check). An install leases every installed dependency it
+builds on and every receipt it publishes, publishing recovered receipts in the
+same locked step, until its receipts are published; it waits (bounded by its
+deadline) while any of them is being retired. Claims are create-only, every
+claim and lease carries an owner token that alone releases it, and both expire
+on their own if their owner crashes; neither holds the lock across removal or
+construction. Removal is application-owned: the selected generation's
 `install.py uninstall` runs the declared `[tool.copilot-extensions.application]
 remove` callback, which withdraws launchers and selection and reclaims the
 slot; configuration and data outside the slot are untouched. The receipt is

@@ -1,10 +1,12 @@
 """Installation ownership shared by supplementary installation and retirement.
 
-An installation that builds on already-installed dependencies holds a *lease* on them from
-planning until its receipts are published. A retirement *claims* a provider before its
-application-owned removal: the claim rechecks the latest receipts and leases under the receipt
-lock, and a claimed provider cannot be leased. Neither side holds the lock across production,
-construction or removal; expired records (a crashed owner) stop counting.
+An installation attempt holds a *lease* naming every installed key it builds on and every key it
+publishes, from before construction until its receipts are published; recovered receipts are
+published inside the same locked step that takes the lease. A retirement *claims* a receipt
+before its application-owned removal: the claim re-checks the latest receipts, leases and claims
+under the receipt lock and is created only when no live claim exists. Every record carries an
+owner token and only its owner releases it. Neither side holds the lock across construction or
+removal; expired records (a crashed owner) stop counting.
 """
 
 from __future__ import annotations
@@ -23,33 +25,35 @@ from . import supplementary_install as si
 
 SCHEMA = "copilot-extensions/supplementary-ownership"
 Holders = Callable[[Mapping[str, Mapping[str, Any]]], "list[str]"]
+Document = dict[str, dict[str, dict[str, Any]]]
 
 
 def _path(ctx: si.Context) -> Path:
     return ctx.receipts_path.with_name("ownership.json")
 
 
-def _load(ctx: si.Context, now: float) -> dict[str, dict[str, dict[str, Any]]]:
+def _load(ctx: si.Context, now: float) -> Document:
+    """Live records only; a missing document is empty and never created by reading."""
     try:
         document = json.loads(_path(ctx).read_bytes())
     except FileNotFoundError:
-        document = {}
-    if document and (not isinstance(document, dict) or document.get("schema") != SCHEMA):
+        document = {"schema": SCHEMA}
+    if not isinstance(document, dict) or document.get("schema") != SCHEMA:
         raise ValueError(f"unsupported supplementary ownership: {_path(ctx)}")
-    live: dict[str, dict[str, dict[str, Any]]] = {}
+    live: Document = {}
     for kind in ("leases", "retiring"):
-        records = document.get(kind, {}) if document else {}
+        records = document.get(kind, {})
         if not isinstance(records, dict):
             raise ValueError(f"unsupported supplementary ownership: {_path(ctx)}")
         live[kind] = {
             key: record for key, record in cast("dict[str, Any]", records).items()
-            if isinstance(record, dict) and isinstance(record.get("expires"), (int, float)) and record["expires"] > now
+            if isinstance(record, dict) and isinstance(record.get("token"), str)
+            and isinstance(record.get("expires"), (int, float)) and record["expires"] > now
         }
     return live
 
 
-def _write(ctx: si.Context, document: Mapping[str, Mapping[str, Any]]) -> None:
-    ctx.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+def _write(ctx: si.Context, document: Document) -> None:
     payload = json.dumps({"schema": SCHEMA, **document}, indent=2, sort_keys=True) + "\n"
     descriptor, temporary = tempfile.mkstemp(prefix=".ownership-", dir=ctx.state_dir)
     try:
@@ -70,52 +74,94 @@ def _locked(ctx: si.Context) -> Iterator[None]:
         yield
 
 
-def lease(ctx: si.Context, dependencies: Iterable[str], lifetime: float) -> tuple[str | None, str]:
-    """``(lease, "")`` when every installed dependency is still recorded and not being retired."""
-    wanted = sorted(set(dependencies))
+def _token() -> str:
+    return uuid.uuid4().hex
+
+
+def lease(
+    ctx: si.Context, *, installed: Iterable[str], publishing: Iterable[str],
+    recovered: Mapping[str, Mapping[str, Any]], lifetime: float,
+) -> tuple[str | None, str]:
+    """Lease an attempt's keys and publish its recovered receipts in one locked step.
+
+    ``installed`` keys must still be recorded; no leased key may be claimed for retirement.
+    Returns ``(token, "")``, or ``(None, reason)`` when the attempt must wait and re-plan.
+    """
+    required = set(installed)
+    keys = sorted(required | set(publishing) | set(recovered))
     with _locked(ctx):
         now = time.time()
         document = _load(ctx, now)
         receipts = si.load_receipts(ctx)
-        for key in wanted:
-            if key not in receipts:
+        for key in keys:
+            if key in required and key not in receipts:
                 return None, f"installed dependency {key} is no longer recorded"
             if key in document["retiring"]:
-                return None, f"installed dependency {key} is being retired"
-        identity = uuid.uuid4().hex
-        document["leases"][identity] = {"dependencies": wanted, "expires": now + max(lifetime, 0.0) + 60.0}
+                return None, f"{key} is being retired"
+        token = _token()
+        document["leases"][token] = {"token": token, "keys": keys, "expires": now + max(lifetime, 0.0) + 60.0}
         _write(ctx, document)
-        return identity, ""
+        if recovered:
+            try:
+                si.merge_receipts_locked(ctx, recovered)
+            except BaseException:
+                del document["leases"][token]
+                _write(ctx, document)
+                raise
+        return token, ""
 
 
-def release(ctx: si.Context, identity: str) -> None:
+def release(ctx: si.Context, token: str) -> None:
+    """Drop the caller's own lease; another owner's records are never touched."""
     with _locked(ctx):
         document = _load(ctx, time.time())
-        if document["leases"].pop(identity, None) is not None:
+        if document["leases"].pop(token, None) is not None:
             _write(ctx, document)
 
 
-def claim(ctx: si.Context, key: str, generation: object, holders: Holders, lifetime: float) -> str | None:
-    """Claim ``key`` for removal, or the reason it must be retained (re-checked under the lock)."""
+def _retain(
+    document: Document, receipts: Mapping[str, Mapping[str, Any]], key: str, generation: object,
+    holders: Holders,
+) -> str | None:
+    current = receipts.get(key)
+    if current is None or current.get("generation") != generation:
+        raise ValueError(f"receipt {key} changed concurrently; re-plan")
+    if key in document["retiring"]:
+        return "another retirement of it is in progress; retained"
+    found = holders(receipts)
+    if found:
+        return f"still installed: {', '.join(found)}; retained"
+    if any(key in record.get("keys", []) for record in document["leases"].values()):
+        return "an installation in progress depends on it; retained"
+    return None
+
+
+def claim(
+    ctx: si.Context, key: str, generation: object, holders: Holders, lifetime: float,
+) -> tuple[str | None, str]:
+    """Create-only claim on ``key`` for removal: ``(token, "")`` or ``(None, retain reason)``."""
     with _locked(ctx):
         now = time.time()
         document = _load(ctx, now)
-        receipts = si.load_receipts(ctx)
-        current = receipts.get(key)
-        if current is None or current.get("generation") != generation:
-            raise ValueError(f"receipt {key} changed concurrently; re-plan")
-        found = holders(receipts)
-        if found:
-            return f"still installed: {', '.join(found)}; retained"
-        if any(key in record.get("dependencies", []) for record in document["leases"].values()):
-            return "an installation in progress depends on it; retained"
-        document["retiring"][key] = {"expires": now + max(lifetime, 0.0) + 60.0}
+        reason = _retain(document, si.load_receipts(ctx), key, generation, holders)
+        if reason is not None:
+            return None, reason
+        token = _token()
+        document["retiring"][key] = {"token": token, "expires": now + max(lifetime, 0.0) + 60.0}
         _write(ctx, document)
-        return None
+        return token, ""
 
 
-def unclaim(ctx: si.Context, key: str) -> None:
+def preview(ctx: si.Context, key: str, generation: object, holders: Holders) -> str | None:
+    """``claim``'s decision without the lock or any write (for ``--dry-run``)."""
+    return _retain(_load(ctx, time.time()), si.load_receipts(ctx), key, generation, holders)
+
+
+def unclaim(ctx: si.Context, key: str, token: str) -> None:
+    """Drop the caller's own claim; a claim another owner holds now is left in place."""
     with _locked(ctx):
         document = _load(ctx, time.time())
-        if document["retiring"].pop(key, None) is not None:
+        record = document["retiring"].get(key)
+        if record is not None and record.get("token") == token:
+            del document["retiring"][key]
             _write(ctx, document)

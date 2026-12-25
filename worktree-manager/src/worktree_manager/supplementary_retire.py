@@ -29,6 +29,7 @@ from . import supplementary_roster as roster
 
 # (context, application name, owned install.py, removal workspace, timeout seconds) -> owner result
 Remove = Callable[[si.Context, str, Path, Path, float], Mapping[str, object]]
+Holders = Callable[[Mapping[str, Mapping[str, Any]]], list[str]]
 
 _RETIRED_STATES = frozenset({"disabled"})
 
@@ -302,23 +303,26 @@ def _holders(
     return holders
 
 
-def _claimed_retire(
-    ctx: si.Context, key: str, receipt: Mapping[str, Any], step: _Step, outcome: Outcome,
-    rows: Mapping[str, Mapping[str, object]], *, remove: Remove, timeout: float,
+def _owned_retire(
+    ctx: si.Context, key: str, receipt: Mapping[str, Any], step: _Step, outcome: Outcome, holders: Holders, *,
+    dry_run: bool, remove: Remove, timeout: float,
 ) -> None:
-    """Retire under an ownership claim re-checked against the latest receipts and leases.
+    """Retire under an owner-tokened claim re-checked against the latest receipts and records.
 
     The receipt snapshot is only a plan: an overlapping installation may have published a
-    dependent or leased this provider since. The claim is held, without the receipt lock, until
-    removal ends, so no installation can begin to depend on it meanwhile.
+    dependent or leased this receipt since, and another retirement may be removing it. The claim
+    is created only when none is live and is held, without the receipt lock, until removal ends;
+    only this run's token releases it. ``dry_run`` makes the same decision read-only.
     """
     from . import supplementary_ownership as ownership
 
+    generation = receipt.get("generation")
     try:
-        retained = ownership.claim(
-            ctx, key, receipt.get("generation"),
-            lambda fresh: _holders(key, set(fresh), fresh, rows), timeout,
-        )
+        if dry_run:
+            token, retained = None, ownership.preview(ctx, key, generation, holders)
+        else:
+            token, reason = ownership.claim(ctx, key, generation, holders, timeout)
+            retained = reason if token is None else None
     except (OSError, ValueError, TimeoutError) as error:
         outcome.action = "failed"
         outcome.reasons.append(f"retirement could not be claimed; retained: {error}")
@@ -327,11 +331,13 @@ def _claimed_retire(
         outcome.action = "retain"
         outcome.reasons.append(retained)
         return
+    if token is None:
+        return
     try:
         _retire_one(ctx, key, receipt, step, outcome, remove=remove, timeout=timeout)
     finally:
         try:
-            ownership.unclaim(ctx, key)
+            ownership.unclaim(ctx, key, token)
         except (OSError, ValueError, TimeoutError) as error:
             outcome.reasons.append(f"retirement claim expires on its own: {error}")
 
@@ -396,8 +402,15 @@ def retire(
             if step.action == "retain":
                 continue
             outcome.action = "retire"
-            if not dry_run:
-                _claimed_retire(ctx, key, receipts[key], step, outcome, by_id, remove=remove, timeout=timeout)
+            # Receipts this run already retired (or simulated retiring) no longer hold anything.
+            gone = set(receipts) - installed
+
+            def holding(fresh: Mapping[str, Mapping[str, Any]], key: str = key) -> list[str]:
+                return _holders(key, set(fresh) - gone, fresh, by_id)
+
+            _owned_retire(
+                ctx, key, receipts[key], step, outcome, holding, dry_run=dry_run, remove=remove, timeout=timeout,
+            )
             if outcome.action in {"retire", "retired"}:
                 installed.discard(key)
     for key in waiting:

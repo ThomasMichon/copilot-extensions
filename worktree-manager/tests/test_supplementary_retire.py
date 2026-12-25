@@ -396,29 +396,105 @@ def test_a_dependent_published_after_planning_keeps_its_provider(fx: Fixture) ->
     assert set(supplementary.load_receipts(fx.ctx)) == {ALPHA, BETA}
 
 
+def records(fx: Fixture, kind: str) -> dict[str, Any]:
+    return cast("dict[str, Any]", json.loads((fx.ctx.state_dir / "ownership.json").read_text(encoding="utf-8"))[kind])
+
+
+def snapshot(root: Path) -> dict[str, bytes]:
+    return {str(path.relative_to(root)): path.read_bytes() for path in sorted(root.rglob("*")) if path.is_file()}
+
+
 def test_a_provider_leased_by_an_installation_in_progress_is_retained(fx: Fixture) -> None:
     enable(fx, alpha=False, beta=False)
-    held, busy = ownership.lease(fx.ctx, [ALPHA], 60.0)
+    held, busy = ownership.lease(fx.ctx, installed=[ALPHA], publishing=[], recovered={}, lifetime=60.0)
     assert held is not None and busy == ""
+    leased = "an installation in progress depends on it; retained"
+    before = snapshot(fx.home)
+    preview = retire(fx, dry_run=True)
+    assert snapshot(fx.home) == before, "a dry run writes nothing"
     remover = Remover()
-    code, report = retire(fx, remover)
-    assert code == supplementary.EXIT_OK and remover.calls == [] and row(report)["action"] == "retain"
-    assert "an installation in progress depends on it; retained" in cast("list[str]", row(report)["reasons"])
-    assert supplementary.selected_declaration(fx.ctx, "alpha") is not None
+    # The preview makes the same ownership decision as the real run.
+    for code, result in (preview, retire(fx, remover)):
+        assert code == supplementary.EXIT_OK and row(result)["action"] == "retain"
+        assert leased in cast("list[str]", row(result)["reasons"])
+    assert remover.calls == [] and supplementary.selected_declaration(fx.ctx, "alpha") is not None
 
+    ownership.release(fx.ctx, "another-owner")
+    assert held in records(fx, "leases"), "only the owner's token releases its lease"
     ownership.release(fx.ctx, held)
     code, report = retire(fx, remover)
     assert code == supplementary.EXIT_OK and row(report)["action"] == "retired"
-    assert json.loads((fx.ctx.state_dir / "ownership.json").read_text(encoding="utf-8"))["retiring"] == {}
+    assert records(fx, "retiring") == {} and records(fx, "leases") == {}
+
+
+def test_overlapping_retirements_never_share_or_clear_a_claim(fx: Fixture) -> None:
+    enable(fx, alpha=False, beta=False)
+    nested: list[tuple[int, dict[str, object]]] = []
+    claims: list[dict[str, Any]] = []
+
+    class Overlapping(Remover):
+        def __call__(self, ctx: Context, name: str, installer: Path, workspace: Path, timeout: float) -> Mapping[str, object]:
+            # A second retire/update run starts while this removal is still running.
+            second = Remover()
+            nested.append(retire(fx, second))
+            assert second.calls == []
+            claims.append(dict(records(fx, "retiring")))
+            return super().__call__(ctx, name, installer, workspace, timeout)
+
+    code, report = retire(fx, Overlapping())
+    assert code == supplementary.EXIT_OK and row(report)["action"] == "retired"
+    second_code, second = nested[0]
+    assert second_code == supplementary.EXIT_OK and row(second)["action"] == "retain"
+    assert "another retirement of it is in progress; retained" in cast("list[str]", row(second)["reasons"])
+    assert list(claims[0]) == [ALPHA], "the second run left the first run's claim in place"
+    assert records(fx, "retiring") == {} and supplementary.load_receipts(fx.ctx) == {}
+
+
+def test_a_stale_owner_never_releases_a_live_claim(fx: Fixture) -> None:
+    generation = supplementary.load_receipts(fx.ctx)[ALPHA]["generation"]
+    token, reason = ownership.claim(fx.ctx, ALPHA, generation, lambda _receipts: [], 60.0)
+    assert token is not None and reason == ""
+    again, reason = ownership.claim(fx.ctx, ALPHA, generation, lambda _receipts: [], 60.0)
+    assert again is None and "another retirement" in reason
+    ownership.unclaim(fx.ctx, ALPHA, "stale-owner")
+    assert records(fx, "retiring")[ALPHA]["token"] == token
+    ownership.unclaim(fx.ctx, ALPHA, token)
+    assert records(fx, "retiring") == {}
 
 
 def test_an_installation_does_not_build_on_a_provider_being_retired(fx: Fixture) -> None:
-    assert ownership.claim(fx.ctx, ALPHA, supplementary.load_receipts(fx.ctx)[ALPHA]["generation"], lambda _r: [], 60.0) is None
+    generation = supplementary.load_receipts(fx.ctx)[ALPHA]["generation"]
+    token, _reason = ownership.claim(fx.ctx, ALPHA, generation, lambda _receipts: [], 60.0)
+    assert token is not None
     code, report = fx.install(BETA, timeout=1.0)
     assert code == supplementary.EXIT_FAILED and "being retired" in str(report["error"])
     assert BETA not in supplementary.load_receipts(fx.ctx)
 
-    ownership.unclaim(fx.ctx, ALPHA)
+    ownership.unclaim(fx.ctx, ALPHA, token)
     code, _report = fx.install(BETA)
     assert code == supplementary.EXIT_OK and supplementary.load_receipts(fx.ctx)[BETA]["dependencies"] == [ALPHA]
-    assert json.loads((fx.ctx.state_dir / "ownership.json").read_text(encoding="utf-8"))["leases"] == {}
+    assert records(fx, "leases") == {}
+
+
+def test_a_recovered_dependency_is_leased_until_its_dependent_is_published(fx: Fixture) -> None:
+    # Alpha's selected generation lost its receipt, so installing beta recovers it; a retirement
+    # under another selection during beta's construction must not remove the recovered alpha.
+    document = json.loads(fx.ctx.receipts_path.read_text(encoding="utf-8"))
+    del document["receipts"][ALPHA]
+    write(fx.ctx.receipts_path, document)
+    during: list[tuple[int, dict[str, object]]] = []
+    remover = Remover()
+
+    def overlapping_retirement() -> None:
+        assert ALPHA in supplementary.load_receipts(fx.ctx), "recovered with the lease, before construction"
+        enable(fx, alpha=False, beta=False)
+        during.append(retire(fx, remover))
+
+    fx.during_construct.append(overlapping_retirement)
+    code, report = fx.install(BETA)
+    assert code == supplementary.EXIT_OK, report
+    retire_code, retired = during[0]
+    assert retire_code == supplementary.EXIT_OK and row(retired)["action"] == "retain" and remover.calls == []
+    assert "an installation in progress depends on it; retained" in cast("list[str]", row(retired)["reasons"])
+    assert supplementary.selected_declaration(fx.ctx, "alpha") is not None
+    assert set(supplementary.load_receipts(fx.ctx)) == {ALPHA, BETA} and records(fx, "leases") == {}
