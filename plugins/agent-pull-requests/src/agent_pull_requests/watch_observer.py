@@ -333,16 +333,10 @@ class ReplayObserver:
         def capture_waiting_batch(reads: list[tuple[ObservationTarget, PRSnapshot | None]]) -> None:
             capture_batch(reads, on_committed=_complete_waiting_hints)
 
-        cycle_read_budget = (
-            _MAX_REPOSITORY_READS if self.native_read_burst_limit is None else self.native_read_burst_limit
-        )
+        cycle_read_budget = self.native_read_burst_limit or _MAX_REPOSITORY_READS
         waiting_reads = 0
-        selected_waiting, self._waiting_cursor, self._waiting_turn_toggle = _select_waiting_slice(
-            [t for t in waiting if (t.account, t.repo) in configured],
-            burst_limit=self.native_read_burst_limit,
-            cursor=self._waiting_cursor,
-            prefer_waiting_turn=self._waiting_turn_toggle,
-        )
+        paced = self._allowance.batch_size is not None
+        selected_waiting = [] if paced else self._waiting_slice(waiting, configured, self.native_read_burst_limit)
 
         def consume_waiting(binding: NativeObservationBinding) -> Document | None:
             nonlocal waiting_reads
@@ -407,11 +401,7 @@ class ReplayObserver:
             known_pairs=known_pairs,
         )
         seen.update(prepared)
-        remaining_cycle_budget = (
-            max(0, cycle_read_budget - waiting_reads)
-            if self.native_read_burst_limit is not None
-            else cycle_read_budget
-        )
+        remaining_cycle_budget = cycle_read_budget - waiting_reads if self.native_read_burst_limit else cycle_read_budget
         from .population_inventory_observer import publish_or_drain_inventory
         recovery_reads, drained_keys, early_result = publish_or_drain_inventory(
             self, repositories, inventories, prepared, prepared_ancestry,
@@ -428,12 +418,13 @@ class ReplayObserver:
             if key[2] not in inventories.get(key[0], {}).get("numbers", ())
         )
         inventoried = True
-        if self._allowance.batch_size is not None:
+        if paced:
+            selected_waiting = self._waiting_slice(waiting, qualified, max(0, remaining_cycle_budget - recovery_reads))
             for binding in self.bindings.values():
                 if (binding.account, binding.repo) in qualified:
                     if (waiting_result := consume_waiting(binding)) is not None:
                         return waiting_result
-            remaining_cycle_budget = max(0, cycle_read_budget - waiting_reads)
+            remaining_cycle_budget -= waiting_reads
         reconcile_pending_fn = getattr(repositories, "reconcile_pending_keys", None)
         pending_reconcile_keys: frozenset[TargetKey] = (
             self._disk_call(lambda: reconcile_pending_fn(**authority), **authority)
@@ -798,6 +789,15 @@ class ReplayObserver:
         resume: dict[str, TargetKey],
     ) -> tuple[list[TargetKey], list[TargetKey], int]:
         return _select_window_impl(all_keys, cursor, limit, resume, self._scope_id)
+
+    def _waiting_slice(
+        self, waiting: Iterable[ObservationTarget], configured: set[tuple[str, str]], limit: int | None,
+    ) -> list[ObservationTarget]:
+        selected, self._waiting_cursor, self._waiting_turn_toggle = _select_waiting_slice(
+            [target for target in waiting if (target.account, target.repo) in configured],
+            burst_limit=limit, cursor=self._waiting_cursor, prefer_waiting_turn=self._waiting_turn_toggle,
+        )
+        return selected
 
     def _advance_window(
         self, all_keys: list[TargetKey], rotated: list[TargetKey], window: list[TargetKey],

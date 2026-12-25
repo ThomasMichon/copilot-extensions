@@ -193,7 +193,9 @@ credential-free JSON object with `protocol`, `allowed`, `reason`, and `retry_at`
 authority: the non-preview credential command must recheck and record its own
 actual charge. A preflight refusal does not launch a native read or open a
 provider query fence. The latest `read_deferrals` are reported in the existing
-passive status snapshot without changing the readiness predicate.
+passive status snapshot, keyed by repository, without changing the readiness
+predicate. Large diagnostic sets remain in v2; v1 omits them rather than
+exceeding the legacy probe's document bound.
 
 The executing Worktrees binary must advertise
 `agent-worktrees.pr-read-admission/v1`. The credential command

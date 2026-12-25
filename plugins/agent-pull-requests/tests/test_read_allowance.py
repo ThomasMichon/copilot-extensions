@@ -17,6 +17,7 @@ from test_snapshot_batch_observer import native as native
 
 from agent_pull_requests import (
     inventory_query_native,
+    population_inventory_observer,
     read_allowance,
     repository_native,
     watch_observer,
@@ -116,7 +117,7 @@ def test_cold_rebuild_yields_with_durable_cursor_and_two_inventory_turns(
         if cycle == 1:
             assert result["read_deferrals"] == [{
                 "provider": "github", "class": "rebuild", "reason": "allowance_partition",
-                "retry_at": retry_at,
+                "retry_at": retry_at, "repository_key": github.account,
             }]
             assert batches == [(1, 2), (2,)]
             assert github.repository_identity is not None
@@ -267,6 +268,49 @@ def test_slow_preview_cannot_spend_the_cycle_deadline(
     assert bound is None and denial == read_allowance.Deferral("accounting_unavailable")
 
 
+@pytest.mark.parametrize(("recovery", "waiters"), [(0, 2), (3, 1), (4, 0)])
+def test_paced_waiters_use_only_their_post_recovery_share(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, native: Any, recovery: int, waiters: int,
+) -> None:
+    store, _, _, _, control = setup(tmp_path, monkeypatch, native)
+    control["numbers"] = []
+    selected = replace(binding(tmp_path), read_allowance=read_allowance.ReadAllowanceConfig(2))
+    owner = watch_observer.ReplayObserver(
+        store, bindings=(selected,), native_read_concurrency=1, native_read_burst_limit=4,
+    )
+    targets = [
+        ObservationTarget(selected.account, selected.repo, number, frozenset())
+        for number in range(1, 21)
+    ]
+    monkeypatch.setattr(store, "observation_targets", lambda **_kwargs: targets)
+    monkeypatch.setattr(watch_observer, "qualify_native", lambda *_a, **_kw: None)
+    phases: list[int] = []
+
+    def publish(*_args: object, **_kwargs: object) -> tuple[int, set[object], None]:
+        phases.append(0)
+        return recovery, set(), None
+
+    def consume(selected_targets: list[ObservationTarget], **_kwargs: object) -> dict[str, Any]:
+        if selected_targets:
+            phases.extend(target.number for target in selected_targets)
+        return {
+            "status": "observed", "observed": len(selected_targets),
+            "unavailable": 0, "unbound": 0,
+        }
+
+    def allow(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        value = {
+            "protocol": read_allowance.PROTOCOL, "allowed": True, "reason": "", "retry_at": None,
+        }
+        return subprocess.CompletedProcess(argv, 0, json.dumps(value), "")
+
+    monkeypatch.setattr(population_inventory_observer, "publish_or_drain_inventory", publish)
+    monkeypatch.setattr(owner, "_consume", consume)
+    monkeypatch.setattr(read_allowance, "run_observation_command", allow)
+    owner.cycle(expires_at=int(store.clock()) + 60)
+    assert phases == list(range(waiters + 1))
+
+
 @pytest.mark.parametrize("extra_unresolved_attempt", [False, True])
 def test_native_deferral_settles_only_a_proven_batch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, native: Any,
@@ -374,6 +418,9 @@ def test_passive_coverage_uses_the_committed_inventory_binding_retry(
     monkeypatch.setattr(read_allowance, "run_observation_command", preview)
     result = owner.cycle(expires_at=now + 30)
     assert result["unavailable"] == 2
+    assert {
+        row["repository_key"]: row["retry_at"] for row in result["read_deferrals"]
+    } == {binding.account: now + 60 * index + 0.1 for index, binding in enumerate(bindings, 1)}
     coverage = owner.passive_view.coverage(expires_at=now + 30, checkpoint=None)
     assert [(row["limiting_reason"], row["next_eligible_at"]) for row in coverage] == [
         ("local_admission", now + 61), ("local_admission", now + 121),

@@ -147,7 +147,7 @@ class ReadAllowance:
         self.hinted: set[TargetKey] = set()
         self._lock = Lock()
         self._holds: dict[tuple[tuple[str, ...], ReadClass], tuple[Deferral, float]] = {}
-        self._cycle_deferrals: dict[tuple[str, ReadClass], Deferral] = {}
+        self._cycle_deferrals: dict[tuple[str, str, ReadClass], Deferral] = {}
 
     def begin_cycle(self) -> None:
         self.cold.clear()
@@ -215,7 +215,7 @@ class ReadAllowance:
         if identity is None or binding.credential_command is None:
             raise ValueError("read allowance requires selected repository identity and command")
         bucket = (binding.credential_command, lane)
-        status_bucket = (identity.provider, lane)
+        status_bucket = (identity.provider, binding.account, lane)
         checkpoint()
         if (held := self.held(binding, lane)) is not None:
             return None, held
@@ -253,7 +253,7 @@ class ReadAllowance:
             hold = self._holds.get((argv, lane))
             if hold is None or self.clock() >= hold[1]:
                 return None
-            self._cycle_deferrals[(identity.provider, lane)] = hold[0]
+            self._cycle_deferrals[(identity.provider, binding.account, lane)] = hold[0]
             return hold[0]
 
     def held_scope(self, binding: NativeObservationBinding, lane: ReadClass) -> str | None:
@@ -280,15 +280,15 @@ class ReadAllowance:
                 previous if previous is not None and previous[1] > retry else (denial, retry)
             )
             self._holds[(argv, lane)] = selected
-            self._cycle_deferrals[(identity.provider, lane)] = selected[0]
+            self._cycle_deferrals[(identity.provider, binding.account, lane)] = selected[0]
 
     def deferrals(self) -> list[dict[str, object]]:
         return [
             {
-                "provider": provider, "class": lane,
+                "provider": provider, "repository_key": repository_key, "class": lane,
                 "reason": denial.reason, "retry_at": denial.retry_at,
             }
-            for (provider, lane), denial in sorted(self._cycle_deferrals.items())
+            for (provider, repository_key, lane), denial in sorted(self._cycle_deferrals.items())
         ]
 
     def rebuild_budget(self, available: int, cold: int, *, protect_watch: bool) -> int:
