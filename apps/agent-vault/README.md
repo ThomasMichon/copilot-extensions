@@ -2,6 +2,9 @@
 
 [Configuration reference](docs/configuration.md)
 
+[OCI registry credentials](docs/registry-credentials.md) describes the
+read-only Docker-protocol helper and repository-scoped Skopeo copy command.
+
 [Opt-in federated account-source relay](docs/federated-relay.md) documents the
 existing service's Controller-channel source slice and its remaining native
 distribution/adoption gates. Local-only setup remains independent.

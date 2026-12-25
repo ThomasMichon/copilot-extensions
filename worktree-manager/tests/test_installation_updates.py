@@ -166,8 +166,11 @@ def engine_cells(
     selected: list[str] = []
     resolutions: list[dict[str, str]] = []
 
-    def resolve(plugin: str, *, environment: dict[str, str]) -> tuple[list[str], Path] | None:
+    def resolve(
+        plugin: str, *, environment: dict[str, str], allow_shared_application: bool = False,
+    ) -> tuple[list[str], Path] | None:
         assert plugin == "agent-worktrees"
+        assert allow_shared_application
         resolutions.append(dict(environment))
         for name, context in contexts.items():
             if all(environment.get(key) == value for key, value in context.items()):
@@ -210,7 +213,7 @@ def manager_request(
     monkeypatch.setattr(update_driver_cli, "_source_key", lambda: "manager-source")
     monkeypatch.setattr(update_driver, "runtime_command", lambda module, args=(): (("/fixture/python", "-m", module, *args), {}))
     monkeypatch.setattr(update_driver, "enqueue", enqueue)
-    monkeypatch.setattr(update_driver, "status", lambda: (request,) if calls else ())
+    monkeypatch.setattr(update_driver, "status", lambda **kwargs: (request,) if calls else ())
     monkeypatch.setattr(update_driver, "ensure_worker", lambda *a, **k: None)
     monkeypatch.setattr(update_driver, "wait", lambda *a, **k: pytest.fail("detached submission waited"))
     monkeypatch.setattr(ui.engine_client, "run_engine_passthrough", lambda *a, **k:
@@ -284,7 +287,7 @@ def test_same_automatic_plugin_submissions_refresh_only_their_addressed_engine_c
     request.state = "running"
     assert calls[0].source == calls[1].source == "manager-source"
     assert dict(calls[0].context) != dict(calls[1].context)
-    monkeypatch.setattr(update_driver, "status", lambda: (first, request))
+    monkeypatch.setattr(update_driver, "status", lambda **kwargs: (first, request))
     for cell, activity, expected, excluded in (
         ("cell-b", "running", request.id, first.id),
         ("cell-a", "failed", first.id, request.id),
@@ -338,7 +341,7 @@ def test_history_resolves_each_distinct_saved_context_once_per_refresh(
         )
         for index in range(3)
     )
-    monkeypatch.setattr(update_driver, "status", lambda: requests)
+    monkeypatch.setattr(update_driver, "status", lambda **kwargs: requests)
     root = str(engine_cells.roots["cell-a"])
     for refresh in (1, 2):
         operations = READ_OPERATIONS(engine_source=root)
@@ -385,7 +388,7 @@ def test_manager_only_history_does_not_depend_on_engine_cell_or_saved_context(
     plugin = SimpleNamespace(**vars(request))
     plugin.spec = replace(request.spec, argv=("--target", "guide"))
     plugin.id = "unattributable-plugin-request"
-    monkeypatch.setattr(update_driver, "status", lambda: (request, plugin))
+    monkeypatch.setattr(update_driver, "status", lambda **kwargs: (request, plugin))
     engine_cells.select("cell-b")
     rows = {row["id"]: row for row in ui.inventory()["entries"]}
     row = rows["worktree-manager"]
@@ -467,6 +470,64 @@ def test_default_root_submission_history_uses_real_resolver_without_inheriting_c
     row = next(row for row in ui.inventory()["entries"] if row["id"] == "guide")
     assert row["activity"] == "unknown"
     assert "Durable update attribution unavailable" in row["card"]["body"]
+
+
+def test_targeted_history_uses_the_selected_application_engine(
+    manager_request: tuple[SimpleNamespace, list[RequestSpec]], monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import update_driver
+    from agent_worktrees import update_driver_cli as engine_receiver
+    from _installation_context_fixtures import patch_profile, write_json, write_slot
+
+    request, calls = manager_request
+    home = tmp_path / "profile"
+    state = tmp_path / "state"
+    suite = state / ".copilot-extensions"
+    app = suite / "apps" / "agent-worktrees"
+    legacy = state / ".agent-worktrees"
+    for root in (legacy, app):
+        write_slot(root / "versions" / "1.0.0", windows=os.name == "nt")
+        (root / "current-version").write_text("1.0.0", encoding="utf-8")
+    write_json(legacy / "deploy-manifest.json", {
+        "service": "agent-worktrees", "source": {"plugin": "agent-worktrees"},
+    })
+    write_json(app / "versions" / "1.0.0" / "application.json", {"name": "agent-worktrees"})
+    (suite / "install-footprint").write_text("new\n", encoding="utf-8")
+    profile_selector = home / ".copilot-extensions" / "install-footprint"
+    profile_selector.parent.mkdir(parents=True)
+    profile_selector.write_text("new\n", encoding="utf-8")
+    patch_profile(monkeypatch, agent_plugin_runtime, home)
+    monkeypatch.setattr(agent_plugin_runtime, "resolve_installed_plugin_invocation", RESOLVE_ENGINE_INVOCATION)
+    profile_key = "USERPROFILE" if os.name == "nt" else "HOME"
+    monkeypatch.setenv(profile_key, str(home))
+    monkeypatch.setenv("AGENT_HOME", str(state))
+    for key in ("COPILOT_EXTENSIONS_CONTEXT", "AGENT_WORKTREES_UPDATE_CONTEXT", "AGENT_WORKTREES_PAYLOAD_ROOT"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(ui.engine_client, "inherited_engine_command", lambda: None)
+    monkeypatch.delenv("COPILOT_EXTENSIONS_TOOLCHAIN_CONFIG", raising=False)
+    monkeypatch.delenv("COPILOT_EXTENSIONS_TOOLCHAIN_REQUEST", raising=False)
+    monkeypatch.chdir(tmp_path)
+    assert _submit_automatic("guide") == 0
+    context = calls[0].context
+    assert profile_key not in dict(context)
+    with update_driver_cli._request_environment(context), engine_receiver._execution_context(context):
+        assert os.environ[profile_key] == str(home)
+        command = ui.engine_client.installed_engine_command()
+        assert command is not None and Path(command[0]).is_relative_to(app)
+    queue_root = home / ".copilot-extensions" / "update-driver"
+    monkeypatch.setattr(update_driver, "default_root", lambda: queue_root)
+
+    def status(*, root: Path) -> tuple[SimpleNamespace, ...]:
+        assert root == queue_root
+        return (request,)
+
+    monkeypatch.setattr(update_driver, "status", status)
+    monkeypatch.setenv(profile_key, str(tmp_path / "viewer"))
+    request.state, request.exit_code = "completed", 0
+    assert READ_OPERATIONS(engine_source=str(app.resolve()))["guide"]["state"] == "succeeded"
+    assert "guide" not in READ_OPERATIONS(engine_source=str(legacy.resolve()))
+    assert os.environ[profile_key] == str(tmp_path / "viewer")
 
 
 def test_missing_engine_identity_reports_plugin_unknown_without_affecting_manager(
@@ -604,7 +665,7 @@ def test_durable_history_distinguishes_acceptance_running_failure_and_completion
     log = tmp_path / "operation.log"
     log.write_text("Building selected guide payload")
     request = SimpleNamespace(spec=spec, id="fixture-operation", state="pending", exit_code=None, error=None, log_path=log)
-    monkeypatch.setattr(update_driver, "status", lambda: (request,))
+    monkeypatch.setattr(update_driver, "status", lambda **kwargs: (request,))
     def read() -> dict[str, dict[str, Any]]:
         return ui._operations(engine_source="selected-source")
 
@@ -652,7 +713,7 @@ def test_engine_history_is_attributed_only_to_selected_execution_source(
         spec=SimpleNamespace(backend="engine", source="/selected/engine", argv=("--target=guide",)),
         id="engine-operation", state="running", exit_code=None, error=None, log_path=tmp_path / "log",
     )
-    monkeypatch.setattr(update_driver, "status", lambda: (request,))
+    monkeypatch.setattr(update_driver, "status", lambda **kwargs: (request,))
     monkeypatch.setattr(ui.engine_client, "run_json", lambda *a, **k: {
         "contract": 1, "execution_source": "/selected/engine", "entries": [dict(inventory)],
     })

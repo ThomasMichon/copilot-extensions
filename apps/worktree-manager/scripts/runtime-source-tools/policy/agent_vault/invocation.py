@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 import json
 import os
+import sys
 from pathlib import Path
 from typing import Any, TypedDict
 
@@ -225,6 +226,8 @@ def invocation_contract() -> InvocationContract:
             "authenticated-curl-exact-path-v1",
             "authenticated-curl-allowed-methods-v1",
             "credential-read-require-running-v1",
+            "registry-credential-helper-v1",
+            *(["registry-copy-skopeo-v1"] if sys.platform == "linux" else []),
             "prepared-application-no-service-v1",
             "windows-machine-cache-v1",
             CACHE_TARGET_CAPABILITY,

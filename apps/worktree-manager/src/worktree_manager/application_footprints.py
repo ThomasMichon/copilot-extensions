@@ -263,12 +263,6 @@ def _selector_path(home: Path | None = None) -> Path:
     return (Path.home() if home is None else home) / ".copilot-extensions" / "install-footprint"
 
 
-def _selector_member(path: Path, expected: Callable[[int], bool]) -> None:
-    info = path.lstat()
-    if not expected(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
-        raise ValueError(f"invalid install footprint selector: {path} must be an ordinary path")
-
-
 def install_footprint(home: Path | None = None) -> str:
     """The profile's install-footprint selector: ``legacy`` unless it opts in with ``new``.
 
@@ -276,25 +270,9 @@ def install_footprint(home: Path | None = None) -> str:
     optional newline) is refused rather than guessed. ``home`` defaults to the current
     profile.
     """
-    path = _selector_path(home)
-    try:
-        # Only the selector directory and file must be ordinary; the profile's own
-        # ancestors (e.g. a symlinked /home) are the operator's, as in the bootstraps.
-        _selector_member(path.parent, stat.S_ISDIR)
-        _selector_member(path, stat.S_ISREG)
-        with path.open("rb") as stream:
-            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-                raise ValueError(f"install footprint selector must be a regular file: {path}")
-            value = stream.read(9)
-    except FileNotFoundError:
-        value = b"legacy"
-    if value in (b"new", b"new\n", b"new\r\n"):
-        return "new"
-    if value in (b"legacy", b"legacy\n", b"legacy\r\n"):
-        return "legacy"
-    raise ValueError(
-        f"invalid install footprint selector {path}: expected 'new' or 'legacy', found {value!r}"
-    )
+    from .agent_plugin_runtime import read_install_footprint
+
+    return read_install_footprint(Path.home() if home is None else home)
 
 
 def _require_opt_in() -> None:

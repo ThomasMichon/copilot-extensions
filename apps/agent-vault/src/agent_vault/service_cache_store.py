@@ -144,7 +144,7 @@ class ServiceCacheStore:
 
     def record(
         self, entry: str, field: str = "password", *, max_age_seconds: int | None = None,
-        canonical: bool = False,
+        canonical: bool = False, readonly: bool = False,
     ) -> dict[str, Any] | None:
         if not cache_enabled():
             return None
@@ -157,6 +157,8 @@ class ServiceCacheStore:
             _counter(store)
             legacy = _legacy_records(store, entry, field)
             if any("rotation" in record for _path, _attribute, record in legacy):
+                if readonly:
+                    raise CacheProtectionError("Protected service cache has a pending rotation")
                 # A later rollback must not resurrect a revoked service value.
                 if self._discard(records, entry, field):
                     service_cache_epochs.revoke(self.persistent._root_dir, self.database, entry, field)

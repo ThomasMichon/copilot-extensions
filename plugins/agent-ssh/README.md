@@ -56,6 +56,12 @@ network-backed retained-source qualification under #5379 remain separate.
 The backend-free [command controls](tests/README.md) cover raw and materialized
 payloads without opening connections or modifying SSH configuration.
 
+An explicit legacy install or update keeps the matching built-in transport
+payload with its completed runtime slot. The ordinary shim can then resolve
+built-in transports with self-provisioning disabled. It verifies the retained
+payload before use; it does not follow a deploy manifest's source path.
+This does not replace the first-use snapshot used by `stamp`.
+
 Standalone early installer helpers select the exact managed installer Python
 through the existing UV bootstrap owner, not ambient Python, launcher
 registrations or the application runtime. Explicit `install`, `update` and

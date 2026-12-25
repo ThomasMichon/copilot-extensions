@@ -679,6 +679,15 @@ if 'fleet' in extra_pins.get('agent-index-service', []):
 print(json.dumps({'validated': True, 'versions': {n: installed[n].version for n in pins}}))
 """
 
+_CPU_QUERY_PROBE = """
+import torch
+if torch.version.cuda is not None or torch.version.hip is not None:
+    raise RuntimeError('CPU query staging requires a CPU-only torch build')
+importlib.import_module('sentence_transformers')
+from agent_index_engine.query_embedder import InProcessQueryEmbedder
+assert callable(InProcessQueryEmbedder)
+"""
+
 
 def _copy(source: Path, target: Path, expected: str) -> None:
     _path(source, file=True)
@@ -710,7 +719,9 @@ def _receipt(
         "descriptor_sha256", "lock_sha256", "build_policy_sha256",
     }
     if (
-        not isinstance(value, dict) or set(value) != keys or value["schema"] != _SCHEMA
+        not isinstance(value, dict) or set(value) not in (keys, keys | {"profile"})
+        or value.get("profile", "native") not in ("native", "cpu-query")
+        or value["schema"] != _SCHEMA
         or type(value["schema_version"]) is not int or value["schema_version"] != 1
         or value["version"] != version
         or re.fullmatch(r"[0-9a-f]{40}", str(value["source_commit"])) is None
@@ -726,6 +737,7 @@ def _receipt(
         return None
     descriptor = verify_descriptor(
         slot / "artifacts" / "release.json", expected_source_commit=value["source_commit"],
+        profile=value.get("profile", "native"),
     )
     if (
         _hash(_json(descriptor)) != value["descriptor_sha256"]
@@ -748,10 +760,12 @@ def _result(
 
 def stage_candidate(
     descriptor_path: Path, *, expected_source_commit: str, install_root: Path,
-    host_config_path: Path, build: NativeBuildConfig,
+    host_config_path: Path, build: NativeBuildConfig, profile: str = "native",
 ) -> dict[str, Any]:
     """Build a new final-path runtime; never activate or repair an existing slot."""
     try:
+        if profile not in ("native", "cpu-query"):
+            raise CandidateError("native staging profile must be native or cpu-query")
         root = _host_root(install_root, host_config_path)
         inputs = [_path(path, file=True) for path in (
             descriptor_path, build.python, build.uv, build.third_party_lock, build.uv_config,
@@ -760,10 +774,15 @@ def stage_candidate(
         if any(_overlap(root, path) for path in (*inputs, descriptor_path.parent)):
             raise CandidateError("install root overlaps bundle/tool/build-policy inputs")
         descriptor = verify_descriptor(
-            descriptor_path, expected_source_commit=expected_source_commit,
+            descriptor_path, expected_source_commit=expected_source_commit, profile=profile,
         )
         lock_bytes, config_bytes = _bytes(lock_path), _bytes(config_path)
         pins = _lock_requirements(lock_bytes)
+        if profile == "cpu-query" and (
+            set(pins) & {item["distribution"] for item in descriptor["artifacts"]}
+            or not {"torch", "sentence-transformers"} <= pins.keys()
+        ):
+            raise CandidateError("CPU query lock must pin inference dependencies without first-party overrides")
         _uv_policy(config_bytes)
         platform = _platform_environment()
         policy = {
@@ -774,6 +793,7 @@ def stage_candidate(
         }
         receipt = {
             "schema": _SCHEMA, "schema_version": 1, "version": descriptor["service_version"],
+            **({"profile": profile} if profile != "native" else {}),
             "source_commit": descriptor["source_commit"],
             "descriptor_sha256": _hash(_json(descriptor)), "lock_sha256": _hash(lock_bytes),
             "build_policy_sha256": _hash(_json(policy)),
@@ -831,7 +851,7 @@ def stage_candidate(
                 snapshot = artifacts / "release.json"
                 _write(snapshot, descriptor)
                 if verify_descriptor(
-                    snapshot, expected_source_commit=expected_source_commit,
+                    snapshot, expected_source_commit=expected_source_commit, profile=profile,
                 ) != descriptor:
                     raise CandidateError("snapshotted release differs from verified input")
                 (artifacts / "third-party.txt").write_bytes(lock_bytes)
@@ -879,7 +899,8 @@ def stage_candidate(
                         req = Requirement(re.split(r"\s+--hash=", line.strip())[0])
                         extras[canonicalize_name(req.name)] = sorted(req.extras)
                 env["STAGING_EXPECTED_EXTRAS"] = json.dumps(extras)
-                output = _run([str(interpreter), "-I", "-B", "-c", _PROBE],
+                probe_code = _PROBE + (_CPU_QUERY_PROBE if profile == "cpu-query" else "")
+                output = _run([str(interpreter), "-I", "-B", "-c", probe_code],
                               cwd=slot, env=env, deadline=deadline)
                 probe = json.loads(output, object_pairs_hook=_unique)
                 if (

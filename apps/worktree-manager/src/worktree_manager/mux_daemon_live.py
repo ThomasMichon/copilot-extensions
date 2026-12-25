@@ -49,7 +49,9 @@ def read_lock_data(path: Path) -> dict[str, Any] | None:
 def _agent_worktrees_root() -> Path | None:
     from . import agent_plugin_runtime
 
-    slot = agent_plugin_runtime.resolve_installed_plugin_slot("agent-worktrees")
+    slot = agent_plugin_runtime.resolve_installed_plugin_slot(
+        "agent-worktrees", allow_shared_application=True,
+    )
     if slot is None:
         return None
     return slot.parent.parent
