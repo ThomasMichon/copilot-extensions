@@ -157,10 +157,20 @@ def _state(w: dict[str, Any]) -> str:
 
     interpreted = prune.interpret_descriptor_payload(w.get("closure"))
     landed = ("FINAL", "MERGED", *QUALIFIED_STYLES)
+    st = (w.get("state") or "").lower()
+    if st not in ("gone", "dehydrated", "unknown") and not w.get("branch_drift"):
+        prs = w.get("prs")
+        if not isinstance(prs, list):
+            pr = w.get("pr")
+            prs = [pr] if isinstance(pr, dict) and pr.get("state") != "creating" else None
+        open_pr = interpreted["label"] == "PR" if prs is None else any(
+            isinstance(pr, dict) and pr.get("state") in ("open", "active") and pr.get("number")
+            for pr in prs
+        )
+        if open_pr:
+            return "PR"
     if interpreted.get("finalized_display"):
         return "FINAL"
-    if interpreted["supported"] and interpreted["label"] == "PR":
-        return "PR"
     # A live process owns the worktree regardless of a cached or concurrently
     # derived git/tracking state. Check this before the explicit ``state`` field
     # so a first-paint WIP/FINAL cannot hide a live PID lock.
@@ -171,7 +181,6 @@ def _state(w: dict[str, Any]) -> str:
         return "ACTIVE"
     if w.get("session_lock_observation_unavailable"):
         return "UNKNOWN"
-    st = (w.get("state") or "").lower()
     if st:
         if st == "active" and lock_observed:
             return "UNKNOWN"

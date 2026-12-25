@@ -254,6 +254,11 @@ def test_own_pr_lifecycle_agrees_across_surfaces(
         engine_row = engine_derive.norm(row, "host", "wsl")
         assert engine_row["state"] == "PR"
         assert engine_derive.bucket([engine_row]) == ([engine_row], [], [])
+        row.pop("closure")
+        assert derive.norm(row, "host", "wsl")["state"] == "PR"
+        cached_engine_row = engine_derive.norm(row, "host", "wsl")
+        assert cached_engine_row["state"] == "PR"
+        assert engine_derive.bucket([cached_engine_row]) == ([cached_engine_row], [], [])
 
 
 @pytest.mark.parametrize(("pr_state", "expected"), [("closed", "UNUSED"), ("merged", "MERGED")])
@@ -289,9 +294,10 @@ def test_picker_reconcile_does_not_promote_a_drifted_checkout() -> None:
 @pytest.mark.parametrize(("child_state", "expected"), [
     ("dirty", "DIRTY*"), ("wip", "WIP*"), ("unknown", "MERGED*"),
 ])
+@pytest.mark.parametrize("state", [git_ops.WorktreeState.UNUSED, git_ops.WorktreeState.COMPLETED])
 def test_landed_pr_keeps_downstream_source_warning(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
-    child_state: str, expected: str,
+    child_state: str, expected: str, state: git_ops.WorktreeState,
 ) -> None:
     rec = _rec(
         status="active", prs=[tracking.PRRecord(state="merged", branch="pr/topic", number=17)],
@@ -299,7 +305,6 @@ def test_landed_pr_keeps_downstream_source_warning(
     )
     child = _rec(worktree_id="child", repo="example", status="active", git_state=child_state)
     monkeypatch.setattr(tracking, "load_record_by_id", lambda *a, **k: child)
-    state = git_ops.WorktreeState.UNUSED
     row = m._worktree_to_dict(rec, state_info=git_ops.WorktreeStateInfo(state, fetch_requested=True))
     assert row["closure"]["display"]["aggregate"]["label"] == expected
     assert derive.norm(row, "host", "wsl")["state"] == expected
