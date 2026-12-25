@@ -2079,6 +2079,15 @@ def pr_ready(
     if record is None:
         return {**base, "error": f"No tracking record found for '{worktree_id}'."}
 
+    from .providers.shadow_only import pr_ready_shadow_preflight
+
+    preflight_err = pr_ready_shadow_preflight(
+        record, config, base=base, pr_number=pr_number,
+        target_repo=target_repo, pr_to_dict=_pr_to_dict,
+    )
+    if preflight_err is not None:
+        return preflight_err
+
     _reconcile_active_pr(record, config)
     if pr_number is not None:
         pr = next((p for p in record.prs if p.number == pr_number), None)
@@ -2109,9 +2118,7 @@ def pr_ready(
 
     try:
         from . import providers
-        from .providers.shadow_only import enforce_mutation_allowed
 
-        enforce_mutation_allowed("pr_ready", provider=provider_name, shadow_only=prcfg.shadow_only)
         provider = providers.get_provider(provider_name)
         token = providers.account_token_for_slug(repo, prcfg)
         snap = provider.get_snapshot(

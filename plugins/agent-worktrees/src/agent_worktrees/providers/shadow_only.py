@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import os
+from typing import Any
 
 from .base import ProviderError
 
@@ -76,6 +78,59 @@ def enforce_ado_mutation_allowed(
     )
 
 
+def pr_ready_shadow_preflight(
+    record: Any,
+    config: Any,
+    *,
+    base: dict[str, Any],
+    pr_number: int | None = None,
+    target_repo: str | None = None,
+    pr_to_dict: Callable[[Any], dict[str, Any]],
+) -> dict[str, Any] | None:
+    """Refuse ``pr_ready`` before reconciliation acquires credentials or calls the provider."""
+    from .. import pr_config
+
+    prcfg = config.default_repo.pr
+    selected = (
+        next((p for p in record.prs if p.number == pr_number), None)
+        if pr_number is not None
+        else record.active_pr()
+    )
+    candidate = selected if selected is not None else record.active_pr()
+    repo = target_repo or (candidate.repo if candidate is not None else "") or record.repo or ""
+    resolved_pr = prcfg
+    if repo:
+        res = pr_config.resolve_repo_config_for_slug(config, repo)
+        if res.resolved and res.repo_config is not None:
+            resolved_pr = res.repo_config.pr
+    provider_name = (
+        (candidate.provider if candidate is not None else "")
+        or getattr(resolved_pr, "provider", "")
+        or getattr(prcfg, "provider", "")
+        or "gitea"
+    )
+    effective_shadow = (
+        bool(getattr(prcfg, "shadow_only", False))
+        or bool(getattr(resolved_pr, "shadow_only", False))
+    )
+    try:
+        enforce_mutation_allowed(
+            "pr_ready",
+            provider=provider_name,
+            shadow_only=effective_shadow,
+        )
+    except ShadowOnlyMutationBlockedError as exc:
+        out: dict[str, Any] = {**base}
+        if candidate is not None:
+            out.update(pr_to_dict(candidate))
+        if repo:
+            out["repo"] = repo
+        out["provider"] = provider_name
+        out["error"] = str(exc)
+        return out
+    return None
+
+
 __all__ = [
     "SHADOW_ONLY_ENV",
     "SHADOW_ONLY_ERROR_CODE",
@@ -84,4 +139,5 @@ __all__ = [
     "enforce_mutation_allowed",
     "is_shadow_only_enabled",
     "parse_shadow_only_flag",
+    "pr_ready_shadow_preflight",
 ]

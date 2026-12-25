@@ -253,3 +253,307 @@ def test_pr_ops_create_pr_and_pr_merge_block_when_shadow_only_enabled(
         pr_merge.merge_one(gh_shadow_cfg.default_repo.pr, "octo/demo", 7, apply=True)
     assert merge_exc.value.code == SHADOW_ONLY_ERROR_CODE
     assert merge_exc.value.provider == "github"
+
+
+def test_pr_author_cli_capabilities_reports_shadow_only() -> None:
+    from agent_worktrees import pr_author_cli
+
+    live_cfg = _make_config("github", "octo/demo", shadow_only=False)
+    shadow_cfg = _make_config("github", "octo/demo", shadow_only=True)
+    assert pr_author_cli.capabilities(live_cfg, "octo/demo")["shadow_only"] is False
+    assert pr_author_cli.capabilities(shadow_cfg, "octo/demo")["shadow_only"] is True
+
+
+@pytest.mark.parametrize("mode", ["env", "config"])
+def test_author_entrypoints_metadata_readiness_nudge_thread_block_in_shadow_only(
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    from agent_worktrees import (
+        pr_metadata,
+        pr_readiness,
+        pr_reviewer_request,
+        pr_thread_resolution,
+    )
+
+    monkeypatch.delenv(SHADOW_ONLY_ENV, raising=False)
+    if mode == "env":
+        monkeypatch.setenv(SHADOW_ONLY_ENV, "1")
+    shadow = mode == "config"
+
+    def forbidden(*_a: Any, **_k: Any) -> Any:
+        pytest.fail("shadow_only must block before provider lookup or credential acquisition")
+
+    monkeypatch.setattr(providers_pkg, "get_provider", forbidden)
+    monkeypatch.setattr(providers_pkg, "account_token_for_slug", forbidden)
+
+    # 1. pr_metadata.update across GitHub, Gitea, and Azure DevOps
+    for provider_name, repo in (("github", "octo/demo"), ("gitea", "org/app"), ("azure-devops", "Proj/App")):
+        meta_cfg = _make_config(provider_name, repo, shadow_only=shadow)
+        meta_res = pr_metadata.update(meta_cfg, repo, 11, title="New title")
+        assert meta_res["ok"] is False
+        assert meta_res["provider"] == provider_name
+        assert meta_res["reason"] == "preflight-refused"
+        assert SHADOW_ONLY_ERROR_CODE in meta_res["error"]
+
+    # 2. pr_readiness.ready across GitHub and Azure DevOps
+    for provider_name, repo in (("github", "octo/demo"), ("azure-devops", "Proj/App")):
+        ready_cfg = _make_config(provider_name, repo, shadow_only=shadow)
+        ready_res = pr_readiness.ready(ready_cfg, repo, 11)
+        assert ready_res["ok"] is False
+        assert ready_res["provider"] == provider_name
+        assert SHADOW_ONLY_ERROR_CODE in ready_res["error"]
+
+    # 3. pr_reviewer_request.nudge on GitHub (with reviewer configured)
+    nudge_cfg = _make_config("github", "octo/demo", shadow_only=shadow)
+    nudge_pr = replace(nudge_cfg.default_repo.pr, reviewer="copilot")
+    nudge_cfg = replace(nudge_cfg, repos={"target": replace(nudge_cfg.default_repo, pr=nudge_pr)})
+    nudge_res = pr_reviewer_request.nudge(nudge_cfg, "octo/demo", 11)
+    assert nudge_res["ok"] is False
+    assert nudge_res["provider"] == "github"
+    assert SHADOW_ONLY_ERROR_CODE in nudge_res["error"]
+
+    # 4. pr_thread_resolution.resolve (both resolve and reopen) on GitHub and Azure DevOps
+    fp = "sha256:" + ("a" * 64)
+    for provider_name, repo, thread_id in (
+        ("github", "octo/demo", "PRRT_kwDOThread1"),
+        ("azure-devops", "Proj/App", 42),
+    ):
+        thread_cfg = _make_config(provider_name, repo, shadow_only=shadow)
+        for reopening in (False, True):
+            tr_res = pr_thread_resolution.resolve(
+                thread_cfg,
+                repo,
+                11,
+                thread_id,
+                operation_id="op-tr-1",
+                expected_candidate=fp,
+                expected_thread=fp,
+                reopening=reopening,
+            )
+            assert tr_res["ok"] is False
+            assert tr_res["provider"] == provider_name
+            assert tr_res["reason"] == "preflight-refused"
+            assert SHADOW_ONLY_ERROR_CODE in tr_res["error"]
+
+
+@pytest.mark.parametrize("mode", ["env", "config"])
+def test_selected_publication_blocks_submit_in_shadow_only_while_preview_and_recover_work(
+    pr_repo: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    from agent_worktrees.pr_selected_publication import PROTOCOL
+
+    monkeypatch.delenv(SHADOW_ONLY_ENV, raising=False)
+    if mode == "env":
+        monkeypatch.setenv(SHADOW_ONLY_ENV, "1")
+
+    config, wid, _wt, _ = pr_repo
+    repo_key = next(iter(config.repos))
+    ado_pr = replace(
+        config.default_repo.pr,
+        provider="azure-devops",
+        api_base="https://dev.azure.com/example",
+        shadow_only=(mode == "config"),
+    )
+    ado_cfg = replace(config, repos={**config.repos, repo_key: replace(config.default_repo, pr=ado_pr)})
+    pr_ops.set_pr(wid, number=77, state="open", provider="azure-devops")
+    rec = pr_ops._load_record_or_none(wid)
+    assert rec is not None
+    active = rec.active_pr()
+    assert active is not None
+    active.repo = "Proj/App"
+    tracking.save_record(rec, cfg.tracking_dir() / f"{wid}.yaml")
+
+    class _StubPublication:
+        protocol = PROTOCOL
+
+        def __init__(self, phase: str) -> None:
+            self.phase = phase
+            self.calls: list[dict[str, Any]] = []
+
+        def execute(
+            self,
+            *,
+            worktree_id: str,
+            target: dict[str, Any] | None,
+            command: str,
+            body: str,
+            event: str,
+            expected_head: str = "",
+        ) -> dict[str, Any]:
+            if self.phase == "submit":
+                pytest.fail("shadow_only must refuse selected publication submit before execute()")
+            self.calls.append({"worktree_id": worktree_id, "command": command, "event": event})
+            return {"publication": {"phase": self.phase, "effect_completion": "read_only"}}
+
+    submit_pub = _StubPublication("submit")
+    c_res = pr_reviewer_ops.pr_comment(wid, "hello", config=ado_cfg, publication=submit_pub)
+    assert SHADOW_ONLY_ERROR_CODE in c_res.get("error", "")
+    assert submit_pub.calls == []
+
+    r_res = pr_reviewer_ops.pr_review(
+        wid, event="APPROVED", body="lgtm", config=ado_cfg,
+        publication=submit_pub, expected_head="a" * 40,
+    )
+    assert SHADOW_ONLY_ERROR_CODE in r_res.get("error", "")
+    assert "vote=10" in r_res.get("error", "")
+    assert submit_pub.calls == []
+
+    # Preview and recover remain unblocked.
+    preview_pub = _StubPublication("preview")
+    p_res = pr_reviewer_ops.pr_comment(wid, "hello", config=ado_cfg, publication=preview_pub)
+    assert "error" not in p_res and len(preview_pub.calls) == 1
+
+    recover_pub = _StubPublication("recover")
+    rec_res = pr_reviewer_ops.pr_review(
+        wid, event="APPROVED", body="lgtm", config=ado_cfg,
+        publication=recover_pub, expected_head="a" * 40,
+    )
+    assert "error" not in rec_res and len(recover_pub.calls) == 1
+
+
+@pytest.mark.parametrize("mode", ["env", "config"])
+def test_sweep_once_and_run_sweep_block_before_auth_and_listing_when_apply_true(
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    monkeypatch.delenv(SHADOW_ONLY_ENV, raising=False)
+    if mode == "env":
+        monkeypatch.setenv(SHADOW_ONLY_ENV, "1")
+    prcfg = _make_config("github", "octo/demo", shadow_only=(mode == "config")).default_repo.pr
+
+    class _ListingProvider:
+        def __init__(self) -> None:
+            self.listed = 0
+
+        def list_open_pulls(self, *_a: Any, **_k: Any) -> tuple[int, ...]:
+            self.listed += 1
+            return ()
+
+    monkeypatch.setattr(
+        pr_merge,
+        "account_token_for_slug",
+        lambda *_a, **_k: pytest.fail("sweep_once(apply=True) must refuse before auth"),
+    )
+    prov = _ListingProvider()
+    with pytest.raises(ShadowOnlyMutationBlockedError) as exc1:
+        pr_merge.sweep_once(prcfg, "octo/demo", apply=True, provider=prov)
+    assert exc1.value.code == SHADOW_ONLY_ERROR_CODE
+    assert prov.listed == 0
+
+    with pytest.raises(ShadowOnlyMutationBlockedError) as exc2:
+        pr_merge.run_sweep(prcfg, "octo/demo", apply=True, provider=prov)
+    assert exc2.value.code == SHADOW_ONLY_ERROR_CODE
+    assert prov.listed == 0
+
+    # Read-only classification (apply=False) remains available.
+    monkeypatch.setattr(pr_merge, "account_token_for_slug", lambda *_a, **_k: "tok")
+    summary = pr_merge.sweep_once(prcfg, "octo/demo", apply=False, provider=prov)
+    assert summary["open"] == 0 and prov.listed == 1
+
+
+@pytest.mark.parametrize("mode", ["env", "config"])
+def test_pr_merge_cli_now_blocks_before_resolve_actor_pr_flow_while_dry_run_allowed(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    mode: str,
+) -> None:
+    import json
+
+    from agent_worktrees import pr_config, pr_contract as pc, pr_merge_cli
+
+    monkeypatch.delenv(SHADOW_ONLY_ENV, raising=False)
+    if mode == "env":
+        monkeypatch.setenv(SHADOW_ONLY_ENV, "1")
+    config = _make_config("github", "octo/demo", shadow_only=(mode == "config"))
+
+    monkeypatch.setattr(pr_merge_cli, "require_claimant_worktree", lambda _cmd: ("wt-1", None))
+    monkeypatch.setattr(cfg, "load_config", lambda *_a, **_k: config)
+    monkeypatch.setattr(
+        pr_config,
+        "resolve_actor_pr_flow",
+        lambda *_a, **_k: pytest.fail("shadow_only pr-merge --now must refuse before resolve_actor_pr_flow"),
+    )
+
+    rc = pr_merge_cli.cmd_pr_merge_dispatch(["octo/demo", "7", "--now", "--json"])
+    assert rc == 1
+    out = json.loads(capsys.readouterr().out)
+    assert out["applied"] is False
+    assert out["repo"] == "octo/demo"
+    assert out["pr"] == 7
+    assert SHADOW_ONLY_ERROR_CODE in out["error"]
+
+    # Dry-run classification still reaches resolve_actor_pr_flow and succeeds.
+    flow = pc.classify_pr_flow(
+        enabled=True,
+        merge_actor="submitter-direct",
+        review_blocking=False,
+    )
+    called_flow: list[str] = []
+
+    def _fake_actor_flow(repo_cfg: Any, slug: str, **_kw: Any) -> Any:
+        called_flow.append(slug)
+        return pr_config.ActorPRFlow(
+            pr_config=repo_cfg.pr,
+            configured_flow=flow,
+            flow=flow,
+            viewer_permission="ADMIN",
+        )
+
+    monkeypatch.setattr(pr_config, "resolve_actor_pr_flow", _fake_actor_flow)
+    rc_dry = pr_merge_cli.cmd_pr_merge_dispatch(["octo/demo", "7", "--now", "--dry-run", "--json"])
+    assert rc_dry == 0
+    assert called_flow == ["octo/demo"]
+    dry_out = json.loads(capsys.readouterr().out)
+    assert dry_out["action"] == "dry-run"
+
+
+@pytest.mark.parametrize("mode", ["env", "config"])
+def test_pr_ops_pr_ready_blocks_before_reconcile_and_auth_in_shadow_only(
+    pr_repo: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    monkeypatch.delenv(SHADOW_ONLY_ENV, raising=False)
+    if mode == "env":
+        monkeypatch.setenv(SHADOW_ONLY_ENV, "1")
+
+    config, wid, _wt, _ = pr_repo
+    repo_key = next(iter(config.repos))
+    gh_pr = replace(
+        config.default_repo.pr,
+        provider="github",
+        api_base="",
+        shadow_only=(mode == "config"),
+    )
+    gh_cfg = replace(config, repos={**config.repos, repo_key: replace(config.default_repo, pr=gh_pr)})
+    pr_ops.set_pr(wid, number=88, state="open", provider="github")
+    rec = pr_ops._load_record_or_none(wid)
+    assert rec is not None
+    active = rec.active_pr()
+    assert active is not None
+    active.repo = "octo/demo"
+    tracking.save_record(rec, cfg.tracking_dir() / f"{wid}.yaml")
+
+    monkeypatch.setattr(
+        pr_ops,
+        "_reconcile_active_pr",
+        lambda *_a, **_k: pytest.fail("shadow_only pr_ready must refuse before _reconcile_active_pr"),
+    )
+    monkeypatch.setattr(
+        providers_pkg,
+        "get_provider",
+        lambda *_a, **_k: pytest.fail("shadow_only pr_ready must refuse before get_provider"),
+    )
+    monkeypatch.setattr(
+        providers_pkg,
+        "account_token_for_slug",
+        lambda *_a, **_k: pytest.fail("shadow_only pr_ready must refuse before account_token_for_slug"),
+    )
+
+    res = pr_ops.pr_ready(wid, gh_cfg)
+    assert res["success"] is False
+    assert res["provider"] == "github"
+    assert SHADOW_ONLY_ERROR_CODE in res["error"]

@@ -109,6 +109,38 @@ def publish(
                 "repo": active.repo or record.repo or "",
                 "number": active.number,
             }
+            if publication.phase == "submit":
+                from . import pr_config
+                from .providers.azure_owned_review import ADO_VERDICT_VOTES
+                from .providers.shadow_only import enforce_mutation_allowed
+
+                target_repo = str(target["repo"] or "")
+                res = (
+                    pr_config.resolve_repo_config_for_slug(config, target_repo)
+                    if target_repo else None
+                )
+                resolved_pr = (
+                    res.repo_config.pr
+                    if res is not None and res.resolved and res.repo_config is not None
+                    else config.default_repo.pr
+                )
+                effective_provider = str(target["provider"] or resolved_pr.provider or "gitea")
+                effective_shadow = (
+                    bool(getattr(config.default_repo.pr, "shadow_only", False))
+                    or bool(getattr(resolved_pr, "shadow_only", False))
+                )
+                canonical_event = event.upper() if command == "pr-review" and event else None
+                vote = (
+                    None
+                    if canonical_event is None or effective_provider != "azure-devops"
+                    else (0 if canonical_event == "COMMENTED" else ADO_VERDICT_VOTES.get(canonical_event))
+                )
+                enforce_mutation_allowed(
+                    command,
+                    provider=effective_provider,
+                    shadow_only=effective_shadow,
+                    vote=vote,
+                )
         if expected_head:
             execute_with_head: Any = publication.execute
             outcome = execute_with_head(

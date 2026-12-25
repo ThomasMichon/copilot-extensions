@@ -169,6 +169,7 @@ class CommentWriteConfig:
         allowed = {
             "enabled",
             "dry_run",
+            "shadow_only",
             "credential_command",
             "attribution_header",
             "auth_scheme",
@@ -182,6 +183,7 @@ class CommentWriteConfig:
         return cls(
             enabled=raw.get("enabled", False),
             dry_run=raw.get("dry_run", False),
+            shadow_only=raw.get("shadow_only", False),
             credential_command=cred,
             attribution_header=raw.get("attribution_header", DEFAULT_ATTRIBUTION_HEADER),
             auth_scheme=raw.get("auth_scheme", "auto"),

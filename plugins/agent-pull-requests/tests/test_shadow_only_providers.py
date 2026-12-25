@@ -309,3 +309,177 @@ def test_github_and_gitea_review_dry_run_block_in_shadow_only_before_auth(
         err = json.loads(capsys.readouterr().out)
         assert err["ok"] is False and err["dry_run"] is True
         assert SHADOW_ONLY_ERROR_CODE in err["error"]
+
+
+def test_comment_write_config_parse_accepts_and_validates_shadow_only() -> None:
+    from agent_pull_requests.repository_stale_comments import (
+        CommentWriteConfig,
+        StaleReminderTargetConfig,
+    )
+
+    assert CommentWriteConfig.parse({}).shadow_only is False
+    assert CommentWriteConfig.parse({"shadow_only": False}).shadow_only is False
+    assert CommentWriteConfig.parse({"shadow_only": True}).shadow_only is True
+    target = StaleReminderTargetConfig.parse(
+        {"comments": {"shadow_only": True}}, provider="github",
+    )
+    assert target.comments.shadow_only is True
+    with pytest.raises(ValueError, match="shadow_only"):
+        CommentWriteConfig.parse({"shadow_only": "yes"})
+
+
+@pytest.mark.parametrize("mode", ["env", "config"])
+def test_create_new_dry_run_blocks_before_auth_and_list_pulls_while_no_open_works(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    mode: str,
+) -> None:
+    import argparse
+
+    from agent_pull_requests.standalone_dry_run import execute_create_dry_run
+
+    monkeypatch.delenv(SHADOW_ONLY_ENV, raising=False)
+    if mode == "env":
+        monkeypatch.setenv(SHADOW_ONLY_ENV, "1")
+    cfg = _gh_cfg(shadow_only=(mode == "config"))
+
+    class _ForbidDriver:
+        shadow_only = False
+
+        def resolve_token(self, _cfg: Any) -> Any:
+            pytest.fail("create --new --dry-run must refuse before resolve_token")
+
+        def list_pulls(self, *_a: Any, **_k: Any) -> Any:
+            pytest.fail("create --new --dry-run must refuse before list_pulls")
+
+    args_new = argparse.Namespace(
+        command="create",
+        repo="octo/demo",
+        new=True,
+        no_open=False,
+        draft=False,
+        dry_run=True,
+    )
+    with pytest.raises(ShadowOnlyMutationBlockedError) as exc_info:
+        execute_create_dry_run(
+            args_new,
+            driver=_ForbidDriver(),
+            repo="octo/demo",
+            head="feat/x",
+            base="main",
+            eff_title="T",
+            eff_body="B",
+            explicit_head="feat/x",
+            config=cfg,
+            cwd=tmp_path,
+            worktree_id=None,
+            source_head_sha="a" * 40,
+            peer_prefix=None,
+        )
+    assert exc_info.value.code == SHADOW_ONLY_ERROR_CODE
+    assert exc_info.value.action == "create_pull"
+    assert exc_info.value.provider == "github"
+
+    # --no-open remains non-publishing and unblocked in shadow_only mode.
+    args_no_open = argparse.Namespace(
+        command="create",
+        repo="octo/demo",
+        new=True,
+        no_open=True,
+        draft=False,
+        dry_run=True,
+    )
+    rc = execute_create_dry_run(
+        args_no_open,
+        driver=_ForbidDriver(),
+        repo="octo/demo",
+        head="feat/x",
+        base="main",
+        eff_title="T",
+        eff_body="B",
+        explicit_head="feat/x",
+        config=cfg,
+        cwd=tmp_path,
+        worktree_id=None,
+        source_head_sha="a" * 40,
+        peer_prefix=None,
+    )
+    assert rc == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["dry_run"] is True
+    assert plan["steps"][0]["prerequisites"]["no_open"] is True
+
+
+@pytest.mark.parametrize("command", ["comment", "review"])
+@pytest.mark.parametrize("source", ["local-repo-config", "explicit-config-file", "peer-capability"])
+def test_native_feedback_enforces_shadow_only_even_against_older_worktrees_peer(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    command: str,
+    source: str,
+) -> None:
+    import argparse
+
+    from agent_pull_requests import native_author, native_feedback, repo_config
+
+    monkeypatch.delenv(SHADOW_ONLY_ENV, raising=False)
+    head = "a" * 40
+    config_file: str | None = None
+    if source == "explicit-config-file":
+        cfg_path = tmp_path / "worker.yaml"
+        cfg_path.write_text(
+            "repo_name: pr-worker\n"
+            "repos:\n"
+            "  pr-worker:\n"
+            "    pr:\n"
+            "      provider: github\n"
+            "      repository: octo/demo\n"
+            "      shadow_only: true\n",
+            encoding="utf-8",
+        )
+        config_file = str(cfg_path)
+
+    # Mocked older Worktrees peer omits "shadow_only" from capabilities when source != peer-capability.
+    caps: dict[str, Any] = {
+        "schema": "agent-worktrees.pr-author-capabilities",
+        "version": 1,
+        "repo": "octo/demo",
+        "provider": "github",
+        "operations": {
+            "comment-post": True,
+            "review-submit": True,
+            "worker-policy-config": True,
+        },
+    }
+    if source == "peer-capability":
+        caps["shadow_only"] = True
+
+    monkeypatch.setattr(native_author, "capability", lambda *_a, **_k: caps)
+    monkeypatch.setattr(
+        repo_config,
+        "resolve_repo_config",
+        lambda *_a, **_k: _gh_cfg(shadow_only=(source == "local-repo-config")),
+    )
+    monkeypatch.setattr(
+        native_feedback,
+        "run_command",
+        lambda *_a, **_k: pytest.fail("shadow_only must refuse before invoking Worktrees subprocess"),
+    )
+
+    args = argparse.Namespace(
+        command=command,
+        repo="octo/demo",
+        number=7,
+        expected_head=head,
+        operation_id="op-shadow-fb",
+        event="APPROVED" if command == "review" else "",
+        body="note",
+        body_file=None,
+        config=config_file,
+        claimant_dir=None,
+    )
+    with pytest.raises(ShadowOnlyMutationBlockedError) as exc_info:
+        native_feedback.run(args, ["agent-worktrees"])
+    assert exc_info.value.code == SHADOW_ONLY_ERROR_CODE
+    assert exc_info.value.provider == "github"

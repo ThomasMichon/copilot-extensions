@@ -737,6 +737,27 @@ def cmd_pr_merge_dispatch(argv: list[str]) -> int:
         repo_cfg = resolution.repo_config
         assert repo_cfg is not None
         default_branch = repo_cfg.default_branch
+        if apply:
+            from .providers.shadow_only import (
+                ShadowOnlyMutationBlockedError,
+                enforce_mutation_allowed,
+            )
+
+            try:
+                enforce_mutation_allowed(
+                    "pr_merge_now" if args.now else "pr_merge",
+                    provider=getattr(repo_cfg.pr, "provider", "gitea") or "gitea",
+                    shadow_only=bool(getattr(repo_cfg.pr, "shadow_only", False)),
+                )
+            except ShadowOnlyMutationBlockedError as exc:
+                if args.json:
+                    payload: dict[str, Any] = {"repo": args.repo, "error": str(exc), "applied": False}
+                    if args.pr is not None:
+                        payload["pr"] = args.pr
+                    print(_json.dumps(payload))
+                else:
+                    output.err(f"{'pr-merge --now' if args.now else 'pr-merge'}: {exc}")
+                return 1
         actor_flow = pr_config.resolve_actor_pr_flow(
             repo_cfg,
             args.repo,

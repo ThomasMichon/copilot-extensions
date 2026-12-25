@@ -230,7 +230,16 @@ def sweep_once(
     Returns a summary ``{repo, open, eligible, applied, failed, apply,
     decisions}``.  Mirrors the multi-machine system ``pr-consent`` summary shape.
     """
-    provider = provider or get_provider(getattr(prcfg, "provider", "gitea") or "gitea")
+    provider_name = getattr(prcfg, "provider", "gitea") or "gitea"
+    if apply:
+        from .providers.shadow_only import enforce_mutation_allowed
+
+        enforce_mutation_allowed(
+            "pr_merge",
+            provider=provider_name,
+            shadow_only=bool(getattr(prcfg, "shadow_only", False)),
+        )
+    provider = provider or get_provider(provider_name)
     base = (api_base or getattr(prcfg, "api_base", "") or "").strip()
     tok = token if token is not None else account_token_for_slug(repo, prcfg)
 
