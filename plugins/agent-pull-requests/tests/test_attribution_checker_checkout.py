@@ -26,6 +26,9 @@ def test_pack_contains_base_history_and_enforces_streaming_cap(
     for key in ("HOME", "USERPROFILE", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME",
                 "XDG_STATE_HOME", "TMP", "TEMP", "TMPDIR"):
         monkeypatch.setenv(key, str(home))
+    for key in list(os.environ):
+        if key.startswith("GIT_"):
+            monkeypatch.delenv(key)
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
 
     def git(directory: Path, *args: str, data: bytes | None = None) -> bytes:
@@ -60,3 +63,31 @@ def test_pack_contains_base_history_and_enforces_streaming_cap(
     git(restored, "checkout", "--quiet", "--detach", head)
     assert (restored / "policy.txt").read_bytes() == b"head"
     assert git(restored, "show", f"{base}:policy.txt") == b"base"
+
+
+def test_native_git_cleanup_refuses_without_dropping_scratch_custody(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_procutil.owned_process import OwnedCleanupError
+
+    from agent_pull_requests import attribution_checker_custody as custody
+
+    pending: list[tuple[OwnedCleanupError, Path, str]] = []
+    root = tmp_path / "source"
+    root.mkdir()
+    error = OwnedCleanupError(None)
+    calls: list[object] = []
+
+    def run(*args: object, **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        calls.append(args)
+        raise error
+
+    monkeypatch.setattr(custody, "_PENDING", pending)
+    monkeypatch.setattr(checkout, "trusted_command", lambda *a: "/trusted/git")
+    monkeypatch.setattr(checkout, "run_caller_owned", run)
+    args = (root, "a" * 40, "b" * 40, Path("checker.py"), b"pass", tmp_path / "pack")
+    with pytest.raises(custody.CheckerCleanupPending, match="cleanup remains unconfirmed"):
+        checkout.checker_checkout(*args)
+    with pytest.raises(custody.CheckerCleanupPending, match="previous checker process"):
+        checkout.checker_checkout(*args)
+    assert pending == [(error, tmp_path, "")] and len(calls) == 1

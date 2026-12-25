@@ -5,12 +5,14 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from agent_procutil.owned_process import OwnedCleanupError
+from agent_pull_requests import attribution_checker_custody as custody
 from agent_pull_requests import attribution_checker_sandbox as sandbox
 from agent_pull_requests.attribution_checker_executable import trusted_command
 from agent_pull_requests.attribution_recovery_proof import RecoveryRefusal
@@ -22,12 +24,13 @@ _BASE = "b" * 40
 
 
 @pytest.fixture(autouse=True)
-def fake_pinned_checkout(monkeypatch: pytest.MonkeyPatch) -> None:
+def fake_pinned_checkout(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     def export(root: Path, head: str, base: str, checker: Path, expected: bytes, archive: Path) -> None:
         assert head == _HEAD and base == _BASE and checker == Path("checks/checker.py") and expected == b"pass"
         archive.write_bytes(b"synthetic-checkout")
 
     monkeypatch.setattr(sandbox, "checker_checkout", export)
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
 
 
 @pytest.mark.parametrize(
@@ -152,7 +155,7 @@ def test_owned_cleanup_settles_before_another_docker_call(
 def test_unretryable_native_cleanup_blocks_removal_without_relaunch(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
-    pending: list[tuple[OwnedCleanupError, str]] = []
+    pending: list[tuple[OwnedCleanupError, Path, str]] = []
     calls: list[str] = []
     error = OwnedCleanupError(None)
 
@@ -165,13 +168,17 @@ def test_unretryable_native_cleanup_blocks_removal_without_relaunch(
             raise error
         return subprocess.CompletedProcess(argv, 0, "linux null", "")
 
-    monkeypatch.setattr(sandbox, "_PENDING_CLEANUP", pending)
+    monkeypatch.setattr(custody, "_PENDING", pending)
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    monkeypatch.setenv("TEMP", str(tmp_path))
+    monkeypatch.setenv("TMP", str(tmp_path))
     monkeypatch.setattr(sandbox, "docker_command", lambda root: "/fixture/docker")
     monkeypatch.setattr(sandbox, "run_caller_owned", run)
-    with pytest.raises(sandbox.CheckerCleanupPending, match="cleanup remains unconfirmed"):
+    with pytest.raises(custody.CheckerCleanupPending, match="cleanup remains unconfirmed"):
         sandbox.check_isolated(_IMAGE, b"pass", {}, source_root=tmp_path, head=_HEAD, base=_BASE, host="forge.test",
                                checker_path=Path("checks/checker.py"))
-    assert pending == [(error, _CONTAINER)] and calls == ["image", "create", "start"]
+    assert len(pending) == 1 and pending[0][0] is error and pending[0][2] == _CONTAINER
+    assert pending[0][1].is_dir() and calls == ["image", "create", "start"]
 
 
 @pytest.mark.parametrize("command", ["docker", "git"])

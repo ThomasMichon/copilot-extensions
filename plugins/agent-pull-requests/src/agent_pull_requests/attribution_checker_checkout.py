@@ -5,12 +5,12 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
-import time
 from pathlib import Path, PurePosixPath
 
 from agent_procutil.owned_process import OwnedCleanupError, run_caller_owned
 
 from .attribution_checker_executable import trusted_command
+from .attribution_checker_custody import require_clear, settle_native
 from .attribution_recovery_proof import RecoveryRefusal, sha
 
 CHECKOUT_LIMIT = 256 * 1024 * 1024
@@ -40,6 +40,7 @@ with subprocess.Popen(
 
 def checker_checkout(root: Path, head: str, base: str, checker: Path, expected: bytes, archive: Path) -> None:
     """No source mutation, fetch or filter execution; sandbox performs the checkout."""
+    require_clear()
     sha(head)
     sha(base)
     git = trusted_command("git", root)
@@ -60,12 +61,7 @@ def checker_checkout(root: Path, head: str, base: str, checker: Path, expected: 
         if result.returncode or not 0 < archive.stat().st_size <= CHECKOUT_LIMIT:
             raise ValueError
     except OwnedCleanupError as error:
-        while True:
-            try:
-                error.retry_cleanup(deadline=time.monotonic() + 2)
-                break
-            except (OSError, RuntimeError, subprocess.SubprocessError, ValueError):
-                time.sleep(1)
+        settle_native(error, archive.parent)
         raise RecoveryRefusal("Pinned Git pack cleanup was delayed; no PR write attempted") from None
     except (OSError, ValueError, subprocess.SubprocessError, RuntimeError):
         raise RecoveryRefusal("Cannot pack the exact local PR head and base within the checker budget") from None

@@ -9,8 +9,9 @@ import re
 import shutil
 import subprocess
 import tempfile
-import time
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, BinaryIO
 
@@ -18,10 +19,10 @@ from agent_procutil.owned_process import OwnedCleanupError, run_caller_owned
 
 from .attribution_recovery_proof import RecoveryRefusal
 from .attribution_checker_checkout import checker_checkout, valid_checker_path
+from .attribution_checker_custody import CheckerCleanupPending, require_clear, settle_native
 from .attribution_checker_executable import trusted_command
 
 _INPUT_LIMIT = 4 * 1024 * 1024
-_PENDING_CLEANUP: list[tuple[OwnedCleanupError, str]] = []
 _OWNER_LABEL = "org.copilot-extensions.attribution-checker"
 _BOOTSTRAP = """\
 import hashlib, json, os, shutil, signal, subprocess, sys
@@ -64,12 +65,23 @@ sys.exit(result.returncode)
 """
 
 
-class CheckerCleanupPending(RecoveryRefusal):
-    """The exact native process has not settled; no Docker recovery call may follow."""
-
-
 def docker_command(source_root: Path) -> str:
     return trusted_command("docker", source_root)
+
+
+@contextmanager
+def _scratch() -> Iterator[Path]:
+    path = Path(tempfile.mkdtemp(prefix="pr-checker-docker-"))
+    try:
+        yield path
+    except CheckerCleanupPending:
+        # A retained process may still own handles to this directory.
+        raise
+    except BaseException:
+        shutil.rmtree(path)
+        raise
+    else:
+        shutil.rmtree(path)
 
 
 def check_isolated(
@@ -78,8 +90,7 @@ def check_isolated(
 ) -> str:
     if not re.fullmatch(r"sha256:[0-9a-f]{64}", image):
         raise RecoveryRefusal("Select an approved local Python image by its immutable sha256 image ID")
-    if _PENDING_CLEANUP:
-        raise CheckerCleanupPending("A previous checker process has unconfirmed cleanup; no Docker call attempted")
+    require_clear()
     docker = docker_command(source_root)
     if not valid_checker_path(checker_path):
         raise RecoveryRefusal("Invalid repository-relative checker path")
@@ -91,15 +102,14 @@ def check_isolated(
     if len(packet) > _INPUT_LIMIT:
         raise RecoveryRefusal("Proposed CI event exceeds the checker sandbox input limit")
     endpoint = "npipe:////./pipe/docker_engine" if os.name == "nt" else "unix:///var/run/docker.sock"
-    with tempfile.TemporaryDirectory(prefix="pr-checker-docker-") as directory:
-        env = {key: directory for key in ("HOME", "USERPROFILE", "DOCKER_CONFIG", "TEMP", "TMP", "TMPDIR")}
+    with _scratch() as scratch:
+        env = {key: str(scratch) for key in ("HOME", "USERPROFILE", "DOCKER_CONFIG", "TEMP", "TMP", "TMPDIR")}
         if os.name == "nt" and "SystemRoot" in os.environ:
             env["SystemRoot"] = os.environ["SystemRoot"]
 
         owner = uuid.uuid4().hex
         name, container = f"pr-checker-{owner}", ""
 
-        scratch = Path(directory)
         archive, packet_path = scratch / "source.pack", scratch / "checker-input"
         checker_checkout(source_root, head, base, checker_path, code, archive)
         with packet_path.open("wb") as payload, archive.open("rb") as source:
@@ -115,13 +125,7 @@ def check_isolated(
                     env=env, timeout=timeout, max_stdout_bytes=8192, max_stderr_bytes=8192,
                 )
             except OwnedCleanupError as error:
-                try:
-                    error.retry_cleanup(deadline=time.monotonic() + 3)
-                except (OSError, RuntimeError, subprocess.SubprocessError, ValueError):
-                    _PENDING_CLEANUP.append((error, container or name))
-                    raise CheckerCleanupPending(
-                        "Checker process cleanup remains unconfirmed; no further Docker call or PR write attempted",
-                    ) from None
+                settle_native(error, scratch, container or name)
                 raise RecoveryRefusal("Docker process cleanup was delayed") from None
 
         try:
