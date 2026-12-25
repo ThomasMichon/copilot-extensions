@@ -1,0 +1,9 @@
+{
+  "comment": "Type the Picker first-paint tests and normalize the partial source fixture",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}
