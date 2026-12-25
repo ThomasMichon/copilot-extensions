@@ -162,6 +162,21 @@ def _session_live(w: dict[str, Any]) -> bool:
     ))
 
 
+def _latest_pr_display(w: dict[str, Any]) -> str | None:
+    prs = w.get("prs")
+    if not isinstance(prs, list):
+        pr = w.get("pr")
+        prs = [pr] if isinstance(pr, dict) and pr.get("state") in ("merged", "closed", "abandoned") else []
+    if not prs or any(
+        not isinstance(pr, dict) or pr.get("state") not in ("merged", "closed", "abandoned", "creating")
+        for pr in prs
+    ):
+        return "PR"
+    if any(pr.get("state") == "merged" for pr in prs):
+        return "MERGED"
+    return None
+
+
 def _state(w: dict[str, Any], relation_label: str = "") -> str:
     """Display label aligned with the canonical git WorktreeState vocabulary.
 
@@ -180,8 +195,12 @@ def _state(w: dict[str, Any], relation_label: str = "") -> str:
     interpreted = prune.interpret_descriptor_payload(w.get("closure"))
     if interpreted.get("finalized_display") and relation_label != "HANDOFF":
         return "FINAL"
+    refreshed_publication = None
     if interpreted["supported"] and interpreted["label"] == "PR":
-        return "PR"
+        # Actions can replace associations without reclassifying the checkout.
+        refreshed_publication = _latest_pr_display(w)
+        if refreshed_publication == "PR":
+            return "PR"
     lock_observed = "session_lock_live" in w
     if _session_live(w):
         return "ACTIVE"
@@ -193,8 +212,11 @@ def _state(w: dict[str, Any], relation_label: str = "") -> str:
     if st:
         if st == "active" and lock_observed:
             return "UNKNOWN"
-        if st in ("unused", "convo") and interpreted["label"] in ("FINAL", "MERGED"):
-            return interpreted["label"]
+        if st in ("unused", "convo"):
+            if interpreted["label"] in prune.LANDED_CHECKOUT_DISPLAY_LABELS:
+                return interpreted["label"]
+            if refreshed_publication == "MERGED" and not w.get("dirty") and not w.get("branch_drift"):
+                return "MERGED"
         # Conversation-only refinement: an UNUSED worktree whose session held
         # turns is not idle -- it's CONVO.
         if st == "unused" and w.get("turn_count", 0) > 0:
@@ -247,10 +269,9 @@ def _state_style(w: dict[str, Any], relation_label: str = "") -> str | None:
     styling off of; the engine does not yet consume this field to recolor a
     row -- it still colors by the plain ``state`` label alone.
     """
-    if _state(w, relation_label) not in prune.PUBLICATION_DISPLAY_LABELS:
-        return None
+    state = _state(w, relation_label)
     interpreted = prune.interpret_descriptor_payload(w.get("closure"))
-    if interpreted["supported"] and interpreted["label"] in prune.PUBLICATION_DISPLAY_LABELS:
+    if interpreted["supported"] and state == interpreted["label"] and state in prune.PUBLICATION_DISPLAY_LABELS:
         return interpreted["style"]
     return None
 

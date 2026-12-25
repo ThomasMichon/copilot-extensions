@@ -18,6 +18,14 @@ QUALIFIED_STYLES = {
 _Key = tuple[str, str, str]
 
 
+def managed_pr_landed(record: tracking.WorktreeRecord, state: str | None) -> bool:
+    return (
+        state in (WorktreeState.UNUSED, WorktreeState.CONVO)
+        and not record.has_live_pr()
+        and any(pr.state == "merged" for pr in record.prs)
+    )
+
+
 class DownstreamProjection(TypedDict):
     """Additive wire evidence, independent of the checkout and cleanup facts."""
 
@@ -52,9 +60,9 @@ class _Evidence:
         ):
             self.unknown = True
 
-    def project(self, state: str | None) -> DownstreamProjection:
+    def project(self, *, landed: bool) -> DownstreamProjection:
         label = None
-        if state == WorktreeState.COMPLETED:
+        if landed:
             if self.dirty:
                 label = "DIRTY*"
             elif self.unmerged:
@@ -165,7 +173,8 @@ class Observation:
             evidence.inspect(child, self._states.get(child_key))
             path.add(child_key)
             frames.append((child_key, iter(child.resources)))
-        return evidence.project(state) if edges else None
+        landed = state == WorktreeState.COMPLETED or managed_pr_landed(record, state)
+        return evidence.project(landed=landed) if edges else None
 
 
 def project(

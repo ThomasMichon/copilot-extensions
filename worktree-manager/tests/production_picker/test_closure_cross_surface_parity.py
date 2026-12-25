@@ -31,9 +31,10 @@ from typing import Any
 import pytest
 
 from agent_worktrees import __main__ as m
-from agent_worktrees import git_ops, sessions, tracking, worktree_git_facts
+from agent_worktrees import downstream_obligations, git_ops, sessions, tracking, worktree_git_facts
+from agent_worktrees.picker_support import derive as engine_derive
 
-from worktree_manager.production_picker.picker_tui import derive
+from worktree_manager.production_picker.picker_tui import data_local, derive
 
 
 @pytest.fixture(autouse=True)
@@ -250,6 +251,44 @@ def test_own_pr_lifecycle_agrees_across_surfaces(
         live_row = derive.norm(row, "host", "wsl")
         assert live_row["state"] == "PR"
         assert derive.bucket([live_row]) == ([live_row], [], [])
+        engine_row = engine_derive.norm(row, "host", "wsl")
+        assert engine_row["state"] == "PR"
+        assert engine_derive.bucket([engine_row]) == ([engine_row], [], [])
+
+
+@pytest.mark.parametrize(("pr_state", "expected"), [("closed", "UNUSED"), ("merged", "MERGED")])
+def test_picker_reconcile_retires_stale_pr_display(pr_state: str, expected: str) -> None:
+    rec = _rec(status="active", prs=[tracking.PRRecord(state="open", branch="pr/topic", number=17)])
+    row = m._worktree_to_dict(rec, state_info=git_ops.WorktreeStateInfo(git_ops.WorktreeState.UNUSED))
+    assert derive.norm(row, "host", "wsl")["state"] == "PR"
+    confirmed_pr = {"number": 17, "state": pr_state}
+    data_local._stamp_from_raw(None, row, {"pr": confirmed_pr, "prs": [confirmed_pr], "pr_count": 1})
+    assert row["closure"]["display"]["label"] == "PR"
+    normalized = derive.norm(row, "host", "wsl")
+    assert normalized["state"] == expected
+    assert normalized["state_style"] is None
+
+
+@pytest.mark.parametrize(("child_state", "expected"), [
+    ("dirty", "DIRTY*"), ("wip", "WIP*"), ("unknown", "MERGED*"),
+])
+def test_landed_pr_keeps_downstream_source_warning(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    child_state: str, expected: str,
+) -> None:
+    rec = _rec(
+        status="active", prs=[tracking.PRRecord(state="merged", branch="pr/topic", number=17)],
+        resources=[tracking.ResourceClaim(kind="worktree", ref="host/example/child", state="active")],
+    )
+    child = _rec(worktree_id="child", repo="example", status="active", git_state=child_state)
+    monkeypatch.setattr(downstream_obligations.tracking, "load_record_by_id", lambda *a, **k: child)
+    state = git_ops.WorktreeState.UNUSED
+    row = m._worktree_to_dict(rec, state_info=git_ops.WorktreeStateInfo(state, fetch_requested=True))
+    assert row["closure"]["display"]["aggregate"]["label"] == expected
+    assert derive.norm(row, "host", "wsl")["state"] == expected
+    assert engine_derive.norm(row, "host", "wsl")["state"] == expected
+    assert m.cmd_status_segment(_wire_mux(monkeypatch, rec, state=state, fetch_requested=True)) == 0
+    assert capsys.readouterr().out.startswith(f"[{expected} C1")
 
 
 def test_explicit_finalize_is_stable_across_cached_surfaces_and_attached_shell(

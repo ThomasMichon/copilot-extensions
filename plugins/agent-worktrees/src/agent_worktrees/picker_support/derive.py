@@ -137,6 +137,14 @@ def _pr(w: dict[str, Any]) -> str:
     return f"#{n}{tag}"
 
 
+def _session_live(w: dict[str, Any]) -> bool:
+    return bool(w.get("session_lock_live") or "session_lock_live" not in w and (
+        w.get("session_bound_live") or w.get("session_bridge_live")
+        or w.get("session_ahp_live") or w.get("execution_leg_live")
+        or w.get("session_bare_orphan")
+    ))
+
+
 def _state(w: dict[str, Any]) -> str:
     """Display label aligned with the canonical git WorktreeState vocabulary.
 
@@ -148,6 +156,7 @@ def _state(w: dict[str, Any]) -> str:
     from ..downstream_obligations import QUALIFIED_STYLES
 
     interpreted = prune.interpret_descriptor_payload(w.get("closure"))
+    landed = ("FINAL", "MERGED", *QUALIFIED_STYLES)
     if interpreted.get("finalized_display"):
         return "FINAL"
     if interpreted["supported"] and interpreted["label"] == "PR":
@@ -158,10 +167,7 @@ def _state(w: dict[str, Any]) -> str:
     # Mux occupancy is not Copilot activity. A current lock observation also
     # supersedes older process hints that did not qualify the session's CWD.
     lock_observed = "session_lock_live" in w
-    if (w.get("session_lock_live") or not lock_observed and (w.get("session_bound_live")
-            or w.get("session_bridge_live") or w.get("session_ahp_live")
-            or w.get("execution_leg_live")
-            or w.get("session_bare_orphan"))):
+    if _session_live(w):
         return "ACTIVE"
     if w.get("session_lock_observation_unavailable"):
         return "UNKNOWN"
@@ -169,7 +175,7 @@ def _state(w: dict[str, Any]) -> str:
     if st:
         if st == "active" and lock_observed:
             return "UNKNOWN"
-        if st in ("unused", "convo") and interpreted["label"] in ("FINAL", "MERGED"):
+        if st in ("unused", "convo") and interpreted["label"] in landed:
             return str(interpreted["label"])
         # Conversation-only refinement: an UNUSED worktree whose session held
         # turns is not idle -- it's CONVO.
@@ -183,7 +189,7 @@ def _state(w: dict[str, Any]) -> str:
             # FINAL. Falls back to the legacy FINAL label when a descriptor
             # is unavailable (an older remote without Phase 4's `closure`).
             closure_label = interpreted["label"] if interpreted["supported"] else None
-            if closure_label in ("FINAL", "MERGED") or closure_label in QUALIFIED_STYLES:
+            if closure_label in landed:
                 return str(closure_label)
             return "MERGED"
         return _STATE_LABEL.get(st, st.upper()[:6])
@@ -467,6 +473,7 @@ def norm(
         has_bound_session=bool(w.get("last_session_id")),
         has_controllers=bool(w.get("controllers") or w.get("controller_revision")),
     )
+    state = _state(w)
     return {
         "id4": id4,
         "selection_id": f"{source_id}\x1f{w['id']}",
@@ -497,7 +504,10 @@ def norm(
         "awaiting_operator": awaiting_operator,
         "kind": kind,
         "tracking": w.get("status", ""),
-        "state": _state(w),
+        "state": state,
+        "pr_session_active": state == "PR" and (
+            _session_live(w) or w.get("state") == "active" and "session_lock_live" not in w
+        ),
         "relation": reciprocal.short_label(reciprocal_relation),
         "reciprocal_relation": reciprocal_relation,
         "age": _age(
@@ -650,11 +660,14 @@ def bucket(wts: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[s
     * **recent**    -- everything else (WIP / UNUSED / CONVO / DIRTY / ORPHAN /
       GONE): not in session and not final.
     """
-    active = sorted((w for w in wts if w["state"] == "ACTIVE"),
+    def active_row(w: dict[str, Any]) -> bool:
+        return w["state"] == "ACTIVE" or bool(w.get("pr_session_active"))
+
+    active = sorted((w for w in wts if active_row(w)),
                     key=lambda w: w["age_secs"])
     completed = sorted((w for w in wts if w["state"] in ("FINAL", "MERGED")),
                        key=lambda w: w["age_secs"])
     recent = sorted(
-        (w for w in wts if w["state"] not in ("ACTIVE", "FINAL", "MERGED")),
+        (w for w in wts if not active_row(w) and w["state"] not in ("FINAL", "MERGED")),
         key=lambda w: w["age_secs"])
     return active, recent, completed

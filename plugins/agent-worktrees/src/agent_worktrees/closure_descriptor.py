@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from . import git_ops, tracking
-from .downstream_obligations import QUALIFIED_STYLES, DownstreamProjection
+from .downstream_obligations import QUALIFIED_STYLES, DownstreamProjection, managed_pr_landed
 
 if TYPE_CHECKING:
     from .prune import CleanupDisposition
@@ -300,9 +300,7 @@ def assemble_closure_descriptor(
     upstream_complete = info.state == S.COMPLETED or (
         info.state in (S.UNUSED, S.CONVO) and info.dirty == 0
         and not info.branch_drift and (
-            disposition.bucket == "clean" or (
-                not rec.has_live_pr() and any(pr.state == "merged" for pr in rec.prs)
-            )
+            disposition.bucket == "clean" or managed_pr_landed(rec, info.state)
         )
     )
 
