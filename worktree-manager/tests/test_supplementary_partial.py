@@ -1,0 +1,101 @@
+"""An unavailable or malformed source blocks only the installables whose closure touches it."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+from test_supplementary_install import ALPHA, BETA, GAMMA, Fixture, actions, commit, git, reasons, ready, tool, write
+
+from worktree_manager import supplementary_install as supplementary
+
+LATE = "plugin:late@owner/late/late"
+
+
+@pytest.fixture
+def fx(tmp_path: Path) -> Fixture:
+    """The adopter fixture plus an enabled plugin whose local marketplace is not yet available."""
+    fixture = Fixture(tmp_path)
+    fixture.opt_in()
+    settings_path = fixture.harness / ".github/copilot/settings.json"
+    settings = json.loads(settings_path.read_text(encoding="utf-8"))
+    settings["extraKnownMarketplaces"]["late-local"] = {
+        "source": {"source": "directory", "path": str(tmp_path / "late")},
+    }
+    settings["enabledPlugins"]["late@late-local"] = True
+    write(settings_path, settings)
+    return fixture
+
+
+def publish_late(fx: Fixture, *commands: str) -> None:
+    """Make the unavailable source available, registering ``late`` with ``commands``."""
+    late = fx.source.parent / "late"
+    git(fx.source.parent, "init", "-q", str(late))
+    git(late, "remote", "add", "origin", "https://example.invalid/owner/late.git")
+    write(late / ".github/plugin/marketplace.json", {"name": "late-local", "plugins": [{"name": "late", "source": "./plugins/late"}]})
+    write(late / "plugins/late/plugin.json", {"name": "late"})
+    write(late / "plugins/late/scripts/service.yaml", (
+        "name: late\ntype: tool\nextensions:\n  installable:\n    version: 1\n    project: late\n"
+        f"    commands: [{', '.join(('late', *commands))}]\n"
+    ))
+    write(late / "plugins/late/app/pyproject.toml", '[project]\nname = "late"\nversion = "1.0"\n[project.scripts]\n' + "".join(
+        f'{command} = "x:main"\n' for command in ("late", *commands)
+    ))
+    write(late / "pyproject.toml", '[tool.copilot-extensions.python-projects]\nlate = "plugins/late/app"\n')
+    commit(late)
+
+
+def test_an_unrelated_unavailable_source_does_not_block_complete_installables(fx: Fixture) -> None:
+    tool(fx.source, "plugins/gamma", "gamma", deps=LATE)
+    commit(fx.source)
+    plan = supplementary.build_plan(fx.ctx, fx.harness, qualify=ready)
+    assert plan.complete is False and plan.unresolved == ["late@late-local"]
+    assert plan.items[ALPHA].action == "install" and plan.items[BETA].action == "install"
+    assert plan.items[GAMMA].action == "blocked"
+    assert "dependency closure touches unresolved source late@late-local" in plan.items[GAMMA].reasons
+    assert supplementary.main(["plan", "--harness", str(fx.harness)], context=fx.ctx) == supplementary.EXIT_BLOCKED
+
+    # An explicit request for a complete closure installs and succeeds.
+    code, report = fx.install(ALPHA)
+    assert code == supplementary.EXIT_OK and "partial" not in str(report.get("result"))
+    # An explicit request touching the unresolved source still refuses, naming it.
+    code, report = fx.install(GAMMA)
+    assert code == supplementary.EXIT_BLOCKED
+    assert any("late@late-local" in reason for reason in reasons(report, GAMMA))
+    # A bare install converges every complete installable, then reports the rest as partial.
+    code, report = fx.install()
+    assert code == supplementary.EXIT_BLOCKED and report["result"] == "partial"
+    assert actions(report) == {ALPHA: "reused", BETA: "install", GAMMA: "blocked"}
+    assert report["unresolved"] == ["late@late-local"]
+    assert set(supplementary.load_receipts(fx.ctx)) == {ALPHA, BETA}
+
+
+def test_which_names_why_a_registered_command_cannot_be_installed(fx: Fixture) -> None:
+    tool(fx.source, "plugins/gamma", "gamma", deps=LATE)
+    commit(fx.source)
+    code, message = supplementary.which(fx.ctx, "gamma", fx.harness)
+    assert code == supplementary.EXIT_FAILED and "cannot be installed" in message
+    assert "missing-dependency" in message and "late@late-local" in message and "install gamma" not in message
+    code, message = supplementary.which(fx.ctx, "late", fx.harness)
+    assert code == supplementary.EXIT_FAILED and "unresolved sources may provide it: late@late-local" in message
+    code, message = supplementary.which(fx.ctx, "alpha", fx.harness)
+    assert code == supplementary.EXIT_FAILED and f"install {ALPHA}" in message
+
+
+def test_a_source_that_later_claims_an_installed_command_conflicts_and_never_re_owns_it(fx: Fixture) -> None:
+    code, _report = fx.install(ALPHA)
+    assert code == supplementary.EXIT_OK
+    launcher = supplementary.launcher_for(fx.ctx, "alpha")
+    assert launcher is not None
+    publish_late(fx, "alpha")
+    plan = supplementary.build_plan(fx.ctx, fx.harness, qualify=ready)
+    assert plan.complete is True
+    late = plan.items[LATE]
+    assert late.state == "conflict" and late.action == "blocked" and "conflict" in late.reasons
+    assert "reserved command:alpha" in late.reasons
+    code, report = fx.install(LATE)
+    assert code == supplementary.EXIT_BLOCKED and actions(report)[LATE] == "blocked"
+    receipts = supplementary.load_receipts(fx.ctx)
+    assert set(receipts) == {ALPHA} and receipts[ALPHA]["commands"] == ["alpha"]
+    assert supplementary.which(fx.ctx, "alpha") == (supplementary.EXIT_OK, str(launcher))
+    assert not (fx.ctx.apps_root / "late").exists()

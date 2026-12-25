@@ -101,6 +101,12 @@ Details per phase: [design.md](design.md#phases).
 - [ ] P4a: Document and test a thin Python packaging adapter that carries prebuilt non-Python artifacts and their lifecycle faithfully. [design](design.md#packaging-neutral-boundary)
 - [ ] P4b: Installation-aware tool guidance: docs and a skill-facing resolution contract (resolve installed or report absence + install command).
 
+### Phase 5 — Adoption fixes
+- [ ] P5a: An unavailable or malformed source blocks only installables whose dependency closure touches it; `plan`, `install`, `converge` and `which` report it per installable. [design](design.md#roster-planner)
+- [ ] P5b: Batched, cached committed reads with a constant Git-process count per plan.
+- [ ] P5c: Producer project requirements (version agreement, key/name, build backend, build requirements) are `malformed` at planning time.
+- [ ] P5d (follow-up): Evaluate building other PEP 517 backends through the governed toolchain.
+
 ## Validation Plan
 
 - [ ] V1: Parser/roster unit tests: disabled, local override precedence, unknown/malformed/unavailable sources, duplicate/conflicting identities, dependency cycles, platform exclusion.
@@ -122,3 +128,10 @@ See [design.md](design.md).
 - Effort created from the landed vision (#11806, vision issue #11803 closed).
   Deduplicated: no existing implementation, issue or effort beyond the
   related Source-Managed Runtime Installs W1 seam.
+
+### 2026-12-25 — Downstream consumer check findings (P5)
+- A downstream adopter's trial found that one remote-marketplace plugin
+  blocked every installable, that planning spawned a Git process per file
+  read (minutes on a large repository), and that producer requirements and
+  an unsupported build backend surfaced only during installation. P5 fixes
+  the first three; other build backends are deferred to a follow-up.

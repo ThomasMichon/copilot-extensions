@@ -1,0 +1,9 @@
+{
+  "comment": "Supplementary installables: an unavailable or malformed source blocks only installables whose dependency closure touches it; committed reads are batched and cached; producer project requirements are checked while planning",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}

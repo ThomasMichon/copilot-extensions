@@ -86,9 +86,13 @@ explicit, already-synchronized inputs. It never consults installed inventory.
    commit) plus the plugin's repository-relative path. Remote non-suite
    marketplaces without such a resolution are `source-unavailable`.
 3. **Committed bytes only.** Registrations, the root `python-projects`
-   declaration and repository manifests are read from the captured commit
-   (`git show <commit>:<path>`), never from live checkout files, so local
-   edits cannot change what is installed and the revision cannot move midway.
+   declaration and repository manifests are read from the captured commit,
+   never from live checkout files, so local edits cannot change what is
+   installed and the revision cannot move midway. Reads are batched per
+   planning phase (one `git ls-tree -r -z <commit> -- <paths>` and one
+   `git cat-file --batch` per repository) and cached per (repository, commit)
+   for the process, so the number of Git processes does not grow with the
+   number of plugins, registrations or files; only regular blobs are read.
 4. **Repository manifests** are enumerated separately for each synchronized
    adopting repository (harness, then bound knowledge).
 5. Explicit `false` enables produce `disabled`; platform mismatch produces
@@ -98,7 +102,21 @@ explicit, already-synchronized inputs. It never consults installed inventory.
    suite-owned: the planner only checks their selection, their names stay
    reserved, and install orders them ready before the consumer's setup; identity, application name,
    command or root-environment collisions produce `conflict` for every party.
-6. Output (`worktree-manager.supplementary-roster` v1): per-installable
+6. **Producer requirements.** The canonical producer's project rules (a
+   valid `python-projects` table, a static `[project].version`, `plugin.json`
+   name/version agreement or a matching distribution name, a non-suite key,
+   the setuptools backend and locked build requirements) are mirrored in
+   `supplementary_project_rules` and checked while planning, so a violating
+   registration is `malformed` with the precise reason. Tests read the
+   producer's constants to keep the mirror from drifting.
+7. **Per-installable blocking.** An unavailable or malformed source makes the
+   plan incomplete, which always blocks retirement, but blocks installation
+   only for rows whose dependency closure touches it; such rows carry
+   `unresolved_sources`. Complete rows stay installable. The residual risk is
+   that an unavailable source later declares a name or command an installed
+   application owns; that is detected once it is readable, as a `conflict`,
+   and never re-owns the installed receipt or launchers.
+8. Output (`worktree-manager.supplementary-roster` v1): per-installable
    `{id, name, state, source:{repository, ref, commit, marketplace, plugin,
    registration}, project, commands, dependencies}` plus per-source outcomes.
 
@@ -182,6 +200,11 @@ action; plugin loading or installation alone never starts it.
   retirement only after authoritative absence/disablement for the recorded
   owner, using app-owned removal and preserving configuration/data.
 - **P4** packaging-neutral adapter pattern and tool-guidance contract.
+- **P5** adoption fixes from a downstream consumer check: per-installable
+  blocking for unavailable/malformed sources, batched and cached committed
+  reads, producer requirements checked while planning. Building projects
+  with other PEP 517 backends (for example `uv_build`) is deferred; planning
+  reports them as an unsupported build backend.
 ## Packaging-neutral boundary
 
 A non-Python application is carried by a thin Python project whose wheel

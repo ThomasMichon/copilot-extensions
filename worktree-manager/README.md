@@ -154,6 +154,17 @@ reports, read-only, whether each required registration is `reused`, `recover`
 or `blocked` (with reasons, including the roster's malformed-registration
 error). Canonical first-party application names and commands are reserved
 even when not installed; project keys are scoped to their source repository.
+Planning also applies the canonical producer's project requirements (static
+version, `plugin.json` name and version agreement, setuptools build backend and
+locked build requirements), so a violating registration is `malformed` with the
+reason rather than failing during installation. An unavailable or malformed
+source makes the plan incomplete (`plan` exits 3) but blocks only the
+installables whose dependency closure touches it; those name the unresolved
+source. An explicit `install <ID>` whose closure is complete proceeds; a bare
+`install` installs every complete required installable, skips the ones an
+unresolved source blocks and then reports `partial` (exit 3). Committed source
+bytes are read in batches per pinned commit (one tree listing and one
+`git cat-file --batch` per planning phase) and cached for the process.
 `install [ID...] [--dry-run] [--stage]` produces, exports and
 constructs the dependency closure through the same application-footprint
 driver. It only installs into the new footprint and refuses while the
@@ -169,7 +180,8 @@ bindings for setup; `--stage` never writes receipts.
 installed launcher, or names the complete `supplementary install <id> --harness
 ... [--repository ...]` action (using the enrolled sources when `--harness` is
 omitted, and quoted literally for the platform shell: single-quoted PowerShell
-literals on Windows); it never falls back to source. A registration's `name` must be its
+literals on Windows), or names why a registered command cannot be installed
+(its state, details and any unresolved source); it never falls back to source. A registration's `name` must be its
 project's primary command (the distribution name when it is a script, else the
 first declared script); any other name is reported `malformed`.
 
@@ -234,8 +246,10 @@ may have partly run, including an exit 0 without the completion contract, is
 never replayed. Each outcome is reported and
 none of them changes the update's exit code. The step reports `ok` only when
 the roster is complete, no row is blocked, failed or skipped, and retirement
-succeeded. `converge [--dry-run]` runs the same step on demand. Exit codes:
-0 success, 1 failure, 2 usage error, 3 blocked or incomplete plan.
+succeeded; an incomplete roster still converges every complete installable and
+reports `partial` with the unresolved sources. `converge [--dry-run]` runs the
+same step on demand. Exit codes: 0 success, 1 failure, 2 usage error, 3
+blocked, incomplete or partial.
 
 [Supplementary installables](../docs/patterns/supplementary-installables.md)
 documents the adopter registration contract end to end, the thin Python adapter

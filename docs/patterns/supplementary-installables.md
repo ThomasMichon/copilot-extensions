@@ -24,6 +24,24 @@ through the same owners as first-party applications.
    example-tool = "plugins/example/app"
    ```
 
+   The canonical producer builds the project, so planning applies its rules
+   and reports a violating registration `malformed` with the precise reason,
+   instead of failing late during installation:
+
+   - The whole `python-projects` table must map ordinary lowercase names to
+     distinct, contained relative directories outside any `libs` component,
+     and a key cannot name a suite component.
+   - `[project].version` must be a static, non-empty string.
+   - With a `plugin.json` in the project directory, its `name` must equal the
+     project key and its `version` must equal `[project].version` exactly;
+     without one, the normalized `[project].name` must equal the key.
+   - Wheels are built without build isolation by the locked setuptools
+     toolchain: `[build-system].build-backend` must be absent or
+     `setuptools.build_meta`, and every applicable `requires` entry must be a
+     locked toolchain package (`setuptools`, `wheel`, `packaging`). Other
+     PEP 517 backends (for example `uv_build`) are reported as
+     `unsupported build backend`.
+
 2. **Registration.** Opt the project in with an `extensions.installable`
    block in a conventional `service.yaml`. A plugin uses
    `<plugin>/scripts/service.yaml` or `<plugin>/service.yaml`, and the project
@@ -80,8 +98,19 @@ through the same owners as first-party applications.
    A supplementary plugin's marketplace must currently be a **local directory
    marketplace inside a Git checkout** whose default branch has been fetched.
    An enabled plugin from a remote marketplace (for example a GitHub
-   marketplace registration) is reported `source-unavailable`, which makes the
-   plan incomplete, so it cannot be installed through this path yet.
+   marketplace registration) is reported `source-unavailable`, so its own
+   registrations cannot be installed through this path yet.
+
+   An unavailable or malformed source makes the plan incomplete but blocks
+   only the installables whose dependency closure touches it: such a row
+   names the unresolved source (`unresolved_sources`) and stays blocked, while
+   installables whose source and whole dependency closure were read are
+   still installed. An incomplete plan never authorizes retirement. Namespace
+   checks run against every readable registration and every installed owner;
+   an unavailable source cannot be checked until it is readable, so it may
+   later declare a name or command that an installed application already
+   owns. That claim is then reported as a `conflict` for both registrations,
+   and the installed owner's receipt and launchers are never re-owned.
 
 6. **Application callbacks.** An application that needs setup or startup work
    declares literal argument lists for its primary entry point:
@@ -189,6 +218,8 @@ enrollment record is an unreadable-state failure.
 | Installed: a receipt owns the command and its launcher exists | `0` | the launcher path, one line | empty |
 | Owned by a receipt but the launcher is missing | `1` | empty | names the owner and the complete install action in backticks: `worktree-manager supplementary install <id> --harness <path> [--repository <path>]...`, using the source context (the literal placeholder `<harness-checkout>` only when there is none: no `--harness` and no enrollment) |
 | Not installed but registered in the source context (explicit `--harness`, or the enrollment when it is omitted) | `1` | empty | the same complete install action for the qualified id, with the source context's harness and repository paths |
+| Registered in the source context but not installable (`conflict`, `missing-dependency`, `malformed`, ...) | `1` | empty | `<command> is registered by <id> but cannot be installed (<state>; <details>)`, including any unresolved source its closure touches; no install action |
+| Unknown while the source context has unresolved sources | `1` | empty | names the unresolved sources that may provide it |
 | Unknown | `1` | empty | `<command> is not provided by any installed supplementary installable` |
 | Unreadable state or roster failure | `1` | empty | `supplementary: <error>` |
 | Usage error | `2` | empty | argparse usage |
