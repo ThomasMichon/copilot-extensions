@@ -127,15 +127,15 @@ def payload_root() -> Path:
     return _payload_root()
 
 
-def builtin_transport_payload_root() -> Path:
+def builtin_transport_module(name: str) -> Path:
     """Resolve installed transport assets without adopting optional peer authority."""
     if not any(os.environ.get(key) for key in (
         "AGENT_SSH_PAYLOAD_ROOT", "COPILOT_PLUGIN_ROOT", "COPILOT_EXTENSIONS_CONTEXT",
     )):
-        bound = legacy_payload.resolve(_runtime_root(), Path(sys.prefix))
+        bound = legacy_payload.resolve_module(Path(sys.prefix), name, root=_selected_runtime_root())
         if bound is not None:
             return bound
-    return payload_root()
+    return payload_root() / "transports" / name / "module.yaml"
 
 
 def _dtssh_command(alias: str, port: int, *, apply: bool) -> list[str]:

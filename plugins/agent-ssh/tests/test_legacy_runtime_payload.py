@@ -6,7 +6,11 @@ import json
 import os
 import shutil
 import subprocess
+from collections.abc import Callable
+from hashlib import sha256
 from pathlib import Path
+from time import perf_counter_ns
+from unittest.mock import Mock
 
 import pytest
 from agent_procutil import no_window_kwargs
@@ -80,6 +84,36 @@ def test_mismatched_payload_does_not_publish_a_binding(tmp_path: Path) -> None:
     assert legacy_payload.resolve(runtime, prefix) is None
 
 
+def test_module_resolution_reuses_verification_but_rejects_changed_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, record_property: Callable[[str, object], None],
+) -> None:
+    runtime = tmp_path / "custom-installation"
+    prefix = runtime / "versions" / "2.3.4"
+    prefix.mkdir(parents=True)
+    legacy_payload.publish(runtime, prefix, _fixture_payload(tmp_path, prefix.name))
+    digest = Mock(wraps=sha256)
+    monkeypatch.setattr(legacy_payload, "sha256", digest)
+
+    def forbid_tree_scan(*_args: object, **_kwargs: object) -> str:
+        pytest.fail("module lookups must not scan the transport tree")
+
+    monkeypatch.setattr(legacy_payload._payload_io(), "_snapshot_content_sha256", forbid_tree_scan)
+    start = perf_counter_ns()
+    module = legacy_payload.resolve_module(prefix, "direct")
+    record_property("cold_lookup_us", (perf_counter_ns() - start) // 1_000)
+    assert module is not None
+    start = perf_counter_ns()
+    for _ in range(24):
+        assert legacy_payload.resolve_module(prefix, "direct") == module
+    record_property("warm_lookup_mean_us", (perf_counter_ns() - start) // 24_000)
+    assert digest.call_count == 1
+
+    module.write_text("name: changed\n")
+    with pytest.raises(RuntimeError, match="does not match"):
+        legacy_payload.resolve_module(prefix, "direct")
+    assert digest.call_count == 2
+
+
 def _native_shell() -> tuple[list[str], str]:
     if os.name == "nt":
         pwsh = shutil.which("pwsh")
@@ -127,18 +161,23 @@ def test_packaged_stamp_materializes_vendored_native_support(tmp_path: Path) -> 
 @pytest.mark.effect("network")
 @pytest.mark.effect("filesystem")
 @pytest.mark.effect("process")
-def test_explicit_legacy_update_enables_no_provision_bare_direct_preview(tmp_path: Path) -> None:
+@pytest.mark.parametrize("custom_root", (False, True), ids=("default", "custom"))
+def test_explicit_legacy_update_enables_no_provision_bare_direct_preview(
+    tmp_path: Path, custom_root: bool,
+) -> None:
     command, extension = _native_shell()
     payload = _packaged_payload(tmp_path)
     home = tmp_path / "home"
     env = _isolated_install_env(home)
     for key in ("AGENT_SSH_PAYLOAD_ROOT", "COPILOT_PLUGIN_ROOT", "COPILOT_EXTENSIONS_CONTEXT"):
         env.pop(key, None)
-    runtime = home / ".agent-ssh"
+    runtime = home / ("custom runtime" if custom_root else ".agent-ssh")
+    install_dir = "-InstallDir" if os.name == "nt" else "--install-dir"
     result = _invoke([
-        *command, str(payload / "scripts" / f"install{extension}"), "update",
+        *command, str(payload / "scripts" / f"install{extension}"), "update", install_dir, str(runtime),
     ], env, timeout=140)
     assert result.returncode == 0, result.stdout + result.stderr
+    env.pop("AGENT_SSH_HOME")
     env.update(AGENT_SSH_NO_SELFPROVISION="1", PYTHONDONTWRITEBYTECODE="1")
     suffix = ".ps1" if os.name == "nt" else ""
     bare = home / ".local" / "bin" / f"agent-ssh{suffix}"
@@ -152,7 +191,8 @@ def test_explicit_legacy_update_enables_no_provision_bare_direct_preview(tmp_pat
         assert (config.read_bytes(), registry.read_bytes()) == before
         assert not config_d.exists()
 
-    assert_preview(payload / "bin" / f"agent-ssh{suffix}")
+    if not custom_root:
+        assert_preview(payload / "bin" / f"agent-ssh{suffix}")
     assert_preview(bare)
     payload.rename(tmp_path / "retained-source")
     assert_preview(bare)
