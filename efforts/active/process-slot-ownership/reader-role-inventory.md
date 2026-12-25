@@ -37,10 +37,29 @@ renewing an old observation, or treating absence as process exit.
 
 ## Follow-through
 
-The next accounting increment can use existing producer evidence without
-waiting for global native settlement. Select a bounded consumer of the
-namespace event first; validate missing and out-of-order observations and
-producer replacement before adding additional sampled roles. No numeric
-CPU policy, fleet-wide admission, new observer, or reclamation is authorized
-by this inventory. Broader role coverage and exact-holder settlement remain
-open in the parent plan.
+The [finite namespace accounting report](../../../tools/performance/namespace_accounting_report.py)
+reads an explicitly supplied newline-delimited telemetry export from stdin:
+
+```shell
+python tools/performance/namespace_accounting_report.py --since-ms 1000 --until-ms 2000 < export.jsonl
+```
+
+Supply a bounded export from the existing telemetry owner and an inclusive
+start/exclusive end in epoch milliseconds. The report consumes at most
+8 MiB, 20,000 complete records and 256 namespace/epoch scopes; a line above
+64 KiB or an incomplete final line ends the scan and sets `limited`.
+`invalid_records` counts invalid input; empty `epochs` means no usable
+observations in the supplied export, not zero cost or an idle owner.
+
+Each row retains the highest completed-attempt snapshot in that epoch.
+`first_seen_at_ms` is the earliest in-window publication timestamp in the
+scanned export for those counters, not the original collection time. A
+cache copy can appear in the window even if the original event predates
+it, so this field must not be used as evidence of freshness. The report
+does not add snapshots, join provider epochs, or infer the current provider.
+A same-counter cost conflict suppresses that snapshot.
+Counts and lower bounds remain separate from process-tree CPU and command
+wall time, and unknown contributions stay distinct from known zero.
+No live collection, dump discovery, numeric CPU policy, fleet-wide admission,
+or reclamation follows. Broader role coverage and exact-holder settlement
+remain open in the parent plan.
