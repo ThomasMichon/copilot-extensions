@@ -291,6 +291,16 @@ def test_picker_reconcile_does_not_promote_a_drifted_checkout() -> None:
     assert derive.norm(row, "host", "wsl")["state"] == "WIP"
 
 
+@pytest.mark.parametrize(("state", "expected"), [("unused", "MERGED"), ("convo", "MERGED"), ("wip", "WIP")])
+def test_descriptor_free_merged_pr_preserves_landed_display(state: str, expected: str) -> None:
+    rec = _rec(status="active", prs=[tracking.PRRecord(state="merged", branch="pr/topic", number=17)])
+    row = m._worktree_to_dict(rec)
+    row["state"] = state
+    for picker in (derive, engine_derive):
+        normalized = picker.norm(row, "host", "wsl")
+        assert normalized["state"] == expected
+
+
 @pytest.mark.parametrize(("child_state", "expected"), [
     ("dirty", "DIRTY*"), ("wip", "WIP*"), ("unknown", "MERGED*"),
 ])

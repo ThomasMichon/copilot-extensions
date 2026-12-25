@@ -158,11 +158,12 @@ def _state(w: dict[str, Any]) -> str:
     interpreted = prune.interpret_descriptor_payload(w.get("closure"))
     landed = ("FINAL", "MERGED", *QUALIFIED_STYLES)
     st = (w.get("state") or "").lower()
-    if st not in ("gone", "dehydrated", "unknown") and not w.get("branch_drift"):
-        prs = w.get("prs")
-        if not isinstance(prs, list):
-            pr = w.get("pr")
-            prs = [pr] if isinstance(pr, dict) and pr.get("state") != "creating" else None
+    prs = w.get("prs")
+    if not isinstance(prs, list):
+        pr = w.get("pr")
+        prs = [pr] if isinstance(pr, dict) and pr.get("state") != "creating" else None
+    branch_drift = bool(w.get("branch_drift"))
+    if st not in ("gone", "dehydrated", "unknown") and not branch_drift:
         open_pr = interpreted["label"] == "PR" if prs is None else any(
             isinstance(pr, dict) and pr.get("state") in ("open", "active") and pr.get("number")
             for pr in prs
@@ -184,8 +185,14 @@ def _state(w: dict[str, Any]) -> str:
     if st:
         if st == "active" and lock_observed:
             return "UNKNOWN"
-        if st in ("unused", "convo") and interpreted["label"] in landed:
-            return str(interpreted["label"])
+        if st in ("unused", "convo"):
+            if interpreted["label"] in landed:
+                return str(interpreted["label"])
+            if not (w.get("dirty") or branch_drift) and prs and all(
+                isinstance(pr, dict) and pr.get("state") in ("merged", "closed", "abandoned")
+                for pr in prs
+            ) and any(pr["state"] == "merged" for pr in prs):
+                return "MERGED"
         # Conversation-only refinement: an UNUSED worktree whose session held
         # turns is not idle -- it's CONVO.
         if st == "unused" and w.get("turn_count", 0) > 0:
