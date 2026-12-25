@@ -38,7 +38,8 @@ through the same owners as first-party applications.
    - Wheels are built without build isolation by the locked setuptools
      toolchain: `[build-system].build-backend` must be absent or
      `setuptools.build_meta`, and every applicable `requires` entry must be a
-     locked toolchain package (`setuptools`, `wheel`, `packaging`). Other
+     bare locked toolchain package (`setuptools`, `wheel`, `packaging`; no
+     direct URL reference or extras). Other
      PEP 517 backends (for example `uv_build`) are reported as
      `unsupported build backend`.
 
@@ -105,7 +106,10 @@ through the same owners as first-party applications.
    only the installables whose dependency closure touches it: such a row
    names the unresolved source (`unresolved_sources`) and stays blocked, while
    installables whose source and whole dependency closure were read are
-   still installed. An incomplete plan never authorizes retirement. Namespace
+   still installed. Retirement is owner-scoped: a receipt is retained while
+   any selection of its plugin name, or its owner repository, is unavailable,
+   malformed or not supplied, so a source that might own it never authorizes
+   its removal; an unrelated unresolved source does not block it. Namespace
    checks run against every readable registration and every installed owner;
    an unavailable source cannot be checked until it is readable, so it may
    later declare a name or command that an installed application already

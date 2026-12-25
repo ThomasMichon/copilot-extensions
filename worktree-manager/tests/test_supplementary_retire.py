@@ -694,3 +694,23 @@ def test_legacy_layout_removal_state_is_reported_and_never_run_or_deleted(fx: Fi
     assert [call[1] for call in remover.calls] == [fx.ctx.apps_root / "alpha" / "versions" / "1.0" / "install.py"]
     assert any("(unverified legacy layout)" in reason for reason in cast("list[str]", row(report)["reasons"]))
     assert (legacy / "packet" / "install.py").is_file()
+
+
+@pytest.mark.parametrize("selection", ["late", "alpha"])
+def test_retirement_is_owner_scoped_under_an_incomplete_roster(fx: Fixture, selection: str) -> None:
+    # An unavailable source blocks retirement only of receipts it might own: those of its plugin name.
+    enable(fx, alpha=False, beta=False)
+    settings = fx.harness / ".github/copilot/settings.json"
+    document = json.loads(settings.read_text(encoding="utf-8"))
+    document["extraKnownMarketplaces"]["late-local"] = {"source": {"source": "directory", "path": str(fx.source.parent / "gone")}}
+    document["enabledPlugins"][f"{selection}@late-local"] = True
+    write(settings, document)
+    assert supplementary.build_plan(fx.ctx, fx.harness).complete is False
+    remover = Remover()
+    code, report = retire(fx, remover)
+    assert code == supplementary.EXIT_OK
+    if selection == "late":
+        assert row(report)["action"] == "retired" and ALPHA not in supplementary.load_receipts(fx.ctx)
+    else:
+        assert row(report)["action"] == "retain" and remover.calls == []
+        assert "alpha@late-local is source-unavailable; retained" in cast("list[str]", row(report)["reasons"])

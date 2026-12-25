@@ -6,12 +6,12 @@ import os
 from pathlib import Path
 import re
 import shlex
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
 from . import supplementary_roster as roster
 
 if TYPE_CHECKING:
-    from .supplementary_install import Context
+    from .supplementary_install import Context, Derive, Qualify
 
 
 def install_command(
@@ -38,20 +38,16 @@ def install_command(
     ])
 
 
-def _unavailable(row: dict[str, object]) -> str:
-    """Why a registered row cannot be installed now: its state plus any recorded detail."""
-    details = [str(row["state"])]
-    if row.get("error"):
-        details.append(str(row["error"]))
-    details.extend(f"unresolved source {key}" for key in cast("list[str]", row.get("unresolved_sources", [])))
-    return "; ".join(details)
-
-
 def which(
     ctx: Context, command: str, harness: Path | None = None, repositories: Sequence[Path] = (),
+    *, qualify: Qualify | None = None, derive: Derive | None = None,
 ) -> tuple[int, str]:
-    """The installed launcher for ``command``; never installs and never falls back to source."""
-    from .supplementary_install import EXIT_FAILED, EXIT_OK, launcher_for, load_receipts
+    """The installed launcher for ``command``; never installs and never falls back to source.
+
+    Suggestions come from the same installation-aware plan as ``install``: installed first-party
+    providers satisfy dependencies, and namespace reservations and every blocking reason apply.
+    """
+    from .supplementary_install import EXIT_FAILED, EXIT_OK, build_plan, launcher_for, load_receipts, qualify_installed
 
     for key, receipt in sorted(load_receipts(ctx).items()):
         if command in receipt.get("commands", []):
@@ -63,24 +59,22 @@ def which(
                 f"`{install_command(key, harness, repositories)}`"
             )
     if harness is not None:
-        result = roster.plan(harness, repositories, platform=ctx.platform)
-        rows = [
-            row for row in cast("list[dict[str, object]]", result["installables"])
-            if command in cast("list[str]", row.get("commands", []))
-        ]
-        for row in rows:
-            if row["state"] == "required":
+        plan = build_plan(
+            ctx, harness, repositories, qualify=qualify or qualify_installed, derive=derive or roster.plan,
+        )
+        items = [item for item in plan.items.values() if command in item.commands]
+        for item in items:
+            if item.action in {"install", "recover", "reused"}:
                 return EXIT_FAILED, (
-                    f"{command} is not installed; run `{install_command(str(row['id']), harness, repositories)}`"
+                    f"{command} is not installed; run `{install_command(item.id, harness, repositories)}`"
                 )
-        if rows:
-            return EXIT_FAILED, (
-                f"{command} is registered by {rows[0]['id']} but cannot be installed ({_unavailable(rows[0])})"
-            )
-        unresolved = cast("list[str]", result["unresolved"])
-        if unresolved:
+        if items:
+            item = items[0]
+            reasons = item.reasons or [item.state, *([item.error] if item.error else [])]
+            return EXIT_FAILED, f"{command} is registered by {item.id} but cannot be installed ({'; '.join(reasons)})"
+        if plan.unresolved:
             return EXIT_FAILED, (
                 f"{command} is not provided by any installed or readable supplementary installable; "
-                f"unresolved sources may provide it: {', '.join(unresolved)}"
+                f"unresolved sources may provide it: {', '.join(plan.unresolved)}"
             )
     return EXIT_FAILED, f"{command} is not provided by any installed supplementary installable"

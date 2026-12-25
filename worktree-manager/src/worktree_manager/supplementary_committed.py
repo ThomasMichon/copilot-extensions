@@ -6,12 +6,16 @@ plugins (and with every Git process's pack-index start-up cost), so committed re
 batched: one ``git ls-tree`` lists a whole set of paths and one ``git cat-file --batch``
 returns every needed blob. Commit content is immutable, so listings and blobs are cached
 per (repository, commit) for the life of the process, shared by every derivation in one
-invocation, while each plan still re-binds its fetched default branch.
+invocation, while each plan still re-binds its fetched default branch. The process-wide cache is
+bounded; every reader a plan touches is additionally retained for that plan (``retained``), so
+however many repositories participate, interleaved reads never lose prefetched blobs.
 """
 from __future__ import annotations
 
 from collections import OrderedDict
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 import os
 from pathlib import Path
 import subprocess
@@ -121,12 +125,30 @@ class CommitReader:
 
 
 _READERS: OrderedDict[tuple[str, str], CommitReader] = OrderedDict()
+_RETAINED: ContextVar[dict[tuple[str, str], CommitReader] | None] = ContextVar("supplementary_committed_retained", default=None)
+
+
+@contextmanager
+def retained() -> Iterator[None]:
+    """Keep every reader used inside this scope (one plan) alive until it ends; reentrant."""
+    if _RETAINED.get() is not None:
+        yield
+        return
+    token = _RETAINED.set({})
+    try:
+        yield
+    finally:
+        _RETAINED.reset(token)
 
 
 def reader(root: Path, commit: str) -> CommitReader:
     """The process-wide reader for ``commit`` of ``root``; immutable content is safely shared."""
     key = (str(root), commit)
-    found = _READERS.pop(key, None) or CommitReader(root, commit)
+    scope = _RETAINED.get()
+    found = (scope.get(key) if scope is not None else None) or _READERS.pop(key, None) or CommitReader(root, commit)
+    _READERS.pop(key, None)
+    if scope is not None:
+        scope[key] = found
     _READERS[key] = found
     while len(_READERS) > _CACHED_COMMITS:
         _READERS.popitem(last=False)

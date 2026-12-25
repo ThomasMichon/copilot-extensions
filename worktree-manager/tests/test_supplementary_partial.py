@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 
 import pytest
-from test_supplementary_install import ALPHA, BETA, GAMMA, Fixture, actions, commit, git, reasons, ready, tool, write
+from test_supplementary_install import ALPHA, BETA, GAMMA, TOOL, Fixture, actions, commit, git, reasons, ready, tool, write
 
 from worktree_manager import supplementary_install as supplementary
 
@@ -99,3 +99,24 @@ def test_a_source_that_later_claims_an_installed_command_conflicts_and_never_re_
     assert set(receipts) == {ALPHA} and receipts[ALPHA]["commands"] == ["alpha"]
     assert supplementary.which(fx.ctx, "alpha") == (supplementary.EXIT_OK, str(launcher))
     assert not (fx.ctx.apps_root / "late").exists()
+
+
+def test_which_counts_installed_first_party_providers_like_planning(fx: Fixture) -> None:
+    tool(fx.source, "plugins/gamma", "gamma", deps="first-party:agent-vault")
+    commit(fx.source)
+    code, message = supplementary.which(fx.ctx, "gamma", fx.harness)
+    assert code == supplementary.EXIT_FAILED and "first-party:agent-vault is not installed" in message
+    fx.put_installed("agent-vault", {"name": "agent-vault", "commands": ["agent-vault"]})
+    code, message = supplementary.which(fx.ctx, "gamma", fx.harness)
+    assert code == supplementary.EXIT_FAILED and f"install {GAMMA}" in message
+
+
+def test_which_never_suggests_installing_a_reserved_command(fx: Fixture) -> None:
+    write(fx.source / "plugins/gamma/scripts/service.yaml", TOOL.format(
+        name="agent-vault", project="gamma", commands="agent-vault", dependencies="",
+    ))
+    write(fx.source / "plugins/gamma/app/pyproject.toml", '[project]\nname = "gamma"\nversion = "1.0"\n[project.scripts]\nagent-vault = "x:main"\n')
+    commit(fx.source)
+    code, message = supplementary.which(fx.ctx, "agent-vault", fx.harness)
+    assert code == supplementary.EXIT_FAILED and "cannot be installed" in message
+    assert "reserved command:agent-vault" in message and "supplementary install" not in message

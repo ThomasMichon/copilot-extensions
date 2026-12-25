@@ -39,6 +39,15 @@ _FIELDS = frozenset({"version", "project", "commands", "dependencies", "platform
 _INACTIVE = frozenset({"disabled", "not-applicable", "malformed"})
 
 
+# Parsed adopter documents can hold any type, and deeply nested ones exhaust the parsers' recursion.
+_PARSE_ERRORS = (ValueError, UnicodeDecodeError, RecursionError)
+
+
+def _version_one(value: object) -> bool:
+    """Exactly the integer 1: ``true`` and ``1.0`` compare equal to it but are not schema version 1."""
+    return type(value) is int and value == 1
+
+
 def _strings(row: dict[str, object], key: str) -> list[str]:
     return cast("list[str]", row[key])
 
@@ -117,7 +126,7 @@ def _first(binding: SourceBinding, base: str, rels: tuple[tuple[str, ...], ...])
 def _json(raw: bytes | None, label: str) -> dict[str, object]:
     try:
         data = json.loads(raw.decode("utf-8")) if raw is not None else None
-    except (ValueError, UnicodeDecodeError):
+    except _PARSE_ERRORS:
         data = None
     if not isinstance(data, dict):
         raise ValueError(f"committed {label} is absent or invalid")
@@ -194,7 +203,7 @@ def parse_registration(data: bytes) -> dict[str, object] | None:
     """Strict ``extensions.installable`` v1; ``None`` when the file registers nothing."""
     try:
         document = yaml.safe_load(data)
-    except yaml.YAMLError:
+    except (yaml.YAMLError, RecursionError):
         raise Malformed("registration is not valid YAML") from None
     if not isinstance(document, dict):
         raise Malformed("registration must be a mapping")
@@ -210,7 +219,7 @@ def parse_registration(data: bytes) -> dict[str, object] | None:
     name = document.get("name")
     if not isinstance(name, str) or not _NAME.fullmatch(name):
         raise Malformed("registration name must be a lowercase name")
-    if entry.get("version") != 1 or isinstance(entry.get("version"), bool):
+    if not _version_one(entry.get("version")):
         raise Malformed("unsupported installable version")
     project = entry.get("project")
     if not isinstance(project, str) or not _NAME.fullmatch(project):
@@ -240,7 +249,7 @@ def _projects(binding: SourceBinding, cache: dict[str, object]) -> dict[str, str
             raw = _show(binding, "pyproject.toml")
             metadata = tomllib.loads(raw.decode("utf-8")) if raw is not None else {}
             table = metadata.get("tool", {}).get("copilot-extensions", {}).get("python-projects", {})
-        except (tomllib.TOMLDecodeError, UnicodeDecodeError, AttributeError, Malformed):
+        except (*_PARSE_ERRORS, AttributeError, Malformed):
             table = None
         if not isinstance(table, dict):
             table = "repository python-projects declaration is invalid"
@@ -275,10 +284,12 @@ def _resolve_project(
         document = tomllib.loads(raw.decode("utf-8")) if raw else None
         metadata = document.get("project", {}) if isinstance(document, dict) else None
         scripts = metadata.get("scripts", {}) if isinstance(metadata, dict) else None
-    except (tomllib.TOMLDecodeError, UnicodeDecodeError, AttributeError):
+    except (*_PARSE_ERRORS, AttributeError):
         document, metadata, scripts = None, None, None
     if not isinstance(document, dict) or not isinstance(metadata, dict) or not isinstance(scripts, dict) or not scripts:
         raise Malformed(f"project {project} has no readable entry points")
+    if not all(isinstance(value, str) and value for value in scripts.values()):
+        raise Malformed(f"project {project}'s [project.scripts] entries must be non-empty strings")
     if set(scripts) != set(_strings(registration, "commands")):
         raise Malformed(f"commands must equal project {project}'s declared entry points")
     # The emitted application is named by its primary command: the distribution name when it is
@@ -318,6 +329,11 @@ def _registration_rows(
         location = _resolve_project(binding, registration, within, cache)
     except Malformed as error:
         return _row(fallback, "malformed" if enabled else "disabled", source, error=str(error))
+    except (TypeError, AttributeError, KeyError, RecursionError) as error:
+        # Defense in depth: an unanticipated shape in adopter bytes is this registration's
+        # problem, never a reason to abort planning for its peers.
+        detail = f"registration {relative} could not be evaluated: {type(error).__name__}: {error}"
+        return _row(fallback, "malformed" if enabled else "disabled", source, error=detail)
     return _row(
         f"{owner}/{registration['name']}", "candidate" if enabled else "disabled", source,
         name=registration["name"], project=registration["project"], project_path=location,
@@ -351,8 +367,8 @@ def _prefetch_projects(registrations: Mapping[SourceBinding, Iterable[str]], cac
             try:
                 raw = _show(binding, relative)
                 registration = parse_registration(raw) if raw is not None else None
-            except Malformed:
-                continue
+            except (Malformed, TypeError, AttributeError, KeyError, RecursionError):
+                continue  # reported per registration when its row is evaluated
             location = locations.get(str(registration["project"])) if registration else None
             if isinstance(location, str):
                 wanted.setdefault(binding, []).extend(_project_files(location))
@@ -483,14 +499,14 @@ def _repository_rows(
             document = yaml.safe_load(raw)
             if (
                 not isinstance(document, dict) or set(document) != {"schema", "version", "registrations"}
-                or document["schema"] != MANIFEST_SCHEMA or document["version"] != 1
+                or document["schema"] != MANIFEST_SCHEMA or not _version_one(document["version"])
                 or not isinstance(document["registrations"], list)
             ):
                 raise Malformed("repository installables manifest is not schema v1")
             relatives = [_relative(entry, "registration path") for entry in document["registrations"]]
             if len(set(relatives)) != len(relatives):
                 raise Malformed("repository installables manifest lists a registration twice")
-        except (yaml.YAMLError, Malformed) as error:
+        except (yaml.YAMLError, RecursionError, Malformed) as error:
             outcomes[key] = {"state": "malformed", **binding.describe(), "error": str(error)}
             continue
         listed.append((key, binding, relatives))
@@ -665,8 +681,9 @@ def plan(
     if platform not in PLATFORMS:
         raise ValueError(f"Unsupported platform: {platform}")
     cache: dict[str, object] = {}
-    plugin_rows, plugin_outcomes = _plugin_rows(_directory(harness), cache)
-    repository_rows, repository_outcomes = _repository_rows(repositories, cache)
+    with committed.retained():
+        plugin_rows, plugin_outcomes = _plugin_rows(_directory(harness), cache)
+        repository_rows, repository_outcomes = _repository_rows(repositories, cache)
     rows = plugin_rows + repository_rows
     resolve(
         rows, platform=platform, first_party=first_party,

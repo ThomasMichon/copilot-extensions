@@ -156,7 +156,7 @@ error). Canonical first-party application names and commands are reserved
 even when not installed; project keys are scoped to their source repository.
 Planning also applies the canonical producer's project requirements (static
 version, `plugin.json` name and version agreement, setuptools build backend and
-locked build requirements), so a violating registration is `malformed` with the
+bare locked build requirements without a direct URL or extras), so a violating registration is `malformed` with the
 reason rather than failing during installation. An unavailable or malformed
 source makes the plan incomplete (`plan` exits 3) but blocks only the
 installables whose dependency closure touches it; those name the unresolved
@@ -181,7 +181,9 @@ installed launcher, or names the complete `supplementary install <id> --harness
 ... [--repository ...]` action (using the enrolled sources when `--harness` is
 omitted, and quoted literally for the platform shell: single-quoted PowerShell
 literals on Windows), or names why a registered command cannot be installed
-(its state, details and any unresolved source); it never falls back to source. A registration's `name` must be its
+(its state, details and any unresolved source); suggestions come from the same
+installation-aware plan as `install`, so installed first-party providers and
+namespace reservations apply. It never falls back to source. A registration's `name` must be its
 project's primary command (the distribution name when it is a script, else the
 first declared script); any other name is reported `malformed`.
 
@@ -190,7 +192,9 @@ retires an installation only when its receipt's registration is authoritatively
 absent or disabled for the recorded owner repository (including a plugin no
 longer selected from that owner). Malformed, unavailable, conflicting or
 unknown sources, and installations other live registrations still depend on,
-are retained, as is a receipt whose recorded name is not its identity's. An
+are retained, as owner-scoped decisions: a receipt is retained while any
+selection of its plugin name or its owner repository is unresolved, while an
+unrelated unresolved source does not block it. Also retained is a receipt whose recorded name is not its identity's. An
 identity registered by more than one selection (for example, two marketplaces
 of one repository, one enabled and one disabled) is ambiguous: retire retains
 it, every readable registration's dependencies protect its providers, and

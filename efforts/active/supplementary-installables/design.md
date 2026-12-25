@@ -105,12 +105,15 @@ explicit, already-synchronized inputs. It never consults installed inventory.
 6. **Producer requirements.** The canonical producer's project rules (a
    valid `python-projects` table, a static `[project].version`, `plugin.json`
    name/version agreement or a matching distribution name, a non-suite key,
-   the setuptools backend and locked build requirements) are mirrored in
+   the setuptools backend and bare locked build requirements without a direct
+   URL or extras) are mirrored in
    `supplementary_project_rules` and checked while planning, so a violating
    registration is `malformed` with the precise reason. Tests read the
    producer's constants to keep the mirror from drifting.
 7. **Per-installable blocking.** An unavailable or malformed source makes the
-   plan incomplete, which always blocks retirement, but blocks installation
+   plan incomplete. Retirement is owner-scoped: it retains every receipt that
+   source might own (any selection of the receipt's plugin name, or its owner
+   repository), while unrelated receipts still retire. Installation is blocked
    only for rows whose dependency closure touches it; such rows carry
    `unresolved_sources`. Complete rows stay installable. The residual risk is
    that an unavailable source later declares a name or command an installed

@@ -16,7 +16,10 @@ Planning mirrors them so a violating registration is ``malformed`` with a precis
 * ``tools/build_python_artifacts.build_wheel`` with ``tools/build_toolchain_lock``: wheels are
   built without build isolation by the locked setuptools toolchain, so only the setuptools
   backend is supported and every applicable ``[build-system].requires`` entry must name a
-  locked toolchain package.
+  locked toolchain package, without a direct URL or extras.
+
+Every value is read from adopter-controlled TOML or JSON, so each check tolerates any parsed
+type and reports a violation rather than raising.
 
 Tests read the producer's constants to keep these mirrors from drifting.
 """
@@ -88,7 +91,7 @@ def project_violation(key: str, metadata: Mapping[str, object], plugin_manifest:
     if plugin_manifest is not None:
         try:
             manifest = json.loads(plugin_manifest.decode("utf-8"), object_pairs_hook=_unique)
-        except (ValueError, UnicodeDecodeError):
+        except (ValueError, UnicodeDecodeError, RecursionError):
             manifest = None
         if not isinstance(manifest, dict):
             return f"project {key}'s plugin.json is not a JSON object"
@@ -115,6 +118,8 @@ def _build_violation(key: str, build: object) -> str | None:
     if not isinstance(build, dict):
         return f"project {key}'s [build-system] is not a table"
     backend = build.get("build-backend")
+    if backend is not None and not isinstance(backend, str):
+        return f"project {key}'s [build-system].build-backend is not a string"
     if backend is not None and backend not in SUPPORTED_BACKENDS:
         return (
             f"unsupported build backend {backend!r} for project {key}: the producer builds only "
@@ -127,9 +132,22 @@ def _build_violation(key: str, build: object) -> str | None:
         try:
             requirement = Requirement(value)
             applicable = requirement.marker is None or requirement.marker.evaluate()
-        except (InvalidRequirement, InvalidMarker, UndefinedComparison, UndefinedEnvironmentName):
+        except (InvalidRequirement, InvalidMarker, UndefinedComparison, UndefinedEnvironmentName, ValueError, TypeError):
             return f"project {key} has an invalid build requirement {value!r}"
-        if applicable and canonicalize_name(requirement.name) not in LOCKED_TOOLCHAIN:
+        if not applicable:
+            continue
+        # tools/build_toolchain_lock: only bare locked packages from the governed index are installed.
+        if requirement.url:
+            return (
+                f"project {key}'s build requirement {value!r} is a direct URL reference; the locked "
+                "build toolchain installs only from the governed index"
+            )
+        if requirement.extras:
+            return (
+                f"project {key}'s build requirement {value!r} requests extra(s) "
+                f"{', '.join(sorted(requirement.extras))}; the locked build toolchain installs only bare packages"
+            )
+        if canonicalize_name(requirement.name) not in LOCKED_TOOLCHAIN:
             return (
                 f"project {key}'s build requirement {value!r} is not in the locked build toolchain "
                 f"({', '.join(LOCKED_TOOLCHAIN)}); wheels are built without build isolation"

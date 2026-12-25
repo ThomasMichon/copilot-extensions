@@ -1,0 +1,197 @@
+"""Adopter-controlled bytes of any shape yield a malformed row, never an aborted plan."""
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+from test_supplementary_roster import _git_calls, adopter, by_id, commit, git, tool, write
+
+from worktree_manager import supplementary_project_rules as rules
+from worktree_manager.supplementary_roster import plan
+
+__all__ = ["adopter"]  # the shared fixture, re-exported for pytest
+
+ALPHA_ROW = "alpha@adopter-local"
+BETA = "plugin:beta@owner/adopter/beta"
+SCRIPTS = '[project.scripts]\nalpha = "x:main"\n'
+DEEP_TOML = "deep = " + "[" * 3000 + "]" * 3000 + "\n"
+
+
+def _planned_malformed(harness: Path, reason: str, row: str = ALPHA_ROW) -> None:
+    rows = by_id(plan(harness, platform="linux"))
+    assert rows[row]["state"] == "malformed", rows[row]
+    assert reason in str(rows[row]["error"])
+    # The peer that depends on it is blocked by its own verdict, not by an aborted plan.
+    assert rows[BETA]["state"] == "missing-dependency"
+
+
+@pytest.mark.parametrize("pyproject, reason", [
+    ('[project]\nname = "alpha"\nversion = "1.0"\n' + SCRIPTS + '[build-system]\nbuild-backend = []\n',
+     "build-backend is not a string"),
+    ('[project]\nname = "alpha"\nversion = "1.0"\n' + SCRIPTS + '[build-system]\nbuild-backend = {a = 1}\n',
+     "build-backend is not a string"),
+    ('[project]\nname = "alpha"\nversion = "1.0"\n' + SCRIPTS + '[build-system]\nrequires = "setuptools"\n',
+     "requires is not a list of strings"),
+    ('[project]\nname = "alpha"\nversion = "1.0"\n' + SCRIPTS + '[build-system]\nrequires = [1]\n',
+     "requires is not a list of strings"),
+    ('[project]\nname = "alpha"\nversion = "1.0"\n' + SCRIPTS
+     + '[build-system]\nrequires = ["setuptools @ https://example.invalid/setuptools.whl"]\n', "direct URL reference"),
+    ('[project]\nname = "alpha"\nversion = "1.0"\n' + SCRIPTS + '[build-system]\nrequires = ["setuptools[core]"]\n',
+     "requests extra(s) core"),
+    ('build-system = "setuptools"\n[project]\nname = "alpha"\nversion = "1.0"\n' + SCRIPTS,
+     "[build-system] is not a table"),
+    ('[project]\nname = "alpha"\nversion = 1\n' + SCRIPTS, "static [project].version"),
+    ('[project]\nname = 1\nversion = "1.0"\n' + SCRIPTS, "non-string name"),
+    ('[project]\nname = "alpha"\nversion = "1.0"\n[project.scripts]\nalpha = 1\n', "must be non-empty strings"),
+    ('project = "alpha"\n', "no readable entry points"),
+    (DEEP_TOML, ""),
+])
+def test_wrong_typed_project_values_are_malformed(adopter: tuple[Path, Path], pyproject: str, reason: str) -> None:
+    harness, source = adopter
+    write(source / "plugins/alpha/app/pyproject.toml", pyproject)
+    commit(source)
+    _planned_malformed(harness, reason)
+
+
+@pytest.mark.parametrize("manifest, reason", [
+    ('{"name": 1, "version": "1.0"}', "plugin.json name 1"),
+    ('{"name": "alpha", "version": 1}', "plugin.json version 1 must equal"),
+    ('{"name": "alpha", "version": "1.0", "name": "alpha"}', "not a JSON object"),
+    ("[" * 100_000 + "]" * 100_000, ""),
+])
+def test_wrong_typed_project_plugin_manifest_is_malformed(
+    adopter: tuple[Path, Path], manifest: str, reason: str,
+) -> None:
+    harness, source = adopter
+    write(source / "plugins/alpha/app/plugin.json", manifest)
+    commit(source)
+    _planned_malformed(harness, reason)
+
+
+VALID = "name: alpha\nextensions:\n  installable:\n    version: 1\n    project: alpha\n    commands: [alpha]\n"
+
+
+@pytest.mark.parametrize("registration, reason", [
+    (VALID.replace("version: 1", "version: true"), "unsupported installable version"),
+    (VALID.replace("version: 1", "version: 1.0"), "unsupported installable version"),
+    (VALID.replace("[alpha]", "alpha"), "commands must be a list"),
+    (VALID + "    dependencies: [1]\n", "dependencies must be qualified"),
+    (VALID + "    dependencies: plugin:x@y/z\n", "dependencies must be qualified"),
+    (VALID + "    platforms: [1]\n", "platforms must be"),
+    (VALID + "    platforms: linux\n", "platforms must be"),
+    (VALID.replace("project: alpha", "project: [alpha]"), "installable project must be"),
+    ("name: alpha\nextensions: [installable]\n", "extensions.installable must be a mapping"),
+    ("name: alpha\nextensions:\n  installable: [1]\n", "extensions.installable must be a mapping"),
+    (VALID.replace("name: alpha", "name: 1"), "registration name must be"),
+    (VALID + "    ? [a, b]\n    : 1\n", "not valid YAML"),
+    ("[" * 5000 + "]" * 5000, ""),
+    ("- " * 5000 + "x\n", ""),
+    ("k: " + "[" * 5000 + "]" * 5000 + "\n", ""),
+])
+def test_wrong_typed_registration_values_are_malformed(
+    adopter: tuple[Path, Path], registration: str, reason: str,
+) -> None:
+    harness, source = adopter
+    write(source / "plugins/alpha/scripts/service.yaml", registration)
+    commit(source)
+    _planned_malformed(harness, reason)
+
+
+@pytest.mark.parametrize("root, reason", [
+    ("[tool]\ncopilot-extensions = 1\n", "python-projects declaration is invalid"),
+    ("[tool.copilot-extensions]\npython-projects = []\n", "python-projects declaration is invalid"),
+    ('[tool.copilot-extensions.python-projects]\nalpha = 1\nbeta = "plugins/beta/app"\n', "contained relative directory"),
+    ("[tool.copilot-extensions.python-projects]\n" + DEEP_TOML, "python-projects declaration is invalid"),
+])
+def test_wrong_typed_root_project_table_is_malformed(adopter: tuple[Path, Path], root: str, reason: str) -> None:
+    harness, source = adopter
+    write(source / "pyproject.toml", root)
+    commit(source)
+    rows = by_id(plan(harness, platform="linux"))
+    assert rows[ALPHA_ROW]["state"] == "malformed" and reason in str(rows[ALPHA_ROW]["error"])
+
+
+@pytest.mark.parametrize("version", ["true", "1.0", "'1'"])
+def test_a_repository_manifest_version_must_be_the_integer_one(adopter: tuple[Path, Path], version: str) -> None:
+    harness, source = adopter
+    write(source / ".copilot-extensions/worktree-manager/installables.yaml", (
+        f"schema: copilot-extensions.repository-installables\nversion: {version}\nregistrations: []\n"
+    ))
+    commit(source)
+    result = plan(harness, (source,), platform="linux")
+    outcome = result["sources"]["repository:owner/adopter"]  # type: ignore[index]
+    assert outcome["state"] == "malformed" and "not schema v1" in outcome["error"]
+    assert result["complete"] is False
+
+
+def test_an_unanticipated_shape_is_isolated_to_its_registration(
+    adopter: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    harness, _source = adopter
+    real = rules.project_violation
+
+    def failing(key: str, *args: object, **kwargs: object) -> str | None:
+        if key == "alpha":
+            raise TypeError("unhashable type: 'list'")
+        return real(key, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(rules, "project_violation", failing)
+    rows = by_id(plan(harness, platform="linux"))
+    assert rows[ALPHA_ROW]["state"] == "malformed"
+    assert "could not be evaluated: TypeError" in str(rows[ALPHA_ROW]["error"])
+    assert rows[BETA]["state"] == "missing-dependency"
+
+
+def _sources(tmp_path: Path, harness: Path, count: int, plugins: int) -> None:
+    """``count`` separate repositories, each a local marketplace hosting ``plugins`` tools."""
+    marketplaces: dict[str, object] = {}
+    enabled: dict[str, object] = {}
+    for index in range(count):
+        source = tmp_path / f"source{index}"
+        git(tmp_path, "init", "-q", str(source))
+        git(source, "remote", "add", "origin", f"https://example.invalid/owner/source{index}.git")
+        names = [f"s{index}-tool{number}" for number in range(plugins)]
+        write(source / ".github/plugin/marketplace.json", {
+            "name": f"market{index}", "plugins": [{"name": name, "source": f"./plugins/{name}"} for name in names],
+        })
+        for name in names:
+            write(source / "plugins" / name / "plugin.json", {"name": name})
+            tool(source, f"plugins/{name}", name)
+            enabled[f"{name}@market{index}"] = True
+        write(source / "pyproject.toml", "[tool.copilot-extensions.python-projects]\n" + "".join(
+            f'{name} = "plugins/{name}/app"\n' for name in names
+        ))
+        commit(source)
+        marketplaces[f"market{index}"] = {"source": {"source": "directory", "path": str(source)}}
+    write(harness / ".github/copilot/settings.json", {"extraKnownMarketplaces": marketplaces, "enabledPlugins": enabled})
+
+
+def test_readers_outlive_the_bounded_cache_for_the_whole_plan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from worktree_manager import supplementary_committed
+
+    assert supplementary_committed._CACHED_COMMITS < 10
+    harness = tmp_path / "harness"
+    _sources(tmp_path, harness, 10, 2)
+    calls = _git_calls(monkeypatch)
+    result = plan(harness, platform="linux")
+    assert len(result["required"]) == 20  # type: ignore[arg-type]
+    per_root: dict[str, dict[str, int]] = {}
+    for call in calls:
+        verb = next((part for part in call[3:] if part in {"ls-tree", "cat-file"}), None)
+        if verb is not None:
+            counts = per_root.setdefault(call[2], {})
+            counts[verb] = counts.get(verb, 0) + 1
+    # One listing and one blob batch per planning phase and repository, never one per file.
+    assert len(per_root) == 10
+    assert all(counts.get("ls-tree", 0) <= 3 and counts.get("cat-file", 0) <= 3 for counts in per_root.values())
+    assert len(calls) <= 10 * 10
+
+
+def test_registration_templates_stay_valid(adopter: tuple[Path, Path]) -> None:
+    # Guard the parametrized edits above: the unedited template plans as required.
+    harness, source = adopter
+    write(source / "plugins/alpha/scripts/service.yaml", VALID)
+    commit(source)
+    assert by_id(plan(harness, platform="linux"))["plugin:alpha@owner/adopter/alpha"]["state"] == "required"
