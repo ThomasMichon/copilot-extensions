@@ -333,6 +333,22 @@ def pr_threads_shadow_preflight(
     return None
 
 
+def _pr_config_may_fork(prcfg: Any) -> bool:
+    """Return True when base ``pr.fork.enabled`` or any ``pr.roles.*`` override enables forks."""
+    if prcfg is None:
+        return False
+    base_fork = getattr(prcfg, "fork", None)
+    if bool(getattr(base_fork, "enabled", False)):
+        return True
+    roles = getattr(prcfg, "roles", None)
+    if isinstance(roles, dict):
+        for role_override in roles.values():
+            rf = getattr(role_override, "fork", None)
+            if bool(getattr(rf, "enabled", False)):
+                return True
+    return False
+
+
 def pr_create_shadow_preflight(
     config: Any,
     target_repo: str | None,
@@ -348,6 +364,10 @@ def pr_create_shadow_preflight(
     if dry_run:
         return None
     caller_pr = getattr(getattr(config, "default_repo", None), "pr", None)
+    if _pr_config_may_fork(caller_pr):
+        fork_block = pr_fork_shadow_preflight(config, (target_repo or "").strip(), base=base)
+        if fork_block is not None:
+            return fork_block
     want_open = bool(getattr(caller_pr, "auto_open", False)) if open_pr is None else open_pr
     if not want_open:
         return None

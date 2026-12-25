@@ -269,4 +269,33 @@ def test_create_pr_uses_actual_destination_repo_shadow_only_policy(
     res6 = pr_ops.create_pr("wt-hist", live_caller_cfg, title="ReuseOlder", branch="feat/older-shadow", open_pr=True)
     assert SHADOW_ONLY_ERROR_CODE in res6["error"]
 
+    # 7) Direct create_pr with open_pr=False or auto_open=False and a role-enabled fork
+    #    refuses before resolve_actor_pr_flow / credential lookup.
+    monkeypatch.setattr(
+        pr_config,
+        "resolve_actor_pr_flow",
+        lambda *_a, **_k: pytest.fail("shadow_only role-enabled fork must refuse before resolve_actor_pr_flow"),
+    )
+    role_fork_repo = cfg.RepoConfig(
+        anchor=str(tmp_path / "role-fork"),
+        worktree_root=str(wt_root),
+        default_branch="main",
+        pr=cfg.PRConfig(
+            enabled=True,
+            provider="github",
+            auto_open=False,
+            shadow_only=True,
+            fork=cfg.ForkConfig(enabled=False),
+            roles={"write": cfg.PRRoleOverride(fork=cfg.ForkConfig(enabled=True))},
+        ),
+    )
+    role_fork_cfg = cfg.Config(
+        srcroot=str(tmp_path), machine="host", platform="linux",
+        repo_name="role-fork", repos={"role-fork": role_fork_repo},
+    )
+    res7a = pr_ops.create_pr("missing-wt", role_fork_cfg, title="NoOpenRoleFork", open_pr=False)
+    assert SHADOW_ONLY_ERROR_CODE in res7a["error"]
+    res7b = pr_ops.create_pr("missing-wt", role_fork_cfg, title="AutoOpenOffRoleFork", open_pr=None)
+    assert SHADOW_ONLY_ERROR_CODE in res7b["error"]
+
 
