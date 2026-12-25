@@ -176,6 +176,27 @@ def test_repository_root_plugin(adopter: tuple[Path, Path], tmp_path: Path) -> N
     assert rows["plugin:solo@owner/solo/solo"]["project_path"] == "app"
 
 
+def test_linked_registration_is_malformed_not_absent(adopter: tuple[Path, Path]) -> None:
+    harness, source = adopter
+    blob = subprocess.run(
+        ["git", "-C", str(source), "hash-object", "-w", "--stdin"], input=b"../../alpha/scripts/service.yaml",
+        capture_output=True, check=True, timeout=60, **no_window_kwargs(),
+    ).stdout.decode().strip()
+    git(source, "update-index", "--add", "--cacheinfo", f"120000,{blob},plugins/gamma/scripts/service.yaml")
+    git(source, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "link")
+    git(source, "update-ref", "refs/remotes/origin/main", "HEAD")
+    result = plan(harness, platform="linux")
+    assert result["complete"] is False
+    assert by_id(result)["gamma@adopter-local"]["state"] == "malformed"
+
+
+def test_inherited_git_selectors_are_ignored(adopter: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    harness, _ = adopter
+    monkeypatch.setenv("GIT_DIR", str(tmp_path / "missing.git"))
+    monkeypatch.setenv("GIT_WORK_TREE", str(tmp_path))
+    assert len(plan(harness, platform="linux")["required"]) == 2  # type: ignore[arg-type]
+
+
 def test_first_party_names_are_reserved_commands(adopter: tuple[Path, Path]) -> None:
     harness, source = adopter
     write(source / "plugins/alpha/scripts/service.yaml", TOOL.format(

@@ -5,6 +5,7 @@ import argparse
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 import json
+import os
 from pathlib import Path, PurePosixPath
 import posixpath
 import re
@@ -24,6 +25,7 @@ if sys.version_info >= (3, 11):
 else:
     import tomli as tomllib
 
+from .git_routing import checkout_environment
 from .repository_suite_roster import _directory, composed_settings
 
 SCHEMA = "worktree-manager.supplementary-roster"
@@ -62,7 +64,8 @@ class SourceBinding:
 
 def _git(root: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[bytes]:
     result = subprocess.run(
-        ["git", "-C", str(root), *args], capture_output=True, timeout=60, check=False, **no_window_kwargs(),
+        ["git", "-C", str(root), *args], capture_output=True, timeout=60, check=False,
+        env=checkout_environment(os.environ), **no_window_kwargs(),
     )
     if check and result.returncode:
         detail = result.stderr.decode("utf-8", "replace").strip()
@@ -93,14 +96,16 @@ def bind_source(path: Path) -> SourceBinding:
 
 
 def _show(binding: SourceBinding, relative: str) -> bytes | None:
-    """A regular committed file's bytes; links, trees and absent paths are ``None``."""
+    """A committed regular file's bytes, or ``None`` when absent; any other entry is malformed."""
     if not relative:
         return None
-    listed = _git(binding.root, "ls-tree", "-z", binding.commit, "--", relative, check=False).stdout
+    listed = _git(binding.root, "ls-tree", "-z", binding.commit, "--", relative).stdout
     meta, _, path = listed.partition(b"\0")[0].partition(b"\t")
     fields = meta.split()
-    if len(fields) != 3 or fields[0] not in (b"100644", b"100755") or path != relative.encode("utf-8"):
+    if not listed or path != relative.encode("utf-8"):
         return None
+    if len(fields) != 3 or fields[0] not in (b"100644", b"100755"):
+        raise Malformed(f"{relative} is not a regular committed file")
     return _git(binding.root, "cat-file", "blob", fields[2].decode("ascii")).stdout
 
 
@@ -266,10 +271,10 @@ def _registration_rows(
     within: str | None, enabled: bool, cache: dict[str, object], fallback: str,
 ) -> dict[str, object] | None:
     source = {**binding.describe(), **origin, "registration": relative}
-    raw = _show(binding, relative)
-    if raw is None:
-        raise Malformed(f"registration {relative} is absent at the pinned commit")
     try:
+        raw = _show(binding, relative)
+        if raw is None:
+            raise Malformed(f"registration {relative} is absent at the pinned commit")
         registration = parse_registration(raw)
         if registration is None:
             return None
@@ -325,8 +330,11 @@ def _plugin_rows(harness: Path, cache: dict[str, object]) -> tuple[list[dict[str
         found = []
         for name in REGISTRATION_RELS:
             relative = _under(within, name)
-            if _show(binding, relative) is None:
-                continue
+            try:
+                if _show(binding, relative) is None:
+                    continue
+            except Malformed:
+                pass
             row = _registration_rows(
                 binding, relative, f"plugin:{plugin}@{binding.repository}", origin,
                 within=within, enabled=enabled, cache=cache, fallback=key,
@@ -351,7 +359,11 @@ def _repository_rows(
         key = f"repository:{binding.repository}"
         if key in outcomes:
             raise ValueError(f"Repository listed twice: {binding.repository}")
-        raw = _show(binding, MANIFEST)
+        try:
+            raw = _show(binding, MANIFEST)
+        except Malformed as error:
+            outcomes[key] = {"state": "malformed", **binding.describe(), "error": str(error)}
+            continue
         if raw is None:
             outcomes[key] = {"state": "none", **binding.describe()}
             continue
