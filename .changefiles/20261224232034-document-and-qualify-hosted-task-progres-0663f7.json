@@ -1,0 +1,9 @@
+{
+  "comment": "Document and qualify hosted task progress in the standalone service",
+  "changes": [
+    {
+      "plugin": "services/index",
+      "type": "patch"
+    }
+  ]
+}

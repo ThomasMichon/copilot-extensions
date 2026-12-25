@@ -1,0 +1,9 @@
+{
+  "comment": "Expose bounded durable progress for submitted indexing tasks",
+  "changes": [
+    {
+      "plugin": "agent-index",
+      "type": "patch"
+    }
+  ]
+}
