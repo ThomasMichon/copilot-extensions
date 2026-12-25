@@ -896,3 +896,421 @@ def test_pr_threads_resolve_blocks_in_shadow_only_while_read_only_threads_succee
             GitHubProvider().resolve_threads("octo/demo", 93)
         assert exc_info.value.code == SHADOW_ONLY_ERROR_CODE
         assert exc_info.value.action == "resolve_threads"
+
+
+def test_resolve_target_pr_policy_fails_closed_on_broken_target_config(
+    pr_repo: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees import pr_abandon_ops, pr_config, pr_nudge_ops
+    from agent_worktrees.pr_selected_publication import PROTOCOL
+    from agent_worktrees.providers.base import ProviderError
+    from agent_worktrees.providers.shadow_only import resolve_target_pr_policy
+
+    monkeypatch.delenv(SHADOW_ONLY_ENV, raising=False)
+    config, wid, _wt, _ = pr_repo
+    repo_key = next(iter(config.repos))
+    live_pr = replace(
+        config.default_repo.pr,
+        provider="github",
+        repository="octo/live-caller",
+        api_base="",
+        shadow_only=False,
+    )
+    live_cfg = replace(config, repos={**config.repos, repo_key: replace(config.default_repo, pr=live_pr)})
+
+    rec = pr_ops._load_record_or_none(wid)
+    assert rec is not None
+    active = tracking.PRRecord(
+        number=94,
+        repo="octo/broken-target",
+        state="open",
+        provider="github",
+        branch="feat/broken",
+        attribution_mode="true",
+        attribution_explicit=True,
+    )
+    rec.prs = [active]
+    tracking.save_record(rec, cfg.tracking_dir() / f"{wid}.yaml")
+
+    monkeypatch.setattr(
+        pr_config,
+        "resolve_repo_config_for_slug",
+        lambda _cfg, slug: (
+            pr_config.ForeignRepoResolution(
+                None,
+                "broken-target",
+                error="Could not load registered project 'broken-target': invalid YAML",
+            )
+            if slug == "octo/broken-target"
+            else pr_config.ForeignRepoResolution(None)
+        ),
+    )
+
+    with pytest.raises(ProviderError, match="invalid YAML"):
+        resolve_target_pr_policy(live_cfg, "octo/broken-target")
+
+    # Error-free no-match still falls back cleanly to default_repo.pr.
+    assert resolve_target_pr_policy(live_cfg, "octo/unregistered") is live_cfg.default_repo.pr
+
+    monkeypatch.setattr(
+        pr_ops,
+        "_reconcile_active_pr",
+        lambda *_a, **_k: pytest.fail("broken target config must refuse before _reconcile_active_pr"),
+    )
+    monkeypatch.setattr(
+        providers_pkg,
+        "get_provider",
+        lambda *_a, **_k: pytest.fail("broken target config must refuse before get_provider"),
+    )
+    monkeypatch.setattr(
+        providers_pkg,
+        "account_token_for_slug",
+        lambda *_a, **_k: pytest.fail("broken target config must refuse before account_token_for_slug"),
+    )
+
+    c_err = pr_reviewer_ops.pr_comment(wid, "note", config=live_cfg)
+    assert "invalid YAML" in c_err.get("error", "")
+    r_err = pr_reviewer_ops.pr_review(wid, event="APPROVED", body="lgtm", config=live_cfg)
+    assert "invalid YAML" in r_err.get("error", "")
+    ready_err = pr_ops.pr_ready(wid, live_cfg)
+    assert ready_err["success"] is False and "invalid YAML" in ready_err.get("error", "")
+    nudge_err = pr_nudge_ops.pr_nudge(wid, config=live_cfg)
+    assert nudge_err["requested"] is False and "invalid YAML" in nudge_err.get("error", "")
+    threads_err = pr_ops.pr_threads(wid, resolve=True, config=live_cfg)
+    assert threads_err["resolved"] is False and "invalid YAML" in threads_err.get("error", "")
+    abandon_err = pr_abandon_ops.abandon_pr(wid, live_cfg, reason="superseded", confirm=True)
+    assert abandon_err["success"] is False and "invalid YAML" in abandon_err.get("error", "")
+    attr_err = pr_ops.refresh_source_attribution(wid, live_cfg, rec, active, "c" * 40)
+    assert "invalid YAML" in attr_err
+
+    class _SubmitPub:
+        protocol = PROTOCOL
+        phase = "submit"
+
+        def execute(self, **_kw: Any) -> dict[str, Any]:
+            pytest.fail("broken target config must refuse selected publication submit before execute()")
+
+    pub_err = pr_reviewer_ops.pr_comment(wid, "note", config=live_cfg, publication=_SubmitPub())
+    assert "invalid YAML" in pub_err.get("error", "")
+
+
+def test_pr_ready_and_abandon_recheck_policy_after_reconciliation_reselection(
+    pr_repo: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees import pr_abandon_ops, pr_config
+
+    monkeypatch.delenv(SHADOW_ONLY_ENV, raising=False)
+    config, wid, _wt, _ = pr_repo
+    repo_key = next(iter(config.repos))
+    live_caller_pr = replace(
+        config.default_repo.pr,
+        provider="github",
+        repository="octo/live-repo",
+        api_base="",
+        shadow_only=False,
+    )
+    live_caller_cfg = replace(
+        config,
+        repos={**config.repos, repo_key: replace(config.default_repo, pr=live_caller_pr)},
+    )
+    live_target = _make_config("github", "octo/live-repo", shadow_only=False).default_repo
+    shadow_target = _make_config("github", "octo/shadow-repo", shadow_only=True).default_repo
+
+    rec = pr_ops._load_record_or_none(wid)
+    assert rec is not None
+    rec.prs = [
+        tracking.PRRecord(
+            number=100,
+            repo="octo/shadow-repo",
+            state="open",
+            provider="github",
+            branch="feat/shadow",
+        ),
+        tracking.PRRecord(
+            number=200,
+            repo="octo/live-repo",
+            state="open",
+            provider="github",
+            branch="feat/live",
+        ),
+    ]
+    tracking.save_record(rec, cfg.tracking_dir() / f"{wid}.yaml")
+
+    monkeypatch.setattr(
+        pr_config,
+        "resolve_repo_config_for_slug",
+        lambda _cfg, slug: (
+            pr_config.ForeignRepoResolution(live_target, "live-repo", same_as_active=True)
+            if slug == "octo/live-repo"
+            else (
+                pr_config.ForeignRepoResolution(shadow_target, "shadow-repo", same_as_active=False)
+                if slug == "octo/shadow-repo"
+                else pr_config.ForeignRepoResolution(None)
+            )
+        ),
+    )
+
+    def _reconcile_merges_live(record_arg: tracking.WorktreeRecord, _cfg: Any, **_kw: Any) -> dict[str, Any]:
+        for item in record_arg.prs:
+            if item.number == 200:
+                item.state = "merged"
+        return {}
+
+    monkeypatch.setattr(pr_ops, "_reconcile_active_pr", _reconcile_merges_live)
+    monkeypatch.setattr(
+        providers_pkg,
+        "get_provider",
+        lambda *_a, **_k: pytest.fail("reselected shadow_only target must refuse before get_provider"),
+    )
+    monkeypatch.setattr(
+        providers_pkg,
+        "account_token_for_slug",
+        lambda *_a, **_k: pytest.fail("reselected shadow_only target must refuse before account_token_for_slug"),
+    )
+
+    ready_res = pr_ops.pr_ready(wid, live_caller_cfg)
+    assert ready_res["success"] is False
+    assert ready_res["repo"] == "octo/shadow-repo"
+    assert ready_res["number"] == 100
+    assert SHADOW_ONLY_ERROR_CODE in ready_res["error"]
+
+    abandon_res = pr_abandon_ops.abandon_pr(wid, live_caller_cfg, reason="superseded", confirm=True)
+    assert abandon_res["success"] is False
+    assert abandon_res["repo"] == "octo/shadow-repo"
+    assert abandon_res["number"] == 100
+    assert SHADOW_ONLY_ERROR_CODE in abandon_res["error"]
+
+
+@pytest.mark.parametrize(
+    ("provider_name", "repo"),
+    [
+        ("azure-devops", "Proj/App"),
+        ("github", "octo/demo"),
+        ("gitea", "org/app"),
+    ],
+)
+def test_refresh_source_attribution_and_push_side_labels_block_in_repo_shadow_only(
+    pr_repo: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    provider_name: str,
+    repo: str,
+) -> None:
+    from agent_worktrees import pr_config, pr_publication_labels, pr_publish
+
+    monkeypatch.delenv(SHADOW_ONLY_ENV, raising=False)
+    config, wid, _wt, _ = pr_repo
+    repo_key = next(iter(config.repos))
+    api_base = "https://dev.azure.com/example" if provider_name == "azure-devops" else (
+        "https://gitea.example" if provider_name == "gitea" else ""
+    )
+    shadow_pr = replace(
+        config.default_repo.pr,
+        provider=provider_name,
+        repository=repo,
+        api_base=api_base,
+        shadow_only=True,
+        source_attribution=True,
+        source_attribution_configured=True,
+    )
+    shadow_cfg = replace(
+        config,
+        repos={**config.repos, repo_key: replace(config.default_repo, pr=shadow_pr)},
+    )
+    rec = pr_ops._load_record_or_none(wid)
+    assert rec is not None
+    active = tracking.PRRecord(
+        number=95,
+        repo=repo,
+        url=f"https://github.com/{repo}/pull/95" if provider_name == "github" else "",
+        state="open",
+        provider=provider_name,
+        branch="feat/shadow-attr",
+        attribution_mode="true",
+        attribution_explicit=True,
+        attribution_head="",
+        publication_origin=(
+            {"id": "ci-bot", "labels": ["origin-label"]}
+            if provider_name == "github"
+            else {}
+        ),
+    )
+    rec.prs = [active]
+    tracking.save_record(rec, cfg.tracking_dir() / f"{wid}.yaml")
+    rec = pr_ops._load_record_or_none(wid)
+    assert rec is not None
+    reloaded = rec.active_pr()
+    assert reloaded is not None
+
+    monkeypatch.setattr(
+        providers_pkg,
+        "get_provider",
+        lambda *_a, **_k: pytest.fail("shadow_only refresh_source_attribution must refuse before get_provider"),
+    )
+    monkeypatch.setattr(
+        providers_pkg,
+        "account_token_for_slug",
+        lambda *_a, **_k: pytest.fail("shadow_only refresh_source_attribution must refuse before credentials"),
+    )
+
+    head_sha = "d" * 40
+    err = pr_ops.refresh_source_attribution(wid, shadow_cfg, rec, reloaded, head_sha)
+    assert SHADOW_ONLY_ERROR_CODE in err
+    assert provider_name in err
+    assert reloaded.attribution_head == ""
+
+    # Branch-only push recording still persists the pushed head without acquiring
+    # publication-label or source-attribution credentials.
+    persisted: list[str] = []
+    monkeypatch.setattr(
+        pr_publish,
+        "_persist_head",
+        lambda _cfg, _rec, _pr, sha, **_kw: persisted.append(sha),
+    )
+    monkeypatch.setattr(
+        pr_ops,
+        "refresh_head_observation",
+        lambda *_a, **_k: "",
+    )
+    monkeypatch.setattr(
+        pr_config,
+        "resolve_repo_config_for_slug",
+        lambda _cfg, slug: (
+            pr_config.ForeignRepoResolution(shadow_cfg.default_repo, repo_key, same_as_active=True)
+            if slug == repo
+            else pr_config.ForeignRepoResolution(None)
+        ),
+    )
+    if provider_name == "github":
+        monkeypatch.setattr(
+            providers_pkg,
+            "get_provider",
+            lambda _name: GitHubProvider(),
+        )
+        monkeypatch.setattr(
+            pr_publication_labels,
+            "reconcile",
+            lambda *_a, **_k: pytest.fail("shadow_only must refuse publication-label writes"),
+        )
+    pr_publish.record_pushed_head(shadow_cfg, rec, wid, reloaded, head_sha)
+    assert persisted == [head_sha]
+    if provider_name == "github":
+        assert reloaded.publication_labels.get("ok") is False
+        assert SHADOW_ONLY_ERROR_CODE in str(reloaded.publication_labels.get("error", ""))
+
+
+def test_github_and_gitea_provider_mutations_blocked_under_shadow_only_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees.providers import gitea as gitea_mod
+    from agent_worktrees.providers import github as gh_mod
+
+    monkeypatch.setenv(SHADOW_ONLY_ENV, "1")
+    monkeypatch.setattr(
+        gh_mod,
+        "run_cli",
+        lambda *_a, **_k: pytest.fail("shadow_only GitHubProvider must not invoke gh CLI"),
+    )
+    monkeypatch.setattr(
+        gitea_mod,
+        "run_cli",
+        lambda *_a, **_k: pytest.fail("shadow_only GiteaProvider must not invoke curl"),
+    )
+
+    gh = GitHubProvider()
+    for action, fn in (
+        ("post_comment", lambda: gh.post_comment("octo/demo", 1, "hi")),
+        ("submit_review", lambda: gh.submit_review("octo/demo", 1, event="APPROVED", body="lgtm")),
+        ("publish_source_marker", lambda: gh.publish_source_marker("octo/demo", 1, "marker")),
+        ("close_pull", lambda: gh.close_pull("octo/demo", 1, comment="closing")),
+        ("mark_ready", lambda: gh.mark_ready("octo/demo", 1)),
+        ("merge_pull", lambda: gh.merge_pull("octo/demo", 1)),
+        ("request_auto_complete", lambda: gh.request_auto_complete("octo/demo", 1, automerge_label="auto")),
+        ("enable_auto_merge", lambda: gh.enable_auto_merge("octo/demo", 1)),
+        ("add_publication_labels", lambda: gh.add_publication_labels("octo/demo", 1, ("lbl",))),
+        ("remove_label", lambda: gh.remove_label("octo/demo", 1, "do-not-merge")),
+    ):
+        with pytest.raises(ShadowOnlyMutationBlockedError) as exc_info:
+            fn()
+        assert exc_info.value.code == SHADOW_ONLY_ERROR_CODE
+        assert exc_info.value.provider == "github"
+        assert exc_info.value.action == action
+
+    gt = GiteaProvider()
+    monkeypatch.setattr(
+        gt,
+        "_curl",
+        lambda *_a, **_k: pytest.fail("shadow_only GiteaProvider must not call _curl"),
+    )
+    for action, fn in (
+        ("post_comment", lambda: gt.post_comment("org/app", 1, "hi", api_base="https://gitea.example", token="tok")),
+        ("submit_review", lambda: gt.submit_review("org/app", 1, event="APPROVED", body="lgtm", api_base="https://gitea.example", token="tok")),
+        ("publish_source_marker", lambda: gt.publish_source_marker("org/app", 1, "marker", api_base="https://gitea.example", token="tok")),
+        ("close_pull", lambda: gt.close_pull("org/app", 1, api_base="https://gitea.example", token="tok", comment="closing")),
+        ("mark_ready", lambda: gt.mark_ready("org/app", 1, api_base="https://gitea.example", token="tok", title="WIP: demo")),
+        ("merge_pull", lambda: gt.merge_pull("org/app", 1, api_base="https://gitea.example", token="tok")),
+        ("request_auto_complete", lambda: gt.request_auto_complete("org/app", 1, api_base="https://gitea.example", token="tok", automerge_label="auto")),
+        ("add_label", lambda: gt.add_label("org/app", 1, "auto", api_base="https://gitea.example", token="tok")),
+        ("remove_label", lambda: gt.remove_label("org/app", 1, "do-not-merge", api_base="https://gitea.example", token="tok")),
+    ):
+        with pytest.raises(ShadowOnlyMutationBlockedError) as exc_info:
+            fn()
+        assert exc_info.value.code == SHADOW_ONLY_ERROR_CODE
+        assert exc_info.value.provider == "gitea"
+        assert exc_info.value.action == action
+
+
+@pytest.mark.parametrize("mode", ["env", "config"])
+def test_pr_abandon_blocks_before_reconcile_and_credentials_in_shadow_only(
+    pr_repo: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    from agent_worktrees import pr_abandon_ops
+
+    monkeypatch.delenv(SHADOW_ONLY_ENV, raising=False)
+    if mode == "env":
+        monkeypatch.setenv(SHADOW_ONLY_ENV, "1")
+
+    config, wid, _wt, _ = pr_repo
+    repo_key = next(iter(config.repos))
+    gh_pr = replace(
+        config.default_repo.pr,
+        provider="github",
+        api_base="",
+        shadow_only=(mode == "config"),
+    )
+    gh_cfg = replace(config, repos={**config.repos, repo_key: replace(config.default_repo, pr=gh_pr)})
+    pr_ops.set_pr(wid, number=96, state="open", provider="github")
+    rec = pr_ops._load_record_or_none(wid)
+    assert rec is not None
+    active = rec.active_pr()
+    assert active is not None
+    active.repo = "octo/demo"
+    tracking.save_record(rec, cfg.tracking_dir() / f"{wid}.yaml")
+
+    monkeypatch.setattr(
+        pr_ops,
+        "_reconcile_active_pr",
+        lambda *_a, **_k: pytest.fail("shadow_only pr_abandon must refuse before _reconcile_active_pr"),
+    )
+    monkeypatch.setattr(
+        providers_pkg,
+        "get_provider",
+        lambda *_a, **_k: pytest.fail("shadow_only pr_abandon must refuse before get_provider"),
+    )
+    monkeypatch.setattr(
+        providers_pkg,
+        "account_token_for_slug",
+        lambda *_a, **_k: pytest.fail("shadow_only pr_abandon must refuse before account_token_for_slug"),
+    )
+
+    unconfirmed = pr_abandon_ops.abandon_pr(wid, gh_cfg, reason="superseded", confirm=False)
+    assert unconfirmed["success"] is False
+    assert unconfirmed.get("needs_confirm") is True
+
+    confirmed = pr_abandon_ops.abandon_pr(wid, gh_cfg, reason="superseded", confirm=True)
+    assert confirmed["success"] is False
+    assert confirmed["provider"] == "github"
+    assert SHADOW_ONLY_ERROR_CODE in confirmed["error"]

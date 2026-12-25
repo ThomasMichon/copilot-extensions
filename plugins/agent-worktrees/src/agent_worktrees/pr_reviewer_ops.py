@@ -97,8 +97,8 @@ def _shadow_only_preflight_error(
 ) -> dict[str, Any] | None:
     """Refuse mutations in shadow_only mode before reconciliation acquires credentials."""
     from .providers.azure_owned_review import ADO_VERDICT_VOTES
+    from .providers.base import ProviderError
     from .providers.shadow_only import (
-        ShadowOnlyMutationBlockedError,
         enforce_mutation_allowed,
         is_shadow_only_enabled,
         resolve_target_pr_policy,
@@ -121,30 +121,30 @@ def _shadow_only_preflight_error(
         except Exception:
             local_cfg = None
     target_repo = live_active.repo or (record.repo or "")
-    resolved_pr = resolve_target_pr_policy(local_cfg, target_repo)
-    target_shadow = bool(getattr(resolved_pr, "shadow_only", False))
-    if not is_shadow_only_enabled(shadow_only=target_shadow):
-        return None
-    effective_provider = (
-        live_active.provider
-        or (getattr(resolved_pr, "provider", "") if resolved_pr is not None else "")
-        or (local_cfg.default_repo.pr.provider if local_cfg is not None else "")
-        or "gitea"
-    )
     canonical_event = event.upper() if event is not None else None
-    vote = (
-        None
-        if canonical_event is None or effective_provider != "azure-devops"
-        else (0 if canonical_event == "COMMENTED" else ADO_VERDICT_VOTES.get(canonical_event))
-    )
     try:
+        resolved_pr = resolve_target_pr_policy(local_cfg, target_repo)
+        target_shadow = bool(getattr(resolved_pr, "shadow_only", False))
+        if not is_shadow_only_enabled(shadow_only=target_shadow):
+            return None
+        effective_provider = (
+            live_active.provider
+            or (getattr(resolved_pr, "provider", "") if resolved_pr is not None else "")
+            or (local_cfg.default_repo.pr.provider if local_cfg is not None else "")
+            or "gitea"
+        )
+        vote = (
+            None
+            if canonical_event is None or effective_provider != "azure-devops"
+            else (0 if canonical_event == "COMMENTED" else ADO_VERDICT_VOTES.get(canonical_event))
+        )
         enforce_mutation_allowed(
             action,
             provider=effective_provider,
             shadow_only=target_shadow,
             vote=vote,
         )
-    except ShadowOnlyMutationBlockedError as exc:
+    except ProviderError as exc:
         out: dict[str, Any] = {"worktree_id": worktree_id}
         if live_active.number is not None:
             out["has_pr"] = True

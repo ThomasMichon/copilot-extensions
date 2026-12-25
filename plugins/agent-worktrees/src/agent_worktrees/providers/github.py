@@ -168,6 +168,7 @@ class GitHubProvider:
         return tuple(item["name"] for item in data)
 
     def add_publication_labels(self, repo: str, number: int, labels: tuple[str, ...], *, api_base: str = "", token: str | None = None) -> None:
+        enforce_mutation_allowed("add_publication_labels", provider=self.name)
         args = ["gh", "api", "--method", "POST", f"repos/{repo}/issues/{number}/labels"]
         for label in labels:
             args.extend(["-f", f"labels[]={label}"])
@@ -225,33 +226,16 @@ class GitHubProvider:
         return res
 
     def publish_source_marker(
-        self,
-        repo: str,
-        number: int,
-        marker: str,
-        *,
-        api_base: str = "",
-        token: str | None = None,
+        self, repo: str, number: int, marker: str, *, api_base: str = "", token: str | None = None,
     ) -> str:
+        enforce_mutation_allowed("publish_source_marker", provider=self.name)
         reject_copilot_mention(marker)
         proc = run_cli(
-            [
-                "gh",
-                "pr",
-                "comment",
-                str(number),
-                "--repo",
-                repo,
-                "--body",
-                marker,
-            ],
+            ["gh", "pr", "comment", str(number), "--repo", repo, "--body", marker],
             env=self._env(token, host=self.authority_endpoint(api_base)),
         )
         if proc.returncode != 0:
-            return (
-                f"gh pr comment #{number} failed for {repo}: "
-                f"{proc.stderr.strip() or proc.stdout.strip()}"
-            )
+            return f"gh pr comment #{number} failed for {repo}: {proc.stderr.strip() or proc.stdout.strip()}"
         return ""
 
     def remove_label(
@@ -259,6 +243,7 @@ class GitHubProvider:
         token: str | None = None,
     ) -> str:
         """Remove ``label`` from an existing PR via ``gh api``."""
+        enforce_mutation_allowed("remove_label", provider=self.name)
         host = self.authority_endpoint(api_base)
         label_path = quote(label, safe="")
         proc = run_cli(
@@ -282,6 +267,7 @@ class GitHubProvider:
         wip_title_prefixes: tuple[str, ...] = (),
     ) -> str:
         """Move a native draft PR to ready-for-review via ``gh pr ready``."""
+        enforce_mutation_allowed("mark_ready", provider=self.name)
         _ = (title, wip_title_prefixes)
         proc = run_cli(
             ["gh", "pr", "ready", str(number), "--repo", repo],
@@ -543,6 +529,7 @@ class GitHubProvider:
         bypass options do not apply.
         """
         _ = (squash, delete_source_branch, bypass_policy, bypass_reason)
+        enforce_mutation_allowed("request_auto_complete", provider=self.name)
         if not automerge_label:
             return "github: no automerge_label bound to signal merge consent."
         host = self.authority_endpoint(api_base)
@@ -598,6 +585,7 @@ class GitHubProvider:
         the underlying branch ref is already correct, and nothing else in this
         call reads the real ref.
         """
+        enforce_mutation_allowed("merge_pull", provider=self.name)
         host = self.authority_endpoint(api_base)
         from .github_required_checks import merge_pull
         return merge_pull(
@@ -635,6 +623,7 @@ class GitHubProvider:
         mention via :func:`reject_copilot_mention`, same as every other
         agent-authored-text path.
         """
+        enforce_mutation_allowed("close_pull", provider=self.name)
         host = self.authority_endpoint(api_base)
         warning = ""
         if comment:
@@ -679,6 +668,7 @@ class GitHubProvider:
         requirements are already satisfied, so this path needs the same
         stale-head protection as :meth:`merge_pull`.
         """
+        enforce_mutation_allowed("enable_auto_merge", provider=self.name)
         host = self.authority_endpoint(api_base)
         args = ["gh", "pr", "merge", str(number), "--repo", repo, "--auto"]
         if squash:
@@ -1031,6 +1021,7 @@ class GitHubProvider:
         token: str | None = None,
     ) -> str:
         """Post a general PR comment via ``gh pr comment``."""
+        enforce_mutation_allowed("post_comment", provider=self.name)
         reject_copilot_mention(body)
         proc = run_cli(
             ["gh", "pr", "comment", str(number), "--repo", repo, "--body", body],
@@ -1054,6 +1045,7 @@ class GitHubProvider:
         api_base: str = "", token: str | None = None,
     ) -> str:
         """Publish a review verdict via ``gh pr review``."""
+        enforce_mutation_allowed("submit_review", provider=self.name)
         flag = self._REVIEW_EVENT_FLAGS.get(event.upper())
         if flag is None:
             return (

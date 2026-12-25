@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
 import os
+from collections.abc import Callable
 from typing import Any
 
 from .base import ProviderError
@@ -79,7 +79,7 @@ def enforce_ado_mutation_allowed(
 
 
 def resolve_target_pr_policy(config: Any, target_repo: str | None = None) -> Any:
-    """Resolve the active target repository's PR policy, falling back to default_repo.pr only if unmatched."""
+    """Resolve the active target repository's PR policy, failing closed on resolution errors."""
     from .. import pr_config
 
     default_pr = (
@@ -88,13 +88,25 @@ def resolve_target_pr_policy(config: Any, target_repo: str | None = None) -> Any
         else None
     )
     repo = (target_repo or "").strip()
-    if config is not None and repo:
+    has_registry_surface = (
+        hasattr(config, "repos")
+        or getattr(config, "explicit_pr_target", None) is not None
+    )
+    if config is not None and repo and has_registry_surface:
         try:
             res = pr_config.resolve_repo_config_for_slug(config, repo)
-        except Exception:
-            res = None
-        if res is not None and res.resolved and res.repo_config is not None:
+        except Exception as exc:
+            raise ProviderError(
+                f"Failed to resolve target PR policy for {repo!r}: {exc}",
+                transient=False,
+            ) from exc
+        if res.resolved and res.repo_config is not None:
             return res.repo_config.pr
+        if res.error:
+            raise ProviderError(
+                f"Failed to resolve target PR policy for {repo!r}: {res.error}",
+                transient=False,
+            )
         repos_map = getattr(config, "repos", None)
         if isinstance(repos_map, dict):
             for repo_cfg in repos_map.values():
@@ -105,6 +117,35 @@ def resolve_target_pr_policy(config: Any, target_repo: str | None = None) -> Any
     return default_pr
 
 
+def enforce_target_mutation_allowed(
+    action: str,
+    config: Any,
+    target_repo: str | None = None,
+    *,
+    provider: str = "",
+    vote: int | None = None,
+) -> None:
+    """Resolve the target repository's PR policy (failing closed) and enforce shadow_only."""
+    resolved_pr = resolve_target_pr_policy(config, target_repo)
+    default_pr = (
+        getattr(getattr(config, "default_repo", None), "pr", None)
+        if config is not None
+        else None
+    )
+    effective_provider = (
+        provider
+        or getattr(resolved_pr, "provider", "")
+        or getattr(default_pr, "provider", "")
+        or "gitea"
+    )
+    enforce_mutation_allowed(
+        action,
+        provider=effective_provider,
+        shadow_only=bool(getattr(resolved_pr, "shadow_only", False)),
+        vote=vote,
+    )
+
+
 def pr_ready_shadow_preflight(
     record: Any,
     config: Any,
@@ -113,36 +154,95 @@ def pr_ready_shadow_preflight(
     pr_number: int | None = None,
     target_repo: str | None = None,
     pr_to_dict: Callable[[Any], dict[str, Any]],
+    selected_pr: Any = None,
 ) -> dict[str, Any] | None:
-    """Refuse ``pr_ready`` before reconciliation acquires credentials or calls the provider."""
+    """Refuse ``pr_ready`` before reconciliation or credential acquisition."""
     prcfg = config.default_repo.pr
-    selected = (
-        next((p for p in record.prs if p.number == pr_number), None)
-        if pr_number is not None
-        else record.active_pr()
-    )
-    candidate = selected if selected is not None else record.active_pr()
+    if selected_pr is not None:
+        candidate = selected_pr
+    else:
+        selected = (
+            next((p for p in record.prs if p.number == pr_number), None)
+            if pr_number is not None
+            else record.active_pr()
+        )
+        candidate = selected if selected is not None else record.active_pr()
     repo = target_repo or (candidate.repo if candidate is not None else "") or record.repo or ""
-    resolved_pr = resolve_target_pr_policy(config, repo)
     provider_name = (
         (candidate.provider if candidate is not None else "")
-        or getattr(resolved_pr, "provider", "")
         or getattr(prcfg, "provider", "")
         or "gitea"
     )
-    effective_shadow = bool(getattr(resolved_pr, "shadow_only", False))
     try:
-        enforce_mutation_allowed(
-            "pr_ready",
-            provider=provider_name,
-            shadow_only=effective_shadow,
+        resolved_pr = resolve_target_pr_policy(config, repo)
+        provider_name = (
+            (candidate.provider if candidate is not None else "")
+            or getattr(resolved_pr, "provider", "")
+            or getattr(prcfg, "provider", "")
+            or "gitea"
         )
-    except ShadowOnlyMutationBlockedError as exc:
+        enforce_mutation_allowed(
+            "mark_ready" if selected_pr is not None else "pr_ready",
+            provider=provider_name,
+            shadow_only=bool(getattr(resolved_pr, "shadow_only", False)),
+        )
+    except ProviderError as exc:
         out: dict[str, Any] = {**base}
         if candidate is not None:
             out.update(pr_to_dict(candidate))
         if repo:
             out["repo"] = repo
+        out["provider"] = provider_name
+        out["error"] = str(exc)
+        return out
+    return None
+
+
+def pr_abandon_shadow_preflight(
+    record: Any,
+    config: Any,
+    *,
+    base: dict[str, Any],
+    pr_number: int | None = None,
+    target_repo: str | None = None,
+    selected_pr: Any = None,
+) -> dict[str, Any] | None:
+    """Refuse ``pr-abandon --confirm`` before reconciliation or credential acquisition."""
+    prcfg = config.default_repo.pr
+    if selected_pr is not None:
+        candidate = selected_pr
+    else:
+        selected = (
+            next((p for p in record.prs if p.number == pr_number), None)
+            if pr_number is not None
+            else record.active_pr()
+        )
+        candidate = selected if selected is not None else record.active_pr()
+    repo = target_repo or (candidate.repo if candidate is not None else "") or record.repo or ""
+    provider_name = (
+        (candidate.provider if candidate is not None else "")
+        or getattr(prcfg, "provider", "")
+        or "gitea"
+    )
+    try:
+        resolved_pr = resolve_target_pr_policy(config, repo)
+        provider_name = (
+            (candidate.provider if candidate is not None else "")
+            or getattr(resolved_pr, "provider", "")
+            or getattr(prcfg, "provider", "")
+            or "gitea"
+        )
+        enforce_mutation_allowed(
+            "close_pull",
+            provider=provider_name,
+            shadow_only=bool(getattr(resolved_pr, "shadow_only", False)),
+        )
+    except ProviderError as exc:
+        out: dict[str, Any] = {**base}
+        if repo:
+            out["repo"] = repo
+        if candidate is not None and candidate.number is not None:
+            out["number"] = candidate.number
         out["provider"] = provider_name
         out["error"] = str(exc)
         return out
@@ -162,22 +262,21 @@ def pr_nudge_shadow_preflight(
     if active is None or tracking._pr_is_terminal(active):
         return None
     repo = active.repo or (record.repo or "")
-    resolved_pr = resolve_target_pr_policy(config, repo)
     default_pr = getattr(getattr(config, "default_repo", None), "pr", None)
-    provider_name = (
-        active.provider
-        or getattr(resolved_pr, "provider", "")
-        or getattr(default_pr, "provider", "")
-        or "gitea"
-    )
-    effective_shadow = bool(getattr(resolved_pr, "shadow_only", False))
     try:
+        resolved_pr = resolve_target_pr_policy(config, repo)
+        provider_name = (
+            active.provider
+            or getattr(resolved_pr, "provider", "")
+            or getattr(default_pr, "provider", "")
+            or "gitea"
+        )
         enforce_mutation_allowed(
             "pr_nudge",
             provider=provider_name,
-            shadow_only=effective_shadow,
+            shadow_only=bool(getattr(resolved_pr, "shadow_only", False)),
         )
-    except ShadowOnlyMutationBlockedError as exc:
+    except ProviderError as exc:
         out: dict[str, Any] = {
             **base,
             "has_pr": active.number is not None,
@@ -204,22 +303,21 @@ def pr_threads_shadow_preflight(
     if active is None or active.number is None:
         return None
     repo = active.repo or (record.repo or "")
-    resolved_pr = resolve_target_pr_policy(config, repo)
     default_pr = getattr(getattr(config, "default_repo", None), "pr", None)
-    provider_name = (
-        active.provider
-        or getattr(resolved_pr, "provider", "")
-        or getattr(default_pr, "provider", "")
-        or "gitea"
-    )
-    effective_shadow = bool(getattr(resolved_pr, "shadow_only", False))
     try:
+        resolved_pr = resolve_target_pr_policy(config, repo)
+        provider_name = (
+            active.provider
+            or getattr(resolved_pr, "provider", "")
+            or getattr(default_pr, "provider", "")
+            or "gitea"
+        )
         enforce_mutation_allowed(
             "resolve_threads",
             provider=provider_name,
-            shadow_only=effective_shadow,
+            shadow_only=bool(getattr(resolved_pr, "shadow_only", False)),
         )
-    except ShadowOnlyMutationBlockedError as exc:
+    except ProviderError as exc:
         msg = str(exc)
         return {
             **base,
@@ -243,8 +341,10 @@ __all__ = [
     "ShadowOnlyMutationBlockedError",
     "enforce_ado_mutation_allowed",
     "enforce_mutation_allowed",
+    "enforce_target_mutation_allowed",
     "is_shadow_only_enabled",
     "parse_shadow_only_flag",
+    "pr_abandon_shadow_preflight",
     "pr_nudge_shadow_preflight",
     "pr_ready_shadow_preflight",
     "pr_threads_shadow_preflight",

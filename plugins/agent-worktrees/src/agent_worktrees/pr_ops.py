@@ -1425,14 +1425,12 @@ def refresh_source_attribution(
         # frozen "true".
         return ""
     try:
+        from .providers.shadow_only import enforce_target_mutation_allowed
+        enforce_target_mutation_allowed("publish_source_marker", config, target_pr.repo, provider=provider_name)
         provider = providers.get_provider(provider_name)
         token = providers.account_token_for_slug(target_pr.repo, prcfg)
         error = provider.publish_source_marker(
-            target_pr.repo,
-            int(target_pr.number),
-            marker,
-            api_base=prcfg.api_base,
-            token=token,
+            target_pr.repo, int(target_pr.number), marker, api_base=prcfg.api_base, token=token,
         )
         if not error:
             target_pr.attribution_head = head_sha
@@ -2080,12 +2078,9 @@ def pr_ready(
         return {**base, "error": f"No tracking record found for '{worktree_id}'."}
 
     from .providers.shadow_only import pr_ready_shadow_preflight
-
-    preflight_err = pr_ready_shadow_preflight(
-        record, config, base=base, pr_number=pr_number,
-        target_repo=target_repo, pr_to_dict=_pr_to_dict,
-    )
-    if preflight_err is not None:
+    if (preflight_err := pr_ready_shadow_preflight(
+        record, config, base=base, pr_number=pr_number, target_repo=target_repo, pr_to_dict=_pr_to_dict,
+    )):
         return preflight_err
 
     _reconcile_active_pr(record, config)
@@ -2112,6 +2107,10 @@ def pr_ready(
         return {**base, "error": (
             f"Tracked PR #{pr.number} for '{worktree_id}' has no target repo."
         )}
+    if (post_err := pr_ready_shadow_preflight(
+        record, config, base=base, pr_number=pr.number, target_repo=repo, pr_to_dict=_pr_to_dict, selected_pr=pr,
+    )):
+        return post_err
 
     api_base = getattr(prcfg, "api_base", "") or ""
     wip_prefixes = tuple(getattr(prcfg, "wip_title_prefixes", ()) or ())
