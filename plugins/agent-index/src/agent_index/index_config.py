@@ -138,6 +138,7 @@ def _default_model_profiles() -> dict[str, ModelProfile]:
             dim=768,
             engine_host=engine_host,
             engine_port=_int_env("AGENT_INDEX_PROSE_ENGINE_PORT", 8422),
+            engine_mode="external",
             table_name="vectors_prose",
             query_prefix=os.environ.get("AGENT_INDEX_PROSE_QUERY_PREFIX", ""),
             content_types=PROSE_CONTENT_TYPES,

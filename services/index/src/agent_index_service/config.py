@@ -198,6 +198,7 @@ def parse_config(value: Any, config_file: Path) -> HostConfig:
         raise ConfigurationError(
             "listener.host must be 127.0.0.1; remote transport is future scope"
         )
+    listener_port = _integer(listener.get("port", 0), "listener.port", 0, 65535)
     engine = _mapping(
         raw.get("engine", {}), "engine", {"host", "port", "mode", "model", "device", "prose"},
     )
@@ -219,6 +220,8 @@ def parse_config(value: Any, config_file: Path) -> HostConfig:
         port = _integer(profile.get("port", 8422), "engine.prose.port", 1, 65535)
         if port == engine_port:
             raise ConfigurationError("code and prose engine ports must differ")
+        if port == listener_port:
+            raise ConfigurationError("prose engine and listener ports must differ")
         prefix = profile.get("query_prefix", "")
         if not isinstance(prefix, str) or len(prefix) > 1024 or any(ord(char) < 32 for char in prefix):
             raise ConfigurationError("engine.prose.query_prefix must be bounded single-line text")
@@ -261,7 +264,7 @@ def parse_config(value: Any, config_file: Path) -> HostConfig:
         data=_path(raw["data"], "data") if "data" in raw else home / "data",
         routing=_path(raw["routing"], "routing") if "routing" in raw else home,
         sources=sources,
-        port=_integer(listener.get("port", 0), "listener.port", 0, 65535),
+        port=listener_port,
         engine_port=engine_port,
         model=_text(engine.get("model", "jinaai/jina-embeddings-v2-base-code"), "engine.model"),
         device=device,

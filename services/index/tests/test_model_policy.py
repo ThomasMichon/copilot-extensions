@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import importlib.util
+import json
+import subprocess
 import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -10,6 +12,7 @@ from typing import Any
 
 import numpy as np
 import pytest
+from agent_procutil import no_window_kwargs
 
 from agent_index_service.composition import (
     NativeRuntimeUnavailable,
@@ -90,9 +93,57 @@ def test_old_core_refuses_selected_prose_without_fallback(
     assert not config.home.exists()
 
 
-def test_prose_cannot_share_the_code_engine_port(
-    config_data: dict[str, Any], tmp_path: Path,
+def test_ambient_subprocess_mode_cannot_launch_a_prose_engine(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    config_data["engine"] = {"prose": {"model": "example/prose", "port": 8421}}
-    with pytest.raises(ConfigurationError, match="ports must differ"):
+    from agent_index.index_config import IndexConfig
+
+    monkeypatch.setenv("AGENT_INDEX_ENGINE_MODE", "subprocess")
+    monkeypatch.setenv("AGENT_INDEX_PROSE_MODEL", "example/prose")
+    profiles = IndexConfig().model_profiles
+    assert profiles["code"].engine_mode == "subprocess"
+    assert profiles["prose"].engine_mode == "external"
+
+
+@pytest.mark.parametrize(("port", "listener", "error"), [
+    (8421, 0, "code and prose"),
+    (8422, 8422, "prose engine and listener"),
+])
+def test_prose_port_cannot_collide(
+    config_data: dict[str, Any], tmp_path: Path, port: int, listener: int, error: str,
+) -> None:
+    config_data["listener"] = {"port": listener}
+    config_data["engine"] = {"prose": {"model": "example/prose", "port": port}}
+    with pytest.raises(ConfigurationError, match=error):
         parse_config(config_data, tmp_path / "host.yaml")
+
+
+def test_deploy_refuses_pythonpath_only_query_runtime(
+    config_data: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from agent_index_service import composition
+    from agent_index_service.__main__ import main
+
+    config_data["query"] = {"mode": "cpu-in-process"}
+    path = tmp_path / "host.yaml"
+    path.write_text(json.dumps(config_data), encoding="utf-8")
+    ambient = tmp_path / "ambient"
+    engine = ambient / "agent_index_engine"
+    engine.mkdir(parents=True)
+    (engine / "__init__.py").write_text("", encoding="utf-8")
+    (engine / "query_embedder.py").write_text("InProcessQueryEmbedder = object\n", encoding="utf-8")
+    for package in ("torch", "sentence_transformers"):
+        (ambient / f"{package}.py").write_text("", encoding="utf-8")
+    monkeypatch.syspath_prepend(str(ambient))
+    monkeypatch.setenv("PYTHONPATH", str(ambient))
+    imports = "import torch, sentence_transformers, agent_index_engine.query_embedder"
+    assert subprocess.run(
+        [sys.executable, "-c", imports], capture_output=True, timeout=15, **no_window_kwargs(),
+    ).returncode == 0
+    monkeypatch.setattr(composition, "load_core", lambda **_: SimpleNamespace(
+        cmd_deploy=lambda _: pytest.fail("deployment ran before isolated CPU admission"),
+    ))
+    assert main(["deploy", "--config", str(path)]) == 2
+    assert "PYTHONPATH-only dependencies are not supported" in capsys.readouterr().err
+    assert not Path(config_data["home"]).exists()

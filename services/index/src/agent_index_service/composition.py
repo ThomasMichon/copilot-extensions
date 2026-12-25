@@ -128,6 +128,33 @@ def require_model_policy(config: HostConfig) -> None:
             )
 
 
+def require_isolated_cpu_queries() -> None:
+    """Verify the same isolated interpreter the native deploy launches."""
+    import subprocess
+
+    from agent_index.config import host_runtime_python
+    from agent_procutil import no_window_kwargs
+
+    python = str(host_runtime_python())
+    source = (
+        "import torch, sentence_transformers\n"
+        "from agent_index_engine.query_embedder import InProcessQueryEmbedder\n"
+        "assert callable(InProcessQueryEmbedder)\n"
+    )
+    try:
+        probe = subprocess.run(
+            [python, "-I", "-c", source], capture_output=True, timeout=15,
+            check=False, **no_window_kwargs(),
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise NativeRuntimeUnavailable("isolated CPU query runtime probe could not finish") from exc
+    if probe.returncode:
+        raise NativeRuntimeUnavailable(
+            "in-process CPU query packages must be installed in the isolated successor runtime; "
+            "PYTHONPATH-only dependencies are not supported"
+        )
+
+
 def _require_provider_support() -> None:
     try:
         contract = importlib.import_module("agent_index.indexing.provider_sources")

@@ -166,7 +166,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         from .composition import (
             _runtime_admission, _settle_runtime_lookup, core_environment,
-            load_core, require_installed_core, require_model_policy,
+            load_core, require_installed_core, require_isolated_cpu_queries, require_model_policy,
         )
 
         with _runtime_admission():
@@ -186,6 +186,8 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 if args.command == "deploy":
                     require_model_policy(config)
+                    if config.cpu_queries:
+                        require_isolated_cpu_queries()
                     if not provider_sources:
                         require_installed_core()
                     config.home.mkdir(parents=True, exist_ok=True)
