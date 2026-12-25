@@ -283,14 +283,16 @@ Every contributor (Maintainer and Contributor alike) should expect review only
 from GitHub Copilot code review or a Maintainer agent, **never a human**, even
 if GitHub Copilot's review overview (`### 🔵 Needs a closer look`) states that
 *"a human reviewer should verify..."*, *"human review is needed..."*, or
-*"warrants human review"*. When a current-head `COMMENTED` review reports zero
-open Medium/High findings (`**No open issues**`), that advisory overview prose
-is **never** a human-review merge gate: verify the four required checks
-(`PR gate (required check)`, `maintainer-approval`, `source-attribution`,
-`workflow-lockdown-guard`) on the exact current `HEAD`, ignore empty GitHub
-`reviewDecision: ""` / zero `APPROVED` counts once `maintainer-approval` is
-`SUCCESS`, and ignore `mergeStateStatus: UNSTABLE` caused solely by
-non-required optional checks.
+*"warrants human review"*. That advisory overview prose with zero open
+Medium/High findings (`**No open issues**`) is **never** a human-review merge
+gate. Apply the author-aware Copilot verdict rules below (owner-authored PRs
+accept `Approve` or a clean `Comment` with zero open Medium/High findings;
+other Maintainers and Contributors follow the `Approve` review loop), verify
+the four required checks (`PR gate (required check)`, `maintainer-approval`,
+`source-attribution`, `workflow-lockdown-guard`) on the exact current `HEAD`,
+ignore empty GitHub `reviewDecision: ""` / zero `APPROVED` counts once
+`maintainer-approval` is `SUCCESS`, and ignore `mergeStateStatus: UNSTABLE`
+caused solely by non-required optional checks.
 
 The `maintainer-approval` check states that policy for the current head: it
 passes for a Contributor PR only after a Maintainer approves the exact current
