@@ -168,7 +168,8 @@ bindings for setup; `--stage` never writes receipts.
 `which <command> [--harness <worktree>] [--repository <checkout>]...` prints the
 installed launcher, or names the complete `supplementary install <id> --harness
 ... [--repository ...]` action (using the enrolled sources when `--harness` is
-omitted); it never falls back to source. A registration's `name` must be its
+omitted, and quoted literally for the platform shell: single-quoted PowerShell
+literals on Windows); it never falls back to source. A registration's `name` must be its
 project's primary command (the distribution name when it is a script, else the
 first declared script); any other name is reported `malformed`.
 
@@ -177,7 +178,11 @@ retires an installation only when its receipt's registration is authoritatively
 absent or disabled for the recorded owner repository (including a plugin no
 longer selected from that owner). Malformed, unavailable, conflicting or
 unknown sources, and installations other live registrations still depend on,
-are retained. Removal is application-owned: the selected generation's
+are retained, as is a receipt whose recorded name is not its identity's.
+Dependents retire before their providers: a provider stays while any installed
+receipt depends on it (from the receipt's recorded dependencies or its
+readable registration) or has dependencies that cannot be determined. A receipt
+that changed concurrently fails only that installable. Removal is application-owned: the selected generation's
 `install.py uninstall` runs the declared `[tool.copilot-extensions.application]
 remove` callback, which withdraws launchers and selection and reclaims the
 slot; configuration and data outside the slot are untouched. The receipt is
@@ -192,7 +197,10 @@ Update convergence is opt-in. `enroll --harness <checkout> [--repository
 the roster reflects the update's anchor sync); `unenroll` stops it without
 touching installations. While enrolled, `worktree-manager update`, after its
 anchor sync and post-update reconcile, installs each required installable
-independently and then retires gone receipts; each outcome is reported and
+independently and then retires gone receipts, deriving the roster once for the
+pass. After a self-update the newly selected Manager runs this step; only a
+slot that confirms it lacks the step falls back to the outgoing Manager, and a
+step that may have partly run is never replayed. Each outcome is reported and
 none of them changes the update's exit code. The step reports `ok` only when
 the roster is complete, no row is blocked, failed or skipped, and retirement
 succeeded. `converge [--dry-run]` runs the same step on demand. Exit codes:

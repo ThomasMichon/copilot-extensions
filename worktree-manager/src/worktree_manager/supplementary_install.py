@@ -24,7 +24,7 @@ import shutil
 import sys
 import tempfile
 import time
-from typing import Any, cast
+from typing import Any, Protocol, cast
 import uuid
 
 from . import supplementary_roster as roster
@@ -65,6 +65,15 @@ Produce = Callable[[Path, str, str, tuple[str, ...], Path, float], Mapping[str, 
 Export = Callable[[Mapping[str, Path], Mapping[str, tuple[str, ...]], Mapping[str, str], Path, float], Path]
 Construct = Callable[[list[str]], int]
 Qualify = Callable[[Context, str, tuple[str, ...], str], "str | None"]
+
+
+class Derive(Protocol):
+    """``supplementary_roster.plan``'s shape; convergence substitutes a memoized derivation."""
+
+    def __call__(
+        self, harness: Path, repositories: Sequence[Path] = (), *, platform: str, first_party: Iterable[str] = (),
+        reserved_names: Iterable[str] = (), reserved_commands: Iterable[str] = (),
+    ) -> dict[str, object]: ...
 
 
 class Blocked(Exception):
@@ -277,7 +286,7 @@ def _receipt(item: Item, version: str, generation: str, declaration: Mapping[str
         "id": item.id, "name": item.name,
         "source": {key: item.source[key] for key in ("repository", "ref", "commit", "registration")},
         "version": version, "generation": generation, "commands": list(item.commands),
-        "root_environment": declaration.get("root_environment"),
+        "dependencies": list(item.dependencies), "root_environment": declaration.get("root_environment"),
     }
 
 
@@ -340,11 +349,11 @@ class Plan:
 
 def build_plan(
     ctx: Context, harness: Path, repositories: Sequence[Path] = (), *,
-    qualify: Qualify = qualify_installed,
+    qualify: Qualify = qualify_installed, derive: Derive = roster.plan,
 ) -> Plan:
     """Roster, namespace reservations and warm-path qualification; never writes."""
     receipts = load_receipts(ctx)
-    first = roster.plan(harness, repositories, platform=ctx.platform)
+    first = derive(harness, repositories, platform=ctx.platform)
     rows = [_item(row) for row in cast("list[dict[str, object]]", first["installables"])]
     ours = {item.name for item in rows if item.name and _owned(ctx, item, receipts)}
     receipt_names = {str(receipt.get("name")) for receipt in receipts.values()}
@@ -365,7 +374,7 @@ def build_plan(
     # only installed, selected applications become ``first-party:`` providers.
     from .footprint_migration_state import APPLICATIONS
 
-    result = roster.plan(
+    result = derive(
         harness, repositories, platform=ctx.platform, first_party=first_party,
         reserved_names=sorted({*reserved_names, *APPLICATIONS}),
         reserved_commands=sorted({*reserved_commands, *APPLICATIONS}),
@@ -591,10 +600,11 @@ def install(
     produce: Produce = default_produce, export: Export = default_export,
     construct: Construct = default_construct, qualify: Qualify = qualify_installed,
     sleep: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.monotonic,
+    derive: Derive = roster.plan,
 ) -> tuple[int, dict[str, object]]:
     deadline = clock() + timeout
     while True:
-        plan = build_plan(ctx, harness, repositories, qualify=qualify)
+        plan = build_plan(ctx, harness, repositories, qualify=qualify, derive=derive)
         # Enabled registrations the roster could not make required (conflict, missing dependency, ...)
         # are selectable so they block visibly instead of being skipped.
         eligible = [
@@ -765,14 +775,24 @@ def status(ctx: Context, *, qualify: Qualify = qualify_installed) -> dict[str, o
     return {"receipts_path": str(ctx.receipts_path), "installables": rows}
 
 
-def install_command(key: str, harness: Path | None, repositories: Sequence[Path] = ()) -> str:
-    """The complete explicit install action for ``key``: install requires its source context."""
+def install_command(
+    key: str, harness: Path | None, repositories: Sequence[Path] = (), *, windows: bool | None = None,
+) -> str:
+    """The complete explicit install action for ``key``: install requires its source context.
+
+    Windows renders PowerShell literal strings (no ``$`` or backtick expansion); elsewhere POSIX sh.
+    """
+    import re
     import shlex
+
+    powershell = os.name == "nt" if windows is None else windows
 
     def quoted(path: Path | str) -> str:
         text = str(path)
-        if os.name == "nt":
-            return f'"{text}"' if not text or any(c in text for c in " \t&|<>^()'\"") else text
+        if powershell:
+            # Barewords stay readable; a leading ``-`` or ``@`` would be a parameter or a splat.
+            safe = re.fullmatch(r"[A-Za-z0-9_.:/\\@-]+", text) and text[0] not in "-@"
+            return text if safe else "'" + text.replace("'", "''") + "'"
         return shlex.quote(text)
 
     return " ".join([
@@ -856,6 +876,12 @@ def main(argv: list[str] | None = None, *, context: Context | None = None) -> in
             code, report = supplementary_retire.run(args, ctx, parser.error)
             print(json.dumps(report, indent=2, sort_keys=True) if args.json else supplementary_retire.text(report))
             return code
+        if args.command == supplementary_update.UPDATE_STEP_COMMAND:
+            # Work output goes to stderr so the completion contract is the only stdout line.
+            with redirect_stdout(sys.stderr):
+                payload = supplementary_update.update_step_payload(ctx)
+            print(json.dumps(payload))
+            return EXIT_OK
         if args.command in {"enroll", "unenroll", "converge"}:
             code, report = supplementary_update.run(args, ctx)
             print(json.dumps(report, indent=2, sort_keys=True))

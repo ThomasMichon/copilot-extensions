@@ -99,7 +99,7 @@ def test_post_update_hook_never_raises(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_suggested_install_commands_carry_their_source_context(fx: Fixture) -> None:
-    command = supplementary.install_command(ALPHA, fx.harness, [fx.source])
+    command = supplementary.install_command(ALPHA, fx.harness, [fx.source], windows=False)
     assert command.split()[:4] == ["worktree-manager", "supplementary", "install", ALPHA]
     assert "--harness" in command and str(fx.harness) in command and "--repository" in command
     code, message = supplementary.which(fx.ctx, "alpha", fx.harness)
@@ -166,8 +166,8 @@ def test_converge_reports_a_blocked_malformed_registration_as_partial(
     # Even a complete roster whose only blocked row is not required must not report settled.
     real = supplementary.build_plan
 
-    def only_gamma(*args: Any) -> supplementary.Plan:
-        plan = real(*args)
+    def only_gamma(*args: Any, **options: Any) -> supplementary.Plan:
+        plan = real(*args, **options)
         items = {key: item for key, item in plan.items.items() if "gamma" in key}
         return dataclasses.replace(plan, complete=True, unresolved=[], items=items)
 
@@ -206,3 +206,47 @@ def test_a_non_string_project_name_is_malformed_without_aborting_the_roster(fx: 
     gamma = [row for key, row in rows.items() if "gamma" in key]
     assert len(gamma) == 1 and gamma[0]["state"] == "malformed" and "non-string name" in str(gamma[0].get("error"))
     assert rows[ALPHA]["state"] != "malformed" and rows[BETA]["state"] != "malformed"
+
+
+@pytest.mark.parametrize("windows", [True, False], ids=["powershell", "posix"])
+def test_suggested_install_commands_are_literal_for_their_shell(windows: bool) -> None:
+    harness, repository = Path("C:/repos/$tools"), Path("C:/it's here/adopter")
+    command = supplementary.install_command(ALPHA, harness, [repository], windows=windows)
+    if windows:
+        # PowerShell expands `$` and backticks in double quotes; only single quotes are literal.
+        assert command.split()[3] == ALPHA and f"--harness '{harness}'" in command
+        assert f"--repository '{str(repository).replace(chr(39), chr(39) * 2)}'" in command
+        assert '"' not in command
+        assert supplementary.install_command("@x", None, windows=True).split()[3] == "'@x'"
+    else:
+        import shlex
+
+        assert shlex.split(command)[3:] == [ALPHA, "--harness", str(harness), "--repository", str(repository)]
+
+
+def test_convergence_derives_the_roster_once_per_reservation_set(
+    fx: Fixture, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[str] = []
+    real = supplementary_roster.plan
+
+    def counting(*args: Any, **options: Any) -> dict[str, object]:
+        calls.append("plan")
+        return real(*args, **options)
+
+    monkeypatch.setattr(supplementary_roster, "plan", counting)
+    retired: list[str] = []
+
+    def retire(*args: Any, derive: supplementary.Derive, **options: Any) -> tuple[int, dict[str, object]]:
+        derive(fx.harness, (), platform=fx.ctx.platform)
+        retired.append("retire")
+        return 0, {"installables": []}
+
+    def install(ctx: supplementary.Context, harness: Path, repositories: Sequence[Path], ids: Sequence[str],
+                **options: Any) -> tuple[int, dict[str, object]]:
+        return fx.install(*ids, **options)
+
+    report = update.converge(fx.ctx, fx.harness, install=install, retire=retire)
+    assert results(report) == {ALPHA: "installed", BETA: "installed", GAMMA: "installed"}, report
+    # Without sharing, every per-installable install re-derived the whole roster (2 calls each).
+    assert retired == ["retire"] and 1 <= len(calls) <= 2, calls

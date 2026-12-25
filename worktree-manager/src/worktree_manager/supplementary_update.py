@@ -9,7 +9,8 @@ fails another installable or the first-party update.
 """
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
+import copy
 import json
 import os
 from pathlib import Path
@@ -18,10 +19,38 @@ from typing import Any, cast
 
 from . import supplementary_install as si
 from . import supplementary_retire as sr
+from . import supplementary_roster as roster
 
 ENROLLMENT_SCHEMA = "worktree-manager.supplementary-enrollment"
 Install = Callable[..., "tuple[int, dict[str, object]]"]
 Retire = Callable[..., "tuple[int, dict[str, object]]"]
+UPDATE_STEP_COMMAND = "_update-step"
+UPDATE_STEP_ACTION = "supplementary-update-step"
+UPDATE_STEP_TIMEOUT_S = 7200.0
+
+
+def memoized(derive: si.Derive | None = None) -> si.Derive:
+    """One source derivation per distinct reservation set for a whole convergence pass.
+
+    The roster is a function of the (unchanging) source snapshot and the reservations; every
+    installation-state input is still re-read per attempt by ``build_plan``.
+    """
+    cache: dict[tuple[object, ...], dict[str, object]] = {}
+
+    def cached(
+        harness: Path, repositories: Sequence[Path] = (), *, platform: str, first_party: Iterable[str] = (),
+        reserved_names: Iterable[str] = (), reserved_commands: Iterable[str] = (),
+    ) -> dict[str, object]:
+        reservations = (tuple(first_party), tuple(reserved_names), tuple(reserved_commands))
+        key = (str(harness), tuple(str(path) for path in repositories), platform, *reservations)
+        if key not in cache:
+            cache[key] = (derive or roster.plan)(
+                harness, repositories, platform=platform, first_party=reservations[0],
+                reserved_names=reservations[1], reserved_commands=reservations[2],
+            )
+        return copy.deepcopy(cache[key])
+
+    return cached
 
 
 def enrollment_path(ctx: si.Context) -> Path:
@@ -74,12 +103,13 @@ def unenroll(ctx: si.Context) -> dict[str, object]:
 
 def converge(
     ctx: si.Context, harness: Path, repositories: Sequence[Path] = (), *, dry_run: bool = False,
-    install: Install = si.install, retire: Retire = sr.retire,
+    install: Install = si.install, retire: Retire = sr.retire, derive: si.Derive | None = None,
 ) -> dict[str, object]:
     """Install each required installable on its own, then retire gone receipts; never raises."""
     outcomes: list[dict[str, object]] = []
+    derive = derive or memoized()
     try:
-        plan = si.build_plan(ctx, harness, repositories)
+        plan = si.build_plan(ctx, harness, repositories, derive=derive)
     except Exception as error:  # noqa: BLE001 - the first-party update must not fail here
         return {"state": "failed", "error": f"plan failed: {error}", "installables": outcomes}
     failed: set[str] = set()
@@ -101,7 +131,7 @@ def converge(
             outcome.update(result="skipped", reasons=[f"dependency {', '.join(broken)} did not install"])
             continue
         try:
-            code, report = install(ctx, harness, repositories, [key], dry_run=dry_run)
+            code, report = install(ctx, harness, repositories, [key], dry_run=dry_run, derive=derive)
         except Exception as error:  # noqa: BLE001 - isolate each installable
             code, report = si.EXIT_FAILED, {"error": str(error)}
         outcome["result"] = (
@@ -116,7 +146,7 @@ def converge(
         if item.state != "required" and item.action == "blocked":
             outcomes.append({"id": key, "action": "blocked", "result": "blocked", "reasons": list(item.reasons)})
     try:
-        retire_code, retired = retire(ctx, harness, repositories, dry_run=dry_run)
+        retire_code, retired = retire(ctx, harness, repositories, dry_run=dry_run, derive=derive)
         retirement: object = retired.get("installables", [])
     except Exception as error:  # noqa: BLE001
         retire_code, retirement = si.EXIT_FAILED, {"error": str(error)}
@@ -181,6 +211,32 @@ def run_update_step(
     return report
 
 
+def delegate_update_step(
+    root: Path, version: str, environment: dict[str, str] | None, say: Callable[[str], None], *,
+    context: si.Context | None = None, timeout: float = UPDATE_STEP_TIMEOUT_S,
+) -> str:
+    """Run the update step in the selected Manager slot; ``"unsupported"`` allows a local fallback."""
+    from . import update_orchestration
+
+    try:
+        if load_enrollment(context or si.Context.for_home(Path.home())) is None:
+            return "not-enrolled"
+    except (OSError, ValueError):
+        return "unsupported"  # the local step reports the unreadable enrollment
+    return update_orchestration.run_updated_manager_step(
+        root, version, environment, say, subcommand=["supplementary", UPDATE_STEP_COMMAND],
+        action=UPDATE_STEP_ACTION, label="supplementary convergence",
+        consequence="installations retained; convergence resumes on the next update", timeout=timeout,
+    )
+
+
+def update_step_payload(ctx: si.Context) -> dict[str, object]:
+    """The selected Manager's side of ``delegate_update_step``: one JSON completion line."""
+    messages: list[str] = []
+    report = run_update_step(messages.append, context=ctx)
+    return {"action": UPDATE_STEP_ACTION, "ok": True, "messages": messages, "state": report.get("state")}
+
+
 def add_parsers(commands: Any, sources: Callable[..., None]) -> None:
     enrolling = commands.add_parser(
         "enroll", allow_abbrev=False, help="opt this source selection into `worktree-manager update`",
@@ -191,6 +247,7 @@ def add_parsers(commands: Any, sources: Callable[..., None]) -> None:
         "converge", allow_abbrev=False, help="run the update's per-installable install and retire step",
     )
     converging.add_argument("--dry-run", "-n", action="store_true")
+    commands.add_parser(UPDATE_STEP_COMMAND, allow_abbrev=False)
 
 
 def run(args: Any, ctx: si.Context) -> tuple[int, dict[str, object]]:

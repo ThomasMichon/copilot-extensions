@@ -55,12 +55,12 @@ def fx(tmp_path: Path) -> Fixture:
     return fixture
 
 
-def declaring(fx: Fixture, *, remove: bool, start: bool = False) -> None:
-    path = fx.ctx.apps_root / "alpha" / "versions" / "1.0" / "application.json"
+def declaring(fx: Fixture, *, remove: bool, start: bool = False, name: str = "alpha") -> None:
+    path = fx.ctx.apps_root / name / "versions" / "1.0" / "application.json"
     declaration = json.loads(path.read_text(encoding="utf-8"))
     declaration.pop("remove", None)
     if remove:
-        declaration["remove"] = "alpha.lifecycle:remove"
+        declaration["remove"] = f"{name}.lifecycle:remove"
     if start:
         declaration["start"] = "alpha.lifecycle:start"
     write(path, declaration)
@@ -273,3 +273,96 @@ def test_single_component_repository_identities_are_owned() -> None:
         "sources": {"alpha@local": {"state": "disabled", "repository": "adopter"}}, "installables": [],
     })
     assert decision == (True, "plugin alpha is disabled")
+
+
+def edit_receipt(fx: Fixture, key: str, **fields: object) -> None:
+    document = json.loads(fx.ctx.receipts_path.read_text(encoding="utf-8"))
+    for field, value in fields.items():
+        if value is None:
+            document["receipts"][key].pop(field, None)
+        else:
+            document["receipts"][key][field] = value
+    write(fx.ctx.receipts_path, document)
+
+
+def with_beta(fx: Fixture, *, remove: bool = True) -> None:
+    code, _report = fx.install(BETA)
+    assert code == supplementary.EXIT_OK and supplementary.load_receipts(fx.ctx)[BETA]["dependencies"] == [ALPHA]
+    declaring(fx, remove=remove, name="beta")
+
+
+def test_a_receipt_whose_name_is_not_its_identity_is_retained(fx: Fixture) -> None:
+    # Removal acts on the receipt's name; a mismatch must never uninstall another application.
+    enable(fx)
+    edit_receipt(fx, ALPHA, name="beta")
+    remover = Remover()
+    code, report = retire(fx, remover)
+    assert code == supplementary.EXIT_OK and row(report)["action"] == "retain" and remover.calls == []
+    assert "is not its identity's alpha" in cast("list[str]", row(report)["reasons"])[0]
+    assert ALPHA in supplementary.load_receipts(fx.ctx)
+
+
+@pytest.mark.parametrize("plugins", [{"alpha": False, "beta": False}, {}], ids=["disabled", "unselected"])
+def test_dependents_retire_before_their_providers(fx: Fixture, plugins: dict[str, bool]) -> None:
+    with_beta(fx)
+    enable(fx, **plugins)
+    remover = Remover()
+    code, report = retire(fx, remover)
+    assert code == supplementary.EXIT_OK, report
+    assert [call[0] for call in remover.calls] == ["beta", "alpha"]
+    assert row(report, BETA)["action"] == row(report)["action"] == "retired"
+    assert supplementary.load_receipts(fx.ctx) == {}
+
+
+def test_a_retained_disabled_dependent_keeps_its_provider(fx: Fixture) -> None:
+    with_beta(fx, remove=False)
+    enable(fx, alpha=False, beta=False)
+    remover = Remover()
+    code, report = retire(fx, remover)
+    assert code == supplementary.EXIT_OK and remover.calls == []
+    assert row(report, BETA)["action"] == row(report)["action"] == "retain"
+    assert f"still installed: {BETA}; retained" in cast("list[str]", row(report)["reasons"])
+    assert set(supplementary.load_receipts(fx.ctx)) == {ALPHA, BETA}
+
+
+@pytest.mark.parametrize("damage", ["malformed", "unknown"])
+def test_a_dependent_with_indeterminate_dependencies_keeps_its_provider(fx: Fixture, damage: str) -> None:
+    with_beta(fx)
+    if damage == "malformed":
+        # Beta's registration cannot be read (retained); its recorded edge still protects alpha.
+        enable(fx, alpha=False, beta=True)
+        write(fx.source / "plugins/beta/scripts/service.yaml", "name: [\n")
+        commit(fx.source)
+        expected = f"still installed: {BETA}; retained"
+    else:
+        # A receipt without recorded edges and no readable row: its dependencies are unknown.
+        enable(fx)
+        edit_receipt(fx, BETA, dependencies=None, source={"repository": "owner/elsewhere"})
+        expected = f"still installed: {BETA} (dependencies unknown); retained"
+    remover = Remover()
+    code, report = retire(fx, remover)
+    assert code == supplementary.EXIT_OK and remover.calls == [] and row(report, BETA)["action"] == "retain"
+    assert row(report)["action"] == "retain" and expected in cast("list[str]", row(report)["reasons"]), report
+    assert set(supplementary.load_receipts(fx.ctx)) == {ALPHA, BETA}
+
+
+def test_a_concurrently_changed_receipt_fails_only_that_installable(
+    fx: Fixture, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with_beta(fx)
+    enable(fx)
+    original = retirement._delete_receipt
+
+    def racing(ctx: Context, key: str, generation: object) -> None:
+        if key == ALPHA:
+            raise ValueError(f"receipt {key} changed concurrently; re-plan")
+        original(ctx, key, generation)
+
+    monkeypatch.setattr(retirement, "_delete_receipt", racing)
+    edit_receipt(fx, BETA, dependencies=[])  # independent of alpha, so alpha still proceeds
+    remover = Remover()
+    code, report = retire(fx, remover)
+    assert code == supplementary.EXIT_FAILED and [call[0] for call in remover.calls] == ["alpha", "beta"]
+    assert row(report)["action"] == "failed" and row(report, BETA)["action"] == "retired"
+    assert "changed concurrently" in cast("list[str]", row(report)["reasons"])[-1]
+    assert set(supplementary.load_receipts(fx.ctx)) == {ALPHA}

@@ -73,7 +73,10 @@ def decide(key: str, receipt: Mapping[str, Any], result: Mapping[str, object]) -
     repository = source.get("repository") if isinstance(source, dict) else None
     if owner is None:
         return False, "unknown receipt identity; retained"
-    kind, plugin, owner_repository, _name = owner
+    kind, plugin, owner_repository, name = owner
+    if receipt.get("name") != name:
+        # Removal acts on the receipt's name, so it must be the application the identity names.
+        return False, f"receipt name {receipt.get('name')} is not its identity's {name}; retained"
     if repository != owner_repository:
         return False, f"receipt source {repository} is not its owner {owner_repository}; retained"
     sources = cast("Mapping[str, Mapping[str, object]]", result["sources"])
@@ -239,8 +242,7 @@ def _retire_one(
     name = str(receipt.get("name", ""))
     commands = [str(command) for command in receipt.get("commands", [])]
     if step.action == "drop":
-        _delete_receipt(ctx, key, receipt.get("generation"))
-        outcome.action = "retired"
+        _finalize(ctx, key, receipt, outcome)
         return
     assert step.installer is not None
     workspace = _workspace(ctx, key)
@@ -255,16 +257,61 @@ def _retire_one(
         outcome.action = "failed"
         outcome.reasons.append("removal reported success but the selection or launchers remain; receipt kept")
         return
-    _delete_receipt(ctx, key, receipt.get("generation"))
-    shutil.rmtree(workspace.parent, ignore_errors=True)
+    if _finalize(ctx, key, receipt, outcome):
+        shutil.rmtree(workspace.parent, ignore_errors=True)
+
+
+def _finalize(ctx: si.Context, key: str, receipt: Mapping[str, Any], outcome: Outcome) -> bool:
+    """Delete the receipt; a concurrent change or write failure fails only this installable."""
+    try:
+        _delete_receipt(ctx, key, receipt.get("generation"))
+    except (OSError, ValueError) as error:
+        outcome.action = "failed"
+        outcome.reasons.append(f"receipt was not removed: {error}")
+        return False
     outcome.action = "retired"
+    return True
+
+
+def _dependencies(receipt: Mapping[str, Any], row: Mapping[str, object] | None) -> set[str] | None:
+    """An installed receipt's dependency edges, or ``None`` when neither it nor its row can say.
+
+    The installed generation's recorded edges always count; a readable registration adds its own.
+    """
+    edges: set[str] | None = None
+    recorded = receipt.get("dependencies")
+    if isinstance(recorded, list):
+        edges = {str(dependency) for dependency in recorded}
+    if row is not None and row.get("state") != "malformed" and isinstance(row.get("dependencies"), list):
+        edges = (edges or set()) | {str(dependency) for dependency in cast("list[object]", row["dependencies"])}
+    return edges
+
+
+def _holders(
+    key: str, installed: Iterable[str], receipts: Mapping[str, Mapping[str, Any]],
+    rows: Mapping[str, Mapping[str, object]],
+) -> list[str]:
+    """Installed receipts that depend, or may depend, on ``key``."""
+    holders = []
+    for other in sorted(installed):
+        dependencies = _dependencies(receipts[other], rows.get(other)) if other != key else set()
+        if dependencies is None:
+            holders.append(f"{other} (dependencies unknown)")
+        elif key in dependencies:
+            holders.append(other)
+    return holders
 
 
 def retire(
     ctx: si.Context, harness: Path, repositories: Sequence[Path] = (), ids: Iterable[str] = (), *,
     dry_run: bool = False, timeout: float = 600.0, remove: Remove = default_remove,
+    derive: si.Derive = roster.plan,
 ) -> tuple[int, dict[str, object]]:
-    """Retire receipts whose registrations are authoritatively gone; never writes on ``dry_run``."""
+    """Retire receipts whose registrations are authoritatively gone; never writes on ``dry_run``.
+
+    Dependents retire before their providers; a provider stays while any installed receipt
+    depends on it or its dependencies cannot be determined.
+    """
     receipts = si.load_receipts(ctx)
     wanted = list(ids)
     unknown = [key for key in wanted if key not in receipts]
@@ -272,39 +319,58 @@ def retire(
         return si.EXIT_BLOCKED, {"error": f"no supplementary receipt: {', '.join(unknown)}", "installables": []}
     selected = {key: receipts[key] for key in (wanted or sorted(receipts))}
     try:
-        result = roster.plan(harness, repositories, platform=ctx.platform)
+        result = derive(harness, repositories, platform=ctx.platform)
     except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
         rows = [
             Outcome(key, "retain", [f"roster could not be derived; retained: {error}"], str(receipt.get("name", "")))
             for key, receipt in selected.items()
         ]
         return si.EXIT_BLOCKED, {"dry_run": dry_run, "installables": [row.report() for row in rows]}
-    live = {
-        str(row["id"]): row for row in cast("list[dict[str, object]]", result["installables"])
-        if row["state"] not in _RETIRED_STATES
-    }
-    outcomes: list[Outcome] = []
+    by_id = {str(row["id"]): row for row in cast("list[dict[str, object]]", result["installables"])}
+    installed = set(receipts)
+    outcomes: dict[str, Outcome] = {}
+    waiting: list[str] = []
     for key, receipt in selected.items():
-        outcome = Outcome(key, "retain", name=str(receipt.get("name", "")), generation=receipt.get("generation"))
-        outcomes.append(outcome)
+        outcome = outcomes[key] = Outcome(
+            key, "retain", name=str(receipt.get("name", "")), generation=receipt.get("generation"),
+        )
         retiring, reason = decide(key, receipt, result)
         outcome.reasons.append(reason)
-        dependents = sorted(row_id for row_id, row in live.items() if key in cast("list[str]", row.get("dependencies", [])))
+        # A live registration that is not installed yet still needs its provider.
+        dependents = sorted(
+            row_id for row_id, row in by_id.items()
+            if row_id not in installed and row["state"] not in _RETIRED_STATES
+            and key in cast("list[str]", row.get("dependencies", []))
+        )
         if retiring and dependents:
             retiring = False
             outcome.reasons.append(f"still required by {', '.join(dependents)}; retained")
-        if not retiring:
-            continue
-        step = _plan_removal(ctx, key, receipt)
-        if step.reason:
-            outcome.reasons.append(step.reason)
-        if step.action == "retain":
-            continue
-        outcome.action = "retire"
-        if not dry_run:
-            _retire_one(ctx, key, receipt, step, outcome, remove=remove, timeout=timeout)
-    code = si.EXIT_FAILED if any(outcome.action == "failed" for outcome in outcomes) else si.EXIT_OK
-    return code, {"dry_run": dry_run, "installables": [outcome.report() for outcome in outcomes]}
+        if retiring:
+            waiting.append(key)
+    progressed = True
+    while progressed:
+        progressed = False
+        for key in list(waiting):
+            if _holders(key, installed, receipts, by_id):
+                continue
+            waiting.remove(key)
+            progressed = True
+            outcome = outcomes[key]
+            step = _plan_removal(ctx, key, receipts[key])
+            if step.reason:
+                outcome.reasons.append(step.reason)
+            if step.action == "retain":
+                continue
+            outcome.action = "retire"
+            if not dry_run:
+                _retire_one(ctx, key, receipts[key], step, outcome, remove=remove, timeout=timeout)
+            if outcome.action in {"retire", "retired"}:
+                installed.discard(key)
+    for key in waiting:
+        holders = _holders(key, installed, receipts, by_id)
+        outcomes[key].reasons.append(f"still installed: {', '.join(holders)}; retained")
+    code = si.EXIT_FAILED if any(outcome.action == "failed" for outcome in outcomes.values()) else si.EXIT_OK
+    return code, {"dry_run": dry_run, "installables": [outcome.report() for outcome in outcomes.values()]}
 
 
 def text(report: Mapping[str, object]) -> str:
