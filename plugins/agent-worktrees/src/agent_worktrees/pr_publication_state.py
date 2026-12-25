@@ -79,7 +79,8 @@ def persist_pull(
         current.number = pull.number
         current.state = pull.state or current.state
         current.pr_revision += 1
-        missing_source = getattr(pull, "opening_attribution_absent", None) is True
+        opening_marker = getattr(pull, "opening_attribution_absent", None)
+        missing_source = opening_marker is True
         if (
             current.provider == "gitea" and marker_published
             and current.attribution_mode == "true" and current.attribution_explicit
@@ -92,6 +93,9 @@ def persist_pull(
                 "opening_policy": "plaintext",
                 "opening_worktree": fresh.worktree_id,
                 "opening_machine": fresh.execution_machine,
+                "opening_marker_state": (
+                    "absent" if missing_source else "present-or-invalid" if opening_marker is False else "unknown"
+                ),
             }
             if (
                 missing_source and getattr(pull, "head_sha", None) == head_sha

@@ -23,8 +23,15 @@ _GATE = re.compile(
 _STATUS_ENDPOINT = '"https://${GIT_HOST}/api/v1/repos/${REPO}/statuses/${HEAD_SHA}"'
 _STATUS_ENV = {
     "REPO": "${{ github.repository }}",
+    "BASE_SHA": "${{ github.event.pull_request.base.sha }}",
     "HEAD_SHA": "${{ github.event.pull_request.head.sha }}",
 }
+_CHECKOUT = (
+    'cd "$WORK"\n'
+    'git fetch --filter=tree:0 --no-tags origin "$BASE_SHA" "$HEAD_SHA"\n'
+    'git checkout --detach "$HEAD_SHA"\n'
+    'test "$(git rev-parse HEAD)" = "$HEAD_SHA"\n'
+)
 
 
 def _validate_path(path: Path) -> None:
@@ -87,16 +94,15 @@ def _checker_for_status(run: str, context: str) -> str | None:
         status_body,
     ):
         return None
-    if re.search(r"\b(?:GIT_HOST|REPO|HEAD_SHA)=", run):
+    if re.search(r"\b(?:GIT_HOST|REPO|BASE_SHA|HEAD_SHA)=", run):
         return None
     if gate[1] == '"$PYTHON"' and 'PYTHON=python3' not in before.splitlines():
         return None
     cd_commands = re.findall(r"^[ \t]*cd[ \t]+(.*)$", before, re.MULTILINE)
-    if cd_commands and (
-        cd_commands != ['"$WORK"'] or
-        'cd "$WORK"\n' not in before or
-        'git checkout --detach "$HEAD_SHA"\n'
-        'test "$(git rev-parse HEAD)" = "$HEAD_SHA"\n' not in before.split('cd "$WORK"\n', 1)[1]
+    if (
+        cd_commands != ['"$WORK"'] or before.count(_CHECKOUT) != 1
+        or re.search(r"^\s*git\s+(?:checkout|switch|reset|restore|read-tree|worktree)\b",
+                     before.split(_CHECKOUT, 1)[1], re.MULTILINE)
     ):
         return None
     return gate[2]
@@ -128,6 +134,8 @@ def checker_code(
         or "branches-ignore" in trigger
     ):
         raise RecoveryRefusal("Trusted workflow must explicitly validate pull request description edits")
+    if "paths" in trigger or "paths-ignore" in trigger:
+        raise RecoveryRefusal("Required attribution workflow cannot filter description edits by changed paths")
     status = re.compile(r'"context"\s*:\s*"' + re.escape(context) + r'"')
     matches: list[str | None] = []
     for data in mapping(document.get("jobs")).values():

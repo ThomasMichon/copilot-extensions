@@ -131,9 +131,9 @@ normal non-admin Gitea author identity. Select the exact branch-required
 status and its Gitea workflow. The trusted workflow must run on PR edits, and
 one step must run `if ! python3 -I …; then` (or use `"$PYTHON"` initialized
 to `python3`) and immediately post the protected status as failed and exit
-nonzero on checker failure. That step cannot override its working directory;
-an explicit shell directory change is supported only with the verified PR-head
-checkout pattern.
+nonzero on checker failure. The step must fetch the base and head and verify
+its detached checkout of the exact PR head before running the checker, with
+no working-directory override or path filters on the edit trigger.
 The job and step must be unconditional and blocking; the status POST binds
 `GIT_HOST` to the configured endpoint, `REPO` to `github.repository`, and
 `HEAD_SHA` to `github.event.pull_request.head.sha`.
@@ -169,6 +169,8 @@ time, author and source branch. An original `create-pr --json` result passed as
 cannot prove marker absence by itself. A reuse, dry run or later push is not an
 opening receipt. Supply only authentic retained records, not reconstructed
 files or the current PR head. Missing or conflicting evidence refuses recovery.
+If the native creation response already showed a source marker, recovery
+refuses even if a later description or retained event claims otherwise.
 
 Dry run verifies the exact proposed description with the selected checker and
 returns a JSON preview with `expected_revision` and `confirmation`, which

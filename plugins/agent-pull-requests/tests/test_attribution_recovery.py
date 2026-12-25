@@ -40,9 +40,14 @@ jobs:
     env:
       GIT_HOST: forge.example.test
       REPO: ${{{{ github.repository }}}}
+      BASE_SHA: ${{{{ github.event.pull_request.base.sha }}}}
       HEAD_SHA: ${{{{ github.event.pull_request.head.sha }}}}
     steps:
       - run: |
+          cd "$WORK"
+          git fetch --filter=tree:0 --no-tags origin "$BASE_SHA" "$HEAD_SHA"
+          git checkout --detach "$HEAD_SHA"
+          test "$(git rev-parse HEAD)" = "$HEAD_SHA"
           PYTHON=python3
           post_status() {{
             local state="$1" description="$2"
@@ -299,6 +304,10 @@ def test_write_does_not_retry_or_echo_provider_content(
     ("wrong_status_sha", "not bound to the configured repository"),
     ("skipped_job", "conditional or non-blocking checker"),
     ("skipped_step", "conditional or non-blocking checker"),
+    ("missing_checkout", "unique isolated Python failure gate"),
+    ("wrong_checkout_ref", "unique isolated Python failure gate"),
+    ("path_filtered", "cannot filter description edits"),
+    ("opening_marker_present", "Original creation acknowledged a source marker"),
     ("foreign_event", "does not match this PR's identity"),
 ])
 def test_refusals_do_not_write(
@@ -315,6 +324,7 @@ def test_refusals_do_not_write(
         forge.record["prs"][0]["creation"] = {
             "unattributed_opening_head": _HEAD if reason == "ambiguous" else _OPENING,
             "opening_number": "7", "opening_policy": "plaintext", "opening_url": _URL,
+            "opening_marker_state": "absent",
         }
         if reason == "released":
             forge.record["resources"][0]["state"] = "released"
@@ -352,6 +362,17 @@ def test_refusals_do_not_write(
         forge.workflow_bytes = _WORKFLOW_CONTENT.replace("steps:", "if: false\n    steps:")
     elif reason == "skipped_step":
         forge.workflow_bytes = _WORKFLOW_CONTENT.replace("- run: |", "- if: false\n        run: |")
+    elif reason == "missing_checkout":
+        forge.workflow_bytes = _WORKFLOW_CONTENT.replace('          git checkout --detach "$HEAD_SHA"\n', "")
+    elif reason == "wrong_checkout_ref":
+        forge.workflow_bytes = _WORKFLOW_CONTENT.replace('git checkout --detach "$HEAD_SHA"', 'git checkout --detach "$BASE_SHA"')
+    elif reason == "path_filtered":
+        forge.workflow_bytes = _WORKFLOW_CONTENT.replace("types:", "paths-ignore: ['docs/**']\n    types:")
+    elif reason == "opening_marker_present":
+        forge.record["prs"][0]["creation"] = {
+            "opening_number": "7", "opening_policy": "plaintext", "opening_url": _URL,
+            "opening_marker_state": "present-or-invalid",
+        }
     elif reason == "foreign_event":
         event = json.loads(forge.event_path.read_bytes())
         event["pull_request"]["html_url"] = _URL.replace("forge.example.test", "other.example.test")
@@ -367,7 +388,7 @@ def test_closed_circuit_managed_creation_receipt_can_supply_opening_head(
 ) -> None:
     forge.record["prs"][0]["creation"] = {
         "unattributed_opening_head": _OPENING, "opening_number": "7", "opening_policy": "plaintext",
-        "opening_url": _URL,
+        "opening_url": _URL, "opening_marker_state": "absent",
     }
     forge.save_record()
     assert cli.main(_ARGS) == 0

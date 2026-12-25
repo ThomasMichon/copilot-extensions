@@ -247,6 +247,7 @@ def cmd_attribution_prepare(args: argparse.Namespace) -> int:
                 and pr.creation.get("opening_number") == str(recovery_number)
                 and pr.creation.get("opening_url") == pr.url
                 and pr.creation.get("opening_worktree") == record.worktree_id
+                and pr.creation.get("opening_marker_state") in ("absent", "unknown")
                 and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,255}", opening_machine) is not None
                 and pr.creation.get("unattributed_opening_head", recovery_head) == recovery_head
             )

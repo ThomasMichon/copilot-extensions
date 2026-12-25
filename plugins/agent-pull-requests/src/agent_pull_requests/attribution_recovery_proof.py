@@ -184,11 +184,14 @@ def prove(
         and url_key(item.get("ref")) == expected_url
     ] if isinstance(claim, list) else []
     creation = mapping(entry.get("creation"))
+    if creation.get("opening_policy") == "plaintext" and creation.get("opening_marker_state") not in ("absent", "unknown"):
+        raise RecoveryRefusal("Original creation acknowledged a source marker or has inconsistent marker evidence")
     stored_head = creation.get("unattributed_opening_head")
     candidates: list[tuple[str, str, str]] = []
     if stored_head is not None:
         if (
             creation.get("opening_number") != str(number) or creation.get("opening_policy") != "plaintext"
+            or creation.get("opening_marker_state") != "absent"
             or url_key(creation.get("opening_url")) != expected_url
         ):
             raise RecoveryRefusal("Worktree creation receipt is bound to another PR")
