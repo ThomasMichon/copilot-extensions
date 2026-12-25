@@ -1,0 +1,9 @@
+{
+  "comment": "Clarify day-one fleet-steward operating invariants: drive agent-session-owned harness worktrees oldest-first, treat expose_agent:false child repos strictly as child claims, re-verify stale ledger designations from live ground truth, and challenge operator-wait claims against active grants",
+  "changes": [
+    {
+      "plugin": "agent-roles",
+      "type": "patch"
+    }
+  ]
+}
