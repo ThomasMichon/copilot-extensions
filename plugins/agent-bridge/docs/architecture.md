@@ -1659,6 +1659,12 @@ the launch nonce and asks it to `TERMINATE`; the Host force-kills its child
 and that child's descendants itself. The command carries only the nonce's
 SHA-256, never the nonce.
 
+For a named CodeSpace, the stop uses the account recorded in its endpoint or
+verifies access to that exact CodeSpace before dialing. Unresolved access or
+a malformed recorded name leaves the stop unconfirmed without starting SSH.
+Older endpoints with neither a CodeSpace name nor a bound account still use
+their stored SSH configuration. The descriptor never stores credentials.
+
 The far side then verifies read-only. It checks the authority file's session
 and nonce, the boot id, and the Host and child start ticks. It then needs two
 consecutive complete scans of `/proc` that find no live member of the Host's

@@ -1,21 +1,43 @@
 """Explicit application inputs to the existing first-party wheel profile."""
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path, PurePosixPath
 import re
+import sys
+from typing import Any
 
 from python_project_inventory import contained_path
 
 _NAME = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?")
 _SELECTOR = re.compile(r"(?:standalone:)?[a-z0-9]+(?:-[a-z0-9]+)*")
+_ADOPTER: ContextVar[bool] = ContextVar("application_sources_adopter", default=False)
 
-try:
+if sys.version_info >= (3, 11):
     import tomllib
-except ModuleNotFoundError:
+else:  # pragma: no cover - Python 3.10 runtime
     import tomli as tomllib
 
 
-def project_locations(metadata: dict) -> dict[str, str]:
+@contextmanager
+def adopter_sources() -> Iterator[None]:
+    """Resolve an adopter repository: only its root declaration names projects.
+
+    An adopter repository has no built-in suite projects, so its declared locations may use
+    any contained directory (including ``plugins/*`` or a suite component path), while
+    selectors never fall back to the suite's implicit ``plugins/<name>`` or ``standalone:``
+    layout. Callers keep refusing suite component names at selection.
+    """
+    token = _ADOPTER.set(True)
+    try:
+        yield
+    finally:
+        _ADOPTER.reset(token)
+
+
+def project_locations(metadata: dict[str, Any]) -> dict[str, str]:
     """Read repository-owned application locations without discovering extra projects."""
     tool = metadata.get("tool", {})
     if not isinstance(tool, dict):
@@ -26,7 +48,7 @@ def project_locations(metadata: dict) -> dict[str, str]:
     locations = settings.get("python-projects", {})
     if not isinstance(locations, dict):
         raise ValueError("Python project locations must be a table")
-    result = {}
+    result: dict[str, str] = {}
     for name, relative in locations.items():
         if (
             not isinstance(name, str) or not _SELECTOR.fullmatch(name)
@@ -56,22 +78,24 @@ def declared_projects(root: Path) -> dict[str, Path]:
         return {}
     manifest = contained_path(manifest, root)
     locations = project_locations(tomllib.loads(manifest.read_text(encoding="utf-8")))
-    builtin = set((root / "plugins").glob("*/pyproject.toml"))
+    adopter = _ADOPTER.get()
+    builtin = set() if adopter else set((root / "plugins").glob("*/pyproject.toml"))
     builtin_directories = {path.parent for path in builtin}
-    builtin_directories.update(root / relative for relative in COMPONENTS.values())
-    result = {}
+    if not adopter:
+        builtin_directories.update(root / relative for relative in COMPONENTS.values())
+    result: dict[str, Path] = {}
     for name, relative in locations.items():
         directory = contained_path(root / relative, root)
-        if (
+        if directory in result.values() or not adopter and (
             name in COMPONENTS or (root / "plugins" / name / "pyproject.toml").exists()
-            or directory in builtin_directories or directory in result.values()
+            or directory in builtin_directories
         ):
             raise ValueError("Python project location collides with a built-in project")
         result[name] = directory
     return result
 
 
-def artifact_project(root: Path, selector: str) -> tuple[Path, dict]:
+def artifact_project(root: Path, selector: str) -> tuple[Path, dict[str, str]]:
     directory = canonical_application(root, selector)
     identity = {"plugin": selector}
     if directory != root / "plugins" / selector:
@@ -79,7 +103,7 @@ def artifact_project(root: Path, selector: str) -> tuple[Path, dict]:
     return directory, identity
 
 
-def application_sources(metadata: dict) -> dict[str, str]:
+def application_sources(metadata: dict[str, Any]) -> dict[str, str]:
     """Read explicit distribution-to-project associations without resolving inputs."""
     from packaging.utils import canonicalize_name
 
@@ -89,7 +113,7 @@ def application_sources(metadata: dict) -> dict[str, str]:
     sources = settings.get("application-sources", {})
     if not isinstance(sources, dict):
         raise ValueError("application sources must be a table")
-    result = {}
+    result: dict[str, str] = {}
     for name, selector in sources.items():
         if not isinstance(name, str) or not _NAME.fullmatch(name):
             raise ValueError("application source has an invalid distribution name")
@@ -108,7 +132,12 @@ def canonical_application(root: Path, selector: str) -> Path:
 
     if not isinstance(selector, str) or not _SELECTOR.fullmatch(selector):
         raise ValueError("application source must name one canonical project")
-    if selector.startswith("standalone:"):
+    if _ADOPTER.get():
+        declared = declared_projects(root).get(selector)
+        if declared is None:
+            raise ValueError("adopter application source names an undeclared project")
+        target = declared
+    elif selector.startswith("standalone:"):
         relative = COMPONENTS.get(selector.removeprefix("standalone:"))
         if relative is None:
             raise ValueError("application source names an unregistered standalone")
@@ -123,6 +152,8 @@ def is_application(root: Path, directory: Path) -> bool:
     from standalone_python_artifacts import COMPONENTS
 
     directory = contained_path(directory, root)
+    if _ADOPTER.get():
+        return directory in declared_projects(root).values()
     relative = directory.relative_to(root)
     return (
         len(relative.parts) == 2 and relative.parts[0] == "plugins"

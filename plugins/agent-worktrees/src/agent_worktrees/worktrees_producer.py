@@ -13,7 +13,7 @@ from typing import Any, Protocol, TypeVar
 
 from . import config as cfg
 from . import config_cache, display_observation_memo, reclaim, sessions, tracking, push_timeout, git_ops
-from . import worktrees_incremental, worktrees_incremental_liveness
+from . import loop_governance, worktrees_incremental, worktrees_incremental_liveness
 from .monitor_projection_cache import SegmentOwner
 from .observation_progress import progress_scope
 from .status_monitor_content import ContentOwner, refresh_content_segments
@@ -41,11 +41,9 @@ class ObservationOwner(SegmentOwner, Protocol):
 
 
 def recheck_publication(governance: Any, lifecycle_priority: Any) -> None:
-    from . import __main__ as core
-
     if lifecycle_priority.is_set():
         raise ProjectionUnavailable("current-roster publication yielded to lifecycle priority")
-    core._status_monitor_recheck(governance, "pre-mutation:publish-roster")
+    loop_governance.recheck_status_monitor(governance, "pre-mutation:publish-roster")
 
 
 def publish_project_rosters(
@@ -62,7 +60,7 @@ def publish_project_rosters(
             core._wait_for_lifecycle_priority(lifecycle_priority)
             with cfg.project_scope(project):
                 try:
-                    core._status_monitor_recheck(governance, "pre-mutation:warm-list-cache")
+                    loop_governance.recheck_status_monitor(governance, "pre-mutation:warm-list-cache")
                     with config_cache.project_scope(config_cache_for_project, project):
                         if roster_publisher is not None:
                             roster_publisher()
@@ -73,7 +71,7 @@ def publish_project_rosters(
                                     **({"cleanup_owner": segment_cache}
                                        if segment_cache is not None and git_ops._windows_observation() else {}),
                                 )
-                except core._StatusMonitorGovernanceDeferred:
+                except loop_governance.StatusMonitorGovernanceDeferred:
                     raise
                 except push_timeout.ObservationCleanupError as exc:
                     if segment_cache is None:
@@ -100,8 +98,6 @@ def publish_active_project(
     sweep_mode: str | None = None,
 ) -> int:
     """Publish existing facts, yielding between records when requested."""
-    from . import __main__ as core
-
     project = cfg.project_name()
     content_paths: set[str] | None = set() if content_cache is not None else None
 
@@ -154,7 +150,7 @@ def publish_active_project(
         if content_cache is not None and content_paths is not None:
             refresh_content_segments(
                 project, content_paths, content_cache,
-                governance_deferred=core._StatusMonitorGovernanceDeferred,
+                governance_deferred=loop_governance.StatusMonitorGovernanceDeferred,
                 on_progress=on_progress,
                 admitted=content_admitted, before_observation=content_recheck,
             )

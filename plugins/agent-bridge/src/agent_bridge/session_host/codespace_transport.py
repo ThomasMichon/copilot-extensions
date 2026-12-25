@@ -144,6 +144,7 @@ def resolve_codespace_gh_env(
     account: str | None = None,
     timeout: float = 30.0,
     force_refresh: bool = False,
+    require_verified_access: bool = False,
 ) -> tuple[str | None, dict[str, str] | None]:
     """Resolve ``(account, gh_env)`` owning *codespace_name* for SSH/ProxyCommand spawns.
 
@@ -151,7 +152,9 @@ def resolve_codespace_gh_env(
     closed rather than substituting an unrelated active ``gh`` account). When
     absent (for example on an older persisted endpoint descriptor), discovers the
     owning account across ``gh auth status --hostname github.com`` logins without
-    mutating the global active ``gh`` account.
+    mutating the global active ``gh`` account. With ``require_verified_access``,
+    discovery failure raises instead of returning the same result as verified
+    ambient access without a keyring entry.
     """
     if not codespace_name or codespace_name.strip() != codespace_name:
         return None, None
@@ -171,6 +174,8 @@ def resolve_codespace_gh_env(
     try:
         transport._read_state(timeout=max(1.0, deadline - time.monotonic()))
     except Exception:
+        if require_verified_access:
+            raise
         return None, None
     pinned = getattr(transport._source, "gh_env", None)
     if pinned is not None:

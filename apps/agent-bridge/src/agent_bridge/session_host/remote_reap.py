@@ -56,7 +56,9 @@ async def reap_far_side_host(rec: Any, endpoint: dict[str, Any]) -> bool:
             return False
     confirmed_dead = False
     try:
-        cfg = await enrich_endpoint_ssh_config(ssh_config_from_endpoint(endpoint), endpoint)
+        cfg = await enrich_endpoint_ssh_config(
+            ssh_config_from_endpoint(endpoint), endpoint, require_verified_access=True,
+        )
         # The far side asks this launch's own Host (authority session, nonce,
         # boot id and start time verified first) to terminate its tree, then
         # confirms the Host, its child and every member of its session are

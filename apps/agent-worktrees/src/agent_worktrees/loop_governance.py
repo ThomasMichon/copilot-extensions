@@ -135,6 +135,7 @@ class LoopGovernance:
             if helper is None:
                 self.state = None
                 return None
+            result: dict[str, Any]
             if callable(helper):
                 result = helper(checkpoint)
                 if "checkpoint" not in result:
@@ -160,3 +161,22 @@ class LoopGovernance:
                 self._baseline = baseline if isinstance(baseline, dict) else None
                 self.state = None
             return result
+
+
+class StatusMonitorGovernanceDeferred(RuntimeError):
+    """Raised when loop governance blocks a status-monitor mutation."""
+
+    def __init__(self, result: dict[str, Any]) -> None:
+        super().__init__(str(result.get("reason") or "governance blocked"))
+        self.result = result
+
+
+def recheck_status_monitor(
+    governance: LoopGovernance | None, checkpoint: str,
+) -> None:
+    """Raise when governance no longer permits status-monitor mutation."""
+    if governance is None:
+        return
+    result = governance.recheck(checkpoint)
+    if result is not None and result.get("status") != "ready":
+        raise StatusMonitorGovernanceDeferred(result)

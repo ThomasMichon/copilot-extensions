@@ -16,6 +16,7 @@ from agent_logger.analytics_aggregate import (
 )
 from agent_logger.analytics_behavior import aggregate_behavior
 from agent_logger.analytics_daily import DAILY_SCHEMA_VERSION
+from agent_logger.analytics_outcomes import OutcomeIndex, aggregate_outcomes
 from agent_logger.analytics_pricing import RateCard, parse_iso_timestamp
 
 
@@ -78,6 +79,8 @@ def build_report(
     repository: str | None = None,
     compare_cutoff: str | None = None,
     rate_card: RateCard | None = None,
+    outcomes_index: OutcomeIndex | None = None,
+    eval_summary: dict[str, Any] | None = None,
     top: int = 10,
     min_turns: int = 0,
 ) -> dict[str, Any]:
@@ -194,6 +197,11 @@ def build_report(
     tools = aggregate_tools(filtered)
     charters = aggregate_charters(filtered, rate_card=rate_card)
     behavior = aggregate_behavior(filtered_lifetime, rate_card=rate_card)
+    outcomes = (
+        aggregate_outcomes(filtered_lifetime, outcomes_index, rate_card=rate_card)
+        if outcomes_index is not None
+        else None
+    )
 
     storage_counts: Counter[str] = Counter()
     codec_counts: Counter[str] = Counter()
@@ -338,6 +346,8 @@ def build_report(
         },
         "top_charters": charters[:top],
         "behavior": behavior,
+        "outcomes": outcomes,
+        "eval_summary": eval_summary,
         "coverage": coverage,
         "comparison": comparison,
     }
@@ -596,6 +606,49 @@ def render_markdown_report(report: dict[str, Any]) -> str:
             f"{int(do.get('unclosed_turns') or 0):,} unclosed turns "
             f"({int(do.get('ended_mid_turn_sessions') or 0):,} ended mid-turn)"
         )
+        lines.append("")
+
+    outcomes = report.get("outcomes")
+    if isinstance(outcomes, dict):
+        lines.append("## External Outcomes (Joined)\n")
+        lines.append(
+            f"- **Linked sessions:** {int(outcomes.get('linked_sessions') or 0):,} / "
+            f"{int(outcomes.get('total_sessions') or 0):,} "
+            f"({_fmt_pct(outcomes.get('link_rate'))}) "
+            f"| **Unlinked:** {int(outcomes.get('unlinked_sessions') or 0):,}"
+        )
+        lines.append(
+            f"- **Pull requests:** {int(outcomes.get('unique_prs_merged') or 0):,} merged / "
+            f"{int(outcomes.get('unique_prs_total') or 0):,} total "
+            f"(merge rate: {_fmt_pct(outcomes.get('pr_merge_rate'))}, "
+            f"$/merged PR: {_fmt_usd(outcomes.get('usd_per_merged_pr'))})"
+        )
+        lines.append(
+            f"- **Worktrees:** {int(outcomes.get('worktrees_finalized') or 0):,} finalized / "
+            f"{int(outcomes.get('worktrees_linked') or 0):,} linked "
+            f"(finalize rate: {_fmt_pct(outcomes.get('worktree_finalize_rate'))}, "
+            f"abandoned: {int(outcomes.get('worktrees_abandoned') or 0):,}, "
+            f"unsettled claims: {int(outcomes.get('total_unsettled_claims') or 0):,})"
+        )
+        lines.append("")
+
+    ev = report.get("eval_summary")
+    if isinstance(ev, dict):
+        raw_agg = ev.get("aggregates")
+        agg: dict[str, Any] = raw_agg if isinstance(raw_agg, dict) else {}
+        raw_ov = agg.get("overall")
+        ov: dict[str, Any] = raw_ov if isinstance(raw_ov, dict) else {}
+        lines.append("## Tiered Evaluation Summary\n")
+        lines.append(
+            f"- **Evaluated sessions:** {int(agg.get('evaluated_sessions') or 0):,} "
+            f"| **Achieved:** {_fmt_pct(ov.get('achieved_rate'))} "
+            f"| **Efficient:** {_fmt_pct(ov.get('efficient_rate'))} "
+            f"| **Stuck:** {_fmt_pct(ov.get('stuck_rate'))} "
+            f"| **Refusal/over-caution:** {_fmt_pct(ov.get('refusal_or_overcaution_rate'))}"
+        )
+        findings = ev.get("synthesis_findings")
+        if isinstance(findings, dict) and findings.get("executive_verdict"):
+            lines.append(f"- **Verdict:** {findings['executive_verdict']}")
         lines.append("")
 
     cov = report.get("coverage")

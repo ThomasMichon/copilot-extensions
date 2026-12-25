@@ -555,6 +555,7 @@ in-process stand-in matching the real `EngineClient` interface (`embed_texts`,
 | Find near-duplicate clusters | `agent-index clusters [--source S] [--exact-dupes-only]` |
 | Check coverage/health | `agent-index status` |
 | Refresh the index | `agent-index index [--source S] [--full]` or `POST /reindex` |
+| Read progress for a submitted index task | `GET /tasks/{task_id}` (use the task ID returned by `POST /reindex`) |
 | Inspect host/runtime | `agent-index status`; installer/runtime verbs own provisioning, start, cutover, rollback, and retention |
 | Install a client | Explicit setup or installer `install`/`update`; namespaced client governance via `cell-provision`, `slot-cutover`, `cell-recover` |
 | Manage the engine daemon | `agent-index engine status|start|stop|run`; `install.ps1|sh engine-update` rebuilds the durable engine runtime |

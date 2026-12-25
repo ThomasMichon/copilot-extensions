@@ -17,6 +17,7 @@ from . import config as cfg, config_cache, push_timeout
 from .mux_status_link import manager_mux_scan
 from . import status_bar_cli, status_monitor_native, status_monitor_runtime
 from .closure_descriptor import interpret_descriptor_payload
+from . import loop_governance
 from .monitor_projection_cache import ProjectedSegments, SegmentOwner
 from .mux_state_projection import render_projected_segment
 from .observation_progress import inventory_scope
@@ -255,8 +256,8 @@ def run_monitor_sweep(
     published = options.get("published")
     incarnations = options.get("incarnations")
     lock = options.get("project_lock")
-    recheck: Callable[[Any, str], object] = core._status_monitor_recheck
-    governance_deferred: type[Exception] = core._StatusMonitorGovernanceDeferred
+    recheck = loop_governance.recheck_status_monitor
+    governance_deferred = loop_governance.StatusMonitorGovernanceDeferred
     settings_scope: Callable[..., Any] = config_cache.project_scope
     ready_entries: dict[str, dict[str, Any]] = {}
     ready_inventory: dict[str, tuple[int, str]] = {}
