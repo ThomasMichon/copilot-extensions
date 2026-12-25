@@ -156,8 +156,10 @@ client's private state root before invoking Git or Docker. It releases that
 receipt only after checker and container cleanup. A retained receipt blocks
 later invocations, including after a CLI restart; do not clear it or remove
 its private scratch while its process or identified container is unsettled.
-After a reboot of the same host, `attribution reclaim-checker --owner <owner>`
-can retire the matching receipt. If Docker was invoked, this command verifies
+`attribution reclaim-checker --owner <owner>` can retire a matching unstarted
+receipt on the same boot after acquiring the exclusive owner lock. After a
+reboot of the same host, it can also retire a receipt for work that started.
+If Docker was invoked, this command verifies
 the exact container name or ID and owner label on the local Docker endpoint
 before removal. An unreadable receipt or a same-boot native cleanup remains
 fenced; this command does not kill a host process or guess ownership.

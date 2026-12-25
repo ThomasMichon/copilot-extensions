@@ -19,6 +19,7 @@ from agent_procutil.owned_process import OwnedCleanupError
 from update_driver.boot import kernel_boot_identity, valid_boot_identity
 
 from .attribution_recovery_proof import RecoveryRefusal
+from .dynamic_subscriptions import _interprocess_lock
 
 _PENDING: list[tuple[OwnedCleanupError, Path, str]] = []
 _SCHEMA = "agent-pull-requests.attribution-checker-custody.v1"
@@ -63,40 +64,58 @@ class CheckerLease:
 
 
 @contextmanager
+def _owner_lock(state_root: Path) -> Iterator[None]:
+    try:
+        with _interprocess_lock(state_root / "attribution-checker-reclaim.lock", timeout=0.25):
+            yield
+    except TimeoutError as exc:
+        if not str(exc).startswith("dynamic subscription ledger lock timed out"):
+            raise
+        raise CheckerCleanupPending("Another checker owns the custody lock") from None
+
+
+@contextmanager
 def checker_lease(state_root: Path) -> Iterator[CheckerLease]:
-    """Reserve durable cross-process custody before starting any checker subprocess."""
+    """Publish the owner record atomically, before starting any checker subprocess."""
     require_clear()
     state_root.mkdir(mode=0o700, parents=True, exist_ok=True)
     directory = state_root / "attribution-checker-inflight"
-    try:
-        directory.mkdir(mode=0o700)
-    except FileExistsError:
-        raise CheckerCleanupPending(
-            "An attribution checker still owns its state receipt; no checker or PR write attempted",
-        ) from None
-    try:
-        lease = CheckerLease(directory, uuid.uuid4().hex, kernel_boot_identity())
-        lease.record(phase="preparing")
-        lease.scratch.mkdir(mode=0o700)
-        yield lease
-    except CheckerCleanupPending:
-        # Leave both the exact receipt and the private spool for its cleanup owner.
-        raise
-    except BaseException:
-        shutil.rmtree(directory)
-        raise
-    else:
-        shutil.rmtree(directory)
+    with _owner_lock(state_root):
+        if directory.exists() or directory.is_symlink():
+            raise CheckerCleanupPending(
+                "An attribution checker still owns its state receipt; no checker or PR write attempted",
+            )
+        owner = uuid.uuid4().hex
+        boot = kernel_boot_identity()
+        staging = state_root / f"attribution-checker-reservation-{owner}"
+        staging.mkdir(mode=0o700)
+        try:
+            provisional = CheckerLease(staging, owner, boot)
+            provisional.record(phase="unstarted")
+            provisional.scratch.mkdir(mode=0o700)
+            staging.rename(directory)
+        finally:
+            if staging.is_dir():
+                shutil.rmtree(staging)
+        lease = CheckerLease(directory, owner, boot)
+        try:
+            yield lease
+        except CheckerCleanupPending:
+            # Leave both the exact receipt and the private spool for its cleanup owner.
+            raise
+        except BaseException:
+            shutil.rmtree(directory)
+            raise
+        else:
+            shutil.rmtree(directory)
 
 
 @contextmanager
 def abandoned_checker(state_root: Path, owner: str) -> Iterator[tuple[CheckerLease, str, str]]:
-    """Only a different native boot proves the retained host process cannot run."""
-    from .dynamic_subscriptions import _interprocess_lock
-
+    """Same-boot release is allowed only for a new-format lease before native launch."""
     require_clear()
     directory = state_root / "attribution-checker-inflight"
-    with _interprocess_lock(state_root / "attribution-checker-reclaim.lock"):
+    with _owner_lock(state_root):
         receipt = directory / "receipt.json"
         if directory.is_symlink() or receipt.is_symlink():
             raise CheckerCleanupPending("Checker receipt is not an owned local record")
@@ -110,12 +129,13 @@ def abandoned_checker(state_root: Path, owner: str) -> Iterator[tuple[CheckerLea
             not isinstance(data, dict) or data.get("schema") != _SCHEMA
             or not re.fullmatch(r"[a-f0-9]{32}", owner) or data.get("owner") != owner
             or data.get("container_name") != f"pr-checker-{owner}"
-            or data.get("phase") not in ("preparing", "creating", "starting")
+            or data.get("phase") not in ("unstarted", "preparing", "creating", "starting")
         ):
             raise CheckerCleanupPending("Checker receipt does not match the selected owner")
         boot, current_boot = data.get("boot"), kernel_boot_identity()
         if data.get("host") != socket.gethostname() or not isinstance(boot, str) or not valid_boot_identity(boot) or (
-            boot.split(":", 1)[0] != current_boot.split(":", 1)[0] or boot == current_boot
+            boot.split(":", 1)[0] != current_boot.split(":", 1)[0]
+            or (boot == current_boot and data["phase"] != "unstarted")
         ):
             raise CheckerCleanupPending("Native checker cleanup is not proven settled on this boot")
         container = data.get("container_id")

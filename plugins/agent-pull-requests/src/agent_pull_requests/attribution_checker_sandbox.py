@@ -99,7 +99,7 @@ def _remove_owned(
 
 def reclaim_checker(state_root: Path, source_root: Path, owner: str) -> None:
     with abandoned_checker(state_root, owner) as (lease, phase, container):
-        if phase == "preparing":
+        if phase in ("unstarted", "preparing"):
             return
         docker = docker_command(source_root)
 
@@ -140,6 +140,7 @@ def check_isolated(
         owner, name, container = lease.owner, lease.container_name, ""
 
         archive, packet_path = scratch / "source.pack", scratch / "checker-input"
+        lease.record(phase="preparing")
         checker_checkout(source_root, head, base, checker_path, code, archive)
         with packet_path.open("wb") as payload, archive.open("rb") as source:
             payload.write(packet)

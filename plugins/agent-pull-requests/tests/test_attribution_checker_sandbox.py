@@ -226,7 +226,7 @@ def test_failed_initial_receipt_releases_unstarted_checker_lease(
         assert lease.scratch.is_dir()
 
 
-@pytest.mark.parametrize("case", ["previous_boot", "same_boot", "wrong_label", "preparing"])
+@pytest.mark.parametrize("case", ["previous_boot", "same_boot", "wrong_label", "preparing", "unstarted"])
 def test_reclaim_proves_boot_and_exact_container_ownership(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, case: str,
 ) -> None:
@@ -237,12 +237,14 @@ def test_reclaim_proves_boot_and_exact_container_ownership(
 
     with pytest.raises(custody.CheckerCleanupPending), custody.checker_lease(tmp_path) as lease:
         pending.append(lease.owner)
-        if case != "preparing":
+        if case == "preparing":
+            lease.record(phase="preparing")
+        elif case != "unstarted":
             lease.record(phase="starting", container=_CONTAINER)
         raise custody.CheckerCleanupPending
 
     owner = pending[0]
-    monkeypatch.setattr(custody, "kernel_boot_identity", lambda: first if case == "same_boot" else second)
+    monkeypatch.setattr(custody, "kernel_boot_identity", lambda: first if case in ("same_boot", "unstarted") else second)
     calls: list[list[str]] = []
 
     def run(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
@@ -260,7 +262,24 @@ def test_reclaim_proves_boot_and_exact_container_ownership(
     else:
         sandbox.reclaim_checker(tmp_path, tmp_path, owner)
         assert not (tmp_path / "attribution-checker-inflight").exists()
-        if case == "preparing":
+        if case in ("preparing", "unstarted"):
             assert calls == []
         else:
             assert calls[0][-1] == _CONTAINER and calls[1] == ["rm", "--force", _CONTAINER]
+
+
+def test_unpublished_crash_reservation_does_not_block_new_checker(tmp_path: Path) -> None:
+    abandoned = tmp_path / ("attribution-checker-reservation-" + "a" * 32)
+    abandoned.mkdir()
+    with custody.checker_lease(tmp_path) as lease:
+        receipt = json.loads((lease.directory / "receipt.json").read_text(encoding="utf-8"))
+        assert receipt["phase"] == "unstarted" and receipt["owner"] == lease.owner
+    assert not (tmp_path / "attribution-checker-inflight").exists()
+    assert abandoned.is_dir()  # The next checker does not delete ambiguous scratch.
+
+
+def test_active_lease_refuses_reclamation_even_before_launch(tmp_path: Path) -> None:
+    with custody.checker_lease(tmp_path) as lease:
+        with pytest.raises(custody.CheckerCleanupPending, match="owns the custody lock"):
+            sandbox.reclaim_checker(tmp_path, tmp_path, lease.owner)
+        assert (lease.directory / "receipt.json").is_file()
