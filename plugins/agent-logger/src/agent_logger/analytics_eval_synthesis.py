@@ -18,7 +18,6 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from agent_logger.analytics_daily import _slugify_machine
 from agent_logger.analytics_eval_cohort import compute_packet_sha256
 from agent_logger.analytics_eval_rubric import (
     DEFAULT_STAGE1_COMMAND,
@@ -107,10 +106,99 @@ def _summarize_group(
     }
 
 
+def _index_packets_dir(packets_dir: Path) -> dict[tuple[str | None, str], Path]:
+    """Index packet files from ``packets-manifest.json`` (preferred) or directory scan."""
+    root = packets_dir.expanduser().resolve()
+    if not root.is_dir():
+        raise FileNotFoundError(f"packets directory not found: {root}")
+
+    by_key: dict[tuple[str | None, str], Path] = {}
+    sid_counts: Counter[str] = Counter()
+    manifest_path = root / "packets-manifest.json"
+    if manifest_path.is_file():
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        for entry in manifest.get("packets") or []:
+            sid = str(entry.get("session_id") or "").strip()
+            rel = entry.get("packet_file")
+            if not sid or not isinstance(rel, str) or not rel.strip():
+                raise ValueError(f"invalid packet manifest entry in {manifest_path}: {entry!r}")
+            p = root / rel
+            if not p.is_file():
+                raise FileNotFoundError(f"manifest-listed packet file not found: {p}")
+            mach = str(entry.get("machine") or "").strip() or None
+            if mach:
+                by_key[(mach, sid)] = p
+            sid_counts[sid] += 1
+            if sid_counts[sid] == 1:
+                by_key[(None, sid)] = p
+            else:
+                by_key.pop((None, sid), None)
+        return by_key
+
+    sub = root / "packets"
+    scan_dir = sub if sub.is_dir() else root
+    for p in sorted(scan_dir.glob("*.json")):
+        if p.name == "packets-manifest.json":
+            continue
+        try:
+            doc = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(doc, dict) or not doc.get("session_id"):
+            continue
+        sid = str(doc["session_id"])
+        mach = str(doc.get("machine") or "").strip() or None
+        if mach:
+            by_key[(mach, sid)] = p
+        sid_counts[sid] += 1
+        if sid_counts[sid] == 1:
+            by_key[(None, sid)] = p
+        else:
+            by_key.pop((None, sid), None)
+    return by_key
+
+
+def _resolve_verified_packet(
+    packet_index: dict[tuple[str | None, str], Path],
+    *,
+    session_id: str,
+    machine: str | None,
+    expected_sha256: str | None,
+) -> dict[str, Any]:
+    """Load the manifest/index-selected packet for ``(machine, session_id)`` and verify hash."""
+    pkt_path: Path | None
+    if machine:
+        pkt_path = packet_index.get((machine, session_id))
+        if pkt_path is None:
+            cand = packet_index.get((None, session_id))
+            if cand is not None:
+                pkt_path = cand
+    else:
+        pkt_path = packet_index.get((None, session_id))
+    if pkt_path is None or not pkt_path.is_file():
+        raise FileNotFoundError(
+            f"evaluated packet not found for ({machine!r}, {session_id!r})"
+        )
+    pkt = json.loads(pkt_path.read_text(encoding="utf-8"))
+    if not isinstance(pkt, dict):
+        raise ValueError(f"packet {pkt_path.name} must be a JSON object")
+    if machine and pkt.get("machine") and str(pkt["machine"]) != machine:
+        raise ValueError(
+            f"packet {pkt_path.name} belongs to machine {pkt['machine']!r}, expected {machine!r}"
+        )
+    recomputed = compute_packet_sha256(pkt)
+    if expected_sha256 and recomputed != expected_sha256:
+        raise ValueError(
+            f"packet hash mismatch for {session_id!r}: rubric bound to "
+            f"{expected_sha256[:12]}, current packet is {recomputed[:12]}"
+        )
+    return pkt
+
+
 def _select_exemplars(
     joined: list[tuple[dict[str, Any], dict[str, Any]]],
     *,
-    packets_dir: Path | None,
+    verified_packets: dict[tuple[str | None, str], dict[str, Any]],
     max_per_mode: int,
     max_chars: int,
 ) -> dict[str, list[dict[str, Any]]]:
@@ -118,28 +206,13 @@ def _select_exemplars(
         return {}
 
     def _load_excerpt(sid: str, machine: str | None) -> str:
-        if packets_dir is None:
+        pkt = verified_packets.get((machine, sid)) or verified_packets.get((None, sid))
+        if pkt is None:
             return ""
-        root = packets_dir.expanduser().resolve()
-        candidates: list[Path] = []
-        if machine:
-            mslug = _slugify_machine(machine)
-            candidates.extend([
-                root / "packets" / f"{mslug}__{sid}.json",
-                root / f"{mslug}__{sid}.json",
-            ])
-        candidates.extend([root / "packets" / f"{sid}.json", root / f"{sid}.json"])
-        for candidate in candidates:
-            if candidate.is_file():
-                try:
-                    pkt = json.loads(candidate.read_text(encoding="utf-8"))
-                    md = str(pkt.get("transcript_markdown") or "")
-                    if len(md) > max_chars:
-                        return md[:max_chars] + "\n... [exemplar truncated]"
-                    return md
-                except (OSError, json.JSONDecodeError):
-                    return ""
-        return ""
+        md = str(pkt.get("transcript_markdown") or "")
+        if len(md) > max_chars:
+            return md[:max_chars] + "\n... [exemplar truncated]"
+        return md
 
     buckets: dict[str, list[tuple[dict[str, Any], dict[str, Any]]]] = {
         "stuck_loop": [],
@@ -187,50 +260,6 @@ def _select_exemplars(
     return out
 
 
-def _load_bound_packet_telemetry(
-    packets_dir: Path,
-    *,
-    session_id: str,
-    machine: str | None,
-    expected_sha256: str | None,
-) -> dict[str, Any] | None:
-    """Load the evaluated packet for ``(machine, session_id)`` and verify its hash."""
-    root = packets_dir.expanduser().resolve()
-    candidates: list[Path] = []
-    if machine:
-        mslug = _slugify_machine(machine)
-        candidates.extend([
-            root / "packets" / f"{mslug}__{session_id}.json",
-            root / f"{mslug}__{session_id}.json",
-        ])
-    candidates.extend([root / "packets" / f"{session_id}.json", root / f"{session_id}.json"])
-    pkt_path = next((p for p in candidates if p.is_file()), None)
-    if pkt_path is None:
-        return None
-    pkt = json.loads(pkt_path.read_text(encoding="utf-8"))
-    if not isinstance(pkt, dict):
-        return None
-    if machine and pkt.get("machine") and str(pkt["machine"]) != machine:
-        raise ValueError(
-            f"packet {pkt_path.name} belongs to machine {pkt['machine']!r}, expected {machine!r}"
-        )
-    recomputed = compute_packet_sha256(pkt)
-    if expected_sha256 and recomputed != expected_sha256:
-        raise ValueError(
-            f"packet hash mismatch for {session_id!r}: rubric bound to "
-            f"{expected_sha256[:12]}, current packet is {recomputed[:12]}"
-        )
-    asum = pkt.get("analytics_summary") or {}
-    utot = asum.get("usage_totals") or {}
-    cost = None if utot.get("unpriced_models") else utot.get("cost_usd")
-    return {
-        "primary_model": pkt.get("primary_model"),
-        "time_bucket": pkt.get("time_bucket"),
-        "total_tokens": int(utot.get("total_tokens") or 0),
-        "cost_usd": cost,
-    }
-
-
 def build_stage2_bundle(
     cohort: dict[str, Any],
     stage1_results: list[dict[str, Any]],
@@ -241,6 +270,9 @@ def build_stage2_bundle(
     max_exemplar_chars: int = 4_000,
 ) -> dict[str, Any]:
     """Aggregate Stage-0 cohort data and Stage-1 rubrics into a Stage-2 bundle."""
+    packet_index = _index_packets_dir(packets_dir) if packets_dir is not None else None
+    verified_packets: dict[tuple[str | None, str], dict[str, Any]] = {}
+
     cohort_by_machine_sid: dict[tuple[str, str], dict[str, Any]] = {}
     cohort_by_sid_list: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for item in cohort.get("selected") or []:
@@ -278,20 +310,25 @@ def build_stage2_bundle(
                 f"stage1 result session_id {sid!r} is not present in the supplied cohort"
             )
         effective_item = dict(citem)
-        if packets_dir is not None:
-            bound = _load_bound_packet_telemetry(
-                packets_dir,
+        if packet_index is not None:
+            eff_mach = mach_r or str(citem.get("machine") or "") or None
+            pkt = _resolve_verified_packet(
+                packet_index,
                 session_id=sid,
-                machine=mach_r or str(citem.get("machine") or "") or None,
+                machine=eff_mach,
                 expected_sha256=str(rubric.get("packet_sha256") or "") or None,
             )
-            if bound is not None:
-                effective_item["total_tokens"] = bound["total_tokens"]
-                effective_item["cost_usd"] = bound["cost_usd"]
-                if bound.get("primary_model"):
-                    effective_item["primary_model"] = bound["primary_model"]
-                if bound.get("time_bucket"):
-                    effective_item["time_bucket"] = bound["time_bucket"]
+            verified_packets[(eff_mach, sid)] = pkt
+            asum = pkt.get("analytics_summary") or {}
+            utot = asum.get("usage_totals") or {}
+            effective_item["total_tokens"] = int(utot.get("total_tokens") or 0)
+            effective_item["cost_usd"] = (
+                None if utot.get("unpriced_models") else utot.get("cost_usd")
+            )
+            if pkt.get("primary_model"):
+                effective_item["primary_model"] = pkt["primary_model"]
+            if pkt.get("time_bucket"):
+                effective_item["time_bucket"] = pkt["time_bucket"]
         joined.append((effective_item, rubric))
 
     # 1. Complexity-controlled per-model efficiency
@@ -452,7 +489,7 @@ def build_stage2_bundle(
 
     exemplars = _select_exemplars(
         joined,
-        packets_dir=packets_dir,
+        verified_packets=verified_packets,
         max_per_mode=max_exemplars_per_mode,
         max_chars=max_exemplar_chars,
     )
