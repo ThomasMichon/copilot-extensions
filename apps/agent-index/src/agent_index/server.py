@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import socket
+import sqlite3
 import sys
 import time
 import uuid
@@ -20,7 +21,7 @@ from pathlib import Path
 from threading import Condition, Lock
 from typing import TYPE_CHECKING, Any
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict
 
 from . import __version__
@@ -457,6 +458,7 @@ def build_app(
             ),
             "source_credentials_contract": source_credentials_contract(),
             "query_contract": hosted_query_contract(),
+            "task_progress_contract": {"version": 1, "transport": "poll"},
             **service_identity(request),
         }
 
@@ -551,6 +553,31 @@ def build_app(
                     "count": 0,
                     "clusters": [],
                 }
+
+    @app.get("/tasks/{task_id}")
+    def task_progress(task_id: str, request: Request, response: Response) -> dict[str, Any]:
+        with track_read(request):
+            store = request.app.state.task_store
+            unavailable = HTTPException(
+                status_code=503, detail="indexing task store unavailable",
+                headers={"Retry-After": "1"},
+            )
+            if store is None:
+                raise unavailable
+            try:
+                task = store.get_task(task_id)
+            except sqlite3.OperationalError as exc:
+                raise unavailable from exc
+            if task is None:
+                raise HTTPException(status_code=404, detail="task not found")
+            response.headers["Cache-Control"] = "no-store"
+            return {
+                "id": task.id,
+                "status": task.status,
+                "progress": {"stage": task.progress_stage, "percent": round(task.progress_pct, 1)},
+                "attempt_count": task.attempt_count,
+                "updated_at": task.updated_at,
+            }
 
     @app.post("/reindex")
     def reindex(request: Request, body: ReindexRequest | None = None) -> dict[str, Any]:

@@ -19,14 +19,17 @@ import sys as sys
 import tempfile as tempfile
 import time as time
 from types import ModuleType
-from typing import Any, Protocol, TYPE_CHECKING, TypedDict, cast
-from urllib.parse import urlsplit
+from typing import Any, TYPE_CHECKING, TypedDict, cast
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "libs" / "installer-engine"))
 from installer_dependency_config import native_retained_path as native_retained_path
 
 import prepare_runtime_source as prepare_runtime_source
+from local_install_adopter import (
+    DECLARED_INVENTORY as DECLARED_INVENTORY, adopter_remote, declared_roster, declared_sources,
+    repository_source as repository_source,
+)
 from local_install_export import (
     extract_application, selected_project_paths, verify_project_declaration,
 )
@@ -37,19 +40,6 @@ if TYPE_CHECKING:
     from standalone_python_artifacts import ArtifactBuilder as _Builder
     from versioned_runtime_source import SourceIdentity
 preparation, materialization, preparation_process = prepare_runtime_source, materialize_main, source_preparation_process
-
-
-class _NormalizedSource(Protocol):
-    @property
-    def kind(self) -> str: ...
-    @property
-    def canonical(self) -> str: ...
-    @property
-    def ref(self) -> str: ...
-
-
-class _Normalizer(Protocol):
-    def normalize_source(self, descriptor: dict[str, Any]) -> _NormalizedSource: ...
 
 
 _Execution = TypedDict("_Execution", {"uv": str | Path, "deadline": float}, total=False)
@@ -93,42 +83,6 @@ def _load_module(path: Path, name: str) -> ModuleType:
     return module
 
 
-def repository_source(repository: Path, descriptor: dict[str, Any] | None, *, deadline: float) -> dict[str, Any] | None:
-    if descriptor is None:
-        names = preparation._git(repository, "remote", deadline=deadline).splitlines()
-        if "origin" not in names:
-            return None
-        remote = preparation._git(repository, "remote", "get-url", "origin", deadline=deadline)
-        if remote.startswith("git@") and ":" in remote:
-            host, path = remote[4:].split(":", 1)
-            remote = "ssh://git@" + host + "/" + path
-        parsed = urlsplit(remote)
-        if (
-            parsed.password or parsed.username and not (
-                parsed.scheme == "ssh" and parsed.username == "git"
-            ) or parsed.query or parsed.fragment
-        ):
-            raise ValueError("installation source repository must not contain credentials or query data")
-        descriptor = {
-            "source": "github" if parsed.hostname == "github.com" else "git",
-            "url": remote,
-        }
-    if not isinstance(descriptor, dict):
-        raise ValueError("installation source requires an existing source descriptor object")
-    name = "_local_install_source_provenance"
-    spec = importlib.util.spec_from_file_location(
-        name,
-        Path(__file__).resolve().parents[1] / "libs" / "installation-context" / "installation_context.py",
-    )
-    if spec is None or spec.loader is None:
-        raise ValueError("installation source provenance normalizer is unavailable")
-    primitive = importlib.util.module_from_spec(spec)
-    sys.modules[name] = primitive
-    spec.loader.exec_module(primitive)
-    normalized = cast(_Normalizer, primitive).normalize_source(descriptor)
-    return {"kind": normalized.kind, "canonical": normalized.canonical, "ref": normalized.ref}
-
-
 def compose(
     repository: Path, commit: str, main_head: str | None, output: Path, *,
     finalized_main: bool = False, deadline: float | None = None,
@@ -137,6 +91,7 @@ def compose(
     observer: Callable[[int, int, float], None] | None = None,
     closed_wheel_source: bool = False,
     published_applications: bool = False,
+    source_remote: str | None = "origin",
 ) -> dict[str, Any]:
     """Materialize one Git object; only finalized Main selection needs ancestry."""
     started = time.monotonic()
@@ -153,7 +108,7 @@ def compose(
     if observer is not None and not callable(observer):
         raise ValueError("source phase observer must be callable")
     repository = repository.resolve(strict=True)
-    descriptor = repository_source(repository, source_descriptor, deadline=deadline)
+    descriptor = repository_source(repository, source_descriptor, deadline=deadline, remote=source_remote)
     output = Path(native_retained_path(output))
     selected = [("source", commit)]
     if main_head is not None:
@@ -421,7 +376,7 @@ def _reuse_projects(
     previous = source_inputs._read(snapshot / MANIFEST)
     binding = (
         "schema", "version", "kind", "source_commit", "source_tree",
-        "main_head", "composition", "source_descriptor",
+        "main_head", "composition", "source_descriptor", "project_inventory",
     )
     if any(previous.get(key) != record.get(key) for key in binding):
         raise ValueError("reused installation source/composition differs from the selected source")
@@ -463,7 +418,8 @@ def _reuse_projects(
         if shared_toolchain is not None and toolchain != shared_toolchain:
             raise ValueError("reused artifacts do not share one admitted build-toolchain closure")
         shared_toolchain = toolchain
-        validate_source_binding(manifest, output / "source")
+        with declared_sources(record):
+            validate_source_binding(manifest, output / "source")
         rows = manifest["wheels"]
         archives = {
             row["filename"]: source_inputs._member(
@@ -513,15 +469,17 @@ def _source_projects(source: Path, record: dict[str, Any], projects: tuple[str, 
         SOURCE_FILE, SourceIdentity, assembly_hash, payload_package_version, runtime_version,
     )
 
-    roster = candidate_projects(source)
-    selected = tuple(roster) if projects is None else projects
-    if not selected or len(set(selected)) != len(selected) or set(selected) - roster.keys():
-        raise ValueError("local source requires unique declared Python projects")
+    with declared_sources(record):
+        declared = record.get("project_inventory") == DECLARED_INVENTORY
+        roster = declared_roster(source, projects) if declared else candidate_projects(source)
+        selected = tuple(roster) if projects is None else projects
+        if not selected or len(set(selected)) != len(selected) or set(selected) - roster.keys():
+            raise ValueError("local source requires unique declared Python projects")
+        payloads = {
+            key: canonical_application(source, key)
+            for key in selected if key != "composition:core"
+        }
     identities = {}
-    payloads = {
-        key: canonical_application(source, key)
-        for key in selected if key != "composition:core"
-    }
     for key in sorted(payloads, key=lambda key: len(payloads[key].parts), reverse=True):
         payload = payloads[key]
         component = key.split(":", 1)[1] if key.startswith("standalone:") else key
@@ -587,7 +545,7 @@ def _built_projects(
         workspace = _build_workspace(
             source, output, selected, builder, retain_toolchain=retain_toolchain,
         )
-    with workspace as (build_source, toolchain_dir, verify_workspace):
+    with declared_sources(record), workspace as (build_source, toolchain_dir, verify_workspace):
         toolchain = None
         if reused is None:
             cast("_Builder", builder).REPO = build_source
@@ -754,7 +712,7 @@ def _reused_applications(
                 old = _read(_member(previous, "inputs/" + MANIFEST))
                 if any(old.get(key) != record.get(key) for key in (
                     "schema", "version", "kind", "source_commit", "source_tree",
-                    "main_head", "composition", "source_descriptor",
+                    "main_head", "composition", "source_descriptor", "project_inventory",
                 )):
                     continue
                 candidates.append((entry.stat(follow_symlinks=False).st_mtime_ns, previous, old))
@@ -796,16 +754,28 @@ def _reused_applications(
 
 
 def prepare_applications(
-    repository: Path, commit: str, main_head: str, output: Path, *,
-    components: tuple[str, ...], branch: str, uv: str, deadline: float,
+    repository: Path, commit: str, main_head: str | None, output: Path, *,
+    components: tuple[str, ...], branch: str | None = None, uv: str, deadline: float,
     extras: dict[str, tuple[str, ...]] | None = None,
     source_descriptor: dict[str, Any] | None = None,
     published_applications: bool = False,
+    adopter_ref: str | None = None,
 ) -> dict[str, str]:
-    """Prepare complete applications through the existing composition/profile owners."""
+    """Prepare complete applications through the existing composition/profile owners.
+
+    Suite mode admits a commit of this suite's fetched dev/main branch and composes it with
+    the selected Main head. Adopter mode (``adopter_ref``) admits an exact commit merged into
+    another repository's fetched remote-tracking ref and archives that commit alone: no Main
+    seed, no finalized-Main ancestry, and only declared ordinary (non-component) projects.
+    """
     from standalone_python_artifacts import COMPONENTS
 
     preparation._remaining(deadline)
+    if adopter_ref is None:
+        if branch is None or not isinstance(main_head, str):
+            raise ValueError("suite application preparation requires a branch and Main head")
+    elif branch is not None or main_head is not None or published_applications:
+        raise ValueError("adopter application preparation excludes suite branch, Main head and publication")
     if (
         not components or len(components) > 64
         or any(not isinstance(name, str) or not preparation._PLUGIN.fullmatch(name)
@@ -835,25 +805,52 @@ def prepare_applications(
     if output.exists() or output == repository or output.is_relative_to(repository):
         raise ValueError("application output must be new and outside the source checkout")
     output = Path(native_retained_path(output))
-    projects = tuple("standalone:" + name if name in COMPONENTS else name for name in components)
-    admitted = preparation._admit(repository, commit, branch, deadline=deadline)
+    if adopter_ref is not None and any(name in COMPONENTS for name in components):
+        raise ValueError("adopter application preparation cannot select a suite component")
+    projects = tuple(
+        name if adopter_ref is not None else "standalone:" + name if name in COMPONENTS else name
+        for name in components
+    )
+
+    def admit() -> tuple[str, str]:
+        if adopter_ref is not None:
+            return preparation.admit_adopter(repository, commit, adopter_ref, deadline=deadline)
+        return preparation._admit(repository, commit, cast(str, branch), deadline=deadline)
+
+    admitted = admit()
     owner = preparation_process.procutil_module("_daemon_instance_owner")
     owner.mkdir_private(output)
     built = output / "inputs"
-    published: dict[str, Any] = {"published_applications": True} if published_applications else {}
-    with preparation_process.discard_on_failure(output, enabled=published_applications):
+    options: dict[str, Any] = {"published_applications": True} if published_applications else {}
+    if adopter_ref is not None:
+        # Provenance names the remote the admitted ref tracks, never an assumed origin.
+        options["source_remote"] = adopter_remote(repository, adopter_ref, deadline=deadline)
+    from application_sources import adopter_sources, declared_projects
+
+    with preparation_process.discard_on_failure(output, enabled=published_applications), (
+        adopter_sources() if adopter_ref is not None else nullcontext()
+    ):
         record = compose(
-            repository, commit, main_head, built, finalized_main=branch == "main",
+            repository, commit, main_head if adopter_ref is None else None, built,
+            finalized_main=adopter_ref is None and branch == "main",
             deadline=deadline, source_descriptor=source_descriptor, projects=projects,
-            **published,
+            **options,
         )
         if record["source_commit"] != commit or record["source_tree"] != admitted[1]:
             raise ValueError("application composition differs from the admitted source")
+        if adopter_ref is not None:
+            # Adopters name projects only through their committed root declaration, never
+            # through the suite's implicit plugins/<name> layout.
+            if set(components) - declared_projects(built / "source").keys():
+                raise ValueError("adopter application is not declared by the source repository")
+            # Construction, reuse and the profile worker read this persisted marker so they
+            # version only the selected declared projects instead of the suite-wide roster.
+            record["project_inventory"] = DECLARED_INVENTORY
         reused = _reused_applications(
             built, record, output, components, extras, uv=uv, deadline=deadline,
         )
         if reused is not None:
-            if preparation._admit(repository, commit, branch, deadline=deadline) != admitted:
+            if admit() != admitted:
                 raise ValueError("source checkout changed during application reuse")
             preparation._remaining(deadline)
             return reused
@@ -863,7 +860,7 @@ def prepare_applications(
             snapshots = _prepare_profiles(
                 built, record, output, components, extras, toolchain, uv=uv, deadline=deadline,
             )
-        if preparation._admit(repository, commit, branch, deadline=deadline) != admitted:
+        if admit() != admitted:
             raise ValueError("source checkout changed during application preparation")
         preparation._remaining(deadline)
         completion = _application_completion(cast(dict[str, str], snapshots), deadline=deadline)
@@ -889,6 +886,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--prepare-applications", action="store_true")
     parser.add_argument("--application-extras", type=json.loads)
     parser.add_argument("--branch", choices=("dev", "main"))
+    parser.add_argument(
+        "--adopter-ref",
+        help="Admit an adopter repository commit merged into this fetched refs/remotes/ ref "
+             "(excludes --branch and --main-head)",
+    )
     parser.add_argument("--uv")
     budget = parser.add_mutually_exclusive_group()
     budget.add_argument("--timeout", type=float)
@@ -912,13 +914,23 @@ def main(argv: list[str] | None = None) -> int:
     deadline = args.deadline
     if args.timeout is not None:
         deadline = time.monotonic() + args.timeout
+    if args.adopter_ref is not None and (
+        not args.prepare_applications or args.branch is not None or args.main_head is not None
+    ):
+        parser.error("--adopter-ref requires --prepare-applications and excludes --branch and --main-head")
     if args.prepare_applications:
         if (
-            args.branch is None or args.main_head is None or not args.projects or args.suite
+            (args.adopter_ref is None and (args.branch is None or args.main_head is None))
+            or not args.projects or args.suite
             or args.reuse_install_source is not None or args.finalized_main
             or args.toolchain_source != "governed" or args.uv is None
         ):
-            parser.error("application preparation requires branch, Main head and selected projects only")
+            parser.error(
+                "application preparation requires branch and Main head (or --adopter-ref) "
+                "and selected projects only",
+            )
+        if args.adopter_ref is not None and any(name.startswith("standalone:") for name in args.projects):
+            parser.error("--adopter-ref selects ordinary declared projects only")
         components = tuple(name.removeprefix("standalone:") for name in args.projects)
         extras = args.application_extras
         if extras is not None:
@@ -933,6 +945,7 @@ def main(argv: list[str] | None = None) -> int:
                 components=components, branch=args.branch, uv=args.uv,
                 deadline=time.monotonic() + 600 if deadline is None else deadline,
                 extras=extras, source_descriptor=args.source_descriptor,
+                adopter_ref=args.adopter_ref,
             )
         print(json.dumps(snapshots, sort_keys=True))
         return 0
