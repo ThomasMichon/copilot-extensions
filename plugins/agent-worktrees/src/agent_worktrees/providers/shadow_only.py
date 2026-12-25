@@ -34,9 +34,7 @@ class ShadowOnlyMutationBlockedError(ProviderError):
 
 
 def parse_shadow_only_flag(raw: object) -> bool:
-    """Validate an optional ``pr.shadow_only`` boolean setting (default False)."""
-    if raw is None:
-        return False
+    """Validate an explicit ``pr.shadow_only`` boolean setting."""
     if type(raw) is not bool:
         raise ValueError("pr.shadow_only must be a boolean")
     return raw

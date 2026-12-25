@@ -751,7 +751,12 @@ def cmd_pr_merge_dispatch(argv: list[str]) -> int:
                 )
             except ShadowOnlyMutationBlockedError as exc:
                 if args.json:
-                    payload: dict[str, Any] = {"repo": args.repo, "error": str(exc), "applied": False}
+                    payload: dict[str, Any] = {
+                        "repo": args.repo,
+                        "error": str(exc),
+                        "applied": False,
+                        "status": "not-attempted",
+                    }
                     if args.pr is not None:
                         payload["pr"] = args.pr
                     print(_json.dumps(payload))

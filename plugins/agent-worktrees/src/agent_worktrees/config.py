@@ -1793,7 +1793,7 @@ def _parse_pr(raw: Any) -> PRConfig:
         roles=_parse_pr_roles(raw.get("roles")),
         fork=_parse_fork(raw.get("fork")),
         notes=str(raw.get("notes", "")).strip(),
-        shadow_only=parse_shadow_only_flag(raw.get("shadow_only")),
+        shadow_only=parse_shadow_only_flag(raw["shadow_only"]) if "shadow_only" in raw else False,
         observation=parse_observation(raw.get("observation")),
         publication_checks=parse_publication_checks(raw.get("publication_checks")),
     )

@@ -64,7 +64,8 @@ def test_pr_config_shadow_only_defaults_false_and_validates_boolean() -> None:
     assert cfg._parse_pr({"provider": "github"}).shadow_only is False
     assert cfg._parse_pr({"provider": "github", "shadow_only": True}).shadow_only is True
     assert cfg._parse_pr({"provider": "github", "shadow_only": False}).shadow_only is False
-    assert cfg._parse_pr({"provider": "github", "shadow_only": None}).shadow_only is False
+    with pytest.raises(ValueError, match="pr.shadow_only must be a boolean"):
+        cfg._parse_pr({"provider": "github", "shadow_only": None})
     with pytest.raises(ValueError, match="pr.shadow_only must be a boolean"):
         cfg._parse_pr({"provider": "github", "shadow_only": "true"})
     with pytest.raises(ValueError, match="pr.shadow_only must be a boolean"):
@@ -244,7 +245,7 @@ def test_pr_ops_create_pr_and_pr_merge_block_when_shadow_only_enabled(
     monkeypatch.delenv(SHADOW_ONLY_ENV, raising=False)
     gh_shadow_cfg = _make_config("github", "octo/demo", shadow_only=True)
 
-    create_res = pr_ops.create_pr("wt-1", gh_shadow_cfg, dry_run=False)
+    create_res = pr_ops.create_pr("wt-1", gh_shadow_cfg, open_pr=True, dry_run=False)
     assert create_res["success"] is False
     assert SHADOW_ONLY_ERROR_CODE in create_res["error"]
     assert "github" in create_res["error"]

@@ -441,7 +441,7 @@ def create_pr(
             "the repo config to use create-pr."
         )}
 
-    if not dry_run:
+    if not dry_run and (prcfg.auto_open if open_pr is None else open_pr):
         from .providers.shadow_only import ShadowOnlyMutationBlockedError, enforce_mutation_allowed
         try:
             enforce_mutation_allowed("create_pr", provider=prcfg.provider, shadow_only=prcfg.shadow_only)

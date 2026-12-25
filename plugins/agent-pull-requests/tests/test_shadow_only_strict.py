@@ -1,0 +1,124 @@
+"""Strict shadow_only validation and native-CLI frontend preflight tests."""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from agent_pull_requests import native_cli, worktree_author
+from agent_pull_requests.repo_config import ResolvedRepoConfig
+from agent_pull_requests.shadow_only import (
+    SHADOW_ONLY_ENV,
+    SHADOW_ONLY_ERROR_CODE,
+    parse_shadow_only_flag,
+)
+
+
+def test_parse_shadow_only_flag_rejects_explicit_none_and_non_bools() -> None:
+    assert parse_shadow_only_flag(False) is False
+    assert parse_shadow_only_flag(True) is True
+    for bad in (None, 0, 1, "", "true", "false"):
+        with pytest.raises(ValueError, match="shadow_only must be a boolean"):
+            parse_shadow_only_flag(bad)
+
+
+def test_resolved_repo_config_validates_shadow_only_boolean_on_construction() -> None:
+    cfg = ResolvedRepoConfig(repo="org/app", protocol="github", perspective="reviewer")
+    assert cfg.shadow_only is False
+    for bad in (None, 0, 1, "", "true"):
+        with pytest.raises(ValueError, match="shadow_only must be a boolean"):
+            ResolvedRepoConfig(
+                repo="org/app",
+                protocol="github",
+                perspective="reviewer",
+                shadow_only=bad,  # type: ignore[arg-type]
+            )
+
+
+@pytest.mark.parametrize(
+    "cmd,extra",
+    [
+        ("close", {"number": 5, "expected_head": "a" * 40, "operation_id": "op-close", "reason": "done"}),
+        ("ready", {"number": 5}),
+        ("update", {"number": 5, "title": "New title"}),
+        ("nudge", {"number": 5, "reviewer": ["bob"]}),
+        ("resolve-thread", {"number": 5, "thread": "t1", "expected_head": "a" * 40, "operation_id": "op-rt"}),
+        ("reopen-thread", {"number": 5, "thread": "t1", "expected_head": "a" * 40, "operation_id": "op-ro"}),
+        ("create", {"head": "feat/x", "title": "T", "key": "k-create", "no_open": False}),
+        ("merge", {"number": 5, "now": True, "key": "k-merge"}),
+    ],
+)
+def test_native_cli_preflights_all_native_mutations_before_dispatch_and_ledger(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    cmd: str,
+    extra: dict[str, Any],
+) -> None:
+    """Frontend preflight blocks all native mutations even against an older Worktrees peer."""
+    monkeypatch.delenv(SHADOW_ONLY_ENV, raising=False)
+    cfg_file = tmp_path / "repos.yaml"
+    cfg_file.write_text(
+        "repos:\n"
+        "  app:\n"
+        "    pr:\n"
+        "      provider: github\n"
+        "      repository: octo/app\n"
+        "      shadow_only: true\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        worktree_author,
+        "resolve_worktrees_prefix",
+        lambda *_a, **_k: ["/fake/agent-worktrees"],
+    )
+    monkeypatch.setattr(
+        worktree_author,
+        "run_command",
+        lambda *_a, **_k: pytest.fail("shadow_only frontend preflight must block before Worktrees dispatch"),
+    )
+
+    from agent_pull_requests import cli_idempotency
+
+    monkeypatch.setattr(
+        cli_idempotency,
+        "run_keyed_native_mutation",
+        lambda *_a, **_k: pytest.fail("shadow_only frontend preflight must block before ledger admission"),
+    )
+
+    ns_kwargs: dict[str, Any] = {
+        "command": cmd,
+        "repo": "octo/app",
+        "number": extra.get("number"),
+        "config": str(cfg_file),
+        "json": True,
+        "out_format": None,
+        "dry_run": False,
+        "push": False,
+        "workspace": None,
+        "head": extra.get("head"),
+        "expected_head": extra.get("expected_head"),
+        "expected_branch": None,
+        "operation_id": extra.get("operation_id"),
+        "no_open": extra.get("no_open", False),
+        "key": extra.get("key"),
+        "title": extra.get("title"),
+        "body": None,
+        "body_file": None,
+        "reviewer": extra.get("reviewer"),
+        "work_item": None,
+        "thread": extra.get("thread"),
+        "expected_candidate": extra.get("expected_candidate", "cand-1"),
+        "expected_thread": extra.get("expected_thread", "fp-1"),
+        "reason": extra.get("reason"),
+        "now": extra.get("now", False),
+        "claimant_dir": None,
+    }
+    rc = native_cli.run(argparse.Namespace(**ns_kwargs))
+    assert rc == 1
+    out = json.loads(capsys.readouterr().out)
+    assert SHADOW_ONLY_ERROR_CODE in out["error"]

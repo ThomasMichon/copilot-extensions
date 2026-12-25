@@ -33,9 +33,7 @@ class ShadowOnlyMutationBlockedError(ProtocolError):
 
 
 def parse_shadow_only_flag(raw: object) -> bool:
-    """Validate an optional ``pr.shadow_only`` boolean setting (default False)."""
-    if raw is None:
-        return False
+    """Validate an explicit ``pr.shadow_only`` boolean setting."""
     if type(raw) is not bool:
         raise ValueError("pr.shadow_only must be a boolean")
     return raw
@@ -107,6 +105,122 @@ def enforce_driver_mutation(
     )
 
 
+def _shadow_only_from_config_file(path_raw: object, repo: str) -> tuple[str, bool]:
+    from pathlib import Path
+
+    if not isinstance(path_raw, str) or not path_raw.strip():
+        return "", False
+    config_path = Path(path_raw)
+    if not config_path.is_file():
+        return "", False
+    import yaml
+
+    try:
+        loaded = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, yaml.YAMLError):
+        return "", False
+    if not isinstance(loaded, dict):
+        return "", False
+    candidates: list[dict[str, Any]] = []
+    top_pr = loaded.get("pr")
+    if isinstance(top_pr, dict):
+        candidates.append(top_pr)
+    repos = loaded.get("repos")
+    if isinstance(repos, dict):
+        repo_cf = repo.casefold()
+        for key, entry in repos.items():
+            if not isinstance(entry, dict):
+                continue
+            pr_sec = entry.get("pr")
+            if not isinstance(pr_sec, dict):
+                continue
+            entry_repo = str(pr_sec.get("repository") or "").strip()
+            if (
+                key == "pr-worker"
+                or (isinstance(key, str) and key.casefold() == repo_cf)
+                or (entry_repo and entry_repo.casefold() == repo_cf)
+            ):
+                candidates.append(pr_sec)
+    provider = ""
+    for pr_sec in candidates:
+        p = str(pr_sec.get("provider") or "").strip()
+        if p:
+            provider = p
+        if "shadow_only" in pr_sec and parse_shadow_only_flag(pr_sec["shadow_only"]):
+            return provider, True
+    return provider, False
+
+
+def resolve_local_shadow_only(args: Any, provider: str = "") -> tuple[str, bool]:
+    """Resolve target repository ``(provider, shadow_only)`` from local config/env."""
+    from pathlib import Path
+
+    repo = str(getattr(args, "repo", "") or "").strip()
+    cfg_provider, cfg_shadow = _shadow_only_from_config_file(getattr(args, "config", None), repo)
+    eff_provider = provider or cfg_provider
+    if cfg_shadow:
+        return eff_provider or "unknown", True
+    if not repo:
+        return eff_provider or "unknown", False
+    from .repo_config import resolve_repo_config
+
+    claimant = getattr(args, "claimant_dir", None)
+    cwd = Path(claimant) if isinstance(claimant, str) and claimant.strip() else None
+    try:
+        resolved = resolve_repo_config(
+            repo,
+            cwd=cwd,
+            protocol=eff_provider or None,
+        )
+    except ValueError as exc:
+        if "shadow_only" in str(exc):
+            raise
+        return eff_provider or "unknown", False
+    except OSError:
+        return eff_provider or "unknown", False
+    return str(resolved.protocol or eff_provider or "unknown"), bool(resolved.shadow_only)
+
+
+_NATIVE_MUTATION_ACTIONS: dict[str, str] = {
+    "close": "close_pr",
+    "ready": "mark_ready",
+    "update": "update_pull",
+    "nudge": "request_review",
+    "resolve-thread": "resolve_thread",
+    "reopen-thread": "reopen_thread",
+    "comment": "comment-post",
+    "review": "review-submit",
+    "create": "create_pull",
+    "merge": "merge_pull",
+}
+
+
+def preflight_native_mutation(args: Any) -> None:
+    """Enforce shadow_only before native mutation dispatch or ledger admission."""
+    cmd = str(getattr(args, "command", "") or "")
+    action = _NATIVE_MUTATION_ACTIONS.get(cmd)
+    if action is None:
+        return
+    if getattr(args, "dry_run", False):
+        return
+    if cmd == "create" and getattr(args, "no_open", False):
+        return
+    provider, local_shadow = resolve_local_shadow_only(args)
+    vote: int | None = None
+    if cmd == "review" and provider == "azure-devops":
+        from .protocol_base import ADO_VERDICT_VOTE_CODES
+
+        raw_event = getattr(args, "event", "")
+        canonical = raw_event.strip().upper() if isinstance(raw_event, str) else ""
+        vote = ADO_VERDICT_VOTE_CODES.get(canonical)
+    enforce_mutation_allowed(
+        action,
+        provider=provider,
+        shadow_only=local_shadow,
+        vote=vote,
+    )
+
+
 __all__ = [
     "SHADOW_ONLY_ENV",
     "SHADOW_ONLY_ERROR_CODE",
@@ -117,4 +231,6 @@ __all__ = [
     "enforce_mutation_allowed",
     "is_shadow_only_enabled",
     "parse_shadow_only_flag",
+    "preflight_native_mutation",
+    "resolve_local_shadow_only",
 ]

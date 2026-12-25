@@ -137,7 +137,7 @@ def create_foreign_pr_from_branch(
             shadow_only=bool(getattr(prcfg, "shadow_only", False)),
         )
     except ShadowOnlyMutationBlockedError as exc:
-        return {"error": str(exc), "repo": target_repo}
+        return {"error": str(exc), "repo": target_repo, "status": "not-attempted"}
     base_branch = base or repo_cfg.default_branch
 
     if bool(source_workspace) != bool(expected_head):

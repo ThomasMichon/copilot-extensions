@@ -154,68 +154,11 @@ def _validate(
             raise ValueError("Native feedback confirmation lacks actor or receipt readback evidence")
 
 
-def _shadow_only_from_config_file(path_raw: object, repo: str) -> bool:
-    if not isinstance(path_raw, str) or not path_raw.strip():
-        return False
-    config_path = Path(path_raw)
-    if not config_path.is_file():
-        return False
-    import yaml
-
-    from .shadow_only import parse_shadow_only_flag
-
-    try:
-        loaded = yaml.safe_load(config_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, yaml.YAMLError):
-        return False
-    if not isinstance(loaded, dict):
-        return False
-    candidates: list[dict[str, Any]] = []
-    top_pr = loaded.get("pr")
-    if isinstance(top_pr, dict):
-        candidates.append(top_pr)
-    repos = loaded.get("repos")
-    if isinstance(repos, dict):
-        repo_cf = repo.casefold()
-        for key, entry in repos.items():
-            if not isinstance(entry, dict):
-                continue
-            pr_sec = entry.get("pr")
-            if not isinstance(pr_sec, dict):
-                continue
-            entry_repo = str(pr_sec.get("repository") or "").strip()
-            if (
-                key == "pr-worker"
-                or (isinstance(key, str) and key.casefold() == repo_cf)
-                or (entry_repo and entry_repo.casefold() == repo_cf)
-            ):
-                candidates.append(pr_sec)
-    for pr_sec in candidates:
-        if parse_shadow_only_flag(pr_sec.get("shadow_only")):
-            return True
-    return False
-
-
 def _resolve_local_shadow_only(args: Namespace, provider: str) -> bool:
-    if _shadow_only_from_config_file(getattr(args, "config", None), str(args.repo)):
-        return True
-    from .repo_config import resolve_repo_config
+    from .shadow_only import resolve_local_shadow_only
 
-    claimant = getattr(args, "claimant_dir", None)
-    cwd = Path(claimant) if isinstance(claimant, str) and claimant.strip() else None
-    try:
-        resolved = resolve_repo_config(
-            str(args.repo),
-            cwd=cwd,
-            protocol=provider,
-        )
-    except ValueError as exc:
-        if "shadow_only" in str(exc):
-            raise
-        return False
-    except OSError:
-        return False
-    return bool(resolved.shadow_only)
+    _, enabled = resolve_local_shadow_only(args, provider=provider)
+    return enabled
 
 
 def run(args: Namespace, prefix: list[str]) -> tuple[int, dict[str, Any]]:

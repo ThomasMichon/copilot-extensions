@@ -366,40 +366,44 @@ def run(
                 code, payload = 0, build_mutation_dry_run(args).to_dict()
             else:
                 raise ValueError(f"--dry-run is disabled for {args.command}")
-        elif args.command in ("resolve-thread", "reopen-thread"):
-            from .native_thread_resolution import run as resolution_run
-            code, payload = resolution_run(args, launch)
-        elif args.command in ("comment", "review"):
-            from .cli_convergence import prepare_sanitized_namespace
-            from .native_feedback import run as feedback_run
-
-            eff_args, sanitized_cleanup = prepare_sanitized_namespace(args)
-            code, payload = feedback_run(eff_args, launch)
-        elif args.command == "close":
-            from .cli_convergence import prepare_sanitized_namespace
-            from .native_close import run as close_run
-
-            eff_args, sanitized_cleanup = prepare_sanitized_namespace(args)
-            code, payload = close_run(eff_args, launch)
-        elif args.command == "nudge":
-            from .native_reviewer_request import run as nudge_run
-            code, payload = nudge_run(args, launch)
-        elif args.command in ("author-capabilities", "update", "push", "ready"):
-            from .cli_convergence import prepare_sanitized_namespace
-            from .native_author import run as author_run
-
-            if args.command == "update":
-                eff_args, sanitized_cleanup = prepare_sanitized_namespace(args)
-            else:
-                eff_args = args
-            code, payload = author_run(eff_args, launch)
         else:
-            if args.command in ("create", "merge"):
-                from .cli_idempotency import run_keyed_native_mutation
+            from .shadow_only import preflight_native_mutation
 
-                code, payload = run_keyed_native_mutation(args, launch, _mutation)
+            preflight_native_mutation(args)
+            if args.command in ("resolve-thread", "reopen-thread"):
+                from .native_thread_resolution import run as resolution_run
+                code, payload = resolution_run(args, launch)
+            elif args.command in ("comment", "review"):
+                from .cli_convergence import prepare_sanitized_namespace
+                from .native_feedback import run as feedback_run
+
+                eff_args, sanitized_cleanup = prepare_sanitized_namespace(args)
+                code, payload = feedback_run(eff_args, launch)
+            elif args.command == "close":
+                from .cli_convergence import prepare_sanitized_namespace
+                from .native_close import run as close_run
+
+                eff_args, sanitized_cleanup = prepare_sanitized_namespace(args)
+                code, payload = close_run(eff_args, launch)
+            elif args.command == "nudge":
+                from .native_reviewer_request import run as nudge_run
+                code, payload = nudge_run(args, launch)
+            elif args.command in ("author-capabilities", "update", "push", "ready"):
+                from .cli_convergence import prepare_sanitized_namespace
+                from .native_author import run as author_run
+
+                if args.command == "update":
+                    eff_args, sanitized_cleanup = prepare_sanitized_namespace(args)
+                else:
+                    eff_args = args
+                code, payload = author_run(eff_args, launch)
             else:
-                code, payload = _read(args, launch)
+                if args.command in ("create", "merge"):
+                    from .cli_idempotency import run_keyed_native_mutation
+
+                    code, payload = run_keyed_native_mutation(args, launch, _mutation)
+                else:
+                    code, payload = _read(args, launch)
     except OwnedCleanupError:
         retain_temp = True
         raise
