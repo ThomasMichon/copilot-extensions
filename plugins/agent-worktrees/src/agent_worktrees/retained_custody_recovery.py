@@ -178,6 +178,33 @@ def _prove_parent(owner: ClaimRef, path: Path, child: _Subject, parent_ref: str)
     return parent, edge
 
 
+def _reject_ownership_cycle(
+    recipient_record: tracking.WorktreeRecord, recipient_config: cfg.Config, child_path: Path,
+) -> None:
+    """Reject recipients whose ancestor ownership chain leads back to the retained child."""
+    target = child_path.resolve()
+    visited: set[Path] = {recipient_record.yaml_path.resolve()}
+    current, current_config = recipient_record, recipient_config
+    for _ in range(32):
+        if not current.owner_ref:
+            return
+        owner = parse_claim_ref(current.owner_ref)
+        if owner is None or not owner.is_qualified:
+            raise CustodyRecoveryError("recipient owner cannot be proven locally")
+        owner_path = retained_checkout.resolve_owner(owner, current_config, child=current)
+        if owner_path is None:
+            raise CustodyRecoveryError("recipient owner cannot be proven locally")
+        resolved = owner_path.resolve()
+        if resolved == target:
+            raise CustodyRecoveryError("recipient cannot be owned by the retained child")
+        if resolved in visited:
+            raise CustodyRecoveryError("recipient ownership chain contains a cycle")
+        visited.add(resolved)
+        current = tracking.load_record(owner_path)
+        current_config = execution_spaces.project_record_config(current)
+    raise CustodyRecoveryError("recipient ownership chain exceeds maximum depth")
+
+
 def _prove_recipient(
     ref: ClaimRef, path: Path, child: _Subject, *, parent_ref: str, child_canonical: str,
 ) -> tuple[_Subject, ResourceClaim | None]:
@@ -196,17 +223,12 @@ def _prove_recipient(
         raise CustodyRecoveryError("recipient has no proven local checkout ownership")
     if record.receiving_allocation_present:
         receiving_allocation.require_record(record, recipient.config, local_record=True)
-    elif record.owner_ref:
-        if record.creation_nonce and receiving_allocation.orphan_retains_receiving_operation(
-            record, path.parent,
-        ):
-            raise CustodyRecoveryError("recipient retains unrecovered receiving allocation metadata")
-        recipient_owner = parse_claim_ref(record.owner_ref)
-        if (
-            recipient_owner is None or not recipient_owner.is_qualified
-            or retained_checkout.resolve_owner(recipient_owner, recipient.config, child=record) is None
-        ):
-            raise CustodyRecoveryError("recipient owner cannot be proven locally")
+    elif record.owner_ref and record.creation_nonce and receiving_allocation.orphan_retains_receiving_operation(
+        record, path.parent,
+    ):
+        raise CustodyRecoveryError("recipient retains unrecovered receiving allocation metadata")
+    if record.owner_ref:
+        _reject_ownership_cycle(record, recipient.config, child.path)
     if not tracking_lookup.local_receiving_subjects(child.record, record):
         raise CustodyRecoveryError("recipient and child do not share a proven local execution space")
     if any(claim.metadata_opaque for claim in record.resources):
@@ -393,7 +415,8 @@ def _apply(child_ref: str, recipient_ref: str) -> dict[str, Any]:
         _check_snapshots(initial, observed)
         proof = _prove_records(child_ref, recipient_ref)
         _check_snapshots(proof, observed)
-        _require_ready(proof.recipient.config)
+        if proof.recipient.config != initial.recipient.config:
+            raise CustodyRecoveryError(_CHANGED)
         claim = _transfer(proof)
     activity.log_event(
         "custody_recovered", worktree_id=proof.recipient.record.worktree_id,

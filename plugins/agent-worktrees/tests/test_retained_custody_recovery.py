@@ -14,7 +14,7 @@ from agent_worktrees import (
     __main__ as cli, claim_handoffs, claim_history, claims_cli, config as cfg,
     creation_requests, execution_spaces, finalize_cli, orphaned_owner_repair,
     receiving_allocation, retained_custody_recovery as recovery,
-    session_liveness, sessions, tracking, worktree_identity,
+    session_liveness, sessions, state_root, tracking, worktree_identity,
 )
 from pr_test_helpers import _git
 
@@ -543,11 +543,53 @@ def test_blocking_session_probes_run_outside_record_locks(
         observed_while_probing.append(locks_held)
         return "dead"
 
+    orig_readiness = state_root.coordination_readiness
+
+    def wrapped_readiness(*args: Any, **kwargs: Any) -> Any:
+        observed_while_probing.append(locks_held)
+        return orig_readiness(*args, **kwargs)
+
     monkeypatch.setattr(tracking, "_RecordLock", TrackingLock)
     monkeypatch.setattr(sessions, "verify_worktree_active", wrapped_verify)
     monkeypatch.setattr(session_liveness, "session_liveness", wrapped_liveness)
+    monkeypatch.setattr(state_root, "coordination_readiness", wrapped_readiness)
     result = recovery.apply(_CHILD, recipient_ref=ledgers.recipient_ref)
     assert result["applied"]
-    assert observed_while_probing and all(count == 0 for count in observed_while_probing)
+    assert len(observed_while_probing) >= 3 and all(count == 0 for count in observed_while_probing)
+
+
+@pytest.mark.parametrize("indirect", [False, True])
+def test_refuses_recipient_owned_by_retained_child(
+    ledgers: _Ledgers, tmp_path: Path, indirect: bool,
+) -> None:
+    if indirect:
+        mid_checkout = tmp_path / _PROJECT / "checkouts" / "mid-child"
+        _git("worktree", "add", "-b", "worktree/mid-child", str(mid_checkout), cwd=ledgers.anchor)
+        mid_path = ledgers.child.parent / "mid-child.yaml"
+        mid_ref = f"{_HOST}/{_PROJECT}/mid-child"
+        _write(mid_path, {
+            "worktree_id": "mid-child", "branch": "worktree/mid-child",
+            "worktree_path": str(mid_checkout), "repo": _PROJECT,
+            "machine": _HOST, "platform": cfg.detect_platform(),
+            "machine_identity_version": 1, "environment": cfg.detect_platform(),
+            "execution_machine": _HOST, "creation_nonce": "example-mid-child",
+            "created_at": _STAMP, "status": "active", "owner_ref": _CHILD,
+            "sessions": [], "resources": [{
+                "kind": "worktree", "ref": ledgers.recipient_ref, "state": "active",
+                "created_at": _STAMP, "note": "descendant",
+            }],
+        })
+        _edit(ledgers.child, resources=[{
+            "kind": "worktree", "ref": mid_ref, "state": "active",
+            "created_at": _STAMP, "note": "direct child",
+        }])
+        _edit(ledgers.recipient, owner_ref=mid_ref)
+    else:
+        _edit(ledgers.child, resources=[{
+            "kind": "worktree", "ref": ledgers.recipient_ref, "state": "active",
+            "created_at": _STAMP, "note": "direct child",
+        }])
+        _edit(ledgers.recipient, owner_ref=_CHILD)
+    _assert_refused(ledgers, "cannot be owned by the retained child")
 
 
