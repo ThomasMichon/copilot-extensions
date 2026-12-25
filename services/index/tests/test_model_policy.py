@@ -55,15 +55,12 @@ def test_distinct_external_index_engines_and_local_cpu_queries(
 
     setattr(stub, "InProcessQueryEmbedder", FixtureInference)
     monkeypatch.setitem(sys.modules, stub.__name__, stub)
-    find_spec = importlib.util.find_spec
     monkeypatch.setenv("AGENT_INDEX_QUERY_DEVICE", "cuda")
     monkeypatch.setenv("AGENT_INDEX_PROSE_MODEL", "ambient/not-selected")
     with core_environment(config):
         with monkeypatch.context() as dependencies:
-            dependencies.setattr(importlib.util, "find_spec", lambda name, *args, **kwargs: (
-                SimpleNamespace() if name in {"torch", "sentence_transformers"}
-                else find_spec(name, *args, **kwargs)
-            ))
+            for name in ("torch", "sentence_transformers"):
+                dependencies.setitem(sys.modules, name, ModuleType(name))
             require_model_policy(config)
         effective = IndexConfig()
         assert effective.device == "cuda"
@@ -90,6 +87,24 @@ def test_old_core_refuses_selected_prose_without_fallback(
     )
     with core_environment(config), pytest.raises(NativeRuntimeUnavailable, match="prose profile"):
         require_model_policy(config)
+    assert not config.home.exists()
+
+
+def test_cpu_query_refuses_discoverable_but_broken_inference_import(
+    config_data: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config_data["query"] = {"mode": "cpu-in-process"}
+    config = parse_config(config_data, tmp_path / "host.yaml")
+    (tmp_path / "sentence_transformers.py").write_text(
+        "import missing_standalone_inference_fixture\n", encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setitem(sys.modules, "torch", ModuleType("torch"))
+    assert importlib.util.find_spec("sentence_transformers") is not None
+    with core_environment(config), pytest.raises(NativeRuntimeUnavailable, match="require importable") as failure:
+        require_model_policy(config)
+    assert isinstance(failure.value.__cause__, ModuleNotFoundError)
+    assert failure.value.__cause__.name == "missing_standalone_inference_fixture"
     assert not config.home.exists()
 
 

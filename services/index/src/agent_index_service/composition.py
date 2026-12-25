@@ -101,8 +101,6 @@ def require_model_policy(config: HostConfig) -> None:
     """Refuse a configured model policy an older core would silently drop."""
     if config.prose is None and not config.cpu_queries:
         return
-    from importlib.util import find_spec
-
     from agent_index.index_config import IndexConfig
 
     effective = IndexConfig()
@@ -117,15 +115,16 @@ def require_model_policy(config: HostConfig) -> None:
         if not effective.search_in_process or effective.query_device != "cpu":
             raise NativeRuntimeUnavailable("selected core does not support in-process CPU queries")
         try:
-            importlib.import_module("agent_index_engine.query_embedder")
-        except ImportError as exc:
+            for name in ("torch", "sentence_transformers"):
+                importlib.import_module(name)
+            embedder = importlib.import_module("agent_index_engine.query_embedder")
+            if not callable(getattr(embedder, "InProcessQueryEmbedder", None)):
+                raise ImportError("CPU query embedder is not callable")
+        except (ImportError, OSError, RuntimeError) as exc:
             raise NativeRuntimeUnavailable(
-                "in-process CPU queries require agent-index-engine in the service runtime"
+                "in-process CPU queries require importable torch, sentence-transformers "
+                "and agent-index-engine in the service runtime"
             ) from exc
-        if any(find_spec(name) is None for name in ("torch", "sentence_transformers")):
-            raise NativeRuntimeUnavailable(
-                "in-process CPU queries require torch and sentence-transformers in the service runtime"
-            )
 
 
 def require_isolated_cpu_queries() -> None:
