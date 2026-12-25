@@ -1,0 +1,295 @@
+"""Tests for harness-local marketplace catalog checks in knowledge_overlay."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from agent_worktrees import knowledge_overlay as overlay_mod
+from agent_worktrees import knowledge_plugins as kp
+from plugin_resolve import marketplace as marketplace_mod
+
+
+def _write_settings(repo: Path, data: dict[str, Any], *, local: bool = False) -> None:
+    directory = repo / ".github" / "copilot"
+    directory.mkdir(parents=True, exist_ok=True)
+    name = "settings.local.json" if local else "settings.json"
+    (directory / name).write_text(json.dumps(data), encoding="utf-8")
+
+
+def _write_marketplace(
+    repo: Path, name: str, plugins: list[str], *, rel_dir: str = ".ai",
+) -> Path:
+    manifest = repo / rel_dir / ".claude-plugin" / "marketplace.json"
+    manifest.parent.mkdir(parents=True, exist_ok=True)
+    manifest.write_text(
+        json.dumps({
+            "name": name,
+            "plugins": [{"name": plugin, "source": f"./plugins/{plugin}"} for plugin in plugins],
+        }),
+        encoding="utf-8",
+    )
+    return manifest
+
+
+def _read_overlay(harness: Path) -> dict[str, Any]:
+    data: dict[str, Any] = json.loads(
+        (harness / ".github" / "copilot" / "settings.local.json").read_text(encoding="utf-8")
+    )
+    return data
+
+
+def test_compose_skips_absent_harness_local_plugins_and_caches_catalog_load(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    harness = tmp_path / "older-harness"
+    knowledge = tmp_path / "knowledge"
+    harness.mkdir()
+    (knowledge / ".ai").mkdir(parents=True)
+    _write_marketplace(harness, "harness-local", ["core"])
+    _write_settings(
+        harness,
+        {
+            "extraKnownMarketplaces": {
+                "harness-local": {"source": {"source": "directory", "path": "./.ai"}},
+                "remote-mp": {"source": {"source": "github", "repo": "org/remote-mp"}},
+            },
+            "enabledPlugins": {"core@harness-local": True},
+        },
+    )
+    _write_settings(
+        knowledge,
+        {
+            "extraKnownMarketplaces": {
+                "personal-local": {"source": {"source": "directory", "path": "./.ai"}},
+                "remote-mp": {"source": {"source": "github", "repo": "org/remote-mp"}},
+            },
+            "enabledPlugins": {
+                "opt-in-a@harness-local": True,
+                "opt-in-b@harness-local": True,
+                "remote-tool@remote-mp": True,
+                "notes@personal-local": True,
+            },
+        },
+    )
+
+    loads: list[Path] = []
+    real_load = marketplace_mod.load_marketplace
+
+    def spy_load(directory: str | Path) -> marketplace_mod.Marketplace | None:
+        loads.append(Path(directory))
+        return real_load(directory)
+
+    monkeypatch.setattr(overlay_mod, "load_marketplace", spy_load)
+
+    summary = kp.compose(harness, knowledge, pair_id="pair-1")
+    overlay = _read_overlay(harness)
+    marker = overlay["_agentWorktreesKnowledgePluginOverlay"]
+
+    assert loads == [harness / ".ai"]
+    assert summary["excluded_enabled_plugins"] == [
+        "opt-in-a@harness-local",
+        "opt-in-b@harness-local",
+    ]
+    assert "opt-in-a@harness-local" not in overlay.get("enabledPlugins", {})
+    assert "opt-in-b@harness-local" not in overlay.get("enabledPlugins", {})
+    assert "opt-in-a@harness-local" not in marker["enabledPlugins"]
+    assert "opt-in-b@harness-local" not in marker["enabledPlugins"]
+    # Remote and knowledge-local marketplaces remain projected unchanged.
+    assert overlay["enabledPlugins"]["remote-tool@remote-mp"] is True
+    assert overlay["enabledPlugins"]["notes@personal-local"] is True
+
+
+def test_compose_retires_previously_projected_stale_harness_local_plugin(
+    tmp_path: Path,
+) -> None:
+    harness = tmp_path / "harness"
+    knowledge = tmp_path / "knowledge"
+    harness.mkdir()
+    knowledge.mkdir()
+    _write_marketplace(harness, "harness-local", ["core", "opt-in"])
+    _write_settings(
+        harness,
+        {
+            "extraKnownMarketplaces": {
+                "harness-local": {"source": {"source": "directory", "path": "./.ai"}},
+            },
+            "enabledPlugins": {
+                "core@harness-local": True,
+                "opt-in@harness-local": False,
+            },
+        },
+    )
+    _write_settings(
+        knowledge,
+        {"enabledPlugins": {"opt-in@harness-local": True}},
+    )
+
+    first = kp.compose(harness, knowledge, pair_id="pair-1")
+    assert first["enabled_plugins"] == ["opt-in@harness-local"]
+    assert _read_overlay(harness)["enabledPlugins"]["opt-in@harness-local"] is True
+
+    # Simulate switching to an older checkout that predates opt-in.
+    _write_marketplace(harness, "harness-local", ["core"])
+    _write_settings(
+        harness,
+        {
+            "extraKnownMarketplaces": {
+                "harness-local": {"source": {"source": "directory", "path": "./.ai"}},
+            },
+            "enabledPlugins": {"core@harness-local": True},
+        },
+    )
+
+    second = kp.compose(harness, knowledge, pair_id="pair-1")
+    overlay = _read_overlay(harness)
+    marker = overlay["_agentWorktreesKnowledgePluginOverlay"]
+    assert second["changed"] is True
+    assert second["enabled_plugins"] == []
+    assert second["excluded_enabled_plugins"] == ["opt-in@harness-local"]
+    assert "opt-in@harness-local" not in overlay.get("enabledPlugins", {})
+    assert marker["enabledPlugins"] == {}
+
+
+def test_compose_preserves_unmanaged_operator_entry_when_skipping_absent_plugin(
+    tmp_path: Path,
+) -> None:
+    harness = tmp_path / "harness"
+    knowledge = tmp_path / "knowledge"
+    harness.mkdir()
+    knowledge.mkdir()
+    _write_marketplace(harness, "harness-local", ["core"])
+    _write_settings(
+        harness,
+        {
+            "extraKnownMarketplaces": {
+                "harness-local": {"source": {"source": "directory", "path": "./.ai"}},
+            },
+            "enabledPlugins": {"core@harness-local": True},
+        },
+    )
+    _write_settings(
+        harness,
+        {"enabledPlugins": {"opt-in@harness-local": True}},
+        local=True,
+    )
+    _write_settings(knowledge, {"enabledPlugins": {"opt-in@harness-local": True}})
+
+    summary = kp.compose(harness, knowledge, pair_id="pair-1")
+    overlay = _read_overlay(harness)
+    assert summary["excluded_enabled_plugins"] == ["opt-in@harness-local"]
+    assert overlay["enabledPlugins"]["opt-in@harness-local"] is True
+    assert overlay["_agentWorktreesKnowledgePluginOverlay"]["enabledPlugins"] == {}
+
+
+@pytest.mark.parametrize("committed_opt_in", [False, None])
+def test_compose_projects_present_harness_local_plugin(
+    tmp_path: Path, committed_opt_in: bool | None,
+) -> None:
+    harness = tmp_path / "harness"
+    knowledge = tmp_path / "knowledge"
+    harness.mkdir()
+    knowledge.mkdir()
+    _write_marketplace(harness, "harness-local", ["core", "opt-in"])
+    harness_enabled: dict[str, bool] = {"core@harness-local": True}
+    if committed_opt_in is not None:
+        harness_enabled["opt-in@harness-local"] = committed_opt_in
+    _write_settings(
+        harness,
+        {
+            "extraKnownMarketplaces": {
+                "harness-local": {"source": {"source": "directory", "path": "./.ai"}},
+            },
+            "enabledPlugins": harness_enabled,
+        },
+    )
+    _write_settings(knowledge, {"enabledPlugins": {"opt-in@harness-local": True}})
+
+    summary = kp.compose(harness, knowledge, pair_id="pair-1")
+    assert summary["excluded_enabled_plugins"] == []
+    assert summary["enabled_plugins"] == ["opt-in@harness-local"]
+    assert _read_overlay(harness)["enabledPlugins"]["opt-in@harness-local"] is True
+
+
+@pytest.mark.parametrize(
+    "manifest_state",
+    [
+        "missing",
+        "malformed_json",
+        "missing_name",
+        "missing_plugins",
+        "non_list_plugins",
+        "null_plugin_entry",
+        "null_plugin_name",
+        "empty_plugin_name",
+    ],
+)
+def test_compose_fails_closed_when_harness_local_catalog_is_unreadable_or_malformed(
+    tmp_path: Path, manifest_state: str,
+) -> None:
+    harness = tmp_path / "harness"
+    knowledge = tmp_path / "knowledge"
+    harness.mkdir()
+    knowledge.mkdir()
+    # Start from a valid catalog so re-compose also proves previously managed
+    # opt-ins are preserved (not retired) if the manifest becomes invalid.
+    _write_marketplace(harness, "harness-local", ["core", "opt-in"])
+    _write_settings(
+        harness,
+        {
+            "extraKnownMarketplaces": {
+                "harness-local": {"source": {"source": "directory", "path": "./.ai"}},
+            },
+            "enabledPlugins": {"core@harness-local": True},
+        },
+    )
+    _write_settings(knowledge, {"enabledPlugins": {"opt-in@harness-local": True}})
+    initial = kp.compose(harness, knowledge, pair_id="pair-1")
+    assert initial["enabled_plugins"] == ["opt-in@harness-local"]
+
+    manifest = harness / ".ai" / ".claude-plugin" / "marketplace.json"
+    if manifest_state == "missing":
+        manifest.unlink()
+    else:
+        payloads = {
+            "malformed_json": "{ malformed",
+            "missing_name": json.dumps({"plugins": []}),
+            "missing_plugins": json.dumps({"name": "harness-local"}),
+            "non_list_plugins": json.dumps({"name": "harness-local", "plugins": {}}),
+            "null_plugin_entry": json.dumps({"name": "harness-local", "plugins": [None]}),
+            "null_plugin_name": json.dumps({"name": "harness-local", "plugins": [{"name": None}]}),
+            "empty_plugin_name": json.dumps({"name": "harness-local", "plugins": [{"name": "   "}]}),
+        }
+        manifest.write_text(payloads[manifest_state], encoding="utf-8")
+
+    summary = kp.compose(harness, knowledge, pair_id="pair-1")
+    assert summary["excluded_enabled_plugins"] == []
+    assert summary["enabled_plugins"] == ["opt-in@harness-local"]
+    assert _read_overlay(harness)["enabledPlugins"]["opt-in@harness-local"] is True
+
+
+def test_compose_excludes_plugin_from_valid_empty_harness_local_catalog(
+    tmp_path: Path,
+) -> None:
+    harness = tmp_path / "harness"
+    knowledge = tmp_path / "knowledge"
+    harness.mkdir()
+    knowledge.mkdir()
+    _write_marketplace(harness, "harness-local", [])
+    _write_settings(
+        harness,
+        {
+            "extraKnownMarketplaces": {
+                "harness-local": {"source": {"source": "directory", "path": "./.ai"}},
+            },
+        },
+    )
+    _write_settings(knowledge, {"enabledPlugins": {"opt-in@harness-local": True}})
+
+    summary = kp.compose(harness, knowledge, pair_id="pair-1")
+    assert summary["excluded_enabled_plugins"] == ["opt-in@harness-local"]
+    assert summary["enabled_plugins"] == []
+    assert "opt-in@harness-local" not in _read_overlay(harness).get("enabledPlugins", {})
