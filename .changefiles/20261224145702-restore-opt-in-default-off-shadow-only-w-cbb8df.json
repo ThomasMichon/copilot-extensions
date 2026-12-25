@@ -1,0 +1,9 @@
+{
+  "comment": "Restore opt-in default-off shadow_only write fencing generalized across GitHub, Gitea, and Azure DevOps via env var and per-repo pr.shadow_only config while preserving --expected-head review guards.",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

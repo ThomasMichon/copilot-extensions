@@ -33,6 +33,18 @@ def ready(config: Config, repo: str, number: int) -> dict[str, Any]:
     if not policy.enabled or policy.provider not in ("azure-devops", "github"):
         return outcome(repo, number, provider=policy.provider,
                        error="Selected target does not support draft-ready")
+    from .providers.shadow_only import (
+        ShadowOnlyMutationBlockedError,
+        enforce_mutation_allowed,
+    )
+    try:
+        enforce_mutation_allowed(
+            "draft_ready",
+            provider=policy.provider,
+            shadow_only=bool(getattr(policy, "shadow_only", False)),
+        )
+    except ShadowOnlyMutationBlockedError as exc:
+        return outcome(repo, number, provider=policy.provider, error=str(exc))
     provider = providers.get_provider(policy.provider)
     if policy.provider == "github":
         from .providers.github import GitHubProvider

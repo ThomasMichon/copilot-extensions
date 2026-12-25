@@ -124,6 +124,7 @@ def capabilities(config: cfg.Config, repository: str) -> dict[str, Any]:
     feedback_supported = pr.enabled and pr.provider in ("github", "gitea")
     return {
         "schema": SCHEMA, "version": 1, "repo": repository, "provider": pr.provider,
+        "shadow_only": bool(getattr(pr, "shadow_only", False)),
         "operations": {
             "qualified-create": all_providers,
             "metadata-update": all_providers,

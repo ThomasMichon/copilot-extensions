@@ -1300,6 +1300,18 @@ def test_dry_run_no_open_skips_provider_auth_gitea_no_label_and_github_unknown_m
     nosha_out = json.loads(capsys.readouterr().out)
     assert nosha_out["ok"] is False and "lastMergeSourceCommit" in nosha_out["error"]
 
+    # 5b. shadow_only mode blocks ADO merge --dry-run fail-closed.
+    monkeypatch.setenv("AGENT_PULL_REQUESTS_SHADOW_ONLY", "1")
+    rc_shadow = cli.main([
+        "merge", "--repo", "ExampleProj/example-app", "--number", "7",
+        "--protocol", "azure-devops", "--api-base", "https://dev.azure.com/contoso",
+        "--now", "--dry-run", "--json",
+    ])
+    assert rc_shadow == 1
+    shadow_out = json.loads(capsys.readouterr().out)
+    assert shadow_out["ok"] is False and "shadow_only_mutation_blocked" in shadow_out["error"]
+    monkeypatch.delenv("AGENT_PULL_REQUESTS_SHADOW_ONLY", raising=False)
+
     # 6. Checkout-free create --head main / refs/heads/main --base main --dry-run fails closed.
     for same_head in ("main", "refs/heads/main"):
         rc_same_branch = cli.main([

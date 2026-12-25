@@ -16,6 +16,8 @@ from .github_contract import parse_repo_slug
 from .protocol_base import (
     ProtocolError,
     ResolvedToken,
+    effective_shadow_only,
+    enforce_mutation_allowed,
     ensure_wip_title,
     gitea_token_auth_header,
     http_json_request,
@@ -114,6 +116,17 @@ class GiteaProtocolDriver:
     """In-process standalone Gitea REST v1 pull-request protocol driver."""
 
     protocol: Protocol = "gitea"
+
+    def __init__(self, *, shadow_only: bool = False) -> None:
+        if type(shadow_only) is not bool:
+            raise ValueError("shadow_only must be a boolean")
+        self.shadow_only = shadow_only
+
+    def _enforce(self, action: str, config: ResolvedRepoConfig, *, call_flag: bool = False) -> None:
+        enforce_mutation_allowed(
+            action, provider="gitea",
+            shadow_only=effective_shadow_only(self.shadow_only, config.shadow_only, call_flag),
+        )
 
     def _api(self, config: ResolvedRepoConfig, path: str) -> str:
         base = _validate_api_base(config.api_base) if config.api_base else ""
@@ -639,6 +652,7 @@ class GiteaProtocolDriver:
         config: ResolvedRepoConfig,
         token: ResolvedToken | None = None,
     ) -> dict[str, Any]:
+        self._enforce("create_pull", config)
         reject_disallowed_mention(title, what="PR title")
         reject_disallowed_mention(body, what="PR description")
         tok = self._token(config, token)
@@ -692,6 +706,7 @@ class GiteaProtocolDriver:
         config: ResolvedRepoConfig,
         token: ResolvedToken | None = None,
     ) -> dict[str, Any]:
+        self._enforce("update_pull", config)
         patch: dict[str, Any] = {}
         if title is not None:
             reject_disallowed_mention(title, what="PR title")
@@ -741,6 +756,7 @@ class GiteaProtocolDriver:
         config: ResolvedRepoConfig,
         token: ResolvedToken | None = None,
     ) -> dict[str, Any]:
+        self._enforce("merge_pull", config)
         _ = (bypass_policy, bypass_reason)
         norm_method = method.strip().lower()
         if norm_method not in _MERGE_METHODS:
@@ -803,6 +819,7 @@ class GiteaProtocolDriver:
         config: ResolvedRepoConfig,
         token: ResolvedToken | None = None,
     ) -> dict[str, Any]:
+        self._enforce("close_pull", config)
         tok = self._token(config, token)
         comment_warning = ""
         if comment.strip():
@@ -839,6 +856,7 @@ class GiteaProtocolDriver:
         config: ResolvedRepoConfig,
         token: ResolvedToken | None = None,
     ) -> dict[str, Any]:
+        self._enforce("mark_ready", config)
         tok = self._token(config, token)
         pr = self._fetch_pr_raw(repo, number, config=config, token=tok)
         title = str(pr.get("title") or "")
@@ -870,8 +888,9 @@ class GiteaProtocolDriver:
         self, repo: str, number: int, body: str, *,
         path: str | None = None, line: int | None = None, end_line: int | None = None,
         side: str | None = None, thread_id: str | None = None, commit_sha: str = "",
-        config: ResolvedRepoConfig, token: ResolvedToken | None = None,
+        config: ResolvedRepoConfig, token: ResolvedToken | None = None, shadow_only: bool = False,
     ) -> dict[str, Any]:
+        self._enforce("post_comment", config, call_flag=shadow_only)
         from .protocol_review_writes import build_gitea_review_comment, validate_comment_target
         reject_disallowed_mention(body, what="comment")
         try:
@@ -911,8 +930,10 @@ class GiteaProtocolDriver:
 
     def submit_review(
         self, repo: str, number: int, *, event: str, body: str = "", commit_sha: str = "",
-        comments: tuple[dict[str, Any], ...] = (), config: ResolvedRepoConfig, token: ResolvedToken | None = None,
+        comments: tuple[dict[str, Any], ...] = (), config: ResolvedRepoConfig,
+        token: ResolvedToken | None = None, shadow_only: bool = False,
     ) -> dict[str, Any]:
+        self._enforce("submit_review", config, call_flag=shadow_only)
         from .protocol_review_writes import normalize_gitea_review_comments
         canonical = normalize_review_event(event)
         if body:
@@ -939,6 +960,7 @@ class GiteaProtocolDriver:
         self, repo: str, number: int, thread_id: str, *, resolved: bool,
         resolution_status: str | None = None, config: ResolvedRepoConfig, token: ResolvedToken | None = None,
     ) -> dict[str, Any]:
+        self._enforce("set_thread_resolved", config)
         _ = (repo, number, thread_id, resolved, resolution_status, config, token)
         raise ProtocolError("Gitea REST v1 does not support per-thread resolution via API")
 
@@ -946,6 +968,7 @@ class GiteaProtocolDriver:
         self, repo: str, number: int, *, reviewer: str = "",
         config: ResolvedRepoConfig, token: ResolvedToken | None = None,
     ) -> dict[str, Any]:
+        self._enforce("request_review", config)
         chosen = normalize_reviewer_login(reviewer or config.reviewer)
         if not chosen:
             return no_reviewer_payload(repo, number, "gitea")
