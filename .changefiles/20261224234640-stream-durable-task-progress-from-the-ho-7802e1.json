@@ -1,0 +1,13 @@
+{
+  "comment": "Stream durable task progress from the hosted indexing service",
+  "changes": [
+    {
+      "plugin": "agent-index",
+      "type": "patch"
+    },
+    {
+      "plugin": "services/index",
+      "type": "patch"
+    }
+  ]
+}
