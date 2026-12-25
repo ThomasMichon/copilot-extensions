@@ -734,5 +734,33 @@ def test_refuses_when_creation_journal_changes_during_inactivity_probe(
     assert ledgers.snapshots() == before
 
 
+@pytest.mark.parametrize("ledgers", [("recipient-proj", "")], indirect=True)
+def test_refuses_when_existing_wal_changes_between_qualification_and_commit(
+    ledgers: _Ledgers, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _edit(
+        ledgers.recipient,
+        owner_ref="remote-host/remote-proj/remote-parent",
+        receiving_allocation={"version": 1, "phase": "linked"},
+    )
+    monkeypatch.setattr(receiving_allocation, "require_record", lambda *_a, **_kw: None)
+    journal = ledgers.recipient.parent.parent / "workspace-creation.sqlite3"
+    wal = journal.parent / f"{journal.name}-wal"
+    journal.write_bytes(b"main-db")
+    wal.write_bytes(b"wal-v1")
+    before = ledgers.snapshots()
+    orig_verify = recovery._verify_inactivity
+
+    def mutate_existing_wal(proof: Any) -> None:
+        orig_verify(proof)
+        wal.write_bytes(b"wal-v2-committed-update")
+
+    monkeypatch.setattr(recovery, "_verify_inactivity", mutate_existing_wal)
+    with pytest.raises(recovery.CustodyRecoveryError, match="tracking record changed; inspect again"):
+        recovery.apply(_CHILD, recipient_ref=ledgers.recipient_ref)
+    assert ledgers.snapshots() == before
+
+
+
 
 

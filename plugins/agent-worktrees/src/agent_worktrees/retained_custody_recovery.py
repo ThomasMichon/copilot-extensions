@@ -183,21 +183,25 @@ def _intent_path(child_path: Path, worktree_id: str) -> Path:
     return child_path.with_name(f"{worktree_id}.custody-recovery.json")
 
 
-_JournalStamp = tuple[bool, int, int, tuple[bool, ...]]
+_FileStamp = tuple[bool, int, int, int, int]
+_JournalStamp = tuple[_FileStamp, ...]
+
+
+def _file_stamp(path: Path) -> _FileStamp:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return (False, 0, 0, 0, 0)
+    return (True, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
 
 
 def _journal_stamp(records_dir: Path) -> _JournalStamp:
-    """Nonblocking freshness fingerprint for one project's creation journal."""
+    """Nonblocking freshness fingerprint for one project's creation journal and sidecars."""
     journal = records_dir.parent / "workspace-creation.sqlite3"
-    sidecars = tuple(
-        (journal.parent / f"{journal.name}{suffix}").exists()
-        for suffix in ("-journal", "-wal", "-shm")
+    return tuple(
+        _file_stamp(journal.parent / f"{journal.name}{suffix}")
+        for suffix in ("", "-journal", "-wal", "-shm")
     )
-    try:
-        info = journal.lstat()
-    except FileNotFoundError:
-        return (False, 0, 0, sidecars)
-    return (True, info.st_size, info.st_mtime_ns, sidecars)
 
 
 def _check_journal(
