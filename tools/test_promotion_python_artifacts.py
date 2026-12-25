@@ -1477,6 +1477,20 @@ def test_tag_resolution_is_bounded_and_only_initial_404_means_absence(monkeypatc
         )
 
 
+def test_tag_commit_uses_verification_token_for_read_only_lookups(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[tuple[list[str], bool]] = []
+
+    def gh(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        seen.append((argv, bool(kwargs.get("verification"))))
+        return subprocess.CompletedProcess(
+            argv, 0, json.dumps({"object": {"type": "commit", "sha": TREE}}), "",
+        )
+
+    monkeypatch.setattr(publisher, "_gh", gh)
+    assert publisher._tag_commit("example/plugins", "demo-v1.0") == TREE
+    assert seen == [(["api", "repos/example/plugins/git/ref/tags/demo-v1.0"], True)]
+
+
 def test_tag_created_between_absence_check_and_release_creation_blocks_upload(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     directory, _entry = _publish_fixture(tmp_path, monkeypatch)
     tags = iter([None, MAIN])
