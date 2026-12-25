@@ -594,8 +594,8 @@ class RepositoryProjection:
             return frozenset(result)
         return self._transaction(selected, **authority)
 
-    def cached_keys(self, **authority: Any) -> frozenset[ObservationKey]:
-        """Read all currently retained pull keys in cache (including terminal rows)."""
+    def cached_keys(self, *, hydrated: bool = False, **authority: Any) -> frozenset[ObservationKey]:
+        """Return retained pull keys, or only those with cached facts."""
         def selected(state: dict[str, Any]) -> frozenset[ObservationKey]:
             result: set[ObservationKey] = set()
             for row in state["repositories"]:
@@ -604,7 +604,10 @@ class RepositoryProjection:
                     result.update(
                         (identity.key, identity.repo, pull["number"])
                         for pull in row["pulls"]
+                        if not hydrated or pull["facts"] is not None
                     )
+                    if hydrated:
+                        continue
                     result.update(
                         (identity.key, identity.repo, num)
                         for num in row.get("pending_reconciliations", ())
@@ -615,17 +618,6 @@ class RepositoryProjection:
                             for item in row.get(field, ())
                         )
             return frozenset(result)
-        return self._transaction(selected, **authority)
-
-    def unobserved_keys(self, **authority: Any) -> frozenset[ObservationKey]:
-        """Membership placeholders are not hydrated cache entries."""
-        def selected(state: dict[str, Any]) -> frozenset[ObservationKey]:
-            return frozenset(
-                (identity.key, identity.repo, pull["number"])
-                for row in state["repositories"]
-                if (identity := RepositoryIdentity.parse(row["identity"])).key in self.identities
-                for pull in row["pulls"] if pull["facts"] is None
-            )
         return self._transaction(selected, **authority)
 
     def reconcile_pending_keys(self, **authority: Any) -> frozenset[ObservationKey]:

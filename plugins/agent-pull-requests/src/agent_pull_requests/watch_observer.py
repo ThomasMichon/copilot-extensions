@@ -213,8 +213,6 @@ class ReplayObserver:
         reconcile_revisions = getattr(repositories, "reconcile_filter_revisions", None)
         if callable(reconcile_revisions):
             self._disk_call(lambda: reconcile_revisions(**authority), **authority)
-        inventories: dict[str, Document] = {}
-        qualified: set[tuple[str, str]] = set()
         configured = {
             (binding.account, binding.repo) for binding in self.bindings.values()
             if binding.repository_identity is not None
@@ -361,101 +359,18 @@ class ReplayObserver:
                 totals[name] += result[name]
             return None
 
-        for binding in self.bindings.values():
-            if binding.repository_identity is None:
-                continue
-            if self._is_read_backed_off(binding):
-                inv_cool: Document = {
-                    "outcome": "unavailable", "numbers": [], "pages": 0,
-                    "error": (
-                        "provider_retry_after_cooldown"
-                        if binding.population_filter is not None and self._is_ado_cooled_down(binding)
-                        else "provider_read_backoff_cooldown"
-                    ),
-                }
-                if binding.filter_revision is not None:
-                    inv_cool["filter_revision"] = binding.filter_revision
-                inventories[binding.account] = inv_cool
-                continue
-            try:
-                if binding.population_filter is not None:
-                    from .population_inventory_observer import qualify as qualify_population_binding
-                    qualify_population_binding(
-                        binding, checkpoint=check, cache=self._population_qualify_cache,
-                    )
-                else:
-                    qualify_native(binding, checkpoint=check)
-                qualified.add((binding.account, binding.repo))
-            except RepositoryNativeUnsupported:
-                raise
-            except ValueError:
-                check()
-                inv_err: Document = {
-                    "outcome": "unavailable", "numbers": [], "pages": 0,
-                    "error": "qualification_unavailable",
-                }
-                if binding.filter_revision is not None:
-                    inv_err["filter_revision"] = binding.filter_revision
-                inventories[binding.account] = inv_err
-                continue
-            if self._allowance.batch_size is None:
-                outcome = consume_waiting(binding)
-                if outcome is not None:
-                    return outcome
-        pre_inventory_hints = self._refresh_hints.snapshot()
-        for binding in self.bindings.values():
-            if (binding.account, binding.repo) not in qualified:
-                continue
-            if self._is_read_backed_off(binding):
-                inv_backed: Document = {
-                    "outcome": "unavailable", "numbers": [], "pages": 0,
-                    "error": "provider_read_backoff_cooldown",
-                }
-                if binding.filter_revision is not None:
-                    inv_backed["filter_revision"] = binding.filter_revision
-                inventories[binding.account] = inv_backed
-                continue
-            try:
-                selected_binding, deferral = self._allowance.authorize(
-                    binding, "inventory", checkpoint=check,
-                )
-                if selected_binding is None:
-                    assert deferral is not None
-                    inventories[binding.account] = {
-                        "outcome": "unavailable", "numbers": [], "pages": 0, "error": deferral.reason,
-                    }
-                    continue
-                binding = selected_binding
-                if binding.population_filter is not None:
-                    from .population_inventory_observer import inventory as population_inventory
-                    inventories[binding.account] = population_inventory(self, binding, **authority)
-                elif binding.inventory_query is not None:
-                    from .inventory_query_observer import inventory as query_inventory
-                    inventories[binding.account] = query_inventory(self, binding, **authority)
-                else:
-                    from .snapshot_batch_observer import allowed
-                    if not allowed(self, binding, **authority):
-                        raise ValueError("provider backoff or unresolved query admission")
-                    inventories[binding.account] = fetch_inventory(
-                        binding, checkpoint=check, _qualified=True,
-                    )
-            except RepositoryNativeUnsupported:
-                raise
-            except ValueError:
-                check()
-                inv_unavail: Document = {
-                    "outcome": "unavailable", "numbers": [], "pages": 0,
-                    "error": "inventory_unavailable",
-                }
-                if binding.filter_revision is not None:
-                    inv_unavail["filter_revision"] = binding.filter_revision
-                inventories[binding.account] = inv_unavail
-        if self._allowance.batch_size is not None:
-            for binding in self.bindings.values():
-                if (binding.account, binding.repo) in qualified:
-                    outcome = consume_waiting(binding)
-                    if outcome is not None:
-                        return outcome
+        from .watch_inventory_pass import collect
+        inventory_pass = collect(
+            self, consume_waiting=consume_waiting,
+            qualify_native=lambda binding: qualify_native(binding, checkpoint=check),
+            fetch_inventory=lambda binding: fetch_inventory(
+                binding, checkpoint=check, _qualified=True,
+            ),
+            **authority,
+        )
+        if inventory_pass.early_result is not None:
+            return inventory_pass.early_result
+        inventories, qualified = inventory_pass.inventories, inventory_pass.qualified
         totals["unavailable"] += sum(
             scan["outcome"] == "unavailable" for scan in inventories.values()
         )
@@ -465,11 +380,13 @@ class ReplayObserver:
             self._disk_call(lambda: cached_keys_fn(**authority), **authority)
             if callable(cached_keys_fn) else frozenset()
         )
-        unobserved: frozenset[TargetKey] = frozenset()
+        hydrated: frozenset[TargetKey] = frozenset()
         if self._allowance.enabled:
             projection = self.repositories
             assert isinstance(projection, RepositoryProjection)
-            unobserved = self._disk_call(lambda: projection.unobserved_keys(**authority), **authority)
+            hydrated = self._disk_call(
+                lambda: projection.cached_keys(hydrated=True, **authority), **authority,
+            )
         complete_repo_keys = {
             repo_key for repo_key, scan in inventories.items()
             if scan.get("outcome") == "complete"
@@ -479,7 +396,7 @@ class ReplayObserver:
             | {(key[0], key[2]) for key in cached_keys}
         )
         self._refresh_hints.prune_unknown(
-            pre_inventory_hints,
+            inventory_pass.pre_inventory_hints,
             complete_repo_keys=complete_repo_keys,
             known_pairs=known_pairs,
         )
@@ -527,7 +444,7 @@ class ReplayObserver:
                 self._allowance.reconcile.update(pending_reconcile_keys)
                 self._allowance.cold.update(
                     key for key in keys
-                    if key in current_keys and (key in unobserved or key not in cached_keys)
+                    if key in current_keys and key not in hydrated
                 )
                 if self._allowance.batch_size is not None:
                     cold = [key for key in keys if self._allowance.classify(key) == "rebuild"]
