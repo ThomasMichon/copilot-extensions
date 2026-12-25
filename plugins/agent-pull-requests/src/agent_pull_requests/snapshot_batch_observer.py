@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 
 from .filtered_state import Authority, Checkpoint, Document
 from .native_command import NativeCommandNotStarted
+from .read_allowance import LOCAL_READ_DEFERRED
 from .snapshot_batch_native import BatchAdmissionDeferred
 from .repository_contract import RepositoryIdentity
 from .snapshot_batch_state import BatchAdmission, scope
@@ -54,12 +55,12 @@ def allowed(
 def _read_outcome(
     owner: ReplayObserver, group: Group, binding: NativeObservationBinding, *,
     stopped: threading.Event, expires_at: int, checkpoint: Checkpoint | None, deadline: float,
-    on_deferred: Callable[[Group], None] | None = None,
+    on_deferred: Callable[[Group, bool], None] | None = None,
 ) -> tuple[list[Read], bool]:
     empty: list[Read] = [(target, None) for target in group]
     if stopped.is_set():
         if on_deferred is not None:
-            on_deferred(group)
+            on_deferred(group, False)
         return empty, True
     if binding.snapshot_batch is None:
         from .read_pacing import READ_DEFERRED
@@ -67,26 +68,26 @@ def _read_outcome(
         outcome = owner._read_with_defer(
             target, binding, stopped=stopped, expires_at=expires_at, checkpoint=checkpoint,
         )
-        if outcome is READ_DEFERRED:
+        if outcome is READ_DEFERRED or outcome is LOCAL_READ_DEFERRED:
             if on_deferred is not None:
-                on_deferred(group)
-            return empty, True
+                on_deferred(group, outcome is LOCAL_READ_DEFERRED)
+            return ([] if outcome is LOCAL_READ_DEFERRED else empty), True
         return [(target, outcome)], False  # type: ignore[list-item]
     identity = binding.repository_identity
     assert identity is not None
     if owner._is_read_backed_off(binding):
         if on_deferred is not None:
-            on_deferred(group)
+            on_deferred(group, False)
         return empty, True
     if not owner._pace_native_read(
         binding, stopped=stopped, expires_at=expires_at, checkpoint=checkpoint,
     ):
         if on_deferred is not None:
-            on_deferred(group)
+            on_deferred(group, False)
         return empty, True
     if owner._is_read_backed_off(binding):
         if on_deferred is not None:
-            on_deferred(group)
+            on_deferred(group, False)
         return empty, True
     admission, key = BatchAdmission(owner.store), scope(identity)
     numbers = tuple(target.number for target in group if 1 <= target.number <= 2_147_483_647)
@@ -115,12 +116,12 @@ def _read_outcome(
         )
     except _AdmissionWithheld:
         if on_deferred is not None:
-            on_deferred(group)
+            on_deferred(group, False)
         check()
         return empty, True
     except NativeCommandNotStarted:
         if on_deferred is not None:
-            on_deferred(group)
+            on_deferred(group, False)
         if operation is not None:
             admission.cancel_prelaunch(key, operation, expires_at=expires_at, checkpoint=checkpoint)
         check()
@@ -142,7 +143,7 @@ def _read_outcome(
             else:
                 finished.append((target, snapshot))
         if unfinished and on_deferred is not None:
-            on_deferred(tuple(unfinished))
+            on_deferred(tuple(unfinished), True)
         return finished, bool(unfinished)
     except ValueError:
         # No trustworthy result means no proof of the provider's throttle state.
@@ -156,7 +157,7 @@ def _read_outcome(
         check()
         return empty, False
     if deferred and on_deferred is not None:
-        on_deferred(group)
+        on_deferred(group, False)
     if operation is None:
         raise ValueError("native query omitted its durable admission")
     if resolved:
@@ -288,6 +289,7 @@ def consume(
                         selected_binding, _ = owner._allowance.authorize(
                             binding, read_class,
                             checkpoint=lambda: owner.store.check_current(expires_at, checkpoint),
+                            expires_at=expires_at,
                         )
                         if selected_binding is None:
                             if caller_collects_deferred:
@@ -296,13 +298,10 @@ def consume(
                                 unavailable += len(current)
                             continue
                         binding = selected_binding
-                    optional_scope = binding.read_allowance is not None
-
                     def defer(
-                        group_targets: Group, *, scope_key: str | None = key,
-                        allowance_selected: bool = optional_scope,
+                        group_targets: Group, local: bool, *, scope_key: str | None = key,
                     ) -> None:
-                        record_deferred(group_targets, None if allowance_selected else scope_key)
+                        record_deferred(group_targets, None if local else scope_key)
 
                     future = readers.submit(
                         _read_outcome, owner, tuple(current), binding, stopped=stopped,

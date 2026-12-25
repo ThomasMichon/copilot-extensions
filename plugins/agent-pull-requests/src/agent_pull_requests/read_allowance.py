@@ -7,7 +7,7 @@ import json
 import stat
 import subprocess
 from bisect import bisect_right
-from collections.abc import Callable, Collection, Iterable
+from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 from threading import Lock
@@ -23,6 +23,7 @@ if TYPE_CHECKING:
 
 PROTOCOL = "agent-pull-requests.read-allowance/v1"
 REBUILD_CURSOR = "read-rebuild-cursor.json"
+LOCAL_READ_DEFERRED = object()
 _CURSOR_SCHEMA = "agent-pull-requests.rebuild-cursor/v1"
 _UNTIMED_RETRY_SECONDS = 30
 ReadClass = Literal["inventory", "watch", "rebuild", "reconcile"]
@@ -137,7 +138,9 @@ class ReadAllowance:
         self.enabled = selected is not None
         self.batch_size = selected.rebuild_batch_size if selected is not None else None
         self.path = root / REBUILD_CURSOR
+        self._attempt_cursor: TargetKey | None = None
         self._rebuild_turn = False
+        self._hint_turn = False
         self.clock = clock
         self.cold: set[TargetKey] = set()
         self.reconcile: set[TargetKey] = set()
@@ -165,9 +168,46 @@ class ReadAllowance:
             return "watch"
         return "reconcile" if "reconcile" in lanes else "rebuild"
 
+    def select_lanes(
+        self, keys: list[TargetKey], *, members: Collection[TargetKey],
+        hydrated: Collection[TargetKey], reconcile: Collection[TargetKey],
+        bindings: Mapping[tuple[str, str], NativeObservationBinding],
+    ) -> tuple[list[TargetKey], list[TargetKey]]:
+        if not self.enabled:
+            return keys, []
+        self.reconcile.update(key for key in keys if key not in members)
+        self.reconcile.update(reconcile)
+        self.cold.update(key for key in keys if key in members and key not in hydrated)
+        if self.batch_size is None:
+            return keys, []
+        periodic: list[TargetKey] = []
+        cold: list[TargetKey] = []
+        for key in keys:
+            lane = self.classify(key)
+            if self.held(bindings[key[:2]], lane) is None:
+                (cold if lane == "rebuild" else periodic).append(key)
+        return periodic, cold
+
+    def runnable_hints(
+        self, keys: list[TargetKey], bindings: Mapping[tuple[str, str], NativeObservationBinding],
+    ) -> list[TargetKey]:
+        if self.batch_size is None:
+            return keys
+        return [key for key in keys if self.held(bindings[key[:2]], "watch") is None]
+
+    def hint_index(
+        self, keys: list[TargetKey], bindings: Mapping[tuple[str, str], NativeObservationBinding],
+    ) -> dict[tuple[str, int], TargetKey]:
+        return {(key[0], key[2]): key for key in self.runnable_hints(keys, bindings)}
+
+    def has_runnable_hint(
+        self, keys: list[TargetKey], queued: Collection[tuple[str, int]],
+    ) -> bool:
+        return self.batch_size is not None and any((key[0], key[2]) in queued for key in keys)
+
     def authorize(
         self, binding: NativeObservationBinding, lane: ReadClass, *,
-        checkpoint: Callable[[], None],
+        checkpoint: Callable[[], None], expires_at: int | None = None,
     ) -> tuple[NativeObservationBinding | None, Deferral | None]:
         if binding.read_allowance is None:
             return binding, None
@@ -181,18 +221,22 @@ class ReadAllowance:
             return None, held
         argv = (*binding.credential_command, "--read-class", lane)
         try:
+            timeout = 3.0 if expires_at is None else min(3.0, (expires_at - self.clock()) / 4)
+            if timeout <= 0:
+                raise ValueError("admission preview budget exhausted")
             result = run_observation_command(
-                [*argv, "--preview"], timeout=3, max_stdout_bytes=2048,
+                [*argv, "--preview"], timeout=timeout, max_stdout_bytes=2048,
             )
             if result.returncode:
                 raise ValueError("admission preview failed")
             denial = decode_decision(json.loads(result.stdout))
         except (OSError, ValueError, RecursionError, subprocess.SubprocessError):
             denial = Deferral("accounting_unavailable")
-        checkpoint()
         if denial is not None:
             self.record_deferral(binding, lane, denial)
+            checkpoint()
             return None, denial
+        checkpoint()
         with self._lock:
             current = self._holds.get(bucket)
             if current is not None and self.clock() < current[1]:
@@ -255,12 +299,27 @@ class ReadAllowance:
             return int(self._rebuild_turn)
         return min(cold, self.batch_size, available // 2 if protect_watch else available)
 
-    def select_rebuild(self, keys: list[TargetKey], *, limit: int) -> list[TargetKey]:
+    def periodic_reservation(self, count: int, available: int, *, has_hint: bool) -> int:
+        if self.batch_size is not None and count and available == 1 and has_hint:
+            self._hint_turn = not self._hint_turn
+            return 0 if self._hint_turn else count
+        return count
+
+    def select_rebuild(
+        self, keys: list[TargetKey], *, limit: int,
+        bindings: Mapping[tuple[str, str], NativeObservationBinding] | None = None,
+    ) -> list[TargetKey]:
         if self.batch_size is None or not keys or not limit:
             return []
-        cursor = self._read_cursor()
+        saved = self._read_cursor()
+        rotate = bindings is None or len({
+            bindings[key[:2]].credential_command for key in keys
+        }) > 1
+        cursor = (self._attempt_cursor if rotate else None) or saved
         start = bisect_right(keys, cursor) if cursor is not None else 0
-        return (keys[start:] + keys[:start])[:min(limit, self.batch_size)]
+        selected = (keys[start:] + keys[:start])[:min(limit, self.batch_size)]
+        self._attempt_cursor = selected[-1]
+        return selected
 
     def _read_cursor(self) -> TargetKey | None:
         try:
@@ -302,6 +361,7 @@ class ReadAllowance:
             _atomic_write_json(
                 self.path, {"schema": _CURSOR_SCHEMA, "key": key}, before_replace=check,
             )
+            self._attempt_cursor = None
         except OSError as exc:
             if exc is authority_error:
                 raise

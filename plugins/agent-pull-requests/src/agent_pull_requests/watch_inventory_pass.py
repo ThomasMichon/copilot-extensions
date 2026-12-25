@@ -90,7 +90,9 @@ def collect(
             )
             continue
         try:
-            selected, deferral = owner._allowance.authorize(binding, "inventory", checkpoint=check)
+            selected, deferral = owner._allowance.authorize(
+                binding, "inventory", checkpoint=check, expires_at=expires_at,
+            )
             if selected is None:
                 scan = _unavailable(binding, "local-admission-deferred")
                 if deferral is not None:
@@ -122,10 +124,4 @@ def collect(
             scan = _unavailable(binding, "inventory_unavailable")
         result.inventories[binding.account] = scan
 
-    if owner._allowance.batch_size is not None:
-        for binding in owner.bindings.values():
-            if (binding.account, binding.repo) in result.qualified:
-                result.early_result = consume_waiting(binding)
-                if result.early_result is not None:
-                    return result
     return result

@@ -21,7 +21,6 @@ from agent_pull_requests import (
     repository_native,
     watch_observer,
 )
-from agent_pull_requests.read_pacing import READ_DEFERRED
 from agent_pull_requests.repository_contract import RepositoryIdentity
 from agent_pull_requests.repository_passive import PassiveRepositoryView
 from agent_pull_requests.repository_projection import RepositoryProjection
@@ -175,7 +174,7 @@ def test_scalar_partial_read_cannot_turn_a_local_hold_into_provider_backoff(
         owner._allowance.cold.add((identity.key, identity.repo, number))
         assert owner._read_with_defer(
             target, selected, stopped=threading.Event(), expires_at=expiry, checkpoint=None,
-        ) is READ_DEFERRED
+        ) is read_allowance.LOCAL_READ_DEFERRED
     assert reads == 1 and not owner._is_read_backed_off(selected)
     assert owner._allowance.deferrals()[0]["retry_at"] == expiry
 
@@ -239,6 +238,33 @@ def test_single_read_budget_alternates_between_watch_and_cold_work(tmp_path: Pat
     owner = read_allowance.ReadAllowance(tmp_path, (selected,), clock=lambda: 0.0)
     turns = [owner.rebuild_budget(1, 3, protect_watch=True) for _ in range(4)]
     assert turns in ([1, 0, 1, 0], [0, 1, 0, 1])
+    assert [owner.periodic_reservation(1, 1, has_hint=True) for _ in range(4)] == [0, 1, 0, 1]
+
+
+def test_stalled_rebuild_attempt_rotates_without_committing_the_cursor(tmp_path: Path) -> None:
+    selected = replace(binding(tmp_path), read_allowance=read_allowance.ReadAllowanceConfig(1))
+    owner = read_allowance.ReadAllowance(tmp_path, (selected,), clock=lambda: 0.0)
+    keys = [(selected.account, selected.repo, n) for n in (1, 2)]
+    assert owner.select_rebuild(keys, limit=1) == keys[:1]
+    assert owner.select_rebuild(keys, limit=1) == keys[1:]
+    assert not owner.path.exists()
+    owner.checkpoint_rebuild(keys[1], checkpoint=lambda: None)
+    assert owner.select_rebuild(keys, limit=1) == keys[:1]
+
+
+def test_slow_preview_cannot_spend_the_cycle_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    selected = replace(binding(tmp_path), read_allowance=read_allowance.ReadAllowanceConfig(1))
+    owner = read_allowance.ReadAllowance(tmp_path, (selected,), clock=lambda: 100.0)
+
+    def preview(argv: list[str], *, timeout: float, **_kwargs: object) -> None:
+        assert 0 < timeout < 2
+        raise subprocess.TimeoutExpired(argv, timeout)
+
+    monkeypatch.setattr(read_allowance, "run_observation_command", preview)
+    bound, denial = owner.authorize(selected, "inventory", checkpoint=lambda: None, expires_at=102)
+    assert bound is None and denial == read_allowance.Deferral("accounting_unavailable")
 
 
 @pytest.mark.parametrize("extra_unresolved_attempt", [False, True])

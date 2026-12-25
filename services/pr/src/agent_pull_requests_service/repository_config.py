@@ -164,6 +164,8 @@ class RepositoryConfig:
             extra_options: dict[str, Any] = {name: entry[name] for name in query_options}
             if allowance_options:
                 from agent_pull_requests.read_allowance import ReadAllowanceConfig
+                if "--read-class" in credential or any(arg.startswith("--read-class=") for arg in credential):
+                    raise ValueError("the read allowance scheduler supplies --read-class")
                 extra_options["read_allowance"] = ReadAllowanceConfig.parse(entry["read_allowance"])
             if population_filter is not None:
                 extra_options["population_filter"] = population_filter

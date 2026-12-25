@@ -15,16 +15,17 @@ pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="local repositor
 
 
 @pytest.mark.parametrize(
-    ("sizes", "socket", "reason"),
+    ("sizes", "socket", "reason", "credential_args"),
     [
-        ((2, None), "local.sock", "agree on read allowance"),
-        ((2, 3), "local.sock", "agree on read allowance"),
-        ((2, 2), REBUILD_CURSOR, "collides with the rebuild cursor"),
-        ((2, 2), "local.sock", None),
+        ((2, None), "local.sock", "agree on read allowance", ()),
+        ((2, 3), "local.sock", "agree on read allowance", ()),
+        ((2, 2), REBUILD_CURSOR, "collides with the rebuild cursor", ()),
+        ((2, 2), "local.sock", "scheduler supplies", ("--read-class", "watch")),
+        ((2, 2), "local.sock", None, ()),
     ],
 )
 def test_read_allowance_config_is_validated_as_one_roster(
-    sizes: tuple[int, int | None], socket: str, reason: str | None,
+    sizes: tuple[int, int | None], socket: str, reason: str | None, credential_args: tuple[str, ...],
 ) -> None:
     root = Path("/fixture")
     repositories: list[dict[str, Any]] = []
@@ -36,7 +37,7 @@ def test_read_allowance_config_is_validated_as_one_roster(
                 "account": "reader", "repo": f"fixture/repo-{index}",
             },
             "prefix": [sys.executable],
-            "credential_command": [sys.executable],
+            "credential_command": [sys.executable, *credential_args],
             "source_config": "/fixture/source.json",
         }
         if size is not None:

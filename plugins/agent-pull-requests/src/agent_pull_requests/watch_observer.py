@@ -33,7 +33,7 @@ from .read_pacing import (
     validate_read_controls,
 )
 from .refresh_hints import RefreshHintQueue
-from .read_allowance import NativeAdmissionDeferred, ReadAllowance, RebuildCursorUnavailable
+from .read_allowance import LOCAL_READ_DEFERRED, NativeAdmissionDeferred, ReadAllowance, RebuildCursorUnavailable
 
 if TYPE_CHECKING:
     from .repository_passive import PassiveRepositoryView
@@ -309,8 +309,10 @@ class ReplayObserver:
         self.last_cycle_needs_hint_followup = False
         pre_waiting_hints = self._refresh_hints.snapshot()
         failed_hint_pairs: set[tuple[str, int]] = set()
+        seen: set[TargetKey] = set()
 
         def _complete_waiting_hints(committed_keys: list[TargetKey]) -> None:
+            seen.update(committed_keys)
             for key in committed_keys:
                 pair = (key[0], key[2])
                 pre_gen = pre_waiting_hints.get(pair)
@@ -404,7 +406,7 @@ class ReplayObserver:
             complete_repo_keys=complete_repo_keys,
             known_pairs=known_pairs,
         )
-        seen = set(prepared)
+        seen.update(prepared)
         remaining_cycle_budget = (
             max(0, cycle_read_budget - waiting_reads)
             if self.native_read_burst_limit is not None
@@ -426,6 +428,12 @@ class ReplayObserver:
             if key[2] not in inventories.get(key[0], {}).get("numbers", ())
         )
         inventoried = True
+        if self._allowance.batch_size is not None:
+            for binding in self.bindings.values():
+                if (binding.account, binding.repo) in qualified:
+                    if (waiting_result := consume_waiting(binding)) is not None:
+                        return waiting_result
+            remaining_cycle_budget = max(0, cycle_read_budget - waiting_reads)
         reconcile_pending_fn = getattr(repositories, "reconcile_pending_keys", None)
         pending_reconcile_keys: frozenset[TargetKey] = (
             self._disk_call(lambda: reconcile_pending_fn(**authority), **authority)
@@ -437,35 +445,23 @@ class ReplayObserver:
             key for key in cached_keys
             if key not in seen and key not in repository_targets and key[:2] in qualified
         )
-        hint_available_keys = keys + retained_hint_keys
+        hint_available_keys = self._allowance.runnable_hints(
+            keys + retained_hint_keys, self.bindings,
+        )
         read_budget = max(0, remaining_cycle_budget - recovery_reads)
         cold: list[TargetKey] = []
         rebuild_budget = 0
-        if hint_available_keys and read_budget > 0:
+        if (keys or hint_available_keys) and read_budget > 0:
             current_keys = self._disk_call(lambda: repositories.members(**authority), **authority)
-            if self._allowance.enabled:
-                self._allowance.reconcile.update(key for key in keys if key not in current_keys)
-                self._allowance.reconcile.update(pending_reconcile_keys)
-                self._allowance.cold.update(
-                    key for key in keys
-                    if key in current_keys and key not in hydrated
-                )
-                if self._allowance.batch_size is not None:
-                    cold = [
-                        key for key in keys if self._allowance.classify(key) == "rebuild"
-                        and self._allowance.held(self.bindings[key[:2]], "rebuild") is None
-                    ]
-                    keys = [key for key in keys if self._allowance.classify(key) != "rebuild"]
-                    keys = [
-                        key for key in keys if self._allowance.held(
-                            self.bindings[key[:2]], self._allowance.classify(key),
-                        ) is None
-                    ]
-                    protect_watch = bool(keys or retained_hint_keys or self._refresh_hints.has_pending())
-                    rebuild_budget = self._allowance.rebuild_budget(
-                        read_budget, len(cold), protect_watch=protect_watch,
-                    )
-                    read_budget -= rebuild_budget
+            keys, cold = self._allowance.select_lanes(
+                keys, members=current_keys, hydrated=hydrated, reconcile=pending_reconcile_keys,
+                bindings=self.bindings,
+            )
+            has_hint = self._allowance.has_runnable_hint(hint_available_keys, self._refresh_hints.snapshot())
+            rebuild_budget = self._allowance.rebuild_budget(
+                read_budget, len(cold), protect_watch=bool(keys or has_hint),
+            )
+            read_budget -= rebuild_budget
             # Keep the full un-excluded rings so periodic cursors never skip indices across hinted cycles.
             all_members = [key for key in keys if key in current_keys]
             all_reconcile = [key for key in keys if key not in current_keys]
@@ -489,7 +485,9 @@ class ReplayObserver:
 
             hinted_keys, claimed_hints, _has_hint_overflow = self._refresh_hints.select_targets(
                 hint_available_keys,
-                periodic_runnable_count=len(periodic_pool),
+                periodic_runnable_count=self._allowance.periodic_reservation(
+                    len(periodic_pool), read_budget, has_hint=has_hint,
+                ),
                 max_total=read_budget,
             )
             hinted_set = set(hinted_keys)
@@ -603,7 +601,7 @@ class ReplayObserver:
                 if deferred_scopes:
                     deferred_scope_ids.update("batch:" + scope_id for scope_id in deferred_scopes)
                 deferred_pairs = {(k[0], k[2]) for k in deferred_keys}
-                available_by_pair = {(k[0], k[2]): k for k in hint_available_keys}
+                available_by_pair = self._allowance.hint_index(hint_available_keys, self.bindings)
                 remaining_hints = self._refresh_hints.snapshot()
                 if result.get("status") == "observed" and any(
                     pair in available_by_pair
@@ -620,7 +618,7 @@ class ReplayObserver:
         try:
             rebuild = self._allowance.select_rebuild([
                 key for key in cold if key not in self._allowance.hinted
-            ], limit=rebuild_budget)
+            ], limit=rebuild_budget, bindings=self.bindings)
         except RebuildCursorUnavailable:
             return {"status": "observed", "rebuild_blocked": "cursor_unavailable", **totals}
         if rebuild:
@@ -899,7 +897,7 @@ class ReplayObserver:
                     target = pending.pop(future)
                     self.store.check_current(expires_at, checkpoint)
                     raw_snapshot = future.result()
-                    if raw_snapshot is _READ_DEFERRED:
+                    if raw_snapshot is _READ_DEFERRED or raw_snapshot is LOCAL_READ_DEFERRED:
                         if deferred_keys is not None:
                             deferred_keys.add((target.account, target.repo, target.number))
                         else:
@@ -950,9 +948,9 @@ class ReplayObserver:
         def check() -> None:
             self.store.check_current(expires_at, checkpoint)
 
-        selected, _ = self._allowance.authorize(binding, lane, checkpoint=check)
+        selected, _ = self._allowance.authorize(binding, lane, checkpoint=check, expires_at=expires_at)
         if selected is None:
-            return _READ_DEFERRED
+            return LOCAL_READ_DEFERRED
         try:
             from .snapshot_batch_observer import allowed
             if not allowed(self, binding, expires_at=expires_at, checkpoint=checkpoint):
@@ -982,7 +980,7 @@ class ReplayObserver:
             return snapshot
         except NativeAdmissionDeferred as exc:
             self._allowance.record_deferral(binding, lane, exc.denial)
-            return _READ_DEFERRED
+            return LOCAL_READ_DEFERRED
         except ValueError:
             if not stopped.is_set():
                 self._record_read_outcome(
@@ -997,4 +995,4 @@ class ReplayObserver:
         outcome = self._read_with_defer(
             target, binding, stopped=stopped, expires_at=expires_at, checkpoint=checkpoint,
         )
-        return None if outcome is _READ_DEFERRED else cast(PRSnapshot | None, outcome)
+        return None if outcome is _READ_DEFERRED or outcome is LOCAL_READ_DEFERRED else cast(PRSnapshot | None, outcome)
