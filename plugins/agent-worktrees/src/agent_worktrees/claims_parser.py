@@ -108,6 +108,11 @@ def add_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> Non
     )
     p.add_argument("--expected-claim-nonce", help="With settle: pin the claim incarnation.")
     p.add_argument(
+        "--legacy-machine", default=None, dest="claim_legacy_machine",
+        help="With binding: prove that a historical machine selector names the same local "
+        "execution authority as the selected owner record.",
+    )
+    p.add_argument(
         "--expected-kind",
         help="With settle: pin the claim kind; all pins require --owner-ref.",
     )
