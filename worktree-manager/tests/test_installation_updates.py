@@ -479,7 +479,6 @@ def test_targeted_history_uses_the_selected_application_engine(
     from _installation_context_fixtures import patch_profile, write_json, write_slot
 
     request, calls = manager_request
-    assert _submit_automatic("guide") == 0
     home = tmp_path / "profile"
     suite = home / ".copilot-extensions"
     app = suite / "apps" / "agent-worktrees"
@@ -495,7 +494,25 @@ def test_targeted_history_uses_the_selected_application_engine(
     patch_profile(monkeypatch, agent_plugin_runtime, home)
     monkeypatch.setattr(agent_plugin_runtime, "resolve_installed_plugin_invocation", RESOLVE_ENGINE_INVOCATION)
     profile_key = "USERPROFILE" if os.name == "nt" else "HOME"
-    request.spec = replace(calls[0], context=(("AGENT_HOME", str(home)), (profile_key, str(home))))
+    monkeypatch.setenv(profile_key, str(home))
+    monkeypatch.setenv("AGENT_HOME", str(home))
+    for key in ("COPILOT_EXTENSIONS_CONTEXT", "AGENT_WORKTREES_UPDATE_CONTEXT", "AGENT_WORKTREES_PAYLOAD_ROOT"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(ui.engine_client, "inherited_engine_command", lambda: None)
+    monkeypatch.delenv("COPILOT_EXTENSIONS_TOOLCHAIN_CONFIG", raising=False)
+    monkeypatch.delenv("COPILOT_EXTENSIONS_TOOLCHAIN_REQUEST", raising=False)
+    monkeypatch.chdir(tmp_path)
+    assert _submit_automatic("guide") == 0
+    context = dict(calls[0].context)
+    assert context[profile_key] == str(home)
+    assert profile_key not in update_driver_cli._runner_context_keys(context)
+    with update_driver_cli._request_environment(context):
+        assert os.environ[profile_key] == str(home)
+    monkeypatch.setenv(profile_key, str(tmp_path / "viewer"))
+    with pytest.raises(ValueError, match="launch profile changed"):
+        with update_driver_cli._request_environment(context):
+            pytest.fail("strict request replaced the receiver's credential home")
+    assert os.environ[profile_key] == str(tmp_path / "viewer")
     request.state, request.exit_code = "completed", 0
     assert READ_OPERATIONS(engine_source=str(app.resolve()))["guide"]["state"] == "succeeded"
     assert "guide" not in READ_OPERATIONS(engine_source=str(legacy.resolve()))
