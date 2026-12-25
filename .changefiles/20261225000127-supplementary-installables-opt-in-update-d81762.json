@@ -1,0 +1,9 @@
+{
+  "comment": "Supplementary installables: opt-in update convergence (enroll/unenroll/converge), receipt-scoped app-owned retire, primary-name roster validation, complete suggested install commands, adopter-safe agent-containers build scope",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}
