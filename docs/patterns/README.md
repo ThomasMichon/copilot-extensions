@@ -14,6 +14,9 @@ For the partial wheel-first migration, use
 [fast application installation and cutover](fast-application-install-and-cutover.md):
 the shared contributor contract, explicit implementation limits and link to the
 canonical effort's app-by-app progress/coordination matrix.
+[Supplementary installables](supplementary-installables.md) applies that
+contract to adopter-registered tools, including the thin Python adapter for
+non-Python applications and the `which` resolution contract for skills.
 
 ## The layered model
 

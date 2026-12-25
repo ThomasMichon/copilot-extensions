@@ -4,6 +4,8 @@
 # Promotion footprint witnesses hash these exact data bytes on every platform.
 plugins/agent-mcp/scripts/uninstall-profile.json text eol=lf
 tools/fixtures/installed-footprint-v2.json text eol=lf
+# Packaging-adapter fixture artifacts are verified against recorded sha256 values.
+worktree-manager/tests/fixtures/supplementary-adapter/src/hello_native_adapter/artifacts/hello.* -text
 # Promotion inputs and their composed library copies must retain identical bytes.
 **/libs/agent-procutil/src/agent_procutil/daemon_instances.ps1 text eol=lf
 **/libs/agent-procutil/src/agent_procutil/native_daemon.ps1 text eol=lf

@@ -1,0 +1,16 @@
+{
+  "schema": "hello-native.artifacts",
+  "version": 1,
+  "artifacts": {
+    "windows": {
+      "file": "hello.cmd",
+      "sha256": "1fb125b87a6c74357c4488bb580fdeab1a5e4f0406fd43430b33edfb2a0d8eab",
+      "runner": ["cmd", "/d", "/c"]
+    },
+    "posix": {
+      "file": "hello.sh",
+      "sha256": "78dc119521b539f89f4893fb509fd555b072f4bf5126c30bf20dfe04a17c3c3c",
+      "runner": ["sh"]
+    }
+  }
+}

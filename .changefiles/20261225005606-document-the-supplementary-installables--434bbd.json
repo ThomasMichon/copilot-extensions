@@ -1,0 +1,9 @@
+{
+  "comment": "Document the supplementary installables adapter and which contracts, with an adapter fixture and contract tests",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}

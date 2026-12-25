@@ -24,6 +24,9 @@ mechanics. Plugin-local guides and skills own their current commands.
 - [Harness and knowledge repositories](harness-and-knowledge.md): private-state
   binding, configuration tiers and source ownership.
 - [Harness runbook](harness-runbook.md) and [architecture patterns](patterns/README.md).
+- [Supplementary installables](patterns/supplementary-installables.md): adopter
+  registration, the packaging-neutral adapter for non-Python applications and
+  the skill-facing `supplementary which` resolution contract.
 - [Contributing](../CONTRIBUTING.md), [development guide](../AGENTS.md),
   [testing](../TESTING.md), and [pipelines](pipelines.md).
 - [Documentation architecture](documentation-architecture.md) and
