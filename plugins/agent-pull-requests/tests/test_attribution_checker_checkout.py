@@ -1,0 +1,62 @@
+"""A recovery pack contains exact local history and enforces its output budget."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from agent_pull_requests import attribution_checker_checkout as checkout
+from agent_pull_requests.attribution_checker_executable import trusted_command
+from agent_pull_requests.attribution_recovery_proof import RecoveryRefusal
+
+
+@pytest.mark.parametrize("over_budget", [False, True])
+def test_pack_contains_base_history_and_enforces_streaming_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, over_budget: bool,
+) -> None:
+    root, restored = tmp_path / "source", tmp_path / "isolated"
+    root.mkdir()
+    restored.mkdir()
+    git_path = trusted_command("git", root)
+    home = tmp_path / "home"
+    home.mkdir()
+    for key in ("HOME", "USERPROFILE", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME",
+                "XDG_STATE_HOME", "TMP", "TEMP", "TMPDIR"):
+        monkeypatch.setenv(key, str(home))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+    def git(directory: Path, *args: str, data: bytes | None = None) -> bytes:
+        return subprocess.check_output(
+            [git_path, "-C", str(directory), "-c", "user.name=Fixture",
+             "-c", "user.email=fixture@example.invalid", *args],
+            input=data, stderr=subprocess.PIPE, timeout=15, env=os.environ.copy(),
+        )
+
+    git(root, "init", "--quiet")
+    (root / "policy.txt").write_bytes(b"base")
+    git(root, "add", "policy.txt")
+    git(root, "commit", "-qm", "base")
+    base = git(root, "rev-parse", "HEAD").decode().strip()
+    checker = Path("checker.py")
+    code = b"assert True\n"
+    (root / checker).write_bytes(code)
+    (root / "policy.txt").write_bytes(b"head")
+    git(root, "add", "checker.py", "policy.txt")
+    git(root, "commit", "-qm", "head")
+    head = git(root, "rev-parse", "HEAD").decode().strip()
+    output = tmp_path / "source.pack"
+    if over_budget:
+        monkeypatch.setattr(checkout, "CHECKOUT_LIMIT", 16)
+        with pytest.raises(RecoveryRefusal, match="within the checker budget"):
+            checkout.checker_checkout(root, head, base, checker, code, output)
+        assert output.stat().st_size <= 16
+        return
+    checkout.checker_checkout(root, head, base, checker, code, output)
+    git(restored, "init", "--quiet")
+    git(restored, "index-pack", "--stdin", data=output.read_bytes())
+    git(restored, "checkout", "--quiet", "--detach", head)
+    assert (restored / "policy.txt").read_bytes() == b"head"
+    assert git(restored, "show", f"{base}:policy.txt") == b"base"

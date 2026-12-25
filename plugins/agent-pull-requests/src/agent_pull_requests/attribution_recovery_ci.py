@@ -84,11 +84,12 @@ def _working_directory_override(data: dict[str, object]) -> bool:
     return "working-directory" in data or "working-directory" in mapping(mapping(data.get("defaults")).get("run"))
 
 
-def _shell_override(data: dict[str, object]) -> bool:
-    return any(
-        "shell" in options and options["shell"] != "bash"
-        for options in (data, mapping(mapping(data.get("defaults")).get("run")))
-    )
+def _effective_shell(document: dict[str, object], job: dict[str, object], step: dict[str, object]) -> object:
+    defaults = {
+        **mapping(mapping(document.get("defaults")).get("run")),
+        **mapping(mapping(job.get("defaults")).get("run")),
+    }
+    return step.get("shell", defaults.get("shell"))
 
 
 def _drop_comments(text: str) -> str:
@@ -164,22 +165,28 @@ def checker_code(
         steps = job.get("steps")
         if not isinstance(steps, list):
             continue
-        for value in steps:
+        for index, value in enumerate(steps):
             step = mapping(value)
             run = step.get("run")
             if not isinstance(run, str) or not status.search(run):
                 continue
             if any(_working_directory_override(layer) for layer in (document, job, step)):
                 raise RecoveryRefusal("Required attribution workflow has a working-directory override")
-            if any(_shell_override(layer) for layer in (document, job, step)):
+            if _effective_shell(document, job, step) != "bash":
                 raise RecoveryRefusal("Required attribution workflow must use the supported Bash checkout step")
-            if "needs" in job or any(key in layer for layer in (job, step) for key in ("if", "continue-on-error")):
+            if index != 0 or "needs" in job or any(key in layer for layer in (job, step) for key in ("if", "continue-on-error")):
                 raise RecoveryRefusal("Required attribution workflow has a conditional or non-blocking checker")
             endpoint = urlsplit(config.api_base)
             trusted_env = {**_STATUS_ENV, "GIT_HOST": endpoint.netloc + endpoint.path.rstrip("/")}
             bindings = {**mapping(document.get("env")), **mapping(job.get("env")), **mapping(step.get("env"))}
             if any(bindings.get(key) != value for key, value in trusted_env.items()):
                 raise RecoveryRefusal("Required status is not bound to the configured repository and edited PR head")
+            opaque = {
+                "GH_TOKEN": "${{ github.token }}",
+                "RUN_URL": "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}",
+            }
+            if any(key not in trusted_env and opaque.get(key) != value for key, value in bindings.items()):
+                raise RecoveryRefusal("Required attribution workflow declares unsupported checker inputs")
             matches.append(_checker_for_status(run, context))
     if matches != [checker.as_posix()]:
         raise RecoveryRefusal("Checker is not the unique isolated Python failure gate for the required CI status")

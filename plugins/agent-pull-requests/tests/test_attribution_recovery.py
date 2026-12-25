@@ -44,7 +44,8 @@ jobs:
       BASE_SHA: ${{{{ github.event.pull_request.base.sha }}}}
       HEAD_SHA: ${{{{ github.event.pull_request.head.sha }}}}
     steps:
-      - run: |
+      - shell: bash
+        run: |
           set -euo pipefail
           WORK="$(mktemp -d)"
           git clone --filter=tree:0 --no-checkout --single-branch --no-tags --branch main \\
@@ -244,10 +245,12 @@ def forge(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Forge:
         return run_observation_command(argv, **kwargs)
 
     def fake_sandbox(
-        image: str, code: bytes, event: dict[str, Any], *, source_root: Path, head: str, checker_path: Path,
+        image: str, code: bytes, event: dict[str, Any], *,
+        source_root: Path, head: str, base: str, host: str, checker_path: Path,
     ) -> str:
         assert image == "sha256:" + "d" * 64
         assert source_root == Path.cwd() and head == _HEAD and checker_path == Path("check.py")
+        assert base == _BASE and host == "forge.example.test"
         checker_path, event_path = tmp_path / "checker.py", tmp_path / "checker-event.json"
         checker_path.write_bytes(code)
         event_path.write_text(json.dumps(event), encoding="utf-8")
@@ -328,6 +331,8 @@ def test_write_does_not_retry_or_echo_provider_content(
     ("wrong_status_sha", "not bound to the configured repository"),
     ("skipped_job", "conditional or non-blocking checker"),
     ("skipped_step", "conditional or non-blocking checker"),
+    ("preceding_step", "conditional or non-blocking checker"),
+    ("unknown_checker_env", "unsupported checker inputs"),
     ("dependent_job", "conditional or non-blocking checker"),
     ("actions_disabled", "Actions is not enabled"),
     ("workflow_disabled", "workflow is not enabled"),
@@ -339,6 +344,7 @@ def test_write_does_not_retry_or_echo_provider_content(
     ("skipped_gate", "unique isolated Python failure gate"),
     ("ignored_checkout_failure", "unique isolated Python failure gate"),
     ("shell_override", "supported Bash checkout step"),
+    ("unspecified_shell", "supported Bash checkout step"),
     ("foreign_event", "does not match this PR's identity"),
 ])
 def test_refusals_do_not_write(
@@ -392,7 +398,11 @@ def test_refusals_do_not_write(
     elif reason == "skipped_job":
         forge.workflow_bytes = _WORKFLOW_CONTENT.replace("steps:", "if: false\n    steps:")
     elif reason == "skipped_step":
-        forge.workflow_bytes = _WORKFLOW_CONTENT.replace("- run: |", "- if: false\n        run: |")
+        forge.workflow_bytes = _WORKFLOW_CONTENT.replace("- shell: bash", "- if: false\n        shell: bash")
+    elif reason == "preceding_step":
+        forge.workflow_bytes = _WORKFLOW_CONTENT.replace("- shell: bash", "- run: exit 1\n      - shell: bash")
+    elif reason == "unknown_checker_env":
+        forge.workflow_bytes = _WORKFLOW_CONTENT.replace("GIT_HOST:", "POLICY_MODE: development\n      GIT_HOST:")
     elif reason == "dependent_job":
         forge.workflow_bytes = _WORKFLOW_CONTENT.replace("steps:", "needs: other\n    steps:")
     elif reason == "actions_disabled":
@@ -419,7 +429,9 @@ def test_refusals_do_not_write(
     elif reason == "ignored_checkout_failure":
         forge.workflow_bytes = _WORKFLOW_CONTENT.replace("set -euo pipefail", "set +e")
     elif reason == "shell_override":
-        forge.workflow_bytes = _WORKFLOW_CONTENT.replace("- run: |", "- shell: bash -c {0}\n        run: |")
+        forge.workflow_bytes = _WORKFLOW_CONTENT.replace("shell: bash", "shell: bash -c {0}")
+    elif reason == "unspecified_shell":
+        forge.workflow_bytes = _WORKFLOW_CONTENT.replace("- shell: bash\n        run: |", "- run: |")
     elif reason == "foreign_event":
         event = json.loads(forge.event_path.read_bytes())
         event["pull_request"]["html_url"] = _URL.replace("forge.example.test", "other.example.test")

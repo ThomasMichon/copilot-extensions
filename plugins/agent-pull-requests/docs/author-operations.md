@@ -142,12 +142,15 @@ workflow and checker must match the configured protected base and PR head;
 recovery never executes a changed script from the PR. Even a trusted checker
 runs in a local Linux Docker container without network, host mounts, elevated
 capabilities or host credentials. Supply the immutable image ID of an
-approved, already-installed, volume-free Python image; recovery does not
+approved, already-installed, volume-free Python and Git image; recovery does not
 pull an image or fall back to host execution. The current PR head must be
-available in the source Git object store for the bounded checkout export.
-Recovery runs the checker at its repository path from that exported checkout,
-with the PR event and Actions environment. It also verifies the workflow is
-enabled and has no job dependencies. Recovery also requires
+available in the source Git object store with its base for a bounded,
+local pack. Recovery runs the checker from an isolated detached checkout
+at its repository path with both revisions available, the PR event, and
+supported non-secret Actions inputs. It refuses custom checker inputs; the
+status publisher's credentials and run URL are not passed to the checker.
+Recovery verifies the workflow is enabled and has no job dependencies or
+steps preceding the checker. Recovery also requires
 an open same-repository PR, explicit plaintext policy, affirmative private
 visibility, and one active PR claim on the selected worktree.
 

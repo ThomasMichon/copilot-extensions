@@ -12,7 +12,7 @@ from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 from .attribution_checker_sandbox import check_isolated
 from .attribution_recovery_ci import checker_code
@@ -206,6 +206,7 @@ def _recover(args: argparse.Namespace) -> dict[str, object]:
         driver, config, token, head=head, base=base, workflow=args.checker_workflow,
         checker=args.checker, context=args.required_check,
     )
+    endpoint = urlsplit(config.api_base)
     # Gitea Actions' IssueChangeContent notifier omits webhook-only changes.body.from.
     checker = check_isolated(args.checker_image, checker_bytes, {
         "action": "edited", "number": number, "requested_reviewer": None,
@@ -218,7 +219,8 @@ def _recover(args: argparse.Namespace) -> dict[str, object]:
             "permissions": {"admin": False, "push": False, "pull": False},
         },
         "sender": _actions_actor(actor),
-    }, source_root=root, head=head, checker_path=args.checker)
+    }, source_root=root, head=head, base=base, host=endpoint.netloc + endpoint.path.rstrip("/"),
+       checker_path=args.checker)
     confirmation = hashlib.sha256(json.dumps([
         _RECEIPT_SCHEMA, url, repo_id, live["id"], args.worktree, actor["id"], login,
         revision, hashlib.sha256(body.encode()).hexdigest(), title, head, base, evidence, marker,

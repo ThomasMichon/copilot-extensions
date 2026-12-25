@@ -12,17 +12,19 @@ import pytest
 
 from agent_procutil.owned_process import OwnedCleanupError
 from agent_pull_requests import attribution_checker_sandbox as sandbox
+from agent_pull_requests.attribution_checker_executable import trusted_command
 from agent_pull_requests.attribution_recovery_proof import RecoveryRefusal
 
 _IMAGE = "sha256:" + "d" * 64
 _CONTAINER = "e" * 64
 _HEAD = "a" * 40
+_BASE = "b" * 40
 
 
 @pytest.fixture(autouse=True)
 def fake_pinned_checkout(monkeypatch: pytest.MonkeyPatch) -> None:
-    def export(root: Path, head: str, checker: Path, expected: bytes, archive: Path) -> None:
-        assert head == _HEAD and checker == Path("checks/checker.py") and expected == b"pass"
+    def export(root: Path, head: str, base: str, checker: Path, expected: bytes, archive: Path) -> None:
+        assert head == _HEAD and base == _BASE and checker == Path("checks/checker.py") and expected == b"pass"
         archive.write_bytes(b"synthetic-checkout")
 
     monkeypatch.setattr(sandbox, "checker_checkout", export)
@@ -68,11 +70,11 @@ def test_checker_never_mounts_host_state_or_uses_network(
     monkeypatch.setenv("FIXTURE_SECRET", "synthetic")
     if behavior == "pass":
         assert sandbox.check_isolated(_IMAGE, b"pass", {"action": "edited"}, source_root=tmp_path,
-                                      head=_HEAD, checker_path=Path("checks/checker.py"))
+                                      head=_HEAD, base=_BASE, host="forge.test", checker_path=Path("checks/checker.py"))
     elif behavior == "interrupted":
         with pytest.raises(KeyboardInterrupt):
             sandbox.check_isolated(_IMAGE, b"pass", {"action": "edited"}, source_root=tmp_path,
-                                   head=_HEAD, checker_path=Path("checks/checker.py"))
+                                   head=_HEAD, base=_BASE, host="forge.test", checker_path=Path("checks/checker.py"))
     else:
         detail = {
             "volumes": "declared volumes", "timeout": "did not finish",
@@ -81,7 +83,7 @@ def test_checker_never_mounts_host_state_or_uses_network(
         }[behavior]
         with pytest.raises(RecoveryRefusal, match=detail):
             sandbox.check_isolated(_IMAGE, b"pass", {"action": "edited"}, source_root=tmp_path,
-                                   head=_HEAD, checker_path=Path("checks/checker.py"))
+                                   head=_HEAD, base=_BASE, host="forge.test", checker_path=Path("checks/checker.py"))
     if behavior == "volumes":
         assert len(calls) == 1
         return
@@ -137,7 +139,7 @@ def test_owned_cleanup_settles_before_another_docker_call(
     monkeypatch.setattr(sandbox, "docker_command", lambda root: "/fixture/docker")
     monkeypatch.setattr(sandbox, "run_caller_owned", run)
     with pytest.raises(RecoveryRefusal):
-        sandbox.check_isolated(_IMAGE, b"pass", {}, source_root=tmp_path, head=_HEAD,
+        sandbox.check_isolated(_IMAGE, b"pass", {}, source_root=tmp_path, head=_HEAD, base=_BASE, host="forge.test",
                                checker_path=Path("checks/checker.py"))
     assert flow == {
         "inspect": ["image", "settled"],
@@ -167,23 +169,24 @@ def test_unretryable_native_cleanup_blocks_removal_without_relaunch(
     monkeypatch.setattr(sandbox, "docker_command", lambda root: "/fixture/docker")
     monkeypatch.setattr(sandbox, "run_caller_owned", run)
     with pytest.raises(sandbox.CheckerCleanupPending, match="cleanup remains unconfirmed"):
-        sandbox.check_isolated(_IMAGE, b"pass", {}, source_root=tmp_path, head=_HEAD,
+        sandbox.check_isolated(_IMAGE, b"pass", {}, source_root=tmp_path, head=_HEAD, base=_BASE, host="forge.test",
                                checker_path=Path("checks/checker.py"))
     assert pending == [(error, _CONTAINER)] and calls == ["image", "create", "start"]
 
 
-def test_docker_selection_excludes_checkout_and_relative_path_entries(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+@pytest.mark.parametrize("command", ["docker", "git"])
+def test_executable_selection_excludes_checkout_and_relative_path_entries(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, command: str,
 ) -> None:
     root = tmp_path / "source"
     trusted = tmp_path / "installed"
     root.mkdir()
     trusted.mkdir()
-    filename = "docker.exe" if os.name == "nt" else "docker"
+    filename = f"{command}.exe" if os.name == "nt" else command
     for location in (root, trusted):
         executable = location / filename
         executable.write_bytes(b"fixture")
         executable.chmod(0o700)
     monkeypatch.chdir(root)
     monkeypatch.setenv("PATH", os.pathsep.join((".", str(root), str(trusted))))
-    assert Path(sandbox.docker_command(root)) == trusted / filename
+    assert Path(trusted_command(command, root)) == trusted / filename

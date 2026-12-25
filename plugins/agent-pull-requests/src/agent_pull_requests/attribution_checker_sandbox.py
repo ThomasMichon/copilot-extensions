@@ -18,27 +18,44 @@ from agent_procutil.owned_process import OwnedCleanupError, run_caller_owned
 
 from .attribution_recovery_proof import RecoveryRefusal
 from .attribution_checker_checkout import checker_checkout, valid_checker_path
+from .attribution_checker_executable import trusted_command
 
 _INPUT_LIMIT = 4 * 1024 * 1024
 _PENDING_CLEANUP: list[tuple[OwnedCleanupError, str]] = []
 _OWNER_LABEL = "org.copilot-extensions.attribution-checker"
 _BOOTSTRAP = """\
-import json, os, signal, subprocess, sys, tarfile
+import hashlib, json, os, shutil, signal, subprocess, sys
 from pathlib import Path
 signal.signal(signal.SIGALRM, lambda *_: sys.exit(124))
 signal.alarm(65)
 packet = json.loads(sys.stdin.buffer.readline())
 workspace = Path('/tmp/workspace')
 workspace.mkdir()
-with tarfile.open(fileobj=sys.stdin.buffer, mode='r|') as checkout:
-    checkout.extractall(workspace, filter='data')
+def git(*args, **kwargs):
+    return subprocess.run(['git', *args], cwd=workspace, check=True, timeout=35, **kwargs)
+git('init', '--quiet')
+with subprocess.Popen(['git', 'index-pack', '--stdin'], cwd=workspace, stdin=subprocess.PIPE) as unpack:
+    try:
+        shutil.copyfileobj(sys.stdin.buffer, unpack.stdin, length=1024 * 1024)
+        unpack.stdin.close()
+        if unpack.wait(timeout=35):
+            sys.exit(1)
+    finally:
+        if unpack.poll() is None:
+            unpack.kill()
+git('checkout', '--quiet', '--detach', packet['head'])
+git('cat-file', '-e', packet['base'] + '^{commit}')
+checker = workspace / packet['checker']
+assert not checker.is_symlink() and hashlib.sha256(checker.read_bytes()).hexdigest() == packet['digest']
 event_path = Path('/tmp/event.json')
 event_path.write_text(json.dumps(packet['event']), encoding='utf-8')
 os.environ.update(GITHUB_ACTIONS='true', GITHUB_EVENT_NAME='pull_request', CI='true',
                   GITHUB_EVENT_PATH=str(event_path), GITHUB_WORKSPACE=str(workspace),
                   GITHUB_SHA=packet['head'], GITHUB_REPOSITORY=packet['repo'],
                   GITEA_ACTIONS='true', GITEA_EVENT_NAME='pull_request',
-                  GITEA_EVENT_PATH=str(event_path), GITEA_WORKSPACE=str(workspace))
+                  GITEA_EVENT_PATH=str(event_path), GITEA_WORKSPACE=str(workspace),
+                  HEAD_SHA=packet['head'], BASE_SHA=packet['base'], REPO=packet['repo'],
+                  GIT_HOST=packet['host'])
 try:
     result = subprocess.run([sys.executable, '-I', packet['checker']], cwd=workspace, timeout=20)
 except subprocess.TimeoutExpired:
@@ -52,24 +69,12 @@ class CheckerCleanupPending(RecoveryRefusal):
 
 
 def docker_command(source_root: Path) -> str:
-    name = "docker.exe" if os.name == "nt" else "docker"
-    for entry in os.get_exec_path():
-        parent = Path(entry.strip('"'))
-        if not parent.is_absolute() or parent.is_relative_to(source_root):
-            continue
-        try:
-            if parent.resolve(strict=True).is_relative_to(source_root):
-                continue
-            candidate = (parent / name).resolve(strict=True)
-        except (OSError, RuntimeError):
-            continue
-        if not candidate.is_relative_to(source_root) and candidate.is_file() and os.access(candidate, os.X_OK):
-            return str(candidate)
-    raise RecoveryRefusal("Recovery requires a local Docker executable from outside the source checkout")
+    return trusted_command("docker", source_root)
 
 
 def check_isolated(
-    image: str, code: bytes, event: dict[str, Any], *, source_root: Path, head: str, checker_path: Path,
+    image: str, code: bytes, event: dict[str, Any], *,
+    source_root: Path, head: str, base: str, host: str, checker_path: Path,
 ) -> str:
     if not re.fullmatch(r"sha256:[0-9a-f]{64}", image):
         raise RecoveryRefusal("Select an approved local Python image by its immutable sha256 image ID")
@@ -80,7 +85,8 @@ def check_isolated(
         raise RecoveryRefusal("Invalid repository-relative checker path")
     packet = json.dumps({
         "event": event, "head": head, "checker": checker_path.as_posix(),
-        "repo": event.get("repository", {}).get("full_name", ""),
+        "repo": event.get("repository", {}).get("full_name", ""), "base": base, "host": host,
+        "digest": hashlib.sha256(code).hexdigest(),
     }).encode() + b"\n"
     if len(packet) > _INPUT_LIMIT:
         raise RecoveryRefusal("Proposed CI event exceeds the checker sandbox input limit")
@@ -94,8 +100,8 @@ def check_isolated(
         name, container = f"pr-checker-{owner}", ""
 
         scratch = Path(directory)
-        archive, packet_path = scratch / "source.tar", scratch / "checker-input"
-        checker_checkout(source_root, head, checker_path, code, archive)
+        archive, packet_path = scratch / "source.pack", scratch / "checker-input"
+        checker_checkout(source_root, head, base, checker_path, code, archive)
         with packet_path.open("wb") as payload, archive.open("rb") as source:
             payload.write(packet)
             shutil.copyfileobj(source, payload, length=1024 * 1024)
@@ -154,8 +160,8 @@ def check_isolated(
                 "--label", f"{_OWNER_LABEL}={owner}",
                 "--network=none", "--read-only", "--cap-drop=ALL", "--log-driver=none", "--no-healthcheck",
                 "--security-opt=no-new-privileges", "--user", "65534:65534",
-                "--pids-limit", "32", "--memory", "512m", "--cpus", "1",
-                "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=320m,mode=1777",
+                "--pids-limit", "32", "--memory", "768m", "--cpus", "1",
+                "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=576m,mode=1777",
                 "--workdir", "/tmp", "--env", "HOME=/tmp", "--entrypoint", "python3",
                 "--interactive", image, "-I", "-c", _BOOTSTRAP,
             )
