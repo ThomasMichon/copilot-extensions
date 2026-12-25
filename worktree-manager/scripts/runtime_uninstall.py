@@ -358,12 +358,14 @@ def record_frontdoor_publication(
     names = {path.name for path in created}
     if len(names) != len(created) or names != _shared_frontdoor_names(root / "versions" / generation):
         raise ValueError("Manager publication names unexpected shared commands")
-    if any(publication.state_path(command) != state for command, state in created.items()):
+    # Application qualification can load a separate copy of the proof class.
+    proofs = {command: asdict(state) for command, state in created.items()}
+    if any(publication.state_path(command) != publication.PhysicalState.parse(proof)
+           for command, proof in proofs.items()):
         raise ValueError("Manager frontdoor changed before ownership was recorded")
     record: dict[str, Any] = {
         "schema": FRONTDOOR_SCHEMA, "version": 1, "root": str(root.resolve()),
-        "generation": generation, "frontdoors": {command.name: asdict(state)
-                                                  for command, state in created.items()},
+        "generation": generation, "frontdoors": {command.name: proof for command, proof in proofs.items()},
     }
     try:
         _, prior = _read_frontdoor_proof(root.resolve(), publication)

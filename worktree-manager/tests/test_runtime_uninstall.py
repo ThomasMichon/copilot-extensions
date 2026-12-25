@@ -641,6 +641,36 @@ def test_project_settlement_survives_interruption_before_journal_discard(
     ) is None
 
 
+@pytest.mark.parametrize("replaced", [False, True])
+def test_frontdoor_ownership_compares_proofs_across_application_runtime_loads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, replaced: bool,
+) -> None:
+    from runtime_application_install import _load
+
+    root = tmp_path / "manager"
+    slot = fixture_slot(root)
+    proof = root / removal.FRONTDOOR_PROOF
+    proof.unlink()
+    publication = runtime._runtime_component("versioned_runtime_publication")
+    created = {si.local_bin() / name: publication.state_path(si.local_bin() / name)
+               for name in si._expected_binstub_contents(root=root)}
+    qualified = _load(SOURCE / "scripts" / "versioned_runtime.py", "_test_application_runtime")
+    monkeypatch.setattr(removal, "runtime", qualified)
+    if replaced:
+        target = next(iter(created))
+        replacement = target.with_name("replacement")
+        shutil.copy2(target, replacement)
+        replacement.replace(target)
+        with pytest.raises(ValueError, match="Manager frontdoor changed before ownership was recorded"):
+            removal.record_frontdoor_publication(root, slot.name, created)
+        assert not proof.exists()
+    else:
+        removal.record_frontdoor_publication(root, slot.name, created)
+        recorded = json.loads(proof.read_bytes())
+        assert recorded["generation"] == slot.name
+        assert recorded["frontdoors"] == {path.name: vars(state) for path, state in created.items()}
+
+
 @pytest.mark.parametrize("changed", [False, True])
 def test_committed_selector_recovery_restores_only_proven_launcher_ownership(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, changed: bool,
