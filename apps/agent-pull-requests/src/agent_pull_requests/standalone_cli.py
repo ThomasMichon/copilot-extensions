@@ -9,7 +9,6 @@ Gitea, Azure DevOps) — with zero fallback to ``agent-worktrees`` PR commands.
 from __future__ import annotations
 
 import argparse
-import base64
 import json
 import math
 import os
@@ -28,6 +27,8 @@ from .github_peer import validate_claimant_dir
 from .protocol_base import ProtocolError
 from .protocol_drivers import get_protocol_driver as get_protocol_driver, resolve_driver_and_config
 from .repo_config import ResolvedRepoConfig
+from .standalone_cursor import cursor_fields
+from .standalone_cursor import decode_cursor as decode_cursor, snapshot_cursor as snapshot_cursor
 from .standalone_inspect import (
     run_author_capabilities as run_author_capabilities,
     run_bar as run_bar,
@@ -297,60 +298,6 @@ _OBSERVATION_TRANSITIONS = frozenset({
 })
 
 
-def _cursor_fields(snap: PRSnapshot) -> dict[str, Any]:
-    fields: dict[str, Any] = {
-        "pr_state": snap.pr_state,
-        "merged": snap.merged,
-        "head_sha": snap.head_sha,
-        "mergeable": snap.mergeable,
-        "review_decision": snap.review_decision,
-        "checks_state": snap.checks_state,
-        "updated_at": snap.updated_at,
-    }
-    if isinstance(snap.observation, dict):
-        fields["observation"] = snap.observation
-    return fields
-
-
-def snapshot_cursor(snap: PRSnapshot) -> str:
-    """Encode an acknowledged baseline ``PRSnapshot`` into an opaque cursor token."""
-    canonical = json.dumps(
-        _cursor_fields(snap),
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode("utf-8")
-    encoded = base64.urlsafe_b64encode(canonical).decode("ascii").rstrip("=")
-    return "cur1." + encoded
-
-
-def decode_cursor(token: str, *, provider: str = "") -> PRSnapshot | None:
-    """Decode a ``cur1.<base64url>`` baseline cursor back into its ``PRSnapshot``."""
-    stripped = token.strip()
-    if not stripped.startswith("cur1."):
-        return None
-    body = stripped[5:]
-    padding = "=" * ((4 - len(body) % 4) % 4)
-    try:
-        raw = base64.urlsafe_b64decode(body + padding)
-        parsed = json.loads(raw.decode("utf-8"))
-    except (ValueError, UnicodeError):
-        return None
-    if not isinstance(parsed, dict):
-        return None
-    obs = parsed.get("observation")
-    return PRSnapshot(
-        pr_state=str(parsed.get("pr_state") or "open"),
-        merged=bool(parsed.get("merged", False)),
-        head_sha=str(parsed.get("head_sha") or ""),
-        mergeable=str(parsed.get("mergeable") or ""),
-        review_decision=str(parsed.get("review_decision") or ""),
-        checks_state=str(parsed.get("checks_state") or "").lower(),
-        updated_at=str(parsed.get("updated_at") or ""),
-        provider=provider,
-        observation=obs if isinstance(obs, dict) else None,
-    )
-
-
 def _validate_until_tokens(raw_until: object) -> set[str]:
     if not raw_until:
         return set()
@@ -374,7 +321,7 @@ def _matched_transitions(
     cur_cursor = snapshot_cursor(current)
     # Compare ONLY the serialized cursor fields (never unserialized provider observations).
     changed = (baseline_cursor != "" and cur_cursor != baseline_cursor) or (
-        baseline is not None and _cursor_fields(current) != _cursor_fields(baseline)
+        baseline is not None and cursor_fields(current) != cursor_fields(baseline)
     )
     head_changed = baseline is not None and current.head_sha != baseline.head_sha
     base_review = baseline.review_decision.upper() if baseline is not None else ""
