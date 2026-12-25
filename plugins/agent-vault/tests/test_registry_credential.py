@@ -21,14 +21,16 @@ from agent_vault import (
     cache,
     cli,
     config,
+    extensions,
     registry_copy,
     registry_credential,
+    rendezvous,
     service_cache,
     service_cache_epochs,
     service_cache_store,
 )
 from agent_vault.cache_dpapi import CacheProtectionError
-from agent_vault.credential_reads import CredentialRead
+from agent_vault.credential_reads import CredentialRead, read_credential
 from agent_vault.registry_bindings import RegistryError
 
 if TYPE_CHECKING:
@@ -39,6 +41,7 @@ REPO = f"{HOST}/team/candidate"
 ENTRY = "Registries/example"
 TAG = "candidate-v1"
 FAKE = "synthetic-registry-fixture"
+SEND_COMMAND = cli.send_command
 
 
 @pytest.fixture(autouse=True)
@@ -188,6 +191,45 @@ def test_cache_miss_requires_running_non_persisting_owner(
     else:
         assert _request()["Secret"] == FAKE
     assert calls == ["ping", "get-readonly"] * (1 if legacy else 2)
+
+
+@pytest.mark.parametrize("peer_responds", [True, False])
+def test_readonly_cache_miss_retains_readiness_checked_endpoint(
+    monkeypatch: pytest.MonkeyPatch, peer_responds: bool,
+) -> None:
+    monkeypatch.setattr(cli, "send_command", SEND_COMMAND)
+    monkeypatch.setattr(cli, "IS_WINDOWS", False)
+    monkeypatch.setattr(cli, "IS_WSL", False)
+    monkeypatch.setattr(config, "resolve_context", lambda **_kwargs: SimpleNamespace(
+        group="", kpdb=None, vault_name=None, port=0, sources={"port": "default"},
+    ))
+    monkeypatch.setattr(cache, "get_cache", lambda: SimpleNamespace(enabled=False))
+    transports = extensions.ExtensionRegistry()
+    transports._loaded = True
+    monkeypatch.setattr(extensions, "_REGISTRY", transports)
+    endpoints = iter(("tcp:127.0.0.1:12345", "tcp:127.0.0.1:12346"))
+    monkeypatch.setattr(
+        cli, "_discover_endpoint", lambda *_a, **_kw: rendezvous.Endpoint.parse(next(endpoints)),
+    )
+    calls = []
+
+    def send(
+        request: dict[str, str], _host: str, port: int, _timeout: float | None,
+    ) -> dict[str, object] | None:
+        calls.append((request["action"], port))
+        if request["action"] == "ping":
+            return {"ok": True}
+        if port != 12345:
+            return {"ok": True, "value": "fixture-unqualified-peer"}
+        return {"ok": True, "value": FAKE} if peer_responds else None
+
+    monkeypatch.setattr(cli, "_send_tcp", send)
+    result = read_credential(
+        SimpleNamespace(entry=ENTRY, field="password", strict_cache=True), non_persisting=True,
+    )
+    assert result.code == (0 if peer_responds else 1)
+    assert result.value == (FAKE if peer_responds else None)
+    assert calls == [("ping", 12345), ("get-readonly", 12345)]
 
 
 @pytest.mark.parametrize("locked", [False, True])
