@@ -10,6 +10,8 @@ from typing import Any
 
 from agent_logger.analytics import analyze_session
 from agent_logger.analytics_daily import compile_daily_analytics
+from agent_logger.analytics_eval_cli import register_analytics_eval
+from agent_logger.analytics_outcomes import OutcomeIndex, load_session_outcomes
 from agent_logger.analytics_pricing import RateCard, load_rate_card
 from agent_logger.analytics_report import build_report, render_markdown_report
 from agent_logger.analytics_runner import run_configured_analytics
@@ -27,6 +29,24 @@ def _load_optional_rate_card(path_str: str | None) -> RateCard | None:
     if not path_str:
         return None
     return load_rate_card(Path(path_str).expanduser())
+
+
+def _load_optional_outcomes(path_str: str | None) -> OutcomeIndex | None:
+    if not path_str:
+        return None
+    return load_session_outcomes(Path(path_str).expanduser())
+
+
+def _load_optional_eval_summary(path_str: str | None) -> dict[str, Any] | None:
+    if not path_str:
+        return None
+    resolved = Path(path_str).expanduser().resolve()
+    if not resolved.is_file():
+        raise FileNotFoundError(f"eval summary file not found: {resolved}")
+    data = json.loads(resolved.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"eval summary must be a JSON object: {resolved}")
+    return data
 
 
 def _cmd_analytics_session(args: argparse.Namespace) -> int:
@@ -93,6 +113,8 @@ def _cmd_analytics_report(args: argparse.Namespace) -> int:
             else (cfg.sync_path.resolve().parent / "analytics")
         )
         rate_card = _load_optional_rate_card(args.rate_card)
+        outcomes_index = _load_optional_outcomes(args.outcomes)
+        eval_summary = _load_optional_eval_summary(args.eval_summary)
         report = build_report(
             analytics_dir,
             since=args.since,
@@ -101,10 +123,12 @@ def _cmd_analytics_report(args: argparse.Namespace) -> int:
             repository=args.repo,
             compare_cutoff=args.compare_cutoff,
             rate_card=rate_card,
+            outcomes_index=outcomes_index,
+            eval_summary=eval_summary,
             top=args.top,
             min_turns=args.min_turns,
         )
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
         print(f"agent-logger analytics report: {exc}", file=sys.stderr)
         return 2
 
@@ -250,6 +274,14 @@ def register_analytics(subparsers: argparse._SubParsersAction[Any]) -> None:
         help="JSON/YAML model rate card to price/re-price compiled datasets on the fly",
     )
     p_rep.add_argument(
+        "--outcomes",
+        help="optional agent-logger.session-outcomes v1 JSON/JSONL file for outcome metrics",
+    )
+    p_rep.add_argument(
+        "--eval-summary",
+        help="optional Stage-2 eval-synthesis summary JSON to include rubric findings",
+    )
+    p_rep.add_argument(
         "--format",
         choices=("markdown", "json"),
         default="markdown",
@@ -304,3 +336,5 @@ def register_analytics(subparsers: argparse._SubParsersAction[Any]) -> None:
     )
     p_sched.add_argument("--json", action="store_true", help="output JSON summary (default)")
     p_sched.set_defaults(func=_cmd_analytics_schedule)
+
+    register_analytics_eval(a_sub)
