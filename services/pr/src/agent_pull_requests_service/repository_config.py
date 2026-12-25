@@ -174,10 +174,16 @@ class RepositoryConfig:
                 identity, entry["source_config"],
                 **extra_options,
             ))
-        from agent_pull_requests.read_allowance import REBUILD_CURSOR, matching_config
-        allowance = matching_config(observations)
-        if allowance is not None and allowance.rebuild_batch_size is not None and socket_path.name == REBUILD_CURSOR:
-            raise ValueError("local repository socket collides with the rebuild cursor")
+        if any("read_allowance" in raw for raw in selected["repositories"]):
+            from agent_pull_requests.read_allowance import REBUILD_CURSOR, matching_config
+            allowance = matching_config(observations)
+            if allowance is not None and allowance.rebuild_batch_size is not None:
+                cursor = (root / REBUILD_CURSOR).resolve()
+                inputs = (Path(arg).resolve() for binding in observations for arg in (
+                    binding.inventory_config, *(binding.prefix or ()), *(binding.credential_command or ()),
+                ) if arg is not None and Path(arg).is_absolute())
+                if socket_path.resolve() == cursor or any(path == cursor for path in inputs):
+                    raise ValueError("local repository configuration collides with the rebuild cursor")
         if len({target for target, _ in identities}) != len(identities) or (
             len({identity.key for _, identity in identities}) != len(identities)
         ):

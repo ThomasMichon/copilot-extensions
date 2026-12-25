@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from .filtered_state import Checkpoint, Document
+from .read_allowance import Deferral, decode_decision
 from .repository_native import RepositoryNativeUnsupported
 
 if TYPE_CHECKING:
@@ -28,6 +30,12 @@ def _unavailable(binding: NativeObservationBinding, reason: str) -> Document:
     if binding.filter_revision is not None:
         result["filter_revision"] = binding.filter_revision
     return result
+
+
+def _note_deferral(scan: Document, refusal: Deferral) -> None:
+    scan["error"] = "local-admission-deferred"
+    if refusal.retry_at is not None and 0 < refusal.retry_at <= 253402300799:
+        scan["next_eligible_at"] = math.ceil(refusal.retry_at)
 
 
 def collect(
@@ -84,8 +92,9 @@ def collect(
         try:
             selected, deferral = owner._allowance.authorize(binding, "inventory", checkpoint=check)
             if selected is None:
-                reason = deferral.reason if deferral else "accounting_unavailable"
-                scan = _unavailable(binding, reason)
+                scan = _unavailable(binding, "local-admission-deferred")
+                if deferral is not None:
+                    _note_deferral(scan, deferral)
             elif selected.population_filter is not None:
                 from .population_inventory_observer import inventory as population_inventory
                 scan = population_inventory(
@@ -101,6 +110,11 @@ def collect(
                 if not allowed(owner, selected, expires_at=expires_at, checkpoint=checkpoint):
                     raise ValueError("provider backoff or unresolved query admission")
                 scan = fetch_inventory(selected)
+            if "read_deferral" in scan:
+                refusal = decode_decision(scan["read_deferral"])
+                if refusal is not None:
+                    owner._allowance.record_deferral(binding, "inventory", refusal)
+                    _note_deferral(scan, refusal)
         except RepositoryNativeUnsupported:
             raise
         except ValueError:

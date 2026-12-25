@@ -79,8 +79,6 @@ def dispatch(argv: list[str]) -> int:
             raise ValueError("inventory requires explicit repository, config, credential command and JSON")
         if type(args.seconds) is not int or not 1 <= args.seconds <= 60:
             raise ValueError("inventory requires 1..60 seconds")
-        if args.read_admission and args.query_profile is None:
-            raise ValueError("read admission result requires the compact inventory profile")
         from .pr_credential_command import command_source
         from .pr_inventory_config import load_binding
         from .providers import get_provider

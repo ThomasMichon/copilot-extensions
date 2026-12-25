@@ -33,7 +33,7 @@ from .read_pacing import (
     validate_read_controls,
 )
 from .refresh_hints import RefreshHintQueue
-from .read_allowance import ReadAllowance
+from .read_allowance import NativeAdmissionDeferred, ReadAllowance
 
 if TYPE_CHECKING:
     from .repository_passive import PassiveRepositoryView
@@ -61,6 +61,7 @@ class _LegacyProjection(Protocol):
 
 class _SnapshotConfig(TypedDict, total=False):
     config_file: str
+    read_admission: bool
 
 
 class ReplayObserver:
@@ -372,20 +373,23 @@ class ReplayObserver:
             return inventory_pass.early_result
         inventories, qualified = inventory_pass.inventories, inventory_pass.qualified
         totals["unavailable"] += sum(
-            scan["outcome"] == "unavailable" for scan in inventories.values()
+            scan["outcome"] == "unavailable" or "read_deferral" in scan
+            for scan in inventories.values()
         )
         repository_targets = self._disk_call(lambda: repositories.plans(inventories, **authority), **authority)
-        cached_keys_fn = getattr(repositories, "cached_keys", None)
-        cached_keys: frozenset[TargetKey] = (
-            self._disk_call(lambda: cached_keys_fn(**authority), **authority)
-            if callable(cached_keys_fn) else frozenset()
-        )
         hydrated: frozenset[TargetKey] = frozenset()
+        cached_keys: frozenset[TargetKey]
         if self._allowance.enabled:
             projection = self.repositories
             assert isinstance(projection, RepositoryProjection)
-            hydrated = self._disk_call(
-                lambda: projection.cached_keys(hydrated=True, **authority), **authority,
+            cached_keys, hydrated = self._disk_call(
+                lambda: projection.retained_and_hydrated_keys(**authority), **authority,
+            )
+        else:
+            cached_keys_fn = getattr(repositories, "cached_keys", None)
+            cached_keys = (
+                self._disk_call(lambda: cached_keys_fn(**authority), **authority)
+                if callable(cached_keys_fn) else frozenset()
             )
         complete_repo_keys = {
             repo_key for repo_key, scan in inventories.items()
@@ -447,12 +451,14 @@ class ReplayObserver:
                     if key in current_keys and key not in hydrated
                 )
                 if self._allowance.batch_size is not None:
-                    cold = [key for key in keys if self._allowance.classify(key) == "rebuild"]
+                    cold = [
+                        key for key in keys if self._allowance.classify(key) == "rebuild"
+                        and self._allowance.held(self.bindings[key[:2]], "rebuild") is None
+                    ]
                     keys = [key for key in keys if self._allowance.classify(key) != "rebuild"]
                     protect_watch = bool(keys or retained_hint_keys or self._refresh_hints.has_pending())
-                    rebuild_budget = min(
-                        len(cold), self._allowance.batch_size,
-                        read_budget // 2 if protect_watch else read_budget,
+                    rebuild_budget = self._allowance.rebuild_budget(
+                        read_budget, len(cold), protect_watch=protect_watch,
                     )
                     read_budget -= rebuild_budget
             # Keep the full un-excluded rings so periodic cursors never skip indices across hinted cycles.
@@ -608,7 +614,7 @@ class ReplayObserver:
                 totals[name] += result[name]
         rebuild = self._allowance.select_rebuild([
             key for key in cold if key not in self._allowance.hinted
-        ])[:rebuild_budget]
+        ], limit=rebuild_budget)
         if rebuild:
             attempted: set[TargetKey] = set()
 
@@ -940,6 +946,8 @@ class ReplayObserver:
             configuration: _SnapshotConfig = (
                 {"config_file": binding.inventory_config} if binding.inventory_config else {}
             )
+            if binding.read_allowance is not None:
+                configuration["read_admission"] = True
             snapshot = fetch_snapshot(
                 target.repo, target.number, binding.command,
                 prefix=list(binding.prefix) if binding.prefix is not None else None,
@@ -958,14 +966,11 @@ class ReplayObserver:
                     binding, succeeded=(snapshot is not None), pr_keys=((target.repo, target.number),),
                 )
             return snapshot
+        except NativeAdmissionDeferred as exc:
+            self._allowance.record_deferral(binding, lane, exc.denial)
+            return _READ_DEFERRED
         except ValueError:
             if not stopped.is_set():
-                # A scalar operation can acquire more than one credential.
-                # A local hold partway through must not back off the inventory lane.
-                if binding.read_allowance is not None and self._allowance.authorize(
-                    binding, lane, checkpoint=check,
-                )[0] is None:
-                    return _READ_DEFERRED
                 self._record_read_outcome(
                     binding, succeeded=False, pr_keys=((target.repo, target.number),),
                 )

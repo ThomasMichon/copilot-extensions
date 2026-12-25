@@ -195,13 +195,16 @@ actual charge. A preflight refusal does not launch a native read or open a
 provider query fence. The latest `read_deferrals` are reported in the existing
 passive status snapshot without changing the readiness predicate.
 
-For GitHub batch or compact inventory reads, the executing Worktrees binary
-must advertise `agent-worktrees.pr-read-admission/v1`. The credential command
+The executing Worktrees binary must advertise
+`agent-worktrees.pr-read-admission/v1`. The credential command
 reports a proven refusal as the same document on stderr, exit 2, no stdout.
 The native result retains that refusal; the observer clears its query fence
 only when the current request did not send and every earlier attempt has
 validated quota evidence. It does not clear a fence based on a later preview
-or on timing alone. Unknown retry times are held briefly in memory to avoid
+or on timing alone. Scalar snapshots and REST inventory also preserve typed
+refusals without relabeling arbitrary provider failures as local admission.
+An inventory stopped after a valid page stays partial and not ready.
+Unknown retry times are held briefly in memory to avoid
 re-probing on every wake; they are still reported as `null`.
 
 A batch size from 1 to 16 runs inventories before waiting and rebuild work,

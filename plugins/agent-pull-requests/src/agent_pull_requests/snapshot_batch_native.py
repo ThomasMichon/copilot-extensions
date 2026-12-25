@@ -15,11 +15,19 @@ from .filtered_state import Checkpoint, Document
 from .native_command import NativeCommandNotStarted
 from .repository_native import RepositoryNativeUnavailable, RepositoryNativeUnsupported, _invoke
 from .repository_projection import validate_identity
-from .read_allowance import Deferral, NativeAdmissionDeferred, prove_native_deferral
+from .read_allowance import Deferral, prove_native_deferral
 from .snapshot_batch_state import PROTOCOL, _instant
 from .watch_contract import PRSnapshot
 from .watch_provider import decode_snapshot
 from .watch_replay_store import json_object
+
+
+class BatchAdmissionDeferred(ValueError):
+    """A settled batch with unfinished members and independently valid snapshots."""
+
+    def __init__(self, denial: Deferral, snapshots: dict[int, PRSnapshot | None]) -> None:
+        super().__init__(denial.reason)
+        self.denial, self.snapshots = denial, snapshots
 
 if TYPE_CHECKING:
     from .watch_observer import NativeObservationBinding
@@ -185,7 +193,7 @@ def acquire_outcome(
         raise RepositoryNativeUnavailable(qualified=True)
     snapshots, backoff, resolved, deferred, denial = _decode_detail(result.stdout, binding, numbers)
     if denial is not None:
-        raise NativeAdmissionDeferred(denial)
+        raise BatchAdmissionDeferred(denial, snapshots)
     return snapshots, backoff, resolved, deferred
 
 

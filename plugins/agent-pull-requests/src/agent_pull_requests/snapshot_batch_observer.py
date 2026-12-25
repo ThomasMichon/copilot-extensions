@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections.abc import Callable, Collection, Iterable
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
-from functools import partial
 from itertools import groupby
 import threading
 import time
@@ -12,7 +11,7 @@ from typing import TYPE_CHECKING
 
 from .filtered_state import Authority, Checkpoint, Document
 from .native_command import NativeCommandNotStarted
-from .read_allowance import NativeAdmissionDeferred
+from .snapshot_batch_native import BatchAdmissionDeferred
 from .repository_contract import RepositoryIdentity
 from .snapshot_batch_state import BatchAdmission, scope
 from .watch_contract import PRSnapshot
@@ -126,7 +125,7 @@ def _read_outcome(
             admission.cancel_prelaunch(key, operation, expires_at=expires_at, checkpoint=checkpoint)
         check()
         return empty, True
-    except NativeAdmissionDeferred as exc:
+    except BatchAdmissionDeferred as exc:
         if operation is None:
             raise ValueError("native query omitted its durable admission") from None
         admission.finish(key, operation, None, expires_at=expires_at, checkpoint=checkpoint)
@@ -134,7 +133,17 @@ def _read_outcome(
             (target.account, target.repo, target.number) for target in group
         )
         owner._allowance.record_deferral(binding, lane, exc.denial)
-        return empty, True
+        finished: list[Read] = []
+        unfinished: list[ObservationTarget] = []
+        for target in group:
+            snapshot = exc.snapshots.get(target.number)
+            if snapshot is None:
+                unfinished.append(target)
+            else:
+                finished.append((target, snapshot))
+        if unfinished and on_deferred is not None:
+            on_deferred(tuple(unfinished))
+        return finished, bool(unfinished)
     except ValueError:
         # No trustworthy result means no proof of the provider's throttle state.
         # Keep the durable pending marker; time, restart and another PR cannot clear it.
@@ -217,7 +226,7 @@ def consume(
             for binding, targets_by_scope in groups
             for _, chunk in groupby(targets_by_scope, key=lane)
         ]
-    pending: dict[Future[tuple[list[Read], bool]], str | None] = {}
+    pending: dict[Future[tuple[list[Read], bool]], tuple[str | None, int]] = {}
     if deferred_scopes is None:
         deferred_scopes = set()
     deferred_lock = threading.Lock()
@@ -236,7 +245,7 @@ def consume(
     try:
         while groups or pending:
             owner.store.check_current(expires_at, checkpoint)
-            busy = {key for key in pending.values() if key is not None}
+            busy = {key for key, _size in pending.values() if key is not None}
             index = 0
             while index < len(groups) and len(pending) < concurrency:
                 binding, selected = groups[index]
@@ -287,13 +296,21 @@ def consume(
                                 unavailable += len(current)
                             continue
                         binding = selected_binding
+                    optional_scope = binding.read_allowance is not None
+
+                    def defer(
+                        group_targets: Group, *, scope_key: str | None = key,
+                        allowance_selected: bool = optional_scope,
+                    ) -> None:
+                        record_deferred(group_targets, None if allowance_selected else scope_key)
+
                     future = readers.submit(
                         _read_outcome, owner, tuple(current), binding, stopped=stopped,
                         deadline=deadline,
-                        on_deferred=partial(record_deferred, scope_key=key),
+                        on_deferred=defer,
                         **authority,
                     )
-                    pending[future] = key
+                    pending[future] = (key, len(current))
                     if key is not None:
                         busy.add(key)
             completed_any = False
@@ -301,14 +318,18 @@ def consume(
                 done, _ = wait(pending, timeout=.1, return_when=FIRST_COMPLETED)
                 for future in done:
                     completed_any = True
-                    scope_key = pending.pop(future)
+                    scope_key, group_size = pending.pop(future)
                     reads, deferred = future.result()
                     if deferred:
-                        if caller_collects_deferred:
+                        if all(snapshot is not None for _, snapshot in reads):
+                            if not caller_collects_deferred:
+                                unavailable += group_size - len(reads)
+                        elif caller_collects_deferred:
                             record_deferred(tuple(target for target, _snapshot in reads), scope_key)
+                            continue
                         else:
                             unavailable += len(reads)
-                        continue
+                            continue
                     for target, snapshot in reads:
                         owner.store.check_current(expires_at, checkpoint)
                         if snapshot is None:

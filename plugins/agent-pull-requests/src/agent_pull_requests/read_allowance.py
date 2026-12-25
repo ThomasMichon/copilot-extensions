@@ -6,13 +6,15 @@ import json
 import stat
 import subprocess
 from bisect import bisect_right
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Collection, Iterable
 from dataclasses import dataclass, replace
 from pathlib import Path
 from threading import Lock
 from typing import TYPE_CHECKING, Literal
 
+from .filtered_state import Document
 from .native_command import run_observation_command
+from .repository_contract import RepositoryIdentity
 from .watch_storage import _atomic_write_json
 
 if TYPE_CHECKING:
@@ -20,6 +22,7 @@ if TYPE_CHECKING:
 
 PROTOCOL = "agent-pull-requests.read-allowance/v1"
 REBUILD_CURSOR = "read-rebuild-cursor.json"
+_CURSOR_SCHEMA = "agent-pull-requests.rebuild-cursor/v1"
 _UNTIMED_RETRY_SECONDS = 30
 ReadClass = Literal["inventory", "watch", "rebuild", "reconcile"]
 TargetKey = tuple[str, str, int]
@@ -96,6 +99,30 @@ def prove_native_deferral(
     return denial
 
 
+def retained_and_hydrated_keys(
+    state: Document, selected: Collection[str],
+) -> tuple[frozenset[TargetKey], frozenset[TargetKey]]:
+    retained: set[TargetKey] = set()
+    hydrated: set[TargetKey] = set()
+    for row in state["repositories"]:
+        identity = RepositoryIdentity.parse(row["identity"])
+        if identity.key not in selected:
+            continue
+        for pull in row["pulls"]:
+            key = (identity.key, identity.repo, pull["number"])
+            retained.add(key)
+            if pull["facts"] is not None:
+                hydrated.add(key)
+        retained.update(
+            (identity.key, identity.repo, num) for num in row.get("pending_reconciliations", ())
+        )
+        for field in ("deselected_reconciliations", "terminal_reconciliations"):
+            retained.update(
+                (identity.key, identity.repo, item["number"]) for item in row.get(field, ())
+            )
+    return frozenset(retained), frozenset(hydrated)
+
+
 class ReadAllowance:
     def __init__(
         self, root: Path, bindings: Iterable[NativeObservationBinding], *,
@@ -105,6 +132,7 @@ class ReadAllowance:
         self.enabled = selected is not None
         self.batch_size = selected.rebuild_batch_size if selected is not None else None
         self.path = root / REBUILD_CURSOR
+        self._rebuild_turn = False
         self.clock = clock
         self.cold: set[TargetKey] = set()
         self.reconcile: set[TargetKey] = set()
@@ -144,11 +172,8 @@ class ReadAllowance:
         bucket = (binding.credential_command, lane)
         status_bucket = (identity.provider, lane)
         checkpoint()
-        with self._lock:
-            held = self._holds.get(bucket)
-            if held is not None and self.clock() < held[1]:
-                self._cycle_deferrals[status_bucket] = held[0]
-                return None, held[0]
+        if (held := self.held(binding, lane)) is not None:
+            return None, held
         argv = (*binding.credential_command, "--read-class", lane)
         try:
             result = run_observation_command(
@@ -164,8 +189,23 @@ class ReadAllowance:
             self.record_deferral(binding, lane, denial)
             return None, denial
         with self._lock:
+            current = self._holds.get(bucket)
+            if current is not None and self.clock() < current[1]:
+                self._cycle_deferrals[status_bucket] = current[0]
+                return None, current[0]
             self._holds.pop(bucket, None)
         return replace(binding, credential_command=argv), None
+
+    def held(self, binding: NativeObservationBinding, lane: ReadClass) -> Deferral | None:
+        identity, argv = binding.repository_identity, binding.credential_command
+        if identity is None or argv is None:
+            return None
+        with self._lock:
+            hold = self._holds.get((argv, lane))
+            if hold is None or self.clock() >= hold[1]:
+                return None
+            self._cycle_deferrals[(identity.provider, lane)] = hold[0]
+            return hold[0]
 
     def record_deferral(
         self, binding: NativeObservationBinding, lane: ReadClass, denial: Deferral,
@@ -180,8 +220,12 @@ class ReadAllowance:
             else self.clock() + _UNTIMED_RETRY_SECONDS
         )
         with self._lock:
-            self._holds[(argv, lane)] = (denial, retry)
-            self._cycle_deferrals[(identity.provider, lane)] = denial
+            previous = self._holds.get((argv, lane))
+            selected = (
+                previous if previous is not None and previous[1] > retry else (denial, retry)
+            )
+            self._holds[(argv, lane)] = selected
+            self._cycle_deferrals[(identity.provider, lane)] = selected[0]
 
     def deferrals(self) -> list[dict[str, object]]:
         return [
@@ -192,35 +236,44 @@ class ReadAllowance:
             for (provider, lane), denial in sorted(self._cycle_deferrals.items())
         ]
 
-    def select_rebuild(self, keys: list[TargetKey]) -> list[TargetKey]:
-        if self.batch_size is None or not keys:
+    def rebuild_budget(self, available: int, cold: int, *, protect_watch: bool) -> int:
+        if self.batch_size is None or not available or not cold:
+            return 0
+        if protect_watch and available == 1:
+            self._rebuild_turn = not self._rebuild_turn
+            return int(self._rebuild_turn)
+        return min(cold, self.batch_size, available // 2 if protect_watch else available)
+
+    def select_rebuild(self, keys: list[TargetKey], *, limit: int) -> list[TargetKey]:
+        if self.batch_size is None or not keys or not limit:
             return []
-        self._validate_cursor_target()
-        start = 0
+        cursor = self._read_cursor()
+        start = bisect_right(keys, cursor) if cursor is not None else 0
+        return (keys[start:] + keys[:start])[:min(limit, self.batch_size)]
+
+    def _read_cursor(self) -> TargetKey | None:
         try:
+            if not stat.S_ISREG(self.path.lstat().st_mode):
+                raise ValueError("rebuild cursor requires a regular storage path")
             with self.path.open(encoding="utf-8") as stream:
                 cursor = json.loads(stream.read(4096))
-            if (
-                isinstance(cursor, list) and len(cursor) == 3
-                and isinstance(cursor[0], str) and isinstance(cursor[1], str)
-                and type(cursor[2]) is int and cursor[2] > 0
-            ):
-                start = bisect_right(keys, (cursor[0], cursor[1], cursor[2]))
-        except (OSError, ValueError, RecursionError):
-            pass
-        return (keys[start:] + keys[:start])[:self.batch_size]
+        except FileNotFoundError:
+            return None
+        if not isinstance(cursor, dict) or set(cursor) != {"schema", "key"} or (
+            cursor["schema"] != _CURSOR_SCHEMA
+        ):
+            raise ValueError("refusing to overwrite an unowned rebuild cursor")
+        key = cursor["key"]
+        if (
+            not isinstance(key, list) or len(key) != 3 or not isinstance(key[0], str)
+            or not isinstance(key[1], str) or type(key[2]) is not int or key[2] < 1
+        ):
+            raise ValueError("invalid rebuild cursor key")
+        return (key[0], key[1], key[2])
 
     def checkpoint_rebuild(self, key: TargetKey, *, checkpoint: Callable[[], None]) -> None:
         def check() -> None:
             checkpoint()
-            self._validate_cursor_target()
+            self._read_cursor()
 
-        _atomic_write_json(self.path, key, before_replace=check)
-
-    def _validate_cursor_target(self) -> None:
-        try:
-            mode = self.path.lstat().st_mode
-        except FileNotFoundError:
-            return
-        if not stat.S_ISREG(mode):
-            raise ValueError("rebuild cursor requires a regular storage path")
+        _atomic_write_json(self.path, {"schema": _CURSOR_SCHEMA, "key": key}, before_replace=check)

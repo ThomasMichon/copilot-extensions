@@ -41,6 +41,7 @@ def add_snapshot_arguments(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument("--http-profile", choices=HTTP_PROFILES, default="legacy")
     parser.add_argument("--expected-account", default=None)
+    parser.add_argument("--read-admission", action="store_true")
 
 
 def snapshot_source(args: argparse.Namespace) -> CredentialSource | None:
@@ -51,8 +52,8 @@ def snapshot_source(args: argparse.Namespace) -> CredentialSource | None:
     if args.max_credential_requests is not None and args.credential_command is None:
         raise ValueError("--max-credential-requests requires --credential-command")
     if args.credential_command is None:
-        if getattr(args, "http_profile", "legacy") != "legacy":
-            raise ValueError("--http-profile requires --credential-command")
+        if getattr(args, "http_profile", "legacy") != "legacy" or getattr(args, "read_admission", False):
+            raise ValueError("the selected snapshot profile requires --credential-command")
         return None
     if args.token is not None:
         raise ValueError("--credential-command cannot be combined with --token")
@@ -60,6 +61,7 @@ def snapshot_source(args: argparse.Namespace) -> CredentialSource | None:
         args.credential_command, max_acquisitions=args.max_credential_requests,
         http_profile=getattr(args, "http_profile", "legacy"),
         expected_account=expected_account,
+        read_admission=getattr(args, "read_admission", False),
     )
 
 

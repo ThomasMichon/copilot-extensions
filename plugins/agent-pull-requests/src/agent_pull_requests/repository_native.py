@@ -11,6 +11,7 @@ from agent_procutil.owned_budget import OwnedExecutionBudget
 from agent_procutil.owned_process import OwnedCleanupError
 
 from .native_command import NativeCommandUnavailable, run_observation_command as run_command
+from .read_allowance import decode_decision
 from .filtered_state import Checkpoint, Document
 from .repository_contract import RepositoryIdentity, endpoint_matches
 from .watch_replay_store import ReplayCallerExpired, json_object
@@ -85,7 +86,7 @@ def qualify(binding: NativeObservationBinding, *, checkpoint: Checkpoint) -> Non
     if binding.inventory_query is not None:
         from .inventory_query_native import qualify as qualify_inventory
         qualify_inventory(support.get("inventory_query"))
-    if binding.read_allowance is not None and (binding.snapshot_batch or binding.inventory_query) and (
+    if binding.read_allowance is not None and (
         support.get("read_admission") != "agent-worktrees.pr-read-admission/v1"
     ):
         raise RepositoryNativeUnsupported("selected native read admission evidence unsupported")
@@ -104,6 +105,7 @@ def inventory(
         *prefix, "pr-watch", "inventory", identity.repo,
         "--config", cast(str, binding.inventory_config),
         "--credential-command", json.dumps(binding.credential_command),
+        *(["--read-admission"] if binding.read_allowance is not None else []),
         "--max-pages", "4", "--max-pulls", "200", "--seconds", "60", "--json",
     ], timeout=60, checkpoint=checkpoint, qualified=True)
     if result.returncode:
@@ -113,7 +115,8 @@ def inventory(
     except (ValueError, UnicodeError, RecursionError):
         raise RepositoryNativeUnavailable(qualified=True) from None
     if (
-        set(value) - {"next_eligible_at"} != {
+        set(value) - ({"next_eligible_at", "read_deferral"} if binding.read_allowance is not None
+                      else {"next_eligible_at"}) != {
             "schema", "version", "provider", "api_base", "repo", "outcome",
             "numbers", "pages", "error", "max_pages", "max_pulls",
         }
@@ -141,5 +144,8 @@ def inventory(
         )
     ):
         raise RepositoryNativeUnavailable(qualified=True)
+    if "read_deferral" in value:
+        if value["error"] != "local-admission-deferred" or decode_decision(value.get("read_deferral")) is None:
+            raise RepositoryNativeUnavailable(qualified=True)
     checkpoint()
     return value

@@ -9,7 +9,12 @@ import sys
 import pytest
 
 from agent_worktrees import pr_credential_command
-from agent_worktrees.providers import github_batch, github_inventory
+from agent_worktrees.providers import (
+    get_provider,
+    github_batch,
+    github_inventory,
+    observation_inventory,
+)
 
 
 @pytest.mark.parametrize("enabled", [False, True])
@@ -35,13 +40,19 @@ def test_native_read_admission_refusal_does_not_send(
     )
     batch = github_batch.snapshots("fixture/repo", (1,), credential_source=source)
     inventory = github_inventory.inventory("fixture/repo", credential_source=source)
+    rest = observation_inventory.inventory(
+        get_provider("gitea"), "fixture/repo", api_base="https://forge.invalid",
+        credential_source=source,
+    )
     if enabled:
         assert batch["stop_reason"] == inventory["error"] == "local-admission-deferred"
-        assert batch["read_deferral"] == inventory["read_deferral"] == decision
+        assert rest["error"] == "local-admission-deferred"
+        assert all(result["read_deferral"] == decision for result in (batch, inventory, rest))
     else:
         assert batch["stop_reason"] == "credential-or-transport-unavailable"
         assert inventory["error"] == "no-query-launched"
-        assert "read_deferral" not in batch and "read_deferral" not in inventory
+        assert rest["error"] == "read_unavailable"
+        assert all("read_deferral" not in result for result in (batch, inventory, rest))
     for envelope in (batch, inventory):
         assert envelope["query_attempts"] == envelope["credential_acquisitions"] == 1
         assert envelope["validated_primary_points"] == 0

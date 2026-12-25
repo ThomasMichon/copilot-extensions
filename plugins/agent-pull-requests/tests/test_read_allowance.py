@@ -135,7 +135,7 @@ def test_cold_rebuild_yields_with_durable_cursor_and_two_inventory_turns(
             assert (5, 6) in batches
     assert len(inventory_calls) == 16
     assert probes.count(("github", "rebuild", initial + 300)) == 1
-    assert json.loads((tmp_path / "read-rebuild-cursor.json").read_bytes())[2] >= 4
+    assert json.loads((tmp_path / "read-rebuild-cursor.json").read_bytes())["key"][2] >= 4
 
 
 def test_scalar_partial_read_cannot_turn_a_local_hold_into_provider_backoff(
@@ -155,16 +155,16 @@ def test_scalar_partial_read_cannot_turn_a_local_hold_into_provider_backoff(
 
     def preview(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
         value = {
-            "protocol": read_allowance.PROTOCOL, "allowed": not reads,
-            "reason": "allowance_burst" if reads else "",
-            "retry_at": expiry if reads else None,
+            "protocol": read_allowance.PROTOCOL, "allowed": True, "reason": "", "retry_at": None,
         }
         return subprocess.CompletedProcess(argv, 0, json.dumps(value), "")
 
     def fail(*_args: object, **_kwargs: object) -> None:
         nonlocal reads
         reads += 1
-        raise ValueError("incomplete native read")
+        raise read_allowance.NativeAdmissionDeferred(
+            read_allowance.Deferral("allowance_burst", expiry),
+        )
 
     monkeypatch.setattr(read_allowance, "run_observation_command", preview)
     monkeypatch.setattr(watch_observer, "fetch_snapshot", fail)
@@ -212,16 +212,31 @@ def test_untimed_hold_does_not_spread_to_an_independent_credential_command(
     assert calls == ["first", "second", "first"]
 
 
-def test_cursor_does_not_replace_a_nonregular_target(tmp_path: Path) -> None:
+@pytest.mark.parametrize("directory", [True, False])
+def test_cursor_does_not_replace_an_unowned_target(tmp_path: Path, directory: bool) -> None:
     selected = replace(binding(tmp_path), read_allowance=read_allowance.ReadAllowanceConfig(2))
     allowance = read_allowance.ReadAllowance(tmp_path, (selected,), clock=lambda: 0.0)
-    allowance.path.mkdir()
+    if directory:
+        allowance.path.mkdir()
+    else:
+        allowance.path.write_text("{}", encoding="utf-8")
     key = (selected.account, selected.repo, 1)
-    with pytest.raises(ValueError, match="regular storage path"):
-        allowance.select_rebuild([key])
-    with pytest.raises(ValueError, match="regular storage path"):
+    reason = "regular storage path" if directory else "unowned rebuild cursor"
+    with pytest.raises(ValueError, match=reason):
+        allowance.select_rebuild([key], limit=1)
+    with pytest.raises(ValueError, match=reason):
         allowance.checkpoint_rebuild(key, checkpoint=lambda: None)
-    assert allowance.path.is_dir()
+    if directory:
+        assert allowance.path.is_dir()
+    else:
+        assert allowance.path.read_text(encoding="utf-8") == "{}"
+
+
+def test_single_read_budget_alternates_between_watch_and_cold_work(tmp_path: Path) -> None:
+    selected = replace(binding(tmp_path), read_allowance=read_allowance.ReadAllowanceConfig(2))
+    owner = read_allowance.ReadAllowance(tmp_path, (selected,), clock=lambda: 0.0)
+    turns = [owner.rebuild_budget(1, 3, protect_watch=True) for _ in range(4)]
+    assert turns in ([1, 0, 1, 0], [0, 1, 0, 1])
 
 
 @pytest.mark.parametrize("extra_unresolved_attempt", [False, True])
