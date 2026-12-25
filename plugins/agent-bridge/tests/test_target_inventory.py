@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import replace
 import json
+import subprocess
 import threading
 import time
 from types import SimpleNamespace
@@ -769,6 +770,55 @@ async def test_archive_resolves_owner_transport_once_for_all_records(
 
 
 @pytest.mark.asyncio
+async def test_windows_archive_reads_all_records_from_one_project(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge import target_inventory
+    from agent_bridge.agent_registry import AgentConfig
+    from agent_bridge.routes import worktree_inventory
+
+    windows = SimpleNamespace(name="nt")
+    monkeypatch.setattr(target_inventory, "os", windows)
+    monkeypatch.setattr(worktree_inventory, "os", windows)
+    config = AgentConfig(name="owner", project="demo")
+    resolver = SimpleNamespace(agents={"owner": config}, inventory_sources={})
+    ids = ["one", "two", "three"]
+    calls: list[str] = []
+    entered, release = threading.Event(), threading.Event()
+
+    def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+        if argv[3] == "list":
+            raw = archive_roster(*({"id": wid} for wid in ids))
+        else:
+            wid = argv[5]
+            calls.append(wid)
+            if wid == ids[0]:
+                entered.set()
+                assert release.wait(5)
+            raw = archive_record(wid, f"native-{wid}")
+        kwargs["on_settled"]()
+        return subprocess.CompletedProcess(argv, 0, raw.encode(), b"")
+
+    monkeypatch.setattr(worktree_inventory, "run_caller_owned", run)
+    token = worktree_inventory._CRAWL_SELECTION.set((("owner",), {}))
+    try:
+        inventory = asyncio.create_task(
+            target_inventory._archived_history_targets(resolver, local_only=True),
+        )
+    finally:
+        worktree_inventory._CRAWL_SELECTION.reset(token)
+    try:
+        assert await asyncio.to_thread(entered.wait, 2)
+    finally:
+        release.set()
+        targets, source = await asyncio.wait_for(inventory, timeout=5)
+
+    assert calls == ids
+    assert [row["handle"] for row in targets] == [f"native-{wid}" for wid in ids]
+    assert source == {"availability": "available", "reason": None}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("mode", "local_only", "expected"),
     [
@@ -830,8 +880,9 @@ async def test_archive_owner_uses_contained_transport(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("windows_local", [False, True])
 async def test_archive_reads_share_deadline_and_preserve_partial_results(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, windows_local: bool,
 ) -> None:
     from agent_bridge import target_inventory
     from agent_bridge.agent_registry import AgentConfig
@@ -840,6 +891,12 @@ async def test_archive_reads_share_deadline_and_preserve_partial_results(
     resolver = SimpleNamespace(agents={"owner": config}, inventory_sources={})
     active = peak = 0
     cancelled = False
+    records = ["slow", *(f"fast-{index}" for index in range(6))]
+    if windows_local:
+        # A first completed record survives the next read using up the budget.
+        records[0], records[1] = records[1], records[0]
+    monkeypatch.setattr(target_inventory, "os", SimpleNamespace(name="nt" if windows_local else "posix"))
+    attempted: list[str] = []
 
     async def read_owner(
         _name: Any, _config: Any, _resolver: Any, args: list[str], *,
@@ -847,9 +904,8 @@ async def test_archive_reads_share_deadline_and_preserve_partial_results(
     ) -> tuple[str | None, str | None]:
         nonlocal active, peak, cancelled
         if args[0] == "list":
-            return archive_roster(*[
-                {"id": "slow"}, *({"id": f"fast-{index}"} for index in range(6)),
-            ]), None
+            return archive_roster(*({"id": wid} for wid in records)), None
+        attempted.append(args[2])
         active += 1
         peak = max(peak, active)
         try:
@@ -874,7 +930,9 @@ async def test_archive_reads_share_deadline_and_preserve_partial_results(
     assert time.monotonic() - started < 2.0
     assert source == {"availability": "unavailable", "reason": "owner_read_timeout"}
     assert any(item["handle"] == "native-fast-0" for item in targets)
-    assert peak == 2
+    assert peak == (1 if windows_local else 2)
+    if windows_local:
+        assert attempted == ["fast-0", "slow"]
     assert active == 0
     assert cancelled
 

@@ -391,7 +391,9 @@ On Windows, passive Worktrees inventory uses the existing caller-owned
 process boundary. Discovery and archived inventory share one slot per local
 project. Returning rows or a native timeout requires confirmed settlement
 of the original Job and its captured streams; cancelling a caller cannot
-release the worker early. Unconfirmed cleanup suppresses replacement and
+release the worker early. Archived reads of one project queue within the
+request's existing shared deadline before taking a fan-out permit.
+Unconfirmed cleanup suppresses replacement and
 completed-cache capture. A later read can retry cleanup of the same retained
 receipt, without launching a replacement on that attempt. This does not
 change POSIX inventory, exact action probes, or termination targets.
