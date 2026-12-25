@@ -9,7 +9,7 @@ import sys
 from . import config as cfg
 from .claims_transitive_cli import _is_safe_path_component
 
-OWNER_OPERATIONS = frozenset({"add", "release", "settle", "annotate", "handoff"})
+OWNER_OPERATIONS = frozenset({"add", "release", "settle", "annotate", "handoff", "recover-custody"})
 BATCH_OPERATIONS = frozenset({"reconcile-at-rest", "cleanup"})
 WORKTREE_OPERATIONS = OWNER_OPERATIONS | BATCH_OPERATIONS | {"show", "transitive", "retained"}
 
@@ -35,6 +35,7 @@ def validate_scope(args: argparse.Namespace, operation: str) -> None:
         "settle",
         "binding",
         "ownership",
+        "recover-custody",
     }:
         raise ValueError(f"claims {operation} does not accept --owner-ref")
     if (
