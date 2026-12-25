@@ -148,7 +148,11 @@ def _load_config_yaml(path_raw: object) -> dict[str, Any] | None:
 
 
 def _matching_config_pr_sections(
-    loaded: dict[str, Any], repo: str, *, default_only: bool = False,
+    loaded: dict[str, Any],
+    repo: str,
+    *,
+    default_only: bool = False,
+    project: str | None = None,
 ) -> tuple[list[dict[str, Any]], bool]:
     candidates: list[dict[str, Any]] = []
     top_pr = loaded.get("pr")
@@ -158,7 +162,9 @@ def _matching_config_pr_sections(
     is_worker_cfg = isinstance(repos, dict) and "pr-worker" in repos
     if isinstance(repos, dict):
         repo_cf = repo.casefold()
-        default_key = str(loaded.get("repo_name") or loaded.get("default_repo") or "").strip().casefold()
+        default_key = str(
+            project or loaded.get("repo_name") or loaded.get("default_repo") or ""
+        ).strip().casefold()
         for key, entry in repos.items():
             if not isinstance(entry, dict):
                 continue
@@ -205,12 +211,14 @@ def _config_file_has_any_shadow_only(path_raw: object) -> bool:
     return False
 
 
-def _shadow_only_from_config_file(path_raw: object, repo: str) -> tuple[str, bool, bool]:
+def _shadow_only_from_config_file(
+    path_raw: object, repo: str, *, project: str | None = None,
+) -> tuple[str, bool, bool]:
     """Return ``(provider, shadow_only, matched)`` from an explicit Worktrees config file."""
     loaded = _load_config_yaml(path_raw)
     if loaded is None:
         return "", False, False
-    candidates, is_worker_cfg = _matching_config_pr_sections(loaded, repo)
+    candidates, is_worker_cfg = _matching_config_pr_sections(loaded, repo, project=project)
     if not candidates:
         return "", False, False
     provider = ""
@@ -237,9 +245,14 @@ def _effective_worktree_auto_open(args: Any, *, checkout_resolved: Any = None) -
     """Resolve Worktrees' effective ``pr.auto_open`` for worktree-mode ``create``."""
     if getattr(args, "no_open", False):
         return False
+    from . import worktree_author
+
+    selected_project = worktree_author.resolve_project(args)
     loaded = _load_config_yaml(getattr(args, "config", None))
     if loaded is not None:
-        candidates, is_worker_cfg = _matching_config_pr_sections(loaded, "", default_only=True)
+        candidates, is_worker_cfg = _matching_config_pr_sections(
+            loaded, "", default_only=True, project=selected_project,
+        )
         found_auto = False
         auto_val = False
         for pr_sec in candidates:
@@ -300,9 +313,14 @@ def _effective_worktree_fork_enabled(args: Any, *, checkout_resolved: Any = None
     """Return True when worktree-mode ``create`` may invoke provider-side fork bootstrap."""
     if getattr(args, "confirm_fork", False):
         return True
+    from . import worktree_author
+
+    selected_project = worktree_author.resolve_project(args)
     loaded = _load_config_yaml(getattr(args, "config", None))
     if loaded is not None:
-        candidates, is_worker_cfg = _matching_config_pr_sections(loaded, "", default_only=True)
+        candidates, is_worker_cfg = _matching_config_pr_sections(
+            loaded, "", default_only=True, project=selected_project,
+        )
         found_fork = False
         fork_val = False
         role_fork = False
@@ -461,9 +479,12 @@ def resolve_local_shadow_only(
     args: Any, provider: str = "", *, repo_override: str = "", checkout_resolved: Any = None,
 ) -> tuple[str, bool]:
     """Resolve target repository ``(provider, shadow_only)`` from local config/env."""
+    from . import worktree_author
+
     repo = (repo_override or str(getattr(args, "repo", "") or "")).strip()
+    target_project = None if repo else worktree_author.resolve_project(args)
     cfg_provider, cfg_shadow, cfg_matched = _shadow_only_from_config_file(
-        getattr(args, "config", None), repo,
+        getattr(args, "config", None), repo, project=target_project,
     )
     eff_provider = provider or cfg_provider
     if cfg_matched:

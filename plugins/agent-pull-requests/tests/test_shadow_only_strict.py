@@ -827,5 +827,50 @@ def test_real_resolver_foreign_pr_under_explicit_project_enforces_destination_sh
         preflight_native_mutation(ns_rev_cu, launch=["/fake/agent-worktrees"])
     assert exc_rev.value is cleanup_exc
 
+    # 6) Explicit --project overrides repo_name in --config for shadow_only, auto_open, and fork settings.
+    conflict_cfg = tmp_path / "conflict-project.yaml"
+    conflict_cfg.write_text(
+        "repo_name: live\n"
+        "repos:\n"
+        "  live:\n"
+        "    remote_url: https://github.com/octo/live.git\n"
+        "    pr:\n"
+        "      provider: github\n"
+        "      auto_open: false\n"
+        "      fork:\n"
+        "        enabled: false\n"
+        "      shadow_only: false\n"
+        "  shadow:\n"
+        "    remote_url: https://github.com/octo/shadow.git\n"
+        "    pr:\n"
+        "      provider: github\n"
+        "      auto_open: true\n"
+        "      shadow_only: true\n"
+        "  shadow-fork:\n"
+        "    remote_url: https://github.com/octo/shadow-fork.git\n"
+        "    pr:\n"
+        "      provider: github\n"
+        "      auto_open: false\n"
+        "      fork:\n"
+        "        enabled: true\n"
+        "      shadow_only: true\n",
+        encoding="utf-8",
+    )
+    ns_proj_override = argparse.Namespace(
+        command="create", repo=None, config=str(conflict_cfg), dry_run=False, no_open=False,
+        confirm_fork=False, new=True, branch=None, claimant_dir=str(tmp_path),
+        worktree_id=None, project="shadow",
+    )
+    with pytest.raises(ShadowOnlyMutationBlockedError):
+        preflight_native_mutation(ns_proj_override, worktree_create=True)
+
+    ns_proj_fork = argparse.Namespace(
+        command="create", repo=None, config=str(conflict_cfg), dry_run=False, no_open=True,
+        confirm_fork=False, new=True, branch=None, claimant_dir=str(tmp_path),
+        worktree_id=None, project="shadow-fork",
+    )
+    with pytest.raises(ShadowOnlyMutationBlockedError):
+        preflight_native_mutation(ns_proj_fork, worktree_create=True)
+
 
 
