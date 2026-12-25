@@ -116,7 +116,7 @@ def test_worktree_wait_resolves_active_pr_and_forwards_until_and_since(
     assert seen[1][1:] == [
         "pr-watch", "wait", "org/repo", "123",
         "--until", "approved,merged", "--since", "cur-1",
-        "--interval", "15.0", "--timeout", "5.0", "--json",
+        "--interval", "30.0", "--timeout", "5.0", "--json",
     ]
     assert json.loads(capsys.readouterr().out)["timed_out"] is True
 
@@ -513,7 +513,7 @@ def test_project_flag_rewrites_legacy_alias_and_pr_watch_translates_arguments(
         "--until", "merged", "--timeout", "5", "--json",
     ]) == 0
     assert seen[-1][1:] == [
-        "pr-watch", "wait", "org/repo", "42", "--until", "merged", "--interval", "15.0", "--timeout", "5.0", "--json",
+        "pr-watch", "wait", "org/repo", "42", "--until", "merged", "--interval", "30.0", "--timeout", "5.0", "--json",
     ]
     capsys.readouterr()
 

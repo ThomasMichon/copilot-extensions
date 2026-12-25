@@ -190,8 +190,8 @@ titles, or stale caches. The optional
 [fabric reader recipe](references/fabric-readers.md) names existing adapters;
 missing adapters remain unavailable, not installation instructions. Inventory
 worktrees per project on each host with the native `fleet` or `list --json`
-reader and its derived `state`. A project or host that was not read is a
-coverage gap, not zero active work. **Fallback when formal front doors fail:**
+reader and its derived `state`, never a session-history sweep. A project or
+host that was not read is a coverage gap, not zero active work. **Fallback when formal front doors fail:**
 when a formal front-door reader or transport (`agent-bridge`, PR service,
 central ledger) fails, times out, or returns incomplete data, the monitor is
 explicitly authorized to perform read-only fallback inspection of host/service

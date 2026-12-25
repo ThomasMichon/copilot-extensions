@@ -104,7 +104,7 @@ def test_regular_full_update_is_a_core_responsibility() -> None:
         "(`<repo> update --auto`",
         "piecemeal per-component updates",
         "not a grant itself",
-        "Expected standing grant: update recovery and repair",
+        "Expected standing grant: ensure health, update recovery, and repair",
         "leave update maintenance to programmatic tasks",
     ):
         assert term in skill
