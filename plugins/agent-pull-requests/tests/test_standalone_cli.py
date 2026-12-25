@@ -1680,7 +1680,7 @@ def test_run_wait_defaults_to_30s_and_backs_off_on_unchanged_polls(
 
     from agent_pull_requests import standalone_cli
 
-    state_root = _isolate_env(tmp_path, monkeypatch, {"github": object()})
+    state_root = _isolate_env(tmp_path, monkeypatch, {"github": _FakeDriver("github")})
     clock = [1000.0]
     sleeps: list[float] = []
     polls = [0]
