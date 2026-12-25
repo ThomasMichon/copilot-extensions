@@ -279,13 +279,17 @@ Maintainer rights. Contributor PRs retain their separate Maintainer-acceptance
 gate (fulfilled by a Maintainer agent or Maintainer account).
 
 **This is an agent-reviewed repository — never wait for a human reviewer.**
-Every contributor (Maintainer and Contributor alike) should expect review only
-from GitHub Copilot code review or a Maintainer agent, **never a human**, even
-if GitHub Copilot's review overview (`### 🔵 Needs a closer look`) states that
-*"a human reviewer should verify..."*, *"human review is needed..."*, or
-*"warrants human review"*. That advisory overview prose with zero open
-Medium/High findings (`**No open issues**`) is **never** a human-review merge
-gate. Apply the author-aware Copilot verdict rules below (owner-authored PRs
+Agents are the Maintainers here: every contributor (Maintainer and external
+Contributor alike) should expect review only from GitHub Copilot code review or
+an independent Maintainer agent, **never a human** — even if GitHub Copilot's
+review overview (`### 🔵 Needs a closer look`) states that *"a human reviewer
+should verify..."*, *"human review is needed..."*, or *"warrants human
+review"*. On an external Contributor's PR, an authorized independent Maintainer
+agent acting under a Maintainer account fulfills the `maintainer-approval` gate
+(with neutral AI disclosure); approving another contributor's PR is independent
+Maintainer review, not self-approval, and must never be escalated to a human.
+Advisory overview prose with zero open Medium/High findings (`**No open issues**`)
+is **never** a human-review merge gate. Apply the author-aware Copilot verdict rules below (owner-authored PRs
 accept `Approve` or a clean `Comment` with zero open Medium/High findings;
 other Maintainers and Contributors follow the `Approve` review loop), verify
 the four required checks (`PR gate (required check)`, `maintainer-approval`,
