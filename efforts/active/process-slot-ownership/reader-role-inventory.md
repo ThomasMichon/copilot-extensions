@@ -51,10 +51,13 @@ start/exclusive end in epoch milliseconds. The report consumes at most
 `invalid_records` counts invalid input; empty `epochs` means no usable
 observations in the supplied export, not zero cost or an idle owner.
 
-Each row retains the highest completed-attempt snapshot in that epoch,
-using the earliest seen event timestamp for identical counters. It does
-not add snapshots, join provider epochs, infer the current provider or
-renew freshness. A same-counter cost conflict suppresses that snapshot.
+Each row retains the highest completed-attempt snapshot in that epoch.
+`first_seen_at_ms` is the earliest in-window publication timestamp in the
+scanned export for those counters, not the original collection time. A
+cache copy can appear in the window even if the original event predates
+it, so this field must not be used as evidence of freshness. The report
+does not add snapshots, join provider epochs, or infer the current provider.
+A same-counter cost conflict suppresses that snapshot.
 Counts and lower bounds remain separate from process-tree CPU and command
 wall time, and unknown contributions stay distinct from known zero.
 No live collection, dump discovery, numeric CPU policy, fleet-wide admission,

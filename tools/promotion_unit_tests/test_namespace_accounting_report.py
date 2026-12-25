@@ -54,14 +54,14 @@ def export(*records: dict[str, Any]) -> io.BytesIO:
     return io.BytesIO(b"".join(json.dumps(record).encode() + b"\n" for record in records))
 
 
-def test_out_of_order_snapshots_and_cached_copies_are_not_added_or_renewed(
+def test_out_of_order_snapshots_and_cached_copies_are_not_added(
     report: ModuleType,
 ) -> None:
     newest = event(2, 20)
     repeated = {**newest, "event": "reader_cpu_sample_completed", "ts": 25}
     old_epoch = event(3, 26, epoch="b" * 32)
     result = report.reduce_export(
-        export(repeated, event(1, 21), newest, old_epoch, event(4, 30)),
+        export(repeated, event(1, 21), event(2, 9), newest, old_epoch, event(4, 30)),
         since=10, until=30,
     )
     a, b = result["epochs"]
