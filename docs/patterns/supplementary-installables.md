@@ -90,7 +90,9 @@ through the same owners as first-party applications.
    retries the affected path once on a fresh process; if it still fails, an
    enabled selection is `source-unavailable` (a disabled one stays
    `disabled`), and an unreadable repository manifest or registration makes
-   the whole repository `source-unavailable`, never a partial roster.
+   the whole repository `source-unavailable`, never a partial roster. Failures
+   are remembered only for that plan; the next plan retries them, so a repaired
+   object store or a passing transient failure is picked up without a restart.
 
 3. **Repository-owned installables** that are not plugins are listed in
    `.copilot-extensions/worktree-manager/installables.yaml`, one explicit
@@ -110,7 +112,12 @@ through the same owners as first-party applications.
    another repository yields a different owner. `first-party:<application>` is
    valid only as a dependency. Application names, commands and root environment
    variables must not collide with first-party or other selected owners;
-   a collision is a `conflict` for every party.
+   a collision is a `conflict` for every party. Every registration applicable
+   to this platform that parsed a name or commands claims them whatever its
+   state (malformed, conflicting or disabled), so a shared claim blocks every
+   other claimant instead of leaving one of them installable. A registration
+   whose platforms exclude this host claims nothing: platform-exclusive
+   variants of one tool may share a command.
 
    One qualified identity can be selected more than once, for example through
    two marketplaces of the same repository. One rule merges those selections

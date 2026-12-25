@@ -171,7 +171,8 @@ selection `source-unavailable` (or `disabled`) or registration `malformed`.
 A Git read failure (failed listing, missing object, dying or garbled batch
 reader) is retried once on a fresh process, then scoped the same way: the owning
 selection is `source-unavailable` (or `disabled`) and an unreadable repository
-manifest or registration makes that repository `source-unavailable`.
+manifest or registration makes that repository `source-unavailable`. Failures
+are remembered for one plan only, so a later plan retries them.
 Wrong-typed manifest values are likewise `malformed`, never an exception, and
 a malformed row keeps the commands that did parse so `which` reports its reason.
 `install [ID...] [--dry-run] [--stage]` produces, exports and
@@ -210,7 +211,12 @@ of one repository) merges by one rule in `plan`, `install`, `which` and
 makes it `malformed` (dependents are blocked naming that selection); any other
 mix, such as one enabled and one disabled, is a `conflict`. Retire retains a
 merged `malformed` or `conflict` identity, every readable registration's
-dependencies protect its providers, and `install` never installs it.
+dependencies protect its providers, and `install` never installs it. Every
+registration applicable to this platform that parsed a name or commands claims
+them in namespace checks, whatever its state, so a command shared with a
+conflicted, malformed or disabled registration blocks every claimant.
+Platform-exclusive variants (for example a Windows-only and a Linux-only
+registration of one tool) may share a command.
 Dependents retire before their providers: a provider stays while any installed
 receipt depends on it (from the receipt's recorded dependencies or its
 readable registration) or has dependencies that cannot be determined. A receipt

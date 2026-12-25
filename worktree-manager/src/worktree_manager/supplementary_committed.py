@@ -19,8 +19,10 @@ Git itself may fail: an ``ls-tree`` error, a blob missing from the object store,
 that dies or returns garbled output. ``prefetch`` never raises; whatever a failed batch did return
 is kept, and ``show`` restarts Git once for each path still unread (a fresh listing or a fresh
 single-blob batch). A path that still cannot be read raises ``ReadFailed``, which the roster
-reports against the one source that owns the path. Failures are remembered per path, so a broken
-repository costs one retry per path, never a loop.
+reports against the one source that owns the path. Failures are remembered per path for one plan
+(one ``retained`` scope), so a broken repository costs one retry per path, never a loop, while a
+later plan retries it: repairing the object store or outliving a transient Git failure makes the
+source readable again without restarting the process. Successfully read bytes stay cached.
 """
 from __future__ import annotations
 
@@ -37,7 +39,7 @@ from agent_procutil import no_window_kwargs
 from .git_routing import checkout_environment
 
 REGULAR = (b"100644", b"100755")
-# Windows command lines are limited to 32767 characters; leave room for the fixed arguments.
+# Windows command lines are limited to 32767 UTF-16 code units; leave room for the fixed arguments.
 _COMMAND_BUDGET = 24_000
 _CACHED_COMMITS = 8
 _TIMEOUT = 120
@@ -74,6 +76,11 @@ def path_violation(path: str) -> str | None:
     return None
 
 
+def argument_units(argument: str) -> int:
+    """UTF-16 code units ``argument`` adds to a Windows command line, quoted, with its separator."""
+    return len(subprocess.list2cmdline([argument]).encode("utf-16-le")) // 2 + 1
+
+
 def run_git(root: Path, *args: str, stdin: bytes | None = None, check: bool = True) -> subprocess.CompletedProcess[bytes]:
     """One isolated Git process: inherited repository selectors never redirect it."""
     result = subprocess.run(
@@ -98,6 +105,11 @@ class CommitReader:
         self._missing: set[str] = set()
         self._failed: dict[str, str] = {}
 
+    def expire_failures(self) -> None:
+        """Forget failure markers (not cached bytes) so a new plan retries what failed before."""
+        self._missing.clear()
+        self._failed.clear()
+
     def prefetch(self, paths: Iterable[str]) -> None:
         """List every unknown path in as few ``ls-tree`` calls as fit, then read their blobs at once.
 
@@ -107,11 +119,12 @@ class CommitReader:
         chunk: list[str] = []
         size = 0
         for path in pending:
-            if chunk and size + len(path) + 3 > _COMMAND_BUDGET:
+            units = argument_units(path)
+            if chunk and size + units > _COMMAND_BUDGET:
                 self._attempt(self._list, chunk)
                 chunk, size = [], 0
             chunk.append(path)
-            size += len(path) + 3
+            size += units
         if chunk:
             self._attempt(self._list, chunk)
         wanted = sorted({
@@ -216,10 +229,17 @@ def retained() -> Iterator[None]:
 
 
 def reader(root: Path, commit: str) -> CommitReader:
-    """The process-wide reader for ``commit`` of ``root``; immutable content is safely shared."""
+    """The process-wide reader for ``commit`` of ``root``; immutable content is safely shared.
+
+    Failure markers belong to one plan: the first use of a reader in a ``retained`` scope (or any
+    use outside one) expires them, so an earlier plan's failures never poison a later one.
+    """
     key = (str(root), commit)
     scope = _RETAINED.get()
-    found = (scope.get(key) if scope is not None else None) or _READERS.pop(key, None) or CommitReader(root, commit)
+    held = scope.get(key) if scope is not None else None
+    found = held or _READERS.pop(key, None) or CommitReader(root, commit)
+    if held is None:
+        found.expire_failures()
     _READERS.pop(key, None)
     if scope is not None:
         scope[key] = found

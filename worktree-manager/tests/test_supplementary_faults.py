@@ -11,7 +11,7 @@ import subprocess
 from typing import cast
 
 import pytest
-from test_supplementary_roster import _git_calls, adopter, by_id, commit, git, tool, write
+from test_supplementary_roster import TOOL, _git_calls, adopter, by_id, commit, git, tool, write
 
 from worktree_manager import supplementary_committed as committed
 from worktree_manager import supplementary_roster as roster
@@ -199,3 +199,94 @@ def test_an_identity_selected_through_two_aliases_conflicts_in_the_roster(adopte
     assert all("registered by 2 selections" in str(row["error"]) for row in alpha if row["state"] == "conflict")
     beta = by_id({"installables": rows})[BETA]
     assert beta["state"] == "missing-dependency" and "unresolved_sources" not in beta
+
+
+@pytest.mark.parametrize("enabled", [True, False], ids=["enabled", "disabled"])
+def test_a_failed_plan_recovers_at_the_same_commit_without_clearing_the_cache(
+    adopter: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, enabled: bool,
+) -> None:
+    harness, _source = adopter
+    bad = bad_source(tmp_path, harness, enabled=True)
+    broken = [True]
+    fault = _fault("ls-tree-fails")
+    inject(monkeypatch, lambda root, args, run: fault(args, run) if broken[0] and _same(root, bad) else None)
+    first = plan(harness, [bad], platform="linux")
+    assert cast("Mapping[str, Mapping[str, object]]", first["sources"])["bad@bad-local"]["state"] == "source-unavailable"
+    broken[0] = False  # the transient Git failure is over; the reader cache is not cleared
+    second = plan(harness, [bad], platform="linux")
+    assert second["complete"] is True and by_id(second)["plugin:bad@owner/bad/bad"]["state"] == "required"
+    assert cast("Mapping[str, Mapping[str, object]]", second["sources"])["repository:owner/bad"]["state"] != "source-unavailable"
+
+    # A blob missing from the object store is read again once it is restored.
+    oid = subprocess.run(
+        ["git", "-C", str(bad), "rev-parse", "HEAD:plugins/bad/scripts/service.yaml"], capture_output=True, text=True, check=True,
+    ).stdout.strip()
+    loose = bad / ".git" / "objects" / oid[:2] / oid[2:]
+    loose.chmod(stat.S_IWRITE | stat.S_IREAD)
+    content = loose.read_bytes()
+    committed.clear()
+    loose.unlink()
+    settings_path = harness / ".github/copilot/settings.json"
+    settings = json.loads(settings_path.read_text(encoding="utf-8"))
+    settings["enabledPlugins"]["bad@bad-local"] = enabled
+    write(settings_path, settings)
+    third = plan(harness, platform="linux")
+    assert cast("Mapping[str, Mapping[str, object]]", third["sources"])["bad@bad-local"]["state"] == (
+        "source-unavailable" if enabled else "disabled"
+    )
+    loose.write_bytes(content)
+    fourth = plan(harness, platform="linux")
+    assert by_id(fourth)["plugin:bad@owner/bad/bad"]["state"] == ("required" if enabled else "disabled")
+
+
+def test_listing_chunks_are_budgeted_in_utf16_units(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    listings: list[list[str]] = []
+
+    def record(_root: Path, *args: str, **_kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        if "ls-tree" in args:
+            listings.append(list(args[args.index("--") + 1:]))
+        return subprocess.CompletedProcess(list(args), 0, b"", b"")
+
+    monkeypatch.setattr(committed, "run_git", record)
+    paths = [f"p{index}/" + "\U0001F600" * 24 for index in range(600)]
+    committed.CommitReader(tmp_path, "0" * 40).prefetch(paths)
+    assert sorted(path for chunk in listings for path in chunk) == sorted(paths) and len(listings) > 1
+    for chunk in listings:
+        # About 19k Python characters but 32k UTF-16 code units: Windows counts each emoji as two.
+        assert len(subprocess.list2cmdline(chunk).encode("utf-16-le")) // 2 <= committed._COMMAND_BUDGET
+
+
+def _claims_shared(root: Path, name: str) -> None:
+    write(root / "scripts/service.yaml", TOOL.format(name=name, project=name, commands=f"{name}, shared", dependencies=""))
+    write(root / "app/pyproject.toml", f'[project]\nname = "{name}"\nversion = "1.0"\n[project.scripts]\n{name} = "x:main"\nshared = "x:main"\n')
+
+
+@pytest.mark.parametrize("alpha_selection", ["two-enabled-aliases", "enabled-and-disabled-aliases", "disabled", "malformed-alias"])
+def test_a_shared_command_blocks_every_claimant_whatever_its_state(adopter: tuple[Path, Path], alpha_selection: str) -> None:
+    harness, source = adopter
+    _claims_shared(source / "plugins/alpha", "alpha")
+    tool(source, "plugins/gamma", "gamma")
+    _claims_shared(source / "plugins/gamma", "gamma")
+    if alpha_selection == "malformed-alias":
+        shutil.copytree(source / "plugins/alpha", source / "alias/plugins/alpha")
+        market, path = {"name": "adopter-alias", "plugins": [{"name": "alpha", "source": "./plugins/alpha"}]}, source / "alias"
+    else:
+        market, path = {"name": "adopter-alias", "plugins": [{"name": "alpha", "source": "./alpha"}]}, source / "plugins"
+    write(path / ".github/plugin/marketplace.json", market)
+    commit(source)
+    settings_path = harness / ".github/copilot/settings.json"
+    settings = json.loads(settings_path.read_text(encoding="utf-8"))
+    settings["extraKnownMarketplaces"]["adopter-alias"] = {"source": {"source": "directory", "path": str(path)}}
+    settings["enabledPlugins"] = {
+        "two-enabled-aliases": {"alpha@adopter-alias": True, "alpha@adopter-local": True},
+        "enabled-and-disabled-aliases": {"alpha@adopter-alias": True, "alpha@adopter-local": False},
+        "disabled": {"alpha@adopter-local": False},
+        "malformed-alias": {"alpha@adopter-alias": True, "alpha@adopter-local": False},
+    }[alpha_selection] | {"gamma@adopter-local": True}
+    write(settings_path, settings)
+    rows = by_id(plan(harness, platform="linux"))
+    gamma = rows["plugin:gamma@owner/adopter/gamma"]
+    assert gamma["state"] == "conflict" and "command:shared" in cast("list[str]", gamma["conflicts"])
+    alpha = [row for key, row in rows.items() if key.startswith("plugin:alpha@") or key.startswith("alpha@")]
+    assert alpha and all(row["state"] != "required" for row in alpha)
+    assert any("command:shared" in cast("list[str]", row.get("conflicts", [])) for row in alpha)

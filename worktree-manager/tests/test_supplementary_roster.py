@@ -134,6 +134,29 @@ def test_conflicts_platform_and_cycles(adopter: tuple[Path, Path]) -> None:
     assert rows["plugin:alpha@owner/adopter/alpha"]["state"] == "not-applicable"
 
 
+def test_platform_exclusive_variants_sharing_a_command_do_not_conflict(adopter: tuple[Path, Path]) -> None:
+    harness, source = adopter
+    tool(source, "plugins/gamma", "gamma")
+    variant = TOOL.format(name="{name}", project="{name}", commands="{name}, shared", dependencies="") + "    platforms: [{os}]\n"
+    write(source / "plugins/alpha/scripts/service.yaml", variant.format(name="alpha", os="linux"))
+    write(source / "plugins/gamma/scripts/service.yaml", variant.format(name="gamma", os="windows"))
+    for name in ("alpha", "gamma"):
+        write(source / f"plugins/{name}/app/pyproject.toml", f'[project]\nname = "{name}"\nversion = "1.0"\n[project.scripts]\n{name} = "x:main"\nshared = "x:main"\n')
+    commit(source)
+    alpha, beta, gamma = (f"plugin:{n}@owner/adopter/{n}" for n in ("alpha", "beta", "gamma"))
+    rows = by_id(plan(harness, platform="linux"))
+    assert (rows[alpha]["state"], rows[beta]["state"], rows[gamma]["state"]) == ("required", "required", "not-applicable")
+    assert "conflicts" not in rows[alpha]
+    rows = by_id(plan(harness, platform="windows"))
+    assert (rows[alpha]["state"], rows[gamma]["state"]) == ("not-applicable", "required")
+    assert "conflicts" not in rows[gamma]
+    # Both applicable here: the same shared command is a conflict for both.
+    write(source / "plugins/gamma/scripts/service.yaml", variant.format(name="gamma", os="linux"))
+    commit(source)
+    rows = by_id(plan(harness, platform="linux"))
+    assert (rows[alpha]["state"], rows[gamma]["state"]) == ("conflict", "conflict")
+
+
 def test_cycle_rejection_cascades_to_dependents(adopter: tuple[Path, Path]) -> None:
     harness, source = adopter
     write(source / "plugins/alpha/scripts/service.yaml", TOOL.format(

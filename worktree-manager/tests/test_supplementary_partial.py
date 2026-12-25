@@ -175,3 +175,32 @@ def test_an_unreadable_alias_of_a_known_identity_makes_it_malformed_not_installa
     code, message = supplementary.which(fx.ctx, "alpha", fx.harness)
     assert code == supplementary.EXIT_FAILED and "cannot be installed" in message and "malformed" in message
     assert "supplementary install" not in message
+
+
+def test_a_command_shared_with_conflicted_aliases_blocks_a_third_registration(fx: Fixture) -> None:
+    # Two aliases of alpha conflict with each other; gamma, a third registration of the same command,
+    # must not become the sole remaining claimant and install it.
+    for name in ("alpha", "gamma"):
+        write(fx.source / f"plugins/{name}/scripts/service.yaml", TOOL.format(
+            name=name, project=name, commands=f"{name}, shared", dependencies="",
+        ))
+        write(fx.source / f"plugins/{name}/app/pyproject.toml", (
+            f'[project]\nname = "{name}"\nversion = "1.0"\n[project.scripts]\n{name} = "x:main"\nshared = "x:main"\n'
+        ))
+    write(fx.source / "plugins/.github/plugin/marketplace.json", {
+        "name": "adopter-alias", "plugins": [{"name": "alpha", "source": "./alpha"}],
+    })
+    commit(fx.source)
+    path = fx.harness / ".github/copilot/settings.json"
+    settings = json.loads(path.read_text(encoding="utf-8"))
+    settings["extraKnownMarketplaces"]["adopter-alias"] = {"source": {"source": "directory", "path": str(fx.source / "plugins")}}
+    settings["enabledPlugins"]["alpha@adopter-alias"] = True
+    write(path, settings)
+    plan = supplementary.build_plan(fx.ctx, fx.harness, qualify=ready)
+    assert plan.items[ALPHA].state == "conflict" and plan.items[GAMMA].state == "conflict"
+    assert "reserved command:shared" in plan.items[GAMMA].reasons
+    code, report = fx.install(GAMMA)
+    assert code == supplementary.EXIT_BLOCKED and actions(report)[GAMMA] == "blocked"
+    assert supplementary.load_receipts(fx.ctx) == {}
+    code, message = supplementary.which(fx.ctx, "shared", fx.harness)
+    assert code == supplementary.EXIT_FAILED and "cannot be installed" in message and "supplementary install" not in message

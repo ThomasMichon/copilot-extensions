@@ -46,7 +46,9 @@ extensions:
   a fresh process, then scoped to their owner: the selection is
   `source-unavailable` (or `disabled`), and an unreadable repository manifest
   or registration makes the whole repository `source-unavailable` (a partly
-  read repository would look like absent registrations to retire).
+  read repository would look like absent registrations to retire). Failure
+  markers are scoped to one plan; cached bytes are kept, failures are retried
+  by the next plan. Listing chunks are budgeted in Windows UTF-16 code units.
 
 ### Repository contribution manifest
 
@@ -77,6 +79,10 @@ Each entry is the same `service.yaml` shape. No directory globbing.
 - The installed application name is `<name>`; it must not collide with a
   first-party application, another selected installable or a command owner.
   Collisions are a `conflict` outcome for every participant, not a winner.
+  Every row applicable to this platform that parsed a name or commands is a
+  claimant whatever its state (malformed, conflict, disabled); rows whose
+  platforms exclude this host claim nothing, so platform-exclusive variants may
+  share a command. Rows of one qualified identity are one claimant.
 - Several selections of one qualified identity (aliases of one repository)
   merge by one rule (`supplementary_roster.merged_state`), applied by the
   roster, install, `which` and retire alike: all disabled is `disabled`; any

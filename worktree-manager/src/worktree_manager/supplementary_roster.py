@@ -577,19 +577,40 @@ def _repository_rows(
         outcomes[key] = {"state": "listed", **binding.describe(), "installables": len(found)}
     return rows, outcomes
 
-def _mark_conflicts(active: list[dict[str, object]], reserved_names: frozenset[str], reserved_commands: frozenset[str]) -> None:
+def _mark_conflicts(
+    rows: list[dict[str, object]], platform: str, reserved_names: frozenset[str], reserved_commands: frozenset[str],
+) -> None:
+    """Every row applicable to ``platform`` that names an application or commands is a claimant.
+
+    Platform-exclusive variants never coexist on one host, so a row whose parsed platforms exclude
+    this one claims nothing. A malformed, conflicted or disabled registration still claims what it parsed, so
+    a shared name or command blocks every claimant rather than letting the remaining one install.
+    Rows of one qualified identity (aliases of one registration) are one claimant; a duplicated
+    identity among candidates is itself a claim conflict. Only candidates change state; every
+    claimant records the claim.
+    """
     claims: dict[tuple[str, str], list[dict[str, object]]] = {}
-    for row in active:
-        claims.setdefault(("id", str(row["id"])), []).append(row)
-        claims.setdefault(("name", str(row["name"])), []).append(row)
-        for command in _strings(row, "commands"):
-            claims.setdefault(("command", command), []).append(row)
+    for row in rows:
+        platforms = row.get("platforms")
+        if row["state"] == "not-applicable" or (isinstance(platforms, list) and platform not in platforms):
+            continue
+        if row["state"] == "candidate":
+            claims.setdefault(("id", str(row["id"])), []).append(row)
+        if row.get("name"):
+            claims.setdefault(("name", str(row["name"])), []).append(row)
+        commands = row.get("commands")
+        for command in commands if isinstance(commands, list) else []:
+            claims.setdefault(("command", str(command)), []).append(row)
     for (kind, value), owners in claims.items():
         reserved = (kind == "name" and value in reserved_names) or (kind == "command" and value in reserved_commands)
-        if len({id(o) for o in owners}) > 1 or reserved:
+        claimants: set[object] = {id(o) for o in owners} if kind == "id" else {str(o["id"]) for o in owners}
+        if len(claimants) > 1 or reserved:
             for owner in owners:
-                owner["state"] = "conflict"
-                cast("list[str]", owner.setdefault("conflicts", [])).append(f"{kind}:{value}")
+                if owner["state"] == "candidate":
+                    owner["state"] = "conflict"
+                recorded = cast("list[str]", owner.setdefault("conflicts", []))
+                if f"{kind}:{value}" not in recorded:
+                    recorded.append(f"{kind}:{value}")
 
 
 def _cycles(active: dict[str, dict[str, object]]) -> set[str]:
@@ -640,7 +661,7 @@ def resolve(
         if row["state"] == "candidate" and platform not in _strings(row, "platforms"):
             row["state"] = "not-applicable"
     _mark_conflicts(
-        [row for row in rows if row["state"] == "candidate"],
+        rows, platform,
         frozenset(reserved_names) | first_party, frozenset(reserved_commands) | first_party,
     )
     while True:
