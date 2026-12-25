@@ -29,7 +29,7 @@ Use an absolute JSON reference. For example, one configured GitHub repository:
   "profile": "repository-local/v1",
   "root": "/data/pr-cache",
   "namespace": "installation-a",
-  "interval": 5,
+  "interval": 30,
   "operation_seconds": 60,
   "drain_timeout": 60,
   "repository_cache": {

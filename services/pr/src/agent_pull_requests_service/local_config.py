@@ -368,7 +368,7 @@ class LocalHostConfig:
     root: Path
     namespace: str
     repositories: RepositoryConfig
-    interval: int = 5
+    interval: int = 30
     operation_seconds: int = 60
     drain_timeout: int = 60
     workspaces: None = None
@@ -559,7 +559,7 @@ class LocalHostConfig:
             )
         config = cls(
             root, value["namespace"], repositories,
-            _seconds(value.get("interval", 5)), _seconds(value.get("operation_seconds", 60)),
+            _seconds(value.get("interval", 30)), _seconds(value.get("operation_seconds", 60)),
             _seconds(value.get("drain_timeout", 60)),
             filtered=filtered, filtered_groups=filtered_v2,
             reviewer_actions=reviewer_actions,

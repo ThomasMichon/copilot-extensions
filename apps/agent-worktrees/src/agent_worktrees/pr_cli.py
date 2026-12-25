@@ -502,7 +502,7 @@ def cmd_pr_watch_dispatch(argv: list[str]) -> int:
         p.add_argument(
             "--timeout", type=float, default=3600.0, help="max seconds to block (0 = no limit)"
         )
-        p.add_argument("--interval", type=float, default=20.0, help="poll interval seconds")
+        p.add_argument("--interval", type=float, default=30.0, help="poll interval seconds")
         p.add_argument("--json", action="store_true", help="emit only the result JSON")
         p.add_argument("--foreground-only", action="store_true",
                        help="Finite caller-owned read wait; no durable worktree responsibility is acquired")

@@ -806,7 +806,7 @@ def run_wait(
     json_mode = bool(getattr(args, "json", False))
     root = resolve_state_root(explicit=state_root)
     try:
-        interval = float(getattr(args, "interval", 15.0))
+        interval = float(getattr(args, "interval", 30.0))
         timeout = float(getattr(args, "timeout", 600.0))
         if not math.isfinite(interval) or interval < 0 or not math.isfinite(timeout) or timeout < 0:
             raise ValueError("wait --interval and --timeout must be finite and non-negative")
@@ -837,6 +837,8 @@ def run_wait(
         baseline_cursor = since_cursor
         last_status: dict[str, Any] | None = None
         last_snap: PRSnapshot | None = None
+        prev_cursor: str | None = None
+        unchanged_polls = 0
         matched: list[str] = []
         timed_out = False
 
@@ -938,7 +940,11 @@ def run_wait(
             if remaining <= 0:
                 timed_out = True
                 break
-            sleep_fn(min(interval, remaining))
+            cur_cursor = snapshot_cursor(snap)
+            unchanged_polls = unchanged_polls + 1 if prev_cursor == cur_cursor else 0
+            prev_cursor = cur_cursor
+            from .worktree_author_parsers import next_wait_sleep
+            sleep_fn(min(next_wait_sleep(interval, unchanged_polls), remaining))
     except (ValueError, RuntimeError, ProtocolError, OSError) as exc:
         emit_error(str(exc), json_mode=json_mode, repo=getattr(args, "repo", None), number=getattr(args, "number", None), exc=exc)
         return 2 if isinstance(exc, ValueError) else 1
