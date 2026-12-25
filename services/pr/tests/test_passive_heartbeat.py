@@ -179,7 +179,11 @@ def test_rolling_budget_replacement_publishes_truthful_coverage(
         elif mode == "partition":
             assert all(
                 not row["complete"] and row["outcome"] == "partial" and row["backlog"] > 0
-                and row["watermark"] == now and row["last_success"] == now
+                and (
+                    row["watermark"] == now and row["last_success"] == now
+                    if stage != "pre_retry"
+                    else start < row["watermark"] < now and row["last_success"] == row["watermark"]
+                )
                 for row in value["coverage"]
             )
         else:
@@ -187,12 +191,12 @@ def test_rolling_budget_replacement_publishes_truthful_coverage(
                 not row["complete"] and row["outcome"] == "unavailable"
                 and row["limiting_reason"] == "local_admission"
                 and row["next_eligible_at"] == start + run.WINDOW
-                and row["watermark"] == start + 10 and row["last_success"] == start + 10
+                and row["watermark"] == start + 15 and row["last_success"] == start + 15
                 for row in value["coverage"]
             )
             if stage in ("midpoint", "pre_retry"):
                 assert all(
-                    row["oldest_age_seconds"] >= now - (start + 10) > 2 * run.INTERVAL
+                    row["oldest_age_seconds"] >= now - (start + 15) > 2 * run.INTERVAL
                     for row in value["coverage"]
                 )
         assert fresh_coverage(value, expected_repository_keys=keys) is covered

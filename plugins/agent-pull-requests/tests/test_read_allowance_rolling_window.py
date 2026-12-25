@@ -117,10 +117,14 @@ def identities() -> tuple[RepositoryIdentity, ...]:
 
 
 class SyntheticNative:
-    def __init__(self, admission: RollingWindowAdmission, repos: Iterable[RepositoryIdentity]) -> None:
+    def __init__(
+        self, admission: RollingWindowAdmission, repos: Iterable[RepositoryIdentity],
+        *, on_github_batch_entry: Callable[[], None] | None = None,
+    ) -> None:
         self.admission = admission
         self.repos = {repo.provider: repo for repo in repos}
         self.open_numbers = {provider: list(range(1, 7)) for provider in self.repos}
+        self._on_github_batch_entry = on_github_batch_entry
 
     def _snapshot(self, provider: str, number: int) -> Document:
         identity = self.repos[provider]
@@ -163,6 +167,8 @@ class SyntheticNative:
                 "outcome": "complete", "pages": 1, "error": "", "max_pages": 4, "max_pulls": 200,
             })
         assert argv[1:3] == ["pr-watch", "snapshot-batch"]
+        if self._on_github_batch_entry is not None:
+            self._on_github_batch_entry()
         numbers = tuple(int(number) for number in argv[4:argv.index("--config")])
         read, decision = self.admission.launch(argv, numbers)
         assert read.provider == "github"
@@ -201,11 +207,14 @@ class LocalConnector:
 
 
 class Cadence:
-    """Release each poll or coalesced wake without waiting on real time."""
+    """Release each poll or coalesced wake while honoring virtual deadlines and cooldowns."""
 
-    def __init__(self) -> None:
+    def __init__(self, clock: Clock) -> None:
+        self.clock = clock
         self.parked: asyncio.Queue[None] = asyncio.Queue()
         self.advance: asyncio.Queue[bool | None] = asyncio.Queue()
+        self.next_deadline: int = clock() + INTERVAL
+        self.cooldowns: list[float] = []
 
     async def wait(
         self, tasks: set[asyncio.Task[None]], *, timeout: float | None = None,
@@ -213,8 +222,11 @@ class Cadence:
     ) -> tuple[set[asyncio.Task[None]], set[asyncio.Task[None]]]:
         expect_wake = None
         if timeout == INTERVAL and return_when == asyncio.FIRST_COMPLETED:
+            self.next_deadline = self.clock() + INTERVAL
             self.parked.put_nowait(None)
             expect_wake = await self.advance.get()
+            if expect_wake is False:
+                assert self.clock() >= self.next_deadline, "poll released before its virtual deadline"
             timeout = 0
         done, pending = await asyncio.wait(tasks, timeout=timeout, return_when=return_when)
         if expect_wake is not None:
@@ -227,6 +239,9 @@ class Cadence:
             done, _ = await asyncio.wait({task}, timeout=0)
             if done:
                 return task.result()
+            if timeout is not None and timeout > 0:
+                self.cooldowns.append(timeout)
+                self.clock.now += int(timeout) if float(timeout).is_integer() else int(timeout) + 1
             raise asyncio.TimeoutError
         finally:
             if not task.done():
@@ -290,14 +305,27 @@ def assert_no_pre_send_work(
 async def exercise(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: Mode, check: StatusCheck | None = None,
 ) -> None:
-    clock, cadence = Clock(), Cadence()
+    clock = Clock()
+    cadence = Cadence(clock)
     partition = mode == "partition"
     admission = RollingWindowAdmission(
         clock, cap=280 if partition else 100, rebuild_threshold=150 if partition else 100,
     )
     admission.seed(145 if partition else 94)
     repos = identities()
-    native = SyntheticNative(admission, repos)
+    store = ReplayStore(
+        tmp_path, "test", clock=clock, repository_cache=True, repository_continuing=True,
+        github_snapshot_batches=True,
+    )
+    store.provision()
+    assert json.loads(store.path.read_bytes())["repository_cache"]["repositories"] == []
+    fence_checked_at_entry: list[int] = []
+
+    def assert_fence_pending_at_entry() -> None:
+        assert not BatchAdmission(store).allowed(scope(repos[0]), query=True, expires_at=clock() + 60)
+        fence_checked_at_entry.append(clock())
+
+    native = SyntheticNative(admission, repos, on_github_batch_entry=assert_fence_pending_at_entry)
     fence_begins: list[tuple[int, str]] = []
     original_begin = BatchAdmission.begin
 
@@ -316,12 +344,6 @@ async def exercise(
         **vars(asyncio), "wait": cadence.wait, "wait_for": cadence.wait_for,
     }))
     monkeypatch.setattr(watch_service, "time", SimpleNamespace(monotonic=clock))
-    store = ReplayStore(
-        tmp_path, "test", clock=clock, repository_cache=True, repository_continuing=True,
-        github_snapshot_batches=True,
-    )
-    store.provision()
-    assert json.loads(store.path.read_bytes())["repository_cache"]["repositories"] == []
     config = read_allowance.ReadAllowanceConfig(3 if partition else 1)
     observations = tuple(NativeObservationBinding(
         repo.key, repo.repo, sys.executable, (sys.executable,), (sys.executable, repo.provider),
@@ -351,17 +373,21 @@ async def exercise(
             for numbers in native.open_numbers.values():
                 numbers.remove(6)
             admission.race = ("github", "watch")
-        clock.now += 10
+        clock.now = START + 10
         burst(service, repos, number=5)
         await cadence.next_cycle(observer, webhook=True)
+        # Healthy burst honors min_wake_interval (15s after START).
+        first_burst_cycle = START + 15
+        assert clock() == first_burst_cycle and cadence.cooldowns[-1] == 5
         assert not service.observer.last_cycle_needs_hint_followup
-        assert {read.provider for read in admission.launches if read.instant == clock()
+        assert {read.provider for read in admission.launches if read.instant == first_burst_cycle
                 and read.lane == "inventory"} == {"github", "gitea"}
         first_holds = deferrals(service)
 
-        clock.now += 10
+        clock.now = cadence.next_deadline
+        second_cycle = clock()
         await cadence.next_cycle(observer)
-        assert_no_pre_send_work(admission, first_holds, held_since=START + 10)
+        assert_no_pre_send_work(admission, first_holds, held_since=first_burst_cycle)
         retry = START + WINDOW
         expected_rebuild = {
             (repo.provider, "rebuild"): ("allowance_partition" if partition
@@ -374,58 +400,73 @@ async def exercise(
         assert BatchAdmission(store).allowed(scope(repos[0]), query=True, expires_at=clock() + 60)
         if partition:
             assert all(not row["complete"] and row["backlog"] > 0 for row in rows(service).values())
-            assert all(row["watermark"] == clock() for row in rows(service).values())
+            assert all(row["watermark"] == second_cycle for row in rows(service).values())
         else:
             assert set(held) == {(repo.provider, lane) for repo in repos
                                  for lane in ("inventory", "watch", "rebuild", "reconcile")}
             assert all(value == ("rolling_request_cap_exceeded", retry) for value in held.values())
             assert not service.status()["ready"] and service.observer.has_pending_refresh_hints()
             refusal, = admission.native_refusals
-            assert (refusal.instant, refusal.provider, refusal.lane) == (START + 10, "github", "watch")
+            assert (refusal.instant, refusal.provider, refusal.lane) == (first_burst_cycle, "github", "watch")
             assert 5 in refusal.numbers
             assert all(row["limiting_reason"] == "local_admission" and row["next_eligible_at"] == retry
                        for row in rows(service).values())
         if check is not None:
             await check(service, clock(), "partition" if partition else "exhausted")
 
-        for offset in (30, 40):
-            clock.now = START + offset
+        for burst_index in range(2):
+            expected_wake = (
+                clock() + 15 if partition else cadence.next_deadline
+            )
+            clock.now += 10
+            expected_cooldown = expected_wake - clock()
             burst(service, repos, number=6 if partition else 4)
             await cadence.next_cycle(observer, webhook=True)
+            assert clock() == expected_wake and cadence.cooldowns[-1] == expected_cooldown
             assert not service.observer.last_cycle_needs_hint_followup
             assert deferrals(service) == held
-            assert_no_pre_send_work(admission, held, held_since=START + 20)
+            assert_no_pre_send_work(admission, held, held_since=second_cycle)
             if partition:
                 assert {provider for provider, row in rows(service).items()
                         if row["watermark"] == clock()} == {"github", "gitea"}
-                if offset == 30:
+                if burst_index == 0:
                     assert {read.provider for read in admission.grants if read.instant == clock()
                             and read.lane == "watch" and 6 in read.numbers} == {"github", "gitea"}
             else:
                 assert service.observer.has_pending_refresh_hints()
                 assert not service.status()["ready"]
-        scheduled_polls = list(range(START + INTERVAL, retry, INTERVAL))
-        assert START + WINDOW // 2 in scheduled_polls
-        for poll_instant in (*scheduled_polls, retry - 1):
-            clock.now = poll_instant
+
+        midpoint_checked = False
+        while cadence.next_deadline < retry:
+            clock.now = cadence.next_deadline
             await cadence.next_cycle(observer)
             assert deferrals(service) == held
-            assert_no_pre_send_work(admission, held, held_since=START + 20)
+            assert_no_pre_send_work(admission, held, held_since=second_cycle)
             if partition:
                 assert {provider for provider, row in rows(service).items()
                         if row["watermark"] == clock()} == {"github", "gitea"}
             else:
                 assert not service.status()["ready"]
-            if check is not None and poll_instant in (START + WINDOW // 2, retry - 1):
-                await check(service, clock(), "midpoint" if poll_instant == START + WINDOW // 2 else "pre_retry")
+            if check is not None and not midpoint_checked and clock() >= START + WINDOW // 2:
+                midpoint_checked = True
+                await check(service, clock(), "midpoint")
+        assert midpoint_checked or check is None
+
+        # Sample pre-retry state passively at retry - 1 without forcing a premature poll.
+        clock.now = retry - 1
+        assert deferrals(service) == held
+        assert_no_pre_send_work(admission, held, held_since=second_cycle)
+        if check is not None:
+            await check(service, clock(), "pre_retry")
         assert service.webhook_status()["accepted"] == 3
         assert service.webhook_status()["coalesced"] == 24
         assert cursor.read_bytes() == durable
 
-        turnover = retry
-        for instant in range(turnover, turnover + 12 * INTERVAL, INTERVAL):
-            clock.now = instant
-            await cadence.next_cycle(observer)  # No recovery webhook or restart.
+        turnover = cadence.next_deadline
+        assert turnover >= retry
+        for _ in range(12):
+            clock.now = cadence.next_deadline
+            await cadence.next_cycle(observer)  # First eligible scheduled poll, no restart.
             if all(row["complete"] for row in rows(service).values()):
                 break
         coverage = rows(service)
@@ -459,17 +500,18 @@ async def exercise(
             if read.provider == "github" and read.lane != "inventory"
         ]
         assert [instant for instant, _ in fence_begins] == github_batch_instants
+        assert fence_checked_at_entry == github_batch_instants
         if partition:
             assert any(
-                read.instant == START + 10 and read.provider == "github" and read.lane == "rebuild"
+                read.instant == first_burst_cycle and read.provider == "github" and read.lane == "rebuild"
                 for read in admission.previews
             )
             assert not any(
-                read.instant == START + 10 and read.provider == "github" and read.lane == "rebuild"
+                read.instant == first_burst_cycle and read.provider == "github" and read.lane == "rebuild"
                 for read in admission.launches
             )
         else:
-            assert (START + 10) in [instant for instant, _ in fence_begins]
+            assert first_burst_cycle in fence_checked_at_entry
         assert BatchAdmission(store).allowed(scope(repos[0]), query=True, expires_at=clock() + 60)
         admission.assert_bounded()
         if check is not None:
