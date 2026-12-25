@@ -236,3 +236,36 @@ def test_v3_report_root_only_switch_rate_and_unclosed_tools_turns_aggregation(
     md = render_markdown_report(report)
     assert "1 unclosed tools" in md
     assert "1 unclosed turns (1 ended mid-turn)" in md
+
+
+def test_v3_nonfinite_exit_code_and_truncated_assistant_message_mid_turn(
+    tmp_path: Path,
+) -> None:
+    from agent_logger.analytics_behavior import _signed_int
+
+    assert _signed_int(float("inf")) is None
+    assert _signed_int(float("-inf")) is None
+    assert _signed_int(float("nan")) is None
+
+    # Truncated journal: assistant.turn_start -> assistant.message with no turn_end
+    events: list[dict[str, Any]] = [
+        {
+            "type": "session.start",
+            "timestamp": "2026-12-20T12:00:00Z",
+            "data": {"sessionId": "sess-trunc", "selectedModel": "model-a"},
+        },
+        {
+            "type": "assistant.turn_start",
+            "timestamp": "2026-12-20T12:00:01Z",
+            "data": {"turnId": "1"},
+        },
+        {
+            "type": "assistant.message",
+            "timestamp": "2026-12-20T12:00:02Z",
+            "data": {"content": "Working on it..."},
+        },
+    ]
+    doc = analyze_session(_write_session(tmp_path / "session-state", "sess-trunc", events))
+    assert doc["health"]["unclosed_turns"] == 1
+    assert doc["health"]["ended_mid_turn"] is True
+    assert doc["behavior"]["dangling_obligations"]["ended_mid_turn"] is True

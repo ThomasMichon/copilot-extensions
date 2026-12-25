@@ -852,10 +852,10 @@ def _analyze_prepared_session(
     uncompleted_subagents = max(0, subagents_started - subagents_completed)
     orphaned_subagents = len(pending_subagents)
     unclosed_turns = max(0, turn_start_count - turn_end_count)
-    ended_mid_turn = last_event_type in (
-        "assistant.turn_start",
-        "tool.execution_start",
-        "user.message",
+    ended_mid_turn = (
+        bool(open_turns)
+        or unclosed_turns > 0
+        or last_event_type in ("assistant.turn_start", "tool.execution_start", "user.message")
     )
     unfinished_autopilot = entered_autopilot and task_complete_count == 0
     behavior_out = behavior.finalize(

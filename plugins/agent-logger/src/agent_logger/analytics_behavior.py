@@ -18,6 +18,7 @@ paths, or raw agent UUIDs are retained or exported.
 from __future__ import annotations
 
 import hashlib
+import math
 import re
 from collections import Counter
 from dataclasses import dataclass, field
@@ -179,7 +180,7 @@ def _signed_int(raw: Any) -> int | None:
     if isinstance(raw, int):
         return raw
     if isinstance(raw, float):
-        return int(raw)
+        return int(raw) if math.isfinite(raw) else None
     if isinstance(raw, str):
         try:
             return int(raw.strip())
