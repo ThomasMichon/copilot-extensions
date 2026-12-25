@@ -68,6 +68,29 @@ def _state_home(environment: dict[str, str] | None = None) -> Path:
     return Path(env.get(variable) or Path.home())
 
 
+def read_install_footprint(home: Path) -> str:
+    """Read the strict selector without importing application construction code."""
+    path = home / ".copilot-extensions" / "install-footprint"
+    try:
+        for member, is_expected in ((path.parent, stat.S_ISDIR), (path, stat.S_ISREG)):
+            info = member.lstat()
+            if not is_expected(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+                raise ValueError(f"invalid install footprint selector: {member} must be an ordinary path")
+        with path.open("rb") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise ValueError(f"install footprint selector must be a regular file: {path}")
+            value = stream.read(9)
+    except FileNotFoundError:
+        value = b"legacy"
+    if value in (b"new", b"new\n", b"new\r\n"):
+        return "new"
+    if value in (b"legacy", b"legacy\n", b"legacy\r\n"):
+        return "legacy"
+    raise ValueError(
+        f"invalid install footprint selector {path}: expected 'new' or 'legacy', found {value!r}"
+    )
+
+
 def legacy_plugin_root(
     plugin_id: str, *, environment: dict[str, str] | None = None,
 ) -> Path:
@@ -547,16 +570,22 @@ def _resolve_shared_application_slot(
     Returns ``(handled, slot)``. When ``handled`` is ``True``, the caller must
     return ``slot`` directly and must not fall back to a legacy root.
     """
-    from ._dual_layout_fs import check_ordinary_path
-    from .application_footprints import install_footprint
     from .footprint_follow import recovery_hold
 
     home = _state_home(environment)
     try:
         if recovery_hold(home) is not None:
             return True, None
-        if install_footprint(home) != "new":
+        if read_install_footprint(home) != "new":
             return False, None
+        if plugin_id == "agent-worktrees":
+            # The Worktrees entrypoint also requires opt-in in its launch profile.
+            env = os.environ if environment is None else environment
+            profile = Path(env.get("USERPROFILE" if os.name == "nt" else "HOME", ""))
+            if not profile.is_absolute() or (profile != home and read_install_footprint(profile) != "new"):
+                return True, None
+        from ._dual_layout_fs import check_ordinary_path
+
         suite = home / ".copilot-extensions"
         if os.path.lexists(suite / "marketplaces"):
             return True, None
@@ -588,7 +617,7 @@ def _resolve_shared_application_slot(
         if not stat.S_ISREG(complete.lstat().st_mode) or _slot_python(app_slot) is None:
             return True, None
         return True, app_slot
-    except (OSError, UnicodeDecodeError, ValueError):
+    except (OSError, ImportError, UnicodeDecodeError, ValueError):
         return True, None
 
 
@@ -632,8 +661,15 @@ def resolve_installed_plugin_slot(
     if namespaced_root is not None:
         return _select_complete_slot(namespaced_root)
     env = os.environ if environment is None else environment
-    if (environment is not None or allow_shared_application) and env.get("COPILOT_EXTENSIONS_CONTEXT"):
-        return None
+    if env.get("COPILOT_EXTENSIONS_CONTEXT"):
+        if environment is not None:
+            return None
+        if allow_shared_application:
+            try:
+                if read_install_footprint(_state_home(environment)) == "new":
+                    return None
+            except (OSError, ValueError):
+                return None
     if _namespaced_transition_blocks_legacy(plugin_id, environment=environment):
         return None
     legacy_root = legacy_plugin_root(plugin_id, environment=environment)

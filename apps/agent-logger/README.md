@@ -431,8 +431,9 @@ optional background-chronicling core with its session-source + log-sink seams.
    then install the 4-hourly timer (`scripts\install.ps1 install` on Windows or
    `scripts/install.sh install` on Linux/WSL).
    To publish host-side provider rescues through a single-writer,
-   compare-and-set `local` filesystem target, run
-   `session-sync rescue-push --rescue-root <provider-state>/rescues`.
+   compare-and-set `local` filesystem target, see
+   [Provider rescue source](docs/architecture.md#provider-rescue-source) for
+   host-qualified publication and legacy compatibility.
    Use `--verbose` to see exact older/revalidation/rejected reasons. The
    checkpoint is `$AGENT_LOGGER_HOME/rescue-sync/checkpoint.json`; removing it
    resets ingest ordering without deleting destination evidence. Provider container renames

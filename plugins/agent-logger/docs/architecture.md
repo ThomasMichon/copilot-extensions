@@ -241,9 +241,29 @@ provenance/<session-uuid>.json
 ```
 
 The short-lived projection is created under the agent-logger home and removed
-after `Target.push`. The target namespace is a flat, filesystem-safe venue key
-such as `container-worker-1`, independent of the replaceable container
-instance. Generic additive provenance records provider, venue/target identity,
+after `Target.push`. For qualified publication, use the configured archive host
+of each trusted provider-owned capture root:
+
+```text
+session-sync rescue-push --qualified-rescue-root 'host-a-wsl=/path/to/rescues' --dry-run
+```
+
+The option is repeatable, and `--dry-run` only validates and plans the captures.
+Keep the root bindings under the publisher's control: an archive host comes from
+the explicit binding, not a path component, ambient hostname, or rescued session
+content. The provider-verified container name supplies the other component.
+Missing or ambiguous bindings and noncanonical names refuse qualified
+publication; they never fall back to a flat key. The resulting
+`host-a-wsl.containers/worker-1` leaf is admitted by the same destination identity
+and ownership lock as `session-sync push --source-identity-file`, before the
+existing rescue compare-and-set. A mismatched or unowned nonempty leaf is not
+silently adopted.
+
+Existing explicit `--rescue-root` invocations retain their legacy flat keys
+(such as `container-worker-1`); the modes cannot be combined. Existing flat
+archives remain readable and are not moved, claimed or deduplicated by this
+option. Both keys are independent of the replaceable container instance.
+Generic additive provenance records provider, venue/target identity,
 container lineage, fleet, capture, repository/source repository, optional
 recorded model/interface/origin/source, member hashes, and
 `billing_scope: unknown`; it does not infer usage, cost, or account identity.

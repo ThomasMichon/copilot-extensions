@@ -181,7 +181,9 @@ def installed_engine_command(environment: dict[str, str] | None = None) -> list[
     The shared receipt resolver never accepts PATH or a bare command name.
     An explicit recovery environment must not reuse an inherited stale command.
     """
-    return agent_plugin_runtime.resolve_installed_plugin_command(ENGINE_BIN, environment=environment)
+    return agent_plugin_runtime.resolve_installed_plugin_command(
+        ENGINE_BIN, environment=environment, allow_shared_application=True,
+    )
 
 
 #: In-process base-command override (wins over the env). Set by the Picker's

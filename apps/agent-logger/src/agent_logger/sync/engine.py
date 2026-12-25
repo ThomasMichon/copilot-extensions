@@ -807,12 +807,9 @@ def build_parser() -> argparse.ArgumentParser:
         "rescue-push",
         help="validate and push provider-rescued session evidence",
     )
-    p_rescue.add_argument(
-        "--rescue-root",
-        action="append",
-        required=True,
-        help="provider rescues/ root (repeatable)",
-    )
+    from agent_logger.sync.rescue import add_rescue_source_options
+
+    add_rescue_source_options(p_rescue)
     p_rescue.add_argument(
         "--provider",
         default="agent-containers",
@@ -920,7 +917,8 @@ def main(argv: list[str] | None = None) -> int:
 
             return run_rescue_push(
                 cfg,
-                rescue_roots=args.rescue_root,
+                rescue_roots=args.rescue_root or [],
+                qualified_roots=args.qualified_rescue_root,
                 provider=args.provider,
                 target_prefix=args.target_prefix,
                 dry_run=args.dry_run,

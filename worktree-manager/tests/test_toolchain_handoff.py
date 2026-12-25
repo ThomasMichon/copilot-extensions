@@ -257,12 +257,15 @@ def test_configured_manager_target_remains_visible_in_durable_history(
         id="fixture-request", state="completed", error=None, exit_code=0, log_path=log,
     )
 
-    def resolve(plugin: str, *, environment: dict[str, str]) -> tuple[list[str], Path]:
-        assert plugin == "agent-worktrees" and environment == dict(context)
+    def resolve(
+        plugin: str, *, environment: dict[str, str], allow_shared_application: bool,
+    ) -> tuple[list[str], Path]:
+        assert plugin == "agent-worktrees" and environment == dict(context) and allow_shared_application
         return ["fixture-engine"], engine_root
 
     monkeypatch.setattr(agent_plugin_runtime, "resolve_installed_plugin_invocation", resolve)
-    monkeypatch.setattr(update_driver, "status", lambda: (request,))
+    monkeypatch.setattr(update_driver, "default_root", lambda: tmp_path / ".copilot-extensions" / "update-driver")
+    monkeypatch.setattr(update_driver, "status", lambda **kwargs: (request,))
     monkeypatch.setattr(update_driver_cli, "_source_key", lambda: "fixture-source")
     operation = installation_updates._operations(engine_source=str(engine_root))["agent-index"]
     assert operation["state"] == "succeeded"

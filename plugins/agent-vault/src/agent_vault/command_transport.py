@@ -43,7 +43,7 @@ _READ_SENDER: ContextVar[ReadSender | None] = ContextVar("vault_read_sender", de
 _MUTATION_SENDER: ContextVar[ReadSender | None] = ContextVar("vault_mutation_sender", default=None)
 _PASSWORD_SENDER: ContextVar[ReadSender | None] = ContextVar("vault_password_sender", default=None)
 _KEY_SENDER: ContextVar[ReadSender | None] = ContextVar("vault_key_sender", default=None)
-_SCOPED_READ_ACTIONS = READ_ACTIONS | {"ping"}
+_SCOPED_READ_ACTIONS = READ_ACTIONS | {"ping", "get-readonly"}
 
 
 def has_read_sender() -> bool:

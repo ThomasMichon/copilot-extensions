@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from collections.abc import Callable
 from pathlib import Path
@@ -199,3 +200,61 @@ def test_cached_ensure_spawns_when_fresh_resolution_still_mismatches(
     assert monitor_roots.ensure_status_monitor_running(slot_cache=cache) is True
     assert spawned == [["engine"]]
     assert len(calls) == 3
+
+
+def test_shared_application_monitor_and_picker_use_the_same_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from worktree_manager import mux_daemon_live
+
+    profile = tmp_path / "profile"
+    suite = profile / ".copilot-extensions"
+    root = suite / "apps" / "agent-worktrees"
+    legacy = profile / ".agent-worktrees"
+    for candidate in (root, legacy):
+        slot = candidate / "versions" / "1.0.0"
+        environment = slot / ".venv"
+        python = environment / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+        python.parent.mkdir(parents=True)
+        python.touch()
+        (slot / ".install-complete.json").write_text("{}", encoding="utf-8")
+        (candidate / "current-version").write_text(slot.name, encoding="utf-8")
+    (legacy / "deploy-manifest.json").write_text(json.dumps({
+        "service": "agent-worktrees", "source": {"plugin": "agent-worktrees"},
+    }), encoding="utf-8")
+    (suite / "install-footprint").write_text("new\n", encoding="utf-8")
+    app_slot = root / "versions" / "1.0.0"
+    declaration = app_slot / "application.json"
+    declaration.write_text('{"name":"agent-worktrees"}', encoding="utf-8")
+    monkeypatch.setenv("AGENT_HOME", str(profile))
+    monkeypatch.setenv("HOME", str(profile))
+    monkeypatch.setenv("USERPROFILE", str(profile))
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    monkeypatch.setattr(monitor_roots, "automatic_maintenance_enabled", lambda: True)
+    monkeypatch.setattr(monitor_roots, "status_monitor_enabled", lambda: True)
+    monkeypatch.setattr(
+        monitor_roots, "_spawn_status_monitor",
+        lambda argv: pytest.fail("the selected application already has a live monitor"),
+    )
+    lock = root / "status-monitor.lock"
+    lock.write_text(json.dumps({
+        "pid": os.getpid(), "prefix": str(app_slot / ".venv"), "mux": True,
+    }), encoding="utf-8")
+
+    # Exercise both normal and cached reads of the actual live-lock shape.
+    assert monitor_roots.ensure_status_monitor_running()
+    assert monitor_roots.ensure_status_monitor_running(slot_cache=monitor_roots.EngineSlotCache())
+    assert mux_daemon_live.status_monitor_lock_path() == lock
+    heartbeat = monitor_roots.PickerHeartbeat("sample")
+    try:
+        assert heartbeat._write()
+        assert heartbeat.path.parent == root / "status-monitor-roots.d"
+        assert monitor_roots.live_picker_projects() == {"sample"}
+        assert not (legacy / "status-monitor-roots.d").exists()
+    finally:
+        heartbeat.close()
+
+    declaration.write_text('{"name":"foreign"}', encoding="utf-8")
+    assert monitor_roots.start_picker_monitor_root("sample") is None
+    assert mux_daemon_live.status_monitor_lock_path() is None
+    assert not (legacy / "status-monitor-roots.d").exists()

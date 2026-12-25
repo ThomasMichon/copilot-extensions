@@ -97,6 +97,63 @@ def core_environment(config: HostConfig) -> Iterator[None]:
             os.environ.update(owned)
 
 
+def require_model_policy(config: HostConfig) -> None:
+    """Refuse a configured model policy an older core would silently drop."""
+    if config.prose is None and not config.cpu_queries:
+        return
+    from agent_index.index_config import IndexConfig
+
+    effective = IndexConfig()
+    if config.prose is not None:
+        prose = effective.model_profiles.get("prose")
+        requested = config.prose
+        if prose is None or (
+            prose.model_name, prose.engine_port, prose.query_prefix, prose.max_seq_length,
+        ) != (requested.model, requested.port, requested.query_prefix, requested.max_seq_length):
+            raise NativeRuntimeUnavailable("selected core does not support the configured prose profile")
+    if config.cpu_queries:
+        if not effective.search_in_process or effective.query_device != "cpu":
+            raise NativeRuntimeUnavailable("selected core does not support in-process CPU queries")
+        try:
+            for name in ("torch", "sentence_transformers"):
+                importlib.import_module(name)
+            embedder = importlib.import_module("agent_index_engine.query_embedder")
+            if not callable(getattr(embedder, "InProcessQueryEmbedder", None)):
+                raise ImportError("CPU query embedder is not callable")
+        except (ImportError, OSError, RuntimeError) as exc:
+            raise NativeRuntimeUnavailable(
+                "in-process CPU queries require importable torch, sentence-transformers "
+                "and agent-index-engine in the service runtime"
+            ) from exc
+
+
+def require_isolated_cpu_queries() -> None:
+    """Verify the same isolated interpreter the native deploy launches."""
+    import subprocess
+
+    from agent_index.config import host_runtime_python
+    from agent_procutil import no_window_kwargs
+
+    python = str(host_runtime_python())
+    source = (
+        "import torch, sentence_transformers\n"
+        "from agent_index_engine.query_embedder import InProcessQueryEmbedder\n"
+        "assert callable(InProcessQueryEmbedder)\n"
+    )
+    try:
+        probe = subprocess.run(
+            [python, "-I", "-c", source], capture_output=True, timeout=15,
+            check=False, **no_window_kwargs(),
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise NativeRuntimeUnavailable("isolated CPU query runtime probe could not finish") from exc
+    if probe.returncode:
+        raise NativeRuntimeUnavailable(
+            "in-process CPU query packages must be installed in the isolated successor runtime; "
+            "PYTHONPATH-only dependencies are not supported"
+        )
+
+
 def _require_provider_support() -> None:
     try:
         contract = importlib.import_module("agent_index.indexing.provider_sources")

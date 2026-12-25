@@ -43,13 +43,21 @@ Worker-local credential consumption is selected explicitly as described below.
 
 ## Task progress
 
-On the hosted HTTP endpoint, `/health` advertises
-`task_progress_contract: {"version": 1, "transport": "poll"}`. Use the ID from
-`POST /reindex` to read `GET /tasks/{task_id}`. It returns the durable task
-status, progress stage and percentage, attempt count, and last update time.
-It does not include provider details or errors, and does not enqueue or modify
-work. An unknown ID returns `404`; passive, draining, or unavailable hosts
-return `503`. The endpoint is a snapshot, not an event stream.
+On the hosted HTTP endpoint, `/health` advertises `task_progress_contract`.
+Version 1 with `transport: poll` supports `GET /tasks/{task_id}` using the ID
+from `POST /reindex`. Both the poll response and optional event stream expose
+only the durable task ID, status, stage, percentage, attempt count, and last
+update time. They never enqueue work or return provider details or errors.
+
+When the same contract also advertises `stream_transport: sse`, use
+`GET /tasks/{task_id}/events`. It emits the current snapshot and subsequent
+changed snapshots as `task_progress` events, even when a separate worker
+writes the progress. It may coalesce rapid updates. Streams end on terminal
+state, host drain, service shutdown, or after one minute; a reconnect starts from a fresh
+snapshot, not an event replay. Unknown tasks return `404`; passive, draining,
+busy, or unavailable hosts return `503` before streaming starts.
+Use polling if the host advertises version 1 without SSE. If it advertises
+neither supported capability, detailed progress is unavailable.
 
 ## Generic offline Linux image context
 
@@ -266,6 +274,15 @@ agent-index-service stage --config /absolute/host.yaml --install-root /absolute/
 agent-index-service candidates --config /absolute/host.yaml --install-root /absolute/service-runtime
 ```
 
+For a native CPU query candidate, use `--profile cpu-query` consistently with
+`release describe`, `release verify`, and `stage`. The descriptor adds the
+release's exact `agent-index-engine` wheel to the ordinary five-distribution
+bundle. The platform lock must pin the CPU-only torch and sentence-transformers
+closure. The isolated candidate verifies those imports without loading models
+or starting a server. A CPU query candidate must not replace a completed
+candidate of the same version under the same install root. This profile
+does not opt into GPU packages, select a runtime, or apply to container builds.
+
 The platform-resolved third-party lock requires one exact `==` pin and one or
 more SHA-256 hashes per requirement; no includes, VCS/editable/direct URLs,
 environment markers, duplicate pins or replacements of bundled distributions.
@@ -351,6 +368,18 @@ an absolute `path`; GitHub sources name `github:owner/repo`. Optional `type`,
 duplicate YAML keys/source names, invalid paths, types, ports, limits and
 non-local endpoints are errors. Empty sources are rejected because the current
 core would otherwise synthesize an implicit `git` source.
+
+For a second, 768-dimensional loopback embedding model, set `engine.prose`
+with `model`, optional `port` (default 8422), optional `query_prefix` and
+optional `max_seq_length`. The code and prose vector tables remain distinct.
+The host never starts either external indexing engine. Native runtimes that
+already contain a compatible `agent-index-engine`, `torch` and
+`sentence-transformers` can opt in to `query: {mode: cpu-in-process}` to use
+both model profiles for CPU-local queries without changing indexing placement.
+An unsupported core or missing CPU runtime refuses startup rather than using
+different models or querying the indexing engines. The default service image
+does not include CPU inference dependencies; this configuration does not
+change its governed package closure or authorize a store migration.
 
 `config` validates without importing the hosted stack or creating directories.
 Every operational command requires `--config`; there is no implicit read of
