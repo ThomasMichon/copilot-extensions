@@ -172,6 +172,10 @@ def _plugin_directory(binding: SourceBinding, market: str, plugin: str, expected
         not market or joined == market or joined.startswith(market + "/")
     ):
         raise ValueError("plugin source escapes its marketplace")
+    # Catalog strings become Git paths: an unsafe one is this selection's error, never a Git argument.
+    violation = committed.path_violation(joined) if joined else None
+    if violation is not None:
+        raise ValueError(f"plugin directory {joined!r} {violation}")
     return joined
 
 
@@ -183,9 +187,8 @@ def _check_manifest(binding: SourceBinding, joined: str, plugin: str) -> None:
 
 def _relative(value: object, label: str) -> str:
     if (
-        not isinstance(value, str) or not value or "\\" in value or ":" in value or "\0" in value
-        or PurePosixPath(value).is_absolute()
-        or any(part.lower() in {"", ".", "..", ".git"} for part in value.split("/"))
+        not isinstance(value, str) or "\\" in value or ":" in value or committed.path_violation(value) is not None
+        or any(part.lower() == ".git" for part in value.split("/"))
     ):
         raise Malformed(f"{label} must be a contained relative path")
     return value
@@ -319,6 +322,9 @@ def _registration_rows(
     within: str | None, enabled: bool, cache: dict[str, object], fallback: str,
 ) -> dict[str, object] | None:
     source = {**binding.describe(), **origin, "registration": relative}
+    # A registration that parsed but whose project failed validation keeps its parsed metadata,
+    # so plan and ``which`` attribute its commands; its id stays the selection's fallback.
+    parsed: dict[str, object] = {}
     try:
         raw = _show(binding, relative)
         if raw is None:
@@ -326,14 +332,15 @@ def _registration_rows(
         registration = parse_registration(raw)
         if registration is None:
             return None
+        parsed = dict(registration)
         location = _resolve_project(binding, registration, within, cache)
     except Malformed as error:
-        return _row(fallback, "malformed" if enabled else "disabled", source, error=str(error))
+        return _row(fallback, "malformed" if enabled else "disabled", source, **parsed, error=str(error))
     except (TypeError, AttributeError, KeyError, RecursionError) as error:
         # Defense in depth: an unanticipated shape in adopter bytes is this registration's
         # problem, never a reason to abort planning for its peers.
         detail = f"registration {relative} could not be evaluated: {type(error).__name__}: {error}"
-        return _row(fallback, "malformed" if enabled else "disabled", source, error=detail)
+        return _row(fallback, "malformed" if enabled else "disabled", source, **parsed, error=detail)
     return _row(
         f"{owner}/{registration['name']}", "candidate" if enabled else "disabled", source,
         name=registration["name"], project=registration["project"], project_path=location,
@@ -370,7 +377,7 @@ def _prefetch_projects(registrations: Mapping[SourceBinding, Iterable[str]], cac
             except (Malformed, TypeError, AttributeError, KeyError, RecursionError):
                 continue  # reported per registration when its row is evaluated
             location = locations.get(str(registration["project"])) if registration else None
-            if isinstance(location, str):
+            if isinstance(location, str) and committed.path_violation(location) is None:
                 wanted.setdefault(binding, []).extend(_project_files(location))
     _prefetch(wanted)
 

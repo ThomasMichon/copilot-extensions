@@ -120,3 +120,11 @@ def test_which_never_suggests_installing_a_reserved_command(fx: Fixture) -> None
     code, message = supplementary.which(fx.ctx, "agent-vault", fx.harness)
     assert code == supplementary.EXIT_FAILED and "cannot be installed" in message
     assert "reserved command:agent-vault" in message and "supplementary install" not in message
+
+
+def test_which_attributes_a_command_whose_project_fails_validation(fx: Fixture) -> None:
+    write(fx.source / "plugins/alpha/app/pyproject.toml", '[project]\nname = "alpha"\n[project.scripts]\nalpha = "x:main"\n')
+    commit(fx.source)
+    code, message = supplementary.which(fx.ctx, "alpha", fx.harness)
+    assert code == supplementary.EXIT_FAILED and "alpha is registered by alpha@adopter-local but cannot be installed" in message
+    assert "static [project].version" in message and "unresolved sources" not in message

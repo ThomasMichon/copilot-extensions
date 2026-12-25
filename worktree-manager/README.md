@@ -165,6 +165,11 @@ source. An explicit `install <ID>` whose closure is complete proceeds; a bare
 unresolved source blocks and then reports `partial` (exit 3). Committed source
 bytes are read in batches per pinned commit (one tree listing and one
 `git cat-file --batch` per planning phase) and cached for the process.
+Adopter-supplied paths that are unsafe as Git input (empty, absolute, `.`/`..`,
+leading `-`, NUL or line break) never reach Git: they make only their own
+selection `source-unavailable` (or `disabled`) or registration `malformed`.
+Wrong-typed manifest values are likewise `malformed`, never an exception, and
+a malformed row keeps the commands that did parse so `which` reports its reason.
 `install [ID...] [--dry-run] [--stage]` produces, exports and
 constructs the dependency closure through the same application-footprint
 driver. It only installs into the new footprint and refuses while the

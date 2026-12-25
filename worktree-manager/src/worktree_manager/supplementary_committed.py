@@ -9,6 +9,11 @@ per (repository, commit) for the life of the process, shared by every derivation
 invocation, while each plan still re-binds its fetched default branch. The process-wide cache is
 bounded; every reader a plan touches is additionally retained for that plan (``retained``), so
 however many repositories participate, interleaved reads never lose prefetched blobs.
+
+Paths come from adopter data, so a path unsafe as Git argv or batch input (NUL, line breaks, an
+absolute or drive path, an empty, ``.`` or ``..`` segment, or a segment starting with ``-``) is never
+sent to Git: ``prefetch`` skips it and ``show`` raises ``UnsafePath``, a ``NotRegular`` its callers
+already report per source.
 """
 from __future__ import annotations
 
@@ -17,7 +22,7 @@ from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import subprocess
 
 from agent_procutil import no_window_kwargs
@@ -33,6 +38,26 @@ _TIMEOUT = 120
 
 class NotRegular(ValueError):
     """A committed path exists but is not a regular file (tree, symlink, submodule)."""
+
+
+class UnsafePath(NotRegular):
+    """A requested path is unsafe to pass to Git; it is never read."""
+
+
+def path_violation(path: str) -> str | None:
+    """Why ``path`` is not a safe, contained, repository-relative Git path; ``None`` when it is."""
+    if not path:
+        return "is empty"
+    if any(character in path for character in "\0\n\r"):
+        return "contains a NUL or line break"
+    if PurePosixPath(path).is_absolute() or PureWindowsPath(path).drive or PureWindowsPath(path).is_absolute():
+        return "is absolute"
+    for part in path.split("/"):
+        if part in {"", ".", ".."}:
+            return "has an empty, '.' or '..' segment"
+        if part.startswith("-"):
+            return "has a segment starting with '-'"
+    return None
 
 
 def run_git(root: Path, *args: str, stdin: bytes | None = None, check: bool = True) -> subprocess.CompletedProcess[bytes]:
@@ -58,7 +83,7 @@ class CommitReader:
 
     def prefetch(self, paths: Iterable[str]) -> None:
         """List every unknown path in as few ``ls-tree`` calls as fit, then read their blobs at once."""
-        pending = sorted({path for path in paths if path and path not in self._entries})
+        pending = sorted({path for path in paths if path_violation(path) is None and path not in self._entries})
         chunk: list[str] = []
         size = 0
         for path in pending:
@@ -112,6 +137,9 @@ class CommitReader:
         """A committed regular file's bytes, ``None`` when absent; any other entry raises."""
         if not path:
             return None
+        violation = path_violation(path)
+        if violation is not None:
+            raise UnsafePath(f"committed path {path!r} {violation}")
         if path not in self._entries:
             self.prefetch((path,))
         entry = self._entries[path]

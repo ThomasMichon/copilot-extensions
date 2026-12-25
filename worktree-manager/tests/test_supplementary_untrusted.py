@@ -1,6 +1,7 @@
 """Adopter-controlled bytes of any shape yield a malformed row, never an aborted plan."""
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -195,3 +196,65 @@ def test_registration_templates_stay_valid(adopter: tuple[Path, Path]) -> None:
     write(source / "plugins/alpha/scripts/service.yaml", VALID)
     commit(source)
     assert by_id(plan(harness, platform="linux"))["plugin:alpha@owner/adopter/alpha"]["state"] == "required"
+
+
+UNSAFE = ["x\0y", "x\ny", "x\ry", "-x", "x/-y", "/x", "C:/x", "x//y", "x/./y", "x/../y", ""]
+
+
+@pytest.mark.parametrize("path", UNSAFE)
+def test_unsafe_paths_never_reach_git(adopter: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch, path: str) -> None:
+    from worktree_manager import supplementary_committed as committed
+
+    _harness, source = adopter
+    assert committed.path_violation(path) is not None
+    head = committed.run_git(source, "rev-parse", "HEAD").stdout.decode().strip()
+    calls = _git_calls(monkeypatch)
+    reader = committed.reader(source, head)
+    reader.prefetch([path])
+    assert calls == []
+    if path:
+        with pytest.raises(committed.UnsafePath):
+            reader.show(path)
+    assert calls == []
+    assert committed.path_violation("plugins/alpha/.github/plugin.json") is None
+
+
+@pytest.mark.parametrize("enabled", [True, False], ids=["enabled", "disabled"])
+@pytest.mark.parametrize("field, value", [
+    ("source", "./plugins/x\0y"), ("source", "./plugins/x\ny"), ("source", "./-x"),
+    ("pluginRoot", "plugins\0"), ("pluginRoot", "-plugins"),
+])
+def test_an_unsafe_catalog_path_is_isolated_to_its_selection(
+    adopter: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, enabled: bool, field: str, value: str,
+) -> None:
+    harness, _source = adopter
+    bad = tmp_path / "bad"
+    git(tmp_path, "init", "-q", str(bad))
+    git(bad, "remote", "add", "origin", "https://example.invalid/owner/bad.git")
+    entry = {"name": "bad", "source": value if field == "source" else "./bad"}
+    catalog: dict[str, object] = {"name": "bad-local", "plugins": [entry]}
+    if field == "pluginRoot":
+        catalog["metadata"] = {"pluginRoot": value}
+    write(bad / ".github/plugin/marketplace.json", catalog)
+    commit(bad)
+    settings_path = harness / ".github/copilot/settings.json"
+    settings = json.loads(settings_path.read_text(encoding="utf-8"))
+    settings["extraKnownMarketplaces"]["bad-local"] = {"source": {"source": "directory", "path": str(bad)}}
+    settings["enabledPlugins"]["bad@bad-local"] = enabled
+    write(settings_path, settings)
+    calls = _git_calls(monkeypatch)
+    result = plan(harness, platform="linux")
+    outcome = result["sources"]["bad@bad-local"]  # type: ignore[index]
+    assert outcome["state"] == ("source-unavailable" if enabled else "disabled")
+    assert "plugin" in str(outcome["error"])
+    assert by_id(result)["plugin:alpha@owner/adopter/alpha"]["state"] == "required"
+    assert not any(value.strip("./") in part for call in calls for part in call[3:])
+
+
+def test_a_project_validation_failure_keeps_the_parsed_registration(adopter: tuple[Path, Path]) -> None:
+    harness, source = adopter
+    write(source / "plugins/alpha/app/pyproject.toml", '[project]\nname = "alpha"\n' + SCRIPTS)
+    commit(source)
+    row = by_id(plan(harness, platform="linux"))[ALPHA_ROW]
+    assert row["state"] == "malformed" and "static [project].version" in str(row["error"])
+    assert row["name"] == "alpha" and row["commands"] == ["alpha"] and row["project"] == "alpha"

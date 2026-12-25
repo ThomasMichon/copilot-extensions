@@ -70,7 +70,19 @@ through the same owners as first-party applications.
 
    Parsing is strict. Unknown keys, bad names or versions make that one
    registration `malformed`; they never hide its peers or read as a removal.
+   A wrong-typed value is a reason, never an exception. A `malformed` row keeps
+   the name, commands and dependencies that did parse, so `plan` and `which`
+   attribute the command to that registration's real reason.
    Packaging metadata alone never selects anything.
+
+   Every path taken from adopter data (catalog `source` and
+   `metadata.pluginRoot`, registration paths, project locations) must be
+   relative and normalized. An empty, absolute, `.`/`..`, `-`-leading,
+   NUL- or line-break-containing path is rejected for that source before
+   it reaches Git. An enabled selection whose plugin directory is unsafe is
+   `source-unavailable`, a disabled one stays `disabled`, and a path inside a
+   registration makes that registration `malformed`. Unrelated sources still
+   plan normally.
 
 3. **Repository-owned installables** that are not plugins are listed in
    `.copilot-extensions/worktree-manager/installables.yaml`, one explicit
