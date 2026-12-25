@@ -185,6 +185,7 @@ def _recover(args: argparse.Namespace) -> dict[str, object]:
         driver, config, token, head=head, base=base, workflow=args.checker_workflow,
         checker=args.checker, context=args.required_check,
     )
+    # Gitea Actions' IssueChangeContent notifier omits webhook-only changes.body.from.
     checker = check_isolated(args.checker_image, checker_bytes, {
         "action": "edited", "number": number, "requested_reviewer": None,
         "pull_request": {**live, "body": composed, "content_version": revision + 1, "updated_at": at},

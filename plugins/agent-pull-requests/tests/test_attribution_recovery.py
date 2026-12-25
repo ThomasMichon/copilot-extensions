@@ -37,13 +37,17 @@ on:
     types: [opened, edited]
 jobs:
   metadata:
+    env:
+      GIT_HOST: forge.example.test
+      REPO: ${{{{ github.repository }}}}
+      HEAD_SHA: ${{{{ github.event.pull_request.head.sha }}}}
     steps:
       - run: |
           PYTHON=python3
           post_status() {{
             local state="$1" description="$2"
             curl -fsS -X POST \\
-              "https://forge.example.test/api/v1/repos/example/app/statuses/${{HEAD_SHA}}" \\
+              "https://${{GIT_HOST}}/api/v1/repos/${{REPO}}/statuses/${{HEAD_SHA}}" \\
               -d "$(printf '{{"state":"%s","context":"{_CONTEXT}","description":"%s"}}' "$state" "$description")"
           }}
           if ! "$PYTHON" -I check.py; then
@@ -291,6 +295,10 @@ def test_write_does_not_retry_or_echo_provider_content(
     ("unrelated_checker", "unique isolated Python failure gate"),
     ("unlinked_status", "unique isolated Python failure gate"),
     ("different_working_directory", "working-directory override"),
+    ("wrong_status_repo", "not bound to the configured repository"),
+    ("wrong_status_sha", "not bound to the configured repository"),
+    ("skipped_job", "conditional or non-blocking checker"),
+    ("skipped_step", "conditional or non-blocking checker"),
     ("foreign_event", "does not match this PR's identity"),
 ])
 def test_refusals_do_not_write(
@@ -336,6 +344,14 @@ def test_refusals_do_not_write(
         forge.workflow_bytes = _WORKFLOW_CONTENT.replace('post_status "failure"', 'post_status "success"')
     elif reason == "different_working_directory":
         forge.workflow_bytes = _WORKFLOW_CONTENT.replace("steps:", "defaults: {run: {working-directory: other}}\n    steps:")
+    elif reason == "wrong_status_repo":
+        forge.workflow_bytes = _WORKFLOW_CONTENT.replace("${{ github.repository }}", "example/elsewhere")
+    elif reason == "wrong_status_sha":
+        forge.workflow_bytes = _WORKFLOW_CONTENT.replace("pull_request.head.sha", "pull_request.base.sha")
+    elif reason == "skipped_job":
+        forge.workflow_bytes = _WORKFLOW_CONTENT.replace("steps:", "if: false\n    steps:")
+    elif reason == "skipped_step":
+        forge.workflow_bytes = _WORKFLOW_CONTENT.replace("- run: |", "- if: false\n        run: |")
     elif reason == "foreign_event":
         event = json.loads(forge.event_path.read_bytes())
         event["pull_request"]["html_url"] = _URL.replace("forge.example.test", "other.example.test")

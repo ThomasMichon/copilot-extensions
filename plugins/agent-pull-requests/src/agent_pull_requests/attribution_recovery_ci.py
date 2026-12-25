@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import re
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import yaml
 
@@ -19,6 +20,11 @@ _GATE = re.compile(
     r'[ \t]+([A-Za-z_][A-Za-z0-9_]*)\s+"failure"\s+"[^"\n]+"\n[ \t]+exit 1\nfi$',
     re.MULTILINE,
 )
+_STATUS_ENDPOINT = '"https://${GIT_HOST}/api/v1/repos/${REPO}/statuses/${HEAD_SHA}"'
+_STATUS_ENV = {
+    "REPO": "${{ github.repository }}",
+    "HEAD_SHA": "${{ github.event.pull_request.head.sha }}",
+}
 
 
 def _validate_path(path: Path) -> None:
@@ -75,11 +81,13 @@ def _checker_for_status(run: str, context: str) -> str | None:
     # The status flag comes from the same function's first argument.
     if not re.search(
         r'''local state="\$1"[^\n]*\n[ \t]+curl -fsS -X POST[ \t]*\\\n'''
-        r'''[ \t]+"[^"\n]+/statuses/\$\{HEAD_SHA\}"[ \t]*\\\n[\s\S]*?'''
+        r"[ \t]+" + re.escape(_STATUS_ENDPOINT) + r'''[ \t]*\\\n[\s\S]*?'''
         r'''-d "\$\(printf '\{"state":"%s","context":"'''
         + re.escape(context) + r'''".*?}'(?:[ \t]*\\\n)?\s+"\$state"''',
         status_body,
     ):
+        return None
+    if re.search(r"\b(?:GIT_HOST|REPO|HEAD_SHA)=", run):
         return None
     if gate[1] == '"$PYTHON"' and 'PYTHON=python3' not in before.splitlines():
         return None
@@ -134,6 +142,13 @@ def checker_code(
                 continue
             if any(_working_directory_override(layer) for layer in (document, job, step)):
                 raise RecoveryRefusal("Required attribution workflow has a working-directory override")
+            if any(key in layer for layer in (job, step) for key in ("if", "continue-on-error")):
+                raise RecoveryRefusal("Required attribution workflow has a conditional or non-blocking checker")
+            endpoint = urlsplit(config.api_base)
+            trusted_env = {**_STATUS_ENV, "GIT_HOST": endpoint.netloc + endpoint.path.rstrip("/")}
+            bindings = {**mapping(document.get("env")), **mapping(job.get("env")), **mapping(step.get("env"))}
+            if any(bindings.get(key) != value for key, value in trusted_env.items()):
+                raise RecoveryRefusal("Required status is not bound to the configured repository and edited PR head")
             matches.append(_checker_for_status(run, context))
     if matches != [checker.as_posix()]:
         raise RecoveryRefusal("Checker is not the unique isolated Python failure gate for the required CI status")

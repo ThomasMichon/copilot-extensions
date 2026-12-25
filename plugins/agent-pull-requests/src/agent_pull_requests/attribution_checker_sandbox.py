@@ -20,6 +20,7 @@ from .attribution_recovery_proof import RecoveryRefusal
 
 _INPUT_LIMIT = 4 * 1024 * 1024
 _PENDING_CLEANUP: list[tuple[OwnedCleanupError, str]] = []
+_OWNER_LABEL = "org.copilot-extensions.attribution-checker"
 _BOOTSTRAP = """\
 import base64, json, os, signal, subprocess, sys
 from pathlib import Path
@@ -73,7 +74,8 @@ def check_isolated(image: str, code: bytes, event: dict[str, Any], *, source_roo
         if os.name == "nt" and "SystemRoot" in os.environ:
             env["SystemRoot"] = os.environ["SystemRoot"]
 
-        container = ""
+        owner = uuid.uuid4().hex
+        name, container = f"pr-checker-{owner}", ""
 
         def docker_call(*args: str, input_text: str | None = None, timeout: int = 15) -> subprocess.CompletedProcess[Any]:
             try:
@@ -85,7 +87,7 @@ def check_isolated(image: str, code: bytes, event: dict[str, Any], *, source_roo
                 try:
                     error.retry_cleanup(deadline=time.monotonic() + 3)
                 except (OSError, RuntimeError, subprocess.SubprocessError, ValueError):
-                    _PENDING_CLEANUP.append((error, container))
+                    _PENDING_CLEANUP.append((error, container or name))
                     raise CheckerCleanupPending(
                         "Checker process cleanup remains unconfirmed; no further Docker call or PR write attempted",
                     ) from None
@@ -99,10 +101,32 @@ def check_isolated(image: str, code: bytes, event: dict[str, Any], *, source_roo
             raise RecoveryRefusal("Local Docker checker sandbox is unavailable") from None
         if inspect.returncode or inspect.stdout.strip() not in ("linux null", "linux {}"):
             raise RecoveryRefusal("The selected image is not locally installed Linux Python without declared volumes")
-        name = f"pr-checker-{uuid.uuid4().hex}"
+        def remove_owned() -> None:
+            found = docker_call(
+                "container", "inspect", "--format", '{{.Id}} {{index .Config.Labels "' + _OWNER_LABEL + '"}}',
+                container or name,
+            )
+            if found.returncode and "No such" in found.stderr:
+                return
+            match = re.fullmatch(r"([a-f0-9]{64}) ([a-f0-9]{32})", found.stdout.strip())
+            if found.returncode or match is None or match[2] != owner or (container and match[1] != container):
+                raise OSError("Container identity or ownership could not be verified")
+            removed = docker_call("rm", "--force", match[1])
+            if removed.returncode and "No such container" not in removed.stderr:
+                raise OSError("Container removal could not be verified")
+
+        def settle_container() -> None:
+            try:
+                remove_owned()
+            except CheckerCleanupPending:
+                raise
+            except (OSError, RuntimeError, subprocess.SubprocessError, ValueError):
+                raise RecoveryRefusal("Checker container cleanup is unconfirmed; no PR write attempted") from None
+
         try:
             created = docker_call(
                 "create", "--rm", "--pull=never", "--name", name,
+                "--label", f"{_OWNER_LABEL}={owner}",
                 "--network=none", "--read-only", "--cap-drop=ALL", "--log-driver=none", "--no-healthcheck",
                 "--security-opt=no-new-privileges", "--user", "65534:65534",
                 "--pids-limit", "32", "--memory", "128m", "--cpus", "1",
@@ -110,27 +134,23 @@ def check_isolated(image: str, code: bytes, event: dict[str, Any], *, source_roo
                 "--workdir", "/tmp", "--env", "HOME=/tmp", "--entrypoint", "python3",
                 "--interactive", image, "-I", "-c", _BOOTSTRAP,
             )
-            container = created.stdout.strip()
-            if created.returncode or not re.fullmatch(r"[a-f0-9]{64}", container):
+            candidate = created.stdout.strip()
+            if created.returncode or not re.fullmatch(r"[a-f0-9]{64}", candidate):
                 raise OSError
+            container = candidate
         except CheckerCleanupPending:
             raise
         except (OSError, RuntimeError, subprocess.SubprocessError, ValueError):
+            settle_container()
             raise RecoveryRefusal("Checker container creation was not confirmed; no checker or PR write started") from None
         try:
             run = docker_call("start", "--attach", "--interactive", container, input_text=packet, timeout=30)
         except CheckerCleanupPending:
             raise
         except (OSError, RuntimeError, subprocess.SubprocessError, ValueError):
-            try:
-                cleanup = docker_call("rm", "--force", container)
-                if cleanup.returncode and "No such container" not in cleanup.stderr:
-                    raise OSError
-            except CheckerCleanupPending:
-                raise
-            except (OSError, RuntimeError, subprocess.SubprocessError, ValueError):
-                raise RecoveryRefusal("Checker sandbox outcome and cleanup are unconfirmed; no PR write attempted") from None
+            settle_container()
             raise RecoveryRefusal("Checker sandbox did not finish; no PR write attempted") from None
         if run.returncode:
+            settle_container()
             raise RecoveryRefusal("The required CI attribution checker rejected the proposed description or could not run")
     return hashlib.sha256(code).hexdigest()

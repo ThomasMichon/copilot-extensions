@@ -134,6 +134,9 @@ to `python3`) and immediately post the protected status as failed and exit
 nonzero on checker failure. That step cannot override its working directory;
 an explicit shell directory change is supported only with the verified PR-head
 checkout pattern.
+The job and step must be unconditional and blocking; the status POST binds
+`GIT_HOST` to the configured endpoint, `REPO` to `github.repository`, and
+`HEAD_SHA` to `github.event.pull_request.head.sha`.
 Recovery runs that checker with the native Gitea edit-event fields. Both
 workflow and checker must match the configured protected base and PR head;
 recovery never executes a changed script from the PR. Even a trusted checker

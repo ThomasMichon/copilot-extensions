@@ -19,7 +19,7 @@ _IMAGE = "sha256:" + "d" * 64
 _CONTAINER = "e" * 64
 
 
-@pytest.mark.parametrize("behavior", ["pass", "volumes", "timeout"])
+@pytest.mark.parametrize("behavior", ["pass", "volumes", "timeout", "lost_create", "failed_start", "wrong_owner"])
 def test_checker_never_mounts_host_state_or_uses_network(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, behavior: str,
 ) -> None:
@@ -31,11 +31,19 @@ def test_checker_never_mounts_host_state_or_uses_network(
             line = 'linux {"/data":{}}' if behavior == "volumes" else "linux null"
             return subprocess.CompletedProcess(argv, 0, line, "")
         if argv[3] == "create":
+            if behavior == "lost_create" or behavior == "wrong_owner":
+                raise subprocess.TimeoutExpired(argv, 15)
             return subprocess.CompletedProcess(argv, 0, _CONTAINER, "")
+        if argv[3] == "container":
+            created = calls[1][0]
+            owner = created[created.index("--label") + 1].split("=")[1]
+            return subprocess.CompletedProcess(argv, 0, f"{_CONTAINER} {owner if behavior != 'wrong_owner' else 'f' * 32}", "")
         if argv[3] == "rm":
             return subprocess.CompletedProcess(argv, 0, "", "")
         if behavior == "timeout":
             raise subprocess.TimeoutExpired(argv, 30)
+        if behavior == "failed_start":
+            return subprocess.CompletedProcess(argv, 125, "", "")
         return subprocess.CompletedProcess(argv, 0, "", "")
 
     monkeypatch.setattr(sandbox, "docker_command", lambda root: "/fixture/docker")
@@ -44,7 +52,12 @@ def test_checker_never_mounts_host_state_or_uses_network(
     if behavior == "pass":
         assert sandbox.check_isolated(_IMAGE, b"pass", {"action": "edited"}, source_root=tmp_path)
     else:
-        with pytest.raises(RecoveryRefusal, match="declared volumes" if behavior == "volumes" else "did not finish"):
+        detail = {
+            "volumes": "declared volumes", "timeout": "did not finish",
+            "lost_create": "creation was not confirmed", "failed_start": "rejected",
+            "wrong_owner": "cleanup is unconfirmed",
+        }[behavior]
+        with pytest.raises(RecoveryRefusal, match=detail):
             sandbox.check_isolated(_IMAGE, b"pass", {"action": "edited"}, source_root=tmp_path)
     if behavior == "volumes":
         assert len(calls) == 1
@@ -54,13 +67,21 @@ def test_checker_never_mounts_host_state_or_uses_network(
             "--security-opt=no-new-privileges", "--log-driver=none", "--no-healthcheck",
             "--user", _IMAGE} <= set(flags)
     assert "--mount" not in flags and "--volume" not in flags
+    if behavior in ("lost_create", "wrong_owner"):
+        assert calls[2][0][-1] == flags[flags.index("--name") + 1]
+        assert [call[0][3] for call in calls[2:]] == (
+            ["container", "rm"] if behavior == "lost_create" else ["container"]
+        )
+        return
     start, options = calls[2]
     assert start[3:] == ["start", "--attach", "--interactive", _CONTAINER]
     assert "FIXTURE_SECRET" not in options["env"]
     packet = json.loads(options["input_text"])
     assert base64.b64decode(packet["code"]) == b"pass"
-    if behavior == "timeout":
-        assert calls[3][0][3:] == ["rm", "--force", _CONTAINER]
+    if behavior in ("timeout", "failed_start"):
+        assert calls[3][0][3:5] == ["container", "inspect"]
+        assert calls[3][0][-1] == _CONTAINER
+        assert calls[4][0][3:] == ["rm", "--force", _CONTAINER]
 
 
 @pytest.mark.parametrize("stage", ["inspect", "create", "start", "remove"])
@@ -68,19 +89,25 @@ def test_owned_cleanup_settles_before_another_docker_call(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, stage: str,
 ) -> None:
     flow: list[str] = []
+    owner = ""
 
     def settle(deadline: float) -> None:
         flow.append("settled")
 
     def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        nonlocal owner
         cmd = argv[3]
         flow.append(cmd)
+        if cmd == "create":
+            owner = argv[argv.index("--label") + 1].split("=")[1]
         if (cmd, stage) in (("image", "inspect"), ("create", "create"), ("start", "start")):
             raise OwnedCleanupError(None, cleanup_retry=settle)
         if cmd == "create":
             return subprocess.CompletedProcess(argv, 0, _CONTAINER, "")
         if cmd == "start":
             raise subprocess.TimeoutExpired(argv, 30)
+        if cmd == "container":
+            return subprocess.CompletedProcess(argv, 0, f"{_CONTAINER} {owner}", "")
         if cmd == "rm" and stage == "remove":
             raise OwnedCleanupError(None, cleanup_retry=settle)
         return subprocess.CompletedProcess(argv, 0, "linux null", "")
@@ -91,9 +118,9 @@ def test_owned_cleanup_settles_before_another_docker_call(
         sandbox.check_isolated(_IMAGE, b"pass", {}, source_root=tmp_path)
     assert flow == {
         "inspect": ["image", "settled"],
-        "create": ["image", "create", "settled"],
-        "start": ["image", "create", "start", "settled", "rm"],
-        "remove": ["image", "create", "start", "rm", "settled"],
+        "create": ["image", "create", "settled", "container", "rm"],
+        "start": ["image", "create", "start", "settled", "container", "rm"],
+        "remove": ["image", "create", "start", "container", "rm", "settled"],
     }[stage]
 
 
