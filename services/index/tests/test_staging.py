@@ -10,7 +10,7 @@ import os
 import sys
 import time
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from dataclasses import dataclass
 
 import pytest
@@ -163,6 +163,79 @@ def test_first_touch_final_path_snapshot_and_completion(case: StagingCase, monke
     assert not (case.tmp / "host-state").exists()
     for forbidden in ("current-version", "last-known-good", "active.json", "venv", ".venv"):
         assert not (case.root / forbidden).exists()
+
+
+@pytest.mark.parametrize(("cuda", "hip", "missing", "error"), [
+    (None, None, None, None),
+    ("12.8", None, None, RuntimeError),
+    (None, "6.4", None, RuntimeError),
+    (None, None, "sentence_transformers", ModuleNotFoundError),
+    (None, None, "agent_index_engine.query_embedder", ModuleNotFoundError),
+])
+def test_cpu_query_probe_rejects_gpu_builds_and_missing_imports(
+    monkeypatch: pytest.MonkeyPatch, cuda: str | None, hip: str | None,
+    missing: str | None, error: type[Exception] | None,
+) -> None:
+    import importlib
+
+    torch = ModuleType("torch")
+    setattr(torch, "version", SimpleNamespace(cuda=cuda, hip=hip))
+    engine = ModuleType("agent_index_engine.query_embedder")
+    setattr(engine, "InProcessQueryEmbedder", object)
+    monkeypatch.setitem(sys.modules, torch.__name__, torch)
+    monkeypatch.setitem(sys.modules, engine.__name__, engine)
+    monkeypatch.setitem(sys.modules, "sentence_transformers", ModuleType("sentence_transformers"))
+    if missing is not None:
+        monkeypatch.setitem(sys.modules, missing, None)
+    namespace = {"importlib": importlib}
+    if error is None:
+        exec(staging._CPU_QUERY_PROBE, namespace)
+    else:
+        with pytest.raises(error):
+            exec(staging._CPU_QUERY_PROBE, namespace)
+
+
+def test_cpu_query_stage_binds_engine_wheel_and_requires_locked_inference(
+    case: StagingCase, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    wheels._make_wheel(
+        case.bundle, "agent-index-engine", "0.1.0.dev1",
+        ["agent-index", "torch", "sentence-transformers"],
+    )
+    wheels._save(case.bundle, wheels.build_descriptor(
+        case.bundle, source_commit=wheels.COMMIT, profile="cpu-query",
+    ))
+    with pytest.raises(CandidateError, match="pin inference dependencies"):
+        stage(case, profile="cpu-query")
+    assert not case.root.exists()
+    assert case.calls == []
+    with case.build.third_party_lock.open("a", encoding="utf-8") as lock:
+        for package in ("torch", "sentence-transformers"):
+            lock.write(f"{package}==2.0 --hash=sha256:" + "a" * 64 + "\n")
+
+    run = staging._run
+
+    def reject_cpu_probe(argv: list[str], **kwargs: Any) -> str:
+        if "-c" in argv and argv[-1].endswith(staging._CPU_QUERY_PROBE):
+            raise CandidateError("CPU probe rejected the selected runtime")
+        return run(argv, **kwargs)
+
+    with monkeypatch.context() as failed:
+        failed.setattr(staging, "_run", reject_cpu_probe)
+        with pytest.raises(CandidateError, match="CPU probe rejected"):
+            stage(case, profile="cpu-query")
+    assert inspect_candidates(case.root, host_config_path=case.host)["candidates"] == []
+    assert not (case.tmp / "host-state").exists()
+    case.calls.clear()
+
+    result = stage(case, profile="cpu-query")
+    assert result["state"] == "staged"
+    assert any("agent_index_engine-" in item for item in case.calls[2][0])
+    assert json.loads(case.calls[3][1]["STAGING_EXPECTED_PINS"])["agent-index-engine"] == "0.1.0.dev1"
+    assert case.calls[3][0][-1] == staging._PROBE + staging._CPU_QUERY_PROBE
+    assert inspect_candidates(case.root, host_config_path=case.host)["candidates"][0]["state"] == "staged"
+    assert stage(case, profile="cpu-query")["state"] == "already_staged"
+    assert len(case.calls) == 4
 
 
 def test_exact_replay_keeps_completed_slot_bytes(case: StagingCase) -> None:

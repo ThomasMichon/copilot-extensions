@@ -47,11 +47,12 @@ def build_parser() -> argparse.ArgumentParser:
     describe = release_commands.add_parser("describe")
     describe.add_argument("--bundle", required=True, type=Path)
     describe.add_argument("--source-commit", required=True)
-    describe.add_argument("--profile", choices=("native", "fleet"), default="native")
+    release_profiles = ("native", "fleet", "cpu-query")
+    describe.add_argument("--profile", choices=release_profiles, default="native")
     verify = release_commands.add_parser("verify")
     verify.add_argument("--descriptor", required=True, type=Path)
     verify.add_argument("--expected-source-commit", required=True)
-    verify.add_argument("--profile", choices=("native", "fleet"), default="native")
+    verify.add_argument("--profile", choices=release_profiles, default="native")
     stage = commands.add_parser("stage", help="build an immutable native candidate without activation")
     stage.add_argument("--config", required=True, type=Path)
     stage.add_argument("--install-root", required=True, type=Path)
@@ -62,6 +63,7 @@ def build_parser() -> argparse.ArgumentParser:
     stage.add_argument("--third-party-lock", required=True, type=Path)
     stage.add_argument("--uv-config", required=True, type=Path)
     stage.add_argument("--timeout", type=_timeout, default=600.0)
+    stage.add_argument("--profile", choices=("native", "cpu-query"), default="native")
     candidates = commands.add_parser("candidates", help="inspect candidates without selecting a runtime")
     candidates.add_argument("--config", required=True, type=Path)
     candidates.add_argument("--install-root", required=True, type=Path)
@@ -146,6 +148,7 @@ def main(argv: list[str] | None = None) -> int:
                 payload = stage_candidate(
                     args.descriptor, expected_source_commit=args.expected_source_commit,
                     install_root=args.install_root, host_config_path=args.config,
+                    profile=args.profile,
                     build=NativeBuildConfig(
                         python=args.python, uv=args.uv, third_party_lock=args.third_party_lock,
                         uv_config=args.uv_config, timeout_seconds=args.timeout,

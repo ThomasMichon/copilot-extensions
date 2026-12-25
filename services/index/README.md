@@ -274,6 +274,15 @@ agent-index-service stage --config /absolute/host.yaml --install-root /absolute/
 agent-index-service candidates --config /absolute/host.yaml --install-root /absolute/service-runtime
 ```
 
+For a native CPU query candidate, use `--profile cpu-query` consistently with
+`release describe`, `release verify`, and `stage`. The descriptor adds the
+release's exact `agent-index-engine` wheel to the ordinary five-distribution
+bundle. The platform lock must pin the CPU-only torch and sentence-transformers
+closure. The isolated candidate verifies those imports without loading models
+or starting a server. A CPU query candidate must not replace a completed
+candidate of the same version under the same install root. This profile
+does not opt into GPU packages, select a runtime, or apply to container builds.
+
 The platform-resolved third-party lock requires one exact `==` pin and one or
 more SHA-256 hashes per requirement; no includes, VCS/editable/direct URLs,
 environment markers, duplicate pins or replacements of bundled distributions.
