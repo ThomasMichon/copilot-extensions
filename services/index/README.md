@@ -43,13 +43,21 @@ Worker-local credential consumption is selected explicitly as described below.
 
 ## Task progress
 
-On the hosted HTTP endpoint, `/health` advertises
-`task_progress_contract: {"version": 1, "transport": "poll"}`. Use the ID from
-`POST /reindex` to read `GET /tasks/{task_id}`. It returns the durable task
-status, progress stage and percentage, attempt count, and last update time.
-It does not include provider details or errors, and does not enqueue or modify
-work. An unknown ID returns `404`; passive, draining, or unavailable hosts
-return `503`. The endpoint is a snapshot, not an event stream.
+On the hosted HTTP endpoint, `/health` advertises `task_progress_contract`.
+Version 1 with `transport: poll` supports `GET /tasks/{task_id}` using the ID
+from `POST /reindex`. Both the poll response and optional event stream expose
+only the durable task ID, status, stage, percentage, attempt count, and last
+update time. They never enqueue work or return provider details or errors.
+
+When the same contract also advertises `stream_transport: sse`, use
+`GET /tasks/{task_id}/events`. It emits the current snapshot and subsequent
+changed snapshots as `task_progress` events, even when a separate worker
+writes the progress. It may coalesce rapid updates. Streams end on terminal
+state, host drain, or after one minute; a reconnect starts from a fresh
+snapshot, not an event replay. Unknown tasks return `404`; passive, draining,
+busy, or unavailable hosts return `503` before streaming starts.
+Use polling if the host advertises version 1 without SSE. If it advertises
+neither supported capability, detailed progress is unavailable.
 
 ## Generic offline Linux image context
 

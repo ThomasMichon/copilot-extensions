@@ -410,7 +410,7 @@ def test_task_progress_reads_durable_queue_state(
         app = build_app()
         with TestClient(app) as client:
             assert client.get("/health").json()["task_progress_contract"] == {
-                "version": 1, "transport": "poll",
+                "version": 1, "transport": "poll", "stream_transport": "sse",
             }
             assert client.get("/tasks/000000000000").status_code == 404
 
@@ -459,3 +459,54 @@ def test_task_progress_reads_durable_queue_state(
 
         with TestClient(build_app()) as client:
             assert client.get(path).json() == failed
+
+
+def test_native_task_events_follow_external_worker_writes(
+    config_file: Path, tmp_path: Path,
+) -> None:
+    from agent_index.client import AgentIndexClient
+    from agent_index.indexing.task_store import TaskStatus, TaskStore
+
+    config = load_config(config_file)
+    store = TaskStore(config.data / "tasks.db")
+    task = store.enqueue(source="git:fixture")
+    claimed = store.dequeue_next()
+    assert claimed is not None and claimed.id == task.id
+    store.set_worker(task.id, os.getpid(), "isolated-worker-fixture", "test")
+    store.update_progress(task.id, "crawling", 25, "not part of the HTTP projection")
+    with (
+        (tmp_path / "task-events-host.log").open("w", encoding="utf-8") as output,
+        owned_python(
+            ["-m", "agent_index_service", "serve", "--config", str(config_file)],
+            cwd=tmp_path, stdout=output,
+        ) as process,
+    ):
+        route = _wait_route(process, config.routing)
+        endpoint = route.base_url
+        url = f"{endpoint}/tasks/{task.id}/events"
+        assert httpx.get(f"{endpoint}/tasks/unknown/events", timeout=5).status_code == 404
+        with httpx.stream("GET", url, timeout=8) as response:
+            response.raise_for_status()
+            assert response.headers["content-type"].startswith("text/event-stream")
+            assert response.headers["cache-control"] == "no-store"
+            lines = response.iter_lines()
+
+            def read_snapshot() -> dict[str, Any]:
+                assert next(lines) == "event: task_progress"
+                line = next(lines)
+                assert line.startswith("data: ")
+                assert next(lines) == ""
+                return json.loads(line.removeprefix("data: "))
+
+            first = read_snapshot()
+            assert first["progress"] == {"stage": "crawling", "percent": 25.0}
+            store.update_progress(task.id, "embedding", 70, "not part of the HTTP projection")
+            assert read_snapshot()["progress"] == {"stage": "embedding", "percent": 70.0}
+            assert store.update_status(task.id, TaskStatus.COMPLETE)
+            final = read_snapshot()
+            assert final["status"] == "complete"
+            assert list(lines) == []
+        assert httpx.get(f"{endpoint}/tasks/{task.id}", timeout=5).json() == final
+        assert AgentIndexClient(endpoint).shutdown()["shutdown"] is True
+        process.wait(timeout=15)
+        assert process.returncode == 0
