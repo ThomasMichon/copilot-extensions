@@ -56,7 +56,7 @@ caller_state delegate_finalizable delegate_finalizable_reason
 claims_summary claims_links claims_assets claims_link_count claims_links_complete claims_projection
 session_bare_orphan session_bound_live
 session_bridge_live fact_provenance mux_last_known
-mux_observation_unavailable session_lock_observation_unavailable
+mux_observation_unavailable session_lock_observation_unavailable hydration
 """.split())
 _BOOL_FIELDS = frozenset("""
 execution_leg_live checkout_managed checkout_present picker_hidden agent_bound follow_up paused recovery_candidate startup_pending_auth
@@ -74,7 +74,7 @@ turn_count pr_count claims_link_count machine_identity_version
 _OBJECT_FIELDS = frozenset("""
 execution_leg dispatch_attempt active_effort charter reciprocal_relation
 current_profile_assignment closure pr fact_provenance mux_last_known claims_assets claims_projection
-caller_state message_activity
+caller_state message_activity hydration
 """.split())
 _ARRAY_FIELDS = frozenset("""
 controllers controller_findings live_session_ids stale_lock_pids claims_links sparse_paths

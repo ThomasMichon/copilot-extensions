@@ -130,6 +130,12 @@ def populate_claims(
     add_claims(row, record, entries, current_only=current_only)
     if current_only and unresolved_count:
         row["claims_links_complete"] = False
+    from . import checkout_hydration_controls
+    hydration_info = checkout_hydration_controls.project_hydration(
+        record, turn_count=int(row.get("turn_count", 0)),
+    )
+    if hydration_info is not None:
+        row["hydration"] = hydration_info
 
 
 def add_claims(row: dict[str, Any], record: Any, entries: list[dict[str, Any]], *, current_only: bool) -> None:
