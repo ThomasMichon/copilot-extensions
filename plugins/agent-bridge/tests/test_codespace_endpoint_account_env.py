@@ -7,6 +7,7 @@ import json
 import subprocess
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from ssh_manager import SSHConfig
@@ -148,10 +149,23 @@ def test_explicit_gh_account_fails_closed_when_token_mint_fails(
     assert env is None
 
 
-def test_reap_far_side_host_attaches_codespace_process_env(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("route", ["keyring", "ambient", "legacy"])
+def test_reap_far_side_host_uses_verified_codespace_access(
+    monkeypatch: pytest.MonkeyPatch, route: str,
 ) -> None:
-    _calls, fake_run = _dual_account_gh_runner(codespace_name="demo-cs-reap")
+    if route == "keyring":
+        _calls, fake_run = _dual_account_gh_runner(codespace_name="demo-cs-reap")
+    else:
+        def fake_run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+            assert route == "ambient"
+            if cmd[:2] == ["gh", "api"]:
+                assert cmd[2] == "/user/codespaces/demo-cs-reap"
+                return _cp(0, json.dumps({
+                    "name": "demo-cs-reap", "state": "Available", "owner": "corp_user",
+                }))
+            assert cmd[:3] == ["gh", "auth", "token"]
+            return _cp(1, "", "no keyring entry")
+
     monkeypatch.setattr(subprocess, "run", fake_run)
 
     seen_configs: list[SSHConfig] = []
@@ -175,7 +189,7 @@ def test_reap_far_side_host_attaches_codespace_process_env(
         51000,
         49555,
         kind="codespace",
-        extra={"codespace": "demo-cs-reap", "repo": "org/repo"},
+        extra=None if route == "legacy" else {"codespace": "demo-cs-reap", "repo": "org/repo"},
     )
     rec = SimpleNamespace(
         session_id="sess-1",
@@ -187,8 +201,58 @@ def test_reap_far_side_host_attaches_codespace_process_env(
     )
     assert asyncio.run(remote_reap.reap_far_side_host(rec, ep)) is True
     assert len(seen_configs) == 1
-    assert seen_configs[0].process_env is not None
-    assert seen_configs[0].process_env["GH_TOKEN"] == "tok-corp-999"
+    env = seen_configs[0].process_env
+    if route == "keyring":
+        assert env is not None
+        assert env["GH_TOKEN"] == "tok-corp-999"
+    else:
+        assert env is None
+
+
+@pytest.mark.parametrize(
+    "identity",
+    [
+        {"codespace": "demo-cs-unverified"},
+        {"codespace": None},
+        {"codespace": ""},
+        {"codespace": " demo-cs-unverified"},
+        {"gh_account": "corp_user"},
+    ],
+)
+def test_reap_far_side_host_refuses_unverified_codespace_identity(
+    monkeypatch: pytest.MonkeyPatch, identity: dict[str, str | None],
+) -> None:
+    def failed_lookup(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if cmd[:2] == ["gh", "api"]:
+            return _cp(1, "", "gh: Not Found (HTTP 404)")
+        assert cmd[:3] == ["gh", "auth", "status"]
+        return _cp(1, "", "no keyring accounts")
+
+    lookup = Mock(side_effect=failed_lookup)
+    ssh = AsyncMock(side_effect=AssertionError("unverified account must not reach SSH"))
+    monkeypatch.setattr(subprocess, "run", lookup)
+    monkeypatch.setattr(remote_reap, "create_ssh_subprocess", ssh)
+    ep = ep_mod.endpoint_from_ssh_config(
+        SSHConfig(host_alias="cs.demo-cs-unverified"),
+        51000,
+        49555,
+        kind="codespace",
+        extra=dict(identity),
+    )
+    rec = SimpleNamespace(
+        session_id="sess-unverified",
+        nonce="nonce-unverified",
+        state_file="/tmp/agent-bridge/sess-unverified.state",
+        boundary="codespace",
+        host_pid=101,
+        child_pid=102,
+    )
+    assert asyncio.run(remote_reap.reap_far_side_host(rec, ep)) is False
+    ssh.assert_not_awaited()
+    if identity == {"codespace": "demo-cs-unverified"}:
+        assert lookup.call_count == 2
+    else:
+        lookup.assert_not_called()
 
 
 def test_codespace_reconnect_gate_refreshes_shared_env_in_place(
