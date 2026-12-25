@@ -183,6 +183,20 @@ def _intent_path(child_path: Path, worktree_id: str) -> Path:
     return child_path.with_name(f"{worktree_id}.custody-recovery.json")
 
 
+def _journal_stamp(records_dir: Path) -> tuple[bool, int, int, tuple[bool, ...]]:
+    """Nonblocking freshness fingerprint for one project's creation journal."""
+    journal = records_dir.parent / "workspace-creation.sqlite3"
+    sidecars = tuple(
+        (journal.parent / f"{journal.name}{suffix}").exists()
+        for suffix in ("-journal", "-wal", "-shm")
+    )
+    try:
+        info = journal.lstat()
+    except FileNotFoundError:
+        return (False, 0, 0, sidecars)
+    return (True, info.st_size, info.st_mtime_ns, sidecars)
+
+
 def _check_pending_intent(
     child_path: Path, child: tracking.WorktreeRecord, *,
     canonical_child: str, parent_ref: str, recipient_ref: str,
@@ -206,20 +220,28 @@ def _check_pending_intent(
         not isinstance(data, dict) or data.get("version") != 1
         or data.get("child_ref") != canonical_child
         or data.get("child_creation_nonce") != child.creation_nonce
-        or data.get("original_parent_ref") != parent_ref
+        or not isinstance(data.get("original_parent_ref"), str) or not data["original_parent_ref"]
         or not isinstance(data.get("recipient_ref"), str) or not data["recipient_ref"]
     ):
         raise CustodyRecoveryError("pending custody recovery intent conflicts with current records")
-    if data["recipient_ref"] != recipient_ref:
-        raise CustodyRecoveryError(
-            f"an interrupted custody recovery for this child is pending for {data['recipient_ref']}; "
-            "resume that recipient instead of selecting another"
-        )
-    return path
+    if data["original_parent_ref"] == parent_ref:
+        if data["recipient_ref"] != recipient_ref:
+            raise CustodyRecoveryError(
+                f"an interrupted custody recovery for this child is pending for {data['recipient_ref']}; "
+                "resume that recipient instead of selecting another"
+            )
+        return path
+    # A prior transfer that crashed after saving the child (before unlinking the
+    # intent) is proven complete once its recipient became the child's current
+    # finalized parent holding the released edge.
+    if data["recipient_ref"] == parent_ref:
+        return path
+    raise CustodyRecoveryError("pending custody recovery intent conflicts with current records")
 
 
 def _reject_ownership_cycle(
     recipient_record: tracking.WorktreeRecord, recipient_config: cfg.Config, child_path: Path,
+    *, check_journals: bool = True, journal_dirs: set[Path] | None = None,
 ) -> None:
     """Reject recipients whose ancestor ownership chain leads back to the retained child."""
     target = child_path.resolve()
@@ -234,7 +256,10 @@ def _reject_ownership_cycle(
         owner_path = retained_checkout.resolve_owner(owner, current_config, child=current)
         if owner_path is None:
             if current.receiving_allocation_present:
-                receiving_allocation.require_record(current, current_config, local_record=True)
+                if journal_dirs is not None:
+                    journal_dirs.add(current.yaml_path.parent)
+                if check_journals:
+                    receiving_allocation.require_record(current, current_config, local_record=True)
                 if owner.machine != current.execution_machine:
                     return
             raise CustodyRecoveryError("recipient owner cannot be proven locally")
@@ -251,6 +276,7 @@ def _reject_ownership_cycle(
 
 def _prove_recipient(
     ref: ClaimRef, path: Path, child: _Subject, *, parent_ref: str, child_canonical: str,
+    check_journals: bool = True, journal_dirs: set[Path] | None = None,
 ) -> tuple[_Subject, ResourceClaim | None]:
     recipient = _subject(ref, path, "recipient")
     record = recipient.record
@@ -266,13 +292,22 @@ def _prove_recipient(
     if not retained_checkout.is_local(record, recipient.config):
         raise CustodyRecoveryError("recipient has no proven local checkout ownership")
     if record.receiving_allocation_present:
-        receiving_allocation.require_record(record, recipient.config, local_record=True)
-    elif record.owner_ref and record.creation_nonce and receiving_allocation.orphan_retains_receiving_operation(
-        record, path.parent,
-    ):
-        raise CustodyRecoveryError("recipient retains unrecovered receiving allocation metadata")
+        if journal_dirs is not None:
+            journal_dirs.add(path.parent)
+        if check_journals:
+            receiving_allocation.require_record(record, recipient.config, local_record=True)
+    elif record.owner_ref and record.creation_nonce:
+        if journal_dirs is not None:
+            journal_dirs.add(path.parent)
+        if check_journals and receiving_allocation.orphan_retains_receiving_operation(
+            record, path.parent,
+        ):
+            raise CustodyRecoveryError("recipient retains unrecovered receiving allocation metadata")
     if record.owner_ref:
-        _reject_ownership_cycle(record, recipient.config, child.path)
+        _reject_ownership_cycle(
+            record, recipient.config, child.path,
+            check_journals=check_journals, journal_dirs=journal_dirs,
+        )
     if not tracking_lookup.local_receiving_subjects(child.record, record):
         raise CustodyRecoveryError("recipient and child do not share a proven local execution space")
     if any(claim.metadata_opaque for claim in record.resources):
@@ -296,7 +331,10 @@ def _prove_recipient(
     return recipient, resumed_claim
 
 
-def _prove_records(child_ref: str, recipient_ref: str) -> _Proof:
+def _prove_records(
+    child_ref: str, recipient_ref: str, *,
+    check_journals: bool = True, journal_dirs: set[Path] | None = None,
+) -> _Proof:
     child = _qualified(child_ref, "child")
     recipient = _qualified(recipient_ref, "recipient")
     child_path, recipient_path = _record_path(child), _record_path(recipient)
@@ -308,7 +346,11 @@ def _prove_records(child_ref: str, recipient_ref: str) -> _Proof:
         raise CustodyRecoveryError("original parent must be different from the child and recipient")
     parent_ref = format_claim_ref(owner.machine, owner.project, owner.worktree_id)
     parent, edge = _prove_parent(owner, parent_path, subject, parent_ref)
-    if receiving_allocation.orphan_retains_receiving_operation(subject.record, child_path.parent):
+    if journal_dirs is not None:
+        journal_dirs.add(child_path.parent)
+    if check_journals and receiving_allocation.orphan_retains_receiving_operation(
+        subject.record, child_path.parent,
+    ):
         raise CustodyRecoveryError("child has a retained receiving allocation")
     canonical_child = format_claim_ref(
         subject.record.execution_machine, subject.record.repo, subject.record.worktree_id,
@@ -319,6 +361,7 @@ def _prove_records(child_ref: str, recipient_ref: str) -> _Proof:
     )
     receiver, resumed_claim = _prove_recipient(
         recipient, recipient_path, subject, parent_ref=parent_ref, child_canonical=canonical_child,
+        check_journals=check_journals, journal_dirs=journal_dirs,
     )
     return _Proof(
         subject, parent, receiver, owner, canonical_child, parent_ref, recipient_ref, edge,
@@ -468,17 +511,26 @@ def _check_snapshots(proof: _Proof, observed: dict[Path, bytes]) -> None:
 
 
 def _apply(child_ref: str, recipient_ref: str) -> dict[str, Any]:
-    initial = _prove_records(child_ref, recipient_ref)
+    journal_dirs: set[Path] = set()
+    initial = _prove_records(child_ref, recipient_ref, check_journals=True, journal_dirs=journal_dirs)
     _verify_inactivity(initial)
     _require_ready(initial.recipient.config)
+    journal_stamps = {directory: _journal_stamp(directory) for directory in journal_dirs}
     observed = {subject.path: subject.observed for subject in (initial.child, initial.parent, initial.recipient)}
     with ExitStack() as locks:
         for path in sorted(observed, key=Path.resolve):
             locks.enter_context(tracking._RecordLock(path, require_sidecar=True))
         _check_snapshots(initial, observed)
-        proof = _prove_records(child_ref, recipient_ref)
+        rechecked_dirs: set[Path] = set()
+        proof = _prove_records(
+            child_ref, recipient_ref, check_journals=False, journal_dirs=rechecked_dirs,
+        )
         _check_snapshots(proof, observed)
-        if proof.recipient.config != initial.recipient.config:
+        if (
+            proof.recipient.config != initial.recipient.config
+            or not rechecked_dirs.issubset(journal_stamps)
+            or any(_journal_stamp(directory) != stamp for directory, stamp in journal_stamps.items())
+        ):
             raise CustodyRecoveryError(_CHANGED)
         claim = _transfer(proof)
     activity.log_event(

@@ -549,13 +549,29 @@ def test_blocking_session_probes_run_outside_record_locks(
         observed_while_probing.append(locks_held)
         return orig_readiness(*args, **kwargs)
 
+    orig_orphan_journal = receiving_allocation.orphan_retains_receiving_operation
+
+    def wrapped_orphan_journal(*args: Any, **kwargs: Any) -> bool:
+        observed_while_probing.append(locks_held)
+        return orig_orphan_journal(*args, **kwargs)
+
+    def wrapped_require_record(*args: Any, **kwargs: Any) -> None:
+        observed_while_probing.append(locks_held)
+
+    _edit(
+        ledgers.recipient,
+        owner_ref="remote-host/remote-proj/remote-parent",
+        receiving_allocation={"version": 1, "phase": "linked"},
+    )
     monkeypatch.setattr(tracking, "_RecordLock", TrackingLock)
     monkeypatch.setattr(sessions, "verify_worktree_active", wrapped_verify)
     monkeypatch.setattr(session_liveness, "session_liveness", wrapped_liveness)
     monkeypatch.setattr(state_root, "coordination_readiness", wrapped_readiness)
+    monkeypatch.setattr(receiving_allocation, "orphan_retains_receiving_operation", wrapped_orphan_journal)
+    monkeypatch.setattr(receiving_allocation, "require_record", wrapped_require_record)
     result = recovery.apply(_CHILD, recipient_ref=ledgers.recipient_ref)
     assert result["applied"]
-    assert len(observed_while_probing) >= 3 and all(count == 0 for count in observed_while_probing)
+    assert len(observed_while_probing) >= 5 and all(count == 0 for count in observed_while_probing)
 
 
 @pytest.mark.parametrize("indirect", [False, True])
@@ -655,6 +671,49 @@ def test_admits_receipt_backed_recipient_with_remote_creator(
     assert preview["eligible"]
     result = recovery.apply(_CHILD, recipient_ref=ledgers.recipient_ref)
     assert result["applied"] and tracking.load_record(ledgers.child).owner_ref == ledgers.recipient_ref
+
+
+def test_completed_intent_left_after_child_save_crash_allows_subsequent_recovery(
+    ledgers: _Ledgers, tmp_path: Path,
+) -> None:
+    first = recovery.apply(_CHILD, recipient_ref=ledgers.recipient_ref)
+    assert first["applied"]
+    # Simulate a crash right after saving the child, leaving the completed intent file on disk.
+    intent = ledgers.child.with_name("retained-child.custody-recovery.json")
+    intent.write_text(json.dumps({
+        "version": 1,
+        "child_ref": _CHILD,
+        "child_creation_nonce": "example-retained-child",
+        "original_parent_ref": _PARENT,
+        "recipient_ref": ledgers.recipient_ref,
+    }), encoding="utf-8")
+
+    # Later, the new owner releases the child and finalizes; a third owner recovers custody.
+    _edit(
+        ledgers.recipient,
+        status="finalized",
+        resources=[_edge(state="released")],
+    )
+    next_checkout = tmp_path / _PROJECT / "checkouts" / "third-owner"
+    _git("worktree", "add", "-b", "worktree/third-owner", str(next_checkout), cwd=ledgers.anchor)
+    next_path = ledgers.child.parent / "third-owner.yaml"
+    next_ref = f"{_HOST}/{_PROJECT}/third-owner"
+    _write(next_path, {
+        "worktree_id": "third-owner", "branch": "worktree/third-owner",
+        "worktree_path": str(next_checkout), "repo": _PROJECT,
+        "machine": _HOST, "platform": cfg.detect_platform(),
+        "machine_identity_version": 1, "environment": cfg.detect_platform(),
+        "execution_machine": _HOST, "creation_nonce": "example-third-owner",
+        "created_at": _STAMP, "status": "active", "sessions": [], "resources": [],
+    })
+    intent_before = intent.read_bytes()
+    preview = recovery.preview(_CHILD, recipient_ref=next_ref)
+    assert preview["eligible"] and preview["original_parent"]["ref"] == ledgers.recipient_ref
+    assert intent.read_bytes() == intent_before  # preview never mutates disk
+    second = recovery.apply(_CHILD, recipient_ref=next_ref)
+    assert second["applied"] and not intent.exists()
+    assert tracking.load_record(ledgers.child).owner_ref == next_ref
+    assert len(tracking.load_record(next_path).resources) == 1
 
 
 
