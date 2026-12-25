@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import os
 import subprocess
-import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -24,13 +23,12 @@ _BASE = "b" * 40
 
 
 @pytest.fixture(autouse=True)
-def fake_pinned_checkout(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def fake_pinned_checkout(monkeypatch: pytest.MonkeyPatch) -> None:
     def export(root: Path, head: str, base: str, checker: Path, expected: bytes, archive: Path) -> None:
         assert head == _HEAD and base == _BASE and checker == Path("checks/checker.py") and expected == b"pass"
         archive.write_bytes(b"synthetic-checkout")
 
     monkeypatch.setattr(sandbox, "checker_checkout", export)
-    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
 
 
 @pytest.mark.parametrize(
@@ -73,11 +71,13 @@ def test_checker_never_mounts_host_state_or_uses_network(
     monkeypatch.setenv("FIXTURE_SECRET", "synthetic")
     if behavior == "pass":
         assert sandbox.check_isolated(_IMAGE, b"pass", {"action": "edited"}, source_root=tmp_path,
-                                      head=_HEAD, base=_BASE, host="forge.test", checker_path=Path("checks/checker.py"))
+                                      head=_HEAD, base=_BASE, host="forge.test", checker_path=Path("checks/checker.py"),
+                                      state_root=tmp_path)
     elif behavior == "interrupted":
         with pytest.raises(KeyboardInterrupt):
             sandbox.check_isolated(_IMAGE, b"pass", {"action": "edited"}, source_root=tmp_path,
-                                   head=_HEAD, base=_BASE, host="forge.test", checker_path=Path("checks/checker.py"))
+                                   head=_HEAD, base=_BASE, host="forge.test", checker_path=Path("checks/checker.py"),
+                                   state_root=tmp_path)
     else:
         detail = {
             "volumes": "declared volumes", "timeout": "did not finish",
@@ -86,7 +86,9 @@ def test_checker_never_mounts_host_state_or_uses_network(
         }[behavior]
         with pytest.raises(RecoveryRefusal, match=detail):
             sandbox.check_isolated(_IMAGE, b"pass", {"action": "edited"}, source_root=tmp_path,
-                                   head=_HEAD, base=_BASE, host="forge.test", checker_path=Path("checks/checker.py"))
+                                   head=_HEAD, base=_BASE, host="forge.test", checker_path=Path("checks/checker.py"),
+                                   state_root=tmp_path)
+    assert (tmp_path / "attribution-checker-inflight").exists() is (behavior == "wrong_owner")
     if behavior == "volumes":
         assert len(calls) == 1
         return
@@ -143,7 +145,7 @@ def test_owned_cleanup_settles_before_another_docker_call(
     monkeypatch.setattr(sandbox, "run_caller_owned", run)
     with pytest.raises(RecoveryRefusal):
         sandbox.check_isolated(_IMAGE, b"pass", {}, source_root=tmp_path, head=_HEAD, base=_BASE, host="forge.test",
-                               checker_path=Path("checks/checker.py"))
+                               checker_path=Path("checks/checker.py"), state_root=tmp_path)
     assert flow == {
         "inspect": ["image", "settled"],
         "create": ["image", "create", "settled", "container", "rm"],
@@ -176,9 +178,17 @@ def test_unretryable_native_cleanup_blocks_removal_without_relaunch(
     monkeypatch.setattr(sandbox, "run_caller_owned", run)
     with pytest.raises(custody.CheckerCleanupPending, match="cleanup remains unconfirmed"):
         sandbox.check_isolated(_IMAGE, b"pass", {}, source_root=tmp_path, head=_HEAD, base=_BASE, host="forge.test",
-                               checker_path=Path("checks/checker.py"))
+                               checker_path=Path("checks/checker.py"), state_root=tmp_path)
     assert len(pending) == 1 and pending[0][0] is error and pending[0][2] == _CONTAINER
     assert pending[0][1].is_dir() and calls == ["image", "create", "start"]
+    # A new command has no native handles from this process, but still sees the durable fence.
+    pending.clear()
+    receipt = json.loads((tmp_path / "attribution-checker-inflight/receipt.json").read_bytes())
+    assert receipt["container_id"] == _CONTAINER and receipt["phase"] == "starting"
+    with pytest.raises(custody.CheckerCleanupPending, match="still owns its state receipt"):
+        sandbox.check_isolated(_IMAGE, b"pass", {}, source_root=tmp_path, head=_HEAD, base=_BASE, host="forge.test",
+                               checker_path=Path("checks/checker.py"), state_root=tmp_path)
+    assert calls == ["image", "create", "start"]
 
 
 @pytest.mark.parametrize("command", ["docker", "git"])

@@ -8,10 +8,6 @@ import os
 import re
 import shutil
 import subprocess
-import tempfile
-import uuid
-from collections.abc import Iterator
-from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, BinaryIO
 
@@ -19,7 +15,7 @@ from agent_procutil.owned_process import OwnedCleanupError, run_caller_owned
 
 from .attribution_recovery_proof import RecoveryRefusal
 from .attribution_checker_checkout import checker_checkout, valid_checker_path
-from .attribution_checker_custody import CheckerCleanupPending, require_clear, settle_native
+from .attribution_checker_custody import CheckerCleanupPending, checker_lease, settle_native
 from .attribution_checker_executable import trusted_command
 
 _INPUT_LIMIT = 4 * 1024 * 1024
@@ -69,28 +65,12 @@ def docker_command(source_root: Path) -> str:
     return trusted_command("docker", source_root)
 
 
-@contextmanager
-def _scratch() -> Iterator[Path]:
-    path = Path(tempfile.mkdtemp(prefix="pr-checker-docker-"))
-    try:
-        yield path
-    except CheckerCleanupPending:
-        # A retained process may still own handles to this directory.
-        raise
-    except BaseException:
-        shutil.rmtree(path)
-        raise
-    else:
-        shutil.rmtree(path)
-
-
 def check_isolated(
     image: str, code: bytes, event: dict[str, Any], *,
-    source_root: Path, head: str, base: str, host: str, checker_path: Path,
+    source_root: Path, head: str, base: str, host: str, checker_path: Path, state_root: Path,
 ) -> str:
     if not re.fullmatch(r"sha256:[0-9a-f]{64}", image):
         raise RecoveryRefusal("Select an approved local Python image by its immutable sha256 image ID")
-    require_clear()
     docker = docker_command(source_root)
     if not valid_checker_path(checker_path):
         raise RecoveryRefusal("Invalid repository-relative checker path")
@@ -102,13 +82,13 @@ def check_isolated(
     if len(packet) > _INPUT_LIMIT:
         raise RecoveryRefusal("Proposed CI event exceeds the checker sandbox input limit")
     endpoint = "npipe:////./pipe/docker_engine" if os.name == "nt" else "unix:///var/run/docker.sock"
-    with _scratch() as scratch:
+    with checker_lease(state_root) as lease:
+        scratch = lease.scratch
         env = {key: str(scratch) for key in ("HOME", "USERPROFILE", "DOCKER_CONFIG", "TEMP", "TMP", "TMPDIR")}
         if os.name == "nt" and "SystemRoot" in os.environ:
             env["SystemRoot"] = os.environ["SystemRoot"]
 
-        owner = uuid.uuid4().hex
-        name, container = f"pr-checker-{owner}", ""
+        owner, name, container = lease.owner, lease.container_name, ""
 
         archive, packet_path = scratch / "source.pack", scratch / "checker-input"
         checker_checkout(source_root, head, base, checker_path, code, archive)
@@ -156,9 +136,10 @@ def check_isolated(
             except CheckerCleanupPending:
                 raise
             except (OSError, RuntimeError, subprocess.SubprocessError, ValueError):
-                raise RecoveryRefusal("Checker container cleanup is unconfirmed; no PR write attempted") from None
+                raise CheckerCleanupPending("Checker container cleanup is unconfirmed; no PR write attempted") from None
 
         try:
+            lease.record(phase="creating")
             created = docker_call(
                 "create", "--rm", "--pull=never", "--name", name,
                 "--label", f"{_OWNER_LABEL}={owner}",
@@ -173,6 +154,7 @@ def check_isolated(
             if created.returncode or not re.fullmatch(r"[a-f0-9]{64}", candidate):
                 raise OSError
             container = candidate
+            lease.record(phase="starting", container=container)
             with packet_path.open("rb", buffering=0) as input_stream:
                 run = docker_call("start", "--attach", "--interactive", container, stdin_stream=input_stream, timeout=75)
         except CheckerCleanupPending:
@@ -187,7 +169,7 @@ def check_isolated(
                 "Checker container creation was not confirmed; no checker or PR write started"
             )
             raise RecoveryRefusal(message) from None
+        settle_container()
         if run.returncode:
-            settle_container()
             raise RecoveryRefusal("The required CI attribution checker rejected the proposed description or could not run")
     return hashlib.sha256(code).hexdigest()

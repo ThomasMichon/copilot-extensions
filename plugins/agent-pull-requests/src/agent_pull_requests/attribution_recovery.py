@@ -27,7 +27,7 @@ from .protocol_base import ProtocolError, ResolvedToken
 from .protocol_gitea import GiteaProtocolDriver
 from .repo_config import ResolvedRepoConfig
 from .standalone_cli import resolve_pr_target
-from .standalone_subscriptions import WatchRequest
+from .standalone_subscriptions import WatchRequest, resolve_state_root
 from .worktree_author import resolve_worktrees_prefix
 
 _RECEIPT_SCHEMA = "agent-pull-requests.attribution-recovery.v1"
@@ -212,6 +212,7 @@ def _recover(args: argparse.Namespace) -> dict[str, object]:
         checker=args.checker, context=args.required_check,
     )
     endpoint = urlsplit(config.api_base)
+    state_root = args.state_root_resolver() if args.state_root_resolver is not None else resolve_state_root()
     # Gitea Actions' IssueChangeContent notifier omits webhook-only changes.body.from.
     checker = check_isolated(args.checker_image, checker_bytes, {
         "action": "edited", "number": number, "requested_reviewer": None,
@@ -225,7 +226,7 @@ def _recover(args: argparse.Namespace) -> dict[str, object]:
         },
         "sender": _actions_actor(actor),
     }, source_root=root, head=head, base=base, host=endpoint.netloc + endpoint.path.rstrip("/"),
-       checker_path=args.checker)
+       checker_path=args.checker, state_root=state_root)
     confirmation = hashlib.sha256(json.dumps([
         _RECEIPT_SCHEMA, url, repo_id, live["id"], args.worktree, actor["id"], login,
         revision, hashlib.sha256(body.encode()).hexdigest(), title, head, base, evidence, marker,
@@ -275,7 +276,7 @@ def _recover(args: argparse.Namespace) -> dict[str, object]:
     try:
         invalidate_pr_state_cache(
             repo, number, config=config, watch_request=args.watch_request,
-            state_root=args.state_root_resolver() if args.state_root_resolver is not None else None,
+            state_root=state_root,
         )
     except (OSError, RuntimeError, ValueError):
         cache_invalidated = False

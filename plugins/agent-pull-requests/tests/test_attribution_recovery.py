@@ -256,11 +256,12 @@ def forge(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Forge:
 
     def fake_sandbox(
         image: str, code: bytes, event: dict[str, Any], *,
-        source_root: Path, head: str, base: str, host: str, checker_path: Path,
+        source_root: Path, head: str, base: str, host: str, checker_path: Path, state_root: Path,
     ) -> str:
         assert image == "sha256:" + "d" * 64
         assert source_root == Path.cwd() and head == _HEAD and checker_path == Path("check.py")
         assert base == _BASE and host == "forge.example.test"
+        assert state_root.is_relative_to(tmp_path)
         checker_path, event_path = tmp_path / "checker.py", tmp_path / "checker-event.json"
         checker_path.write_bytes(code)
         event_path.write_text(json.dumps(event), encoding="utf-8")
