@@ -10,6 +10,7 @@ if TYPE_CHECKING:
 
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import socket
@@ -392,7 +393,9 @@ def test_existing_passive_promotion_and_persistent_queue(config_file: Path) -> N
             assert (config.data / "tasks.db").is_file()
 
 
-def test_task_progress_reads_durable_queue_state(config_file: Path) -> None:
+def test_task_progress_reads_durable_queue_state(
+    config_file: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from agent_index.indexing.task_store import TaskStatus, TaskStore
     from agent_index.server import build_app
     from fastapi.testclient import TestClient
@@ -410,6 +413,17 @@ def test_task_progress_reads_durable_queue_state(config_file: Path) -> None:
                 "version": 1, "transport": "poll",
             }
             assert client.get("/tasks/000000000000").status_code == 404
+
+            def unavailable(_task_id: str) -> None:
+                raise sqlite3.OperationalError("private database detail")
+
+            with monkeypatch.context() as patch:
+                patch.setattr(app.state.task_store, "get_task", unavailable)
+                response = client.get("/tasks/000000000000")
+                assert response.status_code == 503
+                assert response.headers["retry-after"] == "1"
+                assert response.json() == {"detail": "indexing task store unavailable"}
+
             assert client.portal is not None
             runner = app.state.task_runner
 

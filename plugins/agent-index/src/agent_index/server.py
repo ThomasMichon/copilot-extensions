@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import socket
+import sqlite3
 import sys
 import time
 import uuid
@@ -557,12 +558,16 @@ def build_app(
     def task_progress(task_id: str, request: Request, response: Response) -> dict[str, Any]:
         with track_read(request):
             store = request.app.state.task_store
+            unavailable = HTTPException(
+                status_code=503, detail="indexing task store unavailable",
+                headers={"Retry-After": "1"},
+            )
             if store is None:
-                raise HTTPException(
-                    status_code=503, detail="indexing task store unavailable",
-                    headers={"Retry-After": "1"},
-                )
-            task = store.get_task(task_id)
+                raise unavailable
+            try:
+                task = store.get_task(task_id)
+            except sqlite3.OperationalError as exc:
+                raise unavailable from exc
             if task is None:
                 raise HTTPException(status_code=404, detail="task not found")
             response.headers["Cache-Control"] = "no-store"
