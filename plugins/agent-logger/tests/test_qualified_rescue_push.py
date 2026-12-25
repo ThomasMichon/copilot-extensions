@@ -78,6 +78,22 @@ def test_qualified_binding_refuses_missing_or_ambiguous_authority(tmp_path: Path
     assert not (cfg.home / "rescue-sync" / "checkpoint.json").exists()
 
 
+def test_qualified_binding_refuses_overlap_with_parent_segments(tmp_path: Path) -> None:
+    root = tmp_path / "rescues"
+    (root / "nested").mkdir(parents=True)
+    sibling = tmp_path / "sibling"
+    sibling.mkdir()
+    cfg = _cfg(tmp_path)
+
+    with pytest.raises(RescueSourceError, match="ambiguous"):
+        rescue.push_rescues(cfg, rescue_roots=[], qualified_roots=[
+            rescue.QualifiedRescueRoot(root, "host-a"),
+            rescue.QualifiedRescueRoot(sibling / ".." / "rescues" / "nested", "host-b"),
+        ])
+
+    assert not (cfg.home / "rescue-sync" / "checkpoint.json").exists()
+
+
 def test_qualified_rescue_refuses_to_adopt_an_unowned_destination(tmp_path: Path) -> None:
     root = tmp_path / "rescues"
     _write_capture(root, "100-a")

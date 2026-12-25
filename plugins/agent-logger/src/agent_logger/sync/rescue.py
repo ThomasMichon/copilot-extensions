@@ -79,6 +79,8 @@ def _qualified_bindings(
         root = existing_real_directory(spec.path.expanduser())
         if root is None:
             raise RescueSourceError(f"qualified rescue root is missing or unsafe: {spec.path}")
+        # Validate the original components before collapsing parent segments.
+        root = Path(os.path.normpath(root))
         if root in bindings and bindings[root] == spec.archive_host:
             continue
         info = root.stat()
