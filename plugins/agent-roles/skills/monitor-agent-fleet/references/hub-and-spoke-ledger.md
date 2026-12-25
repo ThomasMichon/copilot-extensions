@@ -164,8 +164,10 @@ storing state at `$FLEET_STEWARD_LEDGER_DB` (default
   tick stays as cheap as possible: it bubbles up **Attention** items
   (`STALE GUIDANCE`, `STALE FLEET SYNC`, waste/unknown worktrees, dependency
   `CYCLE ALERT`, `PR NEEDS ACTION`, `DEP UNBLOCKED`, critical-path `ROTATE READY`,
-  open steers, `RECHECK WAITS`, `SHARED BLOCKERS`, open or blocked non-main
-  threads, unreviewed dormant/waiting worktrees) and **Change From Last Time** deltas
+  open steers, `RECHECK WAITS`, `TRIAGE NEEDED` — both unreviewed dormant and
+  unreviewed waiting lines, prioritized above `THREAD` entries so long thread
+  lists cannot crowd unreviewed worktrees below the byte cap — `SHARED BLOCKERS`,
+  and open or blocked non-main threads) and **Change From Last Time** deltas
   (cross-timezone comparison against the baseline sweep, conservatively
   flagging same-second writes and warning on invalid baseline timestamps) above
   the fold, emits compact **Below the Fold** discovery counts plus a targeted
@@ -175,6 +177,15 @@ storing state at `$FLEET_STEWARD_LEDGER_DB` (default
   text and thread exit criteria) on demand. Delegate deeper investigation of
   flagged deltas to a bounded cheaper sub-agent rather than dumping raw tables
   into the coordinator's context.
+
+**The ledger is an index and working cache, not an authoritative override of
+live state.** Periodically re-verify aged `required_wait`, `parked-closeout`,
+and `parked-resteer` rows oldest-first against live Git, provider PR,
+`claims show`, effort Plan/Validation Plan, and persisted hold-bulletin ground
+truth (see [round-robin throughput](round-robin-throughput.md#ground-truth-re-verification-never-trust-stale-ledger-designations)),
+and track source-only (`expose_agent: false`) child-repository worktrees
+through their owning harness worktree's claims rather than as standalone
+agent lanes in the `worktrees` rotation pool.
 
 **Compact rollover checkpoint (`< 2 KB`) and proactive context-ceiling rollover:**
 enforce the charter's configurable **context rollover ceiling** (for example

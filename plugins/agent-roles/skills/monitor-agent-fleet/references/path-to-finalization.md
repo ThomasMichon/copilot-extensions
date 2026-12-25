@@ -26,9 +26,16 @@ target.
   it does not remove that host's worktrees from the target set. List them as
   `unobserved` with the hold as the reason.
 - **Exclude worktrees created in service of another worktree**: paired
-  knowledge or state worktrees, child source worktrees in other repositories,
-  and venue workers. Their owning worktree owns them. Observe one only through
-  its owner, and only when it blocks the owner's path to finalization.
+  knowledge or state worktrees, child source worktrees in other repositories
+  (including source-only repositories configured with `expose_agent: false`),
+  and venue workers. Their owning harness worktree owns them, and they exist
+  strictly as **child claims** — never sync them into the standalone
+  round-robin agent pool or attempt to launch sessions inside them. Drive and
+  settle them exclusively by waking the owning agent-session worktree in the
+  harness repository so it reconciles and finalizes its claimed children
+  bottom-up. Read-only inspection of a child repository's worktree list is
+  solely for tracing which harness parent holds the claim or flagging genuinely
+  orphaned unowned checkouts whose parent already finalized.
 - **Exclude worktrees of other harness repositories.** Behavior overrides
   apply per harness repository, so each harness runs its own fleet monitor.
   Report another harness's worktree only when it visibly blocks a target.
@@ -97,12 +104,18 @@ judged by its own service measures, with no finalization pressure.
 
 ## Resuming dormant and crashed agents
 
-As resources free up, resume dormant and crashed agents. Order them by how
-much their work is needed:
+As resources free up, resume dormant and crashed **agent-session-owned harness
+worktrees**. Order them by how much their work is needed, and actively burn
+down older worktrees rather than letting them stagnate behind new campaigns:
 
-1. Work that serves the highest-priority aggregate goal.
-2. Work that other agents wait on.
-3. Age: the longest-dormant worktree first.
+1. Work that serves the highest-priority aggregate goal or active PR needing
+   immediate author action (`PR NEEDS ACTION`).
+2. Work that other agents wait on (critical-path unblockers ranked by
+   `blocks_count`).
+3. **Age (oldest-first burn-down):** the oldest non-finalized harness worktree
+   first (ordered by creation/start timestamp, re-verified from live ground
+   truth per [ground-truth re-verification](round-robin-throughput.md#ground-truth-re-verification-never-trust-stale-ledger-designations)
+   rather than trusting stale `required_wait` or `parked-closeout` labels).
 
 Respect host CPU and memory limits. On a saturated host, resume one agent at
 a time and verify it is live before the next. Resume the same head session

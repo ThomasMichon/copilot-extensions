@@ -43,26 +43,76 @@ intervention:
    externally-waiting headed sessions and finished headless burst/triage ACP
    sessions (details below).
 4. **Sync the central fleet status cache, solve the dependency graph, and rotate
-   from the full inactive pool (never scan `dormant` alone).** On every tick,
-   reconcile live bridge and worktree status caches into the ledger via
-   `fleet_steward_ledger.py sync --bridge-fleet ... --worktrees-fleet ...`,
-   then run `fleet_steward_ledger.py dep solve --apply` so expired time waits,
+   from the full inactive harness pool oldest-first (never scan `dormant`
+   alone).** On every tick, reconcile live bridge and harness-repository
+   worktree status caches into the ledger via
+   `fleet_steward_ledger.py sync --bridge-fleet ... --worktrees-fleet ...`
+   (keeping source-only `expose_agent: false` / child-repository worktrees
+   strictly as child claims of their owning harness worktrees rather than
+   standalone round-robin lanes), then run
+   `fleet_steward_ledger.py dep solve --apply` so expired time waits,
    finalized upstream worktrees, merged PRs, and lifted holds automatically
    re-queue blocked dependents and compute critical-path priority (`blocks_count`).
-   Evaluate **every** non-running candidate: `DEP UNBLOCKED`, `ROTATE READY`
-   (ordered by downstream unlock count descending, then oldest waiting first),
-   `dormant`, AND `required_wait` rows whose prerequisite may have cleared
-   (converting legacy free-text `unstructured_waits` into structured graph
-   edges). Select the
-   highest-priority vision-aligned worktree (`triage_status = aligned`, or
-   explicitly re-steered `parked-resteer`), reactivate it directly on its
-   target host via `agent-worktrees embody --worktree-id <id> --resume-head --ensure-mux`
+   Evaluate **every** non-running harness candidate: `DEP UNBLOCKED`,
+   `PR NEEDS ACTION`, `ROTATE READY` (ordered by downstream unlock count
+   descending, then **oldest creation/start age first**), `dormant`, AND
+   `required_wait` / `parked-closeout` rows whose live state may have diverged
+   from stale ledger prose (converting legacy free-text `unstructured_waits`
+   into structured graph edges). Select the highest-priority verified candidate
+   (`triage_status = aligned`, explicitly re-steered `parked-resteer`, or an
+   aged closeout-ready owner that still holds unsettled PRs/claims), reactivate
+   it directly on its target host via `agent-worktrees embody --worktree-id <id> --resume-head --ensure-mux`
    with explicit launch-time CLI overrides for the charter's required model and
    reasoning effort (using a **login shell `bash -lc`** on Linux/WSL so user
    `PATH` resolves `~/.local/bin/copilot` rather than a non-login shim), and
    verify liveness and runtime metadata. If a single worktree's resume fails,
    record and route the literal error to the host maintainer and keep rotating
    the remaining eligible candidates in the same tick.
+
+### Ground-truth re-verification (never trust stale ledger designations)
+
+The steward ledger is a working index and cache — **never** treat prior
+`required_wait`, `parked-closeout`, `parked-resteer`, or free-text
+`external:*`/`operator:*` dependency descriptions copied from a worker's `/exit`
+note as authoritative truth across sweeps. Workers routinely exit with stale
+blocker prose, unreconciled local `pr=open` tracking after a merge, or
+accumulated terminal claims that prevent finalization while the underlying work
+is already done or unblocked.
+
+Whenever host slots and headroom are open and aged non-finalized harness
+worktrees remain, audit them **oldest-first** directly against live ground truth:
+
+1. **Inspect actual workspace and claim state:** read `agent-worktrees list --classify --json`
+   and `claims show --json` (using `open_prs` only as a discovery hint, never
+   as proof of an unsettled claim), plus live Git state (`ahead`, `dirty`,
+   attributable stashes) and live provider PR state.
+2. **Verify against current intent and real holds:** check the owning effort's
+   current Goal, Plan, and Validation Plan on the default branch and check
+   persisted operator hold bulletins (`~/.copilot-extensions/maintenance.json`,
+   `~/.copilot-extensions/operator-holds.json`) rather than relying on old
+   ledger text.
+3. **Challenge "waiting on a person" claims against active authority:** before
+   preserving any `operator:*` or human-review wait, check active `grants_holds`
+   and the target repository's dynamically discovered PR policy (such as
+   `pr-self-merge` / agent-reviewed rules, where advisory comment-only prose
+   with zero open blocking findings is not a human gate). When recorded
+   authority already covers the action, clear the bogus wait and steer the
+   owning session to execute it immediately.
+4. **Act on verified disposition oldest-first:**
+   - *Merged / closeout-ready / un-swept claims* (PR already merged upstream
+     while local tracking still reads `open`, effort complete or lacking an
+     open slice, or terminal claims blocking `finalize`) -> wake the owning
+     harness session oldest-first to run `agent-pull-requests complete`,
+     `agent-worktrees claims sweep`, bottom-up child worktree finalization,
+     effort closeout, and `finalize`, rather than leaving `parked-closeout`
+     rows untouched indefinitely.
+   - *Host or tooling hygiene defect* (such as a stale 0-byte `index.lock`,
+     missing cache, or runtime error) -> route directly to the host
+     infrastructure maintainer instead of parking behind an `operator-gate`
+     label.
+   - *Verified Tier-1 operator gate* -> confirm no unblocked slice remains and
+     emit one concise, standalone decision packet naming the single missing
+     operator action.
 
 ### Per-slot milestone and cycle-out rules
 
