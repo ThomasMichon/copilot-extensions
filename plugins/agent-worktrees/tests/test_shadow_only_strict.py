@@ -236,4 +236,18 @@ def test_create_pr_uses_actual_destination_repo_shadow_only_policy(
     assert SHADOW_ONLY_ERROR_CODE not in res4.get("error", "")
     assert "Worktree path not found" in res4["error"]
 
+    # 5) Explicit fresh --branch different from open active PR's branch does not inherit active PR's shadow repo.
+    open_shadow_pr = tracking.PRRecord(
+        number=2, repo="octo/shadow-auto-off", state="open", provider="github", branch="feat/old-branch",
+    )
+
+    class _FakeOpenRec:
+        def active_pr(self) -> tracking.PRRecord:
+            return open_shadow_pr
+
+    monkeypatch.setattr(pr_ops, "_load_record_or_none", lambda _wid: _FakeOpenRec())
+    res5 = pr_ops.create_pr("wt-hist", live_caller_cfg, title="FreshBranch", branch="feat/brand-new", open_pr=True)
+    assert SHADOW_ONLY_ERROR_CODE not in res5.get("error", "")
+    assert "Worktree path not found" in res5["error"]
+
 

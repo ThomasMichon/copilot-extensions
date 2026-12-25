@@ -342,6 +342,7 @@ def pr_create_shadow_preflight(
     dry_run: bool,
     base: dict[str, Any],
     new: bool = False,
+    branch: str | None = None,
 ) -> dict[str, Any] | None:
     """Enforce shadow_only for ``create_pr`` using the actual destination's PR policy."""
     if dry_run:
@@ -361,6 +362,7 @@ def pr_create_shadow_preflight(
                 active is not None
                 and not tracking._pr_is_terminal(active)
                 and active.repo
+                and (not branch or branch == active.branch)
             ):
                 dest_repo = active.repo.strip()
         except Exception:

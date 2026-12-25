@@ -288,3 +288,58 @@ def test_complete_stays_unblocked_and_remote_url_config_and_active_pr_resolve(
     out = json.loads(capsys.readouterr().out)
     assert SHADOW_ONLY_ERROR_CODE in out["error"]
 
+
+def test_encoded_ado_slug_explicit_false_worker_policy_and_zero_extra_subprocess(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_pull_requests.shadow_only import (
+        _slug_from_remote_url,
+        preflight_native_mutation,
+        resolve_local_shadow_only,
+    )
+
+    # 1) Encoded ADO remote URL decodes cleanly to match native target slug.
+    assert _slug_from_remote_url(
+        "https://dev.azure.com/contoso/Project%20Space/_git/Repository%20Name",
+    ) == "Project Space/Repository Name"
+
+    # 2) Explicit worker config with shadow_only: false is authoritative (does not fall through).
+    monkeypatch.delenv(SHADOW_ONLY_ENV, raising=False)
+    worker_cfg = tmp_path / "worker.yaml"
+    worker_cfg.write_text(
+        "repos:\n"
+        "  pr-worker:\n"
+        "    pr:\n"
+        "      provider: github\n"
+        "      repository: octo/app\n"
+        "      shadow_only: false\n",
+        encoding="utf-8",
+    )
+    from agent_pull_requests import repo_config
+
+    monkeypatch.setattr(
+        repo_config,
+        "resolve_repo_config",
+        lambda *_a, **_k: pytest.fail("explicit worker config match must not fall through to host discovery"),
+    )
+    ns_worker = argparse.Namespace(repo="octo/app", config=str(worker_cfg), claimant_dir=None)
+    assert resolve_local_shadow_only(ns_worker) == ("github", False)
+
+    # 3) Common default-off worktree write spawns ZERO extra pr-status subprocesses.
+    monkeypatch.setattr(
+        worktree_author,
+        "resolve_active_pr",
+        lambda *_a, **_k: pytest.fail("default-off worktree write must not spawn extra pr-status subprocess"),
+    )
+    monkeypatch.setattr(
+        repo_config,
+        "resolve_repo_config",
+        lambda *_a, **_k: ResolvedRepoConfig(repo="octo/app", protocol="github", perspective="reviewer", shadow_only=False),
+    )
+    ns_default = argparse.Namespace(
+        command="review", repo=None, config=None, dry_run=False, claimant_dir=None, event="APPROVED",
+    )
+    preflight_native_mutation(ns_default, launch=["/fake/agent-worktrees"])
+
+

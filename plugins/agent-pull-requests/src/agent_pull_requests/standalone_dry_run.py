@@ -175,14 +175,13 @@ def execute_create_dry_run(
             "source_attribution_ok": None,
         }
     else:
-        if getattr(args, "new", False):
-            enforce_mutation_allowed(
-                "create_pull",
-                provider=config.protocol,
-                shadow_only=effective_shadow_only(
-                    bool(getattr(driver, "shadow_only", False)), config.shadow_only,
-                ),
-            )
+        enforce_mutation_allowed(
+            "create_pull",
+            provider=config.protocol,
+            shadow_only=effective_shadow_only(
+                bool(getattr(driver, "shadow_only", False)), config.shadow_only,
+            ),
+        )
         resolved_tok = _resolve_driver_token_once(driver, config)
         existing_pr: dict[str, Any] | None = None
         if not getattr(args, "new", False):
@@ -195,13 +194,6 @@ def execute_create_dry_run(
         else:
             driver.list_pulls(repo, state="open", limit=1, config=config)
         if existing_pr is None:
-            enforce_mutation_allowed(
-                "create_pull",
-                provider=config.protocol,
-                shadow_only=effective_shadow_only(
-                    bool(getattr(driver, "shadow_only", False)), config.shadow_only,
-                ),
-            )
             validate_required_body_sections(eff_body, config.required_body_sections)
         prerequisites = {
             "protocol": config.protocol,

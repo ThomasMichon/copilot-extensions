@@ -106,6 +106,8 @@ def enforce_driver_mutation(
 
 
 def _slug_from_remote_url(raw: object) -> str:
+    from urllib.parse import unquote
+
     if not isinstance(raw, str):
         return ""
     text = raw.strip().rstrip("/")
@@ -115,34 +117,66 @@ def _slug_from_remote_url(raw: object) -> str:
         text = text[:-4]
     if "/_git/" in text:
         prefix, repo_name = text.rsplit("/_git/", 1)
-        proj = prefix.rsplit("/", 1)[-1]
-        return f"{proj}/{repo_name}" if proj and repo_name else repo_name
+        proj = unquote(prefix.rsplit("/", 1)[-1])
+        decoded_repo = unquote(repo_name)
+        return f"{proj}/{decoded_repo}" if proj and decoded_repo else decoded_repo
     if ":" in text and "://" not in text:
         text = text.split(":", 1)[1]
     elif "://" in text:
         text = text.split("://", 1)[1]
         if "/" in text:
             text = text.split("/", 1)[1]
-    parts = [p for p in text.strip("/").split("/") if p]
+    parts = [unquote(p) for p in text.strip("/").split("/") if p]
     return "/".join(parts[-2:]) if len(parts) >= 2 else (parts[0] if parts else "")
 
 
-def _shadow_only_from_config_file(path_raw: object, repo: str) -> tuple[str, bool]:
+def _config_file_has_any_shadow_only(path_raw: object) -> bool:
     from pathlib import Path
 
     if not isinstance(path_raw, str) or not path_raw.strip():
-        return "", False
+        return False
     config_path = Path(path_raw)
     if not config_path.is_file():
-        return "", False
+        return False
     import yaml
 
     try:
         loaded = yaml.safe_load(config_path.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, yaml.YAMLError):
-        return "", False
+        return False
     if not isinstance(loaded, dict):
-        return "", False
+        return False
+    top_pr = loaded.get("pr")
+    if isinstance(top_pr, dict) and "shadow_only" in top_pr and parse_shadow_only_flag(top_pr["shadow_only"]):
+        return True
+    repos = loaded.get("repos")
+    if isinstance(repos, dict):
+        for entry in repos.values():
+            if not isinstance(entry, dict):
+                continue
+            pr_sec = entry.get("pr")
+            if isinstance(pr_sec, dict) and "shadow_only" in pr_sec and parse_shadow_only_flag(pr_sec["shadow_only"]):
+                return True
+    return False
+
+
+def _shadow_only_from_config_file(path_raw: object, repo: str) -> tuple[str, bool, bool]:
+    """Return ``(provider, shadow_only, matched)`` from an explicit Worktrees config file."""
+    from pathlib import Path
+
+    if not isinstance(path_raw, str) or not path_raw.strip():
+        return "", False, False
+    config_path = Path(path_raw)
+    if not config_path.is_file():
+        return "", False, False
+    import yaml
+
+    try:
+        loaded = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, yaml.YAMLError):
+        return "", False, False
+    if not isinstance(loaded, dict):
+        return "", False, False
     candidates: list[dict[str, Any]] = []
     top_pr = loaded.get("pr")
     if isinstance(top_pr, dict):
@@ -170,14 +204,17 @@ def _shadow_only_from_config_file(path_raw: object, repo: str) -> tuple[str, boo
                 or (repo_cf and repo_cf in remote_slugs)
             ):
                 candidates.append(pr_sec)
+    if not candidates:
+        return "", False, False
     provider = ""
+    shadow_val = False
     for pr_sec in candidates:
         p = str(pr_sec.get("provider") or "").strip()
         if p:
             provider = p
-        if "shadow_only" in pr_sec and parse_shadow_only_flag(pr_sec["shadow_only"]):
-            return provider, True
-    return provider, False
+        if "shadow_only" in pr_sec:
+            shadow_val = parse_shadow_only_flag(pr_sec["shadow_only"])
+    return provider, shadow_val, True
 
 
 def resolve_local_shadow_only(
@@ -187,10 +224,12 @@ def resolve_local_shadow_only(
     from pathlib import Path
 
     repo = (repo_override or str(getattr(args, "repo", "") or "")).strip()
-    cfg_provider, cfg_shadow = _shadow_only_from_config_file(getattr(args, "config", None), repo)
+    cfg_provider, cfg_shadow, cfg_matched = _shadow_only_from_config_file(
+        getattr(args, "config", None), repo,
+    )
     eff_provider = provider or cfg_provider
-    if cfg_shadow:
-        return eff_provider or "unknown", True
+    if cfg_matched:
+        return eff_provider or "unknown", cfg_shadow
     from .repo_config import resolve_repo_config
 
     claimant = getattr(args, "claimant_dir", None)
@@ -240,7 +279,12 @@ def preflight_native_mutation(
     if cmd == "create" and getattr(args, "no_open", False):
         return
     repo_override = ""
-    if not str(getattr(args, "repo", "") or "").strip() and launch and not is_shadow_only_enabled():
+    if (
+        not str(getattr(args, "repo", "") or "").strip()
+        and launch
+        and not is_shadow_only_enabled()
+        and _config_file_has_any_shadow_only(getattr(args, "config", None))
+    ):
         from . import worktree_author
 
         try:
