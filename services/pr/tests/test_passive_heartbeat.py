@@ -4,15 +4,24 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Awaitable, Callable, Coroutine
+from importlib import import_module
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import pytest
 
 from agent_pull_requests.watch_replay_store import ReplayCallerExpired
 from agent_pull_requests_service import passive_heartbeat
-from agent_pull_requests_service.readiness import PASSIVE_STATUS_NAME, fresh_coverage, passive_status
+from agent_pull_requests_service.readiness import (
+    PASSIVE_STATUS_NAME,
+    SCHEMA,
+    assess_replacement,
+    fresh_coverage,
+    passive_status,
+    ready,
+)
 
 if TYPE_CHECKING:
     from agent_pull_requests.watch_service import WatchService
@@ -113,3 +122,109 @@ def test_adoption_ready_immediately_resamples_coverage(tmp_path: Path, monkeypat
         await heartbeat.close()
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("mode", ["partition", "hard_cap"])
+def test_rolling_budget_replacement_publishes_truthful_coverage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: Literal["partition", "hard_cap"],
+) -> None:
+    source = Path(__file__).resolve().parents[3]
+    monkeypatch.syspath_prepend(str(source / "plugins" / "agent-pull-requests" / "tests"))
+    run = import_module("test_read_allowance_rolling_window")
+    start: int = run.START
+    now = 0
+    heartbeat: passive_heartbeat.PassiveHeartbeat | None = None
+    legacy_path = tmp_path / "service-status.json"
+    v2_path = legacy_path.with_name(PASSIVE_STATUS_NAME)
+    stages: list[str] = []
+    generation: str | None = None
+    monkeypatch.setattr(passive_heartbeat, "time", SimpleNamespace(
+        monotonic=lambda: now, time=lambda: now,
+    ))
+
+    def publish(path: Path, value: dict[str, Any]) -> bool:
+        path.write_text(json.dumps(value), encoding="utf-8")
+        return True
+
+    async def check(service: WatchService, instant: int, stage: str) -> None:
+        nonlocal heartbeat, now, generation
+        now = instant
+        stages.append(stage)
+        if heartbeat is None:
+            heartbeat = passive_heartbeat.PassiveHeartbeat(service, legacy_path, publish)
+        legacy = service.status()
+        publish(legacy_path, {
+            **legacy, "schema": SCHEMA, "version": 1, "observed_at": now, "expires_at": now + 3,
+        })
+        heartbeat.tick(legacy, stopping=False, instant=now)
+        await heartbeat.close()
+        heartbeat.tick(legacy, stopping=False, instant=now)
+        value = passive_status(v2_path, now=now)
+        assert value is not None and value["live"] and value["serve_ready"]
+        assert value["coverage_observed_at"] == now
+        if generation is None:
+            generation = value["generation"]
+        assert value["generation"] == generation
+        assert value["coverage"] == service.passive_coverage()
+        assert value["read_deferrals"] == legacy["read_deferrals"]
+        covered = stage == "recovered"
+        keys = {repo.key for repo in run.identities()}
+        assert {row["repository_key"] for row in value["coverage"]} == keys
+        if covered:
+            assert all(
+                row["complete"] and row["outcome"] == "complete" and row["backlog"] == 0
+                and row["watermark"] >= start + run.WINDOW
+                for row in value["coverage"]
+            )
+        elif mode == "partition":
+            assert all(
+                not row["complete"] and row["outcome"] == "partial" and row["backlog"] > 0
+                and (
+                    row["watermark"] == now and row["last_success"] == now
+                    if stage != "pre_retry"
+                    else start < row["watermark"] < now and row["last_success"] == row["watermark"]
+                )
+                for row in value["coverage"]
+            )
+        else:
+            assert all(
+                not row["complete"] and row["outcome"] == "unavailable"
+                and row["limiting_reason"] == "local_admission"
+                and row["next_eligible_at"] == start + run.WINDOW
+                and row["watermark"] == start + 15 and row["last_success"] == start + 15
+                for row in value["coverage"]
+            )
+            if stage in ("midpoint", "pre_retry"):
+                assert all(
+                    row["oldest_age_seconds"] >= now - (start + 15) > 2 * run.INTERVAL
+                    for row in value["coverage"]
+                )
+        assert fresh_coverage(value, expected_repository_keys=keys) is covered
+        expected_legacy_ready = covered or mode == "partition"
+        assert value["adoption_ready"] is expected_legacy_ready
+        assert ready(legacy_path, now=now) is expected_legacy_ready
+        assessment = assess_replacement(
+            running=value["live"], elapsed_seconds=now - start, warmup_timeout_seconds=3600,
+            status_path=legacy_path, passive_status_path=v2_path, expected_repository_keys=keys, now=now,
+        )
+        assert assessment["coverage_verified"] is covered
+        assert (assessment["state"], assessment["reason"]) == (
+            ("ready_for_adoption", "fresh_observation_coverage_verified") if covered
+            else ("warming_up", "awaiting_fresh_coverage")
+        )
+        await heartbeat.close()
+
+    # The synthetic providers and actual service lifecycle are shared with the plugin acceptance test.
+    exercise: Callable[
+        [Path, pytest.MonkeyPatch, str, Callable[[WatchService, int, str], Awaitable[None]]],
+        Coroutine[Any, Any, None],
+    ] = run.exercise
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    asyncio.run(exercise(cache, monkeypatch, mode, check))
+    assert stages == [
+        "partition" if mode == "partition" else "exhausted",
+        "midpoint",
+        "pre_retry",
+        "recovered",
+    ]
