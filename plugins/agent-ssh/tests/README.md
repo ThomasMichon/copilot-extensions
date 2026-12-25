@@ -40,6 +40,12 @@ environment selection, durable UV distribution, readiness import isolation,
 first-use provisioning or installed-host continuity. The existing first-use
 driver and pinned/custom-root/nested-owner refusals retain their contracts.
 
+`test_legacy_runtime_payload.py` exercises a packaged legacy stamp and explicit
+update in disposable roots. The update case compares the payload-local launcher
+with the installed shim, then runs the shim after the source has moved. The
+direct preview disables self-provisioning and must preserve the fixture's SSH
+configuration. Use `--allow-explicit-tiers` to include the installer case.
+
 ## POSIX bootstrap metadata
 
 ```text

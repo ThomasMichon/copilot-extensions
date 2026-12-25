@@ -318,9 +318,9 @@ def resolve_builtin_module(ref: str, *, payload_root: Path | None = None) -> Pat
     if name is None:
         raise ValueError(f"expected a '{BUILTIN_MODULE_PREFIX}<transport>' reference, got {ref!r}")
     if payload_root is None:
-        from .host_restore import payload_root as active_payload_root
+        from .host_restore import builtin_transport_payload_root
 
-        root = active_payload_root()
+        root = builtin_transport_payload_root()
     else:
         root = payload_root.expanduser().resolve()
     return root / "transports" / name / "module.yaml"

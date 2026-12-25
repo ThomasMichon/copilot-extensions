@@ -9,11 +9,14 @@ import platform
 import re
 import shutil
 import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Any
 
-def no_window_kwargs():
+from . import legacy_payload
+
+def no_window_kwargs() -> dict[str, Any]:
     from agent_procutil import no_window_kwargs as native
 
     return native()
@@ -77,10 +80,11 @@ def _payload_root() -> Path:
         marketplace = source.get("repo")
         plugin = source.get("plugin")
         version = source.get("version")
-        if kind != "marketplace" and marker_manifest is not None:
+        if kind != "marketplace" and marker_payload is not None and marker_manifest is not None:
             return marker_payload
         if (
             kind == "marketplace"
+            and marker_payload is not None
             and marker_manifest is not None
             and marker_manifest.get("version") == version
         ):
@@ -92,7 +96,7 @@ def _payload_root() -> Path:
             and plugin == "agent-ssh"
             and isinstance(version, str)
         ):
-            payload = (
+            payload: Path = (
                 home
                 / ".copilot"
                 / "installed-plugins"
@@ -105,7 +109,7 @@ def _payload_root() -> Path:
     except (AttributeError, OSError, ValueError):
         pass
 
-    if marker_manifest is not None:
+    if marker_payload is not None and marker_manifest is not None:
         return marker_payload
     source = Path(__file__).resolve().parents[2]
     if (source / "plugin.json").is_file():
@@ -121,6 +125,17 @@ def payload_root() -> Path:
     duplicating the marketplace/version resolution logic.
     """
     return _payload_root()
+
+
+def builtin_transport_payload_root() -> Path:
+    """Resolve installed transport assets without adopting optional peer authority."""
+    if not any(os.environ.get(key) for key in (
+        "AGENT_SSH_PAYLOAD_ROOT", "COPILOT_PLUGIN_ROOT", "COPILOT_EXTENSIONS_CONTEXT",
+    )):
+        bound = legacy_payload.resolve(_runtime_root(), Path(sys.prefix))
+        if bound is not None:
+            return bound
+    return payload_root()
 
 
 def _dtssh_command(alias: str, port: int, *, apply: bool) -> list[str]:
