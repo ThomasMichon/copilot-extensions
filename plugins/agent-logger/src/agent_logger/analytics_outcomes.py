@@ -69,6 +69,15 @@ def _normalize_pr_entry(raw: Any) -> dict[str, Any] | None:
     }
 
 
+def _strict_bool(raw: dict[str, Any], key: str) -> bool:
+    val = raw.get(key)
+    if val is None:
+        return False
+    if not isinstance(val, bool):
+        raise ValueError(f"worktree field {key!r} must be a JSON boolean, got {val!r}")
+    return val
+
+
 def _normalize_worktree_entry(raw: Any) -> dict[str, Any] | None:
     if not isinstance(raw, dict):
         return None
@@ -78,9 +87,9 @@ def _normalize_worktree_entry(raw: Any) -> dict[str, Any] | None:
     except (TypeError, ValueError):
         unsettled_int = 0
     return {
-        "finalized": bool(raw.get("finalized")),
+        "finalized": _strict_bool(raw, "finalized"),
         "unsettled_claims": unsettled_int,
-        "abandoned": bool(raw.get("abandoned")),
+        "abandoned": _strict_bool(raw, "abandoned"),
     }
 
 
@@ -361,8 +370,12 @@ def aggregate_outcomes(
 
     _, all_totals = aggregate_model_maps(all_mmaps, rate_card=rate_card)
     _, linked_totals = aggregate_model_maps(linked_mmaps, rate_card=rate_card)
-    all_cost = all_totals.get("cost_usd")
-    linked_cost = linked_totals.get("cost_usd")
+    all_cost = (
+        None if all_totals.get("unpriced_models") else all_totals.get("cost_usd")
+    )
+    linked_cost = (
+        None if linked_totals.get("unpriced_models") else linked_totals.get("cost_usd")
+    )
 
     by_model: dict[str, dict[str, Any]] = {}
     for mname in sorted(model_docs):
@@ -392,7 +405,7 @@ def aggregate_outcomes(
         m_wt_fin = sum(1 for w in m_seen_wt.values() if w.get("finalized"))
         m_wt_abn = sum(1 for w in m_seen_wt.values() if w.get("abandoned"))
         m_merged = sum(1 for st in m_prs.values() if st == "merged")
-        m_cost = m_totals.get("cost_usd")
+        m_cost = None if m_totals.get("unpriced_models") else m_totals.get("cost_usd")
         by_model[mname] = {
             "sessions": len(entries),
             "linked_sessions": m_linked,

@@ -733,3 +733,47 @@ def test_review_regressions_redaction_balance_identity_cache_validation_dedup(
     assert agg["total_unsettled_claims"] == 2
     assert agg["by_model"]["m1"]["worktrees_linked"] == 1
 
+    # 8. Strict boolean validation on worktree outcomes & partial pricing stays None
+    bad_bool_path = tmp_path / "bad_bool.json"
+    bad_bool_path.write_text(
+        json.dumps({
+            "schema": SESSION_OUTCOMES_SCHEMA,
+            "version": 1,
+            "records": [{"session_id": "s1", "worktree": {"finalized": "false"}}],
+        }),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="JSON boolean"):
+        load_session_outcomes(bad_bool_path)
+
+    partial_agg = aggregate_outcomes(
+        [
+            {
+                "session_id": "s1",
+                "worktree_id": "wt-shared",
+                "usage": {
+                    "by_model": {
+                        "model-a": {"calls": 1, "input_tokens": 1000, "output_tokens": 100},
+                        "unpriced-m": {"calls": 1, "input_tokens": 1000, "output_tokens": 100},
+                    }
+                },
+            }
+        ],
+        idx_shared,
+        rate_card=rc,
+    )
+    assert partial_agg["cost_usd_all_sessions"] is None
+    assert partial_agg["usd_per_merged_pr"] is None
+
+    # 9. Missing packets_dir or missing manifest-listed packet raises FileNotFoundError
+    with pytest.raises(FileNotFoundError, match="packets directory not found"):
+        run_stage1_eval(tmp_path / "does-not-exist", out_dir=eval_dir, judge_model="fast-j")
+    bad_manifest_dir = tmp_path / "broken-packets"
+    bad_manifest_dir.mkdir()
+    (bad_manifest_dir / "packets-manifest.json").write_text(
+        json.dumps({"packets": [{"packet_file": "packets/missing.json"}]}), encoding="utf-8"
+    )
+    with pytest.raises(FileNotFoundError, match="manifest-listed packet file not found"):
+        run_stage1_eval(bad_manifest_dir, out_dir=eval_dir, judge_model="fast-j")
+
+

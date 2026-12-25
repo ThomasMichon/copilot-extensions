@@ -235,6 +235,9 @@ def select_eval_cohort(
         venue = str(prov.get("venue_kind") or "local")
         anomalies = classify_anomalies(doc, outcome=outcome)
 
+        cand_cost = (
+            None if totals.get("unpriced_models") else totals.get("cost_usd")
+        )
         cand = {
             "session_id": sid,
             "machine": mach,
@@ -245,7 +248,7 @@ def select_eval_cohort(
             "venue_kind": venue,
             "turns": turns,
             "total_tokens": int(totals.get("total_tokens") or 0),
-            "cost_usd": totals.get("cost_usd"),
+            "cost_usd": cand_cost,
             "outcome_status": outcome.get("outcome_status", "unlinked"),
             "anomaly_flags": anomalies,
         }

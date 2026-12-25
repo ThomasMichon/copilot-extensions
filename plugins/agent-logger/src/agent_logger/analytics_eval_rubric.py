@@ -467,16 +467,22 @@ def build_stage1_prompt(packet: dict[str, Any], *, feedback: str | None = None) 
 
 def _load_packets(packets_dir: Path) -> list[dict[str, Any]]:
     root = packets_dir.expanduser().resolve()
+    if not root.is_dir():
+        raise FileNotFoundError(f"packets directory not found: {root}")
     manifest_path = root / "packets-manifest.json"
     packet_paths: list[Path] = []
     if manifest_path.is_file():
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         for entry in manifest.get("packets") or []:
             rel = entry.get("packet_file")
-            if isinstance(rel, str):
-                candidate = root / rel
-                if candidate.is_file():
-                    packet_paths.append(candidate)
+            if not isinstance(rel, str) or not rel.strip():
+                raise ValueError(f"invalid packet_file entry in {manifest_path}: {entry!r}")
+            candidate = root / rel
+            if not candidate.is_file():
+                raise FileNotFoundError(
+                    f"manifest-listed packet file not found: {candidate}"
+                )
+            packet_paths.append(candidate)
     else:
         sub = root / "packets"
         scan_dir = sub if sub.is_dir() else root
