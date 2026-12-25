@@ -653,12 +653,13 @@ def _analyze_prepared_session(
                 if current_failed_fp_streak == _RETRY_STREAK_MIN:
                     retry_streak_tools[tname] += 1
                 err_obj = data.get("error")
-                err_msg = (
+                raw_err = (
                     err_obj.get("message")
                     if isinstance(err_obj, dict) and err_obj.get("message")
-                    else (str(err_obj) if err_obj else str(result_text))
+                    else (err_obj if err_obj else result_text)
                 )
-                entry["errors"][error_signature(str(err_msg))] += 1
+                err_msg = str(raw_err) if raw_err is not None else ""
+                entry["errors"][error_signature(err_msg)] += 1
             else:
                 entry["current_fail_streak"] = 0
                 last_failed_tool_fp = ""
