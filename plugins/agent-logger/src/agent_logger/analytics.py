@@ -345,11 +345,12 @@ def _analyze_prepared_session(
                 entered_autopilot = True
 
         elif etype == "session.model_change":
-            behavior.on_model_change(data)
-            if data.get("newModel"):
-                selected_model = str(data["newModel"])
-            if data.get("reasoningEffort"):
-                reasoning_effort = str(data["reasoningEffort"])
+            if not data.get("parentToolCallId") and not data.get("agentId"):
+                behavior.on_model_change(data)
+                if data.get("newModel"):
+                    selected_model = str(data["newModel"])
+                if data.get("reasoningEffort"):
+                    reasoning_effort = str(data["reasoningEffort"])
 
         elif etype == "session.task_complete":
             task_complete_count += 1
@@ -586,7 +587,7 @@ def _analyze_prepared_session(
             call_id = str(data.get("toolCallId") or "")
             tname = str(data.get("toolName") or "unknown")
             targs = data.get("arguments")
-            behavior.on_tool_start(tname, targs)
+            behavior.on_tool_start(tname, targs, call_id=call_id)
             gpath: str | None = None
             if tname in _READ_TOOL_NAMES and isinstance(targs, dict):
                 raw_p = targs.get("path") or targs.get("file_path") or targs.get("file")
@@ -666,7 +667,11 @@ def _analyze_prepared_session(
                 current_failed_fp_streak = 0
 
             behavior.on_tool_complete(
-                tname, data, success=success, error_text=str(err_msg) if not success else ""
+                tname,
+                data,
+                success=success,
+                error_text=str(err_msg) if not success else "",
+                call_id=call_id,
             )
 
             if gpath is not None and success:
@@ -978,7 +983,7 @@ def _analyze_prepared_session(
     effective_machine = machine or origin.get("machine") or origin.get("host") or "unknown"
 
     uncompleted_subagents = max(0, subagents_started - subagents_completed)
-    orphaned_subagents = max(0, subagents_started - subagents_completed - subagents_failed)
+    orphaned_subagents = len(pending_subagents)
     unclosed_turns = max(0, turn_start_count - turn_end_count)
     ended_mid_turn = last_event_type in (
         "assistant.turn_start",

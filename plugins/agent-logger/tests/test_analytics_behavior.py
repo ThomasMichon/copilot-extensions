@@ -205,14 +205,14 @@ def _v3_rich_events(sid: str = "sess-v3-1") -> list[dict[str, Any]]:
             "timestamp": "2026-12-20T10:09:26Z",
             "data": {"toolCallId": "tc-ask", "success": True},
         },
-        # Async shell started (never stopped), non-zero exit + sandbox/permission denials
+        # Sync shell with non-zero exit + sandbox/permission denials
         {
             "type": "tool.execution_start",
             "timestamp": "2026-12-20T10:09:30Z",
             "data": {
                 "toolCallId": "tc-sh1",
                 "toolName": "powershell",
-                "arguments": {"command": "pytest", "mode": "async"},
+                "arguments": {"command": "pytest"},
             },
         },
         {
@@ -224,6 +224,25 @@ def _v3_rich_events(sid: str = "sess-v3-1") -> list[dict[str, Any]]:
                 "shellExecution": {"exitCode": 1},
                 "sandboxEnforcement": {"decisionCount": 1, "deniedCount": 1},
                 "error": {"message": "Permission denied by operator"},
+            },
+        },
+        # Async shell launched cleanly and never stopped
+        {
+            "type": "tool.execution_start",
+            "timestamp": "2026-12-20T10:09:36Z",
+            "data": {
+                "toolCallId": "tc-async-1",
+                "toolName": "powershell",
+                "arguments": {"command": "sleep 60", "mode": "async", "shellId": "sh-bg-1"},
+            },
+        },
+        {
+            "type": "tool.execution_complete",
+            "timestamp": "2026-12-20T10:09:37Z",
+            "data": {
+                "toolCallId": "tc-async-1",
+                "success": True,
+                "shellExecution": {"shellId": "sh-bg-1"},
             },
         },
         # File edit with private path (path MUST NOT leak into output JSON)
@@ -512,3 +531,345 @@ def test_v3_zero_code_change_high_spend_and_report_aggregation(tmp_path: Path) -
     assert "## Behavioral Signals (v3)" in md
     assert "Cache stability" in md
     assert "Dangling obligations" in md
+
+
+def test_v3_review_regressions_labels_child_model_orphans_shells_schedules_and_sign(
+    tmp_path: Path,
+) -> None:
+    private_path = "/private/repo/app.py"
+    raw_uuid = "99999999-aaaa-bbbb-cccc-dddddddddddd"
+    events: list[dict[str, Any]] = [
+        {
+            "type": "session.start",
+            "timestamp": "2026-12-20T10:00:00Z",
+            "data": {"sessionId": "sess-reg", "selectedModel": "root-model"},
+        },
+        # Path & UUID values in metadata fields must collapse to "other"
+        {
+            "type": "session.usage_checkpoint",
+            "timestamp": "2026-12-20T10:00:01Z",
+            "data": {
+                "promptCacheBreakState": [
+                    {"conversation": "main", "pendingRewriteSources": [private_path, raw_uuid]}
+                ]
+            },
+        },
+        {
+            "type": "session.model_change",
+            "timestamp": "2026-12-20T10:00:02Z",
+            "data": {
+                "previousModel": "root-model",
+                "newModel": "root-model-2",
+                "source": private_path,
+            },
+        },
+        # Child-scoped model change must NOT overwrite root selected_model or switch_count
+        {
+            "type": "session.model_change",
+            "timestamp": "2026-12-20T10:00:03Z",
+            "data": {
+                "parentToolCallId": "sub-call-1",
+                "previousModel": "root-model-2",
+                "newModel": "child-only-model",
+                "source": "auto",
+            },
+        },
+        {
+            "type": "session.warning",
+            "timestamp": "2026-12-20T10:00:04Z",
+            "data": {"warningType": private_path},
+        },
+        {
+            "type": "session.error",
+            "timestamp": "2026-12-20T10:00:05Z",
+            "data": {"errorType": raw_uuid},
+        },
+        {
+            "type": "human_response.recorded",
+            "timestamp": "2026-12-20T10:00:06Z",
+            "data": {"response": {"responseKind": private_path}},
+        },
+        # Negative signed shell exit code (-9 SIGKILL) must count as non-zero exit
+        {
+            "type": "tool.execution_start",
+            "timestamp": "2026-12-20T10:00:10Z",
+            "data": {"toolCallId": "tc-sigkill", "toolName": "bash", "arguments": {}},
+        },
+        {
+            "type": "tool.execution_complete",
+            "timestamp": "2026-12-20T10:00:11Z",
+            "data": {
+                "toolCallId": "tc-sigkill",
+                "success": False,
+                "shellExecution": {"exitCode": -9},
+            },
+        },
+        # Async shells: start sh-a and sh-b; fail stop on sh-a; succeed stop on sh-b twice
+        {
+            "type": "tool.execution_start",
+            "timestamp": "2026-12-20T10:00:20Z",
+            "data": {
+                "toolCallId": "tc-a",
+                "toolName": "bash",
+                "arguments": {"mode": "async", "shellId": "sh-a"},
+            },
+        },
+        {
+            "type": "tool.execution_complete",
+            "timestamp": "2026-12-20T10:00:21Z",
+            "data": {"toolCallId": "tc-a", "success": True, "shellExecution": {"shellId": "sh-a"}},
+        },
+        {
+            "type": "tool.execution_start",
+            "timestamp": "2026-12-20T10:00:22Z",
+            "data": {
+                "toolCallId": "tc-b",
+                "toolName": "bash",
+                "arguments": {"mode": "async", "shellId": "sh-b"},
+            },
+        },
+        {
+            "type": "tool.execution_complete",
+            "timestamp": "2026-12-20T10:00:23Z",
+            "data": {"toolCallId": "tc-b", "success": True, "shellExecution": {"shellId": "sh-b"}},
+        },
+        # Failed stop on sh-a must NOT retire sh-a
+        {
+            "type": "tool.execution_start",
+            "timestamp": "2026-12-20T10:00:24Z",
+            "data": {
+                "toolCallId": "tc-stop-a-fail",
+                "toolName": "stop_bash",
+                "arguments": {"shellId": "sh-a"},
+            },
+        },
+        {
+            "type": "tool.execution_complete",
+            "timestamp": "2026-12-20T10:00:25Z",
+            "data": {"toolCallId": "tc-stop-a-fail", "success": False},
+        },
+        # Duplicate successful stops on sh-b must retire ONLY sh-b, leaving sh-a unstopped
+        {
+            "type": "tool.execution_start",
+            "timestamp": "2026-12-20T10:00:26Z",
+            "data": {
+                "toolCallId": "tc-stop-b-1",
+                "toolName": "stop_bash",
+                "arguments": {"shellId": "sh-b"},
+            },
+        },
+        {
+            "type": "tool.execution_complete",
+            "timestamp": "2026-12-20T10:00:27Z",
+            "data": {"toolCallId": "tc-stop-b-1", "success": True},
+        },
+        {
+            "type": "tool.execution_start",
+            "timestamp": "2026-12-20T10:00:28Z",
+            "data": {
+                "toolCallId": "tc-stop-b-2",
+                "toolName": "stop_bash",
+                "arguments": {"shellId": "sh-b"},
+            },
+        },
+        {
+            "type": "tool.execution_complete",
+            "timestamp": "2026-12-20T10:00:29Z",
+            "data": {"toolCallId": "tc-stop-b-2", "success": True},
+        },
+        # Subagents: start sub-A, then fail unrelated sub-B -> sub-A must stay orphaned
+        {
+            "type": "subagent.started",
+            "timestamp": "2026-12-20T10:00:30Z",
+            "data": {"toolCallId": "sub-A", "agentType": "explore"},
+        },
+        {
+            "type": "subagent.failed",
+            "timestamp": "2026-12-20T10:00:31Z",
+            "data": {"toolCallId": "sub-B", "agentType": "explore"},
+        },
+        # Schedule using scheduleId (create + cancel) -> 0 uncancelled
+        {
+            "type": "session.schedule_created",
+            "timestamp": "2026-12-20T10:00:32Z",
+            "data": {"scheduleId": "sched-77"},
+        },
+        {
+            "type": "session.schedule_cancelled",
+            "timestamp": "2026-12-20T10:00:33Z",
+            "data": {"scheduleId": "sched-77"},
+        },
+    ]
+
+    sdir = _write_session(tmp_path / "session-state", "sess-reg", events)
+    doc = analyze_session(sdir, machine="host-a")
+    beh = doc["behavior"]
+
+    assert doc["selected_model"] == "root-model-2"
+    assert beh["model_switches"]["switch_count"] == 1
+    assert beh["model_switches"]["by_source"] == {"other": 1}
+    assert beh["cache_stability"]["rewrite_sources"] == {"other": 2}
+    assert beh["friction"]["warnings_by_type"] == {"other": 1}
+    assert beh["friction"]["errors_by_type"] == {"other": 1}
+    assert beh["human_interruptions"]["human_responses_by_kind"] == {"other": 1}
+    assert beh["friction"]["shell_calls"] == 1
+    assert beh["friction"]["shell_nonzero_exits"] == 1
+    assert beh["dangling_obligations"]["async_shells_started"] == 2
+    assert beh["dangling_obligations"]["async_shells_stopped"] == 1
+    assert beh["dangling_obligations"]["unstopped_async_shells"] == 1
+    assert beh["dangling_obligations"]["orphaned_subagent_count"] == 1
+    assert beh["dangling_obligations"]["failed_subagent_count"] == 1
+    assert beh["dangling_obligations"]["uncancelled_schedule_count"] == 0
+
+    serialized = json.dumps(doc)
+    assert private_path not in serialized
+    assert raw_uuid not in serialized
+
+
+def test_v3_repricing_zero_code_high_spend_and_windowed_lifetime_denominators(
+    tmp_path: Path,
+) -> None:
+    corpus = tmp_path / "corpus"
+    # Multi-day zero-code session: 120k output tokens (< 500k tokens).
+    # Day 1 uses model-alpha then switches to model-beta; Day 2 has 1 turn on model-beta.
+    _write_session(
+        corpus / "host-a" / "session-state",
+        "sess-pricing-window",
+        [
+            {
+                "type": "session.start",
+                "timestamp": "2026-12-19T10:00:00Z",
+                "data": {"sessionId": "sess-pricing-window", "selectedModel": "model-alpha"},
+            },
+            {
+                "type": "assistant.turn_start",
+                "timestamp": "2026-12-19T10:00:01Z",
+                "data": {"turnId": "1"},
+            },
+            {
+                "id": "u-d1",
+                "type": "session.usage_record",
+                "timestamp": "2026-12-19T10:00:05Z",
+                "data": {
+                    "usage": {
+                        "accounting": {"usageId": "u-d1"},
+                        "model": "model-alpha",
+                        "inputTokens": 1000,
+                        "outputTokens": 120000,
+                        "duration": 2000,
+                    }
+                },
+            },
+            {
+                "type": "tool.execution_start",
+                "timestamp": "2026-12-19T10:00:06Z",
+                "data": {"toolCallId": "tc-ask-1", "toolName": "ask_user", "arguments": {}},
+            },
+            {
+                "type": "tool.execution_complete",
+                "timestamp": "2026-12-19T10:00:07Z",
+                "data": {"toolCallId": "tc-ask-1", "success": True},
+            },
+            {
+                "type": "session.model_change",
+                "timestamp": "2026-12-19T10:00:08Z",
+                "data": {
+                    "previousModel": "model-alpha",
+                    "newModel": "model-beta",
+                    "source": "user",
+                },
+            },
+            {
+                "type": "assistant.turn_end",
+                "timestamp": "2026-12-19T10:00:10Z",
+                "data": {"turnId": "1"},
+            },
+            {
+                "type": "assistant.turn_start",
+                "timestamp": "2026-12-20T10:00:01Z",
+                "data": {"turnId": "2"},
+            },
+            {
+                "id": "u-d2",
+                "type": "session.usage_record",
+                "timestamp": "2026-12-20T10:00:05Z",
+                "data": {
+                    "usage": {
+                        "accounting": {"usageId": "u-d2"},
+                        "model": "model-beta",
+                        "inputTokens": 1000,
+                        "outputTokens": 1000,
+                        "duration": 1000,
+                    }
+                },
+            },
+            {
+                "type": "assistant.turn_end",
+                "timestamp": "2026-12-20T10:00:10Z",
+                "data": {"turnId": "2"},
+            },
+        ],
+    )
+
+    expensive_rates = tmp_path / "expensive.json"
+    expensive_rates.write_text(
+        json.dumps({
+            "schema": "agent-logger.rate-card",
+            "version": 1,
+            "currency": "USD",
+            "models": {
+                "model-alpha": {"input_per_1m": 4.0, "output_per_1m": 20.0},
+                "model-beta": {"input_per_1m": 4.0, "output_per_1m": 20.0},
+            },
+        }),
+        encoding="utf-8",
+    )
+    cheap_rates = tmp_path / "cheap.json"
+    cheap_rates.write_text(
+        json.dumps({
+            "schema": "agent-logger.rate-card",
+            "version": 1,
+            "currency": "USD",
+            "models": {
+                "model-alpha": {"input_per_1m": 0.5, "output_per_1m": 2.0},
+                "model-beta": {"input_per_1m": 0.5, "output_per_1m": 2.0},
+            },
+        }),
+        encoding="utf-8",
+    )
+
+    out_dir = tmp_path / "analytics"
+    # Compile with expensive card -> 120k output * $20/1M = $2.40 >= $2.00 -> flagged True
+    compile_daily_analytics(
+        out_dir=out_dir,
+        corpus_root=corpus,
+        rate_card=load_rate_card(expensive_rates),
+    )
+    idx = json.loads((out_dir / "rollups" / "sessions-index.json").read_text(encoding="utf-8"))
+    assert idx["sessions"][0]["behavior"]["code_output"]["zero_code_change_high_spend"] is True
+
+    # Report-time override with cheap card drops cost to ~$0.24 < $2.00 -> unflagged (0)
+    cheap_report = build_report(out_dir, rate_card=load_rate_card(cheap_rates))
+    assert cheap_report["behavior"]["code_output"]["zero_code_change_high_spend_sessions"] == 0
+
+    # Recompile with cheap card (unflagged), then override at report time with expensive card -> 1
+    compile_daily_analytics(
+        out_dir=out_dir,
+        corpus_root=corpus,
+        rate_card=load_rate_card(cheap_rates),
+    )
+    idx_path = out_dir / "rollups" / "sessions-index.json"
+    idx_cheap = json.loads(idx_path.read_text(encoding="utf-8"))
+    cheap_co = idx_cheap["sessions"][0]["behavior"]["code_output"]
+    assert cheap_co["zero_code_change_high_spend"] is False
+    exp_report = build_report(out_dir, rate_card=load_rate_card(expensive_rates))
+    assert exp_report["behavior"]["code_output"]["zero_code_change_high_spend_sessions"] == 1
+
+    # Window-scoped report for Day 2 ONLY still uses lifetime turns (2, not 1) and
+    # preserves lifetime model-alpha presence for switch_away_rate_by_model.
+    day2_report = build_report(out_dir, since="2026-12-20", until="2026-12-20")
+    assert day2_report["turns"] == 1
+    assert day2_report["behavior"]["human_interruptions"]["interruption_rate_per_turn"] == 0.5
+    assert day2_report["behavior"]["model_switches"]["switch_away_rate_by_model"] == {
+        "model-alpha": 1.0
+    }

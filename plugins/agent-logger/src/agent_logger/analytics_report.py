@@ -101,6 +101,7 @@ def build_report(
     index_rate_card = index_data.get("rate_card")
 
     filtered: list[dict[str, Any]] = []
+    filtered_lifetime: list[dict[str, Any]] = []
     window_scoped = bool(since or until)
     for raw_doc in raw_sessions:
         if machine and raw_doc.get("machine") != machine:
@@ -121,6 +122,7 @@ def build_report(
             if t_n < min_turns:
                 continue
         filtered.append(doc)
+        filtered_lifetime.append(raw_doc)
 
     wall_ms = sum(
         float((d.get("turns") or {}).get("wall_duration_ms") or 0.0) for d in filtered
@@ -191,7 +193,7 @@ def build_report(
     guidance = aggregate_guidance(filtered)
     tools = aggregate_tools(filtered)
     charters = aggregate_charters(filtered, rate_card=rate_card)
-    behavior = aggregate_behavior(filtered)
+    behavior = aggregate_behavior(filtered_lifetime, rate_card=rate_card)
 
     storage_counts: Counter[str] = Counter()
     codec_counts: Counter[str] = Counter()

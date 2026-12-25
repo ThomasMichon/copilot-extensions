@@ -31,7 +31,67 @@ _SHORT_BURST_SECONDS = 120.0
 _ZERO_CODE_HIGH_SPEND_TOKENS = 500_000
 _ZERO_CODE_HIGH_SPEND_USD = 2.0
 
-_SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9._:/-]{1,64}$")
+_ALLOWED_REWRITE_SOURCES = frozenset({
+    "system_instructions",
+    "instructions",
+    "skills",
+    "tools",
+    "mcp",
+    "compaction",
+    "rollover",
+    "memory",
+    "context",
+    "policy",
+    "unknown",
+})
+_ALLOWED_SWITCH_SOURCES = frozenset({
+    "user",
+    "operator",
+    "auto",
+    "default",
+    "config",
+    "policy",
+    "fallback",
+    "system",
+    "unknown",
+})
+_ALLOWED_WARNING_TYPES = frozenset({
+    "interrupted_tools",
+    "managed_plugins",
+    "notification",
+    "plugins",
+    "rate_limit",
+    "context_limit",
+    "sandbox",
+    "permission",
+    "timeout",
+    "auth",
+    "unknown",
+})
+_ALLOWED_ERROR_TYPES = frozenset({
+    "execution",
+    "query",
+    "network",
+    "auth",
+    "timeout",
+    "rate_limit",
+    "validation",
+    "permission",
+    "sandbox",
+    "tool",
+    "model",
+    "unknown",
+})
+_ALLOWED_RESPONSE_KINDS = frozenset({
+    "ask_user",
+    "confirmation",
+    "permission",
+    "approval",
+    "elicitation",
+    "input",
+    "unknown",
+})
+
 _SCHEDULE_SOURCE_RE = re.compile(r"^schedule-\d+$", re.IGNORECASE)
 _AGENT_UUID_SOURCE_RE = re.compile(r"^agent-[0-9a-f-]{8,}$", re.IGNORECASE)
 
@@ -92,15 +152,64 @@ _SHELL_TOOLS = frozenset({"powershell", "bash", "shell", "run_shell"})
 _STOP_SHELL_TOOLS = frozenset({"stop_powershell", "stop_bash"})
 
 
-def _safe_label(raw: Any, *, default: str = "unknown") -> str:
+def _normalize_category(
+    raw: Any, allowed: frozenset[str], *, default: str = "unknown"
+) -> str:
     if raw is None:
         return default
-    text = str(raw).strip()
+    text = str(raw).strip().lower()
     if not text:
         return default
-    if _SAFE_TOKEN_RE.match(text):
-        return text
-    return "other"
+    return text if text in allowed else "other"
+
+
+def _signed_int(raw: Any) -> int | None:
+    if isinstance(raw, bool) or raw is None:
+        return None
+    if isinstance(raw, int):
+        return raw
+    if isinstance(raw, float):
+        return int(raw)
+    if isinstance(raw, str):
+        try:
+            return int(raw.strip())
+        except ValueError:
+            return None
+    return None
+
+
+def _is_zero_code_high_spend(
+    *, has_code_changes: bool, total_tokens: int, cost_usd: float | None
+) -> bool:
+    if has_code_changes:
+        return False
+    return bool(
+        total_tokens >= _ZERO_CODE_HIGH_SPEND_TOKENS
+        or (cost_usd is not None and cost_usd >= _ZERO_CODE_HIGH_SPEND_USD)
+    )
+
+
+def recompute_behavior_for_pricing(
+    behavior: dict[str, Any] | None,
+    *,
+    total_tokens: int,
+    cost_usd: float | None,
+) -> dict[str, Any] | None:
+    """Return a copy of *behavior* with ``zero_code_change_high_spend`` recomputed."""
+    if not isinstance(behavior, dict):
+        return behavior
+    co = behavior.get("code_output")
+    if not isinstance(co, dict):
+        return behavior
+    updated_co = dict(co)
+    updated_co["zero_code_change_high_spend"] = _is_zero_code_high_spend(
+        has_code_changes=bool(co.get("has_code_changes")),
+        total_tokens=total_tokens,
+        cost_usd=cost_usd,
+    )
+    updated = dict(behavior)
+    updated["code_output"] = updated_co
+    return updated
 
 
 def _normalize_auto_source(raw: Any) -> str:
@@ -267,6 +376,9 @@ class BehaviorAccumulator:
         self._cancelled_schedule_ids: set[str] = set()
         self._async_shells_started = 0
         self._async_shells_stopped = 0
+        self._pending_async_shell_starts: dict[str, str] = {}
+        self._active_async_shells: set[str] = set()
+        self._pending_stop_shell_calls: dict[str, str] = {}
 
     def on_mode_changed(self, data: dict[str, Any]) -> None:
         new_mode = str(data.get("newMode") or "").lower()
@@ -307,7 +419,9 @@ class BehaviorAccumulator:
                 if isinstance(rewrites, list) and rewrites:
                     self.on_prompt_rewrite()
                     for src in rewrites:
-                        self._rewrite_sources[_safe_label(src)] += 1
+                        self._rewrite_sources[
+                            _normalize_category(src, _ALLOWED_REWRITE_SOURCES)
+                        ] += 1
 
     def on_usage_call(
         self,
@@ -347,7 +461,7 @@ class BehaviorAccumulator:
         new_m = str(data.get("newModel") or "").strip()
         prev_eff = str(data.get("previousReasoningEffort") or "").strip()
         new_eff = str(data.get("reasoningEffort") or "").strip()
-        src = _safe_label(data.get("source"), default="unknown")
+        src = _normalize_category(data.get("source"), _ALLOWED_SWITCH_SOURCES)
         self._switch_by_source[src] += 1
 
         if prev_m and new_m and prev_m != new_m:
@@ -384,16 +498,26 @@ class BehaviorAccumulator:
             self._automated_message_count += 1
             self._automated_by_source[_normalize_auto_source(raw_src)] += 1
 
-    def on_tool_start(self, tool_name: str, arguments: Any) -> None:
+    def on_tool_start(
+        self, tool_name: str, arguments: Any, *, call_id: str = ""
+    ) -> None:
         if tool_name == "ask_user":
             self._ask_user_count += 1
             if self._in_autopilot:
                 self._ask_user_in_autopilot_count += 1
         elif tool_name in _SHELL_TOOLS and isinstance(arguments, dict):
             if str(arguments.get("mode") or "").lower() == "async":
-                self._async_shells_started += 1
-        elif tool_name in _STOP_SHELL_TOOLS:
-            self._async_shells_stopped += 1
+                next_idx = len(self._pending_async_shell_starts) + self._async_shells_started + 1
+                shell_key = str(arguments.get("shellId") or call_id or f"async-{next_idx}").strip()
+                if call_id and len(self._pending_async_shell_starts) < _MAX_TRACKED_IDS:
+                    self._pending_async_shell_starts[call_id] = shell_key
+                elif not call_id and len(self._active_async_shells) < _MAX_TRACKED_IDS:
+                    self._active_async_shells.add(shell_key)
+                    self._async_shells_started += 1
+        elif tool_name in _STOP_SHELL_TOOLS and isinstance(arguments, dict):
+            target = str(arguments.get("shellId") or "").strip()
+            if call_id and target and len(self._pending_stop_shell_calls) < _MAX_TRACKED_IDS:
+                self._pending_stop_shell_calls[call_id] = target
 
     def on_tool_complete(
         self,
@@ -402,7 +526,47 @@ class BehaviorAccumulator:
         *,
         success: bool,
         error_text: str,
+        call_id: str = "",
     ) -> None:
+        # Shell execution exit codes (signed int so negative signals like -9 count)
+        shell_exec = data.get("shellExecution")
+        shell_exit: int | None = None
+        if isinstance(shell_exec, dict) and shell_exec.get("exitCode") is not None:
+            shell_exit = _signed_int(shell_exec.get("exitCode"))
+            if shell_exit is not None:
+                self._shell_calls += 1
+                if shell_exit != 0:
+                    self._shell_nonzero_exits += 1
+
+        # Identity-matched async shell lifecycle
+        if call_id:
+            started_shell = self._pending_async_shell_starts.pop(call_id, None)
+            if started_shell is not None and success:
+                resolved_id = started_shell
+                if isinstance(shell_exec, dict) and shell_exec.get("shellId"):
+                    resolved_id = str(shell_exec["shellId"]).strip() or started_shell
+                self._async_shells_started += 1
+                if shell_exit is None and len(self._active_async_shells) < _MAX_TRACKED_IDS:
+                    self._active_async_shells.add(resolved_id)
+                elif shell_exit is not None:
+                    self._async_shells_stopped += 1
+
+            stop_target = self._pending_stop_shell_calls.pop(call_id, None)
+            if stop_target is not None and success and stop_target in self._active_async_shells:
+                self._active_async_shells.discard(stop_target)
+                self._async_shells_stopped += 1
+
+        if (
+            success
+            and shell_exit is not None
+            and isinstance(shell_exec, dict)
+            and shell_exec.get("shellId")
+        ):
+            exited_id = str(shell_exec["shellId"]).strip()
+            if exited_id in self._active_async_shells:
+                self._active_async_shells.discard(exited_id)
+                self._async_shells_stopped += 1
+
         # File edits
         file_edits = data.get("fileEdits")
         if isinstance(file_edits, list) and file_edits:
@@ -411,13 +575,6 @@ class BehaviorAccumulator:
                 if isinstance(item, dict) and isinstance(item.get("path"), str):
                     if len(self._edited_file_hashes) < _MAX_TRACKED_IDS:
                         self._edited_file_hashes.add(_hash_path(item["path"]))
-
-        # Shell execution exit codes
-        shell_exec = data.get("shellExecution")
-        if isinstance(shell_exec, dict) and shell_exec.get("exitCode") is not None:
-            self._shell_calls += 1
-            if safe_int(shell_exec.get("exitCode")) != 0:
-                self._shell_nonzero_exits += 1
 
         # Sandbox enforcement denials
         sandbox = data.get("sandboxEnforcement")
@@ -447,7 +604,7 @@ class BehaviorAccumulator:
         kind = "unknown"
         denied = False
         if isinstance(resp, dict):
-            kind = _safe_label(resp.get("responseKind"), default="unknown")
+            kind = _normalize_category(resp.get("responseKind"), _ALLOWED_RESPONSE_KINDS)
             for key in ("action", "decision", "status", "outcome"):
                 val = str(resp.get(key) or "").strip().lower()
                 if val in _DENIAL_RESPONSE_TOKENS:
@@ -471,12 +628,12 @@ class BehaviorAccumulator:
 
     def on_warning(self, data: dict[str, Any]) -> None:
         self._warnings_total += 1
-        wtype = _safe_label(data.get("warningType"), default="unknown")
+        wtype = _normalize_category(data.get("warningType"), _ALLOWED_WARNING_TYPES)
         self._warnings_by_type[wtype] += 1
 
     def on_error(self, data: dict[str, Any]) -> None:
         self._errors_total += 1
-        etype = _safe_label(data.get("errorType"), default="unknown")
+        etype = _normalize_category(data.get("errorType"), _ALLOWED_ERROR_TYPES)
         self._errors_by_type[etype] += 1
 
     def on_assistant_message(self, data: dict[str, Any]) -> None:
@@ -493,14 +650,14 @@ class BehaviorAccumulator:
 
     def on_schedule_created(self, data: dict[str, Any]) -> None:
         self._schedules_created_count += 1
-        sid = data.get("id")
+        sid = data.get("scheduleId") if data.get("scheduleId") is not None else data.get("id")
         key = str(sid) if sid is not None else f"anon-{self._schedules_created_count}"
         if len(self._created_schedule_ids) < _MAX_TRACKED_IDS:
             self._created_schedule_ids.add(key)
 
     def on_schedule_cancelled(self, data: dict[str, Any]) -> None:
         self._schedules_cancelled_count += 1
-        sid = data.get("id")
+        sid = data.get("scheduleId") if data.get("scheduleId") is not None else data.get("id")
         if sid is not None and len(self._cancelled_schedule_ids) < _MAX_TRACKED_IDS:
             self._cancelled_schedule_ids.add(str(sid))
 
@@ -563,16 +720,15 @@ class BehaviorAccumulator:
             or self._shutdown_lines_removed > 0
             or self._file_edit_events > 0
         )
-        high_spend = bool(
-            total_tokens >= _ZERO_CODE_HIGH_SPEND_TOKENS
-            or (cost_usd is not None and cost_usd >= _ZERO_CODE_HIGH_SPEND_USD)
+        zero_code_high_spend = _is_zero_code_high_spend(
+            has_code_changes=has_code_changes,
+            total_tokens=total_tokens,
+            cost_usd=cost_usd,
         )
         uncancelled_schedules = len(
             self._created_schedule_ids - self._cancelled_schedule_ids
         )
-        unstopped_async_shells = max(
-            0, self._async_shells_started - self._async_shells_stopped
-        )
+        unstopped_async_shells = len(self._active_async_shells)
 
         return {
             "cache_stability": {
@@ -617,7 +773,7 @@ class BehaviorAccumulator:
                 "task_complete_success_count": self._task_complete_success_count,
                 "task_complete_failure_count": self._task_complete_failure_count,
                 "has_code_changes": has_code_changes,
-                "zero_code_change_high_spend": (not has_code_changes) and high_spend,
+                "zero_code_change_high_spend": zero_code_high_spend,
             },
             "friction": {
                 "warnings_total": self._warnings_total,
@@ -663,8 +819,13 @@ class BehaviorAccumulator:
         }
 
 
-def aggregate_behavior(session_docs: list[dict[str, Any]]) -> dict[str, Any]:
-    """Aggregate v3 behavioral signals across a list of session analytics docs."""
+def aggregate_behavior(
+    session_docs: list[dict[str, Any]],
+    *,
+    rate_card: Any | None = None,
+) -> dict[str, Any]:
+    """Aggregate v3 behavioral signals across a list of lifetime session analytics docs."""
+    from agent_logger.analytics_aggregate import aggregate_model_maps
     sessions_with_behavior = 0
     total_turns = 0
 
@@ -766,9 +927,33 @@ def aggregate_behavior(session_docs: list[dict[str, Any]]) -> dict[str, Any]:
         lines_added += int(co.get("lines_added") or 0)
         lines_removed += int(co.get("lines_removed") or 0)
         task_complete_total += int(co.get("task_complete_count") or 0)
-        if co.get("has_code_changes"):
+        has_code = bool(co.get("has_code_changes"))
+        if has_code:
             sessions_with_code += 1
-        if co.get("zero_code_change_high_spend"):
+        if rate_card is not None:
+            usage = doc.get("usage") or {}
+            act_ms = float((doc.get("turns") or {}).get("active_duration_ms") or 0.0)
+            _, repriced_totals = aggregate_model_maps(
+                [usage.get("by_model") or {}],
+                rate_card=rate_card,
+                active_duration_ms=act_ms,
+            )
+            eff_tokens = int(repriced_totals.get("total_tokens") or 0)
+            eff_cost = repriced_totals.get("cost_usd")
+            is_zchs = _is_zero_code_high_spend(
+                has_code_changes=has_code, total_tokens=eff_tokens, cost_usd=eff_cost
+            )
+        else:
+            totals_doc = (doc.get("usage") or {}).get("totals") or {}
+            if "total_tokens" in totals_doc:
+                is_zchs = _is_zero_code_high_spend(
+                    has_code_changes=has_code,
+                    total_tokens=int(totals_doc.get("total_tokens") or 0),
+                    cost_usd=totals_doc.get("cost_usd"),
+                )
+            else:
+                is_zchs = bool(co.get("zero_code_change_high_spend"))
+        if is_zchs:
             zero_code_high_spend += 1
 
         fr = b.get("friction") or {}
