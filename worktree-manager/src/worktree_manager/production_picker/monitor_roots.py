@@ -43,13 +43,19 @@ ENGINE_SLOT_MISS_TTL_S = 10.0
 
 
 def _resolve_engine_slot() -> Path | None:
-    return agent_plugin_runtime.resolve_installed_plugin_slot("agent-worktrees")
+    return agent_plugin_runtime.resolve_installed_plugin_slot(
+        "agent-worktrees", allow_shared_application=True,
+    )
 
 
-def _runtime_home_for(slot: Path | None) -> Path:
+def _runtime_home_for(slot: Path | None) -> Path | None:
     if slot is not None:
         return slot.parent.parent
-    return agent_plugin_runtime.legacy_plugin_root("agent-worktrees")
+    legacy = agent_plugin_runtime.legacy_plugin_root("agent-worktrees")
+    try:
+        return legacy if agent_plugin_runtime.read_install_footprint(legacy.parent) == "legacy" else None
+    except (OSError, ValueError):
+        return None
 
 
 def _engine_prefix_for(slot: Path | None) -> str | None:
@@ -136,16 +142,18 @@ class EngineSlotCache:
         return self.refresh()
 
 
-def _engine_runtime_home() -> Path:
+def _engine_runtime_home() -> Path | None:
     return _runtime_home_for(_resolve_engine_slot())
 
 
-def _roots_dir() -> Path:
-    return _engine_runtime_home() / "status-monitor-roots.d"
+def _roots_dir() -> Path | None:
+    root = _engine_runtime_home()
+    return None if root is None else root / "status-monitor-roots.d"
 
 
-def _status_monitor_lock_path() -> Path:
-    return _engine_runtime_home() / "status-monitor.lock"
+def _status_monitor_lock_path() -> Path | None:
+    root = _engine_runtime_home()
+    return None if root is None else root / "status-monitor.lock"
 
 
 def _current_engine_prefix() -> str | None:
@@ -194,7 +202,10 @@ def _spawn_status_monitor(base: list[str]) -> bool:
     env = scrub_session_credentials(engine_client._engine_environment())
     for key in ("COPILOT_AGENT_SESSION_ID", "WORKTREE_PROJECT", engine_client.ENGINE_ARGV_ENV):
         env.pop(key, None)
-    root = selected_root(_engine_runtime_home())
+    home = _engine_runtime_home()
+    if home is None:
+        return False
+    root = selected_root(home)
     try:
         spawn_daemon(
             [*base, "status-monitor"], cwd=root, env=env,
@@ -210,7 +221,8 @@ def _spawn_status_monitor(base: list[str]) -> bool:
 
 def _cached_monitor_satisfies(slot_cache: EngineSlotCache) -> bool:
     slot, prefix = slot_cache()
-    data = _read_lock(_runtime_home_for(slot) / "status-monitor.lock")
+    root = _runtime_home_for(slot)
+    data = None if root is None else _read_lock(root / "status-monitor.lock")
     if _monitor_lock_satisfies_current_runtime(data, current_prefix=lambda: prefix):
         return True
     # Never spawn on a memoized answer: re-resolve so a replacement decision
@@ -218,7 +230,8 @@ def _cached_monitor_satisfies(slot_cache: EngineSlotCache) -> bool:
     fresh_slot, fresh_prefix = slot_cache.refresh()
     if fresh_slot == slot and fresh_prefix == prefix:
         return False
-    data = _read_lock(_runtime_home_for(fresh_slot) / "status-monitor.lock")
+    root = _runtime_home_for(fresh_slot)
+    data = None if root is None else _read_lock(root / "status-monitor.lock")
     return _monitor_lock_satisfies_current_runtime(data, current_prefix=lambda: fresh_prefix)
 
 
@@ -228,8 +241,10 @@ def ensure_status_monitor_running(*, slot_cache: EngineSlotCache | None = None) 
     if slot_cache is not None:
         if _cached_monitor_satisfies(slot_cache):
             return True
-    elif _monitor_lock_satisfies_current_runtime(_read_lock(_status_monitor_lock_path())):
-        return True
+    else:
+        lock = _status_monitor_lock_path()
+        if lock is not None and _monitor_lock_satisfies_current_runtime(_read_lock(lock)):
+            return True
     try:
         base = engine_client.engine_base_command()
     except engine_client.EngineError:  # e.g. held past a footprint migration's fence
@@ -402,8 +417,11 @@ class PickerHeartbeat:
     ) -> None:
         self.project = project
         self.interval = interval
+        roots = _roots_dir()
+        if roots is None:
+            raise RuntimeError("The selected Worktrees installation cannot register a Picker heartbeat")
         token = uuid.uuid4().hex[:12]
-        self.path = _roots_dir() / f"picker-{os.getpid()}-{token}.json"
+        self.path = roots / f"picker-{os.getpid()}-{token}.json"
         self._ensure_monitor = ensure_monitor
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -454,8 +472,11 @@ class PickerHeartbeat:
 def live_picker_projects(*, now: float | None = None, stale_after: float = _PICKER_STALE_AFTER) -> set[str]:
     now = time.time() if now is None else now
     projects: set[str] = set()
+    roots = _roots_dir()
+    if roots is None:
+        return projects
     try:
-        paths = list(_roots_dir().glob("picker-*.json"))
+        paths = list(roots.glob("picker-*.json"))
     except OSError:
         return projects
     for path in paths:
