@@ -370,23 +370,23 @@ def pull_for(pr: Any, repo: Any) -> Any:
         return target
     provider, slug, prcfg = target
     number = int(pr.number)
+    api_base = getattr(prcfg, "api_base", "") or ""
+    reads = _READS.get()
+    # A target-verified read must never reuse an unverified cached one.
+    verified = bool(getattr(provider, "verifies_target", False))
+    key = (prcfg.provider, api_base, slug.lower(), number, verified)
+    if reads is not None and key in reads:
+        return reads[key]
     try:
         from . import providers
         token = providers.account_token_for_slug(slug, prcfg)
-        api_base = getattr(prcfg, "api_base", "") or ""
-        reads = _READS.get()
-        # A target-verified read must never reuse an unverified cached one.
-        verified = bool(getattr(provider, "verifies_target", False))
-        key = (prcfg.provider, api_base, slug.lower(), number, verified)
-        if reads is not None and key in reads:
-            return reads[key]
         result = provider.get_pull(slug, number, api_base=api_base, token=token)
         pulled = provider, slug, number, token, result
-        if reads is not None:
-            reads[key] = pulled
-        return pulled
     except Exception:
-        return None
+        pulled = None
+    if reads is not None:
+        reads[key] = pulled
+    return pulled
 
 
 #: Within one decision (:func:`one_read_per_pr`), each tracked PR is read from the
@@ -413,10 +413,17 @@ def pr_base_ref(pr: Any, repo: Any) -> str:
     """The branch tracked *pr* targets, from the provider (``dev`` for a repo whose
     PRs land on ``dev`` while its default branch is ``main``); "" when unknown."""
     pulled = pull_for(pr, repo) if pr is not None else None
-    if not pulled:
-        return ""
-    base = (getattr(pulled[4], "base_ref", "") or "").strip()
-    return base.removeprefix("refs/heads/")
+    return _result_base(pulled[4]) if pulled else ""
+
+
+def _result_base(result: Any) -> str:
+    return (getattr(result, "base_ref", "") or "").strip().removeprefix("refs/heads/")
+
+
+def _result_merged(result: Any) -> bool:
+    return bool(getattr(result, "merged", False)) or (
+        (getattr(result, "state", "") or "").strip().lower() == "merged"
+    )
 
 
 def _pr_entry_merge_status(pr: Any, repo: Any) -> bool | None:
@@ -461,10 +468,7 @@ def _pr_entry_merge_status(pr: Any, repo: Any) -> bool | None:
     provider, slug, number, token, result = pulled
     prcfg = repo.pr
     try:
-        merged = bool(getattr(result, "merged", False)) or (
-            (getattr(result, "state", "") or "").strip().lower() == "merged"
-        )
-        if not merged:
+        if not _result_merged(result):
             return False
         # The provider's merged head is authoritative over a recorded one: a push
         # made outside this tool (a fork, a raw `git push`) leaves the recorded
@@ -526,22 +530,28 @@ def refresh_merged_head(pr: Any, repo: Any) -> bool:
 
 
 def merged_content_exceeds(
-    record: tracking.WorktreeRecord, content_ref: str | None, upstream: str, *, cwd: str, repo: Any,
+    record: tracking.WorktreeRecord, content_ref: str | None, upstream: str | tuple[str, ...],
+    *, cwd: str, repo: Any, upstream_overrides: dict[str, str] | None = None,
+    live_checkout: bool | None = None,
 ) -> bool:
-    """:func:`content_exceeds_merged_head_any` for a merged PR, re-reading stale
-    recorded merged heads from the provider once (see :func:`refresh_merged_head`)
-    before concluding the worktree carries more: the active PR's, and every other
-    tracked PR recorded as merged -- the boundary check covers each one's cleanup
-    branch against its own head, and :func:`repair_other_tracked_pr_heads` fills
-    in only a missing head, never a stale one."""
-    if not content_exceeds_merged_head_any(record, content_ref, upstream, cwd=cwd):
-        return False
-    entries = [record.pr] + [p for p in (getattr(record, "prs", None) or [])
-                             if p is not record.pr and getattr(p, "state", "") == "merged"]
-    refreshed = [refresh_merged_head(entry, repo) for entry in entries if entry is not None]
-    if any(refreshed):
-        return content_exceeds_merged_head_any(record, content_ref, upstream, cwd=cwd)
-    return True
+    """Check the boundary, retrying with refreshed merged PR heads on refusal."""
+    def exceeds() -> bool:
+        return content_exceeds_merged_head_any(
+            record, content_ref, upstream, cwd=cwd, repo=repo,
+            upstream_overrides=upstream_overrides, live_checkout=live_checkout,
+        )
+
+    with one_read_per_pr():
+        if not exceeds():
+            return False
+        entries = [record.pr] + [
+            p for p in (getattr(record, "prs", None) or [])
+            if p is not record.pr and getattr(p, "state", "") == "merged"
+        ]
+        refreshed = [refresh_merged_head(entry, repo) for entry in entries if entry is not None]
+        if any(refreshed):
+            return exceeds()
+        return True
 
 
 def repair_other_tracked_pr_heads(record: tracking.WorktreeRecord, repo: Any) -> None:
@@ -579,47 +589,15 @@ def repair_other_tracked_pr_heads(record: tracking.WorktreeRecord, repo: Any) ->
 
 
 def upstream_match_is_trustworthy(
-    record: tracking.WorktreeRecord, content_ref: str | None, upstream: str, *, cwd: str, repo: Any,
+    record: tracking.WorktreeRecord, content_ref: str | None, upstream: str, *,
+    cwd: str, repo: Any, upstream_overrides: dict[str, str] | None = None,
+    live_checkout: bool | None = None,
 ) -> bool:
-    """True iff step 1's tree-level upstream match may be trusted without a
-    further merged-head check (#4400 fourth + eleventh + twelfth rounds).
+    """Verify a tree-level match did not hide unpublished commits (e.g. reverts).
 
-    Closes the empty-commit/revert edge case: a no-op or add+revert commit
-    after the tracked PR merged leaves the net tree byte-identical to
-    upstream even though a real commit exists past the merged head. Safe
-    (git-only) to trust when the tracked PR is not (yet) locally recorded as
-    merged -- nothing to compare against, matching the pre-existing content-
-    match contract. A **merged** record missing `head_sha` (a legacy/
-    incomplete record) is fail-closed *untrustworthy* rather than skipped --
-    the same "don't certify safety on an inconclusive check" rule as
-    `content_exceeds_merged_head` itself. Delegates to the "_any" multi-ref
-    check (not just ``content_ref``) so this fast path can never certify
-    safety while a separate branch cleanup will force-delete still carries
-    unmerged commits.
-
-    "Merged" here uses the SAME authoritative source as
-    :func:`pr_merge_status` -- not merely the local, possibly-stale
-    ``pr.state`` field (#4400 round 12): a provider-confirmed merge can
-    predate a stale/failed local reconcile, in which case ``state`` is still
-    ``"open"`` even though the PR genuinely merged. Trusting ``state`` alone
-    would let a missing-``head_sha`` record slip through this fast path
-    unvalidated. Trustworthy ONLY on a status of exactly ``False``
-    (confirmed NOT merged, #4400 round 13) -- ``True`` (confirmed merged)
-    and ``None`` (indeterminate: a tracked PR whose live status couldn't be
-    confirmed) both fail closed, since an indeterminate lookup must never
-    stand in for "provably unmerged." The provider is only asked when
-    ``head_sha`` is actually missing (the one case that needs it) -- the
-    common, fully-populated-record path stays git-only, no network call.
-
-    A confirmed-NOT-merged status (e.g. a terminal CLOSED/rejected PR) is
-    NOT trustworthy on its own either (#4400 round 15): ``assert_no_live_pr``
-    permits that terminal state (it isn't "live"), yet cleanup still
-    force-deletes every OTHER tracked PR's own feature branch regardless --
-    there is no merged head to compare those against, so the fallback check
-    is against ``upstream`` directly, via :func:`other_pr_branches_unreachable_
-    from_upstream`. The worktree's OWN tracked branch needs no such check
-    here -- step 1's TREE-level match already covers it (squash-safe, unlike
-    an ancestor check).
+    Check every cleanup branch against its own head. An absent active head is
+    safe only if the PR is confirmed unmerged and the other branches are fully
+    contained in upstream. An indeterminate merge status is not an unmerged PR.
     """
     pr = getattr(record, "pr", None)
     head_sha = (getattr(pr, "head_sha", "") or "").strip()
@@ -634,6 +612,7 @@ def upstream_match_is_trustworthy(
             )
     return not content_exceeds_merged_head_any(
         record, content_ref, upstream, cwd=cwd, repo=repo,
+        upstream_overrides=upstream_overrides, live_checkout=live_checkout,
     )
 
 
@@ -666,38 +645,30 @@ def other_pr_branches_unreachable_from_upstream(
 
 
 def merged_pr_block_message(
-    record: tracking.WorktreeRecord, content_ref: str | None, upstream: str | tuple[str, ...], *, cwd: str,
+    record: tracking.WorktreeRecord, content_ref: str | None, upstream: str | tuple[str, ...], *,
+    cwd: str, repo: Any = None, upstream_overrides: dict[str, str] | None = None,
+    live_checkout: bool | None = None,
 ) -> str:
-    """Compose ``_pr_finalize_precondition``'s merged-but-blocked message,
-    distinguishing a *confirmed* later commit from an *unverifiable* merge
-    boundary (#4400 review findings, rounds 8 + 11 + 14): the fail-closed
-    branches in ``content_exceeds_merged_head`` block on an inconclusive
-    lookup too -- an unresolvable ``head_sha``/``upstream``, or ANY ref
-    cleanup will force-delete (not just ``content_ref``), each checked
-    against ITS OWN corresponding PR's ``head_sha`` (never a shared/active
-    one) -- and unconditionally saying "carries further commits" there would
-    send an operator hunting for a commit that may not exist, or at the
-    wrong ref entirely. Only reports "confirmed" when a genuine positive
-    count resolves on some checked ref; every other case -- including one
-    that failed closed elsewhere -- reports the unverifiable message.
-    """
+    """Report the first blocking boundary using the same bases as validation."""
+    bases = (upstream,) if isinstance(upstream, str) else upstream
     active_head_sha = (getattr(record.pr, "head_sha", "") or "").strip()
-    pairs = (
-        [(content_ref, active_head_sha)] if content_ref else []
-    ) + _cleanup_branch_refs(record)
-    checked: set[str] = set()
-    for ref, head_sha in pairs:
-        if not ref or ref in checked or not head_sha:
-            continue
+    if content_ref and active_head_sha and bases:
+        ref, head_sha = content_ref, active_head_sha
         count = _extra_commit_count(ref, head_sha, upstream, cwd=cwd)
-        if count is not None:
-            checked.add(ref)
-            if count > 0:
-                return (
-                    f"Worktree/{record.worktree_id}: PR merged but carries further commits: "
-                    f"ref '{ref}' has {count} commit(s) beyond its merged head "
-                    f"{head_sha} and {', '.join((upstream,) if isinstance(upstream, str) else upstream)}."
-                )
+        if count == 0:
+            with one_read_per_pr():
+                block = next(_cleanup_boundary_blocks(
+                    record, content_ref, bases, cwd=cwd, repo=repo,
+                    upstream_overrides=upstream_overrides, live_checkout=live_checkout,
+                ), None)
+            if block is not None:
+                ref, head_sha, bases, count = block
+        if count:
+            return (
+                f"Worktree/{record.worktree_id}: PR merged but carries further commits: "
+                f"ref '{ref}' has {count} commit(s) beyond its merged head "
+                f"{head_sha} and {', '.join(bases)}."
+            )
     return (
         f"Worktree/{record.worktree_id}: PR merged, but its merge boundary "
         f"can't be verified (unresolvable head_sha/upstream/checkout ref) -- "
@@ -706,60 +677,24 @@ def merged_pr_block_message(
 
 
 def _cleanup_branch_refs(record: tracking.WorktreeRecord) -> list[tuple[str, str]]:
-    """Every ``(ref, head_sha)`` pair finalize's cleanup will delete for this
-    worktree, beyond whichever single ref was chosen as the live-content
-    safety ref (#4400 rounds 11 + 13 + 14): the TRACKED worktree branch --
-    ``record.branch`` when set (a legacy/non-canonical name; the same
-    resolution ``finalize._worktree_branch`` uses at cleanup time), else
-    ``worktree/<id>`` -- checked against the ACTIVE PR's ``head_sha`` (the
-    one that record tracks), plus every OTHER tracked PR's local feature
-    branch (force-deleted unconditionally, serial + parallel -- see
-    ``validate_and_finalize``'s cleanup block) checked against THAT PR's OWN
-    ``head_sha``, never the active one's: a historical/parallel PR's branch
-    can carry a commit that is an ancestor of the ACTIVE PR's head (and so
-    invisible to a shared boundary) yet never actually reached upstream.
+    return [(ref, (getattr(pr, "head_sha", "") or "").strip())
+            for ref, pr in _cleanup_branches(record).items()]
 
-    A legacy flow can reuse the SAME local branch name across sequential
-    PRs on one long-lived worktree (``tracking._merge_pr_attribution_state``
-    documents this exact reuse pattern for ``pr_id``-less records) -- the
-    live git ref for that name can only ever point at the MOST RECENT push,
-    never an earlier one. ``record.prs`` is NOT guaranteed to be
-    chronological though (``tracking.WorktreeRecord.active_pr`` defines
-    recency by ``opened_at``, only falling back to list position as a
-    tie-breaker -- concurrent-save reconciliation can append an older
-    unmatched on-disk entry after a newer in-memory one, #4699): iterating
-    raw list order for a reused name can select an older SHA and recreate
-    the exact false positive this fix exists to close. Entries for a
-    reused name are therefore processed in the SAME recency order
-    ``active_pr`` itself uses (``opened_at``, then original list index) --
-    an already-advanced branch tip paired against a stale, superseded
-    ``head_sha`` from an earlier reuse read every commit made for a LATER
-    reuse of that name as "extra" commits beyond that stale boundary,
-    falsely blocking finalize on content that had already landed.
-    Processing in recency order and overwriting on each repeat occurrence
-    keeps whichever entry is chronologically LAST for any reused branch
-    name.
 
-    The LATEST tracked entry for a reused name is not necessarily the one
-    that actually merged either (#4699): a REJECTED (closed, never merged)
-    reuse can be the most recent, with its own unmerged commit as the
-    branch's current tip -- pairing it unconditionally would read "zero
-    extra commits" and certify that unmerged commit safe. A
-    confirmed-terminal-non-merge entry (``tracking._pr_is_terminal`` true,
-    ``state`` not ``"merged"``) therefore never overwrites an existing
-    pairing that ISN'T itself such a rejection; only a later entry that
-    could plausibly represent real landed work (merged, or still open/
-    unresolved) replaces it.
+def _cleanup_branches(record: tracking.WorktreeRecord) -> dict[str, Any]:
+    """Match each branch cleanup can delete to its own PR, not a shared head.
+
+    A reused name follows active PR recency (``opened_at``, then list index).
+    A later rejected reuse cannot replace a non-rejected boundary: its head
+    might contain the very unlanded commits the check needs to detect.
     """
     def _confirmed_rejected(pr: Any) -> bool:
         state = (getattr(pr, "state", "") or "").strip()
         return state not in tracking._PR_NON_TERMINAL and state != "merged"
 
-    active_head_sha = (getattr(record.pr, "head_sha", "") or "").strip()
     tracked = (getattr(record, "branch", "") or "").strip() or f"worktree/{record.worktree_id}"
-    pairs: list[tuple[str, str]] = [(tracked, active_head_sha)]
-    index_by_branch = {tracked: 0}
-    rejected_by_index = {0: False}
+    entries: dict[str, Any] = {tracked: record.pr}
+    rejected = {tracked: False}
     all_prs = list(getattr(record, "prs", None) or [])
     # Same recency ordering as tracking.WorktreeRecord.active_pr: oldest
     # opened_at (missing -> "") first, original list position as the
@@ -773,23 +708,16 @@ def _cleanup_branch_refs(record: tracking.WorktreeRecord) -> list[tuple[str, str
         branch = (getattr(pr, "branch", "") or "").strip()
         if not branch:
             continue
-        head_sha = (getattr(pr, "head_sha", "") or "").strip()
-        rejected = _confirmed_rejected(pr)
-        if branch in index_by_branch:
-            idx = index_by_branch[branch]
-            if rejected and not rejected_by_index[idx]:
-                continue
-            pairs[idx] = (branch, head_sha)
-            rejected_by_index[idx] = rejected
-        else:
-            index_by_branch[branch] = len(pairs)
-            rejected_by_index[len(pairs)] = rejected
-            pairs.append((branch, head_sha))
-    return pairs
+        is_rejected = _confirmed_rejected(pr)
+        if not is_rejected or rejected.get(branch, True):
+            entries[branch] = pr
+            rejected[branch] = is_rejected
+    return entries
 
 
 def _extra_commit_count(
-    content_ref: str, head_sha: str, upstream: str | tuple[str, ...], *, cwd: str,
+    content_ref: str, head_sha: str, upstream: str | tuple[str, ...], *,
+    cwd: str, allow_creation_point: bool = True,
 ) -> int | None:
     """Count of commits on ``content_ref`` beyond ``head_sha``/``upstream``,
     or ``None`` when the count itself couldn't be determined (unresolvable
@@ -812,7 +740,7 @@ def _extra_commit_count(
     if extra.returncode != 0 or not stripped.isascii() or not stripped.isdigit():
         return None
     count = int(stripped)
-    if count == 0:
+    if count == 0 or not allow_creation_point:
         return count
     created = creation_point(content_ref, cwd, published_bases=bases)
     if not created:
@@ -828,7 +756,7 @@ def _extra_commit_count(
 
 
 def content_exceeds_merged_head(
-    record: tracking.WorktreeRecord, content_ref: str | None, upstream: str, *, cwd: str,
+    record: tracking.WorktreeRecord, content_ref: str | None, upstream: str | tuple[str, ...], *, cwd: str,
 ) -> bool:
     """True iff ``content_ref`` carries commits beyond the tracked PR's merged
     head that are NOT already reachable from ``upstream``.
@@ -860,51 +788,117 @@ def content_exceeds_merged_head(
 
 
 def content_exceeds_merged_head_any(
-    record: tracking.WorktreeRecord, content_ref: str | None, upstream: str, *,
-    cwd: str, repo: Any = None,
+    record: tracking.WorktreeRecord, content_ref: str | None, upstream: str | tuple[str, ...], *,
+    cwd: str, repo: Any = None, upstream_overrides: dict[str, str] | None = None,
+    live_checkout: bool | None = None,
 ) -> bool:
-    """True iff ``content_ref`` OR any branch finalize's cleanup will
-    force-delete carries commits beyond ITS OWN corresponding PR's merged
-    head not already reachable from ``upstream`` (#4400 rounds 11 + 14).
-
-    ``content_exceeds_merged_head`` alone only validates the ONE ref chosen
-    as the live-content safety ref -- but ``validate_and_finalize``'s cleanup
-    unconditionally force-deletes every ``record.prs[*].branch`` (the local
-    feature branch) once this precondition passes, regardless of which ref
-    was checked. Validating only ``content_ref`` can certify safety while
-    separate unmerged commits sitting solely on a feature branch cleanup
-    will delete go unvalidated. Each OTHER PR's branch is checked against
-    THAT PR's own ``head_sha`` (never the active PR's, round 14) -- sharing
-    one boundary across unrelated PRs can mask real content via unrelated
-    ancestry. A tracked branch with no ``head_sha`` to validate against
-    fails closed -- UNLESS that missing ``head_sha`` can itself be repaired
-    first: when ``repo`` is supplied, :func:`repair_other_tracked_pr_heads`
-    attempts a provider-confirmed repair of every OTHER tracked PR's
-    missing ``head_sha`` before the per-branch check runs, so a worktree
-    carrying more than one merged PR isn't permanently blocked here just
-    because a non-active entry's cached head was never populated.
-    ``repo`` is optional (defaults to ``None``, skipping the repair) so
-    callers that already know no repair is possible/needed can omit it.
-    """
+    """Check the live content and each branch cleanup can delete."""
     if content_ref is None:
         return True
-    if repo is not None:
-        try:
+    with one_read_per_pr():
+        if repo is not None:
             repair_other_tracked_pr_heads(record, repo)
-        except Exception:
-            pass
-    if content_exceeds_merged_head(record, content_ref, upstream, cwd=cwd):
-        return True
+        if content_exceeds_merged_head(record, content_ref, upstream, cwd=cwd):
+            return True
+        bases = (upstream,) if isinstance(upstream, str) else upstream
+        return next(_cleanup_boundary_blocks(
+            record, content_ref, bases, cwd=cwd, repo=repo,
+            upstream_overrides=upstream_overrides, live_checkout=live_checkout,
+        ), None) is not None
+
+
+def _is_live_checkout(
+    record: tracking.WorktreeRecord, cwd: str, repo: Any, live_checkout: bool | None,
+) -> bool:
+    if live_checkout is not None:
+        return live_checkout
+    from pathlib import Path
+    resolved = Path(cwd).resolve()
+    wt_path = (getattr(record, "worktree_path", "") or "").strip()
+    if wt_path and Path(wt_path).exists():
+        return resolved == Path(wt_path).resolve()
+    wt_root = (getattr(repo, "worktree_root", "") or "").strip() if repo is not None else ""
+    fallback = Path(wt_root) / record.worktree_id if wt_root else None
+    return bool(fallback and fallback.exists() and resolved == fallback.resolve())
+
+
+def _cleanup_boundary_blocks(
+    record: tracking.WorktreeRecord, content_ref: str, bases: tuple[str, ...], *,
+    cwd: str, repo: Any, upstream_overrides: dict[str, str] | None,
+    live_checkout: bool | None = None,
+) -> Iterator[tuple[str, str, tuple[str, ...], int | None]]:
     from . import git_ops
-    for ref, head_sha in _cleanup_branch_refs(record):
+
+    active = record.pr
+    tracked = (getattr(record, "branch", "") or "").strip() or f"worktree/{record.worktree_id}"
+    active_feature = (getattr(active, "branch", "") or "").strip()
+    protected = {tracked, f"worktree/{record.worktree_id}", active_feature}
+    branches = _cleanup_branches(record)
+    is_live = _is_live_checkout(record, cwd, repo, live_checkout)
+    checkout = git_ops.git(
+        "symbolic-ref", "--quiet", "HEAD", cwd=cwd, check=False,
+    ).stdout.strip() if is_live else ""
+    if is_live and content_ref != "HEAD":
+        covered = {r if r.startswith("refs/") else f"refs/heads/{r}" for r in (content_ref, *branches)}
+        if (not checkout or checkout not in covered) and git_ops.ref_exists("HEAD", cwd=cwd):
+            active_head = (getattr(active, "head_sha", "") or "").strip()
+            head_count = _extra_commit_count("HEAD", active_head, bases, cwd=cwd) if active_head else None
+            if head_count != 0:
+                yield "HEAD", active_head, bases, head_count
+    for ref, pr in branches.items():
+        # A deleted local branch is not retained work. A present but
+        # unresolvable comparison still blocks.
         if ref == content_ref or not git_ops.ref_exists(ref, cwd=cwd):
             continue
-        if not head_sha:
-            return True
-        count = _extra_commit_count(ref, head_sha, upstream, cwd=cwd)
-        if count is None or count > 0:
-            return True
-    return False
+        head = (getattr(pr, "head_sha", "") or "").strip()
+        count = _extra_commit_count(ref, head, bases, cwd=cwd) if head else None
+        checked_bases = bases
+        if count != 0 and head and repo is not None and pr is not active and ref not in protected:
+            full_ref = ref if ref.startswith("refs/") else f"refs/heads/{ref}"
+            if checkout != full_ref:
+                head, checked_bases, count = _historical_boundary(
+                    pr, repo, full_ref, head, bases, count, cwd=cwd, upstream_overrides=upstream_overrides,
+                )
+        if count != 0:
+            yield ref, head, checked_bases, count
+
+
+def _historical_boundary(
+    pr: Any, repo: Any, ref: str, head: str, bases: tuple[str, ...], count: int | None, *,
+    cwd: str, upstream_overrides: dict[str, str] | None,
+) -> tuple[str, tuple[str, ...], int | None]:
+    from . import git_ops, pr_creation_reconcile, pr_creation_state
+    from .finalize_landing import remote_ref
+
+    if pr_creation_state.cancelled(pr) or pr_creation_reconcile.retired(pr):
+        return head, bases, None
+    pulled = pull_for(pr, repo)
+    if not pulled or not _result_merged(pulled[4]):
+        return head, bases, None
+    observed_head = (getattr(pulled[4], "head_sha", "") or "").strip()
+    if observed_head and observed_head != head and refresh_merged_head(pr, repo):
+        head = pr.head_sha
+        count = _extra_commit_count(ref, head, bases, cwd=cwd)
+        if count == 0:
+            return head, bases, count
+    base = _result_base(pulled[4])
+    if not base:
+        return head, bases, None
+    target = remote_ref(repo, base)
+    if upstream_overrides:
+        # Ref-lock fallback can only trust a SHA fetched in this invocation.
+        target = upstream_overrides.get(target, "")
+        if not target:
+            return head, bases, None
+    elif git_ops.git("show-ref", "--verify", "--quiet", "--", target, cwd=cwd, check=False).returncode:
+        return head, bases, None
+    if target in bases and count is not None:
+        return head, bases, count
+    checked = (target,) if count is None else tuple(dict.fromkeys((*bases, target)))
+    full_ref = ref if ref.startswith("refs/") else f"refs/heads/{ref}"
+    return head, checked, _extra_commit_count(
+        full_ref, head, checked, cwd=cwd, allow_creation_point=False,
+    )
 
 
 def reconcile_every_live_pr(

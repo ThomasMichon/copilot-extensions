@@ -165,8 +165,76 @@ merged under a lock into
 Already-qualified dependencies are inputs, not rebuilt, and keep their root
 bindings for setup; `--stage` never writes receipts.
 `status` checks each receipt against its selected installed generation.
-`which <command>` prints the installed launcher, or names the
-`supplementary install <id>` action; it never falls back to source. Exit codes:
+`which <command> [--harness <worktree>] [--repository <checkout>]...` prints the
+installed launcher, or names the complete `supplementary install <id> --harness
+... [--repository ...]` action (using the enrolled sources when `--harness` is
+omitted, and quoted literally for the platform shell: single-quoted PowerShell
+literals on Windows); it never falls back to source. A registration's `name` must be its
+project's primary command (the distribution name when it is a script, else the
+first declared script); any other name is reported `malformed`.
+
+`retire [ID...] --harness <worktree> [--repository <checkout>]... [--dry-run|-n]`
+retires an installation only when its receipt's registration is authoritatively
+absent or disabled for the recorded owner repository (including a plugin no
+longer selected from that owner). Malformed, unavailable, conflicting or
+unknown sources, and installations other live registrations still depend on,
+are retained, as is a receipt whose recorded name is not its identity's. An
+identity registered by more than one selection (for example, two marketplaces
+of one repository, one enabled and one disabled) is ambiguous: retire retains
+it, every readable registration's dependencies protect its providers, and
+`install` reports it as a conflict instead of installing it.
+Dependents retire before their providers: a provider stays while any installed
+receipt depends on it (from the receipt's recorded dependencies or its
+readable registration) or has dependencies that cannot be determined. A receipt
+that changed concurrently fails only that installable. Before removing, retire
+claims the receipt under the receipt lock and re-checks the latest receipts,
+installations in progress and other retirements: a dependent published by an
+overlapping install from another selection, an install that builds on or
+republishes it, or another live retirement claim retains it (`--dry-run` makes
+the same read-only check). An install leases every installed dependency it
+builds on and every receipt it publishes, publishing recovered receipts in the
+same locked step, until its receipts are published; it waits (bounded by its
+deadline) while any of them is being retired. Claims are create-only, every
+claim and lease carries an owner token that alone releases it, and both expire
+on their own if their owner crashes; neither holds the lock across removal or
+construction. Removal is application-owned: the selected generation's
+`install.py uninstall` runs the declared `[tool.copilot-extensions.application]
+remove` callback, which withdraws launchers and selection and reclaims the
+slot; configuration and data outside the slot are untouched. The receipt is
+deleted only after the selection marker and launchers are confirmed gone and,
+under the lock, the decision is re-made against the latest records: the claim
+must still be this run's, the receipt exactly the one retired (a republished
+or newer receipt is never deleted), and no installed dependent or lease may
+name it; otherwise that installable fails and its receipt is kept. An
+application without a `remove` callback is retained. A removal that failed
+after withdrawing the selection is resumed from its retained workspace
+controls on the next retire. Those controls are bound to the receipt's
+generation: once an update installs a newer generation, the older generation's
+unfinished removal state is reported and kept (never run or deleted), and
+retirement plans from the current generation's own controls. Removal state
+lives under hashes of the full qualified ID and generation, and each removal
+records an `owner.json` `{id, generation}` before it runs; controls resume only
+when that record matches the current receipt exactly, so state without a
+matching record (another owner's, a mismatched generation, or an older layout)
+is reported and kept, never run or deleted. `--dry-run` writes nothing and
+reports the same eligibility decisions.
+
+Update convergence is opt-in. `enroll --harness <checkout> [--repository
+<checkout>]...` records the source selection (normally the managed anchor, so
+the roster reflects the update's anchor sync); `unenroll` stops it without
+touching installations. While enrolled, a full `worktree-manager update`
+(not a scoped `--phase`, `--plugin`, `--target`, `--inventory`, auth report or
+cleanup, `--detach`, or status/recovery request), after its
+anchor sync and post-update reconcile, installs each required installable
+independently and then retires gone receipts, deriving the roster once for the
+pass. After a self-update the newly selected Manager runs this step; only a
+slot that confirms it lacks the step (an unknown-command usage error, or an
+older Manager's startup intro) falls back to the outgoing Manager; a step that
+may have partly run, including an exit 0 without the completion contract, is
+never replayed. Each outcome is reported and
+none of them changes the update's exit code. The step reports `ok` only when
+the roster is complete, no row is blocked, failed or skipped, and retirement
+succeeded. `converge [--dry-run]` runs the same step on demand. Exit codes:
 0 success, 1 failure, 2 usage error, 3 blocked or incomplete plan.
 
 ## Semantic model slots

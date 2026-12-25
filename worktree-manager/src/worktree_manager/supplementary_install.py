@@ -24,7 +24,7 @@ import shutil
 import sys
 import tempfile
 import time
-from typing import Any, cast
+from typing import Any, Protocol, cast
 import uuid
 
 from . import supplementary_roster as roster
@@ -65,6 +65,15 @@ Produce = Callable[[Path, str, str, tuple[str, ...], Path, float], Mapping[str, 
 Export = Callable[[Mapping[str, Path], Mapping[str, tuple[str, ...]], Mapping[str, str], Path, float], Path]
 Construct = Callable[[list[str]], int]
 Qualify = Callable[[Context, str, tuple[str, ...], str], "str | None"]
+
+
+class Derive(Protocol):
+    """``supplementary_roster.plan``'s shape; convergence substitutes a memoized derivation."""
+
+    def __call__(
+        self, harness: Path, repositories: Sequence[Path] = (), *, platform: str, first_party: Iterable[str] = (),
+        reserved_names: Iterable[str] = (), reserved_commands: Iterable[str] = (),
+    ) -> dict[str, object]: ...
 
 
 class Blocked(Exception):
@@ -243,16 +252,21 @@ def _merge_receipts(ctx: Context, entries: Mapping[str, Mapping[str, Any]]) -> N
 
     ctx.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     with config_write_lock(ctx.receipts_path):
-        receipts = load_receipts(ctx)
-        for key, entry in entries.items():
-            for other_id, other in receipts.items():
-                if other_id != key and (
-                    other.get("name") == entry.get("name")
-                    or set(other.get("commands", [])) & set(entry.get("commands", []))
-                ):
-                    raise ValueError(f"{key} conflicts with concurrently recorded {other_id}; re-plan")
-        receipts.update({key: dict(entry) for key, entry in entries.items()})
-        _write_receipts(ctx, receipts)
+        merge_receipts_locked(ctx, entries)
+
+
+def merge_receipts_locked(ctx: Context, entries: Mapping[str, Mapping[str, Any]]) -> None:
+    """``_merge_receipts`` for a caller that already holds the receipt lock."""
+    receipts = load_receipts(ctx)
+    for key, entry in entries.items():
+        for other_id, other in receipts.items():
+            if other_id != key and (
+                other.get("name") == entry.get("name")
+                or set(other.get("commands", [])) & set(entry.get("commands", []))
+            ):
+                raise ValueError(f"{key} conflicts with concurrently recorded {other_id}; re-plan")
+    receipts.update({key: dict(entry) for key, entry in entries.items()})
+    _write_receipts(ctx, receipts)
 
 
 def _write_receipts(ctx: Context, receipts: Mapping[str, Mapping[str, Any]]) -> None:
@@ -277,7 +291,7 @@ def _receipt(item: Item, version: str, generation: str, declaration: Mapping[str
         "id": item.id, "name": item.name,
         "source": {key: item.source[key] for key in ("repository", "ref", "commit", "registration")},
         "version": version, "generation": generation, "commands": list(item.commands),
-        "root_environment": declaration.get("root_environment"),
+        "dependencies": list(item.dependencies), "root_environment": declaration.get("root_environment"),
     }
 
 
@@ -294,6 +308,21 @@ def _item(row: Mapping[str, object]) -> Item:
         dependencies=tuple(cast("list[str]", row.get("dependencies", []))),
         error=str(row.get("error", "")),
     )
+
+
+def _items(rows: Sequence[Mapping[str, object]]) -> dict[str, Item]:
+    """Items by id; an identity registered by several selection aliases never installs on one."""
+    grouped: dict[str, list[Item]] = {}
+    for row in rows:
+        item = _item(row)
+        grouped.setdefault(item.id, []).append(item)
+    items: dict[str, Item] = {}
+    for key, group in grouped.items():
+        item = items[key] = group[0]
+        if len(group) > 1:
+            states = ", ".join(sorted({other.state for other in group}))
+            item.state, item.error = "conflict", f"registered by {len(group)} selections ({states})"
+    return items
 
 
 def _owned(ctx: Context, item: Item, receipts: Mapping[str, Mapping[str, Any]]) -> bool:
@@ -340,11 +369,11 @@ class Plan:
 
 def build_plan(
     ctx: Context, harness: Path, repositories: Sequence[Path] = (), *,
-    qualify: Qualify = qualify_installed,
+    qualify: Qualify = qualify_installed, derive: Derive = roster.plan,
 ) -> Plan:
     """Roster, namespace reservations and warm-path qualification; never writes."""
     receipts = load_receipts(ctx)
-    first = roster.plan(harness, repositories, platform=ctx.platform)
+    first = derive(harness, repositories, platform=ctx.platform)
     rows = [_item(row) for row in cast("list[dict[str, object]]", first["installables"])]
     ours = {item.name for item in rows if item.name and _owned(ctx, item, receipts)}
     receipt_names = {str(receipt.get("name")) for receipt in receipts.values()}
@@ -365,12 +394,12 @@ def build_plan(
     # only installed, selected applications become ``first-party:`` providers.
     from .footprint_migration_state import APPLICATIONS
 
-    result = roster.plan(
+    result = derive(
         harness, repositories, platform=ctx.platform, first_party=first_party,
         reserved_names=sorted({*reserved_names, *APPLICATIONS}),
         reserved_commands=sorted({*reserved_commands, *APPLICATIONS}),
     )
-    items = {item.id: item for item in (_item(row) for row in cast("list[dict[str, object]]", result["installables"]))}
+    items = _items(cast("list[dict[str, object]]", result["installables"]))
     conflicts = {
         str(row["id"]): cast("list[str]", row.get("conflicts", []))
         for row in cast("list[dict[str, object]]", result["installables"])
@@ -591,10 +620,11 @@ def install(
     produce: Produce = default_produce, export: Export = default_export,
     construct: Construct = default_construct, qualify: Qualify = qualify_installed,
     sleep: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.monotonic,
+    derive: Derive = roster.plan,
 ) -> tuple[int, dict[str, object]]:
     deadline = clock() + timeout
     while True:
-        plan = build_plan(ctx, harness, repositories, qualify=qualify)
+        plan = build_plan(ctx, harness, repositories, qualify=qualify, derive=derive)
         # Enabled registrations the roster could not make required (conflict, missing dependency, ...)
         # are selectable so they block visibly instead of being skipped.
         eligible = [
@@ -615,25 +645,34 @@ def install(
         if dry_run:
             return EXIT_OK, report
         ordered = _topological(closure, plan.items)
-        recover = [plan.items[key] for key in ordered if plan.items[key].action == "recover"]
-        if recover and not stage:
-            entries = {}
-            for item in recover:
-                found = selected_declaration(ctx, item.name)
-                if found is None:
-                    raise ValueError(f"selected generation of {item.name} disappeared; re-plan")
-                entries[item.id] = _receipt(item, str(found[1]["construction"]["runtime_version"]), found[0], found[1])
-            _merge_receipts(ctx, entries)
-        # Reused and recovered dependencies are installed inputs: never produced or activated again.
-        build = [plan.items[key] for key in ordered if plan.items[key].action == "install"]
-        if not build:
-            report["result"] = "complete"
-            return EXIT_OK, report
-        code = _install_once(
-            ctx, harness, repositories, plan, build,
-            stage=stage, deadline=deadline, produce=produce, export=export, construct=construct,
-            qualify=qualify, clock=clock, report=report,
-        )
+        from . import supplementary_ownership as ownership
+
+        # The attempt leases what it builds on and publishes, and publishes recovered receipts
+        # in the same locked step, so a concurrent retirement cannot remove them underneath it.
+        actions = {key: plan.items[key].action for key in ordered}
+        publishing = [key for key, action in actions.items() if action in {"install", "recover"}]
+        held: str | None = None
+        if publishing:
+            recovered = {} if stage else _recovered(ctx, [plan.items[key] for key in publishing])
+            held, busy = ownership.lease(
+                ctx, installed=[key for key, action in actions.items() if action == "reused"],
+                publishing=publishing, recovered=recovered, lifetime=deadline - clock(),
+            )
+            if held is None:
+                if clock() + _RETRY_DELAY >= deadline:
+                    report["result"] = "failed"
+                    report["error"] = f"{busy} until the deadline; nothing was installed"
+                    return EXIT_FAILED, report
+                sleep(_RETRY_DELAY)
+                continue
+        try:
+            code = _attempt(
+                ctx, harness, repositories, plan, ordered, report, stage=stage, deadline=deadline,
+                produce=produce, export=export, construct=construct, qualify=qualify, clock=clock,
+            )
+        finally:
+            if held is not None:
+                ownership.release(ctx, held)
         if code is not None:
             return code, report
         if clock() + _RETRY_DELAY >= deadline:
@@ -641,6 +680,37 @@ def install(
             report["error"] = "construction stayed busy until the deadline; no request was admitted"
             return EXIT_FAILED, report
         sleep(_RETRY_DELAY)
+
+
+def _recovered(ctx: Context, items: Sequence[Item]) -> dict[str, dict[str, Any]]:
+    """Receipts to re-publish for selected generations recovered without one."""
+    entries: dict[str, dict[str, Any]] = {}
+    for item in items:
+        if item.action != "recover":
+            continue
+        found = selected_declaration(ctx, item.name)
+        if found is None:
+            raise ValueError(f"selected generation of {item.name} disappeared; re-plan")
+        entries[item.id] = _receipt(item, str(found[1]["construction"]["runtime_version"]), found[0], found[1])
+    return entries
+
+
+def _attempt(
+    ctx: Context, harness: Path, repositories: Sequence[Path], plan: Plan, ordered: list[str],
+    report: dict[str, object], *, stage: bool, deadline: float, produce: Produce, export: Export,
+    construct: Construct, qualify: Qualify, clock: Callable[[], float],
+) -> int | None:
+    """Build one planned, leased closure; ``None`` means construction was busy."""
+    # Reused and recovered dependencies are installed inputs: never produced or activated again.
+    build = [plan.items[key] for key in ordered if plan.items[key].action == "install"]
+    if not build:
+        report["result"] = "complete"
+        return EXIT_OK
+    return _install_once(
+        ctx, harness, repositories, plan, build,
+        stage=stage, deadline=deadline, produce=produce, export=export, construct=construct,
+        qualify=qualify, clock=clock, report=report,
+    )
 
 
 def _install_once(
@@ -765,6 +835,33 @@ def status(ctx: Context, *, qualify: Qualify = qualify_installed) -> dict[str, o
     return {"receipts_path": str(ctx.receipts_path), "installables": rows}
 
 
+def install_command(
+    key: str, harness: Path | None, repositories: Sequence[Path] = (), *, windows: bool | None = None,
+) -> str:
+    """The complete explicit install action for ``key``: install requires its source context.
+
+    Windows renders PowerShell literal strings (no ``$`` or backtick expansion); elsewhere POSIX sh.
+    """
+    import re
+    import shlex
+
+    powershell = os.name == "nt" if windows is None else windows
+
+    def quoted(path: Path | str) -> str:
+        text = str(path)
+        if powershell:
+            # Barewords stay readable; a leading ``-`` or ``@`` would be a parameter or a splat.
+            safe = re.fullmatch(r"[A-Za-z0-9_.:/\\@-]+", text) and text[0] not in "-@"
+            return text if safe else "'" + text.replace("'", "''") + "'"
+        return shlex.quote(text)
+
+    return " ".join([
+        "worktree-manager", "supplementary", "install", quoted(key),
+        "--harness", quoted(harness) if harness is not None else "<harness-checkout>",
+        *(part for path in repositories for part in ("--repository", quoted(path))),
+    ])
+
+
 def which(
     ctx: Context, command: str, harness: Path | None = None, repositories: Sequence[Path] = (),
 ) -> tuple[int, str]:
@@ -776,14 +873,14 @@ def which(
                 return EXIT_OK, str(path)
             return EXIT_FAILED, (
                 f"{command} is owned by {key} but its launcher is not installed; run "
-                f"`worktree-manager supplementary install {key}`"
+                f"`{install_command(key, harness, repositories)}`"
             )
     if harness is not None:
         result = roster.plan(harness, repositories, platform=ctx.platform)
         for row in cast("list[dict[str, object]]", result["installables"]):
             if command in cast("list[str]", row.get("commands", [])):
                 return EXIT_FAILED, (
-                    f"{command} is not installed; run `worktree-manager supplementary install {row['id']}`"
+                    f"{command} is not installed; run `{install_command(str(row['id']), harness, repositories)}`"
                 )
     return EXIT_FAILED, f"{command} is not provided by any installed supplementary installable"
 
@@ -828,11 +925,33 @@ def main(argv: list[str] | None = None, *, context: Context | None = None) -> in
     resolving = commands.add_parser("which", allow_abbrev=False, help="installed launcher for a command")
     resolving.add_argument("name", metavar="COMMAND")
     sources(resolving, required=False)
+    from . import supplementary_retire, supplementary_update
+
+    supplementary_retire.add_parser(commands, sources)
+    supplementary_update.add_parsers(commands, sources)
     args = parser.parse_args(argv)
     ctx = context or Context.for_home(Path.home())
     try:
+        if args.command == "retire":
+            code, report = supplementary_retire.run(args, ctx, parser.error)
+            print(json.dumps(report, indent=2, sort_keys=True) if args.json else supplementary_retire.text(report))
+            return code
+        if args.command == supplementary_update.UPDATE_STEP_COMMAND:
+            # Work output goes to stderr so the completion contract is the only stdout line.
+            with redirect_stdout(sys.stderr):
+                payload = supplementary_update.update_step_payload(ctx)
+            print(json.dumps(payload))
+            return EXIT_OK
+        if args.command in {"enroll", "unenroll", "converge"}:
+            code, report = supplementary_update.run(args, ctx)
+            print(json.dumps(report, indent=2, sort_keys=True))
+            return code
         if args.command == "which":
-            code, message = which(ctx, args.name, args.harness, args.repository)
+            harness, repositories = args.harness, args.repository
+            enrolled = supplementary_update.load_enrollment(ctx) if harness is None else None
+            if enrolled is not None:
+                harness, repositories = enrolled
+            code, message = which(ctx, args.name, harness, repositories)
             print(message, file=sys.stdout if code == EXIT_OK else sys.stderr)
             return code
         if args.command == "status":

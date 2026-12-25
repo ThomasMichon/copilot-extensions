@@ -946,6 +946,14 @@ See [`references/pr-workflow.md`](../skills/worktree/references/pr-workflow.md)
 for head-scheme/branch topology, provider delegation, comment-thread handling,
 and the disposition modes.
 
+`finalize --explain-landing` reports the bases checked for the live checkout
+without fetching or changing refs. If a retained branch from an earlier PR
+cannot be verified against those bases, the landing check can also use that
+branch's own target after the provider confirms the merge. That target does
+not apply to the live checkout or other branches. If a ref lock forces
+`finalize` to fetch commit IDs instead of updating tracking refs, an
+unfetched target cannot satisfy the check.
+
 ### Held and follow-up PRs
 
 - **Held / draft.** A PR you're not ready to have reviewed is a **draft**
