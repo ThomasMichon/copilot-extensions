@@ -921,7 +921,9 @@ function Materialize-SnapshotInstallerEngine {
         $source = Join-Path $PSScriptRoot $name
         if (-not [IO.File]::Exists($source)) {
             $source = if ($name -in @('native_owned.sh', 'native_capture.sh')) {
-                Join-Path $PSScriptRoot "../../../libs/agent-procutil/src/agent_procutil/$name"
+                $embedded = Join-Path $SnapshotDir "libs/agent-procutil/src/agent_procutil/$name"
+                if ([IO.File]::Exists($embedded)) { $embedded }
+                else { Join-Path $PSScriptRoot "../../../libs/agent-procutil/src/agent_procutil/$name" }
             } elseif ($name -in @('resolve_effective_config.py', 'config_schema.py', 'config_yaml.py')) {
                 Join-Path $PSScriptRoot "../../agent-index/scripts/$name"
             } else { Join-Path $support $name }
@@ -1430,6 +1432,11 @@ if ($SourceRuntimeIdentity) {
     $sourceMarker = Get-SnapshotSourceMarkerPath -SnapshotDir $PluginDir
     if (Test-Path $sourceMarker) { $sourceManifestPath = (Get-Content -LiteralPath $sourceMarker -Raw).Trim() }
     $sourceManifestGit = Get-GitInfo -Path (Split-Path $sourceManifestPath)
+}
+if (-not $DryRun -and $Action -in @('install', 'update') -and
+    -not ($WheelProfile -or $SourceRuntimeIdentity -or $env:COPILOT_EXTENSIONS_CONTEXT)) {
+    & $VenvPython -I -B -m agent_ssh.legacy_payload $InstallDir $PluginDir
+    if ($LASTEXITCODE -ne 0) { exit 1 }
 }
 if (-not (Invoke-VersionedActivate)) { exit 1 }
 

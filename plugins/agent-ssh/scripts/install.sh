@@ -702,7 +702,10 @@ _materialize_snapshot_installer_engine() {
         if [[ ! -f "$source" ]]; then
             case "$name" in
                 native_owned.sh|native_capture.sh)
-                    source="$SCRIPT_DIR/../../../libs/agent-procutil/src/agent_procutil/$name" ;;
+                    source="$snapshot_dir/libs/agent-procutil/src/agent_procutil/$name"
+                    if [[ ! -f "$source" ]]; then
+                        source="$SCRIPT_DIR/../../../libs/agent-procutil/src/agent_procutil/$name"
+                    fi ;;
                 resolve_effective_config.py|config_schema.py|config_yaml.py)
                     source="$SCRIPT_DIR/../../agent-index/scripts/$name" ;;
                 *) source="$support/$name" ;;
@@ -1146,7 +1149,7 @@ if [[ "$ACTION" == "stamp" ]]; then
             rm -rf "$SNAPSHOT_TMP"
             exit 1
         }
-        _materialize_snapshot_installer_engine "$SNAPSHOT_TMP"
+        _materialize_snapshot_installer_engine "$SNAPSHOT_TMP" || exit 1
         printf '%s\n' "$SOURCE_PATH" > "$(_snapshot_source_marker "$SNAPSHOT_TMP")"
         printf '%s\n' "$SRC_VERSION" > "$(_snapshot_version_marker "$SNAPSHOT_TMP")"
     fi
@@ -1256,6 +1259,10 @@ if [[ -n "${SOURCE_RUNTIME_IDENTITY:-}" ]]; then
         SOURCE_MANIFEST_PATH="$(cat "$(_snapshot_source_marker "$PLUGIN_DIR")")" || exit 1
     fi
     SOURCE_MANIFEST_GIT="$(_git_info "$(dirname "$SOURCE_MANIFEST_PATH")")" || exit 1
+fi
+if [[ "$DRY_RUN" == 0 && ( "$ACTION" == install || "$ACTION" == update ) &&
+      -z "${SOURCE_RUNTIME_IDENTITY:-}${COPILOT_EXTENSIONS_CONTEXT:-}" ]]; then
+    "$VENV_PYTHON" -I -B -m agent_ssh.legacy_payload "$INSTALL_DIR" "$PLUGIN_DIR" || exit 1
 fi
 _versioned_activate || exit 1
 

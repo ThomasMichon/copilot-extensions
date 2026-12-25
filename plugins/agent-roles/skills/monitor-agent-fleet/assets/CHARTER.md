@@ -100,8 +100,11 @@ Mode: read-only sweep | recurring observation | steering | dormant correction
     path is owned by the operator (next step: set a goal with the operator,
     or conclude) and its agent gets no steer; executed by the target's own
     head agent>
-  Dormant resume order: <aggregate-goal priority, then work others wait on,
-    then age; host CPU/memory limits; under the recovery or
+  Dormant resume order: <urgent PR action (PR NEEDS ACTION across the full
+    eligible pool), then critical-path work verified harness dependents wait
+    on, then age (oldest-first burn-down) by default per
+    references/path-to-finalization.md; record any intentional override
+    explicitly; host CPU/memory limits; under the recovery or
     head-reactivation grant>
   Round-robin throughput: <disabled (default) | granted concurrency band
     (target_active_min..target_active_max, max_slots) run as a continuous
