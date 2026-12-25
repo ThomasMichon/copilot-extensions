@@ -1,0 +1,13 @@
+{
+  "comment": "Support cold rebuilds of the PR observation cache during service replacement.",
+  "changes": [
+    {
+      "plugin": "services/pr",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-pull-requests",
+      "type": "patch"
+    }
+  ]
+}

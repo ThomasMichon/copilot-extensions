@@ -33,6 +33,7 @@ class PassiveHeartbeat:
         self._sampled_at: int | None = None
         self._coverage: list[dict[str, Any]] | None = None
         self._warn_at = 0.0
+        self._last_adoption_ready = False
 
     def _sample(self) -> tuple[int, list[dict[str, Any]]]:
         coverage = self.service.passive_coverage()
@@ -52,6 +53,10 @@ class PassiveHeartbeat:
         live = self.service.passive_live()
         draining = stopping or legacy["draining"]
         connector_ready = live and not draining and self.service.passive_connector_ready()
+        adoption_ready = bool(legacy["ready"] and not stopping)
+        if adoption_ready and not self._last_adoption_ready:
+            self._next_sample = monotonic
+        self._last_adoption_ready = adoption_ready
         if connector_ready and self._query is None and monotonic >= self._next_sample:
             self._query = asyncio.create_task(asyncio.to_thread(self._sample))
             self._next_sample = monotonic + _SAMPLE_INTERVAL
@@ -61,7 +66,7 @@ class PassiveHeartbeat:
                 "schema": SCHEMA, "version": 2, "generation": self.generation,
                 "observed_at": instant, "expires_at": instant + 3,
                 "live": live, "serve_ready": connector_ready and sampled,
-                "adoption_ready": legacy["ready"] and not stopping, "draining": draining,
+                "adoption_ready": adoption_ready, "draining": draining,
                 "coverage_observed_at": self._sampled_at if sampled else None,
                 "coverage": self._coverage if sampled else None,
                 **{key: legacy[key] for key in ("read_deferrals", "rebuild_blocked") if key in legacy},
