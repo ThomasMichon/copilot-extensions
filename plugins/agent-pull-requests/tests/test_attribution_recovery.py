@@ -69,6 +69,7 @@ jobs:
             post_status "failure" "Required checker failed"
             exit 1
           fi
+          post_status "success" "Required checker passed"
 """
 _CHECKER = f"""\
 import json
@@ -358,6 +359,7 @@ def test_write_does_not_retry_or_echo_provider_content(
     ("anonymous_checkout", "unique isolated Python failure gate"),
     ("bare_checker_newline", "unique isolated Python failure gate"),
     ("bare_status_newline", "unique isolated Python failure gate"),
+    ("failure_only_status", "unique isolated Python failure gate"),
     ("excluding_branch_filter", "must explicitly validate pull request description edits"),
     ("ignored_checkout_failure", "unique isolated Python failure gate"),
     ("shell_override", "supported Bash checkout step"),
@@ -455,6 +457,8 @@ def test_refusals_do_not_write(
         forge.workflow_bytes = _WORKFLOW_CONTENT.replace("-I check.py", "-I\n          check.py")
     elif reason == "bare_status_newline":
         forge.workflow_bytes = _WORKFLOW_CONTENT.replace("' \"$state\"", "'\n              \"$state\"")
+    elif reason == "failure_only_status":
+        forge.workflow_bytes = _WORKFLOW_CONTENT.replace('          post_status "success" "Required checker passed"\n', "")
     elif reason == "excluding_branch_filter":
         forge.workflow_bytes = _WORKFLOW_CONTENT.replace("types:", "branches: [main, '!main']\n    types:")
     elif reason == "ignored_checkout_failure":

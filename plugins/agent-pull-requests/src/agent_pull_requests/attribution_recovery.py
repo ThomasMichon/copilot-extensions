@@ -104,6 +104,7 @@ def _marker(
              "--recovery-number", str(number), "--recovery-repo", repo,
              *(["--recovery-creation-receipt", str(args.creation_receipt)] if args.creation_receipt else [])],
             cwd=root, timeout=30, max_stdout_bytes=8192,
+            exclude_executables_under=root,
         )
         prepared = mapping(json.loads(proc.stdout)) if proc.returncode == 0 else {}
     except RecoveryRefusal:

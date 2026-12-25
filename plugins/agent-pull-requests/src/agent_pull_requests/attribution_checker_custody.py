@@ -86,7 +86,7 @@ def checker_lease(state_root: Path) -> Iterator[CheckerLease]:
 def settle_native(error: OwnedCleanupError, scratch: Path, container: str = "") -> None:
     try:
         error.retry_cleanup(deadline=time.monotonic() + 3)
-    except (OSError, RuntimeError, subprocess.SubprocessError, ValueError):
+    except (KeyboardInterrupt, OSError, RuntimeError, subprocess.SubprocessError, ValueError):
         _PENDING.append((error, scratch, container))
         raise CheckerCleanupPending(
             "Checker process cleanup remains unconfirmed; no further checker call or PR write attempted",

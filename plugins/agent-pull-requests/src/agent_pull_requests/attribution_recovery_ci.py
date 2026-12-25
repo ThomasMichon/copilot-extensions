@@ -96,6 +96,21 @@ def _drop_comments(text: str) -> str:
     return "".join(f"{line}\n" for line in text.splitlines() if line.strip() and not line.lstrip().startswith("#"))
 
 
+def _posts_success_after_gate(tail: str, function: str) -> bool:
+    status = re.escape(function)
+    remaining = _drop_comments(tail)
+    return bool(re.fullmatch(
+        status + r' "success" "[^"\n]+"\n'
+        r'|set \+e\n'
+        r'"\$PYTHON" [A-Za-z0-9_./-]+ --base "\$BASE_SHA" \\'
+        r'\n[ \t]+--rules [A-Za-z0-9_,.-]+\n'
+        r'RC=\$\?\nset -e\nif \[ "\$RC" -eq 0 \]; then\n'
+        r'[ \t]+' + status + r' "success" "[^"\n]+"\n'
+        r'else\n[ \t]+' + status + r' "failure" "[^"\n]+"\nfi\nexit "\$RC"\n',
+        remaining,
+    ))
+
+
 def _checker_for_status(run: str, context: str) -> str | None:
     gates = list(_GATE.finditer(run))
     if len(gates) != 1:
@@ -130,6 +145,8 @@ def _checker_for_status(run: str, context: str) -> str | None:
     if re.search(r"\b(?:GIT_HOST|REPO|BASE_SHA|HEAD_SHA)=", run):
         return None
     if gate[1] == '"$PYTHON"' and 'PYTHON=python3' not in setup.splitlines():
+        return None
+    if not _posts_success_after_gate(run[gate.end():], gate[3]):
         return None
     return gate[2]
 

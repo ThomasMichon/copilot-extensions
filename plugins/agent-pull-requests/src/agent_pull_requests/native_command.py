@@ -28,6 +28,12 @@ class NativeCommandNotStarted(ValueError):
 _APP_EXECUTION_ALIAS = 0x8000001B  # IO_REPARSE_TAG_APPEXECLINK
 
 
+def _require_external_executable(value: str, root: Path) -> None:
+    executable = Path(value)
+    if not executable.is_absolute() or executable.resolve().is_relative_to(root.resolve()):
+        raise NativeCommandNotStarted("Use trusted absolute launch tools outside the source checkout")
+
+
 def _native_executable(path: Path) -> str | None:
     if path.suffix.casefold() != ".exe":
         return None
@@ -77,9 +83,12 @@ def run_command(
     max_stdout_bytes: int = 1_048_576,
     cwd: str | os.PathLike[str] | None = None,
     env: dict[str, str] | None = None,
+    exclude_executables_under: Path | None = None,
 ) -> subprocess.CompletedProcess[str]:
     original_argv = list(argv)
     input_text = None
+    if exclude_executables_under is not None:
+        _require_external_executable(argv[0], exclude_executables_under)
     if os.name == "nt" and Path(argv[0]).suffix.lower() == ".ps1":
         interpreter = _windows_powershell()
         if not interpreter:
@@ -87,6 +96,8 @@ def run_command(
                 "the attributed Worktrees PowerShell command requires a native PowerShell "
                 "7.3 or newer executable (Store packages and App Execution Aliases are not supported)"
             )
+        if exclude_executables_under is not None:
+            _require_external_executable(interpreter, exclude_executables_under)
         script = (
             "$ErrorActionPreference = 'Stop'; "
             "if ($PSVersionTable.PSVersion -lt [version]'7.3') { "
@@ -134,12 +145,15 @@ def run_observation_command(
     max_stdout_bytes: int = 1_048_576,
     cwd: str | os.PathLike[str] | None = None,
     env: dict[str, str] | None = None,
+    exclude_executables_under: Path | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Keep read-owner thread and writer custody until exact native cleanup joins."""
     try:
         return run_command(
             argv, timeout=timeout, budget=budget, max_stdout_bytes=max_stdout_bytes,
             cwd=cwd, env=env,
+            **({"exclude_executables_under": exclude_executables_under}
+               if exclude_executables_under is not None else {}),
         )
     except OwnedCleanupError as error:
         logging.getLogger(__name__).warning("native read cleanup delayed; original custody retained")

@@ -117,3 +117,21 @@ def test_old_git_is_refused_before_any_repository_read(
     with pytest.raises(RecoveryRefusal, match="Git 2.45 or newer"):
         checkout.checker_checkout(tmp_path, "a" * 40, "b" * 40, Path("checker.py"), b"pass", tmp_path / "pack")
     assert calls == [["/trusted/git", "--version"]]
+
+
+def test_interrupt_during_native_retry_retains_ownership(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_procutil.owned_process import OwnedCleanupError
+
+    from agent_pull_requests import attribution_checker_custody as custody
+
+    def interrupt(deadline: float) -> None:
+        raise KeyboardInterrupt
+
+    error = OwnedCleanupError(None, cleanup_retry=interrupt)
+    pending: list[tuple[OwnedCleanupError, Path, str]] = []
+    monkeypatch.setattr(custody, "_PENDING", pending)
+    with pytest.raises(custody.CheckerCleanupPending, match="cleanup remains unconfirmed"):
+        custody.settle_native(error, tmp_path, "pr-checker-fixture")
+    assert pending == [(error, tmp_path, "pr-checker-fixture")]
