@@ -16,7 +16,8 @@ import yaml
 from . import (
     activity, checkout_relocation_state, claim_handoffs,
     claims_selectors, execution_spaces, finalize, git_ops, legacy_wsl_record_locality,
-    output, receiving_allocation, record_cache, record_reporting, retained_checkout, sessions,
+    output, receiving_allocation, record_cache, record_reporting, retained_checkout,
+    session_liveness, sessions,
     tracking, tracking_claims, tracking_lookup, worktree_identity,
 )
 from . import config as cfg, state_root as state_root_mod
@@ -46,10 +47,16 @@ class _Proof:
     child: _Subject
     parent: _Subject
     recipient: _Subject
+    owner: ClaimRef
     child_ref: str
     parent_ref: str
     recipient_ref: str
     released_edge: ResourceClaim
+    resumed_claim: ResourceClaim | None = None
+
+
+def _recovery_claim_note(parent_ref: str) -> str:
+    return f"custody recovered from finalized parent {parent_ref} (released edge)"
 
 
 def _qualified(ref: str, role: str, *, allow_session: bool = False) -> ClaimRef:
@@ -153,9 +160,6 @@ def _prove_parent(owner: ClaimRef, path: Path, child: _Subject, parent_ref: str)
     _check_original_machine(owner, parent, "original parent")
     if record.status != "finalized":
         raise CustodyRecoveryError(f"original parent must be finalized, not {record.status}")
-    live = sessions.verify_worktree_active(record, strict=True)
-    if not live.probes_ok or live.active or live.mux_live or finalize._has_live_session(record):
-        raise CustodyRecoveryError("original parent has live sessions or its inactivity could not be verified")
     if any(claim.metadata_opaque for claim in record.resources):
         raise CustodyRecoveryError("original parent has opaque claim metadata")
     matches = _matching_claims(record, child.record)
@@ -174,7 +178,9 @@ def _prove_parent(owner: ClaimRef, path: Path, child: _Subject, parent_ref: str)
     return parent, edge
 
 
-def _prove_recipient(ref: ClaimRef, path: Path, child: _Subject) -> _Subject:
+def _prove_recipient(
+    ref: ClaimRef, path: Path, child: _Subject, *, parent_ref: str, child_canonical: str,
+) -> tuple[_Subject, ResourceClaim | None]:
     recipient = _subject(ref, path, "recipient")
     record = recipient.record
     if ref.machine != record.execution_machine:
@@ -182,19 +188,49 @@ def _prove_recipient(ref: ClaimRef, path: Path, child: _Subject) -> _Subject:
     if record.status != "active" or record.pair_role == "knowledge":
         raise CustodyRecoveryError("recipient must be an active worktree and not a knowledge sibling")
     checkout_relocation_state.require_idle(path)
-    execution_spaces.require_record_mutation(record, recipient.config, recover_receiving=False)
+    record_reporting.require_current_subject(record, recipient.config)
+    execution_spaces.require_current_execution_space(recipient.config)
+    if not execution_spaces.require_owner_identity(record.execution_machine, recipient.config):
+        raise CustodyRecoveryError("recipient belongs to another execution space")
+    if not retained_checkout.is_local(record, recipient.config):
+        raise CustodyRecoveryError("recipient has no proven local checkout ownership")
+    if record.receiving_allocation_present:
+        receiving_allocation.require_record(record, recipient.config, local_record=True)
+    elif record.owner_ref:
+        if record.creation_nonce and receiving_allocation.orphan_retains_receiving_operation(
+            record, path.parent,
+        ):
+            raise CustodyRecoveryError("recipient retains unrecovered receiving allocation metadata")
+        recipient_owner = parse_claim_ref(record.owner_ref)
+        if (
+            recipient_owner is None or not recipient_owner.is_qualified
+            or retained_checkout.resolve_owner(recipient_owner, recipient.config, child=record) is None
+        ):
+            raise CustodyRecoveryError("recipient owner cannot be proven locally")
     if not tracking_lookup.local_receiving_subjects(child.record, record):
         raise CustodyRecoveryError("recipient and child do not share a proven local execution space")
     if any(claim.metadata_opaque for claim in record.resources):
         raise CustodyRecoveryError("recipient has opaque claim metadata")
-    if _matching_claims(record, child.record):
+    existing = _matching_claims(record, child.record)
+    resumed_claim: ResourceClaim | None = None
+    if len(existing) == 1:
+        candidate = existing[0]
+        if (
+            candidate.kind == "worktree" and candidate.state == "active"
+            and candidate.ref == child_canonical
+            and candidate.note == _recovery_claim_note(parent_ref)
+            and not candidate.metadata_opaque and not candidate.has_producer
+            and not candidate.handoff_bundle
+        ):
+            resumed_claim = candidate
+        else:
+            raise CustodyRecoveryError("recipient already has a claim targeting the child")
+    elif len(existing) > 1:
         raise CustodyRecoveryError("recipient already has a claim targeting the child")
-    if not retained_checkout.is_local(record, recipient.config):
-        raise CustodyRecoveryError("recipient has no proven local checkout ownership")
-    return recipient
+    return recipient, resumed_claim
 
 
-def _prove(child_ref: str, recipient_ref: str) -> _Proof:
+def _prove_records(child_ref: str, recipient_ref: str) -> _Proof:
     child = _qualified(child_ref, "child")
     recipient = _qualified(recipient_ref, "recipient")
     child_path, recipient_path = _record_path(child), _record_path(recipient)
@@ -206,14 +242,45 @@ def _prove(child_ref: str, recipient_ref: str) -> _Proof:
         raise CustodyRecoveryError("original parent must be different from the child and recipient")
     parent_ref = format_claim_ref(owner.machine, owner.project, owner.worktree_id)
     parent, edge = _prove_parent(owner, parent_path, subject, parent_ref)
-    # The read-only allocation check can itself require a proven original edge.
-    if receiving_allocation.has_retained_receiving_operation(subject.record, child_path.parent):
+    if receiving_allocation.orphan_retains_receiving_operation(subject.record, child_path.parent):
         raise CustodyRecoveryError("child has a retained receiving allocation")
-    receiver = _prove_recipient(recipient, recipient_path, subject)
     canonical_child = format_claim_ref(
         subject.record.execution_machine, subject.record.repo, subject.record.worktree_id,
     )
-    return _Proof(subject, parent, receiver, canonical_child, parent_ref, recipient_ref, edge)
+    receiver, resumed_claim = _prove_recipient(
+        recipient, recipient_path, subject, parent_ref=parent_ref, child_canonical=canonical_child,
+    )
+    return _Proof(
+        subject, parent, receiver, owner, canonical_child, parent_ref, recipient_ref, edge,
+        resumed_claim=resumed_claim,
+    )
+
+
+def _verify_inactivity(proof: _Proof) -> None:
+    """Run blocking mux/session liveness checks outside shared record locks."""
+    parent = proof.parent.record
+    live = sessions.verify_worktree_active(parent, strict=True)
+    if not live.probes_ok or live.active or live.mux_live or finalize._has_live_session(parent):
+        raise CustodyRecoveryError("original parent has live sessions or its inactivity could not be verified")
+    child = proof.child.record
+    session_ids: set[str | None] = {getattr(child, "parent_session", None), proof.owner.session}
+    for relation in child.controllers:
+        if relation.state != "active":
+            continue
+        controller = parse_claim_ref(relation.controller_ref or "")
+        if controller is not None and controller.session is not None:
+            if not _safe_component(controller.session):
+                raise CustodyRecoveryError("active controller relation has an invalid session identifier")
+            session_ids.add(controller.session)
+        session_ids.add(relation.controller_session_id)
+    for session_id in sorted(filter(None, session_ids)):
+        state = session_liveness.session_liveness(session_id)
+        if state == "live":
+            raise CustodyRecoveryError("a controlling parent session is still live")
+        if state != "dead":
+            raise CustodyRecoveryError(
+                f"controlling parent session {session_id} cannot be proven inactive"
+            )
 
 
 def _identity(subject: _Subject, ref: str) -> dict[str, object]:
@@ -260,7 +327,9 @@ def _handle_refusal() -> Iterator[None]:
 def preview(child_ref: str, *, recipient_ref: str) -> dict[str, Any]:
     """Prove custody recovery without writing tracking or checkout state."""
     with _handle_refusal():
-        return _result(_prove(child_ref, recipient_ref))
+        proof = _prove_records(child_ref, recipient_ref)
+        _verify_inactivity(proof)
+        return _result(proof)
     raise AssertionError("custody proof did not return")
 
 
@@ -279,12 +348,16 @@ def _transfer(proof: _Proof) -> ResourceClaim:
             end_controller_relation(
                 child, controller_ref=relation.controller_ref, save=False,
             )
+    if proof.resumed_claim is not None:
+        # Complete an interrupted transfer whose recipient claim was already saved.
+        tracking.save_record(child, proof.child.path)
+        return proof.resumed_claim
     claim = tracking_claims.add_resource_claim(recipient, ResourceClaim(
         kind="worktree",
-        ref=format_claim_ref(child.execution_machine, child.repo, child.worktree_id),
+        ref=proof.child_ref,
         state="active",
         created_at=tracking._now_iso(),
-        note=f"custody recovered from finalized parent {proof.parent_ref} (released edge)",
+        note=_recovery_claim_note(proof.parent_ref),
     ), save=False)
     # Publish the obligation before redirecting the child; roll back recipient if child save fails.
     tracking.save_record(recipient, proof.recipient.path)
@@ -310,14 +383,15 @@ def _check_snapshots(proof: _Proof, observed: dict[Path, bytes]) -> None:
 
 
 def _apply(child_ref: str, recipient_ref: str) -> dict[str, Any]:
-    initial = _prove(child_ref, recipient_ref)
+    initial = _prove_records(child_ref, recipient_ref)
+    _verify_inactivity(initial)
     _require_ready(initial.recipient.config)
     observed = {subject.path: subject.observed for subject in (initial.child, initial.parent, initial.recipient)}
     with ExitStack() as locks:
         for path in sorted(observed, key=Path.resolve):
             locks.enter_context(tracking._RecordLock(path, require_sidecar=True))
         _check_snapshots(initial, observed)
-        proof = _prove(child_ref, recipient_ref)
+        proof = _prove_records(child_ref, recipient_ref)
         _check_snapshots(proof, observed)
         _require_ready(proof.recipient.config)
         claim = _transfer(proof)
@@ -340,15 +414,24 @@ def _recipient_ref(args: argparse.Namespace) -> str:
     explicit = getattr(args, "claim_owner_ref", None)
     if explicit:
         return str(explicit)
-    project = cfg.project_name()
     selected = claims_selectors.worktree_id(args, operation="recover-custody")
-    worktree_id = selected or worktree_identity._infer_worktree_id(None, cfg.load_config())
-    if not worktree_id or not _safe_component(worktree_id):
-        raise CustodyRecoveryError("run inside the recipient worktree or pass --worktree-id or --owner-ref")
-    path = _record_path(ClaimRef(project=project, worktree_id=worktree_id))
-    _read(path, "recipient")
-    record = tracking.load_record(path)
-    return format_claim_ref(record.execution_machine, project, worktree_id)
+    if selected:
+        project = cfg.project_name()
+        if not _safe_component(selected):
+            raise CustodyRecoveryError("recipient --worktree-id must be a single safe worktree ID")
+        path = _record_path(ClaimRef(project=project, worktree_id=selected))
+        _read(path, "recipient")
+        record = tracking.load_record(path)
+        return format_claim_ref(record.execution_machine, project, selected)
+    config = cfg.load_config()
+    tracked = worktree_identity.tracked_invocation_record(
+        Path.cwd(), project=config.repo_name, anchor=Path(config.default_repo.anchor),
+    )
+    if tracked is None:
+        raise CustodyRecoveryError(
+            "current directory is not a tracked worktree; pass --worktree-id or --owner-ref"
+        )
+    return format_claim_ref(tracked.execution_machine, tracked.repo, tracked.worktree_id)
 
 
 def cmd_recover_custody(args: argparse.Namespace, target: list[str]) -> int:

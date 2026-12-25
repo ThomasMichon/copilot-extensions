@@ -12,8 +12,9 @@ import yaml
 
 from agent_worktrees import (
     __main__ as cli, claim_handoffs, claim_history, claims_cli, config as cfg,
-    execution_spaces, finalize_cli, orphaned_owner_repair, retained_custody_recovery as recovery,
-    sessions, tracking, worktree_identity,
+    creation_requests, execution_spaces, finalize_cli, orphaned_owner_repair,
+    receiving_allocation, retained_custody_recovery as recovery,
+    session_liveness, sessions, tracking, worktree_identity,
 )
 from pr_test_helpers import _git
 
@@ -126,6 +127,10 @@ def ledgers(
 
     child_project = project(_PROJECT)
     recipient_paths = child_project if recipient_project == _PROJECT else project(recipient_project)
+    if session:
+        session_dir = tmp_path / "session-state"
+        (session_dir / session).mkdir(parents=True)
+        monkeypatch.setattr(sessions, "_session_state_dir", lambda: session_dir)
     owner = f"{_PARENT}#{session}" if session else _PARENT
     child, checkout = record(
         _PROJECT, "retained-child", child_project, owner_ref=owner,
@@ -389,4 +394,160 @@ def test_child_save_failure_rolls_back_recipient_claim(
     assert ledgers.snapshots() == before
     assert tracking.load_record(ledgers.recipient).resources == []
     assert tracking.load_record(ledgers.child).owner_ref == _PARENT
+
+
+@pytest.mark.parametrize("state", ["live", "unknown"])
+def test_refuses_live_or_unknown_controller_session_outside_parent_record(
+    ledgers: _Ledgers, monkeypatch: pytest.MonkeyPatch, state: str,
+) -> None:
+    session_owner = f"{_PARENT}#ctrl-sess-1"
+    _edit(
+        ledgers.child, owner_ref=session_owner,
+        controllers=[_controller(session_owner)],
+    )
+    before = ledgers.snapshots()
+    monkeypatch.setattr(session_liveness, "session_liveness", lambda sid, **_kw: state)
+    with pytest.raises(recovery.CustodyRecoveryError, match="still live|cannot be proven inactive"):
+        recovery.preview(_CHILD, recipient_ref=ledgers.recipient_ref)
+    assert ledgers.snapshots() == before
+
+
+def test_resumes_interrupted_transfer_after_recipient_save_crash(
+    ledgers: _Ledgers,
+) -> None:
+    _edit(
+        ledgers.recipient,
+        resources=[{
+            "kind": "worktree", "ref": _CHILD, "state": "active",
+            "created_at": _STAMP,
+            "note": f"custody recovered from finalized parent {_PARENT} (released edge)",
+        }],
+    )
+    parent_before = ledgers.parent.read_bytes()
+    preview = recovery.preview(_CHILD, recipient_ref=ledgers.recipient_ref)
+    assert preview["eligible"] and not preview["applied"]
+    applied = recovery.apply(_CHILD, recipient_ref=ledgers.recipient_ref)
+    assert applied["applied"] and not applied["cleanup_authorized"]
+    assert ledgers.parent.read_bytes() == parent_before
+    recipient_claims = tracking.load_record(ledgers.recipient).resources
+    assert len(recipient_claims) == 1 and recipient_claims[0].ref == _CHILD
+    assert tracking.load_record(ledgers.child).owner_ref == ledgers.recipient_ref
+
+
+def test_selector_free_preview_refuses_untracked_checkout_without_auto_adoption(
+    ledgers: _Ledgers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    untracked_wt = tmp_path / _PROJECT / "checkouts" / "untracked-wt"
+    _git("worktree", "add", "-b", "worktree/untracked-wt", str(untracked_wt), cwd=ledgers.anchor)
+    monkeypatch.chdir(untracked_wt)
+    records_dir = ledgers.child.parent
+    files_before = set(records_dir.iterdir())
+    before = ledgers.snapshots()
+    assert _run() == 1
+    out = json.loads(capfd.readouterr().out)
+    assert not out["eligible"] and "not a tracked worktree" in out["error"]
+    assert set(records_dir.iterdir()) == files_before
+    assert ledgers.snapshots() == before
+
+
+def test_admits_active_recipient_owned_by_active_parent(
+    ledgers: _Ledgers, tmp_path: Path,
+) -> None:
+    grandparent_checkout = tmp_path / _PROJECT / "checkouts" / "grandparent"
+    _git("worktree", "add", "-b", "worktree/grandparent", str(grandparent_checkout), cwd=ledgers.anchor)
+    grandparent_path = ledgers.child.parent / "grandparent.yaml"
+    grandparent_ref = f"{_HOST}/{_PROJECT}/grandparent"
+    _write(grandparent_path, {
+        "worktree_id": "grandparent", "branch": "worktree/grandparent",
+        "worktree_path": str(grandparent_checkout), "repo": _PROJECT,
+        "machine": _HOST, "platform": cfg.detect_platform(),
+        "machine_identity_version": 1, "environment": cfg.detect_platform(),
+        "execution_machine": _HOST, "creation_nonce": "example-grandparent",
+        "created_at": _STAMP, "status": "active", "sessions": [],
+        "resources": [{
+            "kind": "worktree", "ref": ledgers.recipient_ref, "state": "active",
+            "created_at": _STAMP, "note": "active child",
+        }],
+    })
+    _edit(ledgers.recipient, owner_ref=grandparent_ref)
+    preview = recovery.preview(_CHILD, recipient_ref=ledgers.recipient_ref)
+    assert preview["eligible"]
+    result = recovery.apply(_CHILD, recipient_ref=ledgers.recipient_ref)
+    assert result["applied"] and tracking.load_record(ledgers.child).owner_ref == ledgers.recipient_ref
+
+
+def test_unrelated_creation_journal_does_not_block_recovery(
+    ledgers: _Ledgers, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    journal = ledgers.child.parent.parent / "workspace-creation.sqlite3"
+    conn = creation_requests._connection(journal)
+    try:
+        conn.execute(
+            "INSERT INTO creations (key_digest, version, facts, status, worktree) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (
+                "unrelated-digest",
+                creation_requests.SCHEMA_VERSION,
+                json.dumps({}),
+                "completed",
+                json.dumps({"id": "unrelated-worktree", "creation_nonce": "other-nonce"}),
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    # Ensure recovery never calls the Windows-only locked has_retained_receiving_operation path.
+    monkeypatch.setattr(
+        receiving_allocation, "has_retained_receiving_operation",
+        lambda *_a, **_kw: pytest.fail("must use orphan_retains_receiving_operation"),
+    )
+    child_record = tracking.load_record(ledgers.child)
+    # Exercise the POSIX stable-snapshot branch directly without mutating global os.name.
+    assert receiving_allocation._classify_retained_receiving_operation(
+        child_record, ledgers.child.parent, require_parent=False,
+    ) is False
+    preview = recovery.preview(_CHILD, recipient_ref=ledgers.recipient_ref)
+    assert preview["eligible"]
+    result = recovery.apply(_CHILD, recipient_ref=ledgers.recipient_ref)
+    assert result["applied"]
+
+
+def test_blocking_session_probes_run_outside_record_locks(
+    ledgers: _Ledgers, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session_owner = f"{_PARENT}#dead-ctrl"
+    _edit(ledgers.child, owner_ref=session_owner, controllers=[_controller(session_owner)])
+    locks_held = 0
+    observed_while_probing: list[int] = []
+
+    class TrackingLock(tracking._RecordLock):
+        def __enter__(self) -> tracking._RecordLock:
+            nonlocal locks_held
+            held = super().__enter__()
+            locks_held += 1
+            return held
+
+        def __exit__(self, *exc: Any) -> None:
+            nonlocal locks_held
+            locks_held -= 1
+            super().__exit__(*exc)
+
+    orig_verify = sessions.verify_worktree_active
+
+    def wrapped_verify(*args: Any, **kwargs: Any) -> Any:
+        observed_while_probing.append(locks_held)
+        return orig_verify(*args, **kwargs)
+
+    def wrapped_liveness(sid: str | None, **_kw: Any) -> str:
+        observed_while_probing.append(locks_held)
+        return "dead"
+
+    monkeypatch.setattr(tracking, "_RecordLock", TrackingLock)
+    monkeypatch.setattr(sessions, "verify_worktree_active", wrapped_verify)
+    monkeypatch.setattr(session_liveness, "session_liveness", wrapped_liveness)
+    result = recovery.apply(_CHILD, recipient_ref=ledgers.recipient_ref)
+    assert result["applied"]
+    assert observed_while_probing and all(count == 0 for count in observed_while_probing)
+
 
