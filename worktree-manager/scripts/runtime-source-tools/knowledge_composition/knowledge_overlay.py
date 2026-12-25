@@ -15,6 +15,11 @@ from plugin_resolve.conventions import (
     LOCAL_MARKETPLACE_SOURCE_KINDS,
     SETTINGS_RELS,
 )
+from plugin_resolve.marketplace import (
+    Marketplace,
+    load_marketplace,
+    marketplace_manifest_path,
+)
 
 from . import knowledge_plugin_committed as committed_settings
 
@@ -227,6 +232,63 @@ def _localized_marketplace(definition: dict[str, Any], knowledge_path: Path) -> 
     localized = dict(definition)
     localized["source"] = localized_source
     return localized
+
+
+def _has_valid_plugins_list(marketplace_dir: Path) -> bool:
+    """Confirm the manifest declares a valid JSON array of named plugin entries.
+
+    ``plugin_resolve.marketplace.load_marketplace()`` returns an empty catalog
+    when ``plugins`` is missing or non-list and silently skips malformed items;
+    require every entry to carry a nonempty string ``name`` so malformed
+    manifests fail closed instead of looking like confirmed absence.
+    """
+    manifest_path = marketplace_manifest_path(marketplace_dir)
+    if manifest_path is None:
+        return False
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    raw_plugins = data.get("plugins")
+    if not isinstance(raw_plugins, list):
+        return False
+    return all(
+        isinstance(item, dict)
+        and isinstance(item.get("name"), str)
+        and bool(item["name"].strip())
+        for item in raw_plugins
+    )
+
+
+def _harness_local_marketplace_catalog(
+    marketplace: str,
+    harness: Path,
+    harness_marketplaces: dict[str, dict[str, Any]],
+    managed_marketplaces: dict[str, dict[str, Any]],
+    ledger_owned_marketplaces: set[str],
+    cache: dict[str, Marketplace | None],
+) -> Marketplace | None:
+    """Load a harness-owned local directory marketplace catalog once per compose."""
+    if marketplace in cache:
+        return cache[marketplace]
+    if marketplace in managed_marketplaces or marketplace in ledger_owned_marketplaces:
+        cache[marketplace] = None
+        return None
+    definition = harness_marketplaces.get(marketplace)
+    if definition is None or not _is_local_marketplace(definition):
+        cache[marketplace] = None
+        return None
+    raw_path = definition["source"]["path"].strip()
+    mp_dir = Path(raw_path)
+    if not mp_dir.is_absolute():
+        mp_dir = harness / mp_dir
+    catalog = load_marketplace(mp_dir)
+    if catalog is not None and not _has_valid_plugins_list(mp_dir):
+        catalog = None
+    cache[marketplace] = catalog
+    return catalog
 
 
 def _dict_setting(data: dict[str, Any], key: str, path: Path) -> dict[str, Any]:
@@ -560,6 +622,7 @@ def _compose_locked(
     managed_enabled: dict[str, bool] = {}
     conflicting_enabled: list[str] = []
     excluded_enabled: list[str] = []
+    harness_catalog_cache: dict[str, Marketplace | None] = {}
     conflicting_names = set(conflicting_marketplaces)
     harness_committed_enabled = committed_settings.read_harness_committed_enabled(
         harness
@@ -582,9 +645,20 @@ def _compose_locked(
             # Exact personal receipts retired above; preserve other contributors.
             excluded_enabled.append(source)
             continue
-        _, marketplace = split_source(source)
+        plugin, marketplace = split_source(source)
         if marketplace in conflicting_names:
             conflicting_enabled.append(source)
+            continue
+        catalog = _harness_local_marketplace_catalog(
+            marketplace,
+            harness,
+            harness_settings.marketplaces,
+            managed_marketplaces,
+            ledger_owned_marketplaces,
+            harness_catalog_cache,
+        )
+        if catalog is not None and plugin not in catalog.plugins:
+            excluded_enabled.append(source)
             continue
         if source in enabled and not same_json_value(enabled[source], on):
             conflicting_enabled.append(source)
