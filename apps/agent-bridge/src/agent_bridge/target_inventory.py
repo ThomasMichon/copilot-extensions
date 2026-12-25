@@ -120,10 +120,13 @@ async def _archived_history_targets(
     loop = asyncio.get_running_loop()
     deadline = loop.time() + _ARCHIVE_READ_BUDGET
     slots = asyncio.Semaphore(_ARCHIVE_READ_CONCURRENCY)
+    local_project_slots: dict[str, asyncio.Lock] = {}
     failures: set[str] = set()
     roster_deadlines: list[float] = []
 
-    async def read(owner: str, config: Any, args: list[str], transport: Any) -> str | None:
+    async def read_with_permit(
+        owner: str, config: Any, args: list[str], transport: Any,
+    ) -> str | None:
         async with slots:
             remaining = deadline - loop.time()
             if remaining <= 0:
@@ -143,6 +146,14 @@ async def _archived_history_targets(
             if raw is None:
                 failures.add(error or "unavailable")
             return raw
+
+    async def read(owner: str, config: Any, args: list[str], transport: Any) -> str | None:
+        if os.name == "nt" and transport == _LOCAL_TRANSPORT:
+            # Queue within this inventory request, before taking its fleet permit.
+            slot = local_project_slots.setdefault(config.project, asyncio.Lock())
+            async with slot:
+                return await read_with_permit(owner, config, args, transport)
+        return await read_with_permit(owner, config, args, transport)
 
     async def read_owner(owner: str, config: Any) -> list[dict[str, Any]]:
         transport = _archive_transport(owner, config, resolver, local_only=local_only)

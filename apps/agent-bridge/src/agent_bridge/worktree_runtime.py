@@ -17,6 +17,7 @@ from .agent_registry_resolver import AgentResolver
 from .loop_governance import LoopGovernance
 from .resolver_runtime import _encode
 from .routes.worktree_entry import WorktreeEntry as _WorktreeEntry
+from .routes.worktree_inventory import windows_inventory_held
 from .routes.worktrees import WorktreeDiscoveryCache, _fresh_start_locks
 from .routes.worktree_refresh import worktree_source_token, worktree_sources
 from .worktree_refresh_runtime import FrozenRefresh, capture_refresh
@@ -88,6 +89,7 @@ def capture_worktrees(
             or cache._owner_thread is not threading.current_thread()
             or cache._owner_loop is not asyncio.get_running_loop()
             or cache._refresh.pending
+            or windows_inventory_held()
             or any(lock.locked() for lock in _fresh_start_locks.values())
             or any(not task.done() for task in (
                 *cache._backfill_tasks, *cache._archive_probe_inflight.values(),
@@ -178,7 +180,9 @@ class FrozenWorktrees(WorktreeDiscoveryCache):
         """A captured cache does not grant a background refresh."""
         self.private_payload()
 
-    def warm_local_if_stale(self, names: Collection[str]) -> asyncio.Task[None] | None:
+    def warm_local_if_stale(
+        self, names: Collection[str], *, transport_free: bool = False,
+    ) -> asyncio.Task[None] | None:
         """A captured cache does not grant a local background refresh."""
         self.private_payload()
         return None
