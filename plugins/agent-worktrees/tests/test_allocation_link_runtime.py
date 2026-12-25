@@ -309,7 +309,12 @@ def test_retirement_keeps_route_until_worker_settles_despite_repeated_interrupts
         done = pool.submit(
             retirement.retire_monitor,
             close_admission=value.close_admission, repositories_runtime=surface,
-            worktrees_runtime=SimpleNamespace(shutdown=lambda: None, feed=surface),
+            worktrees_runtime=SimpleNamespace(
+                shutdown=lambda: None,
+                feed=surface,
+                agendas=SimpleNamespace(feed=surface),
+                observation_wait_closed=lambda timeout: None,
+            ),
             close_request_surfaces=lambda: None, control_server=surface, receipts=surface,
             worktree_status_runtime=surface, managed_mux_runtime=surface,
             lock=path.parent / "monitor.lock", original_error=None, allocation_linker=value,
