@@ -120,6 +120,8 @@ identity. Version-1 cache readers and selected version-2 readers refuse each
 other's retained layouts rather than migrating/recreating them. Existing
 unselected watch/report/workspace defaults remain unchanged.
 
+For repository observations, [cold replacement into an empty private root](../../../services/pr/LOCAL.md#cold-cache-rebuild-and-service-replacement) is a supported upgrade and rollback path. The normal provider reader rebuilds current PR facts from the forge without needing legacy receipts or repeating writes. Retain unrelated durable subscriptions and write receipts with a compatible reader; rebuilding observations does not preserve those identities.
+
 ## Configured observation and current-state projection
 
 The existing `ReplayObserver` accepts repository-qualified native bindings and

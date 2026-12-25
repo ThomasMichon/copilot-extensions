@@ -21,11 +21,11 @@ def main(argv: list[str] | None = None) -> int:
 
     if args_list[:1] == ["passive-status"]:
         import json
-        from .readiness import passive_status
+        from .readiness import fresh_coverage, passive_status
 
         probe = argparse.ArgumentParser(prog="agent-pull-requests-service passive-status", description=passive_help)
         probe.add_argument("--status", type=Path, required=True)
-        probe.add_argument("--probe", choices=("live", "serve-ready"))
+        probe.add_argument("--probe", choices=("live", "serve-ready", "adoption-ready"))
         selected = probe.parse_args(args_list[1:])
         value = passive_status(selected.status)
         if value is None:
@@ -33,6 +33,8 @@ def main(argv: list[str] | None = None) -> int:
         if selected.probe is None:
             print(json.dumps(value, allow_nan=False))
             return 0
+        if selected.probe == "adoption-ready":
+            return 0 if fresh_coverage(value) else 1
         return 0 if value[selected.probe.replace("-", "_")] else 1
 
     parser = argparse.ArgumentParser(description=__doc__)
