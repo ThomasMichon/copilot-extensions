@@ -84,11 +84,18 @@ export function abortHandoffTask(cwd, taskId, reason, execute = runCli) {
   // claimed the task in between) never leaves the ledger showing
   // "cancelled" over a task that's still alive (PR #4570 review round 18).
   const creatorClaim = task?.handoff_claim || null;
-  if (creatorClaim && (
-    (task.target_worktree || task.affinity?.worktree) !== creatorClaim.worktree_id
-    || task.target_machine && task.target_machine.toLowerCase() !== creatorClaim.machine?.toLowerCase()
-  )) {
-    return { ok: false, id: taskId, kind: "task", error: "Creator binding contradicts the handoff target." };
+  if (creatorClaim) {
+    const target = task.target_machine;
+    const targetMachine = typeof target === "string" ? target.toLowerCase() : null;
+    const creatorMachine = typeof creatorClaim.machine === "string" ? creatorClaim.machine.toLowerCase() : null;
+    const legacyMachine = creatorClaim.legacy_machine;
+    const machineMatches = legacyMachine == null
+      ? !target || (targetMachine !== null && targetMachine === creatorMachine)
+      : typeof legacyMachine === "string" && targetMachine && creatorMachine
+        && legacyMachine.toLowerCase() === targetMachine && targetMachine !== creatorMachine;
+    if ((task.target_worktree || task.affinity?.worktree) !== creatorClaim.worktree_id || !machineMatches) {
+      return { ok: false, id: taskId, kind: "task", error: "Creator binding contradicts the handoff target." };
+    }
   }
   const peek = cancelHandoffInRecord(
     cwd, predecessorSessionId, taskId, execute, { dryRun: true, creatorClaim },

@@ -150,6 +150,8 @@ def cmd_claims(args: argparse.Namespace) -> int:
         for key in ("expected_record_nonce", "expected_claim_nonce", "expected_kind")
     ):
         return _claims_syntax_error(args, "claim identity pins are supported only by claims settle")
+    if target[:1] != ["binding"] and getattr(args, "claim_legacy_machine", None) is not None:
+        return _claims_syntax_error(args, "--legacy-machine is supported only by claims binding")
     operation = target[0] if target else "show"
     if getattr(args, "dry_run", False) and not (
         operation == "settle" and getattr(args, "reclaim", False)

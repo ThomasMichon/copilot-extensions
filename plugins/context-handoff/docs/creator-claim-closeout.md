@@ -78,6 +78,16 @@ target, persists the binding, and then attempts the guarded settlement.
 A conflicting existing binding is not overwritten. Unknown prior effects or a
 replacement incarnation need owner investigation, not force-release.
 
+If a terminal task still names its creator by a historical machine selector,
+Dispatch asks Worktrees to verify it with `claims binding --legacy-machine`
+against the current qualified owner. If the supplied owner reference itself
+uses the historical machine name, Worktrees verifies it the same way. The
+proof adds `claim_binding.legacy_machine`; Dispatch keeps the original
+`task.target_machine` and checks the proof again before release. On later
+retries, omit `--owner-ref` or use the recorded qualified owner. An unregistered
+suffix or hostname match is not proof. Worktrees also refuses ambiguous or
+unverified aliases and owners in another execution environment.
+
 The reconciliation endpoint requires the coordinator's configured control
 authority independently of the selector. The terminal hook remains
 fire-and-forget on its existing daemon thread; subprocess latency does not
