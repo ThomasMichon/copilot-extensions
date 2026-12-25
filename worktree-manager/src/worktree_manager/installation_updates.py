@@ -154,7 +154,7 @@ def _operations(*, engine_source: str | None = None) -> dict[str, dict[str, Any]
                         ):
                             raise ValueError("saved engine command override has no retained installation identity")
                         invocation = resolve_installed_plugin_invocation(
-                            "agent-worktrees", environment=context,
+                            "agent-worktrees", environment=context, allow_shared_application=True,
                         )
                         if invocation is None:
                             raise ValueError("saved engine installation context is unavailable or invalid")

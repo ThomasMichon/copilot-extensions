@@ -14,7 +14,6 @@ from collections.abc import Callable
 from pathlib import Path
 import subprocess
 import sys
-from types import SimpleNamespace
 from typing import Any, NoReturn
 
 import pytest
@@ -301,6 +300,7 @@ def test_legacy_controller_probe_never_assumes_no_project_controller(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stdout: str, stderr: str,
 ) -> None:
     from worktree_manager import project_update_controller
+    from update_driver.authority import UpdateAuthority
 
     project = tmp_path / "project"
     (project / ".agent-worktrees").mkdir(parents=True)
@@ -314,7 +314,7 @@ def test_legacy_controller_probe_never_assumes_no_project_controller(
     with pytest.raises(ec.EngineFeatureUnavailable, match="cannot determine.*project update controller"):
         project_update_controller.handoff(["--project", "example"])
 
-    authority = SimpleNamespace(configured=True, mode="project", project="example")
+    authority = UpdateAuthority(configured=True, mode="project", project="example")
     with pytest.raises(ValueError, match="selected project update controller is unavailable"):
         project_update_controller.handoff(["--project", "example"], authority=authority)
 
@@ -893,6 +893,32 @@ def test_new_profile_engine_uses_selected_application_not_legacy(
             _assert_unsealed_runtime_command(command, expected, app)
         else:
             assert command is None
+
+
+def test_implicit_legacy_engine_survives_unactivated_context(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from _installation_context_fixtures import namespaced_fixture, patch_profile, write_json, write_slot
+    from worktree_manager import agent_plugin_runtime
+
+    legacy = tmp_path / ".agent-worktrees"
+    python = write_slot(legacy / "versions" / "0.0.1", windows=os.name == "nt")
+    (legacy / "current-version").write_text("0.0.1", encoding="utf-8")
+    write_json(legacy / "deploy-manifest.json", {
+        "service": "agent-worktrees", "source": {"plugin": "agent-worktrees", "version": "0.0.1"},
+    })
+    write_json(tmp_path / ".copilot-extensions" / "installation-mode.json", {
+        "schema": "copilot-extensions.installation-mode",
+        "version": 1,
+        "installationMode": {"enabled": True},
+    })
+    install, _ = namespaced_fixture(tmp_path, windows=os.name == "nt", activated=False)
+    patch_profile(monkeypatch, agent_plugin_runtime, tmp_path)
+    monkeypatch.setenv("AGENT_HOME", str(tmp_path))
+    monkeypatch.setenv("COPILOT_EXTENSIONS_CONTEXT", str(install))
+
+    assert ec.installed_engine_command() == [str(python), "-B", "-m", "agent_worktrees"]
+    assert ec.installed_engine_command(dict(os.environ)) is None
 
 
 def test_installed_engine_command_allows_manifest_version_skew(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

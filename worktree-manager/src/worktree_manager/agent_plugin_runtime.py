@@ -632,8 +632,17 @@ def resolve_installed_plugin_slot(
     if namespaced_root is not None:
         return _select_complete_slot(namespaced_root)
     env = os.environ if environment is None else environment
-    if (environment is not None or allow_shared_application) and env.get("COPILOT_EXTENSIONS_CONTEXT"):
-        return None
+    if env.get("COPILOT_EXTENSIONS_CONTEXT"):
+        if environment is not None:
+            return None
+        if allow_shared_application:
+            from .application_footprints import install_footprint
+
+            try:
+                if install_footprint(_state_home(environment)) == "new":
+                    return None
+            except (OSError, ValueError):
+                return None
     if _namespaced_transition_blocks_legacy(plugin_id, environment=environment):
         return None
     legacy_root = legacy_plugin_root(plugin_id, environment=environment)

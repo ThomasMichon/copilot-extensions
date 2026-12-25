@@ -166,8 +166,11 @@ def engine_cells(
     selected: list[str] = []
     resolutions: list[dict[str, str]] = []
 
-    def resolve(plugin: str, *, environment: dict[str, str]) -> tuple[list[str], Path] | None:
+    def resolve(
+        plugin: str, *, environment: dict[str, str], allow_shared_application: bool = False,
+    ) -> tuple[list[str], Path] | None:
         assert plugin == "agent-worktrees"
+        assert allow_shared_application
         resolutions.append(dict(environment))
         for name, context in contexts.items():
             if all(environment.get(key) == value for key, value in context.items()):
@@ -467,6 +470,34 @@ def test_default_root_submission_history_uses_real_resolver_without_inheriting_c
     row = next(row for row in ui.inventory()["entries"] if row["id"] == "guide")
     assert row["activity"] == "unknown"
     assert "Durable update attribution unavailable" in row["card"]["body"]
+
+
+def test_targeted_history_uses_the_selected_application_engine(
+    manager_request: tuple[SimpleNamespace, list[RequestSpec]], monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from _installation_context_fixtures import patch_profile, write_json, write_slot
+
+    request, calls = manager_request
+    assert _submit_automatic("guide") == 0
+    home = tmp_path / "profile"
+    suite = home / ".copilot-extensions"
+    app = suite / "apps" / "agent-worktrees"
+    legacy = home / ".agent-worktrees"
+    for root in (legacy, app):
+        write_slot(root / "versions" / "1.0.0", windows=os.name == "nt")
+        (root / "current-version").write_text("1.0.0", encoding="utf-8")
+    write_json(legacy / "deploy-manifest.json", {
+        "service": "agent-worktrees", "source": {"plugin": "agent-worktrees"},
+    })
+    write_json(app / "versions" / "1.0.0" / "application.json", {"name": "agent-worktrees"})
+    (suite / "install-footprint").write_text("new\n", encoding="utf-8")
+    patch_profile(monkeypatch, agent_plugin_runtime, home)
+    monkeypatch.setattr(agent_plugin_runtime, "resolve_installed_plugin_invocation", RESOLVE_ENGINE_INVOCATION)
+    request.spec = replace(calls[0], context=(("AGENT_HOME", str(home)),))
+    request.state, request.exit_code = "completed", 0
+    assert READ_OPERATIONS(engine_source=str(app.resolve()))["guide"]["state"] == "succeeded"
+    assert "guide" not in READ_OPERATIONS(engine_source=str(legacy.resolve()))
 
 
 def test_missing_engine_identity_reports_plugin_unknown_without_affecting_manager(
