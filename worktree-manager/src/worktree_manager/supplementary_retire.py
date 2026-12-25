@@ -16,6 +16,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 import json
 import math
+import os
 from pathlib import Path
 import re
 import shutil
@@ -26,7 +27,7 @@ from typing import Any, cast
 from . import supplementary_install as si
 from . import supplementary_roster as roster
 
-# (context, application name, selected slot, removal workspace, timeout seconds) -> owner result
+# (context, application name, owned install.py, removal workspace, timeout seconds) -> owner result
 Remove = Callable[[si.Context, str, Path, Path, float], Mapping[str, object]]
 
 _RETIRED_STATES = frozenset({"disabled"})
@@ -54,10 +55,12 @@ class Outcome:
 
 def _owner(key: str) -> tuple[str, str, str, str] | None:
     """``(kind, plugin, repository, name)`` parsed from a qualified installable id."""
-    match = re.fullmatch(r"plugin:([^@/]+)@([^/]+/[^/]+)/([^/]+)", key)
+    # The roster's own grammar: a repository identity may be ``owner/name`` or a bare checkout name.
+    name, repository = roster._NAME.pattern, roster._REPOSITORY
+    match = re.fullmatch(rf"plugin:({name})@({repository})/({name})", key)
     if match:
         return "plugin", match[1], match[2], match[3]
-    match = re.fullmatch(r"repository:([^/]+/[^/]+)/([^/:]+)", key)
+    match = re.fullmatch(rf"repository:({repository})/({name})", key)
     if match:
         return "repository", "", match[1], match[2]
     return None
@@ -135,18 +138,40 @@ def _workspace(ctx: si.Context, key: str) -> Path:
     return ctx.state_dir / "retire" / safe / "workspace"
 
 
-def default_remove(ctx: si.Context, name: str, slot: Path, workspace: Path, timeout: float) -> Mapping[str, object]:
-    """Run the installed provider's ``uninstall`` from Manager's interpreter, outside the app."""
+def _retained_controls(workspace: Path) -> Path | None:
+    """An unfinished owned removal's retained ``install.py``; its retry needs no surviving slot."""
+    for controls in ("packet", "helper"):
+        installer = workspace / controls / "install.py"
+        if installer.is_file():
+            return installer
+    return None
+
+
+def _publications(ctx: si.Context, name: str, commands: Iterable[str]) -> list[Path]:
+    """Selection marker and launchers that still publish ``name``, including dangling links."""
+    from .footprint_migration_services import launcher_files
+    from .self_install import MARKER
+
+    marker = ctx.apps_root / name / MARKER
+    return ([marker] if os.path.lexists(marker) else []) + launcher_files(ctx.home, commands)
+
+
+def default_remove(
+    ctx: si.Context, name: str, installer: Path, workspace: Path, timeout: float,
+) -> Mapping[str, object]:
+    """Run an application-owned ``install.py uninstall`` from Manager's interpreter, outside the app."""
+    from agent_procutil import no_window_kwargs
+
     from .footprint_migration_services import bin_dir
 
     argv = [
-        sys.executable, "-I", "-X", "utf8", "-B", str(slot / "install.py"), "uninstall",
+        sys.executable, "-I", "-X", "utf8", "-B", str(installer), "uninstall",
         "--workspace", str(workspace), "--global-bin", str(bin_dir(ctx.home)),
         "--timeout", str(min(timeout, 600.0)),
     ]
     completed = subprocess.run(
         argv, cwd=str(ctx.state_dir), capture_output=True, text=True, timeout=min(timeout, 600.0) + 30,
-        check=False,
+        check=False, **no_window_kwargs(),
     )
     if completed.returncode != 0:
         detail = (completed.stderr or completed.stdout).strip().splitlines()
@@ -173,48 +198,60 @@ def _delete_receipt(ctx: si.Context, key: str, generation: object) -> None:
         si._write_receipts(ctx, receipts)
 
 
-def _retire_one(
-    ctx: si.Context, key: str, receipt: Mapping[str, Any], outcome: Outcome, *,
-    remove: Remove, timeout: float,
-) -> None:
-    from .footprint_migration_services import launcher_files
+@dataclass(frozen=True)
+class _Step:
+    action: str  # remove | drop | retain
+    reason: str = ""
+    installer: Path | None = None
 
+
+def _plan_removal(ctx: si.Context, key: str, receipt: Mapping[str, Any]) -> _Step:
+    """The read-only removal decision shared by ``--dry-run`` and the real retirement."""
     name = str(receipt.get("name", ""))
-    commands = [str(command) for command in receipt.get("commands", [])]
+    workspace = _workspace(ctx, key)
+    retained = _retained_controls(workspace)
+    if retained is not None:
+        return _Step("remove", "resuming the retained application-owned removal", retained)
+    if os.path.lexists(workspace):
+        return _Step("retain", "removal workspace is partial without retained controls; retained")
     selected = si.selected_declaration(ctx, name)
-    root = ctx.apps_root / name
+    commands = [str(command) for command in receipt.get("commands", [])]
     if selected is None:
-        if root.exists() or launcher_files(ctx.home, commands):
-            outcome.action = "retain"
-            outcome.reasons.append("installation is partially present without a selected generation; retained")
-            return
-        _delete_receipt(ctx, key, receipt.get("generation"))
-        outcome.action = "retired"
-        outcome.reasons.append("installation was already absent; receipt removed")
-        return
+        if os.path.lexists(ctx.apps_root / name) or _publications(ctx, name, commands):
+            return _Step("retain", "installation is partially present without a selected generation; retained")
+        return _Step("drop", "installation was already absent; receipt removed")
     version, declaration = selected
     if version != receipt.get("generation") or declaration.get("name") != name:
-        outcome.action = "retain"
-        outcome.reasons.append(f"selected generation {version} is not the recorded {receipt.get('generation')}")
-        return
+        return _Step("retain", f"selected generation {version} is not the recorded {receipt.get('generation')}")
     if not isinstance(declaration.get("remove"), str):
-        outcome.action = "retain"
-        outcome.reasons.append(
+        return _Step(
+            "retain",
             "application declares no owned removal callback ([tool.copilot-extensions.application] remove)"
-            + ("; its service cannot be quiesced" if declaration.get("start") else "")
-            + "; retained"
+            + ("; its service cannot be quiesced" if declaration.get("start") else "") + "; retained",
         )
+    return _Step("remove", installer=ctx.apps_root / name / "versions" / version / "install.py")
+
+
+def _retire_one(
+    ctx: si.Context, key: str, receipt: Mapping[str, Any], step: _Step, outcome: Outcome, *,
+    remove: Remove, timeout: float,
+) -> None:
+    name = str(receipt.get("name", ""))
+    commands = [str(command) for command in receipt.get("commands", [])]
+    if step.action == "drop":
+        _delete_receipt(ctx, key, receipt.get("generation"))
+        outcome.action = "retired"
         return
+    assert step.installer is not None
     workspace = _workspace(ctx, key)
     workspace.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     try:
-        remove(ctx, name, root / "versions" / version, workspace, timeout)
+        remove(ctx, name, step.installer, workspace, timeout)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         outcome.action = "failed"
         outcome.reasons.append(f"application-owned removal failed; receipt kept: {error}")
         return
-    leftovers = launcher_files(ctx.home, commands)
-    if si.selected_declaration(ctx, name) is not None or leftovers:
+    if _publications(ctx, name, commands):
         outcome.action = "failed"
         outcome.reasons.append("removal reported success but the selection or launchers remain; receipt kept")
         return
@@ -258,10 +295,14 @@ def retire(
             outcome.reasons.append(f"still required by {', '.join(dependents)}; retained")
         if not retiring:
             continue
-        outcome.action = "retire"
-        if dry_run:
+        step = _plan_removal(ctx, key, receipt)
+        if step.reason:
+            outcome.reasons.append(step.reason)
+        if step.action == "retain":
             continue
-        _retire_one(ctx, key, receipt, outcome, remove=remove, timeout=timeout)
+        outcome.action = "retire"
+        if not dry_run:
+            _retire_one(ctx, key, receipt, step, outcome, remove=remove, timeout=timeout)
     code = si.EXIT_FAILED if any(outcome.action == "failed" for outcome in outcomes) else si.EXIT_OK
     return code, {"dry_run": dry_run, "installables": [outcome.report() for outcome in outcomes]}
 

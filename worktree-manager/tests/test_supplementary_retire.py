@@ -4,6 +4,7 @@ from collections.abc import Mapping
 import json
 from pathlib import Path
 import shutil
+import subprocess
 from typing import cast
 
 import pytest
@@ -17,20 +18,30 @@ from worktree_manager.supplementary_install import Context
 class Remover:
     """App-owned removal stand-in: withdraws launchers and selection and reclaims only the slot."""
 
-    def __init__(self, error: Exception | None = None) -> None:
+    def __init__(self, error: Exception | None = None, *, withdraw_first: bool = False, keep_marker: bool = False) -> None:
         self.calls: list[tuple[str, Path, Path]] = []
         self.error = error
+        self.withdraw_first = withdraw_first
+        self.keep_marker = keep_marker
 
-    def __call__(self, ctx: Context, name: str, slot: Path, workspace: Path, timeout: float) -> Mapping[str, object]:
-        self.calls.append((name, slot, workspace))
-        assert workspace.parent.is_dir() and not workspace.exists() and 0 < timeout <= 600
+    def __call__(self, ctx: Context, name: str, installer: Path, workspace: Path, timeout: float) -> Mapping[str, object]:
+        self.calls.append((name, installer, workspace))
+        resuming = installer.is_relative_to(workspace)
+        assert workspace.parent.is_dir() and (resuming or not workspace.exists()) and 0 < timeout <= 600
+        root = ctx.apps_root / name
+        if self.withdraw_first:
+            # The owner retains its controls, withdraws the selection, then fails mid-removal.
+            write(workspace / "packet" / "install.py", "# retained controls\n")
+            for launcher in launcher_files(ctx.home, [name]):
+                launcher.unlink()
+            (root / "current-version").unlink()
         if self.error is not None:
             raise self.error
         for launcher in launcher_files(ctx.home, [name]):
             launcher.unlink()
-        root = ctx.apps_root / name
-        (root / "current-version").unlink()
-        shutil.rmtree(root / "versions")
+        if not self.keep_marker and (root / "current-version").exists():
+            (root / "current-version").unlink()
+        shutil.rmtree(root / "versions", ignore_errors=True)
         return {"removed": True}
 
 
@@ -94,7 +105,7 @@ def test_disabled_or_unselected_owner_retires_through_app_owned_removal(
     remover = Remover()
     code, report = retire(fx, remover)
     assert code == supplementary.EXIT_OK and row(report)["action"] == "retired"
-    assert remover.calls and remover.calls[0][1] == fx.ctx.apps_root / "alpha" / "versions" / "1.0"
+    assert remover.calls and remover.calls[0][1] == fx.ctx.apps_root / "alpha" / "versions" / "1.0" / "install.py"
     assert ALPHA not in supplementary.load_receipts(fx.ctx)
     assert data.is_file() and not launcher_files(fx.home, ["alpha"])
     assert not (fx.ctx.state_dir / "retire").exists() or not any((fx.ctx.state_dir / "retire").iterdir())
@@ -190,3 +201,75 @@ def test_cli_usage_errors_and_unknown_receipts(fx: Fixture, capsys: pytest.Captu
     code = supplementary.main(["retire", "-n", "--json", "--harness", str(fx.harness)], context=fx.ctx)
     assert code == supplementary.EXIT_OK
     assert row(json.loads(capsys.readouterr().out))["action"] == "retain"
+
+
+def test_retry_resumes_a_removal_that_withdrew_the_selection_then_failed(fx: Fixture) -> None:
+    enable(fx)
+    failing = Remover(RuntimeError("interrupted"), withdraw_first=True)
+    code, report = retire(fx, failing)
+    assert code == supplementary.EXIT_FAILED and row(report)["action"] == "failed"
+    assert ALPHA in supplementary.load_receipts(fx.ctx)
+    assert supplementary.selected_declaration(fx.ctx, "alpha") is None
+
+    resumed = Remover()
+    code, report = retire(fx, resumed)
+    workspace = failing.calls[0][2]
+    assert code == supplementary.EXIT_OK and row(report)["action"] == "retired"
+    assert resumed.calls == [("alpha", workspace / "packet" / "install.py", workspace)]
+    assert ALPHA not in supplementary.load_receipts(fx.ctx) and not workspace.parent.exists()
+
+
+def test_a_remaining_selection_marker_keeps_the_receipt(fx: Fixture) -> None:
+    enable(fx)
+    code, report = retire(fx, Remover(keep_marker=True))
+    # The slot is gone (no selected declaration) but the marker still publishes the application.
+    assert supplementary.selected_declaration(fx.ctx, "alpha") is None
+    assert code == supplementary.EXIT_FAILED and row(report)["action"] == "failed"
+    assert ALPHA in supplementary.load_receipts(fx.ctx)
+
+
+@pytest.mark.parametrize("ineligible", ["no-callback", "generation"])
+def test_dry_run_reports_the_same_eligibility_as_a_real_retirement(fx: Fixture, ineligible: str) -> None:
+    enable(fx)
+    if ineligible == "no-callback":
+        declaring(fx, remove=False)
+    else:
+        document = json.loads(fx.ctx.receipts_path.read_text(encoding="utf-8"))
+        document["receipts"][ALPHA]["generation"] = "0.9"
+        write(fx.ctx.receipts_path, document)
+    before = tree(fx.home)
+    code, report = retire(fx, dry_run=True)
+    assert code == supplementary.EXIT_OK and row(report)["action"] == "retain" and tree(fx.home) == before
+    code, real = retire(fx)
+    assert row(real)["action"] == "retain" and row(real)["reasons"] == row(report)["reasons"]
+
+
+def test_default_removal_launches_without_a_console_window(
+    fx: Fixture, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_procutil import no_window_kwargs
+
+    seen: list[tuple[list[str], dict[str, object]]] = []
+
+    def run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        seen.append((argv, kwargs))
+        return subprocess.CompletedProcess(argv, 0, '{"removed": true}\n', "")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    installer = fx.ctx.apps_root / "alpha" / "versions" / "1.0" / "install.py"
+    result = retirement.default_remove(fx.ctx, "alpha", installer, fx.home.parent / "workspace", 30.0)
+    assert result == {"removed": True}
+    (argv, kwargs), = seen
+    assert argv[5:7] == [str(installer), "uninstall"]
+    assert all(kwargs.get(key) == value for key, value in no_window_kwargs().items())
+
+
+def test_single_component_repository_identities_are_owned() -> None:
+    assert retirement._owner("plugin:alpha@adopter/alpha") == ("plugin", "alpha", "adopter", "alpha")
+    assert retirement._owner("plugin:alpha@owner/adopter/alpha") == ("plugin", "alpha", "owner/adopter", "alpha")
+    assert retirement._owner("repository:adopter/tool") == ("repository", "", "adopter", "tool")
+    receipt = {"name": "alpha", "source": {"repository": "adopter"}}
+    decision = retirement.decide("plugin:alpha@adopter/alpha", receipt, {
+        "sources": {"alpha@local": {"state": "disabled", "repository": "adopter"}}, "installables": [],
+    })
+    assert decision == (True, "plugin alpha is disabled")

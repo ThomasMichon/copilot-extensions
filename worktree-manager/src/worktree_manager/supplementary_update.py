@@ -116,14 +116,31 @@ def converge(
         if item.state != "required" and item.action == "blocked":
             outcomes.append({"id": key, "action": "blocked", "result": "blocked", "reasons": list(item.reasons)})
     try:
-        _code, retired = retire(ctx, harness, repositories, dry_run=dry_run)
+        retire_code, retired = retire(ctx, harness, repositories, dry_run=dry_run)
         retirement: object = retired.get("installables", [])
     except Exception as error:  # noqa: BLE001
-        retirement = {"error": str(error)}
-    state = "ok" if not failed and not isinstance(retirement, dict) and not any(
-        row.get("action") == "failed" for row in cast("list[dict[str, object]]", retirement)
-    ) else "partial"
-    return {"state": state, "installables": outcomes, "retirement": retirement}
+        retire_code, retirement = si.EXIT_FAILED, {"error": str(error)}
+    # Diagnostics only: the caller decides whether this affects any exit code.
+    settled = (
+        plan.complete and retire_code == si.EXIT_OK
+        and not any(row["result"] in {"blocked", "failed", "skipped"} for row in outcomes)
+    )
+    return {
+        "state": "ok" if settled else "partial", "complete": plan.complete, "unresolved": plan.unresolved,
+        "installables": outcomes, "retirement": retirement, "retirement_exit": retire_code,
+    }
+
+
+def exit_code(report: Mapping[str, object]) -> int:
+    """0 when settled; 1 when anything failed; otherwise 3 (blocked, incomplete or retained)."""
+    if report.get("state") == "ok":
+        return si.EXIT_OK
+    rows = cast("list[dict[str, object]]", report.get("installables", []))
+    failed = (
+        "error" in report or report.get("retirement_exit") == si.EXIT_FAILED
+        or isinstance(report.get("retirement"), dict) or any(row.get("result") == "failed" for row in rows)
+    )
+    return si.EXIT_FAILED if failed else si.EXIT_BLOCKED
 
 
 def run_update_step(
@@ -145,6 +162,8 @@ def run_update_step(
         return {"state": "unavailable"}
     say("Converging enrolled supplementary installables")
     report = converge(ctx, harness, repositories, install=install, retire=retire)
+    if report.get("complete") is False:
+        say(f"supplementary: roster is incomplete ({', '.join(cast('list[str]', report.get('unresolved', [])))})")
     for row in cast("list[dict[str, object]]", report.get("installables", [])):
         reasons = cast("list[str]", row.get("reasons", []))
         say(f"supplementary: {row['id']}: {row.get('result')}" + (f" ({'; '.join(reasons)})" if reasons else ""))
@@ -183,4 +202,4 @@ def run(args: Any, ctx: si.Context) -> tuple[int, dict[str, object]]:
     if enrolled is None:
         return si.EXIT_BLOCKED, {"error": "not enrolled; run `worktree-manager supplementary enroll --harness <checkout>`"}
     report = converge(ctx, *enrolled, dry_run=args.dry_run)
-    return (si.EXIT_OK if report.get("state") == "ok" else si.EXIT_FAILED), report
+    return exit_code(report), report

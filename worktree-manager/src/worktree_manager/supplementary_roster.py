@@ -263,6 +263,8 @@ def _resolve_project(
     # The emitted application is named by its primary command: the distribution name when it is
     # a command, otherwise the first declared script. Any other name could never be installed.
     distribution = metadata.get("name")
+    if distribution is not None and not isinstance(distribution, str):
+        raise Malformed(f"project {project} has a non-string name")
     primary = distribution if distribution in scripts else next(iter(scripts))
     if registration["name"] != primary:
         raise Malformed(

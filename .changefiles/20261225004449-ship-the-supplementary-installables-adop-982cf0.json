@@ -1,0 +1,9 @@
+{
+  "comment": "Ship the supplementary-installables adopter build scope (application_sources adopter mode, build_python_artifacts gate) with the agent-worktrees Manager assets.",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

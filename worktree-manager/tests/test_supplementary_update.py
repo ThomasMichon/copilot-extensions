@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+import dataclasses
 import json
 from pathlib import Path
 from typing import Any, cast
@@ -66,6 +67,9 @@ def test_one_failing_installable_isolates_only_itself_and_its_dependents(fx: Fix
 def test_convergence_retires_a_disabled_receipt(fx: Fixture) -> None:
     code, _report = fx.install(GAMMA)
     assert code == supplementary.EXIT_OK
+    declaration = fx.ctx.apps_root / "gamma" / "versions" / "1.0" / "application.json"
+    declared = json.loads(declaration.read_text(encoding="utf-8"))
+    declaration.write_text(json.dumps({**declared, "remove": "gamma.lifecycle:remove"}), encoding="utf-8")
     settings = fx.harness / ".github/copilot/settings.json"
     document = json.loads(settings.read_text(encoding="utf-8"))
     document["enabledPlugins"] = {"gamma@adopter-local": False}
@@ -122,3 +126,83 @@ def test_registration_name_must_be_the_primary_command(fx: Fixture) -> None:
     malformed = [row for key, row in rows.items() if "gamma" in key]
     assert malformed and malformed[0]["state"] == "malformed"
     assert "primary command gamma" in str(malformed[0].get("error"))
+
+def _install_ok(ctx: supplementary.Context, harness: Path, repositories: Sequence[Path], ids: Sequence[str],
+                **options: Any) -> tuple[int, dict[str, object]]:
+    return supplementary.EXIT_OK, {"result": "installed"}
+
+
+def _retire(code: int, rows: list[dict[str, object]]) -> Any:
+    def retire(*_args: Any, **_options: Any) -> tuple[int, dict[str, object]]:
+        return code, {"installables": rows}
+
+    return retire
+
+
+def test_converge_is_ok_only_when_complete_unblocked_and_retirement_succeeded(fx: Fixture) -> None:
+    update.enroll(fx.ctx, fx.harness, [])
+    report = update.converge(fx.ctx, fx.harness, install=_install_ok, retire=_retire(0, []))
+    assert report["state"] == "ok" and report["complete"] is True and update.exit_code(report) == 0
+
+    failed_retirement: list[dict[str, object]] = [{"id": ALPHA, "action": "failed"}]
+    report = update.converge(fx.ctx, fx.harness, install=_install_ok, retire=_retire(1, failed_retirement))
+    assert report["state"] == "partial" and report["retirement_exit"] == 1
+    assert update.exit_code(report) == supplementary.EXIT_FAILED
+
+
+def test_converge_reports_a_blocked_malformed_registration_as_partial(
+    fx: Fixture, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pyproject = fx.source / "plugins/gamma/app/pyproject.toml"
+    pyproject.write_text(pyproject.read_text(encoding="utf-8").replace('name = "gamma"', 'name = ["bad"]'),
+                         encoding="utf-8")
+    commit(fx.source)
+    report = update.converge(fx.ctx, fx.harness, install=_install_ok, retire=_retire(0, []))
+    outcomes = results(report)
+    # A malformed source leaves the roster incomplete, which fails closed for every installable.
+    assert set(outcomes.values()) == {"blocked"} and any("gamma" in key for key in outcomes)
+    assert report["state"] == "partial" and update.exit_code(report) == supplementary.EXIT_BLOCKED
+
+    # Even a complete roster whose only blocked row is not required must not report settled.
+    real = supplementary.build_plan
+
+    def only_gamma(*args: Any) -> supplementary.Plan:
+        plan = real(*args)
+        items = {key: item for key, item in plan.items.items() if "gamma" in key}
+        return dataclasses.replace(plan, complete=True, unresolved=[], items=items)
+
+    monkeypatch.setattr(supplementary, "build_plan", only_gamma)
+    assert [item.state for item in only_gamma(fx.ctx, fx.harness, []).items.values()] == ["malformed"]
+    report = update.converge(fx.ctx, fx.harness, install=_install_ok, retire=_retire(0, []))
+    assert report["complete"] is True and list(results(report).values()) == ["blocked"]
+    assert report["state"] == "partial" and update.exit_code(report) == supplementary.EXIT_BLOCKED
+
+
+def test_converge_reports_an_incomplete_roster_and_the_cli_exits_nonzero(
+    fx: Fixture, capsys: pytest.CaptureFixture[str],
+) -> None:
+    update.enroll(fx.ctx, fx.harness, [])
+    settings = fx.harness / ".github/copilot/settings.json"
+    document = json.loads(settings.read_text(encoding="utf-8"))
+    document["extraKnownMarketplaces"]["adopter-local"]["source"]["path"] = str(fx.source.parent / "gone")
+    settings.write_text(json.dumps(document), encoding="utf-8")
+    said: list[str] = []
+    report = update.run_update_step(said.append, context=fx.ctx, install=_install_ok, retire=_retire(0, []))
+    assert report["complete"] is False and report["state"] == "partial" and report["unresolved"]
+    assert any("roster is incomplete" in line for line in said)
+    assert supplementary.main(["converge", "-n"], context=fx.ctx) == supplementary.EXIT_BLOCKED
+
+
+def test_a_non_string_project_name_is_malformed_without_aborting_the_roster(fx: Fixture) -> None:
+    pyproject = fx.source / "plugins/gamma/app/pyproject.toml"
+    pyproject.write_text(pyproject.read_text(encoding="utf-8").replace('name = "gamma"', 'name = ["bad"]'),
+                         encoding="utf-8")
+    commit(fx.source)
+    rows = {
+        str(row["id"]): row for row in cast(
+            "list[dict[str, object]]", supplementary_roster.plan(fx.harness, (), platform="linux")["installables"],
+        )
+    }
+    gamma = [row for key, row in rows.items() if "gamma" in key]
+    assert len(gamma) == 1 and gamma[0]["state"] == "malformed" and "non-string name" in str(gamma[0].get("error"))
+    assert rows[ALPHA]["state"] != "malformed" and rows[BETA]["state"] != "malformed"

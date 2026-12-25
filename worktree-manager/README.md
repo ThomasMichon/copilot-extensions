@@ -181,8 +181,11 @@ are retained. Removal is application-owned: the selected generation's
 `install.py uninstall` runs the declared `[tool.copilot-extensions.application]
 remove` callback, which withdraws launchers and selection and reclaims the
 slot; configuration and data outside the slot are untouched. The receipt is
-deleted only after the installation is confirmed gone; an application without
-a `remove` callback is retained. `--dry-run` writes nothing.
+deleted only after the selection marker and launchers are confirmed gone; an
+application without a `remove` callback is retained. A removal that failed
+after withdrawing the selection is resumed from its retained workspace
+controls on the next retire. `--dry-run` writes nothing and reports the same
+eligibility decisions.
 
 Update convergence is opt-in. `enroll --harness <checkout> [--repository
 <checkout>]...` records the source selection (normally the managed anchor, so
@@ -190,8 +193,9 @@ the roster reflects the update's anchor sync); `unenroll` stops it without
 touching installations. While enrolled, `worktree-manager update`, after its
 anchor sync and post-update reconcile, installs each required installable
 independently and then retires gone receipts; each outcome is reported and
-none of them changes the update's exit code. `converge [--dry-run]` runs the
-same step on demand. Exit codes:
+none of them changes the update's exit code. The step reports `ok` only when
+the roster is complete, no row is blocked, failed or skipped, and retirement
+succeeded. `converge [--dry-run]` runs the same step on demand. Exit codes:
 0 success, 1 failure, 2 usage error, 3 blocked or incomplete plan.
 
 ## Semantic model slots
