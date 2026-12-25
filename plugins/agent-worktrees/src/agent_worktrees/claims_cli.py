@@ -161,7 +161,7 @@ def cmd_claims(args: argparse.Namespace) -> int:
         return _claims_syntax_error(
             args,
             f"claims {operation}: --dry-run is supported only by 'claims settle <path> "
-            "--reclaim'; sweep, cleanup and reconcile-at-rest preview by default "
+            "--reclaim'; sweep, cleanup, reconcile-at-rest and recover-custody preview by default "
             "(pass --apply to change anything)",
         )
     if operation not in claims_parser.OPERATIONS:
@@ -179,7 +179,7 @@ def cmd_claims(args: argparse.Namespace) -> int:
         )
     try:
         claims_selectors.validate_scope(args, operation)
-        if operation in claims_selectors.OWNER_OPERATIONS:
+        if operation in claims_selectors.OWNER_OPERATIONS and operation != "recover-custody":
             args.release_worktree = claims_selectors.worktree_id(args, operation=operation)
     except ValueError as exc:
         return _claims_syntax_error(args, str(exc))
@@ -205,6 +205,10 @@ def cmd_claims(args: argparse.Namespace) -> int:
     if target and target[0] == "owner": return claims_owner.cmd_claims_owner(args, target[1:])
     if target and target[0] == "handoff":
         return _claims_handoff(args, target[1:])
+    if operation == "recover-custody":
+        from . import retained_custody_recovery
+
+        return retained_custody_recovery.cmd_recover_custody(args, target[1:])
     if target and target[0] == "add":
         if len(target) < 3:
             if args.json:

@@ -13,6 +13,7 @@ OPERATIONS = frozenset(
         "binding",
         "owner",
         "handoff",
+        "recover-custody",
         "add",
         "release",
         "annotate",
@@ -58,6 +59,7 @@ def add_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> Non
             "'show' for a full ledger; 'add <kind> <ref>', 'release <ref>', "
             "'annotate <ref>' or 'settle <ref>' for one claim; 'owner <kind> <ref>' "
             "for reverse ownership; 'binding <task-ref>'; 'handoff <operation>'; "
+            "'recover-custody <child-ref>'; "
             "'sweep'; 'reconcile-at-rest'; 'cleanup'; 'orphans'; 'fleet-audit'; "
             "'find pr'; 'transitive'; 'retained'; 'history <ref>'; 'ownership'. "
             "Select a worktree with --worktree-id, not a bare ID."
@@ -88,7 +90,7 @@ def add_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> Non
     p.add_argument(
         "--apply",
         action="store_true",
-        help="With sweep/cleanup/reconcile-at-rest: apply the reported changes (default: preview).",
+        help="With sweep/cleanup/reconcile-at-rest/recover-custody: apply the changes (default: preview).",
     )
     p.add_argument("--note", default="", help="With add/annotate: an optional human label.")
     p.add_argument(
@@ -129,7 +131,8 @@ def add_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> Non
         help=(
             "With ownership: filter the disposable ownership snapshot; with add/settle/binding: "
             "select a qualified machine/project/worktree_id owner across local projects. "
-            "Cross-machine owners retain the lease-mirror path."
+            "Cross-machine owners retain the lease-mirror path. With recover-custody: "
+            "select the qualified local recipient worktree."
         ),
     )
     p.add_argument(
