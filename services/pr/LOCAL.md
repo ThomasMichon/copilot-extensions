@@ -230,7 +230,10 @@ hard accounting and any outstanding query evidence intact.
 Each eligible preview adds at most one local subprocess with a three-second
 execution timeout; cached refusals skip it. The focused `test_read_allowance`
 observer fixtures can compare preview and query counts with cold cache, warm
-entries, retry-time wakes and a restart without contacting a forge.
+entries, retry-time wakes and a restart without contacting a forge. The
+`test_read_allowance_rolling_window` tests additionally drive a shared
+simulated rolling budget for GitHub and Gitea through webhook bursts and a
+complete window turnover without restarting the service.
 
 ## Provision and foreground lifetime
 
