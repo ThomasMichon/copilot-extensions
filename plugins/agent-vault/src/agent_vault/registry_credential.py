@@ -21,7 +21,9 @@ HELPER = "docker-credential-agent-vault"
 BROKER_ENV = "_AGENT_VAULT_REGISTRY_BROKER"
 BROKER_PREFIX = "agent-vault-registry-"
 KEY_LIMIT = 1024
-REPLY_LIMIT = 16384
+FIELD_LIMIT = 4096
+# Printable ASCII fields can double under JSON escaping.
+REPLY_LIMIT = 4 * FIELD_LIMIT + 2 * KEY_LIMIT + 128
 
 
 def credential_json(binding: Binding, key: str, *, cache_only: bool = False) -> bytes:
@@ -42,7 +44,7 @@ def credential_json(binding: Binding, key: str, *, cache_only: bool = False) -> 
                 if (
                     result.code != 0
                     or not isinstance(value, str)
-                    or not 1 <= len(value) <= 4096
+                    or not 1 <= len(value) <= FIELD_LIMIT
                     or any(not 32 <= ord(char) <= 126 for char in value)
                 ):
                     raise RegistryError("Registry credential unavailable")

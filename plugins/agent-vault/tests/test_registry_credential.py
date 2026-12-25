@@ -10,13 +10,24 @@ import socket
 import sys
 import tempfile
 from contextlib import nullcontext
+from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
 
 import pytest
 
-from agent_vault import cache, cli, config, registry_copy, registry_credential, service_cache
+from agent_vault import (
+    cache,
+    cli,
+    config,
+    registry_copy,
+    registry_credential,
+    service_cache,
+    service_cache_epochs,
+    service_cache_store,
+)
+from agent_vault.cache_dpapi import CacheProtectionError
 from agent_vault.credential_reads import CredentialRead
 from agent_vault.registry_bindings import RegistryError
 
@@ -32,7 +43,10 @@ FAKE = "synthetic-registry-fixture"
 
 @pytest.fixture(autouse=True)
 def owner(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
-    for key in ("HOME", "USERPROFILE", "APPDATA", "XDG_CONFIG_HOME", "XDG_RUNTIME_DIR", "TMP"):
+    for key in (
+        "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME", "XDG_RUNTIME_DIR",
+        "AGENT_VAULT_HOME", "AGENT_VAULT_RUN_DIR", "AGENT_VAULT_CACHE_DIR", "TMP",
+    ):
         directory = tmp_path / key
         directory.mkdir()
         monkeypatch.setenv(key, str(directory))
@@ -184,6 +198,7 @@ def test_non_persisting_service_read_never_unlocks_or_populates(
         group = ""
 
         def record(self, *_args: str, **_kwargs: object) -> None:
+            assert _kwargs["readonly"] is True
             return None
 
         def revocation_state(self, *_args: str, **_kwargs: object) -> None:
@@ -209,6 +224,47 @@ def test_non_persisting_service_read_never_unlocks_or_populates(
     assert not service.cache and not service._credential_generations
 
 
+def test_readonly_service_record_refuses_pending_rotation_without_revocation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    database = str(tmp_path / "synthetic.kdbx")
+    binding = "fixture-binding"
+    payload = {
+        "entries": {ENTRY: {"password": {
+            "rotation": {"candidate": "fixture-pending", "operation": 2, "previous": None},
+        }}},
+        service_cache_store.COLLECTION: {
+            binding: {
+                "database": service_cache_store.database_binding(database),
+                "entry": ENTRY, "field": "password", "value": FAKE,
+            },
+        },
+    }
+    effects = []
+
+    def write(store: dict[str, object]) -> bool:
+        assert store[service_cache_store.COLLECTION] == {}
+        effects.append("cache rewrite")
+        return True
+
+    persistent = SimpleNamespace(
+        enabled=True, _root_dir=tmp_path, _read_store=lambda **_kw: deepcopy(payload),
+        _write_store_unlocked=write,
+    )
+    monkeypatch.setattr(service_cache_store, "cache_enabled", lambda: True)
+    monkeypatch.setattr(service_cache_store, "binding_for", lambda *_args: binding)
+    monkeypatch.setattr(service_cache_epochs, "guard", lambda *_args: nullcontext())
+    monkeypatch.setattr(service_cache_epochs, "revoke", lambda *_args: effects.append("epoch"))
+    record = service_cache_store.ServiceCacheStore(
+        cast("cache.PersistentCache", persistent), database, "",
+    )
+    with pytest.raises(CacheProtectionError, match="pending rotation"):
+        record.record(ENTRY, readonly=True)
+    assert not effects
+    assert record.record(ENTRY) is None
+    assert effects == ["epoch", "cache rewrite"]
+
+
 @pytest.mark.parametrize("target", [
     f"{REPO}:other", f"{REPO}2:{TAG}", f"{REPO}/nested:{TAG}", REPO,
     f"docker://{REPO}:{TAG}", f"{REPO}@sha256:{'0' * 64}",
@@ -222,7 +278,30 @@ def test_copy_refuses_unadmitted_destination_before_launch(
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="requires Linux Unix-socket peer credentials")
-@pytest.mark.parametrize("scenario", ["copy", "wrong-host", "wrong-parent", "no-helper"])
+@pytest.mark.parametrize("flag", ["--dry-run", "-n"])
+def test_dry_run_admits_only_bound_tag_and_never_touches_copier_or_vault(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str], flag: str,
+) -> None:
+    archive = tmp_path / "dry-run.oci"
+    archive.touch()
+    monkeypatch.setattr(registry_copy, "_skopeo", lambda: pytest.fail("looked up copier"))
+    assert cli.main(["registry-copy", flag, str(archive), f"{REPO}:{TAG}"]) == 0
+    captured = capsys.readouterr()
+    assert json.loads(captured.out) == {
+        "dry_run": True, "source": f"oci-archive:{archive}", "destination": f"docker://{REPO}:{TAG}",
+        "copier": "skopeo", "all": True, "preserve_digests": True, "tls_verify": True,
+        "cache_only": False,
+    }
+    assert not captured.err
+    assert cli.main(["registry-copy", flag, str(archive), f"{REPO}:other"]) == 1
+    assert "not the binding's admitted" in capsys.readouterr().err
+    assert not list(Path(os.environ["TMPDIR"]).iterdir())
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="requires Linux Unix-socket peer credentials")
+@pytest.mark.parametrize(
+    "scenario", ["copy", "escaped-fields", "wrong-host", "wrong-parent", "no-helper"],
+)
 def test_skopeo_host_only_protocol_through_scoped_authfile(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str],
     scenario: str,
@@ -258,11 +337,14 @@ def test_skopeo_host_only_protocol_through_scoped_authfile(
         "'import subprocess, sys; sys.exit(subprocess.call(sys.argv[1:]))', *argv]\n"
         f"key = 'unbound.example.test' if scenario == 'wrong-host' else {HOST!r}\n"
         "result = subprocess.run(argv, input=key, text=True, capture_output=True)\n"
-        "if scenario != 'copy':\n"
+        "if scenario not in ('copy', 'escaped-fields'):\n"
         "    assert result.returncode != 0 and not result.stdout\n"
         "    sys.exit(2)\n"
         "assert result.returncode == 0, result.stderr\n"
-        f"assert json.loads(result.stdout)['Secret'] == {FAKE!r}\n",
+        "cred = json.loads(result.stdout)\n"
+        "if scenario == 'escaped-fields':\n"
+        "    assert cred['Username'] == chr(92) * 4096 and cred['Secret'] == chr(34) * 4096\n"
+        f"else: assert cred['Secret'] == {FAKE!r}\n",
         "utf-8",
     )
     copier.chmod(0o700)
@@ -274,10 +356,14 @@ def test_skopeo_host_only_protocol_through_scoped_authfile(
     def read(args: SimpleNamespace, *, non_persisting: bool) -> CredentialRead:
         assert non_persisting and args.cache_only
         fields.append(args.field)
-        return CredentialRead(0, {"username": "test-user", "password": FAKE}[args.field])
+        values = (
+            {"username": "\\" * 4096, "password": '"' * 4096} if scenario == "escaped-fields" else
+            {"username": "test-user", "password": FAKE}
+        )
+        return CredentialRead(0, values[args.field])
 
     monkeypatch.setattr(registry_credential, "read_credential", read)
-    if scenario == "copy":
+    if scenario in ("copy", "escaped-fields"):
         registry_copy.copy(str(archive), f"{REPO}:{TAG}", cache_only=True)
         assert fields == ["username", "password"]
     else:

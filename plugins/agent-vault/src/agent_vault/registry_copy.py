@@ -108,14 +108,19 @@ def _serve(
         raise RegistryError("Skopeo did not use the bound credential; verify destination state")
 
 
-def copy(source: str, destination: str, *, cache_only: bool = False) -> None:
+def _admit(source: str, destination: str) -> tuple[Binding, Path]:
     target, tag = tagged_reference(destination)
     binding = select_binding(target)
     if tag != binding.copy_tag or target.authority in {"docker.io", "index.docker.io"}:
         raise RegistryError("Destination is not the binding's admitted tagged repository")
+    return binding, _archive(source)
+
+
+def copy(source: str, destination: str, *, cache_only: bool = False) -> None:
     if sys.platform != "linux":
         raise RegistryError("Scoped Skopeo copy requires Linux process-peer verification")
-    binary, helper, archive = _skopeo(), _helper(), _archive(source)
+    binding, archive = _admit(source, destination)
+    binary, helper = _skopeo(), _helper()
     address = BROKER_PREFIX + uuid.uuid4().hex
 
     with (
@@ -155,6 +160,21 @@ def copy(source: str, destination: str, *, cache_only: bool = False) -> None:
 
 def _command(args: argparse.Namespace) -> int:
     try:
+        if args.dry_run:
+            if sys.platform != "linux":
+                raise RegistryError("Scoped Skopeo copy requires Linux process-peer verification")
+            _, archive = _admit(args.archive, args.destination)
+            print(json.dumps({
+                "dry_run": True,
+                "source": f"oci-archive:{archive}",
+                "destination": f"docker://{args.destination}",
+                "copier": "skopeo",
+                "all": True,
+                "preserve_digests": True,
+                "tls_verify": True,
+                "cache_only": args.cache_only,
+            }))
+            return 0
         copy(args.archive, args.destination, cache_only=args.cache_only)
     except RegistryError as error:
         print(str(error), file=sys.stderr)
@@ -169,6 +189,10 @@ def _command(args: argparse.Namespace) -> int:
 def add_commands(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     command = sub.add_parser(
         "registry-copy", help="Copy an OCI archive to an owner-bound tagged repository",
+        allow_abbrev=False,
+    )
+    command.add_argument(
+        "-n", "--dry-run", action="store_true", help="Validate and preview the copy",
     )
     command.add_argument(
         "--cache-only", action="store_true", help="Do not contact the Vault service",

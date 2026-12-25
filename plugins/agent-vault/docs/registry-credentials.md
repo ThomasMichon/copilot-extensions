@@ -75,9 +75,11 @@ AGENT_VAULT_NO_SELFPROVISION=1 agent-vault registry-copy \
 ```
 
 Add `--cache-only` to require both fields already be present in the selected
-protected cache. The command accepts no forwarded Skopeo flags. It admits the
-literal repository and tag above before launching `skopeo copy --all
---preserve-digests --dest-tls-verify=true`. The only auth file is private,
+protected cache. Add `--dry-run` (or `-n`) to validate the archive path,
+repository and tag and print a JSON plan without looking up credentials,
+creating scratch files or launching Skopeo. The command accepts no forwarded
+Skopeo flags. It admits the literal repository and tag before launching
+`skopeo copy --all --preserve-digests --dest-tls-verify=true`. The auth file is private,
 temporary and contains the helper name, not credential data. The helper
 receives the credential through a per-copy local socket only when its kernel
 peer identity is a direct child of the launched copier and the requested

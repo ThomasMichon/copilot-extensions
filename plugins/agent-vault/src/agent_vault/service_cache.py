@@ -5,7 +5,7 @@ from __future__ import annotations
 import contextlib
 from collections.abc import Callable, Iterator
 import time
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, TypedDict, cast
 
 from . import config
 from .cache import PersistentCache, cache_enabled_state, get_cache as _raw_get_cache
@@ -29,6 +29,10 @@ class ServiceCacheUnavailable(RuntimeError):
 
 class ReadAdmissionExpired(ServiceCacheUnavailable):
     """An internal caller's native-read admission budget expired."""
+
+
+class _RecordOptions(TypedDict, total=False):
+    readonly: bool
 
 
 def require_binding(service: VaultService, binding: str, *, refresh: bool = False) -> None:
@@ -100,6 +104,7 @@ def read(
         if state is None and kpdb:
             raise ServiceCacheUnavailable(UNAVAILABLE)
         selected = ServiceCacheStore(persistent, kpdb, group) if kpdb and state is True else None
+        record_options: _RecordOptions = {} if persist else {"readonly": True}
         service._request_ctx.cache_warning = None
         binding = binding_for(kpdb, selected.group, entry, field) if selected is not None else ""
         if selected is not None:
@@ -108,7 +113,7 @@ def read(
             try:
                 # Even refresh observes pending revocation, but never deletes a
                 # caller's current legacy record or replacement journal.
-                record = selected.record(entry, field, canonical=True)
+                record = selected.record(entry, field, canonical=True, **record_options)
             except (OSError, RuntimeError, ValueError, ImportError) as exc:
                 raise ServiceCacheUnavailable(UNAVAILABLE) from exc
             if not refresh and record is not None:
@@ -131,7 +136,7 @@ def read(
             service._check_password_ttl()
             if selected is not None:
                 try:
-                    record = selected.record(entry, field, canonical=True)
+                    record = selected.record(entry, field, canonical=True, **record_options)
                 except (OSError, RuntimeError, ValueError, ImportError) as exc:
                     raise ServiceCacheUnavailable(UNAVAILABLE) from exc
                 if not refresh and record is not None:
