@@ -205,6 +205,65 @@ def _admit(source: Path, commit: str, branch: str, *, deadline: float | None = N
     return head, git_command(source, "rev-parse", "--verify", f"{commit}^{{tree}}")
 
 
+_REMOTE_REF_COMPONENT = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]*")
+
+
+def _remote_tracking_ref(ref: str) -> bool:
+    if not isinstance(ref, str) or len(ref) > 255:
+        return False
+    parts = ref.split("/")
+    return (
+        len(parts) >= 4 and parts[:2] == ["refs", "remotes"]
+        and all(
+            _REMOTE_REF_COMPONENT.fullmatch(part) is not None
+            and ".." not in part and not part.endswith((".", ".lock"))
+            for part in parts[2:]
+        )
+        and parts[-1] != "HEAD"
+    )
+
+
+def admit_adopter(
+    source: Path, commit: str, ref: str, *, deadline: float | None = None,
+) -> tuple[str, str]:
+    """Admit an exact commit merged into one fetched remote-tracking ref of any repository.
+
+    Extraction archives the commit from the object database, so bare repositories, linked
+    worktrees and checkouts with local edits are equally admissible. Returns the ref's commit
+    and the selected tree; callers re-admit after preparation to prove the ref did not move.
+    """
+    _remaining(deadline)
+    git_command = _git if deadline is None else partial(_git, deadline=deadline)
+    if not isinstance(commit, str) or not _OBJECT_ID.fullmatch(commit):
+        raise SourcePreparationError("Adopter source requires a full commit object id")
+    if not _remote_tracking_ref(ref):
+        raise SourcePreparationError(
+            "Adopter source requires an explicit fetched remote-tracking ref under refs/remotes/",
+        )
+    source = source.resolve(strict=True)
+    if git_command(source, "rev-parse", "--is-bare-repository") == "true":
+        root = Path(git_command(source, "rev-parse", "--absolute-git-dir")).resolve()
+    else:
+        root = Path(git_command(source, "rev-parse", "--show-toplevel")).resolve()
+    if root != source:
+        raise SourcePreparationError("Adopter source must name the exact repository or checkout root")
+    listed = git_command(
+        source, "for-each-ref", "--format=%(refname)%00%(objectname)%00%(symref)", ref,
+    ).splitlines()
+    rows = [row.split("\0") for row in listed]
+    matches = [row for row in rows if len(row) == 3 and row[0] == ref]
+    if len(matches) != 1 or matches[0][2]:
+        raise SourcePreparationError("Adopter source ref is absent or symbolic")
+    if git_command(source, "rev-parse", "--verify", f"{commit}^{{commit}}") != commit:
+        raise SourcePreparationError("Selected source does not resolve to the exact requested commit")
+    ref_commit = git_command(source, "rev-parse", "--verify", f"{matches[0][1]}^{{commit}}")
+    try:
+        git_command(source, "merge-base", "--is-ancestor", commit, ref_commit)
+    except SourcePreparationError as error:
+        raise SourcePreparationError("Selected commit is not merged into the fetched adopter ref") from error
+    return ref_commit, git_command(source, "rev-parse", "--verify", f"{commit}^{{tree}}")
+
+
 def _copy(source: IO[bytes], destination: IO[bytes], *, deadline: float | None = None) -> None:
     while True:
         _remaining(deadline)

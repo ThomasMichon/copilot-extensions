@@ -191,3 +191,56 @@ tokens, or `scheduled_task` via `schtasks.exe /Run`). On Windows,
 `pythonw.exe` launcher (`<home>/bin/fleet-analytics-task.py`) using a
 kill-on-close Job object, avoiding PowerShell `ConsoleHost`/`conhost.exe`
 console-title failures.
+
+## External Outcome Join (`--outcomes`)
+
+`agent-logger analytics report` and `agent-logger analytics eval` accept an
+optional `--outcomes <path>` file conforming to `agent-logger.session-outcomes`
+v1 (JSON wrapper with `records` or JSONL). Unmatched sessions stay explicitly
+`outcome_status: "unlinked"` — never defaulted to success or failure.
+
+## Tiered Multi-Model Evaluation Pipeline (`agent-logger analytics eval`)
+
+Evaluate cohorts across three stages so deterministic code does the heavy
+lifting, low-cost models run per-session rubric extraction, and top-tier models
+synthesize only compact aggregates and bounded exemplars:
+
+```bash
+# Stage 0a: Stratified + anomaly cohort selection
+agent-logger analytics eval select \
+  --analytics-dir /path/to/analytics \
+  --out /path/to/eval/cohort.json \
+  --target-size 30 --anomaly-share 0.4 \
+  [--compare-cutoff 2026-12-19T07:10:00Z] \
+  [--outcomes /path/to/session-outcomes.json] \
+  [--rate-card /path/to/rate-card.json]
+
+# Stage 0b: Bounded, redacted evaluation packet assembly
+agent-logger analytics eval packets \
+  --cohort /path/to/eval/cohort.json \
+  --analytics-dir /path/to/analytics \
+  --corpus /path/to/sessions \
+  --out-dir /path/to/eval \
+  [--outcomes /path/to/session-outcomes.json]
+
+# Stage 1: Cached low-cost per-session rubric extraction (agent-logger.session-rubric v1)
+agent-logger analytics eval stage1 \
+  --packets-dir /path/to/eval \
+  --out-dir /path/to/eval \
+  --model <low-cost-model> \
+  [--runner-cmd "my-runner --model {model} --prompt-file {prompt_file}"] \
+  [--max-workers 4] [--dry-run]
+
+# Stage 2: Complexity-controlled aggregation + top-tier synthesis (agent-logger.eval-synthesis v1)
+agent-logger analytics eval stage2 \
+  --cohort /path/to/eval/cohort.json \
+  --stage1-results /path/to/eval/stage1/results.json \
+  --packets-dir /path/to/eval \
+  --out-dir /path/to/eval \
+  [--model <top-tier-model>] [--dry-run]
+```
+
+Pass `--eval-summary /path/to/eval/stage2/summary.json` to
+`agent-logger analytics report` to include tiered evaluation highlights in the
+Markdown and JSON report.
+

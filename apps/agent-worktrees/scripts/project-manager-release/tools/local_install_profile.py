@@ -39,6 +39,7 @@ from installer_source_build import frozen_procutil
 
 from build_toolchain_lock import _query_marker_environment
 from application_sources import application_sources
+from local_install_adopter import application_callbacks, producer_procutil
 from promotion_python_artifacts import validate_manifest, validate_wheel_sources
 from artifact_source_build import PromotionArtifactError as PromotionArtifactError
 from standalone_python_artifacts import project_key as project_key
@@ -363,9 +364,7 @@ def _write_snapshot(
         if observed.identity != selected.identity:
             raise ProfileError("prepared snapshot source changed during readback")
         if uv is not None:
-            from runtime_application_project import (
-                emit, helper_supports_runtime_scope, install_callbacks, runtime_scope,
-            )
+            from runtime_application_project import emit, helper_supports_runtime_scope
 
             project_metadata = dependencies._toml(frozen_plugin / "pyproject.toml")
             metadata = project_metadata["project"]
@@ -380,11 +379,11 @@ def _write_snapshot(
                 canonicalize_name(_requirement(requirement, deadline).name) for requirement in roots
             }
             construction = source_inputs.application_inputs(observed, inputs)
-            setup, start = install_callbacks(
-                primary, extras=tuple(construction["extras"]), metadata=project_metadata,
+            setup, start, declared_scope = application_callbacks(
+                selected.record, component, primary, extras=tuple(construction["extras"]),
+                metadata=project_metadata, payload=frozen_plugin,
             )
             app_cfg = project_metadata.get("tool", {}).get("copilot-extensions", {}).get("application", {})
-            declared_scope = runtime_scope(component, metadata=project_metadata, payload=frozen_plugin)
             supports_scope = helper_supports_runtime_scope(frozen_plugin)
             emit(
                 application, distribution=canonicalize_name(metadata["name"]), version=metadata["version"],
@@ -584,12 +583,13 @@ def _prepare_profile(
                 packages.update(engine._package_roots(
                     source_inputs._member(snapshot, project["payload"]),
                 ))
-        packages.update(_embedded_procutil(owner, snapshot, selected, packages))
+        procutil = producer_procutil(selected.record) if record["files"] else None
+        packages.update(_embedded_procutil(owner, snapshot, selected, packages) if procutil is None else ())
         acquisition = acquire_wheel_inputs(
             record["files"], feeds=feed.feeds, download_origins=feed.download_origins,
             cutoffs=feed.cutoffs, policy_id=feed.policy_id, limits=limits, deadline=deadline,
             ssl_context=feed.context, proxies=feed.proxies,
-            procutil=frozen_procutil(engine.FrozenInputs(
+            procutil=procutil or frozen_procutil(engine.FrozenInputs(
                 selected.payload, tuple(sorted(packages)),
                 selected.identity.assembly_hash,
             )),

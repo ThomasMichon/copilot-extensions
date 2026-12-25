@@ -196,6 +196,7 @@ def with_cached_codespace_process_env(
 
 async def prewarm_codespace_endpoint_env(
     endpoint: dict[str, Any], *, force_refresh: bool = False,
+    require_verified_access: bool = False,
 ) -> dict[str, str] | None:
     """Resolve and cache the CodeSpace-bound ``gh`` env off the event loop.
 
@@ -205,19 +206,29 @@ async def prewarm_codespace_endpoint_env(
     if endpoint.get("kind") != "codespace":
         return None
     name = endpoint.get("codespace")
+    account = _explicit_codespace_account(endpoint)
+    if require_verified_access:
+        if "codespace" not in endpoint and account is None:
+            return None
+        if not isinstance(name, str) or not name or name.strip() != name:
+            raise CodespaceAccountCredentialError("Invalid recorded CodeSpace name")
     if not isinstance(name, str) or not name.strip():
         return None
     from .codespace_transport import resolve_codespace_gh_env
 
-    account = _explicit_codespace_account(endpoint)
     try:
         _acct, gh_env = await asyncio.to_thread(
             resolve_codespace_gh_env, name, account=account, force_refresh=force_refresh,
+            require_verified_access=require_verified_access,
         )
     except Exception as exc:
         if account is not None:
             raise CodespaceAccountCredentialError(
                 f"Could not mint GitHub token for bound CodeSpace account '{account}'"
+            ) from exc
+        if require_verified_access:
+            raise CodespaceAccountCredentialError(
+                "Could not verify access to the recorded CodeSpace"
             ) from exc
         log.debug("CodeSpace gh env resolution failed for %s", name, exc_info=True)
         return None
@@ -247,11 +258,14 @@ async def refresh_forward_endpoint_env(forward: Any, endpoint: dict[str, Any]) -
 
 async def enrich_endpoint_ssh_config(
     config: SSHConfig, endpoint: dict[str, Any],
+    *, require_verified_access: bool = False,
 ) -> SSHConfig:
     """Return *config* with its CodeSpace-bound ``process_env`` resolved off-thread."""
     if config.process_env is not None or endpoint.get("kind") != "codespace":
         return config
-    gh_env = await prewarm_codespace_endpoint_env(endpoint)
+    gh_env = await prewarm_codespace_endpoint_env(
+        endpoint, require_verified_access=require_verified_access,
+    )
     if gh_env is None:
         return config
     return dataclasses.replace(config, process_env=gh_env)

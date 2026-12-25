@@ -46,7 +46,7 @@ _SERVING_SELECTION_TTL = 15.0
 
 
 class _WorktreeIdResolver(Protocol):
-    def __call__(self, path: str, /, *, project: str) -> str: ...
+    def __call__(self, path: str, /, *, project: str) -> str | None: ...
 
 
 def _absolute_install_root(root: Path) -> bool:

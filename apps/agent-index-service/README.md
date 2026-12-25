@@ -41,6 +41,16 @@ enable only the two signed-grant TLS routes; ordinary native hosting is
 unchanged. Gateway CLI routing and live fleet enrollment remain separate gates.
 Worker-local credential consumption is selected explicitly as described below.
 
+## Task progress
+
+On the hosted HTTP endpoint, `/health` advertises
+`task_progress_contract: {"version": 1, "transport": "poll"}`. Use the ID from
+`POST /reindex` to read `GET /tasks/{task_id}`. It returns the durable task
+status, progress stage and percentage, attempt count, and last update time.
+It does not include provider details or errors, and does not enqueue or modify
+work. An unknown ID returns `404`; passive, draining, or unavailable hosts
+return `503`. The endpoint is a snapshot, not an event stream.
+
 ## Generic offline Linux image context
 
 `agent-index-service container prepare` creates a runnable, explicit Docker build

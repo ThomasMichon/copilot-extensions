@@ -3184,12 +3184,12 @@ def _monitor_maybe_process_handoff_record(
 
     retire_request = _monitor_pending_handoff_predecessor_retire(record)
     if retire_request is not None:
-        _status_monitor_recheck(governance, "pre-mutation:handoff-predecessor-retire")
+        loop_governance_mod.recheck_status_monitor(governance, "pre-mutation:handoff-predecessor-retire")
         _monitor_retire_handoff_predecessor(retire_request)
     request = _self_override("_monitor_pending_handoff_request", _smr._monitor_pending_handoff_request)(record)
     if request is None:
         return
-    _status_monitor_recheck(governance, "pre-mutation:handoff-cutover")
+    loop_governance_mod.recheck_status_monitor(governance, "pre-mutation:handoff-cutover")
     _monitor_trigger_handoff_cutover(request)
 
 
@@ -3263,7 +3263,7 @@ def _monitor_sweep(
         from .status_monitor_discovery import discover_connected_worktrees
 
         def _before_discover() -> None:
-            _status_monitor_recheck(governance, "pre-mutation:discover-connected-mux")
+            loop_governance_mod.recheck_status_monitor(governance, "pre-mutation:discover-connected-mux")
 
         registry.update(discover_connected_worktrees(
             live, mux_bin, managed_mux_cache, registered_paths=registry, registration_dir=reg_dir,
@@ -3276,7 +3276,7 @@ def _monitor_sweep(
         unmanaged_live_wt, stale_sessions = _monitor_unmanaged_live_sessions({n for n in live if n.startswith("wt-")}, registry, managed_entries, managed_mux_cache=managed_mux_cache)
         observed_sessions |= unmanaged_live_wt
     if stale_sessions:
-        _status_monitor_recheck(governance, "pre-mutation:prune-registry")
+        loop_governance_mod.recheck_status_monitor(governance, "pre-mutation:prune-registry")
         _resident_push.notify_ended(registry, stale_sessions, live)
         _monitor_prune_registry_sessions(reg_dir, registry, stale_sessions, ctx_done, incarnations, published)
     if mux_bin:
@@ -3358,11 +3358,11 @@ def _monitor_sweep(
                     if segment_cache is not None:
                         segment_value = segment_cache.get(path)
                     else:
-                        _status_monitor_recheck(governance, "pre-mutation:render-status")
+                        loop_governance_mod.recheck_status_monitor(governance, "pre-mutation:render-status")
                         segment_value = _render_status_segment(
                             path, fetch=False, plain=False, no_title=False, persist_title=True
                         )
-                except _StatusMonitorGovernanceDeferred:
+                except loop_governance_mod.StatusMonitorGovernanceDeferred:
                     raise
                 except getattr(git_ops, "push_timeout").ObservationCleanupError as error:
                     if segment_cache is None:
@@ -3382,7 +3382,7 @@ def _monitor_sweep(
                 if mux_bin and not cleanup_blocked:
                     try:
                         _monitor_maybe_trigger_handoff_cutover(path, governance=governance)
-                    except _StatusMonitorGovernanceDeferred:
+                    except loop_governance_mod.StatusMonitorGovernanceDeferred:
                         raise
                     except Exception:
                         pass
@@ -3411,14 +3411,14 @@ def _monitor_sweep(
             prefix=prefix,
             token=token,
             resolve_worktree_id=tracking.find_worktree_id_by_cwd,
-            before_publish=lambda: _status_monitor_recheck(governance, "pre-mutation:publish-status"),
+            before_publish=lambda: loop_governance_mod.recheck_status_monitor(governance, "pre-mutation:publish-status"),
         )
         if manager_owned:
             if manager_result is not None and manager_result.get("context_published"):
                 ctx_done.add(sess)
             continue
         if manager_result is None:
-            _status_monitor_recheck(governance, "pre-mutation:publish-status")
+            loop_governance_mod.recheck_status_monitor(governance, "pre-mutation:publish-status")
             _publish("@aw_updater", token)
             _publish("@aw_updater_prefix", prefix)
             if context_value is not None and _publish("@aw_ctx", context_value):
@@ -3480,7 +3480,7 @@ def _monitor_sweep(
                                     and segment_cache.observation_blocked(project, worktree_path)):
                                 continue
                             import copy as _copy; _monitor_maybe_process_handoff_record(_copy.deepcopy(record), governance=governance)
-                except _StatusMonitorGovernanceDeferred:
+                except loop_governance_mod.StatusMonitorGovernanceDeferred:
                     raise
                 except Exception:
                     pass
@@ -3491,24 +3491,6 @@ def _monitor_sweep(
         roster_publisher=roster_publisher, warm_list_cache=_warm_list_cache_for_active_project,
     )
     return len(served)
-
-
-class _StatusMonitorGovernanceDeferred(RuntimeError):
-    """Raised when loop governance blocks a status-monitor mutation."""
-
-    def __init__(self, result: dict[str, Any]) -> None:
-        super().__init__(str(result.get("reason") or "governance blocked"))
-        self.result = result
-
-
-def _status_monitor_recheck(governance: loop_governance_mod.LoopGovernance | None, checkpoint: str) -> dict[str, Any] | None:
-    """Return the recheck result or raise when mutation is no longer allowed."""
-    if governance is None:
-        return None
-    result = governance.recheck(checkpoint)
-    if result is not None and result.get("status") != "ready":
-        raise _StatusMonitorGovernanceDeferred(result)
-    return result
 
 
 from .status_segment_cache import _StatusSegmentCache  # noqa: E402

@@ -10,6 +10,7 @@ if TYPE_CHECKING:
 
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import socket
@@ -390,3 +391,71 @@ def test_existing_passive_promotion_and_persistent_queue(config_file: Path) -> N
             assert app.state.task_store.get_pending_count() == 1
             assert runner.active_task_id is None
             assert (config.data / "tasks.db").is_file()
+
+
+def test_task_progress_reads_durable_queue_state(
+    config_file: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_index.indexing.task_store import TaskStatus, TaskStore
+    from agent_index.server import build_app
+    from fastapi.testclient import TestClient
+
+    config = load_config(config_file)
+    with core_environment(config):
+        with TestClient(build_app(passive=True)) as client:
+            response = client.get("/tasks/000000000000")
+            assert response.status_code == 503
+            assert response.json()["detail"]["code"] == "service_passive"
+
+        app = build_app()
+        with TestClient(app) as client:
+            assert client.get("/health").json()["task_progress_contract"] == {
+                "version": 1, "transport": "poll",
+            }
+            assert client.get("/tasks/000000000000").status_code == 404
+
+            def unavailable(_task_id: str) -> None:
+                raise sqlite3.OperationalError("private database detail")
+
+            with monkeypatch.context() as patch:
+                patch.setattr(app.state.task_store, "get_task", unavailable)
+                response = client.get("/tasks/000000000000")
+                assert response.status_code == 503
+                assert response.headers["retry-after"] == "1"
+                assert response.json() == {"detail": "indexing task store unavailable"}
+
+            assert client.portal is not None
+            runner = app.state.task_runner
+
+            async def pause_dequeue() -> None:
+                await runner.drain(timeout=5, poll=0.1)
+
+            client.portal.call(pause_dequeue)
+            accepted = client.post("/reindex", json={"source": "git:fixture"}).json()
+            assert accepted["accepted"] is True
+            task_id = accepted["task"]["id"]
+            path = f"/tasks/{task_id}"
+            assert client.get(path).json()["status"] == "queued"
+            store = TaskStore(config.data / "tasks.db")
+            claimed = store.dequeue_next()
+            assert claimed is not None and claimed.id == task_id
+            store.update_progress(task_id, "crawling", 25.0, "private provider detail")
+            response = client.get(path)
+            response.raise_for_status()
+            assert response.headers["cache-control"] == "no-store"
+            snapshot = response.json()
+            assert set(snapshot) == {"id", "status", "progress", "attempt_count", "updated_at"}
+            assert snapshot["id"] == task_id
+            assert snapshot["progress"] == {"stage": "crawling", "percent": 25.0}
+            assert snapshot["status"] == "processing"
+            assert store.update_status(task_id, TaskStatus.FAILED, error="private failure detail")
+            failed = client.get(path).json()
+            assert failed == {**snapshot, "status": "failed", "updated_at": failed["updated_at"]}
+            assert failed["updated_at"] >= snapshot["updated_at"]
+            assert client.post("/drain", json={"timeout": 5}).json()["drained"] is True
+            response = client.get(path)
+            assert response.status_code == 503
+            assert response.json()["detail"]["code"] == "service_draining"
+
+        with TestClient(build_app()) as client:
+            assert client.get(path).json() == failed

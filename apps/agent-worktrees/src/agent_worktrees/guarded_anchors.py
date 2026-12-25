@@ -226,6 +226,8 @@ def build_snapshot(
         target = reader.repository_identity(path)
         if target is None or target["root"] != reader.canonical(path):
             raise GuardPublicationError(f"registered guarded checkout {name!r} has no Git identity")
+        if target["common_dir"] == identity["common_dir"]:
+            continue
         rows.append({
             "name": name, "delegate": related_entry.delegate,
             "path": reader.canonical(path),
