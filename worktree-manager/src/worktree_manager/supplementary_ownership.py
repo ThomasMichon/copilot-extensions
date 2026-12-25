@@ -6,7 +6,8 @@ published inside the same locked step that takes the lease. A retirement *claims
 before its application-owned removal: the claim re-checks the latest receipts, leases and claims
 under the receipt lock and is created only when no live claim exists. Every record carries an
 owner token and only its owner releases it. Neither side holds the lock across construction or
-removal; expired records (a crashed owner) stop counting.
+removal; expired records (a crashed owner) stop counting. The receipt is deleted only by
+``finish``, which re-validates the whole decision under the lock after removal returns.
 """
 
 from __future__ import annotations
@@ -165,3 +166,31 @@ def unclaim(ctx: si.Context, key: str, token: str) -> None:
         if record is not None and record.get("token") == token:
             del document["retiring"][key]
             _write(ctx, document)
+
+
+def finish(ctx: si.Context, key: str, receipt: Mapping[str, Any], token: str, holders: Holders) -> None:
+    """Delete the retired receipt and this owner's claim in one locked, re-validated step.
+
+    Removal ran without the lock, so the decision is re-made against the latest records: the
+    claim must still be this owner's, the receipt exactly the one retired (a republished or newer
+    receipt is never deleted), and no lease or installed dependent may name it.
+    """
+    with _locked(ctx):
+        document = _load(ctx, time.time())
+        record = document["retiring"].get(key)
+        if record is None or record.get("token") != token:
+            raise ValueError(f"retirement claim on {key} expired or is held by another owner; re-plan")
+        receipts = si.load_receipts(ctx)
+        current = receipts.get(key)
+        if current is not None and current != receipt:
+            raise ValueError(f"receipt {key} changed concurrently; re-plan")
+        found = holders(receipts)
+        if found:
+            raise ValueError(f"{', '.join(found)} now depends on it; re-plan")
+        if any(key in lease.get("keys", []) for lease in document["leases"].values()):
+            raise ValueError("an installation in progress now depends on it; re-plan")
+        if current is not None:
+            del receipts[key]
+            si._write_receipts(ctx, receipts)
+        del document["retiring"][key]
+        _write(ctx, document)

@@ -30,6 +30,15 @@ from . import supplementary_roster as roster
 # (context, application name, owned install.py, removal workspace, timeout seconds) -> owner result
 Remove = Callable[[si.Context, str, Path, Path, float], Mapping[str, object]]
 Holders = Callable[[Mapping[str, Mapping[str, Any]]], list[str]]
+# Roster rows grouped by qualified id: selection aliases can register one identity more than once.
+Rows = Mapping[str, Sequence[Mapping[str, object]]]
+
+
+def grouped(result: Mapping[str, object]) -> dict[str, list[dict[str, object]]]:
+    rows: dict[str, list[dict[str, object]]] = {}
+    for row in cast("list[dict[str, object]]", result["installables"]):
+        rows.setdefault(str(row["id"]), []).append(row)
+    return rows
 
 _RETIRED_STATES = frozenset({"disabled"})
 
@@ -81,8 +90,7 @@ def decide(key: str, receipt: Mapping[str, Any], result: Mapping[str, object]) -
     if repository != owner_repository:
         return False, f"receipt source {repository} is not its owner {owner_repository}; retained"
     sources = cast("Mapping[str, Mapping[str, object]]", result["sources"])
-    rows = cast("list[dict[str, object]]", result["installables"])
-    by_id = {str(row["id"]): row for row in rows}
+    by_id = grouped(result)
     if kind == "repository":
         outcome = sources.get(f"repository:{owner_repository}")
         if outcome is None:
@@ -95,7 +103,10 @@ def decide(key: str, receipt: Mapping[str, Any], result: Mapping[str, object]) -
         if key in by_id:
             return _row_decision(by_id[key])
         prefix = f"repository:{owner_repository}:"
-        if any(row_id.startswith(prefix) and by_id[row_id]["state"] == "malformed" for row_id in by_id):
+        if any(
+            row_id.startswith(prefix) and any(row["state"] == "malformed" for row in rows)
+            for row_id, rows in by_id.items()
+        ):
             return False, f"a registration of {owner_repository} is malformed; retained"
         return True, f"registration absent from repository {owner_repository}"
     # Plugin receipts: every composed selection of this plugin name must be authoritative.
@@ -120,15 +131,20 @@ def decide(key: str, receipt: Mapping[str, Any], result: Mapping[str, object]) -
         return True, f"plugin {plugin} is no longer selected from {owner_repository}"
     if all(outcome.get("state") == "disabled" for outcome in bound.values()):
         return True, f"plugin {plugin} is disabled"
+    # A malformed registration under any bound selection may be this identity, so it decides first.
+    if any(row["state"] == "malformed" for outcome_key in bound for row in by_id.get(outcome_key, ())):
+        return False, f"plugin {plugin}'s registration is malformed; retained"
     if key in by_id:
         return _row_decision(by_id[key])
-    if any(by_id.get(outcome_key, {}).get("state") == "malformed" for outcome_key in bound):
-        return False, f"plugin {plugin}'s registration is malformed; retained"
     return True, f"registration absent from plugin {plugin}"
 
 
-def _row_decision(row: Mapping[str, object]) -> tuple[bool, str]:
-    state = str(row["state"])
+def _row_decision(rows: Sequence[Mapping[str, object]]) -> tuple[bool, str]:
+    if len(rows) != 1:
+        # Ambiguous: aliases that resolve to one identity must all agree, so never retire on one.
+        states = ", ".join(sorted({str(row["state"]) for row in rows}))
+        return False, f"registered by {len(rows)} selections ({states}); retained"
+    state = str(rows[0]["state"])
     if state in _RETIRED_STATES:
         return True, f"registration is {state}"
     return False, f"registration is {state}; retained"
@@ -188,18 +204,13 @@ def default_remove(
     return result if isinstance(result, dict) else {}
 
 
-def _delete_receipt(ctx: si.Context, key: str, generation: object) -> None:
-    from .config_write_lock import config_write_lock
+def _delete_receipt(
+    ctx: si.Context, key: str, receipt: Mapping[str, Any], token: str, holders: Holders,
+) -> None:
+    """Delete exactly the retired receipt after re-validating ownership under the receipt lock."""
+    from . import supplementary_ownership as ownership
 
-    with config_write_lock(ctx.receipts_path):
-        receipts = si.load_receipts(ctx)
-        current = receipts.get(key)
-        if current is None:
-            return
-        if current.get("generation") != generation:
-            raise ValueError(f"receipt {key} changed concurrently; re-plan")
-        del receipts[key]
-        si._write_receipts(ctx, receipts)
+    ownership.finish(ctx, key, receipt, token, holders)
 
 
 @dataclass(frozen=True)
@@ -238,12 +249,12 @@ def _plan_removal(ctx: si.Context, key: str, receipt: Mapping[str, Any]) -> _Ste
 
 def _retire_one(
     ctx: si.Context, key: str, receipt: Mapping[str, Any], step: _Step, outcome: Outcome, *,
-    remove: Remove, timeout: float,
+    remove: Remove, timeout: float, token: str, holders: Holders,
 ) -> None:
     name = str(receipt.get("name", ""))
     commands = [str(command) for command in receipt.get("commands", [])]
     if step.action == "drop":
-        _finalize(ctx, key, receipt, outcome)
+        _finalize(ctx, key, receipt, outcome, token, holders)
         return
     assert step.installer is not None
     workspace = _workspace(ctx, key)
@@ -258,14 +269,16 @@ def _retire_one(
         outcome.action = "failed"
         outcome.reasons.append("removal reported success but the selection or launchers remain; receipt kept")
         return
-    if _finalize(ctx, key, receipt, outcome):
+    if _finalize(ctx, key, receipt, outcome, token, holders):
         shutil.rmtree(workspace.parent, ignore_errors=True)
 
 
-def _finalize(ctx: si.Context, key: str, receipt: Mapping[str, Any], outcome: Outcome) -> bool:
+def _finalize(
+    ctx: si.Context, key: str, receipt: Mapping[str, Any], outcome: Outcome, token: str, holders: Holders,
+) -> bool:
     """Delete the receipt; a concurrent change or write failure fails only this installable."""
     try:
-        _delete_receipt(ctx, key, receipt.get("generation"))
+        _delete_receipt(ctx, key, receipt, token, holders)
     except (OSError, ValueError) as error:
         outcome.action = "failed"
         outcome.reasons.append(f"receipt was not removed: {error}")
@@ -274,28 +287,30 @@ def _finalize(ctx: si.Context, key: str, receipt: Mapping[str, Any], outcome: Ou
     return True
 
 
-def _dependencies(receipt: Mapping[str, Any], row: Mapping[str, object] | None) -> set[str] | None:
-    """An installed receipt's dependency edges, or ``None`` when neither it nor its row can say.
+def _dependencies(receipt: Mapping[str, Any], rows: Sequence[Mapping[str, object]]) -> set[str] | None:
+    """An installed receipt's dependency edges, or ``None`` when neither it nor a row can say.
 
-    The installed generation's recorded edges always count; a readable registration adds its own.
+    The installed generation's recorded edges always count; every readable registration of the
+    same identity (one per selection alias) adds its own.
     """
     edges: set[str] | None = None
     recorded = receipt.get("dependencies")
     if isinstance(recorded, list):
         edges = {str(dependency) for dependency in recorded}
-    if row is not None and row.get("state") != "malformed" and isinstance(row.get("dependencies"), list):
-        edges = (edges or set()) | {str(dependency) for dependency in cast("list[object]", row["dependencies"])}
+    for row in rows:
+        if row.get("state") != "malformed" and isinstance(row.get("dependencies"), list):
+            edges = (edges or set()) | {str(dependency) for dependency in cast("list[object]", row["dependencies"])}
     return edges
 
 
 def _holders(
     key: str, installed: Iterable[str], receipts: Mapping[str, Mapping[str, Any]],
-    rows: Mapping[str, Mapping[str, object]],
+    rows: Rows,
 ) -> list[str]:
     """Installed receipts that depend, or may depend, on ``key``."""
     holders = []
     for other in sorted(installed):
-        dependencies = _dependencies(receipts[other], rows.get(other)) if other != key else set()
+        dependencies = _dependencies(receipts[other], rows.get(other, ())) if other != key else set()
         if dependencies is None:
             holders.append(f"{other} (dependencies unknown)")
         elif key in dependencies:
@@ -334,7 +349,7 @@ def _owned_retire(
     if token is None:
         return
     try:
-        _retire_one(ctx, key, receipt, step, outcome, remove=remove, timeout=timeout)
+        _retire_one(ctx, key, receipt, step, outcome, remove=remove, timeout=timeout, token=token, holders=holders)
     finally:
         try:
             ownership.unclaim(ctx, key, token)
@@ -366,7 +381,7 @@ def retire(
             for key, receipt in selected.items()
         ]
         return si.EXIT_BLOCKED, {"dry_run": dry_run, "installables": [row.report() for row in rows]}
-    by_id = {str(row["id"]): row for row in cast("list[dict[str, object]]", result["installables"])}
+    by_id = grouped(result)
     installed = set(receipts)
     outcomes: dict[str, Outcome] = {}
     waiting: list[str] = []
@@ -377,10 +392,13 @@ def retire(
         retiring, reason = decide(key, receipt, result)
         outcome.reasons.append(reason)
         # A live registration that is not installed yet still needs its provider.
+        # Every row of an identity counts: one live alias is enough to keep its provider.
         dependents = sorted(
-            row_id for row_id, row in by_id.items()
-            if row_id not in installed and row["state"] not in _RETIRED_STATES
-            and key in cast("list[str]", row.get("dependencies", []))
+            row_id for row_id, rows in by_id.items()
+            if row_id not in installed and any(
+                row["state"] not in _RETIRED_STATES and key in cast("list[str]", row.get("dependencies", []))
+                for row in rows
+            )
         )
         if retiring and dependents:
             retiring = False
@@ -402,8 +420,9 @@ def retire(
             if step.action == "retain":
                 continue
             outcome.action = "retire"
-            # Receipts this run already retired (or simulated retiring) no longer hold anything.
-            gone = set(receipts) - installed
+            # Only a dry run subtracts its simulated retirements; a real run re-reads the latest
+            # receipts, where a dependent republished since this run retired it must still hold.
+            gone = set(receipts) - installed if dry_run else set()
 
             def holding(fresh: Mapping[str, Mapping[str, Any]], key: str = key) -> list[str]:
                 return _holders(key, set(fresh) - gone, fresh, by_id)

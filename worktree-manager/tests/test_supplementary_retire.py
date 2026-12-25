@@ -358,10 +358,10 @@ def test_a_concurrently_changed_receipt_fails_only_that_installable(
     enable(fx)
     original = retirement._delete_receipt
 
-    def racing(ctx: Context, key: str, generation: object) -> None:
+    def racing(ctx: Context, key: str, *args: Any) -> None:
         if key == ALPHA:
             raise ValueError(f"receipt {key} changed concurrently; re-plan")
-        original(ctx, key, generation)
+        original(ctx, key, *args)
 
     monkeypatch.setattr(retirement, "_delete_receipt", racing)
     edit_receipt(fx, BETA, dependencies=[])  # independent of alpha, so alpha still proceeds
@@ -498,3 +498,125 @@ def test_a_recovered_dependency_is_leased_until_its_dependent_is_published(fx: F
     assert "an installation in progress depends on it; retained" in cast("list[str]", row(retired)["reasons"])
     assert supplementary.selected_declaration(fx.ctx, "alpha") is not None
     assert set(supplementary.load_receipts(fx.ctx)) == {ALPHA, BETA} and records(fx, "leases") == {}
+
+
+def aliased(fx: Fixture, selections: Mapping[str, bool]) -> None:
+    """Select plugins through two marketplaces of one source repository (one qualified identity each)."""
+    alias = fx.source / "plugins"
+    write(alias / ".github/plugin/marketplace.json", {
+        "name": "adopter-alias", "plugins": [{"name": n, "source": f"./{n}"} for n in ("alpha", "beta")],
+    })
+    commit(fx.source)
+    path = fx.harness / ".github/copilot/settings.json"
+    settings = json.loads(path.read_text(encoding="utf-8"))
+    settings["extraKnownMarketplaces"]["adopter-alias"] = {"source": {"source": "directory", "path": str(alias)}}
+    settings["enabledPlugins"] = dict(selections)
+    write(path, settings)
+
+
+@pytest.mark.parametrize("enabled_alias", ["adopter-alias", "adopter-local"])
+def test_an_identity_still_enabled_through_another_alias_is_retained(fx: Fixture, enabled_alias: str) -> None:
+    aliased(fx, {f"alpha@{alias}": alias == enabled_alias for alias in ("adopter-alias", "adopter-local")})
+    remover = Remover()
+    preview = retire(fx, dry_run=True)
+    for code, report in (preview, retire(fx, remover)):
+        assert code == supplementary.EXIT_OK and row(report)["action"] == "retain"
+        assert any(reason.startswith("registered by 2 selections (disabled, ") for reason in cast("list[str]", row(report)["reasons"]))
+    assert remover.calls == [] and ALPHA in supplementary.load_receipts(fx.ctx)
+
+
+def test_a_malformed_registration_under_another_selection_retains_the_identity(fx: Fixture) -> None:
+    # The enabled selection's registration is unreadable (so it has no qualified id); the disabled
+    # selection's well-formed row for the same identity must not authorize removal on its own.
+    alias = fx.source / "alias"
+    shutil.copytree(fx.source / "plugins" / "alpha", alias / "plugins" / "alpha")
+    write(alias / ".github/plugin/marketplace.json", {
+        "name": "adopter-alias", "plugins": [{"name": "alpha", "source": "./plugins/alpha"}],
+    })
+    commit(fx.source)
+    path = fx.harness / ".github/copilot/settings.json"
+    settings = json.loads(path.read_text(encoding="utf-8"))
+    settings["extraKnownMarketplaces"]["adopter-alias"] = {"source": {"source": "directory", "path": str(alias)}}
+    settings["enabledPlugins"] = {"alpha@adopter-alias": True, "alpha@adopter-local": False}
+    write(path, settings)
+    remover = Remover()
+    for code, report in (retire(fx, dry_run=True), retire(fx, remover)):
+        assert code == supplementary.EXIT_OK and row(report)["action"] == "retain"
+        assert "plugin alpha's registration is malformed; retained" in cast("list[str]", row(report)["reasons"])
+    assert remover.calls == [] and ALPHA in supplementary.load_receipts(fx.ctx)
+
+
+@pytest.mark.parametrize("enabled_alias", ["adopter-alias", "adopter-local"])
+def test_an_identity_selected_inconsistently_is_not_installed(fx: Fixture, enabled_alias: str) -> None:
+    aliased(fx, {
+        "alpha@adopter-local": True,
+        **{f"beta@{alias}": alias == enabled_alias for alias in ("adopter-alias", "adopter-local")},
+    })
+    code, report = fx.install(BETA)
+    assert code != supplementary.EXIT_OK and BETA not in supplementary.load_receipts(fx.ctx), report
+    assert "registered by 2 selections" in json.dumps(report)
+
+
+@pytest.mark.parametrize("enabled_alias", ["adopter-alias", "adopter-local"])
+def test_an_uninstalled_dependent_live_through_any_alias_keeps_its_provider(fx: Fixture, enabled_alias: str) -> None:
+    aliased(fx, {
+        "alpha@adopter-alias": False, "alpha@adopter-local": False,
+        **{f"beta@{alias}": alias == enabled_alias for alias in ("adopter-alias", "adopter-local")},
+    })
+    remover = Remover()
+    code, report = retire(fx, remover)
+    assert code == supplementary.EXIT_OK and row(report)["action"] == "retain" and remover.calls == []
+    assert f"still required by {BETA}; retained" in cast("list[str]", row(report)["reasons"])
+
+
+def test_a_dependent_republished_after_this_run_retired_it_keeps_its_provider(
+    fx: Fixture, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with_beta(fx)
+    republished = supplementary.load_receipts(fx.ctx)[BETA]
+    enable(fx, alpha=False, beta=False)
+    original = ownership.claim
+
+    def republishing(ctx: Context, key: str, *args: Any) -> tuple[str | None, str]:
+        if key == ALPHA:
+            # Another installation republished beta (and released its lease) after beta retired.
+            supplementary._merge_receipts(ctx, {BETA: republished})
+        return original(ctx, key, *args)
+
+    monkeypatch.setattr(ownership, "claim", republishing)
+    remover = Remover()
+    code, report = retire(fx, remover)
+    assert code == supplementary.EXIT_OK and [call[0] for call in remover.calls] == ["beta"]
+    assert row(report, BETA)["action"] == "retired" and row(report)["action"] == "retain"
+    assert f"still installed: {BETA}; retained" in cast("list[str]", row(report)["reasons"])
+    assert supplementary.selected_declaration(fx.ctx, "alpha") is not None
+
+
+@pytest.mark.parametrize("race", ["newer-receipt", "new-dependent", "lease"])
+def test_the_receipt_is_deleted_only_after_revalidation(fx: Fixture, race: str) -> None:
+    # Removal runs without the lock; whatever changed meanwhile is re-checked before the
+    # receipt is deleted, and a republished or newer receipt is never deleted.
+    enable(fx, alpha=False, beta=False)
+    newer = {**supplementary.load_receipts(fx.ctx)[ALPHA], "generation": "2.0"}
+
+    class Racing(Remover):
+        def __call__(self, ctx: Context, name: str, installer: Path, workspace: Path, timeout: float) -> Mapping[str, object]:
+            result = super().__call__(ctx, name, installer, workspace, timeout)
+            if race == "newer-receipt":
+                supplementary._merge_receipts(ctx, {ALPHA: newer})
+            elif race == "new-dependent":
+                supplementary._merge_receipts(ctx, {BETA: {
+                    "id": BETA, "name": "beta", "commands": ["beta"], "generation": "1.0", "dependencies": [ALPHA],
+                }})
+            else:
+                document = json.loads((ctx.state_dir / "ownership.json").read_text(encoding="utf-8"))
+                document["leases"]["other"] = {"token": "other", "keys": [ALPHA], "expires": 4102444800}
+                write(ctx.state_dir / "ownership.json", document)
+            return result
+
+    code, report = retirement.retire(fx.ctx, fx.harness, (), [ALPHA], remove=Racing())
+    assert code == supplementary.EXIT_FAILED and row(report)["action"] == "failed"
+    assert "receipt was not removed" in cast("list[str]", row(report)["reasons"])[-1]
+    receipts = supplementary.load_receipts(fx.ctx)
+    assert ALPHA in receipts and (race != "newer-receipt" or receipts[ALPHA]["generation"] == "2.0")
+    assert ALPHA not in records(fx, "retiring")

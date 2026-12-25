@@ -310,6 +310,21 @@ def _item(row: Mapping[str, object]) -> Item:
     )
 
 
+def _items(rows: Sequence[Mapping[str, object]]) -> dict[str, Item]:
+    """Items by id; an identity registered by several selection aliases never installs on one."""
+    grouped: dict[str, list[Item]] = {}
+    for row in rows:
+        item = _item(row)
+        grouped.setdefault(item.id, []).append(item)
+    items: dict[str, Item] = {}
+    for key, group in grouped.items():
+        item = items[key] = group[0]
+        if len(group) > 1:
+            states = ", ".join(sorted({other.state for other in group}))
+            item.state, item.error = "conflict", f"registered by {len(group)} selections ({states})"
+    return items
+
+
 def _owned(ctx: Context, item: Item, receipts: Mapping[str, Mapping[str, Any]]) -> bool:
     receipt = receipts.get(item.id)
     if receipt is not None and receipt.get("name") == item.name:
@@ -384,7 +399,7 @@ def build_plan(
         reserved_names=sorted({*reserved_names, *APPLICATIONS}),
         reserved_commands=sorted({*reserved_commands, *APPLICATIONS}),
     )
-    items = {item.id: item for item in (_item(row) for row in cast("list[dict[str, object]]", result["installables"]))}
+    items = _items(cast("list[dict[str, object]]", result["installables"]))
     conflicts = {
         str(row["id"]): cast("list[str]", row.get("conflicts", []))
         for row in cast("list[dict[str, object]]", result["installables"])

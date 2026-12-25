@@ -178,7 +178,11 @@ retires an installation only when its receipt's registration is authoritatively
 absent or disabled for the recorded owner repository (including a plugin no
 longer selected from that owner). Malformed, unavailable, conflicting or
 unknown sources, and installations other live registrations still depend on,
-are retained, as is a receipt whose recorded name is not its identity's.
+are retained, as is a receipt whose recorded name is not its identity's. An
+identity registered by more than one selection (for example, two marketplaces
+of one repository, one enabled and one disabled) is ambiguous: retire retains
+it, every readable registration's dependencies protect its providers, and
+`install` reports it as a conflict instead of installing it.
 Dependents retire before their providers: a provider stays while any installed
 receipt depends on it (from the receipt's recorded dependencies or its
 readable registration) or has dependencies that cannot be determined. A receipt
@@ -197,7 +201,11 @@ construction. Removal is application-owned: the selected generation's
 `install.py uninstall` runs the declared `[tool.copilot-extensions.application]
 remove` callback, which withdraws launchers and selection and reclaims the
 slot; configuration and data outside the slot are untouched. The receipt is
-deleted only after the selection marker and launchers are confirmed gone; an
+deleted only after the selection marker and launchers are confirmed gone and,
+under the lock, the decision is re-made against the latest records: the claim
+must still be this run's, the receipt exactly the one retired (a republished
+or newer receipt is never deleted), and no installed dependent or lease may
+name it; otherwise that installable fails and its receipt is kept. An
 application without a `remove` callback is retained. A removal that failed
 after withdrawing the selection is resumed from its retained workspace
 controls on the next retire. `--dry-run` writes nothing and reports the same
