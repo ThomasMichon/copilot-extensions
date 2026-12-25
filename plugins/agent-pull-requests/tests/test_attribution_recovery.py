@@ -15,6 +15,7 @@ import pytest
 
 from agent_pull_requests import __main__ as cli
 from agent_pull_requests import attribution_recovery as recovery
+from agent_pull_requests import attribution_recovery_ci
 from agent_pull_requests import protocol_gitea
 from agent_pull_requests.attribution_recovery_proof import RecoveryRefusal
 from agent_pull_requests.native_command import run_observation_command
@@ -28,7 +29,7 @@ _HEAD = "b" * 40
 _BASE = "c" * 40
 _BODY = "Original body  \r\n\r\n"
 _MARKER = f"<!-- agent-worktrees:source worktree=fixture machine=worker head={_OPENING} -->"
-_ACTOR = {"id": 29, "login": "fixture-user", "is_admin": False}
+_ACTOR = {"id": 29, "login": "fixture-user", "is_admin": False, "email": "private@example.invalid"}
 _WORKFLOW = ".gitea/workflows/metadata.yml"
 _CONTEXT = "checks/metadata"
 _WORKFLOW_CONTENT = f"""\
@@ -44,6 +45,10 @@ jobs:
       HEAD_SHA: ${{{{ github.event.pull_request.head.sha }}}}
     steps:
       - run: |
+          set -euo pipefail
+          WORK="$(mktemp -d)"
+          git clone --filter=tree:0 --no-checkout --single-branch --no-tags --branch main \\
+            "https://${{GIT_HOST}}/${{REPO}}.git" "$WORK"
           cd "$WORK"
           git fetch --filter=tree:0 --no-tags origin "$BASE_SHA" "$HEAD_SHA"
           git checkout --detach "$HEAD_SHA"
@@ -69,6 +74,8 @@ assert 'FIXTURE_SENSITIVE' not in os.environ
 event = json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_bytes())
 assert event['action'] == 'edited' and event['number'] == 7
 assert event['repository']['id'] == 11 and event['sender']['id'] == 29
+assert event['repository']['permissions'] == {{'admin': False, 'push': False, 'pull': False}}
+assert 'email' not in event['sender']
 pr = event['pull_request']
 assert pr['title'] == 'Original title' and pr['content_version'] == 3
 assert pr['head']['sha'] == {_HEAD!r}
@@ -99,6 +106,7 @@ class Forge:
     status_check_required: bool = True
     plaintext_at_open: bool = True
     modified_checker_on_head: bool = False
+    object_type: str = "file"
     edit_title_during_preflight: bool = False
 
     def http(
@@ -126,7 +134,7 @@ class Forge:
         if path == "/user":
             return 200, _ACTOR, {}
         if path == f"/repos/{_REPO}":
-            return 200, {"id": 11, "full_name": _REPO, "private": self.private}, {}
+            return 200, {"id": 11, "full_name": _REPO, "private": self.private, "permissions": {"push": True}}, {}
         if path == f"/repos/{_REPO}/branches/main":
             return 200, {"name": "main", "commit": {"id": _BASE}, "protected": True,
                          "user_can_push": False,
@@ -144,13 +152,20 @@ class Forge:
             "action": action, "number": 7, "repository": {"id": 11}, "pull_request": opening,
         }), encoding="utf-8")
 
-    def file(self, path: str, ref: str) -> dict[str, str]:
+    def file(self, path: str, ref: str) -> str:
         if path == _WORKFLOW:
-            return {"content": self.workflow_bytes}
+            return self.workflow_bytes
         assert path == "check.py"
         if ref == _HEAD and self.modified_checker_on_head:
-            return {"content": "raise SystemExit(0)\n"}
-        return {"content": self.checker_bytes}
+            return "raise SystemExit(0)\n"
+        return self.checker_bytes
+
+    def raw(self, method: str, url: str, **kwargs: Any) -> tuple[int, bytes, dict[str, str]]:
+        assert method == "GET"
+        path, ref = url.removeprefix(f"{_FORGE}/api/v1/repos/{_REPO}/raw/").split("?ref=")
+        assert ref in (_BASE, _HEAD)
+        headers = {"x-gitea-object-type": self.object_type} if self.object_type else {}
+        return 200, self.file(path, ref).encode(), headers
 
 
 @pytest.fixture
@@ -205,10 +220,7 @@ def forge(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Forge:
 
     monkeypatch.setattr(cli, "_watch_request", watch)
     monkeypatch.setattr(protocol_gitea, "resolve_driver_token", lambda config: ResolvedToken("synthetic-fixture"))
-    monkeypatch.setattr(
-        protocol_gitea.GiteaProtocolDriver, "get_file",
-        lambda self, repo, number, path, *, ref, **k: instance.file(path, ref),
-    )
+    monkeypatch.setattr(attribution_recovery_ci, "http_request", instance.raw)
     monkeypatch.setattr(recovery, "resolve_worktrees_prefix", lambda *a, **k: ["fixture-worktrees"])
     def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         if argv[0] == "fixture-worktrees":
@@ -308,6 +320,10 @@ def test_write_does_not_retry_or_echo_provider_content(
     ("wrong_checkout_ref", "unique isolated Python failure gate"),
     ("path_filtered", "cannot filter description edits"),
     ("opening_marker_present", "Original creation acknowledged a source marker"),
+    ("symlink_checker", "regular file"), ("unknown_file_type", "regular file"),
+    ("skipped_gate", "unique isolated Python failure gate"),
+    ("ignored_checkout_failure", "unique isolated Python failure gate"),
+    ("shell_override", "supported Bash checkout step"),
     ("foreign_event", "does not match this PR's identity"),
 ])
 def test_refusals_do_not_write(
@@ -373,6 +389,16 @@ def test_refusals_do_not_write(
             "opening_number": "7", "opening_policy": "plaintext", "opening_url": _URL,
             "opening_marker_state": "present-or-invalid",
         }
+    elif reason == "symlink_checker":
+        forge.object_type = "symlink"
+    elif reason == "unknown_file_type":
+        forge.object_type = ""
+    elif reason == "skipped_gate":
+        forge.workflow_bytes = _WORKFLOW_CONTENT.replace('          if ! "$PYTHON"', '          exit 0\n          if ! "$PYTHON"')
+    elif reason == "ignored_checkout_failure":
+        forge.workflow_bytes = _WORKFLOW_CONTENT.replace("set -euo pipefail", "set +e")
+    elif reason == "shell_override":
+        forge.workflow_bytes = _WORKFLOW_CONTENT.replace("- run: |", "- shell: bash -c {0}\n        run: |")
     elif reason == "foreign_event":
         event = json.loads(forge.event_path.read_bytes())
         event["pull_request"]["html_url"] = _URL.replace("forge.example.test", "other.example.test")

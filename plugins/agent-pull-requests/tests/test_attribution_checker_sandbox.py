@@ -19,7 +19,9 @@ _IMAGE = "sha256:" + "d" * 64
 _CONTAINER = "e" * 64
 
 
-@pytest.mark.parametrize("behavior", ["pass", "volumes", "timeout", "lost_create", "failed_start", "wrong_owner"])
+@pytest.mark.parametrize(
+    "behavior", ["pass", "volumes", "timeout", "lost_create", "failed_start", "wrong_owner", "interrupted"],
+)
 def test_checker_never_mounts_host_state_or_uses_network(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, behavior: str,
 ) -> None:
@@ -44,6 +46,8 @@ def test_checker_never_mounts_host_state_or_uses_network(
             raise subprocess.TimeoutExpired(argv, 30)
         if behavior == "failed_start":
             return subprocess.CompletedProcess(argv, 125, "", "")
+        if behavior == "interrupted":
+            raise KeyboardInterrupt
         return subprocess.CompletedProcess(argv, 0, "", "")
 
     monkeypatch.setattr(sandbox, "docker_command", lambda root: "/fixture/docker")
@@ -51,6 +55,9 @@ def test_checker_never_mounts_host_state_or_uses_network(
     monkeypatch.setenv("FIXTURE_SECRET", "synthetic")
     if behavior == "pass":
         assert sandbox.check_isolated(_IMAGE, b"pass", {"action": "edited"}, source_root=tmp_path)
+    elif behavior == "interrupted":
+        with pytest.raises(KeyboardInterrupt):
+            sandbox.check_isolated(_IMAGE, b"pass", {"action": "edited"}, source_root=tmp_path)
     else:
         detail = {
             "volumes": "declared volumes", "timeout": "did not finish",
@@ -78,7 +85,7 @@ def test_checker_never_mounts_host_state_or_uses_network(
     assert "FIXTURE_SECRET" not in options["env"]
     packet = json.loads(options["input_text"])
     assert base64.b64decode(packet["code"]) == b"pass"
-    if behavior in ("timeout", "failed_start"):
+    if behavior in ("timeout", "failed_start", "interrupted"):
         assert calls[3][0][3:5] == ["container", "inspect"]
         assert calls[3][0][-1] == _CONTAINER
         assert calls[4][0][3:] == ["rm", "--force", _CONTAINER]

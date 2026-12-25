@@ -5,12 +5,12 @@ from __future__ import annotations
 import hashlib
 import re
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 import yaml
 
 from .attribution_recovery_proof import RecoveryRefusal, mapping
-from .protocol_base import ResolvedToken
+from .protocol_base import ResolvedToken, http_request
 from .protocol_gitea import GiteaProtocolDriver
 from .repo_config import ResolvedRepoConfig
 
@@ -32,6 +32,18 @@ _CHECKOUT = (
     'git checkout --detach "$HEAD_SHA"\n'
     'test "$(git rev-parse HEAD)" = "$HEAD_SHA"\n'
 )
+_SETUP = re.compile(
+    r"^set -euo pipefail\n"
+    r'''WORK="\$\(mktemp -d\)"(?:; trap 'rm -rf "\$WORK"' EXIT)?\n'''
+    r"(?:git config --global --add safe.directory '\*'\n)?"
+    r"git clone --filter=tree:0 --no-checkout --single-branch --no-tags --branch [a-zA-Z0-9._/-]+ [ \t]*\\\n"
+    r'''[ \t]+"https://(?:x-access-token:\$\{GH_TOKEN\}@)?\$\{GIT_HOST\}/\$\{REPO\}\.git" "\$WORK"\n'''
+    + re.escape(_CHECKOUT)
+    + r'''(?:test "\$\(git rev-parse --is-shallow-repository\)" = false\n)?'''
+    r'''(?:git merge-base "\$BASE_SHA" "\$HEAD_SHA" >/dev/null\n)?'''
+    r"(?:PYTHON=python3\n)?"
+    r'''(?:command -v "\$PYTHON" >/dev/null 2>&1 \|\| PYTHON=python\n)?$'''
+)
 
 
 def _validate_path(path: Path) -> None:
@@ -42,16 +54,14 @@ def _validate_path(path: Path) -> None:
 def _forge_file(
     driver: GiteaProtocolDriver, config: ResolvedRepoConfig, token: ResolvedToken, path: Path, ref: str,
 ) -> bytes:
-    file = driver.get_file(
-        config.repo, None, path.as_posix(), ref=ref, max_bytes=_FILE_LIMIT + 1,
-        config=config, token=token,
+    endpoint = driver._api(config, f"{driver._repo_path(config.repo)}/raw/{quote(path.as_posix(), safe='/')}"
+                           f"?ref={quote(ref, safe='')}")
+    status, content, headers = http_request(
+        "GET", endpoint, headers=driver._headers(token, accept="application/octet-stream"),
+        max_bytes=_FILE_LIMIT + 1,
     )
-    text = file.get("content")
-    if not isinstance(text, str) or not text:
-        raise RecoveryRefusal("Expected a complete text file from the pinned repository revision")
-    content = text.encode("utf-8")
-    if len(content) > _FILE_LIMIT:
-        raise RecoveryRefusal("Pinned workflow, checker or policy file exceeds recovery limit")
+    if status != 200 or headers.get("x-gitea-object-type") != "file" or not 0 < len(content) <= _FILE_LIMIT:
+        raise RecoveryRefusal("Expected a bounded regular file at both pinned repository revisions")
     return content
 
 
@@ -63,6 +73,8 @@ def _paired_file(
         base_bytes = _forge_file(driver, config, token, path, base)
         if head == base or _forge_file(driver, config, token, path, head) == base_bytes:
             return base_bytes
+    except RecoveryRefusal:
+        raise
     except (OSError, RuntimeError, ValueError):
         pass
     raise RecoveryRefusal("The PR head and trusted base must contain identical workflow and checker files")
@@ -70,6 +82,17 @@ def _paired_file(
 
 def _working_directory_override(data: dict[str, object]) -> bool:
     return "working-directory" in data or "working-directory" in mapping(mapping(data.get("defaults")).get("run"))
+
+
+def _shell_override(data: dict[str, object]) -> bool:
+    return any(
+        "shell" in options and options["shell"] != "bash"
+        for options in (data, mapping(mapping(data.get("defaults")).get("run")))
+    )
+
+
+def _drop_comments(text: str) -> str:
+    return "".join(f"{line}\n" for line in text.splitlines() if line.strip() and not line.lstrip().startswith("#"))
 
 
 def _checker_for_status(run: str, context: str) -> str | None:
@@ -83,27 +106,25 @@ def _checker_for_status(run: str, context: str) -> str | None:
     ))
     if len(functions) != 1:
         return None
+    setup = _drop_comments(before[:functions[0].start()])
+    if not _SETUP.fullmatch(setup) or _drop_comments(before[functions[0].end():]):
+        return None
     status_body = functions[0]["body"]
     # This supported step explicitly posts failure on the checker's nonzero exit.
     # The status flag comes from the same function's first argument.
-    if not re.search(
-        r'''local state="\$1"[^\n]*\n[ \t]+curl -fsS -X POST[ \t]*\\\n'''
-        r"[ \t]+" + re.escape(_STATUS_ENDPOINT) + r'''[ \t]*\\\n[\s\S]*?'''
-        r'''-d "\$\(printf '\{"state":"%s","context":"'''
-        + re.escape(context) + r'''".*?}'(?:[ \t]*\\\n)?\s+"\$state"''',
+    if not re.fullmatch(
+        r'''[ \t]+local state="\$1" (?P<desc>desc|description)="\$2"\n'''
+        r'''[ \t]+curl -fsS -X POST[ \t]*\\\n[ \t]+''' + re.escape(_STATUS_ENDPOINT)
+        + r'''[ \t]*\\\n(?:[ \t]+-H "[A-Za-z0-9 ${}:_/-]+"[ \t]*\\\n)*'''
+        r'''[ \t]+-d "\$\(printf '\{"state":"%s","context":"''' + re.escape(context)
+        + r'''","description":"%s"(?:,"target_url":"%s")?}'(?:[ \t]*\\\n)?\s+'''
+        r'''"\$state" "\$(?P=desc)"(?: "\$RUN_URL")?\)"(?:[ \t]*\\\n[ \t]+>/dev/null)?\n''',
         status_body,
     ):
         return None
     if re.search(r"\b(?:GIT_HOST|REPO|BASE_SHA|HEAD_SHA)=", run):
         return None
-    if gate[1] == '"$PYTHON"' and 'PYTHON=python3' not in before.splitlines():
-        return None
-    cd_commands = re.findall(r"^[ \t]*cd[ \t]+(.*)$", before, re.MULTILINE)
-    if (
-        cd_commands != ['"$WORK"'] or before.count(_CHECKOUT) != 1
-        or re.search(r"^\s*git\s+(?:checkout|switch|reset|restore|read-tree|worktree)\b",
-                     before.split(_CHECKOUT, 1)[1], re.MULTILINE)
-    ):
+    if gate[1] == '"$PYTHON"' and 'PYTHON=python3' not in setup.splitlines():
         return None
     return gate[2]
 
@@ -150,6 +171,8 @@ def checker_code(
                 continue
             if any(_working_directory_override(layer) for layer in (document, job, step)):
                 raise RecoveryRefusal("Required attribution workflow has a working-directory override")
+            if any(_shell_override(layer) for layer in (document, job, step)):
+                raise RecoveryRefusal("Required attribution workflow must use the supported Bash checkout step")
             if any(key in layer for layer in (job, step) for key in ("if", "continue-on-error")):
                 raise RecoveryRefusal("Required attribution workflow has a conditional or non-blocking checker")
             endpoint = urlsplit(config.api_base)

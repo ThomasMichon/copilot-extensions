@@ -35,6 +35,9 @@ _MARKER = re.compile(
     rf"<!-- agent-worktrees:source worktree=({FIELD.pattern}) machine={FIELD.pattern}"
     r" head=([0-9a-f]{40}) -->"
 )
+_ACTIONS_PRIVATE_USER_FIELDS = frozenset({
+    "email", "login_name", "source_id", "last_login", "language", "is_admin", "active", "prohibit_login",
+})
 
 
 def _read(
@@ -130,6 +133,10 @@ def _required_branch(
         raise RecoveryRefusal("The observed target branch does not require the selected CI status")
 
 
+def _actions_actor(value: object) -> dict[str, Any]:
+    return {key: field for key, field in mapping(value).items() if key not in _ACTIONS_PRIVATE_USER_FIELDS}
+
+
 def _recover(args: argparse.Namespace) -> dict[str, object]:
     if args.confirm and (args.expected_revision is None or not args.confirmation):
         raise RecoveryRefusal("--confirm requires --expected-revision and --confirmation from a verified dry run")
@@ -188,8 +195,15 @@ def _recover(args: argparse.Namespace) -> dict[str, object]:
     # Gitea Actions' IssueChangeContent notifier omits webhook-only changes.body.from.
     checker = check_isolated(args.checker_image, checker_bytes, {
         "action": "edited", "number": number, "requested_reviewer": None,
-        "pull_request": {**live, "body": composed, "content_version": revision + 1, "updated_at": at},
-        "repository": repository, "sender": actor,
+        "pull_request": {
+            **live, "user": _actions_actor(live.get("user")), "body": composed,
+            "content_version": revision + 1, "updated_at": at,
+        },
+        "repository": {
+            **repository, "owner": _actions_actor(repository.get("owner")),
+            "permissions": {"admin": False, "push": False, "pull": False},
+        },
+        "sender": _actions_actor(actor),
     }, source_root=root)
     confirmation = hashlib.sha256(json.dumps([
         _RECEIPT_SCHEMA, url, repo_id, live["id"], args.worktree, actor["id"], login,

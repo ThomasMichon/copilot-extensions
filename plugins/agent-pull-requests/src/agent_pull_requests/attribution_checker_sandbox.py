@@ -138,18 +138,19 @@ def check_isolated(image: str, code: bytes, event: dict[str, Any], *, source_roo
             if created.returncode or not re.fullmatch(r"[a-f0-9]{64}", candidate):
                 raise OSError
             container = candidate
-        except CheckerCleanupPending:
-            raise
-        except (OSError, RuntimeError, subprocess.SubprocessError, ValueError):
-            settle_container()
-            raise RecoveryRefusal("Checker container creation was not confirmed; no checker or PR write started") from None
-        try:
             run = docker_call("start", "--attach", "--interactive", container, input_text=packet, timeout=30)
         except CheckerCleanupPending:
             raise
+        except KeyboardInterrupt:
+            settle_container()
+            raise
         except (OSError, RuntimeError, subprocess.SubprocessError, ValueError):
             settle_container()
-            raise RecoveryRefusal("Checker sandbox did not finish; no PR write attempted") from None
+            message = (
+                "Checker sandbox did not finish; no PR write attempted" if container else
+                "Checker container creation was not confirmed; no checker or PR write started"
+            )
+            raise RecoveryRefusal(message) from None
         if run.returncode:
             settle_container()
             raise RecoveryRefusal("The required CI attribution checker rejected the proposed description or could not run")
