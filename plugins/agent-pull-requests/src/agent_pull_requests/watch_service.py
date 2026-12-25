@@ -87,7 +87,7 @@ class WatchService:
         native_read_concurrency: int | None = None,
         native_read_burst_limit: int | None = None,
         native_read_pacing_seconds: float | None = None,
-        min_wake_interval: float = 5.0,
+        min_wake_interval: float = 15.0,
         stale_reminders: Mapping[str, Any] | None = None,
         passive_status: bool = False,
     ) -> None:

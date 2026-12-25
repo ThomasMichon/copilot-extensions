@@ -185,13 +185,20 @@ worker, and steering never edits a worker's records.
 
 ## 2. Freeze a roster and reconstruct purpose
 
-Use supplied topology and workspace/session readers, not machine-name guesses,
-titles or private implementation databases. The optional
+Prefer supplied topology and workspace/session readers over ad-hoc guesses,
+titles, or stale caches. The optional
 [fabric reader recipe](references/fabric-readers.md) names existing adapters;
 missing adapters remain unavailable, not installation instructions. Inventory
 worktrees per project on each host with the native `fleet` or `list --json`
-reader and its derived `state`, never a session-history sweep. A project or
-host that was not read is a coverage gap, not zero active work.
+reader and its derived `state`. A project or host that was not read is a
+coverage gap, not zero active work. **Fallback when formal front doors fail:**
+when a formal front-door reader or transport (`agent-bridge`, PR service,
+central ledger) fails, times out, or returns incomplete data, the monitor is
+explicitly authorized to perform read-only fallback inspection of host/service
+internals (managed SSH, container/service status and logs, queue/cache state,
+terminal panes, and session transcripts) and use fallback reach-out paths to
+contact agents, while partnering with the infrastructure maintainer to restore
+the formal front doors and returning to them once healthy.
 
 **Targets are worktrees, not machines.** A recurring fleet charter targets
 every worktree of the monitor's own harness repository that has an assigned

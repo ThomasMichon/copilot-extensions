@@ -157,7 +157,7 @@ def register_core_parsers(
     wait.add_argument("--number", default=None, type=int, help="pull request number (default: active worktree PR)")
     wait.add_argument("--until", default=None, help="comma-list of transitions or 'any' (worktree pr-watch mode)")
     wait.add_argument("--since", default=None, help="baseline watch cursor (worktree pr-watch mode)")
-    wait.add_argument("--interval", type=float, default=15.0, help="poll interval in seconds")
+    wait.add_argument("--interval", type=float, default=30.0, help="poll interval in seconds")
     wait.add_argument("--timeout", type=float, default=600.0, help="give up after this many seconds")
     wait.add_argument(
         "--direct",
@@ -177,6 +177,13 @@ def register_core_parsers(
     for command in (status, wait):
         command.add_argument("--master-config", default=None, help="master federation JSON path")
     return status, create, merge, wait
+
+
+def next_wait_sleep(interval: float, unchanged_polls: int) -> float:
+    """Gently relax long unchanged polls (up to 60s) to ease forge API quota pressure."""
+    if interval >= 10.0 and unchanged_polls >= 2:
+        return min(max(interval, 60.0), interval * (1.5 if unchanged_polls < 4 else 2.0))
+    return interval
 
 
 def register_worktree_author_parsers(

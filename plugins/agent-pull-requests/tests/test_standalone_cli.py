@@ -1669,3 +1669,52 @@ def test_isolate_env_overrides_ambient_worktrees_root_and_preserves_gates(
     assert os.environ.get("AGENT_WORKTREES_HOME") == str(home / ".agent-worktrees")
     assert "COPILOT_EXTENSIONS_CONTEXT" not in os.environ
     assert "COPILOT_EXTENSIONS_DURABLE_HOME" not in os.environ
+
+
+def test_run_wait_defaults_to_30s_and_backs_off_on_unchanged_polls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Long unchanged wait polls gently back off from 30s -> 45s -> 60s and reset on change."""
+    import argparse
+
+    from agent_pull_requests import standalone_cli
+
+    clock = [1000.0]
+    sleeps: list[float] = []
+    polls = [0]
+
+    monkeypatch.setattr(standalone_cli.time, "monotonic", lambda: clock[0])
+
+    def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        clock[0] += seconds
+
+    def fake_status(_repo: str, _number: int) -> dict[str, Any]:
+        polls[0] += 1
+        # First 6 polls unchanged -> 30, 30, 45, 45, 60; poll 7 changes checks -> resets to 30;
+        # poll 8 merges -> exits.
+        if polls[0] <= 6:
+            return {"state": "OPEN", "merged": False, "head_sha": "a" * 40, "checks_state": "pending"}
+        if polls[0] == 7:
+            return {"state": "OPEN", "merged": False, "head_sha": "a" * 40, "checks_state": "success"}
+        return {"state": "MERGED", "merged": True, "head_sha": "a" * 40, "checks_state": "success"}
+
+    args = argparse.Namespace(
+        repo="example/repo",
+        number=42,
+        protocol="github",
+        api_base="",
+        perspective="author",
+        config=None,
+        worktrees_command=None,
+        until="merged",
+        since=None,
+        timeout=600.0,
+        direct=True,
+        json=True,
+    )
+    rc = standalone_cli.run_wait(
+        args, state_root=tmp_path, status_override=fake_status, sleep_fn=fake_sleep,
+    )
+    assert rc == 0
+    assert sleeps == [30.0, 30.0, 45.0, 45.0, 60.0, 60.0, 30.0]
