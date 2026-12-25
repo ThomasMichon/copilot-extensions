@@ -12,12 +12,16 @@ import tempfile
 from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
+from typing import TYPE_CHECKING, cast
 
 import pytest
 
 from agent_vault import cache, cli, config, registry_copy, registry_credential, service_cache
 from agent_vault.credential_reads import CredentialRead
 from agent_vault.registry_bindings import RegistryError
+
+if TYPE_CHECKING:
+    from agent_vault.service import VaultService
 
 HOST = "registry.example.test"
 REPO = f"{HOST}/team/candidate"
@@ -108,7 +112,7 @@ def test_policy_is_native_enabled_and_unambiguous(owner: Path) -> None:
 
 def test_list_store_and_erase_do_not_consume_or_expose_inputs() -> None:
     class Unreadable(io.BytesIO):
-        def read(self, size: int = -1) -> bytes:
+        def read(self, size: int | None = -1) -> bytes:
             pytest.fail("mutating or inventory request read stdin")
 
     assert registry_credential.request("list", Unreadable()) == b"{}\n"
@@ -199,7 +203,8 @@ def test_non_persisting_service_read_never_unlocks_or_populates(
         _check_password_ttl=lambda: None,
     )
     assert service_cache.read(
-        service, object(), "synthetic.kdbx", ENTRY, "password", "", False, persist=False,
+        cast("VaultService", service), cast("cache.PersistentCache", object()),
+        "synthetic.kdbx", ENTRY, "password", "", False, persist=False,
     ) == (None if locked else FAKE)
     assert not service.cache and not service._credential_generations
 
