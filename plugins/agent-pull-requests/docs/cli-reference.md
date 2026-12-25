@@ -301,7 +301,9 @@ is passed.
 agent-pull-requests wait --repo <owner/repo> --number <n> [--interval <s>] [--timeout <s>] [--direct] [--json]
 ```
 
-Polls `status` (default 15s interval, 600s timeout) until the pull request
+Polls `status` (default 30s base interval, backing off to 45s and 60s while the
+observed cursor is unchanged and resetting to the base interval on any cursor
+change; 600s timeout) until the pull request
 reaches a terminal state (`MERGED` or `CLOSED`). Exit codes: `0` merged,
 `1` closed without merging (or a status error), `3` timed out while still
 open. Pass `--direct` to bypass the federated master cache and poll the forge

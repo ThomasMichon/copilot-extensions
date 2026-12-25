@@ -422,3 +422,33 @@ def test_mid_sweep_invalidations_wait_for_post_completion_cooldown_and_coalesce(
             await svc.close(timeout=5.0)
 
     asyncio.run(scenario())
+
+
+def test_watch_service_default_cadence_honors_15s_wake_floor(tmp_path: Path) -> None:
+    """Default WatchService interval (30s) exceeds default min_wake_interval (15s)
+    so omitted-argument construction preserves the 15s early-wake cooldown."""
+    now = 1_700_000_000
+    store = ReplayStore(tmp_path / "defaults", "ns-defaults", clock=lambda: now)
+    scope = ConsumerScope("consumer-1", "acc-1", "owner/project")
+    binding = WatchScopeBinding("caller-1", "project", scope)
+    obs = NativeObservationBinding("acc-1", "owner/project", sys.executable)
+
+    async def _token() -> str:
+        return "tok"
+
+    svc = WatchService(
+        store,
+        fleet="fleet-a",
+        gateway="gw-a",
+        slot="slot-a",
+        bindings=(binding,),
+        observations=(obs,),
+        gateway_origin="https://gateway.example",
+        access_token_callback=_token,
+        proof_key=object(),
+        authority=lambda: now + 3600,
+        checkpoint=lambda: None,
+    )
+    assert svc.interval == 30.0
+    assert svc._min_wake_interval == 15.0
+    assert svc.interval > svc._min_wake_interval

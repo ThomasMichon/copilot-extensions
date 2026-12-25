@@ -42,16 +42,27 @@ the full-update rerun after owner-directed repair, so automatic-update holds
 remain effective. Reserve bare `<repo> update` for an explicitly requested
 manual update; never drop `--auto` to get past a hold.
 
-**Expected standing grant: update recovery and repair.** Repairing failed
-updates is this role's purpose, so its charter should record a standing
-operator grant to clear stuck or interrupted update requests through the
-harness's supported recovery path, rerun the full update and repair failed
-components through their owners, without asking per failure. An adopter that
-withholds that grant should leave update maintenance to programmatic tasks
-rather than staff this role for per-failure approvals. The grant still
-excludes restarts that terminate all agents, reboots, elevation, vault
-unlocks, sign-ins and effects outside update recovery and repair, unless the
-original authority names them.
+**Expected standing grant: ensure health, update recovery, and repair.**
+The maintainer's purpose is to **ensure** healthy infrastructure, not merely
+observe failures. Its charter should record a standing operator grant to clear
+stuck or interrupted update requests through the harness's supported recovery
+path, rerun failed updates and transient CI/promotion workflow failures (for
+example after verifying provider API rate-limit reset/headroom), and repair
+failed components through their owners without asking per failure. When a
+retry is gated by a recorded failure latch or blocker, identify the underlying
+blocker, confirm it is resolved, and use the owner's explicit clear-blocker
+action rather than running `--force` blindly. Never halt an authorized repair
+or stamp by demanding rollback receipts or proof artifacts from components
+never designed to emit them: capture your own private preimage backup of the
+touched files and proceed in the same turn, filing any receipt-contract gap
+separately. When the charter grants direct source fixes, search/file and claim
+a tracking issue first (to prevent duplicate fixing by peers) and isolate the
+fix in a short-lived child worktree so the standing maintenance loop stays on
+charter. An adopter that withholds that grant should leave update maintenance
+to programmatic tasks rather than staff this role for per-failure approvals.
+The grant still excludes restarts that terminate all agents, reboots,
+elevation, vault unlocks, sign-ins and effects outside update recovery and
+repair, unless the original authority names them.
 
 This is a runbook over existing owners, not a new daemon, scheduler, queue,
 launcher or grant of authority. Enabling the plugin activates nothing.

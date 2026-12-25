@@ -1,0 +1,9 @@
+{
+  "comment": "Reduce default GitHub API polling pressure: raise wait --interval to 30s with progressive steady-state backoff up to 60s and raise WatchService default min_wake_interval to 15s.",
+  "changes": [
+    {
+      "plugin": "agent-pull-requests",
+      "type": "patch"
+    }
+  ]
+}

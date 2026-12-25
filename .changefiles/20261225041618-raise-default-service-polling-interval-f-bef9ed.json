@@ -1,0 +1,9 @@
+{
+  "comment": "Raise default service polling interval from 5s to 30s in HostConfig and LocalHostConfig so omitted-interval deployments honor the 15s wake floor.",
+  "changes": [
+    {
+      "plugin": "services/pr",
+      "type": "patch"
+    }
+  ]
+}

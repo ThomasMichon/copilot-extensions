@@ -103,7 +103,7 @@ The trusted launch owner supplies an absolute JSON configuration reference:
       ]
     }
   ],
-  "interval": 5,
+  "interval": 30,
   "operation_seconds": 60,
   "drain_timeout": 60
 }
