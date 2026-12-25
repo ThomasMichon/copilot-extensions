@@ -105,6 +105,28 @@ def enforce_driver_mutation(
     )
 
 
+def _slug_from_remote_url(raw: object) -> str:
+    if not isinstance(raw, str):
+        return ""
+    text = raw.strip().rstrip("/")
+    if not text:
+        return ""
+    if text.endswith(".git"):
+        text = text[:-4]
+    if "/_git/" in text:
+        prefix, repo_name = text.rsplit("/_git/", 1)
+        proj = prefix.rsplit("/", 1)[-1]
+        return f"{proj}/{repo_name}" if proj and repo_name else repo_name
+    if ":" in text and "://" not in text:
+        text = text.split(":", 1)[1]
+    elif "://" in text:
+        text = text.split("://", 1)[1]
+        if "/" in text:
+            text = text.split("/", 1)[1]
+    parts = [p for p in text.strip("/").split("/") if p]
+    return "/".join(parts[-2:]) if len(parts) >= 2 else (parts[0] if parts else "")
+
+
 def _shadow_only_from_config_file(path_raw: object, repo: str) -> tuple[str, bool]:
     from pathlib import Path
 
@@ -135,10 +157,17 @@ def _shadow_only_from_config_file(path_raw: object, repo: str) -> tuple[str, boo
             if not isinstance(pr_sec, dict):
                 continue
             entry_repo = str(pr_sec.get("repository") or "").strip()
+            remote_slugs = {
+                _slug_from_remote_url(entry.get(fld)).casefold()
+                for fld in ("remote_url", "url", "remote")
+            }
+            remote_slugs.discard("")
             if (
                 key == "pr-worker"
-                or (isinstance(key, str) and key.casefold() == repo_cf)
-                or (entry_repo and entry_repo.casefold() == repo_cf)
+                or (not repo_cf and len(repos) == 1)
+                or (isinstance(key, str) and repo_cf and key.casefold() == repo_cf)
+                or (entry_repo and repo_cf and entry_repo.casefold() == repo_cf)
+                or (repo_cf and repo_cf in remote_slugs)
             ):
                 candidates.append(pr_sec)
     provider = ""
@@ -151,11 +180,13 @@ def _shadow_only_from_config_file(path_raw: object, repo: str) -> tuple[str, boo
     return provider, False
 
 
-def resolve_local_shadow_only(args: Any, provider: str = "") -> tuple[str, bool]:
+def resolve_local_shadow_only(
+    args: Any, provider: str = "", *, repo_override: str = "",
+) -> tuple[str, bool]:
     """Resolve target repository ``(provider, shadow_only)`` from local config/env."""
     from pathlib import Path
 
-    repo = str(getattr(args, "repo", "") or "").strip()
+    repo = (repo_override or str(getattr(args, "repo", "") or "")).strip()
     cfg_provider, cfg_shadow = _shadow_only_from_config_file(getattr(args, "config", None), repo)
     eff_provider = provider or cfg_provider
     if cfg_shadow:
@@ -182,7 +213,6 @@ def resolve_local_shadow_only(args: Any, provider: str = "") -> tuple[str, bool]
 _NATIVE_MUTATION_ACTIONS: dict[str, str] = {
     "close": "close_pr",
     "abandon": "close_pr",
-    "complete": "complete_pr",
     "ready": "mark_ready",
     "update": "update_pull",
     "nudge": "request_review",
@@ -195,7 +225,11 @@ _NATIVE_MUTATION_ACTIONS: dict[str, str] = {
 }
 
 
-def preflight_native_mutation(args: Any) -> None:
+def preflight_native_mutation(
+    args: Any,
+    *,
+    launch: list[str] | None = None,
+) -> None:
     """Enforce shadow_only before native mutation dispatch or ledger admission."""
     cmd = str(getattr(args, "command", "") or "")
     action = _NATIVE_MUTATION_ACTIONS.get(cmd)
@@ -205,7 +239,18 @@ def preflight_native_mutation(args: Any) -> None:
         return
     if cmd == "create" and getattr(args, "no_open", False):
         return
-    provider, local_shadow = resolve_local_shadow_only(args)
+    repo_override = ""
+    if not str(getattr(args, "repo", "") or "").strip() and launch and not is_shadow_only_enabled():
+        from . import worktree_author
+
+        try:
+            active_repo, _ = worktree_author.resolve_active_pr(
+                args, launch, worktree_author._peer_run_kwargs(args),
+            )
+            repo_override = active_repo
+        except Exception:
+            repo_override = ""
+    provider, local_shadow = resolve_local_shadow_only(args, repo_override=repo_override)
     vote: int | None = None
     if cmd == "review" and provider == "azure-devops":
         from .protocol_base import ADO_VERDICT_VOTE_CODES

@@ -267,11 +267,14 @@ def run(
     if is_wt_fallback:
         if args.command == "push":
             return worktree_author.run_worktree_push(args, prefix_factory=prefix_factory)
-        if args.command in ("comment", "review", "ready", "nudge", "complete", "abandon"):
+        if args.command in ("comment", "review", "ready", "nudge", "abandon"):
             from .shadow_only import preflight_native_mutation
 
             try:
-                preflight_native_mutation(args)
+                wt_launch = worktree_author.resolve_worktrees_prefix(
+                    args, prefix_factory=prefix_factory, command_path_fn=command_path,
+                )
+                preflight_native_mutation(args, launch=wt_launch)
             except (ValueError, RuntimeError) as exc:
                 if args.json:
                     print(json.dumps({"error": str(exc), "repo": getattr(args, "repo", None)}))
@@ -293,7 +296,10 @@ def run(
         from .shadow_only import preflight_native_mutation
 
         try:
-            preflight_native_mutation(args)
+            upd_launch = worktree_author.resolve_worktrees_prefix(
+                args, prefix_factory=prefix_factory, command_path_fn=command_path,
+            )
+            preflight_native_mutation(args, launch=upd_launch)
             push_proc = worktree_author.run_worktree_push_captured(
                 args, prefix_factory=prefix_factory,
             )

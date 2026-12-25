@@ -203,3 +203,88 @@ def test_native_cli_update_with_push_and_metadata_preflights_before_push(
     out = json.loads(capsys.readouterr().out)
     assert SHADOW_ONLY_ERROR_CODE in out["error"]
 
+
+def test_complete_stays_unblocked_and_remote_url_config_and_active_pr_resolve(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # 1) Local post-merge `complete` is allowed even when AGENT_PULL_REQUESTS_SHADOW_ONLY=1.
+    monkeypatch.setenv(SHADOW_ONLY_ENV, "1")
+    called_complete: list[str] = []
+
+    def _record_complete(args: argparse.Namespace, **_k: Any) -> int:
+        called_complete.append(str(args.command))
+        return 0
+
+    monkeypatch.setattr(worktree_author, "run_worktree_simple", _record_complete)
+    ns_complete = argparse.Namespace(
+        command="complete",
+        repo=None,
+        number=None,
+        config=None,
+        json=True,
+        out_format=None,
+        dry_run=False,
+        push=False,
+        workspace=None,
+        head=None,
+        expected_head=None,
+        expected_branch=None,
+        operation_id=None,
+        claimant_dir=None,
+    )
+    assert native_cli.run(ns_complete) == 0
+    assert called_complete == ["complete"]
+
+    # 2) Explicit Worktrees config keyed by project name + remote_url (no pr.repository)
+    #    is honored when worktree-mode command omits --repo and resolves active PR destination.
+    monkeypatch.delenv(SHADOW_ONLY_ENV, raising=False)
+    cfg_file = tmp_path / "wt-config.yaml"
+    cfg_file.write_text(
+        "repos:\n"
+        "  my-project:\n"
+        "    remote_url: https://github.com/octo/foreign-shadow.git\n"
+        "    pr:\n"
+        "      provider: github\n"
+        "      shadow_only: true\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        worktree_author,
+        "resolve_worktrees_prefix",
+        lambda *_a, **_k: ["/fake/agent-worktrees"],
+    )
+    monkeypatch.setattr(
+        worktree_author,
+        "resolve_active_pr",
+        lambda *_a, **_k: ("octo/foreign-shadow", 99),
+    )
+    monkeypatch.setattr(
+        worktree_author,
+        "run_worktree_simple",
+        lambda *_a, **_k: pytest.fail("worktree-mode review targeting foreign shadow repo must refuse"),
+    )
+    ns_rev = argparse.Namespace(
+        command="review",
+        repo=None,
+        number=None,
+        config=str(cfg_file),
+        json=True,
+        out_format=None,
+        dry_run=False,
+        push=False,
+        workspace=None,
+        head=None,
+        expected_head=None,
+        expected_branch=None,
+        operation_id=None,
+        event="APPROVED",
+        body="lgtm",
+        body_file=None,
+        claimant_dir=None,
+    )
+    assert native_cli.run(ns_rev) == 1
+    out = json.loads(capsys.readouterr().out)
+    assert SHADOW_ONLY_ERROR_CODE in out["error"]
+

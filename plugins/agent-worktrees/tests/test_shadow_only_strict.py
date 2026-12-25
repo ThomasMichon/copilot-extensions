@@ -205,3 +205,35 @@ def test_create_pr_uses_actual_destination_repo_shadow_only_policy(
     assert SHADOW_ONLY_ERROR_CODE not in res2.get("error", "")
     assert "Worktree path not found" in res2["error"]
 
+    # 3) Caller auto_open=True + shadow-only destination with auto_open=False -> REFUSED!
+    shadow_auto_off = cfg.RepoConfig(
+        anchor=str(tmp_path / "shadow2"), worktree_root=str(wt_root), default_branch="main",
+        pr=cfg.PRConfig(enabled=True, provider="github", auto_open=False, shadow_only=True),
+    )
+    monkeypatch.setattr(
+        pr_config,
+        "resolve_repo_config_for_slug",
+        lambda _c, slug: (
+            pr_config.ForeignRepoResolution(shadow_auto_off, "shadow2")
+            if slug == "octo/shadow-auto-off"
+            else pr_config.ForeignRepoResolution(None)
+        ),
+    )
+    res3 = pr_ops.create_pr("missing-wt", live_caller_cfg, title="T", target_repo="octo/shadow-auto-off", open_pr=None)
+    assert SHADOW_ONLY_ERROR_CODE in res3["error"]
+
+    # 4) Terminal shadow-only tracked PR or new=True does not block a fresh live destination.
+    from agent_worktrees import tracking
+
+    merged_pr = tracking.PRRecord(number=1, repo="octo/shadow-auto-off", state="merged", provider="github")
+
+    class _FakeRec:
+        def active_pr(self) -> tracking.PRRecord:
+            return merged_pr
+
+    monkeypatch.setattr(pr_ops, "_load_record_or_none", lambda _wid: _FakeRec())
+    res4 = pr_ops.create_pr("wt-hist", live_caller_cfg, title="Fresh", open_pr=True)
+    assert SHADOW_ONLY_ERROR_CODE not in res4.get("error", "")
+    assert "Worktree path not found" in res4["error"]
+
+

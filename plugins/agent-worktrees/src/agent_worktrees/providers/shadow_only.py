@@ -341,18 +341,27 @@ def pr_create_shadow_preflight(
     open_pr: bool | None,
     dry_run: bool,
     base: dict[str, Any],
+    new: bool = False,
 ) -> dict[str, Any] | None:
     """Enforce shadow_only for ``create_pr`` using the actual destination's PR policy."""
     if dry_run:
         return None
+    caller_pr = getattr(getattr(config, "default_repo", None), "pr", None)
+    want_open = bool(getattr(caller_pr, "auto_open", False)) if open_pr is None else open_pr
+    if not want_open:
+        return None
     dest_repo = (target_repo or "").strip()
-    if not dest_repo and worktree_id:
+    if not dest_repo and not new and worktree_id:
         try:
-            from .. import pr_ops
+            from .. import pr_ops, tracking
 
             rec = pr_ops._load_record_or_none(worktree_id)
             active = rec.active_pr() if rec is not None else None
-            if active is not None and active.repo:
+            if (
+                active is not None
+                and not tracking._pr_is_terminal(active)
+                and active.repo
+            ):
                 dest_repo = active.repo.strip()
         except Exception:
             dest_repo = ""
@@ -360,9 +369,6 @@ def pr_create_shadow_preflight(
         dest_pr = resolve_target_pr_policy(config, dest_repo)
     except ProviderError as exc:
         return {**base, "error": str(exc)}
-    want_open = bool(getattr(dest_pr, "auto_open", False)) if open_pr is None else open_pr
-    if not want_open:
-        return None
     try:
         enforce_mutation_allowed(
             "create_pr",

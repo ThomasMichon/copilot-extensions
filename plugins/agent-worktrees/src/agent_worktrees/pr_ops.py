@@ -442,7 +442,7 @@ def create_pr(
         )}
 
     from .providers import shadow_only as _so
-    if (shadow_block := _so.pr_create_shadow_preflight(config, target_repo, worktree_id=worktree_id, open_pr=open_pr, dry_run=dry_run, base=base)) is not None:
+    if (shadow_block := _so.pr_create_shadow_preflight(config, target_repo, worktree_id=worktree_id, open_pr=open_pr, dry_run=dry_run, base=base, new=new)) is not None:
         return shadow_block
 
     worktree_path = tracking.resolve_worktree_path(worktree_id, repo.worktree_root)
