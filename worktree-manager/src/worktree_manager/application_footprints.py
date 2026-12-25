@@ -526,11 +526,14 @@ def install(
     applications: tuple[Application, ...], *, stage: bool, deadline: float,
     prepared: tuple[Any, str] | None = None,
     activation: Mapping[str, Mapping[str, str]] | None = None,
+    installed_roots: Mapping[str, Path] | None = None,
 ) -> None:
     """App setup owns environment construction, selection and actual readiness.
 
     ``activation`` adds environment to the named application's activation setup
-    only; no other application's setup inherits it.
+    only; no other application's setup inherits it. ``installed_roots`` binds
+    already-installed dependencies' root environments for every setup without
+    rebuilding or activating them.
     """
     from update_driver import participant_environment
     from .application_install_phase import run_phase
@@ -542,6 +545,10 @@ def install(
     construction = runtime._runtime_component("versioned_runtime_construction")
     process = installer.engine
     roots = {app.environment: str(app.root) for app in applications if app.environment}
+    for variable, root in (installed_roots or {}).items():
+        if variable in roots or any(app.root == root for app in applications):
+            raise ValueError(f"installed root binding {variable} overlaps an application in this footprint")
+        roots[variable] = str(root)
 
     def remaining() -> float:
         value = deadline - time.monotonic()
@@ -681,6 +688,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--stage", action="store_true")
     parser.add_argument("--apply", action="store_true")
     parser.add_argument("--timeout", type=float, default=1800.0)
+    parser.add_argument("--root-binding", action="append", default=[], metavar="VARIABLE=ROOT", help=(
+        "bind an already-installed dependency's root environment for setup; never rebuilt or activated"
+    ))
     arguments = list(sys.argv[1:] if argv is None else argv)
     args = parser.parse_args(arguments)
     if not math.isfinite(args.timeout) or not 0 < args.timeout <= 7200:
@@ -691,10 +701,21 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--source installs stage only: add --stage")
     footprint = args.footprint.expanduser().absolute()
     apps_root = (args.apps_root or Path.home() / ".copilot-extensions" / "apps").expanduser().absolute()
+    installed_roots: dict[str, Path] = {}
+    for binding in args.root_binding:
+        variable, _, root = str(binding).partition("=")
+        if (
+            not re.fullmatch(r"[A-Z][A-Z0-9_]*(?:_ROOT|_HOME|_INSTALL_DIR)", variable)
+            or variable in installed_roots or not root or Path(root).parent != apps_root
+        ):
+            parser.error("--root-binding needs a unique VARIABLE=<apps-root>/<app> for an installed application")
+        installed_roots[variable] = Path(root)
     normalized = [
         str(footprint), "--apps-root", str(apps_root), "--timeout", str(args.timeout),
         *(["--source"] if args.source else []),
         *(flag for name in args.app for flag in ("--app", name)),
+        *(flag for variable, root in sorted(installed_roots.items())
+          for flag in ("--root-binding", f"{variable}={root}")),
         *(["--stage"] if args.stage else []), *(["--apply"] if args.apply else []),
     ]
     try:
@@ -732,6 +753,7 @@ def main(argv: list[str] | None = None) -> int:
                         install(
                             applications, stage=args.stage,
                             deadline=time.monotonic() + args.timeout, prepared=prepared,
+                            installed_roots=installed_roots,
                         )
                     except subprocess.CalledProcessError as error:
                         # The canonical child owner confirmed exit and descendant settlement.

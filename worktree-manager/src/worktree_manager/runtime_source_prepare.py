@@ -774,9 +774,12 @@ def prepare_adopter_applications(
 
 def export_prepared_footprint(
     tool: Path, snapshots: Mapping[str, Path], dependencies: Mapping[str, tuple[str, ...]], output: Path, *,
-    deadline: float, environment: dict[str, str] | None = None,
+    deadline: float, environment: dict[str, str] | None = None, projects: Mapping[str, str] | None = None,
 ) -> Path:
-    """Export already-prepared snapshots, in the given order, with the packaged exporter."""
+    """Export already-prepared snapshots, in the given order, with the packaged exporter.
+
+    ``projects`` maps a snapshot key to its project key when they differ.
+    """
     from .engine_environment import _engine_environment
 
     remaining = deadline - time.monotonic()
@@ -786,6 +789,7 @@ def export_prepared_footprint(
         not snapshots or not output.is_absolute()
         or any(not path.is_absolute() for path in snapshots.values())
         or any(edge not in snapshots for edges in dependencies.values() for edge in edges)
+        or any(key not in snapshots for key in projects or {})
     ):
         raise ValueError("Application footprint export requires absolute snapshots and closed edges")
     provider = tool.parent / "application_footprint.py"
@@ -797,6 +801,7 @@ def export_prepared_footprint(
         native(Path(sys.executable)), "-I", "-B", "-X", "utf8", native(provider),
         "--export-snapshots", json.dumps({name: native(path) for name, path in snapshots.items()}),
         "--dependencies", json.dumps({name: list(edges) for name, edges in dependencies.items()}, sort_keys=True),
+        *(["--projects", json.dumps(dict(projects), sort_keys=True)] if projects else []),
         "--output", native(output), "--timeout", str(remaining),
     ]
     _require_fresh_output(output, native=native)

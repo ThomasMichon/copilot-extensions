@@ -315,9 +315,9 @@ def test_export_only_cli_keeps_order_and_edges_without_preparing(
 
     def refuse(*_args: Any, **_kw: Any) -> None:
         raise AssertionError("export-only mode must not prepare")
-    calls: list[tuple[list[str], dict[str, tuple[str, ...]]]] = []
+    calls: list[tuple[list[str], dict[str, tuple[str, ...]], dict[str, str] | None]] = []
     def export(snapshots: dict[str, Path], destination: Path, **options: Any) -> Path:
-        calls.append((list(snapshots), options["dependencies"]))
+        calls.append((list(snapshots), options["dependencies"], options.get("projects")))
         assert snapshots["beta"] == tmp_path / "b"
         return destination
     monkeypatch.setattr(local_install_source, "prepare_applications", refuse)
@@ -325,12 +325,19 @@ def test_export_only_cli_keeps_order_and_edges_without_preparing(
     output = tmp_path / "out"
     assert footprint.main([
         "--export-snapshots", json.dumps({"beta": str(tmp_path / "b"), "alpha": str(tmp_path / "a")}),
-        "--dependencies", json.dumps({"alpha": ["beta"]}), "--output", str(output), "--timeout", "30",
+        "--dependencies", json.dumps({"alpha": ["beta"]}), "--projects", json.dumps({"beta": "app"}),
+        "--output", str(output), "--timeout", "30",
     ]) == 0
-    assert calls == [(["beta", "alpha"], {"alpha": ("beta",)})]
+    assert calls == [(["beta", "alpha"], {"alpha": ("beta",)}, {"beta": "app"})]
     assert json.loads(capsys.readouterr().out) == {"footprint": str(output)}
     with pytest.raises(SystemExit) as refused:
         footprint.main(["--export-snapshots", json.dumps({"a": "relative"}), "--output", str(output)])
+    assert refused.value.code == 2
+    with pytest.raises(SystemExit) as refused:
+        footprint.main([
+            "--export-snapshots", json.dumps({"a": str(tmp_path / "a")}), "--projects", json.dumps({"a": 1}),
+            "--output", str(output),
+        ])
     assert refused.value.code == 2
 
 

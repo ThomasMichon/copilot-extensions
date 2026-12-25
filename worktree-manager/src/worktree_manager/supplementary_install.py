@@ -61,7 +61,8 @@ class Context:
 
 
 Produce = Callable[[Path, str, str, tuple[str, ...], Path, float], Mapping[str, Path]]
-Export = Callable[[Mapping[str, Path], Mapping[str, tuple[str, ...]], Path, float], Path]
+# (snapshots by application name, IPC edges by name, project key by name, output, deadline)
+Export = Callable[[Mapping[str, Path], Mapping[str, tuple[str, ...]], Mapping[str, str], Path, float], Path]
 Construct = Callable[[list[str]], int]
 Qualify = Callable[[Context, str, tuple[str, ...], str], "str | None"]
 
@@ -82,6 +83,7 @@ class Item:
     action: str = "skipped"
     reasons: list[str] = field(default_factory=list)
     generation: str | None = None
+    error: str = ""
 
     def report(self, *, stage: bool = False) -> dict[str, object]:
         steps: list[str] = {
@@ -290,6 +292,7 @@ def _item(row: Mapping[str, object]) -> Item:
         name=str(row.get("name", "")), project=str(row.get("project", "")),
         commands=tuple(cast("list[str]", row.get("commands", []))),
         dependencies=tuple(cast("list[str]", row.get("dependencies", []))),
+        error=str(row.get("error", "")),
     )
 
 
@@ -358,9 +361,14 @@ def build_plan(
         else:
             reserved_names.append(name)
     reserved_commands = sorted(_launcher_commands(ctx) - receipt_commands - own_commands)
+    # The canonical first-party namespace is reserved whether or not it is installed here;
+    # only installed, selected applications become ``first-party:`` providers.
+    from .footprint_migration_state import APPLICATIONS
+
     result = roster.plan(
         harness, repositories, platform=ctx.platform, first_party=first_party,
-        reserved_names=reserved_names, reserved_commands=reserved_commands,
+        reserved_names=sorted({*reserved_names, *APPLICATIONS}),
+        reserved_commands=sorted({*reserved_commands, *APPLICATIONS}),
     )
     items = {item.id: item for item in (_item(row) for row in cast("list[dict[str, object]]", result["installables"]))}
     conflicts = {
@@ -371,9 +379,10 @@ def build_plan(
     unresolved = [str(key) for key in cast("list[object]", result["unresolved"])]
     selector = _selector_reason(ctx)
     required = [item for item in items.values() if item.state == "required"]
-    projects: dict[str, list[Item]] = {}
+    projects: dict[tuple[str, str], list[Item]] = {}
     for item in required:
-        projects.setdefault(item.project, []).append(item)
+        # Project keys are local to their repository's python-projects table.
+        projects.setdefault((item.source.get("repository", ""), item.project), []).append(item)
     order = _topological([item.id for item in required], items)
     for key in order:
         item = items[key]
@@ -401,13 +410,14 @@ def build_plan(
                 item.reasons.append(f"name {item.name} is owned by {other_id}")
             for command in sorted(set(item.commands) & {str(c) for c in other.get("commands", [])}):
                 item.reasons.append(f"command {command} is owned by {other_id}")
-        if len(projects[item.project]) > 1:
+        if len(projects[(item.source.get("repository", ""), item.project)]) > 1:
             item.reasons.append(f"project key {item.project} is registered by more than one installable")
         for dependency in item.dependencies:
             if dependency in items and items[dependency].action == "blocked":
                 item.reasons.append(f"dependency {dependency} is blocked")
+        # A receipt left from this owner's previous generation is stale, not proof against recovery.
         if (
-            receipt is None and selected is not None and reason is None
+            (receipt is None or receipt.get("name") == item.name) and selected is not None and reason is None
             and _source_commit(selected[1]) == commit and not item.reasons
         ):
             item.action, item.generation = "recover", selected[0]
@@ -417,6 +427,8 @@ def build_plan(
         if item.state in {"conflict", "missing-dependency", "dependency-cycle", "malformed"}:
             item.action = "blocked"
             item.reasons.append(item.state)
+            if item.error:
+                item.reasons.append(item.error)
             item.reasons.extend(f"reserved {value}" for value in conflicts.get(item.id, []))
             if item.state == "missing-dependency":
                 missing = [
@@ -459,11 +471,14 @@ def default_produce(
 
 
 def default_export(
-    snapshots: Mapping[str, Path], dependencies: Mapping[str, tuple[str, ...]], output: Path, deadline: float,
+    snapshots: Mapping[str, Path], dependencies: Mapping[str, tuple[str, ...]], projects: Mapping[str, str],
+    output: Path, deadline: float,
 ) -> Path:
     from .runtime_source_prepare import export_prepared_footprint, preparer
 
-    return export_prepared_footprint(preparer(), snapshots, dependencies, output, deadline=deadline)
+    return export_prepared_footprint(
+        preparer(), snapshots, dependencies, output, deadline=deadline, projects=projects,
+    )
 
 
 def default_construct(argv: list[str]) -> int:
@@ -543,6 +558,31 @@ def _environment_conflicts(
         if str(declaration.get("root_environment")) in owners
         and owners[str(declaration.get("root_environment"))] not in names
     ]
+
+
+def _installed_bindings(ctx: Context, plan: Plan, build: Sequence[Item]) -> list[str]:
+    """``VARIABLE=ROOT`` for every installed dependency of the build, transitively."""
+    building = {item.id for item in build}
+    names: set[str] = set()
+    pending = [dep for item in build for dep in item.dependencies]
+    seen: set[str] = set()
+    while pending:
+        dep = pending.pop()
+        if dep in seen or dep in building:
+            continue
+        seen.add(dep)
+        if dep.startswith("first-party:"):
+            names.add(dep.split(":", 1)[1])
+        elif dep in plan.items:
+            names.add(plan.items[dep].name)
+            pending.extend(plan.items[dep].dependencies)
+    bindings: list[str] = []
+    for name in sorted(names):
+        selected = selected_declaration(ctx, name)
+        variable = selected[1].get("root_environment") if selected is not None else None
+        if isinstance(variable, str) and variable:
+            bindings.append(f"{variable}={ctx.apps_root / name}")
+    return bindings
 
 
 def install(
@@ -631,19 +671,20 @@ def _install_once(
             result = produce(Path(root), commit, ref, tuple(item.project for item in members), output, deadline)
             if set(result) != {item.project for item in members}:
                 raise ValueError("producer returned a different project set")
-            produced.update(result)
+            produced.update((item.id, result[item.project]) for item in members)
         for item in build:
-            snapshots[item.project] = produced[item.project]
+            # Export identities are app names; project keys are only unique within one repository.
+            snapshots[item.name] = produced[item.id]
         building = {item.id for item in build}
         # Edges to installed dependencies are satisfied already; the footprint carries only built ones.
         dependencies = {
-            item.project: tuple(plan.items[dep].project for dep in item.dependencies if dep in building)
+            item.name: tuple(plan.items[dep].name for dep in item.dependencies if dep in building)
             for item in build
         }
         export_root.mkdir(mode=0o700, parents=True, exist_ok=True)
         output = export_root / attempt
         outputs.append(output)
-        footprint = export(snapshots, dependencies, output, deadline)
+        footprint = export(snapshots, dependencies, {item.name: item.project for item in build}, output, deadline)
         declarations = _validate_footprint(footprint, build, {key: plan.items[key] for key in building})
         receipts = load_receipts(ctx)
         conflicts = _environment_conflicts(ctx, declarations, receipts, build)
@@ -657,6 +698,8 @@ def _install_once(
         argv = [
             str(footprint), "--apps-root", str(ctx.apps_root), "--apply",
             *(flag for item in build for flag in ("--app", item.name)),
+            # Installed dependencies keep their roots bound for the built applications' setup.
+            *(flag for binding in _installed_bindings(ctx, plan, build) for flag in ("--root-binding", binding)),
             *(["--stage"] if stage else []), "--timeout", str(min(remaining, 7200.0)),
         ]
         code = construct(argv)

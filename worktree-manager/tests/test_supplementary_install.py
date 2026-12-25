@@ -11,7 +11,7 @@ from typing import Any, cast
 import pytest
 from agent_procutil import no_window_kwargs
 
-from worktree_manager import supplementary_install as supplementary
+from worktree_manager import supplementary_install as supplementary, supplementary_roster
 from worktree_manager.supplementary_install import Context, install, qualify_installed
 
 TOOL = """name: {name}
@@ -80,6 +80,7 @@ class Fixture:
         self.receipts_at_construct: list[bytes | None] = []
         self.launchers = True
         self.during_construct: list[Callable[[], None]] = []
+        self.projects: dict[str, str] = {}
 
     @property
     def commit(self) -> str:
@@ -114,9 +115,11 @@ class Fixture:
         return {project: output / "profiles" / project / "snapshot" for project in projects}
 
     def export(
-        self, snapshots: Mapping[str, Path], dependencies: Mapping[str, tuple[str, ...]], output: Path, deadline: float,
+        self, snapshots: Mapping[str, Path], dependencies: Mapping[str, tuple[str, ...]], projects: Mapping[str, str],
+        output: Path, deadline: float,
     ) -> Path:
         self.calls.append(f"export:{','.join(snapshots)}")
+        self.projects = dict(projects)
         write(output / "footprint.json", {
             "schema": "copilot-extensions.application-footprint", "version": 1,
             "apps": [{"name": n, "version": "1.0", "dependencies": list(dependencies.get(n, ()))} for n in snapshots],
@@ -321,6 +324,112 @@ def test_uninstalled_first_party_dependency_blocks(fx: Fixture) -> None:
     assert supplementary.build_plan(fx.ctx, fx.harness, qualify=ready).items[GAMMA].action == "install"
 
 
+def test_canonical_first_party_names_are_reserved_without_an_installation(fx: Fixture) -> None:
+    fx.opt_in()
+    write(fx.source / "plugins/gamma/scripts/service.yaml", TOOL.format(
+        name="agent-vault", project="gamma", commands="agent-vault", dependencies="",
+    ))
+    write(fx.source / "plugins/gamma/app/pyproject.toml", '[project]\nname = "gamma"\n[project.scripts]\nagent-vault = "x:main"\n')
+    commit(fx.source)
+    assert not fx.ctx.apps_root.exists()
+    plan = supplementary.build_plan(fx.ctx, fx.harness, qualify=ready)
+    claimant = plan.items["plugin:gamma@owner/adopter/agent-vault"]
+    assert claimant.action == "blocked" and "conflict" in claimant.reasons
+    assert "reserved name:agent-vault" in claimant.reasons and "reserved command:agent-vault" in claimant.reasons
+    assert plan.items[ALPHA].action == "install"
+
+
+def test_malformed_registration_reasons_keep_the_roster_error(fx: Fixture) -> None:
+    fx.opt_in()
+    tool(fx.source, "plugins/gamma", "gamma")
+    write(fx.source / "plugins/gamma/scripts/service.yaml", TOOL.format(
+        name="gamma", project="undeclared", commands="gamma", dependencies="",
+    ))
+    commit(fx.source)
+    rows = supplementary_roster.plan(fx.harness, platform=fx.ctx.platform)["installables"]
+    malformed = [row for row in cast("list[dict[str, object]]", rows) if row["state"] == "malformed"]
+    assert len(malformed) == 1 and malformed[0]["error"]
+    plan = supplementary.build_plan(fx.ctx, fx.harness, qualify=ready)
+    item = plan.items[str(malformed[0]["id"])]
+    assert item.action == "blocked" and item.reasons[:2] == ["malformed", malformed[0]["error"]]
+    assert item.report()["reasons"] == item.reasons
+
+
+def test_project_keys_are_scoped_to_their_source_repository(fx: Fixture, tmp_path: Path) -> None:
+    fx.opt_in()
+    other = tmp_path / "other"
+    git(tmp_path, "init", "-q", str(other))
+    git(other, "remote", "add", "origin", "https://example.invalid/owner/other.git")
+    write(other / ".github/plugin/marketplace.json", {
+        "name": "other-local", "plugins": [{"name": "delta", "source": "./plugins/delta"}],
+    })
+    write(other / "plugins/delta/plugin.json", {"name": "delta"})
+    write(other / "plugins/delta/scripts/service.yaml", TOOL.format(
+        name="delta", project="alpha", commands="delta", dependencies="",
+    ))
+    write(other / "plugins/delta/app/pyproject.toml", '[project]\nname = "delta"\n[project.scripts]\ndelta = "x:main"\n')
+    write(other / "pyproject.toml", '[tool.copilot-extensions.python-projects]\nalpha = "plugins/delta/app"\n')
+    commit(other)
+    settings = json.loads((fx.harness / ".github/copilot/settings.json").read_text(encoding="utf-8"))
+    settings["extraKnownMarketplaces"]["other-local"] = {"source": {"source": "directory", "path": str(other)}}
+    settings["enabledPlugins"]["delta@other-local"] = True
+    write(fx.harness / ".github/copilot/settings.json", settings)
+    delta = "plugin:delta@owner/other/delta"
+    assert supplementary.build_plan(fx.ctx, fx.harness, qualify=ready).items[delta].action == "install"
+
+    checkouts: list[Path] = []
+
+    def produce(
+        checkout: Path, commit: str, ref: str, projects: tuple[str, ...], output: Path, deadline: float,
+    ) -> Mapping[str, Path]:
+        checkouts.append(checkout)
+        assert projects == ("alpha",)
+        return {"alpha": output / "profiles" / "alpha" / "snapshot"}
+
+    def export(
+        snapshots: Mapping[str, Path], dependencies: Mapping[str, tuple[str, ...]], projects: Mapping[str, str],
+        output: Path, deadline: float,
+    ) -> Path:
+        footprint = fx.export(snapshots, dependencies, projects, output, deadline)
+        write(footprint / "apps" / "delta" / "application.json", fx.declaration("delta", git(other, "rev-parse", "HEAD")))
+        return footprint
+
+    code, report = install(
+        fx.ctx, fx.harness, (), (ALPHA, delta), produce=produce, export=export,
+        construct=fx.construct, qualify=ready, sleep=fx.sleeps.append,
+    )
+    assert code == supplementary.EXIT_OK, report
+    assert sorted(checkouts) == sorted([fx.source, other])
+    assert fx.projects == {"alpha": "alpha", "delta": "alpha"}
+    assert set(supplementary.load_receipts(fx.ctx)) == {ALPHA, delta}
+
+
+def test_stale_receipt_is_recovered_when_the_new_selection_qualifies(fx: Fixture) -> None:
+    fx.opt_in()
+    assert fx.install(ALPHA)[0] == supplementary.EXIT_OK
+    write(fx.source / "README.md", "update\n")
+    commit(fx.source)
+    # The update activated generation 2.0 but exited before replacing its receipt.
+    fx.put_installed("alpha", fx.declaration("alpha"), version="2.0")
+    fx.calls.clear()
+    code, report = fx.install(ALPHA)
+    assert code == supplementary.EXIT_OK and actions(report) == {ALPHA: "recover"}
+    assert fx.calls == []
+    receipt = supplementary.load_receipts(fx.ctx)[ALPHA]
+    assert receipt["generation"] == "2.0" and receipt["source"]["commit"] == fx.commit
+    assert supplementary.build_plan(fx.ctx, fx.harness, qualify=ready).items[ALPHA].action == "reused"
+
+
+def test_installed_dependencies_keep_their_root_binding_for_construction(fx: Fixture) -> None:
+    fx.opt_in()
+    assert fx.install(ALPHA)[0] == supplementary.EXIT_OK
+    fx.calls.clear()
+    code, report = fx.install(BETA)
+    assert code == supplementary.EXIT_OK and actions(report) == {ALPHA: "reused", BETA: "install"}
+    assert fx.calls[:2] == ["produce:beta", "export:beta"]
+    assert f"--app beta --root-binding ALPHA_ROOT={fx.ctx.apps_root / 'alpha'} --timeout" in fx.calls[2]
+
+
 def test_which_resolves_installed_launchers_or_names_the_install_action(
     fx: Fixture, capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -364,7 +473,8 @@ def test_end_to_end_through_real_application_construction(
     fx.opt_in()
 
     def export(
-        snapshots: Mapping[str, Path], dependencies: Mapping[str, tuple[str, ...]], output: Path, deadline: float,
+        snapshots: Mapping[str, Path], dependencies: Mapping[str, tuple[str, ...]], projects: Mapping[str, str],
+        output: Path, deadline: float,
     ) -> Path:
         fixture_footprint(output, fx.declaration("alpha"))
         return output

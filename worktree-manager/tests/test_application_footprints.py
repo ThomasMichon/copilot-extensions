@@ -662,6 +662,44 @@ def test_activation_environment_reaches_only_its_own_applications_activation(
     assert "FOOTPRINT_TEST_KNOB" not in os.environ
 
 
+def test_installed_root_bindings_reach_every_setup_over_the_ambient_value(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("PROVIDER_ROOT", str(tmp_path / "legacy"))
+    source = application_set(tmp_path, [("consumer", "2.0", [])])
+    applications = footprints.plan(source, tmp_path / "installed")
+    prepared = footprints._preflight(applications)
+    installer, _shell = prepared
+    seen: dict[bool, object] = {}
+
+    def setup(command: list[str], **options: object) -> subprocess.CompletedProcess[str]:
+        environment = options["env"]
+        assert isinstance(environment, dict)
+        seen["--stage" in command] = environment.get("PROVIDER_ROOT")
+        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(installer.engine, "run_owned", setup)
+    provider = tmp_path / "installed" / "provider"
+    footprints.install(
+        applications, stage=False, deadline=time.monotonic() + 30, prepared=prepared,
+        installed_roots={"PROVIDER_ROOT": provider},
+    )
+    assert seen == {True: str(provider), False: str(provider)}
+    with pytest.raises(ValueError, match="overlaps"):
+        footprints.install(
+            applications, stage=False, deadline=time.monotonic() + 30, prepared=prepared,
+            installed_roots={"CONSUMER_ROOT": provider},
+        )
+
+
+@pytest.mark.parametrize("binding", ["lower_ROOT=x", "PROVIDER_ROOT=", "PROVIDER_ROOT=elsewhere/provider"])
+def test_cli_root_binding_must_name_an_installed_application_root(tmp_path: Path, binding: str) -> None:
+    source = application_set(tmp_path, [("example", "1.0", [])])
+    with pytest.raises(SystemExit) as raised:
+        footprints.main([str(source), "--apps-root", str(tmp_path / "installed"), "--root-binding", binding])
+    assert raised.value.code == 2
+
+
 def test_cli_plan_never_submits_or_loads_worktrees(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:

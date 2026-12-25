@@ -276,8 +276,14 @@ def _manager_setup(application: Path, inputs: Any, *, deadline: float) -> None:
 def export(
     snapshots: dict[str, Path], destination: Path, *,
     dependencies: dict[str, tuple[str, ...]] | None = None, deadline: float,
+    projects: dict[str, str] | None = None,
 ) -> Path:
-    """Copy the existing promotion/profile outputs; never build or install them."""
+    """Copy the existing promotion/profile outputs; never build or install them.
+
+    Snapshot keys are the export's own identities; ``projects`` maps a key to the
+    project key inside its snapshot when they differ (project keys are only
+    unique within one source repository).
+    """
     import local_install_profile as profiles
     import prepare_runtime_source as preparation
     import install_source as source_inputs
@@ -285,6 +291,9 @@ def export(
     from installer_wheel_snapshot import WheelInstallInputs
 
     dependencies = {} if dependencies is None else dependencies
+    projects = {} if projects is None else projects
+    if set(projects) - snapshots.keys() or any(not isinstance(key, str) or not key for key in projects.values()):
+        raise ValueError("footprint project keys must name selected snapshots")
     if (
         not snapshots or len(snapshots) > 64
         or any(not isinstance(name, str) or not _NAME.fullmatch(name) for name in snapshots)
@@ -312,10 +321,11 @@ def export(
     with ExitStack() as retained:
         for component, snapshot in snapshots.items():
             preparation._remaining(deadline)
+            project = projects.get(component, component)
             selected, inputs = retained.enter_context(source_inputs.project_inputs(
-                snapshot, component, deadline=deadline,
+                snapshot, project, deadline=deadline,
             ))
-            profiles._verify_application(snapshot, component, selected.record, selected, inputs)
+            profiles._verify_application(snapshot, project, selected.record, selected, inputs)
             application = source_inputs._member(snapshot, selected.project["application"])
             declaration = source_inputs._read(application / "application.json")
             name = declaration["name"]
@@ -474,6 +484,8 @@ def _export_snapshots_main(argv: list[str]) -> int:
                         help="JSON object mapping component to prepared snapshot, in export order")
     parser.add_argument("--dependencies", default="{}",
                         help="JSON object mapping component to its IPC dependency components")
+    parser.add_argument("--projects", default="{}",
+                        help="JSON object mapping component to its project key inside the snapshot")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--timeout", type=float, default=600.0)
     args = parser.parse_args(argv)
@@ -482,10 +494,12 @@ def _export_snapshots_main(argv: list[str]) -> int:
     try:
         snapshots = json.loads(args.export_snapshots)
         edges = json.loads(args.dependencies)
+        projects = json.loads(args.projects)
     except ValueError:
-        parser.error("--export-snapshots and --dependencies must be JSON objects")
+        parser.error("--export-snapshots, --dependencies and --projects must be JSON objects")
     if (
-        not isinstance(snapshots, dict) or not isinstance(edges, dict)
+        not isinstance(snapshots, dict) or not isinstance(edges, dict) or not isinstance(projects, dict)
+        or any(not isinstance(key, str) for key in projects.values())
         or any(not isinstance(path, str) or not Path(path).is_absolute() for path in snapshots.values())
         or any(not isinstance(values, list) for values in edges.values())
     ):
@@ -497,6 +511,7 @@ def _export_snapshots_main(argv: list[str]) -> int:
         destination = export(
             {name: Path(path) for name, path in snapshots.items()}, args.output,
             dependencies={name: tuple(values) for name, values in edges.items()}, deadline=deadline,
+            projects=projects,
         )
     print(json.dumps({"footprint": str(destination)}, sort_keys=True))
     return 0

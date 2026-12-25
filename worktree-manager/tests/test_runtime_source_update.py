@@ -177,10 +177,21 @@ def test_adopter_preparation_and_export_run_owned_children_with_exact_commands(
         {name: str(path) for name, path in snapshots.items()}
     ), "--dependencies"]
     assert json.loads(calls[-1][9]) == {"alpha": [], "beta": ["alpha"]}
+    assert "--projects" not in calls[-1]
+    renamed = tmp_path / "exports" / "renamed"
+    receipts.append(json.dumps({"footprint": str(renamed)}))
+    assert preparation.export_prepared_footprint(
+        tool, snapshots, {}, renamed, deadline=deadline, projects={"beta": "app"},
+    ) == renamed
+    assert calls[-1][10:12] == ["--projects", json.dumps({"beta": "app"})]
+    with pytest.raises(ValueError, match="closed edges"):
+        preparation.export_prepared_footprint(
+            tool, snapshots, {}, tmp_path / "exports" / "unknown", deadline=deadline, projects={"gamma": "app"},
+        )
     receipts.append(json.dumps({"footprint": str(tmp_path / "elsewhere")}))
     with pytest.raises(ValueError, match="different output"):
         preparation.export_prepared_footprint(tool, snapshots, {}, tmp_path / "exports" / "again", deadline=deadline)
-    assert len(calls) == 3
+    assert len(calls) == 4
 
 
 def test_e17_prepare_applications_uses_short_non_extended_windows_cwd_and_native_paths(
