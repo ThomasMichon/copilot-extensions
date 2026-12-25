@@ -169,7 +169,10 @@ def _release_in_background(task_id: str, target_machine: Any, *, worktree: str |
     if queue is not None:
         current = queue.get(task_id)
         task = asdict(current) if current is not None else None
-    result = _release_task_claim(task_id, worktree=worktree, timeout=timeout, task=task)
+    result = _release_task_claim(task_id, worktree=worktree, timeout=timeout, task=task, queue=queue)
+    if queue is not None:
+        current = queue.get(task_id)
+        task = asdict(current) if current is not None else task
     if not result["taskTerminal"]:
         return
     if not result["claimSettled"]:
@@ -198,7 +201,7 @@ def _release_in_background(task_id: str, target_machine: Any, *, worktree: str |
 
 def _release_task_claim(
     task_id: str, *, worktree: str | None, timeout: float = 15.0,
-    task: dict[str, Any] | None = None,
+    task: dict[str, Any] | None = None, queue: TaskQueue | None = None,
 ) -> dict[str, Any]:
     """Settle only a confirmed terminal handoff's recorded native incarnation.
 
@@ -221,7 +224,7 @@ def _release_task_claim(
     """
     from .procutil import run_agent_worktrees_capture
 
-    from .handoff_claim_binding import validated_binding
+    from .handoff_claim_binding import bind_claim, is_canonicalized_incarnation, validated_binding
     from .queue_records import TaskError
 
     note = terminal_rejection(task, task_id)
@@ -241,17 +244,26 @@ def _release_task_claim(
         observed = _capture_result(run_agent_worktrees_capture(
             *claims, "binding", task_id, "--owner-ref", owner_ref, *legacy_args, "--json", timeout=timeout,
         ))
-        if validated_binding(observed.get("claim_binding"), task or {}, allow_legacy_machine=bool(legacy_args)) != binding:
-            raise TaskError("creator claim binding no longer matches")
+        observed_binding = validated_binding(
+            observed.get("claim_binding"), task or {}, allow_legacy_machine=True,
+        )
+        effective = binding
+        if observed_binding != binding:
+            if not is_canonicalized_incarnation(binding, observed_binding):
+                raise TaskError("creator claim binding no longer matches")
+            if queue is not None:
+                bind_claim(queue, task_id, observed_binding, legacy_machine_verified=True)
+            effective = observed_binding
+        settle_owner_ref = f'{effective["machine"]}/{effective["project"]}/{effective["worktree_id"]}'
         settled = _capture_result(run_agent_worktrees_capture(
-            *claims, "settle", task_id, "--owner-ref", owner_ref, "--released",
-            "--expected-record-nonce", binding["creation_nonce"],
-            "--expected-claim-nonce", binding["claim_nonce"], "--expected-kind", "task",
+            *claims, "settle", task_id, "--owner-ref", settle_owner_ref, "--released",
+            "--expected-record-nonce", effective["creation_nonce"],
+            "--expected-claim-nonce", effective["claim_nonce"], "--expected-kind", "task",
             "--json", timeout=timeout,
         ))
         if (
             settled.get("deferred") or settled.get("ref") != task_id
-            or settled.get("worktree_id") != binding["worktree_id"]
+            or settled.get("worktree_id") != effective["worktree_id"]
             or settled.get("disposition") != "released"
         ):
             raise TaskError("native creator settlement did not confirm release")
@@ -298,7 +310,7 @@ def reconcile_claim(
     queue: TaskQueue, task_id: str, *, binding: object = None, owner_ref: str | None = None,
 ) -> dict[str, Any]:
     """Reconcile the current task only; never replay abandon or release by leaf ID."""
-    from .handoff_claim_binding import bind_claim, validated_binding
+    from .handoff_claim_binding import bind_claim, is_canonicalized_incarnation, validated_binding
     from .procutil import run_agent_worktrees_capture
     from .queue_records import TaskError
 
@@ -329,7 +341,30 @@ def reconcile_claim(
             selected = validated_binding(current.handoff_claim, task_data, allow_legacy_machine=True)
             expected_owner = f'{selected["machine"]}/{selected["project"]}/{selected["worktree_id"]}'
             if expected_owner != owner_ref:
-                raise TaskError("explicit owner differs from the recorded creator binding")
+                parts = owner_ref.split("/")
+                if (
+                    "legacy_machine" in selected
+                    or len(parts) != 3 or not all(parts)
+                    or parts[1] != selected["project"] or parts[2] != selected["worktree_id"]
+                    or parts[0].casefold() == selected["machine"].casefold()
+                ):
+                    raise TaskError("explicit owner differs from the recorded creator binding")
+                if rejection := terminal_rejection(task_data, task_id):
+                    raise TaskError(rejection)
+                observed = _capture_result(run_agent_worktrees_capture(
+                    "--project", parts[1], "claims", "binding", task_id,
+                    "--owner-ref", owner_ref, "--legacy-machine", selected["machine"],
+                    "--json", timeout=15.0,
+                ))
+                observed_binding = validated_binding(
+                    observed.get("claim_binding"), task_data, allow_legacy_machine=True,
+                )
+                if (
+                    observed_binding["machine"].casefold() != parts[0].casefold()
+                    or not is_canonicalized_incarnation(selected, observed_binding)
+                ):
+                    raise TaskError("explicit owner differs from the recorded creator binding")
+                current = bind_claim(queue, task_id, observed_binding, legacy_machine_verified=True)
         else:
             if rejection := terminal_rejection(task_data, task_id):
                 raise TaskError(rejection)
@@ -358,8 +393,13 @@ def reconcile_claim(
             bind_claim(queue, task_id, selected, legacy_machine_verified="legacy_machine" in selected)
     current = queue.get(task_id)
     task = asdict(current) if current is not None else None
+    release_result = _release_task_claim(
+        task_id, worktree=handoff_worktree(task), task=task, queue=queue,
+    )
+    current = queue.get(task_id)
+    task = asdict(current) if current is not None else None
     return {
         "id": task_id, "taskStatus": (task or {}).get("status"),
         "claimBinding": (task or {}).get("handoff_claim"),
-        **_release_task_claim(task_id, worktree=handoff_worktree(task), task=task),
+        **release_result,
     }

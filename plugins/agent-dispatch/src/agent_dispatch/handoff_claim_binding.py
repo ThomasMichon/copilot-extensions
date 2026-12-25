@@ -55,6 +55,19 @@ def validated_binding(
     return selected
 
 
+def is_canonicalized_incarnation(existing: dict[str, str], candidate: dict[str, str]) -> bool:
+    """True iff candidate keeps the exact same incarnation while canonicalizing a legacy machine."""
+    return (
+        "legacy_machine" not in existing
+        and "legacy_machine" in candidate
+        and candidate["legacy_machine"].casefold() == existing["machine"].casefold()
+        and all(
+            candidate[key] == existing[key]
+            for key in ("project", "worktree_id", "creation_nonce", "claim_nonce", "kind", "ref")
+        )
+    )
+
+
 def bind_claim(
     queue: TaskQueue, task_id: str, binding: object, *, legacy_machine_verified: bool = False,
 ) -> Task:
@@ -68,10 +81,14 @@ def bind_claim(
             raise TaskError(f"no such task: {task_id}")
         task_data = asdict(task)
         selected = validated_binding(binding, task_data, allow_legacy_machine=legacy_machine_verified)
+        canonicalized = False
         if task.handoff_claim is not None:
-            if validated_binding(task.handoff_claim, task_data, allow_legacy_machine=True) != selected:
+            existing = validated_binding(task.handoff_claim, task_data, allow_legacy_machine=True)
+            if existing == selected:
+                return task
+            if not (legacy_machine_verified and is_canonicalized_incarnation(existing, selected)):
                 raise TaskError("creator claim is already bound to another incarnation")
-            return task
+            canonicalized = True
         ts = queue._now(None)
         conn.execute(
             "UPDATE tasks SET handoff_claim=?,updated_at=? WHERE id=?",
@@ -79,8 +96,9 @@ def bind_claim(
         )
         note = "exact creator claim binding recorded"
         if "legacy_machine" in selected:
+            verb = "canonicalized" if canonicalized else "recorded"
             note = (
-                "provider-qualified historical creator claim binding recorded "
+                f"provider-qualified historical creator claim binding {verb} "
                 f"(legacy_machine={selected['legacy_machine']}, machine={selected['machine']})"
             )
         queue._audit(

@@ -457,6 +457,38 @@ def test_terminal_historical_settlement_uses_real_receiving_authority(
     assert unrelated.read_bytes() == before
 
 
+@pytest.mark.parametrize("historical_topology", ["projected"])
+@pytest.mark.parametrize("mode", ["plain", "owner_ref", "binding"])
+def test_already_bound_legacy_task_canonicalizes_against_real_worktrees(
+    owners: dict[str, Any], mode: str,
+) -> None:
+    from agent_dispatch.handoff_claim_binding import bind_claim
+
+    task, queue = owners["task"], owners["queue"]
+    current_binding = _journal_binding(owners)
+    legacy_binding = {**current_binding, "machine": "example-host"}
+    bind_claim(queue, task["id"], legacy_binding)
+    unrelated = _record(owners, "coordinator").yaml_path
+    before = unrelated.read_bytes()
+    canonical = {**current_binding, "legacy_machine": "example-host"}
+    if mode == "plain":
+        result = owners["release"].reconcile_claim(queue, task["id"])
+    elif mode == "owner_ref":
+        result = owners["release"].reconcile_claim(
+            queue, task["id"], owner_ref="example-host-wsl/creator/shared-id",
+        )
+    else:
+        result = owners["release"].reconcile_claim(queue, task["id"], binding=canonical)
+    assert result["taskTerminal"] and result["claimSettled"]
+    assert result["claimBinding"] == canonical
+    bound = queue.get(task["id"])
+    assert bound.target_machine == "example-host"
+    assert bound.handoff_claim == canonical
+    assert _record(owners, "creator").resources[0].state == "released"
+    assert _assert_obligations_settled(_record(owners, "creator"), "shared-id", abandon=False)
+    assert unrelated.read_bytes() == before
+
+
 @pytest.mark.parametrize("historical_topology", [
     "unregistered", "unregistered-other-host", "separate", "wrong-platform", "foreign", "ambiguous",
 ])

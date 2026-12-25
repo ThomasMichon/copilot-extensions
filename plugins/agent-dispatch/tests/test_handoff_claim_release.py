@@ -191,7 +191,9 @@ def test_release_is_nonblocking_and_rechecks_actual_queue_state(monkeypatch: pyt
     entered, finish, done = threading.Event(), threading.Event(), threading.Event()
     seen = []
 
-    def capture(task_id: str, *, worktree: str | None, timeout: float, task: Any) -> dict[str, Any]:
+    def capture(
+        task_id: str, *, worktree: str | None, timeout: float, task: Any, queue: Any = None,
+    ) -> dict[str, Any]:
         seen.append((task_id, task["status"], threading.current_thread() is threading.main_thread()))
         entered.set()
         finish.wait(2)
@@ -546,3 +548,73 @@ def test_real_cli_parser_preserves_peer_capability_and_explicit_owner(monkeypatc
         with pytest.raises(ValueError, match="does not support"):
             args.func(args)
         assert calls == []
+
+
+@pytest.mark.parametrize("mode", ["plain", "owner_ref", "binding"])
+def test_already_bound_legacy_task_canonicalizes_same_incarnation_across_retry_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str,
+) -> None:
+    queue = TaskQueue(tmp_path / "tasks.db")
+    task = _historical_task(queue, "abandoned", "example-host")
+    legacy_binding = {**_task()["handoff_claim"], "machine": "example-host", "ref": task.id}
+    bind_claim(queue, task.id, legacy_binding)
+    canonical = _historical_binding(task.id)
+    calls: list[list[str]] = []
+
+    def capture(*args: str, timeout: float) -> SimpleNamespace:
+        calls.append(list(args))
+        if args[:4] == ("--project", "creator", "claims", "binding"):
+            result: dict[str, Any] = {"claim_binding": canonical}
+        else:
+            assert args[:4] == ("--project", "creator", "claims", "settle")
+            assert "--owner-ref" in args and args[args.index("--owner-ref") + 1] == "example-host-wsl/creator/wt-9"
+            result = {"worktree_id": "wt-9", "ref": task.id, "disposition": "released"}
+        return SimpleNamespace(returncode=0, stdout=json.dumps(result), stderr="")
+
+    monkeypatch.setattr(procutil, "run_agent_worktrees_capture", capture)
+    if mode == "plain":
+        result = release.reconcile_claim(queue, task.id)
+    elif mode == "owner_ref":
+        result = release.reconcile_claim(queue, task.id, owner_ref="example-host-wsl/creator/wt-9")
+    else:
+        result = release.reconcile_claim(queue, task.id, binding=canonical)
+    assert result["taskTerminal"] and result["claimSettled"]
+    assert result["claimBinding"] == canonical
+    updated = required(queue.get(task.id))
+    assert updated.target_machine == "example-host"
+    assert updated.handoff_claim == canonical
+    assert any("canonicalized" in str(ev.get("note") or "") for ev in queue.events(task.id))
+    assert any(call[:4] == ["--project", "creator", "claims", "settle"] for call in calls)
+
+
+@pytest.mark.parametrize("tamper", ["claim_nonce", "creation_nonce", "project"])
+def test_already_bound_legacy_task_refuses_canonicalization_with_changed_incarnation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tamper: str,
+) -> None:
+    queue = TaskQueue(tmp_path / "tasks.db")
+    task = _historical_task(queue, "abandoned", "example-host")
+    legacy_binding = {**_task()["handoff_claim"], "machine": "example-host", "ref": task.id}
+    bind_claim(queue, task.id, legacy_binding)
+    tampered = {**_historical_binding(task.id), tamper: "changed-value"}
+
+    with pytest.raises(TaskError, match="does not match|another incarnation"):
+        bind_claim(queue, task.id, _historical_binding(task.id))
+    with pytest.raises(TaskError, match="another incarnation"):
+        bind_claim(queue, task.id, tampered, legacy_machine_verified=True)
+
+    calls: list[list[str]] = []
+
+    def capture(*args: str, timeout: float) -> SimpleNamespace:
+        calls.append(list(args))
+        return SimpleNamespace(returncode=0, stdout=json.dumps({"claim_binding": tampered}), stderr="")
+
+    monkeypatch.setattr(procutil, "run_agent_worktrees_capture", capture)
+    plain = release.reconcile_claim(queue, task.id)
+    assert plain["taskTerminal"] and not plain["claimSettled"]
+    with pytest.raises(TaskError, match="differs from the recorded creator binding"):
+        release.reconcile_claim(queue, task.id, owner_ref="example-host-wsl/creator/wt-9")
+    with pytest.raises(TaskError, match="another incarnation"):
+        release.reconcile_claim(queue, task.id, binding=tampered)
+    assert required(queue.get(task.id)).handoff_claim == legacy_binding
+    assert all(call[2:4] == ["claims", "binding"] for call in calls)
+
