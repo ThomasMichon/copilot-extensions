@@ -33,7 +33,7 @@ from .read_pacing import (
     validate_read_controls,
 )
 from .refresh_hints import RefreshHintQueue
-from .read_allowance import NativeAdmissionDeferred, ReadAllowance
+from .read_allowance import NativeAdmissionDeferred, ReadAllowance, RebuildCursorUnavailable
 
 if TYPE_CHECKING:
     from .repository_passive import PassiveRepositoryView
@@ -456,6 +456,11 @@ class ReplayObserver:
                         and self._allowance.held(self.bindings[key[:2]], "rebuild") is None
                     ]
                     keys = [key for key in keys if self._allowance.classify(key) != "rebuild"]
+                    keys = [
+                        key for key in keys if self._allowance.held(
+                            self.bindings[key[:2]], self._allowance.classify(key),
+                        ) is None
+                    ]
                     protect_watch = bool(keys or retained_hint_keys or self._refresh_hints.has_pending())
                     rebuild_budget = self._allowance.rebuild_budget(
                         read_budget, len(cold), protect_watch=protect_watch,
@@ -612,9 +617,12 @@ class ReplayObserver:
                 return result
             for name in totals:
                 totals[name] += result[name]
-        rebuild = self._allowance.select_rebuild([
-            key for key in cold if key not in self._allowance.hinted
-        ], limit=rebuild_budget)
+        try:
+            rebuild = self._allowance.select_rebuild([
+                key for key in cold if key not in self._allowance.hinted
+            ], limit=rebuild_budget)
+        except RebuildCursorUnavailable:
+            return {"status": "observed", "rebuild_blocked": "cursor_unavailable", **totals}
         if rebuild:
             attempted: set[TargetKey] = set()
 
@@ -630,10 +638,13 @@ class ReplayObserver:
             if result["status"] != "observed":
                 return result
             cursor = next((key for key in reversed(rebuild) if key in attempted), None)
-            if cursor is not None:
-                self._allowance.checkpoint_rebuild(cursor, checkpoint=check)
             for name in totals:
                 totals[name] += result[name]
+            if cursor is not None:
+                try:
+                    self._allowance.checkpoint_rebuild(cursor, checkpoint=check)
+                except RebuildCursorUnavailable:
+                    return {"status": "observed", "rebuild_blocked": "cursor_unavailable", **totals}
         return {"status": "observed", **totals}
 
     def _observe_filtered(self, *, expires_at: int, checkpoint: Checkpoint | None) -> Document:
@@ -772,6 +783,9 @@ class ReplayObserver:
 
     def _scope_id(self, key: TargetKey) -> str:
         binding = self.bindings.get(key[:2])
+        if binding is not None and binding.read_allowance is not None:
+            if held_scope := self._allowance.held_scope(binding, self._allowance.classify(key)):
+                return held_scope
         if (
             binding is not None and binding.snapshot_batch is not None
             and binding.repository_identity is not None

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import stat
 import subprocess
@@ -30,6 +31,10 @@ _REFUSALS = frozenset({
     "accounting_quarantine", "accounting_unavailable", "allowance_burst",
     "allowance_partition", "allowance_unclassified", "rolling_request_cap_exceeded",
 })
+
+
+class RebuildCursorUnavailable(ValueError):
+    """Only cold rebuild is blocked by unreadable or foreign cursor state."""
 
 
 @dataclass(frozen=True)
@@ -207,6 +212,12 @@ class ReadAllowance:
             self._cycle_deferrals[(identity.provider, lane)] = hold[0]
             return hold[0]
 
+    def held_scope(self, binding: NativeObservationBinding, lane: ReadClass) -> str | None:
+        if self.held(binding, lane) is None:
+            return None
+        argv = json.dumps(binding.credential_command, separators=(",", ":")).encode()
+        return "allowance:" + lane + ":" + hashlib.sha256(argv).hexdigest()
+
     def record_deferral(
         self, binding: NativeObservationBinding, lane: ReadClass, denial: Deferral,
     ) -> None:
@@ -254,26 +265,44 @@ class ReadAllowance:
     def _read_cursor(self) -> TargetKey | None:
         try:
             if not stat.S_ISREG(self.path.lstat().st_mode):
-                raise ValueError("rebuild cursor requires a regular storage path")
+                raise RebuildCursorUnavailable("rebuild cursor requires a regular storage path")
             with self.path.open(encoding="utf-8") as stream:
                 cursor = json.loads(stream.read(4096))
         except FileNotFoundError:
             return None
+        except RebuildCursorUnavailable:
+            raise
+        except (OSError, ValueError, RecursionError) as exc:
+            raise RebuildCursorUnavailable("rebuild cursor is unreadable") from exc
         if not isinstance(cursor, dict) or set(cursor) != {"schema", "key"} or (
             cursor["schema"] != _CURSOR_SCHEMA
         ):
-            raise ValueError("refusing to overwrite an unowned rebuild cursor")
+            raise RebuildCursorUnavailable("refusing to overwrite an unowned rebuild cursor")
         key = cursor["key"]
         if (
             not isinstance(key, list) or len(key) != 3 or not isinstance(key[0], str)
             or not isinstance(key[1], str) or type(key[2]) is not int or key[2] < 1
         ):
-            raise ValueError("invalid rebuild cursor key")
+            raise RebuildCursorUnavailable("invalid rebuild cursor key")
         return (key[0], key[1], key[2])
 
     def checkpoint_rebuild(self, key: TargetKey, *, checkpoint: Callable[[], None]) -> None:
+        authority_error: BaseException | None = None
+
         def check() -> None:
-            checkpoint()
+            nonlocal authority_error
+            try:
+                checkpoint()
+            except BaseException as exc:
+                authority_error = exc
+                raise
             self._read_cursor()
 
-        _atomic_write_json(self.path, {"schema": _CURSOR_SCHEMA, "key": key}, before_replace=check)
+        try:
+            _atomic_write_json(
+                self.path, {"schema": _CURSOR_SCHEMA, "key": key}, before_replace=check,
+            )
+        except OSError as exc:
+            if exc is authority_error:
+                raise
+            raise RebuildCursorUnavailable("rebuild cursor could not be checkpointed") from exc

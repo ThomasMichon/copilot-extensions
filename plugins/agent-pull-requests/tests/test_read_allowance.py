@@ -23,6 +23,8 @@ from agent_pull_requests import (
 )
 from agent_pull_requests.read_pacing import READ_DEFERRED
 from agent_pull_requests.repository_contract import RepositoryIdentity
+from agent_pull_requests.repository_passive import PassiveRepositoryView
+from agent_pull_requests.repository_projection import RepositoryProjection
 from agent_pull_requests.snapshot_batch_state import BatchAdmission, scope
 from agent_pull_requests.watch_replay import ObservationTarget
 
@@ -266,6 +268,7 @@ def test_native_deferral_settles_only_a_proven_batch(
             quota=None, validated_primary_points=0, stop_reason="local-admission-deferred",
             query_attempts=2 if extra_unresolved_attempt else 1, read_deferral=refusal,
         )
+        value["results"][0]["reason"] = "local-admission-deferred"
         return subprocess.CompletedProcess(argv, 0, json.dumps(value), "")
 
     monkeypatch.setattr(read_allowance, "run_observation_command", preview)
@@ -306,3 +309,46 @@ def test_compact_inventory_only_settles_if_all_earlier_pages_are_validated(tmp_p
     assert resolved and inventory["outcome"] == "partial" and inventory["numbers"] == [1]
     with pytest.raises(ValueError, match="lacks settled query evidence"):
         inventory_query_native.decode(json.dumps(dict(payload, query_attempts=3)), selected)
+
+
+def test_passive_coverage_uses_the_committed_inventory_binding_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, native: Any,
+) -> None:
+    store, _, _, _, _ = setup(tmp_path, monkeypatch, native)
+    selected = binding(tmp_path)
+    assert selected.credential_command is not None
+    config = read_allowance.ReadAllowanceConfig(2)
+    bindings = []
+    now = int(store.clock())
+    for index in (1, 2):
+        identity = RepositoryIdentity(
+            "test", "gitea", "https://forge.invalid", "reader", f"fixture/repo-{index}",
+        )
+        bindings.append(replace(
+            selected, account=identity.key, repo=identity.repo, repository_identity=identity,
+            snapshot_batch=None, read_allowance=config,
+            credential_command=(*selected.credential_command, str(index)),
+        ))
+    owner = watch_observer.ReplayObserver(
+        store, bindings=tuple(bindings), native_read_concurrency=1,
+    )
+    assert isinstance(owner.repositories, RepositoryProjection)
+    owner.passive_view = PassiveRepositoryView(
+        owner.repositories, interval=300, batch_keys=frozenset(),
+    )
+    monkeypatch.setattr(watch_observer, "qualify_native", lambda *_a, **_kw: None)
+
+    def preview(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        denial = {
+            "protocol": read_allowance.PROTOCOL, "allowed": False, "reason": "allowance_burst",
+            "retry_at": now + 60 * int(argv[1]) + 0.1,
+        }
+        return subprocess.CompletedProcess(argv, 0, json.dumps(denial), "")
+
+    monkeypatch.setattr(read_allowance, "run_observation_command", preview)
+    result = owner.cycle(expires_at=now + 30)
+    assert result["unavailable"] == 2
+    coverage = owner.passive_view.coverage(expires_at=now + 30, checkpoint=None)
+    assert [(row["limiting_reason"], row["next_eligible_at"]) for row in coverage] == [
+        ("local_admission", now + 61), ("local_admission", now + 121),
+    ]

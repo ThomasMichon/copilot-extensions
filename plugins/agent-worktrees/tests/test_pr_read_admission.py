@@ -45,6 +45,16 @@ def test_native_read_admission_refusal_does_not_send(
         credential_source=source,
     )
     if enabled:
+        guarded = pr_credential_command.command_source(
+            json.dumps([sys.executable]), read_admission=True,
+            http_profile="direct-v1", expected_account="fixture",
+        )
+        guarded_result = observation_inventory.inventory(
+            get_provider("gitea"), "fixture/repo", api_base="https://forge.invalid",
+            credential_source=guarded,
+        )
+        assert guarded_result["pages"] == 0 and guarded_result["read_deferral"] == decision
+    if enabled:
         assert batch["stop_reason"] == inventory["error"] == "local-admission-deferred"
         assert rest["error"] == "local-admission-deferred"
         assert all(result["read_deferral"] == decision for result in (batch, inventory, rest))

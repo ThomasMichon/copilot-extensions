@@ -91,7 +91,7 @@ def snapshots(
     results = []
     for member in members:
         value = None
-        if time.monotonic() >= deadline:
+        if time.monotonic() >= deadline and admission is None:
             member.reason = "operation-budget-exhausted"
         elif member.complete:
             try:

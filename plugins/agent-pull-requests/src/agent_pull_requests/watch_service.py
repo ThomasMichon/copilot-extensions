@@ -547,6 +547,8 @@ class WatchService:
             "draining": self._stopping.is_set(), "closed": self._closed,
             **({"read_deferrals": cycle["read_deferrals"]}
                if cycle is not None and "read_deferrals" in cycle else {}),
+            **({"rebuild_blocked": cycle["rebuild_blocked"]}
+               if cycle is not None and "rebuild_blocked" in cycle else {}),
             **({"sponsor_conflicts": cycle.get("sponsor_conflicts", 0) if cycle else 0}
                if self.store.repository_filtered else {}),
         }

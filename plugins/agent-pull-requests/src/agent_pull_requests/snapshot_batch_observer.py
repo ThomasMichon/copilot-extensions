@@ -137,7 +137,7 @@ def _read_outcome(
         unfinished: list[ObservationTarget] = []
         for target in group:
             snapshot = exc.snapshots.get(target.number)
-            if snapshot is None:
+            if target.number in exc.deferred_numbers:
                 unfinished.append(target)
             else:
                 finished.append((target, snapshot))
@@ -321,7 +321,7 @@ def consume(
                     scope_key, group_size = pending.pop(future)
                     reads, deferred = future.result()
                     if deferred:
-                        if all(snapshot is not None for _, snapshot in reads):
+                        if len(reads) < group_size:
                             if not caller_collects_deferred:
                                 unavailable += group_size - len(reads)
                         elif caller_collects_deferred:

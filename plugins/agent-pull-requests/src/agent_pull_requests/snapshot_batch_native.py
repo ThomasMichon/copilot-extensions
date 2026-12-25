@@ -25,9 +25,12 @@ from .watch_replay_store import json_object
 class BatchAdmissionDeferred(ValueError):
     """A settled batch with unfinished members and independently valid snapshots."""
 
-    def __init__(self, denial: Deferral, snapshots: dict[int, PRSnapshot | None]) -> None:
+    def __init__(
+        self, denial: Deferral, snapshots: dict[int, PRSnapshot | None], deferred_numbers: set[int],
+    ) -> None:
         super().__init__(denial.reason)
         self.denial, self.snapshots = denial, snapshots
+        self.deferred_numbers = deferred_numbers
 
 if TYPE_CHECKING:
     from .watch_observer import NativeObservationBinding
@@ -67,7 +70,7 @@ def _text(value: object, maximum: int = 128) -> bool:
 
 def _decode_detail(
     raw: str, binding: NativeObservationBinding, numbers: tuple[int, ...],
-) -> tuple[dict[int, PRSnapshot | None], Document | None, bool, bool, Deferral | None]:
+) -> tuple[dict[int, PRSnapshot | None], Document | None, bool, bool, BatchAdmissionDeferred | None]:
     if len(raw.encode()) > 1_048_576:
         raise ValueError("native batch exceeds its capture bound")
     value = json_object(raw.encode())
@@ -148,11 +151,14 @@ def _decode_detail(
             completed == 0 and any(snapshot is not None for snapshot in result.values())
         ):
             raise ValueError("local admission refusal contradicts the batch result")
-        denial = prove_native_deferral(
+        proof = prove_native_deferral(
             value.get("read_deferral"), attempts=value["query_attempts"],
             credential_attempts=value["credential_acquisitions"], completed=completed,
             quota=quota, backoff=backoff,
         )
+        denial = BatchAdmissionDeferred(proof, result, {
+            row["pr"] for row in rows if row["reason"] == "local-admission-deferred"
+        })
     resolved = denial is not None or prefix_refused or backoff is not None or (
         not value["stop_reason"] and quota is not None
     )
@@ -193,7 +199,7 @@ def acquire_outcome(
         raise RepositoryNativeUnavailable(qualified=True)
     snapshots, backoff, resolved, deferred, denial = _decode_detail(result.stdout, binding, numbers)
     if denial is not None:
-        raise BatchAdmissionDeferred(denial, snapshots)
+        raise denial
     return snapshots, backoff, resolved, deferred
 
 
