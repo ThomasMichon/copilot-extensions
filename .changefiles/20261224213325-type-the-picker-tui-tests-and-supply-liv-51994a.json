@@ -1,0 +1,9 @@
+{
+  "comment": "Type the Picker TUI tests and supply live-session evidence to the active-row fixture",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}
