@@ -6,6 +6,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 import json
 from pathlib import Path, PurePosixPath
+import posixpath
 import re
 import subprocess
 import sys
@@ -13,8 +14,8 @@ from typing import cast
 
 from agent_procutil import no_window_kwargs
 from plugin_resolve import (
-    MarketplaceSourceKind, load_marketplace, local_marketplace_path, marketplace_manifest_name,
-    marketplace_source_kind, plugin_dir, split_source,
+    MARKETPLACE_MANIFEST_RELS, PLUGIN_MANIFEST_RELS, MarketplaceSourceKind, local_marketplace_path,
+    marketplace_manifest_name, marketplace_source_kind, split_source,
 )
 import yaml
 
@@ -92,10 +93,69 @@ def bind_source(path: Path) -> SourceBinding:
 
 
 def _show(binding: SourceBinding, relative: str) -> bytes | None:
-    kind = _git(binding.root, "cat-file", "-t", f"{binding.commit}:{relative}", check=False).stdout
-    if kind.strip() != b"blob":
+    """A regular committed file's bytes; links, trees and absent paths are ``None``."""
+    if not relative:
         return None
-    return _git(binding.root, "show", f"{binding.commit}:{relative}").stdout
+    listed = _git(binding.root, "ls-tree", "-z", binding.commit, "--", relative, check=False).stdout
+    meta, _, path = listed.partition(b"\0")[0].partition(b"\t")
+    fields = meta.split()
+    if len(fields) != 3 or fields[0] not in (b"100644", b"100755") or path != relative.encode("utf-8"):
+        return None
+    return _git(binding.root, "cat-file", "blob", fields[2].decode("ascii")).stdout
+
+
+def _under(base: str, name: str) -> str:
+    return f"{base}/{name}" if base else name
+
+
+def _first(binding: SourceBinding, base: str, rels: tuple[tuple[str, ...], ...]) -> bytes | None:
+    for rel in rels:
+        raw = _show(binding, _under(base, "/".join(rel)))
+        if raw is not None:
+            return raw
+    return None
+
+
+def _json(raw: bytes | None, label: str) -> dict[str, object]:
+    try:
+        data = json.loads(raw.decode("utf-8")) if raw is not None else None
+    except (ValueError, UnicodeDecodeError):
+        data = None
+    if not isinstance(data, dict):
+        raise ValueError(f"committed {label} is absent or invalid")
+    return data
+
+
+def _committed_plugin(binding: SourceBinding, market: str, plugin: str, expected: str) -> str:
+    """Resolve ``plugin``'s repository-relative directory from the pinned catalog and manifest."""
+    catalog = _json(_first(binding, market, MARKETPLACE_MANIFEST_RELS), "marketplace manifest")
+    name = catalog.get("name")
+    if not isinstance(name, str) or name.strip() != expected:
+        raise ValueError("committed marketplace is renamed")
+    metadata = catalog.get("metadata")
+    root = metadata.get("pluginRoot", "") if isinstance(metadata, dict) else ""
+    entries = catalog.get("plugins")
+    matches = [
+        item for item in (entries if isinstance(entries, list) else [])
+        if isinstance(item, dict) and isinstance(item.get("name"), str) and item["name"].strip() == plugin
+    ]
+    source = matches[0].get("source") if len(matches) == 1 else None
+    if not isinstance(source, str) or not isinstance(root, str):
+        raise ValueError("plugin is absent, duplicated or remote in its committed marketplace")
+    pieces = [market, root.strip(), source.strip()]
+    if not source.strip() or any("\\" in piece or PurePosixPath(piece).is_absolute() for piece in pieces[1:]):
+        raise ValueError("plugin source must be a relative path")
+    joined = posixpath.normpath("/".join(piece for piece in pieces if piece))
+    joined = "" if joined == "." else joined
+    parts = joined.split("/") if joined else []
+    if ".." in parts or ".git" in {part.lower() for part in parts} or not (
+        not market or joined == market or joined.startswith(market + "/")
+    ):
+        raise ValueError("plugin source escapes its marketplace")
+    manifest = _json(_first(binding, joined, PLUGIN_MANIFEST_RELS), "plugin manifest")
+    if not isinstance(manifest.get("name"), str) or str(manifest["name"]).strip() != plugin:
+        raise ValueError("committed plugin manifest does not match its marketplace entry")
+    return joined
 
 
 def _relative(value: object, label: str) -> str:
@@ -148,7 +208,10 @@ def parse_registration(data: bytes) -> dict[str, object] | None:
     if not isinstance(dependencies, list) or not all(isinstance(d, str) and _ID.fullmatch(d) for d in dependencies):
         raise Malformed("dependencies must be qualified installable or first-party ids")
     platforms = entry.get("platforms", list(PLATFORMS))
-    if not isinstance(platforms, list) or not platforms or not set(platforms) <= set(PLATFORMS):
+    if (
+        not isinstance(platforms, list) or not platforms
+        or not all(isinstance(platform, str) and platform in PLATFORMS for platform in platforms)
+    ):
         raise Malformed("platforms must be a non-empty subset of windows, linux, darwin")
     return {
         "name": name, "project": project, "commands": commands,
@@ -180,7 +243,7 @@ def _resolve_project(
     if location is None:
         raise Malformed(f"project {project} is not declared in python-projects")
     location = _relative(location, "project location")
-    if within is not None and not (location == within or location.startswith(within + "/")):
+    if within and not (location == within or location.startswith(within + "/")):
         raise Malformed(f"project {project} is outside the registering plugin")
     raw = _show(binding, f"{location}/pyproject.toml")
     try:
@@ -233,8 +296,8 @@ def _plugin_rows(harness: Path, cache: dict[str, object]) -> tuple[list[dict[str
     rows: list[dict[str, object]] = []
     outcomes: dict[str, dict[str, object]] = {}
     for identity, enabled in sorted(settings.enabled.items()):
-        if not isinstance(identity, str) or not isinstance(enabled, bool):
-            continue
+        if not isinstance(identity, str) or not isinstance(enabled, bool) or "@" not in identity:
+            continue  # bare keys are built-in selections, not marketplace plugins
         plugin, marketplace = split_source(identity)
         key = f"{plugin}@{marketplace}"
         if not plugin or not marketplace:
@@ -249,27 +312,19 @@ def _plugin_rows(harness: Path, cache: dict[str, object]) -> tuple[list[dict[str
             outcomes[key] = {"state": "source-unavailable", "marketplace": kind.value}
             continue
         location = local_marketplace_path(marketplace, settings, repo_dir=harness)
-        market = load_marketplace(location) if location is not None and location.is_dir() else None
-        if market is None or expected is None or market.name != expected:
-            outcomes[key] = {"state": "source-unavailable", "error": "local marketplace is unreadable or renamed"}
-            continue
-        if market.name == SUITE_MARKETPLACE:
-            outcomes[key] = {"state": "suite-owned"}
-            continue
-        payload = plugin_dir(market, plugin)
-        if payload is None:
-            outcomes[key] = {"state": "source-unavailable", "error": "plugin is absent from its marketplace"}
-            continue
         try:
-            binding = _binding(payload, cache)
-            within = payload.resolve().relative_to(binding.root.resolve()).as_posix()
-        except (ValueError, OSError) as error:
+            if location is None or expected is None or not location.is_dir():
+                raise ValueError("local marketplace is unavailable")
+            binding = _binding(location, cache)
+            market = location.resolve().relative_to(binding.root.resolve()).as_posix()
+            within = _committed_plugin(binding, "" if market == "." else market, plugin, expected)
+        except (ValueError, OSError, subprocess.SubprocessError) as error:
             outcomes[key] = {"state": "source-unavailable", "error": str(error)}
             continue
         origin = {"marketplace": marketplace, "plugin": plugin}
         found = []
         for name in REGISTRATION_RELS:
-            relative = f"{within}/{name}"
+            relative = _under(within, name)
             if _show(binding, relative) is None:
                 continue
             row = _registration_rows(
@@ -394,7 +449,7 @@ def resolve(
             row["state"] = "not-applicable"
     _mark_conflicts(
         [row for row in rows if row["state"] == "candidate"],
-        frozenset(reserved_names) | first_party, frozenset(reserved_commands),
+        frozenset(reserved_names) | first_party, frozenset(reserved_commands) | first_party,
     )
     while True:
         active = {str(row["id"]): row for row in rows if row["state"] == "candidate"}
@@ -402,12 +457,15 @@ def resolve(
             row for row in active.values()
             if any(dep not in active and dep not in providers for dep in _strings(row, "dependencies"))
         ]
-        if not missing:
-            break
         for row in missing:
             row["state"] = "missing-dependency"
-    for identity in _cycles(active):
-        active[identity]["state"] = "dependency-cycle"
+        if missing:
+            continue
+        cyclic = _cycles(active)
+        if not cyclic:
+            break
+        for identity in cyclic:
+            active[identity]["state"] = "dependency-cycle"
     for row in rows:
         if row["state"] == "candidate":
             row["state"] = "required"

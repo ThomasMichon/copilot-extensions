@@ -68,7 +68,7 @@ def adopter(tmp_path: Path) -> tuple[Path, Path]:
         },
         "enabledPlugins": {
             "alpha@adopter-local": True, "beta@adopter-local": True, "gamma@adopter-local": True,
-            "worktree-manager@copilot-extensions": True,
+            "worktree-manager@copilot-extensions": True, "builtin-tool": True,
         },
     })
     return harness, source
@@ -83,6 +83,8 @@ def test_composed_selection_and_committed_bytes(adopter: tuple[Path, Path]) -> N
     harness, source = adopter
     # Live, uncommitted edits never change what is planned.
     write(source / "plugins/gamma/scripts/service.yaml", TOOL.format(name="gamma", project="gamma", commands="gamma", dependencies=""))
+    (source / "plugins/alpha/plugin.json").unlink()
+    write(source / ".github/plugin/marketplace.json", {"name": "adopter-local", "plugins": []})
     result = plan(harness, platform="linux")
     assert result["complete"] is True
     assert result["required"] == ["plugin:alpha@owner/adopter/alpha", "plugin:beta@owner/adopter/beta"]
@@ -128,6 +130,63 @@ def test_conflicts_platform_and_cycles(adopter: tuple[Path, Path]) -> None:
     commit(source)
     rows = by_id(plan(harness, platform="linux"))
     assert rows["plugin:alpha@owner/adopter/alpha"]["state"] == "not-applicable"
+
+
+def test_cycle_rejection_cascades_to_dependents(adopter: tuple[Path, Path]) -> None:
+    harness, source = adopter
+    write(source / "plugins/alpha/scripts/service.yaml", TOOL.format(
+        name="alpha", project="alpha", commands="alpha", dependencies="plugin:beta@owner/adopter/beta",
+    ))
+    tool(source, "plugins/gamma", "gamma", deps="plugin:alpha@owner/adopter/alpha")
+    commit(source)
+    rows = by_id(plan(harness, platform="linux"))
+    assert rows["plugin:alpha@owner/adopter/alpha"]["state"] == "dependency-cycle"
+    assert rows["plugin:beta@owner/adopter/beta"]["state"] == "dependency-cycle"
+    assert rows["plugin:gamma@owner/adopter/gamma"]["state"] == "missing-dependency"
+
+
+def test_malformed_platforms_do_not_hide_peers(adopter: tuple[Path, Path]) -> None:
+    harness, source = adopter
+    tool(source, "plugins/gamma", "gamma")
+    service = source / "plugins/gamma/scripts/service.yaml"
+    service.write_text(service.read_text(encoding="utf-8") + "    platforms: [[linux]]\n", encoding="utf-8")
+    commit(source)
+    result = plan(harness, platform="linux")
+    assert result["required"] == ["plugin:alpha@owner/adopter/alpha", "plugin:beta@owner/adopter/beta"]
+    assert by_id(result)["gamma@adopter-local"]["state"] == "malformed"
+
+
+def test_repository_root_plugin(adopter: tuple[Path, Path], tmp_path: Path) -> None:
+    harness, _ = adopter
+    solo = tmp_path / "solo"
+    git(tmp_path, "init", "-q", str(solo))
+    git(solo, "remote", "add", "origin", "https://example.invalid/owner/solo.git")
+    write(solo / ".github/plugin/marketplace.json", {"name": "solo-local", "plugins": [{"name": "solo", "source": "./"}]})
+    write(solo / "plugin.json", {"name": "solo"})
+    tool(solo, "", "solo")
+    write(solo / "pyproject.toml", '[tool.copilot-extensions.python-projects]\nsolo = "app"\n')
+    commit(solo)
+    settings = harness / ".github/copilot/settings.local.json"
+    write(settings, {
+        "extraKnownMarketplaces": {"solo-local": {"source": {"source": "directory", "path": str(solo)}}},
+        "enabledPlugins": {"solo@solo-local": True},
+    })
+    rows = by_id(plan(harness, platform="linux"))
+    assert rows["plugin:solo@owner/solo/solo"]["state"] == "required"
+    assert rows["plugin:solo@owner/solo/solo"]["project_path"] == "app"
+
+
+def test_first_party_names_are_reserved_commands(adopter: tuple[Path, Path]) -> None:
+    harness, source = adopter
+    write(source / "plugins/alpha/scripts/service.yaml", TOOL.format(
+        name="alpha", project="alpha", commands="alpha, agent-index", dependencies="",
+    ))
+    write(source / "plugins/alpha/app/pyproject.toml", (
+        '[project]\nname = "alpha"\n[project.scripts]\nalpha = "x:main"\nagent-index = "x:index"\n'
+    ))
+    commit(source)
+    rows = by_id(plan(harness, platform="linux", first_party=["agent-index"]))
+    assert rows["plugin:alpha@owner/adopter/alpha"]["state"] == "conflict"
 
 
 def test_first_party_providers_resolve_and_stay_reserved(adopter: tuple[Path, Path]) -> None:

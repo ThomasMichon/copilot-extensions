@@ -361,7 +361,7 @@ def _plugin_managed_notice(name: str) -> int:
 def _manager_owned_refusal(name: str) -> int:
     output.err(
         f"'{name}' is a Worktree Manager supplementary installable; "
-        "the legacy service installer will not deploy it."
+        "the legacy service installer does not manage it."
     )
     output.info("Install or update it through Worktree Manager's supplementary installation.")
     return 1
@@ -404,7 +404,7 @@ def _cmd_service_passthrough(name: str, action_args: list[str]) -> int:
         return 1
 
     service = match[0]
-    if service.installable and action in _DEPLOY_ACTIONS:
+    if service.installable:
         return _manager_owned_refusal(name)
     if not service.installer_path:
         if service.ownership_model == "plugin" or _is_copilot_plugin_name(name):
@@ -471,7 +471,7 @@ def _cmd_services_batch(action: str, flags: list[str]) -> int:
         st = svc.get_service_status(s, repo_dir)
         is_installed = _service_is_installed(s)
 
-        if s.installable and action in _DEPLOY_ACTIONS:
+        if s.installable:
             output.skipped(f"{label} -- Worktree Manager supplementary installable")
             skipped += 1
             continue
