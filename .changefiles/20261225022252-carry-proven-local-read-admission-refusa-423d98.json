@@ -1,0 +1,9 @@
+{
+  "comment": "Carry proven local read-admission refusals through opt-in native batch and compact inventory results.",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

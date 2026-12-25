@@ -10,16 +10,23 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any, TypedDict
 
 from agent_procutil.owned_process import OwnedCleanupError, run_caller_owned
 from agent_procutil.owned_budget import OwnedExecutionBudget
 
 from .providers.observation_credentials import (
-    HTTP_PROFILES, MAX_SNAPSHOT_REQUESTS, CredentialSource, ObservationCredentialError,
+    HTTP_PROFILES, MAX_SNAPSHOT_REQUESTS, CredentialSource, ObservationAdmissionDeferred,
+    ObservationCredentialError,
     with_http_profile,
 )
 
 _MAX_BYTES = 65536
+READ_ADMISSION_PROTOCOL = "agent-worktrees.pr-read-admission/v1"
+_LOCAL_REFUSALS = frozenset({
+    "accounting_quarantine", "accounting_unavailable", "allowance_burst",
+    "allowance_partition", "allowance_unclassified", "rolling_request_cap_exceeded",
+})
 
 
 def add_snapshot_arguments(parser: argparse.ArgumentParser) -> None:
@@ -72,13 +79,37 @@ class _Material:
     forge: _Forge
 
 
-def _unique(pairs):
-    value = {}
+class _CommandBudget(TypedDict, total=False):
+    budget: OwnedExecutionBudget
+    borrow_parent_scope: bool
+
+
+def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    value: dict[str, Any] = {}
     for key, item in pairs:
         if key in value:
             raise ValueError("duplicate credential field")
         value[key] = item
     return value
+
+
+def _local_deferral(result: subprocess.CompletedProcess[str]) -> ObservationAdmissionDeferred | None:
+    if result.returncode != 2 or result.stdout or len(result.stderr) > 2048:
+        return None
+    try:
+        raw = json.loads(result.stderr, object_pairs_hook=_unique)
+    except (ValueError, RecursionError):
+        return None
+    if (
+        not isinstance(raw, dict) or set(raw) != {"protocol", "allowed", "reason", "retry_at"}
+        or raw["protocol"] != "agent-pull-requests.read-allowance/v1" or raw["allowed"] is not False
+        or not isinstance(raw["reason"], str) or raw["reason"] not in _LOCAL_REFUSALS
+    ):
+        return None
+    retry = raw["retry_at"]
+    if retry is not None and (type(retry) not in (int, float) or not 0 <= retry <= 1e12):
+        return None
+    return ObservationAdmissionDeferred(raw["reason"], None if retry is None else float(retry))
 
 
 def command_source(
@@ -87,6 +118,7 @@ def command_source(
     max_acquisitions: int | None = None,
     http_profile: str = "legacy",
     expected_account: str | None = None,
+    read_admission: bool = False,
 ) -> CredentialSource:
     """Validate trusted non-secret argv once; acquire new typed material on every call."""
     if max_acquisitions is not None and (
@@ -125,11 +157,15 @@ def command_source(
                 timeout = min(timeout, enclosing_budget.execution_deadline - time.monotonic())
                 if timeout <= 0:
                     raise ValueError("enclosing credential command budget exhausted")
+            limits: _CommandBudget = {}
+            if enclosing_budget is not None:
+                limits = {"budget": enclosing_budget, "borrow_parent_scope": True}
             result = run_caller_owned(
                 list(argv), timeout=timeout, max_stdout_bytes=_MAX_BYTES, max_stderr_bytes=8192,
-                **({"budget": enclosing_budget, "borrow_parent_scope": True}
-                   if enclosing_budget is not None else {}),
+                **limits,
             )
+            if read_admission and (denial := _local_deferral(result)) is not None:
+                raise denial
             if result.returncode or len(result.stdout.encode("utf-8")) > _MAX_BYTES:
                 raise ValueError
             value = json.loads(result.stdout, object_pairs_hook=_unique)
@@ -144,7 +180,7 @@ def command_source(
             ):
                 raise ValueError
             return _Material(value["token"], value["expires_at"], _Forge(**value["forge"]))
-        except OwnedCleanupError:
+        except (OwnedCleanupError, ObservationAdmissionDeferred):
             raise
         except (OSError, RuntimeError, ValueError, UnicodeError, subprocess.SubprocessError):
             raise ObservationCredentialError(

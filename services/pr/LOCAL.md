@@ -195,11 +195,34 @@ actual charge. A preflight refusal does not launch a native read or open a
 provider query fence. The latest `read_deferrals` are reported in the existing
 passive status snapshot without changing the readiness predicate.
 
+For GitHub batch or compact inventory reads, the executing Worktrees binary
+must advertise `agent-worktrees.pr-read-admission/v1`. The credential command
+reports a proven refusal as the same document on stderr, exit 2, no stdout.
+The native result retains that refusal; the observer clears its query fence
+only when the current request did not send and every earlier attempt has
+validated quota evidence. It does not clear a fence based on a later preview
+or on timing alone. Unknown retry times are held briefly in memory to avoid
+re-probing on every wake; they are still reported as `null`.
+
 A batch size from 1 to 16 runs inventories before waiting and rebuild work,
 then admits one batch of missing snapshots per observation pass. It checkpoints
-an ordered PR key under the selected cache root after committed progress. Use
-`null` to classify existing reads without changing the batch selection for
-shadow accounting; omit `read_allowance` entirely to retain legacy invocation.
+an ordered PR key in `read-rebuild-cursor.json` under the selected cache root
+after committed progress. The socket cannot use that path. Use `null` to
+classify existing reads without changing the batch selection for shadow
+accounting; omit `read_allowance` entirely to retain legacy invocation.
+
+Upgrade the independently deployed credential command and Worktrees before
+selecting the protocol on all repository entries. Use the existing TERM-only
+observer drain and restart with the same cache and admission state. Start with
+shadow accounting; select enforcement only after checking per-class costs and
+provider inventory coverage. To roll back, first remove `read_allowance` from
+all entries and drain the observer before replacing either executable. Keep
+hard accounting and any outstanding query evidence intact.
+
+Each eligible preview adds at most one local subprocess with a three-second
+execution timeout; cached refusals skip it. The focused `test_read_allowance`
+observer fixtures can compare preview and query counts with cold cache, warm
+entries, retry-time wakes and a restart without contacting a forge.
 
 ## Provision and foreground lifetime
 

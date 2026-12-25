@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING
 
 from .filtered_state import Authority, Checkpoint, Document
 from .native_command import NativeCommandNotStarted
+from .read_allowance import NativeAdmissionDeferred
 from .repository_contract import RepositoryIdentity
 from .snapshot_batch_state import BatchAdmission, scope
 from .watch_contract import PRSnapshot
@@ -124,6 +125,15 @@ def _read_outcome(
         if operation is not None:
             admission.cancel_prelaunch(key, operation, expires_at=expires_at, checkpoint=checkpoint)
         check()
+        return empty, True
+    except NativeAdmissionDeferred as exc:
+        if operation is None:
+            raise ValueError("native query omitted its durable admission") from None
+        admission.finish(key, operation, None, expires_at=expires_at, checkpoint=checkpoint)
+        lane = owner._allowance.classify_batch(
+            (target.account, target.repo, target.number) for target in group
+        )
+        owner._allowance.record_deferral(binding, lane, exc.denial)
         return empty, True
     except ValueError:
         # No trustworthy result means no proof of the provider's throttle state.
@@ -271,7 +281,10 @@ def consume(
                             checkpoint=lambda: owner.store.check_current(expires_at, checkpoint),
                         )
                         if selected_binding is None:
-                            record_deferred(tuple(current), None)
+                            if caller_collects_deferred:
+                                record_deferred(tuple(current), None)
+                            else:
+                                unavailable += len(current)
                             continue
                         binding = selected_binding
                     future = readers.submit(

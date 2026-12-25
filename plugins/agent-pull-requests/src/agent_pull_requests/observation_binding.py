@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
@@ -88,6 +89,10 @@ class NativeObservationBinding:
                 ):
                     raise ValueError("native observation argv must be immutable")
                 command_path(argv[0])
+        if self.read_allowance is not None and self.credential_command is not None:
+            attributed = (*self.credential_command, "--read-class", "reconcile")
+            if len(attributed) > 64 or len(json.dumps(attributed).encode("utf-8")) > 16_384:
+                raise ValueError("credential command has no room for read allowance attribution")
 
     @property
     def filter_revision(self) -> str | None:

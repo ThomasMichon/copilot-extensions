@@ -4,16 +4,23 @@ from __future__ import annotations
 
 import json
 import subprocess
+import sys
 import threading
+from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
-from test_snapshot_batch_observer import binding, setup
+from test_snapshot_batch_observer import binding, envelope, setup
 from test_snapshot_batch_observer import native as native
 
-from agent_pull_requests import read_allowance, watch_observer
+from agent_pull_requests import (
+    inventory_query_native,
+    read_allowance,
+    repository_native,
+    watch_observer,
+)
 from agent_pull_requests.read_pacing import READ_DEFERRED
 from agent_pull_requests.repository_contract import RepositoryIdentity
 from agent_pull_requests.snapshot_batch_state import BatchAdmission, scope
@@ -33,6 +40,19 @@ def test_cold_rebuild_yields_with_durable_cursor_and_two_inventory_turns(
 ) -> None:
     store, _, _, batches, control = setup(tmp_path, monkeypatch, native)
     control["missing"] = 1
+    run_native = cast(
+        Callable[..., subprocess.CompletedProcess[str]], vars(repository_native)["run_command"],
+    )
+
+    def qualified_run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        result = run_native(argv, **kwargs)
+        if "--contract" in argv:
+            declaration = json.loads(result.stdout)
+            declaration["read_admission"] = "agent-worktrees.pr-read-admission/v1"
+            result.stdout = json.dumps(declaration)
+        return result
+
+    monkeypatch.setattr(repository_native, "run_command", qualified_run)
     config = read_allowance.ReadAllowanceConfig(2)
     github = replace(binding(tmp_path), read_allowance=config)
     gitea_identity = RepositoryIdentity(
@@ -88,7 +108,7 @@ def test_cold_rebuild_yields_with_durable_cursor_and_two_inventory_turns(
     initial = now
     for cycle in range(6):
         now = initial + 300 * cycle
-        if cycle == 2:
+        if cycle == 3:
             owner = observer()
         result = owner.cycle(expires_at=now + 60)
         assert inventory_calls[-2:] == [("github", now), ("gitea", now)]
@@ -103,9 +123,17 @@ def test_cold_rebuild_yields_with_durable_cursor_and_two_inventory_turns(
                 scope(github.repository_identity), query=False,
                 expires_at=now + 60, checkpoint=None,
             )[0]
+            for wake_offset in (5, 20):
+                now = initial + 300 + wake_offset
+                owner.cycle(expires_at=now + 60)
+                assert inventory_calls[-2:] == [("github", now), ("gitea", now)]
+                assert ("github", "rebuild", now) not in probes
+                assert all(len(batch) == 1 for batch in batches[1:])
         if cycle == 2:
             assert (3, 4) in batches
-    assert len(inventory_calls) == 12
+        if cycle == 3:
+            assert (5, 6) in batches
+    assert len(inventory_calls) == 16
     assert probes.count(("github", "rebuild", initial + 300)) == 1
     assert json.loads((tmp_path / "read-rebuild-cursor.json").read_bytes())[2] >= 4
 
@@ -148,3 +176,118 @@ def test_scalar_partial_read_cannot_turn_a_local_hold_into_provider_backoff(
         ) is READ_DEFERRED
     assert reads == 1 and not owner._is_read_backed_off(selected)
     assert owner._allowance.deferrals()[0]["retry_at"] == expiry
+
+
+def test_untimed_hold_does_not_spread_to_an_independent_credential_command(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = read_allowance.ReadAllowanceConfig(2)
+    first = replace(
+        binding(tmp_path), read_allowance=config, credential_command=(sys.executable, "first"),
+    )
+    second = replace(first, credential_command=(sys.executable, "second"))
+    now = 100.0
+    allowance = read_allowance.ReadAllowance(tmp_path, (first, second), clock=lambda: now)
+    calls: list[str] = []
+
+    def preview(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        calls.append(argv[1])
+        allowed = argv[1] == "second"
+        document = {
+            "protocol": read_allowance.PROTOCOL, "allowed": allowed,
+            "reason": "" if allowed else "accounting_unavailable", "retry_at": None,
+        }
+        return subprocess.CompletedProcess(argv, 0, json.dumps(document), "")
+
+    monkeypatch.setattr(read_allowance, "run_observation_command", preview)
+    assert allowance.authorize(first, "inventory", checkpoint=lambda: None)[0] is None
+    allowance.begin_cycle()
+    now += 1
+    assert allowance.authorize(first, "inventory", checkpoint=lambda: None)[0] is None
+    assert allowance.authorize(second, "inventory", checkpoint=lambda: None)[0] is not None
+    assert calls == ["first", "second"]
+    assert allowance.deferrals()[0]["retry_at"] is None
+    now += 30
+    assert allowance.authorize(first, "inventory", checkpoint=lambda: None)[0] is None
+    assert calls == ["first", "second", "first"]
+
+
+def test_cursor_does_not_replace_a_nonregular_target(tmp_path: Path) -> None:
+    selected = replace(binding(tmp_path), read_allowance=read_allowance.ReadAllowanceConfig(2))
+    allowance = read_allowance.ReadAllowance(tmp_path, (selected,), clock=lambda: 0.0)
+    allowance.path.mkdir()
+    key = (selected.account, selected.repo, 1)
+    with pytest.raises(ValueError, match="regular storage path"):
+        allowance.select_rebuild([key])
+    with pytest.raises(ValueError, match="regular storage path"):
+        allowance.checkpoint_rebuild(key, checkpoint=lambda: None)
+    assert allowance.path.is_dir()
+
+
+@pytest.mark.parametrize("extra_unresolved_attempt", [False, True])
+def test_native_deferral_settles_only_a_proven_batch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, native: Any,
+    extra_unresolved_attempt: bool,
+) -> None:
+    store, _, _, _, _ = setup(tmp_path, monkeypatch, native)
+    selected = replace(binding(tmp_path), read_allowance=read_allowance.ReadAllowanceConfig(2))
+    owner = watch_observer.ReplayObserver(store, bindings=(selected,), native_read_concurrency=1)
+    identity = selected.repository_identity
+    assert identity is not None
+    expiry = int(store.clock()) + 60
+    refusal = {
+        "protocol": read_allowance.PROTOCOL, "allowed": False,
+        "reason": "allowance_burst", "retry_at": expiry,
+    }
+
+    def preview(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        value = dict(refusal, allowed=True, reason="", retry_at=None)
+        return subprocess.CompletedProcess(argv, 0, json.dumps(value), "")
+
+    def native_run(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        assert "--read-admission" in argv
+        value = envelope(native[0], (1,), missing=1)
+        value.update(
+            quota=None, validated_primary_points=0, stop_reason="local-admission-deferred",
+            query_attempts=2 if extra_unresolved_attempt else 1, read_deferral=refusal,
+        )
+        return subprocess.CompletedProcess(argv, 0, json.dumps(value), "")
+
+    monkeypatch.setattr(read_allowance, "run_observation_command", preview)
+    monkeypatch.setattr(repository_native, "run_command", native_run)
+    key = (identity.key, identity.repo, 1)
+    result = owner._consume(
+        [ObservationTarget(*key, frozenset())], cache_keys={key}, member_keys={key},
+        expires_at=expiry, checkpoint=None, deferred_keys=set(),
+    )
+    assert BatchAdmission(store).allowed_with_stale_check(
+        scope(identity), query=False, expires_at=expiry, checkpoint=None,
+    )[0] is not extra_unresolved_attempt
+    if extra_unresolved_attempt:
+        assert result["unavailable"] == 1
+        assert owner._allowance.deferrals() == []
+    else:
+        assert result["deferred_keys"] == {key}
+        assert owner._allowance.deferrals()[0]["retry_at"] == expiry
+
+
+def test_compact_inventory_only_settles_if_all_earlier_pages_are_validated(tmp_path: Path) -> None:
+    selected = replace(binding(tmp_path), read_allowance=read_allowance.ReadAllowanceConfig(2))
+    payload = {
+        "schema": "agent-worktrees.pr-inventory-query", "version": 1, "profile": "compact-v1",
+        "provider": "github", "api_base": "https://api.github.com",
+        "endpoint": "https://api.github.com/graphql", "repo": selected.repo,
+        "outcome": "partial", "numbers": [1], "pages": 1, "error": "local-admission-deferred",
+        "total_count": 2, "max_pages": 4, "max_pulls": 200, "page_size": 50,
+        "quota": {"cost": 1, "remaining": 99, "reset_at": "2099-01-01T00:00:00Z"},
+        "backoff": None, "credential_acquisitions": 2, "query_attempts": 2,
+        "validated_primary_points": 1,
+        "read_deferral": {
+            "protocol": read_allowance.PROTOCOL, "allowed": False,
+            "reason": "allowance_burst", "retry_at": 2000000000,
+        },
+    }
+    inventory, _, resolved = inventory_query_native.decode(json.dumps(payload), selected)
+    assert resolved and inventory["outcome"] == "partial" and inventory["numbers"] == [1]
+    with pytest.raises(ValueError, match="lacks settled query evidence"):
+        inventory_query_native.decode(json.dumps(dict(payload, query_attempts=3)), selected)

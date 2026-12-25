@@ -23,6 +23,7 @@ def dispatch(argv: list[str]) -> int:
     parser.add_argument("--max-pulls", type=int, default=200)
     parser.add_argument("--page-size", type=int, choices=range(1, PAGE_SIZE + 1))
     parser.add_argument("--query-profile", choices=(PROFILE,))
+    parser.add_argument("--read-admission", action="store_true")
     parser.add_argument("--seconds", type=int, default=60)
     parser.add_argument("--json", action="store_true")
     from .providers.observation_credentials import HTTP_PROFILES
@@ -37,12 +38,14 @@ def dispatch(argv: list[str]) -> int:
                 args.repo or args.config or args.credential_command
                 or args.expected_account is not None or args.page_size is not None
                 or args.query_profile is not None
+                or args.read_admission
             ):
                 raise ValueError("contract discovery cannot select repository or credentials")
             from .providers.observation_credentials import MAX_SNAPSHOT_REQUESTS
             from .providers.observation_http import contract
             from .providers.github_batch_query import contract as batch_contract
             from .providers.github_inventory_query import contract as inventory_query_contract
+            from .pr_credential_command import READ_ADMISSION_PROTOCOL
             print(json.dumps({
                 "protocol": "agent-worktrees.pr-inventory/v1",
                 "providers": ["github", "gitea"], "credential": "observe/per-request",
@@ -63,6 +66,7 @@ def dispatch(argv: list[str]) -> int:
                 },
                 "snapshot_batch": batch_contract(),
                 "inventory_query": inventory_query_contract(),
+                "read_admission": READ_ADMISSION_PROTOCOL,
                 "observation_http_profiles": contract(),
                 "observation_account_guard": {
                     "version": 1, "option": "--expected-account", "providers": ["gitea"],
@@ -75,6 +79,8 @@ def dispatch(argv: list[str]) -> int:
             raise ValueError("inventory requires explicit repository, config, credential command and JSON")
         if type(args.seconds) is not int or not 1 <= args.seconds <= 60:
             raise ValueError("inventory requires 1..60 seconds")
+        if args.read_admission and args.query_profile is None:
+            raise ValueError("read admission result requires the compact inventory profile")
         from .pr_credential_command import command_source
         from .pr_inventory_config import load_binding
         from .providers import get_provider
@@ -94,6 +100,7 @@ def dispatch(argv: list[str]) -> int:
             args.credential_command, remaining=lambda: deadline - time.monotonic(),
             http_profile=args.http_profile,
             expected_account=args.expected_account,
+            read_admission=args.read_admission,
         )
         page_options: dict[str, int] = (
             {} if args.page_size is None else {"page_size": args.page_size}

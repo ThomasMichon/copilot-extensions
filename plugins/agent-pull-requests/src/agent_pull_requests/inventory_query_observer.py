@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 from .filtered_state import Checkpoint, Document
 from .inventory_query_native import acquire
 from .native_command import NativeCommandNotStarted
+from .read_allowance import decode_decision
 from .snapshot_batch_state import BatchAdmission, scope
 
 if TYPE_CHECKING:
@@ -47,4 +48,9 @@ def inventory(
         raise ValueError("native inventory omitted its durable admission")
     if resolved:
         admission.finish(key, operation, backoff, expires_at=expires_at, checkpoint=checkpoint)
+    if "read_deferral" in value:
+        denial = decode_decision(value.pop("read_deferral"))
+        if denial is not None:
+            owner._allowance.record_deferral(binding, "inventory", denial)
+            value["error"] = denial.reason
     return value

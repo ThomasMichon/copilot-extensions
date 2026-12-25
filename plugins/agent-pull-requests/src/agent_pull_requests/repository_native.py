@@ -85,6 +85,10 @@ def qualify(binding: NativeObservationBinding, *, checkpoint: Checkpoint) -> Non
     if binding.inventory_query is not None:
         from .inventory_query_native import qualify as qualify_inventory
         qualify_inventory(support.get("inventory_query"))
+    if binding.read_allowance is not None and (binding.snapshot_batch or binding.inventory_query) and (
+        support.get("read_admission") != "agent-worktrees.pr-read-admission/v1"
+    ):
+        raise RepositoryNativeUnsupported("selected native read admission evidence unsupported")
     checkpoint()
 
 

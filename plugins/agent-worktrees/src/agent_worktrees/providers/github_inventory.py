@@ -13,7 +13,9 @@ from .github_batch_decode import Quota, timestamp
 from .github_batch_http import Backoff, query_backoff, read_inventory_query
 from .github_batch_query import API_BASE, ENDPOINT
 from .github_inventory_query import PROFILE, Page, validate_selection
-from .observation_credentials import CredentialSource, ObservationCredentialError, ObservationCredentials
+from .observation_credentials import (
+    CredentialSource, ObservationAdmissionDeferred, ObservationCredentialError, ObservationCredentials,
+)
 from .observation_inventory import MAX_PAGES, PAGE_SIZE
 
 
@@ -73,6 +75,7 @@ def inventory(
     traversal = _Traversal()
     quota: Quota | None = None
     backoff: Backoff | None = None
+    admission: ObservationAdmissionDeferred | None = None
     attempts = points = 0
     launched = False
 
@@ -133,13 +136,17 @@ def inventory(
             if len(traversal.numbers) == max_pulls:
                 error = "pull-limit"
                 break
+        except ObservationAdmissionDeferred as denial:
+            admission = denial
+            error = "local-admission-deferred"
+            break
         except ObservationCredentialError:
             error = "credential-or-transport-unavailable" if launched else "no-query-launched"
             break
         except (ValueError, TypeError, AttributeError, KeyError):
             error = "invalid-provider-evidence"
             break
-    if time.monotonic() >= deadline and error != "no-query-launched":
+    if time.monotonic() >= deadline and error not in ("no-query-launched", "local-admission-deferred"):
         outcome, error = "partial", "operation-budget-exhausted"
     if outcome != "complete" and not traversal.pages:
         outcome = "unavailable"
@@ -152,4 +159,5 @@ def inventory(
         "backoff": asdict(backoff) if backoff is not None else None,
         "credential_acquisitions": credentials.requests, "query_attempts": attempts,
         "validated_primary_points": points,
+        **({"read_deferral": admission.document()} if admission is not None else {}),
     }
