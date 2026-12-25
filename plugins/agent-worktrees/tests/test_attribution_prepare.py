@@ -11,9 +11,9 @@ from typing import Any
 import pytest
 
 from agent_worktrees import attribution_prepare_cli as cli
-from agent_worktrees import config as cfg, git_ops, pr_publication_state, root_chain, tracking
+from agent_worktrees import config as cfg, git_ops, pr_creation_state, pr_publication_state, pr_publish, root_chain, tracking
 from agent_worktrees.providers import attribution
-from agent_worktrees.providers.base import PRScope
+from agent_worktrees.providers.base import PRScope, PullResult
 from agent_worktrees.providers.gitea import GiteaProvider
 from agent_worktrees.worktree_machine_identity import WorktreeMachineIdentity
 
@@ -237,6 +237,59 @@ def test_unattributed_create_receipt_is_retained_only_for_the_acknowledged_openi
     if observed_head == "a" * 40 and stored_body == "original description":
         expected["unattributed_opening_head"] = observed_head
     assert receipt == expected
+
+
+def test_legacy_recovery_peer_binds_original_numbered_receipt_to_prepublication_policy(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capfd: pytest.CaptureFixture[str],
+) -> None:
+    record, config = fixture(True)
+    record.worktree_path = str(tmp_path)
+    config.repo_name = record.repo
+    path = tmp_path / "private-tree.yaml"
+    monkeypatch.setattr(cfg, "tracking_dir", lambda *a: tmp_path)
+    tracking.save_record(record, path)
+    record = tracking.load_record(path)
+    settings = cfg.PRConfig(enabled=True, provider="gitea", api_base="https://forge.example.test")
+    target = tracking.PRRecord(state="creating", branch="topic", repo="example/app", provider="gitea")
+    tracking.stamp_frozen_attribution(target, attribution=True, explicit=True)
+    record.prs.append(target)
+    monkeypatch.setattr(pr_publish, "push_identity", lambda *a, **k: "fixture-push-identity")
+    pr_creation_state.reserve(record, target, "origin", settings)
+    tracking.save_record(record, path)
+    opening = "a" * 40
+    pr_creation_state.start_publication(
+        record, target, remote="origin", source_ref=record.branch, head_sha=opening, base_sha="b" * 40,
+    )
+    url = "https://forge.example.test/example/app/pulls/7"
+    pr_publication_state.persist_pull(
+        config, record, target, PullResult(url=url, number=7),
+        head_sha=opening, marker_published=True, session="",
+    )
+    record = tracking.load_record(path)
+    for key in ("opening_policy", "opening_number", "opening_url", "opening_worktree", "opening_machine"):
+        record.prs[0].creation.pop(key, None)
+    receipt = tmp_path / "creation.json"
+    original = {
+        "success": True, "pr_opened": True, "provider": "gitea", "repo": "example/app", "number": 7,
+        "url": url, "worktree_id": record.worktree_id, "branch": "topic", "head_sha": opening,
+    }
+    receipt.write_text(json.dumps(original), encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cfg, "load_config", lambda *a: config)
+    monkeypatch.setattr(tracking, "find_worktree_id_by_cwd", lambda *a, **k: record.worktree_id)
+    monkeypatch.setattr(tracking, "load_record_by_id", lambda *a, **k: record)
+    args = argparse.Namespace(config=None, body_file=None, tag=None, omit_source=False, json=True,
+                              recovery_opening_head=opening, recovery_repo="example/app",
+                              recovery_number=7, recovery_creation_receipt=receipt)
+    assert cli.cmd_attribution_prepare(args) == 0
+    result = json.loads(capfd.readouterr().out)
+    assert result["opening_plaintext"] is True
+    assert attribution.parse_marker(result["marker"]) == {
+        "head": opening, "worktree": record.worktree_id, "machine": record.machine,
+    }
+    receipt.write_text(json.dumps({**original, "number": 8}), encoding="utf-8")
+    assert cli.cmd_attribution_prepare(args) == 1
+    assert "PR-specific plaintext policy" in capfd.readouterr().out
 
 
 def test_empty_tagged_body_has_no_leading_blank_lines(monkeypatch: pytest.MonkeyPatch) -> None:

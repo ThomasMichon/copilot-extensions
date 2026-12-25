@@ -194,7 +194,7 @@ def forge(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Forge:
     monkeypatch.setattr(recovery, "resolve_worktrees_prefix", lambda *a, **k: ["fixture-worktrees"])
     def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         if argv[0] == "fixture-worktrees":
-            assert argv[1:] == ["--project", "app", "attribution-prepare", "--json",
+            assert argv[1:11] == ["--project", "app", "attribution-prepare", "--json",
                                 "--recovery-opening-head", _OPENING, "--recovery-number", "7",
                                 "--recovery-repo", _REPO]
             return subprocess.CompletedProcess(argv, 0, json.dumps({
@@ -203,8 +203,9 @@ def forge(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Forge:
             }))
         return run_observation_command(argv, **kwargs)
 
-    def fake_sandbox(image: str, code: bytes, event: dict[str, Any]) -> str:
+    def fake_sandbox(image: str, code: bytes, event: dict[str, Any], *, source_root: Path) -> str:
         assert image == "sha256:" + "d" * 64
+        assert source_root == Path.cwd()
         checker_path, event_path = tmp_path / "checker.py", tmp_path / "checker-event.json"
         checker_path.write_bytes(code)
         event_path.write_text(json.dumps(event), encoding="utf-8")
@@ -299,7 +300,7 @@ def test_refusals_do_not_write(
         if reason == "released":
             forge.record["resources"][0]["state"] = "released"
     elif reason == "older":
-        forge.version = "28.2.0"
+        forge.version = "1.25.5"
     elif reason == "public":
         forge.private = False
     elif reason == "checker":
@@ -341,6 +342,15 @@ def test_closed_circuit_managed_creation_receipt_can_supply_opening_head(
     assert cli.main(_ARGS) == 0
     result = json.loads(capsys.readouterr().out)
     assert result["opening_head"] == _OPENING and result["proof"] == "worktrees-creation"
+    assert not forge.writes
+
+
+@pytest.mark.parametrize("version", ["1.26.0", "1.27.0", "28.0.0"])
+def test_qualified_gitea_versions_admit_the_body_revision_contract(
+    forge: Forge, version: str,
+) -> None:
+    forge.version = version
+    assert cli.main([*_ARGS, "--opening-event", str(forge.event_path)]) == 0
     assert not forge.writes
 
 

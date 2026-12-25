@@ -7,7 +7,6 @@ import hashlib
 import json
 import os
 import re
-import shutil
 import subprocess
 import tempfile
 import time
@@ -20,6 +19,7 @@ from agent_procutil.owned_process import OwnedCleanupError, run_caller_owned
 from .attribution_recovery_proof import RecoveryRefusal
 
 _INPUT_LIMIT = 4 * 1024 * 1024
+_PENDING_CLEANUP: list[OwnedCleanupError] = []
 _BOOTSTRAP = """\
 import base64, json, os, runpy, sys
 from pathlib import Path
@@ -31,12 +31,33 @@ runpy.run_path('checker.py', run_name='__main__')
 """
 
 
-def check_isolated(image: str, code: bytes, event: dict[str, Any]) -> str:
+class CheckerCleanupPending(RecoveryRefusal):
+    """The exact native process has not settled; no Docker recovery call may follow."""
+
+
+def docker_command(source_root: Path) -> str:
+    name = "docker.exe" if os.name == "nt" else "docker"
+    for entry in os.get_exec_path():
+        parent = Path(entry.strip('"'))
+        if not parent.is_absolute() or parent.is_relative_to(source_root):
+            continue
+        try:
+            if parent.resolve(strict=True).is_relative_to(source_root):
+                continue
+            candidate = (parent / name).resolve(strict=True)
+        except (OSError, RuntimeError):
+            continue
+        if not candidate.is_relative_to(source_root) and candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    raise RecoveryRefusal("Recovery requires a local Docker executable from outside the source checkout")
+
+
+def check_isolated(image: str, code: bytes, event: dict[str, Any], *, source_root: Path) -> str:
     if not re.fullmatch(r"sha256:[0-9a-f]{64}", image):
         raise RecoveryRefusal("Select an approved local Python image by its immutable sha256 image ID")
-    docker = shutil.which("docker")
-    if not docker:
-        raise RecoveryRefusal("Recovery requires a local Docker Linux checker sandbox")
+    if _PENDING_CLEANUP:
+        raise CheckerCleanupPending("A previous checker process has unconfirmed cleanup; no Docker call attempted")
+    docker = docker_command(source_root)
     packet = json.dumps({"code": base64.b64encode(code).decode("ascii"), "event": event})
     if len(packet) > _INPUT_LIMIT:
         raise RecoveryRefusal("Proposed CI event exceeds the checker sandbox input limit")
@@ -53,16 +74,19 @@ def check_isolated(image: str, code: bytes, event: dict[str, Any]) -> str:
                     env=env, timeout=timeout, max_stdout_bytes=8192, max_stderr_bytes=8192,
                 )
             except OwnedCleanupError as error:
-                while True:
-                    try:
-                        error.retry_cleanup(deadline=time.monotonic() + 2)
-                        break
-                    except (OSError, RuntimeError, subprocess.SubprocessError, ValueError):
-                        time.sleep(1)
+                try:
+                    error.retry_cleanup(deadline=time.monotonic() + 3)
+                except (OSError, RuntimeError, subprocess.SubprocessError, ValueError):
+                    _PENDING_CLEANUP.append(error)
+                    raise CheckerCleanupPending(
+                        "Checker process cleanup remains unconfirmed; no further Docker call or PR write attempted",
+                    ) from None
                 raise RecoveryRefusal("Docker process cleanup was delayed") from None
 
         try:
             inspect = docker_call("image", "inspect", "--format", "{{.Os}} {{json .Config.Volumes}}", image)
+        except CheckerCleanupPending:
+            raise
         except (OSError, RuntimeError, subprocess.SubprocessError, ValueError):
             raise RecoveryRefusal("Local Docker checker sandbox is unavailable") from None
         if inspect.returncode or inspect.stdout.strip() not in ("linux null", "linux {}"):
@@ -79,11 +103,15 @@ def check_isolated(image: str, code: bytes, event: dict[str, Any]) -> str:
                 "--interactive", image, "-I", "-c", _BOOTSTRAP,
                 input_text=packet, timeout=30,
             )
+        except CheckerCleanupPending:
+            raise
         except (OSError, RuntimeError, subprocess.SubprocessError, ValueError):
             try:
                 cleanup = docker_call("rm", "--force", name)
                 if cleanup.returncode and "No such container" not in cleanup.stderr:
                     raise OSError
+            except CheckerCleanupPending:
+                raise
             except (OSError, RuntimeError, subprocess.SubprocessError, ValueError):
                 raise RecoveryRefusal("Checker sandbox outcome and cleanup are unconfirmed; no PR write attempted") from None
             raise RecoveryRefusal("Checker sandbox did not finish; no PR write attempted") from None

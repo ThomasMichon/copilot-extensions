@@ -52,9 +52,12 @@ def _read(
 def _require_revision_support(version: object) -> None:
     if isinstance(version, str):
         match = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)(?:\+[A-Za-z0-9.-]+)?", version)
-        if match and match[1] == "28" and (int(match[2]), int(match[3])) >= (3, 0):
-            return
-    raise RecoveryRefusal("Gitea does not advertise a qualified PR description revision contract (28.3+ in the 28 series)")
+        if match:
+            # The PR endpoint gained content_version in v1.26.0; upstream
+            # changed version numbering after v1.27, and v28.0.0 retains it.
+            if (match[1], match[2]) in (("1", "26"), ("1", "27")) or match[1] == "28":
+                return
+    raise RecoveryRefusal("Gitea does not advertise a qualified PR description revision contract (1.26, 1.27 or 28 series)")
 
 
 def _live_pr(
@@ -91,7 +94,8 @@ def _marker(
         proc = run_observation_command(
             [*prefix, "--project", project, "attribution-prepare", "--json",
              "--recovery-opening-head", opening_head,
-             "--recovery-number", str(number), "--recovery-repo", repo],
+             "--recovery-number", str(number), "--recovery-repo", repo,
+             *(["--recovery-creation-receipt", str(args.creation_receipt)] if args.creation_receipt else [])],
             cwd=root, timeout=30, max_stdout_bytes=8192,
         )
         prepared = mapping(json.loads(proc.stdout)) if proc.returncode == 0 else {}
@@ -185,7 +189,7 @@ def _recover(args: argparse.Namespace) -> dict[str, object]:
         "action": "edited", "number": number, "requested_reviewer": None,
         "pull_request": {**live, "body": composed, "content_version": revision + 1, "updated_at": at},
         "repository": repository, "sender": actor,
-    })
+    }, source_root=root)
     confirmation = hashlib.sha256(json.dumps([
         _RECEIPT_SCHEMA, url, repo_id, live["id"], args.worktree, actor["id"], login,
         revision, hashlib.sha256(body.encode()).hexdigest(), title, head, base, evidence, marker,

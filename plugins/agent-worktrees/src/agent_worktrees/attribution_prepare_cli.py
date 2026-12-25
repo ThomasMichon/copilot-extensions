@@ -69,6 +69,7 @@ def add_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> Non
     parser.add_argument("--recovery-opening-head", help=argparse.SUPPRESS)
     parser.add_argument("--recovery-number", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--recovery-repo", help=argparse.SUPPRESS)
+    parser.add_argument("--recovery-creation-receipt", type=Path, help=argparse.SUPPRESS)
 
 
 def prepare_comment_origin(
@@ -157,6 +158,7 @@ def cmd_attribution_prepare(args: argparse.Namespace) -> int:
         recovery_head = getattr(args, "recovery_opening_head", None)
         recovery_number = getattr(args, "recovery_number", None)
         recovery_repo = getattr(args, "recovery_repo", None)
+        recovery_receipt = getattr(args, "recovery_creation_receipt", None)
         if recovery_head is not None and (
             comment_origin or args.body_file or args.tag or args.omit_source or not args.json
             or re.fullmatch(r"[0-9a-f]{40}", recovery_head) is None or recovery_head == "0" * 40
@@ -164,7 +166,7 @@ def cmd_attribution_prepare(args: argparse.Namespace) -> int:
             or not isinstance(recovery_repo, str) or not recovery_repo
         ):
             raise ValueError("invalid attribution recovery marker request")
-        if recovery_head is None and (recovery_number is not None or recovery_repo is not None):
+        if recovery_head is None and any(x is not None for x in (recovery_number, recovery_repo, recovery_receipt)):
             raise ValueError("recovery target requires an opening head")
         if comment_origin and (args.body_file or args.tag or args.omit_source):
             raise ValueError("comment origin cannot compose a PR body, tag or omission override")
@@ -225,6 +227,8 @@ def cmd_attribution_prepare(args: argparse.Namespace) -> int:
             return 0
         root = Path(record.worktree_path).resolve()
         if recovery_head is not None:
+            from .attribution_recovery_legacy import original_native_open_machine
+
             assert isinstance(recovery_repo, str)
             if cwd.resolve() != root or config.default_repo.pr.source_attribution is not True:
                 raise ValueError("recovery marker requires the exact source root and plaintext policy")
@@ -246,6 +250,11 @@ def cmd_attribution_prepare(args: argparse.Namespace) -> int:
                 and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,255}", opening_machine) is not None
                 and pr.creation.get("unattributed_opening_head", recovery_head) == recovery_head
             )
+            if not stamped and recovery_receipt is not None and not any(
+                field in pr.creation for field in ("opening_policy", "opening_number", "opening_url")
+            ):
+                opening_machine = original_native_open_machine(record, pr, recovery_head, recovery_receipt)
+                stamped = re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,255}", opening_machine) is not None
             if not stamped:
                 raise ValueError("recovery marker requires PR-specific plaintext policy from original creation")
             # The opening session is not inferred from the session doing the repair.

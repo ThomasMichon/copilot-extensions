@@ -147,8 +147,13 @@ visibility, and one active PR claim on the selected worktree.
 ```
 
 Recovery requires the Worktrees native opening receipt to prove that the
-exact PR selected plaintext when opened. It does not trust a branch-only
-reservation, backfilled flag or repository default as proof of that decision.
+exact PR selected plaintext when opened. For older Worktrees records, the
+pre-publication reservation must also match the original successful
+`create-pr --json` result, including its full head, exact PR number and
+URL. Supply the original result using `--creation-receipt <absolute-path>`
+alongside the native opened event. That route requires a native source
+whose recorded machine matches its execution identity. A branch-only
+reservation, backfilled flag or repository default is never sufficient.
 Opt-out and codename modes are never upgraded to plaintext. The opening head and original marker absence
 come from an acknowledged Worktrees creation record or a trusted, previously
 retained native `pull_request` **opened** event passed with `--opening-event
@@ -171,7 +176,8 @@ receipt also identifies the validated opening head and checker digest.
 Conflicts leave the concurrent edit intact. An unconfirmed write is never
 replayed automatically; inspect the PR before retrying.
 
-Confirmed recovery is supported on Gitea 28.3 and later in the 28 series.
+Confirmed recovery supports Gitea's 1.26, 1.27 and 28 release series. The
+exact PR must expose the native content revision; unknown versions refuse.
 GitHub and other providers without a supported description compare-and-swap
 refuse before writing. The Worktrees recovery-marker request is additive to
 the existing version-1 `attribution-prepare` response. A peer that rejects
