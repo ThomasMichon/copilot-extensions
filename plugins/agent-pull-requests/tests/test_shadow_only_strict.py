@@ -342,4 +342,58 @@ def test_encoded_ado_slug_explicit_false_worker_policy_and_zero_extra_subprocess
     )
     preflight_native_mutation(ns_default, launch=["/fake/agent-worktrees"])
 
+    # 4) Ordinary --config overlay omitting shadow_only still inherits repo's shadow_only: true.
+    overlay_cfg = tmp_path / "overlay.yaml"
+    overlay_cfg.write_text(
+        "repos:\n"
+        "  app:\n"
+        "    pr:\n"
+        "      provider: github\n"
+        "      repository: octo/app\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        repo_config,
+        "resolve_repo_config",
+        lambda *_a, **_k: ResolvedRepoConfig(repo="octo/app", protocol="github", perspective="reviewer", shadow_only=True),
+    )
+    ns_overlay = argparse.Namespace(repo="octo/app", config=str(overlay_cfg), claimant_dir=None)
+    assert resolve_local_shadow_only(ns_overlay) == ("github", True)
+
+
+def test_worktree_create_and_merge_enforce_shadow_only_preflight(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv(SHADOW_ONLY_ENV, "1")
+    monkeypatch.setattr(
+        worktree_author,
+        "resolve_worktrees_prefix",
+        lambda *_a, **_k: ["/fake/agent-worktrees"],
+    )
+    monkeypatch.setattr(
+        worktree_author,
+        "run_command",
+        lambda *_a, **_k: pytest.fail("shadow_only worktree create/merge must refuse before run_command"),
+    )
+
+    create_ns = argparse.Namespace(
+        command="create", title="Fix", body=None, body_file=None, repo="octo/app",
+        branch=None, topic=None, config=None, draft=False, new=False, no_open=False,
+        no_attribution=False, confirm_fork=False, dry_run=False, json=True,
+        base=None, source_workspace=None, expected_head=None, key="",
+        worktree_id=None, claimant_dir=None, allow_mentions=False,
+    )
+    assert worktree_author.run_worktree_create(create_ns) == 1
+    assert SHADOW_ONLY_ERROR_CODE in json.loads(capsys.readouterr().out)["error"]
+
+    merge_ns = argparse.Namespace(
+        command="merge", repo="octo/app", number=None, all=True, now=True,
+        consent=False, dry_run=False, json=True, method_explicit=False,
+        auto=False, delete_branch=False, key="", config=None, claimant_dir=None,
+    )
+    assert worktree_author.run_worktree_merge(merge_ns) == 1
+    assert SHADOW_ONLY_ERROR_CODE in json.loads(capsys.readouterr().out)["error"]
+
+
 

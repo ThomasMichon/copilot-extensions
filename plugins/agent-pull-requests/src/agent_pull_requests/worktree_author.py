@@ -241,6 +241,9 @@ def run_worktree_create(
         ):
             if getattr(eff_args, attr, False):
                 argv.append(flag)
+        from .shadow_only import preflight_native_mutation
+
+        preflight_native_mutation(eff_args, launch=prefix)
         proc = run_command(argv, timeout=_DEFAULT_TIMEOUT_S, **run_kwargs)
         if proc.returncode == 0 and json_mode:
             try:
@@ -466,7 +469,12 @@ def run_worktree_merge(
             args, prefix_factory=prefix_factory, command_resolver=command_resolver,
         )
         argv: list[str] = [*prefix, "pr-merge"]
+        from .shadow_only import is_shadow_only_enabled, preflight_native_mutation
+
+        if is_shadow_only_enabled() and not getattr(args, "dry_run", False):
+            preflight_native_mutation(args)
         sweep_all = bool(getattr(args, "all", False))
+        resolved_merge_repo = str(getattr(args, "repo", "") or "").strip()
         if sweep_all:
             if getattr(args, "number", None) is not None:
                 raise ValueError("--all cannot be combined with --number")
@@ -475,6 +483,7 @@ def run_worktree_merge(
             argv.append("--all")
         else:
             repo, number = resolve_target_pr(args, prefix, run_kwargs)
+            resolved_merge_repo = repo
             argv.extend([repo, str(number)])
         if getattr(args, "now", False) and not getattr(args, "consent", False):
             argv.append("--now")
@@ -482,6 +491,7 @@ def run_worktree_merge(
             argv.append("--dry-run")
         if json_mode:
             argv.append("--json")
+        preflight_native_mutation(args, launch=prefix, repo_override=resolved_merge_repo)
         proc = run_command(argv, timeout=120.0, **run_kwargs)
         return _forward_completed(proc)
     except OwnedCleanupError:

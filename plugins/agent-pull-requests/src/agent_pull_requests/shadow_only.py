@@ -208,13 +208,16 @@ def _shadow_only_from_config_file(path_raw: object, repo: str) -> tuple[str, boo
         return "", False, False
     provider = ""
     shadow_val = False
+    explicit_shadow = False
     for pr_sec in candidates:
         p = str(pr_sec.get("provider") or "").strip()
         if p:
             provider = p
         if "shadow_only" in pr_sec:
             shadow_val = parse_shadow_only_flag(pr_sec["shadow_only"])
-    return provider, shadow_val, True
+            explicit_shadow = True
+    is_worker_cfg = isinstance(repos, dict) and "pr-worker" in repos
+    return provider, shadow_val, (explicit_shadow or is_worker_cfg)
 
 
 def resolve_local_shadow_only(
@@ -268,6 +271,7 @@ def preflight_native_mutation(
     args: Any,
     *,
     launch: list[str] | None = None,
+    repo_override: str = "",
 ) -> None:
     """Enforce shadow_only before native mutation dispatch or ledger admission."""
     cmd = str(getattr(args, "command", "") or "")
@@ -278,9 +282,10 @@ def preflight_native_mutation(
         return
     if cmd == "create" and getattr(args, "no_open", False):
         return
-    repo_override = ""
+    eff_repo = repo_override
     if (
-        not str(getattr(args, "repo", "") or "").strip()
+        not eff_repo
+        and not str(getattr(args, "repo", "") or "").strip()
         and launch
         and not is_shadow_only_enabled()
         and _config_file_has_any_shadow_only(getattr(args, "config", None))
@@ -291,10 +296,10 @@ def preflight_native_mutation(
             active_repo, _ = worktree_author.resolve_active_pr(
                 args, launch, worktree_author._peer_run_kwargs(args),
             )
-            repo_override = active_repo
+            eff_repo = active_repo
         except Exception:
-            repo_override = ""
-    provider, local_shadow = resolve_local_shadow_only(args, repo_override=repo_override)
+            eff_repo = ""
+    provider, local_shadow = resolve_local_shadow_only(args, repo_override=eff_repo)
     vote: int | None = None
     if cmd == "review" and provider == "azure-devops":
         from .protocol_base import ADO_VERDICT_VOTE_CODES
