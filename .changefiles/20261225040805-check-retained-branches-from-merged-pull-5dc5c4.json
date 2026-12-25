@@ -1,9 +1,0 @@
-{
-  "comment": "Check retained branches from merged pull requests against their own verified landing targets when finalizing a worktree.",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

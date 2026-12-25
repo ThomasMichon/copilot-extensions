@@ -1,9 +1,0 @@
-{
-  "comment": "Admit current-writer local canonical worktrees in agenda doctor without requiring the retired persisted platform field.",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

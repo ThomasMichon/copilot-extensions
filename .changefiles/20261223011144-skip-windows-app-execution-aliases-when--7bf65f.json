@@ -1,9 +1,0 @@
-{
-  "comment": "Skip Windows App Execution Aliases when selecting PowerShell for caller-owned Worktrees delegation.",
-  "changes": [
-    {
-      "plugin": "agent-pull-requests",
-      "type": "dev"
-    }
-  ]
-}

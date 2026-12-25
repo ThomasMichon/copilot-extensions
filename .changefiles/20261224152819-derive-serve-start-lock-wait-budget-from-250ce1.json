@@ -1,9 +1,0 @@
-{
-  "comment": "Derive serve-start.lock wait budget from caller health/drain timeouts instead of hard-capping at 30s",
-  "changes": [
-    {
-      "plugin": "agent-dispatch",
-      "type": "patch"
-    }
-  ]
-}

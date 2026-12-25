@@ -1,9 +1,0 @@
-{
-  "comment": "Move resident status monitor governance checks to their owning module.",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "dev"
-    }
-  ]
-}

@@ -1,9 +1,0 @@
-{
-  "comment": "Bundle updated agent-worktrees 30s default pr-watch wait interval.",
-  "changes": [
-    {
-      "plugin": "worktree-manager",
-      "type": "patch"
-    }
-  ]
-}

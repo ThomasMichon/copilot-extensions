@@ -1,9 +1,0 @@
-{
-  "comment": "Allow repository-local PR services to select a read allowance with retry times in passive status.",
-  "changes": [
-    {
-      "plugin": "services/pr",
-      "type": "patch"
-    }
-  ]
-}

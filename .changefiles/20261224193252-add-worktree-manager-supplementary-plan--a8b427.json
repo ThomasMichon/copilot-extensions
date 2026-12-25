@@ -1,9 +1,0 @@
-{
-  "comment": "Add 'worktree-manager supplementary plan|install|status|which' to install adopter-registered Python applications through the application-footprint driver, with post-activation receipts, reservation checks and busy-only retry",
-  "changes": [
-    {
-      "plugin": "worktree-manager",
-      "type": "patch"
-    }
-  ]
-}

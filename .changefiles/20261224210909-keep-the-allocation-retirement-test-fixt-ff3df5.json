@@ -1,9 +1,0 @@
-{
-  "comment": "Keep the allocation retirement test fixture aligned with mandatory worktree drain interfaces.",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

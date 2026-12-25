@@ -1,9 +1,0 @@
-{
-  "comment": "Type the Picker activity-controls tests and stabilize native focus setup",
-  "changes": [
-    {
-      "plugin": "worktree-manager",
-      "type": "patch"
-    }
-  ]
-}

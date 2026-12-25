@@ -1,9 +1,0 @@
-{
-  "comment": "Show own open pull requests as PR status and keep downstream obligations in claims.",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

@@ -1,9 +1,0 @@
-{
-  "comment": "Keep Picker parser and native session fixtures aligned with their owning contracts.",
-  "changes": [
-    {
-      "plugin": "worktree-manager",
-      "type": "patch"
-    }
-  ]
-}

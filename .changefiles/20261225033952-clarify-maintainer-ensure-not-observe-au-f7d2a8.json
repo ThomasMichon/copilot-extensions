@@ -1,9 +1,0 @@
-{
-  "comment": "Clarify maintainer ensure-not-observe authority, explicit blocker clearing over blind --force, self-captured preimages without nonexistent receipts, claim-and-track direct fixes, and fleet monitor fallback inspection when formal front doors fail.",
-  "changes": [
-    {
-      "plugin": "agent-roles",
-      "type": "patch"
-    }
-  ]
-}

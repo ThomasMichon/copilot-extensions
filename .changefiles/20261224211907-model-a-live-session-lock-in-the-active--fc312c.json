@@ -1,9 +1,0 @@
-{
-  "comment": "Model a live session lock in the active Worktrees Picker capture fixtures.",
-  "changes": [
-    {
-      "plugin": "worktree-manager",
-      "type": "patch"
-    }
-  ]
-}

@@ -1,9 +1,0 @@
-{
-  "comment": "Raise pr-watch wait default --interval from 20s to 30s to ease forge API rate-limit pressure.",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

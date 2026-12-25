@@ -1,9 +1,0 @@
-{
-  "comment": "Add analytics schema v3 behavioral signal extractors and report aggregation",
-  "changes": [
-    {
-      "plugin": "agent-logger",
-      "type": "patch"
-    }
-  ]
-}
