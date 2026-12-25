@@ -39,8 +39,16 @@ jobs:
   metadata:
     steps:
       - run: |
+          PYTHON=python3
+          post_status() {{
+            local state="$1" description="$2"
+            curl -fsS -X POST \\
+              "https://forge.example.test/api/v1/repos/example/app/statuses/${{HEAD_SHA}}" \\
+              -d "$(printf '{{"state":"%s","context":"{_CONTEXT}","description":"%s"}}' "$state" "$description")"
+          }}
           if ! "$PYTHON" -I check.py; then
-            status '{{"context":"{_CONTEXT}"}}'
+            post_status "failure" "Required checker failed"
+            exit 1
           fi
 """
 _CHECKER = f"""\
@@ -78,6 +86,7 @@ class Forge:
     race: bool = False
     lose_response: bool = False
     checker_bytes: str = _CHECKER
+    workflow_bytes: str = _WORKFLOW_CONTENT
     status_check_required: bool = True
     plaintext_at_open: bool = True
     modified_checker_on_head: bool = False
@@ -128,7 +137,7 @@ class Forge:
 
     def file(self, path: str, ref: str) -> dict[str, str]:
         if path == _WORKFLOW:
-            return {"content": _WORKFLOW_CONTENT}
+            return {"content": self.workflow_bytes}
         assert path == "check.py"
         if ref == _HEAD and self.modified_checker_on_head:
             return {"content": "raise SystemExit(0)\n"}
@@ -279,7 +288,9 @@ def test_write_does_not_retry_or_echo_provider_content(
     ("released", "unique active PR claim"), ("frozen_false", "frozen attribution policy"),
     ("frozen_codename", "frozen attribution policy"), ("legacy_non_plaintext", "frozen attribution policy"),
     ("backfilled", "PR-specific plaintext policy"), ("status_not_required", "require the selected CI status"),
-    ("unrelated_checker", "unique isolated Python entry point"),
+    ("unrelated_checker", "unique isolated Python failure gate"),
+    ("unlinked_status", "unique isolated Python failure gate"),
+    ("different_working_directory", "working-directory override"),
     ("foreign_event", "does not match this PR's identity"),
 ])
 def test_refusals_do_not_write(
@@ -321,6 +332,10 @@ def test_refusals_do_not_write(
         forge.status_check_required = False
     elif reason == "unrelated_checker":
         args[args.index("check.py")] = "unrelated.py"
+    elif reason == "unlinked_status":
+        forge.workflow_bytes = _WORKFLOW_CONTENT.replace('post_status "failure"', 'post_status "success"')
+    elif reason == "different_working_directory":
+        forge.workflow_bytes = _WORKFLOW_CONTENT.replace("steps:", "defaults: {run: {working-directory: other}}\n    steps:")
     elif reason == "foreign_event":
         event = json.loads(forge.event_path.read_bytes())
         event["pull_request"]["html_url"] = _URL.replace("forge.example.test", "other.example.test")

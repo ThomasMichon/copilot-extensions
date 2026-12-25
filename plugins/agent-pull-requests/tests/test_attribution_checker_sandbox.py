@@ -16,6 +16,7 @@ from agent_pull_requests import attribution_checker_sandbox as sandbox
 from agent_pull_requests.attribution_recovery_proof import RecoveryRefusal
 
 _IMAGE = "sha256:" + "d" * 64
+_CONTAINER = "e" * 64
 
 
 @pytest.mark.parametrize("behavior", ["pass", "volumes", "timeout"])
@@ -29,6 +30,8 @@ def test_checker_never_mounts_host_state_or_uses_network(
         if argv[3] == "image":
             line = 'linux {"/data":{}}' if behavior == "volumes" else "linux null"
             return subprocess.CompletedProcess(argv, 0, line, "")
+        if argv[3] == "create":
+            return subprocess.CompletedProcess(argv, 0, _CONTAINER, "")
         if argv[3] == "rm":
             return subprocess.CompletedProcess(argv, 0, "", "")
         if behavior == "timeout":
@@ -46,19 +49,21 @@ def test_checker_never_mounts_host_state_or_uses_network(
     if behavior == "volumes":
         assert len(calls) == 1
         return
-    flags, options = calls[1]
+    flags, _ = calls[1]
     assert {"--pull=never", "--network=none", "--read-only", "--cap-drop=ALL",
             "--security-opt=no-new-privileges", "--log-driver=none", "--no-healthcheck",
             "--user", _IMAGE} <= set(flags)
     assert "--mount" not in flags and "--volume" not in flags
+    start, options = calls[2]
+    assert start[3:] == ["start", "--attach", "--interactive", _CONTAINER]
     assert "FIXTURE_SECRET" not in options["env"]
     packet = json.loads(options["input_text"])
     assert base64.b64decode(packet["code"]) == b"pass"
     if behavior == "timeout":
-        assert calls[2][0][3:] == ["rm", "--force", flags[flags.index("--name") + 1]]
+        assert calls[3][0][3:] == ["rm", "--force", _CONTAINER]
 
 
-@pytest.mark.parametrize("stage", ["inspect", "run", "remove"])
+@pytest.mark.parametrize("stage", ["inspect", "create", "start", "remove"])
 def test_owned_cleanup_settles_before_another_docker_call(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, stage: str,
 ) -> None:
@@ -70,9 +75,11 @@ def test_owned_cleanup_settles_before_another_docker_call(
     def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         cmd = argv[3]
         flow.append(cmd)
-        if cmd == "image" and stage == "inspect" or cmd == "run" and stage == "run":
+        if (cmd, stage) in (("image", "inspect"), ("create", "create"), ("start", "start")):
             raise OwnedCleanupError(None, cleanup_retry=settle)
-        if cmd == "run":
+        if cmd == "create":
+            return subprocess.CompletedProcess(argv, 0, _CONTAINER, "")
+        if cmd == "start":
             raise subprocess.TimeoutExpired(argv, 30)
         if cmd == "rm" and stage == "remove":
             raise OwnedCleanupError(None, cleanup_retry=settle)
@@ -84,22 +91,25 @@ def test_owned_cleanup_settles_before_another_docker_call(
         sandbox.check_isolated(_IMAGE, b"pass", {}, source_root=tmp_path)
     assert flow == {
         "inspect": ["image", "settled"],
-        "run": ["image", "run", "settled", "rm"],
-        "remove": ["image", "run", "rm", "settled"],
+        "create": ["image", "create", "settled"],
+        "start": ["image", "create", "start", "settled", "rm"],
+        "remove": ["image", "create", "start", "rm", "settled"],
     }[stage]
 
 
 def test_unretryable_native_cleanup_blocks_removal_without_relaunch(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
-    pending: list[OwnedCleanupError] = []
+    pending: list[tuple[OwnedCleanupError, str]] = []
     calls: list[str] = []
     error = OwnedCleanupError(None)
 
     def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         cmd = argv[3]
         calls.append(cmd)
-        if cmd == "run":
+        if cmd == "create":
+            return subprocess.CompletedProcess(argv, 0, _CONTAINER, "")
+        if cmd == "start":
             raise error
         return subprocess.CompletedProcess(argv, 0, "linux null", "")
 
@@ -108,7 +118,7 @@ def test_unretryable_native_cleanup_blocks_removal_without_relaunch(
     monkeypatch.setattr(sandbox, "run_caller_owned", run)
     with pytest.raises(sandbox.CheckerCleanupPending, match="cleanup remains unconfirmed"):
         sandbox.check_isolated(_IMAGE, b"pass", {}, source_root=tmp_path)
-    assert pending == [error] and calls == ["image", "run"]
+    assert pending == [(error, _CONTAINER)] and calls == ["image", "create", "start"]
 
 
 def test_docker_selection_excludes_checkout_and_relative_path_entries(

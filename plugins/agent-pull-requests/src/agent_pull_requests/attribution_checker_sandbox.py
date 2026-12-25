@@ -19,15 +19,21 @@ from agent_procutil.owned_process import OwnedCleanupError, run_caller_owned
 from .attribution_recovery_proof import RecoveryRefusal
 
 _INPUT_LIMIT = 4 * 1024 * 1024
-_PENDING_CLEANUP: list[OwnedCleanupError] = []
+_PENDING_CLEANUP: list[tuple[OwnedCleanupError, str]] = []
 _BOOTSTRAP = """\
-import base64, json, os, runpy, sys
+import base64, json, os, signal, subprocess, sys
 from pathlib import Path
+signal.signal(signal.SIGALRM, lambda *_: sys.exit(124))
+signal.alarm(25)
 packet = json.load(sys.stdin)
 Path('checker.py').write_bytes(base64.b64decode(packet['code'], validate=True))
 Path('event.json').write_text(json.dumps(packet['event']), encoding='utf-8')
 os.environ['GITHUB_EVENT_PATH'] = str(Path('event.json').resolve())
-runpy.run_path('checker.py', run_name='__main__')
+try:
+    result = subprocess.run([sys.executable, '-I', 'checker.py'], timeout=20)
+except subprocess.TimeoutExpired:
+    sys.exit(124)
+sys.exit(result.returncode)
 """
 
 
@@ -67,6 +73,8 @@ def check_isolated(image: str, code: bytes, event: dict[str, Any], *, source_roo
         if os.name == "nt" and "SystemRoot" in os.environ:
             env["SystemRoot"] = os.environ["SystemRoot"]
 
+        container = ""
+
         def docker_call(*args: str, input_text: str | None = None, timeout: int = 15) -> subprocess.CompletedProcess[Any]:
             try:
                 return run_caller_owned(
@@ -77,7 +85,7 @@ def check_isolated(image: str, code: bytes, event: dict[str, Any], *, source_roo
                 try:
                     error.retry_cleanup(deadline=time.monotonic() + 3)
                 except (OSError, RuntimeError, subprocess.SubprocessError, ValueError):
-                    _PENDING_CLEANUP.append(error)
+                    _PENDING_CLEANUP.append((error, container))
                     raise CheckerCleanupPending(
                         "Checker process cleanup remains unconfirmed; no further Docker call or PR write attempted",
                     ) from None
@@ -93,21 +101,29 @@ def check_isolated(image: str, code: bytes, event: dict[str, Any], *, source_roo
             raise RecoveryRefusal("The selected image is not locally installed Linux Python without declared volumes")
         name = f"pr-checker-{uuid.uuid4().hex}"
         try:
-            run = docker_call(
-                "run", "--rm", "--pull=never", "--name", name,
+            created = docker_call(
+                "create", "--rm", "--pull=never", "--name", name,
                 "--network=none", "--read-only", "--cap-drop=ALL", "--log-driver=none", "--no-healthcheck",
                 "--security-opt=no-new-privileges", "--user", "65534:65534",
                 "--pids-limit", "32", "--memory", "128m", "--cpus", "1",
                 "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=8m,mode=1777",
                 "--workdir", "/tmp", "--env", "HOME=/tmp", "--entrypoint", "python3",
                 "--interactive", image, "-I", "-c", _BOOTSTRAP,
-                input_text=packet, timeout=30,
             )
+            container = created.stdout.strip()
+            if created.returncode or not re.fullmatch(r"[a-f0-9]{64}", container):
+                raise OSError
+        except CheckerCleanupPending:
+            raise
+        except (OSError, RuntimeError, subprocess.SubprocessError, ValueError):
+            raise RecoveryRefusal("Checker container creation was not confirmed; no checker or PR write started") from None
+        try:
+            run = docker_call("start", "--attach", "--interactive", container, input_text=packet, timeout=30)
         except CheckerCleanupPending:
             raise
         except (OSError, RuntimeError, subprocess.SubprocessError, ValueError):
             try:
-                cleanup = docker_call("rm", "--force", name)
+                cleanup = docker_call("rm", "--force", container)
                 if cleanup.returncode and "No such container" not in cleanup.stderr:
                     raise OSError
             except CheckerCleanupPending:

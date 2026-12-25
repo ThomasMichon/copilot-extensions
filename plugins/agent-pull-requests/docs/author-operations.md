@@ -129,8 +129,11 @@ large process argument.
 Run from the original managed checkout with its exact Worktrees ID and the
 normal non-admin Gitea author identity. Select the exact branch-required
 status and its Gitea workflow. The trusted workflow must run on PR edits, and
-the step declaring that status must contain exactly one isolated Python
-entry point (`python3 -I …` or the conditional `"$PYTHON" -I …` form).
+one step must run `if ! python3 -I …; then` (or use `"$PYTHON"` initialized
+to `python3`) and immediately post the protected status as failed and exit
+nonzero on checker failure. That step cannot override its working directory;
+an explicit shell directory change is supported only with the verified PR-head
+checkout pattern.
 Recovery runs that checker with the native Gitea edit-event fields. Both
 workflow and checker must match the configured protected base and PR head;
 recovery never executes a changed script from the PR. Even a trusted checker

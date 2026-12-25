@@ -14,8 +14,10 @@ from .protocol_gitea import GiteaProtocolDriver
 from .repo_config import ResolvedRepoConfig
 
 _FILE_LIMIT = 65_536
-_PYTHON_STEP = re.compile(
-    r'^\s*(?:if\s+!\s+)?(?:python3?|"\$PYTHON")\s+-I\s+([A-Za-z0-9_./-]+)\s*(?:;\s*then)?\s*$'
+_GATE = re.compile(
+    r'^if\s+!\s+(python3?|"\$PYTHON")\s+-I\s+([A-Za-z0-9_./-]+)\s*;\s*then\n'
+    r'[ \t]+([A-Za-z_][A-Za-z0-9_]*)\s+"failure"\s+"[^"\n]+"\n[ \t]+exit 1\nfi$',
+    re.MULTILINE,
 )
 
 
@@ -53,6 +55,45 @@ def _paired_file(
     raise RecoveryRefusal("The PR head and trusted base must contain identical workflow and checker files")
 
 
+def _working_directory_override(data: dict[str, object]) -> bool:
+    return "working-directory" in data or "working-directory" in mapping(mapping(data.get("defaults")).get("run"))
+
+
+def _checker_for_status(run: str, context: str) -> str | None:
+    gates = list(_GATE.finditer(run))
+    if len(gates) != 1:
+        return None
+    gate = gates[0]
+    before = run[:gate.start()]
+    functions = list(re.finditer(
+        r"^" + re.escape(gate[3]) + r"\(\) \{\n(?P<body>(?:[ \t].*\n)+)\}", before, re.MULTILINE,
+    ))
+    if len(functions) != 1:
+        return None
+    status_body = functions[0]["body"]
+    # This supported step explicitly posts failure on the checker's nonzero exit.
+    # The status flag comes from the same function's first argument.
+    if not re.search(
+        r'''local state="\$1"[^\n]*\n[ \t]+curl -fsS -X POST[ \t]*\\\n'''
+        r'''[ \t]+"[^"\n]+/statuses/\$\{HEAD_SHA\}"[ \t]*\\\n[\s\S]*?'''
+        r'''-d "\$\(printf '\{"state":"%s","context":"'''
+        + re.escape(context) + r'''".*?}'(?:[ \t]*\\\n)?\s+"\$state"''',
+        status_body,
+    ):
+        return None
+    if gate[1] == '"$PYTHON"' and 'PYTHON=python3' not in before.splitlines():
+        return None
+    cd_commands = re.findall(r"^[ \t]*cd[ \t]+(.*)$", before, re.MULTILINE)
+    if cd_commands and (
+        cd_commands != ['"$WORK"'] or
+        'cd "$WORK"\n' not in before or
+        'git checkout --detach "$HEAD_SHA"\n'
+        'test "$(git rev-parse HEAD)" = "$HEAD_SHA"\n' not in before.split('cd "$WORK"\n', 1)[1]
+    ):
+        return None
+    return gate[2]
+
+
 def checker_code(
     driver: GiteaProtocolDriver, config: ResolvedRepoConfig, token: ResolvedToken,
     *, head: str, base: str, workflow: Path, checker: Path, context: str,
@@ -71,26 +112,31 @@ def checker_code(
     except yaml.YAMLError:
         raise RecoveryRefusal("Cannot parse the trusted attribution workflow") from None
     triggers = mapping(document.get("on"))
-    types = mapping(triggers.get("pull_request")).get("types")
-    if not isinstance(types, list) or "edited" not in types:
+    trigger = mapping(triggers.get("pull_request"))
+    types, branches = trigger.get("types"), trigger.get("branches")
+    if (
+        not isinstance(types, list) or "edited" not in types
+        or (branches is not None and (not isinstance(branches, list) or config.default_branch not in branches))
+        or "branches-ignore" in trigger
+    ):
         raise RecoveryRefusal("Trusted workflow must explicitly validate pull request description edits")
     status = re.compile(r'"context"\s*:\s*"' + re.escape(context) + r'"')
-    matches: list[str] = []
-    steps_for_context = 0
-    for job in mapping(document.get("jobs")).values():
-        steps = mapping(job).get("steps")
+    matches: list[str | None] = []
+    for data in mapping(document.get("jobs")).values():
+        job = mapping(data)
+        steps = job.get("steps")
         if not isinstance(steps, list):
             continue
-        for step in steps:
-            run = mapping(step).get("run")
+        for value in steps:
+            step = mapping(value)
+            run = step.get("run")
             if not isinstance(run, str) or not status.search(run):
                 continue
-            steps_for_context += 1
-            matches.extend(
-                match[1] for line in run.splitlines() if (match := _PYTHON_STEP.fullmatch(line))
-            )
-    if steps_for_context != 1 or matches != [checker.as_posix()]:
-        raise RecoveryRefusal("Checker is not the unique isolated Python entry point for the required CI status")
+            if any(_working_directory_override(layer) for layer in (document, job, step)):
+                raise RecoveryRefusal("Required attribution workflow has a working-directory override")
+            matches.append(_checker_for_status(run, context))
+    if matches != [checker.as_posix()]:
+        raise RecoveryRefusal("Checker is not the unique isolated Python failure gate for the required CI status")
     return (
         _paired_file(driver, config, token, checker, head=head, base=base),
         hashlib.sha256(workflow_bytes).hexdigest(),
