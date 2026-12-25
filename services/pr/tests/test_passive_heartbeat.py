@@ -170,13 +170,19 @@ def test_rolling_budget_replacement_publishes_truthful_coverage(
         covered = stage == "recovered"
         keys = {repo.key for repo in run.identities()}
         assert {row["repository_key"] for row in value["coverage"]} == keys
-        if stage == "partition":
+        if covered:
+            assert all(
+                row["complete"] and row["outcome"] == "complete" and row["backlog"] == 0
+                and row["watermark"] >= start + run.WINDOW
+                for row in value["coverage"]
+            )
+        elif mode == "partition":
             assert all(
                 not row["complete"] and row["outcome"] == "partial" and row["backlog"] > 0
                 and row["watermark"] == now and row["last_success"] == now
                 for row in value["coverage"]
             )
-        elif stage == "exhausted":
+        else:
             assert all(
                 not row["complete"] and row["outcome"] == "unavailable"
                 and row["limiting_reason"] == "local_admission"
@@ -184,14 +190,13 @@ def test_rolling_budget_replacement_publishes_truthful_coverage(
                 and row["watermark"] == start + 10 and row["last_success"] == start + 10
                 for row in value["coverage"]
             )
-        else:
-            assert all(
-                row["complete"] and row["outcome"] == "complete" and row["backlog"] == 0
-                and row["watermark"] >= start + run.WINDOW
-                for row in value["coverage"]
-            )
+            if stage in ("midpoint", "pre_retry"):
+                assert all(
+                    row["oldest_age_seconds"] >= now - (start + 10) > 2 * run.INTERVAL
+                    for row in value["coverage"]
+                )
         assert fresh_coverage(value, expected_repository_keys=keys) is covered
-        expected_legacy_ready = stage != "exhausted"
+        expected_legacy_ready = covered or mode == "partition"
         assert value["adoption_ready"] is expected_legacy_ready
         assert ready(legacy_path, now=now) is expected_legacy_ready
         assessment = assess_replacement(
@@ -213,4 +218,9 @@ def test_rolling_budget_replacement_publishes_truthful_coverage(
     cache = tmp_path / "cache"
     cache.mkdir()
     asyncio.run(exercise(cache, monkeypatch, mode, check))
-    assert stages == ["partition" if mode == "partition" else "exhausted", "recovered"]
+    assert stages == [
+        "partition" if mode == "partition" else "exhausted",
+        "midpoint",
+        "pre_retry",
+        "recovered",
+    ]

@@ -25,9 +25,9 @@ from agent_pull_requests.watch_service import WatchService
 
 WINDOW = 1800
 START = 2_000_000_000
-INTERVAL = 5
+INTERVAL = 180
 Mode = Literal["partition", "hard_cap"]
-Stage = Literal["partition", "exhausted", "recovered"]
+Stage = Literal["partition", "exhausted", "midpoint", "pre_retry", "recovered"]
 StatusCheck = Callable[[WatchService, int, Stage], Awaitable[None]]
 Document = dict[str, Any]
 
@@ -221,10 +221,26 @@ class Cadence:
             assert bool(done) is expect_wake, "expected a webhook wake or the normal poll deadline"
         return done, pending
 
+    async def wait_for(self, awaitable: Awaitable[Any], timeout: float | None) -> Any:
+        task: asyncio.Task[Any] = asyncio.ensure_future(awaitable)
+        try:
+            done, _ = await asyncio.wait({task}, timeout=0)
+            if done:
+                return task.result()
+            raise asyncio.TimeoutError
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
     async def wait_for_cycle(self, observer: asyncio.Task[None]) -> None:
         parked = asyncio.create_task(self.parked.get())
         try:
-            await asyncio.wait({parked, observer}, return_when=asyncio.FIRST_COMPLETED)
+            done, _ = await asyncio.wait(
+                {parked, observer}, timeout=5.0, return_when=asyncio.FIRST_COMPLETED,
+            )
+            if not done:
+                pytest.fail("observation did not reach its next scheduled turn before timeout")
             if observer.done():
                 observer.result()
                 pytest.fail("observation exited before its next scheduled turn")
@@ -277,16 +293,28 @@ async def exercise(
     clock, cadence = Clock(), Cadence()
     partition = mode == "partition"
     admission = RollingWindowAdmission(
-        clock, cap=150 if partition else 100, rebuild_threshold=65 if partition else 100,
+        clock, cap=280 if partition else 100, rebuild_threshold=150 if partition else 100,
     )
-    admission.seed(62 if partition else 94)
+    admission.seed(145 if partition else 94)
     repos = identities()
     native = SyntheticNative(admission, repos)
+    fence_begins: list[tuple[int, str]] = []
+    original_begin = BatchAdmission.begin
+
+    def traced_begin(self_admission: BatchAdmission, *args: Any, **kwargs: Any) -> str | None:
+        pending = original_begin(self_admission, *args, **kwargs)
+        if pending is not None:
+            fence_begins.append((clock(), pending))
+        return pending
+
+    monkeypatch.setattr(BatchAdmission, "begin", traced_begin)
     monkeypatch.setattr(read_allowance, "run_observation_command", admission.preview)
     monkeypatch.setattr(repository_native, "run_command", native.repository)
     monkeypatch.setattr(watch_provider, "_run_native", native.scalar)
     monkeypatch.setattr(watch_local, "LocalIngress", LocalConnector)
-    monkeypatch.setattr(watch_service, "asyncio", SimpleNamespace(**{**vars(asyncio), "wait": cadence.wait}))
+    monkeypatch.setattr(watch_service, "asyncio", SimpleNamespace(**{
+        **vars(asyncio), "wait": cadence.wait, "wait_for": cadence.wait_for,
+    }))
     monkeypatch.setattr(watch_service, "time", SimpleNamespace(monotonic=clock))
     store = ReplayStore(
         tmp_path, "test", clock=clock, repository_cache=True, repository_continuing=True,
@@ -376,7 +404,9 @@ async def exercise(
             else:
                 assert service.observer.has_pending_refresh_hints()
                 assert not service.status()["ready"]
-        for poll_instant in (START + WINDOW // 2, retry - 1):
+        scheduled_polls = list(range(START + INTERVAL, retry, INTERVAL))
+        assert START + WINDOW // 2 in scheduled_polls
+        for poll_instant in (*scheduled_polls, retry - 1):
             clock.now = poll_instant
             await cadence.next_cycle(observer)
             assert deferrals(service) == held
@@ -386,6 +416,8 @@ async def exercise(
                         if row["watermark"] == clock()} == {"github", "gitea"}
             else:
                 assert not service.status()["ready"]
+            if check is not None and poll_instant in (START + WINDOW // 2, retry - 1):
+                await check(service, clock(), "midpoint" if poll_instant == START + WINDOW // 2 else "pre_retry")
         assert service.webhook_status()["accepted"] == 3
         assert service.webhook_status()["coalesced"] == 24
         assert cursor.read_bytes() == durable
@@ -422,6 +454,22 @@ async def exercise(
         rebuilt = [(read.provider, number) for read in admission.grants if read.lane == "rebuild"
                    for number in read.numbers]
         assert len(rebuilt) == len(set(rebuilt))
+        github_batch_instants = [
+            read.instant for read in admission.launches
+            if read.provider == "github" and read.lane != "inventory"
+        ]
+        assert [instant for instant, _ in fence_begins] == github_batch_instants
+        if partition:
+            assert any(
+                read.instant == START + 10 and read.provider == "github" and read.lane == "rebuild"
+                for read in admission.previews
+            )
+            assert not any(
+                read.instant == START + 10 and read.provider == "github" and read.lane == "rebuild"
+                for read in admission.launches
+            )
+        else:
+            assert (START + 10) in [instant for instant, _ in fence_begins]
         assert BatchAdmission(store).allowed(scope(repos[0]), query=True, expires_at=clock() + 60)
         admission.assert_bounded()
         if check is not None:
