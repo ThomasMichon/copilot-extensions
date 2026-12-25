@@ -33,7 +33,12 @@ intervention:
    halt rotations on another host (such as WSL or Linux) that still has free
    slots and headroom.
 2. **Process verified-clean `parked-closeout` candidates.** Under a recorded
-   closeout grant, batch-finalize candidates only after verifying `ahead == 0`,
+   closeout grant, batch-finalize candidates only after confirming each
+   candidate is a **verified, non-finalized standalone harness target** (never
+   a child-repository, `expose_agent: false`, or other-harness row), verifying
+   current intent (no remaining acceptance work), confirming the candidate
+   host's native maintenance status and active holds allow closeout (treating
+   an unavailable read as unknown, never clearance), and verifying `ahead == 0`,
    `dirty == 0`, zero open PRs, no attributable or uncertain stash WIP in
    `git stash list` (which is clone-wide; leave unrelated owners' entries
    untouched), and clean claimed child worktrees with no hidden attributable
@@ -43,26 +48,118 @@ intervention:
    externally-waiting headed sessions and finished headless burst/triage ACP
    sessions (details below).
 4. **Sync the central fleet status cache, solve the dependency graph, and rotate
-   from the full inactive pool (never scan `dormant` alone).** On every tick,
-   reconcile live bridge and worktree status caches into the ledger via
+   from the full inactive harness pool oldest-first (never scan `dormant`
+   alone).** On every tick, scope **both** the Bridge feed and the Worktrees
+   snapshot to the charter's harness project, retain confirmed finalization
+   records for tracked or referenced harness worktrees (looking up missing
+   tracked/referenced IDs on their owning hosts within the tick budget and
+   recording only confirmed terminal statuses so `dep solve` unblocks
+   dependents even when a finalized checkout disappears between ticks), exclude
+   child-repository, `expose_agent: false`, and other-harness rows from
+   rotation before passing both feeds to
    `fleet_steward_ledger.py sync --bridge-fleet ... --worktrees-fleet ...`,
-   then run `fleet_steward_ledger.py dep solve --apply` so expired time waits,
+   and recheck existing ledger rows against the verified harness target set
+   before selection (never rotating finalized rows). Then run
+   `fleet_steward_ledger.py dep solve --apply` so expired time waits,
    finalized upstream worktrees, merged PRs, and lifted holds automatically
-   re-queue blocked dependents and compute critical-path priority (`blocks_count`).
-   Evaluate **every** non-running candidate: `DEP UNBLOCKED`, `ROTATE READY`
-   (ordered by downstream unlock count descending, then oldest waiting first),
-   `dormant`, AND `required_wait` rows whose prerequisite may have cleared
-   (converting legacy free-text `unstructured_waits` into structured graph
-   edges). Select the
-   highest-priority vision-aligned worktree (`triage_status = aligned`, or
-   explicitly re-steered `parked-resteer`), reactivate it directly on its
-   target host via `agent-worktrees embody --worktree-id <id> --resume-head --ensure-mux`
-   with explicit launch-time CLI overrides for the charter's required model and
+   re-queue blocked dependents. When ranking candidates by `blocks_count`,
+   count only **verified harness dependents** (keeping real out-of-scope
+   prerequisites as blockers without letting stale child or other-harness rows
+   skew rotation priority). Rank the **full eligible pool** from cached passive
+   inventory first (building PR urgency from cached PR facts across the full
+   eligible pool and treating both the 4-entry `PR NEEDS ACTION` and 6-ID
+   `ROTATE READY` digest lines strictly as discovery hints): order by urgent PR
+   action, then verified-harness `blocks_count` descending, then **oldest
+   `started_at` first** — honoring explicit timestamp offsets (such as UTC `Z`)
+   when present, normalizing naive host-local timestamps with the originating
+   host's time zone when known, and falling back to per-host oldest-first
+   ordering only for naive timestamps whose origin time zone is unknown. Verify
+   and re-triage candidates in this shared priority order within a **bounded
+   per-tick sweep**, carrying a **per-host verification cursor** forward across
+   ticks and deferring rechecks of unchanged blocked rows until their blocker
+   changes or their next check is due (so unchanged blocked rows cannot starve
+   runnable work behind the cap). Always run current-intent vision triage
+   (`triage_status`) **before** resuming or batch-finalizing any candidate so
+   `parked-superseded` worktrees are never resumed automatically. Select the
+   highest-priority triaged candidate (`triage_status = aligned` or explicitly
+   re-steered `parked-resteer`), reactivate it directly on its target host via
+   `agent-worktrees embody --worktree-id <id> --resume-head --ensure-mux` with
+   explicit launch-time CLI overrides for the charter's required model and
    reasoning effort (using a **login shell `bash -lc`** on Linux/WSL so user
    `PATH` resolves `~/.local/bin/copilot` rather than a non-login shim), and
    verify liveness and runtime metadata. If a single worktree's resume fails,
    record and route the literal error to the host maintainer and keep rotating
    the remaining eligible candidates in the same tick.
+
+### Ground-truth re-verification (never trust stale ledger designations)
+
+The steward ledger is a working index and cache — **never** treat prior
+`required_wait`, `parked-closeout`, `parked-resteer`, or free-text
+`external:*`/`operator:*` dependency descriptions copied from a worker's `/exit`
+note as authoritative truth across sweeps. Workers routinely exit with stale
+blocker prose, unreconciled local `pr=open` tracking after a merge, or
+accumulated terminal claims that prevent finalization while the underlying work
+is already done or unblocked.
+
+Rank eligible non-finalized harness worktrees from cached passive inventory
+using the **shared rotation priority order** (urgent PR action built from
+cached PR facts across the full eligible pool, verified harness dependent
+count, then oldest `started_at` — honoring explicit offsets, normalizing naive
+host-local timestamps with the originating host's time zone when known, and
+falling back to per-host ordering only when origin time zone is unknown), then
+verify a **bounded slice per tick** while advancing a **per-host verification
+cursor** and deferring rechecks of unchanged blocked rows until their blocker
+changes or their next check is due:
+
+1. **Reuse the tick's passive roster and verify only the selected candidate:**
+   do not invoke project-wide `list --classify --json` (which can wake the
+   status monitor or return published snapshots instead of live Git state).
+   Instead, read the candidate's own worktree record, run
+   `agent-worktrees --project <project> claims show --worktree-id <id> --json`
+   against the candidate's exact host, project, and worktree ID (never omit
+   `--worktree-id`, which can read the steward's own checkout), and check that
+   candidate's local Git state (`ahead`, `dirty`, attributable stashes) and
+   live provider PR state directly. Keep status-cache `open_prs` strictly as a
+   discovery hint.
+2. **Verify against current intent, native maintenance status, and active holds:**
+   re-triage the candidate against the owning effort's current Goal, Plan, and
+   Validation Plan on the default branch before any automatic resume or batch
+   finalization, and check the candidate host's **native maintenance status and
+   recorded active holds** (treating an unavailable maintenance or hold read as
+   unknown, never as clearance to resume or finalize).
+3. **Challenge "waiting on a person" claims against active authority:** before
+   preserving any `operator:*` or human-review wait, check active `grants_holds`
+   and the target repository's dynamically discovered PR policy (such as
+   `pr-self-merge` / agent-reviewed rules, where advisory comment-only prose
+   with zero open blocking findings is not a human gate). When recorded
+   authority already covers the action, clear the bogus wait and — **only under
+   a matching steward steering grant** — steer the owning session to execute it
+   (without a matching steering grant, such as in a read-only sweep, report the
+   verified next action instead of messaging the owner).
+4. **Act on verified disposition in shared priority order:**
+   - *Verified-clean closeout candidates* -> after target-set, current-intent,
+     and native hold checks pass, use authorized batch closeout (step 2 above)
+     without spending a rotation slot.
+   - *Owners that still need reconciliation or settlement* (merged tracked PR
+     still needing local reconciliation, unsettled owned claims, or remaining
+     effort closeout) -> once current-intent triage and hold checks clear the
+     candidate for reactivation, wake the owning harness session in shared
+     priority order (urgent PR action, verified dependent count, then age) to
+     run `agent-pull-requests complete --worktrees-command <path-to-agent-worktrees>`
+     (only when a merged tracked PR actually needs local reconciliation),
+     settle owned PR/child claims through owner-scoped settlement where
+     available (note that `agent-worktrees claims sweep` previews only and
+     `--apply` is project-wide, requiring separate project-wide sweep
+     authority), settle verified claimed children bottom-up, and `finalize`
+     only after the [Complete or Park](path-to-finalization.md#path-to-finalization)
+     gates pass.
+   - *Host or tooling hygiene defect* (such as a stale 0-byte `index.lock`,
+     missing cache, or runtime error) -> route directly to the host
+     infrastructure maintainer instead of parking behind an `operator-gate`
+     label.
+   - *Verified Tier-1 operator gate* -> confirm no unblocked slice remains and
+     emit one concise, standalone decision packet naming the single missing
+     operator action.
 
 ### Per-slot milestone and cycle-out rules
 

@@ -164,8 +164,10 @@ storing state at `$FLEET_STEWARD_LEDGER_DB` (default
   tick stays as cheap as possible: it bubbles up **Attention** items
   (`STALE GUIDANCE`, `STALE FLEET SYNC`, waste/unknown worktrees, dependency
   `CYCLE ALERT`, `PR NEEDS ACTION`, `DEP UNBLOCKED`, critical-path `ROTATE READY`,
-  open steers, `RECHECK WAITS`, `SHARED BLOCKERS`, open or blocked non-main
-  threads, unreviewed dormant/waiting worktrees) and **Change From Last Time** deltas
+  open steers, `RECHECK WAITS`, `TRIAGE NEEDED` — both unreviewed dormant and
+  unreviewed waiting lines, prioritized above `THREAD` entries so long thread
+  lists cannot crowd unreviewed worktrees below the byte cap — `SHARED BLOCKERS`,
+  and open or blocked non-main threads) and **Change From Last Time** deltas
   (cross-timezone comparison against the baseline sweep, conservatively
   flagging same-second writes and warning on invalid baseline timestamps) above
   the fold, emits compact **Below the Fold** discovery counts plus a targeted
@@ -175,6 +177,25 @@ storing state at `$FLEET_STEWARD_LEDGER_DB` (default
   text and thread exit criteria) on demand. Delegate deeper investigation of
   flagged deltas to a bounded cheaper sub-agent rather than dumping raw tables
   into the coordinator's context.
+
+**The ledger is an index and working cache, not an authoritative override of
+live state.** Rank eligible `required_wait`, `parked-closeout`, and
+`parked-resteer` rows from cached passive inventory using the shared rotation
+priority order (urgent PR action built from cached PR facts across the full
+eligible pool, verified harness dependent count, then oldest `started_at` —
+honoring explicit offsets, normalizing naive host-local timestamps by
+originating host time zone when known, and falling back to per-host ordering
+only when unknown), and verify a bounded slice per tick (advancing a per-host
+verification cursor and deferring unchanged blocked rows) against live
+candidate Git, provider PR, candidate-scoped `claims show --worktree-id <id>`,
+effort Plan/Validation Plan, and the candidate host's native maintenance status
+and recorded active holds (see
+[round-robin throughput](round-robin-throughput.md#ground-truth-re-verification-never-trust-stale-ledger-designations)).
+Scope both Bridge and Worktrees sync inputs to the charter's harness project,
+retaining confirmed finalization records for tracked or referenced harness
+worktrees while keeping finalized, `expose_agent: false`, child-repository, and
+other-harness rows out of standalone rotation (routing only verified child
+claims through their owning harness worktree).
 
 **Compact rollover checkpoint (`< 2 KB`) and proactive context-ceiling rollover:**
 enforce the charter's configurable **context rollover ceiling** (for example

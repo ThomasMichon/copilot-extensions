@@ -18,7 +18,7 @@
     {
       "name": "agent-pull-requests",
       "description": "Canonical author-side and cross-repository pull-request CLI (`agent-pull-requests <verb>` / `<repo> pull-requests <verb>`) for worktree and checkout-free create/push/update/status/wait/merge flows across GitHub, Gitea, and Azure DevOps.",
-      "version": "0.21.23-dev1",
+      "version": "0.21.24-dev1",
       "source": "plugins/agent-pull-requests",
       "defaultEnabled": false
     },
@@ -56,7 +56,7 @@
     {
       "name": "agent-ssh",
       "description": "SSH connectivity layer for the agent fabric: emit and verify machine-name SSH profiles from a normalized registry, and define the public transport-provider contract for pluggable direct or tunnel transports.",
-      "version": "0.9.32-dev1",
+      "version": "0.9.33-dev1",
       "source": "plugins/agent-ssh"
     },
     {
@@ -159,7 +159,7 @@
     {
       "name": "agent-roles",
       "description": "Sustained agent role charters over existing owners: a fleet monitor (task master) for progress audits and separately authorized corrective steers, and a pull-request reviewer role with independent lanes. Guidance-only, with no task queue, scheduler, daemon or required companion plugin.",
-      "version": "0.9.3-dev1",
+      "version": "0.9.4-dev1",
       "source": "plugins/agent-roles"
     }
   ]
