@@ -1,0 +1,13 @@
+{
+  "comment": "Admit explicit prose profiles and native CPU-local query routing",
+  "changes": [
+    {
+      "plugin": "agent-index",
+      "type": "patch"
+    },
+    {
+      "plugin": "services/index",
+      "type": "patch"
+    }
+  ]
+}

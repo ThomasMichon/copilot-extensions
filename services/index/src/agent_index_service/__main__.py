@@ -169,14 +169,15 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         from .composition import (
             _runtime_admission, _settle_runtime_lookup, core_environment,
-            load_core, require_installed_core,
+            load_core, require_installed_core, require_isolated_cpu_queries, require_model_policy,
         )
 
         with _runtime_admission():
             _settle_runtime_lookup()
             if args.command in {"serve", "start"}:
-                if config.requires_provider_sources:
-                    with core_environment(config):
+                with core_environment(config):
+                    require_model_policy(config)
+                    if config.requires_provider_sources:
                         require_installed_core(provider_sources=True)
                 return _serve(config, passive=args.passive)
             with core_environment(config):
@@ -187,6 +188,9 @@ def main(argv: list[str] | None = None) -> int:
                     native=args.command == "deploy", provider_sources=provider_sources,
                 )
                 if args.command == "deploy":
+                    require_model_policy(config)
+                    if config.cpu_queries:
+                        require_isolated_cpu_queries()
                     if not provider_sources:
                         require_installed_core()
                     config.home.mkdir(parents=True, exist_ok=True)
