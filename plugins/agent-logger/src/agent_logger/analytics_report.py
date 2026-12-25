@@ -591,7 +591,10 @@ def render_markdown_report(report: dict[str, Any]) -> str:
             f"- **Dangling obligations:** {int(do.get('uncancelled_schedule_count') or 0):,} "
             f"uncancelled schedules, {int(do.get('failed_subagent_count') or 0):,} failed / "
             f"{int(do.get('orphaned_subagent_count') or 0):,} orphaned subagents, "
-            f"{int(do.get('unstopped_async_shells') or 0):,} unstopped async shells"
+            f"{int(do.get('unstopped_async_shells') or 0):,} unstopped async shells, "
+            f"{int(do.get('unclosed_tool_calls') or 0):,} unclosed tools, "
+            f"{int(do.get('unclosed_turns') or 0):,} unclosed turns "
+            f"({int(do.get('ended_mid_turn_sessions') or 0):,} ended mid-turn)"
         )
         lines.append("")
 

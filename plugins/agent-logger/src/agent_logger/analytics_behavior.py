@@ -55,6 +55,8 @@ _ALLOWED_REWRITE_SOURCES = frozenset({
 _ALLOWED_SWITCH_SOURCES = frozenset({
     "user",
     "operator",
+    "model_picker",
+    "startup",
     "auto",
     "default",
     "config",
@@ -338,6 +340,7 @@ class BehaviorAccumulator:
         self._human_response_count = 0
         self._human_responses_by_kind: Counter[str] = Counter()
         self._operator_denial_count = 0
+        self._denied_tool_call_ids: set[str] = set()
 
         # 4. Productive code output
         self._shutdown_files_modified_count: int | None = None
@@ -578,8 +581,7 @@ class BehaviorAccumulator:
                 self._async_shells_stopped += 1
 
         if (
-            success
-            and shell_exit is not None
+            shell_exit is not None
             and isinstance(shell_exec, dict)
             and shell_exec.get("shellId")
         ):
@@ -621,7 +623,20 @@ class BehaviorAccumulator:
             if _PERMISSION_DENIAL_RE.search(error_text):
                 self._permission_denial_count += 1
             if _OPERATOR_REJECTION_RE.search(error_text):
-                self._operator_denial_count += 1
+                self._record_operator_denial(call_id)
+
+    def _record_operator_denial(self, tool_call_id: str) -> None:
+        key = tool_call_id.strip()
+        if not key:
+            self._operator_denial_count += 1
+            return
+        if key in self._denied_tool_call_ids:
+            return
+        self._operator_denial_count += 1
+        if len(self._denied_tool_call_ids) < _MAX_TRACKED_IDS:
+            self._denied_tool_call_ids.add(key)
+        else:
+            self.capped = True
 
     def on_human_response(self, data: dict[str, Any]) -> None:
         self._human_response_count += 1
@@ -642,7 +657,8 @@ class BehaviorAccumulator:
                 denied = True
         self._human_responses_by_kind[kind] += 1
         if denied:
-            self._operator_denial_count += 1
+            tcid = str(data.get("toolCallId") or data.get("requestId") or "")
+            self._record_operator_denial(tcid)
 
     def on_task_complete(self, data: dict[str, Any]) -> None:
         self._task_complete_count += 1
@@ -677,6 +693,17 @@ class BehaviorAccumulator:
         self._schedules_created_count += 1
         sid = data.get("scheduleId") if data.get("scheduleId") is not None else data.get("id")
         key = str(sid) if sid is not None else f"anon-{self._schedules_created_count}"
+        if key not in self._active_schedule_ids:
+            if len(self._active_schedule_ids) < _MAX_TRACKED_IDS:
+                self._active_schedule_ids.add(key)
+            else:
+                self.capped = True
+
+    def on_schedule_rearmed(self, data: dict[str, Any]) -> None:
+        sid = data.get("scheduleId") if data.get("scheduleId") is not None else data.get("id")
+        if sid is None:
+            return
+        key = str(sid)
         if key not in self._active_schedule_ids:
             if len(self._active_schedule_ids) < _MAX_TRACKED_IDS:
                 self._active_schedule_ids.add(key)

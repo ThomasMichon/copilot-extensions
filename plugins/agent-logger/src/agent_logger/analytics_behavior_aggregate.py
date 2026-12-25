@@ -102,6 +102,9 @@ def aggregate_behavior(
     failed_subagents = 0
     orphaned_subagents = 0
     unstopped_async_shells = 0
+    unclosed_tool_calls = 0
+    unclosed_turns = 0
+    ended_mid_turn_sessions = 0
     unfinished_autopilot = 0
 
     for doc in session_docs:
@@ -110,8 +113,12 @@ def aggregate_behavior(
             continue
         sessions_with_behavior += 1
         total_turns += int((doc.get("turns") or {}).get("assistant_turns") or 0)
-        for mname in (doc.get("usage") or {}).get("by_model") or {}:
-            model_session_presence[str(mname)] += 1
+        for mname, mdata in ((doc.get("usage") or {}).get("by_model") or {}).items():
+            if isinstance(mdata, dict):
+                total_m_calls = int(mdata.get("calls") or 0)
+                sub_m_calls = int(mdata.get("subagent_calls") or 0)
+                if total_m_calls > sub_m_calls:
+                    model_session_presence[str(mname)] += 1
 
         cs = b.get("cache_stability") or {}
         cache_breaks += int(cs.get("cache_break_count") or 0)
@@ -203,6 +210,10 @@ def aggregate_behavior(
         failed_subagents += int(do.get("failed_subagent_count") or 0)
         orphaned_subagents += int(do.get("orphaned_subagent_count") or 0)
         unstopped_async_shells += int(do.get("unstopped_async_shells") or 0)
+        unclosed_tool_calls += int(do.get("unclosed_tool_calls") or 0)
+        unclosed_turns += int(do.get("unclosed_turns") or 0)
+        if do.get("ended_mid_turn"):
+            ended_mid_turn_sessions += 1
         if do.get("unfinished_autopilot"):
             unfinished_autopilot += 1
 
@@ -277,6 +288,9 @@ def aggregate_behavior(
             "failed_subagent_count": failed_subagents,
             "orphaned_subagent_count": orphaned_subagents,
             "unstopped_async_shells": unstopped_async_shells,
+            "unclosed_tool_calls": unclosed_tool_calls,
+            "unclosed_turns": unclosed_turns,
+            "ended_mid_turn_sessions": ended_mid_turn_sessions,
             "unfinished_autopilot_sessions": unfinished_autopilot,
         },
     }

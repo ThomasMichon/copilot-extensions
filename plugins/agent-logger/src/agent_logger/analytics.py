@@ -18,6 +18,7 @@ from typing import Any
 from agent_logger import sessions
 from agent_logger.analytics_behavior import BehaviorAccumulator
 from agent_logger.analytics_fallbacks import (
+    build_by_day_summary,
     build_guidance_summary,
     finalize_tools_summary,
     populate_fallback_accounting,
@@ -44,7 +45,6 @@ from agent_logger.analytics_pricing import (
     extract_repo_name,
     extract_token_split,
     extract_worktree_id,
-    finalize_guidance_lists,
     finalize_model_map,
     open_analytics_session,
     parse_iso_timestamp,
@@ -86,6 +86,7 @@ _TRACKED_EVENT_TYPES = frozenset({
     "session.warning",
     "session.error",
     "session.schedule_created",
+    "session.schedule_rearmed",
     "session.schedule_cancelled",
     "user.message",
     "human_response.recorded",
@@ -348,7 +349,13 @@ def _analyze_prepared_session(
                 entered_autopilot = True
 
         elif etype == "session.model_change":
-            if not data.get("parentToolCallId") and not data.get("agentId"):
+            is_child_mc = (
+                bool(event.get("agentId"))
+                or bool(data.get("parentToolCallId"))
+                or bool(data.get("agentId"))
+                or str(data.get("source") or "").strip().lower() == "agent"
+            )
+            if not is_child_mc:
                 behavior.on_model_change(data)
                 if data.get("newModel"):
                     selected_model = str(data["newModel"])
@@ -370,6 +377,9 @@ def _analyze_prepared_session(
 
         elif etype == "session.schedule_created":
             behavior.on_schedule_created(data)
+
+        elif etype == "session.schedule_rearmed":
+            behavior.on_schedule_rearmed(data)
 
         elif etype == "session.schedule_cancelled":
             behavior.on_schedule_cancelled(data)
@@ -801,38 +811,15 @@ def _analyze_prepared_session(
         model_buckets, rate_card=rate_card, active_duration_ms=active_turn_duration_ms or None
     )
 
-    all_days = sorted(
-        set(day_model_buckets)
-        | set(day_turn_counts)
-        | set(day_tool_counts)
-        | set(day_active_ms)
-        | set(day_guidance)
+    by_day_out = build_by_day_summary(
+        day_model_buckets=day_model_buckets,
+        day_turn_counts=day_turn_counts,
+        day_tool_counts=day_tool_counts,
+        day_tool_failures=day_tool_failures,
+        day_active_ms=day_active_ms,
+        day_guidance=day_guidance,
+        rate_card=rate_card,
     )
-    by_day_out: dict[str, dict[str, Any]] = {}
-    for d in all_days:
-        d_models, d_totals = finalize_model_map(
-            day_model_buckets.get(d, {}),
-            rate_card=rate_card,
-            active_duration_ms=day_active_ms.get(d) or None,
-        )
-        dg = day_guidance.get(d) or _new_guidance_day()
-        d_inst, d_skills, d_files, d_est = finalize_guidance_lists(
-            dg["instruction_updates"], dg["skills_invoked"], dg["guidance_files_read"]
-        )
-        by_day_out[d] = {
-            "turns": day_turn_counts.get(d, 0),
-            "tool_calls": day_tool_counts.get(d, 0),
-            "tool_failures": day_tool_failures.get(d, 0),
-            "active_duration_ms": round(day_active_ms.get(d, 0.0), 2),
-            "totals": d_totals,
-            "by_model": d_models,
-            "guidance": {
-                "instruction_updates": d_inst,
-                "skills_invoked": d_skills,
-                "guidance_files_read": d_files,
-                "total_guidance_ingested_tokens_est": d_est,
-            },
-        }
 
     (
         tools_out,

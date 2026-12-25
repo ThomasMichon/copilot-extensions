@@ -9,8 +9,10 @@ from datetime import datetime
 from typing import Any
 
 from agent_logger.analytics_pricing import (
+    RateCard,
     UsageBucket,
     finalize_guidance_lists,
+    finalize_model_map,
     parse_iso_timestamp,
     percentile,
     safe_float,
@@ -227,3 +229,54 @@ def build_guidance_summary(
         "guidance_files_read": files_list,
         "total_guidance_ingested_tokens_est": total_guidance_est,
     }
+
+
+def build_by_day_summary(
+    *,
+    day_model_buckets: dict[str, dict[str, UsageBucket]],
+    day_turn_counts: dict[str, int],
+    day_tool_counts: dict[str, int],
+    day_tool_failures: dict[str, int],
+    day_active_ms: dict[str, float],
+    day_guidance: dict[str, dict[str, dict[str, dict[str, Any]]]],
+    rate_card: RateCard | None,
+) -> dict[str, dict[str, Any]]:
+    """Assemble per-day usage, turn, tool, and guidance slices for a session."""
+    all_days = sorted(
+        set(day_model_buckets)
+        | set(day_turn_counts)
+        | set(day_tool_counts)
+        | set(day_active_ms)
+        | set(day_guidance)
+    )
+    by_day_out: dict[str, dict[str, Any]] = {}
+    empty_day: dict[str, dict[str, dict[str, Any]]] = {
+        "instruction_updates": {},
+        "skills_invoked": {},
+        "guidance_files_read": {},
+    }
+    for d in all_days:
+        d_models, d_totals = finalize_model_map(
+            day_model_buckets.get(d, {}),
+            rate_card=rate_card,
+            active_duration_ms=day_active_ms.get(d) or None,
+        )
+        dg = day_guidance.get(d) or empty_day
+        d_inst, d_skills, d_files, d_est = finalize_guidance_lists(
+            dg["instruction_updates"], dg["skills_invoked"], dg["guidance_files_read"]
+        )
+        by_day_out[d] = {
+            "turns": day_turn_counts.get(d, 0),
+            "tool_calls": day_tool_counts.get(d, 0),
+            "tool_failures": day_tool_failures.get(d, 0),
+            "active_duration_ms": round(day_active_ms.get(d, 0.0), 2),
+            "totals": d_totals,
+            "by_model": d_models,
+            "guidance": {
+                "instruction_updates": d_inst,
+                "skills_invoked": d_skills,
+                "guidance_files_read": d_files,
+                "total_guidance_ingested_tokens_est": d_est,
+            },
+        }
+    return by_day_out
