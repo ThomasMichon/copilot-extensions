@@ -873,3 +873,123 @@ def test_v3_repricing_zero_code_high_spend_and_windowed_lifetime_denominators(
     assert day2_report["behavior"]["model_switches"]["switch_away_rate_by_model"] == {
         "model-alpha": 1.0
     }
+
+
+def test_v3_case_sensitive_paths_first_use_model_switch_break_and_caps(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    import agent_logger.analytics_behavior as beh_mod
+
+    # Verify case-sensitive file edits (/repo/Foo.py vs /repo/foo.py) and
+    # first-use A->B model-switch cache break detection.
+    events: list[dict[str, Any]] = [
+        {
+            "type": "session.start",
+            "timestamp": "2026-12-20T10:00:00Z",
+            "data": {"sessionId": "sess-case-switch", "selectedModel": "model-a"},
+        },
+        {
+            "id": "u-a1",
+            "type": "session.usage_record",
+            "timestamp": "2026-12-20T10:00:05Z",
+            "data": {
+                "usage": {
+                    "accounting": {"usageId": "u-a1"},
+                    "model": "model-a",
+                    "inputTokens": 20000,
+                    "cacheReadTokens": 15000,
+                    "cacheWriteTokens": 2000,
+                    "outputTokens": 200,
+                    "duration": 500,
+                }
+            },
+        },
+        {
+            "type": "session.model_change",
+            "timestamp": "2026-12-20T10:00:06Z",
+            "data": {
+                "previousModel": "model-a",
+                "newModel": "model-b",
+                "source": "user",
+            },
+        },
+        # First call on previously unseen model-b re-writes warm prefix -> model_switch break
+        {
+            "id": "u-b1",
+            "type": "session.usage_record",
+            "timestamp": "2026-12-20T10:00:10Z",
+            "data": {
+                "usage": {
+                    "accounting": {"usageId": "u-b1"},
+                    "model": "model-b",
+                    "inputTokens": 20000,
+                    "cacheReadTokens": 0,
+                    "cacheWriteTokens": 16000,
+                    "outputTokens": 200,
+                    "duration": 500,
+                }
+            },
+        },
+        {
+            "type": "tool.execution_start",
+            "timestamp": "2026-12-20T10:00:11Z",
+            "data": {"toolCallId": "tc-e1", "toolName": "edit", "arguments": {}},
+        },
+        {
+            "type": "tool.execution_complete",
+            "timestamp": "2026-12-20T10:00:12Z",
+            "data": {
+                "toolCallId": "tc-e1",
+                "success": True,
+                "fileEdits": [
+                    {"path": "/repo/Foo.py", "kind": "edit"},
+                    {"path": "/repo/foo.py", "kind": "edit"},
+                ],
+            },
+        },
+    ]
+    sdir = _write_session(tmp_path / "session-state", "sess-case-switch", events)
+    doc = analyze_session(sdir, machine="host-a")
+    assert doc["behavior"]["code_output"]["files_modified_count"] == 2
+    cs = doc["behavior"]["cache_stability"]
+    assert cs["cache_break_count"] == 1
+    assert cs["breaks_by_reason"] == {"model_switch": 1}
+    assert cs["breaks_by_model"] == {"model-b": 1}
+    assert cs["estimated_wasted_cache_write_tokens"] == 16000
+    assert doc["limits"]["behavior_capped"] is False
+    assert doc["limits"]["complete"] is True
+
+    # Verify outstanding-only schedule tracking + cap propagation to limits.behavior_capped
+    monkeypatch.setattr(beh_mod, "_MAX_TRACKED_IDS", 2)
+    t = "2026-12-20T11:00:0"
+    cap_events: list[dict[str, Any]] = [
+        {"type": "session.start", "timestamp": f"{t}0Z", "data": {"sessionId": "sess-cap"}},
+        {"type": "session.schedule_created", "timestamp": f"{t}1Z", "data": {"id": 1}},
+        {"type": "session.schedule_cancelled", "timestamp": f"{t}2Z", "data": {"id": 1}},
+        {"type": "session.schedule_created", "timestamp": f"{t}3Z", "data": {"id": 2}},
+        {"type": "session.schedule_cancelled", "timestamp": f"{t}4Z", "data": {"id": 2}},
+        {"type": "session.schedule_created", "timestamp": f"{t}5Z", "data": {"id": 3}},
+        {
+            "type": "tool.execution_start",
+            "timestamp": f"{t}6Z",
+            "data": {"toolCallId": "tc-f", "toolName": "edit", "arguments": {}},
+        },
+        {
+            "type": "tool.execution_complete",
+            "timestamp": f"{t}7Z",
+            "data": {
+                "toolCallId": "tc-f",
+                "success": True,
+                "fileEdits": [
+                    {"path": "/repo/a.py", "kind": "edit"},
+                    {"path": "/repo/b.py", "kind": "edit"},
+                    {"path": "/repo/c.py", "kind": "edit"},
+                ],
+            },
+        },
+    ]
+    cap_dir = _write_session(tmp_path / "session-state", "sess-cap", cap_events)
+    cap_doc = analyze_session(cap_dir, machine="host-a")
+    assert cap_doc["behavior"]["dangling_obligations"]["uncancelled_schedule_count"] == 1
+    assert cap_doc["limits"]["behavior_capped"] is True
+    assert cap_doc["limits"]["complete"] is False
