@@ -521,13 +521,10 @@ Any change that makes these files slightly smaller is a win."
       that project's own test file was touched (`check-changefile-
       presence.py` enforces this per-plugin, independent of which plugin
       "owns" the effort).
-- [ ] `_status_monitor_recheck`, `_worktree_to_dict`, `_build_active_paths`
-      (next-highest traffic as of this slice's own re-measurement; several
-      newly-appeared names -- `_exec_worktree_manager`,
-      `_usable_worktree_manager`, `_hook_payload_cwd`,
-      `cmd_manager_install_trigger` -- weren't present two slices ago, a
-      reminder that `--progress` genuinely needs re-running fresh each
-      time, not estimated from a stale prior ranking).
+- [x] `_status_monitor_recheck`: move the guard and its deferral exception to
+      `loop_governance` ([validation notes](journal/2026/12.24-status-monitor-recheck.md)).
+- [ ] Re-rank the remaining candidates, including `_worktree_to_dict` and
+      `_build_active_paths`, against the current base.
 - [ ] Re-measure scope after each name lands; update this Plan with the next
       batch rather than pre-committing to a fixed list up front.
 
@@ -604,6 +601,8 @@ _(Agent-recommended tracking refinement; no migration is performed here.)_
 _Pending._
 
 ## Journal
+
+- 2026-12-24: [Resident monitor governance migration](journal/2026/12.24-status-monitor-recheck.md).
 
 ### 2026-10-30 - Proposed same-canonical retirement clarification
 

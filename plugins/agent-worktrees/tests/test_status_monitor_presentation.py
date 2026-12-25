@@ -8,6 +8,7 @@ from typing import Any, TypeVar
 
 import pytest
 
+from agent_worktrees import loop_governance
 from agent_worktrees import __main__ as monitor
 from agent_worktrees import git_ops, mux_link, mux_status_link, status_bar_cli, tracking
 from agent_worktrees import config as cfg, push_timeout
@@ -55,7 +56,7 @@ def test_successive_native_sweeps_publish_full_payload_and_changed_segment(
     monkeypatch.setattr(monitor, "_monitor_registry_dir", lambda: tmp_path / "registry")
     set_inventory(monkeypatch, lambda *a: {"wt-one": (1, "$7:100")})
     monkeypatch.setattr(monitor, "_monitor_mux_set", lambda *a: pytest.fail("native CLI"))
-    monkeypatch.setattr(monitor, "_status_monitor_recheck", lambda *a: None)
+    monkeypatch.setattr(loop_governance, "recheck_status_monitor", lambda *a: None)
     monkeypatch.setattr(monitor, "_wait_for_lifecycle_priority", lambda *a: None)
     monkeypatch.setattr(status_bar_cli, "_render_status_context", lambda *a, **k: "context")
     requests: list[dict[str, Any]] = []
@@ -115,7 +116,7 @@ def test_native_presentation_precedes_bulk_roster_collection(
     monkeypatch.setattr(monitor, "_monitor_registry_dir", lambda: tmp_path / "registry")
     set_inventory(monkeypatch, lambda *a: {"wt-one": (1, "$7:100")})
     monkeypatch.setattr(monitor, "_monitor_mux_set", lambda *a: pytest.fail("native CLI"))
-    monkeypatch.setattr(monitor, "_status_monitor_recheck", lambda *a: None)
+    monkeypatch.setattr(loop_governance, "recheck_status_monitor", lambda *a: None)
     monkeypatch.setattr(monitor, "_wait_for_lifecycle_priority", lambda *a: None)
     monkeypatch.setattr(status_bar_cli, "_render_status_context", lambda *a, **k: "context")
     requests: list[dict[str, Any]] = []
@@ -152,7 +153,7 @@ def test_mux_only_project_is_computed_by_the_scheduled_owner_without_external_de
     })["applied"]
     monkeypatch.setattr(monitor, "_monitor_registry_dir", lambda: tmp_path / "registry")
     set_inventory(monkeypatch, lambda *a: {"wt-one": (1, "$7:100")})
-    monkeypatch.setattr(monitor, "_status_monitor_recheck", lambda *a: None)
+    monkeypatch.setattr(loop_governance, "recheck_status_monitor", lambda *a: None)
     monkeypatch.setattr(monitor, "_wait_for_lifecycle_priority", lambda *a: None)
     monkeypatch.setattr(status_bar_cli, "_render_status_context", lambda *a, **k: "context")
     monkeypatch.setattr(git_ops, "classify_worktree", lambda *a, **k: pytest.fail("projection computed Git"))
@@ -214,7 +215,7 @@ def test_native_projection_reads_computed_segment_without_git(
     monkeypatch.setattr(monitor, "_monitor_registry_dir", lambda: tmp_path / "registry")
     set_inventory(monkeypatch, lambda *a: {"wt-one": (1, "$7:100")})
     monkeypatch.setattr(monitor, "_monitor_mux_set", lambda *a: pytest.fail("native CLI"))
-    monkeypatch.setattr(monitor, "_status_monitor_recheck", lambda *a: None)
+    monkeypatch.setattr(loop_governance, "recheck_status_monitor", lambda *a: None)
     monkeypatch.setattr(status_bar_cli, "_render_status_context", lambda *a, **k: "context")
     monkeypatch.setattr(
         status_bar_cli, "_render_status_segment", lambda *a, **k: pytest.fail("Git renderer"),
@@ -351,7 +352,7 @@ def test_scheduled_producer_preserves_content_for_active_mux_rows(
         })["applied"]
         monkeypatch.setattr(monitor, "_monitor_registry_dir", lambda: tmp_path / "registry")
         set_inventory(monkeypatch, lambda *a: {"wt-one": (1, "$7:100")})
-        monkeypatch.setattr(monitor, "_status_monitor_recheck", lambda *a: None)
+        monkeypatch.setattr(loop_governance, "recheck_status_monitor", lambda *a: None)
         monkeypatch.setattr(status_bar_cli, "_render_status_context", lambda *a, **k: "context")
         requests: list[dict[str, Any]] = []
 
@@ -430,7 +431,7 @@ def test_active_projection_keeps_completed_content_advisory_until_refresh(
     })["applied"]
     monkeypatch.setattr(monitor, "_monitor_registry_dir", lambda: tmp_path / "registry")
     set_inventory(monkeypatch, lambda *a: {"wt-one": (1, "$7:100")})
-    monkeypatch.setattr(monitor, "_status_monitor_recheck", lambda *a: None)
+    monkeypatch.setattr(loop_governance, "recheck_status_monitor", lambda *a: None)
     monkeypatch.setattr(status_bar_cli, "_render_status_context", lambda *a, **k: "context")
     monkeypatch.setattr(git_ops, "classify_worktree", lambda *a, **k: pytest.fail("projection Git"))
     requests: list[dict[str, Any]] = []
@@ -600,7 +601,7 @@ def test_native_projection_batches_inventory_and_computed_state(
     monkeypatch.setattr(monitor, "_monitor_registry_dir", lambda: tmp_path / "registry")
     set_inventory(monkeypatch, inventory)
     monkeypatch.setattr(monitor, "_monitor_mux_set", lambda *a: pytest.fail("native CLI"))
-    monkeypatch.setattr(monitor, "_status_monitor_recheck", lambda *a: None)
+    monkeypatch.setattr(loop_governance, "recheck_status_monitor", lambda *a: None)
     monkeypatch.setattr(status_bar_cli, "_render_status_context", lambda *a, **k: "context")
     monkeypatch.setattr(
         status_bar_cli, "_render_status_segment", lambda *a, **k: pytest.fail("Git renderer"),
@@ -671,7 +672,7 @@ def test_missing_computed_state_remains_pending_without_refresh(
     })["applied"]
     monkeypatch.setattr(monitor, "_monitor_registry_dir", lambda: tmp_path / "registry")
     set_inventory(monkeypatch, lambda *a: {"wt-one": (1, "$7:100")})
-    monkeypatch.setattr(monitor, "_status_monitor_recheck", lambda *a: None)
+    monkeypatch.setattr(loop_governance, "recheck_status_monitor", lambda *a: None)
     monkeypatch.setattr(status_bar_cli, "_render_status_context", lambda *a, **k: "context")
     monkeypatch.setattr(git_ops, "classify_worktree", lambda *a, **k: pytest.fail("Git classification"))
 
@@ -728,7 +729,7 @@ def test_bulk_classification_yields_presentation_and_restores_project(
     monkeypatch.setattr(monitor, "_monitor_registry_dir", lambda: tmp_path / "registry")
     set_inventory(monkeypatch, lambda *a: {"wt-one": (1, "$7:100")})
     monkeypatch.setattr(monitor, "_monitor_mux_set", lambda *a: pytest.fail("native CLI"))
-    monkeypatch.setattr(monitor, "_status_monitor_recheck", lambda *a: None)
+    monkeypatch.setattr(loop_governance, "recheck_status_monitor", lambda *a: None)
     monkeypatch.setattr(status_bar_cli, "_render_status_context", lambda *a, **k: "context")
     monkeypatch.setattr(monitor, "_build_active_paths", lambda *a: set())
     clock = [0.0]
@@ -809,7 +810,7 @@ def test_cooperative_presentation_does_not_wait_while_roster_holds_project_lock(
     })["applied"]
     monkeypatch.setattr(monitor, "_monitor_registry_dir", lambda: tmp_path / "registry")
     set_inventory(monkeypatch, lambda *a: {"wt-one": (1, "$7:100")})
-    monkeypatch.setattr(monitor, "_status_monitor_recheck", lambda *a: None)
+    monkeypatch.setattr(loop_governance, "recheck_status_monitor", lambda *a: None)
 
     class ProjectLock:
         depth = 0
@@ -885,9 +886,9 @@ def test_cooperative_presentation_keeps_native_and_governance_refusals(
 
     def recheck(*args: Any) -> None:
         if collecting[0] and failure == "governance-held":
-            raise monitor._StatusMonitorGovernanceDeferred(decision)
+            raise loop_governance.StatusMonitorGovernanceDeferred(decision)
 
-    monkeypatch.setattr(monitor, "_status_monitor_recheck", recheck)
+    monkeypatch.setattr(loop_governance, "recheck_status_monitor", recheck)
     monkeypatch.setattr(status_bar_cli, "_render_status_context", lambda *a, **k: "context")
     clock = [0.0]
     progress = presentation.PresentationProgress(clock=lambda: clock[0])
@@ -908,7 +909,7 @@ def test_cooperative_presentation_keeps_native_and_governance_refusals(
         "managed_mux_cache": cache, "segment_cache": Segments(), "published": {},
     }
     if failure == "governance-held":
-        with pytest.raises(monitor._StatusMonitorGovernanceDeferred) as held:
+        with pytest.raises(loop_governance.StatusMonitorGovernanceDeferred) as held:
             run_monitor_sweep(
                 monitor._monitor_sweep, "psmux.exe", "monitor", "fixture", set(), **options,
             )
@@ -944,7 +945,7 @@ def test_legacy_mapping_uses_observed_native_discovery_without_guessing(
         lambda *a: {"wt-one": (1, "$7:100")} if native_present else None,
     )
     monkeypatch.setattr(monitor, "_monitor_mux_set", lambda *a: pytest.fail("native CLI"))
-    monkeypatch.setattr(monitor, "_status_monitor_recheck", lambda *a: None)
+    monkeypatch.setattr(loop_governance, "recheck_status_monitor", lambda *a: None)
     monkeypatch.setattr(monitor, "_wait_for_lifecycle_priority", lambda *a: None)
     contexts: list[str] = []
 
@@ -1020,7 +1021,7 @@ def test_one_renderer_failure_preserves_other_sessions_and_later_sweeps(
         "wt-one": (1, "$7:100"), "wt-two": (1, "$8:100"),
     })
     monkeypatch.setattr(monitor, "_monitor_mux_set", lambda *a: pytest.fail("native CLI"))
-    monkeypatch.setattr(monitor, "_status_monitor_recheck", lambda *a: None)
+    monkeypatch.setattr(loop_governance, "recheck_status_monitor", lambda *a: None)
     monkeypatch.setattr(monitor, "_wait_for_lifecycle_priority", lambda *a: None)
     failed = True
 
@@ -1077,10 +1078,10 @@ def test_governance_deferral_is_not_swallowed(
     decision = {"status": "blocked", "reason": "held"}
 
     def defer(*args: Any) -> None:
-        raise monitor._StatusMonitorGovernanceDeferred(decision)
+        raise loop_governance.StatusMonitorGovernanceDeferred(decision)
 
-    monkeypatch.setattr(monitor, "_status_monitor_recheck", defer)
-    with pytest.raises(monitor._StatusMonitorGovernanceDeferred) as held:
+    monkeypatch.setattr(loop_governance, "recheck_status_monitor", defer)
+    with pytest.raises(loop_governance.StatusMonitorGovernanceDeferred) as held:
         run_monitor_sweep(
             monitor._monitor_sweep, "psmux.exe", "monitor", "fixture", set(),
             managed_mux_cache=cache, segment_cache=Segments(),
@@ -1100,7 +1101,7 @@ def test_cleanup_failure_stays_with_its_existing_owner(
     })["applied"]
     monkeypatch.setattr(monitor, "_monitor_registry_dir", lambda: tmp_path / "registry")
     set_inventory(monkeypatch, lambda *a: {"wt-one": (1, "$7:100")})
-    monkeypatch.setattr(monitor, "_status_monitor_recheck", lambda *a: None)
+    monkeypatch.setattr(loop_governance, "recheck_status_monitor", lambda *a: None)
     monkeypatch.setattr(monitor, "_wait_for_lifecycle_priority", lambda *a: None)
     monkeypatch.setattr(status_bar_cli, "_render_status_context", lambda *a, **k: "context")
     error = push_timeout.ObservationCleanupError("retained")

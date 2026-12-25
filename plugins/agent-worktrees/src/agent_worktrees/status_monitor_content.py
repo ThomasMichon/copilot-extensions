@@ -4,10 +4,13 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from contextlib import AbstractContextManager, nullcontext
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from . import config as cfg, config_cache, push_timeout
 from .monitor_projection_cache import SegmentOwner
+
+if TYPE_CHECKING:
+    from .loop_governance import LoopGovernance
 
 
 class ContentOwner(SegmentOwner, Protocol):
@@ -78,9 +81,9 @@ def refresh_registered_content(
 
 def refresh_monitor_content(
     paths: dict[str, str | None], owner: ContentOwner, *,
-    recheck: Callable[[object, str], None], governance_deferred: type[Exception],
+    recheck: Callable[[LoopGovernance | None, str], None], governance_deferred: type[Exception],
     project_lock: AbstractContextManager[Any] | None = None,
-    lifecycle_priority: LifecyclePriority | None = None, governance: object = None,
+    lifecycle_priority: LifecyclePriority | None = None, governance: LoopGovernance | None = None,
     config_cache_for_project: Callable[[str], config_cache.ConfigCacheSession] | None = None,
     on_completed: Callable[[str], None] | None = None,
 ) -> None:
@@ -97,9 +100,9 @@ def refresh_monitor_content(
 
 def monitor_content_refresher(
     paths: dict[str, str | None], owner: ContentOwner,
-    recheck: Callable[[object, str], None], governance_deferred: type[Exception], *,
+    recheck: Callable[[LoopGovernance | None, str], None], governance_deferred: type[Exception], *,
     project_lock: AbstractContextManager[Any] | None = None,
-    lifecycle_priority: LifecyclePriority | None = None, governance: object = None,
+    lifecycle_priority: LifecyclePriority | None = None, governance: LoopGovernance | None = None,
     config_cache_for_project: Callable[[str], config_cache.ConfigCacheSession] | None = None,
 ) -> Callable[[Callable[[str], None]], None]:
     """Bind monitor policy while leaving the sweep's completion consumer explicit."""

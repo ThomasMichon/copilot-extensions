@@ -74,9 +74,9 @@ def api(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         {"wt-one": entry, "wt-absent": {**entry, "mux_session": "wt-absent"}}, set(), [],
     ))
     stub("mux_status_link", manager_mux_scan=lambda: lambda function: function)
-    stub("__main__", _status_monitor_recheck=lambda *a: None,
-         _self_override=lambda name, default: default,
-         _StatusMonitorGovernanceDeferred=type("GovernanceDeferred", (Exception,), {}))
+    stub("__main__", _self_override=lambda name, default: default)
+    stub("loop_governance", recheck_status_monitor=lambda *a: None,
+         StatusMonitorGovernanceDeferred=type("GovernanceDeferred", (Exception,), {}))
     scope = load("observation_progress")
     load("monitor_projection_cache")
     content = load("status_monitor_content")
@@ -724,7 +724,7 @@ def test_content_producer_retains_cleanup_and_propagates_governance(api: SimpleN
     retained: list[tuple[str, str | None, Any]] = []
     error = api.package.push_timeout.ObservationCleanupError("held")
     error.try_settle = lambda: pytest.fail("not the cleanup owner")
-    governance = api.package.__main__._StatusMonitorGovernanceDeferred
+    governance = api.package.loop_governance.StatusMonitorGovernanceDeferred
 
     class ProducingSegments(CompletedSegments):
         def get(self, path: str) -> str:

@@ -8,6 +8,7 @@ from typing import Any
 
 import pytest
 
+from agent_worktrees import loop_governance
 from agent_worktrees import __main__ as monitor
 from agent_worktrees import (
     config as cfg,
@@ -185,7 +186,7 @@ def test_monitor_sweep_pending_handoff_uses_live_mux_map_without_spawning_has_mu
 
     monkeypatch.setattr(monitor, "_monitor_registry_dir", lambda: tmp_path / "registry")
     monkeypatch.setattr(monitor, "_monitor_list_sessions", lambda *a, **k: {"wt-live-2222": (1, "$1:100")})
-    monkeypatch.setattr(monitor, "_status_monitor_recheck", lambda *a, **k: None)
+    monkeypatch.setattr(loop_governance, "recheck_status_monitor", lambda *a, **k: None)
     monkeypatch.setattr(monitor, "_wait_for_lifecycle_priority", lambda *a, **k: None)
     monkeypatch.setattr(cfg, "active_project", lambda: "proj")
     monkeypatch.setattr(cfg, "set_active_project", lambda *a, **k: None)
