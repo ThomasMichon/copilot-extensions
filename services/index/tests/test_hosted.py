@@ -496,7 +496,8 @@ def test_native_task_events_follow_external_worker_writes(
                 line = next(lines)
                 assert line.startswith("data: ")
                 assert next(lines) == ""
-                return json.loads(line.removeprefix("data: "))
+                snapshot: dict[str, Any] = json.loads(line.removeprefix("data: "))
+                return snapshot
 
             first = read_snapshot()
             assert first["progress"] == {"stage": "crawling", "percent": 25.0}

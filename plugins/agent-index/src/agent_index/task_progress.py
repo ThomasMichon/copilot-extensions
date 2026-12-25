@@ -23,10 +23,6 @@ _MAX_STREAMS = 16
 _NO_STORE = {"Cache-Control": "no-store"}
 
 
-def task_progress_contract() -> dict[str, Any]:
-    return {"version": 1, "transport": "poll", "stream_transport": "sse"}
-
-
 class _TaskStream(StreamingResponse):
     def __init__(self, events: AsyncIterator[str], slots: BoundedSemaphore) -> None:
         super().__init__(events, media_type="text/event-stream", headers=_NO_STORE)

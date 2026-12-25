@@ -31,7 +31,7 @@ from .query_routes import register_query_routes
 from .query_surface import format_error, stored_cluster_to_dict
 from .rendezvous import clear_endpoint, write_endpoint
 from .runtime_version import current_runtime_version
-from .task_progress import register_task_progress, task_progress_contract
+from .task_progress import register_task_progress
 
 if TYPE_CHECKING:
     from .indexing.point_service import PointService
@@ -459,7 +459,7 @@ def build_app(
             ),
             "source_credentials_contract": source_credentials_contract(),
             "query_contract": hosted_query_contract(),
-            "task_progress_contract": task_progress_contract(),
+            "task_progress_contract": {"version": 1, "transport": "poll", "stream_transport": "sse"},
             **service_identity(request),
         }
 
