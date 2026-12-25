@@ -145,6 +145,23 @@ enable flag to keep in sync. A valid config with no match reports `false`;
 a missing or invalid config exits nonzero without an install decision.
 The command reports desired installation, not whether a service is running.
 
+## Supplementary installables
+
+Adopter repositories can register Python applications for the Manager to
+install. `worktree-manager supplementary plan --harness <worktree> [--repository <checkout>]...`
+reports, read-only, whether each required registration is `reused`, `recover`
+(installed generation matches but receipt is missing), `install` or `blocked`
+(with reasons). `install [ID...] [--dry-run] [--stage]` produces, exports and
+constructs the dependency closure through the same application-footprint
+driver. It only installs into the new footprint and refuses while the
+`install-footprint` selector says `legacy`; it never changes the selector.
+Receipts are written only after activation, to
+`~/.copilot-extensions/apps/worktree-manager/state/supplementary/receipts.json`.
+`status` checks each receipt against its selected installed generation.
+`which <command>` prints the installed launcher, or names the
+`supplementary install <id>` action; it never falls back to source. Exit codes:
+0 success, 1 failure, 2 usage error, 3 blocked or incomplete plan.
+
 ## Semantic model slots
 
 The New Worktree dialog and `resolve_launch_plan()` expose semantic model

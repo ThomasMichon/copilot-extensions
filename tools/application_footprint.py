@@ -465,8 +465,49 @@ def _parse_application_extras(
     return extras
 
 
+def _export_snapshots_main(argv: list[str]) -> int:
+    """Export already-prepared snapshots only; never prepare, build or install."""
+    parser = argparse.ArgumentParser(
+        description="Export prepared application snapshots as a footprint", allow_abbrev=False,
+    )
+    parser.add_argument("--export-snapshots", required=True,
+                        help="JSON object mapping component to prepared snapshot, in export order")
+    parser.add_argument("--dependencies", default="{}",
+                        help="JSON object mapping component to its IPC dependency components")
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--timeout", type=float, default=600.0)
+    args = parser.parse_args(argv)
+    if not math.isfinite(args.timeout) or not 0 < args.timeout <= 7200:
+        parser.error("--timeout must be finite seconds in (0, 7200]")
+    try:
+        snapshots = json.loads(args.export_snapshots)
+        edges = json.loads(args.dependencies)
+    except ValueError:
+        parser.error("--export-snapshots and --dependencies must be JSON objects")
+    if (
+        not isinstance(snapshots, dict) or not isinstance(edges, dict)
+        or any(not isinstance(path, str) or not Path(path).is_absolute() for path in snapshots.values())
+        or any(not isinstance(values, list) for values in edges.values())
+    ):
+        parser.error("--export-snapshots needs absolute paths and --dependencies lists")
+    if not args.output.is_absolute():
+        parser.error("--output must be absolute")
+    deadline = time.monotonic() + args.timeout
+    with redirect_stdout(sys.stderr):
+        destination = export(
+            {name: Path(path) for name, path in snapshots.items()}, args.output,
+            dependencies={name: tuple(values) for name, values in edges.items()}, deadline=deadline,
+        )
+    print(json.dumps({"footprint": str(destination)}, sort_keys=True))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     """Prepare the reference through the existing promotion owner, then export."""
+    arguments = list(sys.argv[1:] if argv is None else argv)
+    if any(item == "--export-snapshots" or item.startswith("--export-snapshots=") for item in arguments):
+        return _export_snapshots_main(arguments)
+    argv = arguments
     import local_install_source as preparation
 
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)

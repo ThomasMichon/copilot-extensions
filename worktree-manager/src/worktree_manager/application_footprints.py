@@ -37,6 +37,10 @@ _VERSION = re.compile(r"[0-9][A-Za-z0-9._+-]*")
 _BACKEND = "manager-application-footprints"
 _MODULE = "worktree_manager.application_footprints"
 _SOURCE_DECLARATION = "runtime-source.json"
+# ``main`` exits with BUSY_EXIT only when the driver admitted no request because
+# request-local execution was busy; nothing ran, so a caller may retry.
+BUSY_REASON = "request-local execution is busy; no request admitted"
+BUSY_EXIT = 75
 
 
 @dataclass(frozen=True)
@@ -824,6 +828,8 @@ def main(argv: list[str] | None = None) -> int:
     except (driver.DriverError, driver.ParticipantError, ImportError, OSError, ValueError, RuntimeError,
             subprocess.SubprocessError) as error:
         print(f"Application installation: {error}", file=sys.stderr)
+        if isinstance(error, driver.StateError) and str(error) == BUSY_REASON:
+            return BUSY_EXIT
         return 1
 
 

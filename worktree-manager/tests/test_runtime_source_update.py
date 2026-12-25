@@ -128,6 +128,61 @@ def test_complete_application_handoff_uses_one_owned_child(
     assert len(calls) == 1
 
 
+def test_adopter_preparation_and_export_run_owned_children_with_exact_commands(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    directory = tmp_path / "trusted" / "tools"
+    directory.mkdir(parents=True)
+    provider = directory / "local_install_source.py"
+    exporter = directory / "application_footprint.py"
+    for path in (provider, exporter):
+        path.write_text("# trusted fixture\n", encoding="utf-8")
+    tool = directory / "prepare_runtime_source.py"
+    checkout, commit, ref = tmp_path / "adopter", "a" * 40, "refs/remotes/origin/main"
+    output = tmp_path / "prepared" / "attempt"
+    deadline = time.monotonic() + 30
+    calls: list[list[str]] = []
+    receipts: list[str] = []
+
+    def run(command: list[str], **options: Any) -> SimpleNamespace:
+        calls.append(command)
+        assert options["deadline"] == deadline and options["procutil"] is agent_procutil
+        return SimpleNamespace(stdout=receipts.pop(0))
+
+    monkeypatch.setattr(preparation, "_runtime_installer", lambda: SimpleNamespace(engine=SimpleNamespace(
+        _select_uv_executable=lambda value: "selected-uv",
+        _native_retained_path=lambda path: str(path), run_owned=run,
+    )))
+    snapshots = {name: output / "profiles" / name / "snapshot" for name in ("alpha", "beta")}
+    receipts.append(json.dumps({name: str(path) for name, path in snapshots.items()}))
+    assert preparation.prepare_adopter_applications(
+        tool, checkout, commit, ref, ("alpha", "beta"), output, deadline=deadline, uv=Path("uv"),
+    ) == snapshots
+    assert calls[-1][6:] == [
+        "--prepare-applications", "--source-checkout", str(checkout), "--source-commit", commit,
+        "--adopter-ref", ref, "--uv", "selected-uv", "--deadline", str(deadline),
+        "--output", str(output), "--project", "alpha", "--project", "beta",
+    ]
+    with pytest.raises(ValueError, match="full commit"):
+        preparation.prepare_adopter_applications(
+            tool, checkout, "main", ref, ("alpha",), output, deadline=deadline, uv=Path("uv"),
+        )
+
+    footprint = tmp_path / "exports" / "attempt"
+    receipts.append(json.dumps({"footprint": str(footprint)}))
+    assert preparation.export_prepared_footprint(
+        tool, snapshots, {"alpha": (), "beta": ("alpha",)}, footprint, deadline=deadline,
+    ) == footprint
+    assert calls[-1][5:9] == [str(exporter), "--export-snapshots", json.dumps(
+        {name: str(path) for name, path in snapshots.items()}
+    ), "--dependencies"]
+    assert json.loads(calls[-1][9]) == {"alpha": [], "beta": ["alpha"]}
+    receipts.append(json.dumps({"footprint": str(tmp_path / "elsewhere")}))
+    with pytest.raises(ValueError, match="different output"):
+        preparation.export_prepared_footprint(tool, snapshots, {}, tmp_path / "exports" / "again", deadline=deadline)
+    assert len(calls) == 3
+
+
 def test_e17_prepare_applications_uses_short_non_extended_windows_cwd_and_native_paths(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

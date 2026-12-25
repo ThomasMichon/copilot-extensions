@@ -1607,6 +1607,9 @@ def main(argv: list[str] | None = None) -> int:
     if args and args[0] == "footprint":
         from .footprint_migration import main as footprint
         return footprint(args[1:])
+    if args and args[0] == "supplementary":
+        from .supplementary_install import main as supplementary
+        return supplementary(args[1:])
     if args and args[0] == "killswitch":
         from .killswitch_cli import cmd_killswitch
         return cmd_killswitch(args[1:])
