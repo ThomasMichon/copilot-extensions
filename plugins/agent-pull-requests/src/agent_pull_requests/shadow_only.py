@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from typing import Any
 
 from .protocol_errors import ProtocolError
 
@@ -87,12 +88,32 @@ def enforce_ado_mutation_allowed(
     )
 
 
+def enforce_driver_mutation(
+    driver: Any,
+    config: Any,
+    action: str,
+    *,
+    vote: int | None = None,
+) -> None:
+    """Enforce shadow_only for a standalone protocol driver before readback or mutation."""
+    enforce_mutation_allowed(
+        action,
+        provider=str(config.protocol),
+        shadow_only=effective_shadow_only(
+            bool(getattr(driver, "shadow_only", False)),
+            bool(config.shadow_only),
+        ),
+        vote=vote,
+    )
+
+
 __all__ = [
     "SHADOW_ONLY_ENV",
     "SHADOW_ONLY_ERROR_CODE",
     "ShadowOnlyMutationBlockedError",
     "effective_shadow_only",
     "enforce_ado_mutation_allowed",
+    "enforce_driver_mutation",
     "enforce_mutation_allowed",
     "is_shadow_only_enabled",
     "parse_shadow_only_flag",

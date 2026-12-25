@@ -39,6 +39,7 @@ from .shadow_only import (
     ShadowOnlyMutationBlockedError,
     effective_shadow_only,
     enforce_ado_mutation_allowed,
+    enforce_driver_mutation,
     enforce_mutation_allowed,
     is_shadow_only_enabled,
 )
@@ -880,6 +881,7 @@ __all__ = [
     "bearer_auth_header",
     "effective_shadow_only",
     "enforce_ado_mutation_allowed",
+    "enforce_driver_mutation",
     "enforce_mutation_allowed",
     "ensure_wip_title",
     "gitea_token_auth_header",

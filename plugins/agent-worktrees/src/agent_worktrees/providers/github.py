@@ -22,6 +22,7 @@ from .observation_credentials import (
     github_endpoint, github_request,
 )
 from .observation_http import github_environment, github_reader
+from .shadow_only import enforce_mutation_allowed
 
 
 # HTTP statuses worth retrying (network / 5xx / 429 / 408); 4xx (auth / not-found
@@ -120,6 +121,7 @@ class GitHubProvider:
         return env
 
     def create_pull(self, scope: PRScope, *, token: str | None = None) -> PullResult:
+        enforce_mutation_allowed("create_pull", provider=self.name)
         reject_copilot_mention(scope.title, what="PR title")
         reject_copilot_mention(scope.body, what="PR description")
         args = [
@@ -715,14 +717,8 @@ class GitHubProvider:
         self, repo: str, number: int, *, reviewer: str = "", api_base: str = "",
         token: str | None = None,
     ) -> ReviewNudgeResult:
-        """Ask GitHub's Copilot code-review bot to (re-)review PR ``number``
-        via ``POST .../requested_reviewers`` -- works for both the initial
-        request and a re-request once Copilot has already reviewed, though
-        the latter is asynchronous and not reliably observable from the API
-        response alone (a 2xx means GitHub accepted the request, not that a
-        fresh verdict will land). Carries no comment body (never risks an
-        ``@copilot`` mention -- see ``reject_copilot_mention``).
-        """
+        """Request an async Copilot review via ``POST .../requested_reviewers`` (no comment body)."""
+        enforce_mutation_allowed("request_review", provider=self.name)
         bot_login = self.reviewer_login(reviewer)
         if not bot_login:
             from .base import _unsupported_review_request
@@ -967,9 +963,8 @@ class GitHubProvider:
         self, repo: str, number: int, *, api_base: str = "", token: str | None = None,
         thread_ids: tuple[int, ...] = (),
     ) -> str:
-        """Resolve all active review threads via GraphQL. GitHub thread ids
-        are opaque node ids, so ``thread_ids`` can't target individually;
-        this resolves every currently unresolved thread instead."""
+        """Resolve all active review threads via GraphQL (opaque node IDs)."""
+        enforce_mutation_allowed("resolve_threads", provider=self.name)
         _ = thread_ids
         host = self.authority_endpoint(api_base)
         owner, name = self._split_owner_name(repo)

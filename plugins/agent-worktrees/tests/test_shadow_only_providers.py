@@ -557,3 +557,342 @@ def test_pr_ops_pr_ready_blocks_before_reconcile_and_auth_in_shadow_only(
     assert res["success"] is False
     assert res["provider"] == "github"
     assert SHADOW_ONLY_ERROR_CODE in res["error"]
+
+
+@pytest.mark.parametrize(("provider_name", "repo"), [("github", "octo/foreign"), ("gitea", "org/foreign")])
+@pytest.mark.parametrize("mode", ["env", "config"])
+def test_pr_foreign_create_blocks_in_shadow_only_before_credentials_or_publication(
+    monkeypatch: pytest.MonkeyPatch,
+    provider_name: str,
+    repo: str,
+    mode: str,
+) -> None:
+    from agent_worktrees import pr_config, pr_foreign_create
+
+    monkeypatch.delenv(SHADOW_ONLY_ENV, raising=False)
+    if mode == "env":
+        monkeypatch.setenv(SHADOW_ONLY_ENV, "1")
+    caller_cfg = _make_config("github", "octo/caller", shadow_only=False)
+    target_cfg = _make_config(provider_name, repo, shadow_only=(mode == "config")).default_repo
+
+    monkeypatch.setattr(
+        pr_config,
+        "resolve_repo_config_for_slug",
+        lambda _cfg, _slug: pr_config.ForeignRepoResolution(target_cfg, "foreign", same_as_active=False),
+    )
+    monkeypatch.setattr(
+        providers_pkg,
+        "get_provider",
+        lambda *_a, **_k: pytest.fail("shadow_only foreign create must refuse before get_provider"),
+    )
+    monkeypatch.setattr(
+        providers_pkg,
+        "account_token_for_slug",
+        lambda *_a, **_k: pytest.fail("shadow_only foreign create must refuse before account_token_for_slug"),
+    )
+
+    res = pr_foreign_create.create_foreign_pr_from_branch(
+        "wt-foreign",
+        caller_cfg,
+        target_repo=repo,
+        from_branch="feat/foreign",
+        title="Foreign PR",
+        body="Body",
+    )
+    assert SHADOW_ONLY_ERROR_CODE in res.get("error", "")
+    assert provider_name in res.get("error", "")
+    assert res.get("repo") == repo
+
+
+def test_live_caller_targeting_shadow_only_registered_repo_is_blocked(
+    pr_repo: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees import pr_config, pr_nudge_ops
+
+    monkeypatch.delenv(SHADOW_ONLY_ENV, raising=False)
+    config, wid, _wt, _ = pr_repo
+    repo_key = next(iter(config.repos))
+
+    # LIVE caller (shadow_only=False) targeting SHADOW-ONLY registered repo (shadow_only=True).
+    live_caller_pr = replace(
+        config.default_repo.pr, provider="github", repository="octo/live-caller", api_base="", shadow_only=False,
+    )
+    live_caller_cfg = replace(
+        config, repos={**config.repos, repo_key: replace(config.default_repo, pr=live_caller_pr)},
+    )
+    shadow_target_repo_cfg = _make_config("github", "octo/shadow-target", shadow_only=True).default_repo
+
+    pr_ops.set_pr(wid, number=91, state="open", provider="github")
+    rec = pr_ops._load_record_or_none(wid)
+    assert rec is not None
+    active = rec.active_pr()
+    assert active is not None
+    active.repo = "octo/shadow-target"
+    tracking.save_record(rec, cfg.tracking_dir() / f"{wid}.yaml")
+
+    monkeypatch.setattr(
+        pr_config,
+        "resolve_repo_config_for_slug",
+        lambda _cfg, slug: (
+            pr_config.ForeignRepoResolution(shadow_target_repo_cfg, "shadow-target", same_as_active=False)
+            if slug == "octo/shadow-target"
+            else pr_config.ForeignRepoResolution(None)
+        ),
+    )
+    monkeypatch.setattr(
+        pr_ops,
+        "_reconcile_active_pr",
+        lambda *_a, **_k: pytest.fail("target shadow_only=True must refuse before _reconcile_active_pr"),
+    )
+    monkeypatch.setattr(
+        providers_pkg,
+        "get_provider",
+        lambda *_a, **_k: pytest.fail("target shadow_only=True must refuse before get_provider"),
+    )
+    monkeypatch.setattr(
+        providers_pkg,
+        "account_token_for_slug",
+        lambda *_a, **_k: pytest.fail("target shadow_only=True must refuse before account_token_for_slug"),
+    )
+
+    c_blocked = pr_reviewer_ops.pr_comment(wid, "note", config=live_caller_cfg)
+    assert SHADOW_ONLY_ERROR_CODE in c_blocked.get("error", "")
+    r_blocked = pr_reviewer_ops.pr_review(wid, event="APPROVED", body="lgtm", config=live_caller_cfg)
+    assert SHADOW_ONLY_ERROR_CODE in r_blocked.get("error", "")
+    ready_blocked = pr_ops.pr_ready(wid, live_caller_cfg)
+    assert ready_blocked["success"] is False and SHADOW_ONLY_ERROR_CODE in ready_blocked.get("error", "")
+    nudge_blocked = pr_nudge_ops.pr_nudge(wid, config=live_caller_cfg)
+    assert nudge_blocked["requested"] is False and SHADOW_ONLY_ERROR_CODE in nudge_blocked.get("error", "")
+    threads_blocked = pr_ops.pr_threads(wid, resolve=True, config=live_caller_cfg)
+    assert threads_blocked["resolved"] is False and SHADOW_ONLY_ERROR_CODE in threads_blocked.get("error", "")
+
+
+def test_shadow_only_caller_targeting_live_registered_repo_is_not_blocked(
+    pr_repo: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees import pr_config
+    from agent_worktrees.pr_selected_publication import PROTOCOL
+    from agent_worktrees.providers.shadow_only import pr_ready_shadow_preflight
+
+    monkeypatch.delenv(SHADOW_ONLY_ENV, raising=False)
+    config, wid, _wt, _ = pr_repo
+    repo_key = next(iter(config.repos))
+
+    # SHADOW-ONLY caller (shadow_only=True) targeting LIVE registered repo (shadow_only=False).
+    shadow_caller_pr = replace(
+        config.default_repo.pr, provider="github", repository="octo/shadow-caller", api_base="", shadow_only=True,
+    )
+    shadow_caller_cfg = replace(
+        config, repos={**config.repos, repo_key: replace(config.default_repo, pr=shadow_caller_pr)},
+    )
+    live_target_repo_cfg = _make_config("github", "octo/live-target", shadow_only=False).default_repo
+
+    pr_ops.set_pr(wid, number=91, state="open", provider="github")
+    rec = pr_ops._load_record_or_none(wid)
+    assert rec is not None
+    active = rec.active_pr()
+    assert active is not None
+    active.repo = "octo/live-target"
+    tracking.save_record(rec, cfg.tracking_dir() / f"{wid}.yaml")
+
+    monkeypatch.setattr(
+        pr_config,
+        "resolve_repo_config_for_slug",
+        lambda _cfg, slug: (
+            pr_config.ForeignRepoResolution(live_target_repo_cfg, "live-target", same_as_active=False)
+            if slug == "octo/live-target"
+            else pr_config.ForeignRepoResolution(None)
+        ),
+    )
+
+    # Selected publication submit must NOT be blocked by the caller's shadow_only=True!
+    class _LiveSubmitPub:
+        protocol = PROTOCOL
+        phase = "submit"
+
+        def __init__(self) -> None:
+            self.executed = 0
+
+        def execute(self, **_kw: Any) -> dict[str, Any]:
+            self.executed += 1
+            return {"publication": {"phase": "submit", "effect_completion": "confirmed"}}
+
+    pub = _LiveSubmitPub()
+    pub_res = pr_reviewer_ops.pr_comment(wid, "live note", config=shadow_caller_cfg, publication=pub)
+    assert "error" not in pub_res and pub.executed == 1
+
+    # pr_ready preflight must NOT block a live target repo when caller is shadow_only=True!
+    assert pr_ready_shadow_preflight(
+        rec, shadow_caller_cfg, base={"success": False, "worktree_id": wid}, pr_to_dict=pr_ops._pr_to_dict,
+    ) is None
+
+    # pr_comment / pr_review against live target must reach the provider and succeed!
+    posted: list[str] = []
+
+    class _FakeLiveProvider:
+        def post_comment(self, repo: str, number: int, body: str, **_kw: Any) -> str:
+            posted.append(f"comment:{repo}#{number}:{body}")
+            return ""
+
+        def submit_review(self, repo: str, number: int, *, event: str, body: str = "", **_kw: Any) -> str:
+            posted.append(f"review:{repo}#{number}:{event}")
+            return ""
+
+    monkeypatch.setattr(pr_ops, "_reconcile_active_pr", lambda *_a, **_k: None)
+    monkeypatch.setattr(providers_pkg, "get_provider", lambda _name: _FakeLiveProvider())
+    monkeypatch.setattr(providers_pkg, "account_token_for_slug", lambda *_a, **_k: "tok")
+
+    live_c = pr_reviewer_ops.pr_comment(wid, "live comment", config=shadow_caller_cfg)
+    assert "error" not in live_c
+    live_r = pr_reviewer_ops.pr_review(wid, event="APPROVED", body="lgtm", config=shadow_caller_cfg)
+    assert "error" not in live_r
+    assert posted == ["comment:octo/live-target#91:live comment", "review:octo/live-target#91:APPROVED"]
+
+
+@pytest.mark.parametrize("mode", ["env", "config"])
+def test_pr_nudge_and_github_request_review_block_in_shadow_only(
+    pr_repo: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    from agent_worktrees import pr_nudge_ops
+    from agent_worktrees.providers import github as gh_mod
+
+    monkeypatch.delenv(SHADOW_ONLY_ENV, raising=False)
+    if mode == "env":
+        monkeypatch.setenv(SHADOW_ONLY_ENV, "1")
+
+    config, wid, _wt, _ = pr_repo
+    repo_key = next(iter(config.repos))
+    gh_pr = replace(
+        config.default_repo.pr,
+        provider="github",
+        api_base="",
+        reviewer="copilot",
+        shadow_only=(mode == "config"),
+    )
+    gh_cfg = replace(config, repos={**config.repos, repo_key: replace(config.default_repo, pr=gh_pr)})
+    pr_ops.set_pr(wid, number=92, state="open", provider="github")
+    rec = pr_ops._load_record_or_none(wid)
+    assert rec is not None
+    active = rec.active_pr()
+    assert active is not None
+    active.repo = "octo/demo"
+    tracking.save_record(rec, cfg.tracking_dir() / f"{wid}.yaml")
+
+    monkeypatch.setattr(
+        pr_ops,
+        "_reconcile_active_pr",
+        lambda *_a, **_k: pytest.fail("shadow_only pr_nudge must refuse before _reconcile_active_pr"),
+    )
+    monkeypatch.setattr(
+        providers_pkg,
+        "get_provider",
+        lambda *_a, **_k: pytest.fail("shadow_only pr_nudge must refuse before get_provider"),
+    )
+    monkeypatch.setattr(
+        providers_pkg,
+        "account_token_for_slug",
+        lambda *_a, **_k: pytest.fail("shadow_only pr_nudge must refuse before account_token_for_slug"),
+    )
+
+    res = pr_nudge_ops.pr_nudge(wid, config=gh_cfg)
+    assert res["supported"] is False
+    assert res["requested"] is False
+    assert SHADOW_ONLY_ERROR_CODE in res.get("error", "")
+
+    if mode == "env":
+        monkeypatch.setattr(
+            gh_mod,
+            "run_cli",
+            lambda *_a, **_k: pytest.fail("shadow_only GitHubProvider.request_review must not call gh CLI"),
+        )
+        with pytest.raises(ShadowOnlyMutationBlockedError) as exc_info:
+            GitHubProvider().request_review("octo/demo", 92, reviewer="copilot")
+        assert exc_info.value.code == SHADOW_ONLY_ERROR_CODE
+        assert exc_info.value.action == "request_review"
+
+
+@pytest.mark.parametrize("mode", ["env", "config"])
+def test_pr_threads_resolve_blocks_in_shadow_only_while_read_only_threads_succeed(
+    pr_repo: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    from agent_worktrees.pr_contract import Comment, CommentThread, ThreadsResult
+    from agent_worktrees.providers import github as gh_mod
+
+    monkeypatch.delenv(SHADOW_ONLY_ENV, raising=False)
+    if mode == "env":
+        monkeypatch.setenv(SHADOW_ONLY_ENV, "1")
+
+    config, wid, _wt, _ = pr_repo
+    repo_key = next(iter(config.repos))
+    gh_pr = replace(
+        config.default_repo.pr,
+        provider="github",
+        api_base="",
+        shadow_only=(mode == "config"),
+    )
+    gh_cfg = replace(config, repos={**config.repos, repo_key: replace(config.default_repo, pr=gh_pr)})
+    pr_ops.set_pr(wid, number=93, state="open", provider="github")
+    rec = pr_ops._load_record_or_none(wid)
+    assert rec is not None
+    active = rec.active_pr()
+    assert active is not None
+    active.repo = "octo/demo"
+    tracking.save_record(rec, cfg.tracking_dir() / f"{wid}.yaml")
+
+    monkeypatch.setattr(
+        providers_pkg,
+        "get_provider",
+        lambda *_a, **_k: pytest.fail("shadow_only pr_threads(resolve=True) must refuse before get_provider"),
+    )
+    monkeypatch.setattr(
+        providers_pkg,
+        "account_token_for_slug",
+        lambda *_a, **_k: pytest.fail("shadow_only pr_threads(resolve=True) must refuse before auth"),
+    )
+
+    blocked = pr_ops.pr_threads(wid, resolve=True, config=gh_cfg)
+    assert blocked["resolved"] is False
+    assert SHADOW_ONLY_ERROR_CODE in blocked.get("error", "")
+    assert SHADOW_ONLY_ERROR_CODE in blocked.get("resolve_error", "")
+
+    # Read-only pr_threads(resolve=False) remains available in shadow_only mode!
+    class _ReadOnlyThreadsProvider:
+        def get_comment_threads(self, *_a: Any, **_k: Any) -> ThreadsResult:
+            return ThreadsResult(
+                threads=(
+                    CommentThread(
+                        id=1,
+                        status="active",
+                        file_path="a.py",
+                        comments=(Comment(author="reviewer", content="nit"),),
+                    ),
+                ),
+            )
+
+        def resolve_threads(self, *_a: Any, **_k: Any) -> str:
+            pytest.fail("read-only pr_threads(resolve=False) must never call resolve_threads")
+
+    monkeypatch.setattr(providers_pkg, "get_provider", lambda _name: _ReadOnlyThreadsProvider())
+    monkeypatch.setattr(providers_pkg, "account_token_for_slug", lambda *_a, **_k: "tok")
+
+    read_res = pr_ops.pr_threads(wid, resolve=False, config=gh_cfg)
+    assert read_res["supported"] is True
+    assert read_res["active_count"] == 1
+    assert len(read_res["threads"]) == 1
+
+    if mode == "env":
+        monkeypatch.setattr(
+            gh_mod,
+            "run_cli",
+            lambda *_a, **_k: pytest.fail("shadow_only GitHubProvider.resolve_threads must not call gh CLI"),
+        )
+        with pytest.raises(ShadowOnlyMutationBlockedError) as exc_info:
+            GitHubProvider().resolve_threads("octo/demo", 93)
+        assert exc_info.value.code == SHADOW_ONLY_ERROR_CODE
+        assert exc_info.value.action == "resolve_threads"

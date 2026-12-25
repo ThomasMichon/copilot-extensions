@@ -483,3 +483,300 @@ def test_native_feedback_enforces_shadow_only_even_against_older_worktrees_peer(
         native_feedback.run(args, ["agent-worktrees"])
     assert exc_info.value.code == SHADOW_ONLY_ERROR_CODE
     assert exc_info.value.provider == "github"
+
+
+@pytest.mark.parametrize("mode", ["env", "config"])
+def test_live_standalone_create_blocks_before_ledger_auth_and_push_while_no_open_works(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    mode: str,
+) -> None:
+    import argparse
+
+    from agent_pull_requests import standalone_create_merge
+    from agent_pull_requests.cli_idempotency import IdempotencyLedger
+
+    monkeypatch.delenv(SHADOW_ONLY_ENV, raising=False)
+    if mode == "env":
+        monkeypatch.setenv(SHADOW_ONLY_ENV, "1")
+    state_root = tmp_path / "state"
+    state_root.mkdir()
+    monkeypatch.setenv("AGENT_PULL_REQUESTS_STATE_ROOT", str(state_root))
+    cfg = _gh_cfg(shadow_only=(mode == "config"))
+
+    class _ForbidDriver:
+        shadow_only = False
+
+        def list_pulls(self, *_a: Any, **_k: Any) -> Any:
+            pytest.fail("shadow_only live create must not call list_pulls")
+
+        def create_pull(self, *_a: Any, **_k: Any) -> Any:
+            pytest.fail("shadow_only live create must not call create_pull")
+
+        def resolve_token(self, *_a: Any, **_k: Any) -> Any:
+            pytest.fail("shadow_only live create must not resolve credentials")
+
+    monkeypatch.setattr(
+        standalone_create_merge,
+        "resolve_target_with_master",
+        lambda *_a, **_k: ("octo/demo", None, cfg, None),
+    )
+    monkeypatch.setattr(
+        standalone_create_merge, "get_protocol_driver", lambda _proto: _ForbidDriver(),
+    )
+    monkeypatch.setattr(
+        standalone_create_merge, "validate_checkout_push_binding", lambda *_a, **_k: None,
+    )
+    monkeypatch.setattr(
+        standalone_create_merge, "resolve_active_tracked_pr_entry", lambda *_a, **_k: None,
+    )
+    monkeypatch.setattr(
+        standalone_create_merge, "current_git_branch", lambda _cwd: "feat/shadow-test",
+    )
+    monkeypatch.setattr(
+        standalone_create_merge, "current_git_head_sha", lambda _cwd: "a" * 40,
+    )
+    monkeypatch.setattr(
+        standalone_create_merge,
+        "git_push_branch",
+        lambda *_a, **_k: pytest.fail("shadow_only live create must not push commits"),
+    )
+    monkeypatch.setattr(
+        IdempotencyLedger,
+        "acquire_or_wait",
+        lambda *_a, **_k: pytest.fail("shadow_only live create must not reserve ledger retry key"),
+    )
+
+    args_create = argparse.Namespace(
+        command="create",
+        repo="octo/demo",
+        title="Shadow create",
+        body="Body",
+        body_file=None,
+        head=None,
+        base="main",
+        branch="feat/shadow-test",
+        topic=None,
+        draft=False,
+        new=True,
+        no_open=False,
+        dry_run=False,
+        key="k-shadow-create",
+        json=True,
+        cwd=str(tmp_path),
+        project=None,
+        claimant_dir=None,
+        allow_mentions=False,
+        no_attribution=True,
+        confirm_fork=False,
+    )
+    rc = standalone_create_merge.run_create(args_create, state_root=state_root)
+    assert rc == 1
+    err = json.loads(capsys.readouterr().out)
+    assert SHADOW_ONLY_ERROR_CODE in err["error"]
+    assert "create_pull" in err["error"]
+
+    # --no-open branch-only push remains unblocked in shadow_only mode.
+    pushed: list[str] = []
+
+    def _fake_push(branch: str, **_kw: Any) -> dict[str, str]:
+        pushed.append(branch)
+        return {"branch": branch, "head_sha": "a" * 40}
+
+    monkeypatch.setattr(standalone_create_merge, "git_push_branch", _fake_push)
+    args_no_open = argparse.Namespace(**{**vars(args_create), "no_open": True, "key": ""})
+    rc_no_open = standalone_create_merge.run_create(args_no_open, state_root=state_root)
+    assert rc_no_open == 0
+    out_no_open = json.loads(capsys.readouterr().out)
+    assert out_no_open["pr_opened"] is False
+    assert pushed == ["feat/shadow-test"]
+
+
+@pytest.mark.parametrize("mode", ["env", "config"])
+@pytest.mark.parametrize("protocol", ["github", "azure-devops"])
+def test_live_standalone_review_comment_close_block_before_expected_head_readback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    mode: str,
+    protocol: str,
+) -> None:
+    import argparse
+
+    from agent_pull_requests import standalone_mutations
+
+    monkeypatch.delenv(SHADOW_ONLY_ENV, raising=False)
+    if mode == "env":
+        monkeypatch.setenv(SHADOW_ONLY_ENV, "1")
+    state_root = tmp_path / "state"
+    state_root.mkdir()
+    monkeypatch.setenv("AGENT_PULL_REQUESTS_STATE_ROOT", str(state_root))
+    cfg = _ado_cfg(shadow_only=(mode == "config")) if protocol == "azure-devops" else _gh_cfg(shadow_only=(mode == "config"))
+    repo = cfg.repo
+
+    class _ForbidReadbackDriver:
+        shadow_only = False
+
+        def get_snapshot(self, *_a: Any, **_k: Any) -> Any:
+            pytest.fail("shadow_only must refuse before _verify_expected_head / get_snapshot")
+
+        def submit_review(self, *_a: Any, **_k: Any) -> Any:
+            pytest.fail("shadow_only must refuse before submit_review")
+
+        def post_comment(self, *_a: Any, **_k: Any) -> Any:
+            pytest.fail("shadow_only must refuse before post_comment")
+
+        def close_pull(self, *_a: Any, **_k: Any) -> Any:
+            pytest.fail("shadow_only must refuse before close_pull")
+
+    monkeypatch.setattr(
+        standalone_mutations,
+        "resolve_pr_target_with_master",
+        lambda *_a, **_k: (repo, 5, cfg, None),
+    )
+    monkeypatch.setattr(
+        standalone_mutations, "get_protocol_driver", lambda _proto: _ForbidReadbackDriver(),
+    )
+    monkeypatch.setattr(
+        protocol_github,
+        "resolve_driver_token",
+        lambda *_a, **_k: pytest.fail("shadow_only must not resolve GitHub token"),
+    )
+    monkeypatch.setattr(
+        protocol_azure_devops,
+        "resolve_driver_token",
+        lambda *_a, **_k: pytest.fail("shadow_only must not resolve ADO token"),
+    )
+
+    review_args = argparse.Namespace(
+        command="review",
+        repo=repo,
+        number=5,
+        event="APPROVED",
+        body="lgtm",
+        body_file=None,
+        comments_file=None,
+        expected_head="a" * 40,
+        dry_run=False,
+        json=True,
+        allow_mentions=False,
+    )
+    assert standalone_mutations.run_review(review_args, state_root=state_root) == 1
+    rev_err = json.loads(capsys.readouterr().out)
+    assert SHADOW_ONLY_ERROR_CODE in rev_err["error"]
+    if protocol == "azure-devops":
+        assert "vote=10" in rev_err["error"]
+
+    comment_args = argparse.Namespace(
+        command="comment",
+        repo=repo,
+        number=5,
+        body="hello",
+        body_file=None,
+        path=None,
+        line=None,
+        end_line=None,
+        side=None,
+        thread=None,
+        expected_head="a" * 40,
+        dry_run=False,
+        json=True,
+        allow_mentions=False,
+    )
+    assert standalone_mutations.run_comment(comment_args, state_root=state_root) == 1
+    com_err = json.loads(capsys.readouterr().out)
+    assert SHADOW_ONLY_ERROR_CODE in com_err["error"]
+
+    close_args = argparse.Namespace(
+        command="close",
+        repo=repo,
+        number=5,
+        confirm=True,
+        comment="closing",
+        comment_file=None,
+        expected_head="a" * 40,
+        dry_run=False,
+        json=True,
+        allow_mentions=False,
+    )
+    assert standalone_mutations.run_close_or_abandon(close_args, state_root=state_root) == 1
+    close_err = json.loads(capsys.readouterr().out)
+    assert SHADOW_ONLY_ERROR_CODE in close_err["error"]
+
+
+def test_live_standalone_review_and_comment_preserve_expected_head_when_shadow_only_off(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import argparse
+    from types import SimpleNamespace
+
+    from agent_pull_requests import standalone_mutations
+
+    monkeypatch.delenv(SHADOW_ONLY_ENV, raising=False)
+    state_root = tmp_path / "state"
+    state_root.mkdir()
+    live_cfg = _gh_cfg(shadow_only=False)
+    snapshots_called: list[int] = []
+
+    class _HeadMismatchDriver:
+        shadow_only = False
+
+        def get_snapshot(self, _repo: str, number: int, **_k: Any) -> Any:
+            snapshots_called.append(number)
+            return SimpleNamespace(head_sha="b" * 40)
+
+        def submit_review(self, *_a: Any, **_k: Any) -> Any:
+            pytest.fail("expected_head mismatch must still block submit_review when live")
+
+        def post_comment(self, *_a: Any, **_k: Any) -> Any:
+            pytest.fail("expected_head mismatch must still block post_comment when live")
+
+    monkeypatch.setattr(
+        standalone_mutations,
+        "resolve_pr_target_with_master",
+        lambda *_a, **_k: ("octo/demo", 5, live_cfg, None),
+    )
+    monkeypatch.setattr(
+        standalone_mutations, "get_protocol_driver", lambda _proto: _HeadMismatchDriver(),
+    )
+
+    review_args = argparse.Namespace(
+        command="review",
+        repo="octo/demo",
+        number=5,
+        event="APPROVED",
+        body="lgtm",
+        body_file=None,
+        comments_file=None,
+        expected_head="a" * 40,
+        dry_run=False,
+        json=True,
+        allow_mentions=False,
+    )
+    assert standalone_mutations.run_review(review_args, state_root=state_root) == 2
+    rev_err = json.loads(capsys.readouterr().out)
+    assert "head SHA mismatch" in rev_err["error"]
+
+    comment_args = argparse.Namespace(
+        command="comment",
+        repo="octo/demo",
+        number=5,
+        body="hi",
+        body_file=None,
+        path=None,
+        line=None,
+        end_line=None,
+        side=None,
+        thread=None,
+        expected_head="a" * 40,
+        dry_run=False,
+        json=True,
+        allow_mentions=False,
+    )
+    assert standalone_mutations.run_comment(comment_args, state_root=state_root) == 2
+    com_err = json.loads(capsys.readouterr().out)
+    assert "head SHA mismatch" in com_err["error"]
+    assert snapshots_called == [5, 5]

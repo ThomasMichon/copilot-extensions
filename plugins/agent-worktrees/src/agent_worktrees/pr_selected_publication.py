@@ -110,25 +110,18 @@ def publish(
                 "number": active.number,
             }
             if publication.phase == "submit":
-                from . import pr_config
                 from .providers.azure_owned_review import ADO_VERDICT_VOTES
-                from .providers.shadow_only import enforce_mutation_allowed
+                from .providers.shadow_only import (
+                    enforce_mutation_allowed,
+                    resolve_target_pr_policy,
+                )
 
                 target_repo = str(target["repo"] or "")
-                res = (
-                    pr_config.resolve_repo_config_for_slug(config, target_repo)
-                    if target_repo else None
+                resolved_pr = resolve_target_pr_policy(config, target_repo)
+                effective_provider = str(
+                    target["provider"] or getattr(resolved_pr, "provider", "") or "gitea"
                 )
-                resolved_pr = (
-                    res.repo_config.pr
-                    if res is not None and res.resolved and res.repo_config is not None
-                    else config.default_repo.pr
-                )
-                effective_provider = str(target["provider"] or resolved_pr.provider or "gitea")
-                effective_shadow = (
-                    bool(getattr(config.default_repo.pr, "shadow_only", False))
-                    or bool(getattr(resolved_pr, "shadow_only", False))
-                )
+                effective_shadow = bool(getattr(resolved_pr, "shadow_only", False))
                 canonical_event = event.upper() if command == "pr-review" and event else None
                 vote = (
                     None

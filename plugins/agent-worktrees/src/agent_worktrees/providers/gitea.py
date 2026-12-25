@@ -146,6 +146,9 @@ class GiteaProvider:
         return response
 
     def create_pull(self, scope: PRScope, *, token: str | None = None) -> PullResult:
+        from .shadow_only import enforce_mutation_allowed
+
+        enforce_mutation_allowed("create_pull", provider=self.name)
         if not token:
             raise ProviderError(
                 "Gitea provider needs a token. Set 'pr.token_command' (e.g. a "

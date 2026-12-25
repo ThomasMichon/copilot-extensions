@@ -2257,6 +2257,11 @@ def pr_threads(
     active = record.active_pr()
     if active is None or active.number is None:
         return {**base, "has_pr": False, "threads": [], "active_count": 0}
+    if resolve:
+        from .providers.shadow_only import pr_threads_shadow_preflight
+        blocked = pr_threads_shadow_preflight(record, config, base=base)
+        if blocked is not None:
+            return blocked
     prcfg = config.default_repo.pr
     provider_name = active.provider or prcfg.provider
     target_repo = active.repo or (record.repo or "")

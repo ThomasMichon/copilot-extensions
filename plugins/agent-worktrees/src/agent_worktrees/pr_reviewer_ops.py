@@ -101,21 +101,9 @@ def _shadow_only_preflight_error(
         ShadowOnlyMutationBlockedError,
         enforce_mutation_allowed,
         is_shadow_only_enabled,
+        resolve_target_pr_policy,
     )
 
-    local_cfg = config
-    if local_cfg is None:
-        try:
-            local_cfg = cfg.load_config()
-        except Exception:
-            local_cfg = None
-    repo_shadow = (
-        bool(getattr(local_cfg.default_repo.pr, "shadow_only", False))
-        if local_cfg is not None
-        else False
-    )
-    if not is_shadow_only_enabled(shadow_only=repo_shadow):
-        return None
     try:
         record = pr_ops._load_record_or_none(worktree_id)
     except Exception:
@@ -126,8 +114,20 @@ def _shadow_only_preflight_error(
     live_active = active if active is not None and not tracking._pr_is_terminal(active) else None
     if live_active is None:
         return None
+    local_cfg = config
+    if local_cfg is None:
+        try:
+            local_cfg = cfg.load_config()
+        except Exception:
+            local_cfg = None
+    target_repo = live_active.repo or (record.repo or "")
+    resolved_pr = resolve_target_pr_policy(local_cfg, target_repo)
+    target_shadow = bool(getattr(resolved_pr, "shadow_only", False))
+    if not is_shadow_only_enabled(shadow_only=target_shadow):
+        return None
     effective_provider = (
         live_active.provider
+        or (getattr(resolved_pr, "provider", "") if resolved_pr is not None else "")
         or (local_cfg.default_repo.pr.provider if local_cfg is not None else "")
         or "gitea"
     )
@@ -141,7 +141,7 @@ def _shadow_only_preflight_error(
         enforce_mutation_allowed(
             action,
             provider=effective_provider,
-            shadow_only=repo_shadow,
+            shadow_only=target_shadow,
             vote=vote,
         )
     except ShadowOnlyMutationBlockedError as exc:
@@ -149,7 +149,7 @@ def _shadow_only_preflight_error(
         if live_active.number is not None:
             out["has_pr"] = True
             out["number"] = live_active.number
-            out["repo"] = live_active.repo or (record.repo or "")
+            out["repo"] = target_repo
         else:
             out["has_pr"] = False
         if canonical_event is not None:
@@ -182,12 +182,16 @@ def pr_comment(
     out: dict[str, Any] = {**base, "has_pr": True, "number": active.number, "repo": target_repo}
     try:
         from . import providers
-        from .providers.shadow_only import enforce_mutation_allowed
+        from .providers.shadow_only import (
+            enforce_mutation_allowed,
+            resolve_target_pr_policy,
+        )
 
+        target_pr_policy = resolve_target_pr_policy(config, target_repo)
         enforce_mutation_allowed(
             "pr_comment",
             provider=provider_name,
-            shadow_only=bool(getattr(config.default_repo.pr, "shadow_only", False)),
+            shadow_only=bool(getattr(target_pr_policy, "shadow_only", False)),
         )
         provider = providers.get_provider(provider_name)
         token = providers.account_token_for_slug(target_repo, config.default_repo.pr)
@@ -255,13 +259,17 @@ def pr_review(
                            "event": event.upper()}
     try:
         from .providers.azure_owned_review import ADO_VERDICT_VOTES
-        from .providers.shadow_only import enforce_mutation_allowed
+        from .providers.shadow_only import (
+            enforce_mutation_allowed,
+            resolve_target_pr_policy,
+        )
 
         canonical_event = event.upper()
+        target_pr_policy = resolve_target_pr_policy(config, target_repo)
         enforce_mutation_allowed(
             "pr_review",
             provider=provider_name,
-            shadow_only=bool(getattr(config.default_repo.pr, "shadow_only", False)),
+            shadow_only=bool(getattr(target_pr_policy, "shadow_only", False)),
             vote=(
                 None
                 if provider_name != "azure-devops"
