@@ -546,7 +546,8 @@ def merged_content_exceeds(
             p for p in (getattr(record, "prs", None) or [])
             if p is not record.pr and getattr(p, "state", "") == "merged"
         ]
-        if any(refresh_merged_head(entry, repo) for entry in entries if entry is not None):
+        refreshed = [refresh_merged_head(entry, repo) for entry in entries if entry is not None]
+        if any(refreshed):
             return exceeds()
         return True
 

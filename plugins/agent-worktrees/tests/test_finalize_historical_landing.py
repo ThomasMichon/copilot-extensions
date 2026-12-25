@@ -190,6 +190,16 @@ def test_protected_or_checked_out_historical_branch_refreshes_stale_head_without
     merged head so shared-base validation passes after a raw push + squash merge,
     without gaining access to the historical PR's separate landing target."""
     s = split_target
+    # Make both active and historical recorded heads stale simultaneously so
+    # merged_content_exceeds must refresh every merged entry without short-circuiting.
+    _git("checkout", "-q", ACTIVE_REF, cwd=s.clone)
+    _commit(s.clone, "active-raw-push.txt", "active raw push\n")
+    active_pushed = _git("rev-parse", "HEAD", cwd=s.clone)
+    _git("branch", "-f", s.active.branch, active_pushed, cwd=s.clone)
+    s.provider.pulls[7] = PullResult(
+        state="merged", merged=True, head_sha=active_pushed, base_ref="dev",
+    )
+
     _git("checkout", "-q", s.old.branch, cwd=s.clone)
     _git("reset", "-q", "--hard", s.old.head_sha, cwd=s.clone)
     _commit(s.clone, "raw-push.txt", "raw pushed commit\n")
@@ -205,6 +215,7 @@ def test_protected_or_checked_out_historical_branch_refreshes_stale_head_without
         s.record, s.repo, ACTIVE_REF, cwd=s.cwd,
     )
     assert ok is True, message
+    assert s.active.head_sha == active_pushed
     assert s.old.head_sha == pushed_head
 
     # Even with a refreshed head, a commit beyond pushed_head that only exists
