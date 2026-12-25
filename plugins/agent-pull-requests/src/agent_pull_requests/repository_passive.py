@@ -92,8 +92,6 @@ class PassiveRepositoryView:
                 )
             )
             pending.update(row.get("pending_reconciliations", ()))
-            for field in ("deselected_reconciliations", "terminal_reconciliations"):
-                pending.update(entry["number"] for entry in row.get(field, ()))
         retry = self._retry.get(identity.key)
         next_time = retry[2] if (
             retry is not None and retry[:2] == (observed_at, reason) and retry[2] > now

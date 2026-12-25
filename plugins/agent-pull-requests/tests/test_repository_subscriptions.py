@@ -82,6 +82,10 @@ def test_display_freshness_paging_and_distinct_inventory_watermarks(selected: Se
     now[0] = 112
     stale = view.query(identity.key, {"number": 7}, **authority)
     assert stale["facts"] == current["facts"] and stale["freshness"] == "stale" and not stale["complete"]
+    projection.apply({}, {(identity.key, identity.repo, 7): None}, **authority)
+    failed = view.query(identity.key, {"number": 7}, **authority)
+    assert failed["facts"][0]["error"] == "snapshot_unavailable"
+    assert failed["facts"][0]["facts"] == current["facts"][0]["facts"]
 
     now[0] = 113
     observe(selected, number=20)
@@ -113,6 +117,28 @@ def test_display_does_not_infer_empty_from_departure_without_snapshot(selected: 
     assert coverage["backlog"] == 1 and not coverage["complete"]
     display = view.query(identity.key, {}, **authority)
     assert (display["facts"], display["freshness"], display["complete"]) == (None, "unknown", False)
+
+
+def test_confirmed_overflow_summaries_do_not_count_as_pending_coverage(selected: Selection) -> None:
+    _now, _store, identity, projection, _registry = selected
+    view = PassiveRepositoryView(projection, interval=5, batch_keys=frozenset())
+    authority: Authority = {"expires_at": 10000, "checkpoint": None}
+    projection.apply({
+        identity.key: {"outcome": "complete", "numbers": [], "pages": 1, "error": ""},
+    }, {}, **authority)
+
+    def retain_summaries(state: dict[str, Any]) -> None:
+        identity_fields = {"observed_at": 100, "head_sha": "a", "base_sha": None}
+        state["repositories"][0].update(
+            deselected_reconciliations=[dict(identity_fields, number=7)],
+            terminal_reconciliations=[dict(identity_fields, number=8, pr_state="closed", merged=True)],
+        )
+
+    projection._transaction(retain_summaries, persist=True, **authority)
+    coverage, = view.coverage(**authority)
+    assert coverage["backlog"] == 0 and coverage["complete"]
+    display = view.query(identity.key, {"number": 8}, **authority)
+    assert display["facts"] is None and not display["complete"]
 
 
 def recover(
