@@ -3694,6 +3694,9 @@ def test_maintenance_view_component_renders_body() -> None:
                 for v in vrows)
 
     asyncio.run(render_maintenance())
+
+
+def test_profiles_apply_progress_carries_add_remove_counts() -> None:
     # The progress dict carries the add/remove counts alongside the restart reminder (#1368).
     src = _profiles_source()
 
@@ -4497,6 +4500,8 @@ def test_live_loader_classify_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_resume_decision_exits_with_worktree() -> None:
     """Enter on a worktree row opens the sub-menu; Open then resumes (#1343)."""
+    from textual.widgets import OptionList
+
     src = _fixture_source()
 
     async def run() -> None:
@@ -4505,6 +4510,7 @@ def test_resume_decision_exits_with_worktree() -> None:
             scr = app.query_one(PickerScreen)
             activate: Callable[[], None] = scr._activate
             worktrees: _WorktreeListTestAccess = scr
+            await pilot.pause()
             scr.machine_idx = worktrees.local_index()
             scr.real_ops = True
             scr.sel = ("L", 0)
@@ -4512,6 +4518,13 @@ def test_resume_decision_exits_with_worktree() -> None:
             await pilot.pause()
             menu = _sub_menu(scr)
             assert menu is not None
+            # Stack presence does not guarantee focus or that liveness has
+            # finished rebuilding the options.
+            async def wait_for_actions(screen: SubMenuScreen) -> None:
+                while screen._loading or not isinstance(screen.focused, OptionList):
+                    await pilot.pause(0.01)
+
+            await asyncio.wait_for(wait_for_actions(menu), timeout=10)
             assert menu._actions[0] == "Open"
             await pilot.press("enter")      # default-focused Open -> resume
             await _wait_for_picker_result(app, pilot)

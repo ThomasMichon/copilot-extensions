@@ -18,7 +18,7 @@ exclude-newer = "7 days"
 
 [project]
 name = "agent-bridge"
-version = "0.23.45-dev1"
+version = "0.23.46-dev1"
 description = "Persistent inter-agent communication service for Copilot CLI"
 readme = "README.md"
 license = "MIT"
@@ -143,6 +143,11 @@ agent-machine-transport = { path = "libs/machine-transport" }
 
 [project.scripts]
 agent-bridge = "agent_bridge.__main__:main"
+
+[tool.copilot-extensions.application]
+setup = []
+start = ["__source-start"]
+callback_timeout_seconds = { start = 360 }
 
 [tool.setuptools.packages.find]
 where = ["src"]
