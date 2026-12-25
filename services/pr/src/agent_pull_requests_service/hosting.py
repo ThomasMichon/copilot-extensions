@@ -23,7 +23,7 @@ from fleet_manager.gateway_service_handler import RequestDisconnected
 
 from .config import HostConfig, WorkspaceConfig
 from .local_config import LocalHostConfig
-from .readiness import ready as ready
+from .readiness import LEGACY_STATUS_LIMIT, ready as ready
 
 ServiceConfig = HostConfig | LocalHostConfig
 
@@ -261,11 +261,15 @@ async def _serve(config: ServiceConfig, scope: LaunchScope, stop: asyncio.Event)
                 status = service.status()
                 if status["writer_held"]:
                     instant = int(time.time())
-                    _publish(config.status_path, {
+                    legacy = {
                         "schema": "agent-pull-requests.service-status", "version": 1,
                         **status, "ready": status["ready"] and not stop.is_set(),
                         "observed_at": instant, "expires_at": instant + 3,
-                    })
+                    }
+                    if "read_deferrals" in legacy and len(json.dumps(legacy)) > LEGACY_STATUS_LIMIT:
+                        legacy.pop("read_deferrals")
+                        legacy["read_deferrals_omitted"] = True
+                    _publish(config.status_path, legacy)
                     if passive is not None:
                         passive.tick(status, stopping=stop.is_set(), instant=instant)
                 await asyncio.sleep(1)

@@ -177,6 +177,58 @@ Neither automatic recovery nor ordinary explicit recovery archives history.
 An interrupted replacement may leave the original receipts in both places;
 only the identical retained archive may be reused on retry.
 
+### Optional read allowance
+
+Unfiltered GitHub/Gitea deployments can configure the same `read_allowance`
+object on every repository entry:
+
+```json
+{"protocol": "agent-pull-requests.read-allowance/v1", "rebuild_batch_size": 8}
+```
+
+The configured `credential_command` must accept `--read-class` (`inventory`,
+`watch`, `rebuild`, or `reconcile`) and `--preview`. Preview returns a
+credential-free JSON object with `protocol`, `allowed`, `reason`, and `retry_at`
+(Unix seconds, or `null` when not known). Preview does not charge or grant
+authority: the non-preview credential command must recheck and record its own
+actual charge. A preflight refusal does not launch a native read or open a
+provider query fence. The latest `read_deferrals` are reported in the existing
+passive status snapshot, keyed by repository, without changing the readiness
+predicate. Large diagnostic sets remain in v2; v1 omits them rather than
+exceeding the legacy probe's document bound.
+
+The executing Worktrees binary must advertise
+`agent-worktrees.pr-read-admission/v1`. The credential command
+reports a proven refusal as the same document on stderr, exit 2, no stdout.
+The native result retains that refusal; the observer clears its query fence
+only when the current request did not send and every earlier attempt has
+validated quota evidence. It does not clear a fence based on a later preview
+or on timing alone. Scalar snapshots and REST inventory also preserve typed
+refusals without relabeling arbitrary provider failures as local admission.
+An inventory stopped after a valid page stays partial and not ready.
+Unknown retry times are held briefly in memory to avoid
+re-probing on every wake; they are still reported as `null`.
+
+A batch size from 1 to 16 runs inventories before waiting and rebuild work,
+then admits one batch of missing snapshots per observation pass. It checkpoints
+an ordered PR key in `read-rebuild-cursor.json` under the selected cache root
+after committed progress. The socket cannot use that path. Use `null` to
+classify existing reads without changing the batch selection for shadow
+accounting; omit `read_allowance` entirely to retain legacy invocation.
+
+Upgrade the independently deployed credential command and Worktrees before
+selecting the protocol on all repository entries. Use the existing TERM-only
+observer drain and restart with the same cache and admission state. Start with
+shadow accounting; select enforcement only after checking per-class costs and
+provider inventory coverage. To roll back, first remove `read_allowance` from
+all entries and drain the observer before replacing either executable. Keep
+hard accounting and any outstanding query evidence intact.
+
+Each eligible preview adds at most one local subprocess with a three-second
+execution timeout; cached refusals skip it. The focused `test_read_allowance`
+observer fixtures can compare preview and query counts with cold cache, warm
+entries, retry-time wakes and a restart without contacting a forge.
+
 ## Provision and foreground lifetime
 
 ```text

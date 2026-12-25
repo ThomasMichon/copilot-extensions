@@ -13,7 +13,8 @@ from .github_batch_decode import Member, Quota, response, timestamp
 from .github_batch_http import Backoff, query_backoff as _backoff, read_query
 from .github_batch_query import API_BASE, ENDPOINT, validate_selection
 from .observation_credentials import (
-    MAX_SNAPSHOT_REQUESTS, CredentialSource, ObservationCredentialError, ObservationCredentials,
+    MAX_SNAPSHOT_REQUESTS, CredentialSource, ObservationAdmissionDeferred,
+    ObservationCredentialError, ObservationCredentials,
 )
 
 
@@ -40,6 +41,7 @@ def snapshots(
     members = [Member(number) for number in numbers]
     quota: Quota | None = None
     backoff: Backoff | None = None
+    admission: ObservationAdmissionDeferred | None = None
     stop_reason = ""
     attempts = points = 0
     while active := [member for member in members if not member.reason and not member.complete]:
@@ -76,6 +78,10 @@ def snapshots(
                 backoff = Backoff("graphql-primary", reset, "primary-exhausted")
                 stop_reason = backoff.reason
                 break
+        except ObservationAdmissionDeferred as denial:
+            admission = denial
+            stop_reason = "local-admission-deferred"
+            break
         except ObservationCredentialError:
             stop_reason = "credential-or-transport-unavailable"
             break
@@ -85,7 +91,7 @@ def snapshots(
     results = []
     for member in members:
         value = None
-        if time.monotonic() >= deadline:
+        if time.monotonic() >= deadline and admission is None:
             member.reason = "operation-budget-exhausted"
         elif member.complete:
             try:
@@ -106,4 +112,5 @@ def snapshots(
         "backoff": asdict(backoff) if backoff is not None else None,
         "credential_acquisitions": credentials.requests, "query_attempts": attempts,
         "validated_primary_points": points, "stop_reason": stop_reason,
+        **({"read_deferral": admission.document()} if admission is not None else {}),
     }
