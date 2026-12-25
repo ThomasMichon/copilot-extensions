@@ -431,7 +431,6 @@ def create_pr(
     # clears. Both flags mean the same thing now -- open the PR as a draft.
     want_draft = bool(draft or hold)
     upstream = f"{remote}/{repo.default_branch}"
-    worktree_path = tracking.resolve_worktree_path(worktree_id, repo.worktree_root)
     wt_branch = f"worktree/{worktree_id}"
 
     base: dict[str, Any] = {"success": False, "worktree_id": worktree_id}
@@ -442,6 +441,11 @@ def create_pr(
             "the repo config to use create-pr."
         )}
 
+    from .providers import shadow_only as _so
+    if (shadow_block := _so.pr_create_shadow_preflight(config, target_repo, worktree_id=worktree_id, open_pr=open_pr, dry_run=dry_run, base=base, new=new, branch=branch)) is not None:
+        return shadow_block
+
+    worktree_path = tracking.resolve_worktree_path(worktree_id, repo.worktree_root)
     if not Path(worktree_path).exists():
         return {**base, "error": f"Worktree path not found: {worktree_path}"}
 
@@ -691,7 +695,8 @@ def create_pr(
         base["viewer_permission"] = actor_flow.viewer_permission
     if prcfg.fork.enabled:
         from . import fork_pr
-
+        if (fork_block := _so.pr_fork_shadow_preflight(config, default_pr_repo, base=base)) is not None:
+            return fork_block
         fork_result = fork_pr.resolve_fork_publish(
             worktree_path, default_pr_repo, prcfg, confirm_fork=confirm_fork, repo_remote=remote,
         )
@@ -1167,7 +1172,11 @@ def _open_via_provider(
 ) -> None:
     """Open the PR through the provider plugin and auto-record it (best-effort)."""
     from . import providers, pr_publication_labels
-    from .providers import attribution as attr
+    from .providers import attribution as attr, shadow_only as _so
+    try:
+        _so.enforce_target_mutation_allowed("create_pull", config=config, target_repo=target_pr.repo, provider=target_pr.provider or prcfg.provider)
+    except providers.ProviderError as exc:
+        result["pr_open_error"] = str(exc); return
 
     machine = record.execution_machine if record else ""
     session = ""
@@ -1418,14 +1427,12 @@ def refresh_source_attribution(
         # frozen "true".
         return ""
     try:
+        from .providers.shadow_only import enforce_target_mutation_allowed
+        enforce_target_mutation_allowed("publish_source_marker", config, target_pr.repo, provider=provider_name)
         provider = providers.get_provider(provider_name)
         token = providers.account_token_for_slug(target_pr.repo, prcfg)
         error = provider.publish_source_marker(
-            target_pr.repo,
-            int(target_pr.number),
-            marker,
-            api_base=prcfg.api_base,
-            token=token,
+            target_pr.repo, int(target_pr.number), marker, api_base=prcfg.api_base, token=token,
         )
         if not error:
             target_pr.attribution_head = head_sha
@@ -2072,6 +2079,12 @@ def pr_ready(
     if record is None:
         return {**base, "error": f"No tracking record found for '{worktree_id}'."}
 
+    from .providers.shadow_only import pr_ready_shadow_preflight
+    if (preflight_err := pr_ready_shadow_preflight(
+        record, config, base=base, pr_number=pr_number, target_repo=target_repo, pr_to_dict=_pr_to_dict,
+    )):
+        return preflight_err
+
     _reconcile_active_pr(record, config)
     if pr_number is not None:
         pr = next((p for p in record.prs if p.number == pr_number), None)
@@ -2096,6 +2109,10 @@ def pr_ready(
         return {**base, "error": (
             f"Tracked PR #{pr.number} for '{worktree_id}' has no target repo."
         )}
+    if (post_err := pr_ready_shadow_preflight(
+        record, config, base=base, pr_number=pr.number, target_repo=repo, pr_to_dict=_pr_to_dict, selected_pr=pr,
+    )):
+        return post_err
 
     api_base = getattr(prcfg, "api_base", "") or ""
     wip_prefixes = tuple(getattr(prcfg, "wip_title_prefixes", ()) or ())
@@ -2241,6 +2258,11 @@ def pr_threads(
     active = record.active_pr()
     if active is None or active.number is None:
         return {**base, "has_pr": False, "threads": [], "active_count": 0}
+    if resolve:
+        from .providers.shadow_only import pr_threads_shadow_preflight
+        blocked = pr_threads_shadow_preflight(record, config, base=base)
+        if blocked is not None:
+            return blocked
     prcfg = config.default_repo.pr
     provider_name = active.provider or prcfg.provider
     target_repo = active.repo or (record.repo or "")

@@ -30,6 +30,8 @@ def select_waiting_slice(
     prefer_waiting_turn: bool,
 ) -> tuple[list[_W], int, bool]:
     """Select bounded waiting targets fairly across cycles without starving periodic reads."""
+    if burst_limit == 0:
+        return [], cursor, prefer_waiting_turn
     if burst_limit is None or not waiting:
         return waiting, cursor, prefer_waiting_turn
     if burst_limit == 1:

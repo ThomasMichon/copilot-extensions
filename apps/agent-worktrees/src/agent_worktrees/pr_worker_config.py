@@ -138,7 +138,7 @@ def export_config(
     pr = {
         key: getattr(repo.pr, key) for key in (
             "provider", "branch_update_strategy", "merge_strategy",
-            "review_blocking", "dismiss_stale_reviews",
+            "review_blocking", "dismiss_stale_reviews", "shadow_only",
         )
     }
     pr.update(

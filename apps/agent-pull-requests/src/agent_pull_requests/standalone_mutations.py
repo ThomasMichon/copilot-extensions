@@ -20,7 +20,7 @@ from .cli_convergence import (
 )
 from .create_attribution import append_source_comment, source_comments
 from .pr_state_cache_ops import invalidate_pr_state_cache
-from .protocol_base import ProtocolError
+from .protocol_base import ProtocolError, enforce_driver_mutation
 from .protocol_drivers import get_protocol_driver
 from .protocol_review_writes import (
     load_review_comments_file,
@@ -378,6 +378,13 @@ def run_update(
         if getattr(args, "body", None) is not None or getattr(args, "body_file", None) is not None:
             body = _read_text_input(args, text_attr="body", file_attr="body_file", required=False)
 
+        if has_metadata:
+            enforce_driver_mutation(
+                driver,
+                config,
+                "update_pull" if (title is not None or body is not None) else "request_review",
+            )
+
         pr_status: dict[str, Any] | None = None
         if want_push or body is not None:
             pr_status = driver.get_status(repo, number, config=config)
@@ -496,6 +503,7 @@ def run_ready(
         repo, number, config, mc = resolve_pr_target_with_master(args, verb="ready", state_root=root)
         m_cfg = getattr(args, "master_config", None)
         driver = get_protocol_driver(config.protocol)
+        enforce_driver_mutation(driver, config, "mark_ready")
         result = driver.mark_ready(repo, number, config=config)
         invalidate_pr_state_cache(repo, number, config=config, watch_request=watch_request, state_root=root)
         result.setdefault("ok", True)
@@ -533,6 +541,7 @@ def run_nudge(
         repo, number, config, mc = resolve_pr_target_with_master(args, verb="nudge", state_root=root)
         m_cfg = getattr(args, "master_config", None)
         driver = get_protocol_driver(config.protocol)
+        enforce_driver_mutation(driver, config, "request_review")
         result = driver.request_review(repo, number, reviewer=config.reviewer, config=config)
         nudge_failed = result.get("supported") is False or result.get("requested") is False
         result["ok"] = not nudge_failed
@@ -602,6 +611,7 @@ def run_comment(
         if mode == "reply":
             assert raw_tid is not None
             validated_tid = validate_provider_thread_id(raw_tid, protocol=config.protocol)
+        enforce_driver_mutation(driver, config, "post_comment")
         observed_head = _verify_expected_head(
             driver, repo, number, getattr(args, "expected_head", None), config=config,
         )
@@ -687,7 +697,13 @@ def run_review(
                 comments=comments,
                 config=config,
             )
-        event, _ado_vote = normalize_provider_review_event(str(raw_event), protocol=config.protocol)
+        event, ado_vote = normalize_provider_review_event(str(raw_event), protocol=config.protocol)
+        enforce_driver_mutation(
+            driver,
+            config,
+            "submit_review",
+            vote=ado_vote if config.protocol == "azure-devops" else None,
+        )
         observed_head = _verify_expected_head(
             driver, repo, number, getattr(args, "expected_head", None), config=config,
         )
@@ -777,6 +793,7 @@ def run_thread_resolution(
         res_kwargs: dict[str, Any] = {}
         if raw_status is not None:
             res_kwargs["resolution_status"] = raw_status
+        enforce_driver_mutation(driver, config, "set_thread_resolved")
         result = driver.set_thread_resolved(
             repo, number, validated_tid, resolved=resolved, config=config, **res_kwargs,
         )
@@ -838,6 +855,7 @@ def run_close_or_abandon(
         repo, number, config, mc = resolve_pr_target_with_master(args, verb=str(args.command), state_root=root)
         m_cfg = getattr(args, "master_config", None)
         driver = get_protocol_driver(config.protocol)
+        enforce_driver_mutation(driver, config, "close_pull")
         _verify_expected_head(driver, repo, number, getattr(args, "expected_head", None), config=config)
         if is_abandon:
             raw_reason = str(getattr(args, "reason", "") or "").strip()

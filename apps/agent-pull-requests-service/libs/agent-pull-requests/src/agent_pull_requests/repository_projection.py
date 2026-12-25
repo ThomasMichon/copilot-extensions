@@ -595,27 +595,16 @@ class RepositoryProjection:
         return self._transaction(selected, **authority)
 
     def cached_keys(self, **authority: Any) -> frozenset[ObservationKey]:
-        """Read all currently retained pull keys in cache (including terminal rows)."""
-        def selected(state: dict[str, Any]) -> frozenset[ObservationKey]:
-            result: set[ObservationKey] = set()
-            for row in state["repositories"]:
-                identity = RepositoryIdentity.parse(row["identity"])
-                if identity.key in self.identities:
-                    result.update(
-                        (identity.key, identity.repo, pull["number"])
-                        for pull in row["pulls"]
-                    )
-                    result.update(
-                        (identity.key, identity.repo, num)
-                        for num in row.get("pending_reconciliations", ())
-                    )
-                    for field in ("deselected_reconciliations", "terminal_reconciliations"):
-                        result.update(
-                            (identity.key, identity.repo, item["number"])
-                            for item in row.get(field, ())
-                        )
-            return frozenset(result)
-        return self._transaction(selected, **authority)
+        """Return retained pull keys, including terminal rows."""
+        return self.retained_and_hydrated_keys(**authority)[0]
+
+    def retained_and_hydrated_keys(
+        self, **authority: Any,
+    ) -> tuple[frozenset[ObservationKey], frozenset[ObservationKey]]:
+        from .read_allowance import retained_and_hydrated_keys
+        return self._transaction(
+            lambda state: retained_and_hydrated_keys(state, self.identities), **authority,
+        )
 
     def reconcile_pending_keys(self, **authority: Any) -> frozenset[ObservationKey]:
         """Read pull keys that still require post-scan departure reconciliation."""

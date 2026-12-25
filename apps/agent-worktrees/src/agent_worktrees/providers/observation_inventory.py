@@ -10,7 +10,8 @@ from urllib.parse import quote
 
 from .base import ProviderError, run_cli
 from .observation_credentials import (
-    CredentialSource, ObservationCredentialError, ObservationCredentials, github_endpoint,
+    CredentialSource, ObservationAdmissionDeferred, ObservationCredentialError, ObservationCredentials,
+    github_endpoint,
 )
 
 PROTOCOL = "agent-worktrees.pr-inventory/v1"
@@ -46,14 +47,15 @@ def inventory(
     )
     numbers: list[int] = []
     deadline = deadline if deadline is not None else time.monotonic() + 60
-    if provider.name == "gitea":
-        from .gitea_observation_account import verify_account
-        verify_account(provider, credentials, deadline=deadline)
     pages = 0
+    admission: ObservationAdmissionDeferred | None = None
     outcome, error = "partial", "page_limit"
     for page in range(1, max_pages + 1):
         last_page = None
         try:
+            if page == 1 and provider.name == "gitea":
+                from .gitea_observation_account import verify_account
+                verify_account(provider, credentials, deadline=deadline)
             if deadline is not None and time.monotonic() >= deadline:
                 raise ValueError("inventory deadline exhausted")
             path = f"/repos/{quote(repo, safe='/')}/pulls?state=open&page={page}"
@@ -112,6 +114,10 @@ def inventory(
             if last_page is True:
                 outcome, error = "complete", ""
                 break
+        except ObservationAdmissionDeferred as denial:
+            admission = denial
+            outcome, error = ("partial" if pages else "unavailable"), "local-admission-deferred"
+            break
         except ObservationCredentialError:
             if credentials.expected_account is not None:
                 raise
@@ -125,4 +131,5 @@ def inventory(
         "provider": provider.name, "api_base": selected_base.rstrip("/"), "repo": repo,
         "outcome": outcome, "numbers": numbers, "pages": pages, "error": error,
         "max_pages": max_pages, "max_pulls": max_pulls,
+        **({"read_deferral": admission.document()} if admission is not None else {}),
     }

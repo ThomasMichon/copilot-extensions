@@ -85,7 +85,10 @@ class RepositoryConfig:
                 name for name in ("population_filter", "pulls_views")
                 if isinstance(raw, dict) and name in raw
             }
-            entry = _fields(raw, names | query_options | reminder_options | population_options)
+            allowance_options = {"read_allowance"} if isinstance(raw, dict) and "read_allowance" in raw else set()
+            entry = _fields(raw, names | query_options | reminder_options | population_options | allowance_options)
+            if allowance_options and filtered:
+                raise ValueError("read allowance requires unfiltered repository observation")
             if (query_options or reminder_options or population_options) and (
                 filtered or any(
                     entry[name] is None
@@ -159,6 +162,11 @@ class RepositoryConfig:
                 stale_reminders.append((identity.key, stale_cfg))
             identities.append((target, identity))
             extra_options: dict[str, Any] = {name: entry[name] for name in query_options}
+            if allowance_options:
+                from agent_pull_requests.read_allowance import ReadAllowanceConfig
+                if any(arg.partition("=")[0] in {"--read-class", "--preview"} for arg in credential):
+                    raise ValueError("the read allowance scheduler supplies --read-class and --preview")
+                extra_options["read_allowance"] = ReadAllowanceConfig.parse(entry["read_allowance"])
             if population_filter is not None:
                 extra_options["population_filter"] = population_filter
             if pulls_views:
@@ -168,6 +176,16 @@ class RepositoryConfig:
                 identity, entry["source_config"],
                 **extra_options,
             ))
+        if any("read_allowance" in raw for raw in selected["repositories"]):
+            from agent_pull_requests.read_allowance import REBUILD_CURSOR, matching_config
+            allowance = matching_config(observations)
+            if allowance is not None and allowance.rebuild_batch_size is not None:
+                cursor = (root / REBUILD_CURSOR).resolve()
+                inputs = (Path(arg).resolve() for binding in observations for arg in (
+                    binding.inventory_config, *(binding.prefix or ()), *(binding.credential_command or ()),
+                ) if arg is not None and Path(arg).is_absolute())
+                if socket_path.resolve() == cursor or any(path == cursor for path in inputs):
+                    raise ValueError("local repository configuration collides with the rebuild cursor")
         if len({target for target, _ in identities}) != len(identities) or (
             len({identity.key for _, identity in identities}) != len(identities)
         ):

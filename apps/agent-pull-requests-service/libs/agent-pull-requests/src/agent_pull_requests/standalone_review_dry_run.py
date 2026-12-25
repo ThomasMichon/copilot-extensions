@@ -1,7 +1,7 @@
 """Prerequisite-verified ``--dry-run`` evaluation helpers for standalone reviewer writes.
 
 Covers ``comment``, ``review``, ``resolve-thread``, and ``reopen-thread`` with
-read-only credential, target, head-SHA, mention, inline-anchor,
+read-only credential, target, head-SHA, shadow_only, mention, inline-anchor,
 vote, and thread-ownership validation — performing ZERO mutating HTTP requests.
 """
 
@@ -15,12 +15,15 @@ from .cli_convergence import build_mutation_dry_run
 from .protocol_base import (
     ProtocolError,
     ResolvedToken,
+    effective_shadow_only,
+    enforce_mutation_allowed,
     reject_disallowed_mention,
 )
 from .protocol_review_writes import (
     build_ado_thread_context,
     build_github_review_comment,
     build_gitea_review_comment,
+    lookup_ado_vote_code,
     normalize_ado_thread_status,
     normalize_provider_review_event,
     validate_provider_thread_id,
@@ -127,6 +130,13 @@ def execute_comment_dry_run(
     config: ResolvedRepoConfig,
 ) -> int:
     """Validate ``comment --dry-run`` prerequisites and emit a DryRunPlan without mutating."""
+    enforce_mutation_allowed(
+        "post_comment",
+        provider=config.protocol,
+        shadow_only=effective_shadow_only(
+            bool(getattr(driver, "shadow_only", False)), config.shadow_only,
+        ),
+    )
     reject_disallowed_mention(body, what="comment")
 
     validated_tid: str | None = None
@@ -251,6 +261,15 @@ def execute_review_dry_run(
     config: ResolvedRepoConfig,
 ) -> int:
     """Validate ``review --dry-run`` prerequisites and emit a DryRunPlan without mutating."""
+    raw_vote = lookup_ado_vote_code(raw_event) if config.protocol == "azure-devops" else None
+    enforce_mutation_allowed(
+        "submit_review",
+        provider=config.protocol,
+        shadow_only=effective_shadow_only(
+            bool(getattr(driver, "shadow_only", False)), config.shadow_only,
+        ),
+        vote=raw_vote,
+    )
     canonical_event, ado_vote = normalize_provider_review_event(
         raw_event, protocol=config.protocol,
     )
@@ -367,6 +386,13 @@ def execute_thread_resolution_dry_run(
     config: ResolvedRepoConfig,
 ) -> int:
     """Validate ``resolve-thread`` / ``reopen-thread`` ``--dry-run`` without mutating."""
+    enforce_mutation_allowed(
+        "set_thread_resolved",
+        provider=config.protocol,
+        shadow_only=effective_shadow_only(
+            bool(getattr(driver, "shadow_only", False)), config.shadow_only,
+        ),
+    )
     if config.protocol == "gitea":
         raise ProtocolError(
             "Gitea REST v1 does not support per-thread resolution via API"

@@ -43,6 +43,8 @@ from .protocol_base import (
     ResolvedToken,
     basic_pat_auth_header,
     bearer_auth_header,
+    effective_shadow_only,
+    enforce_ado_mutation_allowed,
     http_json_request,
     is_transient_status,
     reject_disallowed_mention,
@@ -50,6 +52,7 @@ from .protocol_base import (
 )
 from .protocol_review_writes import (
     build_ado_thread_context,
+    lookup_ado_vote_code,
     normalize_ado_review_comments,
     normalize_ado_review_event,
     normalize_ado_thread_status,
@@ -71,6 +74,14 @@ class AzureDevOpsProtocolDriver:
     """In-process standalone Azure DevOps REST 7.1 pull-request protocol driver."""
 
     protocol: Protocol = "azure-devops"
+
+    def __init__(self, *, shadow_only: bool = False) -> None:
+        if type(shadow_only) is not bool:
+            raise ValueError("shadow_only must be a boolean")
+        self.shadow_only = shadow_only
+
+    def _shadow(self, config: ResolvedRepoConfig, *, call_flag: bool = False) -> bool:
+        return effective_shadow_only(self.shadow_only, config.shadow_only, call_flag)
 
     def _org_base(self, config: ResolvedRepoConfig) -> str:
         base = _validate_api_base(config.api_base) if config.api_base else ""
@@ -539,6 +550,7 @@ class AzureDevOpsProtocolDriver:
         config: ResolvedRepoConfig,
         token: ResolvedToken | None = None,
     ) -> dict[str, Any]:
+        enforce_ado_mutation_allowed("create_pull", shadow_only=self._shadow(config))
         reject_disallowed_mention(title, what="PR title")
         reject_disallowed_mention(body, what="PR description")
         tok = self._token(config, token)
@@ -595,6 +607,7 @@ class AzureDevOpsProtocolDriver:
         config: ResolvedRepoConfig,
         token: ResolvedToken | None = None,
     ) -> dict[str, Any]:
+        enforce_ado_mutation_allowed("update_pull", shadow_only=self._shadow(config))
         patch: dict[str, Any] = {}
         if title is not None:
             reject_disallowed_mention(title, what="PR title")
@@ -639,6 +652,7 @@ class AzureDevOpsProtocolDriver:
         config: ResolvedRepoConfig,
         token: ResolvedToken | None = None,
     ) -> dict[str, Any]:
+        enforce_ado_mutation_allowed("merge_pull", shadow_only=self._shadow(config))
         _ = automerge_label
         strategy = _MERGE_STRATEGIES.get(method.strip().lower())
         if strategy is None:
@@ -701,6 +715,7 @@ class AzureDevOpsProtocolDriver:
         config: ResolvedRepoConfig,
         token: ResolvedToken | None = None,
     ) -> dict[str, Any]:
+        enforce_ado_mutation_allowed("close_pull", shadow_only=self._shadow(config))
         tok = self._token(config, token)
         comment_warning = ""
         if comment.strip():
@@ -732,6 +747,7 @@ class AzureDevOpsProtocolDriver:
         config: ResolvedRepoConfig,
         token: ResolvedToken | None = None,
     ) -> dict[str, Any]:
+        enforce_ado_mutation_allowed("mark_ready", shadow_only=self._shadow(config))
         tok = self._token(config, token)
         pr = self._fetch_pr_raw(repo, number, config=config, token=tok)
         if not pr.get("isDraft"):
@@ -768,9 +784,10 @@ class AzureDevOpsProtocolDriver:
         self, repo: str, number: int, body: str, *,
         path: str | None = None, line: int | None = None, end_line: int | None = None,
         side: str | None = None, thread_id: str | None = None, commit_sha: str = "",
-        config: ResolvedRepoConfig, token: ResolvedToken | None = None,
+        config: ResolvedRepoConfig, token: ResolvedToken | None = None, shadow_only: bool = False,
     ) -> dict[str, Any]:
         _ = commit_sha
+        enforce_ado_mutation_allowed("post_comment", shadow_only=self._shadow(config, call_flag=shadow_only))
         reject_disallowed_mention(body, what="comment")
         try:
             mode, anchor, raw_tid = validate_comment_target(
@@ -829,8 +846,12 @@ class AzureDevOpsProtocolDriver:
     def submit_review(
         self, repo: str, number: int, *, event: str, body: str = "", commit_sha: str = "",
         comments: tuple[dict[str, Any], ...] = (), config: ResolvedRepoConfig,
-        token: ResolvedToken | None = None,
+        token: ResolvedToken | None = None, shadow_only: bool = False,
     ) -> dict[str, Any]:
+        raw_vote = lookup_ado_vote_code(event)
+        enforce_ado_mutation_allowed(
+            "submit_review", shadow_only=self._shadow(config, call_flag=shadow_only), vote=raw_vote,
+        )
         canonical, vote = normalize_ado_review_event(event)
         if body:
             reject_disallowed_mention(body, what="review")
@@ -897,6 +918,7 @@ class AzureDevOpsProtocolDriver:
         resolution_status: str | None = None, config: ResolvedRepoConfig,
         token: ResolvedToken | None = None,
     ) -> dict[str, Any]:
+        enforce_ado_mutation_allowed("set_thread_resolved", shadow_only=self._shadow(config))
         try:
             tid = validate_provider_thread_id(thread_id, protocol="azure-devops")
         except ValueError as exc:

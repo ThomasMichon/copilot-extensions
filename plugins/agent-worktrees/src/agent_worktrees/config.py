@@ -450,11 +450,14 @@ class PRConfig:
     fork: ForkConfig = field(default_factory=ForkConfig)
     # Free-text repo guidance surfaced by every pr_reminder().
     notes: str = ""
+    shadow_only: bool = False
     observation: ObservationConfig | None = None
     publication_checks: PublicationChecksConfig | None = None
 
     def __post_init__(self) -> None:
         publication_deadline.validate(self.push_timeout_seconds)
+        if type(self.shadow_only) is not bool:
+            raise ValueError("pr.shadow_only must be a boolean")
 
 
 @dataclass(frozen=True)
@@ -1733,6 +1736,7 @@ def _parse_pr(raw: Any) -> PRConfig:
             return "codename" if value.strip().lower() == "codename" else False
         return value is True
 
+    from .providers.shadow_only import parse_shadow_only_flag
     head_scheme = str(raw.get("head_scheme", "refspec")).strip().lower()
     if head_scheme not in ("snapshot", "refspec"):
         # A present-but-garbage value signals misconfiguration -- fall back to
@@ -1789,6 +1793,7 @@ def _parse_pr(raw: Any) -> PRConfig:
         roles=_parse_pr_roles(raw.get("roles")),
         fork=_parse_fork(raw.get("fork")),
         notes=str(raw.get("notes", "")).strip(),
+        shadow_only=parse_shadow_only_flag(raw["shadow_only"]) if "shadow_only" in raw else False,
         observation=parse_observation(raw.get("observation")),
         publication_checks=parse_publication_checks(raw.get("publication_checks")),
     )

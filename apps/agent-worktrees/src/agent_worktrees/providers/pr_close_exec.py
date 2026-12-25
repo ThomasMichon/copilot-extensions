@@ -782,9 +782,24 @@ def _run_adapter(
     operation_id: str,
     comment: str | None = None,
     state_dir: Path | None = None,
+    shadow_only: bool = False,
 ) -> dict[str, Any]:
     executor: _CloseExecutor | None = None
     comment_status = "skipped" if comment is None else "not-attempted"
+    from .shadow_only import ShadowOnlyMutationBlockedError, enforce_mutation_allowed
+
+    try:
+        enforce_mutation_allowed(
+            "close_pr", provider=provider_name, shadow_only=shadow_only,
+        )
+    except ShadowOnlyMutationBlockedError as exc:
+        return outcome(
+            repo, number, expected_head, operation_id,
+            provider=provider_name,
+            comment_status=comment_status,
+            reason="preflight-refused",
+            error=str(exc),
+        )
     try:
         adapter = build()
         executor = _CloseExecutor(
@@ -824,6 +839,7 @@ def close_github(
     token_error: str = "",
     state_dir: Path | None = None,
     runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+    shadow_only: bool = False,
 ) -> dict[str, Any]:
     """Close one candidate-fenced GitHub PR with native readback."""
     return _run_adapter(
@@ -833,7 +849,7 @@ def close_github(
             token_error=token_error, runner=runner,
         ),
         repo, number, expected_head=expected_head, operation_id=operation_id,
-        comment=comment, state_dir=state_dir,
+        comment=comment, state_dir=state_dir, shadow_only=shadow_only,
     )
 
 
@@ -850,6 +866,7 @@ def close_gitea(
     token_error: str = "",
     state_dir: Path | None = None,
     curl_runner: Callable[..., tuple[int, str]] | None = None,
+    shadow_only: bool = False,
 ) -> dict[str, Any]:
     """Close one candidate-fenced Gitea PR with native readback."""
     return _run_adapter(
@@ -859,7 +876,7 @@ def close_gitea(
             token_error=token_error, curl_runner=curl_runner,
         ),
         repo, number, expected_head=expected_head, operation_id=operation_id,
-        comment=comment, state_dir=state_dir,
+        comment=comment, state_dir=state_dir, shadow_only=shadow_only,
     )
 
 
@@ -875,6 +892,7 @@ def close_azure_devops(
     token: str | None = None,
     token_error: str = "",
     state_dir: Path | None = None,
+    shadow_only: bool = False,
 ) -> dict[str, Any]:
     """Abandon one candidate-fenced Azure DevOps PR with native readback."""
     return _run_adapter(
@@ -884,5 +902,5 @@ def close_azure_devops(
             token_error=token_error,
         ),
         repo, number, expected_head=expected_head, operation_id=operation_id,
-        comment=comment, state_dir=state_dir,
+        comment=comment, state_dir=state_dir, shadow_only=shadow_only,
     )

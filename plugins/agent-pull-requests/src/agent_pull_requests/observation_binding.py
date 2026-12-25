@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 
 from .repository_contract import RepositoryIdentity
+from .read_allowance import ReadAllowanceConfig
 from .watch_provider import command_path
 from .watch_replay import ConsumerScope
 
@@ -26,6 +28,7 @@ class NativeObservationBinding:
     inventory_query: str | None = None
     population_filter: object | None = None
     pulls_views: tuple[str, ...] = ()
+    read_allowance: ReadAllowanceConfig | None = None
 
     def __post_init__(self) -> None:
         ConsumerScope("observer", self.account, self.repo)
@@ -42,6 +45,11 @@ class NativeObservationBinding:
                 raise ValueError("repository observation requires a full selected native read binding")
         elif self.inventory_config is not None:
             raise ValueError("inventory configuration requires repository observation selection")
+        if self.read_allowance is not None and (
+            type(self.read_allowance) is not ReadAllowanceConfig
+            or self.repository_identity is None or self.repository_identity.provider not in ("github", "gitea")
+        ):
+            raise ValueError("read allowance requires an explicit GitHub/Gitea binding")
         if self.snapshot_batch is not None:
             from .snapshot_batch_state import PROTOCOL
             if (
@@ -81,6 +89,12 @@ class NativeObservationBinding:
                 ):
                     raise ValueError("native observation argv must be immutable")
                 command_path(argv[0])
+        if self.read_allowance is not None and self.credential_command is not None:
+            attributed = self.credential_command
+            if attributed[-2:-1] != ("--read-class",):
+                attributed = (*attributed, "--read-class", "reconcile")
+            if len(attributed) > 64 or len(json.dumps(attributed).encode("utf-8")) > 16_384:
+                raise ValueError("credential command has no room for read allowance attribution")
 
     @property
     def filter_revision(self) -> str | None:

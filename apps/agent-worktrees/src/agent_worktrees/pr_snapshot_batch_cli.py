@@ -15,6 +15,7 @@ def dispatch(argv: list[str]) -> int:
     parser.add_argument("--config", required=True)
     parser.add_argument("--credential-command", required=True)
     parser.add_argument("--max-credential-requests", type=int, default=64)
+    parser.add_argument("--read-admission", action="store_true")
     parser.add_argument("--seconds", type=int, default=60)
     parser.add_argument("--json", action="store_true", required=True)
     try:
@@ -37,6 +38,7 @@ def dispatch(argv: list[str]) -> int:
         source = command_source(
             args.credential_command, remaining=lambda: deadline - time.monotonic(),
             max_acquisitions=args.max_credential_requests,
+            read_admission=args.read_admission,
         )
         result = snapshots(
             args.repo, args.numbers, api_base=API_BASE, credential_source=source,

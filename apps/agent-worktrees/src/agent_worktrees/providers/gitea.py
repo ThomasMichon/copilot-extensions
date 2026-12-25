@@ -27,6 +27,7 @@ from .observation_credentials import (
 )
 from .gitea_curl import parse_dated_response, parse_response, transport_failure
 from .gitea_pagination import COUNT_WRITE_OUT, counted_page
+from .shadow_only import enforce_mutation_allowed
 
 # HTTP statuses (plus the synthetic 0 = curl-level failure) worth retrying when
 # resolving/attaching labels.  A label apply is a small, idempotent call against
@@ -146,6 +147,7 @@ class GiteaProvider:
         return response
 
     def create_pull(self, scope: PRScope, *, token: str | None = None) -> PullResult:
+        enforce_mutation_allowed("create_pull", provider=self.name)
         if not token:
             raise ProviderError(
                 "Gitea provider needs a token. Set 'pr.token_command' (e.g. a "
@@ -303,6 +305,7 @@ class GiteaProvider:
         token: str | None = None,
     ) -> str:
         """Remove ``label`` from PR/issue ``number``; return an error string."""
+        enforce_mutation_allowed("remove_label", provider=self.name)
         if not token:
             return "Gitea provider needs a token to remove a label."
         scope = PRScope(repo=repo, head="", base="", title="", api_base=api_base)
@@ -343,6 +346,7 @@ class GiteaProvider:
         """
         from ..pr_contract import strip_wip_title
 
+        enforce_mutation_allowed("mark_ready", provider=self.name)
         if not token:
             return "Gitea provider needs a token to mark a PR ready."
         cur = title
@@ -533,6 +537,7 @@ class GiteaProvider:
         api_base: str = "",
         token: str | None = None,
     ) -> str:
+        enforce_mutation_allowed("publish_source_marker", provider=self.name)
         if not token:
             return "Gitea provider needs a token to publish source attribution."
         status, response = self._curl(
@@ -641,6 +646,7 @@ class GiteaProvider:
         actually present (the same "applied == verified present" guarantee the
         create path uses).  Returns "" on success, or a human-readable error.
         """
+        enforce_mutation_allowed("add_label", provider=self.name)
         if not token:
             return "Gitea provider needs a token to add a label."
         scope = PRScope(repo=repo, head="", base="", title="", api_base=api_base)
@@ -777,6 +783,7 @@ class GiteaProvider:
         bypass options do not apply here.
         """
         _ = (squash, delete_source_branch, bypass_policy, bypass_reason)
+        enforce_mutation_allowed("request_auto_complete", provider=self.name)
         if not automerge_label:
             return "gitea: no automerge_label bound to signal merge consent."
         return self.add_label(repo, number, automerge_label, api_base=api_base, token=token)
@@ -787,6 +794,7 @@ class GiteaProvider:
         delete_source_branch: bool = True, expected_head_sha: str = "",
     ) -> str:
         """Not implemented: direct merge (pr-merge --now) is GitHub-only today."""
+        enforce_mutation_allowed("merge_pull", provider=self.name)
         from .base import _unsupported_merge
         _ = (repo, number, squash, admin, api_base, token, delete_source_branch,
              expected_head_sha)
@@ -798,6 +806,7 @@ class GiteaProvider:
     ) -> str:
         """Not implemented: pr-abandon is GitHub-only today (Gitea's PR PATCH
         endpoint supports ``state: closed``, a straightforward future add)."""
+        enforce_mutation_allowed("close_pull", provider=self.name)
         from .base import _unsupported_close
         _ = (repo, number, api_base, token, comment)
         return _unsupported_close(self.name)
@@ -1007,6 +1016,7 @@ class GiteaProvider:
         token: str | None = None,
     ) -> str:
         """Post a general PR comment via Gitea's issue-comments endpoint."""
+        enforce_mutation_allowed("post_comment", provider=self.name)
         if not token:
             return "Gitea provider needs a token to post a comment."
         status, response = self._curl(
@@ -1033,6 +1043,7 @@ class GiteaProvider:
         api_base: str = "", token: str | None = None,
     ) -> str:
         """Publish a review verdict via Gitea's pulls-reviews endpoint."""
+        enforce_mutation_allowed("submit_review", provider=self.name)
         if not token:
             return "Gitea provider needs a token to submit a review."
         gitea_event = self._REVIEW_EVENT_MAP.get(event.upper())

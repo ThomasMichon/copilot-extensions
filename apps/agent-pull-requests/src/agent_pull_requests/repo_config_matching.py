@@ -155,6 +155,12 @@ def merge_pr_section(
     if proto_changed or api_changed:
         merged.pop("token_command", None)
         merged.pop("token_env", None)
+    from .shadow_only import parse_shadow_only_flag
+
+    if "shadow_only" in base:
+        parse_shadow_only_flag(base["shadow_only"])
+    if "shadow_only" in overlay:
+        parse_shadow_only_flag(overlay["shadow_only"])
     for key, value in overlay.items():
         if value is not None:
             if (

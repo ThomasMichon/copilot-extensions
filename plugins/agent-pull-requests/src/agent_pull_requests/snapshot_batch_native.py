@@ -15,10 +15,22 @@ from .filtered_state import Checkpoint, Document
 from .native_command import NativeCommandNotStarted
 from .repository_native import RepositoryNativeUnavailable, RepositoryNativeUnsupported, _invoke
 from .repository_projection import validate_identity
+from .read_allowance import Deferral, prove_native_deferral
 from .snapshot_batch_state import PROTOCOL, _instant
 from .watch_contract import PRSnapshot
 from .watch_provider import decode_snapshot
 from .watch_replay_store import json_object
+
+
+class BatchAdmissionDeferred(ValueError):
+    """A settled batch with unfinished members and independently valid snapshots."""
+
+    def __init__(
+        self, denial: Deferral, snapshots: dict[int, PRSnapshot | None], deferred_numbers: set[int],
+    ) -> None:
+        super().__init__(denial.reason)
+        self.denial, self.snapshots = denial, snapshots
+        self.deferred_numbers = deferred_numbers
 
 if TYPE_CHECKING:
     from .watch_observer import NativeObservationBinding
@@ -58,7 +70,7 @@ def _text(value: object, maximum: int = 128) -> bool:
 
 def _decode_detail(
     raw: str, binding: NativeObservationBinding, numbers: tuple[int, ...],
-) -> tuple[dict[int, PRSnapshot | None], Document | None, bool, bool]:
+) -> tuple[dict[int, PRSnapshot | None], Document | None, bool, bool, BatchAdmissionDeferred | None]:
     if len(raw.encode()) > 1_048_576:
         raise ValueError("native batch exceeds its capture bound")
     value = json_object(raw.encode())
@@ -67,7 +79,7 @@ def _decode_detail(
     if set(value) != {
         "schema", "version", "provider", "api_base", "endpoint", "repo", "results", "quota",
         "backoff", "credential_acquisitions", "query_attempts", "validated_primary_points", "stop_reason",
-    } or (
+    } | ({"read_deferral"} if binding.read_allowance is not None and "read_deferral" in value else set()) or (
         value["schema"] != "agent-worktrees.pr-snapshot-batch"
         or type(value["version"]) is not int or value["version"] != 1
         or (value["provider"], value["api_base"], value["repo"], value["endpoint"]) != (
@@ -132,14 +144,31 @@ def _decode_detail(
         or any(snapshot is not None for snapshot in result.values())
     ):
         raise ValueError("prefix refusal contradicts a started query")
-    resolved = prefix_refused or backoff is not None or not value["stop_reason"] and quota is not None
-    return result, backoff, resolved, prefix_refused
+    denial = None
+    if value["stop_reason"] == "local-admission-deferred" or "read_deferral" in value:
+        completed = value["validated_primary_points"]
+        if value["stop_reason"] != "local-admission-deferred" or (
+            completed == 0 and any(snapshot is not None for snapshot in result.values())
+        ):
+            raise ValueError("local admission refusal contradicts the batch result")
+        proof = prove_native_deferral(
+            value.get("read_deferral"), attempts=value["query_attempts"],
+            credential_attempts=value["credential_acquisitions"], completed=completed,
+            quota=quota, backoff=backoff,
+        )
+        denial = BatchAdmissionDeferred(proof, result, {
+            row["pr"] for row in rows if row["reason"] == "local-admission-deferred"
+        })
+    resolved = denial is not None or prefix_refused or backoff is not None or (
+        not value["stop_reason"] and quota is not None
+    )
+    return result, backoff, resolved, prefix_refused, denial
 
 
 def decode(
     raw: str, binding: NativeObservationBinding, numbers: tuple[int, ...],
 ) -> tuple[dict[int, PRSnapshot | None], Document | None, bool]:
-    result, backoff, resolved, _ = _decode_detail(raw, binding, numbers)
+    result, backoff, resolved, _, _ = _decode_detail(raw, binding, numbers)
     return result, backoff, resolved
 
 
@@ -161,13 +190,17 @@ def acquire_outcome(
         *prefix, "pr-watch", "snapshot-batch", binding.repo, *(str(number) for number in numbers),
         "--config", str(binding.inventory_config),
         "--credential-command", json.dumps(binding.credential_command),
+        *(["--read-admission"] if binding.read_allowance is not None else []),
         "--max-credential-requests", "64", "--seconds", str(remaining), "--json",
     ], timeout=remaining, checkpoint=checkpoint, qualified=True,
         budget=budget,
         on_admitted=lambda: on_admitted(budget.execution_deadline - MINIMUM_QUERY_SECONDS))
     if result.returncode:
         raise RepositoryNativeUnavailable(qualified=True)
-    return _decode_detail(result.stdout, binding, numbers)
+    snapshots, backoff, resolved, deferred, denial = _decode_detail(result.stdout, binding, numbers)
+    if denial is not None:
+        raise denial
+    return snapshots, backoff, resolved, deferred
 
 
 def acquire(

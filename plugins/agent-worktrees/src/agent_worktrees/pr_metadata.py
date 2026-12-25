@@ -121,6 +121,34 @@ def update(
         raise ValueError("PR mode is not enabled for the selected metadata target")
     if origin is not None:
         pr_publication_labels.validate_policy(prcfg, origin)
+    from .providers.shadow_only import (
+        ShadowOnlyMutationBlockedError,
+        enforce_mutation_allowed,
+    )
+    try:
+        enforce_mutation_allowed(
+            "update_pull_metadata",
+            provider=prcfg.provider,
+            shadow_only=bool(getattr(prcfg, "shadow_only", False)),
+        )
+    except ShadowOnlyMutationBlockedError as exc:
+        actions: dict[str, dict[str, Any]] = {
+            key: {"status": "not_attempted"}
+            for key, value in (("title", title), ("description", description))
+            if value is not None
+        }
+        return {
+            "schema": "agent-worktrees.pr-metadata",
+            "version": 1,
+            "provider": prcfg.provider,
+            "repo": repo,
+            "number": number,
+            "publication_retained": True,
+            "ok": False,
+            "reason": "preflight-refused",
+            "error": str(exc),
+            "actions": actions,
+        }
     provider = providers.get_provider(prcfg.provider)
     if auto_fallback and fallback_marker == "":
         auth_fn = getattr(provider, "authority_endpoint", None)

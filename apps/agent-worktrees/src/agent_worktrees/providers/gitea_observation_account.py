@@ -6,7 +6,9 @@ import json
 from typing import Any
 
 from .base import ProviderError
-from .observation_credentials import ObservationCredentialError, ObservationCredentials
+from .observation_credentials import (
+    ObservationAdmissionDeferred, ObservationCredentialError, ObservationCredentials,
+)
 
 
 def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -40,5 +42,7 @@ def verify_account(
             or login.casefold() != expected.casefold()
         ):
             raise ValueError("actor mismatch")
+    except ObservationAdmissionDeferred:
+        raise
     except (ProviderError, OSError, ValueError, UnicodeError, RecursionError):
         raise ObservationCredentialError("native observation account verification failed") from None

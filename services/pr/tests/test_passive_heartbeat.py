@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
@@ -11,6 +12,7 @@ import pytest
 
 from agent_pull_requests.watch_replay_store import ReplayCallerExpired
 from agent_pull_requests_service import passive_heartbeat
+from agent_pull_requests_service.readiness import PASSIVE_STATUS_NAME, passive_status
 
 if TYPE_CHECKING:
     from agent_pull_requests.watch_service import WatchService
@@ -37,8 +39,9 @@ def test_sampling_deadline_preserves_prior_sample_only_until_expiry(
         monotonic=lambda: now[0], time=lambda: now[0],
     ))
 
-    def publish(_path: Path, value: dict[str, Any]) -> bool:
+    def publish(path: Path, value: dict[str, Any]) -> bool:
         records.append(value)
+        path.write_text(json.dumps(value), encoding="utf-8")
         return True
 
     async def scenario() -> None:
@@ -51,7 +54,14 @@ def test_sampling_deadline_preserves_prior_sample_only_until_expiry(
         assert records[-1]["coverage_observed_at"] == 100
         await heartbeat.close()
         now[0] = 108
-        heartbeat.tick(legacy, stopping=False, instant=108)
+        diagnostics = {
+            "read_deferrals": [{"provider": "gitea", "class": "inventory", "retry_at": 150}],
+            "rebuild_blocked": "cursor_unavailable",
+        }
+        heartbeat.tick({**legacy, **diagnostics}, stopping=False, instant=108)
+        published = passive_status(tmp_path / PASSIVE_STATUS_NAME, now=108)
+        assert published is not None
+        assert {key: published[key] for key in diagnostics} == diagnostics
         assert records[-1]["serve_ready"] and records[-1]["coverage_observed_at"] == 100
         await heartbeat.close()
         now[0] = 111

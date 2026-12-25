@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING
 from agent_procutil.owned_budget import OwnedExecutionBudget
 
 from .filtered_state import Checkpoint, Document
+from .read_allowance import prove_native_deferral
 from .repository_native import RepositoryNativeUnavailable, RepositoryNativeUnsupported, _invoke
 from .snapshot_batch_state import _instant
 from .watch_replay_store import json_object
@@ -63,7 +64,7 @@ def decode(
         "outcome", "numbers", "pages", "error", "total_count", "max_pages", "max_pulls",
         "page_size", "quota", "backoff", "credential_acquisitions", "query_attempts",
         "validated_primary_points",
-    } or (
+    } | ({"read_deferral"} if binding.read_allowance is not None and "read_deferral" in value else set()) or (
         value["schema"] != "agent-worktrees.pr-inventory-query"
         or type(value["version"]) is not int or value["version"] != 1
         or (value["profile"], value["provider"], value["api_base"], value["repo"], value["endpoint"]) != (
@@ -140,7 +141,16 @@ def decode(
         or value["query_attempts"] != 1 or value["validated_primary_points"] != 0
     ):
         raise ValueError("native no-query evidence contradicts the inventory result")
-    resolved = refused or no_query or backoff is not None or (
+    deferred = value["error"] == "local-admission-deferred"
+    if deferred or "read_deferral" in value:
+        if not deferred or value["pages"] != value["validated_primary_points"]:
+            raise ValueError("local admission refusal contradicts the inventory result")
+        prove_native_deferral(
+            value.get("read_deferral"), attempts=value["query_attempts"],
+            credential_attempts=value["credential_acquisitions"], completed=value["pages"],
+            quota=quota, backoff=backoff,
+        )
+    resolved = deferred or refused or no_query or backoff is not None or (
         value["error"] in ("", "page-limit", "pull-limit") and quota is not None
         and value["pages"] == value["query_attempts"] == value["validated_primary_points"]
     )
@@ -163,6 +173,7 @@ def acquire(
         *prefix, "pr-watch", "inventory", binding.repo,
         "--config", str(binding.inventory_config),
         "--credential-command", json.dumps(binding.credential_command),
+        *(["--read-admission"] if binding.read_allowance is not None else []),
         "--query-profile", PROFILE, "--page-size", "50",
         "--max-pages", "4", "--max-pulls", "200", "--seconds", str(remaining), "--json",
     ], timeout=remaining, checkpoint=checkpoint, qualified=True, budget=budget,

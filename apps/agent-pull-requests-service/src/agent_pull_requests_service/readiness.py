@@ -10,6 +10,7 @@ from agent_pull_requests.watch_replay_types import json_object
 
 PASSIVE_STATUS_NAME = "service-status.v2.json"
 PASSIVE_STATUS_LIMIT = 256 * 1024
+LEGACY_STATUS_LIMIT = 4096
 SCHEMA = "agent-pull-requests.service-status"
 
 
@@ -36,7 +37,7 @@ def _current(value: dict[str, Any], version: int, now: float | None) -> bool:
 def ready(path: Path, *, now: float | None = None) -> bool:
     """Read a bounded-age local observation, never an activation/ownership receipt."""
     try:
-        value = _read(path, 4096)
+        value = _read(path, LEGACY_STATUS_LIMIT)
         return _current(value, 1, now) and value.get("ready") is True
     except (OSError, ValueError, UnicodeError, RecursionError):
         return False

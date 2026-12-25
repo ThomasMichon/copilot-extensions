@@ -14,6 +14,14 @@ from typing import Any
 from urllib.parse import quote, urlencode
 
 from .azure_observation_reads import AdoReader, MAX_RESPONSE_BYTES
+from .shadow_only import (
+    SHADOW_ONLY_ENV as SHADOW_ONLY_ENV,
+    SHADOW_ONLY_ERROR_CODE as SHADOW_ONLY_ERROR_CODE,
+    ShadowOnlyMutationBlockedError as ShadowOnlyMutationBlockedError,
+    enforce_ado_mutation_allowed as enforce_ado_mutation_allowed,
+    enforce_mutation_allowed as enforce_mutation_allowed,
+    is_shadow_only_enabled as is_shadow_only_enabled,
+)
 
 Document = dict[str, Any]
 
@@ -119,6 +127,8 @@ class AdoReviewContext:
     def call(
         self, method: str, url: str, body: Document | None, *, query: Document | None = None,
     ) -> NativeReviewResponse:
+        if method.upper() != "GET":
+            enforce_ado_mutation_allowed(f"http_{method.lower()}")
         self.check()
         if self.remaining is None:
             raise ReviewContextUnavailable("write context lacks a finite operation budget")
@@ -242,6 +252,8 @@ class AdoReviewContext:
 
     def perform(self, operation: Document, action: Document) -> NativeActionOutcome:
         kind = action["kind"]
+        vote_code = ADO_VERDICT_VOTES.get(action.get("verdict", "")) if kind == "verdict" else None
+        enforce_ado_mutation_allowed(kind, vote=vote_code)
         base = self.reader.base
         if kind == "comment":
             body = {

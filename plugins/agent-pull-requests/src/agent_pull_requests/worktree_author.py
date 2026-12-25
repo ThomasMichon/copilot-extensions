@@ -123,6 +123,51 @@ def _forward_completed(proc: subprocess.CompletedProcess[str]) -> int:
     return int(proc.returncode)
 
 
+def resolve_active_pr_info(
+    args: argparse.Namespace,
+    prefix: list[str],
+    run_kwargs: dict[str, Any],
+    *,
+    branch: str = "",
+) -> tuple[str, str, bool] | None:
+    """Read the current worktree's tracked PR ``(repo, branch, is_terminal)`` without live I/O."""
+    argv: list[str] = [*prefix, "pr-status"]
+    worktree_id = getattr(args, "worktree_id", None)
+    if worktree_id:
+        argv.append(str(worktree_id))
+    if branch:
+        argv.append("--all")
+    argv.extend(["--no-live", "--json"])
+    proc = run_command(argv, timeout=30.0, **run_kwargs)
+    if proc.returncode != 0:
+        return None
+    try:
+        payload = json.loads(proc.stdout)
+    except ValueError:
+        return None
+    if not isinstance(payload, dict) or not payload.get("has_pr"):
+        return None
+    non_terminal = {"creating", "open", "active", ""}
+    if branch and isinstance(payload.get("prs"), list):
+        matched = next(
+            (
+                p for p in payload["prs"]
+                if isinstance(p, dict)
+                and str(p.get("branch") or "").strip() == branch
+                and str(p.get("state") or "").strip().lower() in non_terminal
+            ),
+            None,
+        )
+        if matched is None:
+            return None
+        return str(matched.get("repo") or "").strip(), branch, False
+    repo = str(payload.get("repo") or "").strip()
+    pr_branch = str(payload.get("branch") or "").strip()
+    state = str(payload.get("state") or "").strip().lower()
+    is_terminal = state not in non_terminal
+    return repo, pr_branch, is_terminal
+
+
 def resolve_active_pr(
     args: argparse.Namespace,
     prefix: list[str],
@@ -241,6 +286,9 @@ def run_worktree_create(
         ):
             if getattr(eff_args, attr, False):
                 argv.append(flag)
+        from .shadow_only import preflight_native_mutation
+
+        preflight_native_mutation(eff_args, launch=prefix, worktree_create=True)
         proc = run_command(argv, timeout=_DEFAULT_TIMEOUT_S, **run_kwargs)
         if proc.returncode == 0 and json_mode:
             try:
@@ -286,9 +334,21 @@ def run_worktree_status(
         worktree_id = getattr(args, "worktree_id", None)
         if worktree_id:
             argv.append(str(worktree_id))
+        want_resolve = bool(getattr(args, "resolve_threads", False))
+        if want_resolve:
+            from .shadow_only import is_shadow_only_enabled, preflight_native_mutation
+
+            if is_shadow_only_enabled():
+                preflight_native_mutation(args)
+        resolved_status_repo = ""
         if getattr(args, "repo", None) is not None or getattr(args, "number", None) is not None:
             resolved_repo, resolved_number = resolve_target_pr(args, prefix, run_kwargs)
+            resolved_status_repo = resolved_repo
             argv.extend(["--repo", resolved_repo, "--pr", str(resolved_number)])
+        if want_resolve:
+            from .shadow_only import preflight_native_mutation
+
+            preflight_native_mutation(args, launch=prefix, repo_override=resolved_status_repo)
         for attr, flag in (
             ("all", "--all"),
             ("no_live", "--no-live"),
@@ -466,7 +526,12 @@ def run_worktree_merge(
             args, prefix_factory=prefix_factory, command_resolver=command_resolver,
         )
         argv: list[str] = [*prefix, "pr-merge"]
+        from .shadow_only import is_shadow_only_enabled, preflight_native_mutation
+
+        if is_shadow_only_enabled() and not getattr(args, "dry_run", False):
+            preflight_native_mutation(args)
         sweep_all = bool(getattr(args, "all", False))
+        resolved_merge_repo = str(getattr(args, "repo", "") or "").strip()
         if sweep_all:
             if getattr(args, "number", None) is not None:
                 raise ValueError("--all cannot be combined with --number")
@@ -475,6 +540,7 @@ def run_worktree_merge(
             argv.append("--all")
         else:
             repo, number = resolve_target_pr(args, prefix, run_kwargs)
+            resolved_merge_repo = repo
             argv.extend([repo, str(number)])
         if getattr(args, "now", False) and not getattr(args, "consent", False):
             argv.append("--now")
@@ -482,6 +548,7 @@ def run_worktree_merge(
             argv.append("--dry-run")
         if json_mode:
             argv.append("--json")
+        preflight_native_mutation(args, launch=prefix, repo_override=resolved_merge_repo)
         proc = run_command(argv, timeout=120.0, **run_kwargs)
         return _forward_completed(proc)
     except OwnedCleanupError:
@@ -557,6 +624,7 @@ def run_worktree_simple(
     *,
     prefix_factory: Callable[[], list[str]] | None = None,
     command_resolver: Callable[[], str] | None = None,
+    preflight_done: bool = False,
 ) -> int:
     """Run worktree-context ``ready``, ``nudge``, ``complete``, ``abandon``, ``cursor``,
     ``diff``, ``threads``, ``comment``, ``review``, ``bar``, ``rounds``, ``research``, ``set``."""
@@ -568,6 +636,10 @@ def run_worktree_simple(
             args, prefix_factory=prefix_factory, command_resolver=command_resolver,
         )
         argv = _build_simple_argv(cmd, args, prefix, run_kwargs)
+        if not preflight_done and cmd in ("comment", "review", "ready", "nudge", "abandon"):
+            from .shadow_only import preflight_native_mutation
+
+            preflight_native_mutation(args, launch=prefix)
         proc = run_command(argv, timeout=120.0, **run_kwargs)
         if (
             cmd == "review"

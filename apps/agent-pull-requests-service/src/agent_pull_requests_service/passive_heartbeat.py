@@ -64,6 +64,7 @@ class PassiveHeartbeat:
                 "adoption_ready": legacy["ready"] and not stopping, "draining": draining,
                 "coverage_observed_at": self._sampled_at if sampled else None,
                 "coverage": self._coverage if sampled else None,
+                **{key: legacy[key] for key in ("read_deferrals", "rebuild_blocked") if key in legacy},
             })
         except OSError:
             if monotonic >= self._warn_at:

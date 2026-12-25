@@ -40,6 +40,7 @@ from .repo_config_matching import (
     normalize_ado_three_part_repo as _normalize_ado_three_part_repo_impl,
     resolve_project_binding as _resolve_project_binding,
 )
+from .shadow_only import parse_shadow_only_flag
 
 Protocol = Literal["github", "gitea", "azure-devops"]
 Perspective = Literal["author", "reviewer"]
@@ -82,15 +83,21 @@ class ResolvedRepoConfig:
     protected_branches: tuple[str, ...] = ()
     strategy: str = ""
     fork_enabled: bool = False
+    role_fork_enabled: bool = False
     required_body_sections: tuple[str, ...] = ()
     publication_checks: tuple[str, ...] = ()
     source_attribution: bool | str = "codename"
     auto_open: bool = False
+    shadow_only: bool = False
     project: str = ""
     anchor: Path | None = None
     source: str = "inferred"
     binding_concrete: bool = False
     policy_config: Any = None
+
+    def __post_init__(self) -> None:
+        if type(self.shadow_only) is not bool:
+            raise ValueError("pr.shadow_only must be a boolean")
 
     def subscription_descriptor(self) -> dict[str, Any]:
         """Secret-free descriptor persisted alongside dynamic subscriptions."""
@@ -951,6 +958,10 @@ def resolve_repo_config(
     self_approve = bool(merged_pr.get("self_approve", False))
     raw_roles = merged_pr.get("roles")
     has_roles = isinstance(raw_roles, dict) and bool(raw_roles)
+    role_fork_enabled = isinstance(raw_roles, dict) and any(
+        isinstance(rc, dict) and (bool(rc["fork"].get("enabled", False)) if isinstance(rc.get("fork"), dict) else bool(rc.get("fork")))
+        for rc in raw_roles.values()
+    )
     raw_protected = (
         machine_repo.get("protected_branches")
         or project_cfg.get("protected_branches")
@@ -963,34 +974,22 @@ def resolve_repo_config(
     from .policy_extensions import extract_policy_observation_config
 
     return ResolvedRepoConfig(
-        repo=effective_repo,
-        protocol=resolved_protocol,
-        perspective=resolved_perspective,
-        api_base=resolved_api,
-        token_command=token_command,
-        token_env=token_env,
-        default_branch=default_branch,
-        reviewer=str(merged_pr.get("reviewer") or "").strip(),
-        review_blocking=review_blocking,
-        approval_required=approval_required,
+        repo=effective_repo, protocol=resolved_protocol, perspective=resolved_perspective,
+        api_base=resolved_api, token_command=token_command, token_env=token_env,
+        default_branch=default_branch, reviewer=str(merged_pr.get("reviewer") or "").strip(),
+        review_blocking=review_blocking, approval_required=approval_required,
         automerge_label=str(merged_pr.get("automerge_label") or "").strip(),
         hold_labels=_as_str_tuple(merged_pr.get("hold_labels")),
         wip_title_prefixes=_as_str_tuple(merged_pr.get("wip_title_prefixes")),
         merge_actor=str(merged_pr.get("merge_actor") or "").strip(),
-        self_approve=self_approve,
-        pr_enabled=pr_enabled,
-        has_roles=has_roles,
-        protected_branches=protected_branches,
-        strategy=strategy,
-        fork_enabled=fork_enabled,
+        self_approve=self_approve, pr_enabled=pr_enabled, has_roles=has_roles,
+        protected_branches=protected_branches, strategy=strategy, fork_enabled=fork_enabled,
+        role_fork_enabled=role_fork_enabled,
         required_body_sections=_as_str_tuple(merged_pr.get("required_body_sections")),
-        publication_checks=pub_checks,
-        source_attribution=source_attribution,
+        publication_checks=pub_checks, source_attribution=source_attribution,
         auto_open=bool(merged_pr.get("auto_open", False)),
-        project=matched_project,
-        anchor=anchor,
-        source=source,
-        binding_concrete=binding_concrete,
+        shadow_only=parse_shadow_only_flag(merged_pr["shadow_only"]) if "shadow_only" in merged_pr else False,
+        project=matched_project, anchor=anchor, source=source, binding_concrete=binding_concrete,
         policy_config=extract_policy_observation_config(
             merged_pr, source=source, policy_extensions_source=policy_ext_source,
         ),

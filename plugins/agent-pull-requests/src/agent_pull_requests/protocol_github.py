@@ -45,6 +45,8 @@ from .protocol_base import (
     ProtocolError,
     ResolvedToken,
     bearer_auth_header,
+    effective_shadow_only,
+    enforce_mutation_allowed,
     http_json_request,
     is_transient_status,
     normalize_review_event,
@@ -128,6 +130,17 @@ class GitHubProtocolDriver:
     """In-process standalone GitHub/GHE pull-request protocol driver."""
 
     protocol: Protocol = "github"
+
+    def __init__(self, *, shadow_only: bool = False) -> None:
+        if type(shadow_only) is not bool:
+            raise ValueError("shadow_only must be a boolean")
+        self.shadow_only = shadow_only
+
+    def _enforce(self, action: str, config: ResolvedRepoConfig, *, call_flag: bool = False) -> None:
+        enforce_mutation_allowed(
+            action, provider="github",
+            shadow_only=effective_shadow_only(self.shadow_only, config.shadow_only, call_flag),
+        )
 
     def _headers(self, token: ResolvedToken, *, accept: str = "application/vnd.github+json") -> dict[str, str]:
         return {
@@ -521,6 +534,7 @@ class GitHubProtocolDriver:
         config: ResolvedRepoConfig,
         token: ResolvedToken | None = None,
     ) -> dict[str, Any]:
+        self._enforce("create_pull", config)
         reject_disallowed_mention(title, what="PR title")
         reject_disallowed_mention(body, what="PR description")
         owner, name = parse_repo_slug(repo)
@@ -581,6 +595,7 @@ class GitHubProtocolDriver:
         config: ResolvedRepoConfig,
         token: ResolvedToken | None = None,
     ) -> dict[str, Any]:
+        self._enforce("update_pull", config)
         patch: dict[str, Any] = {}
         if title is not None:
             reject_disallowed_mention(title, what="PR title")
@@ -631,6 +646,7 @@ class GitHubProtocolDriver:
         config: ResolvedRepoConfig,
         token: ResolvedToken | None = None,
     ) -> dict[str, Any]:
+        self._enforce("merge_pull", config)
         _ = (bypass_policy, bypass_reason)
         norm_method = method.strip().lower()
         if norm_method not in _MERGE_METHODS:
@@ -743,6 +759,7 @@ class GitHubProtocolDriver:
         config: ResolvedRepoConfig,
         token: ResolvedToken | None = None,
     ) -> dict[str, Any]:
+        self._enforce("close_pull", config)
         owner, name = parse_repo_slug(repo)
         tok = self._token(config, token)
         comment_warning = ""
@@ -780,6 +797,7 @@ class GitHubProtocolDriver:
         config: ResolvedRepoConfig,
         token: ResolvedToken | None = None,
     ) -> dict[str, Any]:
+        self._enforce("mark_ready", config)
         tok = self._token(config, token)
         st = self.get_status(repo, number, config=config, token=tok)
         if not st.get("isDraft"):
@@ -824,8 +842,9 @@ class GitHubProtocolDriver:
         self, repo: str, number: int, body: str, *,
         path: str | None = None, line: int | None = None, end_line: int | None = None,
         side: str | None = None, thread_id: str | None = None, commit_sha: str = "",
-        config: ResolvedRepoConfig, token: ResolvedToken | None = None,
+        config: ResolvedRepoConfig, token: ResolvedToken | None = None, shadow_only: bool = False,
     ) -> dict[str, Any]:
+        self._enforce("post_comment", config, call_flag=shadow_only)
         from .protocol_review_writes import build_github_review_comment, validate_comment_target
         reject_disallowed_mention(body, what="comment")
         try:
@@ -878,8 +897,10 @@ class GitHubProtocolDriver:
 
     def submit_review(
         self, repo: str, number: int, *, event: str, body: str = "", commit_sha: str = "",
-        comments: tuple[dict[str, Any], ...] = (), config: ResolvedRepoConfig, token: ResolvedToken | None = None,
+        comments: tuple[dict[str, Any], ...] = (), config: ResolvedRepoConfig,
+        token: ResolvedToken | None = None, shadow_only: bool = False,
     ) -> dict[str, Any]:
+        self._enforce("submit_review", config, call_flag=shadow_only)
         from .protocol_review_writes import normalize_github_review_comments
         canonical = normalize_review_event(event)
         if body:
@@ -913,6 +934,7 @@ class GitHubProtocolDriver:
         self, repo: str, number: int, thread_id: str, *, resolved: bool,
         resolution_status: str | None = None, config: ResolvedRepoConfig, token: ResolvedToken | None = None,
     ) -> dict[str, Any]:
+        self._enforce("set_thread_resolved", config)
         if resolution_status is not None and resolution_status.strip().lower() not in {"", "fixed"}:
             raise ProtocolError(
                 f"GitHub thread resolution does not support --status {resolution_status!r}; "
@@ -931,6 +953,7 @@ class GitHubProtocolDriver:
         self, repo: str, number: int, *, reviewer: str = "",
         config: ResolvedRepoConfig, token: ResolvedToken | None = None,
     ) -> dict[str, Any]:
+        self._enforce("request_review", config)
         chosen = normalize_reviewer_login(reviewer or config.reviewer)
         if not chosen:
             return no_reviewer_payload(repo, number, "github")
