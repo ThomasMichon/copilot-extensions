@@ -233,9 +233,11 @@ The reader checks the stored worktree and store ID without initialization.
 Healthy status also requires the bounded complete-export validator to accept
 the schema, contiguous accepted-operation ledger and immutable records.
 Absent, legacy-local and interrupted source states are distinct; unsupported,
-unknown/busy, conflicting or unreadable evidence refuses. It never quiesces a
-writer. Repair requires a confirmed cold local canonical worktree and holds
-the normal lifecycle and launch-admission fences. Quiesce independent agenda
+unknown/busy, conflicting or unreadable evidence refuses. Both modes verify the
+local checkout and current execution identity without relying on retired
+tracking fields. Report mode does not stop a writer or initialize a store.
+Repair also holds the normal lifecycle and launch-admission fences and checks
+that the worktree is still stopped. Quiesce independent agenda
 writers and publishers before repair; these fences do not control arbitrary
 external processes.
 
