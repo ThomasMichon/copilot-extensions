@@ -1,0 +1,9 @@
+{
+  "comment": "Add per-worktree dehydration holds, auto/manual policy CLI and hydration list projection (Phase 5 provider controls)",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "minor"
+    }
+  ]
+}
