@@ -51,6 +51,9 @@ class ServiceInfo:
     # that owns its own deployment (no in-repo installer here); the services CLI
     # routes such a name to the plugin's own binstub instead of erroring.
     ownership_model: str = ""
+    # extensions.installable -- a Worktree Manager supplementary installable;
+    # every legacy action refuses it, including explicit and forced ones.
+    installable: bool = False
 
 
 @dataclass
@@ -169,8 +172,28 @@ def _parse_service_yaml(
     _aw = _ext.get("agent-worktrees") or {}
     _auto = _aw.get("auto_update", True)
     auto_update = _auto if isinstance(_auto, bool) else True
+    # extensions.installable registers a Worktree Manager supplementary
+    # installable; the Manager is its only installation owner.
     _own = _ext.get("ownership") or {}
     ownership_model = _own.get("model", "") if isinstance(_own, dict) else ""
+    # The key's presence is the ownership opt-in, even when its value is
+    # malformed and regardless of legacy deployment entries.
+    if "installable" in _ext:
+        return ServiceInfo(
+            name=name,
+            display_name=data.get("display_name", name),
+            description=data.get("description", ""),
+            service_type=data.get("type", "unknown"),
+            level=data.get("level", "user"),
+            service_yaml_path=yaml_path,
+            installer_path=None,
+            install_dir=None,
+            deployment_type="supplementary",
+            source_dir=str(service_dir),
+            auto_update=False,
+            ownership_model=ownership_model,
+            installable=True,
+        )
 
     # --- Modern: explicit deployments block ---
     deployments = data.get("deployments")
