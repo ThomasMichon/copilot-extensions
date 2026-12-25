@@ -130,21 +130,66 @@ def _slug_from_remote_url(raw: object) -> str:
     return "/".join(parts[-2:]) if len(parts) >= 2 else (parts[0] if parts else "")
 
 
-def _config_file_has_any_shadow_only(path_raw: object) -> bool:
+def _load_config_yaml(path_raw: object) -> dict[str, Any] | None:
     from pathlib import Path
 
     if not isinstance(path_raw, str) or not path_raw.strip():
-        return False
+        return None
     config_path = Path(path_raw)
     if not config_path.is_file():
-        return False
+        return None
     import yaml
 
     try:
         loaded = yaml.safe_load(config_path.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, yaml.YAMLError):
-        return False
-    if not isinstance(loaded, dict):
+        return None
+    return loaded if isinstance(loaded, dict) else None
+
+
+def _matching_config_pr_sections(
+    loaded: dict[str, Any], repo: str, *, default_only: bool = False,
+) -> tuple[list[dict[str, Any]], bool]:
+    candidates: list[dict[str, Any]] = []
+    top_pr = loaded.get("pr")
+    if isinstance(top_pr, dict):
+        candidates.append(top_pr)
+    repos = loaded.get("repos")
+    is_worker_cfg = isinstance(repos, dict) and "pr-worker" in repos
+    if isinstance(repos, dict):
+        repo_cf = repo.casefold()
+        default_key = str(loaded.get("repo_name") or loaded.get("default_repo") or "").strip().casefold()
+        for key, entry in repos.items():
+            if not isinstance(entry, dict):
+                continue
+            pr_sec = entry.get("pr")
+            if not isinstance(pr_sec, dict):
+                continue
+            key_cf = key.casefold() if isinstance(key, str) else ""
+            if default_only:
+                if key == "pr-worker" or len(repos) == 1 or (default_key and key_cf == default_key):
+                    candidates.append(pr_sec)
+                continue
+            entry_repo = str(pr_sec.get("repository") or "").strip()
+            remote_slugs = {
+                _slug_from_remote_url(entry.get(fld)).casefold()
+                for fld in ("remote_url", "url", "remote")
+            }
+            remote_slugs.discard("")
+            if (
+                key == "pr-worker"
+                or (not repo_cf and (len(repos) == 1 or (default_key and key_cf == default_key)))
+                or (key_cf and repo_cf and key_cf == repo_cf)
+                or (entry_repo and repo_cf and entry_repo.casefold() == repo_cf)
+                or (repo_cf and repo_cf in remote_slugs)
+            ):
+                candidates.append(pr_sec)
+    return candidates, is_worker_cfg
+
+
+def _config_file_has_any_shadow_only(path_raw: object) -> bool:
+    loaded = _load_config_yaml(path_raw)
+    if loaded is None:
         return False
     top_pr = loaded.get("pr")
     if isinstance(top_pr, dict) and "shadow_only" in top_pr and parse_shadow_only_flag(top_pr["shadow_only"]):
@@ -162,48 +207,10 @@ def _config_file_has_any_shadow_only(path_raw: object) -> bool:
 
 def _shadow_only_from_config_file(path_raw: object, repo: str) -> tuple[str, bool, bool]:
     """Return ``(provider, shadow_only, matched)`` from an explicit Worktrees config file."""
-    from pathlib import Path
-
-    if not isinstance(path_raw, str) or not path_raw.strip():
+    loaded = _load_config_yaml(path_raw)
+    if loaded is None:
         return "", False, False
-    config_path = Path(path_raw)
-    if not config_path.is_file():
-        return "", False, False
-    import yaml
-
-    try:
-        loaded = yaml.safe_load(config_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, yaml.YAMLError):
-        return "", False, False
-    if not isinstance(loaded, dict):
-        return "", False, False
-    candidates: list[dict[str, Any]] = []
-    top_pr = loaded.get("pr")
-    if isinstance(top_pr, dict):
-        candidates.append(top_pr)
-    repos = loaded.get("repos")
-    if isinstance(repos, dict):
-        repo_cf = repo.casefold()
-        for key, entry in repos.items():
-            if not isinstance(entry, dict):
-                continue
-            pr_sec = entry.get("pr")
-            if not isinstance(pr_sec, dict):
-                continue
-            entry_repo = str(pr_sec.get("repository") or "").strip()
-            remote_slugs = {
-                _slug_from_remote_url(entry.get(fld)).casefold()
-                for fld in ("remote_url", "url", "remote")
-            }
-            remote_slugs.discard("")
-            if (
-                key == "pr-worker"
-                or (not repo_cf and len(repos) == 1)
-                or (isinstance(key, str) and repo_cf and key.casefold() == repo_cf)
-                or (entry_repo and repo_cf and entry_repo.casefold() == repo_cf)
-                or (repo_cf and repo_cf in remote_slugs)
-            ):
-                candidates.append(pr_sec)
+    candidates, is_worker_cfg = _matching_config_pr_sections(loaded, repo)
     if not candidates:
         return "", False, False
     provider = ""
@@ -216,16 +223,122 @@ def _shadow_only_from_config_file(path_raw: object, repo: str) -> tuple[str, boo
         if "shadow_only" in pr_sec:
             shadow_val = parse_shadow_only_flag(pr_sec["shadow_only"])
             explicit_shadow = True
-    is_worker_cfg = isinstance(repos, dict) and "pr-worker" in repos
     return provider, shadow_val, (explicit_shadow or is_worker_cfg)
 
 
-def resolve_local_shadow_only(
-    args: Any, provider: str = "", *, repo_override: str = "",
-) -> tuple[str, bool]:
-    """Resolve target repository ``(provider, shadow_only)`` from local config/env."""
+def _caller_cwd(args: Any) -> Any:
     from pathlib import Path
 
+    claimant = getattr(args, "claimant_dir", None)
+    return Path(claimant) if isinstance(claimant, str) and claimant.strip() else None
+
+
+def _effective_worktree_auto_open(args: Any, *, checkout_resolved: Any = None) -> bool:
+    """Resolve Worktrees' effective ``pr.auto_open`` for worktree-mode ``create``."""
+    if getattr(args, "no_open", False):
+        return False
+    loaded = _load_config_yaml(getattr(args, "config", None))
+    if loaded is not None:
+        candidates, is_worker_cfg = _matching_config_pr_sections(loaded, "", default_only=True)
+        found_auto = False
+        auto_val = False
+        for pr_sec in candidates:
+            if "auto_open" in pr_sec:
+                auto_val = bool(pr_sec["auto_open"])
+                found_auto = True
+        if found_auto:
+            return auto_val
+        if is_worker_cfg:
+            return False
+    resolved = checkout_resolved
+    if resolved is None:
+        from .repo_config import resolve_repo_config
+
+        try:
+            resolved = resolve_repo_config("", cwd=_caller_cwd(args))
+        except (ValueError, OSError):
+            return True
+    if loaded is not None and resolved.repo:
+        repo_candidates, _ = _matching_config_pr_sections(loaded, resolved.repo)
+        found_auto = False
+        auto_val = False
+        for pr_sec in repo_candidates:
+            if "auto_open" in pr_sec:
+                auto_val = bool(pr_sec["auto_open"])
+                found_auto = True
+        if found_auto:
+            return auto_val
+    if resolved.source == "inferred":
+        return True
+    return bool(resolved.auto_open)
+
+
+_PR_NON_TERMINAL_STATES = frozenset({"creating", "open", ""})
+
+
+def _read_local_active_pr_info(
+    args: Any, *, checkout_resolved: Any = None,
+) -> tuple[str, str, bool] | None:
+    """Read tracked active PR ``(repo, branch, is_terminal)`` from local worktree YAML (zero subprocesses)."""
+    from pathlib import Path
+    import yaml
+    from . import repo_config, worktree_author
+
+    cwd = _caller_cwd(args) or Path.cwd()
+    git_root = next((p for p in (cwd, *cwd.parents) if (p / ".git").exists()), None)
+    worktree_id = str(getattr(args, "worktree_id", "") or "").strip() or (
+        git_root.name if git_root is not None else cwd.name
+    )
+    if not worktree_id:
+        return None
+    project = worktree_author.resolve_project(args) or ""
+    if not project:
+        resolved = checkout_resolved
+        if resolved is None:
+            try:
+                resolved = repo_config.resolve_repo_config("", cwd=cwd)
+            except (ValueError, OSError):
+                return None
+        project = resolved.project
+    if not project:
+        return None
+    wt_home, mode = repo_config._resolve_worktrees_root(Path.home(), None)
+    proj_dir = repo_config._project_config_dir(
+        project, home=Path.home(), worktrees_home=wt_home, mode=mode,
+    )
+    if proj_dir is None:
+        return None
+    rec_path = proj_dir / "worktrees" / f"{worktree_id}.yaml"
+    if not rec_path.is_file():
+        return None
+    try:
+        data = yaml.safe_load(rec_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, yaml.YAMLError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    prs = data.get("prs")
+    if not isinstance(prs, list) or not prs:
+        return None
+    valid = [(i, p) for i, p in enumerate(prs) if isinstance(p, dict)]
+    if not valid:
+        return None
+    non_terminal = [
+        (i, p) for i, p in valid
+        if str(p.get("state") or "").strip().lower() in _PR_NON_TERMINAL_STATES
+    ]
+    pool = non_terminal or valid
+    _, active = max(pool, key=lambda item: (str(item[1].get("opened_at") or ""), item[0]))
+    active_repo = str(active.get("repo") or "").strip()
+    active_branch = str(active.get("branch") or "").strip()
+    is_terminal = str(active.get("state") or "").strip().lower() not in _PR_NON_TERMINAL_STATES
+    return active_repo, active_branch, is_terminal
+
+
+def resolve_local_shadow_only(
+    args: Any, provider: str = "", *, repo_override: str = "", checkout_resolved: Any = None,
+) -> tuple[str, bool]:
+    """Resolve target repository ``(provider, shadow_only)`` from local config/env."""
     repo = (repo_override or str(getattr(args, "repo", "") or "")).strip()
     cfg_provider, cfg_shadow, cfg_matched = _shadow_only_from_config_file(
         getattr(args, "config", None), repo,
@@ -233,22 +346,36 @@ def resolve_local_shadow_only(
     eff_provider = provider or cfg_provider
     if cfg_matched:
         return eff_provider or "unknown", cfg_shadow
-    from .repo_config import resolve_repo_config
-
-    claimant = getattr(args, "claimant_dir", None)
-    cwd = Path(claimant) if isinstance(claimant, str) and claimant.strip() else None
-    try:
-        resolved = resolve_repo_config(
-            repo,
-            cwd=cwd,
-            protocol=eff_provider or None,
+    if (
+        checkout_resolved is not None
+        and (
+            not repo
+            or (checkout_resolved.repo and repo.casefold() == checkout_resolved.repo.casefold())
         )
-    except ValueError as exc:
-        if "shadow_only" in str(exc):
-            raise
-        return eff_provider or "unknown", False
-    except OSError:
-        return eff_provider or "unknown", False
+    ):
+        resolved = checkout_resolved
+    else:
+        from .repo_config import resolve_repo_config
+
+        cwd = _caller_cwd(args)
+        try:
+            resolved = resolve_repo_config(
+                repo,
+                cwd=cwd,
+                protocol=eff_provider or None,
+            )
+        except ValueError as exc:
+            if "shadow_only" in str(exc):
+                raise
+            return eff_provider or "unknown", False
+        except OSError:
+            return eff_provider or "unknown", False
+    if not repo and getattr(args, "config", None) and resolved.repo:
+        cfg2_provider, cfg2_shadow, cfg2_matched = _shadow_only_from_config_file(
+            getattr(args, "config", None), resolved.repo,
+        )
+        if cfg2_matched:
+            return str(cfg2_provider or resolved.protocol or eff_provider or "unknown"), cfg2_shadow
     return str(resolved.protocol or eff_provider or "unknown"), bool(resolved.shadow_only)
 
 
@@ -272,6 +399,7 @@ def preflight_native_mutation(
     *,
     launch: list[str] | None = None,
     repo_override: str = "",
+    worktree_create: bool = False,
 ) -> None:
     """Enforce shadow_only before native mutation dispatch or ledger admission."""
     cmd = str(getattr(args, "command", "") or "")
@@ -280,26 +408,81 @@ def preflight_native_mutation(
         return
     if getattr(args, "dry_run", False):
         return
-    if cmd == "create" and getattr(args, "no_open", False):
-        return
+    checkout_state: list[Any] = []
+
+    def _get_checkout_resolved() -> Any:
+        if not checkout_state:
+            from .repo_config import resolve_repo_config
+
+            try:
+                checkout_state.append(resolve_repo_config("", cwd=_caller_cwd(args)))
+            except ValueError as exc:
+                if "shadow_only" in str(exc):
+                    raise
+                checkout_state.append(None)
+            except OSError:
+                checkout_state.append(None)
+        return checkout_state[0]
+
+    if cmd == "create":
+        if getattr(args, "no_open", False):
+            return
+        if worktree_create and not _effective_worktree_auto_open(
+            args, checkout_resolved=_get_checkout_resolved(),
+        ):
+            return
     eff_repo = repo_override
     if (
         not eff_repo
         and not str(getattr(args, "repo", "") or "").strip()
-        and launch
         and not is_shadow_only_enabled()
-        and _config_file_has_any_shadow_only(getattr(args, "config", None))
     ):
         from . import worktree_author
 
-        try:
-            active_repo, _ = worktree_author.resolve_active_pr(
-                args, launch, worktree_author._peer_run_kwargs(args),
-            )
-            eff_repo = active_repo
-        except Exception:
-            eff_repo = ""
-    provider, local_shadow = resolve_local_shadow_only(args, repo_override=eff_repo)
+        has_cfg_shadow = _config_file_has_any_shadow_only(getattr(args, "config", None))
+        if cmd == "create":
+            if not getattr(args, "new", False):
+                explicit_branch = str(getattr(args, "branch", "") or "").strip()
+                info: tuple[str, str, bool] | None = None
+                if has_cfg_shadow and launch:
+                    try:
+                        info = worktree_author.resolve_active_pr_info(
+                            args, launch, worktree_author._peer_run_kwargs(args),
+                        )
+                    except Exception:
+                        info = None
+                else:
+                    info = _read_local_active_pr_info(
+                        args, checkout_resolved=_get_checkout_resolved(),
+                    )
+                if info is not None:
+                    active_repo, active_branch, is_terminal = info
+                    if (
+                        not is_terminal
+                        and active_repo
+                        and (not explicit_branch or explicit_branch == active_branch)
+                    ):
+                        eff_repo = active_repo
+        else:
+            if has_cfg_shadow and launch:
+                try:
+                    active_repo, _ = worktree_author.resolve_active_pr(
+                        args, launch, worktree_author._peer_run_kwargs(args),
+                    )
+                    eff_repo = active_repo
+                except Exception:
+                    eff_repo = ""
+            else:
+                info = _read_local_active_pr_info(
+                    args, checkout_resolved=_get_checkout_resolved(),
+                )
+                if info is not None and info[0]:
+                    eff_repo = info[0]
+    provider, local_shadow = resolve_local_shadow_only(
+        args,
+        repo_override=eff_repo,
+        checkout_resolved=(checkout_state[0] if checkout_state else None),
+    )
     vote: int | None = None
     if cmd == "review" and provider == "azure-devops":
         from .protocol_base import ADO_VERDICT_VOTE_CODES

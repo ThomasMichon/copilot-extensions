@@ -281,6 +281,9 @@ def run(
                 else:
                     print(f"agent-pull-requests: {exc}", file=sys.stderr)
                 return 2 if isinstance(exc, ValueError) else 1
+            return worktree_author.run_worktree_simple(
+                args, prefix_factory=prefix_factory, preflight_done=True,
+            )
         return worktree_author.run_worktree_simple(args, prefix_factory=prefix_factory)
     push_outcome: dict[str, Any] | None = None
     if args.command == "update" and getattr(args, "push", False):

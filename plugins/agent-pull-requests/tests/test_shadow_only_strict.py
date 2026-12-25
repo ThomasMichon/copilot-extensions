@@ -396,4 +396,145 @@ def test_worktree_create_and_merge_enforce_shadow_only_preflight(
     assert SHADOW_ONLY_ERROR_CODE in json.loads(capsys.readouterr().out)["error"]
 
 
+def test_worktree_create_honors_auto_open_and_new_branch_destination_semantics(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import subprocess as _sp
+    from agent_pull_requests import repo_config
+
+    # 1) pr.auto_open: false keeps worktree create branch-only even under shadow_only.
+    monkeypatch.setenv(SHADOW_ONLY_ENV, "1")
+    ran_cmds: list[list[str]] = []
+
+    def _fake_run(argv: list[str], **_k: Any) -> _sp.CompletedProcess[str]:
+        ran_cmds.append(list(argv))
+        return _sp.CompletedProcess(argv, 0, stdout='{"pushed": true, "pr_opened": false}\n', stderr="")
+
+    monkeypatch.setattr(
+        worktree_author,
+        "resolve_worktrees_prefix",
+        lambda *_a, **_k: ["/fake/agent-worktrees"],
+    )
+    monkeypatch.setattr(worktree_author, "run_command", _fake_run)
+    monkeypatch.setattr(
+        repo_config,
+        "resolve_repo_config",
+        lambda *_a, **_k: ResolvedRepoConfig(
+            repo="octo/live-default", protocol="github", perspective="author",
+            auto_open=False, shadow_only=True, source="inrepo",
+        ),
+    )
+    base_create = dict(
+        command="create", title="Branch only", body=None, body_file=None, repo=None,
+        branch=None, topic=None, config=None, draft=False, new=False, no_open=False,
+        no_attribution=False, confirm_fork=False, dry_run=False, json=True,
+        base=None, source_workspace=None, expected_head=None, key="",
+        worktree_id=None, claimant_dir=str(tmp_path), allow_mentions=False,
+    )
+    assert worktree_author.run_worktree_create(argparse.Namespace(**base_create)) == 0
+    assert len(ran_cmds) == 1
+    capsys.readouterr()
+
+    # 2) create --new and create --branch <fresh> with explicit multi-repo --config
+    #    target the live default repo rather than inheriting the active foreign shadow PR.
+    monkeypatch.delenv(SHADOW_ONLY_ENV, raising=False)
+    ran_cmds.clear()
+    multi_cfg = tmp_path / "multi.yaml"
+    multi_cfg.write_text(
+        "repo_name: live-app\n"
+        "repos:\n"
+        "  live-app:\n"
+        "    remote_url: https://github.com/octo/live-default.git\n"
+        "    pr:\n"
+        "      provider: github\n"
+        "      auto_open: true\n"
+        "      shadow_only: false\n"
+        "  foreign:\n"
+        "    remote_url: https://github.com/octo/foreign-shadow.git\n"
+        "    pr:\n"
+        "      provider: github\n"
+        "      auto_open: true\n"
+        "      shadow_only: true\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        worktree_author,
+        "resolve_active_pr_info",
+        lambda *_a, **_k: ("octo/foreign-shadow", "pr/old-foreign", False),
+    )
+    assert worktree_author.run_worktree_create(
+        argparse.Namespace(**{**base_create, "config": str(multi_cfg), "new": True}),
+    ) == 0
+    assert len(ran_cmds) == 1
+    capsys.readouterr()
+
+    assert worktree_author.run_worktree_create(
+        argparse.Namespace(**{**base_create, "config": str(multi_cfg), "branch": "pr/fresh"}),
+    ) == 0
+    assert len(ran_cmds) == 2
+    capsys.readouterr()
+
+    # Reusing the active open foreign shadow PR (no --new, matching/omitted --branch) still blocks.
+    assert worktree_author.run_worktree_create(
+        argparse.Namespace(**{**base_create, "config": str(multi_cfg)}),
+    ) == 1
+    assert SHADOW_ONLY_ERROR_CODE in json.loads(capsys.readouterr().out)["error"]
+    assert len(ran_cmds) == 2
+
+
+def test_worktree_writes_without_repo_or_config_use_local_tracking_yaml_zero_subprocess(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_pull_requests import repo_config
+    from agent_pull_requests.shadow_only import (
+        ShadowOnlyMutationBlockedError,
+        preflight_native_mutation,
+    )
+
+    monkeypatch.delenv(SHADOW_ONLY_ENV, raising=False)
+    wt_dir = tmp_path / "app.worktrees" / "wt-1234"
+    (wt_dir / ".git").mkdir(parents=True)
+    proj_dir = tmp_path / ".myproj"
+    (proj_dir / "worktrees").mkdir(parents=True)
+    rec_file = proj_dir / "worktrees" / "wt-1234.yaml"
+
+    monkeypatch.setattr(repo_config, "_resolve_worktrees_root", lambda *_a, **_k: (tmp_path, "legacy"))
+    monkeypatch.setattr(repo_config, "_project_config_dir", lambda *_a, **_k: proj_dir)
+    monkeypatch.setattr(
+        worktree_author,
+        "resolve_active_pr",
+        lambda *_a, **_k: pytest.fail("local tracking YAML must resolve active PR with zero subprocesses"),
+    )
+
+    configs = {
+        "": ResolvedRepoConfig(repo="octo/checkout-live", protocol="github", perspective="author", shadow_only=False, project="myproj", source="inrepo"),
+        "octo/foreign-shadow": ResolvedRepoConfig(repo="octo/foreign-shadow", protocol="github", perspective="reviewer", shadow_only=True, project="myproj", source="inrepo"),
+        "octo/foreign-live": ResolvedRepoConfig(repo="octo/foreign-live", protocol="github", perspective="reviewer", shadow_only=False, project="myproj", source="inrepo"),
+    }
+    monkeypatch.setattr(repo_config, "resolve_repo_config", lambda repo, **_k: configs[repo])
+
+    # 1) Live checkout + foreign shadow-only tracked PR -> blocked with 0 subprocesses.
+    rec_file.write_text(
+        "prs:\n  - repo: octo/foreign-shadow\n    branch: pr/a\n    state: open\n    number: 12\n",
+        encoding="utf-8",
+    )
+    ns_rev = argparse.Namespace(
+        command="review", repo=None, config=None, dry_run=False,
+        claimant_dir=str(wt_dir), event="APPROVED", worktree_id=None, project=None,
+    )
+    with pytest.raises(ShadowOnlyMutationBlockedError):
+        preflight_native_mutation(ns_rev, launch=["/fake/agent-worktrees"])
+
+    # 2) Shadow checkout + foreign live tracked PR -> allowed with 0 subprocesses.
+    configs[""] = ResolvedRepoConfig(repo="octo/checkout-shadow", protocol="github", perspective="author", shadow_only=True, project="myproj", source="inrepo")
+    rec_file.write_text(
+        "prs:\n  - repo: octo/foreign-live\n    branch: pr/b\n    state: open\n    number: 13\n",
+        encoding="utf-8",
+    )
+    preflight_native_mutation(ns_rev, launch=["/fake/agent-worktrees"])
+
+
 

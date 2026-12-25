@@ -123,6 +123,33 @@ def _forward_completed(proc: subprocess.CompletedProcess[str]) -> int:
     return int(proc.returncode)
 
 
+def resolve_active_pr_info(
+    args: argparse.Namespace,
+    prefix: list[str],
+    run_kwargs: dict[str, Any],
+) -> tuple[str, str, bool] | None:
+    """Read the current worktree's active tracked PR ``(repo, branch, is_terminal)`` without live I/O."""
+    argv: list[str] = [*prefix, "pr-status"]
+    worktree_id = getattr(args, "worktree_id", None)
+    if worktree_id:
+        argv.append(str(worktree_id))
+    argv.extend(["--no-live", "--json"])
+    proc = run_command(argv, timeout=30.0, **run_kwargs)
+    if proc.returncode != 0:
+        return None
+    try:
+        payload = json.loads(proc.stdout)
+    except ValueError:
+        return None
+    if not isinstance(payload, dict) or not payload.get("has_pr"):
+        return None
+    repo = str(payload.get("repo") or "").strip()
+    branch = str(payload.get("branch") or "").strip()
+    state = str(payload.get("state") or "").strip().lower()
+    is_terminal = state not in {"creating", "open", ""}
+    return repo, branch, is_terminal
+
+
 def resolve_active_pr(
     args: argparse.Namespace,
     prefix: list[str],
@@ -243,7 +270,7 @@ def run_worktree_create(
                 argv.append(flag)
         from .shadow_only import preflight_native_mutation
 
-        preflight_native_mutation(eff_args, launch=prefix)
+        preflight_native_mutation(eff_args, launch=prefix, worktree_create=True)
         proc = run_command(argv, timeout=_DEFAULT_TIMEOUT_S, **run_kwargs)
         if proc.returncode == 0 and json_mode:
             try:
@@ -567,6 +594,7 @@ def run_worktree_simple(
     *,
     prefix_factory: Callable[[], list[str]] | None = None,
     command_resolver: Callable[[], str] | None = None,
+    preflight_done: bool = False,
 ) -> int:
     """Run worktree-context ``ready``, ``nudge``, ``complete``, ``abandon``, ``cursor``,
     ``diff``, ``threads``, ``comment``, ``review``, ``bar``, ``rounds``, ``research``, ``set``."""
@@ -578,6 +606,10 @@ def run_worktree_simple(
             args, prefix_factory=prefix_factory, command_resolver=command_resolver,
         )
         argv = _build_simple_argv(cmd, args, prefix, run_kwargs)
+        if not preflight_done and cmd in ("comment", "review", "ready", "nudge", "abandon"):
+            from .shadow_only import preflight_native_mutation
+
+            preflight_native_mutation(args, launch=prefix)
         proc = run_command(argv, timeout=120.0, **run_kwargs)
         if (
             cmd == "review"
