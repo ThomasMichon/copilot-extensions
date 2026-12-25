@@ -533,7 +533,7 @@ def merged_content_exceeds(
     record: tracking.WorktreeRecord, content_ref: str | None, upstream: str | tuple[str, ...],
     *, cwd: str, repo: Any, upstream_overrides: dict[str, str] | None = None,
 ) -> bool:
-    """Check the boundary, retrying with a refreshed active PR head on refusal."""
+    """Check the boundary, retrying with refreshed merged PR heads on refusal."""
     def exceeds() -> bool:
         return content_exceeds_merged_head_any(
             record, content_ref, upstream, cwd=cwd, repo=repo, upstream_overrides=upstream_overrides,
@@ -542,7 +542,11 @@ def merged_content_exceeds(
     with one_read_per_pr():
         if not exceeds():
             return False
-        if record.pr is not None and refresh_merged_head(record.pr, repo):
+        entries = [record.pr] + [
+            p for p in (getattr(record, "prs", None) or [])
+            if p is not record.pr and getattr(p, "state", "") == "merged"
+        ]
+        if any(refresh_merged_head(entry, repo) for entry in entries if entry is not None):
             return exceeds()
         return True
 

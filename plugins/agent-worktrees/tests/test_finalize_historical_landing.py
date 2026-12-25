@@ -180,3 +180,41 @@ def test_historical_landing_target_during_ref_lock_fallback(split_target: SplitT
     assert ok is (override == "verified"), message
     if override in ("absent", "failed"):
         assert message is not None and "merge boundary can't be verified" in message
+
+
+@pytest.mark.parametrize("mode", ["tracked-branch", "checked-out-branch"])
+def test_protected_or_checked_out_historical_branch_refreshes_stale_head_without_widening_bases(
+    split_target: SplitTarget, mode: str,
+) -> None:
+    """A protected or checked-out historical branch refreshes its stale recorded
+    merged head so shared-base validation passes after a raw push + squash merge,
+    without gaining access to the historical PR's separate landing target."""
+    s = split_target
+    _git("checkout", "-q", s.old.branch, cwd=s.clone)
+    _git("reset", "-q", "--hard", s.old.head_sha, cwd=s.clone)
+    _commit(s.clone, "raw-push.txt", "raw pushed commit\n")
+    pushed_head = _git("rev-parse", "HEAD", cwd=s.clone)
+    if mode == "tracked-branch":
+        _git("checkout", "-q", ACTIVE_REF, cwd=s.clone)
+        s.record.branch = s.old.branch
+    s.provider.pulls[6] = PullResult(
+        state="merged", merged=True, head_sha=pushed_head, base_ref="refs/heads/main",
+    )
+
+    ok, message, _ = finalize_landing.pr_content_landed(
+        s.record, s.repo, ACTIVE_REF, cwd=s.cwd,
+    )
+    assert ok is True, message
+    assert s.old.head_sha == pushed_head
+
+    # Even with a refreshed head, a commit beyond pushed_head that only exists
+    # on origin/main must still refuse on a protected or checked-out branch.
+    if mode == "checked-out-branch":
+        _git("reset", "-q", "--hard", s.old_target, cwd=s.clone)
+    else:
+        _git("branch", "-f", s.old.branch, s.old_target, cwd=s.clone)
+    ok_after, msg_after, _ = finalize_landing.pr_content_landed(
+        s.record, s.repo, ACTIVE_REF, cwd=s.cwd,
+    )
+    assert ok_after is False
+    assert msg_after is not None and "origin/main" not in msg_after
