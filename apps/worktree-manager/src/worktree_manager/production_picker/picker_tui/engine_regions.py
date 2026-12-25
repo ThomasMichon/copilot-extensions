@@ -114,7 +114,7 @@ class RegionHost(Protocol):
 
 
 def _worktree_fingerprint(rows: Sequence[Record]) -> _RowFingerprints:
-    fields = ("id", "title", "state", "age_secs", "used_at", "used", "sess",
+    fields = ("id", "title", "state", "pr_session_active", "age_secs", "used_at", "used", "sess",
               "activity", "live_intent", "live_rest", "status_markers",
               "_manager_scope", "_manager_scope_state")
     return tuple(
@@ -618,8 +618,8 @@ class _PickerNativeData(OptionList):
         Applies only when the signature delta is *content-only*: the pivot is
         Worktrees, every field except ``fp`` (index 12) is unchanged, the row
         COUNT and ORDER (the ``fp`` id sequence) are unchanged, and -- the
-        safety condition that matters most -- no differing row's ``state``
-        field itself changed. A state change can move a row into a different
+        safety condition that matters most -- no differing row's state or PR
+        session activity changed. Either can move a row into a different
         section (Active/Recent/Completed), which shifts the index of every
         row after it in the rebuilt option list; this fast path can only ever
         be correct for a pure content edit that leaves every row exactly
@@ -642,9 +642,7 @@ class _PickerNativeData(OptionList):
         changed = [i for i in range(len(old_fp)) if old_fp[i] != new_fp[i]]
         if not changed:
             return False
-        # No differing row may have changed STATE (fp index 2 within each
-        # per-row tuple) -- see the docstring above.
-        if any(old_fp[i][2] != new_fp[i][2] for i in changed):
+        if any(old_fp[i][2:4] != new_fp[i][2:4] for i in changed):
             return False
         scr = self._screen
         W = scr.size.width or 100

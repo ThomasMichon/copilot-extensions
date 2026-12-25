@@ -5,7 +5,7 @@
   binding/handoff lineage, and clean source-control finalization.
 - **Scope:** branch (worktree-lifetime authority; child of [agent-fabric](../../agent-fabric/README.md))
 - **Status:** Active
-- **Last revised:** 2026-12-12
+- **Last revised:** 2026-12-24
 - **Reality docs:** [`plugins/agent-worktrees/`](../../../plugins/agent-worktrees/) ·
   [`docs/INVARIANTS.md`](../../../docs/INVARIANTS.md) ·
   [`docs/COMPATIBILITY.md`](../../../docs/COMPATIBILITY.md)
@@ -55,7 +55,17 @@ settled child claims before removing a worktree. `wt job run/status/collect`
 wraps multi-step outer scripts so arbitrary batch artifacts attach to the parent
 worktree's claim ledger automatically.
 
+Unsettled outbound PRs and PRs attached to child worktrees are obligations.
+They remain visible through claims and drive claims reconciliation independently
+of the parent worktree's lifecycle.
+
 ### Derived status
+
+Status describes the worktree itself. `WIP` is branch work without an open PR;
+`PR` means the worktree's own branch has been published to a still-open pull
+request, even if the checkout has more local edits. When that PR lands, the usual
+merged and finalized states apply. A closed, unmerged PR does not count as open.
+The classified list, Picker and mux status agree on this meaning.
 
 Operational worktree state is stored in a single SQLite-WAL database (`start-fresh-then-recover`
 from Git worktrees and Copilot `session-state`), eliminating multi-file lock
@@ -63,6 +73,9 @@ contention while keeping [*process-count-scales-with-services-not-sessions*](../
 
 ## Non-Goals / Boundaries
 
+- **No downstream obligation in status:** An outbound or child PR changes
+  claims visibility and can block finalization, but never changes the
+  worktree's own status.
 - **Not a PR forge engine:** Pull-request operations converge into
   [`agent-pull-requests`](../agent-pull-requests/README.md), with `agent-worktrees`
   retaining only PR claim gates and thin forwarding aliases (`docs/COMPATIBILITY.md`).

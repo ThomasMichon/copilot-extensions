@@ -11,6 +11,8 @@ from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any
 
+from machine_transport import LocalExecutionContext
+
 from . import config as cfg
 from . import project_state, record_io, registry_paths, tracking
 from .worktree_data_contract import (
@@ -109,6 +111,8 @@ def _canonical_record(
     root: Path,
     worktree_id: str,
     project: str,
+    *,
+    reporting_context: LocalExecutionContext | None = None,
 ) -> tracking.WorktreeRecord | None:
     directory = root / "worktrees"
     if _directory(directory, optional=True) is None:
@@ -126,7 +130,24 @@ def _canonical_record(
             raise WorktreeDataError(
                 "identity-conflict", "canonical repository does not match selected project"
             )
-        return tracking.parse_record_data(mapping, path=path)
+        if reporting_context is not None:
+            # Retired labels can veto local admission, but cannot prove locality.
+            if "platform" in mapping and mapping["platform"] != reporting_context.environment:
+                raise WorktreeDataError("identity-conflict", "canonical record names a different execution platform")
+            if "machine" in mapping:
+                machine = mapping["machine"]
+                allowed_machines = {
+                    value.casefold()
+                    for value in (
+                        reporting_context.machine,
+                        reporting_context.execution_machine,
+                        reporting_context.hostname,
+                    )
+                    if value
+                }
+                if not isinstance(machine, str) or machine.casefold() not in allowed_machines:
+                    raise WorktreeDataError("identity-conflict", "canonical record names a different execution machine")
+        return tracking.parse_record_data(mapping, path=path, reporting_context=reporting_context)
     except WorktreeDataError:
         raise
     except Exception as error:

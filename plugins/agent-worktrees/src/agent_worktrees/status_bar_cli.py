@@ -145,6 +145,7 @@ _SEGMENT_STYLE: dict[git_ops.WorktreeState, tuple[str, str]] = {
 _DESCRIPTOR_STYLE_BG: dict[str, str] = {
     "final": "colour034",  # green -- same as legacy FINAL
     "merged-blocked": "colour208",  # orange -- landed but blocked
+    "pr": "colour069",  # blue-violet -- published and open
     "active": "colour039",
     "dirty": "colour160",
     "wip": "colour178",
@@ -527,7 +528,8 @@ def _render_status_segment(
     ``prune.assemble_closure_descriptor``), ``UNUSED`` (clean, no work and
     no conversation since the fork point), ``CONVO`` (clean, no commits but
     the session held conversation turns -- annotated with the turn count),
-    ``WIP`` (clean, commits ahead whose content is not yet upstream),
+    ``WIP`` (clean, commits ahead without an open PR), ``PR`` (the worktree's
+    own published pull request is still open),
     ``ORPHAN`` (no merge base with upstream). ``<markers>`` is the
     descriptor's compact `` C<N>``/`` F<N>`` suffix -- held-claim / open-
     follow-up counts, present on ANY state (not just MERGED) when a
@@ -652,7 +654,7 @@ def _render_status_segment(
         display_style = descriptor.presentation["style"]
         bg = _DESCRIPTOR_STYLE_BG.get(display_style, "colour238")
         block_label = descriptor.display_compact
-        tag = f" {turns}\U0001f4ac" if refined_state == git_ops.WorktreeState.CONVO else sync
+        tag = f" {turns}\U0001f4ac" if descriptor.presentation["label"] == "CONVO" else sync
     else:
         # No tracking record -- held claims/follow-ups/disposition are
         # unknowable, so this falls back to the legacy raw-state label. A

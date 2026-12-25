@@ -23,9 +23,10 @@ from typing import TypedDict
 
 DESCRIPTOR_VERSION = 2
 QUALIFIED_STYLES = {
-    "DIRTY*": "dirty", "WIP*": "wip", "PR*": "merged-blocked", "MERGED*": "merged-blocked",
+    "DIRTY*": "dirty", "WIP*": "wip", "MERGED*": "merged-blocked",
 }
 LANDED_CHECKOUT_DISPLAY_LABELS = frozenset({"FINAL", "MERGED", *QUALIFIED_STYLES})
+PUBLICATION_DISPLAY_LABELS = LANDED_CHECKOUT_DISPLAY_LABELS | {"PR"}
 
 
 class _FinalizedDisplay(TypedDict, total=False):
