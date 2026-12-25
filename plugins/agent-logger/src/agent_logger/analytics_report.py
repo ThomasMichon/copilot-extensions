@@ -14,6 +14,7 @@ from agent_logger.analytics_aggregate import (
     aggregate_tools,
     slice_session_for_window,
 )
+from agent_logger.analytics_behavior import aggregate_behavior
 from agent_logger.analytics_daily import DAILY_SCHEMA_VERSION
 from agent_logger.analytics_pricing import RateCard, parse_iso_timestamp
 
@@ -100,6 +101,7 @@ def build_report(
     index_rate_card = index_data.get("rate_card")
 
     filtered: list[dict[str, Any]] = []
+    filtered_lifetime: list[dict[str, Any]] = []
     window_scoped = bool(since or until)
     for raw_doc in raw_sessions:
         if machine and raw_doc.get("machine") != machine:
@@ -120,6 +122,7 @@ def build_report(
             if t_n < min_turns:
                 continue
         filtered.append(doc)
+        filtered_lifetime.append(raw_doc)
 
     wall_ms = sum(
         float((d.get("turns") or {}).get("wall_duration_ms") or 0.0) for d in filtered
@@ -190,6 +193,7 @@ def build_report(
     guidance = aggregate_guidance(filtered)
     tools = aggregate_tools(filtered)
     charters = aggregate_charters(filtered, rate_card=rate_card)
+    behavior = aggregate_behavior(filtered_lifetime, rate_card=rate_card)
 
     storage_counts: Counter[str] = Counter()
     codec_counts: Counter[str] = Counter()
@@ -301,6 +305,7 @@ def build_report(
             "usage_and_active_time": "window-sliced" if window_scoped else "full-session",
             "guidance_ingestion": "window-sliced" if window_scoped else "full-session",
             "tools_and_subagents": "session-lifetime",
+            "behavior": "session-lifetime",
         },
         "rate_card": rate_card.source_label if rate_card else index_rate_card,
         "session_count": len(filtered),
@@ -332,6 +337,7 @@ def build_report(
             "tools": tools["tools"][:top],
         },
         "top_charters": charters[:top],
+        "behavior": behavior,
         "coverage": coverage,
         "comparison": comparison,
     }
@@ -532,6 +538,63 @@ def render_markdown_report(report: dict[str, Any]) -> str:
             f"| $/API-min | {_fmt_usd(b['totals']['usd_per_api_minute'])} "
             f"| {_fmt_usd(a['totals']['usd_per_api_minute'])} "
             f"| {_fmt_delta(d['usd_per_api_minute'])} |"
+        )
+        lines.append("")
+
+    beh = report.get("behavior")
+    if isinstance(beh, dict) and int(beh.get("sessions_with_behavior") or 0) > 0:
+        cs = beh.get("cache_stability") or {}
+        ms = beh.get("model_switches") or {}
+        hi = beh.get("human_interruptions") or {}
+        co = beh.get("code_output") or {}
+        fr = beh.get("friction") or {}
+        oc = beh.get("operator_cadence") or {}
+        do = beh.get("dangling_obligations") or {}
+        lines.append("## Behavioral Signals (v3)\n")
+        lines.append(
+            f"- **Cache stability:** {int(cs.get('cache_break_count') or 0):,} breaks "
+            f"| est. wasted cache-write tokens: "
+            f"{_fmt_int(cs.get('estimated_wasted_cache_write_tokens'))}"
+        )
+        lines.append(
+            f"- **Model switches:** {int(ms.get('switch_count') or 0):,} model switches "
+            f"({int(ms.get('sessions_with_switch') or 0):,} sessions), "
+            f"{int(ms.get('effort_switch_count') or 0):,} effort switches"
+        )
+        lines.append(
+            f"- **Human interruptions:** {int(hi.get('ask_user_count') or 0):,} `ask_user` "
+            f"({int(hi.get('ask_user_in_autopilot_count') or 0):,} in autopilot), "
+            f"{int(hi.get('operator_denial_count') or 0):,} denials"
+        )
+        lines.append(
+            f"- **Code output:** {int(co.get('files_modified_count') or 0):,} files "
+            f"(+{int(co.get('lines_added') or 0):,}/-{int(co.get('lines_removed') or 0):,}), "
+            f"{int(co.get('zero_code_change_high_spend_sessions') or 0):,} "
+            f"zero-code high-spend sessions"
+        )
+        lines.append(
+            f"- **Friction:** {int(fr.get('warnings_total') or 0):,} warnings, "
+            f"{int(fr.get('errors_total') or 0):,} errors, "
+            f"{int(fr.get('sandbox_denial_count') or 0):,} sandbox / "
+            f"{int(fr.get('permission_denial_count') or 0):,} permission denials, "
+            f"{int(fr.get('shell_nonzero_exits') or 0):,}/{int(fr.get('shell_calls') or 0):,} "
+            f"non-zero shells, {int(fr.get('refusal_pretag_count') or 0):,} refusal / "
+            f"{int(fr.get('false_blocker_pretag_count') or 0):,} false-blocker pre-tags"
+        )
+        lines.append(
+            f"- **Operator cadence:** {int(oc.get('human_message_count') or 0):,} human prompts "
+            f"({int(oc.get('followup_steer_count') or 0):,} follow-ups, "
+            f"{int(oc.get('mid_turn_steering_count') or 0):,} mid-turn steers, "
+            f"{int(oc.get('short_interval_correction_bursts') or 0):,} correction bursts)"
+        )
+        lines.append(
+            f"- **Dangling obligations:** {int(do.get('uncancelled_schedule_count') or 0):,} "
+            f"uncancelled schedules, {int(do.get('failed_subagent_count') or 0):,} failed / "
+            f"{int(do.get('orphaned_subagent_count') or 0):,} orphaned subagents, "
+            f"{int(do.get('unstopped_async_shells') or 0):,} unstopped async shells, "
+            f"{int(do.get('unclosed_tool_calls') or 0):,} unclosed tools, "
+            f"{int(do.get('unclosed_turns') or 0):,} unclosed turns "
+            f"({int(do.get('ended_mid_turn_sessions') or 0):,} ended mid-turn)"
         )
         lines.append("")
 
