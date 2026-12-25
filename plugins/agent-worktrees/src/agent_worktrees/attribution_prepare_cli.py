@@ -67,6 +67,8 @@ def add_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> Non
     parser.add_argument("--source-root", type=Path, help="Exact managed producer root; requires comment-origin mode and absolute --config")
     parser.add_argument("--capabilities", action="store_true", help="Discover comment-origin support without resolving source or configuration")
     parser.add_argument("--recovery-opening-head", help=argparse.SUPPRESS)
+    parser.add_argument("--recovery-number", type=int, help=argparse.SUPPRESS)
+    parser.add_argument("--recovery-repo", help=argparse.SUPPRESS)
 
 
 def prepare_comment_origin(
@@ -153,11 +155,17 @@ def cmd_attribution_prepare(args: argparse.Namespace) -> int:
         source_root = getattr(args, "source_root", None)
         capabilities = getattr(args, "capabilities", False)
         recovery_head = getattr(args, "recovery_opening_head", None)
+        recovery_number = getattr(args, "recovery_number", None)
+        recovery_repo = getattr(args, "recovery_repo", None)
         if recovery_head is not None and (
             comment_origin or args.body_file or args.tag or args.omit_source or not args.json
             or re.fullmatch(r"[0-9a-f]{40}", recovery_head) is None or recovery_head == "0" * 40
+            or type(recovery_number) is not int or recovery_number <= 0
+            or not isinstance(recovery_repo, str) or not recovery_repo
         ):
             raise ValueError("invalid attribution recovery marker request")
+        if recovery_head is None and (recovery_number is not None or recovery_repo is not None):
+            raise ValueError("recovery target requires an opening head")
         if comment_origin and (args.body_file or args.tag or args.omit_source):
             raise ValueError("comment origin cannot compose a PR body, tag or omission override")
         if not comment_origin and visibility is not None:
@@ -217,15 +225,35 @@ def cmd_attribution_prepare(args: argparse.Namespace) -> int:
             return 0
         root = Path(record.worktree_path).resolve()
         if recovery_head is not None:
+            from .pr_creation_state import opening_plaintext_was_reserved
+
+            assert isinstance(recovery_repo, str)
             if cwd.resolve() != root or config.default_repo.pr.source_attribution is not True:
                 raise ValueError("recovery marker requires the exact source root and plaintext policy")
             if not record.execution_machine:
                 raise ValueError("recovery marker requires recorded execution machine identity")
+            matches = [
+                pr for pr in record.prs
+                if pr.repo.casefold() == recovery_repo.casefold() and pr.number == recovery_number
+                and pr.provider == "gitea" and pr.state == "open"
+            ]
+            if len(matches) != 1:
+                raise ValueError("recovery marker requires one exact open tracked PR")
+            pr = matches[0]
+            stamped = (
+                pr.attribution_mode == "true" and pr.attribution_explicit
+                and pr.creation.get("unattributed_opening_policy") == "plaintext"
+                and pr.creation.get("unattributed_opening_head") == recovery_head
+                and pr.creation.get("unattributed_opening_number") == str(recovery_number)
+                and pr.creation.get("unattributed_opening_url") == pr.url
+            )
+            if not stamped and not opening_plaintext_was_reserved(record, pr):
+                raise ValueError("recovery marker requires PR-specific plaintext policy from original creation")
             # The opening session is not inferred from the session doing the repair.
             marker = attribution.build_marker(
                 record.worktree_id, machine=record.execution_machine, head=recovery_head,
             )
-            print(json.dumps({"version": 1, "marker": marker, "attributed": True}))
+            print(json.dumps({"version": 1, "marker": marker, "attributed": True, "opening_plaintext": True}))
             return 0
         body = args.body_file.read_text(encoding="utf-8") if args.body_file else ""
         head = git_ops.git(

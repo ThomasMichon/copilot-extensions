@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import subprocess
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -14,6 +16,7 @@ import pytest
 from agent_pull_requests import __main__ as cli
 from agent_pull_requests import attribution_recovery as recovery
 from agent_pull_requests import protocol_gitea
+from agent_pull_requests.attribution_recovery_proof import RecoveryRefusal
 from agent_pull_requests.native_command import run_observation_command
 from agent_pull_requests.protocol_base import ProtocolError, ResolvedToken
 
@@ -58,6 +61,7 @@ assert pr['body'].splitlines().count({_MARKER!r}) == 1
 _ARGS = [
     "attribution", "recover", "--repo", _REPO, "--number", "7", "--worktree", "fixture",
     "--checker", "check.py", "--checker-workflow", _WORKFLOW, "--required-check", _CONTEXT,
+    "--checker-image", "sha256:" + "d" * 64,
 ]
 
 
@@ -77,6 +81,7 @@ class Forge:
     status_check_required: bool = True
     plaintext_at_open: bool = True
     modified_checker_on_head: bool = False
+    edit_title_during_preflight: bool = False
 
     def http(
         self, method: str, url: str, *, headers: dict[str, str], json_body: dict[str, Any] | None = None,
@@ -122,8 +127,6 @@ class Forge:
         }), encoding="utf-8")
 
     def file(self, path: str, ref: str) -> dict[str, str]:
-        if path == ".copilot-extensions/agent-worktrees/config.yaml":
-            return {"content": f"pr:\n  source_attribution: {str(self.plaintext_at_open).lower()}\n"}
         if path == _WORKFLOW:
             return {"content": _WORKFLOW_CONTENT}
         assert path == "check.py"
@@ -171,7 +174,8 @@ def forge(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Forge:
             "worktree_id": "fixture", "worktree_path": str(root), "repo": "app",
             "resources": [{"kind": "pr", "state": "active", "ref": _URL}],
             "prs": [{"repo": _REPO, "number": 7, "url": _URL, "branch": "topic",
-                     "state": "open", "provider": "gitea", "head_sha": _HEAD, "attribution_mode": "true"}],
+                     "state": "open", "provider": "gitea", "head_sha": _HEAD,
+                     "attribution_mode": "true", "attribution_explicit": True}],
         },
     )
     instance.save_record()
@@ -191,13 +195,31 @@ def forge(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Forge:
     def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         if argv[0] == "fixture-worktrees":
             assert argv[1:] == ["--project", "app", "attribution-prepare", "--json",
-                                "--recovery-opening-head", _OPENING]
+                                "--recovery-opening-head", _OPENING, "--recovery-number", "7",
+                                "--recovery-repo", _REPO]
             return subprocess.CompletedProcess(argv, 0, json.dumps({
                 "version": 1, "attributed": True, "marker": _MARKER,
+                "opening_plaintext": instance.plaintext_at_open,
             }))
         return run_observation_command(argv, **kwargs)
 
+    def fake_sandbox(image: str, code: bytes, event: dict[str, Any]) -> str:
+        assert image == "sha256:" + "d" * 64
+        checker_path, event_path = tmp_path / "checker.py", tmp_path / "checker-event.json"
+        checker_path.write_bytes(code)
+        event_path.write_text(json.dumps(event), encoding="utf-8")
+        result = run_observation_command(
+            [sys.executable, "-I", str(checker_path)], timeout=15, cwd=tmp_path,
+            env={"HOME": str(home), "GITHUB_EVENT_PATH": str(event_path)}, max_stdout_bytes=8192,
+        )
+        if result.returncode:
+            raise RecoveryRefusal("The required CI attribution checker rejected the proposed description")
+        if instance.edit_title_during_preflight:
+            instance.pull["title"] = "Concurrent title"
+        return hashlib.sha256(code).hexdigest()
+
     monkeypatch.setattr(recovery, "run_observation_command", run)
+    monkeypatch.setattr(recovery, "check_isolated", fake_sandbox)
     return instance
 
 
@@ -247,15 +269,22 @@ def test_write_does_not_retry_or_echo_provider_content(
         assert _MARKER in forge.pull["body"]
 
 
-@pytest.mark.parametrize("reason", [
-    "no_claim", "no_opening", "wrong_action", "ambiguous", "older", "public", "checker", "untrusted_checker",
-    "no_revision", "different_author", "released", "frozen_false", "frozen_codename", "legacy_non_plaintext",
-    "status_not_required", "unrelated_checker", "foreign_event",
+@pytest.mark.parametrize("reason,detail", [
+    ("no_claim", "unique active PR claim"), ("no_opening", "marker was absent"),
+    ("wrong_action", "does not match this PR's identity"), ("ambiguous", "opening head is ambiguous"),
+    ("older", "revision contract"), ("public", "configured private repository"),
+    ("checker", "checker rejected"), ("untrusted_checker", "identical workflow and checker"),
+    ("no_revision", "native content revision"), ("different_author", "authenticated author"),
+    ("released", "unique active PR claim"), ("frozen_false", "frozen attribution policy"),
+    ("frozen_codename", "frozen attribution policy"), ("legacy_non_plaintext", "frozen attribution policy"),
+    ("backfilled", "PR-specific plaintext policy"), ("status_not_required", "require the selected CI status"),
+    ("unrelated_checker", "unique isolated Python entry point"),
+    ("foreign_event", "does not match this PR's identity"),
 ])
 def test_refusals_do_not_write(
-    forge: Forge, capsys: pytest.CaptureFixture[str], reason: str,
+    forge: Forge, capsys: pytest.CaptureFixture[str], reason: str, detail: str,
 ) -> None:
-    args = [*_ARGS, "--confirm", "--expected-revision", "2", "--confirmation", "unused"]
+    args = [*_ARGS, "--dry-run"]
     if reason != "no_opening":
         args += ["--opening-event", str(forge.event_path)]
     if reason == "no_claim":
@@ -286,6 +315,7 @@ def test_refusals_do_not_write(
         forge.record["prs"][0]["attribution_mode"] = reason.removeprefix("frozen_")
     elif reason == "legacy_non_plaintext":
         del forge.record["prs"][0]["attribution_mode"]
+    elif reason == "backfilled":
         forge.plaintext_at_open = False
     elif reason == "status_not_required":
         forge.status_check_required = False
@@ -298,7 +328,7 @@ def test_refusals_do_not_write(
     forge.save_record()
     assert cli.main(args) == 2
     assert forge.writes == []
-    assert json.loads(capsys.readouterr().err)["error"]
+    assert detail in json.loads(capsys.readouterr().err)["error"]
 
 
 def test_closed_circuit_managed_creation_receipt_can_supply_opening_head(
@@ -315,13 +345,16 @@ def test_closed_circuit_managed_creation_receipt_can_supply_opening_head(
     assert not forge.writes
 
 
-def test_legacy_record_requires_committed_plaintext_policy_at_opening(
+def test_title_only_edit_after_preflight_refuses_without_a_write(
     forge: Forge, capsys: pytest.CaptureFixture[str],
 ) -> None:
-    del forge.record["prs"][0]["attribution_mode"]
-    forge.save_record()
-    assert cli.main([*_ARGS, "--opening-event", str(forge.event_path)]) == 0
-    assert json.loads(capsys.readouterr().out)["opening_head"] == _OPENING
+    args = [*_ARGS, "--opening-event", str(forge.event_path), "--expected-revision", "2"]
+    assert cli.main(args) == 0
+    preview = json.loads(capsys.readouterr().out)
+    forge.edit_title_during_preflight = True
+    assert cli.main([*args, "--confirm", "--confirmation", preview["confirmation"]]) == 2
+    assert "changed during verification" in capsys.readouterr().err
+    assert not forge.writes
 
 
 def test_fenced_source_example_is_not_an_existing_marker(

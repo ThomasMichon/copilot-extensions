@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -117,7 +116,7 @@ def _read_receipt(path: Path) -> tuple[dict[str, Any], str]:
 
 def opening_event_proof(
     event_path: Path, live: dict[str, Any], repo_id: int,
-) -> tuple[str, str, str]:
+) -> tuple[str, str]:
     event, digest = _read_receipt(event_path)
     opened = mapping(event.get("pull_request"))
     opened_head = mapping(opened.get("head"))
@@ -138,7 +137,7 @@ def opening_event_proof(
     if not isinstance(original_body, str):
         raise RecoveryRefusal("Opening event does not show a description without source attribution")
     require_missing_source(original_body)
-    return sha(opened_head.get("sha")), digest, sha(mapping(opened.get("base")).get("sha"))
+    return sha(opened_head.get("sha")), digest
 
 
 def _original_create_proof(
@@ -162,7 +161,6 @@ def _original_create_proof(
 def prove(
     record: dict[str, Any], live: dict[str, Any], *, repo: str, number: int, repo_id: int,
     url: str, event_path: Path | None, creation_path: Path | None,
-    opening_policy: Callable[[str], bool],
 ) -> tuple[str, str, str]:
     """Return original head, evidence kind, and fingerprint; never use the live tip."""
     expected_url = url_key(url)
@@ -200,16 +198,13 @@ def prove(
     if len(active_claims) != 1:
         raise RecoveryRefusal("Worktree lacks a unique active PR claim")
     mode = entry.get("attribution_mode")
-    if mode not in (None, "", "true"):
+    if mode != "true" or entry.get("attribution_explicit") is not True:
         raise RecoveryRefusal("The PR's frozen attribution policy does not allow plaintext recovery")
-    opening_base = ""
     if event_path is not None:
-        head, fingerprint, opening_base = opening_event_proof(event_path, live, repo_id)
+        head, fingerprint = opening_event_proof(event_path, live, repo_id)
         candidates.append((head, "retained-opened-event", fingerprint))
     if not candidates:
         raise RecoveryRefusal("Original opening evidence does not establish that the marker was absent")
-    if mode != "true" and (not opening_base or not opening_policy(opening_base)):
-        raise RecoveryRefusal("Legacy PR needs an opened event with plaintext policy at its original base")
     if creation_path is not None:
         head, fingerprint = _original_create_proof(
             creation_path, record, repo=repo, number=number, branch=branch, url=url,

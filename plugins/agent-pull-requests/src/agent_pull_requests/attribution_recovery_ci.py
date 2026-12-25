@@ -5,14 +5,13 @@ from __future__ import annotations
 import hashlib
 import re
 from pathlib import Path
-from typing import Any
 
 import yaml
 
 from .attribution_recovery_proof import RecoveryRefusal, mapping
-from .protocol_base import ProtocolError, ResolvedToken
+from .protocol_base import ResolvedToken
 from .protocol_gitea import GiteaProtocolDriver
-from .repo_config import ResolvedRepoConfig, _INREPO_CANDIDATES
+from .repo_config import ResolvedRepoConfig
 
 _FILE_LIMIT = 65_536
 _PYTHON_STEP = re.compile(
@@ -96,21 +95,3 @@ def checker_code(
         _paired_file(driver, config, token, checker, head=head, base=base),
         hashlib.sha256(workflow_bytes).hexdigest(),
     )
-
-
-def opening_policy_was_plaintext(
-    driver: GiteaProtocolDriver, config: ResolvedRepoConfig, token: ResolvedToken, base: str,
-) -> bool:
-    for path in _INREPO_CANDIDATES:
-        try:
-            raw = _forge_file(driver, config, token, path, base)
-        except ProtocolError as exc:
-            if exc.http_status == 404:
-                continue
-            return False
-        try:
-            policy: dict[str, Any] = mapping(yaml.safe_load(raw))
-        except yaml.YAMLError:
-            return False
-        return mapping(policy.get("pr")).get("source_attribution") is True
-    return False

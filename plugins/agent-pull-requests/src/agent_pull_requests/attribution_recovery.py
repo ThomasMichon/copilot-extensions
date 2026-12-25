@@ -5,18 +5,17 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import os
 import re
 import subprocess
 import sys
-import tempfile
 from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
-from .attribution_recovery_ci import checker_code, opening_policy_was_plaintext
+from .attribution_checker_sandbox import check_isolated
+from .attribution_recovery_ci import checker_code
 from .attribution_recovery_proof import (
     FIELD, RecoveryRefusal, mapping, prove, require_missing_source, sha, source_record, target_url, url_key,
 )
@@ -60,7 +59,7 @@ def _require_revision_support(version: object) -> None:
 
 def _live_pr(
     data: dict[str, Any], *, number: int, url: str, repo_id: int, author: dict[str, Any],
-) -> tuple[str, int, str, str]:
+) -> tuple[str, int, str, str, str]:
     head, base = mapping(data.get("head")), mapping(data.get("base"))
     poster = mapping(data.get("user"))
     if (
@@ -74,14 +73,16 @@ def _live_pr(
         or poster.get("id") != author["id"] or poster.get("login") != author["login"]
     ):
         raise RecoveryRefusal("Recovery requires an open same-repository PR owned by the authenticated author")
-    body, rev = data.get("body"), data.get("content_version")
-    if not isinstance(body, str) or type(rev) is not int or rev < 0:
-        raise RecoveryRefusal("PR body or its native content revision is unavailable")
+    body, rev, title = data.get("body"), data.get("content_version"), data.get("title")
+    if not isinstance(body, str) or type(rev) is not int or rev < 0 or not isinstance(title, str):
+        raise RecoveryRefusal("PR title, body or native content revision is unavailable")
     require_missing_source(body)
-    return body, rev, sha(head.get("sha")), sha(base.get("sha"))
+    return body, rev, sha(head.get("sha")), sha(base.get("sha")), title
 
 
-def _marker(args: argparse.Namespace, root: Path, project: str, opening_head: str) -> str:
+def _marker(
+    args: argparse.Namespace, root: Path, project: str, repo: str, number: int, opening_head: str,
+) -> str:
     try:
         prefix = resolve_worktrees_prefix(
             args, prefix_factory=(None if args.worktrees_command else args.prefix_factory),
@@ -89,7 +90,8 @@ def _marker(args: argparse.Namespace, root: Path, project: str, opening_head: st
         )
         proc = run_observation_command(
             [*prefix, "--project", project, "attribution-prepare", "--json",
-             "--recovery-opening-head", opening_head],
+             "--recovery-opening-head", opening_head,
+             "--recovery-number", str(number), "--recovery-repo", repo],
             cwd=root, timeout=30, max_stdout_bytes=8192,
         )
         prepared = mapping(json.loads(proc.stdout)) if proc.returncode == 0 else {}
@@ -97,35 +99,14 @@ def _marker(args: argparse.Namespace, root: Path, project: str, opening_head: st
         raise RecoveryRefusal("Selected Worktrees runtime cannot prepare a recovery marker") from None
     marker = prepared.get("marker")
     match = _MARKER.fullmatch(marker) if isinstance(marker, str) else None
-    if prepared.get("version") != 1 or prepared.get("attributed") is not True or (
-        match is None or match.groups() != (args.worktree, opening_head)
+    if (
+        prepared.get("version") != 1 or prepared.get("attributed") is not True
+        or prepared.get("opening_plaintext") is not True
+        or match is None or match.groups() != (args.worktree, opening_head)
     ):
-        raise RecoveryRefusal("Worktrees did not return the exact plaintext opening marker")
+        raise RecoveryRefusal("Worktrees did not prove PR-specific plaintext policy and the exact opening marker")
     assert isinstance(marker, str)
     return marker
-
-
-def _check(
-    trusted_bytes: bytes, event_payload: dict[str, Any],
-) -> str:
-    with tempfile.TemporaryDirectory(prefix="pr-attribution-check-") as directory:
-        scratch = Path(directory)
-        checker, event = scratch / "check.py", scratch / "event.json"
-        checker.write_bytes(trusted_bytes)
-        event.write_text(json.dumps(event_payload), encoding="utf-8")
-        env = {
-            key: directory for key in ("HOME", "USERPROFILE", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
-                                       "XDG_CACHE_HOME", "XDG_STATE_HOME", "TMP", "TEMP", "TMPDIR")
-        }
-        if os.name == "nt" and "SystemRoot" in os.environ:
-            env["SystemRoot"] = os.environ["SystemRoot"]
-        env["GITHUB_EVENT_PATH"] = str(event)
-        result = run_observation_command(
-            [sys.executable, "-I", str(checker)], cwd=scratch, env=env, timeout=15, max_stdout_bytes=8192,
-        )
-        if result.returncode:
-            raise RecoveryRefusal("The required CI attribution checker rejected the proposed description")
-    return hashlib.sha256(trusted_bytes).hexdigest()
 
 
 def _required_branch(
@@ -180,18 +161,15 @@ def _recover(args: argparse.Namespace) -> dict[str, object]:
     pull_path = f"{path}/pulls/{number}"
     live = _read(driver, pull_path, config, token)
     snapshot = _live_pr(live, number=number, url=url, repo_id=repo_id, author=actor)
-    body, revision, head, base = snapshot
+    body, revision, head, base, title = snapshot
     if args.expected_revision is not None and revision != args.expected_revision:
         raise RecoveryRefusal("PR description revision changed; run a fresh dry run")
-    def opening_policy(ref: str) -> bool:
-        return opening_policy_was_plaintext(driver, config, token, ref)
-
     evidence = prove(
         record, live, repo=repo, number=number, repo_id=repo_id, url=url, event_path=args.opening_event,
-        creation_path=args.creation_receipt, opening_policy=opening_policy,
+        creation_path=args.creation_receipt,
     )
     opening_head, proof, fingerprint = evidence
-    marker = _marker(args, root, config.project, opening_head)
+    marker = _marker(args, root, config.project, repo, number, opening_head)
     at = datetime.now(timezone.utc).isoformat(timespec="seconds")
     audit = f"Source attribution recovered by `{login}` at `{at}`; proof: `{proof}:{fingerprint}`."
     composed = f"{body}\n\n{marker}\n\n{audit}\n" if body else f"{marker}\n\n{audit}\n"
@@ -203,15 +181,16 @@ def _recover(args: argparse.Namespace) -> dict[str, object]:
         driver, config, token, head=head, base=base, workflow=args.checker_workflow,
         checker=args.checker, context=args.required_check,
     )
-    checker = _check(checker_bytes, {
+    checker = check_isolated(args.checker_image, checker_bytes, {
         "action": "edited", "number": number, "requested_reviewer": None,
         "pull_request": {**live, "body": composed, "content_version": revision + 1, "updated_at": at},
         "repository": repository, "sender": actor,
     })
     confirmation = hashlib.sha256(json.dumps([
         _RECEIPT_SCHEMA, url, repo_id, live["id"], args.worktree, actor["id"], login,
-        revision, hashlib.sha256(body.encode()).hexdigest(), head, base, evidence, marker,
+        revision, hashlib.sha256(body.encode()).hexdigest(), title, head, base, evidence, marker,
         args.required_check, args.checker_workflow.as_posix(), workflow_digest, args.checker.as_posix(), checker,
+        args.checker_image,
     ], separators=(",", ":"), ensure_ascii=True).encode()).hexdigest()
     receipt: dict[str, object] = {
         "schema": _RECEIPT_SCHEMA, "repo": repo, "number": number, "actor": login, "at": at,
@@ -234,11 +213,12 @@ def _recover(args: argparse.Namespace) -> dict[str, object]:
         or mapping(fresh.get("base")).get("ref") != base_ref
         or (root_after, path_after) != (root, record_path)
         or prove(record_after, fresh, repo=repo, number=number, repo_id=repo_id,
-                 url=url, event_path=args.opening_event, creation_path=args.creation_receipt,
-                 opening_policy=opening_policy) != evidence
+                 url=url, event_path=args.opening_event, creation_path=args.creation_receipt) != evidence
     ):
         raise RecoveryRefusal("PR or ownership evidence changed during verification; no recovery applied")
     _required_branch(driver, path, config, token, base_ref=base_ref, base=base, context=args.required_check)
+    if _marker(args, root, config.project, repo, number, opening_head) != marker:
+        raise RecoveryRefusal("Opening marker or policy changed during verification; no recovery applied")
     try:
         result = driver.update_pull(
             repo, number, body=composed, expected_content_version=revision, config=config, token=token,
@@ -285,6 +265,7 @@ def add_parser(
     parser.add_argument("--checker", type=Path, required=True, help="Repository-relative Python checker used by required CI")
     parser.add_argument("--checker-workflow", type=Path, required=True, help="Repository-relative trusted Gitea workflow")
     parser.add_argument("--required-check", required=True, help="Exact branch-protected status posted by that workflow step")
+    parser.add_argument("--checker-image", required=True, help="Approved local Linux Python image by sha256 image ID")
     parser.add_argument("--opening-event", type=Path, help="Absolute path to a retained original native PR-opened event")
     parser.add_argument("--creation-receipt", type=Path, help="Absolute path to an original Worktrees create-pr JSON result")
     parser.add_argument("--worktrees-command", help="Absolute command for a compatible Worktrees runtime")

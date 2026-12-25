@@ -1,0 +1,82 @@
+"""Execute a preflight checker in a pinned local Linux container, with no host mounts."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import uuid
+from pathlib import Path
+from typing import Any
+
+from agent_procutil.owned_process import run_caller_owned
+
+from .attribution_recovery_proof import RecoveryRefusal
+
+_INPUT_LIMIT = 4 * 1024 * 1024
+_BOOTSTRAP = """\
+import base64, json, os, runpy, sys
+from pathlib import Path
+packet = json.load(sys.stdin)
+Path('checker.py').write_bytes(base64.b64decode(packet['code'], validate=True))
+Path('event.json').write_text(json.dumps(packet['event']), encoding='utf-8')
+os.environ['GITHUB_EVENT_PATH'] = str(Path('event.json').resolve())
+runpy.run_path('checker.py', run_name='__main__')
+"""
+
+
+def check_isolated(image: str, code: bytes, event: dict[str, Any]) -> str:
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", image):
+        raise RecoveryRefusal("Select an approved local Python image by its immutable sha256 image ID")
+    docker = shutil.which("docker")
+    if not docker:
+        raise RecoveryRefusal("Recovery requires a local Docker Linux checker sandbox")
+    packet = json.dumps({"code": base64.b64encode(code).decode("ascii"), "event": event})
+    if len(packet) > _INPUT_LIMIT:
+        raise RecoveryRefusal("Proposed CI event exceeds the checker sandbox input limit")
+    endpoint = "npipe:////./pipe/docker_engine" if os.name == "nt" else "unix:///var/run/docker.sock"
+    with tempfile.TemporaryDirectory(prefix="pr-checker-docker-") as directory:
+        env = {key: directory for key in ("HOME", "USERPROFILE", "DOCKER_CONFIG", "TEMP", "TMP", "TMPDIR")}
+        if os.name == "nt" and "SystemRoot" in os.environ:
+            env["SystemRoot"] = os.environ["SystemRoot"]
+
+        def docker_call(*args: str, input_text: str | None = None, timeout: int = 15) -> subprocess.CompletedProcess[Any]:
+            return run_caller_owned(
+                [docker, "--host", endpoint, *args], input_text=input_text, cwd=Path(directory),
+                env=env, timeout=timeout, max_stdout_bytes=8192, max_stderr_bytes=8192,
+            )
+
+        try:
+            inspect = docker_call("image", "inspect", "--format", "{{.Os}} {{json .Config.Volumes}}", image)
+        except (OSError, RuntimeError, subprocess.SubprocessError, ValueError):
+            raise RecoveryRefusal("Local Docker checker sandbox is unavailable") from None
+        if inspect.returncode or inspect.stdout.strip() not in ("linux null", "linux {}"):
+            raise RecoveryRefusal("The selected image is not locally installed Linux Python without declared volumes")
+        name = f"pr-checker-{uuid.uuid4().hex}"
+        try:
+            run = docker_call(
+                "run", "--rm", "--pull=never", "--name", name,
+                "--network=none", "--read-only", "--cap-drop=ALL", "--log-driver=none", "--no-healthcheck",
+                "--security-opt=no-new-privileges", "--user", "65534:65534",
+                "--pids-limit", "32", "--memory", "128m", "--cpus", "1",
+                "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=8m,mode=1777",
+                "--workdir", "/tmp", "--env", "HOME=/tmp", "--entrypoint", "python3",
+                "--interactive", image, "-I", "-c", _BOOTSTRAP,
+                input_text=packet, timeout=30,
+            )
+        except (OSError, RuntimeError, subprocess.SubprocessError, ValueError):
+            try:
+                cleanup = docker_call("rm", "--force", name)
+                if cleanup.returncode and "No such container" not in cleanup.stderr:
+                    raise OSError
+            except (OSError, RuntimeError, subprocess.SubprocessError, ValueError):
+                raise RecoveryRefusal("Checker sandbox outcome and cleanup are unconfirmed; no PR write attempted") from None
+            raise RecoveryRefusal("Checker sandbox did not finish; no PR write attempted") from None
+        if run.returncode:
+            raise RecoveryRefusal("The required CI attribution checker rejected the proposed description or could not run")
+    return hashlib.sha256(code).hexdigest()

@@ -133,22 +133,26 @@ the step declaring that status must contain exactly one isolated Python
 entry point (`python3 -I …` or the conditional `"$PYTHON" -I …` form).
 Recovery runs that checker with the native Gitea edit-event fields. Both
 workflow and checker must match the configured protected base and PR head;
-recovery never executes a changed script from the PR. Recovery also requires
+recovery never executes a changed script from the PR. Even a trusted checker
+runs in a local Linux Docker container without network, host mounts, elevated
+capabilities or host credentials. Supply the immutable image ID of an
+approved, already-installed, volume-free Python image; recovery does not
+pull an image or fall back to host execution. Recovery also requires
 an open same-repository PR, explicit plaintext policy, affirmative private
 visibility, and one active PR claim on the selected worktree.
 
 ```text
-<PR command> attribution recover --repo project/repository --number 42 --worktree <exact-id> --checker-workflow .gitea/workflows/metadata.yml --required-check checks/metadata --checker tools/check-pr-attribution.py --worktrees-command <Worktrees command> --dry-run
-<PR command> attribution recover --repo project/repository --number 42 --worktree <exact-id> --checker-workflow .gitea/workflows/metadata.yml --required-check checks/metadata --checker tools/check-pr-attribution.py --worktrees-command <Worktrees command> --confirm --expected-revision <preview-revision> --confirmation <preview-confirmation>
+<PR command> attribution recover --repo project/repository --number 42 --worktree <exact-id> --checker-workflow .gitea/workflows/metadata.yml --required-check checks/metadata --checker tools/check-pr-attribution.py --checker-image sha256:<local-image-id> --worktrees-command <Worktrees command> --dry-run
+<PR command> attribution recover --repo project/repository --number 42 --worktree <exact-id> --checker-workflow .gitea/workflows/metadata.yml --required-check checks/metadata --checker tools/check-pr-attribution.py --checker-image sha256:<local-image-id> --worktrees-command <Worktrees command> --confirm --expected-revision <preview-revision> --confirmation <preview-confirmation>
 ```
 
-Recovery honors the frozen attribution mode. Opt-out and codename modes are
-never upgraded to plaintext. The opening head and original marker absence
+Recovery requires the Worktrees creation reservation or native creation
+receipt to prove that this PR selected plaintext when opened. It does not
+trust a backfilled flag or the repository's default as proof of that decision.
+Opt-out and codename modes are never upgraded to plaintext. The opening head and original marker absence
 come from an acknowledged Worktrees creation record or a trusted, previously
 retained native `pull_request` **opened** event passed with `--opening-event
-<absolute-path>` on both calls. For legacy records without a frozen mode, the
-opened event must also identify an original base whose committed policy opted
-into plaintext. The event must match the native repository, PR URL, creation
+<absolute-path>` on both calls. The event must match the native repository, PR URL, creation
 time, author and source branch. An original `create-pr --json` result passed as
 `--creation-receipt <absolute-path>` can corroborate the opening head but
 cannot prove marker absence by itself. A reuse, dry run or later push is not an

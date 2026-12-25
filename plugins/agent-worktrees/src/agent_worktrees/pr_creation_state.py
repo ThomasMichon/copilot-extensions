@@ -6,7 +6,7 @@ import hashlib
 import json
 from dataclasses import replace
 
-from . import git_ops, pr_publication_state, pr_publish, providers, tracking
+from . import config, git_ops, pr_publication_state, pr_publish, providers, tracking
 
 CONTRACT = "agent-worktrees.pr-creation-cancellation.v1"
 _RESERVATION_KEYS = {"contract", "phase", "owner", "remote", "identity", "api_base", "binding"}
@@ -50,7 +50,7 @@ def _binding(pr: tracking.PRRecord) -> str:
     ])
 
 
-def reserve(record: tracking.WorktreeRecord, pr: tracking.PRRecord, remote: str, prcfg) -> None:
+def reserve(record: tracking.WorktreeRecord, pr: tracking.PRRecord, remote: str, prcfg: config.PRConfig) -> None:
     """Stamp only a newly allocated attempt, before any publication is possible."""
     provider = providers.get_provider(pr.provider)
     pr.creation = {
@@ -69,6 +69,17 @@ def _bound(pr: tracking.PRRecord) -> bool:
         and pr.creation.get("contract") == CONTRACT
         and all(pr.creation.get(k) for k in ("owner", "remote", "identity", "api_base"))
         and pr.creation.get("binding") == _binding(pr)
+    )
+
+
+def opening_plaintext_was_reserved(record: tracking.WorktreeRecord, pr: tracking.PRRecord) -> bool:
+    """Distinguish a pre-publication decision from attribution backfilled after opening."""
+    return (
+        pr.attribution_mode == "true" and pr.attribution_explicit
+        and _bound(pr) and pr.creation.get("owner") == owner(record)
+        and pr.creation.get("phase") == "publishing"
+        and bool(pr.number and pr.url and pr.creation.get("push_head"))
+        and pr.creation.get("push_binding") == _publication_binding(pr)
     )
 
 
@@ -107,7 +118,7 @@ def _publication_binding(pr: tracking.PRRecord) -> str:
 
 def publication_source(
     record: tracking.WorktreeRecord | None, pr: tracking.PRRecord | None,
-    remote: str, branch: str, cwd: str, prcfg,
+    remote: str, branch: str, cwd: str, prcfg: config.PRConfig | None,
 ) -> str:
     """Return only the unchanged source of a durably prepared first push."""
     if pr is None or pr.branch != branch or not pr_publication_state.unpublished(pr):
@@ -157,7 +168,7 @@ def start_publication(
     ):
         fresh = tracking.load_record(path)
         current = pr_publish._publication_pr(fresh, pr)
-        if owner(fresh) != owner(record) or not pr_publication_state.matches(current, pr):
+        if current is None or owner(fresh) != owner(record) or not pr_publication_state.matches(current, pr):
             raise ValueError("PR creation authority changed before publication; reload the attempt.")
         if current.creation and current.creation.get("phase") != "publishing":
             if _bound(current) and current.creation["owner"] == owner(fresh):
