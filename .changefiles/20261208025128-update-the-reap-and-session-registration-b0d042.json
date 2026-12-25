@@ -1,0 +1,9 @@
+{
+  "comment": "Update the reap and session-registration tests for the receiving-side identity and ledger fences, and strict-type both test files.",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "dev"
+    }
+  ]
+}
