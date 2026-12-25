@@ -503,12 +503,16 @@ class WorktreeDiscoveryCache:
             read_started = time.monotonic()
             if is_local:
                 if inventory_only:
-                    from .worktree_inventory import read
+                    from .worktree_inventory import (
+                        WINDOWS_CLEANUP_UNCONFIRMED, WINDOWS_READ_BUSY, read,
+                    )
 
                     raw_out, err = await read(
                         project, args,
                         timeout=_CMD_TIMEOUT if timeout is None else timeout,
                     )
+                    if raw_out is None and err in (WINDOWS_CLEANUP_UNCONFIRMED, WINDOWS_READ_BUSY):
+                        raise DiscoveryReadError(err)
                 else:
                     raw_out, err = await _run_local_ex(project, args, timeout=timeout)
             else:
