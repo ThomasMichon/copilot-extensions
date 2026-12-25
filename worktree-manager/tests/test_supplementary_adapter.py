@@ -226,7 +226,7 @@ def test_a_tampered_artifact_fails_setup_and_records_no_receipt(adapter: Fixture
 def suggested_install(message: str) -> list[str]:
     """The arguments of the install action named in a ``which`` diagnostic."""
     action = message.split("`")[1]
-    words = [w.strip('"') for w in shlex.split(action, posix=os.name != "nt")]
+    words = [w.strip('"\'') for w in shlex.split(action, posix=os.name != "nt")]
     assert words[:3] == ["worktree-manager", "supplementary", "install"], action
     return words[2:]
 
