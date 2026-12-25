@@ -214,7 +214,10 @@ def test_compose_projects_present_harness_local_plugin(
     assert _read_overlay(harness)["enabledPlugins"]["opt-in@harness-local"] is True
 
 
-@pytest.mark.parametrize("manifest_state", ["missing", "malformed_json", "missing_name"])
+@pytest.mark.parametrize(
+    "manifest_state",
+    ["missing", "malformed_json", "missing_name", "missing_plugins", "non_list_plugins"],
+)
 def test_compose_fails_closed_when_harness_local_catalog_is_unreadable_or_malformed(
     tmp_path: Path, manifest_state: str,
 ) -> None:
@@ -222,11 +225,9 @@ def test_compose_fails_closed_when_harness_local_catalog_is_unreadable_or_malfor
     knowledge = tmp_path / "knowledge"
     harness.mkdir()
     knowledge.mkdir()
-    if manifest_state != "missing":
-        manifest = harness / ".ai" / ".claude-plugin" / "marketplace.json"
-        manifest.parent.mkdir(parents=True, exist_ok=True)
-        content = "{ malformed" if manifest_state == "malformed_json" else json.dumps({"plugins": []})
-        manifest.write_text(content, encoding="utf-8")
+    # Start from a valid catalog so re-compose also proves previously managed
+    # opt-ins are preserved (not retired) if the manifest becomes invalid.
+    _write_marketplace(harness, "harness-local", ["core", "opt-in"])
     _write_settings(
         harness,
         {
@@ -237,8 +238,46 @@ def test_compose_fails_closed_when_harness_local_catalog_is_unreadable_or_malfor
         },
     )
     _write_settings(knowledge, {"enabledPlugins": {"opt-in@harness-local": True}})
+    initial = kp.compose(harness, knowledge, pair_id="pair-1")
+    assert initial["enabled_plugins"] == ["opt-in@harness-local"]
+
+    manifest = harness / ".ai" / ".claude-plugin" / "marketplace.json"
+    if manifest_state == "missing":
+        manifest.unlink()
+    else:
+        payloads = {
+            "malformed_json": "{ malformed",
+            "missing_name": json.dumps({"plugins": []}),
+            "missing_plugins": json.dumps({"name": "harness-local"}),
+            "non_list_plugins": json.dumps({"name": "harness-local", "plugins": {}}),
+        }
+        manifest.write_text(payloads[manifest_state], encoding="utf-8")
 
     summary = kp.compose(harness, knowledge, pair_id="pair-1")
     assert summary["excluded_enabled_plugins"] == []
     assert summary["enabled_plugins"] == ["opt-in@harness-local"]
     assert _read_overlay(harness)["enabledPlugins"]["opt-in@harness-local"] is True
+
+
+def test_compose_excludes_plugin_from_valid_empty_harness_local_catalog(
+    tmp_path: Path,
+) -> None:
+    harness = tmp_path / "harness"
+    knowledge = tmp_path / "knowledge"
+    harness.mkdir()
+    knowledge.mkdir()
+    _write_marketplace(harness, "harness-local", [])
+    _write_settings(
+        harness,
+        {
+            "extraKnownMarketplaces": {
+                "harness-local": {"source": {"source": "directory", "path": "./.ai"}},
+            },
+        },
+    )
+    _write_settings(knowledge, {"enabledPlugins": {"opt-in@harness-local": True}})
+
+    summary = kp.compose(harness, knowledge, pair_id="pair-1")
+    assert summary["excluded_enabled_plugins"] == ["opt-in@harness-local"]
+    assert summary["enabled_plugins"] == []
+    assert "opt-in@harness-local" not in _read_overlay(harness).get("enabledPlugins", {})
