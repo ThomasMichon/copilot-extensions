@@ -276,6 +276,76 @@ def _effective_worktree_auto_open(args: Any, *, checkout_resolved: Any = None) -
     return bool(resolved.auto_open)
 
 
+def _effective_worktree_fork_enabled(args: Any, *, checkout_resolved: Any = None) -> bool:
+    """Return True when worktree-mode ``create`` may invoke provider-side fork bootstrap."""
+    if getattr(args, "confirm_fork", False):
+        return True
+    loaded = _load_config_yaml(getattr(args, "config", None))
+    if loaded is not None:
+        candidates, is_worker_cfg = _matching_config_pr_sections(loaded, "", default_only=True)
+        found_fork = False
+        fork_val = False
+        for pr_sec in candidates:
+            if "fork" in pr_sec:
+                raw_fork = pr_sec["fork"]
+                fork_val = bool(raw_fork.get("enabled", False)) if isinstance(raw_fork, dict) else bool(raw_fork)
+                found_fork = True
+        if found_fork:
+            return fork_val
+        if is_worker_cfg:
+            return False
+    resolved = checkout_resolved
+    if resolved is None:
+        from . import worktree_author
+        from .repo_config import resolve_repo_config
+
+        try:
+            resolved = resolve_repo_config(
+                "", cwd=_caller_cwd(args), project=worktree_author.resolve_project(args),
+            )
+        except (ValueError, OSError):
+            return False
+    if loaded is not None and resolved.repo:
+        repo_candidates, _ = _matching_config_pr_sections(loaded, resolved.repo)
+        found_fork = False
+        fork_val = False
+        for pr_sec in repo_candidates:
+            if "fork" in pr_sec:
+                raw_fork = pr_sec["fork"]
+                fork_val = bool(raw_fork.get("enabled", False)) if isinstance(raw_fork, dict) else bool(raw_fork)
+                found_fork = True
+        if found_fork:
+            return fork_val
+    return bool(getattr(resolved, "fork_enabled", False))
+
+
+def _worktree_admin_id_from_git_pointer(git_root: Any) -> str:
+    """Read linked worktree admin ID from ``.git`` file's ``gitdir:`` pointer (zero subprocesses)."""
+    from pathlib import Path
+
+    if not isinstance(git_root, Path):
+        return ""
+    dot_git = git_root / ".git"
+    if not dot_git.is_file():
+        return ""
+    try:
+        for raw_line in dot_git.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if line.lower().startswith("gitdir:"):
+                raw_target = line.split(":", 1)[1].strip()
+                if not raw_target:
+                    return ""
+                target = Path(raw_target)
+                if not target.is_absolute():
+                    target = (git_root / target).resolve()
+                if target.parent.name == "worktrees" and target.name and target.name != "worktrees":
+                    return target.name
+                return ""
+    except (OSError, UnicodeError):
+        return ""
+    return ""
+
+
 _PR_NON_TERMINAL_STATES = frozenset({"creating", "open", "active", ""})
 
 
@@ -289,8 +359,10 @@ def _read_local_active_pr_info(
 
     cwd = _caller_cwd(args) or Path.cwd()
     git_root = next((p for p in (cwd, *cwd.parents) if (p / ".git").exists()), None)
-    worktree_id = str(getattr(args, "worktree_id", "") or "").strip() or (
-        git_root.name if git_root is not None else cwd.name
+    worktree_id = (
+        str(getattr(args, "worktree_id", "") or "").strip()
+        or _worktree_admin_id_from_git_pointer(git_root)
+        or (git_root.name if git_root is not None else cwd.name)
     )
     if not worktree_id:
         return None
@@ -305,9 +377,10 @@ def _read_local_active_pr_info(
         project = resolved.project
     if not project:
         return None
-    wt_home, mode = repo_config._resolve_worktrees_root(Path.home(), None)
+    resolved_home = repo_config._home_dir()
+    wt_home, mode = repo_config._resolve_worktrees_root(resolved_home, None)
     proj_dir = repo_config._project_config_dir(
-        project, home=Path.home(), worktrees_home=wt_home, mode=mode,
+        project, home=resolved_home, worktrees_home=wt_home, mode=mode,
     )
     if proj_dir is None:
         return None
@@ -378,19 +451,22 @@ def resolve_local_shadow_only(
         from .repo_config import resolve_repo_config
 
         cwd = _caller_cwd(args)
+        target_project = None if repo else worktree_author.resolve_project(args)
         try:
             resolved = resolve_repo_config(
                 repo,
                 cwd=cwd,
-                project=worktree_author.resolve_project(args),
+                project=target_project,
                 protocol=eff_provider or None,
             )
         except ValueError as exc:
-            if "shadow_only" in str(exc):
-                raise
-            return eff_provider or "unknown", False
+            if not repo and "cannot resolve repository" in str(exc):
+                return eff_provider or "unknown", False
+            raise
         except OSError:
-            return eff_provider or "unknown", False
+            if not repo:
+                return eff_provider or "unknown", False
+            raise
     if not repo and getattr(args, "config", None) and resolved.repo:
         cfg2_provider, cfg2_shadow, cfg2_matched = _shadow_only_from_config_file(
             getattr(args, "config", None), resolved.repo,
@@ -447,19 +523,30 @@ def preflight_native_mutation(
                     )
                 )
             except ValueError as exc:
-                if "shadow_only" in str(exc):
+                if "cannot resolve repository" in str(exc):
+                    checkout_state.append(None)
+                else:
                     raise
-                checkout_state.append(None)
             except OSError:
                 checkout_state.append(None)
         return checkout_state[0]
 
     if cmd == "create" and worktree_create:
-        if getattr(args, "no_open", False):
-            return
-        if not _effective_worktree_auto_open(
-            args, checkout_resolved=_get_checkout_resolved(),
-        ):
+        checkout = _get_checkout_resolved()
+        will_open = (
+            not getattr(args, "no_open", False)
+            and _effective_worktree_auto_open(args, checkout_resolved=checkout)
+        )
+        if _effective_worktree_fork_enabled(args, checkout_resolved=checkout):
+            fork_provider, fork_shadow = resolve_local_shadow_only(
+                args, checkout_resolved=checkout,
+            )
+            enforce_mutation_allowed(
+                "ensure_fork",
+                provider=fork_provider,
+                shadow_only=fork_shadow,
+            )
+        if not will_open:
             return
     eff_repo = repo_override
     if (

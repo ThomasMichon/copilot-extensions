@@ -633,5 +633,90 @@ def test_worktree_writes_without_repo_or_config_use_local_tracking_yaml_zero_sub
     with pytest.raises(ShadowOnlyMutationBlockedError):
         preflight_native_mutation(ns_merge_all, launch=["/fake/agent-worktrees"])
 
+    # 7) Moved/renamed linked worktree reads Git administrative ID from .git file pointer.
+    moved_wt = tmp_path / "renamed-checkout"
+    moved_wt.mkdir()
+    gitdir_target = tmp_path / "anchor" / ".git" / "worktrees" / "wt-1234"
+    gitdir_target.mkdir(parents=True)
+    (moved_wt / ".git").write_text(f"gitdir: {gitdir_target}\n", encoding="utf-8")
+    configs[""] = ResolvedRepoConfig(repo="octo/checkout-live", protocol="github", perspective="author", shadow_only=False, project="myproj", source="inrepo")
+    rec_file.write_text(
+        "prs:\n  - repo: octo/foreign-shadow\n    branch: pr/moved\n    state: open\n    number: 20\n",
+        encoding="utf-8",
+    )
+    ns_moved = argparse.Namespace(
+        command="review", repo=None, config=None, dry_run=False,
+        claimant_dir=str(moved_wt), event="APPROVED", worktree_id=None, project=None,
+    )
+    with pytest.raises(ShadowOnlyMutationBlockedError):
+        preflight_native_mutation(ns_moved, launch=["/fake/agent-worktrees"])
+
+    # 8) Fork bootstrap is fenced independently even with --no-open --confirm-fork or auto_open=False.
+    configs[""] = ResolvedRepoConfig(
+        repo="octo/fork-shadow", protocol="github", perspective="author",
+        auto_open=False, fork_enabled=True, shadow_only=True, project="myproj", source="inrepo",
+    )
+    ns_fork_no_open = argparse.Namespace(
+        command="create", repo=None, config=None, dry_run=False, no_open=True,
+        confirm_fork=True, new=True, branch=None, claimant_dir=str(wt_dir), worktree_id=None, project=None,
+    )
+    with pytest.raises(ShadowOnlyMutationBlockedError):
+        preflight_native_mutation(ns_fork_no_open, launch=["/fake/agent-worktrees"], worktree_create=True)
+    ns_fork_auto_off = argparse.Namespace(
+        command="create", repo=None, config=None, dry_run=False, no_open=False,
+        confirm_fork=False, new=True, branch=None, claimant_dir=str(wt_dir), worktree_id=None, project=None,
+    )
+    with pytest.raises(ShadowOnlyMutationBlockedError):
+        preflight_native_mutation(ns_fork_auto_off, launch=["/fake/agent-worktrees"], worktree_create=True)
+
+
+def test_real_resolver_foreign_pr_under_explicit_project_enforces_destination_shadow_only(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_pull_requests.shadow_only import (
+        ShadowOnlyMutationBlockedError,
+        preflight_native_mutation,
+    )
+
+    monkeypatch.delenv(SHADOW_ONLY_ENV, raising=False)
+    fake_home = tmp_path / "home"
+    wt_home = fake_home / ".agent-worktrees"
+    wt_home.mkdir(parents=True)
+    (wt_home / "repos.yaml").write_text(
+        "repos:\n"
+        "  liveproj:\n"
+        "    url: https://github.com/octo/live-proj.git\n"
+        "    anchor: " + str(tmp_path / "live-anchor") + "\n"
+        "  shadowproj:\n"
+        "    url: https://github.com/octo/foreign-shadow.git\n"
+        "    anchor: " + str(tmp_path / "shadow-anchor") + "\n",
+        encoding="utf-8",
+    )
+    (fake_home / ".liveproj" / "worktrees").mkdir(parents=True)
+    (fake_home / ".liveproj" / "config.yaml").write_text(
+        "pr:\n  provider: github\n  shadow_only: false\n", encoding="utf-8",
+    )
+    (fake_home / ".shadowproj").mkdir(parents=True)
+    (fake_home / ".shadowproj" / "config.yaml").write_text(
+        "pr:\n  provider: github\n  shadow_only: true\n", encoding="utf-8",
+    )
+    (fake_home / ".liveproj" / "worktrees" / "wt-9999.yaml").write_text(
+        "prs:\n  - repo: octo/foreign-shadow\n    branch: pr/x\n    state: open\n    number: 21\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("AGENT_HOME", str(fake_home))
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
+    monkeypatch.setenv("AGENT_WORKTREES_HOME", str(wt_home))
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+
+    ns = argparse.Namespace(
+        command="review", repo=None, config=None, dry_run=False,
+        claimant_dir=str(tmp_path), event="APPROVED", worktree_id="wt-9999", project="liveproj",
+    )
+    with pytest.raises(ShadowOnlyMutationBlockedError):
+        preflight_native_mutation(ns)
+
 
 
