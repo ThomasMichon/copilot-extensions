@@ -349,10 +349,9 @@ def _analyze_prepared_session(
                 entered_autopilot = True
 
         elif etype == "session.model_change":
+            child_keys = ("agentId", "subagentId", "parentToolCallId")
             is_child_mc = (
-                bool(event.get("agentId"))
-                or bool(data.get("parentToolCallId"))
-                or bool(data.get("agentId"))
+                any(event.get(k) or data.get(k) for k in child_keys)
                 or str(data.get("source") or "").strip().lower() == "agent"
             )
             if not is_child_mc:

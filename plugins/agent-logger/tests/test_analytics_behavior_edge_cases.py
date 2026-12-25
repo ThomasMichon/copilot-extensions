@@ -52,6 +52,12 @@ def test_v3_envelope_child_model_rearm_nonzero_async_exit_and_denial_dedup(
             "timestamp": "2026-12-20T10:00:04Z",
             "data": {"previousModel": "root-b", "newModel": "child-m2", "source": "agent"},
         },
+        {
+            "type": "session.model_change",
+            "timestamp": "2026-12-20T10:00:04Z",
+            "parentToolCallId": "ptc-9",
+            "data": {"newModel": "child-m3", "subagentId": "sa-9", "source": "user"},
+        },
         # Schedule create -> cancel -> rearm must remain active (1 uncancelled)
         {
             "type": "session.schedule_created",
