@@ -13,12 +13,13 @@ import json
 import os
 import shlex
 import subprocess
-import sys
 import tempfile
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
+
+from agent_procutil import no_window_kwargs
 
 from agent_logger.analytics_eval_cohort import compute_packet_sha256
 
@@ -126,9 +127,6 @@ def invoke_headless_command(
 ) -> str:
     """Invoke a configured headless CLI runner with *prompt* on stdin."""
     argv = [tok.replace("{model}", model) for tok in command_template]
-    creationflags = 0
-    if sys.platform == "win32":
-        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     proc = subprocess.run(
         argv,
         input=prompt,
@@ -138,12 +136,12 @@ def invoke_headless_command(
         errors="replace",
         timeout=timeout_s,
         check=False,
-        creationflags=creationflags,
+        **no_window_kwargs(),
     )
     if proc.returncode != 0:
         err = (proc.stderr or proc.stdout or "").strip()[:300]
         raise RuntimeError(f"runner exited with code {proc.returncode}: {err}")
-    return proc.stdout
+    return str(proc.stdout)
 
 
 def extract_json_object(raw_text: str) -> dict[str, Any]:
