@@ -342,3 +342,157 @@ def test_cli_forwards_adopter_ref_without_suite_branch(
     assert options["adopter_ref"] == REF and options["branch"] is None
     assert options["components"] == ("demo-tool",)
     assert json.loads(capsys.readouterr().out) == {"demo-tool": "snapshot"}
+
+
+def _relocate(adopter: Adopter, declarations: dict[str, str]) -> str:
+    """Commit declared projects at suite-shaped locations on top of the fetched tip."""
+    lines = "".join(f'{name} = "{relative}"\n' for name, relative in declarations.items())
+    _write(adopter.repository / "pyproject.toml", "[tool.copilot-extensions.python-projects]\n" + lines)
+    for name, relative in declarations.items():
+        module = name.replace("-", "_")
+        _write(
+            adopter.repository / relative / "pyproject.toml",
+            f'[project]\nname = "{name}"\nversion = "2.0.0"\nrequires-python = ">=3.10"\n'
+            f'[project.scripts]\n{name} = "{module}:main"\n',
+        )
+        _write(adopter.repository / relative / "src" / module / "__init__.py", "def main() -> None:\n    pass\n")
+    _git(adopter.repository, "add", ".")
+    _git(adopter.repository, "commit", "--quiet", "-m", "Suite-shaped adopter layout")
+    commit = _git(adopter.repository, "rev-parse", "HEAD")
+    _git(adopter.repository, "update-ref", REF, commit)
+    return commit
+
+
+def test_adopter_declarations_at_suite_locations_are_adopter_projects(
+    adopter: Adopter, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import application_sources as sources
+    import local_install_profile as profile
+    from runtime_profile import ProfileUnavailable
+
+    commit = _relocate(adopter, {"plugin-tool": "plugins/plugin-tool", "ssh-tool": "services/ssh"})
+    stubs = _stub_construction(monkeypatch)
+    output = tmp_path / "attempt"
+    snapshots = local.prepare_applications(
+        adopter.repository, commit, None, output, components=("plugin-tool", "ssh-tool"),
+        uv="unused-uv", deadline=time.monotonic() + 120, adopter_ref=REF,
+    )
+    assert sorted(snapshots) == ["plugin-tool", "ssh-tool"]
+    assert stubs.versions == [{"plugin-tool": "2.0.0", "ssh-tool": "2.0.0"}]
+    source = output / "inputs" / "source"
+    with sources.adopter_sources():
+        assert sources.artifact_project(source, "ssh-tool") == (
+            source / "services/ssh", {"plugin": "ssh-tool", "project_path": "services/ssh"},
+        )
+        assert sources.artifact_project(source, "plugin-tool")[0] == source / "plugins/plugin-tool"
+        assert sources.is_application(source, source / "services/ssh")
+        assert not sources.is_application(source, source / "plugins/undeclared")
+        with pytest.raises(ValueError, match="undeclared project"):
+            sources.canonical_application(source, "undeclared")
+    with pytest.raises(ValueError, match="collides with a built-in project"):
+        sources.artifact_project(source, "ssh-tool")
+    [record] = stubs.records
+    (output / "inputs" / local.MANIFEST).write_text(json.dumps(record, sort_keys=True) + "\n", encoding="utf-8")
+    with pytest.raises(ProfileUnavailable, match="not reusable"):
+        profile.reuse_applications(
+            output / "inputs", tmp_path / "no-prior-output", ["plugin-tool", "ssh-tool"], extras={},
+            deadline=time.monotonic() + 60, toolchain_record={},
+            source_record_sha256=hashlib.sha256(json.dumps(record, sort_keys=True).encode("utf-8")).hexdigest(),
+        )
+
+
+def test_adopter_registry_acquisition_uses_producer_process_ownership(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import installer_wheel_acquisition as acquisition
+    import local_install_profile as profile
+    from types import SimpleNamespace
+    from typing import cast
+    from install_source import ProjectSource
+
+    payload = tmp_path / "payload"
+    _write(payload / "pyproject.toml", '[project]\nname = "demo-tool"\nversion = "1.0.0"\n')
+    captured: list[object] = []
+
+    class Acquired(Exception):
+        pass
+
+    def acquire(*_args: object, procutil: object, **_options: object) -> None:
+        captured.append(procutil)
+        raise Acquired
+
+    feed = SimpleNamespace(feeds=(), download_origins=(), cutoffs={}, policy_id="p", context=None, proxies=None)
+    monkeypatch.setattr(acquisition, "acquire_wheel_inputs", acquire)
+    monkeypatch.setattr(profile, "_profile_feed", lambda *a, **k: ({"policyId": "p"}, feed))
+    monkeypatch.setattr(profile.engine, "_package_roots", lambda root: [root])
+
+    def prepare(record: dict[str, Any]) -> None:
+        selected = SimpleNamespace(
+            payload=payload, record=record, identity=SimpleNamespace(assembly_hash="x"), project={},
+        )
+        profile._prepare_profile(
+            tmp_path, cast(ProjectSource, selected), {}, {"files": [{"filename": "dep.whl"}]},
+            tmp_path / "out", cast(Any, None), (), uv="uv", download_origins=(), deadline=time.monotonic() + 30,
+        )
+
+    with pytest.raises(Acquired):
+        prepare({"projects": {}, "project_inventory": local.DECLARED_INVENTORY})
+    [owner] = captured
+    assert callable(getattr(owner, "direct_python", None))
+    # A suite application must still supply its own frozen agent-procutil package root.
+    with pytest.raises(ValueError, match="do not declare"):
+        prepare({"projects": {}})
+
+
+def _remote(adopter: Adopter, name: str, url: str) -> None:
+    _git(adopter.repository, "remote", "add", name, url)
+    _git(adopter.repository, "update-ref", f"refs/remotes/{name}/main", adopter.tip)
+
+
+@pytest.mark.parametrize("origin", [True, False])
+def test_adopter_provenance_names_the_remote_of_the_admitted_ref(
+    adopter: Adopter, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, origin: bool,
+) -> None:
+    if origin:
+        _remote(adopter, "origin", "https://github.com/Example/Origin")
+    _remote(adopter, "upstream", "https://github.com/Example/Upstream")
+    _remote(adopter, "fork", "https://github.com/Example/Fork")
+    stubs = _stub_construction(monkeypatch)
+    for attempt, (ref, descriptor) in enumerate([
+        ("refs/remotes/upstream/main", None),
+        ("refs/remotes/fork/main", None),
+        ("refs/remotes/upstream/main", {"source": "github", "url": "https://github.com/Example/Explicit"}),
+    ]):
+        local.prepare_applications(
+            adopter.repository, adopter.merged, None, tmp_path / str(attempt), components=("demo-tool",),
+            uv="unused-uv", deadline=time.monotonic() + 120, adopter_ref=ref, source_descriptor=descriptor,
+        )
+    assert [record["source_descriptor"]["canonical"] for record in stubs.records] == [
+        "github:example/upstream", "github:example/fork", "github:example/explicit",
+    ]
+
+
+def test_adopter_without_a_configured_remote_records_no_provenance(
+    adopter: Adopter, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from local_install_adopter import adopter_remote, repository_source
+
+    deadline = time.monotonic() + 30
+    assert adopter_remote(adopter.repository, REF, deadline=deadline) is None
+    _remote(adopter, "origin", "https://github.com/Example/Origin")
+    assert adopter_remote(adopter.repository, REF, deadline=deadline) == "origin"
+    assert adopter_remote(adopter.repository, "refs/remotes/originx/main", deadline=deadline) is None
+    assert repository_source(adopter.repository, None, deadline=deadline, remote=None) is None
+    assert repository_source(adopter.repository, None, deadline=deadline, remote="absent") is None
+    assert repository_source(adopter.repository, None, deadline=deadline) == {
+        "kind": "github", "canonical": "github:example/origin", "ref": "",
+    }
+    _git(adopter.repository, "remote", "remove", "origin")
+    _git(adopter.repository, "update-ref", REF, adopter.tip)
+    stubs = _stub_construction(monkeypatch)
+    _prepared = local.prepare_applications(
+        adopter.repository, adopter.merged, None, tmp_path / "attempt", components=("demo-tool",),
+        uv="unused-uv", deadline=time.monotonic() + 120, adopter_ref=REF,
+    )
+    [record] = stubs.records
+    assert "source_descriptor" not in record

@@ -39,6 +39,7 @@ from installer_source_build import frozen_procutil
 
 from build_toolchain_lock import _query_marker_environment
 from application_sources import application_sources
+from local_install_adopter import producer_procutil
 from promotion_python_artifacts import validate_manifest, validate_wheel_sources
 from artifact_source_build import PromotionArtifactError as PromotionArtifactError
 from standalone_python_artifacts import project_key as project_key
@@ -584,12 +585,13 @@ def _prepare_profile(
                 packages.update(engine._package_roots(
                     source_inputs._member(snapshot, project["payload"]),
                 ))
-        packages.update(_embedded_procutil(owner, snapshot, selected, packages))
+        procutil = producer_procutil(selected.record) if record["files"] else None
+        packages.update(_embedded_procutil(owner, snapshot, selected, packages) if procutil is None else ())
         acquisition = acquire_wheel_inputs(
             record["files"], feeds=feed.feeds, download_origins=feed.download_origins,
             cutoffs=feed.cutoffs, policy_id=feed.policy_id, limits=limits, deadline=deadline,
             ssl_context=feed.context, proxies=feed.proxies,
-            procutil=frozen_procutil(engine.FrozenInputs(
+            procutil=procutil or frozen_procutil(engine.FrozenInputs(
                 selected.payload, tuple(sorted(packages)),
                 selected.identity.assembly_hash,
             )),
