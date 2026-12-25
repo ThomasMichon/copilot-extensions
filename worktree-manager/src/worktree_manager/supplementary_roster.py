@@ -2,14 +2,14 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 import json
 from pathlib import Path, PurePosixPath
 import re
 import subprocess
 import sys
-import tomllib
+from typing import cast
 
 from agent_procutil import no_window_kwargs
 from plugin_resolve import (
@@ -17,6 +17,11 @@ from plugin_resolve import (
     marketplace_source_kind, plugin_dir, split_source,
 )
 import yaml
+
+if sys.version_info >= (3, 11):
+    import tomllib
+else:
+    import tomli as tomllib
 
 from .repository_suite_roster import _directory, composed_settings
 
@@ -31,6 +36,10 @@ _REPOSITORY = r"[A-Za-z0-9][A-Za-z0-9._-]*(?:/[A-Za-z0-9][A-Za-z0-9._-]*)?"
 _ID = re.compile(rf"(?:(?:plugin:[a-z0-9]+(?:-[a-z0-9]+)*@|repository:){_REPOSITORY}/|first-party:)[a-z0-9]+(?:-[a-z0-9]+)*")
 _FIELDS = frozenset({"version", "project", "commands", "dependencies", "platforms"})
 _INACTIVE = frozenset({"disabled", "not-applicable", "malformed"})
+
+
+def _strings(row: dict[str, object], key: str) -> list[str]:
+    return cast("list[str]", row[key])
 
 
 class Malformed(ValueError):
@@ -180,7 +189,7 @@ def _resolve_project(
         scripts = None
     if not isinstance(scripts, dict):
         raise Malformed(f"project {project} has no readable entry points")
-    if set(scripts) != set(registration["commands"]):  # type: ignore[arg-type]
+    if set(scripts) != set(_strings(registration, "commands")):
         raise Malformed(f"commands must equal project {project}'s declared entry points")
     return location
 
@@ -190,7 +199,7 @@ def _row(identity: str, state: str, source: dict[str, object], **fields: object)
 
 
 def _registration_rows(
-    binding: SourceBinding, relative: str, owner: str, origin: dict[str, object], *,
+    binding: SourceBinding, relative: str, owner: str, origin: Mapping[str, object], *,
     within: str | None, enabled: bool, cache: dict[str, object], fallback: str,
 ) -> dict[str, object] | None:
     source = {**binding.describe(), **origin, "registration": relative}
@@ -216,7 +225,7 @@ def _binding(path: Path, cache: dict[str, object]) -> SourceBinding:
     key = f"binding:{path.resolve()}"
     if key not in cache:
         cache[key] = bind_source(path)
-    return cache[key]  # type: ignore[return-value]
+    return cast(SourceBinding, cache[key])
 
 
 def _plugin_rows(harness: Path, cache: dict[str, object]) -> tuple[list[dict[str, object]], dict[str, dict[str, object]]]:
@@ -326,14 +335,14 @@ def _mark_conflicts(active: list[dict[str, object]], reserved_names: frozenset[s
     for row in active:
         claims.setdefault(("id", str(row["id"])), []).append(row)
         claims.setdefault(("name", str(row["name"])), []).append(row)
-        for command in row["commands"]:  # type: ignore[union-attr]
+        for command in _strings(row, "commands"):
             claims.setdefault(("command", command), []).append(row)
     for (kind, value), owners in claims.items():
         reserved = (kind == "name" and value in reserved_names) or (kind == "command" and value in reserved_commands)
         if len({id(o) for o in owners}) > 1 or reserved:
             for owner in owners:
                 owner["state"] = "conflict"
-                owner.setdefault("conflicts", []).append(f"{kind}:{value}")  # type: ignore[union-attr]
+                cast("list[str]", owner.setdefault("conflicts", [])).append(f"{kind}:{value}")
 
 
 def _cycles(active: dict[str, dict[str, object]]) -> set[str]:
@@ -345,7 +354,7 @@ def _cycles(active: dict[str, dict[str, object]]) -> set[str]:
     def visit(node: str) -> None:
         index[node] = low[node] = len(index)
         stack.append(node)
-        for edge in active[node]["dependencies"]:  # type: ignore[union-attr]
+        for edge in _strings(active[node], "dependencies"):
             if edge not in active:
                 continue
             if edge not in index:
@@ -360,7 +369,7 @@ def _cycles(active: dict[str, dict[str, object]]) -> set[str]:
                 component.append(member)
                 if member == node:
                     break
-            if len(component) > 1 or node in active[node]["dependencies"]:  # type: ignore[operator]
+            if len(component) > 1 or node in _strings(active[node], "dependencies"):
                 cyclic.update(component)
 
     for node in sorted(active):
@@ -381,7 +390,7 @@ def resolve(
     first_party = frozenset(first_party)
     providers = {f"first-party:{name}" for name in first_party}
     for row in rows:
-        if row["state"] == "candidate" and platform not in row["platforms"]:  # type: ignore[operator]
+        if row["state"] == "candidate" and platform not in _strings(row, "platforms"):
             row["state"] = "not-applicable"
     _mark_conflicts(
         [row for row in rows if row["state"] == "candidate"],
@@ -391,7 +400,7 @@ def resolve(
         active = {str(row["id"]): row for row in rows if row["state"] == "candidate"}
         missing = [
             row for row in active.values()
-            if any(dep not in active and dep not in providers for dep in row["dependencies"])  # type: ignore[union-attr]
+            if any(dep not in active and dep not in providers for dep in _strings(row, "dependencies"))
         ]
         if not missing:
             break

@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import subprocess
+from typing import cast
 
 import pytest
 from agent_procutil import no_window_kwargs
@@ -74,7 +75,8 @@ def adopter(tmp_path: Path) -> tuple[Path, Path]:
 
 
 def by_id(result: dict[str, object]) -> dict[str, dict[str, object]]:
-    return {row["id"]: row for row in result["installables"]}  # type: ignore[index,union-attr]
+    rows = cast("list[dict[str, object]]", result["installables"])
+    return {str(row["id"]): row for row in rows}
 
 
 def test_composed_selection_and_committed_bytes(adopter: tuple[Path, Path]) -> None:

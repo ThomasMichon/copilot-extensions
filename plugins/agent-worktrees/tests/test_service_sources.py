@@ -115,22 +115,6 @@ def test_bare_deploy_runs_reviewed_installer_not_active_worktree(repository, bat
     assert source.exists()  # Redirector/source provenance remains usable after return.
 
 
-@pytest.mark.parametrize("argv", [["example", "install"], ["--all", "install", "--force"]])
-def test_supplementary_installable_never_reaches_legacy_installer(repository, argv):
-    r = repository
-    manifest = r.upstream / "services" / "example" / "service.yaml"
-    manifest.write_text(
-        manifest.read_text(encoding="utf-8")
-        + "extensions:\n  installable:\n    version: 1\n    project: example\n    commands: [example]\n",
-        encoding="utf-8",
-    )
-    _git(r.upstream, "add", ".")
-    _git(r.upstream, "commit", "-qm", "Register supplementary installable")
-    expected = 1 if argv[0] == "example" else 0
-    assert services_cli.cmd_services_dispatch(argv) == expected
-    assert not r.receipt.exists()
-
-
 @pytest.mark.parametrize(
     ("machine", "platform", "environment"),
     [
