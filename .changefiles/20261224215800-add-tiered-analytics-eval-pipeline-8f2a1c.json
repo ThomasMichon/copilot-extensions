@@ -1,0 +1,9 @@
+{
+  "comment": "Add pluggable session-outcomes ingestion and tiered multi-model analytics evaluation pipeline",
+  "changes": [
+    {
+      "plugin": "agent-logger",
+      "type": "patch"
+    }
+  ]
+}
