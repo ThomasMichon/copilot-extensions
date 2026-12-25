@@ -545,6 +545,8 @@ class WatchService:
         return {
             "ready": ready, "writer_held": self._lease.held,
             "draining": self._stopping.is_set(), "closed": self._closed,
+            **({"read_deferrals": cycle["read_deferrals"]}
+               if cycle is not None and "read_deferrals" in cycle else {}),
             **({"sponsor_conflicts": cycle.get("sponsor_conflicts", 0) if cycle else 0}
                if self.store.repository_filtered else {}),
         }

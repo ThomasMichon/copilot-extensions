@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import cast
 
 from .repository_contract import RepositoryIdentity
+from .read_allowance import ReadAllowanceConfig
 from .watch_provider import command_path
 from .watch_replay import ConsumerScope
 
@@ -26,6 +27,7 @@ class NativeObservationBinding:
     inventory_query: str | None = None
     population_filter: object | None = None
     pulls_views: tuple[str, ...] = ()
+    read_allowance: ReadAllowanceConfig | None = None
 
     def __post_init__(self) -> None:
         ConsumerScope("observer", self.account, self.repo)
@@ -42,6 +44,11 @@ class NativeObservationBinding:
                 raise ValueError("repository observation requires a full selected native read binding")
         elif self.inventory_config is not None:
             raise ValueError("inventory configuration requires repository observation selection")
+        if self.read_allowance is not None and (
+            type(self.read_allowance) is not ReadAllowanceConfig
+            or self.repository_identity is None or self.repository_identity.provider not in ("github", "gitea")
+        ):
+            raise ValueError("read allowance requires an explicit GitHub/Gitea binding")
         if self.snapshot_batch is not None:
             from .snapshot_batch_state import PROTOCOL
             if (

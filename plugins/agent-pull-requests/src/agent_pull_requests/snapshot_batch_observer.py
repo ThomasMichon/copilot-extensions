@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Collection, Iterable
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from functools import partial
+from itertools import groupby
 import threading
 import time
 from typing import TYPE_CHECKING
@@ -197,6 +198,15 @@ def consume(
     if member_keys:
         from .snapshot_batch_groups import pack_members
         groups = pack_members(groups, member_keys=member_keys, cache_keys=cache_keys)
+    if owner._allowance.batch_size is not None:
+        def lane(target: ObservationTarget) -> str:
+            return owner._allowance.classify((target.account, target.repo, target.number))
+
+        groups = [
+            (binding, list(chunk))
+            for binding, targets_by_scope in groups
+            for _, chunk in groupby(targets_by_scope, key=lane)
+        ]
     pending: dict[Future[tuple[list[Read], bool]], str | None] = {}
     if deferred_scopes is None:
         deferred_scopes = set()
@@ -252,6 +262,18 @@ def consume(
                     if refreshed is not None:
                         current.append(refreshed)
                 if current:
+                    if binding.snapshot_batch is not None and binding.read_allowance is not None:
+                        read_class = owner._allowance.classify_batch(
+                            (target.account, target.repo, target.number) for target in current
+                        )
+                        selected_binding, _ = owner._allowance.authorize(
+                            binding, read_class,
+                            checkpoint=lambda: owner.store.check_current(expires_at, checkpoint),
+                        )
+                        if selected_binding is None:
+                            record_deferred(tuple(current), None)
+                            continue
+                        binding = selected_binding
                     future = readers.submit(
                         _read_outcome, owner, tuple(current), binding, stopped=stopped,
                         deadline=deadline,

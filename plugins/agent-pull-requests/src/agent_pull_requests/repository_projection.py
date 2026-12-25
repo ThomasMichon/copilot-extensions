@@ -617,6 +617,17 @@ class RepositoryProjection:
             return frozenset(result)
         return self._transaction(selected, **authority)
 
+    def unobserved_keys(self, **authority: Any) -> frozenset[ObservationKey]:
+        """Membership placeholders are not hydrated cache entries."""
+        def selected(state: dict[str, Any]) -> frozenset[ObservationKey]:
+            return frozenset(
+                (identity.key, identity.repo, pull["number"])
+                for row in state["repositories"]
+                if (identity := RepositoryIdentity.parse(row["identity"])).key in self.identities
+                for pull in row["pulls"] if pull["facts"] is None
+            )
+        return self._transaction(selected, **authority)
+
     def reconcile_pending_keys(self, **authority: Any) -> frozenset[ObservationKey]:
         """Read pull keys that still require post-scan departure reconciliation."""
         def selected(state: dict[str, Any]) -> frozenset[ObservationKey]:

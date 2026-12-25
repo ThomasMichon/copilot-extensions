@@ -530,6 +530,8 @@ def drain_pending_reconciliations(
             buffered.extend(reads)
 
         targets = [ObservationTarget(key[0], key[1], key[2], frozenset()) for key in selected]
+        if owner._allowance.enabled:
+            owner._allowance.reconcile.update(selected)
         result: Document = {}
         try:
             result = owner._consume(

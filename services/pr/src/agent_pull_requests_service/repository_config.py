@@ -85,7 +85,10 @@ class RepositoryConfig:
                 name for name in ("population_filter", "pulls_views")
                 if isinstance(raw, dict) and name in raw
             }
-            entry = _fields(raw, names | query_options | reminder_options | population_options)
+            allowance_options = {"read_allowance"} if isinstance(raw, dict) and "read_allowance" in raw else set()
+            entry = _fields(raw, names | query_options | reminder_options | population_options | allowance_options)
+            if allowance_options and filtered:
+                raise ValueError("read allowance requires unfiltered repository observation")
             if (query_options or reminder_options or population_options) and (
                 filtered or any(
                     entry[name] is None
@@ -159,6 +162,9 @@ class RepositoryConfig:
                 stale_reminders.append((identity.key, stale_cfg))
             identities.append((target, identity))
             extra_options: dict[str, Any] = {name: entry[name] for name in query_options}
+            if allowance_options:
+                from agent_pull_requests.read_allowance import ReadAllowanceConfig
+                extra_options["read_allowance"] = ReadAllowanceConfig.parse(entry["read_allowance"])
             if population_filter is not None:
                 extra_options["population_filter"] = population_filter
             if pulls_views:

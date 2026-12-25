@@ -177,6 +177,30 @@ Neither automatic recovery nor ordinary explicit recovery archives history.
 An interrupted replacement may leave the original receipts in both places;
 only the identical retained archive may be reused on retry.
 
+### Optional read allowance
+
+Unfiltered GitHub/Gitea deployments can configure the same `read_allowance`
+object on every repository entry:
+
+```json
+{"protocol": "agent-pull-requests.read-allowance/v1", "rebuild_batch_size": 8}
+```
+
+The configured `credential_command` must accept `--read-class` (`inventory`,
+`watch`, `rebuild`, or `reconcile`) and `--preview`. Preview returns a
+credential-free JSON object with `protocol`, `allowed`, `reason`, and `retry_at`
+(Unix seconds, or `null` when not known). Preview does not charge or grant
+authority: the non-preview credential command must recheck and record its own
+actual charge. A preflight refusal does not launch a native read or open a
+provider query fence. The latest `read_deferrals` are reported in the existing
+passive status snapshot without changing the readiness predicate.
+
+A batch size from 1 to 16 runs inventories before waiting and rebuild work,
+then admits one batch of missing snapshots per observation pass. It checkpoints
+an ordered PR key under the selected cache root after committed progress. Use
+`null` to classify existing reads without changing the batch selection for
+shadow accounting; omit `read_allowance` entirely to retain legacy invocation.
+
 ## Provision and foreground lifetime
 
 ```text
