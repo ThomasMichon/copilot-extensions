@@ -716,4 +716,23 @@ def test_completed_intent_left_after_child_save_crash_allows_subsequent_recovery
     assert len(tracking.load_record(next_path).resources) == 1
 
 
+def test_refuses_when_creation_journal_changes_during_inactivity_probe(
+    ledgers: _Ledgers, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    before = ledgers.snapshots()
+    journal = ledgers.child.parent.parent / "workspace-creation.sqlite3"
+    orig_verify = recovery._verify_inactivity
+
+    def mutate_journal_during_probe(proof: Any) -> None:
+        orig_verify(proof)
+        conn = creation_requests._connection(journal)
+        conn.close()
+
+    monkeypatch.setattr(recovery, "_verify_inactivity", mutate_journal_during_probe)
+    with pytest.raises(recovery.CustodyRecoveryError, match="tracking record changed; inspect again"):
+        recovery.apply(_CHILD, recipient_ref=ledgers.recipient_ref)
+    assert ledgers.snapshots() == before
+
+
+
 

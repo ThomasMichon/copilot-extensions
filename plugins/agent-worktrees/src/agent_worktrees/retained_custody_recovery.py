@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 import json
@@ -183,7 +183,10 @@ def _intent_path(child_path: Path, worktree_id: str) -> Path:
     return child_path.with_name(f"{worktree_id}.custody-recovery.json")
 
 
-def _journal_stamp(records_dir: Path) -> tuple[bool, int, int, tuple[bool, ...]]:
+_JournalStamp = tuple[bool, int, int, tuple[bool, ...]]
+
+
+def _journal_stamp(records_dir: Path) -> _JournalStamp:
     """Nonblocking freshness fingerprint for one project's creation journal."""
     journal = records_dir.parent / "workspace-creation.sqlite3"
     sidecars = tuple(
@@ -195,6 +198,23 @@ def _journal_stamp(records_dir: Path) -> tuple[bool, int, int, tuple[bool, ...]]
     except FileNotFoundError:
         return (False, 0, 0, sidecars)
     return (True, info.st_size, info.st_mtime_ns, sidecars)
+
+
+def _check_journal(
+    records_dir: Path,
+    journal_stamps: dict[Path, _JournalStamp] | None,
+    check: Callable[[], None],
+) -> None:
+    """Bracket an outside-lock journal read with its nonblocking freshness stamp."""
+    before = _journal_stamp(records_dir)
+    if journal_stamps is not None and records_dir in journal_stamps and journal_stamps[records_dir] != before:
+        raise CustodyRecoveryError(_CHANGED)
+    check()
+    after = _journal_stamp(records_dir)
+    if after != before:
+        raise CustodyRecoveryError(_CHANGED)
+    if journal_stamps is not None:
+        journal_stamps[records_dir] = before
 
 
 def _check_pending_intent(
@@ -242,6 +262,7 @@ def _check_pending_intent(
 def _reject_ownership_cycle(
     recipient_record: tracking.WorktreeRecord, recipient_config: cfg.Config, child_path: Path,
     *, check_journals: bool = True, journal_dirs: set[Path] | None = None,
+    journal_stamps: dict[Path, _JournalStamp] | None = None,
 ) -> None:
     """Reject recipients whose ancestor ownership chain leads back to the retained child."""
     target = child_path.resolve()
@@ -259,7 +280,12 @@ def _reject_ownership_cycle(
                 if journal_dirs is not None:
                     journal_dirs.add(current.yaml_path.parent)
                 if check_journals:
-                    receiving_allocation.require_record(current, current_config, local_record=True)
+                    cur, cur_cfg = current, current_config
+
+                    def _check_ancestor_receipt() -> None:
+                        receiving_allocation.require_record(cur, cur_cfg, local_record=True)
+
+                    _check_journal(cur.yaml_path.parent, journal_stamps, _check_ancestor_receipt)
                 if owner.machine != current.execution_machine:
                     return
             raise CustodyRecoveryError("recipient owner cannot be proven locally")
@@ -277,6 +303,7 @@ def _reject_ownership_cycle(
 def _prove_recipient(
     ref: ClaimRef, path: Path, child: _Subject, *, parent_ref: str, child_canonical: str,
     check_journals: bool = True, journal_dirs: set[Path] | None = None,
+    journal_stamps: dict[Path, _JournalStamp] | None = None,
 ) -> tuple[_Subject, ResourceClaim | None]:
     recipient = _subject(ref, path, "recipient")
     record = recipient.record
@@ -295,18 +322,23 @@ def _prove_recipient(
         if journal_dirs is not None:
             journal_dirs.add(path.parent)
         if check_journals:
-            receiving_allocation.require_record(record, recipient.config, local_record=True)
+            _check_journal(
+                path.parent, journal_stamps,
+                lambda: receiving_allocation.require_record(record, recipient.config, local_record=True),
+            )
     elif record.owner_ref and record.creation_nonce:
         if journal_dirs is not None:
             journal_dirs.add(path.parent)
-        if check_journals and receiving_allocation.orphan_retains_receiving_operation(
-            record, path.parent,
-        ):
-            raise CustodyRecoveryError("recipient retains unrecovered receiving allocation metadata")
+        if check_journals:
+            def _check_recipient_orphan() -> None:
+                if receiving_allocation.orphan_retains_receiving_operation(record, path.parent):
+                    raise CustodyRecoveryError("recipient retains unrecovered receiving allocation metadata")
+            _check_journal(path.parent, journal_stamps, _check_recipient_orphan)
     if record.owner_ref:
         _reject_ownership_cycle(
             record, recipient.config, child.path,
             check_journals=check_journals, journal_dirs=journal_dirs,
+            journal_stamps=journal_stamps,
         )
     if not tracking_lookup.local_receiving_subjects(child.record, record):
         raise CustodyRecoveryError("recipient and child do not share a proven local execution space")
@@ -334,6 +366,7 @@ def _prove_recipient(
 def _prove_records(
     child_ref: str, recipient_ref: str, *,
     check_journals: bool = True, journal_dirs: set[Path] | None = None,
+    journal_stamps: dict[Path, _JournalStamp] | None = None,
 ) -> _Proof:
     child = _qualified(child_ref, "child")
     recipient = _qualified(recipient_ref, "recipient")
@@ -348,10 +381,13 @@ def _prove_records(
     parent, edge = _prove_parent(owner, parent_path, subject, parent_ref)
     if journal_dirs is not None:
         journal_dirs.add(child_path.parent)
-    if check_journals and receiving_allocation.orphan_retains_receiving_operation(
-        subject.record, child_path.parent,
-    ):
-        raise CustodyRecoveryError("child has a retained receiving allocation")
+    if check_journals:
+        def _check_child_orphan() -> None:
+            if receiving_allocation.orphan_retains_receiving_operation(
+                subject.record, child_path.parent,
+            ):
+                raise CustodyRecoveryError("child has a retained receiving allocation")
+        _check_journal(child_path.parent, journal_stamps, _check_child_orphan)
     canonical_child = format_claim_ref(
         subject.record.execution_machine, subject.record.repo, subject.record.worktree_id,
     )
@@ -362,6 +398,7 @@ def _prove_records(
     receiver, resumed_claim = _prove_recipient(
         recipient, recipient_path, subject, parent_ref=parent_ref, child_canonical=canonical_child,
         check_journals=check_journals, journal_dirs=journal_dirs,
+        journal_stamps=journal_stamps,
     )
     return _Proof(
         subject, parent, receiver, owner, canonical_child, parent_ref, recipient_ref, edge,
@@ -512,10 +549,13 @@ def _check_snapshots(proof: _Proof, observed: dict[Path, bytes]) -> None:
 
 def _apply(child_ref: str, recipient_ref: str) -> dict[str, Any]:
     journal_dirs: set[Path] = set()
-    initial = _prove_records(child_ref, recipient_ref, check_journals=True, journal_dirs=journal_dirs)
+    journal_stamps: dict[Path, _JournalStamp] = {}
+    initial = _prove_records(
+        child_ref, recipient_ref, check_journals=True,
+        journal_dirs=journal_dirs, journal_stamps=journal_stamps,
+    )
     _verify_inactivity(initial)
     _require_ready(initial.recipient.config)
-    journal_stamps = {directory: _journal_stamp(directory) for directory in journal_dirs}
     observed = {subject.path: subject.observed for subject in (initial.child, initial.parent, initial.recipient)}
     with ExitStack() as locks:
         for path in sorted(observed, key=Path.resolve):
