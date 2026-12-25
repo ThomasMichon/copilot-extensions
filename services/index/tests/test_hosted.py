@@ -11,6 +11,7 @@ if TYPE_CHECKING:
 import asyncio
 import json
 import os
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -462,8 +463,12 @@ def test_task_progress_reads_durable_queue_state(
             assert client.get(path).json() == failed
 
 
+@pytest.mark.parametrize("shutdown", [
+    "http",
+    pytest.param("signal", marks=pytest.mark.skipif(os.name == "nt", reason="POSIX SIGTERM")),
+])
 def test_native_task_events_follow_external_worker_writes(
-    config_file: Path, tmp_path: Path,
+    config_file: Path, tmp_path: Path, shutdown: str,
 ) -> None:
     from agent_index.client import AgentIndexClient
     from agent_index.indexing.task_store import TaskStatus, TaskStore
@@ -475,11 +480,12 @@ def test_native_task_events_follow_external_worker_writes(
     assert claimed is not None and claimed.id == task.id
     store.set_worker(task.id, os.getpid(), "isolated-worker-fixture", "test")
     store.update_progress(task.id, "crawling", 25, "not part of the HTTP projection")
+    log_path = tmp_path / "task-events-host.log"
     with (
-        (tmp_path / "task-events-host.log").open("w", encoding="utf-8") as output,
+        log_path.open("w", encoding="utf-8") as output,
         owned_python(
             ["-m", "agent_index_service", "serve", "--config", str(config_file)],
-            cwd=tmp_path, stdout=output,
+            cwd=tmp_path, stdout=output, stderr=output,
         ) as process,
     ):
         route = _wait_route(process, config.routing)
@@ -516,10 +522,14 @@ def test_native_task_events_follow_external_worker_writes(
             assert next(lines) == "event: task_progress"
             assert json.loads(next(lines).removeprefix("data: "))["status"] == "processing"
             assert next(lines) == ""
-            assert AgentIndexClient(endpoint).shutdown()["shutdown"] is True
+            if shutdown == "signal":
+                process.send_signal(signal.SIGTERM)
+            else:
+                assert AgentIndexClient(endpoint).shutdown()["shutdown"] is True
             assert list(lines) == []
             process.wait(timeout=5)
-        assert process.returncode == 0
+        assert process.returncode in ((0, -signal.SIGTERM) if shutdown == "signal" else (0,))
+    assert "Application shutdown complete" in log_path.read_text(encoding="utf-8")
 
 
 @pytest.mark.parametrize("block", ["read", "send"])

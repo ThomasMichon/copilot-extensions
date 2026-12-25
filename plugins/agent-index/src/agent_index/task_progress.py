@@ -51,7 +51,7 @@ class _TaskStream(Response):
                 {"detail": "task progress streams unavailable"}, status_code=503,
                 headers={"Retry-After": "1"},
             )
-            with suppress(TimeoutError, OSError):
+            with suppress(asyncio.TimeoutError, OSError):
                 await asyncio.wait_for(unavailable(scope, receive, send), 0.2)
             return
         started = finished = False
@@ -75,7 +75,7 @@ class _TaskStream(Response):
             else:
                 response.cancel()
                 await asyncio.gather(response, return_exceptions=True)
-                with suppress(TimeoutError, OSError):
+                with suppress(asyncio.TimeoutError, OSError):
                     if started and not finished:
                         await asyncio.wait_for(send({"type": "http.response.body", "body": b""}), 0.2)
                     elif not started:
