@@ -15,6 +15,9 @@ import sys
 import threading
 import time
 import types
+from collections.abc import Callable
+from contextlib import AbstractAsyncContextManager
+from typing import Any, Concatenate, ParamSpec, Protocol, cast
 
 import pytest
 
@@ -24,13 +27,47 @@ import pytest
 # suite with a module-level ImportError.
 pytest.importorskip("textual", reason="textual not installed (optional TUI dep)")
 
+from textual.pilot import Pilot  # noqa: E402
+
 from worktree_manager.production_picker.picker_tui import derive  # noqa: E402
 from worktree_manager.production_picker.picker_tui import capture as pcap  # noqa: E402
 from worktree_manager.production_picker.picker_tui.engine import (  # noqa: E402
     PickerApp,
     PickerScreen,
 )
+from worktree_manager.production_picker.picker_tui.engine_dialogs import (  # noqa: E402
+    CfgMenuScreen,
+    MaintMenuScreen,
+    ProfConfirmScreen,
+    ScopeDlgScreen,
+    SubMenuScreen,
+    TaskMenuScreen,
+)
+from worktree_manager.production_picker.picker_tui.engine_live_screens import (  # noqa: E402
+    MsgViewScreen,
+    ProgressScreen,
+    SessionsViewScreen,
+)
+from worktree_manager.production_picker.picker_tui.engine_regions import _PickerNativeData  # noqa: E402
 from worktree_manager.production_picker.picker_tui.selection import ListSelection  # noqa: E402
+
+_RunTestParams = ParamSpec("_RunTestParams")
+_PickerPilot = Pilot[Any]
+_Record = dict[str, Any]
+
+
+class _FixtureSource(types.SimpleNamespace):
+    LOCAL: tuple[str, str]
+    LOCAL_LABEL: str
+    is_local: Callable[[str, str], bool]
+    machines: Callable[[], list[tuple[str, str, str, bool]]]
+    load: Callable[[], list[_Record]]
+
+
+class _TaskSelection(Protocol):
+    def _task_rows(self) -> list[_Record]: ...
+
+    def _selected_task(self) -> _Record | None: ...
 
 
 @pytest.mark.parametrize("auth_state,label", [
@@ -195,56 +232,55 @@ def test_nonprogress_view_command_honors_confirmation():
 
 
 @pytest.fixture(autouse=True)
-def _bind_composer_project(_reset_active_project) -> None:
+def _bind_composer_project(_reset_active_project: None) -> None:
     from worktree_manager.production_picker import context
 
     context.set_project("demo")
 
 
-def _quit_modal_open(scr):
+def _quit_modal_open(scr: PickerScreen) -> bool:
     """True when the F4 QuitConfirmScreen modal is on the app's screen stack."""
     from worktree_manager.production_picker.picker_tui.engine import QuitConfirmScreen
     return any(isinstance(s, QuitConfirmScreen) for s in scr.app.screen_stack)
 
 
-def _prof_modal(scr):
+def _prof_modal(scr: PickerScreen) -> ProfConfirmScreen | None:
     """The F4 ProfConfirmScreen instance on the app's screen stack, or None."""
-    from worktree_manager.production_picker.picker_tui.engine import ProfConfirmScreen
     for s in scr.app.screen_stack:
         if isinstance(s, ProfConfirmScreen):
             return s
     return None
 
 
-def _prof_modal_open(scr):
+def _prof_modal_open(scr: PickerScreen) -> bool:
     """True when the F4 ProfConfirmScreen (Profiles Apply confirm) is stacked."""
     return _prof_modal(scr) is not None
 
 
-def _task_menu(scr):
+def _task_menu(scr: PickerScreen) -> TaskMenuScreen | None:
     """The F4 TaskMenuScreen instance on the app's screen stack, or None."""
-    from worktree_manager.production_picker.picker_tui.engine import TaskMenuScreen
     for s in scr.app.screen_stack:
         if isinstance(s, TaskMenuScreen):
             return s
     return None
 
 
-def _task_menu_open(scr):
+def _task_menu_open(scr: PickerScreen) -> bool:
     """True when the F4 TaskMenuScreen (registered-pivot action menu) is stacked."""
     return _task_menu(scr) is not None
 
 
-async def _open_task_menu_and_wait(scr, pilot, *, row: int) -> None:
+async def _open_task_menu_and_wait(scr: PickerScreen, pilot: _PickerPilot, *, row: int) -> None:
     """Render the seeded pivot, focus its native task row, and activate it."""
     scr.refresh()
     await pilot.pause()
-    body = scr.query_one("#nf-body-data")
+    body = scr.query_one("#nf-body-data", _PickerNativeData)
     body.focus()
     body.highlighted = body._stops.index(("T", row))
     await pilot.pause()
     assert body.has_focus and scr.sel == ("T", row)
-    assert scr._selected_task() == scr._task_rows()[row]
+    tasks = cast(_TaskSelection, scr)
+    assert tasks._selected_task() == tasks._task_rows()[row]
     await pilot.press("enter")
     for _ in range(50):
         await pilot.pause()
@@ -252,7 +288,7 @@ async def _open_task_menu_and_wait(scr, pilot, *, row: int) -> None:
             return
 
 
-async def _wait_for_confirm_screen(app, pilot) -> None:
+async def _wait_for_confirm_screen(app: PickerApp, pilot: _PickerPilot) -> None:
     """Poll briefly for ``ActionConfirmScreen`` to actually mount -- the same
     pre-existing load-sensitive mount-timing class ``_open_task_menu_and_wait``
     documents; one ``pilot.pause()`` is not always enough under load."""
@@ -263,121 +299,113 @@ async def _wait_for_confirm_screen(app, pilot) -> None:
             return
 
 
-def _cfg_menu(scr):
+def _cfg_menu(scr: PickerScreen) -> CfgMenuScreen | None:
     """The F4 CfgMenuScreen instance on the app's screen stack, or None."""
-    from worktree_manager.production_picker.picker_tui.engine import CfgMenuScreen
     for s in scr.app.screen_stack:
         if isinstance(s, CfgMenuScreen):
             return s
     return None
 
 
-def _cfg_menu_open(scr):
+def _cfg_menu_open(scr: PickerScreen) -> bool:
     """True when the F4 CfgMenuScreen (⚙ Configuration menu) is stacked."""
     return _cfg_menu(scr) is not None
 
 
-def _maint_menu(scr):
+def _maint_menu(scr: PickerScreen) -> MaintMenuScreen | None:
     """The F4 MaintMenuScreen instance on the app's screen stack, or None."""
-    from worktree_manager.production_picker.picker_tui.engine import MaintMenuScreen
     for s in scr.app.screen_stack:
         if isinstance(s, MaintMenuScreen):
             return s
     return None
 
 
-def _maint_menu_open(scr):
+def _maint_menu_open(scr: PickerScreen) -> bool:
     """True when the F4 MaintMenuScreen (Maintenance actions menu) is stacked."""
     return _maint_menu(scr) is not None
 
 
-def _sub_menu(scr):
+def _sub_menu(scr: PickerScreen) -> SubMenuScreen | None:
     """The F4 SubMenuScreen instance on the app's screen stack, or None."""
-    from worktree_manager.production_picker.picker_tui.engine import SubMenuScreen
     for s in scr.app.screen_stack:
         if isinstance(s, SubMenuScreen):
             return s
     return None
 
 
-def _sub_menu_open(scr):
+def _sub_menu_open(scr: PickerScreen) -> bool:
     """True when the F4 SubMenuScreen (per-worktree action menu) is stacked."""
     return _sub_menu(scr) is not None
 
 
-def _scope_dlg(scr):
+def _scope_dlg(scr: PickerScreen) -> ScopeDlgScreen | None:
     """The F4 ScopeDlgScreen instance on the app's screen stack, or None."""
-    from worktree_manager.production_picker.picker_tui.engine import ScopeDlgScreen
     for s in scr.app.screen_stack:
         if isinstance(s, ScopeDlgScreen):
             return s
     return None
 
 
-def _scope_dlg_open(scr):
+def _scope_dlg_open(scr: PickerScreen) -> bool:
     """True when the F4 ScopeDlgScreen (Clean/Sync or New-worktree options) is stacked."""
     return _scope_dlg(scr) is not None
 
 
-def _prompt_dlg(scr):
+def _prompt_dlg(scr: PickerScreen) -> SubMenuScreen | None:
     """The Actions menu with an inline Resume prompt, or None."""
-    from worktree_manager.production_picker.picker_tui.engine import SubMenuScreen
     for s in scr.app.screen_stack:
         if isinstance(s, SubMenuScreen) and s._can_prompt():
             return s
     return None
 
 
-def _progress_screen(scr):
+def _progress_screen(scr: PickerScreen) -> ProgressScreen | None:
     """The F4 ProgressScreen instance on the app's screen stack, or None."""
-    from worktree_manager.production_picker.picker_tui.engine import ProgressScreen
     for s in scr.app.screen_stack:
         if isinstance(s, ProgressScreen):
             return s
     return None
 
 
-def _progress_open(scr):
+def _progress_open(scr: PickerScreen) -> bool:
     """True when the F4 ProgressScreen (live maintenance/profiles run) is stacked."""
     return _progress_screen(scr) is not None
 
 
-def _msgview_screen(scr):
+def _msgview_screen(scr: PickerScreen) -> MsgViewScreen | None:
     """The F4 MsgViewScreen instance on the app's screen stack, or None."""
-    from worktree_manager.production_picker.picker_tui.engine import MsgViewScreen
     for s in scr.app.screen_stack:
         if isinstance(s, MsgViewScreen):
             return s
     return None
 
 
-def _msgview_open(scr):
+def _msgview_open(scr: PickerScreen) -> bool:
     """True when the F4 MsgViewScreen (recent-messages viewer) is stacked."""
     return _msgview_screen(scr) is not None
 
 
-def _sessionsview_screen(scr):
+def _sessionsview_screen(scr: PickerScreen) -> SessionsViewScreen | None:
     """The SessionsViewScreen instance on the app's screen stack, or None."""
-    from worktree_manager.production_picker.picker_tui.engine import SessionsViewScreen
     for s in scr.app.screen_stack:
         if isinstance(s, SessionsViewScreen):
             return s
     return None
 
 
-def _sessionsview_open(scr):
+def _sessionsview_open(scr: PickerScreen) -> bool:
     """True when the "Sessions" sub-menu (SessionsViewScreen) is stacked."""
     return _sessionsview_screen(scr) is not None
 
 
-def _fixture_source():
+def _fixture_source() -> _FixtureSource:
     derive.NOW = datetime.datetime(2026, 6, 27, 18, 0, 0)
     local = ("anomalous-potato", "Win")
-    raws = [
+    raws: list[_Record] = [
         {"id": "anomalous-potato-win-20260627-aaaa", "title": "Fix the thing",
          "status": "active", "started_at": "2026-06-27T17:00:00",
          "turn_count": 4, "state": "wip", "ahead": 2, "behind": 1,
-         "mux_session": True, "mux_attached": True, "mux_clients": 1,
+         "session_lock_live": True, "mux_session": True, "mux_attached": True, "mux_clients": 1,
          "pr": {"number": 42, "state": "open"}},
         {"id": "anomalous-potato-win-20260620-bbbb", "title": "Old idle wt",
          "status": "active", "started_at": "2026-06-20T10:00:00",
@@ -387,9 +415,8 @@ def _fixture_source():
          "started_at": "2026-06-25T10:00:00", "turn_count": 9,
          "state": "completed", "pr": {"number": 40, "state": "merged"}},
     ]
-    src = types.SimpleNamespace()
+    src = _FixtureSource()
     src.LOCAL = local
-    src.is_local = lambda m, e: (m, e) == src.LOCAL
     src.LOCAL_LABEL = "anomalous-potato · win"
     src.is_local = lambda m, e: (m, e) == local
     src.machines = lambda: [("anomalous-potato Win", "anomalous-potato", "Win", True)]
@@ -399,7 +426,9 @@ def _fixture_source():
     return src
 
 
-async def _wait_for_initial_setup(pilot, scr, *, timeout: float = 5.0):
+async def _wait_for_initial_setup(
+    pilot: _PickerPilot, scr: PickerScreen, *, timeout: float = 5.0
+) -> None:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         current = getattr(scr, "_setup_epoch", 0)
@@ -422,40 +451,56 @@ async def _wait_for_initial_setup(pilot, scr, *, timeout: float = 5.0):
     )
 
 
-async def _wait_for_launch_confirmation(pilot):
+async def _wait_for_launch_confirmation(pilot: _PickerPilot) -> None:
     from worktree_manager.launch_confirmation import _SavingLaunch
 
-    async with asyncio.timeout(10):
+    async def wait_until_saved() -> None:
         while any(isinstance(screen, _SavingLaunch) for screen in pilot.app.screen_stack):
             await pilot.pause(0.01)
+
+    await asyncio.wait_for(wait_until_saved(), timeout=10)
     await pilot.pause()
 
 
 @pytest.fixture(autouse=True)
-def _wait_for_non_live_run_test(monkeypatch):
-    original_run_test = PickerApp.run_test
+def _wait_for_non_live_run_test(monkeypatch: pytest.MonkeyPatch) -> None:
+    def wait_for_setup(
+        run_test: Callable[
+            Concatenate[PickerApp, _RunTestParams], AbstractAsyncContextManager[_PickerPilot]
+        ],
+    ) -> Callable[
+        Concatenate[PickerApp, _RunTestParams], AbstractAsyncContextManager[_PickerPilot]
+    ]:
+        def _run_test(
+            app: PickerApp, /, *args: _RunTestParams.args, **kwargs: _RunTestParams.kwargs
+        ) -> AbstractAsyncContextManager[_PickerPilot]:
+            return _ReadyRunTest(app, run_test(app, *args, **kwargs))
 
-    class _ReadyRunTest:
-        def __init__(self, app, inner):
-            self._app = app
-            self._inner = inner
+        return _run_test
 
-        async def __aenter__(self):
-            pilot = await self._inner.__aenter__()
-            if not getattr(self._app, "_live", False):
-                await _wait_for_initial_setup(
-                    pilot,
-                    self._app.query_one(PickerScreen),
-                )
-            return pilot
+    monkeypatch.setattr(PickerApp, "run_test", wait_for_setup(PickerApp.run_test))
 
-        async def __aexit__(self, exc_type, exc, tb):
-            return await self._inner.__aexit__(exc_type, exc, tb)
 
-    def _run_test(app, *args, **kwargs):
-        return _ReadyRunTest(app, original_run_test(app, *args, **kwargs))
+class _ReadyRunTest(AbstractAsyncContextManager[_PickerPilot]):
+    def __init__(
+        self, app: PickerApp, inner: AbstractAsyncContextManager[_PickerPilot]
+    ) -> None:
+        self._app = app
+        self._inner = inner
 
-    monkeypatch.setattr(PickerApp, "run_test", _run_test)
+    async def __aenter__(self) -> _PickerPilot:
+        pilot = await self._inner.__aenter__()
+        if not getattr(self._app, "_live", False):
+            await _wait_for_initial_setup(pilot, self._app.query_one(PickerScreen))
+        return pilot
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: types.TracebackType | None,
+    ) -> bool | None:
+        return await self._inner.__aexit__(exc_type, exc, tb)
 
 
 def test_provider_source_tab_scopes_by_canonical_source_id():
