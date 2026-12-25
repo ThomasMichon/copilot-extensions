@@ -189,6 +189,11 @@ class WatchService:
             # Loss is not evidence that an already-started durable write failed.
             raise RequestDisconnected() from None
 
+    def _set_wake_if_pending(self) -> None:
+        with self._wake_lock:
+            if self._wake_pending:
+                self._wake.set()
+
     def notify_refresh(self, target: str | None = None) -> Document:
         """Schedule an early observation cycle from a verified webhook ping, coalescing bursts."""
         if self._stopping.is_set() or self._closed or not self._started:
@@ -203,7 +208,7 @@ class WatchService:
             loop = self._loop
         if loop is not None:
             try:
-                loop.call_soon_threadsafe(self._wake.set)
+                loop.call_soon_threadsafe(self._set_wake_if_pending)
             except RuntimeError:
                 raise RequestDisconnected() from None
         return {"accepted": True, "coalesced": False, "target": target}
@@ -220,7 +225,7 @@ class WatchService:
             loop = self._loop
         if loop is not None:
             try:
-                loop.call_soon_threadsafe(self._wake.set)
+                loop.call_soon_threadsafe(self._set_wake_if_pending)
             except RuntimeError:
                 raise RequestDisconnected() from None
         return {**queued, "target": target}
@@ -317,10 +322,12 @@ class WatchService:
                     wake_task.cancel()
             if not self._stop.is_set() and wake_task in done:
                 now_mono = time.monotonic()
-                # Hints still coalesce. Let the normal inventory retry recover
-                # budget rather than spending it on a burst of degraded cycles.
+                # Hints still coalesce. Space follow-up wakes from sweep completion,
+                # not start, so invalidations arriving before a slow sweep finishes
+                # still coalesce across min_wake_interval instead of spinning
+                # back-to-back sweeps. Let degraded cycles recover on poll_deadline.
                 wake_at = poll_deadline if degraded else min(
-                    cycle_started + self._min_wake_interval, poll_deadline,
+                    finished_at + self._min_wake_interval, poll_deadline,
                 )
                 cooldown = wake_at - now_mono
                 if cooldown > 0:

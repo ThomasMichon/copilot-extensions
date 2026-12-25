@@ -1,0 +1,9 @@
+{
+  "comment": "Space WatchService follow-up wakes from sweep completion and guard cross-thread wake scheduling so mid-sweep invalidations coalesce instead of thrashing back-to-back sweeps.",
+  "changes": [
+    {
+      "plugin": "agent-pull-requests",
+      "type": "patch"
+    }
+  ]
+}
