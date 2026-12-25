@@ -242,7 +242,7 @@ def publish_artifacts(
     for entry in index["artifacts"]:
         tag = f"{artifact_label(entry)}-v{entry['version']}"
         asset = str(directory / entry["filename"])
-        result = _gh(["api", f"repos/{repository}/releases/tags/{tag}"], verification=True)
+        result = _gh(["api", f"repos/{repository}/releases/tags/{tag}"])
         absent = False
         if result.returncode:
             if not _is_not_found(result):
@@ -267,9 +267,7 @@ def publish_artifacts(
             created_commit = _tag_commit(repository, tag)
             if created_commit != (tag_commit or merged_commit):
                 raise PromotionArtifactError(f"{tag}: release tag changed during creation")
-            release = _release(
-                _gh(["api", f"repos/{repository}/releases/tags/{tag}"], verification=True), tag,
-            )
+            release = _release(_gh(["api", f"repos/{repository}/releases/tags/{tag}"]), tag)
         if release is None:
             raise PromotionArtifactError(f"{tag}: release state was not validated")
         try:

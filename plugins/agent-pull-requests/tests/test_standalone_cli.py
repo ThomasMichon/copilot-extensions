@@ -1676,6 +1676,7 @@ def test_run_wait_defaults_to_30s_and_backs_off_on_unchanged_polls(
 ) -> None:
     """Long unchanged wait polls gently back off from 30s -> 45s -> 60s and reset on change."""
     import argparse
+    import time as _time
 
     from agent_pull_requests import standalone_cli
 
@@ -1683,7 +1684,7 @@ def test_run_wait_defaults_to_30s_and_backs_off_on_unchanged_polls(
     sleeps: list[float] = []
     polls = [0]
 
-    monkeypatch.setattr(standalone_cli.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(_time, "monotonic", lambda: clock[0])
 
     def fake_sleep(seconds: float) -> None:
         sleeps.append(seconds)
