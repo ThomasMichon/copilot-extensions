@@ -1,0 +1,9 @@
+{
+  "comment": "Type the Picker rendering and native regions without changing display or navigation behavior",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}
