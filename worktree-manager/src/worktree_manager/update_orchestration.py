@@ -223,6 +223,16 @@ def _is_context_bound(environment: dict[str, str] | None = None) -> bool:
     )
 
 
+def _converge_supplementary(say: Callable[..., None]) -> None:
+    """Opt-in supplementary install/retire after the anchor sync; never affects the update's rc."""
+    try:
+        from . import supplementary_update
+
+        supplementary_update.run_update_step(say)
+    except Exception as error:  # noqa: BLE001 - a supplementary failure never fails the first-party update
+        say(f"supplementary: convergence skipped: {error}")
+
+
 def reconcile_post_update(
     say: Callable[[str], None], *, environment: dict[str, str] | None = None,
 ) -> None:
@@ -573,6 +583,7 @@ def run_update_steps(
                 )
         if handoff_outcome == "unsupported":
             reconcile_post_update(run.say, environment=environment)
+        _converge_supplementary(run.say)
     if su.action == "auth_required" and rc in (0, 3, 5):
         return 4
     return rc

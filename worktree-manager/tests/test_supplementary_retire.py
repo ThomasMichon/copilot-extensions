@@ -1,0 +1,192 @@
+from __future__ import annotations
+
+from collections.abc import Mapping
+import json
+from pathlib import Path
+import shutil
+from typing import cast
+
+import pytest
+from test_supplementary_install import ALPHA, BETA, Fixture, commit, tree, write
+
+from worktree_manager import supplementary_install as supplementary, supplementary_retire as retirement
+from worktree_manager.footprint_migration_services import launcher_files
+from worktree_manager.supplementary_install import Context
+
+
+class Remover:
+    """App-owned removal stand-in: withdraws launchers and selection and reclaims only the slot."""
+
+    def __init__(self, error: Exception | None = None) -> None:
+        self.calls: list[tuple[str, Path, Path]] = []
+        self.error = error
+
+    def __call__(self, ctx: Context, name: str, slot: Path, workspace: Path, timeout: float) -> Mapping[str, object]:
+        self.calls.append((name, slot, workspace))
+        assert workspace.parent.is_dir() and not workspace.exists() and 0 < timeout <= 600
+        if self.error is not None:
+            raise self.error
+        for launcher in launcher_files(ctx.home, [name]):
+            launcher.unlink()
+        root = ctx.apps_root / name
+        (root / "current-version").unlink()
+        shutil.rmtree(root / "versions")
+        return {"removed": True}
+
+
+@pytest.fixture
+def fx(tmp_path: Path) -> Fixture:
+    fixture = Fixture(tmp_path)
+    fixture.opt_in()
+    code, _report = fixture.install(ALPHA)
+    assert code == supplementary.EXIT_OK and ALPHA in supplementary.load_receipts(fixture.ctx)
+    declaring(fixture, remove=True)
+    return fixture
+
+
+def declaring(fx: Fixture, *, remove: bool, start: bool = False) -> None:
+    path = fx.ctx.apps_root / "alpha" / "versions" / "1.0" / "application.json"
+    declaration = json.loads(path.read_text(encoding="utf-8"))
+    declaration.pop("remove", None)
+    if remove:
+        declaration["remove"] = "alpha.lifecycle:remove"
+    if start:
+        declaration["start"] = "alpha.lifecycle:start"
+    write(path, declaration)
+
+
+def enable(fx: Fixture, **plugins: bool) -> None:
+    path = fx.harness / ".github/copilot/settings.json"
+    settings = json.loads(path.read_text(encoding="utf-8"))
+    settings["enabledPlugins"] = {f"{name}@adopter-local": value for name, value in plugins.items()}
+    write(path, settings)
+
+
+def retire(fx: Fixture, remover: Remover | None = None, **options: object) -> tuple[int, dict[str, object]]:
+    return retirement.retire(fx.ctx, fx.harness, (), remove=remover or Remover(), **options)  # type: ignore[arg-type]
+
+
+def row(report: Mapping[str, object], key: str = ALPHA) -> dict[str, object]:
+    rows = {str(entry["id"]): entry for entry in cast("list[dict[str, object]]", report["installables"])}
+    return rows[key]
+
+
+def test_registered_and_enabled_installation_is_retained(fx: Fixture) -> None:
+    code, report = retire(fx)
+    assert code == supplementary.EXIT_OK and row(report)["action"] == "retain"
+    assert ALPHA in supplementary.load_receipts(fx.ctx)
+
+
+def test_disabled_registration_with_a_live_dependent_is_retained(fx: Fixture) -> None:
+    enable(fx, alpha=False, beta=True)
+    code, report = retire(fx)
+    assert code == supplementary.EXIT_OK and row(report)["action"] == "retain"
+    assert any(BETA in reason for reason in cast("list[str]", row(report)["reasons"]))
+
+
+@pytest.mark.parametrize("plugins", [{"alpha": False, "beta": False}, {}], ids=["disabled", "unselected"])
+def test_disabled_or_unselected_owner_retires_through_app_owned_removal(
+    fx: Fixture, plugins: dict[str, bool],
+) -> None:
+    enable(fx, **plugins)
+    data = fx.home / ".alpha" / "settings.json"
+    write(data, {"kept": True})
+    remover = Remover()
+    code, report = retire(fx, remover)
+    assert code == supplementary.EXIT_OK and row(report)["action"] == "retired"
+    assert remover.calls and remover.calls[0][1] == fx.ctx.apps_root / "alpha" / "versions" / "1.0"
+    assert ALPHA not in supplementary.load_receipts(fx.ctx)
+    assert data.is_file() and not launcher_files(fx.home, ["alpha"])
+    assert not (fx.ctx.state_dir / "retire").exists() or not any((fx.ctx.state_dir / "retire").iterdir())
+
+    # Idempotent: nothing left to retire.
+    code, report = retire(fx, remover)
+    assert code == supplementary.EXIT_OK and report["installables"] == [] and len(remover.calls) == 1
+
+
+def test_absent_registration_retires(fx: Fixture) -> None:
+    enable(fx, alpha=True, beta=False)
+    (fx.source / "plugins/alpha/scripts/service.yaml").unlink()
+    commit(fx.source)
+    code, report = retire(fx)
+    assert code == supplementary.EXIT_OK and row(report)["action"] == "retired"
+
+
+@pytest.mark.parametrize("damage", ["malformed", "unavailable", "owner"])
+def test_indeterminate_sources_retain(fx: Fixture, damage: str) -> None:
+    enable(fx, alpha=True, beta=False)
+    if damage == "malformed":
+        write(fx.source / "plugins/alpha/scripts/service.yaml", "name: [\n")
+        commit(fx.source)
+    elif damage == "unavailable":
+        settings = fx.harness / ".github/copilot/settings.json"
+        document = json.loads(settings.read_text(encoding="utf-8"))
+        document["extraKnownMarketplaces"]["adopter-local"]["source"]["path"] = str(fx.source.parent / "gone")
+        write(settings, document)
+    else:
+        document = json.loads(fx.ctx.receipts_path.read_text(encoding="utf-8"))
+        document["receipts"][ALPHA]["source"]["repository"] = "owner/elsewhere"
+        write(fx.ctx.receipts_path, document)
+    before = tree(fx.home)
+    remover = Remover()
+    code, report = retire(fx, remover)
+    assert code == supplementary.EXIT_OK and row(report)["action"] == "retain"
+    assert remover.calls == [] and tree(fx.home) == before
+
+
+def test_conflicting_registration_is_retained(fx: Fixture) -> None:
+    # The registration now claims a name another installable already owns: conflict, not absence.
+    decision = retirement.decide(ALPHA, supplementary.load_receipts(fx.ctx)[ALPHA], {
+        "sources": {"alpha@adopter-local": {"state": "enabled", "repository": "owner/adopter"}},
+        "installables": [{"id": ALPHA, "state": "conflict"}],
+    })
+    assert decision == (False, "registration is conflict; retained")
+
+
+def test_dry_run_leaves_the_root_byte_identical(fx: Fixture) -> None:
+    enable(fx)
+    before = tree(fx.home)
+    remover = Remover()
+    code, report = retire(fx, remover, dry_run=True)
+    assert code == supplementary.EXIT_OK and row(report)["action"] == "retire" and report["dry_run"] is True
+    assert remover.calls == [] and tree(fx.home) == before
+
+
+def test_failed_removal_keeps_the_receipt(fx: Fixture) -> None:
+    enable(fx)
+    code, report = retire(fx, Remover(RuntimeError("owner refused")))
+    assert code == supplementary.EXIT_FAILED and row(report)["action"] == "failed"
+    assert ALPHA in supplementary.load_receipts(fx.ctx)
+
+
+def test_without_an_owned_removal_callback_the_installation_is_retained(fx: Fixture) -> None:
+    enable(fx)
+    declaring(fx, remove=False, start=True)
+    remover = Remover()
+    code, report = retire(fx, remover)
+    assert code == supplementary.EXIT_OK and row(report)["action"] == "retain" and remover.calls == []
+    assert any("service" in reason for reason in cast("list[str]", row(report)["reasons"]))
+    assert ALPHA in supplementary.load_receipts(fx.ctx)
+
+
+def test_already_absent_installation_drops_only_its_receipt(fx: Fixture) -> None:
+    enable(fx)
+    shutil.rmtree(fx.ctx.apps_root / "alpha")
+    for launcher in launcher_files(fx.home, ["alpha"]):
+        launcher.unlink()
+    remover = Remover()
+    code, report = retire(fx, remover)
+    assert code == supplementary.EXIT_OK and row(report)["action"] == "retired" and remover.calls == []
+    assert ALPHA not in supplementary.load_receipts(fx.ctx)
+
+
+def test_cli_usage_errors_and_unknown_receipts(fx: Fixture, capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as raised:
+        supplementary.main(["retire", "--harness", str(fx.harness), "--bogus"], context=fx.ctx)
+    assert raised.value.code == 2
+    code = supplementary.main(["retire", "--harness", str(fx.harness), "plugin:x@o/r/x"], context=fx.ctx)
+    assert code == supplementary.EXIT_BLOCKED
+    capsys.readouterr()
+    code = supplementary.main(["retire", "-n", "--json", "--harness", str(fx.harness)], context=fx.ctx)
+    assert code == supplementary.EXIT_OK
+    assert row(json.loads(capsys.readouterr().out))["action"] == "retain"

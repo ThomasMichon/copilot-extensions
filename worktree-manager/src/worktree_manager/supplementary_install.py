@@ -765,6 +765,23 @@ def status(ctx: Context, *, qualify: Qualify = qualify_installed) -> dict[str, o
     return {"receipts_path": str(ctx.receipts_path), "installables": rows}
 
 
+def install_command(key: str, harness: Path | None, repositories: Sequence[Path] = ()) -> str:
+    """The complete explicit install action for ``key``: install requires its source context."""
+    import shlex
+
+    def quoted(path: Path | str) -> str:
+        text = str(path)
+        if os.name == "nt":
+            return f'"{text}"' if not text or any(c in text for c in " \t&|<>^()'\"") else text
+        return shlex.quote(text)
+
+    return " ".join([
+        "worktree-manager", "supplementary", "install", quoted(key),
+        "--harness", quoted(harness) if harness is not None else "<harness-checkout>",
+        *(part for path in repositories for part in ("--repository", quoted(path))),
+    ])
+
+
 def which(
     ctx: Context, command: str, harness: Path | None = None, repositories: Sequence[Path] = (),
 ) -> tuple[int, str]:
@@ -776,14 +793,14 @@ def which(
                 return EXIT_OK, str(path)
             return EXIT_FAILED, (
                 f"{command} is owned by {key} but its launcher is not installed; run "
-                f"`worktree-manager supplementary install {key}`"
+                f"`{install_command(key, harness, repositories)}`"
             )
     if harness is not None:
         result = roster.plan(harness, repositories, platform=ctx.platform)
         for row in cast("list[dict[str, object]]", result["installables"]):
             if command in cast("list[str]", row.get("commands", [])):
                 return EXIT_FAILED, (
-                    f"{command} is not installed; run `worktree-manager supplementary install {row['id']}`"
+                    f"{command} is not installed; run `{install_command(str(row['id']), harness, repositories)}`"
                 )
     return EXIT_FAILED, f"{command} is not provided by any installed supplementary installable"
 
@@ -828,11 +845,27 @@ def main(argv: list[str] | None = None, *, context: Context | None = None) -> in
     resolving = commands.add_parser("which", allow_abbrev=False, help="installed launcher for a command")
     resolving.add_argument("name", metavar="COMMAND")
     sources(resolving, required=False)
+    from . import supplementary_retire, supplementary_update
+
+    supplementary_retire.add_parser(commands, sources)
+    supplementary_update.add_parsers(commands, sources)
     args = parser.parse_args(argv)
     ctx = context or Context.for_home(Path.home())
     try:
+        if args.command == "retire":
+            code, report = supplementary_retire.run(args, ctx, parser.error)
+            print(json.dumps(report, indent=2, sort_keys=True) if args.json else supplementary_retire.text(report))
+            return code
+        if args.command in {"enroll", "unenroll", "converge"}:
+            code, report = supplementary_update.run(args, ctx)
+            print(json.dumps(report, indent=2, sort_keys=True))
+            return code
         if args.command == "which":
-            code, message = which(ctx, args.name, args.harness, args.repository)
+            harness, repositories = args.harness, args.repository
+            enrolled = supplementary_update.load_enrollment(ctx) if harness is None else None
+            if enrolled is not None:
+                harness, repositories = enrolled
+            code, message = which(ctx, args.name, harness, repositories)
             print(message, file=sys.stdout if code == EXIT_OK else sys.stderr)
             return code
         if args.command == "status":

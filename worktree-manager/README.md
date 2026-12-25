@@ -165,8 +165,33 @@ merged under a lock into
 Already-qualified dependencies are inputs, not rebuilt, and keep their root
 bindings for setup; `--stage` never writes receipts.
 `status` checks each receipt against its selected installed generation.
-`which <command>` prints the installed launcher, or names the
-`supplementary install <id>` action; it never falls back to source. Exit codes:
+`which <command> [--harness <worktree>] [--repository <checkout>]...` prints the
+installed launcher, or names the complete `supplementary install <id> --harness
+... [--repository ...]` action (using the enrolled sources when `--harness` is
+omitted); it never falls back to source. A registration's `name` must be its
+project's primary command (the distribution name when it is a script, else the
+first declared script); any other name is reported `malformed`.
+
+`retire [ID...] --harness <worktree> [--repository <checkout>]... [--dry-run|-n]`
+retires an installation only when its receipt's registration is authoritatively
+absent or disabled for the recorded owner repository (including a plugin no
+longer selected from that owner). Malformed, unavailable, conflicting or
+unknown sources, and installations other live registrations still depend on,
+are retained. Removal is application-owned: the selected generation's
+`install.py uninstall` runs the declared `[tool.copilot-extensions.application]
+remove` callback, which withdraws launchers and selection and reclaims the
+slot; configuration and data outside the slot are untouched. The receipt is
+deleted only after the installation is confirmed gone; an application without
+a `remove` callback is retained. `--dry-run` writes nothing.
+
+Update convergence is opt-in. `enroll --harness <checkout> [--repository
+<checkout>]...` records the source selection (normally the managed anchor, so
+the roster reflects the update's anchor sync); `unenroll` stops it without
+touching installations. While enrolled, `worktree-manager update`, after its
+anchor sync and post-update reconcile, installs each required installable
+independently and then retires gone receipts; each outcome is reported and
+none of them changes the update's exit code. `converge [--dry-run]` runs the
+same step on demand. Exit codes:
 0 success, 1 failure, 2 usage error, 3 blocked or incomplete plan.
 
 ## Semantic model slots

@@ -1,0 +1,124 @@
+from __future__ import annotations
+
+from collections.abc import Sequence
+import json
+from pathlib import Path
+from typing import Any, cast
+
+import pytest
+from test_supplementary_install import ALPHA, BETA, GAMMA, Fixture, commit, tool, tree
+
+from worktree_manager import supplementary_install as supplementary, supplementary_update as update
+from worktree_manager import supplementary_roster, update_orchestration
+
+
+@pytest.fixture
+def fx(tmp_path: Path) -> Fixture:
+    fixture = Fixture(tmp_path)
+    tool(fixture.source, "plugins/gamma", "gamma")
+    commit(fixture.source)
+    fixture.opt_in()
+    return fixture
+
+
+def results(report: dict[str, object]) -> dict[str, object]:
+    return {str(row["id"]): row["result"] for row in cast("list[dict[str, object]]", report["installables"])}
+
+
+def test_without_enrollment_the_update_step_is_silent_and_writes_nothing(fx: Fixture) -> None:
+    said: list[str] = []
+    before = tree(fx.home)
+    assert update.run_update_step(said.append, context=fx.ctx) == {"state": "not-enrolled"}
+    assert said == [] and tree(fx.home) == before
+
+
+def test_enroll_and_unenroll_never_touch_installations(fx: Fixture) -> None:
+    report = update.enroll(fx.ctx, fx.harness, [fx.source])
+    assert report["harness"] == str(fx.harness.absolute())
+    assert update.load_enrollment(fx.ctx) == (fx.harness.absolute(), [fx.source.absolute()])
+    assert update.unenroll(fx.ctx) == {"enrolled": False, "changed": True}
+    assert update.load_enrollment(fx.ctx) is None
+    assert update.unenroll(fx.ctx)["changed"] is False
+    with pytest.raises(ValueError):
+        update.enroll(fx.ctx, fx.harness / "missing", [])
+
+
+def test_one_failing_installable_isolates_only_itself_and_its_dependents(fx: Fixture) -> None:
+    update.enroll(fx.ctx, fx.harness, [])
+    attempted: list[str] = []
+
+    def install(ctx: supplementary.Context, harness: Path, repositories: Sequence[Path], ids: Sequence[str],
+                **options: Any) -> tuple[int, dict[str, object]]:
+        attempted.extend(ids)
+        if list(ids) == [ALPHA]:
+            raise RuntimeError("producer exploded")
+        return fx.install(*ids, **options)
+
+    said: list[str] = []
+    report = update.run_update_step(said.append, context=fx.ctx, install=install)
+    assert attempted == [ALPHA, GAMMA]
+    assert results(report) == {ALPHA: "failed", BETA: "skipped", GAMMA: "installed"}
+    assert report["state"] == "partial"
+    assert set(supplementary.load_receipts(fx.ctx)) == {GAMMA}
+    assert any(ALPHA in line and "producer exploded" in line for line in said)
+
+
+def test_convergence_retires_a_disabled_receipt(fx: Fixture) -> None:
+    code, _report = fx.install(GAMMA)
+    assert code == supplementary.EXIT_OK
+    settings = fx.harness / ".github/copilot/settings.json"
+    document = json.loads(settings.read_text(encoding="utf-8"))
+    document["enabledPlugins"] = {"gamma@adopter-local": False}
+    settings.write_text(json.dumps(document), encoding="utf-8")
+    calls: list[str] = []
+
+    def retire(ctx: supplementary.Context, harness: Path, repositories: Sequence[Path], **options: Any
+               ) -> tuple[int, dict[str, object]]:
+        from worktree_manager import supplementary_retire
+
+        calls.append("retire")
+        return supplementary_retire.retire(ctx, harness, repositories, dry_run=True)
+
+    report = update.converge(fx.ctx, fx.harness, retire=retire)
+    assert calls == ["retire"] and report["installables"] == []
+    assert cast("list[dict[str, object]]", report["retirement"])[0]["action"] == "retire"
+
+
+def test_post_update_hook_never_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+    def boom(_say: Any) -> None:
+        raise RuntimeError("roster exploded")
+
+    monkeypatch.setattr(update, "run_update_step", boom)
+    said: list[str] = []
+    update_orchestration._converge_supplementary(said.append)
+    assert said == ["supplementary: convergence skipped: roster exploded"]
+
+
+def test_suggested_install_commands_carry_their_source_context(fx: Fixture) -> None:
+    command = supplementary.install_command(ALPHA, fx.harness, [fx.source])
+    assert command.split()[:4] == ["worktree-manager", "supplementary", "install", ALPHA]
+    assert "--harness" in command and str(fx.harness) in command and "--repository" in command
+    code, message = supplementary.which(fx.ctx, "alpha", fx.harness)
+    assert code == supplementary.EXIT_FAILED and str(fx.harness) in message
+    update.enroll(fx.ctx, fx.harness, [])
+    assert supplementary.main(["which", "alpha"], context=fx.ctx) == supplementary.EXIT_FAILED
+
+
+def test_registration_name_must_be_the_primary_command(fx: Fixture) -> None:
+    (fx.source / "plugins/gamma/app/pyproject.toml").write_text(
+        '[project]\nname = "gamma-dist"\n[project.scripts]\ngamma = "x:main"\ngamma-two = "x:other"\n',
+        encoding="utf-8",
+    )
+    (fx.source / "plugins/gamma/scripts/service.yaml").write_text(
+        "name: gamma-two\ntype: tool\nextensions:\n  installable:\n    version: 1\n    project: gamma\n"
+        "    commands: [gamma, gamma-two]\n", encoding="utf-8",
+    )
+    commit(fx.source)
+    rows = {
+        str(row["id"]): row for row in cast(
+            "list[dict[str, object]]", supplementary_roster.plan(fx.harness, (), platform="linux")["installables"],
+        )
+    }
+    malformed = [row for key, row in rows.items() if "gamma" in key]
+    assert malformed and malformed[0]["state"] == "malformed"
+    assert "primary command gamma" in str(malformed[0].get("error"))
