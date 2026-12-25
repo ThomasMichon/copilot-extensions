@@ -1247,6 +1247,44 @@ def test_agent_dispatch_declared_start_timeout_reaches_start_callback_and_outer_
     assert options["timeout"] == 360
 
 
+def test_agent_bridge_declared_start_timeout_reaches_start_callback_and_outer_budget(
+    install_transaction: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tomllib = importlib.import_module("tomllib")
+
+    repo_root = Path(__file__).resolve().parents[1]
+    metadata = tomllib.loads(
+        (repo_root / "plugins" / "agent-bridge" / "pyproject.toml").read_text(encoding="utf-8"),
+    )
+    setup, start = install_callbacks("agent-bridge", metadata=metadata)
+    assert (setup, start) == ([], ["__source-start"])
+    budgets = metadata["tool"]["copilot-extensions"]["application"]["callback_timeout_seconds"]
+    assert budgets == {"start": 360}
+
+    fixture = install_transaction
+    fixture.record.update(
+        name="agent-bridge", module="agent_bridge", commands=["agent-bridge"],
+        root_environment="AGENT_BRIDGE_INSTALL_DIR", default_directory=".agent-bridge",
+        setup=setup, start=start, callback_timeout_seconds=budgets,
+    )
+    (fixture.slot / "application.json").write_text(json.dumps(fixture.record), encoding="utf-8")
+    assert runtime_application_install.application_install_timeout(fixture.record) == 1020
+
+    invocations: list[tuple[list[str], dict[str, Any]]] = []
+
+    def run(argv: list[str], **options: Any) -> SimpleNamespace:
+        invocations.append((argv, options))
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    result = runtime_application_install.install(fixture.slot, stage=False)
+    assert result == {"state": "installed", "slot": str(fixture.slot)}
+    assert len(invocations) == 1
+    argv, options = invocations[0]
+    assert argv[-1] == "__source-start"
+    assert options["timeout"] == 360
+
+
 @pytest.mark.parametrize("explicit", [False, True])
 def test_install_cli_selects_publication_without_changing_callbacks_or_default_commands(
     install_transaction: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, explicit: bool,
