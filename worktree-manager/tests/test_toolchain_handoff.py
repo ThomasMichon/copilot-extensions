@@ -264,7 +264,8 @@ def test_configured_manager_target_remains_visible_in_durable_history(
         return ["fixture-engine"], engine_root
 
     monkeypatch.setattr(agent_plugin_runtime, "resolve_installed_plugin_invocation", resolve)
-    monkeypatch.setattr(update_driver, "status", lambda: (request,))
+    monkeypatch.setattr(update_driver, "default_root", lambda: tmp_path / ".copilot-extensions" / "update-driver")
+    monkeypatch.setattr(update_driver, "status", lambda **kwargs: (request,))
     monkeypatch.setattr(update_driver_cli, "_source_key", lambda: "fixture-source")
     operation = installation_updates._operations(engine_source=str(engine_root))["agent-index"]
     assert operation["state"] == "succeeded"

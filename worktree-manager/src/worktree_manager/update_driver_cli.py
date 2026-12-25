@@ -288,19 +288,7 @@ def _installation_context(context: dict[str, str]) -> dict[str, str]:
             if path.exists():
                 selected = str(path)
                 break
-    if selected:
-        return {**context, **_toolchain_context(selected)}
-
-    from .application_footprints import install_footprint
-
-    profile_key = "USERPROFILE" if os.name == "nt" else "HOME"
-    profile = Path(os.environ.get(profile_key, ""))
-    try:
-        if profile.is_absolute() and install_footprint(profile) == "new":
-            return {**context, profile_key: str(profile)}
-    except (OSError, ValueError):
-        pass  # The engine resolver refuses an unreadable or invalid opt-in.
-    return context
+    return {**context, **_toolchain_context(selected)} if selected else context
 
 
 def _toolchain_context(configuration: str) -> dict[str, str]:
@@ -414,15 +402,6 @@ def _request_environment(
     values = dict(context)
     if values.keys() - set(_SUPPORTED_CONTEXT_KEYS):
         raise ValueError("update request contains unsupported execution context")
-    if values.get(_TOOLCHAIN_REQUEST_KEY) != "1":
-        # An application profile is evidence for replaying selection, not authority to replace
-        # the worker's credential home. The ordinary runner never exports this saved value.
-        profile_key = "USERPROFILE" if os.name == "nt" else "HOME"
-        saved = values.pop(profile_key, None)
-        if saved is not None and (
-            not Path(saved).is_absolute() or Path(saved) != Path(os.environ.get(profile_key, ""))
-        ):
-            raise ValueError("Worktrees launch profile changed after update submission; submit a new request")
     feature = values.keys() - set(_CONTEXT_KEYS)
     if feature and (
         values.get(_TOOLCHAIN_REQUEST_KEY) != "1"

@@ -122,12 +122,14 @@ def run_targeted_update(
 def _operations(*, engine_source: str | None = None) -> dict[str, dict[str, Any]]:
     import update_driver
     from .agent_plugin_runtime import resolve_installed_plugin_invocation
+    from .application_footprints import install_footprint
     from .update_driver_cli import _source_key
 
     operations: dict[str, dict[str, Any]] = {}
     resolutions: dict[tuple[tuple[str, str], ...], tuple[str | None, str | None]] = {}
     source = _source_key()
-    requests = update_driver.status()
+    queue_root = update_driver.default_root()
+    requests = update_driver.status(root=queue_root)
     if not isinstance(requests, tuple):
         raise ValueError("Durable update history returned an invalid request list")
     for request in requests:
@@ -153,6 +155,14 @@ def _operations(*, engine_source: str | None = None) -> dict[str, dict[str, Any]
                             or context.get(engine_client.ENGINE_ARGV_ENV)
                         ):
                             raise ValueError("saved engine command override has no retained installation identity")
+                        profile_key = "USERPROFILE" if os.name == "nt" else "HOME"
+                        profile = queue_root.parent.parent
+                        if (
+                            profile_key not in context and not context.get("COPILOT_EXTENSIONS_CONTEXT")
+                            and install_footprint(profile) == "new"
+                        ):
+                            # Plain requests borrow their home from the queue's account, not its execution context.
+                            context[profile_key] = str(profile)
                         invocation = resolve_installed_plugin_invocation(
                             "agent-worktrees", environment=context, allow_shared_application=True,
                         )
