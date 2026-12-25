@@ -13,6 +13,7 @@ installation is confirmed gone.
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping, Sequence
+import contextlib
 from dataclasses import dataclass, field
 import json
 import math
@@ -153,9 +154,23 @@ def _row_decision(rows: Sequence[Mapping[str, object]]) -> tuple[bool, str]:
 # --- removal ----------------------------------------------------------------------------------
 
 
-def _workspace(ctx: si.Context, key: str) -> Path:
-    safe = re.sub(r"[^A-Za-z0-9._-]", "_", key)
-    return ctx.state_dir / "retire" / safe / "workspace"
+def _safe(text: str) -> str:
+    return re.sub(r"[^A-Za-z0-9._-]", "_", text)
+
+
+def _workspace(ctx: si.Context, key: str, receipt: Mapping[str, Any]) -> Path:
+    """The removal workspace bound to the receipt's generation; retained controls act on that slot."""
+    return ctx.state_dir / "retire" / _safe(key) / _safe(str(receipt.get("generation"))) / "workspace"
+
+
+def _superseded(ctx: si.Context, key: str, receipt: Mapping[str, Any]) -> list[str]:
+    """Retained removal state of other generations (or an unbound legacy layout), never resumed."""
+    root = ctx.state_dir / "retire" / _safe(key)
+    current = _workspace(ctx, key, receipt).parent.name
+    try:
+        return sorted(entry.name for entry in root.iterdir() if entry.name != current)
+    except OSError:
+        return []
 
 
 def _retained_controls(workspace: Path) -> Path | None:
@@ -218,12 +233,29 @@ class _Step:
     action: str  # remove | drop | retain
     reason: str = ""
     installer: Path | None = None
+    notes: tuple[str, ...] = ()
 
 
 def _plan_removal(ctx: si.Context, key: str, receipt: Mapping[str, Any]) -> _Step:
-    """The read-only removal decision shared by ``--dry-run`` and the real retirement."""
+    """The read-only removal decision shared by ``--dry-run`` and the real retirement.
+
+    Only the current receipt generation's retained controls resume; another generation's
+    unfinished removal targets a superseded slot, so it is reported and kept, never run or deleted.
+    """
+    step = _plan_current(ctx, key, receipt)
+    stale = _superseded(ctx, key, receipt)
+    if not stale:
+        return step
+    note = (
+        f"superseded removal state retained (not resumed) under {ctx.state_dir / 'retire' / _safe(key)}: "
+        + ", ".join(stale)
+    )
+    return _Step(step.action, step.reason, step.installer, (note,))
+
+
+def _plan_current(ctx: si.Context, key: str, receipt: Mapping[str, Any]) -> _Step:
     name = str(receipt.get("name", ""))
-    workspace = _workspace(ctx, key)
+    workspace = _workspace(ctx, key, receipt)
     retained = _retained_controls(workspace)
     if retained is not None:
         return _Step("remove", "resuming the retained application-owned removal", retained)
@@ -257,7 +289,7 @@ def _retire_one(
         _finalize(ctx, key, receipt, outcome, token, holders)
         return
     assert step.installer is not None
-    workspace = _workspace(ctx, key)
+    workspace = _workspace(ctx, key, receipt)
     workspace.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     try:
         remove(ctx, name, step.installer, workspace, timeout)
@@ -271,6 +303,8 @@ def _retire_one(
         return
     if _finalize(ctx, key, receipt, outcome, token, holders):
         shutil.rmtree(workspace.parent, ignore_errors=True)
+        with contextlib.suppress(OSError):
+            workspace.parent.parent.rmdir()  # kept while superseded generations remain
 
 
 def _finalize(
@@ -415,8 +449,7 @@ def retire(
             progressed = True
             outcome = outcomes[key]
             step = _plan_removal(ctx, key, receipts[key])
-            if step.reason:
-                outcome.reasons.append(step.reason)
+            outcome.reasons.extend(reason for reason in (step.reason, *step.notes) if reason)
             if step.action == "retain":
                 continue
             outcome.action = "retire"

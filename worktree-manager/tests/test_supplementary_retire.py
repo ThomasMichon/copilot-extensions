@@ -620,3 +620,28 @@ def test_the_receipt_is_deleted_only_after_revalidation(fx: Fixture, race: str) 
     receipts = supplementary.load_receipts(fx.ctx)
     assert ALPHA in receipts and (race != "newer-receipt" or receipts[ALPHA]["generation"] == "2.0")
     assert ALPHA not in records(fx, "retiring")
+
+
+def test_a_superseded_generations_retained_removal_is_kept_not_resumed(fx: Fixture) -> None:
+    # Retiring 1.0 fails after withdrawing its selection, leaving 1.0's controls; an update then
+    # installs 2.0. The next retirement removes 2.0 through its own controls and keeps 1.0's.
+    enable(fx, alpha=False, beta=False)
+    code, report = retire(fx, Remover(RuntimeError("interrupted"), withdraw_first=True))
+    assert code == supplementary.EXIT_FAILED and row(report)["action"] == "failed"
+    stale = fx.ctx.state_dir / "retire" / retirement._safe(ALPHA) / "1.0"
+    assert (stale / "workspace" / "packet" / "install.py").is_file()
+    fx.put_installed("alpha", {**fx.declaration("alpha"), "remove": "alpha.lifecycle:remove"}, "2.0")
+    edit_receipt(fx, ALPHA, generation="2.0")
+
+    remover = Remover()
+    preview = retire(fx, dry_run=True)
+    code, report = retire(fx, remover)
+    for result in (preview, (code, report)):
+        assert result[0] == supplementary.EXIT_OK and row(result[1])["action"] in {"retire", "retired"}
+        assert any("superseded removal state retained (not resumed)" in reason and reason.endswith("1.0")
+                   for reason in cast("list[str]", row(result[1])["reasons"]))
+    (name, installer, workspace), = remover.calls
+    assert installer == fx.ctx.apps_root / "alpha" / "versions" / "2.0" / "install.py"
+    assert workspace.parent.name == "2.0" and not workspace.parent.exists()
+    assert ALPHA not in supplementary.load_receipts(fx.ctx) and not launcher_files(fx.home, ["alpha"])
+    assert (stale / "workspace" / "packet" / "install.py").is_file(), "unknown older state is never deleted"

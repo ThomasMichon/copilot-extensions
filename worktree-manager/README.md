@@ -208,7 +208,10 @@ or newer receipt is never deleted), and no installed dependent or lease may
 name it; otherwise that installable fails and its receipt is kept. An
 application without a `remove` callback is retained. A removal that failed
 after withdrawing the selection is resumed from its retained workspace
-controls on the next retire. `--dry-run` writes nothing and reports the same
+controls on the next retire. Those controls are bound to the receipt's
+generation: once an update installs a newer generation, the older generation's
+unfinished removal state is reported and kept (never run or deleted), and
+retirement plans from the current generation's own controls. `--dry-run` writes nothing and reports the same
 eligibility decisions.
 
 Update convergence is opt-in. `enroll --harness <checkout> [--repository
