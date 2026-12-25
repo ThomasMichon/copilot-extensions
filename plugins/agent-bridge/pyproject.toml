@@ -144,6 +144,11 @@ agent-machine-transport = { path = "../../libs/machine-transport", editable = tr
 [project.scripts]
 agent-bridge = "agent_bridge.__main__:main"
 
+[tool.copilot-extensions.application]
+setup = []
+start = ["__source-start"]
+callback_timeout_seconds = { start = 360 }
+
 [tool.setuptools.packages.find]
 where = ["src"]
 

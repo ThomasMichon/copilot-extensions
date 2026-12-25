@@ -24,13 +24,13 @@ from .serving_reconcile import ServingReconcileError
 log = logging.getLogger("agent-bridge")
 # Fresh Windows .venv slots can exceed 90s under heavy concurrent CPU load when
 # importing FastAPI/uvicorn and publishing active.json; 150s covers cold Windows
-# startup while staying cleanly inside the 180s application start callback budget.
+# startup while staying cleanly inside the declared 360s start callback budget.
 _POSIX_SOURCE_START_TIMEOUT_S = 90.0
 _WINDOWS_SOURCE_START_TIMEOUT_S = 150.0
 
 
 def default_source_start_timeout() -> float:
-    """Return the platform source-start readiness budget inside the 180s callback cap."""
+    """Return the platform source-start readiness budget inside the start callback cap."""
     return (
         _WINDOWS_SOURCE_START_TIMEOUT_S
         if sys.platform == "win32"

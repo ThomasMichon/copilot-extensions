@@ -246,8 +246,8 @@ def test_platform_source_start_default_timeout_bounds_windows_and_posix(
     ready_at: float,
     expected_ok: bool,
 ) -> None:
-    """Windows source startup tolerates >90s cold starts inside the 180s callback
-    budget while POSIX keeps its 90s default."""
+    """Windows source startup tolerates >90s cold starts inside the declared
+    360s start callback budget while POSIX keeps its 90s default."""
     _, state, core, source_start = runtime
     monkeypatch.setattr(source_start.sys, "platform", platform_name)
     assert source_start.default_source_start_timeout() == expected_timeout
@@ -278,6 +278,23 @@ def test_platform_source_start_default_timeout_bounds_windows_and_posix(
     else:
         err = capsys.readouterr().err
         assert f"did not become ready within {expected_timeout:.1f}s" in err
+
+
+def test_pyproject_declares_start_callback_timeout_above_windows_source_start_wait() -> None:
+    """agent-bridge declares callback_timeout_seconds so install_timeout is not capped at 180s."""
+    import importlib
+
+    from agent_bridge import source_start
+
+    tomllib = importlib.import_module("tomllib")
+    pyproject = Path(__file__).resolve().parents[1] / "pyproject.toml"
+    metadata = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+    application = metadata["tool"]["copilot-extensions"]["application"]
+    assert application["setup"] == []
+    assert application["start"] == ["__source-start"]
+    assert application["callback_timeout_seconds"] == {"start": 360}
+    start_budget = application["callback_timeout_seconds"]["start"]
+    assert start_budget > source_start._WINDOWS_SOURCE_START_TIMEOUT_S
 
 
 def test_source_start_fails_fast_when_spawned_child_exits_early(
