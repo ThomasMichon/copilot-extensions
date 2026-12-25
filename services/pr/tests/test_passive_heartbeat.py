@@ -168,11 +168,32 @@ def test_rolling_budget_replacement_publishes_truthful_coverage(
         assert value["coverage"] == service.passive_coverage()
         assert value["read_deferrals"] == legacy["read_deferrals"]
         covered = stage == "recovered"
-        keys = {row["repository_key"] for row in service.passive_coverage()}
-        assert len(keys) == 2
+        keys = {repo.key for repo in run.identities()}
+        assert {row["repository_key"] for row in value["coverage"]} == keys
+        if stage == "partition":
+            assert all(
+                not row["complete"] and row["outcome"] == "partial" and row["backlog"] > 0
+                and row["watermark"] == now and row["last_success"] == now
+                for row in value["coverage"]
+            )
+        elif stage == "exhausted":
+            assert all(
+                not row["complete"] and row["outcome"] == "unavailable"
+                and row["limiting_reason"] == "local_admission"
+                and row["next_eligible_at"] == start + run.WINDOW
+                and row["watermark"] == start + 10 and row["last_success"] == start + 10
+                for row in value["coverage"]
+            )
+        else:
+            assert all(
+                row["complete"] and row["outcome"] == "complete" and row["backlog"] == 0
+                and row["watermark"] >= start + run.WINDOW
+                for row in value["coverage"]
+            )
         assert fresh_coverage(value, expected_repository_keys=keys) is covered
-        if stage != "partition":
-            assert value["adoption_ready"] is covered and ready(legacy_path, now=now) is covered
+        expected_legacy_ready = stage != "exhausted"
+        assert value["adoption_ready"] is expected_legacy_ready
+        assert ready(legacy_path, now=now) is expected_legacy_ready
         assessment = assess_replacement(
             running=value["live"], elapsed_seconds=now - start, warmup_timeout_seconds=3600,
             status_path=legacy_path, passive_status_path=v2_path, expected_repository_keys=keys, now=now,

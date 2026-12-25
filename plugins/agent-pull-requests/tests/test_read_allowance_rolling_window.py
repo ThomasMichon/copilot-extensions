@@ -82,7 +82,11 @@ class RollingWindowAdmission:
         assert (executable, option, preview) == (sys.executable, "--read-class", "--preview")
         read = Read(self.clock(), provider, lane)
         self.previews.append(read)
-        return reply(argv, self._request(read, charge=False))
+        decision = self._request(read, charge=False)
+        if decision["allowed"] and (provider, lane) == self.race:
+            self.race = None
+            self.seed(1)  # Another caller charges the last slot after an allowed preview.
+        return reply(argv, decision)
 
     def launch(self, argv: list[str], numbers: tuple[int, ...]) -> tuple[Read, Document]:
         executable, provider, option, lane = json.loads(argv[argv.index("--credential-command") + 1])
@@ -90,9 +94,6 @@ class RollingWindowAdmission:
         assert "--read-admission" in argv
         read = Read(self.clock(), provider, lane, numbers)
         self.launches.append(read)
-        if (provider, lane) == self.race:
-            self.race = None
-            self.seed(1)  # Another caller charges the last slot after preview.
         decision = self._request(read, charge=True)
         if not decision["allowed"]:
             self.native_refusals.append(read)
@@ -275,8 +276,10 @@ async def exercise(
 ) -> None:
     clock, cadence = Clock(), Cadence()
     partition = mode == "partition"
-    admission = RollingWindowAdmission(clock, cap=100, rebuild_threshold=45 if partition else 100)
-    admission.seed(42 if partition else 94)
+    admission = RollingWindowAdmission(
+        clock, cap=150 if partition else 100, rebuild_threshold=65 if partition else 100,
+    )
+    admission.seed(62 if partition else 94)
     repos = identities()
     native = SyntheticNative(admission, repos)
     monkeypatch.setattr(read_allowance, "run_observation_command", admission.preview)
@@ -373,11 +376,21 @@ async def exercise(
             else:
                 assert service.observer.has_pending_refresh_hints()
                 assert not service.status()["ready"]
+        for poll_instant in (START + WINDOW // 2, retry - 1):
+            clock.now = poll_instant
+            await cadence.next_cycle(observer)
+            assert deferrals(service) == held
+            assert_no_pre_send_work(admission, held, held_since=START + 20)
+            if partition:
+                assert {provider for provider, row in rows(service).items()
+                        if row["watermark"] == clock()} == {"github", "gitea"}
+            else:
+                assert not service.status()["ready"]
         assert service.webhook_status()["accepted"] == 3
         assert service.webhook_status()["coalesced"] == 24
         assert cursor.read_bytes() == durable
 
-        turnover = retry + (40 if partition else 0)
+        turnover = retry
         for instant in range(turnover, turnover + 12 * INTERVAL, INTERVAL):
             clock.now = instant
             await cadence.next_cycle(observer)  # No recovery webhook or restart.
@@ -397,8 +410,15 @@ async def exercise(
             for lane in ("inventory", "watch", "reconcile"):
                 assert {read.provider for read in admission.grants
                         if read.instant == turnover and read.lane == lane} == {"github", "gitea"}
+        assert any(read.instant == turnover and read.lane == "rebuild" for read in admission.grants)
         assert {read.provider for read in admission.grants
                 if read.instant >= turnover and read.lane == "rebuild"} == {"github", "gitea"}
+        rebuild_per_cycle: dict[int, int] = {}
+        for read in admission.launches:
+            if read.lane == "rebuild":
+                rebuild_per_cycle[read.instant] = rebuild_per_cycle.get(read.instant, 0) + len(read.numbers)
+        assert config.rebuild_batch_size is not None and rebuild_per_cycle
+        assert all(count <= config.rebuild_batch_size for count in rebuild_per_cycle.values())
         rebuilt = [(read.provider, number) for read in admission.grants if read.lane == "rebuild"
                    for number in read.numbers]
         assert len(rebuilt) == len(set(rebuilt))
