@@ -160,8 +160,6 @@ def resolve_local_shadow_only(args: Any, provider: str = "") -> tuple[str, bool]
     eff_provider = provider or cfg_provider
     if cfg_shadow:
         return eff_provider or "unknown", True
-    if not repo:
-        return eff_provider or "unknown", False
     from .repo_config import resolve_repo_config
 
     claimant = getattr(args, "claimant_dir", None)
@@ -183,6 +181,8 @@ def resolve_local_shadow_only(args: Any, provider: str = "") -> tuple[str, bool]
 
 _NATIVE_MUTATION_ACTIONS: dict[str, str] = {
     "close": "close_pr",
+    "abandon": "close_pr",
+    "complete": "complete_pr",
     "ready": "mark_ready",
     "update": "update_pull",
     "nudge": "request_review",

@@ -333,6 +333,66 @@ def pr_threads_shadow_preflight(
     return None
 
 
+def pr_create_shadow_preflight(
+    config: Any,
+    target_repo: str | None,
+    *,
+    worktree_id: str,
+    open_pr: bool | None,
+    dry_run: bool,
+    base: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Enforce shadow_only for ``create_pr`` using the actual destination's PR policy."""
+    if dry_run:
+        return None
+    dest_repo = (target_repo or "").strip()
+    if not dest_repo and worktree_id:
+        try:
+            from .. import pr_ops
+
+            rec = pr_ops._load_record_or_none(worktree_id)
+            active = rec.active_pr() if rec is not None else None
+            if active is not None and active.repo:
+                dest_repo = active.repo.strip()
+        except Exception:
+            dest_repo = ""
+    try:
+        dest_pr = resolve_target_pr_policy(config, dest_repo)
+    except ProviderError as exc:
+        return {**base, "error": str(exc)}
+    want_open = bool(getattr(dest_pr, "auto_open", False)) if open_pr is None else open_pr
+    if not want_open:
+        return None
+    try:
+        enforce_mutation_allowed(
+            "create_pr",
+            provider=getattr(dest_pr, "provider", "") or "gitea",
+            shadow_only=bool(getattr(dest_pr, "shadow_only", False)),
+        )
+    except ShadowOnlyMutationBlockedError as exc:
+        return {**base, "error": str(exc)}
+    return None
+
+
+def pr_fork_shadow_preflight(
+    config: Any,
+    target_repo: str,
+    *,
+    base: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Refuse fork bootstrap before credential lookup or POST /repos/<repo>/forks."""
+    try:
+        dest_pr = resolve_target_pr_policy(config, target_repo)
+        enforce_mutation_allowed(
+            "ensure_fork",
+            provider=getattr(dest_pr, "provider", "") or "github",
+            shadow_only=bool(getattr(dest_pr, "shadow_only", False)),
+        )
+    except ProviderError as exc:
+        return {**base, "error": str(exc)}
+    return None
+
+
 __all__ = [
     "SHADOW_ONLY_ENV",
     "SHADOW_ONLY_ERROR_CODE",
@@ -343,6 +403,8 @@ __all__ = [
     "is_shadow_only_enabled",
     "parse_shadow_only_flag",
     "pr_abandon_shadow_preflight",
+    "pr_create_shadow_preflight",
+    "pr_fork_shadow_preflight",
     "pr_nudge_shadow_preflight",
     "pr_ready_shadow_preflight",
     "pr_threads_shadow_preflight",

@@ -267,6 +267,17 @@ def run(
     if is_wt_fallback:
         if args.command == "push":
             return worktree_author.run_worktree_push(args, prefix_factory=prefix_factory)
+        if args.command in ("comment", "review", "ready", "nudge", "complete", "abandon"):
+            from .shadow_only import preflight_native_mutation
+
+            try:
+                preflight_native_mutation(args)
+            except (ValueError, RuntimeError) as exc:
+                if args.json:
+                    print(json.dumps({"error": str(exc), "repo": getattr(args, "repo", None)}))
+                else:
+                    print(f"agent-pull-requests: {exc}", file=sys.stderr)
+                return 2 if isinstance(exc, ValueError) else 1
         return worktree_author.run_worktree_simple(args, prefix_factory=prefix_factory)
     push_outcome: dict[str, Any] | None = None
     if args.command == "update" and getattr(args, "push", False):
@@ -279,7 +290,10 @@ def run(
         )
         if not has_metadata:
             return worktree_author.run_worktree_push(args, prefix_factory=prefix_factory)
+        from .shadow_only import preflight_native_mutation
+
         try:
+            preflight_native_mutation(args)
             push_proc = worktree_author.run_worktree_push_captured(
                 args, prefix_factory=prefix_factory,
             )

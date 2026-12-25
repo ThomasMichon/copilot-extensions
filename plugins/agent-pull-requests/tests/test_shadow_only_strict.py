@@ -122,3 +122,84 @@ def test_native_cli_preflights_all_native_mutations_before_dispatch_and_ledger(
     assert rc == 1
     out = json.loads(capsys.readouterr().out)
     assert SHADOW_ONLY_ERROR_CODE in out["error"]
+
+
+@pytest.mark.parametrize("cmd", ["comment", "review", "ready", "nudge"])
+def test_native_cli_worktree_fallback_preflights_before_worktree_dispatch(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    cmd: str,
+) -> None:
+    monkeypatch.setenv(SHADOW_ONLY_ENV, "1")
+    monkeypatch.setattr(
+        worktree_author,
+        "run_worktree_simple",
+        lambda *_a, **_k: pytest.fail("worktree-mode fallback must refuse before run_worktree_simple"),
+    )
+    ns = argparse.Namespace(
+        command=cmd,
+        repo=None,
+        number=None,
+        config=None,
+        json=True,
+        out_format=None,
+        dry_run=False,
+        push=False,
+        workspace=None,
+        head=None,
+        expected_head=None,
+        expected_branch=None,
+        operation_id=None,
+        event="APPROVED",
+        body="note",
+        body_file=None,
+        claimant_dir=None,
+    )
+    rc = native_cli.run(ns)
+    assert rc == 1
+    out = json.loads(capsys.readouterr().out)
+    assert SHADOW_ONLY_ERROR_CODE in out["error"]
+
+
+def test_native_cli_update_with_push_and_metadata_preflights_before_push(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.delenv(SHADOW_ONLY_ENV, raising=False)
+    cfg_file = tmp_path / "repos.yaml"
+    cfg_file.write_text(
+        "repos:\n  app:\n    pr:\n      provider: github\n      repository: octo/app\n      shadow_only: true\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        worktree_author,
+        "run_worktree_push_captured",
+        lambda *_a, **_k: pytest.fail("shadow_only update --push with metadata must refuse before pushing"),
+    )
+    ns = argparse.Namespace(
+        command="update",
+        repo="octo/app",
+        number=7,
+        config=str(cfg_file),
+        json=True,
+        out_format=None,
+        dry_run=False,
+        push=True,
+        title="Updated",
+        body=None,
+        body_file=None,
+        reviewer=None,
+        work_item=None,
+        workspace=None,
+        head=None,
+        expected_head=None,
+        expected_branch=None,
+        operation_id=None,
+        claimant_dir=None,
+    )
+    rc = native_cli.run(ns)
+    assert rc == 1
+    out = json.loads(capsys.readouterr().out)
+    assert SHADOW_ONLY_ERROR_CODE in out["error"]
+

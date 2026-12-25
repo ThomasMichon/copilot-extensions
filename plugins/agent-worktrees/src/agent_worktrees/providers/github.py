@@ -824,9 +824,8 @@ class GitHubProvider:
     def ensure_fork(
         self, repo: str, *, api_base: str = "", token: str | None = None,
     ) -> tuple[str, str] | None:
-        """Create (or read, if it already exists) the caller's fork via
-        ``POST /repos/<repo>/forks``. Owner from :meth:`resolve_fork_owner`;
-        ``api_base`` resolved once so both calls hit the SAME host."""
+        """Create (or read) the caller's fork via ``POST /repos/<repo>/forks``."""
+        enforce_mutation_allowed("ensure_fork", provider="github")
         owner = self.resolve_fork_owner(api_base=api_base, token=token)
         if not owner:
             return None

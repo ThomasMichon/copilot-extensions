@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import replace
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -122,3 +123,85 @@ def test_create_pr_allows_branch_only_no_open_and_auto_open_false_past_early_fen
     # With open_pr=True (or default auto_open=True), early shadow gate still refuses before path/push!
     res_open = pr_ops.create_pr("missing-wt", app_cfg, title="Title", open_pr=True)
     assert SHADOW_ONLY_ERROR_CODE in res_open["error"]
+
+
+def test_github_ensure_fork_and_fork_preflight_block_in_shadow_only(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees.providers.github import GitHubProvider
+    from agent_worktrees.providers.shadow_only import (
+        ShadowOnlyMutationBlockedError,
+        pr_fork_shadow_preflight,
+    )
+
+    monkeypatch.setenv(SHADOW_ONLY_ENV, "1")
+    gh = GitHubProvider()
+    monkeypatch.setattr(
+        gh,
+        "resolve_fork_owner",
+        lambda *_a, **_k: pytest.fail("ensure_fork must refuse before resolve_fork_owner"),
+    )
+    with pytest.raises(ShadowOnlyMutationBlockedError):
+        gh.ensure_fork("octo/target")
+
+    monkeypatch.delenv(SHADOW_ONLY_ENV, raising=False)
+    shadow_pr = cfg.PRConfig(enabled=True, provider="github", repository="octo/target", shadow_only=True)
+    repo_cfg = cfg.RepoConfig(
+        anchor=str(tmp_path), worktree_root=str(tmp_path / "wt"), default_branch="main", pr=shadow_pr,
+    )
+    app_cfg = cfg.Config(
+        srcroot=str(tmp_path), machine="host", platform="linux", repo_name="target", repos={"target": repo_cfg},
+    )
+    monkeypatch.setattr(
+        pr_config,
+        "resolve_repo_config_for_slug",
+        lambda _cfg, _slug: pr_config.ForeignRepoResolution(repo_cfg, "target"),
+    )
+    blocked = pr_fork_shadow_preflight(app_cfg, "octo/target", base={"success": False})
+    assert blocked is not None and SHADOW_ONLY_ERROR_CODE in blocked["error"]
+
+
+def test_create_pr_uses_actual_destination_repo_shadow_only_policy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv(SHADOW_ONLY_ENV, raising=False)
+    monkeypatch.setattr(cfg, "tracking_dir", lambda: tmp_path / "tracking")
+    wt_root = tmp_path / "wts"
+    wt_root.mkdir()
+    live_repo = cfg.RepoConfig(
+        anchor=str(tmp_path / "live"), worktree_root=str(wt_root), default_branch="main",
+        pr=cfg.PRConfig(enabled=True, provider="github", auto_open=True, shadow_only=False),
+    )
+    shadow_repo = cfg.RepoConfig(
+        anchor=str(tmp_path / "shadow"), worktree_root=str(wt_root), default_branch="main",
+        pr=cfg.PRConfig(enabled=True, provider="github", auto_open=True, shadow_only=True),
+    )
+    live_caller_cfg = cfg.Config(
+        srcroot=str(tmp_path), machine="host", platform="linux", repo_name="live",
+        repos={"live": live_repo, "shadow": shadow_repo},
+    )
+    shadow_caller_cfg = cfg.Config(
+        srcroot=str(tmp_path), machine="host", platform="linux", repo_name="shadow",
+        repos={"live": live_repo, "shadow": shadow_repo},
+    )
+
+    def _resolve(_c: Any, slug: str) -> pr_config.ForeignRepoResolution:
+        if slug == "octo/shadow-dest":
+            return pr_config.ForeignRepoResolution(shadow_repo, "shadow")
+        if slug == "octo/live-dest":
+            return pr_config.ForeignRepoResolution(live_repo, "live")
+        return pr_config.ForeignRepoResolution(None)
+
+    monkeypatch.setattr(pr_config, "resolve_repo_config_for_slug", _resolve)
+
+    # 1) Live caller targeting a shadow-only destination -> REFUSED!
+    res1 = pr_ops.create_pr("missing-wt", live_caller_cfg, title="T", target_repo="octo/shadow-dest", open_pr=True)
+    assert SHADOW_ONLY_ERROR_CODE in res1["error"]
+
+    # 2) Shadow-only caller targeting a live destination -> NOT blocked by shadow-only gate!
+    res2 = pr_ops.create_pr("missing-wt", shadow_caller_cfg, title="T", target_repo="octo/live-dest", open_pr=True)
+    assert SHADOW_ONLY_ERROR_CODE not in res2.get("error", "")
+    assert "Worktree path not found" in res2["error"]
+

@@ -441,12 +441,9 @@ def create_pr(
             "the repo config to use create-pr."
         )}
 
-    if not dry_run and (prcfg.auto_open if open_pr is None else open_pr):
-        from .providers.shadow_only import ShadowOnlyMutationBlockedError, enforce_mutation_allowed
-        try:
-            enforce_mutation_allowed("create_pr", provider=prcfg.provider, shadow_only=prcfg.shadow_only)
-        except ShadowOnlyMutationBlockedError as exc:
-            return {**base, "error": str(exc)}
+    from .providers import shadow_only as _so
+    if (shadow_block := _so.pr_create_shadow_preflight(config, target_repo, worktree_id=worktree_id, open_pr=open_pr, dry_run=dry_run, base=base)) is not None:
+        return shadow_block
 
     worktree_path = tracking.resolve_worktree_path(worktree_id, repo.worktree_root)
     if not Path(worktree_path).exists():
@@ -698,7 +695,8 @@ def create_pr(
         base["viewer_permission"] = actor_flow.viewer_permission
     if prcfg.fork.enabled:
         from . import fork_pr
-
+        if (fork_block := _so.pr_fork_shadow_preflight(config, default_pr_repo, base=base)) is not None:
+            return fork_block
         fork_result = fork_pr.resolve_fork_publish(
             worktree_path, default_pr_repo, prcfg, confirm_fork=confirm_fork, repo_remote=remote,
         )
@@ -1174,7 +1172,11 @@ def _open_via_provider(
 ) -> None:
     """Open the PR through the provider plugin and auto-record it (best-effort)."""
     from . import providers, pr_publication_labels
-    from .providers import attribution as attr
+    from .providers import attribution as attr, shadow_only as _so
+    try:
+        _so.enforce_target_mutation_allowed("create_pull", config=config, target_repo=target_pr.repo, provider=target_pr.provider or prcfg.provider)
+    except providers.ProviderError as exc:
+        result["pr_open_error"] = str(exc); return
 
     machine = record.execution_machine if record else ""
     session = ""
