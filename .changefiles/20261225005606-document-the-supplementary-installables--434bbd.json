@@ -1,5 +1,5 @@
 {
-  "comment": "Document the supplementary installables adapter and which contracts, with an adapter fixture and contract tests",
+  "comment": "Document the supplementary installables adapter and which contracts, with an adapter fixture and contract tests; 'which' now suggests the complete install action including --harness and --repository",
   "changes": [
     {
       "plugin": "worktree-manager",

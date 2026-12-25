@@ -104,7 +104,7 @@ Python and not rebuilt at install time:
 | No rebuild from mutable source | Producing the wheel copies the already-built artifacts. Setup verifies them; it never compiles, downloads or reads a checkout. |
 | Lifecycle stays with the application | `[tool.copilot-extensions.application]` setup/start callbacks invoke the adapter entry point, which verifies the artifact and delegates to the application's own setup, start or run behavior. |
 | Declared native prerequisites | The artifact manifest names the native runtime each platform needs (for example an interpreter or shared runtime). Setup reports a missing prerequisite as a distinct failure instead of partially installing. |
-| Data outside the slot | Configuration and data live under the application root's `state/` (via the declared root environment variable), are created only when absent and survive slot replacement. Nothing writes inside `versions/<slot>`. |
+| Data outside the slot | Configuration and data live under the application root's `state/`, are created only when absent and survive slot replacement. Nothing writes inside `versions/<slot>`. The adapter reads the root from the environment variable the canonical producer binds in `application.json` `root_environment`: `<NAME>_HOME`, the application name upper-cased with `-` replaced by `_` (for example `EXAMPLE_NATIVE_HOME`), unless the producer's root-binding table assigns a first-party override. |
 | Commands run from the slot | The neutral launcher runs the adapter entry point from the selected slot, which executes the verified artifact in place. |
 
 A minimal adapter project:
@@ -127,7 +127,7 @@ start = []
 
 Its entry point resolves the platform artifact from the manifest, refuses a
 hash mismatch or missing prerequisite with a nonzero exit, creates default
-configuration under `$<ROOT_ENVIRONMENT>/state/` only when absent, and
+configuration under `$EXAMPLE_NATIVE_HOME/state/` only when absent, and
 otherwise executes the artifact with the caller's arguments. Mark artifact
 files `-text` in `.gitattributes` so line-ending normalization cannot change
 their recorded hashes.
@@ -159,8 +159,8 @@ worktree-manager supplementary which <command> [--harness <worktree> [--reposito
 | Outcome | Exit | stdout | stderr |
 |---------|------|--------|--------|
 | Installed: a receipt owns the command and its launcher exists | `0` | the launcher path, one line | empty |
-| Owned by a receipt but the launcher is missing | `1` | empty | names the owner and a `worktree-manager supplementary install` action for its qualified id |
-| Not installed but registered (only with `--harness`) | `1` | empty | names a `worktree-manager supplementary install` action for the qualified id |
+| Owned by a receipt but the launcher is missing | `1` | empty | names the owner and the complete install action in backticks: `worktree-manager supplementary install <id> --harness <path> [--repository <path>]...`, echoing the `--harness`/`--repository` values given to `which` (the literal placeholder `<harness-checkout>` when `--harness` was omitted) |
+| Not installed but registered (only with `--harness`) | `1` | empty | the same complete install action for the qualified id, with the supplied `--harness` and `--repository` paths |
 | Unknown | `1` | empty | `<command> is not provided by any installed supplementary installable` |
 | Unreadable state or roster failure | `1` | empty | `supplementary: <error>` |
 | Usage error | `2` | empty | argparse usage |

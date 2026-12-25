@@ -17,7 +17,8 @@ import subprocess
 import sys
 
 ARTIFACTS = Path(__file__).resolve().with_name("artifacts")
-ROOT_ENVIRONMENT = "HELLO_NATIVE_ROOT"
+# The canonical producer binds an application's root to ``<NAME>_HOME``.
+ROOT_ENVIRONMENT = "HELLO_NATIVE_HOME"
 
 
 class AdapterError(Exception):

@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 import importlib
+import importlib.util
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import sys
+from types import ModuleType
 from typing import Any
 
 import pytest
@@ -26,6 +29,20 @@ except ModuleNotFoundError:  # pragma: no cover - exercised only on 3.10
 ADAPTER = Path(__file__).with_name("fixtures") / "supplementary-adapter"
 NATIVE = "plugin:native@owner/adopter/hello-native"
 ARTIFACT = "hello.cmd" if os.name == "nt" else "hello.sh"
+REPOSITORY = Path(__file__).resolve().parents[2]
+
+
+def load_module(name: str, path: Path) -> ModuleType:
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+# The root binding the canonical producer writes into application.json.
+PRODUCER = load_module("supplementary_adapter_producer", REPOSITORY / "tools" / "runtime_application_project.py")
+ROOT_ENVIRONMENT: str = PRODUCER.root_binding("hello-native")[0]
 
 
 def copy_project(destination: Path) -> Path:
@@ -33,11 +50,17 @@ def copy_project(destination: Path) -> Path:
     return destination
 
 
+def test_adapter_reads_the_root_binding_the_producer_supplies() -> None:
+    adapter = load_module("supplementary_adapter_fixture", ADAPTER / "src" / "hello_native_adapter" / "__init__.py")
+    assert ROOT_ENVIRONMENT == "HELLO_NATIVE_HOME"
+    assert adapter.ROOT_ENVIRONMENT == ROOT_ENVIRONMENT
+
+
 def run_adapter(project: Path, *args: str, root: Path | None = None) -> subprocess.CompletedProcess[str]:
     environment = {**os.environ, "PYTHONPATH": str(project / "src")}
-    environment.pop("HELLO_NATIVE_ROOT", None)
+    environment.pop(ROOT_ENVIRONMENT, None)
     if root is not None:
-        environment["HELLO_NATIVE_ROOT"] = str(root)
+        environment[ROOT_ENVIRONMENT] = str(root)
     return subprocess.run(
         [sys.executable, "-m", "hello_native_adapter", *args], env=environment,
         capture_output=True, text=True, timeout=60, check=False, **no_window_kwargs(),
@@ -111,7 +134,7 @@ def adapter_footprint(fx: Fixture, output: Path, *, tamper: bool = False) -> Pat
     if tamper:
         (app / "src" / "hello_native_adapter" / "artifacts" / ARTIFACT).write_bytes(b"echo tampered")
     write(app / "application.json", {
-        "name": "hello-native", "commands": ["hello-native"], "root_environment": "HELLO_NATIVE_ROOT",
+        "name": "hello-native", "commands": ["hello-native"], "root_environment": ROOT_ENVIRONMENT,
         "construction": {"runtime_version": "1.0", "identity": {"runtime_source": {"source_commit": fx.commit}}},
     })
     write(app / "uv.lock", "version = 1\n")
@@ -124,7 +147,7 @@ def adapter_footprint(fx: Fixture, output: Path, *, tamper: bool = False) -> Pat
         "$env:PYTHONPATH = Join-Path $slot 'src'\n"
         f"& $python -m hello_native_adapter {setup}\n"
         "if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n"
-        "Set-Content -LiteralPath (Join-Path $env:HELLO_NATIVE_ROOT 'current-version') -Value (Split-Path -Leaf $slot)\n"
+        f"Set-Content -LiteralPath (Join-Path $env:{ROOT_ENVIRONMENT} 'current-version') -Value (Split-Path -Leaf $slot)\n"
         "New-Item -ItemType Directory -Force -Path $env:SUPPLEMENTARY_TEST_BIN | Out-Null\n"
         "Set-Content -LiteralPath (Join-Path $env:SUPPLEMENTARY_TEST_BIN 'hello-native.cmd') -Value @(\n"
         "  \"@set `\"PYTHONPATH=$slot\\src`\"\", \"@`\"$python`\" -m hello_native_adapter %*\")\n"
@@ -134,7 +157,7 @@ def adapter_footprint(fx: Fixture, output: Path, *, tamper: bool = False) -> Pat
         'if [ "${1:-}" = "--stage" ]; then exit 0; fi\n'
         'slot=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)\n'
         f'PYTHONPATH="$slot/src" "$ADAPTER_TEST_PYTHON" -m hello_native_adapter {setup}\n'
-        'basename "$slot" > "$HELLO_NATIVE_ROOT/current-version"\n'
+        f'basename "$slot" > "${ROOT_ENVIRONMENT}/current-version"\n'
         'mkdir -p "$SUPPLEMENTARY_TEST_BIN"\n'
         "printf '#!/bin/sh\\nPYTHONPATH=\"%s/src\" exec \"%s\" -m hello_native_adapter \"$@\"\\n' "
         '"$slot" "$ADAPTER_TEST_PYTHON" > "$SUPPLEMENTARY_TEST_BIN/hello-native"\n'
@@ -200,6 +223,21 @@ def test_a_tampered_artifact_fails_setup_and_records_no_receipt(adapter: Fixture
     assert supplementary.which(fx.ctx, "hello-native")[0] == 1
 
 
+def suggested_install(message: str) -> list[str]:
+    """The arguments of the install action named in a ``which`` diagnostic."""
+    action = message.split("`")[1]
+    words = [w.strip('"') for w in shlex.split(action, posix=os.name != "nt")]
+    assert words[:3] == ["worktree-manager", "supplementary", "install"], action
+    return words[2:]
+
+
+def assert_install_is_accepted(fx: Fixture, arguments: list[str]) -> None:
+    """The suggested install parses and plans; a usage error would exit 2."""
+    assert supplementary.main([*arguments, "--dry-run", "--json"], context=fx.ctx) in (
+        supplementary.EXIT_OK, supplementary.EXIT_BLOCKED,
+    )
+
+
 def test_which_cli_contract_for_skills(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     """The documented skill-facing contract: stream, exit code and no side effects."""
     fx = Fixture(tmp_path)
@@ -207,7 +245,11 @@ def test_which_cli_contract_for_skills(tmp_path: Path, capsys: pytest.CaptureFix
     before = tree(fx.home)
     assert supplementary.main(["which", "alpha", "--harness", str(fx.harness)], context=fx.ctx) == 1
     out, err = capsys.readouterr()
-    assert out == "" and "supplementary install" in err and ALPHA in err
+    assert out == ""
+    suggested = suggested_install(err)
+    assert suggested == ["install", ALPHA, "--harness", str(fx.harness)]
+    assert_install_is_accepted(fx, suggested)
+    capsys.readouterr()
     assert supplementary.main(["which", "alpha"], context=fx.ctx) == 1
     out, err = capsys.readouterr()
     assert out == "" and "not provided by any installed supplementary installable" in err
@@ -222,7 +264,15 @@ def test_which_cli_contract_for_skills(tmp_path: Path, capsys: pytest.CaptureFix
     Path(out.strip()).unlink()
     assert supplementary.main(["which", "alpha"], context=fx.ctx) == 1
     out, err = capsys.readouterr()
-    assert out == "" and "launcher is not installed" in err and "supplementary install" in err and ALPHA in err
+    assert out == "" and "launcher is not installed" in err
+    assert suggested_install(err) == ["install", ALPHA, "--harness", "<harness-checkout>"]
+    sources = ["--harness", str(fx.harness), "--repository", str(fx.source)]
+    assert supplementary.main(["which", "alpha", *sources], context=fx.ctx) == 1
+    out, err = capsys.readouterr()
+    assert out == "" and "launcher is not installed" in err
+    suggested = suggested_install(err)
+    assert suggested == ["install", ALPHA, *sources]
+    assert_install_is_accepted(fx, suggested)
     with pytest.raises(SystemExit) as raised:
         supplementary.main(["which"], context=fx.ctx)
     assert raised.value.code == 2
