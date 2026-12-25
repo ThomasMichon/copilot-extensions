@@ -257,16 +257,33 @@ def test_own_pr_lifecycle_agrees_across_surfaces(
 
 
 @pytest.mark.parametrize(("pr_state", "expected"), [("closed", "UNUSED"), ("merged", "MERGED")])
-def test_picker_reconcile_retires_stale_pr_display(pr_state: str, expected: str) -> None:
-    rec = _rec(status="active", prs=[tracking.PRRecord(state="open", branch="pr/topic", number=17)])
+def test_picker_reconcile_recomputes_publication_display(pr_state: str, expected: str) -> None:
+    rec = _rec(status="active")
     row = m._worktree_to_dict(rec, state_info=git_ops.WorktreeStateInfo(git_ops.WorktreeState.UNUSED))
+    assert derive.norm(row, "host", "wsl")["state"] == "UNUSED"
+    opened_pr = {"number": 17, "state": "open"}
+    data_local._stamp_from_raw(None, row, {"pr": opened_pr, "prs": [opened_pr], "pr_count": 1})
+    assert row["closure"]["display"]["label"] == "UNUSED"
     assert derive.norm(row, "host", "wsl")["state"] == "PR"
+
+    rec.prs = [tracking.PRRecord(state="open", branch="pr/topic", number=17)]
+    row = m._worktree_to_dict(rec, state_info=git_ops.WorktreeStateInfo(git_ops.WorktreeState.UNUSED))
     confirmed_pr = {"number": 17, "state": pr_state}
     data_local._stamp_from_raw(None, row, {"pr": confirmed_pr, "prs": [confirmed_pr], "pr_count": 1})
     assert row["closure"]["display"]["label"] == "PR"
     normalized = derive.norm(row, "host", "wsl")
     assert normalized["state"] == expected
     assert normalized["state_style"] is None
+
+
+def test_picker_reconcile_does_not_promote_a_drifted_checkout() -> None:
+    rec = _rec(status="active")
+    row = m._worktree_to_dict(rec, state_info=git_ops.WorktreeStateInfo(
+        git_ops.WorktreeState.WIP, branch_drift=True, current_branch="topic",
+    ))
+    opened_pr = {"number": 17, "state": "open"}
+    data_local._stamp_from_raw(None, row, {"pr": opened_pr, "prs": [opened_pr], "pr_count": 1})
+    assert derive.norm(row, "host", "wsl")["state"] == "WIP"
 
 
 @pytest.mark.parametrize(("child_state", "expected"), [
@@ -289,6 +306,15 @@ def test_landed_pr_keeps_downstream_source_warning(
     assert engine_derive.norm(row, "host", "wsl")["state"] == expected
     assert m.cmd_status_segment(_wire_mux(monkeypatch, rec, state=state, fetch_requested=True)) == 0
     assert capsys.readouterr().out.startswith(f"[{expected} C1")
+
+    rec.prs[0].state = "open"
+    row = m._worktree_to_dict(rec, state_info=git_ops.WorktreeStateInfo(state))
+    assert derive.norm(row, "host", "wsl")["state"] == "PR"
+    merged_pr = {"number": 17, "state": "merged"}
+    data_local._stamp_from_raw(None, row, {"pr": merged_pr, "prs": [merged_pr], "pr_count": 1})
+    normalized = derive.norm(row, "host", "wsl")
+    assert normalized["state"] == expected
+    assert "C1" in normalized["status_markers"]
 
 
 def test_explicit_finalize_is_stable_across_cached_surfaces_and_attached_shell(

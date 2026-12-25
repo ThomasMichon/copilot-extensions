@@ -162,19 +162,35 @@ def _session_live(w: dict[str, Any]) -> bool:
     ))
 
 
-def _latest_pr_display(w: dict[str, Any]) -> str | None:
+def _publication_state(w: dict[str, Any]) -> str | None:
     prs = w.get("prs")
     if not isinstance(prs, list):
         pr = w.get("pr")
-        prs = [pr] if isinstance(pr, dict) and pr.get("state") in ("merged", "closed", "abandoned") else []
-    if not prs or any(
-        not isinstance(pr, dict) or pr.get("state") not in ("merged", "closed", "abandoned", "creating")
+        if not isinstance(pr, dict) or pr.get("state") == "creating":
+            return None
+        prs = [pr]
+    if any(
+        isinstance(pr, dict) and pr.get("state") in ("open", "active") and pr.get("number")
         for pr in prs
     ):
         return "PR"
-    if any(pr.get("state") == "merged" for pr in prs):
+    if any(not isinstance(pr, dict) or pr.get("state") not in (
+        "merged", "closed", "abandoned", "creating",
+    ) for pr in prs):
+        return None
+    if all(pr["state"] != "creating" for pr in prs) and any(pr["state"] == "merged" for pr in prs):
         return "MERGED"
-    return None
+    return "unpublished"
+
+
+def _cached_landed_label(w: dict[str, Any]) -> str:
+    closure = w.get("closure")
+    downstream = closure.get("downstream_obligations") if isinstance(closure, dict) else None
+    if isinstance(downstream, dict):
+        for field, label in (("dirty", "DIRTY*"), ("unmerged", "WIP*"), ("unknown", "MERGED*")):
+            if downstream.get(field) is True:
+                return label
+    return "MERGED"
 
 
 def _state(w: dict[str, Any], relation_label: str = "") -> str:
@@ -193,14 +209,15 @@ def _state(w: dict[str, Any], relation_label: str = "") -> str:
     agree with whatever ``_state()`` actually returned -- share one
     computation."""
     interpreted = prune.interpret_descriptor_payload(w.get("closure"))
+    st = (w.get("state") or "").lower()
+    # Actions can replace associations without reclassifying the checkout.
+    publication = _publication_state(w)
+    if st not in ("gone", "dehydrated", "unknown") and not w.get("branch_drift") and (
+        publication == "PR" or publication is None and interpreted["label"] == "PR"
+    ):
+        return "PR"
     if interpreted.get("finalized_display") and relation_label != "HANDOFF":
         return "FINAL"
-    refreshed_publication = None
-    if interpreted["supported"] and interpreted["label"] == "PR":
-        # Actions can replace associations without reclassifying the checkout.
-        refreshed_publication = _latest_pr_display(w)
-        if refreshed_publication == "PR":
-            return "PR"
     lock_observed = "session_lock_live" in w
     if _session_live(w):
         return "ACTIVE"
@@ -208,15 +225,14 @@ def _state(w: dict[str, Any], relation_label: str = "") -> str:
         return "UNKNOWN"
     if relation_label == "HANDOFF":
         return "HANDOFF"
-    st = (w.get("state") or "").lower()
     if st:
         if st == "active" and lock_observed:
             return "UNKNOWN"
         if st in ("unused", "convo"):
             if interpreted["label"] in prune.LANDED_CHECKOUT_DISPLAY_LABELS:
                 return interpreted["label"]
-            if refreshed_publication == "MERGED" and not w.get("dirty") and not w.get("branch_drift"):
-                return "MERGED"
+            if publication == "MERGED" and not w.get("dirty") and not w.get("branch_drift"):
+                return _cached_landed_label(w) if interpreted["supported"] else "MERGED"
         # Conversation-only refinement: an UNUSED worktree whose session held
         # turns is not idle -- it's CONVO.
         if st == "unused" and w.get("turn_count", 0) > 0:
@@ -270,6 +286,10 @@ def _state_style(w: dict[str, Any], relation_label: str = "") -> str | None:
     row -- it still colors by the plain ``state`` label alone.
     """
     state = _state(w, relation_label)
+    if state == "PR":
+        return "pr"
+    if state in prune.QUALIFIED_STYLES:
+        return prune.QUALIFIED_STYLES[state]
     interpreted = prune.interpret_descriptor_payload(w.get("closure"))
     if interpreted["supported"] and state == interpreted["label"] and state in prune.PUBLICATION_DISPLAY_LABELS:
         return interpreted["style"]
