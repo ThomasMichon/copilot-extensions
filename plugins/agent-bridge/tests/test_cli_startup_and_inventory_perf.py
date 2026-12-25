@@ -7,7 +7,6 @@ import json
 import subprocess
 import sys
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -123,20 +122,14 @@ def test_worktree_inventory_read_reuses_pre_resolved_prefix_without_reprobing(
         assert env == {"TEST": "1"}
         return '{"ok": true, "worktrees": []}', ""
 
-    async def fake_spawn(*argv: Any, **kwargs: Any) -> tuple[Any, Any]:
-        assert list(argv) == ["aw-stub", "--project", "demo", "list", "--json", "--passive"]
+    def fake_windows(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+        assert argv == ["aw-stub", "--project", "demo", "list", "--json", "--passive"]
         assert kwargs["env"] == {"TEST": "1"}
-
-        class _Proc:
-            returncode = 0
-
-            async def communicate(self) -> tuple[bytes, bytes]:
-                return b'{"ok": true, "worktrees": []}', b""
-
-        return _Proc(), SimpleNamespace(close=lambda: None)
+        kwargs["on_settled"]()
+        return subprocess.CompletedProcess(argv, 0, b'{"ok": true, "worktrees": []}', b"")
 
     monkeypatch.setattr(worktree_inventory, "_read_posix", fake_read_posix)
-    monkeypatch.setattr(worktree_inventory, "spawn_in_kill_on_close_job", fake_spawn)
+    monkeypatch.setattr(worktree_inventory, "run_caller_owned", fake_windows)
 
     stdout, stderr = asyncio.run(worktree_inventory.read(
         "demo",
