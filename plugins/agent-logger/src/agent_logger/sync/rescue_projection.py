@@ -245,6 +245,9 @@ def push_venue(
         raise RescueSourceError(
             "rescue publication is not supported while session protection is enabled"
         )
+    identity = selected[0].source_identity if selected else None
+    if any(session.venue_id != venue or session.source_identity != identity for session in selected):
+        raise RescueSourceError("refusing mixed rescue source identities in one publication")
     with tempfile.TemporaryDirectory(prefix="projection-", dir=_stage_root(cfg)) as tmp:
         projection = Path(tmp)
         for session in selected:
@@ -264,8 +267,7 @@ def push_venue(
                 projection / "provenance" / f"{session.session_id}.json",
                 build_provenance(session),
             )
-        return target.push(
-            projection,
-            venue,
-            {session.session_id for session in selected},
-        )
+        include_sessions = {session.session_id for session in selected}
+        if identity is not None:
+            return target.push(projection, venue, include_sessions, source_identity=identity)
+        return target.push(projection, venue, include_sessions)
