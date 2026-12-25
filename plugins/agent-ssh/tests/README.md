@@ -40,6 +40,23 @@ environment selection, durable UV distribution, readiness import isolation,
 first-use provisioning or installed-host continuity. The existing first-use
 driver and pinned/custom-root/nested-owner refusals retain their contracts.
 
+`test_legacy_runtime_payload.py` exercises a packaged legacy stamp and explicit
+update in disposable roots. The update case compares the payload-local launcher
+with the installed shim, then runs the shim after the source has moved. The
+direct preview disables self-provisioning and must preserve the fixture's SSH
+configuration. Use `--allow-explicit-tiers` to include the installer case.
+
+For the in-process cold/warm lookup measurement, run:
+
+```text
+tools/run-tests agent-ssh --test-file tests/test_legacy_runtime_payload.py -k module_resolution --junit-dir <report-dir>
+```
+
+The test records `cold_lookup_us` and the mean of 24 unchanged warm lookups
+(`warm_lookup_mean_us`). It asserts one module hash for those 25 lookups,
+no transport-tree walk, and fresh verification when the module bytes change.
+These are lookup timings, not shell startup or installation timings.
+
 ## POSIX bootstrap metadata
 
 ```text
