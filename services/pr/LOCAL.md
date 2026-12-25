@@ -119,12 +119,15 @@ and advertises `agent-pull-requests.display-query/v1` on admitted targets.
 The existing `ready` command, healthchecks, and adoption proofs are unchanged.
 
 Run `agent-pull-requests-service passive-status --status /data/pr-cache/service-status.v2.json`
-to read the bounded-age v2 JSON, or add `--probe live` or `--probe serve-ready`
-for a passive exit code. The running owner's event loop publishes the heartbeat.
+to read the bounded-age v2 JSON, or add `--probe live`, `--probe serve-ready`, or
+`--probe adoption-ready` for a passive exit code. The running owner's event loop
+publishes the heartbeat.
 `live` also requires the expected connector and observer tasks. `serve_ready`
 requires a current writer and connector, a recently successful local projection
 read on valid storage, and no drain. `adoption_ready` mirrors the existing
 fresh-cycle readiness signal only; it is not an adoption receipt.
+
+`--probe adoption-ready` succeeds only when `live`, `serve_ready`, and `adoption_ready` are true, the service is not draining, and the heartbeat contains complete fresh coverage for the configured repositories.
 
 `coverage` is `null` until local storage can be sampled. Each sample is scoped
 to the configured provider and repository, with the last successful inventory
@@ -259,6 +262,18 @@ foreground owner and exact cleanup handles until settled; a cancelled wait is
 not proof that work stopped. A stale owned socket is adopted only after the
 existing writer lease excludes another owner and an exact socket check confirms
 it is not serving. No other service or process is killed.
+
+### Cold cache rebuild and service replacement
+
+Starting with an empty private cache is supported for service replacements, including upgrades and rollbacks across cache schema versions. Drain and stop the predecessor writer, configure a new empty private root, then run `provision` followed by `serve`. These commands continue to refuse an incompatible predecessor root in place; they do not modify its cache or silently migrate it.
+
+The forge is authoritative for current PR facts. The replacement rebuilds its observations through the normal read-only provider reader. It does not repeat historical writes or recreate old receipts. You can keep a private copy of the predecessor cache for diagnostics on a best-effort basis, but startup and readiness do not depend on that copy, its schema, its contents, its receipt count, or its receipt IDs.
+
+This procedure covers repository-observation caches only. It does not preserve durable subscriptions that need continuous cursor and ACK identity, or durable write receipts such as review write receipts and ledgers of posted stale-reminder comments. If the predecessor also stores that data, retain it with a compatible reader.
+
+Set a finite warmup timeout for the replacement. A running container can report `unhealthy` while legacy `ready` is false during the first observation sweep; classify this as `warming_up`, not a terminal failure. Classify an exited process, a draining or closed service, or a replacement still not ready when the warmup timeout expires as `terminal_failure`.
+
+Enable `passive_status` and verify fresh coverage before recording adoption. Use `passive-status --probe adoption-ready`, or use `readiness.assess_replacement` with the passive status path and the expected repository keys to verify the configured set explicitly. `readiness.fresh_coverage` checks coverage in a current v2 heartbeat. Legacy readiness alone does not verify repository coverage.
 
 ## Supported client commands
 
