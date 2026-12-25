@@ -352,6 +352,18 @@ duplicate YAML keys/source names, invalid paths, types, ports, limits and
 non-local endpoints are errors. Empty sources are rejected because the current
 core would otherwise synthesize an implicit `git` source.
 
+For a second, 768-dimensional loopback embedding model, set `engine.prose`
+with `model`, optional `port` (default 8422), optional `query_prefix` and
+optional `max_seq_length`. The code and prose vector tables remain distinct.
+The host never starts either external indexing engine. Native runtimes that
+already contain a compatible `agent-index-engine`, `torch` and
+`sentence-transformers` can opt in to `query: {mode: cpu-in-process}` to use
+both model profiles for CPU-local queries without changing indexing placement.
+An unsupported core or missing CPU runtime refuses startup rather than using
+different models or querying the indexing engines. The default service image
+does not include CPU inference dependencies; this configuration does not
+change its governed package closure or authorize a store migration.
+
 `config` validates without importing the hosted stack or creating directories.
 Every operational command requires `--config`; there is no implicit read of
 `~/.agent-index`, no repository grafting, no registry resolution and no ambient

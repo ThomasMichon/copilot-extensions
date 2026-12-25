@@ -116,7 +116,7 @@ def _default_model_profiles() -> dict[str, ModelProfile]:
     batch_size = _int_env("AGENT_INDEX_BATCH_SIZE", 16)
     engine_host = default_engine_host()
 
-    return {
+    profiles = {
         "code": ModelProfile(
             model_id="code",
             model_name=code_model,
@@ -130,6 +130,21 @@ def _default_model_profiles() -> dict[str, ModelProfile]:
             systemd_unit=os.environ.get("AGENT_INDEX_ENGINE_UNIT") or None,
         ),
     }
+    prose_model = os.environ.get("AGENT_INDEX_PROSE_MODEL")
+    if prose_model:
+        profiles["prose"] = ModelProfile(
+            model_id="prose",
+            model_name=prose_model,
+            dim=768,
+            engine_host=engine_host,
+            engine_port=_int_env("AGENT_INDEX_PROSE_ENGINE_PORT", 8422),
+            table_name="vectors_prose",
+            query_prefix=os.environ.get("AGENT_INDEX_PROSE_QUERY_PREFIX", ""),
+            content_types=PROSE_CONTENT_TYPES,
+            batch_size=batch_size,
+            max_seq_length=_int_env("AGENT_INDEX_PROSE_MAX_SEQ_LENGTH", 512),
+        )
+    return profiles
 
 
 def _default_device() -> str:
@@ -310,7 +325,9 @@ class IndexConfig:
         ).lower()
         not in ("0", "false", "no")
     )
-    query_device: str = os.environ.get("AGENT_INDEX_QUERY_DEVICE", "cpu")
+    query_device: str = field(
+        default_factory=lambda: os.environ.get("AGENT_INDEX_QUERY_DEVICE", "cpu")
+    )
 
     # BM25/full-text indexing. Set AGENT_INDEX_FTS_ENABLED=0 for vector-only
     # operation when full-text indexing is unavailable.

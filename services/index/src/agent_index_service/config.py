@@ -46,6 +46,14 @@ def _path(value: Any, label: str) -> Path:
 
 
 @dataclass(frozen=True)
+class ProseProfile:
+    model: str
+    port: int
+    query_prefix: str
+    max_seq_length: int
+
+
+@dataclass(frozen=True)
 class HostConfig:
     config_file: Path
     home: Path
@@ -62,6 +70,8 @@ class HostConfig:
     store_layout: str | None = None
     fleet_policy: Path | None = None
     installation_id: str | None = None
+    prose: ProseProfile | None = None
+    cpu_queries: bool = False
 
     @property
     def requires_provider_sources(self) -> bool:
@@ -92,13 +102,22 @@ class HostConfig:
             "AGENT_INDEX_ENGINE_HOST": "127.0.0.1",
             "AGENT_INDEX_ENGINE_PORT": str(self.engine_port),
             "AGENT_INDEX_ENGINE_URL": f"http://127.0.0.1:{self.engine_port}",
-            "AGENT_INDEX_SEARCH_IN_PROCESS": "0",
+            "AGENT_INDEX_SEARCH_IN_PROCESS": "1" if self.cpu_queries else "0",
             "AGENT_INDEX_MODEL": self.model,
             "AGENT_INDEX_DEVICE": self.device,
             "AGENT_INDEX_BATCH_SIZE": str(self.batch_size),
             "AGENT_INDEX_STREAM_BATCH_SIZE": str(self.stream_batch_size),
             "AGENT_INDEX_INDEXER_NICE": str(self.indexer_nice),
         }
+        if self.cpu_queries:
+            result["AGENT_INDEX_QUERY_DEVICE"] = "cpu"
+        if self.prose is not None:
+            result.update({
+                "AGENT_INDEX_PROSE_MODEL": self.prose.model,
+                "AGENT_INDEX_PROSE_ENGINE_PORT": str(self.prose.port),
+                "AGENT_INDEX_PROSE_QUERY_PREFIX": self.prose.query_prefix,
+                "AGENT_INDEX_PROSE_MAX_SEQ_LENGTH": str(self.prose.max_seq_length),
+            })
         if self.store_layout is not None:
             result["AGENT_INDEX_STORE_LAYOUT"] = self.store_layout
         if self.fleet_policy is not None:
@@ -169,7 +188,7 @@ def parse_config(value: Any, config_file: Path) -> HostConfig:
     raw = _mapping(
         value, "config",
         {"schema_version", "home", "data", "routing", "listener", "sources", "engine",
-         "limits", "store", "fleet", "installation_id"},
+         "limits", "store", "fleet", "installation_id", "query"},
     )
     if type(raw.get("schema_version")) is not int or raw["schema_version"] != 1:
         raise ConfigurationError("schema_version must be 1")
@@ -179,7 +198,9 @@ def parse_config(value: Any, config_file: Path) -> HostConfig:
         raise ConfigurationError(
             "listener.host must be 127.0.0.1; remote transport is future scope"
         )
-    engine = _mapping(raw.get("engine", {}), "engine", {"host", "port", "mode", "model", "device"})
+    engine = _mapping(
+        raw.get("engine", {}), "engine", {"host", "port", "mode", "model", "device", "prose"},
+    )
     if engine.get("host", "127.0.0.1") != "127.0.0.1":
         raise ConfigurationError("engine.host must be 127.0.0.1; remote adapters are future scope")
     if engine.get("mode", "external") != "external":
@@ -189,6 +210,26 @@ def parse_config(value: Any, config_file: Path) -> HostConfig:
     device = engine.get("device", "cpu")
     if device not in ("cpu", "cuda"):
         raise ConfigurationError("engine.device must be cpu or cuda")
+    engine_port = _integer(engine.get("port", 8421), "engine.port", 1, 65535)
+    prose = None
+    if "prose" in engine:
+        profile = _mapping(
+            engine["prose"], "engine.prose", {"model", "port", "query_prefix", "max_seq_length"},
+        )
+        port = _integer(profile.get("port", 8422), "engine.prose.port", 1, 65535)
+        if port == engine_port:
+            raise ConfigurationError("code and prose engine ports must differ")
+        prefix = profile.get("query_prefix", "")
+        if not isinstance(prefix, str) or len(prefix) > 1024 or any(ord(char) < 32 for char in prefix):
+            raise ConfigurationError("engine.prose.query_prefix must be bounded single-line text")
+        prose = ProseProfile(
+            _text(profile.get("model"), "engine.prose.model"), port, prefix,
+            _integer(profile.get("max_seq_length", 512), "engine.prose.max_seq_length", 1, 65536),
+        )
+    query = _mapping(raw.get("query", {}), "query", {"mode"})
+    query_mode = query.get("mode", "external")
+    if query_mode not in ("external", "cpu-in-process"):
+        raise ConfigurationError("query.mode must be external or cpu-in-process")
     values = raw.get("sources")
     if not isinstance(values, list) or not values:
         raise ConfigurationError("sources must be a nonempty list (no implicit repository source)")
@@ -221,7 +262,7 @@ def parse_config(value: Any, config_file: Path) -> HostConfig:
         routing=_path(raw["routing"], "routing") if "routing" in raw else home,
         sources=sources,
         port=_integer(listener.get("port", 0), "listener.port", 0, 65535),
-        engine_port=_integer(engine.get("port", 8421), "engine.port", 1, 65535),
+        engine_port=engine_port,
         model=_text(engine.get("model", "jinaai/jina-embeddings-v2-base-code"), "engine.model"),
         device=device,
         batch_size=_integer(limits.get("batch_size", 16), "limits.batch_size", 1, 65536),
@@ -231,6 +272,8 @@ def parse_config(value: Any, config_file: Path) -> HostConfig:
         indexer_nice=_integer(limits.get("indexer_nice", 10), "limits.indexer_nice", 0, 19),
         store_layout=layout,
         installation_id=installation_id,
+        prose=prose,
+        cpu_queries=query_mode == "cpu-in-process",
         fleet_policy=(
             _path(_mapping(raw["fleet"], "fleet", {"policy"}).get("policy"), "fleet.policy")
             if "fleet" in raw else None

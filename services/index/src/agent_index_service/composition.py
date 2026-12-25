@@ -97,6 +97,37 @@ def core_environment(config: HostConfig) -> Iterator[None]:
             os.environ.update(owned)
 
 
+def require_model_policy(config: HostConfig) -> None:
+    """Refuse a configured model policy an older core would silently drop."""
+    if config.prose is None and not config.cpu_queries:
+        return
+    from importlib.util import find_spec
+
+    from agent_index.index_config import IndexConfig
+
+    effective = IndexConfig()
+    if config.prose is not None:
+        prose = effective.model_profiles.get("prose")
+        requested = config.prose
+        if prose is None or (
+            prose.model_name, prose.engine_port, prose.query_prefix, prose.max_seq_length,
+        ) != (requested.model, requested.port, requested.query_prefix, requested.max_seq_length):
+            raise NativeRuntimeUnavailable("selected core does not support the configured prose profile")
+    if config.cpu_queries:
+        if not effective.search_in_process or effective.query_device != "cpu":
+            raise NativeRuntimeUnavailable("selected core does not support in-process CPU queries")
+        try:
+            importlib.import_module("agent_index_engine.query_embedder")
+        except ImportError as exc:
+            raise NativeRuntimeUnavailable(
+                "in-process CPU queries require agent-index-engine in the service runtime"
+            ) from exc
+        if any(find_spec(name) is None for name in ("torch", "sentence_transformers")):
+            raise NativeRuntimeUnavailable(
+                "in-process CPU queries require torch and sentence-transformers in the service runtime"
+            )
+
+
 def _require_provider_support() -> None:
     try:
         contract = importlib.import_module("agent_index.indexing.provider_sources")
