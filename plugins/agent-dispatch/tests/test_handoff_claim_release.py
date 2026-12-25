@@ -191,7 +191,9 @@ def test_release_is_nonblocking_and_rechecks_actual_queue_state(monkeypatch: pyt
     entered, finish, done = threading.Event(), threading.Event(), threading.Event()
     seen = []
 
-    def capture(task_id: str, *, worktree: str | None, timeout: float, task: Any) -> dict[str, Any]:
+    def capture(
+        task_id: str, *, worktree: str | None, timeout: float, task: Any, queue: Any = None,
+    ) -> dict[str, Any]:
         seen.append((task_id, task["status"], threading.current_thread() is threading.main_thread()))
         entered.set()
         finish.wait(2)
@@ -237,6 +239,184 @@ def test_binding_is_durable_immutable_and_does_not_change_task_custody(tmp_path:
     with pytest.raises(TaskError, match="does not match"):
         bind_claim(queue, task.id, {**binding, "worktree_id": "other"})
     assert required(queue.get(task.id)).handoff_claim == binding
+
+
+def _historical_binding(task_id: str) -> dict[str, str]:
+    return {
+        "contract": CONTRACT, "machine": "example-host-wsl", "project": "creator",
+        "worktree_id": "wt-9", "creation_nonce": "record-one", "claim_nonce": "claim-one",
+        "kind": "task", "ref": task_id, "legacy_machine": "example-host",
+    }
+
+
+def _historical_task(queue: TaskQueue, state: str, target: str | None = "example-host") -> Task:
+    task = queue.create(
+        "handoff", repo="https://github.com/example/project", status=Status.PROPOSED,
+        labels=["handoff"], target_worktree="wt-9", target_machine=target,
+    )
+    assert isinstance(task, Task)
+    if state == "proposed":
+        return task
+    if state == "abandoned":
+        return queue.abandon(task.id, permitted=True)
+    task = queue.approve(task.id)
+    if state == "queued":
+        return task
+    assert queue.claim_one("worker", machine=target, worktree="wt-9", task_id=task.id)
+    task = queue.start(task.id, "worker")
+    if state == "started":
+        return task
+    if state == "completed":
+        return queue.complete(task.id, "worker")
+    assert state == "executed"
+    return queue.abandon(task.id, worker_id="worker", permitted=True)
+
+
+def _historical_provider(
+    monkeypatch: pytest.MonkeyPatch, task_id: str, binding: dict[str, str],
+    *, refuses_binding: bool = False, defers_settlement: bool = False,
+) -> list[tuple[str, ...]]:
+    calls: list[tuple[str, ...]] = []
+
+    def capture(*args: str, timeout: float) -> SimpleNamespace:
+        calls.append(args)
+        code = 0
+        result: dict[str, Any]
+        if args[0] == "cancel-handoff":
+            result = {"cancelled": True}
+        elif args[3] == "binding":
+            if refuses_binding:
+                code, result = 2, {"error": "unrecognized argument: --legacy-machine"}
+            else:
+                result = {"claim_binding": binding}
+        else:
+            assert args[3] == "settle"
+            result = {
+                "worktree_id": "wt-9", "ref": task_id, "disposition": "released",
+                "deferred": defers_settlement,
+            }
+        return SimpleNamespace(returncode=code, stdout=json.dumps(result), stderr="")
+
+    monkeypatch.setattr(procutil, "run_agent_worktrees_capture", capture)
+    return calls
+
+
+@pytest.mark.parametrize("state", ["abandoned", "completed"])
+@pytest.mark.parametrize("explicit_binding", [False, True])
+def test_terminal_historical_binding_is_proved_and_audited(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, state: str, explicit_binding: bool,
+) -> None:
+    queue = TaskQueue(tmp_path / "tasks.db")
+    task = _historical_task(queue, state)
+    binding = _historical_binding(task.id)
+    calls = _historical_provider(monkeypatch, task.id, binding)
+    owner = "example-host-wsl/creator/wt-9"
+    result = (
+        release.reconcile_claim(queue, task.id, binding=binding) if explicit_binding
+        else release.reconcile_claim(queue, task.id, owner_ref=owner)
+    )
+    assert result["claimSettled"] and result["claimBinding"] == binding
+    bound = required(queue.get(task.id))
+    assert bound.handoff_claim == binding and bound.target_machine == "example-host"
+    assert bound.status == state and bound.owner == task.owner and bound.attempts == task.attempts
+    assert queue.events(task.id)[-1]["note"] == (
+        "provider-qualified historical creator claim binding recorded "
+        "(legacy_machine=example-host, machine=example-host-wsl)"
+    )
+    read = (
+        "--project", "creator", "claims", "binding", task.id, "--owner-ref", owner,
+        "--legacy-machine", "example-host",
+    )
+    assert calls[:2] == [
+        (*read, *(("--apply",) if not explicit_binding else ()), "--json"), (*read, "--json"),
+    ]
+    assert calls[2] == (
+        "--project", "creator", "claims", "settle", task.id, "--owner-ref", owner, "--released",
+        "--expected-record-nonce", "record-one", "--expected-claim-nonce", "claim-one",
+        "--expected-kind", "task", "--json",
+    )
+    assert release.reconcile_claim(queue, task.id, owner_ref=owner)["claimSettled"]
+
+
+@pytest.mark.parametrize("state", ["proposed", "queued", "started", "executed"])
+@pytest.mark.parametrize("explicit_binding", [False, True])
+def test_historical_qualification_requires_terminal_nonexecuting_abandonment_or_completion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, state: str, explicit_binding: bool,
+) -> None:
+    queue = TaskQueue(tmp_path / "tasks.db")
+    task = _historical_task(queue, state)
+    binding = _historical_binding(task.id)
+    calls = _historical_provider(monkeypatch, task.id, binding)
+    with pytest.raises(TaskError, match="execution history" if state == "executed" else "not confirmed"):
+        if explicit_binding:
+            release.reconcile_claim(queue, task.id, binding=binding)
+        else:
+            release.reconcile_claim(queue, task.id, owner_ref="example-host-wsl/creator/wt-9")
+    assert not calls and queue.get(task.id) == task
+
+
+@pytest.mark.parametrize("change,explicit_binding", [
+    (change, explicit) for change in ("missing-proof", "machine", "project", "refused")
+    for explicit in (False, True)
+] + [("claim_nonce", True)])
+def test_historical_binding_fails_closed_without_matching_worktrees_proof(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str, explicit_binding: bool,
+) -> None:
+    queue = TaskQueue(tmp_path / "tasks.db")
+    task = _historical_task(queue, "abandoned")
+    binding = _historical_binding(task.id)
+    observed = dict(binding)
+    if change == "missing-proof":
+        observed.pop("legacy_machine")
+        observed["machine"] = "example-host"
+    elif change != "refused":
+        observed[change] = "replacement"
+    calls = _historical_provider(monkeypatch, task.id, observed, refuses_binding=change == "refused")
+    with pytest.raises(TaskError):
+        if explicit_binding:
+            release.reconcile_claim(queue, task.id, binding=binding)
+        else:
+            release.reconcile_claim(queue, task.id, owner_ref="example-host-wsl/creator/wt-9")
+    assert len(calls) == 1 and calls[0][3] == "binding"
+    assert queue.get(task.id) == task
+
+
+@pytest.mark.parametrize("target,legacy,verified", [
+    ("example-host", "example-host", False), ("example-host", "other-host", True),
+    ("EXAMPLE-HOST-WSL", "example-host-wsl", True), (None, "example-host", True),
+    ("example-host", "../example-host", True), ("example-host", 1, True),
+])
+def test_bind_claim_rejects_unverified_or_contradictory_historical_selectors(
+    tmp_path: Path, target: str | None, legacy: object, verified: bool,
+) -> None:
+    queue = TaskQueue(tmp_path / "tasks.db")
+    task = _historical_task(queue, "abandoned", target)
+    binding = {**_historical_binding(task.id), "legacy_machine": legacy}
+    with pytest.raises(TaskError, match="does not match|invalid creator claim binding"):
+        bind_claim(queue, task.id, binding, legacy_machine_verified=verified)
+    assert queue.get(task.id) == task
+
+
+@pytest.mark.parametrize("machine,deferred,cancels", [
+    ("EXAMPLE-HOST-WSL", False, True), ("example-host", False, False),
+    ("example-host-wsl", True, False),
+])
+def test_background_historical_cancellation_requires_local_settled_qualified_owner(
+    monkeypatch: pytest.MonkeyPatch, machine: str, deferred: bool, cancels: bool,
+) -> None:
+    binding = _historical_binding("T1")
+    calls = _historical_provider(monkeypatch, "T1", binding, defers_settlement=deferred)
+    monkeypatch.setattr(release, "_this_machine", lambda: machine)
+    release._release_in_background(
+        "T1", "example-host", worktree="wt-9", timeout=1, cancel_pending=True,
+        task=_task(target_machine="example-host", handoff_claim=binding),
+    )
+    assert len(calls) == (3 if cancels else 2)
+    if cancels:
+        assert calls[-1] == (
+            "cancel-handoff", "--owner-ref", "example-host-wsl/creator/wt-9",
+            "--expected-record-nonce", "record-one", "--token", "T1",
+        )
 
 
 @pytest.mark.parametrize("control_token", [None, "", "fixture-control"])
@@ -287,7 +467,10 @@ def test_reconciliation_read_timeout_covers_native_budgets_without_shortening(
     assert timeout["connect"] == timeout["write"] == timeout["pool"] == read_timeout
 
 
-def test_actual_client_and_route_preserve_control_auth_and_partial_results(tmp_path: Path) -> None:
+@pytest.mark.parametrize("historical", [False, True])
+def test_actual_client_and_route_preserve_control_auth_and_partial_results(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, historical: bool,
+) -> None:
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
 
@@ -296,12 +479,11 @@ def test_actual_client_and_route_preserve_control_auth_and_partial_results(tmp_p
     from agent_dispatch.events import EventBus
 
     queue = TaskQueue(tmp_path / "tasks.db")
-    task = queue.create(
-        "handoff", repo="https://github.com/example/project", status=Status.PROPOSED,
-        labels=["handoff"], target_worktree="wt-9", target_machine="box-1",
+    task = _historical_task(
+        queue, "abandoned" if historical else "proposed", "example-host" if historical else "box-1",
     )
-    assert isinstance(task, Task)
-    binding = {**_task()["handoff_claim"], "ref": task.id}
+    binding = _historical_binding(task.id) if historical else {**_task()["handoff_claim"], "ref": task.id}
+    calls = _historical_provider(monkeypatch, task.id, binding, defers_settlement=True)
     app = FastAPI()
     register_routes(app, queue, EventBus(), control_token="fixture-control")
     with TestClient(app) as api:
@@ -319,14 +501,15 @@ def test_actual_client_and_route_preserve_control_auth_and_partial_results(tmp_p
                 owner.reconcile_handoff_claim(task.id, binding=binding)
             assert error.value.status_code == 403
             assert required(queue.get(task.id)).handoff_claim is None
+            assert not calls
         with DispatchClient(
             "http://testserver", control_token="fixture-control",
             transport=httpx.MockTransport(handle),
         ) as owner:
             result = owner.reconcile_handoff_claim(task.id, binding=binding)
             assert result["claimBinding"] == binding
-            assert not result["taskTerminal"] and not result["claimSettled"]
-            assert required(queue.get(task.id)).status == Status.PROPOSED
+            assert result["taskTerminal"] is historical and not result["claimSettled"]
+            assert required(queue.get(task.id)).status == task.status
 
 
 @pytest.mark.parametrize("supported", [False, True])
@@ -365,3 +548,73 @@ def test_real_cli_parser_preserves_peer_capability_and_explicit_owner(monkeypatc
         with pytest.raises(ValueError, match="does not support"):
             args.func(args)
         assert calls == []
+
+
+@pytest.mark.parametrize("mode", ["plain", "owner_ref", "binding"])
+def test_already_bound_legacy_task_canonicalizes_same_incarnation_across_retry_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str,
+) -> None:
+    queue = TaskQueue(tmp_path / "tasks.db")
+    task = _historical_task(queue, "abandoned", "example-host")
+    legacy_binding = {**_task()["handoff_claim"], "machine": "example-host", "ref": task.id}
+    bind_claim(queue, task.id, legacy_binding)
+    canonical = _historical_binding(task.id)
+    calls: list[list[str]] = []
+
+    def capture(*args: str, timeout: float) -> SimpleNamespace:
+        calls.append(list(args))
+        if args[:4] == ("--project", "creator", "claims", "binding"):
+            result: dict[str, Any] = {"claim_binding": canonical}
+        else:
+            assert args[:4] == ("--project", "creator", "claims", "settle")
+            assert "--owner-ref" in args and args[args.index("--owner-ref") + 1] == "example-host-wsl/creator/wt-9"
+            result = {"worktree_id": "wt-9", "ref": task.id, "disposition": "released"}
+        return SimpleNamespace(returncode=0, stdout=json.dumps(result), stderr="")
+
+    monkeypatch.setattr(procutil, "run_agent_worktrees_capture", capture)
+    if mode == "plain":
+        result = release.reconcile_claim(queue, task.id)
+    elif mode == "owner_ref":
+        result = release.reconcile_claim(queue, task.id, owner_ref="example-host-wsl/creator/wt-9")
+    else:
+        result = release.reconcile_claim(queue, task.id, binding=canonical)
+    assert result["taskTerminal"] and result["claimSettled"]
+    assert result["claimBinding"] == canonical
+    updated = required(queue.get(task.id))
+    assert updated.target_machine == "example-host"
+    assert updated.handoff_claim == canonical
+    assert any("canonicalized" in str(ev.get("note") or "") for ev in queue.events(task.id))
+    assert any(call[:4] == ["--project", "creator", "claims", "settle"] for call in calls)
+
+
+@pytest.mark.parametrize("tamper", ["claim_nonce", "creation_nonce", "project"])
+def test_already_bound_legacy_task_refuses_canonicalization_with_changed_incarnation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tamper: str,
+) -> None:
+    queue = TaskQueue(tmp_path / "tasks.db")
+    task = _historical_task(queue, "abandoned", "example-host")
+    legacy_binding = {**_task()["handoff_claim"], "machine": "example-host", "ref": task.id}
+    bind_claim(queue, task.id, legacy_binding)
+    tampered = {**_historical_binding(task.id), tamper: "changed-value"}
+
+    with pytest.raises(TaskError, match="does not match|another incarnation"):
+        bind_claim(queue, task.id, _historical_binding(task.id))
+    with pytest.raises(TaskError, match="another incarnation"):
+        bind_claim(queue, task.id, tampered, legacy_machine_verified=True)
+
+    calls: list[list[str]] = []
+
+    def capture(*args: str, timeout: float) -> SimpleNamespace:
+        calls.append(list(args))
+        return SimpleNamespace(returncode=0, stdout=json.dumps({"claim_binding": tampered}), stderr="")
+
+    monkeypatch.setattr(procutil, "run_agent_worktrees_capture", capture)
+    plain = release.reconcile_claim(queue, task.id)
+    assert plain["taskTerminal"] and not plain["claimSettled"]
+    with pytest.raises(TaskError, match="differs from the recorded creator binding"):
+        release.reconcile_claim(queue, task.id, owner_ref="example-host-wsl/creator/wt-9")
+    with pytest.raises(TaskError, match="another incarnation"):
+        release.reconcile_claim(queue, task.id, binding=tampered)
+    assert required(queue.get(task.id)).handoff_claim == legacy_binding
+    assert all(call[2:4] == ["claims", "binding"] for call in calls)
+

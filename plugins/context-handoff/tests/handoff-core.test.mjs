@@ -2494,6 +2494,50 @@ for (const failure of ["settlement", "abandon-reply", "candidate"]) {
   });
 }
 
+test("abortHandoffTask retries a qualified historical creator without abandoning again", () => {
+  const task = {
+    id: "task-42", labels: ["handoff"], status: "abandoned", attempts: 0,
+    target_machine: "example-host", target_worktree: "wt-9",
+    handoff_claim_contract: "context-handoff-creator-claim/v1",
+    handoff_claim: {
+      contract: "context-handoff-creator-claim/v1", machine: "example-host-wsl",
+      project: "creator", worktree_id: "wt-9", creation_nonce: "record-one",
+      claim_nonce: "claim-one", kind: "task", ref: "task-42", legacy_machine: "EXAMPLE-HOST",
+    },
+  };
+  const calls = [];
+  const execute = (bin, argv) => {
+    if (argv[0] === "show") return JSON.stringify(task);
+    if (argv[0] === "payload") return "";
+    calls.push(argv[0]);
+    if (bin === "agent-worktrees") {
+      assert.equal(argv[argv.indexOf("--owner-ref") + 1], "example-host-wsl/creator/wt-9");
+      assert.equal(argv[argv.indexOf("--expected-record-nonce") + 1], "record-one");
+      return JSON.stringify({ cancelled: true });
+    }
+    assert.equal(argv[0], "handoff-claim");
+    return JSON.stringify({ id: task.id, taskTerminal: true, claimSettled: true });
+  };
+  const retry = () => abortHandoffTask("C:\\example", task.id, "retry", execute);
+  const result = retry();
+  assert.equal(result.ok, true);
+  assert.equal(result.claimSettled, true);
+  assert.deepEqual(calls, ["cancel-handoff", "cancel-handoff", "handoff-claim"]);
+
+  calls.length = 0;
+  for (const [target, legacy] of [
+    ["example-host", "other-host"], ["EXAMPLE-HOST-WSL", "example-host-wsl"],
+    [null, "example-host"], ["example-host", 42],
+  ]) {
+    task.target_machine = target;
+    task.handoff_claim.legacy_machine = legacy;
+    const refused = retry();
+    assert.equal(refused.ok, false);
+    assert.match(refused.error, /Creator binding contradicts/);
+  }
+  assert.deepEqual(calls, []);
+});
+
 test("abortHandoffTask never interprets missing or contradictory execution evidence as unconsumed", () => {
   for (const fields of [{}, { attempts: null }, { attempts: 1 }, { attempts: 0, owner: "worker" }]) {
     const calls = [];
