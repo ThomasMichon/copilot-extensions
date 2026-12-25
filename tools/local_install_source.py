@@ -71,6 +71,8 @@ _ExtractionOptions = TypedDict("_ExtractionOptions", {"include_paths": tuple[str
 
 MANIFEST = "install-source.json"
 SCHEMA = "copilot-extensions.install-source"
+# Adopter sources inventory only their selected root-declared projects, never the suite layout.
+DECLARED_INVENTORY = "declared"
 
 
 @contextmanager
@@ -421,7 +423,7 @@ def _reuse_projects(
     previous = source_inputs._read(snapshot / MANIFEST)
     binding = (
         "schema", "version", "kind", "source_commit", "source_tree",
-        "main_head", "composition", "source_descriptor",
+        "main_head", "composition", "source_descriptor", "project_inventory",
     )
     if any(previous.get(key) != record.get(key) for key in binding):
         raise ValueError("reused installation source/composition differs from the selected source")
@@ -506,6 +508,34 @@ def _reuse_projects(
     return manifests
 
 
+def _declared_roster(source: Path, projects: tuple[str, ...] | None) -> dict[str, str]:
+    """Version only the selected root-declared projects; never scan the rest of the tree."""
+    from application_sources import declared_projects
+
+    if sys.version_info >= (3, 11):
+        import tomllib
+    else:  # pragma: no cover - Python 3.10 runtime
+        import tomli as tomllib
+
+    if not projects:
+        raise ValueError("declared project inventory requires selected projects")
+    locations = declared_projects(source)
+    roster = {}
+    for key in projects:
+        directory = locations.get(key)
+        if directory is None:
+            raise ValueError("local source requires unique declared Python projects")
+        manifest = directory / "pyproject.toml"
+        try:
+            version = tomllib.loads(manifest.read_text(encoding="utf-8"))["project"]["version"]
+        except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError, KeyError, TypeError) as exc:
+            raise ValueError(f"{manifest}: invalid Python project") from exc
+        if not isinstance(version, str):
+            raise ValueError(f"{manifest}: invalid Python project")
+        roster[key] = version
+    return roster
+
+
 def _source_projects(source: Path, record: dict[str, Any], projects: tuple[str, ...] | None) -> tuple[dict[str, str], tuple[str, ...], dict[str, Path], dict[str, SourceIdentity]]:
     from promotion_python_artifacts import candidate_projects
     from application_sources import canonical_application
@@ -513,7 +543,10 @@ def _source_projects(source: Path, record: dict[str, Any], projects: tuple[str, 
         SOURCE_FILE, SourceIdentity, assembly_hash, payload_package_version, runtime_version,
     )
 
-    roster = candidate_projects(source)
+    inventory = record.get("project_inventory")
+    if inventory not in (None, DECLARED_INVENTORY):
+        raise ValueError("installation source names an unknown project inventory")
+    roster = _declared_roster(source, projects) if inventory == DECLARED_INVENTORY else candidate_projects(source)
     selected = tuple(roster) if projects is None else projects
     if not selected or len(set(selected)) != len(selected) or set(selected) - roster.keys():
         raise ValueError("local source requires unique declared Python projects")
@@ -754,7 +787,7 @@ def _reused_applications(
                 old = _read(_member(previous, "inputs/" + MANIFEST))
                 if any(old.get(key) != record.get(key) for key in (
                     "schema", "version", "kind", "source_commit", "source_tree",
-                    "main_head", "composition", "source_descriptor",
+                    "main_head", "composition", "source_descriptor", "project_inventory",
                 )):
                     continue
                 candidates.append((entry.stat(follow_symlinks=False).st_mtime_ns, previous, old))
@@ -880,6 +913,9 @@ def prepare_applications(
             # through the suite's implicit plugins/<name> layout.
             if set(components) - declared_projects(built / "source").keys():
                 raise ValueError("adopter application is not declared by the source repository")
+            # Construction, reuse and the profile worker read this persisted marker so they
+            # version only the selected declared projects instead of the suite-wide roster.
+            record["project_inventory"] = DECLARED_INVENTORY
         reused = _reused_applications(
             built, record, output, components, extras, uv=uv, deadline=deadline,
         )

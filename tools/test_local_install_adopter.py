@@ -1,6 +1,7 @@
 """Adopter-commit admission prepares another repository's declared applications."""
 from __future__ import annotations
 
+import hashlib
 import json
 import time
 from collections.abc import Iterator
@@ -10,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 import local_install_source as local
+from artifact_source_build import PromotionArtifactError
 import prepare_runtime_source as preparation
 import pytest
 
@@ -50,6 +52,9 @@ def adopter(tmp_path: Path) -> Adopter:
     )
     _write(repository / "apps/demo-tool/src/demo_tool/__init__.py", "def main() -> None:\n    print('demo')\n")
     _write(repository / "plugins/undeclared/pyproject.toml", '[project]\nname = "undeclared"\nversion = "1.0"\n')
+    # Configuration-only manifests are not projects; adopter inventory must never parse them.
+    _write(repository / "plugins/lint-config/pyproject.toml", "[tool.ruff]\nline-length = 100\n")
+    _write(repository / "tools/checks/pyproject.toml", "[tool.pytest.ini_options]\naddopts = '-q'\n")
     _git(repository, "add", ".")
     _git(repository, "commit", "--quiet", "-m", "Adopter application")
     merged = _git(repository, "rev-parse", "HEAD")
@@ -183,6 +188,60 @@ def test_adopter_mode_composes_the_exact_commit_without_main_seed(
     assert not (source / "NOTES.md").exists()
     completion = json.loads((output / "applications.json").read_text(encoding="utf-8"))
     assert completion["snapshots"] == snapshots
+
+
+def _prepared_adopter(
+    adopter: Adopter, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> tuple[Path, dict[str, Any], _Stubs]:
+    stubs = _stub_construction(monkeypatch)
+    output = tmp_path / "attempt"
+    local.prepare_applications(
+        adopter.repository, adopter.merged, None, output, components=("demo-tool",),
+        uv="unused-uv", deadline=time.monotonic() + 120, adopter_ref=REF,
+    )
+    [record] = stubs.records
+    return output / "inputs", record, stubs
+
+
+def test_adopter_construction_ignores_unrelated_configuration_only_manifests(
+    adopter: Adopter, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    inputs, record, stubs = _prepared_adopter(adopter, tmp_path, monkeypatch)
+    source = inputs / "source"
+    assert (source / "plugins/lint-config/pyproject.toml").is_file()
+    assert (source / "tools/checks/pyproject.toml").is_file()
+    assert record["project_inventory"] == local.DECLARED_INVENTORY
+    assert stubs.versions == [{"demo-tool": "1.0.0"}]
+    suite = {key: value for key, value in record.items() if key != "project_inventory"}
+    with pytest.raises(PromotionArtifactError, match="invalid Python project"):
+        local._source_projects(source, suite, ("demo-tool",))
+    with pytest.raises(ValueError, match="unknown project inventory"):
+        local._source_projects(source, {**record, "project_inventory": "suite"}, ("demo-tool",))
+    with pytest.raises(ValueError, match="unique declared"):
+        local._source_projects(source, record, ("undeclared",))
+
+
+def test_adopter_reuse_worker_inventories_only_declared_projects(
+    adopter: Adopter, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import local_install_profile as profile
+    from runtime_profile import ProfileUnavailable
+
+    inputs, record, _stubs = _prepared_adopter(adopter, tmp_path, monkeypatch)
+
+    def reuse(selected: dict[str, Any]) -> None:
+        (inputs / local.MANIFEST).write_text(json.dumps(selected, sort_keys=True) + "\n", encoding="utf-8")
+        profile.reuse_applications(
+            inputs, tmp_path / "no-prior-output", ["demo-tool"], extras={},
+            deadline=time.monotonic() + 60, toolchain_record={},
+            source_record_sha256=hashlib.sha256(json.dumps(selected, sort_keys=True).encode("utf-8")).hexdigest(),
+        )
+
+    # The declared inventory reaches prior-output validation; only the absent prior output refuses.
+    with pytest.raises(ProfileUnavailable, match="not reusable"):
+        reuse(record)
+    with pytest.raises(PromotionArtifactError, match="invalid Python project"):
+        reuse({key: value for key, value in record.items() if key != "project_inventory"})
 
 
 def test_adopter_ref_moving_during_preparation_refuses_completion(
