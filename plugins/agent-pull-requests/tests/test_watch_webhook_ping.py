@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -47,7 +48,7 @@ def _make_fleet_service(
     store = ReplayStore(tmp_path, "ns-wake", clock=lambda: now)
     scope = ConsumerScope("consumer-1", "acc-1", "owner/project")
     binding = WatchScopeBinding("caller-1", "project", scope)
-    obs = NativeObservationBinding("acc-1", "owner/project", "/usr/bin/true")
+    obs = NativeObservationBinding("acc-1", "owner/project", sys.executable)
     cycles: list[float] = []
 
     async def _token() -> str:
@@ -332,5 +333,92 @@ def test_watch_gateway_and_repository_gateway_accept_webhook_ping(tmp_path: Path
         parsed = json.loads(loc_resp.body)
         assert parsed["result"] == {"accepted": True, "coalesced": False, "target": "project"}
         assert loc_wakes == ["project"]
+
+    asyncio.run(scenario())
+
+
+def test_mid_sweep_invalidations_wait_for_post_completion_cooldown_and_coalesce(
+    tmp_path: Path,
+) -> None:
+    """Invalidations arriving before a slow sweep finishes must coalesce and wait
+    min_wake_interval after sweep completion rather than spinning back-to-back."""
+    async def scenario() -> None:
+        now = 1_700_000_000
+        starts: list[float] = []
+        finishes: list[float] = []
+        sweep_duration = 0.25
+        min_wake = 0.2
+
+        store = ReplayStore(tmp_path / "slow", "ns-slow", clock=lambda: now)
+        scope = ConsumerScope("consumer-1", "acc-1", "owner/project")
+        binding = WatchScopeBinding("caller-1", "project", scope)
+        obs = NativeObservationBinding("acc-1", "owner/project", sys.executable)
+
+        async def _token() -> str:
+            return "tok"
+
+        svc = WatchService(
+            store,
+            fleet="fleet-a",
+            gateway="gw-a",
+            slot="slot-a",
+            bindings=(binding,),
+            observations=(obs,),
+            gateway_origin="https://gateway.example",
+            access_token_callback=_token,
+            proof_key=object(),
+            authority=lambda: now + 3600,
+            checkpoint=lambda: None,
+            interval=60.0,
+            min_wake_interval=min_wake,
+        )
+        svc.connector = _FakeConnector()
+
+        def slow_cycle(**_kwargs: Any) -> dict[str, Any]:
+            starts.append(time.monotonic())
+            time.sleep(sweep_duration)
+            finishes.append(time.monotonic())
+            return {"status": "observed", "observed": 1, "unavailable": 0, "unbound": 0}
+
+        svc.observer.cycle = slow_cycle  # type: ignore[method-assign]
+        svc._begin_start()
+        svc._tasks = (
+            asyncio.create_task(svc.connector.run(svc._stop)),
+            asyncio.create_task(svc._observe()),
+        )
+        try:
+            deadline = time.monotonic() + 5.0
+            while len(starts) < 1 and time.monotonic() < deadline:
+                await asyncio.sleep(0.01)
+            assert len(starts) == 1 and len(finishes) == 0
+
+            # Deliver multiple invalidations BEFORE sweep 1 finishes.
+            p1 = svc.notify_refresh("project")
+            p2 = svc.notify_refresh("project")
+            assert p1 == {"accepted": True, "coalesced": False, "target": "project"}
+            assert p2 == {"accepted": True, "coalesced": True, "target": "project"}
+
+            # Wait for sweep 1 to finish, then deliver another ping during the settle window.
+            deadline = time.monotonic() + 5.0
+            while len(finishes) < 1 and time.monotonic() < deadline:
+                await asyncio.sleep(0.01)
+            p3 = svc.notify_refresh("project")
+            assert p3 == {"accepted": True, "coalesced": True, "target": "project"}
+
+            # Wait for sweep 2 to start and verify a real post-completion quiet window.
+            deadline = time.monotonic() + 5.0
+            while len(starts) < 2 and time.monotonic() < deadline:
+                await asyncio.sleep(0.01)
+            assert len(starts) == 2
+            gap_after_finish = starts[1] - finishes[0]
+            assert gap_after_finish >= min_wake * 0.75, (
+                f"expected post-completion cooldown >= {min_wake * 0.75:.3f}s, "
+                f"got {gap_after_finish:.3f}s"
+            )
+            stats = svc.webhook_status()
+            assert stats["accepted"] == 1
+            assert stats["coalesced"] == 2
+        finally:
+            await svc.close(timeout=5.0)
 
     asyncio.run(scenario())
