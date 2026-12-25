@@ -7,7 +7,8 @@ import re
 from typing import Any
 from urllib.parse import quote, unquote, urlsplit
 
-from .base import ProviderError
+from .attribution_body import marker_snapshot
+from .base import ProviderError, PullResult
 
 
 def _canonical_azure(identity: str) -> str:
@@ -113,6 +114,22 @@ def pull_payload(body: str) -> dict[str, Any]:
             "Malformed pull-request response: expected JSON object.", error_kind="response_parse_failure",
         )
     return data
+
+
+def gitea_created_pull(body: str) -> PullResult:
+    data = pull_payload(body)
+    head = data.get("head")
+    sha = head.get("sha") if isinstance(head, dict) else None
+    content = data.get("body")
+    return PullResult(
+        url=str(data.get("html_url", "")),
+        number=int(data["number"]) if data.get("number") is not None else None,
+        state=str(data.get("state", "open")) or "open",
+        head_sha=sha if isinstance(sha, str) else "",
+        opening_attribution_absent=(
+            marker_snapshot(content) == ("valid", "") if isinstance(content, str) else None
+        ),
+    )
 
 
 def source_text(data: dict[str, Any], field: str) -> str:

@@ -165,6 +165,7 @@ class PullResult:
     target_project_id: str = ""
     target_repository: str = ""
     target_repository_id: str = ""
+    opening_attribution_absent: bool | None = None
     """Provider-reported project/repository names and IDs the response names,
     when reported (Azure DevOps reads a PR by organization and number alone)."""
 @runtime_checkable

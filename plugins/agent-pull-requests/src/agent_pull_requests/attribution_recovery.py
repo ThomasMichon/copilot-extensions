@@ -10,24 +10,28 @@ import re
 import subprocess
 import sys
 import tempfile
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
+from .attribution_recovery_ci import checker_code, opening_policy_was_plaintext
 from .attribution_recovery_proof import (
-    FIELD, SOURCE_HINT, RecoveryRefusal, mapping, prove, sha, source_record, target_url, url_key,
+    FIELD, RecoveryRefusal, mapping, prove, require_missing_source, sha, source_record, target_url, url_key,
 )
 from .create_attribution import source_comments
 from .github_contract import validate_repo_slug
 from .native_command import run_observation_command
+from .pr_state_cache_ops import invalidate_pr_state_cache
 from .protocol_base import ProtocolError, ResolvedToken
 from .protocol_gitea import GiteaProtocolDriver
 from .repo_config import ResolvedRepoConfig
 from .standalone_cli import resolve_pr_target
+from .standalone_subscriptions import WatchRequest
 from .worktree_author import resolve_worktrees_prefix
 
 _RECEIPT_SCHEMA = "agent-pull-requests.attribution-recovery.v1"
-_CHECKER_LIMIT = 65_536
 _MARKER = re.compile(
     rf"<!-- agent-worktrees:source worktree=({FIELD.pattern}) machine={FIELD.pattern}"
     r" head=([0-9a-f]{40}) -->"
@@ -73,14 +77,16 @@ def _live_pr(
     body, rev = data.get("body"), data.get("content_version")
     if not isinstance(body, str) or type(rev) is not int or rev < 0:
         raise RecoveryRefusal("PR body or its native content revision is unavailable")
-    if SOURCE_HINT.search(body):
-        raise RecoveryRefusal("PR description already contains source attribution or a source-like marker")
+    require_missing_source(body)
     return body, rev, sha(head.get("sha")), sha(base.get("sha"))
 
 
 def _marker(args: argparse.Namespace, root: Path, project: str, opening_head: str) -> str:
     try:
-        prefix = resolve_worktrees_prefix(args, include_project=False)
+        prefix = resolve_worktrees_prefix(
+            args, prefix_factory=(None if args.worktrees_command else args.prefix_factory),
+            include_project=False,
+        )
         proc = run_observation_command(
             [*prefix, "--project", project, "attribution-prepare", "--json",
              "--recovery-opening-head", opening_head],
@@ -100,35 +106,13 @@ def _marker(args: argparse.Namespace, root: Path, project: str, opening_head: st
 
 
 def _check(
-    driver: GiteaProtocolDriver, config: ResolvedRepoConfig, token: ResolvedToken,
-    *, root: Path, path: Path, head: str, base: str, proposed: dict[str, Any],
+    trusted_bytes: bytes, event_payload: dict[str, Any],
 ) -> str:
-    if path.is_absolute() or path.suffix != ".py" or ".." in path.parts:
-        raise RecoveryRefusal("Select the repository-relative Python checker invoked by required CI")
-    local = root / path
-    if not local.is_file() or local.resolve() != local:
-        raise RecoveryRefusal("The required checker is not a regular file in the source checkout")
-    try:
-        with local.open("rb") as stream:
-            trusted_bytes = stream.read(_CHECKER_LIMIT + 1)
-        if not trusted_bytes or len(trusted_bytes) > _CHECKER_LIMIT:
-            raise ValueError
-        for ref in dict.fromkeys((base, head)):
-            file = driver.get_file(
-                config.repo, None, path.as_posix(), ref=ref, max_bytes=_CHECKER_LIMIT + 1,
-                config=config, token=token,
-            )
-            text = file.get("content")
-            if not isinstance(text, str) or text.encode("utf-8") != trusted_bytes:
-                raise ValueError
-    except (OSError, RuntimeError, ValueError):
-        raise RecoveryRefusal("Checker is not byte-identical in the source checkout, PR head and trusted base") from None
-    # Execute only a snapshot of the verified bytes, with no inherited provider environment.
     with tempfile.TemporaryDirectory(prefix="pr-attribution-check-") as directory:
         scratch = Path(directory)
         checker, event = scratch / "check.py", scratch / "event.json"
         checker.write_bytes(trusted_bytes)
-        event.write_text(json.dumps({"action": "edited", "pull_request": proposed}), encoding="utf-8")
+        event.write_text(json.dumps(event_payload), encoding="utf-8")
         env = {
             key: directory for key in ("HOME", "USERPROFILE", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
                                        "XDG_CACHE_HOME", "XDG_STATE_HOME", "TMP", "TEMP", "TMPDIR")
@@ -144,9 +128,26 @@ def _check(
     return hashlib.sha256(trusted_bytes).hexdigest()
 
 
+def _required_branch(
+    driver: GiteaProtocolDriver, path: str, config: ResolvedRepoConfig, token: ResolvedToken,
+    *, base_ref: object, base: str, context: str,
+) -> None:
+    if not isinstance(base_ref, str) or base_ref != config.default_branch:
+        raise RecoveryRefusal("Recovery requires the repository's configured trusted target branch")
+    branch = _read(driver, f"{path}/branches/{quote(base_ref, safe='')}", config, token)
+    contexts = branch.get("status_check_contexts")
+    if (
+        branch.get("name") != base_ref or mapping(branch.get("commit")).get("id") != base
+        or branch.get("protected") is not True or branch.get("enable_status_check") is not True
+        or branch.get("user_can_push") is not False
+        or not isinstance(contexts, list) or context not in contexts
+    ):
+        raise RecoveryRefusal("The observed target branch does not require the selected CI status")
+
+
 def _recover(args: argparse.Namespace) -> dict[str, object]:
-    if args.confirm and args.expected_revision is None:
-        raise RecoveryRefusal("--confirm requires --expected-revision from a verified dry run")
+    if args.confirm and (args.expected_revision is None or not args.confirmation):
+        raise RecoveryRefusal("--confirm requires --expected-revision and --confirmation from a verified dry run")
     repo, number, config = resolve_pr_target(args, verb="update")
     if config.protocol != "gitea":
         raise RecoveryRefusal("This provider has no supported atomic PR description update; no recovery write is available")
@@ -182,9 +183,12 @@ def _recover(args: argparse.Namespace) -> dict[str, object]:
     body, revision, head, base = snapshot
     if args.expected_revision is not None and revision != args.expected_revision:
         raise RecoveryRefusal("PR description revision changed; run a fresh dry run")
+    def opening_policy(ref: str) -> bool:
+        return opening_policy_was_plaintext(driver, config, token, ref)
+
     evidence = prove(
         record, live, repo=repo, number=number, repo_id=repo_id, url=url, event_path=args.opening_event,
-        creation_path=args.creation_receipt,
+        creation_path=args.creation_receipt, opening_policy=opening_policy,
     )
     opening_head, proof, fingerprint = evidence
     marker = _marker(args, root, config.project, opening_head)
@@ -193,20 +197,31 @@ def _recover(args: argparse.Namespace) -> dict[str, object]:
     composed = f"{body}\n\n{marker}\n\n{audit}\n" if body else f"{marker}\n\n{audit}\n"
     if source_comments(composed) != [marker]:
         raise RecoveryRefusal("Description cannot expose a standalone recovery marker")
-    proposed = {
-        "number": number, "id": live["id"], "body": composed,
-        "user": {"id": actor["id"], "login": login},
-        "head": {"ref": mapping(live["head"])["ref"], "sha": head},
-        "base": {"ref": mapping(live["base"]).get("ref"), "sha": base},
-    }
-    checker = _check(driver, config, token, root=root, path=args.checker, head=head, base=base, proposed=proposed)
+    base_ref = mapping(live.get("base")).get("ref")
+    _required_branch(driver, path, config, token, base_ref=base_ref, base=base, context=args.required_check)
+    checker_bytes, workflow_digest = checker_code(
+        driver, config, token, head=head, base=base, workflow=args.checker_workflow,
+        checker=args.checker, context=args.required_check,
+    )
+    checker = _check(checker_bytes, {
+        "action": "edited", "number": number, "requested_reviewer": None,
+        "pull_request": {**live, "body": composed, "content_version": revision + 1, "updated_at": at},
+        "repository": repository, "sender": actor,
+    })
+    confirmation = hashlib.sha256(json.dumps([
+        _RECEIPT_SCHEMA, url, repo_id, live["id"], args.worktree, actor["id"], login,
+        revision, hashlib.sha256(body.encode()).hexdigest(), head, base, evidence, marker,
+        args.required_check, args.checker_workflow.as_posix(), workflow_digest, args.checker.as_posix(), checker,
+    ], separators=(",", ":"), ensure_ascii=True).encode()).hexdigest()
     receipt: dict[str, object] = {
         "schema": _RECEIPT_SCHEMA, "repo": repo, "number": number, "actor": login, "at": at,
         "opening_head": opening_head, "proof": proof, "proof_fingerprint": fingerprint,
-        "checker_sha256": checker, "expected_revision": revision, "applied": False,
+        "checker_sha256": checker, "expected_revision": revision, "confirmation": confirmation, "applied": False,
     }
     if not args.confirm:
         return receipt
+    if args.confirmation != confirmation:
+        raise RecoveryRefusal("Recovery evidence or verified checker differs from preview; run a fresh dry run")
 
     fresh_repo = _read(driver, path, config, token)
     fresh = _read(driver, pull_path, config, token)
@@ -215,13 +230,15 @@ def _recover(args: argparse.Namespace) -> dict[str, object]:
         fresh_repo.get("private") is not True or fresh_repo.get("id") != repo_id
         or fresh.get("id") != live["id"] or fresh.get("created_at") != live["created_at"]
         or _live_pr(fresh, number=number, url=url, repo_id=repo_id, author=actor) != snapshot
-        or mapping(fresh.get("head")).get("ref") != proposed["head"]["ref"]
-        or mapping(fresh.get("base")).get("ref") != proposed["base"]["ref"]
+        or mapping(fresh.get("head")).get("ref") != mapping(live.get("head")).get("ref")
+        or mapping(fresh.get("base")).get("ref") != base_ref
         or (root_after, path_after) != (root, record_path)
         or prove(record_after, fresh, repo=repo, number=number, repo_id=repo_id,
-                 url=url, event_path=args.opening_event, creation_path=args.creation_receipt) != evidence
+                 url=url, event_path=args.opening_event, creation_path=args.creation_receipt,
+                 opening_policy=opening_policy) != evidence
     ):
         raise RecoveryRefusal("PR or ownership evidence changed during verification; no recovery applied")
+    _required_branch(driver, path, config, token, base_ref=base_ref, base=base, context=args.required_check)
     try:
         result = driver.update_pull(
             repo, number, body=composed, expected_content_version=revision, config=config, token=token,
@@ -230,7 +247,16 @@ def _recover(args: argparse.Namespace) -> dict[str, object]:
         if isinstance(exc, ProtocolError) and exc.http_status == 409:
             raise RecoveryRefusal("PR description revision changed; no recovery applied") from None
         raise RecoveryRefusal("Recovery write not confirmed; inspect the PR before retrying") from None
-    return {**receipt, "applied": True, "content_version": result["content_version"]}
+    cache_invalidated = True
+    try:
+        invalidate_pr_state_cache(
+            repo, number, config=config, watch_request=args.watch_request,
+            state_root=args.state_root_resolver() if args.state_root_resolver is not None else None,
+        )
+    except (OSError, RuntimeError, ValueError):
+        cache_invalidated = False
+    return {**receipt, "applied": True, "content_version": result["content_version"],
+            "cache_invalidated": cache_invalidated}
 
 
 def _cmd(args: argparse.Namespace) -> int:
@@ -246,12 +272,19 @@ def _cmd(args: argparse.Namespace) -> int:
     return 0
 
 
-def add_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+def add_parser(
+    sub: argparse._SubParsersAction[argparse.ArgumentParser], *,
+    prefix_factory: Callable[[], list[str] | None] | None,
+    watch_request: WatchRequest | None,
+    state_root_resolver: Callable[[], Path] | None,
+) -> None:
     parser = sub.add_parser("recover", allow_abbrev=False, help="Recover missing plaintext PR source attribution")
     parser.add_argument("--repo", type=validate_repo_slug, required=True)
     parser.add_argument("--number", type=int, required=True)
     parser.add_argument("--worktree", required=True, help="Exact ID of the current managed source worktree")
     parser.add_argument("--checker", type=Path, required=True, help="Repository-relative Python checker used by required CI")
+    parser.add_argument("--checker-workflow", type=Path, required=True, help="Repository-relative trusted Gitea workflow")
+    parser.add_argument("--required-check", required=True, help="Exact branch-protected status posted by that workflow step")
     parser.add_argument("--opening-event", type=Path, help="Absolute path to a retained original native PR-opened event")
     parser.add_argument("--creation-receipt", type=Path, help="Absolute path to an original Worktrees create-pr JSON result")
     parser.add_argument("--worktrees-command", help="Absolute command for a compatible Worktrees runtime")
@@ -259,4 +292,11 @@ def add_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None
     mode.add_argument("--dry-run", action="store_true", help="Verify and print a receipt preview (default)")
     mode.add_argument("--confirm", action="store_true", help="Publish using the expected dry-run revision")
     parser.add_argument("--expected-revision", type=int)
-    parser.set_defaults(handler=_cmd)
+    parser.add_argument("--confirmation", help="Confirmation value from the verified dry run")
+    def selected_prefix() -> list[str]:
+        if prefix_factory is not None and (prefix := prefix_factory()) is not None:
+            return prefix
+        return resolve_worktrees_prefix(argparse.Namespace(), include_project=False)
+
+    parser.set_defaults(handler=_cmd, prefix_factory=selected_prefix, watch_request=watch_request,
+                        state_root_resolver=state_root_resolver)

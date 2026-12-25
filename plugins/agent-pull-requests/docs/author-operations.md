@@ -127,35 +127,40 @@ large process argument.
 ### Recover missing plaintext opening attribution
 
 Run from the original managed checkout with its exact Worktrees ID and the
-normal non-admin Gitea author identity. Select the repository-relative Python
-entry point of the required attribution CI check. It must be byte-identical
-in the local checkout and at the observed PR head and trusted base. Recovery
-requires an open same-repository PR, explicit plaintext attribution policy,
-affirmative private visibility, and unique local ownership of that PR.
+normal non-admin Gitea author identity. Select the exact branch-required
+status and its Gitea workflow. The trusted workflow must run on PR edits, and
+the step declaring that status must contain exactly one isolated Python
+entry point (`python3 -I …` or the conditional `"$PYTHON" -I …` form).
+Recovery runs that checker with the native Gitea edit-event fields. Both
+workflow and checker must match the configured protected base and PR head;
+recovery never executes a changed script from the PR. Recovery also requires
+an open same-repository PR, explicit plaintext policy, affirmative private
+visibility, and one active PR claim on the selected worktree.
 
 ```text
-<PR command> attribution recover --repo project/repository --number 42 --worktree <exact-id> --checker tools/check-pr-attribution.py --worktrees-command <Worktrees command> --dry-run
-<PR command> attribution recover --repo project/repository --number 42 --worktree <exact-id> --checker tools/check-pr-attribution.py --worktrees-command <Worktrees command> --confirm --expected-revision <preview-revision>
+<PR command> attribution recover --repo project/repository --number 42 --worktree <exact-id> --checker-workflow .gitea/workflows/metadata.yml --required-check checks/metadata --checker tools/check-pr-attribution.py --worktrees-command <Worktrees command> --dry-run
+<PR command> attribution recover --repo project/repository --number 42 --worktree <exact-id> --checker-workflow .gitea/workflows/metadata.yml --required-check checks/metadata --checker tools/check-pr-attribution.py --worktrees-command <Worktrees command> --confirm --expected-revision <preview-revision> --confirmation <preview-confirmation>
 ```
 
-The opening head comes from a bound Worktrees creation receipt, not the
-worktree or PR's current tip. For a legacy PR, include `--opening-event
-<absolute-path>` on both calls to supply a trusted, previously retained
-native `pull_request` **opened** event from the repository's event archive.
-Recovery matches its repository, PR, creation time, author and source branch
-to the native PR and requires the original description to lack a marker.
-Alternatively pass `--creation-receipt <absolute-path>` with the original
-Worktrees `create-pr --json` result retained from the source worktree's open.
-A reuse, dry run, later push, or failed opening-head observation is not an
-opening receipt. Supply only authentic records from trusted local archives,
-never reconstruct a receipt from current PR fields or a known SHA. All supplied
-evidence must agree with the bound local opening receipt if one exists. If
-primary opening evidence was not retained, recovery refuses.
+Recovery honors the frozen attribution mode. Opt-out and codename modes are
+never upgraded to plaintext. The opening head and original marker absence
+come from an acknowledged Worktrees creation record or a trusted, previously
+retained native `pull_request` **opened** event passed with `--opening-event
+<absolute-path>` on both calls. For legacy records without a frozen mode, the
+opened event must also identify an original base whose committed policy opted
+into plaintext. The event must match the native repository, PR URL, creation
+time, author and source branch. An original `create-pr --json` result passed as
+`--creation-receipt <absolute-path>` can corroborate the opening head but
+cannot prove marker absence by itself. A reuse, dry run or later push is not an
+opening receipt. Supply only authentic retained records, not reconstructed
+files or the current PR head. Missing or conflicting evidence refuses recovery.
 
 Dry run verifies the exact proposed description with the selected checker and
-returns a JSON preview with `expected_revision`. Confirm repeats the checks and
-uses Gitea's native `content_version` precondition to append the marker and
-audit line without rewriting any existing text or other PR field. The line
+returns a JSON preview with `expected_revision` and `confirmation`, which
+binds the target, original body revision, evidence, marker and checker.
+Confirm repeats these checks and uses Gitea's native `content_version`
+precondition to append the marker and audit line without rewriting any
+existing text or other PR field. The line
 records the authenticated author, UTC time and evidence fingerprint in the
 description's native history; the `agent-pull-requests.attribution-recovery.v1`
 receipt also identifies the validated opening head and checker digest.

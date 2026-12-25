@@ -79,8 +79,9 @@ def persist_pull(
         current.number = pull.number
         current.state = pull.state or current.state
         current.pr_revision += 1
+        missing_source = getattr(pull, "opening_attribution_absent", None) is True
         if (
-            not marker_published and getattr(pull, "head_sha", None) == head_sha
+            missing_source and getattr(pull, "head_sha", None) == head_sha
             and len(head_sha) == 40 and all(ch in "0123456789abcdef" for ch in head_sha)
             and head_sha != "0" * 40 and pull.number and pull.url
         ):
@@ -90,7 +91,7 @@ def persist_pull(
                 "unattributed_opening_number": str(pull.number),
                 "unattributed_opening_url": pull.url,
             }
-        if marker_published:
+        if marker_published and not missing_source:
             current.attribution_head = head_sha
         if not fresh.parent_session and session:
             fresh.parent_session = session

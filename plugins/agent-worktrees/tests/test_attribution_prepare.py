@@ -13,7 +13,8 @@ import pytest
 from agent_worktrees import attribution_prepare_cli as cli
 from agent_worktrees import config as cfg, git_ops, pr_publication_state, root_chain, tracking
 from agent_worktrees.providers import attribution
-from agent_worktrees.providers.base import PullResult
+from agent_worktrees.providers.base import PRScope
+from agent_worktrees.providers.gitea import GiteaProvider
 from agent_worktrees.worktree_machine_identity import WorktreeMachineIdentity
 
 pytestmark = [
@@ -176,9 +177,14 @@ def test_recovery_marker_uses_only_the_proven_opening_head(
         assert "marker" not in result
 
 
-@pytest.mark.parametrize("observed_head", ["a" * 40, "b" * 40])
+@pytest.mark.parametrize("observed_head,stored_body", [
+    ("a" * 40, "original description"),
+    ("b" * 40, "original description"),
+    ("a" * 40, "<!-- agent-worktrees:source worktree=fixture machine=worker head=" + "a" * 40 + " -->"),
+    ("a" * 40, None),
+])
 def test_unattributed_create_receipt_is_retained_only_for_the_acknowledged_opening_head(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, observed_head: str,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, observed_head: str, stored_body: str | None,
 ) -> None:
     record, config = fixture(True)
     record.worktree_path = str(tmp_path)
@@ -188,14 +194,21 @@ def test_unattributed_create_receipt_is_retained_only_for_the_acknowledged_openi
     monkeypatch.setattr(cfg, "tracking_dir", lambda *a: tmp_path)
     tracking.save_record(record, tmp_path / "private-tree.yaml")
     url = "https://forge.example.test/example/app/pulls/7"
+    provider = GiteaProvider()
+    monkeypatch.setattr(provider, "_curl", lambda *a, **k: (201, json.dumps({
+        "number": 7, "html_url": url, "head": {"sha": observed_head}, "body": stored_body,
+    })))
+    pull = provider.create_pull(
+        PRScope("example/app", "topic", "dev", "Title", api_base="https://forge.example.test"),
+        token="synthetic-fixture",
+    )
     pr_publication_state.persist_pull(
-        config, record, target, PullResult(url=url, number=7, head_sha=observed_head),
-        head_sha="a" * 40, marker_published=False, session="",
+        config, record, target, pull, head_sha="a" * 40, marker_published=True, session="",
     )
     saved = tracking.load_record(record.yaml_path)
     assert saved is not None
     receipt = saved.prs[0].creation
-    if observed_head == "a" * 40:
+    if observed_head == "a" * 40 and stored_body == "original description":
         assert receipt == {
             "unattributed_opening_head": observed_head,
             "unattributed_opening_number": "7",
