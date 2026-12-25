@@ -12,7 +12,7 @@ fixture-loading half is replaced by real data sources (``data_local`` / SSH).
 from __future__ import annotations
 
 import datetime as _dt
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any, cast
 
 from rich.cells import cell_len
@@ -678,7 +678,7 @@ WT_SORT_KEYS: list[tuple[str, Callable[[dict[str, Any]], Any]]] = [
 ]
 
 
-def in_active_section(w: dict[str, Any]) -> bool:
+def in_active_section(w: Mapping[str, object]) -> bool:
     return w.get("state") == "ACTIVE" or bool(w.get("pr_session_active"))
 
 

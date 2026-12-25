@@ -31,7 +31,7 @@ from typing import Any
 import pytest
 
 from agent_worktrees import __main__ as m
-from agent_worktrees import downstream_obligations, git_ops, sessions, tracking, worktree_git_facts
+from agent_worktrees import git_ops, sessions, tracking, worktree_git_facts
 from agent_worktrees.picker_support import derive as engine_derive
 
 from worktree_manager.production_picker.picker_tui import data_local, derive
@@ -298,7 +298,7 @@ def test_landed_pr_keeps_downstream_source_warning(
         resources=[tracking.ResourceClaim(kind="worktree", ref="host/example/child", state="active")],
     )
     child = _rec(worktree_id="child", repo="example", status="active", git_state=child_state)
-    monkeypatch.setattr(downstream_obligations.tracking, "load_record_by_id", lambda *a, **k: child)
+    monkeypatch.setattr(tracking, "load_record_by_id", lambda *a, **k: child)
     state = git_ops.WorktreeState.UNUSED
     row = m._worktree_to_dict(rec, state_info=git_ops.WorktreeStateInfo(state, fetch_requested=True))
     assert row["closure"]["display"]["aggregate"]["label"] == expected
