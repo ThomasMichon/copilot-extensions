@@ -196,9 +196,12 @@ when a formal front-door reader or transport (`agent-bridge`, PR service,
 central ledger) fails, times out, or returns incomplete data, the monitor is
 explicitly authorized to perform read-only fallback inspection of host/service
 internals (managed SSH, container/service status and logs, queue/cache state,
-terminal panes, and session transcripts) and use fallback reach-out paths to
-contact agents, while partnering with the infrastructure maintainer to restore
-the formal front doors and returning to them once healthy.
+terminal panes, and session transcripts), while partnering with the
+infrastructure maintainer to restore the formal front doors and returning to
+them once healthy. Any fallback reach-out to an agent remains strictly subject
+to the existing messaging/steering grants, holds, recipient checks, and
+deduplication rules in sections 1 and 5 (a transport outage never by itself
+authorizes messages in a finite read-only sweep).
 
 **Targets are worktrees, not machines.** A recurring fleet charter targets
 every worktree of the monitor's own harness repository that has an assigned

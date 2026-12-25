@@ -157,7 +157,12 @@ def register_core_parsers(
     wait.add_argument("--number", default=None, type=int, help="pull request number (default: active worktree PR)")
     wait.add_argument("--until", default=None, help="comma-list of transitions or 'any' (worktree pr-watch mode)")
     wait.add_argument("--since", default=None, help="baseline watch cursor (worktree pr-watch mode)")
-    wait.add_argument("--interval", type=float, default=30.0, help="poll interval in seconds")
+    wait.add_argument(
+        "--interval",
+        type=float,
+        default=30.0,
+        help="base poll interval in seconds (backs off up to 60s on unchanged polls and resets on cursor changes)",
+    )
     wait.add_argument("--timeout", type=float, default=600.0, help="give up after this many seconds")
     wait.add_argument(
         "--direct",

@@ -1680,6 +1680,7 @@ def test_run_wait_defaults_to_30s_and_backs_off_on_unchanged_polls(
 
     from agent_pull_requests import standalone_cli
 
+    state_root = _isolate_env(tmp_path, monkeypatch, {"github": object()})
     clock = [1000.0]
     sleeps: list[float] = []
     polls = [0]
@@ -1715,7 +1716,7 @@ def test_run_wait_defaults_to_30s_and_backs_off_on_unchanged_polls(
         json=True,
     )
     rc = standalone_cli.run_wait(
-        args, state_root=tmp_path, status_override=fake_status, sleep_fn=fake_sleep,
+        args, state_root=state_root, status_override=fake_status, sleep_fn=fake_sleep,
     )
     assert rc == 0
     assert sleeps == [30.0, 30.0, 45.0, 45.0, 60.0, 60.0, 30.0]

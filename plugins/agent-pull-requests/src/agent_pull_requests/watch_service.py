@@ -76,7 +76,7 @@ class WatchService:
         observations: tuple[NativeObservationBinding, ...],
         gateway_origin: str | None, access_token_callback: Callable[[], Awaitable[str]] | None,
         proof_key: Any, authority: Callable[[], int], checkpoint: Callable[[], None],
-        gateway_ca: str | None = None, interval: float = 5,
+        gateway_ca: str | None = None, interval: float = 30.0,
         workspaces: Mapping[tuple[str, str], WorkspaceOperations] | None = None,
         attention: Mapping[tuple[str, str], AttentionReader] | None = None,
         reports: Mapping[tuple[str, str], ReportReader] | None = None,
