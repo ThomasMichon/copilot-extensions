@@ -140,7 +140,12 @@ def test_report_admits_legacy_local_hostname_when_alias_differs(
     mapping["machine"] = "sample-host"
     mapping["platform"] = cfg.detect_platform()
     ledger.write_text(yaml.safe_dump(mapping), encoding="utf-8")
-    aliased = LocalExecutionContext("sample-alias", "sample-host", cfg.detect_platform(), "sample-alias")
+    aliased = LocalExecutionContext(
+        hostname="sample-host",
+        machine="sample-alias",
+        environment=cfg.detect_platform(),
+        execution_machine="sample-alias",
+    )
     monkeypatch.setattr(record_reporting, "current_context", lambda _project: aliased)
     monkeypatch.setattr(doctor, "_helper", lambda _root: _efforts_helper())
     assert doctor.targeted_doctor(arguments()) == 0
@@ -235,9 +240,17 @@ def test_refuses_unproven_reporting_context_before_helper(
             raise yaml.YAMLError("invalid machine registry")
         if defect == "unavailable":
             return record_reporting.UnavailableReportingContext(
-                "sample-host", "sample-host", cfg.detect_platform(), "sample-host",
+                hostname="sample-host",
+                machine="sample-host",
+                environment=cfg.detect_platform(),
+                execution_machine="sample-host",
             )
-        return LocalExecutionContext("foreign-host", "foreign-host", cfg.detect_platform(), "foreign-host")
+        return LocalExecutionContext(
+            hostname="foreign-host",
+            machine="foreign-host",
+            environment=cfg.detect_platform(),
+            execution_machine="foreign-host",
+        )
 
     monkeypatch.setattr(record_reporting, "current_context", context)
     monkeypatch.setattr(doctor, "_helper", lambda _root: pytest.fail("unproven identity reached helper"))
