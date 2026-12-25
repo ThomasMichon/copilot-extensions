@@ -15,6 +15,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable, Mapping, Sequence
 import contextlib
 from dataclasses import dataclass, field
+import hashlib
 import json
 import math
 import os
@@ -27,6 +28,8 @@ from typing import Any, cast
 
 from . import supplementary_install as si
 from . import supplementary_roster as roster
+
+_OWNER = "owner.json"
 
 # (context, application name, owned install.py, removal workspace, timeout seconds) -> owner result
 Remove = Callable[[si.Context, str, Path, Path, float], Mapping[str, object]]
@@ -154,23 +157,60 @@ def _row_decision(rows: Sequence[Mapping[str, object]]) -> tuple[bool, str]:
 # --- removal ----------------------------------------------------------------------------------
 
 
-def _safe(text: str) -> str:
-    return re.sub(r"[^A-Za-z0-9._-]", "_", text)
+def _digest(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _key_root(ctx: si.Context, key: str) -> Path:
+    """Collision-free per-receipt removal state: distinct qualified IDs never share a directory."""
+    return ctx.state_dir / "retire" / _digest(key)
 
 
 def _workspace(ctx: si.Context, key: str, receipt: Mapping[str, Any]) -> Path:
     """The removal workspace bound to the receipt's generation; retained controls act on that slot."""
-    return ctx.state_dir / "retire" / _safe(key) / _safe(str(receipt.get("generation"))) / "workspace"
+    return _key_root(ctx, key) / _digest(str(receipt.get("generation"))) / "workspace"
+
+
+def _owner_record(generation_dir: Path) -> dict[str, str] | None:
+    """The ``{id, generation}`` a removal recorded before it ran, or ``None`` when unreadable."""
+    try:
+        document = json.loads((generation_dir / _OWNER).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(document, dict) or not all(isinstance(document.get(k), str) for k in ("id", "generation")):
+        return None
+    return {"id": document["id"], "generation": document["generation"]}
+
+
+def _record_owner(ctx: si.Context, key: str, receipt: Mapping[str, Any]) -> None:
+    generation_dir = _workspace(ctx, key, receipt).parent
+    generation_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    record = {"id": key, "generation": str(receipt.get("generation"))}
+    if _owner_record(generation_dir) == record:
+        return
+    temporary = generation_dir / f".{_OWNER}.{os.getpid()}.tmp"
+    temporary.write_text(json.dumps(record, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(temporary, generation_dir / _OWNER)
 
 
 def _superseded(ctx: si.Context, key: str, receipt: Mapping[str, Any]) -> list[str]:
-    """Retained removal state of other generations (or an unbound legacy layout), never resumed."""
-    root = ctx.state_dir / "retire" / _safe(key)
+    """Retained removal state never resumed: other generations of this ID, or unverified layouts."""
+    root = _key_root(ctx, key)
     current = _workspace(ctx, key, receipt).parent.name
+    stale = []
     try:
-        return sorted(entry.name for entry in root.iterdir() if entry.name != current)
+        entries = sorted(entry for entry in root.iterdir() if entry.name != current)
     except OSError:
-        return []
+        entries = []
+    for entry in entries:
+        record = _owner_record(entry)
+        verified = record is not None and record["id"] == key
+        stale.append(f"{entry} (generation {record['generation']})" if verified and record else f"{entry} (unverified)")
+    # The earlier, unreleased lossy layout may belong to another owner whose name encodes alike.
+    legacy = ctx.state_dir / "retire" / re.sub(r"[^A-Za-z0-9._-]", "_", key)
+    if os.path.lexists(legacy):
+        stale.append(f"{legacy} (unverified legacy layout)")
+    return stale
 
 
 def _retained_controls(workspace: Path) -> Path | None:
@@ -246,16 +286,17 @@ def _plan_removal(ctx: si.Context, key: str, receipt: Mapping[str, Any]) -> _Ste
     stale = _superseded(ctx, key, receipt)
     if not stale:
         return step
-    note = (
-        f"superseded removal state retained (not resumed) under {ctx.state_dir / 'retire' / _safe(key)}: "
-        + ", ".join(stale)
-    )
+    note = "superseded removal state retained (not resumed): " + ", ".join(stale)
     return _Step(step.action, step.reason, step.installer, (note,))
 
 
 def _plan_current(ctx: si.Context, key: str, receipt: Mapping[str, Any]) -> _Step:
     name = str(receipt.get("name", ""))
     workspace = _workspace(ctx, key, receipt)
+    if os.path.lexists(workspace.parent) and _owner_record(workspace.parent) != {
+        "id": key, "generation": str(receipt.get("generation")),
+    }:
+        return _Step("retain", f"removal state at {workspace.parent} has no matching owner record; retained (not run)")
     retained = _retained_controls(workspace)
     if retained is not None:
         return _Step("remove", "resuming the retained application-owned removal", retained)
@@ -290,8 +331,8 @@ def _retire_one(
         return
     assert step.installer is not None
     workspace = _workspace(ctx, key, receipt)
-    workspace.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     try:
+        _record_owner(ctx, key, receipt)
         remove(ctx, name, step.installer, workspace, timeout)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         outcome.action = "failed"

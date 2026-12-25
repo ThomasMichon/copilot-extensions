@@ -250,3 +250,24 @@ def test_convergence_derives_the_roster_once_per_reservation_set(
     assert results(report) == {ALPHA: "installed", BETA: "installed", GAMMA: "installed"}, report
     # Without sharing, every per-installable install re-derived the whole roster (2 calls each).
     assert retired == ["retire"] and 1 <= len(calls) <= 2, calls
+
+
+@pytest.mark.parametrize("arguments", [
+    [], ["--phase", "preflight"], ["--phase=preflight"], ["--phase", "runtimes", "--plugin", "x"],
+    ["--inventory"], ["--auth-report"], ["--target=x"], ["--detach"], ["--request-status", "id"],
+    ["--recover-for-repair"],
+])
+def test_only_a_full_update_converges_supplementary_installables(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, arguments: list[str],
+) -> None:
+    from test_post_update_reconcile_handoff import _FakeRun, _wire_update_steps
+
+    _wire_update_steps(monkeypatch, tmp_path, action="already-current", previous_version="0.20.37-dev1")
+    monkeypatch.setattr(update_orchestration, "reconcile_post_update", lambda *_a, **_k: None)
+    converged: list[object] = []
+    monkeypatch.setattr(update_orchestration, "_converge_supplementary", lambda *a: converged.append(a))
+    run = _FakeRun()
+    assert update_orchestration.run_update_steps(list(arguments), run, version="0.20.37-dev1") == 0  # type: ignore[arg-type]
+    assert len(converged) == (0 if arguments else 1), run.messages
+    if arguments:
+        assert any(message.startswith("supplementary: convergence skipped for a --") for message in run.messages)

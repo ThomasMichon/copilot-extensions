@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any, Literal, TypedDict
 
 from .update_events import UpdateRun
@@ -221,6 +221,26 @@ def _is_context_bound(environment: dict[str, str] | None = None) -> bool:
             or ""
         ).strip()
     )
+
+
+# Engine update modes that are not a full suite update: one phase or plugin, a read-only report,
+# an authentication repair, or a queued/status/recovery request that installs nothing here.
+_SCOPED_UPDATE_OPTIONS = frozenset({
+    "--phase", "--plugin", "--target", "--inventory", "--auth-report", "--auth-cleanup",
+    "--apply-auth-cleanup", "--revert-auth-cleanup", "--detach", "--request-status",
+    "--recovery-status", "--recover-after-restart", "--recover-for-repair",
+})
+
+
+def _scoped_update(arguments: Sequence[str]) -> str | None:
+    """The first option (``--name`` or ``--name=value``) that makes this update not a full one."""
+    for token in arguments:
+        if token == "--":
+            break
+        name = token.split("=", 1)[0]
+        if name in _SCOPED_UPDATE_OPTIONS:
+            return name
+    return None
 
 
 def _converge_supplementary(
@@ -612,7 +632,11 @@ def run_update_steps(
                 )
         if handoff_outcome == "unsupported":
             reconcile_post_update(run.say, environment=environment)
-        _converge_supplementary(run.say, handoff_slot, environment)
+        scoped = _scoped_update(rest)
+        if scoped is None:
+            _converge_supplementary(run.say, handoff_slot, environment)
+        else:
+            run.say(f"supplementary: convergence skipped for a {scoped} update")
     if su.action == "auth_required" and rc in (0, 3, 5):
         return 4
     return rc

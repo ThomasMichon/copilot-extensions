@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 import json
 from pathlib import Path
+import re
 import shutil
 import subprocess
 from typing import Any, cast
@@ -628,7 +629,8 @@ def test_a_superseded_generations_retained_removal_is_kept_not_resumed(fx: Fixtu
     enable(fx, alpha=False, beta=False)
     code, report = retire(fx, Remover(RuntimeError("interrupted"), withdraw_first=True))
     assert code == supplementary.EXIT_FAILED and row(report)["action"] == "failed"
-    stale = fx.ctx.state_dir / "retire" / retirement._safe(ALPHA) / "1.0"
+    stale = retirement._key_root(fx.ctx, ALPHA) / retirement._digest("1.0")
+    assert json.loads((stale / "owner.json").read_text(encoding="utf-8")) == {"id": ALPHA, "generation": "1.0"}
     assert (stale / "workspace" / "packet" / "install.py").is_file()
     fx.put_installed("alpha", {**fx.declaration("alpha"), "remove": "alpha.lifecycle:remove"}, "2.0")
     edit_receipt(fx, ALPHA, generation="2.0")
@@ -638,10 +640,57 @@ def test_a_superseded_generations_retained_removal_is_kept_not_resumed(fx: Fixtu
     code, report = retire(fx, remover)
     for result in (preview, (code, report)):
         assert result[0] == supplementary.EXIT_OK and row(result[1])["action"] in {"retire", "retired"}
-        assert any("superseded removal state retained (not resumed)" in reason and reason.endswith("1.0")
+        assert any("superseded removal state retained (not resumed)" in reason and f"{stale} (generation 1.0)" in reason
                    for reason in cast("list[str]", row(result[1])["reasons"]))
     (name, installer, workspace), = remover.calls
     assert installer == fx.ctx.apps_root / "alpha" / "versions" / "2.0" / "install.py"
-    assert workspace.parent.name == "2.0" and not workspace.parent.exists()
+    assert workspace.parent == retirement._key_root(fx.ctx, ALPHA) / retirement._digest("2.0")
+    assert not workspace.parent.exists()
     assert ALPHA not in supplementary.load_receipts(fx.ctx) and not launcher_files(fx.home, ["alpha"])
     assert (stale / "workspace" / "packet" / "install.py").is_file(), "unknown older state is never deleted"
+
+
+def test_owners_whose_names_encode_alike_never_share_or_resume_removal_state(fx: Fixture) -> None:
+    # Distinct owners that a lossy path encoding would map to one directory.
+    other = "plugin:alpha@owner_adopter/alpha"
+    assert re.sub(r"[^A-Za-z0-9._-]", "_", ALPHA) == re.sub(r"[^A-Za-z0-9._-]", "_", other)
+    assert retirement._key_root(fx.ctx, ALPHA) != retirement._key_root(fx.ctx, other)
+    assert retirement._workspace(fx.ctx, ALPHA, {"generation": "1.0"}) != retirement._workspace(
+        fx.ctx, other, {"generation": "1.0"})
+    # Another owner's removal state planted at this owner's location is never run.
+    enable(fx, alpha=False, beta=False)
+    planted = retirement._workspace(fx.ctx, ALPHA, {"generation": "1.0"})
+    write(planted / "packet" / "install.py", "# another owner's controls\n")
+    write(planted.parent / "owner.json", {"id": other, "generation": "1.0"})
+    remover = Remover()
+    for dry_run in (True, False):
+        code, report = retire(fx, remover, dry_run=dry_run)
+        assert row(report)["action"] == "retain" and remover.calls == []
+        assert any("no matching owner record; retained (not run)" in reason
+                   for reason in cast("list[str]", row(report)["reasons"]))
+    assert ALPHA in supplementary.load_receipts(fx.ctx) and (planted / "packet" / "install.py").is_file()
+
+
+@pytest.mark.parametrize("record", [None, "garbage", {"id": ALPHA, "generation": "0.9"}])
+def test_removal_state_without_a_matching_owner_record_is_retained_not_run(fx: Fixture, record: object) -> None:
+    enable(fx, alpha=False, beta=False)
+    generation_dir = retirement._workspace(fx.ctx, ALPHA, {"generation": "1.0"}).parent
+    write(generation_dir / "workspace" / "packet" / "install.py", "# unverified controls\n")
+    if record is not None:
+        (generation_dir / "owner.json").write_text(json.dumps(record) if isinstance(record, dict) else str(record))
+    remover = Remover()
+    code, report = retire(fx, remover)
+    assert row(report)["action"] == "retain" and remover.calls == [] and ALPHA in supplementary.load_receipts(fx.ctx)
+    assert (generation_dir / "workspace" / "packet" / "install.py").is_file()
+
+
+def test_legacy_layout_removal_state_is_reported_and_never_run_or_deleted(fx: Fixture) -> None:
+    enable(fx, alpha=False, beta=False)
+    legacy = fx.ctx.state_dir / "retire" / re.sub(r"[^A-Za-z0-9._-]", "_", ALPHA) / "1.0" / "workspace"
+    write(legacy / "packet" / "install.py", "# legacy controls\n")
+    remover = Remover()
+    code, report = retire(fx, remover)
+    assert code == supplementary.EXIT_OK and row(report)["action"] == "retired"
+    assert [call[1] for call in remover.calls] == [fx.ctx.apps_root / "alpha" / "versions" / "1.0" / "install.py"]
+    assert any("(unverified legacy layout)" in reason for reason in cast("list[str]", row(report)["reasons"]))
+    assert (legacy / "packet" / "install.py").is_file()

@@ -211,13 +211,20 @@ after withdrawing the selection is resumed from its retained workspace
 controls on the next retire. Those controls are bound to the receipt's
 generation: once an update installs a newer generation, the older generation's
 unfinished removal state is reported and kept (never run or deleted), and
-retirement plans from the current generation's own controls. `--dry-run` writes nothing and reports the same
-eligibility decisions.
+retirement plans from the current generation's own controls. Removal state
+lives under hashes of the full qualified ID and generation, and each removal
+records an `owner.json` `{id, generation}` before it runs; controls resume only
+when that record matches the current receipt exactly, so state without a
+matching record (another owner's, a mismatched generation, or an older layout)
+is reported and kept, never run or deleted. `--dry-run` writes nothing and
+reports the same eligibility decisions.
 
 Update convergence is opt-in. `enroll --harness <checkout> [--repository
 <checkout>]...` records the source selection (normally the managed anchor, so
 the roster reflects the update's anchor sync); `unenroll` stops it without
-touching installations. While enrolled, `worktree-manager update`, after its
+touching installations. While enrolled, a full `worktree-manager update`
+(not a scoped `--phase`, `--plugin`, `--target`, `--inventory`, auth report or
+cleanup, `--detach`, or status/recovery request), after its
 anchor sync and post-update reconcile, installs each required installable
 independently and then retires gone receipts, deriving the roster once for the
 pass. After a self-update the newly selected Manager runs this step; only a
