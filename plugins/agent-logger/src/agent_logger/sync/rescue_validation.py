@@ -12,12 +12,15 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from agent_logger.sync.provenance import (
     is_link_or_reparse,
     open_regular_no_follow,
 )
+
+if TYPE_CHECKING:
+    from agent_logger.source_roots import SourceIdentity
 
 SUPPORTED_PROVIDER = "agent-containers"
 ALLOWED_MEMBERS = (
@@ -71,6 +74,7 @@ class RescuedSession:
     source_repo: str | None
     members: tuple[Member, ...]
     capture_fingerprint: str
+    source_identity: SourceIdentity | None = None
 
     @property
     def checkpoint_key(self) -> str:
@@ -279,6 +283,18 @@ def venue_id(prefix: str, container: str) -> str:
     return value
 
 
+def qualified_identity(archive_host: str, container: str) -> SourceIdentity:
+    """Combine the caller's trusted root binding with the verified capture name."""
+    from agent_logger.source_roots import SourceIdentity, SourceLayoutError
+
+    if archive_host != archive_host.casefold() or container != container.casefold():
+        raise RescueSourceError("qualified rescue host and container must be canonical lowercase names")
+    try:
+        return SourceIdentity("container", SUPPORTED_PROVIDER, host=archive_host, venue_name=container)
+    except SourceLayoutError as exc:
+        raise RescueSourceError(f"invalid qualified rescue identity: {exc}") from exc
+
+
 def _canonical_session_id(value: object) -> str:
     if not isinstance(value, str):
         raise RescueSourceError("session id must be a string")
@@ -335,6 +351,7 @@ def parse_capture(
     capture_dir: Path,
     *,
     target_prefix: str,
+    archive_host: str | None = None,
 ) -> CaptureResult:
     """Validate one v1 capture and return independently complete sessions."""
     require_directory(capture_dir, "capture")
@@ -364,6 +381,8 @@ def parse_capture(
     container = _required_text(metadata, "container")
     if safe_component(container) != container_dir.name:
         raise RescueSourceError("metadata container does not match its directory")
+    source_identity = qualified_identity(archive_host, container) if archive_host is not None else None
+    namespace = source_identity.namespace if source_identity else venue_id(target_prefix, container)
     container_instance = _required_text(metadata, "container_instance")
     container_generation = _required_text(metadata, "container_generation")
     fleet = _optional_text(metadata, "fleet")
@@ -380,9 +399,7 @@ def parse_capture(
     capture_fingerprint = hashlib.sha256(
         json.dumps(metadata, sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()
-    capture_key = (
-        f"{SUPPORTED_PROVIDER}|{venue_id(target_prefix, container)}|{capture_id}"
-    )
+    capture_key = f"{SUPPORTED_PROVIDER}|{namespace}|{capture_id}"
     incomplete: dict[str, list[str]] = {}
     warnings: list[str] = []
     excluded_allowlisted = excluded.get("allowlisted", [])
@@ -526,7 +543,7 @@ def parse_capture(
         parsed.append(
             RescuedSession(
                 session_id=session_id,
-                venue_id=venue_id(target_prefix, container),
+                venue_id=namespace,
                 target_id=f"container:{container}",
                 capture_id=capture_id,
                 capture_path=str(capture_dir),
@@ -539,6 +556,7 @@ def parse_capture(
                 source_repo=source_repo,
                 members=tuple(members),
                 capture_fingerprint=capture_fingerprint,
+                source_identity=source_identity,
             )
         )
     if declared_total != total_bytes:

@@ -11,7 +11,7 @@ import sys
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from agent_logger.config import Config
 from agent_logger.sync.lock import sync_lock
@@ -26,16 +26,70 @@ from agent_logger.sync.rescue_validation import (
     RescuedSession,
     RescueSourceError,
     parse_capture,
+    qualified_identity,
     read_regular,
     require_directory,
     venue_id,
 )
-from agent_logger.sync.targets import build_target
+from agent_logger.sync.targets import PushResult, build_target
+
+if TYPE_CHECKING:
+    from argparse import ArgumentParser
 
 CHECKPOINT_SCHEMA_VERSION = 2
 _MAX_CHECKPOINT_BYTES = 32 * 1024 * 1024
 _MAX_CHECKPOINT_RECORDS = 100_000
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+@dataclass(frozen=True)
+class QualifiedRescueRoot:
+    """A trusted caller's explicit archive-host binding for a provider root."""
+
+    path: Path
+    archive_host: str
+
+    @classmethod
+    def parse(cls, value: str) -> QualifiedRescueRoot:
+        host, separator, path = value.partition("=")
+        if not host or not separator or not path:
+            raise RescueSourceError("qualified rescue roots require ARCHIVE_HOST=PATH")
+        return cls(Path(path), host)
+
+
+def add_rescue_source_options(parser: ArgumentParser) -> None:
+    roots = parser.add_mutually_exclusive_group(required=True)
+    roots.add_argument(
+        "--rescue-root", action="append",
+        help="legacy flat publication from a provider rescues/ root (repeatable)",
+    )
+    roots.add_argument(
+        "--qualified-rescue-root", action="append", metavar="ARCHIVE_HOST=PATH",
+        help="bind a trusted provider rescues/ root to its configured archive host (repeatable)",
+    )
+
+
+def _qualified_bindings(
+    roots: list[QualifiedRescueRoot],
+) -> list[tuple[Path, str | None]]:
+    bindings: dict[Path, str] = {}
+    seen: set[tuple[int, int]] = set()
+    for spec in roots:
+        qualified_identity(spec.archive_host, "probe")
+        root = existing_real_directory(spec.path.expanduser())
+        if root is None:
+            raise RescueSourceError(f"qualified rescue root is missing or unsafe: {spec.path}")
+        if root in bindings and bindings[root] == spec.archive_host:
+            continue
+        info = root.stat()
+        identity = (info.st_dev, info.st_ino)
+        if identity in seen or any(
+            root.is_relative_to(other) or other.is_relative_to(root) for other in bindings
+        ):
+            raise RescueSourceError(f"ambiguous qualified rescue root bindings: {root}")
+        seen.add(identity)
+        bindings[root] = spec.archive_host
+    return list(bindings.items())
 
 
 @dataclass
@@ -341,7 +395,7 @@ def _normalize_checkpoint(checkpoint: dict[str, Any]) -> None:
 
 
 def _discover(
-    rescue_roots: list[Path],
+    rescue_roots: list[tuple[Path, str | None]],
     *,
     target_prefix: str,
     summary: RescuePushSummary,
@@ -349,7 +403,7 @@ def _discover(
     newest: dict[tuple[str, str], RescuedSession] = {}
     capture_fingerprints: dict[str, str] = {}
     invalid_captures: set[str] = set()
-    for raw_root in rescue_roots:
+    for raw_root, archive_host in rescue_roots:
         root = raw_root.expanduser()
         require_directory(root, "rescue root")
         for container_dir in _entries(root, "rescue root"):
@@ -386,7 +440,8 @@ def _discover(
                 summary.captures_seen += 1
                 try:
                     result = parse_capture(
-                        container_dir, capture_dir, target_prefix=target_prefix
+                        container_dir, capture_dir, target_prefix=target_prefix,
+                        archive_host=archive_host,
                     )
                 except RescueSourceError as exc:
                     summary.rejected_captures += 1
@@ -498,6 +553,7 @@ def push_rescues(
     cfg: Config,
     *,
     rescue_roots: list[Path],
+    qualified_roots: list[QualifiedRescueRoot] | None = None,
     provider: str = SUPPORTED_PROVIDER,
     target_prefix: str = "container",
     dry_run: bool = False,
@@ -514,10 +570,17 @@ def push_rescues(
             "rescue publication is not supported while session protection "
             f"is enabled ({protection.describe()})"
         )
-    venue_id(target_prefix, "probe")
+    roots: list[tuple[Path, str | None]]
+    if qualified_roots is None:
+        venue_id(target_prefix, "probe")
+        roots = [(path, None) for path in rescue_roots]
+    else:
+        if not qualified_roots or rescue_roots or target_prefix != "container":
+            raise RescueSourceError("qualified rescue roots cannot be mixed with legacy roots or a target prefix")
+        roots = _qualified_bindings(qualified_roots)
     _validate_home(cfg.home)
     summary = RescuePushSummary()
-    newest = _discover(rescue_roots, target_prefix=target_prefix, summary=summary)
+    newest = _discover(roots, target_prefix=target_prefix, summary=summary)
     checkpoint_path = _checkpoint_path(cfg)
     target_fingerprint = _target_fingerprint(cfg)
     if dry_run:
@@ -567,20 +630,17 @@ def push_rescues(
             try:
                 result = push_venue(target, cfg, venue, selected)
             except (OSError, RescueSourceError) as exc:
-                result = None
-                detail = str(exc)
-            else:
-                detail = result.detail
-            if result is None or not result.ok:
+                result = PushResult(ok=False, detail=str(exc))
+            if not result.ok:
                 summary.rejected_sessions += len(selected)
                 summary.accepted -= len(selected)
                 summary.target_failures += 1
                 summary.details.append(
-                    f"target push failed for {venue}: {detail}"
+                    f"target push failed for {venue}: {result.detail}"
                 )
                 print(
                     f"session-sync rescue-push: target push failed for {venue}: "
-                    f"{detail}",
+                    f"{result.detail}",
                     file=sys.stderr,
                 )
                 continue
@@ -600,6 +660,7 @@ def run_rescue_push(
     cfg: Config,
     *,
     rescue_roots: list[str],
+    qualified_roots: list[str] | None = None,
     provider: str,
     target_prefix: str,
     dry_run: bool,
@@ -613,6 +674,10 @@ def run_rescue_push(
         summary = push_rescues(
             cfg,
             rescue_roots=[Path(root) for root in rescue_roots],
+            qualified_roots=(
+                [QualifiedRescueRoot.parse(root) for root in qualified_roots]
+                if qualified_roots is not None else None
+            ),
             provider=provider,
             target_prefix=target_prefix,
             dry_run=dry_run,
