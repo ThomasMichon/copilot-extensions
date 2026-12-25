@@ -37,6 +37,11 @@ def adopter_sources() -> Iterator[None]:
         _ADOPTER.reset(token)
 
 
+def adopter_mode() -> bool:
+    """Whether projects resolve from an adopter repository rather than the suite."""
+    return _ADOPTER.get()
+
+
 def project_locations(metadata: dict[str, Any]) -> dict[str, str]:
     """Read repository-owned application locations without discovering extra projects."""
     tool = metadata.get("tool", {})

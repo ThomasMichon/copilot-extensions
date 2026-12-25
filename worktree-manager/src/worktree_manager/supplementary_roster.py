@@ -252,13 +252,25 @@ def _resolve_project(
         raise Malformed(f"project {project} is outside the registering plugin")
     raw = _show(binding, f"{location}/pyproject.toml")
     try:
-        scripts = tomllib.loads(raw.decode("utf-8")).get("project", {}).get("scripts", {}) if raw else None
+        metadata = tomllib.loads(raw.decode("utf-8")).get("project", {}) if raw else None
+        scripts = metadata.get("scripts", {}) if isinstance(metadata, dict) else None
     except (tomllib.TOMLDecodeError, UnicodeDecodeError, AttributeError):
-        scripts = None
-    if not isinstance(scripts, dict):
+        metadata, scripts = None, None
+    if not isinstance(metadata, dict) or not isinstance(scripts, dict) or not scripts:
         raise Malformed(f"project {project} has no readable entry points")
     if set(scripts) != set(_strings(registration, "commands")):
         raise Malformed(f"commands must equal project {project}'s declared entry points")
+    # The emitted application is named by its primary command: the distribution name when it is
+    # a command, otherwise the first declared script. Any other name could never be installed.
+    distribution = metadata.get("name")
+    if distribution is not None and not isinstance(distribution, str):
+        raise Malformed(f"project {project} has a non-string name")
+    primary = distribution if distribution in scripts else next(iter(scripts))
+    if registration["name"] != primary:
+        raise Malformed(
+            f"registration name {registration['name']} must be project {project}'s primary command "
+            f"{primary} (the distribution name when it is a command, else the first declared script)"
+        )
     return location
 
 

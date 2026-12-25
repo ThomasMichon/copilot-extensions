@@ -14,7 +14,7 @@ Split out of ``finalize.py`` (module-size guard).
 
 from __future__ import annotations
 
-from typing import Any, cast
+from typing import Any
 
 from . import git_fetch, git_ops, output, tracking_session_registry
 from .finalize_ref import (
@@ -61,6 +61,8 @@ def resolve_finalize_fetch(
         return upstream, {}, False
 
     output.warn(fetched.warning)
+    # A historical target absent from this map cannot authorize cleanup.
+    # Its local tracking ref was not refreshed by the fallback fetch.
     overrides = {remote_ref(repo, repo.default_branch): fetched.upstream_ref}
     if pr_mode and record is not None:
         other_ref = pr_base(record, repo)
@@ -206,7 +208,7 @@ def describe(evidence: list[Landing]) -> str:
 
 def pr_content_landed(
     record: Any, repo: Any, content_ref: str | None, *, cwd: str,
-    upstream_overrides: dict[str, str] | None = None,
+    upstream_overrides: dict[str, str] | None = None, live_checkout: bool | None = None,
 ) -> tuple[bool | None, str | None, list[Landing]]:
     """Steps (1) and (2) of ``finalize._pr_finalize_precondition`` on every base
     the PR's work may have landed on.
@@ -219,13 +221,14 @@ def pr_content_landed(
     Returns ``(True, None, evidence)`` when landed; ``(False, message, evidence)``
     when the PR merged but its content can't be certified; ``(None, None,
     evidence)`` when the PR isn't (confirmed) merged -- the caller's later steps
-    decide. The provider is asked for the PR's base only when the default
-    branch doesn't already hold the work, and each tracked PR is read from it at
-    most once per call."""
+    decide. The active target lookup stays lazy. A historical target is
+    considered only for its own retained branch, with at most one provider
+    read per tracked PR in the decision."""
     from . import finalize_open_pr_gate as fopg
     with fopg.one_read_per_pr():
         return _pr_content_landed(
-            record, repo, content_ref, cwd=cwd, upstream_overrides=upstream_overrides,
+            record, repo, content_ref, cwd=cwd,
+            upstream_overrides=upstream_overrides, live_checkout=live_checkout,
         )
 
 
@@ -234,6 +237,7 @@ def _pr_content_landed(
     checked: dict[str, Landing] | None = None,
     existing_bases: set[str] | None = None,
     upstream_overrides: dict[str, str] | None = None,
+    live_checkout: bool | None = None,
 ) -> tuple[bool | None, str | None, list[Landing]]:
     """Use base availability from this read-only report, or probe it fresh."""
     from . import finalize_open_pr_gate as fopg
@@ -269,20 +273,22 @@ def _pr_content_landed(
                 return False
         evidence.append(result)
         return result.landed and fopg.upstream_match_is_trustworthy(
-            record, content_ref, upstream, cwd=cwd, repo=repo)
+            record, content_ref, upstream, cwd=cwd, repo=repo,
+            upstream_overrides=upstream_overrides, live_checkout=live_checkout,
+        )
 
-    base_aliases = {
-        ref: sha for ref, sha in overrides.items()
-        if ref.startswith("refs/remotes/") and sha
-    }
-    with symbolic_base_aliases(base_aliases):
-        default_ref = remote_ref(repo, repo.default_branch)
-        default = resolve_base(default_ref)
+    default_ref = remote_ref(repo, repo.default_branch)
+    default = resolve_base(default_ref)
+    active_aliases = {default_ref: default} if overrides and default else {}
+    with symbolic_base_aliases(active_aliases):
         if fast(default):
             return True, None, evidence
-        # Keep the provider base lookup lazy so default-branch landing stays Git-only.
-        other_ref = pr_base(record, repo)
-        other = resolve_base(other_ref)
+    # Keep the active base lookup lazy and historical aliases out of live evidence.
+    other_ref = pr_base(record, repo)
+    other = resolve_base(other_ref)
+    if overrides and other:
+        active_aliases[other_ref] = other
+    with symbolic_base_aliases(active_aliases):
         if fast(other):
             return True, None, evidence
         if fopg.pr_merge_status(record, repo) is not True:
@@ -292,17 +298,17 @@ def _pr_content_landed(
             if b and (b in existing_bases if existing_bases is not None
                       else git_ops.ref_exists(b, cwd=cwd))
         ] or ([default] if default else [])
-        if not bases:
-            message = fopg.merged_pr_block_message(record, content_ref, (), cwd=cwd)
-            detail = describe(evidence)
-            return False, f"{message}\n{detail}" if detail else message, evidence
-        # Every validated base at once: a commit on any of them is published, so branches
-        # pulled forward onto different bases (one PR onto main, another onto dev) all pass.
-        if not fopg.merged_content_exceeds(
-            record, content_ref, cast(Any, tuple(bases)), cwd=cwd, repo=repo,
+        # The shared bases cover the live checkout. An additional historical
+        # target can only cover its own cleanup branch.
+        if bases and not fopg.merged_content_exceeds(
+            record, content_ref, tuple(bases), cwd=cwd, repo=repo,
+            upstream_overrides=upstream_overrides, live_checkout=live_checkout,
         ):
             return True, None, evidence
-        message = fopg.merged_pr_block_message(record, content_ref, tuple(bases), cwd=cwd)
+        message = fopg.merged_pr_block_message(
+            record, content_ref, tuple(bases), cwd=cwd, repo=repo,
+            upstream_overrides=upstream_overrides, live_checkout=live_checkout,
+        )
         detail = describe(evidence)
         return False, f"{message}\n{detail}" if detail else message, evidence
 
@@ -320,7 +326,8 @@ def _explain(record: Any, repo: Any, worktree_path: str, anchor: str) -> dict[st
     from pathlib import Path
 
     from . import finalize_open_pr_gate as fopg
-    cwd = worktree_path if worktree_path and Path(worktree_path).exists() else anchor
+    live_checkout = bool(worktree_path and Path(worktree_path).exists())
+    cwd = worktree_path if live_checkout else anchor
     pr = getattr(record, "pr", None)
     content_ref = fopg.resolve_precondition_ref(
         getattr(pr, "branch", "") or "", record.worktree_id, worktree_path, cwd=cwd)
@@ -331,7 +338,8 @@ def _explain(record: Any, repo: Any, worktree_path: str, anchor: str) -> dict[st
     # A read-only report already has complete checks; pruning still uses fresh reads.
     if tracks_pr(record, repo):
         ok, message, _ = _pr_content_landed(
-            record, repo, content_ref, cwd=cwd, checked=checks, existing_bases=existing_bases,
+            record, repo, content_ref, cwd=cwd, checked=checks,
+            existing_bases=existing_bases, live_checkout=live_checkout,
         )
     else:
         ok, message = None, None

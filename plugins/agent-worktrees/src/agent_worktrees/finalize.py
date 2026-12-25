@@ -941,7 +941,7 @@ def _pr_finalize_precondition(
     from . import finalize_landing
     from . import finalize_open_pr_gate as fopg
     content_ref = fopg.resolve_precondition_ref(feature, record.worktree_id, worktree_path, cwd=cwd)
-    landed, why, evidence = finalize_landing.pr_content_landed(record, repo, content_ref, cwd=cwd, upstream_overrides=upstream_overrides)
+    landed, why, evidence = finalize_landing.pr_content_landed(record, repo, content_ref, cwd=cwd, upstream_overrides=upstream_overrides, live_checkout=bool(worktree_path and Path(worktree_path).exists()))
     if landed is not None:
         return landed, why
     evidence_note = f"\n{finalize_landing.describe(evidence)}" if evidence else ""

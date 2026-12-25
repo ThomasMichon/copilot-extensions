@@ -708,7 +708,7 @@ def build_plugin_artifacts(
     just not shared with any other call."""
     if not uer.is_safe_lib_name(plugin):
         raise ArtifactBuildError(f"{plugin!r} is not a safe plugin name")
-    from application_sources import artifact_project
+    from application_sources import adopter_mode, artifact_project
 
     try:
         plugin_dir, identity = artifact_project(REPO, plugin)
@@ -726,7 +726,8 @@ def build_plugin_artifacts(
         )
 
     vendored_libs = resolve_vendored_libs(plugin_dir)
-    if plugin == "agent-containers":
+    # The suite's Containers runtime inputs; an adopter project may share the name, not the layout.
+    if plugin == "agent-containers" and not adopter_mode():
         from plugin_runtime_resources import build_inputs
         try:
             build_inputs(plugin_dir, root=REPO)
