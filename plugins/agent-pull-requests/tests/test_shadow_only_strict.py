@@ -536,5 +536,56 @@ def test_worktree_writes_without_repo_or_config_use_local_tracking_yaml_zero_sub
     )
     preflight_native_mutation(ns_rev, launch=["/fake/agent-worktrees"])
 
+    # 3) Legacy single-pr mapping and state=active are treated as live destinations.
+    configs[""] = ResolvedRepoConfig(repo="octo/checkout-live", protocol="github", perspective="author", shadow_only=False, project="myproj", source="inrepo")
+    rec_file.write_text(
+        "pr:\n  repo: octo/foreign-shadow\n  branch: pr/legacy\n  state: active\n  number: 14\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ShadowOnlyMutationBlockedError):
+        preflight_native_mutation(ns_rev, launch=["/fake/agent-worktrees"])
+    ns_create = argparse.Namespace(
+        command="create", repo=None, config=None, dry_run=False, no_open=False,
+        new=False, branch=None, claimant_dir=str(wt_dir), worktree_id=None, project=None,
+    )
+    configs[""] = ResolvedRepoConfig(repo="octo/checkout-live", protocol="github", perspective="author", auto_open=True, shadow_only=False, project="myproj", source="inrepo")
+    with pytest.raises(ShadowOnlyMutationBlockedError):
+        preflight_native_mutation(ns_create, launch=["/fake/agent-worktrees"], worktree_create=True)
+
+    # 4) Selected --project is forwarded to resolve_repo_config outside a checkout.
+    seen_projects: list[str | None] = []
+
+    def _capture_project(repo: str, **kw: Any) -> ResolvedRepoConfig:
+        seen_projects.append(kw.get("project"))
+        return ResolvedRepoConfig(
+            repo=repo or "octo/proj-shadow", protocol="github", perspective="author",
+            shadow_only=(kw.get("project") == "fenced-proj"), project=str(kw.get("project") or ""), source="project",
+        )
+
+    monkeypatch.setattr(repo_config, "resolve_repo_config", _capture_project)
+    ns_proj = argparse.Namespace(
+        command="review", repo=None, config=None, dry_run=False,
+        claimant_dir=str(tmp_path), event="APPROVED", worktree_id=None, project="fenced-proj",
+    )
+    with pytest.raises(ShadowOnlyMutationBlockedError):
+        preflight_native_mutation(ns_proj)
+    assert "fenced-proj" in seen_projects
+
+    # 5) Native delegated create (worktree_create=False) never honors --no-open bypass;
+    #    abandon --creation (local reservation cancel) stays allowed under shadow_only.
+    monkeypatch.setenv(SHADOW_ONLY_ENV, "1")
+    ns_native_create = argparse.Namespace(
+        command="create", repo="octo/app", config=None, dry_run=False, no_open=True,
+        head="feat", claimant_dir=None, project=None,
+    )
+    with pytest.raises(ShadowOnlyMutationBlockedError):
+        preflight_native_mutation(ns_native_create, worktree_create=False)
+
+    ns_abandon_creation = argparse.Namespace(
+        command="abandon", repo=None, config=None, dry_run=False,
+        creation="pr-local-123", reason="cancel unpublished", claimant_dir=None, project=None,
+    )
+    preflight_native_mutation(ns_abandon_creation)
+
 
 

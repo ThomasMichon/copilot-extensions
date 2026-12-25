@@ -146,7 +146,7 @@ def resolve_active_pr_info(
     repo = str(payload.get("repo") or "").strip()
     branch = str(payload.get("branch") or "").strip()
     state = str(payload.get("state") or "").strip().lower()
-    is_terminal = state not in {"creating", "open", ""}
+    is_terminal = state not in {"creating", "open", "active", ""}
     return repo, branch, is_terminal
 
 

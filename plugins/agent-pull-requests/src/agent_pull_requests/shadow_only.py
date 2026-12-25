@@ -252,10 +252,13 @@ def _effective_worktree_auto_open(args: Any, *, checkout_resolved: Any = None) -
             return False
     resolved = checkout_resolved
     if resolved is None:
+        from . import worktree_author
         from .repo_config import resolve_repo_config
 
         try:
-            resolved = resolve_repo_config("", cwd=_caller_cwd(args))
+            resolved = resolve_repo_config(
+                "", cwd=_caller_cwd(args), project=worktree_author.resolve_project(args),
+            )
         except (ValueError, OSError):
             return True
     if loaded is not None and resolved.repo:
@@ -273,7 +276,7 @@ def _effective_worktree_auto_open(args: Any, *, checkout_resolved: Any = None) -
     return bool(resolved.auto_open)
 
 
-_PR_NON_TERMINAL_STATES = frozenset({"creating", "open", ""})
+_PR_NON_TERMINAL_STATES = frozenset({"creating", "open", "active", ""})
 
 
 def _read_local_active_pr_info(
@@ -317,8 +320,14 @@ def _read_local_active_pr_info(
         return None
     if not isinstance(data, dict):
         return None
-    prs = data.get("prs")
-    if not isinstance(prs, list) or not prs:
+    raw_prs = data.get("prs")
+    if isinstance(raw_prs, list):
+        prs = raw_prs
+    elif isinstance(data.get("pr"), dict):
+        prs = [data["pr"]]
+    else:
+        return None
+    if not prs:
         return None
     valid = [(i, p) for i, p in enumerate(prs) if isinstance(p, dict)]
     if not valid:
@@ -355,6 +364,7 @@ def resolve_local_shadow_only(
     ):
         resolved = checkout_resolved
     else:
+        from . import worktree_author
         from .repo_config import resolve_repo_config
 
         cwd = _caller_cwd(args)
@@ -362,6 +372,7 @@ def resolve_local_shadow_only(
             resolved = resolve_repo_config(
                 repo,
                 cwd=cwd,
+                project=worktree_author.resolve_project(args),
                 protocol=eff_provider or None,
             )
         except ValueError as exc:
@@ -408,14 +419,23 @@ def preflight_native_mutation(
         return
     if getattr(args, "dry_run", False):
         return
+    if cmd == "abandon" and str(getattr(args, "creation", "") or "").strip():
+        return
     checkout_state: list[Any] = []
 
     def _get_checkout_resolved() -> Any:
         if not checkout_state:
+            from . import worktree_author
             from .repo_config import resolve_repo_config
 
             try:
-                checkout_state.append(resolve_repo_config("", cwd=_caller_cwd(args)))
+                checkout_state.append(
+                    resolve_repo_config(
+                        "",
+                        cwd=_caller_cwd(args),
+                        project=worktree_author.resolve_project(args),
+                    )
+                )
             except ValueError as exc:
                 if "shadow_only" in str(exc):
                     raise
@@ -424,10 +444,10 @@ def preflight_native_mutation(
                 checkout_state.append(None)
         return checkout_state[0]
 
-    if cmd == "create":
+    if cmd == "create" and worktree_create:
         if getattr(args, "no_open", False):
             return
-        if worktree_create and not _effective_worktree_auto_open(
+        if not _effective_worktree_auto_open(
             args, checkout_resolved=_get_checkout_resolved(),
         ):
             return
