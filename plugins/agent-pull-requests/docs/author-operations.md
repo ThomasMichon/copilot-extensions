@@ -156,6 +156,11 @@ client's private state root before invoking Git or Docker. It releases that
 receipt only after checker and container cleanup. A retained receipt blocks
 later invocations, including after a CLI restart; do not clear it or remove
 its private scratch while its process or identified container is unsettled.
+After a reboot of the same host, `attribution reclaim-checker --owner <owner>`
+can retire the matching receipt. If Docker was invoked, this command verifies
+the exact container name or ID and owner label on the local Docker endpoint
+before removal. An unreadable receipt or a same-boot native cleanup remains
+fenced; this command does not kill a host process or guess ownership.
 Recovery verifies the workflow is enabled and has no job dependencies or
 steps preceding the checker. Recovery also requires
 an open same-repository PR, explicit plaintext policy, affirmative private
@@ -185,6 +190,15 @@ opening receipt. Supply only authentic retained records, not reconstructed
 files or the current PR head. Missing or conflicting evidence refuses recovery.
 If the native creation response already showed a source marker, recovery
 refuses even if a later description or retained event claims otherwise.
+For a native APR open, supply `--creation-ledger <absolute-path>
+--creation-key <key>` to read the matching completed create receipt without
+changing its ledger. This is preferred original-head evidence and must match
+the exact provider PR and claimant; it does not establish plaintext policy.
+A marker-free description at native revision zero also establishes absence
+at opening. For an edited description, provide separate opening-body
+evidence; an old creation receipt without a recorded body cannot establish
+that a marker was never present. Current tips and reflogs are not opening
+evidence.
 
 Dry run verifies the exact proposed description with the selected checker and
 returns a JSON preview with `expected_revision` and `confirmation`, which
@@ -199,6 +213,32 @@ description's native history; the `agent-pull-requests.attribution-recovery.v1`
 receipt also identifies the validated opening head and checker digest.
 Conflicts leave the concurrent edit intact. An unconfirmed write is never
 replayed automatically; inspect the PR before retrying.
+
+The preflight does not prove that Gitea will schedule the edit, or that its
+job token has effective code-write permission. `--require-scheduling-proof`
+refuses before any write when native policy is not available to the author;
+an explicitly read-only workflow is refused even without this option.
+After a confirmed write, the command reports `applied: true` and a separate
+`required_status: pending` receipt while it observes the native provider.
+For `success` or `failure`, the required context on the exact commit must
+link to the selected Gitea Actions run for this PR and include the edit's
+correlation value. The workflow should read `edit=<hex>` from the recovery
+audit comment in the edited event and publish `attribution-recovery:<hex>`
+as the status description (the status target remains the native run URL).
+The supported optional publisher fragment goes immediately after
+`local state="$1" desc="$2"`:
+
+```bash
+  local edit
+  edit="$(python3 -I -c 'import json, os, re; body = json.load(open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8"))["pull_request"]["body"]; ids = re.findall(r"(?m)^<!-- agent-pull-requests:attribution-recovery edit=([0-9a-f]{64}) -->$", body); print(ids[0] if len(ids) == 1 else "")')"
+  if [ -n "$edit" ]; then desc="attribution-recovery:$edit"; fi
+```
+
+A pre-existing green status, an unrelated run, or a status without the
+correlation never confirms recovery. If evidence is missing at
+`--status-timeout` (default 30 seconds, maximum 120), the result is
+`applied: true`, `required_status.state: unverified`, and exit 3. An
+observed failure also exits 3. Neither result repeats the description write.
 
 Confirmed recovery supports Gitea's 1.26, 1.27 and 28 release series. The
 exact PR must expose the native content revision; unknown versions refuse.

@@ -192,6 +192,10 @@ def test_recovery_marker_uses_only_the_proven_opening_head(
         assert "PR-specific plaintext policy" in capfd.readouterr().out
         record.prs[0].number = args.recovery_number = 7
         record.prs[0].url = url
+        record.prs[0].creation["opening_observed_head"] = "b" * 40
+        assert cli.cmd_attribution_prepare(args) == 1
+        assert "PR-specific plaintext policy" in capfd.readouterr().out
+        record.prs[0].creation.pop("opening_observed_head")
         record.prs[0].creation["opening_marker_state"] = "present-or-invalid"
         assert cli.cmd_attribution_prepare(args) == 1
         assert "PR-specific plaintext policy" in capfd.readouterr().out
@@ -237,6 +241,7 @@ def test_unattributed_create_receipt_is_retained_only_for_the_acknowledged_openi
     expected = {
         "opening_number": "7", "opening_url": url, "opening_policy": "plaintext",
         "opening_worktree": record.worktree_id, "opening_machine": saved.execution_machine,
+        "opening_observed_head": observed_head,
         "opening_marker_state": (
             "absent" if stored_body == "original description" else "present-or-invalid" if stored_body else "unknown"
         ),

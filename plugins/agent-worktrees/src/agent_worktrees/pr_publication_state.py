@@ -97,12 +97,12 @@ def persist_pull(
                     "absent" if missing_source else "present-or-invalid" if opening_marker is False else "unknown"
                 ),
             }
-            if (
-                missing_source and getattr(pull, "head_sha", None) == head_sha
-                and len(head_sha) == 40 and all(ch in "0123456789abcdef" for ch in head_sha)
-                and head_sha != "0" * 40
-            ):
-                current.creation["unattributed_opening_head"] = head_sha
+            observed_head = getattr(pull, "head_sha", "")
+            if (len(observed_head) == 40 and observed_head != "0" * 40
+                    and all(ch in "0123456789abcdef" for ch in observed_head)):
+                current.creation["opening_observed_head"] = observed_head
+                if missing_source and observed_head == head_sha:
+                    current.creation["unattributed_opening_head"] = observed_head
         if marker_published and not missing_source:
             current.attribution_head = head_sha
         if not fresh.parent_session and session:

@@ -168,6 +168,7 @@ def _original_create_proof(
 def prove(
     record: dict[str, Any], live: dict[str, Any], *, repo: str, number: int, repo_id: int,
     url: str, event_path: Path | None, creation_path: Path | None,
+    ledger_proof: tuple[str, str] | None = None,
 ) -> tuple[str, str, str]:
     """Return original head, evidence kind, and fingerprint; never use the live tip."""
     expected_url = url_key(url)
@@ -191,8 +192,15 @@ def prove(
         and url_key(item.get("ref")) == expected_url
     ] if isinstance(claim, list) else []
     creation = mapping(entry.get("creation"))
-    if creation.get("opening_policy") == "plaintext" and creation.get("opening_marker_state") not in ("absent", "unknown"):
-        raise RecoveryRefusal("Original creation acknowledged a source marker or has inconsistent marker evidence")
+    if any(key.startswith("opening_") for key in creation):
+        if creation.get("opening_policy") != "plaintext" or creation.get("opening_marker_state") not in ("absent", "unknown"):
+            raise RecoveryRefusal("Original creation acknowledged a source marker or has inconsistent marker evidence")
+        if (
+            creation.get("opening_number") != str(number)
+            or url_key(creation.get("opening_url")) != expected_url
+        ):
+            raise RecoveryRefusal("Worktree creation receipt is bound to another PR")
+    observed_head = sha(creation["opening_observed_head"]) if "opening_observed_head" in creation else None
     stored_head = creation.get("unattributed_opening_head")
     candidates: list[tuple[str, str, str]] = []
     if stored_head is not None:
@@ -203,6 +211,8 @@ def prove(
         ):
             raise RecoveryRefusal("Worktree creation receipt is bound to another PR")
         head = sha(stored_head)
+        if observed_head is not None and head != observed_head:
+            raise RecoveryRefusal("Original opening head is ambiguous; current head is not evidence")
         fingerprint = hashlib.sha256(f"{url}\n{head}".encode()).hexdigest()
         candidates.append((head, "worktrees-creation", fingerprint))
     if len(active_claims) != 1:
@@ -212,7 +222,16 @@ def prove(
         raise RecoveryRefusal("The PR's frozen attribution policy does not allow plaintext recovery")
     if event_path is not None:
         head, fingerprint = opening_event_proof(event_path, live, repo_id)
+        if observed_head is not None and head != observed_head:
+            raise RecoveryRefusal("Original opening head is ambiguous; current head is not evidence")
         candidates.append((head, "retained-opened-event", fingerprint))
+    if ledger_proof is not None:
+        head, fingerprint = ledger_proof
+        if observed_head is not None and head != observed_head:
+            raise RecoveryRefusal("Original opening head is ambiguous; current head is not evidence")
+        # Revision zero proves this marker-free body has never been edited.
+        if candidates or live.get("content_version") == 0:
+            candidates.insert(0, (head, "completed-create-ledger", fingerprint))
     if not candidates:
         raise RecoveryRefusal("Original opening evidence does not establish that the marker was absent")
     if creation_path is not None:

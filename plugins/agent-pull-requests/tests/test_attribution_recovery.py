@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import sqlite3
 import subprocess
 import sys
 from dataclasses import dataclass, field
@@ -16,10 +17,13 @@ import pytest
 from agent_pull_requests import __main__ as cli
 from agent_pull_requests import attribution_recovery as recovery
 from agent_pull_requests import attribution_recovery_ci
+from agent_pull_requests import attribution_recovery_status
 from agent_pull_requests import protocol_gitea
+from agent_pull_requests import repo_config
 from agent_pull_requests.attribution_recovery_proof import RecoveryRefusal
 from agent_pull_requests.attribution_recovery_proof import url_key
 from agent_pull_requests.native_command import run_observation_command
+from agent_pull_requests.scoped_config_git import bind_config_git
 from agent_pull_requests.protocol_base import ProtocolError, ResolvedToken
 
 _REPO = "example/app"
@@ -124,6 +128,9 @@ class Forge:
     marker_reads: int = 0
     actions_enabled: bool = True
     workflow_state: str = "active"
+    observed_status: str = "success"
+    observed_reads: int = 0
+    observed_pending_first: bool = False
 
     def http(
         self, method: str, url: str, *, headers: dict[str, str], json_body: dict[str, Any] | None = None,
@@ -160,6 +167,32 @@ class Forge:
                          "enable_status_check": self.status_check_required, "status_check_contexts": [_CONTEXT]}, {}
         assert path == f"/repos/{_REPO}/pulls/7"
         return 200, copy.deepcopy(self.pull), {}
+
+    def status_http(self, method: str, url: str, **kwargs: Any) -> tuple[int, object, dict[str, str]]:
+        assert method == "GET" and self.writes, "observation is read-only and follows the confirmed edit"
+        self.observed_reads += 1
+        path = url.removeprefix(f"{_FORGE}/api/v1/repos/{_REPO}")
+        target = f"{_FORGE}/{_REPO}/actions/runs/9"
+        body = self.pull["body"]
+        edit = body.split(" edit=", 1)[1].split(" ", 1)[0]
+        if path.startswith("/commits/"):
+            state = "failure" if self.observed_status == "failure" else "success"
+            if self.observed_pending_first and self.observed_reads == 1:
+                state = "pending"
+            return 200, {"sha": _HEAD, "repository": {"id": 11}, "statuses": [{
+                "id": 7, "context": _CONTEXT, "status": state, "target_url": target,
+                "creator": {"id": -2, "login": "gitea-actions"},
+                "description": "old green status" if self.observed_status == "stale" else "attribution-recovery:" + edit,
+            }]}, {}
+        if path.startswith("/actions/workflows/"):
+            return 200, {"workflow_runs": [{
+                "html_url": target, "run_number": 9, "run_attempt": 1, "event": "pull_request",
+                "head_sha": _HEAD, "repository_id": 11, "path": "metadata.yml@refs/pull/7/head",
+                "status": "completed", "conclusion": "failure" if self.observed_status == "failure" else "success",
+                "pull_requests": [{"id": 42, "number": 8 if self.observed_status == "foreign" else 7,
+                                   "head": {"sha": _HEAD}}],
+            }]}, {}
+        return self.http(method, url, headers=kwargs["headers"])
 
     def save_record(self) -> None:
         self.record_path.write_text(json.dumps(self.record), encoding="utf-8")
@@ -240,6 +273,7 @@ def forge(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Forge:
     monkeypatch.setattr(cli, "_watch_request", watch)
     monkeypatch.setattr(protocol_gitea, "resolve_driver_token", lambda config: ResolvedToken("synthetic-fixture"))
     monkeypatch.setattr(attribution_recovery_ci, "http_request", instance.raw)
+    monkeypatch.setattr(attribution_recovery_status, "http_json_request", instance.status_http)
     peer = tmp_path / "installed" / "fixture-worktrees"
     monkeypatch.setattr(recovery, "resolve_worktrees_prefix", lambda *a, **k: [str(peer)])
     def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
@@ -294,9 +328,14 @@ def test_dry_run_and_confirm_append_only_and_audit(
     assert preview["proof"] == "retained-opened-event" and forge.writes == []
     confirmed = [*args, "--confirm", "--expected-revision", str(preview["expected_revision"]),
                  "--confirmation", preview["confirmation"], "--preview-at", preview["at"]]
+    forge.observed_pending_first = True
     assert cli.main(confirmed) == 0
-    receipt = json.loads(capsys.readouterr().out)
+    captured = capsys.readouterr()
+    receipt = json.loads(captured.out)
+    assert json.loads(captured.err)["required_status"]["state"] == "pending"
+    assert forge.observed_reads >= 5
     assert receipt["applied"] is True and receipt["content_version"] == 3
+    assert receipt["required_status"]["state"] == "success"
     assert receipt["at"] == preview["at"] and receipt["confirmation"] == preview["confirmation"]
     assert receipt["cache_invalidated"] is True
     assert forge.invalidations == [("pr_cache_invalidate", {
@@ -309,6 +348,70 @@ def test_dry_run_and_confirm_append_only_and_audit(
     assert forge.pull["title"] == "Original title" and forge.pull["head"]["sha"] == _HEAD
     assert cli.main(confirmed) == 2
     assert len(forge.writes) == 1
+
+
+@pytest.mark.parametrize("status,expected", [("stale", "unverified"), ("foreign", "unverified"), ("failure", "failure")])
+def test_confirmed_write_reports_missing_or_failed_ci_without_replaying(
+    forge: Forge, capsys: pytest.CaptureFixture[str], status: str, expected: str,
+) -> None:
+    args = [*_ARGS, "--opening-event", str(forge.event_path)]
+    assert cli.main(args) == 0
+    preview = json.loads(capsys.readouterr().out)
+    forge.observed_status = status
+    confirm = [*args, "--confirm", "--expected-revision", "2", "--status-timeout", "1",
+               "--confirmation", preview["confirmation"], "--preview-at", preview["at"]]
+    assert cli.main(confirm) == 3
+    captured = capsys.readouterr()
+    assert json.loads(captured.err)["required_status"]["state"] == "pending"
+    result = json.loads(captured.out)
+    assert result["applied"] is True and result["required_status"]["state"] == expected
+    assert cli.main(confirm) == 2 and len(forge.writes) == 1
+
+
+def test_requesting_pre_edit_scheduling_proof_refuses_before_provider_access(
+    forge: Forge, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(protocol_gitea, "resolve_driver_token", lambda *a: pytest.fail("provider accessed"))
+    assert cli.main([*_ARGS, "--require-scheduling-proof"]) == 2
+    assert "effective Actions permissions and skip policy unavailable" in capsys.readouterr().err
+    assert not forge.writes and forge.observed_reads == 0
+
+
+@pytest.mark.parametrize("revision,claimed_by,expected", [
+    (0, "fixture", "completed-create-ledger"),
+    (2, "fixture", "marker was absent"),
+    (0, "other", "does not identify this original, owned PR open"),
+])
+def test_completed_create_ledger_proves_opening_head_but_not_missing_policy_or_edited_body(
+    forge: Forge, capsys: pytest.CaptureFixture[str], revision: int, claimed_by: str, expected: str,
+) -> None:
+    ledger = forge.event_path.with_name("idempotency.sqlite3")
+    with sqlite3.connect(ledger) as db:
+        db.execute("CREATE TABLE mutation_receipts (scope TEXT, idem_key TEXT, state TEXT, response_json TEXT)")
+        db.execute(
+            "INSERT INTO mutation_receipts VALUES (?, ?, ?, ?)",
+            (f"create:gitea:{_FORGE}:{_REPO}", "original-create", "completed", json.dumps({
+                "created": True, "pr_opened": True, "reused": False, "repo": _REPO,
+                "provider": "gitea", "head": "topic", "head_sha": _OPENING,
+                "url": _URL, "number": 7, "claimed_by": claimed_by,
+            })),
+        )
+    before = ledger.read_bytes()
+    forge.pull["content_version"] = revision
+    args = [*_ARGS, "--creation-ledger", str(ledger), "--creation-key", "original-create"]
+    if revision == 0 and claimed_by == "fixture":
+        forge.checker_bytes = forge.checker_bytes.replace("content_version'] == 3", "content_version'] == 1")
+        assert cli.main(args) == 0
+        preview = json.loads(capsys.readouterr().out)
+        assert preview["proof"] == expected and preview["opening_head"] == _OPENING
+        del forge.record["prs"][0]["attribution_mode"]
+        forge.save_record()
+        assert cli.main(args) == 2
+        assert "frozen attribution policy" in capsys.readouterr().err
+    else:
+        assert cli.main(args) == 2
+        assert expected in capsys.readouterr().err
+    assert ledger.read_bytes() == before and not forge.writes
 
 
 @pytest.mark.parametrize("behavior", ["race", "lose_response"])
@@ -357,6 +460,9 @@ def test_write_does_not_retry_or_echo_provider_content(
     ("wrong_checkout_ref", "unique isolated Python failure gate"),
     ("path_filtered", "cannot filter description edits"),
     ("opening_marker_present", "Original creation acknowledged a source marker"),
+    ("contradictory_opening_head", "opening head is ambiguous"),
+    ("unknown_opening_without_event", "marker was absent"),
+    ("read_only_workflow", "explicitly lacks code write permission"),
     ("symlink_checker", "regular file"), ("unknown_file_type", "regular file"),
     ("skipped_gate", "unique isolated Python failure gate"),
     ("unauthenticated_status", "unique isolated Python failure gate"),
@@ -376,7 +482,7 @@ def test_refusals_do_not_write(
     forge: Forge, capsys: pytest.CaptureFixture[str], reason: str, detail: str,
 ) -> None:
     args = [*_ARGS, "--dry-run"]
-    if reason != "no_opening":
+    if reason not in ("no_opening", "unknown_opening_without_event"):
         args += ["--opening-event", str(forge.event_path)]
     if reason == "no_claim":
         forge.record["resources"] = []
@@ -449,6 +555,13 @@ def test_refusals_do_not_write(
             "opening_number": "7", "opening_policy": "plaintext", "opening_url": _URL,
             "opening_marker_state": "present-or-invalid",
         }
+    elif reason in ("contradictory_opening_head", "unknown_opening_without_event"):
+        forge.record["prs"][0]["creation"] = {
+            "opening_number": "7", "opening_policy": "plaintext", "opening_url": _URL,
+            "opening_marker_state": "unknown", "opening_observed_head": _HEAD,
+        }
+    elif reason == "read_only_workflow":
+        forge.workflow_bytes = "permissions: read-all\n" + _WORKFLOW_CONTENT
     elif reason == "symlink_checker":
         forge.object_type = "symlink"
     elif reason == "unknown_file_type":
@@ -547,6 +660,33 @@ def test_checkout_local_worktrees_command_is_not_launched(
     assert cli.main([*_ARGS, "--opening-event", str(forge.event_path)]) == 2
     assert "outside the source checkout" in capsys.readouterr().err
     assert not forge.writes
+
+
+def test_recovery_binds_config_git_for_a_registered_anchor_before_resolution(
+    forge: Forge, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    anchor = tmp_path / "anchor"
+    git = tmp_path / "bin" / "git"
+    anchor.mkdir()
+    monkeypatch.setattr(recovery, "qualified_git", lambda root: git if root == Path.cwd() else pytest.fail("wrong source"))
+    calls: list[list[str]] = []
+
+    def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(argv)
+        assert kwargs["env"]["GIT_NO_LAZY_FETCH"] == "1"
+        return subprocess.CompletedProcess(argv, 0, "fixture", "")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    def resolve(*args: object, **kwargs: object) -> None:
+        assert repo_config._git_output(anchor, "show", "HEAD:config") == "fixture"
+        raise RecoveryRefusal("test stops before forge")
+
+    monkeypatch.setattr(recovery, "resolve_pr_target", resolve)
+    assert cli.main(_ARGS) == 2
+    assert calls == [[str(git), "-C", str(anchor), "show", "HEAD:config"]]
+    with bind_config_git(anchor / "git"):
+        with pytest.raises(ValueError, match="source or anchor"):
+            repo_config._git_output(anchor, "show", "HEAD:config")
 
 
 def test_fenced_source_example_is_not_an_existing_marker(

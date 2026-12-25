@@ -362,9 +362,10 @@ _GIT_ISOLATION_DROP = frozenset({
 
 def _git_output(root: Path, *args: str) -> str | None:
     clean_env = {k: v for k, v in os.environ.items() if k not in _GIT_ISOLATION_DROP}
+    from .scoped_config_git import config_git
     try:
         proc = subprocess.run(
-            ["git", "-C", str(root), *args],
+            [config_git(root, clean_env), "-C", str(root), *args],
             capture_output=True,
             text=True,
             encoding="utf-8",

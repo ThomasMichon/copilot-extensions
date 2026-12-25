@@ -21,6 +21,10 @@ _GATE = re.compile(
     re.MULTILINE,
 )
 _STATUS_ENDPOINT = '"https://${GIT_HOST}/api/v1/repos/${REPO}/statuses/${HEAD_SHA}"'
+_CORRELATION_EXTRACT = (
+    """  local edit\n"""
+    """  edit="$(python3 -I -c 'import json, os, re; body = json.load(open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8"))["pull_request"]["body"]; ids = re.findall(r"(?m)^<!-- agent-pull-requests:attribution-recovery edit=([0-9a-f]{64}) -->$", body); print(ids[0] if len(ids) == 1 else "")')"\n"""
+)
 _STATUS_ENV = {
     "REPO": "${{ github.repository }}",
     "BASE_SHA": "${{ github.event.pull_request.base.sha }}",
@@ -92,6 +96,16 @@ def _effective_shell(document: dict[str, object], job: dict[str, object], step: 
     return step.get("shell", defaults.get("shell"))
 
 
+def _declared_status_writable(document: dict[str, object], job: dict[str, object]) -> bool:
+    # An explicit denial is authoritative; a positive or missing declaration
+    # is not evidence of effective instance/organization/repository policy.
+    if "permissions" not in document and "permissions" not in job:
+        return True
+    declared = job.get("permissions", document.get("permissions"))
+    scopes = mapping(declared)
+    return declared == "write-all" or scopes.get("code", scopes.get("contents")) == "write"
+
+
 def _drop_comments(text: str) -> str:
     lines: list[str] = []
     continued = False
@@ -132,6 +146,13 @@ def _checker_for_status(run: str, context: str) -> str | None:
     if not _SETUP.fullmatch(setup) or _drop_comments(before[functions[0].end():]):
         return None
     status_body = functions[0]["body"]
+    for description in ("desc", "description"):
+        setup_line = f'  local state="$1" {description}="$2"\n'
+        correlated = (
+            setup_line + _CORRELATION_EXTRACT
+            + f'  if [ -n "$edit" ]; then {description}="attribution-recovery:$edit"; fi\n'
+        )
+        status_body = status_body.replace(correlated, setup_line, 1)
     if '-H "Authorization: token ${GH_TOKEN}"' not in status_body or (
         '-H "Content-Type: application/json"' not in status_body
     ):
@@ -203,6 +224,8 @@ def checker_code(
                 raise RecoveryRefusal("Required attribution workflow must use the supported Bash checkout step")
             if index != 0 or "needs" in job or any(key in layer for layer in (job, step) for key in ("if", "continue-on-error")):
                 raise RecoveryRefusal("Required attribution workflow has a conditional or non-blocking checker")
+            if not _declared_status_writable(document, job):
+                raise RecoveryRefusal("Required attribution workflow explicitly lacks code write permission")
             endpoint = urlsplit(config.api_base)
             trusted_env = {**_STATUS_ENV, "GIT_HOST": endpoint.netloc + endpoint.path.rstrip("/")}
             bindings = {**mapping(document.get("env")), **mapping(job.get("env")), **mapping(step.get("env"))}

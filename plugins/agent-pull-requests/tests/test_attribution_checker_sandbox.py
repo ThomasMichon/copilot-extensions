@@ -84,7 +84,7 @@ def test_checker_never_mounts_host_state_or_uses_network(
         detail = {
             "volumes": "declared volumes", "timeout": "did not finish",
             "lost_create": "creation was not confirmed", "failed_start": "rejected",
-            "wrong_owner": "cleanup is unconfirmed", "interrupt_rm": "cleanup is unconfirmed",
+            "wrong_owner": "identity or ownership could not be verified", "interrupt_rm": "cleanup is unconfirmed",
         }[behavior]
         with pytest.raises(RecoveryRefusal, match=detail):
             sandbox.check_isolated(_IMAGE, b"pass", {"action": "edited"}, source_root=tmp_path,
@@ -224,3 +224,43 @@ def test_failed_initial_receipt_releases_unstarted_checker_lease(
     assert not (tmp_path / "attribution-checker-inflight").exists()
     with custody.checker_lease(tmp_path) as lease:
         assert lease.scratch.is_dir()
+
+
+@pytest.mark.parametrize("case", ["previous_boot", "same_boot", "wrong_label", "preparing"])
+def test_reclaim_proves_boot_and_exact_container_ownership(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, case: str,
+) -> None:
+    first = "linux:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+    second = "linux:bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+    monkeypatch.setattr(custody, "kernel_boot_identity", lambda: first)
+    pending: list[str] = []
+
+    with pytest.raises(custody.CheckerCleanupPending), custody.checker_lease(tmp_path) as lease:
+        pending.append(lease.owner)
+        if case != "preparing":
+            lease.record(phase="starting", container=_CONTAINER)
+        raise custody.CheckerCleanupPending
+
+    owner = pending[0]
+    monkeypatch.setattr(custody, "kernel_boot_identity", lambda: first if case == "same_boot" else second)
+    calls: list[list[str]] = []
+
+    def run(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        calls.append(argv[3:])
+        label = "a" * 32 if case == "wrong_label" else owner
+        return subprocess.CompletedProcess(argv, 0, f"{_CONTAINER} {label}", "")
+
+    monkeypatch.setattr(sandbox, "docker_command", lambda root: "/trusted/docker")
+    monkeypatch.setattr(sandbox, "run_caller_owned", run)
+    if case in ("same_boot", "wrong_label"):
+        with pytest.raises(custody.CheckerCleanupPending):
+            sandbox.reclaim_checker(tmp_path, tmp_path, owner)
+        assert (tmp_path / "attribution-checker-inflight/receipt.json").is_file()
+        assert all(call[0] != "rm" for call in calls)
+    else:
+        sandbox.reclaim_checker(tmp_path, tmp_path, owner)
+        assert not (tmp_path / "attribution-checker-inflight").exists()
+        if case == "preparing":
+            assert calls == []
+        else:
+            assert calls[0][-1] == _CONTAINER and calls[1] == ["rm", "--force", _CONTAINER]

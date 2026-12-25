@@ -14,18 +14,22 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlsplit
 
-from .attribution_checker_sandbox import check_isolated
+from .attribution_checker_sandbox import check_isolated, reclaim_checker
+from .attribution_checker_executable import qualified_git
 from .attribution_recovery_ci import checker_code
 from .attribution_recovery_proof import (
     FIELD, RecoveryRefusal, mapping, prove, require_missing_source, sha, source_record, target_url, url_key,
 )
+from .attribution_recovery_status import observe_edit_status
+from .attribution_recovery_ledger import opening_from_ledger
 from .create_attribution import source_comments
 from .github_contract import validate_repo_slug
 from .native_command import run_observation_command
 from .pr_state_cache_ops import invalidate_pr_state_cache
 from .protocol_base import ProtocolError, ResolvedToken
 from .protocol_gitea import GiteaProtocolDriver
-from .repo_config import ResolvedRepoConfig
+from .repo_config import ResolvedRepoConfig, _find_git_root
+from .scoped_config_git import bind_config_git
 from .standalone_cli import resolve_pr_target
 from .standalone_subscriptions import WatchRequest, resolve_state_root
 from .worktree_author import resolve_worktrees_prefix
@@ -176,7 +180,15 @@ def _recover(args: argparse.Namespace) -> dict[str, object]:
     if args.confirm and (args.expected_revision is None or not args.confirmation):
         raise RecoveryRefusal("--confirm requires --expected-revision and --confirmation from a verified dry run")
     at = _preview_timestamp(args)
-    repo, number, config = resolve_pr_target(args, verb="update")
+    if bool(args.creation_ledger) != bool(args.creation_key):
+        raise RecoveryRefusal("Use --creation-ledger and --creation-key together")
+    if args.require_scheduling_proof:
+        raise RecoveryRefusal(
+            "Pre-edit CI scheduling cannot be proven by the author API: effective Actions permissions and skip policy unavailable",
+        )
+    cwd = Path.cwd()
+    with bind_config_git(qualified_git(_find_git_root(cwd) or cwd)):
+        repo, number, config = resolve_pr_target(args, verb="update")
     if config.protocol != "gitea":
         raise RecoveryRefusal("This provider has no supported atomic PR description update; no recovery write is available")
     if (
@@ -184,7 +196,6 @@ def _recover(args: argparse.Namespace) -> dict[str, object]:
         or not config.project or config.has_roles or not config.api_base.startswith("https://")
     ):
         raise RecoveryRefusal("Recovery requires registered plaintext PR attribution policy without unresolved actor roles")
-    cwd = Path.cwd()
     root, record_path, record = source_record(cwd, args.worktree, config)
     driver = GiteaProtocolDriver()
     token = driver.resolve_token(config)
@@ -211,13 +222,27 @@ def _recover(args: argparse.Namespace) -> dict[str, object]:
     body, revision, head, base, title = snapshot
     if args.expected_revision is not None and revision != args.expected_revision:
         raise RecoveryRefusal("PR description revision changed; run a fresh dry run")
+    def ledger_evidence() -> tuple[str, str] | None:
+        if args.creation_ledger is None:
+            return None
+        return opening_from_ledger(
+            args.creation_ledger, args.creation_key, endpoint=config.api_base, repo=repo, number=number,
+            branch=mapping(live["head"]).get("ref"), worktree=args.worktree, url=url,
+        )
+
     evidence = prove(
         record, live, repo=repo, number=number, repo_id=repo_id, url=url, event_path=args.opening_event,
-        creation_path=args.creation_receipt,
+        creation_path=args.creation_receipt, ledger_proof=ledger_evidence(),
     )
     opening_head, proof, fingerprint = evidence
     marker = _marker(args, root, config.project, repo, number, opening_head)
-    audit = f"Source attribution recovered by `{login}` at `{at}`; proof: `{proof}:{fingerprint}`."
+    edit = hashlib.sha256(json.dumps(
+        [url, repo_id, live["id"], revision, head, marker, fingerprint, at], separators=(",", ":"),
+    ).encode()).hexdigest()
+    audit = (
+        f"Source attribution recovered by `{login}` at `{at}`; proof: `{proof}:{fingerprint}`.\n"
+        f"<!-- agent-pull-requests:attribution-recovery edit={edit} -->"
+    )
     composed = f"{body}\n\n{marker}\n\n{audit}\n" if body else f"{marker}\n\n{audit}\n"
     if source_comments(composed) != [marker]:
         raise RecoveryRefusal("Description cannot expose a standalone recovery marker")
@@ -254,6 +279,7 @@ def _recover(args: argparse.Namespace) -> dict[str, object]:
         "schema": _RECEIPT_SCHEMA, "repo": repo, "number": number, "actor": login, "at": at,
         "opening_head": opening_head, "proof": proof, "proof_fingerprint": fingerprint,
         "checker_sha256": checker, "expected_revision": revision, "confirmation": confirmation, "applied": False,
+        "required_status": {"state": "not_observed", "head": head, "context": args.required_check, "edit": edit},
     }
     if not args.confirm:
         return receipt
@@ -266,7 +292,8 @@ def _recover(args: argparse.Namespace) -> dict[str, object]:
         fresh_repo.get("private") is not True or fresh_repo.get("id") != repo_id
         or (root_after, path_after) != (root, record_path)
         or prove(record_after, live, repo=repo, number=number, repo_id=repo_id,
-                 url=url, event_path=args.opening_event, creation_path=args.creation_receipt) != evidence
+                 url=url, event_path=args.opening_event, creation_path=args.creation_receipt,
+                 ledger_proof=ledger_evidence()) != evidence
     ):
         raise RecoveryRefusal("PR or ownership evidence changed during verification; no recovery applied")
     _required_branch(driver, path, config, token, base_ref=base_ref, base=base, context=args.required_check)
@@ -297,8 +324,21 @@ def _recover(args: argparse.Namespace) -> dict[str, object]:
         )
     except (OSError, RuntimeError, ValueError):
         cache_invalidated = False
-    return {**receipt, "applied": True, "content_version": result["content_version"],
-            "cache_invalidated": cache_invalidated}
+    applied = {**receipt, "applied": True, "content_version": result["content_version"],
+               "cache_invalidated": cache_invalidated}
+    pending = {"state": "pending", "head": head, "context": args.required_check, "edit": edit}
+    print(json.dumps({**applied, "required_status": pending}, sort_keys=True), file=sys.stderr, flush=True)
+    branch = mapping(live.get("head"))["ref"]
+    try:
+        required = observe_edit_status(
+            driver, config, token, repo_id=repo_id, number=number, pr_id=live["id"], head=head, branch=branch,
+            workflow=args.checker_workflow.name, context=args.required_check, edit=edit,
+            body_digest=hashlib.sha256(composed.encode()).hexdigest(), revision=result["content_version"],
+            timeout=args.status_timeout,
+        )
+    except KeyboardInterrupt:
+        required = {**pending, "state": "unverified", "reason": "observation interrupted after confirmed edit"}
+    return {**applied, "required_status": required}
 
 
 def _cmd(args: argparse.Namespace) -> int:
@@ -311,6 +351,23 @@ def _cmd(args: argparse.Namespace) -> int:
         print(json.dumps({"error": "Attribution recovery could not be verified"}), file=sys.stderr)
         return 2
     print(json.dumps(result, sort_keys=True))
+    if result["applied"] is True and mapping(result["required_status"]).get("state") != "success":
+        return 3
+    return 0
+
+
+def _cmd_reclaim(args: argparse.Namespace) -> int:
+    cwd = Path.cwd()
+    try:
+        root = args.state_root_resolver() if args.state_root_resolver is not None else resolve_state_root()
+        reclaim_checker(root, _find_git_root(cwd) or cwd, args.owner)
+    except RecoveryRefusal as exc:
+        print(json.dumps({"error": str(exc)}), file=sys.stderr)
+        return 2
+    except (ValueError, OSError, RuntimeError, subprocess.SubprocessError, KeyboardInterrupt):
+        print(json.dumps({"error": "Checker reclamation could not be verified; custody retained"}), file=sys.stderr)
+        return 2
+    print(json.dumps({"released": True, "owner": args.owner}))
     return 0
 
 
@@ -330,6 +387,8 @@ def add_parser(
     parser.add_argument("--checker-image", required=True, help="Approved local Linux Python image by sha256 image ID")
     parser.add_argument("--opening-event", type=Path, help="Absolute path to a retained original native PR-opened event")
     parser.add_argument("--creation-receipt", type=Path, help="Absolute path to an original Worktrees create-pr JSON result")
+    parser.add_argument("--creation-ledger", type=Path, help="Absolute path to the retained native create idempotency ledger")
+    parser.add_argument("--creation-key", help="Exact retained create key for the ledger (not shown in receipts)")
     parser.add_argument("--worktrees-command", help="Absolute command for a compatible Worktrees runtime")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", action="store_true", help="Verify and print a receipt preview (default)")
@@ -337,6 +396,10 @@ def add_parser(
     parser.add_argument("--expected-revision", type=int)
     parser.add_argument("--confirmation", help="Confirmation value from the verified dry run")
     parser.add_argument("--preview-at", help="Audit timestamp from the verified dry run")
+    parser.add_argument("--status-timeout", type=int, choices=range(1, 121), default=30, metavar="SECONDS",
+                        help="Bounded post-edit status observation (1–120 seconds; default: 30)")
+    parser.add_argument("--require-scheduling-proof", action="store_true",
+                        help="Refuse unless native policy proves the check will run before the edit")
     def selected_prefix() -> list[str]:
         if prefix_factory is not None and (prefix := prefix_factory()) is not None:
             return prefix
@@ -344,3 +407,6 @@ def add_parser(
 
     parser.set_defaults(handler=_cmd, prefix_factory=selected_prefix, watch_request=watch_request,
                         state_root_resolver=state_root_resolver)
+    reclaim = sub.add_parser("reclaim-checker", allow_abbrev=False, help="Retire an exact checker receipt from a prior boot")
+    reclaim.add_argument("--owner", required=True, help="Exact owner token from the local checker receipt")
+    reclaim.set_defaults(handler=_cmd_reclaim, state_root_resolver=state_root_resolver)

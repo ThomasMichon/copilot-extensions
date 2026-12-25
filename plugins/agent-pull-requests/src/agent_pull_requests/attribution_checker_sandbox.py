@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, BinaryIO
 
@@ -15,7 +16,7 @@ from agent_procutil.owned_process import OwnedCleanupError, run_caller_owned
 
 from .attribution_recovery_proof import RecoveryRefusal
 from .attribution_checker_checkout import checker_checkout, valid_checker_path
-from .attribution_checker_custody import CheckerCleanupPending, checker_lease, settle_native
+from .attribution_checker_custody import CheckerCleanupPending, abandoned_checker, checker_lease, settle_native
 from .attribution_checker_executable import trusted_command
 
 _INPUT_LIMIT = 4 * 1024 * 1024
@@ -65,6 +66,56 @@ def docker_command(source_root: Path) -> str:
     return trusted_command("docker", source_root)
 
 
+def _docker_endpoint() -> str:
+    return "npipe:////./pipe/docker_engine" if os.name == "nt" else "unix:///var/run/docker.sock"
+
+
+def _docker_env(scratch: Path) -> dict[str, str]:
+    env = {key: str(scratch) for key in ("HOME", "USERPROFILE", "DOCKER_CONFIG", "TEMP", "TMP", "TMPDIR")}
+    if os.name == "nt" and "SystemRoot" in os.environ:
+        env["SystemRoot"] = os.environ["SystemRoot"]
+    return env
+
+
+def _remove_owned(
+    call: Callable[..., subprocess.CompletedProcess[Any]], *, owner: str, name: str, container: str,
+) -> None:
+    found = call(
+        "container", "inspect", "--format", '{{.Id}} {{index .Config.Labels "' + _OWNER_LABEL + '"}}',
+        container or name,
+    )
+    if found.returncode and str(found.stderr).strip() in {
+        f"Error: No such container: {container or name}", f"Error: No such object: {container or name}",
+        f"Error response from daemon: No such container: {container or name}",
+    }:
+        return
+    match = re.fullmatch(r"([a-f0-9]{64}) ([a-f0-9]{32})", found.stdout.strip())
+    if found.returncode or match is None or match[2] != owner or (container and match[1] != container):
+        raise CheckerCleanupPending("Checker container identity or ownership could not be verified")
+    removed = call("rm", "--force", match[1])
+    if removed.returncode:
+        raise CheckerCleanupPending("Checker container removal could not be verified")
+
+
+def reclaim_checker(state_root: Path, source_root: Path, owner: str) -> None:
+    with abandoned_checker(state_root, owner) as (lease, phase, container):
+        if phase == "preparing":
+            return
+        docker = docker_command(source_root)
+
+        def docker_call(*args: str) -> subprocess.CompletedProcess[Any]:
+            try:
+                return run_caller_owned(
+                    [docker, "--host", _docker_endpoint(), *args], cwd=lease.scratch,
+                    env=_docker_env(lease.scratch), timeout=15, max_stdout_bytes=8192, max_stderr_bytes=8192,
+                )
+            except OwnedCleanupError as error:
+                settle_native(error, lease.scratch, container or lease.container_name)
+                raise CheckerCleanupPending("Checker reclamation interrupted during native cleanup") from None
+
+        _remove_owned(docker_call, owner=owner, name=lease.container_name, container=container)
+
+
 def check_isolated(
     image: str, code: bytes, event: dict[str, Any], *,
     source_root: Path, head: str, base: str, host: str, checker_path: Path, state_root: Path,
@@ -81,12 +132,10 @@ def check_isolated(
     }).encode() + b"\n"
     if len(packet) > _INPUT_LIMIT:
         raise RecoveryRefusal("Proposed CI event exceeds the checker sandbox input limit")
-    endpoint = "npipe:////./pipe/docker_engine" if os.name == "nt" else "unix:///var/run/docker.sock"
+    endpoint = _docker_endpoint()
     with checker_lease(state_root) as lease:
         scratch = lease.scratch
-        env = {key: str(scratch) for key in ("HOME", "USERPROFILE", "DOCKER_CONFIG", "TEMP", "TMP", "TMPDIR")}
-        if os.name == "nt" and "SystemRoot" in os.environ:
-            env["SystemRoot"] = os.environ["SystemRoot"]
+        env = _docker_env(scratch)
 
         owner, name, container = lease.owner, lease.container_name, ""
 
@@ -116,23 +165,9 @@ def check_isolated(
             raise RecoveryRefusal("Local Docker checker sandbox is unavailable") from None
         if inspect.returncode or inspect.stdout.strip() not in ("linux null", "linux {}"):
             raise RecoveryRefusal("The selected image is not locally installed Linux Python without declared volumes")
-        def remove_owned() -> None:
-            found = docker_call(
-                "container", "inspect", "--format", '{{.Id}} {{index .Config.Labels "' + _OWNER_LABEL + '"}}',
-                container or name,
-            )
-            if found.returncode and "No such" in found.stderr:
-                return
-            match = re.fullmatch(r"([a-f0-9]{64}) ([a-f0-9]{32})", found.stdout.strip())
-            if found.returncode or match is None or match[2] != owner or (container and match[1] != container):
-                raise OSError("Container identity or ownership could not be verified")
-            removed = docker_call("rm", "--force", match[1])
-            if removed.returncode and "No such container" not in removed.stderr:
-                raise OSError("Container removal could not be verified")
-
         def settle_container() -> None:
             try:
-                remove_owned()
+                _remove_owned(docker_call, owner=owner, name=name, container=container)
             except CheckerCleanupPending:
                 raise
             except (KeyboardInterrupt, OSError, RuntimeError, subprocess.SubprocessError, ValueError):

@@ -250,6 +250,7 @@ def cmd_attribution_prepare(args: argparse.Namespace) -> int:
                 and pr.creation.get("opening_marker_state") in ("absent", "unknown")
                 and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,255}", opening_machine) is not None
                 and pr.creation.get("unattributed_opening_head", recovery_head) == recovery_head
+                and pr.creation.get("opening_observed_head", recovery_head) == recovery_head
             )
             if not stamped and recovery_receipt is not None and not any(
                 field in pr.creation for field in ("opening_policy", "opening_number", "opening_url")

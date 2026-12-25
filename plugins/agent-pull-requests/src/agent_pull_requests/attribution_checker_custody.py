@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import socket
 import shutil
 import subprocess
 import time
@@ -14,6 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from agent_procutil.owned_process import OwnedCleanupError
+from update_driver.boot import kernel_boot_identity, valid_boot_identity
 
 from .attribution_recovery_proof import RecoveryRefusal
 
@@ -34,6 +37,7 @@ def require_clear() -> None:
 class CheckerLease:
     directory: Path
     owner: str
+    boot: str
 
     @property
     def scratch(self) -> Path:
@@ -47,6 +51,8 @@ class CheckerLease:
         data = {
             "schema": _SCHEMA, "owner": self.owner, "owner_pid": os.getpid(),
             "phase": phase, "container_name": self.container_name, "container_id": container or None,
+            "boot": self.boot,
+            "host": socket.gethostname(),
         }
         staging = self.directory / "receipt.next"
         with staging.open("w", encoding="utf-8") as output:
@@ -68,8 +74,8 @@ def checker_lease(state_root: Path) -> Iterator[CheckerLease]:
         raise CheckerCleanupPending(
             "An attribution checker still owns its state receipt; no checker or PR write attempted",
         ) from None
-    lease = CheckerLease(directory, uuid.uuid4().hex)
     try:
+        lease = CheckerLease(directory, uuid.uuid4().hex, kernel_boot_identity())
         lease.record(phase="preparing")
         lease.scratch.mkdir(mode=0o700)
         yield lease
@@ -80,6 +86,47 @@ def checker_lease(state_root: Path) -> Iterator[CheckerLease]:
         shutil.rmtree(directory)
         raise
     else:
+        shutil.rmtree(directory)
+
+
+@contextmanager
+def abandoned_checker(state_root: Path, owner: str) -> Iterator[tuple[CheckerLease, str, str]]:
+    """Only a different native boot proves the retained host process cannot run."""
+    from .dynamic_subscriptions import _interprocess_lock
+
+    require_clear()
+    directory = state_root / "attribution-checker-inflight"
+    with _interprocess_lock(state_root / "attribution-checker-reclaim.lock"):
+        receipt = directory / "receipt.json"
+        if directory.is_symlink() or receipt.is_symlink():
+            raise CheckerCleanupPending("Checker receipt is not an owned local record")
+        try:
+            with receipt.open("rb") as stream:
+                raw = stream.read(4097)
+            data = json.loads(raw) if len(raw) <= 4096 else None
+        except (OSError, ValueError):
+            raise CheckerCleanupPending("Checker receipt is missing or unreadable; no cleanup attempted") from None
+        if (
+            not isinstance(data, dict) or data.get("schema") != _SCHEMA
+            or not re.fullmatch(r"[a-f0-9]{32}", owner) or data.get("owner") != owner
+            or data.get("container_name") != f"pr-checker-{owner}"
+            or data.get("phase") not in ("preparing", "creating", "starting")
+        ):
+            raise CheckerCleanupPending("Checker receipt does not match the selected owner")
+        boot, current_boot = data.get("boot"), kernel_boot_identity()
+        if data.get("host") != socket.gethostname() or not isinstance(boot, str) or not valid_boot_identity(boot) or (
+            boot.split(":", 1)[0] != current_boot.split(":", 1)[0] or boot == current_boot
+        ):
+            raise CheckerCleanupPending("Native checker cleanup is not proven settled on this boot")
+        container = data.get("container_id")
+        if container is not None and (not isinstance(container, str) or not re.fullmatch(r"[a-f0-9]{64}", container)):
+            raise CheckerCleanupPending("Checker receipt contains an invalid container handle")
+        if (data["phase"] == "starting") != (container is not None):
+            raise CheckerCleanupPending("Checker receipt has contradictory container evidence")
+        lease = CheckerLease(directory, owner, current_boot)
+        # Reclamation itself now owns the record if Docker cleanup is interrupted.
+        lease.record(phase=data["phase"], container=container or "")
+        yield lease, data["phase"], container or ""
         shutil.rmtree(directory)
 
 
