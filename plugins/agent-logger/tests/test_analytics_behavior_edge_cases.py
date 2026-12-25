@@ -33,12 +33,12 @@ def test_v3_envelope_child_model_rearm_nonzero_async_exit_and_denial_dedup(
         {
             "type": "session.model_change",
             "timestamp": "2026-12-20T10:00:01Z",
-            "data": {"previousModel": "root-a", "newModel": "root-b", "source": "model_picker"},
+            "data": {"modelId": "root-b", "source": "model_picker"},
         },
         {
             "type": "session.model_change",
             "timestamp": "2026-12-20T10:00:02Z",
-            "data": {"previousModel": "root-b", "newModel": "root-b", "source": "startup"},
+            "data": {"model": "root-b", "source": "startup"},
         },
         # Envelope-level agentId and source="agent" child model_change must be ignored
         {

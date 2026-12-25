@@ -356,9 +356,14 @@ def _analyze_prepared_session(
                 or str(data.get("source") or "").strip().lower() == "agent"
             )
             if not is_child_mc:
-                behavior.on_model_change(data)
-                if data.get("newModel"):
-                    selected_model = str(data["newModel"])
+                new_m = str(
+                    data.get("newModel") or data.get("modelId") or data.get("model") or ""
+                ).strip()
+                prev_m = str(data.get("previousModel") or selected_model or "").strip()
+                norm_mc = {**data, "previousModel": prev_m, "newModel": new_m}
+                behavior.on_model_change(norm_mc)
+                if new_m:
+                    selected_model = new_m
                 if data.get("reasoningEffort"):
                     reasoning_effort = str(data["reasoningEffort"])
 
