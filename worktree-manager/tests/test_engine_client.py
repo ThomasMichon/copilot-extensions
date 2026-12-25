@@ -857,6 +857,44 @@ def test_installed_engine_command_rejects_non_object_manifest(monkeypatch: pytes
     assert ec.installed_engine_command() is None
 
 
+@pytest.mark.parametrize("valid_application", [True, False])
+def test_new_profile_engine_uses_selected_application_not_legacy(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, valid_application: bool,
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.delenv("AGENT_HOME", raising=False)
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    suite = tmp_path / ".copilot-extensions"
+    legacy = tmp_path / ".agent-worktrees"
+    app = suite / "apps" / "agent-worktrees"
+    for root in (legacy, app):
+        slot = root / "versions" / "1.2.3"
+        python = slot / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+        python.parent.mkdir(parents=True)
+        python.write_text("", encoding="utf-8")
+        (slot / ".install-complete.json").write_text("{}", encoding="utf-8")
+        (root / "current-version").write_text("1.2.3", encoding="utf-8")
+        if root == legacy:
+            (root / "deploy-manifest.json").write_text(json.dumps({
+                "service": "agent-worktrees",
+                "source": {"plugin": "agent-worktrees", "version": "1.2.3"},
+                "venv": str(slot),
+            }), encoding="utf-8")
+        else:
+            (slot / "application.json").write_text(json.dumps({
+                "name": "agent-worktrees" if valid_application else "foreign",
+            }), encoding="utf-8")
+    (suite / "install-footprint").write_text("new\n", encoding="utf-8")
+    expected = app / "versions" / "1.2.3" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    for env in (None, dict(os.environ)):
+        command = ec.installed_engine_command(env)
+        if valid_application:
+            _assert_unsealed_runtime_command(command, expected, app)
+        else:
+            assert command is None
+
+
 def test_installed_engine_command_allows_manifest_version_skew(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     root = tmp_path / ".agent-worktrees"
     slot = root / "versions" / "1.2.3"

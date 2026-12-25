@@ -381,6 +381,10 @@ setup-caller wiring and actual installed acceptance remain separate.
 
 The existing `worktree-manager update` receiver accepts explicit automatic
 intent through `--automatic-trigger manager|external|legacy-agent-machines`.
+On a new application footprint, Manager uses the verified selected Worktrees
+application engine even when the caller did not enter through an Engine
+frontdoor. It does not substitute a retained legacy engine for a missing or
+unowned selected application.
 External intent also requires `--controller <name>` matching the selected
 external policy. The installation-local policy contract remains
 `copilot-extensions.automatic-updates`, version 1. This expands the receiver;
