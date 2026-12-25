@@ -53,7 +53,7 @@ When the same contract also advertises `stream_transport: sse`, use
 `GET /tasks/{task_id}/events`. It emits the current snapshot and subsequent
 changed snapshots as `task_progress` events, even when a separate worker
 writes the progress. It may coalesce rapid updates. Streams end on terminal
-state, host drain, or after one minute; a reconnect starts from a fresh
+state, host drain, service shutdown, or after one minute; a reconnect starts from a fresh
 snapshot, not an event replay. Unknown tasks return `404`; passive, draining,
 busy, or unavailable hosts return `503` before streaming starts.
 Use polling if the host advertises version 1 without SSE. If it advertises

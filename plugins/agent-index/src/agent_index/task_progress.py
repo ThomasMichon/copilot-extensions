@@ -6,7 +6,7 @@ import asyncio
 import json
 import sqlite3
 from collections.abc import AsyncIterator, Callable
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, suppress
 from threading import BoundedSemaphore
 from typing import Any
 
@@ -23,29 +23,78 @@ _MAX_STREAMS = 16
 _NO_STORE = {"Cache-Control": "no-store"}
 
 
-class _TaskStream(StreamingResponse):
-    def __init__(self, events: AsyncIterator[str], slots: BoundedSemaphore) -> None:
-        super().__init__(events, media_type="text/event-stream", headers=_NO_STORE)
+class _TaskStream(Response):
+    def __init__(
+        self, read: Callable[[], dict[str, Any]], slots: BoundedSemaphore,
+        closing: asyncio.Event,
+    ) -> None:
+        super().__init__(media_type="text/event-stream")
+        self._read = read
         self._slots = slots
+        self._closing = closing
 
-    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if not self._slots.acquire(blocking=False):
+    async def _respond(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            initial = await asyncio.to_thread(self._read)
+        except HTTPException as exc:
             await JSONResponse(
-                {"detail": "task progress streams are busy"}, status_code=503,
-                headers={"Retry-After": "1"},
+                {"detail": exc.detail}, status_code=exc.status_code, headers=exc.headers,
             )(scope, receive, send)
             return
+        await StreamingResponse(
+            _events(initial, self._read), media_type="text/event-stream", headers=_NO_STORE,
+        )(scope, receive, send)
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if self._closing.is_set() or not self._slots.acquire(blocking=False):
+            unavailable = JSONResponse(
+                {"detail": "task progress streams unavailable"}, status_code=503,
+                headers={"Retry-After": "1"},
+            )
+            with suppress(TimeoutError, OSError):
+                await asyncio.wait_for(unavailable(scope, receive, send), 0.2)
+            return
+        started = finished = False
+
+        async def send_and_track(message: Any) -> None:
+            nonlocal started, finished
+            await send(message)
+            if message["type"] == "http.response.start":
+                started = True
+            elif message["type"] == "http.response.body" and not message.get("more_body"):
+                finished = True
+
+        response = asyncio.create_task(self._respond(scope, receive, send_and_track))
+        closing = asyncio.create_task(self._closing.wait())
         try:
-            await super().__call__(scope, receive, send)
+            done, _ = await asyncio.wait(
+                (response, closing), timeout=_STREAM_SECONDS, return_when=asyncio.FIRST_COMPLETED,
+            )
+            if response in done:
+                await response
+            else:
+                response.cancel()
+                await asyncio.gather(response, return_exceptions=True)
+                with suppress(TimeoutError, OSError):
+                    if started and not finished:
+                        await asyncio.wait_for(send({"type": "http.response.body", "body": b""}), 0.2)
+                    elif not started:
+                        unavailable = JSONResponse(
+                            {"detail": "task progress stream interrupted"}, status_code=503,
+                            headers={"Retry-After": "1"},
+                        )
+                        await asyncio.wait_for(unavailable(scope, receive, send), 0.2)
         finally:
+            response.cancel()
+            closing.cancel()
             self._slots.release()
+            await asyncio.gather(response, closing, return_exceptions=True)
 
 
 async def _events(
     initial: dict[str, Any], read: Callable[[], dict[str, Any]],
 ) -> AsyncIterator[str]:
     clock = asyncio.get_running_loop().time
-    deadline = clock() + _STREAM_SECONDS
     last_output = clock()
     previous: dict[str, Any] | None = None
     snapshot = initial
@@ -56,12 +105,7 @@ async def _events(
             last_output = clock()
         if snapshot["status"] in TERMINAL:
             return
-        remaining = deadline - clock()
-        if remaining <= 0:
-            return
-        await asyncio.sleep(min(remaining, _POLL_SECONDS))
-        if clock() >= deadline:
-            return
+        await asyncio.sleep(_POLL_SECONDS)
         try:
             snapshot = await asyncio.to_thread(read)
         except HTTPException:
@@ -73,8 +117,10 @@ async def _events(
 
 def register_task_progress(
     app: FastAPI, *, track_read: Callable[[Request], AbstractContextManager[None]],
-) -> None:
+) -> Callable[[], None]:
     slots = BoundedSemaphore(_MAX_STREAMS)
+    readers = BoundedSemaphore(_MAX_STREAMS)
+    closing = asyncio.Event()
 
     def read(request: Request, task_id: str) -> dict[str, Any]:
         with track_read(request):
@@ -106,6 +152,19 @@ def register_task_progress(
         return snapshot
 
     @app.get("/tasks/{task_id}/events", response_class=StreamingResponse)
-    def events(task_id: str, request: Request) -> StreamingResponse:
-        initial = read(request, task_id)
-        return _TaskStream(_events(initial, lambda: read(request, task_id)), slots)
+    def events(task_id: str, request: Request) -> Response:
+        def stream_read() -> dict[str, Any]:
+            # A cancelled await does not stop SQLite in its worker thread.
+            if not readers.acquire(blocking=False):
+                raise HTTPException(
+                    status_code=503, detail="indexing task readers busy",
+                    headers={"Retry-After": "1"},
+                )
+            try:
+                return read(request, task_id)
+            finally:
+                readers.release()
+
+        return _TaskStream(stream_read, slots, closing)
+
+    return closing.set

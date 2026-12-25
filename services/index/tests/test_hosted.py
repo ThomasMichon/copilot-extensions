@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 from typing import Any, TYPE_CHECKING
-from collections.abc import Iterator
+from collections.abc import Iterator, MutableMapping
 from pathlib import Path
 if TYPE_CHECKING:
     from zdd.routing import Endpoint
 
+import asyncio
 import json
 import os
 import sqlite3
@@ -508,6 +509,55 @@ def test_native_task_events_follow_external_worker_writes(
             assert final["status"] == "complete"
             assert list(lines) == []
         assert httpx.get(f"{endpoint}/tasks/{task.id}", timeout=5).json() == final
-        assert AgentIndexClient(endpoint).shutdown()["shutdown"] is True
-        process.wait(timeout=15)
+        assert store.update_status(task.id, TaskStatus.PROCESSING)
+        with httpx.stream("GET", url, timeout=5) as response:
+            response.raise_for_status()
+            lines = response.iter_lines()
+            assert next(lines) == "event: task_progress"
+            assert json.loads(next(lines).removeprefix("data: "))["status"] == "processing"
+            assert next(lines) == ""
+            assert AgentIndexClient(endpoint).shutdown()["shutdown"] is True
+            assert list(lines) == []
+            process.wait(timeout=5)
         assert process.returncode == 0
+
+
+@pytest.mark.parametrize("block", ["read", "send"])
+def test_task_stream_deadline_releases_permit(
+    block: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_index import task_progress
+
+    slots = threading.BoundedSemaphore(1)
+    release_reader = threading.Event()
+    monkeypatch.setattr(task_progress, "_STREAM_SECONDS", 0.1)
+
+    def read() -> dict[str, Any]:
+        if block == "read":
+            release_reader.wait(timeout=2)
+        return {"status": "complete"}
+
+    async def exercise() -> None:
+        messages: list[MutableMapping[str, Any]] = []
+        stream = task_progress._TaskStream(read, slots, asyncio.Event())
+
+        async def receive() -> dict[str, Any]:
+            raise AssertionError("ASGI 2.4 does not need a disconnect listener here")
+
+        async def send(message: MutableMapping[str, Any]) -> None:
+            if block == "send" and message.get("more_body"):
+                await asyncio.Event().wait()
+            messages.append(message)
+
+        try:
+            await asyncio.wait_for(stream({"type": "http", "asgi": {"spec_version": "2.4"}},
+                                          receive, send), timeout=1)
+            assert messages[0]["status"] == (503 if block == "read" else 200)
+            assert messages[-1]["type"] == "http.response.body"
+            assert not messages[-1].get("more_body")
+            assert slots.acquire(blocking=False)
+            slots.release()
+        finally:
+            release_reader.set()
+
+    asyncio.run(exercise())

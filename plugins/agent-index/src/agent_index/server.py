@@ -433,7 +433,7 @@ def build_app(
         app, get_engine=get_search_engine, invalidate_engine=mark_search_engine_failed,
         track_read=track_read,
     )
-    register_task_progress(app, track_read=track_read)
+    close_task_streams = register_task_progress(app, track_read=track_read)
 
     @app.get("/health")
     def health(request: Request) -> dict[str, Any]:
@@ -713,8 +713,9 @@ def build_app(
         return {"promoted": True, **service_identity(request)}
 
     @app.post("/shutdown")
-    def shutdown(request: Request) -> dict[str, Any]:
+    async def shutdown(request: Request) -> dict[str, Any]:
         authorize_control(request)
+        close_task_streams()
         server = getattr(request.app.state, "uvicorn_server", None)
         if server is not None:
             server.should_exit = True
