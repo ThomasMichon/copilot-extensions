@@ -51,18 +51,24 @@ def capabilities() -> dict[str, Any]:
     return {
         "schema": SCHEMA, "version": 1, "catalog_schema": catalog.SCHEMA,
         "catalog_schema_version": catalog.SCHEMA_VERSION,
-        "operations": ["dehydrate", "rehydrate", "reconcile", "recover", "release-recovery-hold"],
+        "operations": [
+            "dehydrate", "rehydrate", "reconcile", "recover", "release-recovery-hold",
+            "hold", "clear-hold", "policy", "set-mode",
+        ],
         # Automatic post-exit dehydration is supported but policy-gated (default manual);
         # managed entry always hydrates before resume.
         "trigger": ["manual", "automatic-post-exit"], "automatic": True,
         "automatic_policy": {"key": "checkout_dehydration.mode", "default": "manual"},
         "entry_hydration": True,
+        "holds": True,
+        "policy_control": True,
+        "list_projection": True,
         "scope": "clean-managed-linked-checkout-on-recorded-branch",
         "refuses": [
             "anchor-or-unmanaged", "missing-checkout", "branch-mismatch", "detached-head",
             "operation-in-progress", "submodules", "sparse-checkout", "dirty-checkout",
             "hidden-index-flags", "retained-data", "live-session", "mutation-refused",
-            "entry-pending",
+            "entry-pending", "dehydration-hold", "hold-unreadable",
         ],
         "ignored_files": "removed-without-force",
         "materialization": "add-no-checkout-then-config-then-reset",
@@ -73,12 +79,12 @@ def _now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _git(cwd: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+def _git(cwd: Path, *args: str, check: bool = True, timeout: float = 60) -> subprocess.CompletedProcess[str]:
     from . import git_longpaths, git_ops
 
     return git_ops.git(
         "--no-optional-locks", "-c", "core.fsmonitor=false", *git_longpaths.invocation_args(), *args,
-        cwd=cwd, check=check, timeout=60, kill_tree=True, isolated_repository=True,
+        cwd=cwd, check=check, timeout=timeout, kill_tree=True, isolated_repository=True,
     )
 
 
@@ -409,9 +415,12 @@ def _require_no_entry(ledger: Path) -> None:
 
 def plan(worktree_id: str, config: Any) -> dict[str, Any]:
     """Read-only admission check; never writes the catalog."""
+    from . import checkout_hydration_controls
+
     ledger = _ledger(worktree_id, config)
     anchor, _root = _repo(config)
     record = _load(ledger)
+    checkout_hydration_controls.require_not_held(ledger)
     git = _inspect(record, Path(record.worktree_path), anchor)
     return {"schema": SCHEMA, "worktree_id": worktree_id, "admissible": True, "git": git}
 
@@ -466,7 +475,7 @@ def dehydrate(
     locks after catalog publication, immediately before removal; a returned
     refusal code withdraws the entry and raises :class:`HydrationRefused`.
     """
-    from . import checkout_data
+    from . import checkout_data, checkout_hydration_controls
 
     ledger = _ledger(worktree_id, config)
     anchor, root = _repo(config)
@@ -483,12 +492,13 @@ def dehydrate(
             record = _load_admitted(ledger, config)
             entry_path = _entry_location(record, root, worktree_id)
         _require_no_entry(ledger)
+        checkout_hydration_controls.require_not_held(ledger)
         checkout = Path(record.worktree_path)
         git = _inspect(record, checkout, anchor)
         entry: dict[str, Any] = {
             "schema": catalog.SCHEMA, "schema_version": catalog.SCHEMA_VERSION,
             "operation_id": catalog.new_operation_id(), "stage": catalog.STAGE_REMOVING,
-            "prior_state": {"status": record.status, "hydration": catalog.STATE_HYDRATED},
+            "prior_state": checkout_hydration_controls.snapshot_prior_state(record, anchor, git["branch"], config),
             "created_at": _now(),
             "identity": {
                 "repo": record.repo, "worktree_id": worktree_id, "creation_nonce": record.creation_nonce,
@@ -512,6 +522,7 @@ def dehydrate(
                 # Entry publishes its lease before reading the catalog; checking it after
                 # publishing ours means at least one side observes the other.
                 _require_no_entry(ledger)
+                checkout_hydration_controls.require_not_held(ledger)
                 refusal = final_check() if final_check is not None else None
                 if refusal is not None:
                     # Seed staging and entry withdrawal serialize with these locks.

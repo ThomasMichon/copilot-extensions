@@ -736,7 +736,9 @@ def _ineligible(record: Any) -> bool:
     return record.status in ("finalized", "finalizing") or record.kind != "session" or not record.checkout_managed
 
 
-def _final_check(marker: Path, generation: str, ledger: Path) -> Callable[[], str | None]:
+def _final_check(
+    marker: Path, generation: str, ledger: Path, *, repo_name: str | None = None,
+) -> Callable[[], str | None]:
     """Re-gate under dehydrate's lifecycle/admission locks, just before removal.
 
     Seed staging takes the same admission guard, so a seed staged after the
@@ -745,6 +747,8 @@ def _final_check(marker: Path, generation: str, ledger: Path) -> Callable[[], st
     def check() -> str | None:
         from . import tracking
 
+        if repo_name is not None and policy_mode(repo_name) != MODE_AUTOMATIC:
+            return "policy-manual"
         try:
             with _candidate_lock(marker):
                 if _generation(marker) != generation:
@@ -795,7 +799,10 @@ def _process_candidate(marker: Path, config: Any) -> dict[str, Any]:
     if reason is not None:
         return {**result, "outcome": _retain(marker, generation, reason), "reason": reason}
     try:
-        report = hydration.dehydrate(worktree_id, config, final_check=_final_check(marker, generation, ledger))
+        report = hydration.dehydrate(
+            worktree_id, config,
+            final_check=_final_check(marker, generation, ledger, repo_name=config.repo_name),
+        )
     except hydration.HydrationRefused as exc:
         if exc.code in TRANSIENT:
             return {**result, "outcome": _retain(marker, generation, exc.code), "reason": exc.code}
