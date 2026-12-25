@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path, PurePosixPath
@@ -47,6 +48,17 @@ def checker_checkout(root: Path, head: str, base: str, checker: Path, expected: 
     env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
     env.update(GIT_NO_REPLACE_OBJECTS="1", GIT_NO_LAZY_FETCH="1", GIT_TERMINAL_PROMPT="0")
     try:
+        version = run_caller_owned([git, "--version"], cwd=archive.parent, env=env, timeout=5,
+                                   max_stdout_bytes=256, max_stderr_bytes=4096)
+        match = re.match(r"git version (\d+)\.(\d+)(?:\.|\s|$)", str(version.stdout))
+        if version.returncode or match is None or tuple(map(int, match.groups())) < (2, 45):
+            raise RecoveryRefusal("Recovery requires Git 2.45 or newer to disable implicit object fetching")
+        shallow = run_caller_owned(
+            [git, "-C", str(root), "rev-parse", "--is-shallow-repository"],
+            cwd=archive.parent, env=env, timeout=5, max_stdout_bytes=32, max_stderr_bytes=4096,
+        )
+        if shallow.returncode or str(shallow.stdout).strip() != "false":
+            raise RecoveryRefusal("Recovery requires a non-shallow clone with the exact PR head and base")
         blob = run_caller_owned(
             [git, "-C", str(root), "cat-file", "blob", f"{head}:{checker.as_posix()}"],
             cwd=archive.parent, env=env, timeout=10, binary=True,
@@ -63,6 +75,8 @@ def checker_checkout(root: Path, head: str, base: str, checker: Path, expected: 
     except OwnedCleanupError as error:
         settle_native(error, archive.parent)
         raise RecoveryRefusal("Pinned Git pack cleanup was delayed; no PR write attempted") from None
+    except RecoveryRefusal:
+        raise
     except (OSError, ValueError, subprocess.SubprocessError, RuntimeError):
         raise RecoveryRefusal("Cannot pack the exact local PR head and base within the checker budget") from None
 

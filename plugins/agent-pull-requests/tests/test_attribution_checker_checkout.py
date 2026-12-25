@@ -13,9 +13,9 @@ from agent_pull_requests.attribution_checker_executable import trusted_command
 from agent_pull_requests.attribution_recovery_proof import RecoveryRefusal
 
 
-@pytest.mark.parametrize("over_budget", [False, True])
+@pytest.mark.parametrize("scenario", ["complete", "over_budget", "shallow"])
 def test_pack_contains_base_history_and_enforces_streaming_cap(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, over_budget: bool,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenario: str,
 ) -> None:
     root, restored = tmp_path / "source", tmp_path / "isolated"
     root.mkdir()
@@ -41,7 +41,8 @@ def test_pack_contains_base_history_and_enforces_streaming_cap(
     git(root, "init", "--quiet")
     (root / "policy.txt").write_bytes(b"base")
     git(root, "add", "policy.txt")
-    git(root, "commit", "-qm", "base")
+    git(root, "commit", "-qm", "root")
+    git(root, "commit", "-qm", "base", "--allow-empty")
     base = git(root, "rev-parse", "HEAD").decode().strip()
     checker = Path("checker.py")
     code = b"assert True\n"
@@ -51,7 +52,16 @@ def test_pack_contains_base_history_and_enforces_streaming_cap(
     git(root, "commit", "-qm", "head")
     head = git(root, "rev-parse", "HEAD").decode().strip()
     output = tmp_path / "source.pack"
-    if over_budget:
+    if scenario == "shallow":
+        shallow = tmp_path / "shallow"
+        git(tmp_path, "clone", "--quiet", "--depth=2", root.as_uri(), str(shallow))
+        assert git(shallow, "cat-file", "-t", base) == b"commit\n"
+        assert git(shallow, "cat-file", "-t", head) == b"commit\n"
+        with pytest.raises(RecoveryRefusal, match="non-shallow clone"):
+            checkout.checker_checkout(shallow, head, base, checker, code, output)
+        assert not output.exists()
+        return
+    if scenario == "over_budget":
         monkeypatch.setattr(checkout, "CHECKOUT_LIMIT", 16)
         with pytest.raises(RecoveryRefusal, match="within the checker budget"):
             checkout.checker_checkout(root, head, base, checker, code, output)
@@ -91,3 +101,19 @@ def test_native_git_cleanup_refuses_without_dropping_scratch_custody(
     with pytest.raises(custody.CheckerCleanupPending, match="previous checker process"):
         checkout.checker_checkout(*args)
     assert pending == [(error, tmp_path, "")] and len(calls) == 1
+
+
+def test_old_git_is_refused_before_any_repository_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[list[str]] = []
+
+    def run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, 0, "git version 2.44.0\n", "")
+
+    monkeypatch.setattr(checkout, "trusted_command", lambda *a: "/trusted/git")
+    monkeypatch.setattr(checkout, "run_caller_owned", run)
+    with pytest.raises(RecoveryRefusal, match="Git 2.45 or newer"):
+        checkout.checker_checkout(tmp_path, "a" * 40, "b" * 40, Path("checker.py"), b"pass", tmp_path / "pack")
+    assert calls == [["/trusted/git", "--version"]]

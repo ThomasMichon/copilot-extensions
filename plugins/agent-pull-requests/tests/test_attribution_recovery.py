@@ -18,6 +18,7 @@ from agent_pull_requests import attribution_recovery as recovery
 from agent_pull_requests import attribution_recovery_ci
 from agent_pull_requests import protocol_gitea
 from agent_pull_requests.attribution_recovery_proof import RecoveryRefusal
+from agent_pull_requests.attribution_recovery_proof import url_key
 from agent_pull_requests.native_command import run_observation_command
 from agent_pull_requests.protocol_base import ProtocolError, ResolvedToken
 
@@ -43,6 +44,7 @@ jobs:
       REPO: ${{{{ github.repository }}}}
       BASE_SHA: ${{{{ github.event.pull_request.base.sha }}}}
       HEAD_SHA: ${{{{ github.event.pull_request.head.sha }}}}
+      GH_TOKEN: ${{{{ github.token }}}}
     steps:
       - shell: bash
         run: |
@@ -59,6 +61,8 @@ jobs:
             local state="$1" description="$2"
             curl -fsS -X POST \\
               "https://${{GIT_HOST}}/api/v1/repos/${{REPO}}/statuses/${{HEAD_SHA}}" \\
+              -H "Authorization: token ${{GH_TOKEN}}" \\
+              -H "Content-Type: application/json" \\
               -d "$(printf '{{"state":"%s","context":"{_CONTEXT}","description":"%s"}}' "$state" "$description")"
           }}
           if ! "$PYTHON" -I check.py; then
@@ -88,6 +92,11 @@ _ARGS = [
     "--checker", "check.py", "--checker-workflow", _WORKFLOW, "--required-check", _CONTEXT,
     "--checker-image", "sha256:" + "d" * 64,
 ]
+
+
+def test_installation_mount_case_is_not_folded_like_repository_names() -> None:
+    assert url_key("https://FORGE.test/Git/Owner/App/pulls/7") == url_key("https://forge.test/Git/owner/app/pulls/7")
+    assert url_key("https://forge.test/Git/owner/app/pulls/7") != url_key("https://forge.test/git/owner/app/pulls/7")
 
 
 @dataclass
@@ -229,9 +238,10 @@ def forge(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Forge:
     monkeypatch.setattr(cli, "_watch_request", watch)
     monkeypatch.setattr(protocol_gitea, "resolve_driver_token", lambda config: ResolvedToken("synthetic-fixture"))
     monkeypatch.setattr(attribution_recovery_ci, "http_request", instance.raw)
-    monkeypatch.setattr(recovery, "resolve_worktrees_prefix", lambda *a, **k: ["fixture-worktrees"])
+    peer = tmp_path / "installed" / "fixture-worktrees"
+    monkeypatch.setattr(recovery, "resolve_worktrees_prefix", lambda *a, **k: [str(peer)])
     def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
-        if argv[0] == "fixture-worktrees":
+        if argv[0] == str(peer):
             assert argv[1:11] == ["--project", "app", "attribution-prepare", "--json",
                                 "--recovery-opening-head", _OPENING, "--recovery-number", "7",
                                 "--recovery-repo", _REPO]
@@ -342,6 +352,8 @@ def test_write_does_not_retry_or_echo_provider_content(
     ("opening_marker_present", "Original creation acknowledged a source marker"),
     ("symlink_checker", "regular file"), ("unknown_file_type", "regular file"),
     ("skipped_gate", "unique isolated Python failure gate"),
+    ("unauthenticated_status", "unique isolated Python failure gate"),
+    ("excluding_branch_filter", "must explicitly validate pull request description edits"),
     ("ignored_checkout_failure", "unique isolated Python failure gate"),
     ("shell_override", "supported Bash checkout step"),
     ("unspecified_shell", "supported Bash checkout step"),
@@ -426,6 +438,10 @@ def test_refusals_do_not_write(
         forge.object_type = ""
     elif reason == "skipped_gate":
         forge.workflow_bytes = _WORKFLOW_CONTENT.replace('          if ! "$PYTHON"', '          exit 0\n          if ! "$PYTHON"')
+    elif reason == "unauthenticated_status":
+        forge.workflow_bytes = _WORKFLOW_CONTENT.replace('-H "Authorization: token ${GH_TOKEN}"', '-H "Accept: text/plain"')
+    elif reason == "excluding_branch_filter":
+        forge.workflow_bytes = _WORKFLOW_CONTENT.replace("types:", "branches: [main, '!main']\n    types:")
     elif reason == "ignored_checkout_failure":
         forge.workflow_bytes = _WORKFLOW_CONTENT.replace("set -euo pipefail", "set +e")
     elif reason == "shell_override":
@@ -487,6 +503,16 @@ def test_head_change_during_final_worktrees_lookup_refuses_without_a_write(
     forge.change_head_on_final_marker = True
     assert cli.main([*args, "--confirm", "--confirmation", preview["confirmation"]]) == 2
     assert "PR changed during verification" in capsys.readouterr().err
+    assert not forge.writes
+
+
+def test_checkout_local_worktrees_command_is_not_launched(
+    forge: Forge, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(recovery, "resolve_worktrees_prefix", lambda *a, **k: [str(Path.cwd() / "tool.exe")])
+    monkeypatch.setattr(recovery, "run_observation_command", lambda *a, **k: pytest.fail("checkout tool launched"))
+    assert cli.main([*_ARGS, "--opening-event", str(forge.event_path)]) == 2
+    assert "outside the source checkout" in capsys.readouterr().err
     assert not forge.writes
 
 

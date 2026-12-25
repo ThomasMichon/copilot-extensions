@@ -145,7 +145,9 @@ capabilities or host credentials. Supply the immutable image ID of an
 approved, already-installed, volume-free Python and Git image; recovery does not
 pull an image or fall back to host execution. The current PR head must be
 available in the source Git object store with its base for a bounded,
-local pack. Recovery runs the checker from an isolated detached checkout
+local pack. Recovery requires Git 2.45 or newer and a non-shallow clone;
+neither Git nor Worktrees can be launched from the source checkout.
+Recovery runs the checker from an isolated detached checkout
 at its repository path with both revisions available, the PR event, and
 supported non-secret Actions inputs. It refuses custom checker inputs; the
 status publisher's credentials and run URL are not passed to the checker.

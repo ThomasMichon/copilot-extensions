@@ -111,6 +111,10 @@ def _checker_for_status(run: str, context: str) -> str | None:
     if not _SETUP.fullmatch(setup) or _drop_comments(before[functions[0].end():]):
         return None
     status_body = functions[0]["body"]
+    if '-H "Authorization: token ${GH_TOKEN}"' not in status_body or (
+        '-H "Content-Type: application/json"' not in status_body
+    ):
+        return None
     # This supported step explicitly posts failure on the checker's nonzero exit.
     # The status flag comes from the same function's first argument.
     if not re.fullmatch(
@@ -152,7 +156,7 @@ def checker_code(
     types, branches = trigger.get("types"), trigger.get("branches")
     if (
         not isinstance(types, list) or "edited" not in types
-        or (branches is not None and (not isinstance(branches, list) or config.default_branch not in branches))
+        or (branches is not None and branches != [config.default_branch])
         or "branches-ignore" in trigger
     ):
         raise RecoveryRefusal("Trusted workflow must explicitly validate pull request description edits")
@@ -185,7 +189,9 @@ def checker_code(
                 "GH_TOKEN": "${{ github.token }}",
                 "RUN_URL": "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}",
             }
-            if any(key not in trusted_env and opaque.get(key) != value for key, value in bindings.items()):
+            if bindings.get("GH_TOKEN") != opaque["GH_TOKEN"] or any(
+                key not in trusted_env and opaque.get(key) != value for key, value in bindings.items()
+            ):
                 raise RecoveryRefusal("Required attribution workflow declares unsupported checker inputs")
             matches.append(_checker_for_status(run, context))
     if matches != [checker.as_posix()]:

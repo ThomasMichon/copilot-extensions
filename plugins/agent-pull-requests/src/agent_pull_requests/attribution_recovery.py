@@ -95,6 +95,9 @@ def _marker(
             args, prefix_factory=(None if args.worktrees_command else args.prefix_factory),
             include_project=False,
         )
+        command = Path(prefix[0])
+        if not command.is_absolute() or command.resolve().is_relative_to(root):
+            raise RecoveryRefusal("Use a trusted absolute Worktrees executable outside the source checkout")
         proc = run_observation_command(
             [*prefix, "--project", project, "attribution-prepare", "--json",
              "--recovery-opening-head", opening_head,
@@ -103,6 +106,8 @@ def _marker(
             cwd=root, timeout=30, max_stdout_bytes=8192,
         )
         prepared = mapping(json.loads(proc.stdout)) if proc.returncode == 0 else {}
+    except RecoveryRefusal:
+        raise
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
         raise RecoveryRefusal("Selected Worktrees runtime cannot prepare a recovery marker") from None
     marker = prepared.get("marker")

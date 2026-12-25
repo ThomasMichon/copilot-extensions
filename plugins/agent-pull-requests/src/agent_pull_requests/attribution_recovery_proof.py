@@ -18,7 +18,6 @@ from .repo_config import (
 )
 from .standalone_worktree import (
     _normalized_pr_entries,
-    canonical_provider_authority,
     find_local_worktree_record,
 )
 
@@ -65,7 +64,16 @@ def url_key(value: object) -> tuple[str, str, str]:
     parsed = urlsplit(value)
     if parsed.scheme != "https" or parsed.username or parsed.password or parsed.query or parsed.fragment:
         return "", "", ""
-    return parsed.scheme, parsed.netloc.casefold(), parsed.path.rstrip("/").casefold()
+    parts = parsed.path.rstrip("/").rsplit("/", 4)
+    if len(parts) != 5 or parts[3] != "pulls":
+        return "", "", ""
+    mount, owner, name, kind, number = parts
+    return parsed.scheme, parsed.netloc.casefold(), "/".join((mount, owner.casefold(), name.casefold(), kind, number))
+
+
+def _gitea_endpoint(value: str) -> tuple[str, str, str]:
+    url = urlsplit(value)
+    return url.scheme.casefold(), url.netloc.casefold(), url.path.rstrip("/")
 
 
 def target_url(config: ResolvedRepoConfig, repo: str, number: int) -> str:
@@ -93,8 +101,7 @@ def source_record(
     )
     if (
         protocol != "gitea" or not slug or slug.casefold() != config.repo.casefold()
-        or canonical_provider_authority("gitea", api)
-        != canonical_provider_authority("gitea", config.api_base)
+        or _gitea_endpoint(api) != _gitea_endpoint(config.api_base)
     ):
         raise RecoveryRefusal("Source checkout is not bound to the selected forge repository")
     return root, record_path, record
