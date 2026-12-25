@@ -11,7 +11,7 @@ from typing import Any
 import pytest
 
 from agent_worktrees import attribution_prepare_cli as cli
-from agent_worktrees import config as cfg, git_ops, pr_creation_state, pr_publication_state, pr_publish, root_chain, tracking
+from agent_worktrees import config as cfg, git_ops, pr_publication_state, root_chain, tracking
 from agent_worktrees.providers import attribution
 from agent_worktrees.providers.base import PRScope
 from agent_worktrees.providers.gitea import GiteaProvider
@@ -164,9 +164,10 @@ def test_recovery_marker_uses_only_the_proven_opening_head(
         state="open", repo="example/app", provider="gitea", number=7, url=url,
         attribution_mode="true", attribution_explicit=True,
         creation={
-            "unattributed_opening_policy": "plaintext",
+            "opening_policy": "plaintext",
             "unattributed_opening_head": "a" * 40,
-            "unattributed_opening_number": "7", "unattributed_opening_url": url,
+            "opening_number": "7", "opening_url": url, "opening_worktree": "private-tree",
+            "opening_machine": "private-machine",
         },
     ))
     monkeypatch.chdir(tmp_path)
@@ -184,6 +185,12 @@ def test_recovery_marker_uses_only_the_proven_opening_head(
         assert attribution.parse_marker(result["marker"]) == {
             "worktree": "private-tree", "machine": "private-machine", "head": head,
         }
+        record.prs[0].number = args.recovery_number = 8
+        record.prs[0].url = "https://forge.example.test/example/app/pulls/8"
+        assert cli.cmd_attribution_prepare(args) == 1
+        assert "PR-specific plaintext policy" in capfd.readouterr().out
+        record.prs[0].number = args.recovery_number = 7
+        record.prs[0].url = url
         record.prs[0].creation = {}
         assert cli.cmd_attribution_prepare(args) == 1
         assert "PR-specific plaintext policy" in capfd.readouterr().out
@@ -223,46 +230,13 @@ def test_unattributed_create_receipt_is_retained_only_for_the_acknowledged_openi
     saved = tracking.load_record(record.yaml_path)
     assert saved is not None
     receipt = saved.prs[0].creation
+    expected = {
+        "opening_number": "7", "opening_url": url, "opening_policy": "plaintext",
+        "opening_worktree": record.worktree_id, "opening_machine": saved.execution_machine,
+    }
     if observed_head == "a" * 40 and stored_body == "original description":
-        assert receipt == {
-            "unattributed_opening_head": observed_head,
-            "unattributed_opening_number": "7",
-            "unattributed_opening_url": url,
-            "unattributed_opening_policy": "plaintext",
-        }
-    else:
-        assert not receipt
-
-
-def test_original_reservation_proves_opening_policy_but_not_a_later_mode_change(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
-) -> None:
-    record, config = fixture(True)
-    record.worktree_path = str(tmp_path)
-    config.repo_name = record.repo
-    path = tmp_path / "private-tree.yaml"
-    monkeypatch.setattr(cfg, "tracking_dir", lambda *a: tmp_path)
-    tracking.save_record(record, path)
-    record = tracking.load_record(path)
-    settings = cfg.PRConfig(enabled=True, provider="gitea", api_base="https://forge.example.test")
-    target = tracking.PRRecord(state="creating", branch="topic", repo="example/app", provider="gitea")
-    tracking.stamp_frozen_attribution(target, attribution=True, explicit=True)
-    record.prs.append(target)
-    monkeypatch.setattr(pr_publish, "push_identity", lambda *a, **k: "fixture-push-identity")
-    pr_creation_state.reserve(record, target, "origin", settings)
-    tracking.save_record(record, path)
-    pr_creation_state.start_publication(
-        record, target, remote="origin", source_ref=record.branch, head_sha="a" * 40, base_sha="b" * 40,
-    )
-    from agent_worktrees.providers.base import PullResult
-
-    pr_publication_state.persist_pull(
-        config, record, target, PullResult(url="https://forge.example.test/example/app/pulls/7", number=7),
-        head_sha="a" * 40, marker_published=True, session="",
-    )
-    assert pr_creation_state.opening_plaintext_was_reserved(tracking.load_record(path), target)
-    target.attribution_mode = "codename"
-    assert not pr_creation_state.opening_plaintext_was_reserved(record, target)
+        expected["unattributed_opening_head"] = observed_head
+    assert receipt == expected
 
 
 def test_empty_tagged_body_has_no_leading_blank_lines(monkeypatch: pytest.MonkeyPatch) -> None:

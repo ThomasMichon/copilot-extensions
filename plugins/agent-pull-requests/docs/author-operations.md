@@ -146,9 +146,9 @@ visibility, and one active PR claim on the selected worktree.
 <PR command> attribution recover --repo project/repository --number 42 --worktree <exact-id> --checker-workflow .gitea/workflows/metadata.yml --required-check checks/metadata --checker tools/check-pr-attribution.py --checker-image sha256:<local-image-id> --worktrees-command <Worktrees command> --confirm --expected-revision <preview-revision> --confirmation <preview-confirmation>
 ```
 
-Recovery requires the Worktrees creation reservation or native creation
-receipt to prove that this PR selected plaintext when opened. It does not
-trust a backfilled flag or the repository's default as proof of that decision.
+Recovery requires the Worktrees native opening receipt to prove that the
+exact PR selected plaintext when opened. It does not trust a branch-only
+reservation, backfilled flag or repository default as proof of that decision.
 Opt-out and codename modes are never upgraded to plaintext. The opening head and original marker absence
 come from an acknowledged Worktrees creation record or a trusted, previously
 retained native `pull_request` **opened** event passed with `--opening-event

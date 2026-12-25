@@ -188,8 +188,8 @@ def prove(
     candidates: list[tuple[str, str, str]] = []
     if stored_head is not None:
         if (
-            creation.get("unattributed_opening_number") != str(number)
-            or url_key(creation.get("unattributed_opening_url")) != expected_url
+            creation.get("opening_number") != str(number) or creation.get("opening_policy") != "plaintext"
+            or url_key(creation.get("opening_url")) != expected_url
         ):
             raise RecoveryRefusal("Worktree creation receipt is bound to another PR")
         head = sha(stored_head)

@@ -225,13 +225,9 @@ def cmd_attribution_prepare(args: argparse.Namespace) -> int:
             return 0
         root = Path(record.worktree_path).resolve()
         if recovery_head is not None:
-            from .pr_creation_state import opening_plaintext_was_reserved
-
             assert isinstance(recovery_repo, str)
             if cwd.resolve() != root or config.default_repo.pr.source_attribution is not True:
                 raise ValueError("recovery marker requires the exact source root and plaintext policy")
-            if not record.execution_machine:
-                raise ValueError("recovery marker requires recorded execution machine identity")
             matches = [
                 pr for pr in record.prs
                 if pr.repo.casefold() == recovery_repo.casefold() and pr.number == recovery_number
@@ -240,18 +236,21 @@ def cmd_attribution_prepare(args: argparse.Namespace) -> int:
             if len(matches) != 1:
                 raise ValueError("recovery marker requires one exact open tracked PR")
             pr = matches[0]
+            opening_machine = pr.creation.get("opening_machine", "")
             stamped = (
                 pr.attribution_mode == "true" and pr.attribution_explicit
-                and pr.creation.get("unattributed_opening_policy") == "plaintext"
-                and pr.creation.get("unattributed_opening_head") == recovery_head
-                and pr.creation.get("unattributed_opening_number") == str(recovery_number)
-                and pr.creation.get("unattributed_opening_url") == pr.url
+                and pr.creation.get("opening_policy") == "plaintext"
+                and pr.creation.get("opening_number") == str(recovery_number)
+                and pr.creation.get("opening_url") == pr.url
+                and pr.creation.get("opening_worktree") == record.worktree_id
+                and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,255}", opening_machine) is not None
+                and pr.creation.get("unattributed_opening_head", recovery_head) == recovery_head
             )
-            if not stamped and not opening_plaintext_was_reserved(record, pr):
+            if not stamped:
                 raise ValueError("recovery marker requires PR-specific plaintext policy from original creation")
             # The opening session is not inferred from the session doing the repair.
             marker = attribution.build_marker(
-                record.worktree_id, machine=record.execution_machine, head=recovery_head,
+                record.worktree_id, machine=opening_machine, head=recovery_head,
             )
             print(json.dumps({"version": 1, "marker": marker, "attributed": True, "opening_plaintext": True}))
             return 0

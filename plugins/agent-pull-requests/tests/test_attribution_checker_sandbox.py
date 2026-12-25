@@ -10,6 +10,7 @@ from typing import Any
 
 import pytest
 
+from agent_procutil.owned_process import OwnedCleanupError
 from agent_pull_requests import attribution_checker_sandbox as sandbox
 from agent_pull_requests.attribution_recovery_proof import RecoveryRefusal
 
@@ -54,3 +55,34 @@ def test_checker_never_mounts_host_state_or_uses_network(
     assert base64.b64decode(packet["code"]) == b"pass"
     if behavior == "timeout":
         assert calls[2][0][3:] == ["rm", "--force", flags[flags.index("--name") + 1]]
+
+
+@pytest.mark.parametrize("stage", ["inspect", "run", "remove"])
+def test_owned_cleanup_settles_before_another_docker_call(
+    monkeypatch: pytest.MonkeyPatch, stage: str,
+) -> None:
+    flow: list[str] = []
+
+    def settle(deadline: float) -> None:
+        flow.append("settled")
+
+    def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        cmd = argv[3]
+        flow.append(cmd)
+        if cmd == "image" and stage == "inspect" or cmd == "run" and stage == "run":
+            raise OwnedCleanupError(None, cleanup_retry=settle)
+        if cmd == "run":
+            raise subprocess.TimeoutExpired(argv, 30)
+        if cmd == "rm" and stage == "remove":
+            raise OwnedCleanupError(None, cleanup_retry=settle)
+        return subprocess.CompletedProcess(argv, 0, "linux null", "")
+
+    monkeypatch.setattr(shutil, "which", lambda name: "/fixture/docker")
+    monkeypatch.setattr(sandbox, "run_caller_owned", run)
+    with pytest.raises(RecoveryRefusal):
+        sandbox.check_isolated(_IMAGE, b"pass", {})
+    assert flow == {
+        "inspect": ["image", "settled"],
+        "run": ["image", "run", "settled", "rm"],
+        "remove": ["image", "run", "rm", "settled"],
+    }[stage]

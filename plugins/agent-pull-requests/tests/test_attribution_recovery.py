@@ -294,8 +294,7 @@ def test_refusals_do_not_write(
     elif reason in ("ambiguous", "released"):
         forge.record["prs"][0]["creation"] = {
             "unattributed_opening_head": _HEAD if reason == "ambiguous" else _OPENING,
-            "unattributed_opening_number": "7",
-            "unattributed_opening_url": _URL,
+            "opening_number": "7", "opening_policy": "plaintext", "opening_url": _URL,
         }
         if reason == "released":
             forge.record["resources"][0]["state"] = "released"
@@ -335,8 +334,8 @@ def test_closed_circuit_managed_creation_receipt_can_supply_opening_head(
     forge: Forge, capsys: pytest.CaptureFixture[str],
 ) -> None:
     forge.record["prs"][0]["creation"] = {
-        "unattributed_opening_head": _OPENING, "unattributed_opening_number": "7",
-        "unattributed_opening_url": _URL,
+        "unattributed_opening_head": _OPENING, "opening_number": "7", "opening_policy": "plaintext",
+        "opening_url": _URL,
     }
     forge.save_record()
     assert cli.main(_ARGS) == 0

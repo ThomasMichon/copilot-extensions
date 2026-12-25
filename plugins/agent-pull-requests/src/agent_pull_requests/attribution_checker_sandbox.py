@@ -10,11 +10,12 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 import uuid
 from pathlib import Path
 from typing import Any
 
-from agent_procutil.owned_process import run_caller_owned
+from agent_procutil.owned_process import OwnedCleanupError, run_caller_owned
 
 from .attribution_recovery_proof import RecoveryRefusal
 
@@ -46,10 +47,19 @@ def check_isolated(image: str, code: bytes, event: dict[str, Any]) -> str:
             env["SystemRoot"] = os.environ["SystemRoot"]
 
         def docker_call(*args: str, input_text: str | None = None, timeout: int = 15) -> subprocess.CompletedProcess[Any]:
-            return run_caller_owned(
-                [docker, "--host", endpoint, *args], input_text=input_text, cwd=Path(directory),
-                env=env, timeout=timeout, max_stdout_bytes=8192, max_stderr_bytes=8192,
-            )
+            try:
+                return run_caller_owned(
+                    [docker, "--host", endpoint, *args], input_text=input_text, cwd=Path(directory),
+                    env=env, timeout=timeout, max_stdout_bytes=8192, max_stderr_bytes=8192,
+                )
+            except OwnedCleanupError as error:
+                while True:
+                    try:
+                        error.retry_cleanup(deadline=time.monotonic() + 2)
+                        break
+                    except (OSError, RuntimeError, subprocess.SubprocessError, ValueError):
+                        time.sleep(1)
+                raise RecoveryRefusal("Docker process cleanup was delayed") from None
 
         try:
             inspect = docker_call("image", "inspect", "--format", "{{.Os}} {{json .Config.Volumes}}", image)

@@ -81,19 +81,24 @@ def persist_pull(
         current.pr_revision += 1
         missing_source = getattr(pull, "opening_attribution_absent", None) is True
         if (
-            missing_source and marker_published
+            current.provider == "gitea" and marker_published
             and current.attribution_mode == "true" and current.attribution_explicit
-            and getattr(pull, "head_sha", None) == head_sha
-            and len(head_sha) == 40 and all(ch in "0123456789abcdef" for ch in head_sha)
-            and head_sha != "0" * 40 and pull.number and pull.url
+            and pull.number and pull.url and fresh.execution_machine
         ):
             current.creation = {
                 **current.creation,
-                "unattributed_opening_head": head_sha,
-                "unattributed_opening_number": str(pull.number),
-                "unattributed_opening_url": pull.url,
-                "unattributed_opening_policy": "plaintext",
+                "opening_number": str(pull.number),
+                "opening_url": pull.url,
+                "opening_policy": "plaintext",
+                "opening_worktree": fresh.worktree_id,
+                "opening_machine": fresh.execution_machine,
             }
+            if (
+                missing_source and getattr(pull, "head_sha", None) == head_sha
+                and len(head_sha) == 40 and all(ch in "0123456789abcdef" for ch in head_sha)
+                and head_sha != "0" * 40
+            ):
+                current.creation["unattributed_opening_head"] = head_sha
         if marker_published and not missing_source:
             current.attribution_head = head_sha
         if not fresh.parent_session and session:
