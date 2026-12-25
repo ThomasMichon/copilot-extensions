@@ -1,0 +1,9 @@
+{
+  "comment": "Stage a pinned CPU-query native runtime without installing model dependencies by default",
+  "changes": [
+    {
+      "plugin": "services/index",
+      "type": "patch"
+    }
+  ]
+}

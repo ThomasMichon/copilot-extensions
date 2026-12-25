@@ -165,6 +165,32 @@ def test_first_touch_final_path_snapshot_and_completion(case: StagingCase, monke
         assert not (case.root / forbidden).exists()
 
 
+def test_cpu_query_stage_binds_engine_wheel_and_requires_locked_inference(case: StagingCase) -> None:
+    wheels._make_wheel(
+        case.bundle, "agent-index-engine", "0.1.0.dev1",
+        ["agent-index", "torch", "sentence-transformers"],
+    )
+    wheels._save(case.bundle, wheels.build_descriptor(
+        case.bundle, source_commit=wheels.COMMIT, profile="cpu-query",
+    ))
+    with pytest.raises(CandidateError, match="pin inference dependencies"):
+        stage(case, profile="cpu-query")
+    assert not case.root.exists()
+    assert case.calls == []
+    with case.build.third_party_lock.open("a", encoding="utf-8") as lock:
+        for package in ("torch", "sentence-transformers"):
+            lock.write(f"{package}==2.0 --hash=sha256:" + "a" * 64 + "\n")
+
+    result = stage(case, profile="cpu-query")
+    assert result["state"] == "staged"
+    assert any("agent_index_engine-" in item for item in case.calls[2][0])
+    assert json.loads(case.calls[3][1]["STAGING_EXPECTED_PINS"])["agent-index-engine"] == "0.1.0.dev1"
+    assert case.calls[3][0][-1] == staging._PROBE + staging._CPU_QUERY_PROBE
+    assert inspect_candidates(case.root, host_config_path=case.host)["candidates"][0]["state"] == "staged"
+    assert stage(case, profile="cpu-query")["state"] == "already_staged"
+    assert len(case.calls) == 4
+
+
 def test_exact_replay_keeps_completed_slot_bytes(case: StagingCase) -> None:
     first = stage(case)
     before = tree(Path(first["slot"]))

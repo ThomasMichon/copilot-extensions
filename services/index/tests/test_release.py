@@ -164,6 +164,30 @@ def test_canonical_versions_and_artifact_order(bundle: Path, descriptor: dict[st
     assert result == build_descriptor(bundle, source_commit=COMMIT)
 
 
+def test_cpu_query_descriptor_cannot_opt_in_default_or_fleet_consumers(bundle: Path) -> None:
+    _make_wheel(
+        bundle, "agent-index-engine", "0.1.0.dev1",
+        ["agent-index", "torch", "sentence-transformers"],
+    )
+    descriptor = build_descriptor(bundle, source_commit=COMMIT, profile="cpu-query")
+    assert descriptor["schema_version"] == 2
+    assert descriptor["profile"] == "cpu-query"
+    assert {item["distribution"] for item in descriptor["artifacts"]} == {
+        *VERSIONS, "agent-index-engine",
+    }
+    path = _save(bundle, descriptor)
+    assert verify_descriptor(path, expected_source_commit=COMMIT, profile="cpu-query") == descriptor
+    for profile in ("native", "fleet"):
+        with pytest.raises(ReleaseError):
+            verify_descriptor(path, expected_source_commit=COMMIT, profile=profile)
+
+
+def test_cpu_query_requires_engine_owned_inference_dependencies(bundle: Path) -> None:
+    _make_wheel(bundle, "agent-index-engine", "0.1.0.dev1", ["agent-index", "torch"])
+    with pytest.raises(ReleaseError, match="declare its core and inference requirements"):
+        build_descriptor(bundle, source_commit=COMMIT, profile="cpu-query")
+
+
 @pytest.mark.parametrize("commit", ["a" * 39, "a" * 41, "A" * 40, "g" * 40, "", None, 1])
 def test_commit_is_strict(bundle: Path, descriptor: dict[str, Any], commit: object) -> None:
     with pytest.raises(ReleaseError):
