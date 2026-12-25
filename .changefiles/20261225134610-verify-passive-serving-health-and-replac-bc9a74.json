@@ -1,0 +1,9 @@
+{
+  "comment": "Verify passive serving health and replacement readiness as a shared read budget recovers.",
+  "changes": [
+    {
+      "plugin": "services/pr",
+      "type": "patch"
+    }
+  ]
+}
