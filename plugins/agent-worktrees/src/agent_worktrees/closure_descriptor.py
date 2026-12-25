@@ -290,8 +290,20 @@ def assemble_closure_descriptor(
     `cleanup_disposition` itself, which defers GONE to its caller).
     """
     S = git_ops.WorktreeState
+    own_open_pr = (
+        info.state not in (S.GONE, S.DEHYDRATED, S.UNKNOWN)
+        and not info.branch_drift
+        and any(pr.state in ("open", "active") and pr.number for pr in rec.prs)
+    )
+    # The managed publication branch can land while the local branch has no
+    # unique commits of its own.
     upstream_complete = (
         disposition.bucket == "clean" or info.state == S.COMPLETED
+        or (
+            info.state in (S.UNUSED, S.CONVO) and info.dirty == 0
+            and not info.branch_drift and not rec.has_live_pr()
+            and any(pr.state == "merged" for pr in rec.prs)
+        )
     )
 
     blockers: list[dict[str, Any]] = []
@@ -348,16 +360,21 @@ def assemble_closure_descriptor(
         and not blockers
         and disposition.cleanable
         and info.state != S.ACTIVE
+        and not own_open_pr
     )
 
     base_label = _BASE_STATE_LABELS.get(info.state, "UNKNOWN")
-    if info.state == S.COMPLETED:
+    if own_open_pr:
+        label = "PR"
+    elif upstream_complete:
         label = "FINAL" if final else "MERGED"
     else:
         label = base_label
 
     if final:
         style = "final"
+    elif label == "PR":
+        style = "pr"
     elif info.state == S.ACTIVE:
         style = "active"
     elif label == "MERGED":

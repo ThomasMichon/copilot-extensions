@@ -213,6 +213,43 @@ def test_cached_evidence_never_upgrades_to_final_on_any_surface(
     assert picker_row["state"] == "MERGED"
 
 
+@pytest.mark.parametrize(("git_state", "pr_state", "number", "expected"), [
+    ("wip", None, None, "WIP"),
+    ("wip", "creating", None, "WIP"),
+    ("wip", "open", 17, "PR"),
+    ("wip", "closed", 17, "WIP"),
+    ("dirty", "open", 17, "PR"),
+    ("unused", "open", 17, "PR"),
+    ("unused", "merged", 17, "FINAL"),
+])
+def test_own_pr_lifecycle_agrees_across_surfaces(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    git_state: str, pr_state: str | None, number: int | None, expected: str,
+) -> None:
+    prs = [tracking.PRRecord(state=pr_state, branch="pr/topic", number=number)] if pr_state else []
+    rec = _rec(status="active", prs=prs)
+    state = git_ops.WorktreeState(git_state)
+    info = git_ops.WorktreeStateInfo(state=state, fetch_requested=True)
+    row = m._worktree_to_dict(rec, state_info=info)
+    assert row["state"] == git_state
+    assert row["closure"]["display"]["label"] == expected
+    assert row["closure"].get("downstream_obligations") is None
+    if expected == "PR":
+        assert row["closure"]["action"]["disposition"] != "safe"
+
+    ns = _wire_mux(monkeypatch, rec, state=state, fetch_requested=True)
+    assert m.cmd_status_segment(ns) == 0
+    assert capsys.readouterr().out.lstrip("[").split(" ", 1)[0].rstrip("]\n") == expected
+    picker_row = derive.norm(row, "host", "wsl")
+    assert picker_row["state"] == expected
+    if expected == "PR":
+        assert picker_row["state_style"] == "pr"
+        row["session_lock_live"] = True
+        live_row = derive.norm(row, "host", "wsl")
+        assert live_row["state"] == "PR"
+        assert derive.bucket([live_row]) == ([live_row], [], [])
+
+
 def test_explicit_finalize_is_stable_across_cached_surfaces_and_attached_shell(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -230,7 +267,8 @@ def test_explicit_finalize_is_stable_across_cached_surfaces_and_attached_shell(
         assert m.cmd_status_segment(ns) == 0
         assert capsys.readouterr().out.strip() == "[FINAL]"
         picker_row = derive.norm(
-            {**row, "mux_session": True, "mux_attached": True}, "host", "wsl",
+            {**row, "mux_session": True, "mux_attached": True, "session_lock_live": True},
+            "host", "wsl",
         )
         assert picker_row["state"] == "FINAL"
         assert picker_row["state_style"] == "final"
@@ -238,7 +276,7 @@ def test_explicit_finalize_is_stable_across_cached_surfaces_and_attached_shell(
     rec.status = "active"
     reopened = m._worktree_to_dict(rec, state_info=info)
     assert derive.norm(
-        {**reopened, "mux_session": True}, "host", "wsl",
+        {**reopened, "session_lock_live": True}, "host", "wsl",
     )["state"] == "ACTIVE"
 
 
@@ -251,7 +289,7 @@ def test_truncated_finalized_display_never_overrides_live_picker() -> None:
     )
     del row["closure"]["display"]["settled_sessions"]
     assert not prune.interpret_descriptor_payload(row["closure"])["supported"]
-    assert derive.norm({**row, "mux_session": True}, "host", "wsl")["state"] == "ACTIVE"
+    assert derive.norm({**row, "session_lock_live": True}, "host", "wsl")["state"] == "ACTIVE"
 
 
 def test_descriptor_interpreters_share_acceptance_contract() -> None:

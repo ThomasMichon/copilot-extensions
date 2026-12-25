@@ -94,7 +94,7 @@ def test_qualified_source_does_not_change_parent_git_or_cleanup(
 
 @pytest.mark.parametrize("where", ["parent", "descendant"])
 @pytest.mark.parametrize("source", ["claim", "record"])
-def test_open_pr_on_parent_or_descendant(
+def test_downstream_open_pr_is_evidence_not_a_status(
     publish: _Publish, where: str, source: str,
 ) -> None:
     claims = [_pr_claim()] if source == "claim" else []
@@ -105,8 +105,16 @@ def test_open_pr_on_parent_or_descendant(
         root = _record("root", claims=[_edge("child")])
         publish(_record("child", claims=claims, prs=prs))
     result = downstream.project(root, root.git_state)
+    if where == "parent" and source == "record":
+        assert result is None
+        return
     assert result is not None
-    assert result["open_pr"] and result["confirmed"] and result["label"] == "PR*"
+    assert result["open_pr"] and result["confirmed"] and result["label"] is None
+    info = git_ops.WorktreeStateInfo(git_ops.WorktreeState.COMPLETED, fetch_requested=True)
+    row = cli._worktree_to_dict(root, state_info=info)
+    assert row["closure"]["claims"] == {"held": 1}
+    assert row["closure"]["downstream_obligations"]["open_pr"]
+    assert derive._state(row) == "MERGED"
 
 
 def test_cross_project_grandchild_resolves_without_mistaking_diamond_for_cycle(

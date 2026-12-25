@@ -13,7 +13,7 @@ from .git_state_types import WorktreeState, WorktreeStateInfo
 
 _MAX_CLAIM_EDGES = 128
 QUALIFIED_STYLES = {
-    "DIRTY*": "dirty", "WIP*": "wip", "PR*": "merged-blocked", "MERGED*": "merged-blocked",
+    "DIRTY*": "dirty", "WIP*": "wip", "MERGED*": "merged-blocked",
 }
 _Key = tuple[str, str, str]
 
@@ -59,8 +59,6 @@ class _Evidence:
                 label = "DIRTY*"
             elif self.unmerged:
                 label = "WIP*"
-            elif self.open_pr:
-                label = "PR*"
             elif self.unknown:
                 label = "MERGED*"
         return {
@@ -121,7 +119,7 @@ class Observation:
         self, record: tracking.WorktreeRecord, state: str | None,
     ) -> DownstreamProjection | None:
         """Walk unsettled claims once per target, with an edge budget and cycle guard."""
-        evidence = _Evidence(open_pr=record.has_live_pr())
+        evidence = _Evidence()
         root = _key(record)
         machine = root[0]
         path = {root}
@@ -167,7 +165,7 @@ class Observation:
             evidence.inspect(child, self._states.get(child_key))
             path.add(child_key)
             frames.append((child_key, iter(child.resources)))
-        return evidence.project(state) if edges or evidence.open_pr else None
+        return evidence.project(state) if edges else None
 
 
 def project(

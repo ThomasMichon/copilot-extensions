@@ -12,6 +12,7 @@ from textual.geometry import Region, Size
 from textual.widget import Widget
 
 from .deferred_row import DeferredRow
+from .derive import in_active_section
 from .engine_footer import PickerFooterMixin
 from .engine_helpers import (
     C_BAND, C_BTN_SEL, C_DIM, C_DISABLED, C_ENV, C_FAINT, C_HINT, C_HINT_ON, C_LABEL,
@@ -446,7 +447,7 @@ class PickerScreenRenderingMixin(PickerNavigationRenderingMixin, PickerFooterMix
             secs = {label: len(rows) for label, rows in sections}
             rows = [row for label, items in sections if not label.startswith(("Owned", "Unowned"))
                     for row in items]
-            a = sum(row["state"] == "ACTIVE" for row in rows)
+            a = sum(in_active_section(row) for row in rows)
             c = sum(row["state"] in ("FINAL", "MERGED") for row in rows)
             r = len(rows) - a - c
             u = sum(n for lbl, n in secs.items() if lbl.startswith("Unowned"))

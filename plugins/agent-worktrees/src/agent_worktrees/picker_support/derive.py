@@ -150,6 +150,8 @@ def _state(w: dict[str, Any]) -> str:
     interpreted = prune.interpret_descriptor_payload(w.get("closure"))
     if interpreted.get("finalized_display"):
         return "FINAL"
+    if interpreted["supported"] and interpreted["label"] == "PR":
+        return "PR"
     # A live process owns the worktree regardless of a cached or concurrently
     # derived git/tracking state. Check this before the explicit ``state`` field
     # so a first-paint WIP/FINAL cannot hide a live PID lock.
@@ -167,6 +169,8 @@ def _state(w: dict[str, Any]) -> str:
     if st:
         if st == "active" and lock_observed:
             return "UNKNOWN"
+        if st in ("unused", "convo") and interpreted["label"] in ("FINAL", "MERGED"):
+            return interpreted["label"]
         # Conversation-only refinement: an UNUSED worktree whose session held
         # turns is not idle -- it's CONVO.
         if st == "unused" and w.get("turn_count", 0) > 0:
@@ -586,7 +590,7 @@ def for_source(wts: list[dict[str, Any]], source_id: str | None) -> tuple[list[d
 # so a renderer can present them as a unit (sibling summary + an aggregate
 # attention flag). Kept pure + additive; the visual indented sub-row nesting is a
 # separate engine change.
-_PAIR_ATTENTION_STATES = frozenset({"WIP", "DIRTY", "ORPHAN"})
+_PAIR_ATTENTION_STATES = frozenset({"PR", "WIP", "DIRTY", "ORPHAN"})
 
 
 def _pair_wants_attention(row: dict[str, Any]) -> bool:
