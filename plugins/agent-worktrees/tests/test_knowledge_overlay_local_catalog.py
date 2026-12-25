@@ -216,7 +216,16 @@ def test_compose_projects_present_harness_local_plugin(
 
 @pytest.mark.parametrize(
     "manifest_state",
-    ["missing", "malformed_json", "missing_name", "missing_plugins", "non_list_plugins"],
+    [
+        "missing",
+        "malformed_json",
+        "missing_name",
+        "missing_plugins",
+        "non_list_plugins",
+        "null_plugin_entry",
+        "null_plugin_name",
+        "empty_plugin_name",
+    ],
 )
 def test_compose_fails_closed_when_harness_local_catalog_is_unreadable_or_malformed(
     tmp_path: Path, manifest_state: str,
@@ -250,6 +259,9 @@ def test_compose_fails_closed_when_harness_local_catalog_is_unreadable_or_malfor
             "missing_name": json.dumps({"plugins": []}),
             "missing_plugins": json.dumps({"name": "harness-local"}),
             "non_list_plugins": json.dumps({"name": "harness-local", "plugins": {}}),
+            "null_plugin_entry": json.dumps({"name": "harness-local", "plugins": [None]}),
+            "null_plugin_name": json.dumps({"name": "harness-local", "plugins": [{"name": None}]}),
+            "empty_plugin_name": json.dumps({"name": "harness-local", "plugins": [{"name": "   "}]}),
         }
         manifest.write_text(payloads[manifest_state], encoding="utf-8")
 

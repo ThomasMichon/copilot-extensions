@@ -235,11 +235,12 @@ def _localized_marketplace(definition: dict[str, Any], knowledge_path: Path) -> 
 
 
 def _has_valid_plugins_list(marketplace_dir: Path) -> bool:
-    """Confirm the manifest explicitly declares a JSON array ``plugins`` field.
+    """Confirm the manifest declares a valid JSON array of named plugin entries.
 
     ``plugin_resolve.marketplace.load_marketplace()`` returns an empty catalog
-    even when ``plugins`` is missing or non-list; require an explicit list so
-    malformed manifests fail closed instead of looking like confirmed absence.
+    when ``plugins`` is missing or non-list and silently skips malformed items;
+    require every entry to carry a nonempty string ``name`` so malformed
+    manifests fail closed instead of looking like confirmed absence.
     """
     manifest_path = marketplace_manifest_path(marketplace_dir)
     if manifest_path is None:
@@ -248,7 +249,17 @@ def _has_valid_plugins_list(marketplace_dir: Path) -> bool:
         data = json.loads(manifest_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return False
-    return isinstance(data, dict) and isinstance(data.get("plugins"), list)
+    if not isinstance(data, dict):
+        return False
+    raw_plugins = data.get("plugins")
+    if not isinstance(raw_plugins, list):
+        return False
+    return all(
+        isinstance(item, dict)
+        and isinstance(item.get("name"), str)
+        and bool(item["name"].strip())
+        for item in raw_plugins
+    )
 
 
 def _harness_local_marketplace_catalog(
