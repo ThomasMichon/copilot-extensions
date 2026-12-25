@@ -1,0 +1,9 @@
+{
+  "comment": "Version and document opt-in passive health and display-only local reads.",
+  "changes": [
+    {
+      "plugin": "services/pr",
+      "type": "patch"
+    }
+  ]
+}

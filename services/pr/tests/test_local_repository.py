@@ -89,6 +89,33 @@ def test_local_config_is_passive_strict_fresh_and_has_no_gateway_credentials(tmp
         load_service_config(path)
 
 
+def test_passive_status_selection_refuses_prior_core_before_provision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_pull_requests import watch_service
+    import inspect
+
+    path, value, _state, log = configuration(tmp_path)
+    original = inspect.signature
+
+    def prior_signature(factory: Any) -> inspect.Signature:
+        signature = original(factory)
+        if factory is watch_service.WatchService:
+            return signature.replace(parameters=[
+                parameter for parameter in signature.parameters.values()
+                if parameter.name != "passive_status"
+            ])
+        return signature
+
+    monkeypatch.setattr(inspect, "signature", prior_signature)
+    assert isinstance(load_service_config(path), LocalHostConfig)
+    value["passive_status"] = True
+    path.write_text(json.dumps(value))
+    with pytest.raises(ValueError, match="core/SDK unsupported"):
+        load_service_config(path)
+    assert not Path(value["root"]).exists() and not log.exists()
+
+
 def test_optional_batch_owner_fresh_adoption_and_scalar_rollback_retain_state(tmp_path: Path) -> None:
     path, value, _state, log = configuration(tmp_path)
     config = load_service_config(path)

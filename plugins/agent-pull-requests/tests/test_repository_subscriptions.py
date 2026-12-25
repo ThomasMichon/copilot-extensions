@@ -8,6 +8,8 @@ from typing import Any
 import pytest
 
 from agent_pull_requests.repository_contract import RepositoryBackpressure, RepositoryIdentity
+from agent_pull_requests.filtered_state import Authority
+from agent_pull_requests.repository_passive import PassiveRepositoryView
 from agent_pull_requests.repository_projection import RepositoryProjection
 from agent_pull_requests.repository_subscriptions import (
     RepositoryHistoryGap, RepositoryRequestConflict, RepositoryRequestExpired,
@@ -34,17 +36,17 @@ def selected(tmp_path: Path) -> Selection:
     return now, store, identity, projection, RepositorySubscriptions(projection)
 
 
-def observe(selected: Selection, head: str = "a") -> dict[str, Any]:
+def observe(selected: Selection, head: str = "a", number: int = 7) -> dict[str, Any]:
     _now, _store, identity, projection, _registry = selected
     snapshot = decode_snapshot({
         "schema": "agent-worktrees.pr-snapshot", "version": 1,
         "provider": identity.provider, "api_base": identity.endpoint, "repo": identity.repo,
-        "pr": 7, "pr_state": "open", "merged": False, "head_sha": head, "base_ref": "dev",
+        "pr": number, "pr_state": "open", "merged": False, "head_sha": head, "base_ref": "dev",
         "mergeable": None, "checks_state": "", "title": "Synthetic", "draft": False, "reviews": [],
-    }, identity.repo, 7)
+    }, identity.repo, number)
     return projection.apply(
-        {identity.key: {"outcome": "complete", "numbers": [7], "pages": 2, "error": ""}},
-        {(identity.key, identity.repo, 7): snapshot}, expires_at=10000,
+        {identity.key: {"outcome": "complete", "numbers": [number], "pages": 2, "error": ""}},
+        {(identity.key, identity.repo, number): snapshot}, expires_at=10000,
     )
 
 
@@ -54,6 +56,89 @@ def execute(
     return selected[-1].execute(
         selected[2].key, consumer, operation, payload, expires_at=10000,
     )
+
+
+def test_display_freshness_paging_and_distinct_inventory_watermarks(selected: Selection) -> None:
+    now, _store, identity, projection, _registry = selected
+    view = PassiveRepositoryView(projection, interval=5, batch_keys=frozenset())
+    authority: Authority = {"expires_at": 10000, "checkpoint": None}
+
+    def scan(outcome: str, numbers: list[int], pages: int) -> None:
+        inventories = {identity.key: {
+            "outcome": outcome, "numbers": numbers, "pages": pages,
+            "error": "" if outcome == "complete" else "page-limit",
+        }}
+        projection.apply(inventories, {}, **authority)
+        view.record_inventory(inventories, int(now[0]))
+
+    scan("complete", [], 1)
+    empty = view.query(identity.key, {}, **authority)
+    assert (empty["facts"], empty["freshness"], empty["complete"]) == ([], "fresh", True)
+
+    now[0] = 101
+    observe(selected)
+    current = view.query(identity.key, {"number": 7}, **authority)
+    assert current["freshness"] == "fresh" and current["complete"]
+    now[0] = 112
+    stale = view.query(identity.key, {"number": 7}, **authority)
+    assert stale["facts"] == current["facts"] and stale["freshness"] == "stale" and not stale["complete"]
+    projection.apply({}, {(identity.key, identity.repo, 7): None}, **authority)
+    failed = view.query(identity.key, {"number": 7}, **authority)
+    assert failed["facts"][0]["error"] == "snapshot_unavailable"
+    assert failed["facts"][0]["facts"] == current["facts"][0]["facts"]
+
+    now[0] = 113
+    observe(selected, number=20)
+    now[0] = 114
+    scan("partial", list(range(1, 21)), 1)
+    now[0] = 115
+    scan("unavailable", [], 0)
+    coverage, = view.coverage(**authority)
+    assert (coverage["last_success"], coverage["watermark"], coverage["complete"]) == (114, 113, False)
+    unknown_page = view.query(identity.key, {"after": 7, "limit": 4}, **authority)
+    assert (unknown_page["facts"], unknown_page["more"], unknown_page["next_after"]) == (None, True, 11)
+    next_page = view.query(identity.key, {"after": unknown_page["next_after"]}, **authority)
+    assert not next_page["more"] and [entry["number"] for entry in next_page["facts"]] == [20]
+    retained = view.query(identity.key, {"number": 7}, **authority)
+    assert retained["freshness"] == "stale"
+    assert retained["facts"][0]["facts"] == current["facts"][0]["facts"]
+
+
+def test_display_does_not_infer_empty_from_departure_without_snapshot(selected: Selection) -> None:
+    now, _store, identity, projection, _registry = selected
+    view = PassiveRepositoryView(projection, interval=5, batch_keys=frozenset())
+    authority: Authority = {"expires_at": 10000, "checkpoint": None}
+    for members in ([7], []):
+        projection.apply({
+            identity.key: {"outcome": "complete", "numbers": members, "pages": 1, "error": ""},
+        }, {}, **authority)
+        now[0] += 1
+    coverage, = view.coverage(**authority)
+    assert coverage["backlog"] == 1 and not coverage["complete"]
+    display = view.query(identity.key, {}, **authority)
+    assert (display["facts"], display["freshness"], display["complete"]) == (None, "unknown", False)
+
+
+def test_confirmed_overflow_summaries_do_not_count_as_pending_coverage(selected: Selection) -> None:
+    _now, _store, identity, projection, _registry = selected
+    view = PassiveRepositoryView(projection, interval=5, batch_keys=frozenset())
+    authority: Authority = {"expires_at": 10000, "checkpoint": None}
+    projection.apply({
+        identity.key: {"outcome": "complete", "numbers": [], "pages": 1, "error": ""},
+    }, {}, **authority)
+
+    def retain_summaries(state: dict[str, Any]) -> None:
+        identity_fields = {"observed_at": 100, "head_sha": "a", "base_sha": None}
+        state["repositories"][0].update(
+            deselected_reconciliations=[dict(identity_fields, number=7)],
+            terminal_reconciliations=[dict(identity_fields, number=8, pr_state="closed", merged=True)],
+        )
+
+    projection._transaction(retain_summaries, persist=True, **authority)
+    coverage, = view.coverage(**authority)
+    assert coverage["backlog"] == 0 and coverage["complete"]
+    display = view.query(identity.key, {"number": 8}, **authority)
+    assert display["facts"] is None and not display["complete"]
 
 
 def recover(
