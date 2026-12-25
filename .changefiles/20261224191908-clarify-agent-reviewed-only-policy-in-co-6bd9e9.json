@@ -1,0 +1,9 @@
+{
+  "comment": "Clarify agent-reviewed-only policy in commented-review-verdict rule (Copilot or Maintainer agent only, never wait for human review)",
+  "changes": [
+    {
+      "plugin": "copilot-extensions-maintainer",
+      "type": "patch"
+    }
+  ]
+}
