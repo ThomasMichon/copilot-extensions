@@ -723,7 +723,6 @@ class DispatchClient(HandoffClaimClientMixin, RelevanceCloseoutClientMixin, Rele
         session_info: dict[str, Any] | None = None,
         startup_complete: bool | None = None,
         startup_revision: int | None = None,
-        cold_continuation_state: str | None = None,
         ordinary_redrive: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         return cast(dict[str, Any], self._unwrap(
@@ -732,7 +731,6 @@ class DispatchClient(HandoffClaimClientMixin, RelevanceCloseoutClientMixin, Rele
                 json={"session_handle": session_handle, "worktree": worktree,
                       **({"startup_complete": startup_complete} if startup_complete is not None else {}),
                       **({"startup_revision": startup_revision} if startup_revision is not None else {}),
-                      **({"cold_continuation_state": cold_continuation_state} if cold_continuation_state is not None else {}),
                       **({"ordinary_redrive": ordinary_redrive} if ordinary_redrive is not None else {}),
                       **({"session_info": session_info} if session_info is not None else {})},
             )

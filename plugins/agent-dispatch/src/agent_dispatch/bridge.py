@@ -14,7 +14,6 @@ import shlex
 import shutil
 import subprocess
 from collections.abc import Callable
-from typing import Literal
 
 from . import bridge_remote, remote_dispatch as remote_dispatch
 from .bridge_agent_registry import (
@@ -76,17 +75,6 @@ class BridgeCarriedSessionBusy(BridgeUnavailable):
     reservation (see :meth:`agent_dispatch.queue.TaskQueue.defer_spawn`) so a
     fresh attempt re-checks liveness next cycle without being counted as a
     failure.
-    """
-
-
-class BridgeContinuationPending(BridgeCarriedSessionBusy):
-    """Raised when a session declined continuation pre-admission (exit 75 busy or
-    post-wake exit 69/75) without confirmed prompt delivery.
-
-    Subclasses :class:`BridgeCarriedSessionBusy` (and :class:`BridgeUnavailable`)
-    so callers such as :func:`spawn_or_resume_worker` never spawn a replacement
-    for the live/revived session, while cold-resume repair retains durable
-    ``pending`` continuation state until the steering prompt is confirmed delivered.
     """
 
 
@@ -619,35 +607,6 @@ def force_end_session(session_id: str, *, timeout: float | None = 20.0) -> bool:
 
 
 
-def _is_dormant_resume_required(completed: subprocess.CompletedProcess[str]) -> bool:
-    """Whether exit-69 ``send`` failed solely because the exact session is dormant."""
-    diag = f"{completed.stderr or ''}\n{completed.stdout or ''}".casefold()
-    return "resume_required" in diag or "explicitly resume" in diag
-
-
-def _strict_resume_dormant_session(
-    exe: list[str], session_id: str, *, timeout: float
-) -> Literal["resumed", "ambiguous", "refused"]:
-    """Wake an exact dormant ACP session in place without permitting replacement."""
-    from .procutil import run_background_capture
-
-    resumed = run_background_capture(
-        [*exe, "--json", "resume", session_id, "--require-agent-hosting", "--strict"],
-        timeout=timeout,
-    )
-    if resumed is None:
-        return "ambiguous"
-    if resumed.returncode != 0:
-        return "refused"
-    try:
-        payload = json.loads(resumed.stdout or "")
-    except ValueError:
-        return "ambiguous"
-    if isinstance(payload, dict) and payload.get("session_id") == session_id:
-        return "resumed"
-    return "refused"
-
-
 def resume_worker(
     session_id: str,
     prompt: str,
@@ -655,15 +614,25 @@ def resume_worker(
     wait: bool = False,
     timeout: float | None = 30.0,
     startup_process: float = 300.0,
+    idempotency_key: str | None = None,
 ) -> bool:
     """Send once; observe startup with renewable silence and a fixed startup cap.
 
     ``timeout`` is the compatibility alias for communication silence (None uses
     the default). Readiness ends both startup clocks, not a subsequent turn.
-    Unknown observation outcomes raise rather than authorize a replacement.
+    When ``idempotency_key`` is supplied, uses Bridge's durable keyed
+    managed-message queue (``send --bridge --all-projects --idempotency-key``)
+    so retries across crashes, lost responses, and overlapping repairs never
+    enqueue duplicate turns. Unknown observation outcomes raise rather than
+    authorize a replacement.
     """
     from agent_procutil.startup import StartupTimeouts
-    from .bridge_continuation_cli import continuation_arguments
+    from .bridge_continuation_cli import (
+        continuation_arguments,
+        is_dormant_resume_required,
+        resume_worker_keyed,
+        strict_resume_dormant_session,
+    )
 
     policy = StartupTimeouts(
         communication=30.0 if timeout is None else timeout, process=startup_process,
@@ -671,6 +640,16 @@ def resume_worker(
     exe = _agent_bridge_launch_prefix()
     if exe is None:
         return False
+    if idempotency_key is not None:
+        return resume_worker_keyed(
+            exe,
+            session_id,
+            prompt,
+            idempotency_key=idempotency_key,
+            policy=policy,
+            run_startup_fn=run_startup,
+            unavailable_exc=BridgeUnavailable,
+        )
     argv = continuation_arguments(
         session_id, wait=wait, communication=policy.communication, process=policy.process,
     )
@@ -691,15 +670,11 @@ def resume_worker(
         raise
     if trace:
         trace.finish(result=completed)
-    if completed.returncode == 75:
-        raise BridgeContinuationPending(
-            f"Bridge continuation refused pre-admission (exit 75, session busy) for "
-            f"{session_id}; existing session is live and replacement is not authorized"
+    if completed.returncode == 69 and is_dormant_resume_required(completed):
+        wake = strict_resume_dormant_session(
+            exe, session_id, timeout=min(policy.process, 180.0),
         )
-    if completed.returncode == 69 and _is_dormant_resume_required(completed):
-        resume_timeout = min(policy.process, 180.0)
-        wake = _strict_resume_dormant_session(exe, session_id, timeout=resume_timeout)
-        if wake in {"resumed", "ambiguous"}:
+        if wake == "resumed":
             retry_trace = begin(
                 exe, argv, prompt_input=prompt, input_reference=session_id,
                 timeout=policy.communication, input_source="continuation_prompt",
@@ -717,15 +692,9 @@ def resume_worker(
                 retry_trace.finish(result=completed)
             if completed.returncode == 0:
                 return True
-            if completed.returncode in {69, 75}:
-                raise BridgeContinuationPending(
-                    f"Bridge continuation refused pre-admission (exit {completed.returncode}) "
-                    f"after waking dormant session {session_id}; existing session may be live "
-                    "and replacement is not authorized"
-                )
             raise BridgeUnavailable(
-                f"Bridge continuation exited {completed.returncode} after waking dormant "
-                f"session {session_id}; admission outcome is unproven and replacement is not authorized"
+                f"Bridge continuation failed (exit {completed.returncode}) after waking "
+                f"dormant session {session_id}; existing session is live and replacement is not authorized"
             )
     if completed.returncode == 2:
         raise BridgeUnavailable(

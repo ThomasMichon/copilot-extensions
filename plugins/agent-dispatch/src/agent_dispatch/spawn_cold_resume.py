@@ -16,13 +16,14 @@ handled here while preserving all startup-completion and cooling guards.
 
 from __future__ import annotations
 
+import hashlib
+import inspect
 import json
 import logging
 import time
 from typing import Any
 
 from .admission_holds import supervisor_resume_inhibited
-from .bridge import BridgeContinuationPending
 from .client_errors import DispatchError
 from .queue_records import SpawnState, Status
 from .spawn_factories import _parse_local_body_handle, _target_directory_missing
@@ -45,61 +46,36 @@ def _cold_resume_prompt(task_id: str) -> str:
     )
 
 
-def _coordinator_supports_cold_continuation_state(supervisor: Any) -> bool:
-    """Confirm the running coordinator persists ``cold_continuation_state`` on ``record_spawn``."""
-    health_fn = getattr(supervisor.client, "health", None)
-    if not callable(health_fn):
-        return False
-    try:
-        health = health_fn()
-    except (DispatchError, OSError, RuntimeError):
-        return False
-    return isinstance(health, dict) and health.get("cold_continuation_state") is True
-
-
-def _mark_continuation_state(
-    supervisor: Any,
-    *,
-    key: str,
-    session_handle: str | None,
-    worktree: str | None,
-    revision: int | None,
-    state: str,
-) -> bool:
-    """Persist ``cold_continuation_state`` (``delivered`` or ``ambiguous``) on the current revision."""
-    if not _coordinator_supports_cold_continuation_state(supervisor) or revision is None:
-        return False
-    try:
-        supervisor.client.record_spawn(
-            key,
-            session_handle=session_handle,
-            worktree=worktree,
-            startup_revision=revision,
-            cold_continuation_state=state,
-        )
-        return True
-    except (DispatchError, TypeError):
-        log.exception("failed to record cold continuation state %r for %s", state, key)
-        return False
-
-
-def _mark_continuation_ambiguous(
-    supervisor: Any,
-    *,
-    key: str,
-    session_handle: str | None,
-    worktree: str | None,
-    revision: int | None,
-) -> None:
-    """Record durably that prompt admission may already have occurred; never replay."""
-    _mark_continuation_state(
-        supervisor,
-        key=key,
-        session_handle=session_handle,
-        worktree=worktree,
-        revision=revision,
-        state="ambiguous",
+def _cold_resume_idempotency_key(reservation_key: str, task: dict[str, Any]) -> str:
+    """Deterministic key scoped to this reservation and ``(generation, suspended_at)`` cycle."""
+    basis = json.dumps(
+        [reservation_key, task.get("generation"), task.get("suspended_at")],
+        separators=(",", ":"),
     )
+    digest = hashlib.sha256(basis.encode("utf-8")).hexdigest()[:32]
+    return f"cold-resume:{digest}"
+
+
+def _supports_idempotency_key(fn: Any) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    if "idempotency_key" in params:
+        return True
+    return any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+def _invoke_local_resume(
+    local_resume_fn: Any,
+    session_id: str,
+    prompt: str,
+    *,
+    idempotency_key: str,
+) -> bool:
+    if _supports_idempotency_key(local_resume_fn):
+        return bool(local_resume_fn(session_id, prompt, idempotency_key=idempotency_key))
+    return bool(local_resume_fn(session_id, prompt))
 
 
 def _coordinator_supports_guarded_cold_rollback(supervisor: Any) -> bool:
@@ -386,50 +362,22 @@ def _repair_stranded_incomplete_cold_resumes(supervisor: Any, *, now: float) -> 
                 supervisor._resume_retry_after[key] = now + _COLD_RESUME_RETRY_SECONDS
             continue
         if verdict == tracking.LIVE:
-            cont_state = current.get("cold_continuation_state")
-            if cont_state == "ambiguous":
-                supervisor._resume_retry_after[key] = now + _COLD_RESUME_RETRY_SECONDS
-                log.warning(
-                    "retaining stranded live cold-resume reservation %s for task %s "
-                    "(prompt admission outcome unknown; refusing unkeyed replay)",
-                    key,
-                    task.get("id"),
-                )
-                continue
-            if cont_state == "pending":
+            if _supports_idempotency_key(supervisor.local_resume_fn):
                 try:
-                    delivered = bool(
-                        supervisor.local_resume_fn(local_sid, _cold_resume_prompt(task["id"]))
+                    delivered = _invoke_local_resume(
+                        supervisor.local_resume_fn,
+                        local_sid,
+                        _cold_resume_prompt(task["id"]),
+                        idempotency_key=_cold_resume_idempotency_key(key, task),
                     )
-                except BridgeContinuationPending:
-                    supervisor._resume_retry_after[key] = now + _COLD_RESUME_RETRY_SECONDS
-                    continue
                 except Exception:
+                    delivered = False
                     log.exception(
-                        "unknown outcome delivering pending continuation prompt to live body %s for task %s",
+                        "failed to confirm keyed continuation delivery for live body %s (task %s)",
                         local_sid,
                         task.get("id"),
                     )
-                    _mark_continuation_ambiguous(
-                        supervisor,
-                        key=key,
-                        session_handle=current.get("session_handle"),
-                        worktree=current.get("worktree"),
-                        revision=revision,
-                    )
-                    supervisor._resume_retry_after[key] = now + _COLD_RESUME_RETRY_SECONDS
-                    continue
                 if not delivered:
-                    supervisor._resume_retry_after[key] = now + _COLD_RESUME_RETRY_SECONDS
-                    continue
-                if not _mark_continuation_state(
-                    supervisor,
-                    key=key,
-                    session_handle=current.get("session_handle"),
-                    worktree=current.get("worktree"),
-                    revision=revision,
-                    state="delivered",
-                ):
                     supervisor._resume_retry_after[key] = now + _COLD_RESUME_RETRY_SECONDS
                     continue
             try:
@@ -574,16 +522,9 @@ def release_resumed_cold_tasks(supervisor: Any, *, now: float | None = None) -> 
             continue
         if supervisor_resume_inhibited(supervisor, task, current):
             continue
-        if not _coordinator_supports_cold_continuation_state(supervisor):
-            supervisor._resume_retry_after[key] = now + _COLD_RESUME_RETRY_SECONDS
-            log.warning(
-                "coordinator does not advertise cold_continuation_state; deferring cold resume for %s",
-                key,
-            )
-            continue
         prompt = _cold_resume_prompt(task["id"])
+        idempotency_key = _cold_resume_idempotency_key(key, task)
         pending: dict[str, Any] | None = None
-        prompt_delivered = False
         try:
             pending = supervisor.client.record_spawn(
                 res["key"],
@@ -591,23 +532,16 @@ def release_resumed_cold_tasks(supervisor: Any, *, now: float | None = None) -> 
                 worktree=res.get("worktree"),
                 startup_complete=False,
                 startup_revision=res.get("startup_revision"),
-                cold_continuation_state="pending",
             )
             supervisor._cooled_reservations.discard(str(res["key"]))
             supervisor._cold_retry_after.pop(str(res["key"]), None)
             try:
-                process_resumed = supervisor.local_resume_fn(local_sid, prompt)
-            except BridgeContinuationPending:
-                supervisor._resume_retry_after[key] = now + _COLD_RESUME_RETRY_SECONDS
-                log.warning(
-                    "cold local body %s for task %s may be live with unconfirmed continuation delivery",
+                process_resumed = _invoke_local_resume(
+                    supervisor.local_resume_fn,
                     local_sid,
-                    task.get("id"),
+                    prompt,
+                    idempotency_key=idempotency_key,
                 )
-                _rollback_failed_cold_resume(
-                    supervisor, key, res, task, local_sid, pending.get("startup_revision"),
-                )
-                continue
             except Exception:
                 supervisor._resume_retry_after[key] = now + _COLD_RESUME_RETRY_SECONDS
                 log.exception(
@@ -615,42 +549,15 @@ def release_resumed_cold_tasks(supervisor: Any, *, now: float | None = None) -> 
                     local_sid,
                     task.get("id"),
                 )
-                rolled_back = _rollback_failed_cold_resume(
+                _rollback_failed_cold_resume(
                     supervisor, key, res, task, local_sid, pending.get("startup_revision"),
                 )
-                if not rolled_back:
-                    _mark_continuation_ambiguous(
-                        supervisor,
-                        key=key,
-                        session_handle=res.get("session_handle"),
-                        worktree=res.get("worktree"),
-                        revision=pending.get("startup_revision"),
-                    )
                 continue
             if not process_resumed:
                 supervisor._resume_retry_after[key] = now + _COLD_RESUME_RETRY_SECONDS
-                rolled_back = _rollback_failed_cold_resume(
+                _rollback_failed_cold_resume(
                     supervisor, key, res, task, local_sid, pending.get("startup_revision"),
                 )
-                if not rolled_back:
-                    _mark_continuation_ambiguous(
-                        supervisor,
-                        key=key,
-                        session_handle=res.get("session_handle"),
-                        worktree=res.get("worktree"),
-                        revision=pending.get("startup_revision"),
-                    )
-                continue
-            prompt_delivered = True
-            if not _mark_continuation_state(
-                supervisor,
-                key=key,
-                session_handle=res.get("session_handle"),
-                worktree=res.get("worktree"),
-                revision=pending.get("startup_revision"),
-                state="delivered",
-            ):
-                supervisor._resume_retry_after[key] = now + _COLD_RESUME_RETRY_SECONDS
                 continue
             current = supervisor.client.get_reservation(key)
             if current.get("state") == SpawnState.RELEASING:
@@ -687,7 +594,7 @@ def release_resumed_cold_tasks(supervisor: Any, *, now: float | None = None) -> 
             )
         except DispatchError as exc:
             supervisor._resume_retry_after[key] = now + _COLD_RESUME_RETRY_SECONDS
-            if pending is not None and not prompt_delivered:
+            if pending is not None:
                 _rollback_failed_cold_resume(
                     supervisor, key, res, task, local_sid, pending.get("startup_revision"),
                 )

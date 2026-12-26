@@ -245,7 +245,6 @@ class SpawnReservation:
     startup_complete: bool = False
     startup_revision: int = 1
     startup_fenced: bool = False
-    cold_continuation_state: str | None = None
     cooling_token: str | None = None
     worktree: str | None = None
     inherited_worktree: str | None = None
@@ -295,8 +294,6 @@ class SpawnReservation:
             if "startup_complete" in row.keys() else False,
             startup_revision=row["startup_revision"] if "startup_revision" in row.keys() else 1,
             startup_fenced=bool(row["startup_fenced"]) if "startup_fenced" in row.keys() else False,
-            cold_continuation_state=row["cold_continuation_state"]
-            if "cold_continuation_state" in row.keys() else None,
             cooling_token=row["cooling_token"] if "cooling_token" in row.keys() else None,
             worktree=row["worktree"],
             inherited_worktree=row["inherited_worktree"],

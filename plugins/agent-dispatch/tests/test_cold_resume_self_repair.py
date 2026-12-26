@@ -18,50 +18,15 @@ from tests.test_supervisor import OwnerResultQueue, QueueBackedClient
 
 
 class _ColdResumeTestClient(QueueBackedClient):
-    def __init__(
-        self,
-        queue: OwnerResultQueue,
-        *,
-        guarded_rollback: bool = True,
-        continuation_state: bool = True,
-    ) -> None:
+    def __init__(self, queue: OwnerResultQueue, *, guarded_rollback: bool = True) -> None:
         super().__init__(queue)
         self._guarded_rollback = guarded_rollback
-        self._continuation_state = continuation_state
 
     def health(self) -> dict[str, Any]:
         payload: dict[str, Any] = {"status": "ok"}
         if self._guarded_rollback:
             payload["cold_rollback_require_suspended"] = True
-        if self._continuation_state:
-            payload["cold_continuation_state"] = True
         return payload
-
-    def record_spawn(
-        self,
-        key: str,
-        *,
-        session_handle: str | None = None,
-        worktree: str | None = None,
-        startup_complete: bool | None = None,
-        startup_revision: int | None = None,
-        cold_continuation_state: str | None = None,
-        ordinary_redrive: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        try:
-            return asdict(
-                self._q.record_spawn(
-                    key,
-                    session_handle=session_handle,
-                    worktree=worktree,
-                    startup_complete=startup_complete,
-                    startup_revision=startup_revision,
-                    cold_continuation_state=cold_continuation_state,
-                    ordinary_redrive=ordinary_redrive,
-                )
-            )
-        except TaskError as exc:
-            raise DispatchError(409, str(exc)) from exc
 
     def record_cold(
         self,
@@ -606,7 +571,13 @@ def test_bridge_resume_worker_wakes_dormant_session_on_exit_69(
     assert bridge.resume_worker("sess-1", "continue") is True
     assert len(send_calls) == 2
     assert resume_calls == [
-        (["agent-bridge", "--json", "resume", "sess-1", "--require-agent-hosting", "--strict"], 180.0)
+        (
+            [
+                "agent-bridge", "--json", "resume", "sess-1",
+                "--all-projects", "--require-agent-hosting", "--strict",
+            ],
+            180.0,
+        )
     ]
 
     # Process ceiling strictly caps the wake timeout even when communication > process.
@@ -614,7 +585,13 @@ def test_bridge_resume_worker_wakes_dormant_session_on_exit_69(
     resume_calls.clear()
     assert bridge.resume_worker("sess-1", "continue", timeout=30.0, startup_process=5.0) is True
     assert resume_calls == [
-        (["agent-bridge", "--json", "resume", "sess-1", "--require-agent-hosting", "--strict"], 5.0)
+        (
+            [
+                "agent-bridge", "--json", "resume", "sess-1",
+                "--all-projects", "--require-agent-hosting", "--strict",
+            ],
+            5.0,
+        )
     ]
 
     # Non-dormant exit 69 still fails closed without calling resume.
@@ -656,7 +633,7 @@ def test_spawn_or_resume_worker_does_not_replace_after_busy_post_wake_send(
         "spawn_worker",
         lambda *_a, **_k: pytest.fail("must not spawn replacement after waking dormant session"),
     )
-    with pytest.raises(bridge.BridgeContinuationPending):
+    with pytest.raises(bridge.BridgeUnavailable):
         bridge.spawn_or_resume_worker(
             "task-1",
             worker_id="host/wt-1",
@@ -667,62 +644,125 @@ def test_spawn_or_resume_worker_does_not_replace_after_busy_post_wake_send(
     assert len(send_calls) == 2
 
 
-def test_cold_resume_preserves_pending_continuation_when_wake_response_lost(
+def test_bridge_resume_worker_keyed_wakes_stopped_session_and_fails_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+    import subprocess
+    from agent_dispatch import bridge
+
+    send_calls: list[list[str]] = []
+    resume_calls: list[tuple[list[str], float | None]] = []
+    monkeypatch.setattr(bridge, "_agent_bridge_launch_prefix", lambda: ["agent-bridge"])
+
+    def fake_run_startup(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        send_calls.append(list(cmd))
+        if len(send_calls) == 1:
+            return subprocess.CompletedProcess(
+                cmd, 65, json.dumps({"outcome": "refused_conflict", "reason": "session_stopped"}), "",
+            )
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            json.dumps({"accepted": True, "idempotency_key": "k-1", "outcome": "queued"}),
+            "",
+        )
+
+    def fake_capture(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        resume_calls.append((list(argv), kwargs.get("timeout")))
+        return subprocess.CompletedProcess(argv, 0, '{"session_id":"sess-1","status":"idle"}', "")
+
+    monkeypatch.setattr(bridge, "run_startup", fake_run_startup)
+    monkeypatch.setattr("agent_dispatch.procutil.run_background_capture", fake_capture)
+
+    assert bridge.resume_worker("sess-1", "continue", idempotency_key="k-1") is True
+    assert len(send_calls) == 2
+    assert "--bridge" in send_calls[0] and "--all-projects" in send_calls[0]
+    assert "--idempotency-key" in send_calls[0] and "k-1" in send_calls[0]
+    assert resume_calls == [
+        (
+            [
+                "agent-bridge", "--json", "resume", "sess-1",
+                "--all-projects", "--require-agent-hosting", "--strict",
+            ],
+            180.0,
+        )
+    ]
+
+    # Deduplicated replay receipt also confirms delivery.
+    monkeypatch.setattr(
+        bridge,
+        "run_startup",
+        lambda cmd, **_k: subprocess.CompletedProcess(
+            cmd,
+            0,
+            json.dumps({"accepted": True, "idempotency_key": "k-1", "outcome": "duplicate"}),
+            "",
+        ),
+    )
+    assert bridge.resume_worker("sess-1", "continue", idempotency_key="k-1") is True
+
+    # Older/incompatible bridge (exit 2 or 69 or malformed JSON) fails closed without unkeyed fallback.
+    for bad in (
+        subprocess.CompletedProcess(["agent-bridge"], 2, "", "unrecognized arguments: --bridge"),
+        subprocess.CompletedProcess(["agent-bridge"], 69, '{"reason":"unsupported_durable_acceptance"}', ""),
+        subprocess.CompletedProcess(["agent-bridge"], 0, '{"accepted":false}', ""),
+    ):
+        monkeypatch.setattr(bridge, "run_startup", lambda _cmd, _b=bad, **_k: _b)
+        with pytest.raises(bridge.BridgeUnavailable):
+            bridge.resume_worker("sess-1", "continue", idempotency_key="k-1")
+
+
+def test_cold_resume_keyed_repair_survives_lost_wake_and_restart(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    import json
     import subprocess
     from agent_dispatch import bridge
 
     queue, client, task, res = _suspended_cold_task(tmp_path)
     monkeypatch.setattr(bridge, "_agent_bridge_launch_prefix", lambda: ["agent-bridge"])
 
-    # Phase 1: send hits dormant 69, resume times out (returns None) while the
-    # daemon actually wakes the session, and the immediate retry send fails (75).
     step = ["lost_wake"]
-    delivered: list[str] = []
+    seen_keys: list[str] = []
 
-    def fake_run_startup(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+    def fake_run_startup(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        idem = cmd[cmd.index("--idempotency-key") + 1]
+        seen_keys.append(idem)
         if step[0] == "lost_wake":
-            if not delivered:
-                delivered.append("initial_69")
-                return subprocess.CompletedProcess(
-                    cmd, 69, "", "Session sess-1 is dormant; explicitly resume it before sending"
-                )
-            return subprocess.CompletedProcess(cmd, 75, "", "busy starting")
-        if step[0] == "still_busy":
-            return subprocess.CompletedProcess(cmd, 75, "", "still busy")
-        delivered.append(str(kwargs.get("input_text", "")))
-        return subprocess.CompletedProcess(cmd, 0, "ok", "")
+            return subprocess.CompletedProcess(
+                cmd, 65, json.dumps({"outcome": "refused_conflict", "reason": "session_stopped"}), "",
+            )
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            json.dumps({"accepted": True, "idempotency_key": idem, "outcome": "queued"}),
+            "",
+        )
 
     monkeypatch.setattr(bridge, "run_startup", fake_run_startup)
     monkeypatch.setattr(
         "agent_dispatch.procutil.run_background_capture",
-        lambda _argv, **_k: None,  # lost/timed-out wake response
+        lambda _argv, **_k: None,  # lost/timed-out wake response while daemon woke session
     )
 
+    # Uses default keyed _default_local_resume (local_resume_fn=None).
     sup = Supervisor(
         client,
         spawn_fn=lambda _: pytest.fail("must not spawn"),
         repo=TEST_REPO,
         labels=["review"],
         reserving_timeout=600.0,
-        local_resume_fn=lambda sid, prompt: bridge.resume_worker(sid, prompt),
         local_body_verdict_fn=lambda _sid: tracking.LIVE,
         local_body_target_dir_fn=lambda _sid: None,
     )
     assert sup.release_resumed_cold_tasks(now=100.0) == 0
-    # Body is LIVE, so reservation stays SPAWNED (startup_complete=False),
-    # durable cold_continuation_state stays "pending", and task stays SUSPENDED.
     mid_task = queue.get(task.id)
     mid_res = queue.get_reservation(res.key)
     assert mid_task is not None and mid_task.status == Status.SUSPENDED
     assert mid_task.resume_requested is True
-    assert mid_res is not None and mid_res.state == SpawnState.SPAWNED
-    assert mid_res.startup_complete is False
-    assert mid_res.cold_continuation_state == "pending"
+    assert mid_res is not None and mid_res.startup_complete is False
 
-    # Backdate updated_at past reserving_timeout and recreate a fresh Supervisor
-    # (simulating process restart or repair by another eligible supervisor).
     with queue._connect() as conn:
         conn.execute(
             "UPDATE spawn_reservations SET updated_at = ? WHERE key = ?",
@@ -730,42 +770,39 @@ def test_cold_resume_preserves_pending_continuation_when_wake_response_lost(
         )
         conn.commit()
 
-    restarted_sup = Supervisor(
+    # Recreated supervisor retries with the exact same deterministic key and finalizes.
+    step[0] = "deliver_ok"
+    restarted = Supervisor(
         client,
         spawn_fn=lambda _: pytest.fail("must not spawn"),
         repo=TEST_REPO,
         labels=["review"],
         reserving_timeout=600.0,
-        local_resume_fn=lambda sid, prompt: bridge.resume_worker(sid, prompt),
         local_body_verdict_fn=lambda _sid: tracking.LIVE,
         local_body_target_dir_fn=lambda _sid: None,
     )
-
-    # Phase 2: Recreated supervisor sees durable "pending", MUST NOT clear resume_requested while busy.
-    step[0] = "still_busy"
-    assert restarted_sup.release_resumed_cold_tasks(now=800.0) == 0
-    still_waiting = queue.get(task.id)
-    still_res = queue.get_reservation(res.key)
-    assert still_waiting is not None and still_waiting.status == Status.SUSPENDED
-    assert still_waiting.resume_requested is True
-    assert still_res is not None and still_res.cold_continuation_state == "pending"
-
-    # Phase 3: Once delivery succeeds, repair delivers the steering prompt, finalizes, and clears state.
-    restarted_sup._resume_retry_after.clear()
-    step[0] = "deliver_ok"
-    assert restarted_sup.release_resumed_cold_tasks(now=1200.0) == 1
+    assert restarted.release_resumed_cold_tasks(now=800.0) == 1
+    assert len(set(seen_keys)) == 1
+    assert seen_keys[0].startswith("cold-resume:")
     done_task = queue.get(task.id)
     done_res = queue.get_reservation(res.key)
     assert done_task is not None and done_task.status == Status.STARTED
     assert done_task.resume_requested is False
     assert done_res is not None and done_res.startup_complete is True
-    assert done_res.cold_continuation_state is None
-    assert any(task.id in text for text in delivered[1:])
+
+    # A subsequent suspend/resume cycle on the same reservation derives a distinct key.
+    from agent_dispatch.spawn_cold_resume import _cold_resume_idempotency_key
+    next_cycle_key = _cold_resume_idempotency_key(
+        res.key,
+        {"generation": mid_task.generation, "suspended_at": (mid_task.suspended_at or 0.0) + 10.0},
+    )
+    assert next_cycle_key != seen_keys[0]
 
 
-def test_cold_resume_does_not_replay_after_unknown_prompt_admission(
+def test_cold_resume_keyed_deduplicates_lost_send_failed_resume_overlap_and_rollback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    import json
     import subprocess
     from agent_procutil.startup import StartupExpiry, StartupTimeouts
     from agent_dispatch import bridge
@@ -774,230 +811,140 @@ def test_cold_resume_does_not_replay_after_unknown_prompt_admission(
     queue, client, task, res = _suspended_cold_task(tmp_path)
     monkeypatch.setattr(bridge, "_agent_bridge_launch_prefix", lambda: ["agent-bridge"])
 
-    send_attempts: list[list[str]] = []
+    # Simulated server-side managed_message_receipts deduplication table.
+    accepted_prompts: dict[str, str] = {}
+    lose_first_response = [True]
 
-    def fake_run_startup(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
-        send_attempts.append(list(cmd))
-        if len(send_attempts) == 1:
-            return subprocess.CompletedProcess(
-                cmd, 69, "", "Session sess-1 is dormant; explicitly resume it before sending"
+    def fake_run_startup(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        idem = cmd[cmd.index("--idempotency-key") + 1]
+        already = idem in accepted_prompts
+        if not already:
+            accepted_prompts[idem] = str(kwargs.get("input_text", ""))
+        if lose_first_response[0]:
+            lose_first_response[0] = False
+            raise StartupOutcomeUnknown(
+                StartupExpiry(clock="communication", elapsed=30.0, silence=30.0, phase="send"),
+                StartupTimeouts(communication=30.0, process=300.0),
             )
-        raise StartupOutcomeUnknown(
-            StartupExpiry(clock="communication", elapsed=30.0, silence=30.0, phase="send"),
-            StartupTimeouts(communication=30.0, process=300.0),
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            json.dumps(
+                {
+                    "accepted": True,
+                    "idempotency_key": idem,
+                    "outcome": "duplicate" if already else "queued",
+                }
+            ),
+            "",
         )
 
     monkeypatch.setattr(bridge, "run_startup", fake_run_startup)
-    monkeypatch.setattr(
-        "agent_dispatch.procutil.run_background_capture",
-        lambda argv, **_k: subprocess.CompletedProcess(
-            argv, 0, '{"session_id":"sess-1","status":"idle"}', ""
-        ),
-    )
 
-    sup = Supervisor(
+    # 1. Initial send commits server-side, loses response (StartupOutcomeUnknown), then body stops (GONE)
+    #    and rolls back to COLD.
+    sup1 = Supervisor(
         client,
         spawn_fn=lambda _: pytest.fail("must not spawn"),
         repo=TEST_REPO,
         labels=["review"],
         reserving_timeout=600.0,
-        local_resume_fn=lambda sid, prompt: bridge.resume_worker(sid, prompt),
-        local_body_verdict_fn=lambda _sid: tracking.LIVE,
+        local_body_verdict_fn=lambda _sid: tracking.GONE,
         local_body_target_dir_fn=lambda _sid: None,
     )
-    assert sup.release_resumed_cold_tasks(now=100.0) == 0
-    assert len(send_attempts) == 2
-    mid_res = queue.get_reservation(res.key)
-    mid_task = queue.get(task.id)
-    assert mid_res is not None and mid_res.state == SpawnState.SPAWNED
-    assert mid_res.startup_complete is False
-    assert mid_res.cold_continuation_state == "ambiguous"
-    assert mid_task is not None and mid_task.status == Status.SUSPENDED
-    assert mid_task.resume_requested is True
+    assert sup1.release_resumed_cold_tasks(now=100.0) == 0
+    rolled = queue.get_reservation(res.key)
+    assert rolled is not None and rolled.state == SpawnState.COLD
+    assert len(accepted_prompts) == 1
 
-    with queue._connect() as conn:
-        conn.execute(
-            "UPDATE spawn_reservations SET updated_at = ? WHERE key = ?",
-            (100.0, res.key),
-        )
-        conn.commit()
-
-    # Recreated supervisor must NEVER replay the unkeyed prompt or silently clear resume_requested.
-    restarted = Supervisor(
-        client,
-        spawn_fn=lambda _: pytest.fail("must not spawn"),
-        repo=TEST_REPO,
-        labels=["review"],
-        reserving_timeout=600.0,
-        local_resume_fn=lambda *_args: pytest.fail("must not replay after unknown prompt admission"),
-        local_body_verdict_fn=lambda _sid: tracking.LIVE,
-        local_body_target_dir_fn=lambda _sid: None,
-    )
-    assert restarted.release_resumed_cold_tasks(now=800.0) == 0
-    after_res = queue.get_reservation(res.key)
-    after_task = queue.get(task.id)
-    assert after_res is not None and after_res.cold_continuation_state == "ambiguous"
-    assert after_res.startup_complete is False
-    assert after_task is not None and after_task.status == Status.SUSPENDED
-    assert after_task.resume_requested is True
-
-
-def test_cold_resume_does_not_resend_when_coordinator_resume_fails_after_delivery(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    queue, client, task, res = _suspended_cold_task(tmp_path)
-    sent: list[str] = []
+    # 2. Next COLD pass fails coordinator resume() once, leaving LIVE incomplete reservation.
     real_resume = client.resume
-    fail_once = [True]
+    fail_resume_once = [True]
 
     def flaky_resume(*args: Any, **kwargs: Any) -> dict[str, Any]:
-        if fail_once[0]:
-            fail_once[0] = False
-            raise DispatchError(500, "transient coordinator failure during resume")
+        if fail_resume_once[0]:
+            fail_resume_once[0] = False
+            raise DispatchError(500, "transient coordinator error")
         return real_resume(*args, **kwargs)
 
     monkeypatch.setattr(client, "resume", flaky_resume)
-
-    def _deliver(sid: str, _prompt: str) -> bool:
-        sent.append(sid)
-        return True
-
-    sup = Supervisor(
+    sup2 = Supervisor(
         client,
         spawn_fn=lambda _: pytest.fail("must not spawn"),
         repo=TEST_REPO,
         labels=["review"],
         reserving_timeout=600.0,
-        local_resume_fn=_deliver,
         local_body_verdict_fn=lambda _sid: tracking.LIVE,
         local_body_target_dir_fn=lambda _sid: None,
     )
-    assert sup.release_resumed_cold_tasks(now=100.0) == 0
-    assert sent == ["sess-1"]
-    mid_res = queue.get_reservation(res.key)
-    mid_task = queue.get(task.id)
-    assert mid_res is not None and mid_res.startup_complete is False
-    assert mid_res.cold_continuation_state == "delivered"
-    assert mid_task is not None and mid_task.status == Status.SUSPENDED
+    assert sup2.release_resumed_cold_tasks(now=500.0) == 0
+    assert len(accepted_prompts) == 1
 
     with queue._connect() as conn:
         conn.execute(
             "UPDATE spawn_reservations SET updated_at = ? WHERE key = ?",
-            (100.0, res.key),
+            (500.0, res.key),
         )
         conn.commit()
 
-    # Recreated supervisor sees durable "delivered", finalizes WITHOUT resending the prompt.
-    restarted = Supervisor(
+    # 3. Two overlapping supervisors repair the same LIVE reservation; server deduplicates to 1 prompt.
+    sup3 = Supervisor(
         client,
         spawn_fn=lambda _: pytest.fail("must not spawn"),
         repo=TEST_REPO,
         labels=["review"],
         reserving_timeout=600.0,
-        local_resume_fn=lambda *_args: pytest.fail("must not resend after confirmed delivery"),
         local_body_verdict_fn=lambda _sid: tracking.LIVE,
         local_body_target_dir_fn=lambda _sid: None,
     )
-    assert restarted.release_resumed_cold_tasks(now=800.0) == 1
-    assert sent == ["sess-1"]
-    done_res = queue.get_reservation(res.key)
-    done_task = queue.get(task.id)
-    assert done_res is not None and done_res.startup_complete is True
-    assert done_res.cold_continuation_state is None
-    assert done_task is not None and done_task.status == Status.STARTED
-    assert done_task.resume_requested is False
-
-
-def test_cold_resume_defers_when_continuation_state_unsupported(tmp_path: Path) -> None:
-    queue = OwnerResultQueue(tmp_path / "tasks.db")
-    old_client = cast(DispatchClient, _ColdResumeTestClient(queue, continuation_state=False))
-    task = queue.create("PR review", labels=["review"])
-    res, _ = queue.reserve_spawn(task.id)
-    queue.record_spawn(
-        res.key,
-        session_handle="local-body:sess-1",
-        worktree="wt-1",
-        startup_complete=True,
-        startup_revision=res.startup_revision,
-    )
-    queue.claim_one("host/wt-1", task_id=task.id)
-    queue.start(task.id, "host/wt-1")
-    queue.suspend(task.id, "host/wt-1", reason="awaiting steer")
-    queue.record_cold(res.key, startup_revision=res.startup_revision)
-    queue.submit_steer(task.id, fields={"decision": "continue"}, sender="operator")
-
-    sup = Supervisor(
-        old_client,
+    sup4 = Supervisor(
+        client,
         spawn_fn=lambda _: pytest.fail("must not spawn"),
         repo=TEST_REPO,
         labels=["review"],
-        local_resume_fn=lambda *_args: pytest.fail("must defer before wake when unsupported"),
+        reserving_timeout=600.0,
+        local_body_verdict_fn=lambda _sid: tracking.LIVE,
         local_body_target_dir_fn=lambda _sid: None,
     )
-    assert sup.release_resumed_cold_tasks(now=100.0) == 0
-    still_cold = queue.get_reservation(res.key)
-    assert still_cold is not None and still_cold.state == SpawnState.COLD
-    assert sup._resume_retry_after.get(res.key, 0.0) > 100.0
+    assert sup3.release_resumed_cold_tasks(now=1200.0) == 1
+    assert sup4.release_resumed_cold_tasks(now=1200.0) == 0
+    assert len(accepted_prompts) == 1
+    done_task = queue.get(task.id)
+    done_res = queue.get_reservation(res.key)
+    assert done_task is not None and done_task.status == Status.STARTED
+    assert done_res is not None and done_res.startup_complete is True
 
 
-def test_cold_resume_initial_exit_75_stays_pending_across_restart(
+def test_cold_resume_keyed_closes_startup_when_released_during_send(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    import json
     import subprocess
     from agent_dispatch import bridge
 
-    queue, client, task, res = _suspended_cold_task(tmp_path)
+    queue, client, _task, res = _suspended_cold_task(tmp_path)
     monkeypatch.setattr(bridge, "_agent_bridge_launch_prefix", lambda: ["agent-bridge"])
 
-    step = ["busy"]
-    delivered: list[str] = []
+    def release_mid_send(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        idem = cmd[cmd.index("--idempotency-key") + 1]
+        queue.request_spawn_release(res.key, detail="concurrent release")
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            json.dumps({"accepted": True, "idempotency_key": idem, "outcome": "queued"}),
+            "",
+        )
 
-    def fake_run_startup(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
-        if step[0] == "busy":
-            return subprocess.CompletedProcess(cmd, 75, "", "session busy")
-        delivered.append(str(kwargs.get("input_text", "")))
-        return subprocess.CompletedProcess(cmd, 0, "ok", "")
-
-    monkeypatch.setattr(bridge, "run_startup", fake_run_startup)
-
+    monkeypatch.setattr(bridge, "run_startup", release_mid_send)
     sup = Supervisor(
         client,
         spawn_fn=lambda _: pytest.fail("must not spawn"),
         repo=TEST_REPO,
         labels=["review"],
-        reserving_timeout=600.0,
-        local_resume_fn=lambda sid, prompt: bridge.resume_worker(sid, prompt),
         local_body_verdict_fn=lambda _sid: tracking.LIVE,
         local_body_target_dir_fn=lambda _sid: None,
     )
     assert sup.release_resumed_cold_tasks(now=100.0) == 0
-    mid_res = queue.get_reservation(res.key)
-    assert mid_res is not None and mid_res.startup_complete is False
-    assert mid_res.cold_continuation_state == "pending"
-
-    with queue._connect() as conn:
-        conn.execute(
-            "UPDATE spawn_reservations SET updated_at = ? WHERE key = ?",
-            (100.0, res.key),
-        )
-        conn.commit()
-
-    # Recreated supervisor delivers once the busy turn finishes.
-    step[0] = "ok"
-    restarted = Supervisor(
-        client,
-        spawn_fn=lambda _: pytest.fail("must not spawn"),
-        repo=TEST_REPO,
-        labels=["review"],
-        reserving_timeout=600.0,
-        local_resume_fn=lambda sid, prompt: bridge.resume_worker(sid, prompt),
-        local_body_verdict_fn=lambda _sid: tracking.LIVE,
-        local_body_target_dir_fn=lambda _sid: None,
-    )
-    assert restarted.release_resumed_cold_tasks(now=800.0) == 1
-    done_res = queue.get_reservation(res.key)
-    done_task = queue.get(task.id)
-    assert done_res is not None and done_res.startup_complete is True
-    assert done_res.cold_continuation_state is None
-    assert done_task is not None and done_task.status == Status.STARTED
-    assert any(task.id in text for text in delivered)
+    final_res = queue.get_reservation(res.key)
+    assert final_res is not None and final_res.state == SpawnState.RELEASING
+    assert final_res.startup_complete is True
