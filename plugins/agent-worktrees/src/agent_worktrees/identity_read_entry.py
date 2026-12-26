@@ -159,7 +159,8 @@ def _activate_session_binding_lightweight(session_id: str | None) -> str | None:
     import os
     from . import config as cfg
 
-    if not session_id or os.environ.get(_SESSION_BIND_SESSION) != session_id:
+    bound_session = os.environ.get(_SESSION_BIND_SESSION)
+    if not session_id or not bound_session:
         return None
     worktree_id = os.environ.get(_SESSION_BIND_WORKTREE)
     project = os.environ.get(_SESSION_BIND_PROJECT)
@@ -169,6 +170,12 @@ def _activate_session_binding_lightweight(session_id: str | None) -> str | None:
         resolved, _anchor = _resolve_project_lightweight(project)
         if not resolved:
             return None
+        if bound_session != session_id:
+            from .session_liveness import activate_switched_session_binding
+
+            return activate_switched_session_binding(
+                resolved, worktree_id, bound_session, session_id,
+            )
         cfg.set_active_project(resolved)
     except Exception:
         return None

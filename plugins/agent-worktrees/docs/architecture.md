@@ -1705,11 +1705,14 @@ notion (per the vision's *derive-dont-duplicate*):
   predecessor (`handed-off`), and move the head to the successor through the
   same numbered ledger.
 
-`register_session` (the sessionStart hook) **initializes** the head for a
-worktree that has no current session yet, but **never moves an existing active
-head** — a second session arriving while one is still current is the contested
-case the agent-bridge creation guard prevents upstream; the ground layer only
-records it. A `bind-session --handoff-token <token>` call claims one exact
+`register_session` (the sessionStart hook) initializes a vacant head. It can
+also reclaim the head when the prior session is provably dead, when verified
+locks show both sessions share a process and no other process may still hold
+the prior session, or when the prior session ended in the same pane and has no
+other verified live process. Otherwise, registration records the second
+session without moving the head. Non-interactive prompt hooks do not register
+unless they carry explicit handoff authorization or a pending handoff token.
+A `bind-session --handoff-token <token>` call claims one exact
 pending handoff and performs the predecessor conclusion, two-way link, handoff
 state change, and head transition atomically.
 
