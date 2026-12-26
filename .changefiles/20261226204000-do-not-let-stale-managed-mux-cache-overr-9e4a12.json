@@ -1,0 +1,9 @@
+{
+  "comment": "Prevent stale ManagedMuxCache entries for standard wt-<id> sessions from overriding confirmed native mux observations in current-roster publication.",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
