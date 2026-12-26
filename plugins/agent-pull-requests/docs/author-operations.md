@@ -154,7 +154,7 @@ at its repository path with both revisions available, the PR event, and
 supported non-secret Actions inputs. It refuses custom checker inputs; the
 status publisher's credentials and run URL are not passed to the checker.
 Recovery reserves an `attribution-checker-inflight` receipt under the PR
-client's private state root before invoking Git or Docker. It releases that
+client's private state root before launching checker Git or Docker processes. It releases that
 receipt only after checker and container cleanup. A retained receipt blocks
 later invocations, including after a CLI restart; do not clear it or remove
 its private scratch while its process or identified container is unsettled.

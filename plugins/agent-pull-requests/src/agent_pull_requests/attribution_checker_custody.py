@@ -10,10 +10,11 @@ import shutil
 import subprocess
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TypeVar
 
 from agent_procutil.owned_process import OwnedCleanupError
 from update_driver.boot import kernel_boot_identity, valid_boot_identity
@@ -23,6 +24,7 @@ from .dynamic_subscriptions import _interprocess_lock
 
 _PENDING: list[tuple[OwnedCleanupError, Path, str]] = []
 _SCHEMA = "agent-pull-requests.attribution-checker-custody.v1"
+_Result = TypeVar("_Result")
 
 
 class CheckerCleanupPending(RecoveryRefusal):
@@ -40,6 +42,7 @@ class CheckerLease:
     owner: str
     boot: str
     container_pending: bool = field(default=False, init=False)
+    native_pending: bool = field(default=False, init=False)
 
     @property
     def scratch(self) -> Path:
@@ -68,12 +71,25 @@ class CheckerLease:
             self.container_pending = False
 
     def retire(self) -> None:
+        if self.container_pending or self.native_pending:
+            raise CheckerCleanupPending("Checker settlement was not recorded; ownership retained")
         self.record(phase="settled")
         if self.scratch.exists():
             shutil.rmtree(self.scratch)
         retired = self.directory.with_name(f"attribution-checker-retired-{self.owner}")
         self.directory.rename(retired)
         shutil.rmtree(retired)
+
+    def native_settled(self) -> None:
+        self.native_pending = False
+
+    def run_native(self, call: Callable[[Callable[[], None]], _Result]) -> _Result:
+        if self.native_pending:
+            raise CheckerCleanupPending("Previous checker native cleanup is unconfirmed; ownership retained")
+        self.native_pending = True
+        result = call(self.native_settled)
+        self.native_settled()
+        return result
 
 
 @contextmanager
@@ -117,12 +133,10 @@ def checker_lease(state_root: Path) -> Iterator[CheckerLease]:
             # Leave both the exact receipt and the private spool for its cleanup owner.
             raise
         except BaseException:
-            if not lease.container_pending:
+            if not lease.container_pending and not lease.native_pending:
                 lease.retire()
             raise
         else:
-            if lease.container_pending:
-                raise CheckerCleanupPending("Checker container settlement was not recorded; ownership retained")
             lease.retire()
 
 

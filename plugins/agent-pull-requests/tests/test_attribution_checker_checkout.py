@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import json
 import subprocess
 from pathlib import Path
 
@@ -135,3 +136,42 @@ def test_interrupt_during_native_retry_retains_ownership(
     with pytest.raises(custody.CheckerCleanupPending, match="cleanup remains unconfirmed"):
         custody.settle_native(error, tmp_path, "pr-checker-fixture")
     assert pending == [(error, tmp_path, "pr-checker-fixture")]
+
+
+def test_interrupt_entering_git_settle_preserves_preparing_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_procutil.owned_process import OwnedCleanupError
+
+    from agent_pull_requests import attribution_checker_custody as custody
+
+    error = OwnedCleanupError(None)
+    calls: list[list[str]] = []
+
+    def run(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str] | subprocess.CompletedProcess[bytes]:
+        calls.append(argv)
+        if argv[-1] == "--version":
+            return subprocess.CompletedProcess(argv, 0, "git version 2.45.0", "")
+        if argv[-1] == "--is-shallow-repository":
+            return subprocess.CompletedProcess(argv, 0, "false", "")
+        if "cat-file" in argv:
+            return subprocess.CompletedProcess(argv, 0, b"pass", b"")
+        raise error
+
+    def interrupt(retained: OwnedCleanupError, scratch: Path) -> None:
+        assert retained is error and scratch == lease.scratch
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(checkout, "trusted_command", lambda *a: "/trusted/git")
+    monkeypatch.setattr(checkout, "run_caller_owned", run)
+    monkeypatch.setattr(checkout, "settle_native", interrupt)
+    with pytest.raises(KeyboardInterrupt), custody.checker_lease(tmp_path) as lease:
+        lease.record(phase="preparing")
+        checkout.checker_checkout(tmp_path, "a" * 40, "b" * 40, Path("checker.py"), b"pass",
+                                  lease.scratch / "pack", lease=lease)
+    receipt_path = lease.directory / "receipt.json"
+    assert json.loads(receipt_path.read_bytes())["phase"] == "preparing"
+    with pytest.raises(custody.CheckerCleanupPending, match="not proven settled"):
+        with custody.abandoned_checker(tmp_path, lease.owner):
+            pytest.fail("same-boot cleanup admitted")
+    assert len(calls) == 4 and lease.scratch.is_dir()

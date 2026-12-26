@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -25,7 +26,8 @@ _BASE = "b" * 40
 
 @pytest.fixture(autouse=True)
 def fake_pinned_checkout(monkeypatch: pytest.MonkeyPatch) -> None:
-    def export(root: Path, head: str, base: str, checker: Path, expected: bytes, archive: Path) -> None:
+    def export(root: Path, head: str, base: str, checker: Path, expected: bytes, archive: Path,
+               *, lease: custody.CheckerLease) -> None:
         assert head == _HEAD and base == _BASE and checker == Path("checks/checker.py") and expected == b"pass"
         archive.write_bytes(b"synthetic-checkout")
 
@@ -48,6 +50,7 @@ def test_checker_never_mounts_host_state_or_uses_network(
             return subprocess.CompletedProcess(argv, 0, line, "")
         if argv[3] == "create":
             if behavior == "lost_create" or behavior == "wrong_owner":
+                kwargs["on_settled"]()
                 raise subprocess.TimeoutExpired(argv, 15)
             return subprocess.CompletedProcess(argv, 0, _CONTAINER, "")
         if argv[3] == "container":
@@ -62,10 +65,12 @@ def test_checker_never_mounts_host_state_or_uses_network(
         packet.update(json.loads(stream.readline()))
         assert stream.read() == b"synthetic-checkout"
         if behavior == "timeout":
+            kwargs["on_settled"]()
             raise subprocess.TimeoutExpired(argv, 30)
         if behavior in ("failed_start", "interrupt_rm"):
             return subprocess.CompletedProcess(argv, 125, "", "")
         if behavior == "interrupted":
+            kwargs["on_settled"]()
             raise KeyboardInterrupt
         return subprocess.CompletedProcess(argv, 0, "", "")
 
@@ -137,6 +142,7 @@ def test_owned_cleanup_settles_before_another_docker_call(
         if cmd == "create":
             return subprocess.CompletedProcess(argv, 0, _CONTAINER, "")
         if cmd == "start":
+            kwargs["on_settled"]()
             raise subprocess.TimeoutExpired(argv, 30)
         if cmd == "container":
             return subprocess.CompletedProcess(argv, 0, f"{_CONTAINER} {owner}", "")
@@ -168,7 +174,7 @@ def test_unconfirmed_create_keeps_receipt_for_container_appearing_after_inspect(
     owner = name = ""
     exists = False
 
-    def run(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+    def run(argv: list[str], *, on_settled: Callable[[], None], **_kwargs: object) -> subprocess.CompletedProcess[str]:
         nonlocal owner, name
         command = argv[3:]
         calls.append(command)
@@ -177,6 +183,7 @@ def test_unconfirmed_create_keeps_receipt_for_container_appearing_after_inspect(
         if command[0] == "create":
             owner = command[command.index("--label") + 1].split("=", 1)[1]
             name = command[command.index("--name") + 1]
+            on_settled()
             raise subprocess.TimeoutExpired(argv, 15)
         if command[0] == "container":
             assert command[-1] == name
@@ -409,6 +416,35 @@ def test_interruption_after_start_preserves_exact_container_receipt(
     receipt = json.loads(receipt_path.read_bytes())
     assert receipt["phase"] == "starting" and receipt["container_id"] == _CONTAINER
     assert (receipt_path.parent / "scratch").is_dir()
+    assert calls == ["image", "create", "start"]
+
+
+def test_interruption_entering_docker_settle_does_not_launch_container_inspect(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    calls: list[str] = []
+
+    def run(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        command = argv[3]
+        calls.append(command)
+        if command == "start":
+            raise OwnedCleanupError(None)
+        assert command in ("image", "create")
+        result = "linux null" if command == "image" else _CONTAINER
+        return subprocess.CompletedProcess(argv, 0, result, "")
+
+    def interrupt(*args: object, **kwargs: object) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(sandbox, "docker_command", lambda root: "/trusted/docker")
+    monkeypatch.setattr(sandbox, "run_caller_owned", run)
+    monkeypatch.setattr(sandbox, "settle_native", interrupt)
+    with pytest.raises(custody.CheckerCleanupPending, match="native cleanup is unconfirmed"):
+        sandbox.check_isolated(_IMAGE, b"pass", {}, source_root=tmp_path, head=_HEAD, base=_BASE, host="forge.test",
+                               checker_path=Path("checks/checker.py"), state_root=tmp_path)
+    receipt_path = tmp_path / "attribution-checker-inflight/receipt.json"
+    receipt = json.loads(receipt_path.read_bytes())
+    assert receipt["phase"] == "starting" and receipt["container_id"] == _CONTAINER
     assert calls == ["image", "create", "start"]
 
 

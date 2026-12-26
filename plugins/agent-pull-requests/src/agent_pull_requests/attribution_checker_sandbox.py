@@ -113,27 +113,26 @@ def reclaim_checker(state_root: Path, source_root: Path, owner: str) -> None:
         def docker_call(*args: str) -> subprocess.CompletedProcess[Any]:
             current = replace(lease, boot=kernel_boot_identity())
             mutating = args[0] == "rm"
-            if mutating:
-                current.record(phase=phase, container=container)
+            current.record(phase=phase, container=container)
             try:
-                result = run_caller_owned(
+                result = current.run_native(lambda settled: run_caller_owned(
                     [docker, "--host", _docker_endpoint(), *args], cwd=lease.scratch,
                     env=_docker_env(lease.scratch), timeout=15, max_stdout_bytes=8192, max_stderr_bytes=8192,
-                )
+                    on_settled=settled,
+                ))
             except OwnedCleanupError as error:
-                try:
-                    settle_native(error, lease.scratch, container or lease.container_name)
-                except CheckerCleanupPending:
-                    current.record(phase=phase, container=container)
-                    raise
-                if mutating:
-                    lease.record(phase=phase, container=container)
+                settle_native(error, lease.scratch, container or lease.container_name)
+                current.native_settled()
                 raise CheckerCleanupPending("Checker reclamation interrupted during native cleanup") from None
+            finally:
+                if not mutating and not current.native_pending:
+                    lease.record(phase=phase, container=container)
             if mutating and result.returncode:
                 lease.record(phase=phase, container=container)
             return result
 
         _remove_owned(docker_call, owner=owner, name=lease.container_name, container=container)
+        lease.record(phase="settled")
 
 
 def check_isolated(
@@ -161,7 +160,7 @@ def check_isolated(
 
         archive, packet_path = scratch / "source.pack", scratch / "checker-input"
         lease.record(phase="preparing")
-        checker_checkout(source_root, head, base, checker_path, code, archive)
+        checker_checkout(source_root, head, base, checker_path, code, archive, lease=lease)
         with packet_path.open("wb") as payload, archive.open("rb") as source:
             payload.write(packet)
             shutil.copyfileobj(source, payload, length=1024 * 1024)
@@ -170,12 +169,14 @@ def check_isolated(
             *args: str, stdin_stream: BinaryIO | None = None, timeout: int = 15,
         ) -> subprocess.CompletedProcess[Any]:
             try:
-                return run_caller_owned(
+                return lease.run_native(lambda settled: run_caller_owned(
                     [docker, "--host", endpoint, *args], stdin_stream=stdin_stream, cwd=scratch,
                     env=env, timeout=timeout, max_stdout_bytes=8192, max_stderr_bytes=8192,
-                )
+                    on_settled=settled,
+                ))
             except OwnedCleanupError as error:
                 settle_native(error, scratch, container or name)
+                lease.native_settled()
                 raise RecoveryRefusal("Docker process cleanup was delayed") from None
 
         try:
@@ -187,6 +188,8 @@ def check_isolated(
         if inspect.returncode or inspect.stdout.strip() not in ("linux null", "linux {}"):
             raise RecoveryRefusal("The selected image is not locally installed Linux Python without declared volumes")
         def settle_container(*, creation_unconfirmed: bool = False) -> None:
+            if lease.native_pending:
+                raise CheckerCleanupPending("Checker native cleanup is unconfirmed; ownership retained")
             try:
                 _remove_owned(
                     docker_call, owner=owner, name=name, container=container,

@@ -7,11 +7,12 @@ import re
 import subprocess
 import sys
 from pathlib import Path, PurePosixPath
+from typing import Any
 
 from agent_procutil.owned_process import OwnedCleanupError, run_caller_owned
 
 from .attribution_checker_executable import trusted_command
-from .attribution_checker_custody import require_clear, settle_native
+from .attribution_checker_custody import CheckerLease, require_clear, settle_native
 from .attribution_recovery_proof import RecoveryRefusal, sha
 
 CHECKOUT_LIMIT = 256 * 1024 * 1024
@@ -39,7 +40,10 @@ with subprocess.Popen(
 """
 
 
-def checker_checkout(root: Path, head: str, base: str, checker: Path, expected: bytes, archive: Path) -> None:
+def checker_checkout(
+    root: Path, head: str, base: str, checker: Path, expected: bytes, archive: Path,
+    *, lease: CheckerLease | None = None,
+) -> None:
     """No source mutation, fetch or filter execution; sandbox performs the checkout."""
     require_clear()
     sha(head)
@@ -47,26 +51,32 @@ def checker_checkout(root: Path, head: str, base: str, checker: Path, expected: 
     git = trusted_command("git", root)
     env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
     env.update(GIT_NO_REPLACE_OBJECTS="1", GIT_NO_LAZY_FETCH="1", GIT_TERMINAL_PROMPT="0")
+
+    def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[Any]:
+        if lease is None:
+            return run_caller_owned(argv, **kwargs)
+        return lease.run_native(lambda settled: run_caller_owned(argv, on_settled=settled, **kwargs))
+
     try:
-        version = run_caller_owned([git, "--version"], cwd=archive.parent, env=env, timeout=5,
+        version = run([git, "--version"], cwd=archive.parent, env=env, timeout=5,
                                    max_stdout_bytes=256, max_stderr_bytes=4096)
         match = re.match(r"git version (\d+)\.(\d+)(?:\.|\s|$)", str(version.stdout))
         if version.returncode or match is None or tuple(map(int, match.groups())) < (2, 45):
             raise RecoveryRefusal("Recovery requires Git 2.45 or newer to disable implicit object fetching")
-        shallow = run_caller_owned(
+        shallow = run(
             [git, "-C", str(root), "rev-parse", "--is-shallow-repository"],
             cwd=archive.parent, env=env, timeout=5, max_stdout_bytes=32, max_stderr_bytes=4096,
         )
         if shallow.returncode or str(shallow.stdout).strip() != "false":
             raise RecoveryRefusal("Recovery requires a non-shallow clone with the exact PR head and base")
-        blob = run_caller_owned(
+        blob = run(
             [git, "-C", str(root), "cat-file", "blob", f"{head}:{checker.as_posix()}"],
             cwd=archive.parent, env=env, timeout=10, binary=True,
             max_stdout_bytes=len(expected) + 1, max_stderr_bytes=4096,
         )
         if blob.returncode or blob.stdout != expected:
             raise ValueError
-        result = run_caller_owned(
+        result = run(
             [sys.executable, "-I", "-c", _PACK_PROGRAM, git, str(root), head, base, str(archive), str(CHECKOUT_LIMIT)],
             cwd=archive.parent, env=env, timeout=60, max_stdout_bytes=4096, max_stderr_bytes=4096,
         )
@@ -74,6 +84,8 @@ def checker_checkout(root: Path, head: str, base: str, checker: Path, expected: 
             raise ValueError
     except OwnedCleanupError as error:
         settle_native(error, archive.parent)
+        if lease is not None:
+            lease.native_settled()
         raise RecoveryRefusal("Pinned Git pack cleanup was delayed; no PR write attempted") from None
     except RecoveryRefusal:
         raise
