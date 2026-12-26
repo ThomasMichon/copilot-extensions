@@ -15,9 +15,11 @@ from .protocol_gitea import GiteaProtocolDriver
 from .repo_config import ResolvedRepoConfig
 
 _FILE_LIMIT = 65_536
+_STATUS_DESCRIPTION = r'"[A-Za-z0-9 .,:_/-]+"'
 _GATE = re.compile(
     r'^if[ \t]+![ \t]+(python3?|"\$PYTHON")[ \t]+-I[ \t]+([A-Za-z0-9_./-]+)[ \t]*;[ \t]*then\n'
-    r'[ \t]+([A-Za-z_][A-Za-z0-9_]*)[ \t]+"failure"[ \t]+"[^"\n]+"\n[ \t]+exit 1\nfi$',
+    r'[ \t]+([A-Za-z_][A-Za-z0-9_]*)[ \t]+"failure"[ \t]+'
+    + _STATUS_DESCRIPTION + r'\n[ \t]+exit 1\nfi$',
     re.MULTILINE,
 )
 _STATUS_ENDPOINT = '"https://${GIT_HOST}/api/v1/repos/${REPO}/statuses/${HEAD_SHA}"'
@@ -118,7 +120,7 @@ def _drop_comments(text: str) -> str:
 
 def _posts_success_after_gate(tail: str, function: str) -> bool:
     return bool(re.fullmatch(
-        re.escape(function) + r' "success" "[^"\n]+"\n',
+        re.escape(function) + r' "success" ' + _STATUS_DESCRIPTION + "\n",
         _drop_comments(tail),
     ))
 

@@ -25,6 +25,7 @@ not a full tracked-PR record.
 """
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from . import claim_history, config as cfg, obligations, pr_config, pr_ops, tracking
@@ -39,6 +40,37 @@ from .pr_ops import _ensure_pr_claim
 #: verbatim, never the cross-provider "open" literal every other provider
 #: uses, so an unnormalized ADO PR would silently open unclaimed.
 _OPEN_STATE_ALIASES = {"active": "open"}
+_MARKER_IDENTITY = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+
+
+def _qualified_plaintext_marker(
+    record: tracking.WorktreeRecord | None, worktree_id: str, expected_head: str | None,
+    evidence: dict[str, Any] | None, base: str,
+) -> str:
+    if (
+        evidence is None or evidence.get("ok") is not True or evidence.get("base") != base
+        or expected_head is None or evidence.get("head") != expected_head
+        or re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", expected_head) is None
+        or not expected_head.strip("0")
+    ):
+        raise ValueError(
+            "Native foreign creation cannot bind plaintext attribution to an opening head "
+            "without a qualified source workspace, expected head, and target base."
+        )
+    if (
+        record is None or record.worktree_id != worktree_id
+        or not _MARKER_IDENTITY.fullmatch(worktree_id)
+        or not _MARKER_IDENTITY.fullmatch(record.execution_machine)
+        or record.status in {"finalizing", "orphaned"}
+        or (record.kind in tracking.MANAGED_KINDS and record.status in {"complete", "completed"})
+    ):
+        raise ValueError("Plaintext attribution requires a valid, unfrozen claimant worktree and machine.")
+    session = record.resolved_head_session or ""
+    if session and not _MARKER_IDENTITY.fullmatch(session):
+        raise ValueError("Plaintext attribution cannot bind the claimant's invalid session identity.")
+    return attr.build_marker(
+        worktree_id, machine=record.execution_machine, session=session, head=expected_head,
+    )
 
 
 def create_foreign_pr_from_branch(
@@ -219,11 +251,6 @@ def create_foreign_pr_from_branch(
                     pull = existing
                     reused = True
         if pull is None:
-            if effective_attribution is True:
-                return {"error": (
-                    "Native foreign creation cannot bind plaintext attribution to an opening head. "
-                    "Open from the destination's managed source worktree instead."
-                ), "repo": target_repo}
             # Deferred until we actually need to open a PR (not just
             # reuse one) -- matching the local path, which only validates
             # the body when it's genuinely about to publish one. Checking
@@ -251,6 +278,12 @@ def create_foreign_pr_from_branch(
                     )
                 except ValueError as exc:
                     return {"error": str(exc), "repo": target_repo}
+            if effective_attribution is True:
+                try:
+                    marker = _qualified_plaintext_marker(pre_record, worktree_id, expected_head, evidence, base_branch)
+                except ValueError as exc:
+                    return {"error": str(exc), "repo": target_repo}
+                scope = replace(scope, body=attr.append_marker(scope.body, marker))
             creation_attempted = True
             pull = provider.create_pull(scope, token=token)
     except (providers.ProviderError, OSError) as e:

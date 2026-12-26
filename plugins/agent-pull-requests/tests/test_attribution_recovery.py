@@ -515,6 +515,8 @@ def test_write_does_not_retry_or_echo_provider_content(
     ("blank_after_continuation", "unique isolated Python failure gate"),
     ("comment_after_continuation", "unique isolated Python failure gate"),
     ("failure_only_status", "unique isolated Python failure gate"),
+    ("expanded_failure_description", "unique isolated Python failure gate"),
+    ("expanded_success_description", "unique isolated Python failure gate"),
     ("excluding_branch_filter", "must explicitly validate pull request description edits"),
     ("ignored_checkout_failure", "unique isolated Python failure gate"),
     ("shell_override", "supported Bash checkout step"),
@@ -628,6 +630,10 @@ def test_refusals_do_not_write(
         )
     elif reason == "failure_only_status":
         forge.workflow_bytes = _WORKFLOW_CONTENT.replace('          post_status "success" "Required checker passed"\n', "")
+    elif reason == "expanded_failure_description":
+        forge.workflow_bytes = _WORKFLOW_CONTENT.replace("Required checker failed", "Failed for ${REPO}")
+    elif reason == "expanded_success_description":
+        forge.workflow_bytes = _WORKFLOW_CONTENT.replace("Required checker passed", "Passed $(true)")
     elif reason == "excluding_branch_filter":
         forge.workflow_bytes = _WORKFLOW_CONTENT.replace("types:", "branches: [main, '!main']\n    types:")
     elif reason == "ignored_checkout_failure":

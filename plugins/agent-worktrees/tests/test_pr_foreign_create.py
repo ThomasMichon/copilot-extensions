@@ -212,16 +212,24 @@ def test_author_export_roundtrip_enforces_required_body_and_labels(
     assert resolved is not None and resolved.pr.push_timeout_seconds == 37.5
 
 
-@pytest.mark.parametrize("qualified", [True, False])
+@pytest.mark.parametrize(("provider", "qualification"), [
+    ("github", "verified"),
+    ("azure-devops", "verified"),
+    ("github", "refused"),
+    ("github", "wrong-head"),
+    ("github", "missing-claimant"),
+])
 def test_qualified_foreign_creation_retains_claim_and_postcreate_uncertainty(
-    monkeypatch: pytest.MonkeyPatch, _tracking_setup: _TrackingSetup, qualified: bool,
+    monkeypatch: pytest.MonkeyPatch, _tracking_setup: _TrackingSetup, provider: str, qualification: str,
 ) -> None:
     from dataclasses import replace
     from agent_worktrees import pr_foreign_checks
     from agent_worktrees.pr_publication_config import PublicationChecksConfig
 
-    _, wid = _tracking_setup
-    resolution = _foreign_resolution(provider="azure-devops")
+    tracking_d, wid = _tracking_setup
+    machine = tracking.load_record(tracking_d / f"{wid}.yaml").execution_machine
+    caller_config = replace(_config(), machine=f"not-{machine}")
+    resolution = _foreign_resolution(provider=provider, source_attribution=True)
     assert resolution.repo_config is not None
     resolution = replace(
         resolution, repo_config=replace(
@@ -238,9 +246,9 @@ def test_qualified_foreign_creation_retains_claim_and_postcreate_uncertainty(
     monkeypatch.setattr(providers, "account_token_for_slug", lambda *_: None)
 
     def qualify(*args: object, **kwargs: object) -> dict[str, object]:
-        if not qualified:
+        if qualification == "refused":
             raise ValueError("reviewed source changed")
-        return {"ok": True, "head": "a" * 40}
+        return {"ok": True, "head": ("b" if qualification == "wrong-head" else "a") * 40, "base": "dev"}
 
     monkeypatch.setattr(pr_foreign_checks, "qualify", qualify)
     monkeypatch.setattr(
@@ -248,16 +256,25 @@ def test_qualified_foreign_creation_retains_claim_and_postcreate_uncertainty(
         lambda *args, **kwargs: {"ok": False, "outcome": "unknown-after-create"},
     )
     result = pr_foreign_create.create_foreign_pr_from_branch(
-        wid, _config(), target_repo="owner/other-repo", from_branch="topic", title="fix",
+        "missing-claimant" if qualification == "missing-claimant" else wid,
+        caller_config, target_repo="owner/other-repo", from_branch="topic", title="fix",
+        body="Details\n\n<!-- agent-worktrees:source worktree=stale -->",
         source_workspace="source", expected_head="a" * 40,
     )
-    if qualified:
+    if qualification == "verified":
         assert result["number"] == 7 and result["claimed"] and result["pr_opened"]
         assert result["publication_checks"]["outcome"] == "unknown-after-create"
         assert result["author_metadata"] == pull.metadata
         assert len(backend.calls) == 1
+        assert backend.calls[0][0].body == (
+            f"Details\n\n<!-- agent-worktrees:source worktree={wid} machine={machine} head={'a' * 40} -->\n"
+        )
     else:
-        assert "reviewed source changed" in result["error"]
+        assert {
+            "refused": "reviewed source changed",
+            "wrong-head": "cannot bind plaintext attribution",
+            "missing-claimant": "requires a valid, unfrozen claimant",
+        }[qualification] in result["error"]
         assert not backend.calls
 
 
@@ -757,7 +774,7 @@ class TestCreateForeignPrFromBranch:
         _tracking_d, wid = _tracking_setup
         monkeypatch.setattr(
             pr_config, "resolve_repo_config_for_slug",
-            lambda config, slug: _foreign_resolution(),
+            lambda config, slug: _foreign_resolution(source_attribution=True),
         )
         existing_pull = _FakePull(url="https://example/pr/11", number=11, state="open")
         fake_provider = _FakeProvider(existing=existing_pull)
