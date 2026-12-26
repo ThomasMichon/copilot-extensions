@@ -169,13 +169,14 @@ def test_host_copilot_cli_token_prefers_config_json_and_respects_explicit_config
     assert called is False
 
 
-@pytest.mark.parametrize(("platform", "pinned", "reason"), [
-    ("win32", False, "Windows Credential Manager had no readable entry"),
-    ("linux", False, "OS credential store fallback is not supported on this platform"),
-    ("win32", True, "the explicit config path disables OS credential store fallback"),
+@pytest.mark.parametrize(("platform", "pinned", "reason", "allow_relogin"), [
+    ("win32", False, "Windows Credential Manager had no readable entry", True),
+    ("linux", False, "OS credential store fallback is not supported on this platform", False),
+    ("win32", True, "the explicit config path disables OS credential store fallback", False),
 ])
 def test_signed_in_without_readable_token_reports_storage_gap(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, platform: str, pinned: bool, reason: str,
+    allow_relogin: bool,
 ) -> None:
     account = "fixture-account"
     cfg = tmp_path / "config.json"
@@ -200,7 +201,11 @@ def test_signed_in_without_readable_token_reports_storage_gap(
     assert f"'{account}' is listed" in message
     assert "No token was present in authTokens" in message
     assert reason in message
-    assert "Repeating `copilot login` on this host will not resolve" in message
+    if allow_relogin:
+        assert f"run `copilot login` as {account} on this host to refresh" in message
+        assert "will not resolve this credential-storage compatibility gap" not in message
+    else:
+        assert "Repeating `copilot login` on this host will not resolve" in message
     assert f"`agent-containers copilot-login fixture-container --account {account}`" in message
     assert "from an interactive terminal" in message
     assert "synthetic-other-token" not in message
@@ -220,9 +225,13 @@ def test_diagnosis_respects_config_path_argument(tmp_path: Path, monkeypatch: py
 @pytest.mark.parametrize(("body", "message"), [
     (None, "no matching Copilot CLI login was found"),
     ("", "no matching Copilot CLI login was found"),
+    ('{"loggedInUsers": [], "authTokens": {}}', "no matching Copilot CLI login was found"),
     ('{"loggedInUsers": [null, {"host": "https://other.example", "login": "fixture-account"},'
      ' {"host": "https://github.com", "login": "other-account"}]}',
      "no matching Copilot CLI login was found"),
+    ('{"loggedInUsers": {}}', "config is malformed"),
+    ('{"loggedInUsers": [{"host": "https://github.com", "login": "fixture-account"}], "authTokens": []}',
+     "config is malformed"),
     ('{"token": "synthetic-unparseable-token"', "config is malformed"),
     ("[]", "config is malformed"),
 ])

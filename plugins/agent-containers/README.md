@@ -865,9 +865,10 @@ Manager fallback when the config path is not overridden) at every launch.
 This is separate from `gh`'s OAuth store, so `gh auth status` is unaffected.
 If no token is available, the launch is refused. Run `copilot login` on the
 host if the account is absent. If the config lists the account as signed in
-under `loggedInUsers` but the token is unavailable, check the host credential
-store or use the manual fallback below. Repeating `copilot login` will not fix
-a credential storage compatibility gap. An unset `copilot_cli_account` is an
+under `loggedInUsers` but no token is available, check the host credential
+store (re-running `copilot login` on Windows can refresh a missing Credential
+Manager entry, while repeating `copilot login` will not fix an unsupported or
+disabled OS credential store fallback) or use the manual fallback below. An unset `copilot_cli_account` is an
 admission failure in the default host-Copilot mode, not a request to use
 repository credentials.
 Restricted fleets never receive this (or any) host credential,

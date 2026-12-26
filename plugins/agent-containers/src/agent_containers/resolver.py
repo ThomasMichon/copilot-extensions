@@ -36,14 +36,6 @@ from typing import TYPE_CHECKING, Any
 from agent_procutil import no_window_flags
 from plugin_resolve.reflection import selection_spec
 
-from .copilot_cli_login_state import (
-    HostCopilotLoginDiagnosis as HostCopilotLoginDiagnosis,
-    copilot_cli_account_missing_hint as copilot_cli_account_missing_hint,
-    copilot_cli_config_is_pinned as _copilot_cli_config_is_pinned,
-    diagnose_host_copilot_cli_login as _diagnose_host_copilot_cli_login,
-    parse_copilot_cli_config as _parse_copilot_cli_config,
-)
-
 from . import lifecycle
 from ._invoke import current_provider_argv, current_provider_environment, payload_command_argv
 from .config import (
@@ -176,6 +168,11 @@ def _auth_token_for_account(data: object, account: str) -> str | None:
     return token or None
 
 
+if TYPE_CHECKING:
+    from .copilot_cli_login_state import HostCopilotLoginDiagnosis
+    from .runtime_drivers import RuntimeDriver
+
+
 def host_copilot_cli_token(
     account: str, config_path: Path | str | None = None
 ) -> str | None:
@@ -183,6 +180,8 @@ def host_copilot_cli_token(
     Copilot CLI login (``~/.copilot/config.json``'s ``authTokens``, falling
     back to Windows Credential Manager when no explicit config path is pinned).
     """
+    from .copilot_cli_login_state import copilot_cli_config_is_pinned
+
     path = Path(config_path) if config_path is not None else copilot_cli_config_path()
     try:
         raw = path.read_text(encoding="utf-8", errors="ignore")
@@ -190,7 +189,7 @@ def host_copilot_cli_token(
         raw = ""
     if raw and (token := copilot_cli_token_from_json_text(account, raw)):
         return token
-    if _copilot_cli_config_is_pinned(config_path):
+    if copilot_cli_config_is_pinned(config_path):
         return None
     from ._copilot_keyring import windows_copilot_cli_token
     return windows_copilot_cli_token(account)
@@ -200,9 +199,18 @@ def diagnose_host_copilot_cli_login(
     account: str, config_path: Path | str | None = None,
 ) -> HostCopilotLoginDiagnosis:
     """Explain a failed token lookup without querying the credential store again."""
-    return _diagnose_host_copilot_cli_login(
-        account, config_path, default_config_path=copilot_cli_config_path(),
-    )
+    from .copilot_cli_login_state import diagnose_host_copilot_cli_login as _diagnose
+
+    return _diagnose(account, config_path, default_config_path=copilot_cli_config_path())
+
+
+def copilot_cli_account_missing_hint(
+    account: str, container_name: str, *, diagnosis: HostCopilotLoginDiagnosis | None = None,
+) -> str:
+    """Shared launch guidance when no token was found for the configured account."""
+    from .copilot_cli_login_state import copilot_cli_account_missing_hint as _hint
+
+    return _hint(account, container_name, diagnosis=diagnosis)
 
 
 def resolve_copilot_cli_token_or_raise(
@@ -237,8 +245,10 @@ def copilot_cli_token_from_json_text(account: str, raw: str) -> str | None:
     CONTAINER's own freshly-logged-in config.json via ``docker exec``, not a
     local file.
     """
+    from .copilot_cli_login_state import parse_copilot_cli_config
+
     try:
-        data = _parse_copilot_cli_config(raw)
+        data = parse_copilot_cli_config(raw)
     except json.JSONDecodeError:
         return None
     return _auth_token_for_account(data, account)

@@ -27,6 +27,7 @@ def copilot_cli_config_is_pinned(config_path: Path | str | None) -> bool:
 class HostCopilotLoginDiagnosis:
     state: Literal["logged_in_storage_unavailable", "config_unreadable", "config_malformed", "absent"]
     storage_reason: str = ""
+    storage_supported: bool = False
 
 
 def diagnose_host_copilot_cli_login(
@@ -58,8 +59,13 @@ def diagnose_host_copilot_cli_login(
         return HostCopilotLoginDiagnosis("config_malformed")
     if not isinstance(data, dict):
         return HostCopilotLoginDiagnosis("config_malformed")
+    auth_tokens = data.get("authTokens")
+    if auth_tokens is not None and not isinstance(auth_tokens, dict):
+        return HostCopilotLoginDiagnosis("config_malformed")
     users = data.get("loggedInUsers")
-    if not isinstance(users, list) or not any(
+    if users is not None and not isinstance(users, list):
+        return HostCopilotLoginDiagnosis("config_malformed")
+    if not users or not any(
         isinstance(entry, dict)
         and entry.get("host") in ("https://github.com", "https://github.com/")
         and isinstance(login := entry.get("login"), str)
@@ -69,11 +75,14 @@ def diagnose_host_copilot_cli_login(
         return HostCopilotLoginDiagnosis("absent")
     if copilot_cli_config_is_pinned(config_path):
         reason = "the explicit config path disables OS credential store fallback"
+        supported = False
     elif sys.platform == "win32":
         reason = "Windows Credential Manager had no readable entry"
+        supported = True
     else:
         reason = "OS credential store fallback is not supported on this platform"
-    return HostCopilotLoginDiagnosis("logged_in_storage_unavailable", reason)
+        supported = False
+    return HostCopilotLoginDiagnosis("logged_in_storage_unavailable", reason, storage_supported=supported)
 
 
 def copilot_cli_account_missing_hint(
@@ -86,15 +95,26 @@ def copilot_cli_account_missing_hint(
         if diagnosis.state == "config_unreadable":
             return prefix + "the host Copilot CLI config could not be read -- check file access"
         if diagnosis.state == "config_malformed":
-            return prefix + "the host Copilot CLI config is malformed -- expected a JSON object"
-        if diagnosis.state == "logged_in_storage_unavailable":
             return (
+                prefix + "the host Copilot CLI config is malformed -- expected a JSON object "
+                "with valid `loggedInUsers` and `authTokens` collections"
+            )
+        if diagnosis.state == "logged_in_storage_unavailable":
+            base = (
                 prefix + f"'{account}' is listed as signed in (loggedInUsers) in the host "
                 "Copilot CLI config. No token was present in authTokens and the host "
                 f"credential store could not supply one: {diagnosis.storage_reason}. "
-                "Repeating `copilot login` on this host will not resolve this credential-storage "
-                f"compatibility gap. Check the host credential store or run {bootstrap} "
-                "from an interactive terminal."
+            )
+            if diagnosis.storage_supported:
+                return (
+                    base + f"Check Windows Credential Manager, run `copilot login` as {account} "
+                    f"on this host to refresh the stored credential, or run {bootstrap} "
+                    "from an interactive terminal."
+                )
+            return (
+                base + "Repeating `copilot login` on this host will not resolve this "
+                f"credential-storage compatibility gap. Check the host credential store or run "
+                f"{bootstrap} from an interactive terminal."
             )
     return (
         prefix + f"no matching Copilot CLI login was found on this host -- run `copilot login` "
