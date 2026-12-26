@@ -155,6 +155,11 @@ def _to_utc(raw: str, *, naive_domain: str) -> datetime | None:
     return min(parsed.replace(tzinfo=timezone.utc), local_utc)
 
 
+def _utc_iso(raw: str, *, naive_domain: str) -> str:
+    resolved = _to_utc(raw, naive_domain=naive_domain)
+    return resolved.strftime("%Y-%m-%dT%H:%M:%SZ") if resolved is not None else raw
+
+
 def _activation_domain(act: tracking.SessionActivation | None, stamp: str) -> str:
     if act is None or act.start_source == "legacy":
         return "ambiguous"
@@ -165,29 +170,47 @@ def _activation_domain(act: tracking.SessionActivation | None, stamp: str) -> st
     return "local"
 
 
-def _head_timestamp_and_domain(
+def _head_boundary_utc(
     record: tracking.WorktreeRecord, current_head: str,
-) -> tuple[str | None, str]:
+) -> datetime | None:
     transition = record.replayed_head_transition
     head_entry = record.session_entry(current_head)
     latest_act = (
         max(head_entry.activations, key=lambda item: item.ordinal, default=None)
         if head_entry is not None else None
     )
+    boundaries: list[datetime] = []
     if (
         transition is not None
         and transition.session_id == current_head
         and transition.reason != "legacy-import"
     ):
         head_at = transition.at
-        if latest_act is not None and latest_act.started_at == head_at:
-            return head_at, _activation_domain(latest_act, head_at)
-        if latest_act is not None and latest_act.start_source != "legacy" and not latest_act.start_source.startswith("hook"):
-            return head_at, "local"
-        return head_at, "ambiguous"
+        domain = (
+            _activation_domain(latest_act, head_at)
+            if latest_act is not None and latest_act.started_at == head_at
+            else (
+                "local"
+                if latest_act is not None and latest_act.start_source != "legacy"
+                and not latest_act.start_source.startswith("hook")
+                else "ambiguous"
+            )
+        )
+        t_utc = _to_utc(head_at, naive_domain=domain)
+        if t_utc is not None:
+            boundaries.append(t_utc)
     if latest_act is not None and latest_act.started_at:
-        return latest_act.started_at, _activation_domain(latest_act, latest_act.started_at)
-    return (head_entry.started_at if head_entry is not None else None), "ambiguous"
+        a_utc = _to_utc(
+            latest_act.started_at,
+            naive_domain=_activation_domain(latest_act, latest_act.started_at),
+        )
+        if a_utc is not None:
+            boundaries.append(a_utc)
+    elif head_entry is not None and head_entry.started_at:
+        s_utc = _to_utc(head_entry.started_at, naive_domain="ambiguous")
+        if s_utc is not None:
+            boundaries.append(s_utc)
+    return max(boundaries) if boundaries else None
 
 
 def _event_not_older_than_head(
@@ -200,13 +223,12 @@ def _event_not_older_than_head(
 ) -> bool:
     if not event_at:
         return True
-    head_at, head_domain = _head_timestamp_and_domain(record, current_head)
-    if not head_at:
+    head_utc = _head_boundary_utc(record, current_head)
+    if head_utc is None:
         return True
     incoming_domain = "utc" if started_at_explicit and source.startswith("hook") else "local"
     incoming_utc = _to_utc(event_at, naive_domain=incoming_domain)
-    head_utc = _to_utc(head_at, naive_domain=head_domain)
-    if incoming_utc is None or head_utc is None:
+    if incoming_utc is None:
         return True
     return incoming_utc >= head_utc
 
@@ -499,6 +521,10 @@ def _commit_session_register_locked(
                     logging.getLogger(__name__).warning("%s for %s", message, session_id)
                     return {"error": "lifecycle", "message": message}
         event_at = started_at or tracking._now_iso()
+        transition_at = _utc_iso(
+            event_at,
+            naive_domain="utc" if started_at is not None and source.startswith("hook") else "local",
+        )
         observed_at = recorded_at or tracking._now_iso()
         lifecycle._ensure_head_ledger(record)
         self_session_ref = claims.format_claim_ref(
@@ -631,7 +657,7 @@ def _commit_session_register_locked(
                 lifecycle._append_head_transition(
                     record, session_id,
                     reason="reclaim" if reclaim_claim and not vacant_claim else "rebind",
-                    at=event_at,
+                    at=transition_at,
                 )
             elif activation_added:
                 lifecycle._next_lifecycle_revision(record, session_id)
@@ -689,7 +715,7 @@ def _commit_session_register_locked(
                     "reclaim" if replaced_head
                     else "rebind" if source == "bind" else "initial"
                 ),
-                at=event_at,
+                at=transition_at,
             )
         tracking.save_record(record, yaml_path)
         session_liveness.clear_session_non_interactive_prompt(session_id)

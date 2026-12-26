@@ -366,7 +366,7 @@ def cmd_register_session(args: argparse.Namespace) -> int:
     )
     if not wt_id:
         wt_id = _activate_hook_session_binding(
-            session_id, payload, resident=resident_environment,
+            session_id, payload, resident=resident_environment, pid=pid,
         )
 
     if not wt_id and cwd:
@@ -872,18 +872,20 @@ def _recover_mux_binding(session_id: str, *, need_wt: bool) -> tuple[dict[str, A
     return mux_binding, candidate if candidate and _activate_project_for_worktree_id(candidate) else None
 
 
-def _activate_hook_session_binding(session_id: str, payload: object, *, resident: bool) -> str | None:
+def _activate_hook_session_binding(
+    session_id: str, payload: object, *, resident: bool, pid: int | None = None,
+) -> str | None:
     hook_payload = payload if isinstance(payload, dict) else None
     if not resident:
-        return _activate_session_binding(session_id, payload=hook_payload, resident=False)
+        return _activate_session_binding(session_id, payload=hook_payload, resident=False, pid=pid)
     metadata = hook_payload.get("_agentWorktrees") if hook_payload else None
     env = metadata.get("environment") if isinstance(metadata, dict) else None
-    return _activate_session_binding(session_id, environment=env if isinstance(env, dict) else {}, payload=hook_payload, resident=True)
+    return _activate_session_binding(session_id, environment=env if isinstance(env, dict) else {}, payload=hook_payload, resident=True, pid=pid)
 
 
 def _activate_session_binding(
     session_id: str | None, *, environment: dict[str, Any] | None = None,
-    payload: dict[str, Any] | None = None, resident: bool = False,
+    payload: dict[str, Any] | None = None, resident: bool = False, pid: int | None = None,
 ) -> str | None:
     """Activate and return a scoped bare-resume worktree binding."""
     binding_environment = os.environ if environment is None else environment
@@ -899,7 +901,7 @@ def _activate_session_binding(
         if bound_session != session_id:
             return session_liveness.activate_switched_session_binding(
                 resolved, worktree_id, bound_session, session_id,
-                payload=payload, resident=resident,
+                pid=pid, payload=payload, resident=resident,
             )
         cfg.set_active_project(resolved)
     except Exception:

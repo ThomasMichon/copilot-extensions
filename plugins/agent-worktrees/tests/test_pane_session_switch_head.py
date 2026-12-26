@@ -670,3 +670,126 @@ class TestStaleLaunchBindingsOnSwitch:
         assert updated.resolved_head_session == "resumed-b"
         transition = updated.replayed_head_transition
         assert transition is not None and transition.reason == "reclaim"
+
+    def test_stale_binding_rejects_conflicting_explicit_pid_without_ancestors(
+        self, tmp_tracking_dir: Path, tmp_session_state_dir: Path, monkeypatch_config: None,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        path = _save_record(tmp_tracking_dir, "wt-bound", str(tmp_tracking_dir / "wt-bound"))
+        self._set_binding(monkeypatch)
+        monkeypatch.setattr(cfg, "project_dir", lambda name=None: tmp_tracking_dir.parent)
+        monkeypatch.setattr(sessions, "_session_state_dir", lambda: tmp_session_state_dir)
+        monkeypatch.setattr(session_liveness, "copilot_pid_state", lambda pid: True)
+        monkeypatch.setattr(sessions, "mux_binding_for_session", lambda _sid: None)
+        for sid in ("target-session", "resumed-session"):
+            directory = tmp_session_state_dir / sid
+            directory.mkdir()
+            (directory / "inuse.1001.lock").touch()
+        tracking_session_registry.register_session("wt-bound", "target-session", pane_id="%0", pid=1001)
+
+        # No transported ancestors, but explicit --pid 1002 conflicts with historical lock 1001.
+        assert m.cmd_register_session(_args(
+            pid=1002, resident_environment=True,
+            hook_payload={
+                "sessionId": "resumed-session", "source": "resume", "cwd": "/home/user",
+                "_agentWorktrees": {"environment": {
+                    m._SESSION_BIND_PROJECT: "test-project",
+                    m._SESSION_BIND_WORKTREE: "wt-bound",
+                    m._SESSION_BIND_SESSION: "target-session",
+                }},
+            },
+        )) == 0
+
+        record = load_record(path)
+        assert record.resolved_head_session == "target-session"
+        assert record.session_entry("resumed-session") is None
+
+    def test_bind_reclaiming_open_hook_activation_preserves_utc_transition_boundary(
+        self, tmp_tracking_dir: Path, tmp_session_state_dir: Path, monkeypatch_config: None,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from datetime import timedelta, timezone
+        from agent_worktrees import tracking_session_registration_write as reg_write
+
+        path = _save_record(tmp_tracking_dir, "wt-bind-open", str(tmp_tracking_dir / "wt-bind-open"))
+        monkeypatch.setattr(cfg, "project_dir", lambda name=None: tmp_tracking_dir.parent)
+        monkeypatch.setattr(sessions, "_session_state_dir", lambda: tmp_session_state_dir)
+        monkeypatch.setattr(session_liveness, "copilot_pid_state", lambda pid: True)
+        monkeypatch.setattr(reg_write, "_local_tz", lambda: timezone(timedelta(hours=-5)))
+        monkeypatch.setattr(tracking, "_now_iso", lambda: "2026-06-01T05:00:00")
+        for sid in ("sess-a", "sess-b"):
+            directory = tmp_session_state_dir / sid
+            directory.mkdir()
+            (directory / "inuse.1001.lock").touch()
+
+        # A opens a hook activation at 09:00Z, B claims head at 09:30Z, then explicit bind
+        # reclaims A at 05:00 local (10:00Z) without adding a new activation on A.
+        tracking_session_registry.register_session(
+            "wt-bind-open", "sess-a", pane_id="%0", pid=1001,
+            started_at="2026-06-01T09:00:00", source="hook:resume",
+        )
+        tracking_session_registry.register_session(
+            "wt-bind-open", "sess-b", pane_id="%0", pid=1001,
+            started_at="2026-06-01T09:30:00", source="hook:resume",
+        )
+        assert load_record(path).resolved_head_session == "sess-b"
+
+        tracking_session_registry.register_session(
+            "wt-bind-open", "sess-a", pane_id="%0", pid=1001, source="bind",
+        )
+        reclaimed = load_record(path)
+        assert reclaimed.resolved_head_session == "sess-a"
+        assert reclaimed.replayed_head_transition is not None
+        assert reclaimed.replayed_head_transition.at == "2026-06-01T10:00:00Z"
+
+        # Delayed 09:59Z hook for B must not displace A bound at 10:00Z.
+        tracking_session_registry.register_session(
+            "wt-bind-open", "sess-b", pane_id="%0", pid=1001,
+            started_at="2026-06-01T09:59:00", source="hook:resume",
+        )
+        assert load_record(path).resolved_head_session == "sess-a"
+
+        # Fresh 10:01Z hook for B succeeds.
+        tracking_session_registry.register_session(
+            "wt-bind-open", "sess-b", pane_id="%0", pid=1001,
+            started_at="2026-06-01T10:01:00", source="hook:resume",
+        )
+        assert load_record(path).resolved_head_session == "sess-b"
+
+    def test_resuming_current_head_advances_ordering_boundary_against_delayed_other_hook(
+        self, tmp_tracking_dir: Path, tmp_session_state_dir: Path, monkeypatch_config: None,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        path = _save_record(tmp_tracking_dir, "wt-adv", str(tmp_tracking_dir / "wt-adv"))
+        monkeypatch.setattr(cfg, "project_dir", lambda name=None: tmp_tracking_dir.parent)
+        monkeypatch.setattr(sessions, "_session_state_dir", lambda: tmp_session_state_dir)
+        monkeypatch.setattr(session_liveness, "copilot_pid_state", lambda pid: True)
+        for sid in ("sess-a", "sess-b"):
+            directory = tmp_session_state_dir / sid
+            directory.mkdir()
+            (directory / "inuse.1001.lock").touch()
+
+        tracking_session_registry.register_session(
+            "wt-adv", "sess-a", pane_id="%0", pid=1001,
+            started_at="2026-06-01T10:00:00", source="hook:startup",
+        )
+        # Resume current head A at 10:10Z (adds activation without a new head transition).
+        tracking_session_registry.register_session(
+            "wt-adv", "sess-a", pane_id="%0", pid=1001,
+            started_at="2026-06-01T10:10:00", source="hook:resume",
+        )
+        assert load_record(path).resolved_head_session == "sess-a"
+
+        # Delayed B hook from 10:05Z (newer than 10:00Z transition, older than 10:10Z resume) must fail.
+        tracking_session_registry.register_session(
+            "wt-adv", "sess-b", pane_id="%0", pid=1001,
+            started_at="2026-06-01T10:05:00", source="hook:resume",
+        )
+        assert load_record(path).resolved_head_session == "sess-a"
+
+        # Fresh B hook from 10:11Z succeeds.
+        tracking_session_registry.register_session(
+            "wt-adv", "sess-b", pane_id="%0", pid=1001,
+            started_at="2026-06-01T10:11:00", source="hook:resume",
+        )
+        assert load_record(path).resolved_head_session == "sess-b"
