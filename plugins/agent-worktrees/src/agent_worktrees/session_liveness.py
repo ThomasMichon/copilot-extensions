@@ -402,8 +402,8 @@ def _is_reparse_or_link(info: os.stat_result) -> bool:
     )
 
 
-def mark_session_non_interactive_prompt(session_id: str | None) -> bool:
-    """Persist the skipped prompt classification in the session's own directory."""
+def _write_prompt_marker(session_id: str | None, mode: Literal["non-interactive-prompt", "authorized"]) -> bool:
+    """Atomically persist one prompt-classification state in the session's own directory."""
     from . import terminal_identity
 
     try:
@@ -424,7 +424,7 @@ def mark_session_non_interactive_prompt(session_id: str | None) -> bool:
             return False
         temporary = session_dir / f".{NON_INTERACTIVE_PROMPT_MARKER}.{os.getpid()}.tmp"
         temporary.write_text(
-            json.dumps({"version": 1, "mode": "non-interactive-prompt"}, separators=(",", ":")),
+            json.dumps({"version": 1, "mode": mode}, separators=(",", ":")),
             encoding="utf-8",
         )
         os.replace(temporary, target)
@@ -433,24 +433,7 @@ def mark_session_non_interactive_prompt(session_id: str | None) -> bool:
         return False
 
 
-def clear_session_non_interactive_prompt(session_id: str | None) -> None:
-    """Remove a skipped prompt marker after an explicit bind or handoff."""
-    from . import terminal_identity
-
-    try:
-        session_dir = terminal_identity._safe_session_dir(session_id)
-        if session_dir is None:
-            return
-        target = session_dir / NON_INTERACTIVE_PROMPT_MARKER
-        info = target.lstat()
-        if not _is_reparse_or_link(info) and stat.S_ISREG(info.st_mode):
-            target.unlink()
-    except Exception:
-        return
-
-
-def is_marked_non_interactive_prompt(session_dir: Path) -> bool:
-    """True when the session directory carries our skipped prompt marker."""
+def _read_prompt_marker_mode(session_dir: Path) -> str | None:
     try:
         target = session_dir / NON_INTERACTIVE_PROMPT_MARKER
         info = target.lstat()
@@ -459,16 +442,57 @@ def is_marked_non_interactive_prompt(session_dir: Path) -> bool:
             or not stat.S_ISREG(info.st_mode)
             or info.st_size > _MAX_PROMPT_MARKER_BYTES
         ):
-            return False
+            return None
         loaded = json.loads(target.read_text(encoding="utf-8"))
-        return (
+        if (
             isinstance(loaded, dict)
             and type(loaded.get("version")) is int
             and loaded["version"] == 1
-            and loaded.get("mode") == "non-interactive-prompt"
-        )
+        ):
+            mode = loaded.get("mode")
+            if isinstance(mode, str):
+                return mode
     except Exception:
+        return None
+    return None
+
+
+def mark_session_non_interactive_prompt(session_id: str | None) -> bool:
+    """Persist the skipped prompt classification in the session's own directory."""
+    return _write_prompt_marker(session_id, "non-interactive-prompt")
+
+
+def clear_session_non_interactive_prompt(session_id: str | None) -> None:
+    """Mark a session as explicitly authorized so live -p sweeps/backfill preserve it."""
+    _write_prompt_marker(session_id, "authorized")
+
+
+def is_marked_non_interactive_prompt(session_dir: Path) -> bool:
+    """True when the session directory carries our skipped prompt marker."""
+    return _read_prompt_marker_mode(session_dir) == "non-interactive-prompt"
+
+
+def is_authorized_prompt_session(session_dir: Path) -> bool:
+    """True when an explicit registration/bind authorized this session."""
+    return _read_prompt_marker_mode(session_dir) == "authorized"
+
+
+def session_dir_is_excluded_prompt(session_dir: Path) -> bool:
+    """True for a marked or live unmarked non-interactive prompt session."""
+    from . import terminal_identity
+
+    mode = _read_prompt_marker_mode(session_dir)
+    if mode == "non-interactive-prompt":
+        return True
+    if mode == "authorized":
         return False
+    try:
+        live_locks = terminal_identity._live_lock_pids(session_dir)
+    except OSError:
+        return False
+    if not live_locks:
+        return False
+    return all(pid_is_non_interactive_prompt(pid) for pid in live_locks)
 
 
 def _has_electron_subprocess_flag(cmdline: str) -> bool:

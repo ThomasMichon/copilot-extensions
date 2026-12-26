@@ -472,6 +472,7 @@ def test_authorized_registration_clears_non_interactive_marker_for_backfill(
         assert cli.cmd_register_session(_start(cwd, handoff_token="handoff-token")) == 0
 
     assert not liveness.is_marked_non_interactive_prompt(session_dir)
+    assert liveness.is_authorized_prompt_session(session_dir)
     assert tracking.load_record(path).resolved_head_session == "starting"
 
     # A subsequent resident sweep while the authorized process still carries -p in argv
@@ -488,3 +489,95 @@ def test_authorized_registration_clears_non_interactive_marker_for_backfill(
     empty_view.sessions = []
     assert session_backfill.backfill_sessions([empty_view], strict=False) == {wt_id: ["starting"]}
     assert session_backfill.backfill_sessions([empty_view], strict=True) == {wt_id: ["starting"]}
+
+
+def test_backfill_excludes_unmarked_live_prompt_and_preserves_authorized_live_prompt(
+    checkout: tuple[str, Path, Path],
+    tmp_session_state_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees import session_backfill
+
+    wt_id, cwd, path = checkout
+    session_dir = tmp_session_state_dir / "live-unmarked"
+    session_dir.mkdir()
+    (session_dir / "events.jsonl").write_text("", encoding="utf-8")
+    (session_dir / "workspace.yaml").write_text(
+        f"cwd: {json.dumps(str(cwd))}\nupdated_at: '2026-12-26T10:00:00Z'\n",
+        encoding="utf-8",
+    )
+    (session_dir / "inuse.42.lock").touch()
+    monkeypatch.setattr(sessions, "_session_state_dir", lambda: tmp_session_state_dir)
+    monkeypatch.setattr(locks, "process_start_time", lambda pid: "123")
+    monkeypatch.setattr(sessions, "_is_copilot_process", lambda pid: True)
+    monkeypatch.setattr(liveness, "_process_argv", lambda pid: ["copilot", "-p", "probe"])
+
+    # Before either the hook or catalog writes any marker, both backfill modes exclude it.
+    assert not (session_dir / liveness.NON_INTERACTIVE_PROMPT_MARKER).exists()
+    empty_view = tracking.load_record(path)
+    assert session_backfill.backfill_sessions([empty_view], strict=False) == {}
+    assert session_backfill.backfill_sessions([empty_view], strict=True) == {}
+
+    # Once explicitly authorized via bind-session, both backfill modes preserve it even
+    # while the same live -p process still holds inuse.42.lock.
+    assert cli.cmd_bind_session(argparse.Namespace(session_id="live-unmarked", worktree_id=wt_id, pid=42)) == 0
+    assert liveness.is_authorized_prompt_session(session_dir)
+    rebuilt = tracking.load_record(path)
+    rebuilt.sessions = []
+    assert session_backfill.backfill_sessions([rebuilt], strict=False) == {wt_id: ["live-unmarked"]}
+    assert session_backfill.backfill_sessions([rebuilt], strict=True) == {wt_id: ["live-unmarked"]}
+
+
+def test_bind_interleaved_before_reconciler_lock_is_never_overwritten_by_stale_marker(
+    checkout: tuple[str, Path, Path],
+    tmp_session_state_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees import session_backfill, session_catalog
+
+    wt_id, cwd, path = checkout
+    session_dir = tmp_session_state_dir / "interleaved"
+    session_dir.mkdir()
+    (session_dir / "events.jsonl").write_text("", encoding="utf-8")
+    (session_dir / "workspace.yaml").write_text(
+        f"cwd: {json.dumps(str(cwd))}\nupdated_at: '2026-12-26T10:00:00Z'\n",
+        encoding="utf-8",
+    )
+    (session_dir / "inuse.42.lock").touch()
+    monkeypatch.setattr(sessions, "_session_state_dir", lambda: tmp_session_state_dir)
+    monkeypatch.setattr(locks, "process_start_time", lambda pid: "123")
+    monkeypatch.setattr(sessions, "_is_copilot_process", lambda pid: True)
+    monkeypatch.setattr(session_catalog, "_session_live_pid", lambda entry: 42)
+    monkeypatch.setattr(liveness, "_process_argv", lambda pid: ["copilot", "-p", "probe"])
+
+    original_probe = liveness.pid_is_non_interactive_prompt
+    interleaved_once = False
+
+    def probe_then_bind(pid: int) -> bool:
+        nonlocal interleaved_once
+        result = original_probe(pid)
+        if not interleaved_once:
+            interleaved_once = True
+            # Simulate an authorized bind completing after the sweep probes argv
+            # and before the sweep acquires _RecordLock.
+            assert cli.cmd_bind_session(
+                argparse.Namespace(session_id="interleaved", worktree_id=wt_id, pid=42),
+            ) == 0
+        return result
+
+    monkeypatch.setattr(liveness, "pid_is_non_interactive_prompt", probe_then_bind)
+    reconciler = session_catalog.ResidentSessionReconciler()
+    reconciler._paths[session_catalog._path_key(str(cwd))] = ("example", wt_id, path, str(cwd))
+    observation = session_catalog._session_observation(session_dir)
+    assert observation is not None
+    reconciler._reconcile_session(observation)
+
+    assert interleaved_once
+    assert not liveness.is_marked_non_interactive_prompt(session_dir)
+    assert liveness.is_authorized_prompt_session(session_dir)
+    record = tracking.load_record(path)
+    assert record.resolved_head_session == "interleaved"
+    rebuilt = tracking.load_record(path)
+    rebuilt.sessions = []
+    assert session_backfill.backfill_sessions([rebuilt], strict=False) == {wt_id: ["interleaved"]}
+    assert session_backfill.backfill_sessions([rebuilt], strict=True) == {wt_id: ["interleaved"]}

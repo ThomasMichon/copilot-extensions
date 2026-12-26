@@ -641,12 +641,13 @@ class ResidentSessionReconciler:
         entry_dir = observation["entry"]
         live_pid = _session_live_pid(entry_dir)
         marked_non_interactive = session_liveness.is_marked_non_interactive_prompt(entry_dir)
+        authorized_prompt = session_liveness.is_authorized_prompt_session(entry_dir)
         live_non_interactive = (
             not marked_non_interactive
+            and not authorized_prompt
             and live_pid is not None
             and session_liveness.pid_is_non_interactive_prompt(live_pid)
         )
-        should_mark_non_interactive = False
         try:
             with tracking._RecordLock(yaml_path, blocking=False) as lock:
                 if not lock.acquired:
@@ -668,7 +669,10 @@ class ResidentSessionReconciler:
                 entry = record.session_entry(observation["session_id"])
                 if entry is None:
                     if marked_non_interactive or live_non_interactive:
-                        should_mark_non_interactive = live_non_interactive
+                        if live_non_interactive:
+                            session_liveness.mark_session_non_interactive_prompt(
+                                observation["session_id"],
+                            )
                         if changed:
                             tracking.save_record(record, yaml_path)
                         return result
@@ -720,9 +724,6 @@ class ResidentSessionReconciler:
                     tracking.save_record(record, yaml_path)
         except Exception:
             return result
-        finally:
-            if should_mark_non_interactive:
-                session_liveness.mark_session_non_interactive_prompt(observation["session_id"])
         return result
 
     def _scan_sessions(self) -> dict[str, int]:

@@ -110,6 +110,8 @@ def backfill_sessions(records: Sequence[Any], *, strict: bool = False) -> dict[s
         norm_cwd = _workspace_path(cwd)
         for wt_path, wt_id in path_to_wt.items():
             if norm_cwd == wt_path or wt_path in norm_cwd.parents:
+                if session_liveness.session_dir_is_excluded_prompt(entry):
+                    break
                 if strict and not conversation:
                     raise ObservationUnavailable("Owned session history is not yet discoverable")
                 updated_at = str(ws_data.get("updated_at", ""))
