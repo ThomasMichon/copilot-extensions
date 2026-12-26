@@ -590,8 +590,8 @@ def make_embody_spawn(
                 driver=driver,
                 project=task.get("spawn_allocation_project") or embody.project_for_task(task),
                 charter=charter,
-                **({"model": model} if model else {}),
-                **({"reasoning_effort": reasoning_effort} if reasoning_effort else {}),
+                model=model,
+                reasoning_effort=reasoning_effort,
                 verify_timeout=verify_timeout,
             )
         except bridge.BridgeCarriedSessionBusy as exc:
@@ -723,8 +723,8 @@ def make_headless_spawn(
                     agent=agent,
                     prompt=seed,
                     charter=charter,
-                    **({"model": model} if model else {}),
-                    **({"reasoning_effort": reasoning_effort} if reasoning_effort else {}),
+                    model=model,
+                    reasoning_effort=reasoning_effort,
                     project=reservation.get("allocation_project"),
                     driver="agent-dispatch",
                 )
@@ -739,8 +739,8 @@ def make_headless_spawn(
                     task, client=client,
                     agent=agent,
                     charter=charter,
-                    **({"model": model} if model else {}),
-                    **({"reasoning_effort": reasoning_effort} if reasoning_effort else {}),
+                    model=model,
+                    reasoning_effort=reasoning_effort,
                     prompt=seed,
                     project=task.get("spawn_allocation_project") or embody.project_for_task(task),
                     no_pair=no_pair,

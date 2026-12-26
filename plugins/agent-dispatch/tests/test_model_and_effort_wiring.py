@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+from typing import Any
 
 import pytest
 
@@ -16,7 +17,7 @@ from agent_dispatch.supervise_registration_cli import parse_supervisor_arguments
 from agent_dispatch.supervisor_registration import _lane_flags
 
 
-def test_registrar_body_model_and_effort_round_trip():
+def test_registrar_body_model_and_effort_round_trip() -> None:
     decl = load_declaration(
         {
             "name": "review-pr",
@@ -55,7 +56,7 @@ def test_registrar_body_model_and_effort_round_trip():
 
 
 @pytest.mark.parametrize("field", ["model", "reasoning_effort"])
-def test_registrar_and_registration_reject_blank_model_or_effort(field):
+def test_registrar_and_registration_reject_blank_model_or_effort(field: str) -> None:
     with pytest.raises(RegistrarError):
         load_declaration(
             {
@@ -71,7 +72,7 @@ def test_registrar_and_registration_reject_blank_model_or_effort(field):
         )
 
 
-def test_pr_service_reviewer_loop_preserves_model_and_effort():
+def test_pr_service_reviewer_loop_preserves_model_and_effort() -> None:
     merged = synthesize_pr_service_reviewer_loop(
         {
             "name": "review-pr",
@@ -93,17 +94,17 @@ def test_pr_service_reviewer_loop_preserves_model_and_effort():
     assert merged["pool"]["body"]["reasoning_effort"] == "high"
 
 
-def test_bridge_spawn_worker_passes_model_and_effort(monkeypatch):
+def test_bridge_spawn_worker_passes_model_and_effort(monkeypatch: pytest.MonkeyPatch) -> None:
     seen: list[list[str]] = []
     monkeypatch.setattr(bridge, "_agent_bridge_launch_prefix", lambda: ["agent-bridge"])
     monkeypatch.setattr(bridge, "_resolve_agent_record", lambda *a, **k: {"type": "local"})
     monkeypatch.setattr("agent_dispatch.hosting_policy.require_execution_harness", lambda **k: None)
 
-    def fake_run(cmd, **_kwargs):
+    def fake_run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
         seen.append(list(cmd))
         return subprocess.CompletedProcess(cmd, 0, '{"session_id":"s1"}', "")
 
-    monkeypatch.setattr(bridge.subprocess, "run", fake_run)
+    monkeypatch.setattr("agent_dispatch.bridge.subprocess.run", fake_run)
     result = bridge.spawn_worker(
         "t1",
         agent="worker-host",
@@ -122,12 +123,12 @@ def test_bridge_spawn_worker_passes_model_and_effort(monkeypatch):
     assert cmd[cmd.index("--effort") + 1] == "high"
 
 
-def test_session_acquisition_passes_model_and_effort(monkeypatch):
-    captured: list[dict] = []
+def test_session_acquisition_passes_model_and_effort(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: list[dict[str, Any]] = []
     monkeypatch.setattr(session_acquisition, "agent_bridge_launch_prefix", lambda: ["agent-bridge"])
     monkeypatch.setattr("agent_dispatch.session_origin.acquisition", lambda *_a: (None, None))
 
-    def fake_run(cmd, *, input, **_kwargs):
+    def fake_run(cmd: list[str], *, input: str, **_kwargs: Any) -> subprocess.CompletedProcess[str]:
         captured.append(json.loads(input))
         return subprocess.CompletedProcess(
             cmd,
@@ -149,7 +150,7 @@ def test_session_acquisition_passes_model_and_effort(monkeypatch):
             "",
         )
 
-    monkeypatch.setattr(session_acquisition.subprocess, "run", fake_run)
+    monkeypatch.setattr("agent_dispatch.session_acquisition.subprocess.run", fake_run)
     res = session_acquisition.acquire(
         {
             "id": "t1",
@@ -171,11 +172,20 @@ def test_session_acquisition_passes_model_and_effort(monkeypatch):
     assert captured[0]["effort"] == "high"
 
 
-def test_bridge_remote_create_session_encodes_model_and_effort_in_copilot_args(monkeypatch):
+def test_bridge_remote_create_session_encodes_model_and_effort_in_copilot_args(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     client = bridge_remote.LocalBridgeRemoteClient()
-    captured: dict = {}
+    captured: dict[str, Any] = {}
 
-    def fake_request(method, path, *, body=None, timeout=30.0, required_protocol=14):
+    def fake_request(
+        method: str,
+        path: str,
+        *,
+        body: dict[str, Any] | None = None,
+        timeout: float = 30.0,
+        required_protocol: int = 14,
+    ) -> dict[str, Any]:
         captured["body"] = body
         captured["required_protocol"] = required_protocol
         return {"session_id": "remote-s1"}

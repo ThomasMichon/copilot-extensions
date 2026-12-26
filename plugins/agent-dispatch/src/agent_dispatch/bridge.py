@@ -371,9 +371,9 @@ def spawn_worker(
             project if isinstance(record, dict) and not _record_is_direct_spawn_target(record)
             else record.get("project") if isinstance(record, dict) else None
         )
-        if local_path is not None:
+        if isinstance(local_path, str):
             require_execution_harness(path=local_path, timeout=timeout)
-        elif selected:
+        elif isinstance(selected, str) and selected:
             require_execution_harness(project=selected, timeout=timeout)
     if prompt is None:
         prompt = worker_prompt(task_id, worker_id=worker_id, route=route)
@@ -499,8 +499,8 @@ def spawn_or_resume_worker(
         task_id,
         agent=agent,
         charter=charter,
-        **({"model": model} if model else {}),
-        **({"reasoning_effort": reasoning_effort} if reasoning_effort else {}),
+        model=model,
+        reasoning_effort=reasoning_effort,
         worker_id=worker_id,
         prompt=prompt,
         project=project,

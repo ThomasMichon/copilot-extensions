@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import json
 import sys
+from pathlib import Path
+from typing import Any
 
 import pytest
 
 from agent_dispatch.pr_reviewer_loops import synthesize_pr_service_reviewer_loop
+from agent_dispatch.queue_records import SpawnReservation
 from agent_dispatch.registrar import load_declaration
 from agent_dispatch.registrar_reconcile import declaration_to_spec
 from agent_dispatch.registrations import RegistrationKind, validate_registration
@@ -23,7 +26,9 @@ from tests._helpers import TEST_REPO
 from tests.test_supervisor import OwnerResultQueue, QueueBackedClient
 
 
-def _started_idle_task(tmp_path, *, labels=None):
+def _started_idle_task(
+    tmp_path: Path, *, labels: list[str] | None = None
+) -> tuple[OwnerResultQueue, QueueBackedClient, Any, SpawnReservation]:
     queue = OwnerResultQueue(tmp_path / "tasks.db")
     client = QueueBackedClient(queue)
     task = queue.create("PR review", labels=labels or ["review"])
@@ -37,10 +42,12 @@ def _started_idle_task(tmp_path, *, labels=None):
     )
     queue.claim_one("host/wt-1", task_id=task.id)
     queue.start(task.id, "host/wt-1")
-    return queue, client, task, queue.get_reservation(res.key)
+    loaded = queue.get_reservation(res.key)
+    assert loaded is not None
+    return queue, client, task, loaded
 
 
-def test_legitimate_blocking_reason_detects_obvious_waiting_states():
+def test_legitimate_blocking_reason_detects_obvious_waiting_states() -> None:
     assert legitimate_blocking_reason({"status": "started"}) is None
     assert legitimate_blocking_reason({"status": "started", "awaiting_steer": True}) == "awaiting_steer"
     assert (
@@ -66,7 +73,7 @@ def test_legitimate_blocking_reason_detects_obvious_waiting_states():
     )
 
 
-def test_nudge_skips_awaiting_steer_without_exempt_label(tmp_path):
+def test_nudge_skips_awaiting_steer_without_exempt_label(tmp_path: Path) -> None:
     queue, client, task, _res = _started_idle_task(tmp_path)
     queue.set_card(
         task.id,
@@ -77,20 +84,25 @@ def test_nudge_skips_awaiting_steer_without_exempt_label(tmp_path):
             "fields": [{"name": "decision", "label": "Decision", "type": "text"}],
         },
     )
-    nudges = []
+    nudges: list[tuple[str, dict[str, Any]]] = []
+
+    def record_nudge(target: str, payload: dict[str, Any]) -> bool:
+        nudges.append((target, payload))
+        return True
+
     sup = Supervisor(
         client,
         spawn_fn=lambda _: pytest.fail("no spawn"),
         repo=TEST_REPO,
         labels=["review"],
         local_body_activity_fn=lambda _sid: "IDLE",
-        idle_nudge_fn=lambda target, payload: nudges.append((target, payload)) or True,
+        idle_nudge_fn=record_nudge,
     )
     assert sup.nudge_idle_headless_tasks(now=1000.0) == 0
     assert nudges == []
 
 
-def test_wake_filter_suppresses_or_customizes_and_respects_interval(tmp_path):
+def test_wake_filter_suppresses_or_customizes_and_respects_interval(tmp_path: Path) -> None:
     queue, client, task, _res = _started_idle_task(tmp_path)
     decisions = iter(
         [
@@ -98,17 +110,26 @@ def test_wake_filter_suppresses_or_customizes_and_respects_interval(tmp_path):
             WakeDecision(wake=True, reason="new-commits", message="New commits pushed; re-review."),
         ]
     )
-    seen_filters = []
-    nudges = []
+    seen_filters: list[tuple[str, str]] = []
+    nudges: list[tuple[str, dict[str, Any]]] = []
+
+    def fake_filter(t: dict[str, Any], r: dict[str, Any]) -> WakeDecision:
+        seen_filters.append((str(t["id"]), str(r["key"])))
+        return next(decisions)
+
+    def record_nudge(target: str, payload: dict[str, Any]) -> bool:
+        nudges.append((target, payload))
+        return True
+
     sup = Supervisor(
         client,
         spawn_fn=lambda _: pytest.fail("no spawn"),
         repo=TEST_REPO,
         labels=["review"],
         idle_nudge_interval=300.0,
-        wake_filter_fn=lambda t, r: seen_filters.append((t["id"], r["key"])) or next(decisions),
+        wake_filter_fn=fake_filter,
         local_body_activity_fn=lambda _sid: "IDLE",
-        idle_nudge_fn=lambda target, payload: nudges.append((target, payload)) or True,
+        idle_nudge_fn=record_nudge,
     )
     # First interval: filter suppresses wake and records cooldown.
     assert sup.nudge_idle_headless_tasks(now=1000.0) == 0
@@ -126,7 +147,7 @@ def test_wake_filter_suppresses_or_customizes_and_respects_interval(tmp_path):
     assert nudges[0][1]["_idle_message"] == "New commits pushed; re-review."
 
 
-def test_command_wake_filter_subprocess_and_error_handling(tmp_path):
+def test_command_wake_filter_subprocess_and_error_handling(tmp_path: Path) -> None:
     script = tmp_path / "filter.py"
     script.write_text(
         "import json, sys\n"
@@ -149,7 +170,7 @@ def test_command_wake_filter_subprocess_and_error_handling(tmp_path):
     assert failed.reason == "wake_filter_nonzero_exit"
 
 
-def test_registrar_and_pr_service_loop_wire_wake_filter_and_interval():
+def test_registrar_and_pr_service_loop_wire_wake_filter_and_interval() -> None:
     merged = synthesize_pr_service_reviewer_loop(
         {
             "name": "review-pr",
