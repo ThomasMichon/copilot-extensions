@@ -820,6 +820,55 @@ def test_review_fixes_gitea_automerge_refusal_pagination_and_wip_listing() -> No
         srv.close()
 
 
+def test_protocol_token_command_resolves_windows_marker_in_posix_and_refuses_mismatch(
+    tmp_path: Path,
+) -> None:
+    from agent_pull_requests.protocol_token_command import resolve_token_command
+
+    root = tmp_path / ".agent-vault"
+    slot = root / "versions" / "1.9.0" / "bin"
+    slot.mkdir(parents=True)
+    (root / "current-version").write_text("1.9.0\n", encoding="utf-8")
+
+    cmd = r'cat "C:\Users\alice\.agent-vault\current-version"'
+    resolved, env = resolve_token_command(
+        cmd,
+        env={
+            "HOME": tmp_path.as_posix(),
+            "AGENT_VAULT_HOME": r"C:\Users\alice\.agent-vault",
+            "USERPROFILE": r"C:\Users\alice",
+        },
+        execution_os="posix",
+        home=tmp_path,
+    )
+    assert f"{root.as_posix()}/current-version" in resolved
+    assert "C:\\Users\\alice" not in resolved
+    assert "AGENT_VAULT_HOME" not in env and "USERPROFILE" not in env
+
+    empty_home = tmp_path / "empty-home"
+    empty_home.mkdir()
+    with pytest.raises(ProtocolError) as exc_info:
+        resolve_token_command(
+            cmd,
+            env={"HOME": empty_home.as_posix()},
+            execution_os="posix",
+            home=empty_home,
+        )
+    assert "alice" not in str(exc_info.value) and "C:\\" not in str(exc_info.value)
+
+    with pytest.raises(ProtocolError) as ctx_err:
+        resolve_token_command(
+            "agent-vault get forge/token",
+            env={
+                "HOME": tmp_path.as_posix(),
+                "COPILOT_EXTENSIONS_CONTEXT": r"C:\Users\alice\.copilot-extensions\cell\install.json",
+            },
+            execution_os="posix",
+            home=tmp_path,
+        )
+    assert "alice" not in str(ctx_err.value) and "C:\\" not in str(ctx_err.value)
+
+
 def test_review_fixes_ado_commented_preserves_vote_commit_binding_and_inline_comments() -> None:
     reviewer_puts = 0
     posted_threads: list[dict[str, Any]] = []

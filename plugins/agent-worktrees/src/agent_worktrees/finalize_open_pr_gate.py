@@ -593,13 +593,11 @@ def upstream_match_is_trustworthy(
     cwd: str, repo: Any, upstream_overrides: dict[str, str] | None = None,
     live_checkout: bool | None = None,
 ) -> bool:
-    """Verify a tree-level match did not hide unpublished commits (e.g. reverts).
-
-    Check every cleanup branch against its own head. An absent active head is
-    safe only if the PR is confirmed unmerged and the other branches are fully
-    contained in upstream. An indeterminate merge status is not an unmerged PR.
-    """
+    """Verify a tree-level match did not hide unpublished commits (e.g. reverts)."""
+    from . import pr_creation_reconcile, pr_creation_state
     pr = getattr(record, "pr", None)
+    if pr is not None and (pr_creation_state.cancelled(pr) or pr_creation_reconcile.retired(pr)):
+        return not other_pr_branches_unreachable_from_upstream(record, upstream, cwd=cwd)
     head_sha = (getattr(pr, "head_sha", "") or "").strip()
     if not head_sha:
         merge_status = pr_merge_status(record, repo)
@@ -619,24 +617,15 @@ def upstream_match_is_trustworthy(
 def other_pr_branches_unreachable_from_upstream(
     record: tracking.WorktreeRecord, upstream: str, *, cwd: str,
 ) -> bool:
-    """True iff any OTHER tracked PR's own feature branch (never the
-    worktree's own TRACKED branch, which step 1 already tree-validated)
-    carries commits not reachable from ``upstream`` at all (#4400 round 15).
-
-    Applies specifically to the "confirmed NOT merged" case (a closed/
-    rejected PR, or none tracked at all), where there is no merged head to
-    compare a feature branch against -- yet cleanup still unconditionally
-    force-deletes every ``record.prs[*].branch``. Reuses
-    ``_extra_commit_count`` with ``upstream`` standing in for both exclusion
-    refs (equivalent to ``rev-list ref ^upstream``). Fails closed on any
-    unresolvable ref.
-    """
-    from . import git_ops
+    """True iff any OTHER tracked PR branch carries commits unreachable from ``upstream``."""
+    from . import git_ops, pr_creation_reconcile
     if not git_ops.ref_exists(upstream, cwd=cwd):
         return True
     for pr in getattr(record, "prs", None) or []:
         branch = (getattr(pr, "branch", "") or "").strip()
         if not branch or not git_ops.ref_exists(branch, cwd=cwd):
+            continue
+        if pr_creation_reconcile.retired_pushed_only_landed(pr, upstream, cwd):
             continue
         count = _extra_commit_count(branch, upstream, upstream, cwd=cwd)
         if count is None or count > 0:

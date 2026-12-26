@@ -195,3 +195,40 @@ def test_owned_cleanup_error_retries_and_propagates_exact_exception_if_unsettled
     payload = json.loads(capsys.readouterr().out)
     assert payload["frontend"]["reconciliation_status"] == "unknown"
     assert "delayed cleanup settled" in payload["error"]
+
+
+def test_pushed_only_publication_outcome_confirmed_and_invalid_outcome_refused(
+    command: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    pushed_dry = {
+        "contract": native.CONTRACT,
+        "worktree_id": WORKTREE,
+        "pr_id": CREATION,
+        "pr_revision": 2,
+        "success": True,
+        "dry_run": True,
+        "would_reconcile": True,
+        "already_reconciled": False,
+        "state": "open",
+        "proposed_state": "abandoned",
+        "publication_outcome": "pushed-only",
+        "remote_branch_preserved": True,
+        "provider_closed": False,
+        "claim_released": False,
+    }
+    stub(monkeypatch, discovery(), pushed_dry)
+    assert cli.main(arguments(command, "--dry-run")) == 0
+    dry_out = json.loads(capsys.readouterr().out)
+    assert dry_out["frontend"]["reconciliation_status"] == "dry-run"
+    assert dry_out["publication_outcome"] == "pushed-only"
+
+    stub(monkeypatch, discovery(), receipt(publication_outcome="pushed-only", remote_branch_preserved=True))
+    assert cli.main(arguments(command, "--confirm")) == 0
+    confirm_out = json.loads(capsys.readouterr().out)
+    assert confirm_out["frontend"]["reconciliation_status"] == "confirmed"
+    assert confirm_out["publication_outcome"] == "pushed-only"
+
+    stub(monkeypatch, discovery(), receipt(publication_outcome="fabricated-merge"))
+    assert cli.main(arguments(command, "--confirm")) == 1
+    bad_out = json.loads(capsys.readouterr().out)
+    assert bad_out["frontend"]["reconciliation_status"] == "unknown"

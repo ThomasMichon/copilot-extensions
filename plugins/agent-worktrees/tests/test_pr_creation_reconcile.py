@@ -731,6 +731,265 @@ def test_allows_already_tracked_terminal_sibling_pr_and_refuses_untracked_or_mis
     assert reconcile.retired(fresh.prs[1])
 
 
+def _create_pushed_only_attempt(
+    pr_repo: tuple[cfg.Config, str, Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    land_independently: bool = True,
+) -> tuple[cfg.Config, str, Path, Path, Path, tracking.WorktreeRecord, str]:
+    """Produce a real pushed-only unnumbered publishing record (branch pushed, PR open failed)."""
+    config, wid, wt, remote = pr_repo
+    host_platform = "windows" if os.name == "nt" else "linux"
+    config = replace(config, platform=host_platform, repos={
+        config.repo_name: replace(
+            config.default_repo,
+            pr=replace(
+                config.default_repo.pr,
+                provider="github",
+                auto_open=True,
+                head_scheme="refspec",
+            ),
+        ),
+    })
+    old_tracking_dir = cfg.tracking_dir()
+    ledger_dir = cfg.project_dir(config.repo_name) / "worktrees"
+    ledger_dir.mkdir(parents=True, exist_ok=True)
+    for item in old_tracking_dir.iterdir():
+        dest = ledger_dir / item.name
+        if item.is_file() and not dest.exists():
+            shutil.copy2(item, dest)
+    monkeypatch.setattr(cfg, "tracking_dir", lambda name=None: ledger_dir)
+    monkeypatch.setattr(cfg, "load_config", lambda *a, **k: config)
+    monkeypatch.setattr(git_ops, "remote_slug", lambda *a, **k: "example/repo")
+    monkeypatch.setattr(finalize, "_warn_of_codespace_claims_for_worktree", lambda *a, **k: None)
+    snapshot = pr_publish._remote_snapshot
+
+    def synthetic_destination(remote_name: str, *, cwd: str) -> Any:
+        fetch, urls, _destination = snapshot(remote_name, cwd=cwd)
+        return fetch, urls, pr_publish.PushTarget(
+            remote_name, "example/repo", "github.com/example/repo",
+        )
+
+    monkeypatch.setattr(pr_publish, "_remote_snapshot", synthetic_destination)
+
+    def fail_create_pull(*_args: Any, **_kwargs: Any) -> Any:
+        raise providers.ProviderError("simulated post-push provider failure")
+
+    failing_provider = SimpleNamespace(
+        authority_endpoint=lambda *a: "github.com",
+        create_pull=fail_create_pull,
+        find_pull_by_head=lambda *a, **k: None,
+        confirm_no_pull_by_head_v1=lambda *a, **k: True,
+        get_repo_policy=lambda *a, **k: SimpleNamespace(supported=False),
+    )
+    monkeypatch.setattr(providers, "get_provider", lambda *a: failing_provider)
+    monkeypatch.setattr(providers, "account_token_for_slug", lambda *a: "")
+
+    created = pr_ops.create_pr(wid, config, title="Pushed only contribution", open_pr=True)
+    assert created["success"] is True
+    assert created["pr_opened"] is False
+    assert "pr_open_error" in created
+
+    path = cfg.tracking_dir() / f"{wid}.yaml"
+    record = tracking.load_record(path)
+    assert record.pr is not None
+    pushed_sha = record.pr.head_sha
+    assert pushed_sha and record.pr.number is None and record.pr.url == ""
+    assert record.pr.creation["phase"] == "publishing"
+    assert "push_head" in record.pr.creation and "push_binding" in record.pr.creation
+    assert not any(c.kind == "pr" for c in record.resources)
+
+    if land_independently:
+        # Independently land equivalent work on default branch via a distinct squash commit,
+        # leaving the pushed remote PR branch and retained checkout intact.
+        default_branch = config.default_repo.default_branch
+        base_sha = git_ops.git("rev-parse", f"origin/{default_branch}", cwd=str(wt)).stdout.strip()
+        tree_sha = git_ops.git("rev-parse", f"{pushed_sha}^{{tree}}", cwd=str(wt)).stdout.strip()
+        landed_sha = git_ops.git(
+            "-c", "user.name=Reviewer", "-c", "user.email=reviewer@example.test",
+            "commit-tree", "--no-gpg-sign", tree_sha, "-p", base_sha,
+            "-m", "Independent reviewed PR landing", cwd=str(wt),
+        ).stdout.strip()
+        git_ops.git("push", "origin", f"{landed_sha}:refs/heads/{default_branch}", cwd=str(wt))
+        git_ops.git(
+            "fetch", "--no-tags", "origin",
+            f"+refs/heads/{default_branch}:refs/remotes/origin/{default_branch}",
+            cwd=str(wt),
+        )
+    return config, wid, wt, remote, path, tracking.load_record(path), pushed_sha
+
+
+def test_pushed_only_publishing_preview_reconcile_and_idempotency(
+    pr_repo: tuple[cfg.Config, str, Path, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config, wid, wt, remote, path, record, pushed_sha = _create_pushed_only_attempt(pr_repo, monkeypatch)
+    assert record.pr is not None
+    pr_branch = record.pr.branch
+
+    # Dry-run preview qualifies without mutating ledger or remote branch.
+    before_bytes = path.read_bytes()
+    preview = reconcile.reconcile_creation(
+        wid, config,
+        creation_id=record.pr.pr_id,
+        expected_revision=record.pr.pr_revision,
+        reason="Content landed via independent reviewed PR; no provider PR opened",
+        confirm=False,
+        dry_run=True,
+    )
+    assert preview["success"] is True, preview
+    assert preview["dry_run"] is True
+    assert preview["would_reconcile"] is True
+    assert preview["publication_outcome"] == "pushed-only"
+    assert preview["remote_branch_preserved"] is True
+    assert preview["proposed_state"] == "abandoned"
+    assert path.read_bytes() == before_bytes
+
+    # Confirmed reconciliation retires the incomplete creation while preserving remote branch & checkout.
+    confirmed = reconcile.reconcile_creation(
+        wid, config,
+        creation_id=record.pr.pr_id,
+        expected_revision=record.pr.pr_revision,
+        reason="Content landed via independent reviewed PR; no provider PR opened",
+        confirm=True,
+    )
+    assert confirmed["success"] is True, confirmed
+    assert confirmed["creation_reconciled"] is True
+    assert confirmed["already_reconciled"] is False
+    assert confirmed["publication_outcome"] == "pushed-only"
+    assert confirmed["remote_branch_preserved"] is True
+    assert confirmed["provider_closed"] is False
+    assert confirmed["claim_released"] is False
+    assert confirmed["state"] == "abandoned"
+
+    # Idempotent repeat preserves the exact persisted record.
+    saved = path.read_bytes()
+    again = reconcile.reconcile_creation(
+        wid, config,
+        creation_id=record.pr.pr_id,
+        expected_revision=record.pr.pr_revision,
+        reason="Content landed via independent reviewed PR; no provider PR opened",
+        confirm=True,
+    )
+    assert again["success"] is True and again["already_reconciled"] is True
+    assert again["publication_outcome"] == "pushed-only"
+    assert path.read_bytes() == saved
+
+    # Remote branch, retained checkout, and history remain preserved; no PR number invented.
+    fresh = tracking.load_record(path)
+    retired_pr = fresh.prs[0]
+    assert reconcile.retired(retired_pr)
+    assert retired_pr.creation["recovery_outcome"] == "pushed-only"
+    assert retired_pr.number is None and retired_pr.url == ""
+    remote_tip = git_ops.git(
+        "--git-dir", str(remote), "rev-parse", f"refs/heads/{pr_branch}",
+    ).stdout.strip()
+    assert remote_tip == pushed_sha
+    assert wt.is_dir() and git_ops.git("rev-parse", "HEAD", cwd=str(wt)).stdout.strip() == pushed_sha
+
+
+def test_pushed_only_retained_finalization_refuses_before_and_succeeds_after_reconcile(
+    pr_repo: tuple[cfg.Config, str, Path, Path], monkeypatch: pytest.MonkeyPatch, git_only_mux: None,
+) -> None:
+    config, wid, wt, remote, path, record, pushed_sha = _create_pushed_only_attempt(pr_repo, monkeypatch)
+    assert record.pr is not None
+    pr_branch = record.pr.branch
+
+    # Before reconciliation: retained finalization refuses on the unnumbered publishing record.
+    assert not finalize_open_pr_gate.assert_no_live_pr(record, config, wid)
+    assert finalize.validate_and_finalize(wid, config, retain_checkout=True) is False
+    assert tracking.load_record(path).status == "active"
+
+    confirmed = reconcile.reconcile_creation(
+        wid, config,
+        creation_id=record.pr.pr_id,
+        expected_revision=record.pr.pr_revision,
+        reason="Content landed via independent reviewed PR; no provider PR opened",
+        confirm=True,
+    )
+    assert confirmed["success"] is True, confirmed
+
+    # After reconciliation: retained finalization succeeds and preserves checkout + remote branch.
+    fresh = tracking.load_record(path)
+    assert finalize_open_pr_gate.assert_no_live_pr(fresh, config, wid)
+    assert finalize.validate_and_finalize(wid, config, retain_checkout=True) is True
+    finalized = tracking.load_record(path)
+    assert finalized.status == "finalized"
+    assert wt.is_dir()
+    assert git_ops.git("--git-dir", str(remote), "rev-parse", f"refs/heads/{pr_branch}").stdout.strip() == pushed_sha
+
+
+@pytest.mark.parametrize("failure_mode", [
+    "provider-unavailable",
+    "provider-open-pr",
+    "identity-changed",
+    "remote-tip-moved",
+    "remote-branch-missing",
+    "unique-unmerged-checkout",
+    "unique-unmerged-pushed-branch",
+])
+def test_pushed_only_reconciliation_refuses_unsafe_or_unverified_cases(
+    pr_repo: tuple[cfg.Config, str, Path, Path], monkeypatch: pytest.MonkeyPatch, failure_mode: str,
+) -> None:
+    land = failure_mode != "unique-unmerged-pushed-branch"
+    config, wid, wt, remote, path, record, pushed_sha = _create_pushed_only_attempt(
+        pr_repo, monkeypatch, land_independently=land,
+    )
+    assert record.pr is not None
+    pr_branch = record.pr.branch
+    default_branch = config.default_repo.default_branch
+
+    if failure_mode == "provider-unavailable":
+        monkeypatch.setattr(providers, "get_provider", lambda *a: SimpleNamespace(
+            authority_endpoint=lambda *a: "github.com",
+            find_pull_by_head=lambda *a, **k: (_ for _ in ()).throw(providers.ProviderError("offline")),
+            confirm_no_pull_by_head_v1=lambda *a, **k: False,
+        ))
+    elif failure_mode == "provider-open-pr":
+        monkeypatch.setattr(providers, "get_provider", lambda *a: SimpleNamespace(
+            authority_endpoint=lambda *a: "github.com",
+            find_pull_by_head=lambda *a, **k: SimpleNamespace(number=99, state="open"),
+            confirm_no_pull_by_head_v1=lambda *a, **k: False,
+        ))
+    elif failure_mode == "identity-changed":
+        record.pr.creation = {**record.pr.creation, "owner": "0" * 64}
+        record.pr.creation["binding"] = state._binding(record.pr)
+        record.pr.creation["push_binding"] = state._publication_binding(record.pr)
+        tracking.save_record(record)
+    elif failure_mode == "remote-tip-moved":
+        other_sha = git_ops.git("rev-parse", f"origin/{default_branch}", cwd=str(wt)).stdout.strip()
+        git_ops.git("--git-dir", str(remote), "update-ref", f"refs/heads/{pr_branch}", other_sha)
+    elif failure_mode == "remote-branch-missing":
+        git_ops.git("--git-dir", str(remote), "update-ref", "-d", f"refs/heads/{pr_branch}")
+    elif failure_mode == "unique-unmerged-checkout":
+        (wt / "extra_unmerged.txt").write_text("unique work\n", encoding="utf-8")
+        git_ops.git("add", "extra_unmerged.txt", cwd=str(wt))
+        git_ops.git("commit", "-m", "unique unmerged checkout commit", cwd=str(wt))
+    elif failure_mode == "unique-unmerged-pushed-branch":
+        # Even if the retained checkout is reset to upstream, the pushed commit has NOT landed.
+        git_ops.git("reset", "--hard", f"origin/{default_branch}", cwd=str(wt))
+
+    before_bytes = path.read_bytes()
+    preview = reconcile.reconcile_creation(
+        wid, config,
+        creation_id=record.pr.pr_id,
+        expected_revision=record.pr.pr_revision,
+        reason="Should refuse",
+        confirm=False,
+        dry_run=True,
+    )
+    assert preview["success"] is False, (failure_mode, preview)
+    confirmed = reconcile.reconcile_creation(
+        wid, config,
+        creation_id=record.pr.pr_id,
+        expected_revision=record.pr.pr_revision,
+        reason="Should refuse",
+        confirm=True,
+    )
+    assert confirmed["success"] is False, (failure_mode, confirmed)
+    assert path.read_bytes() == before_bytes
+    assert pushed_sha  # keep lint clean on unpacked value
+
+
 def test_confirm_only_known_terminal_page_limit(monkeypatch: pytest.MonkeyPatch) -> None:
     from agent_worktrees.providers import github_head_absence
     from agent_worktrees.providers.github import GitHubProvider

@@ -598,11 +598,9 @@ def run_create(
         })
         ledger = IdempotencyLedger() if raw_key else None
         if is_dry:
-            if ledger is not None:
-                replayed = ledger.lookup(scope, raw_key, fp)
-                if replayed is not None:
-                    print(json.dumps({"ok": True, "dry_run": True, "replayed": True, "result": replayed}, indent=2, sort_keys=True))
-                    return 0
+            if ledger is not None and (replayed := ledger.lookup(scope, raw_key, fp)) is not None:
+                print(json.dumps({"ok": True, "dry_run": True, "replayed": True, "result": replayed}, indent=2, sort_keys=True))
+                return 0
             if explicit_head is None:
                 git_push_branch(
                     head, cwd=cwd, dry_run=True, expected_head=source_head_sha or None,
@@ -617,6 +615,9 @@ def run_create(
             )
         if not getattr(args, "no_open", False):
             enforce_driver_mutation(driver, config, "create_pull")
+            if config.token_command:
+                from .protocol_token_command import resolve_token_command
+                resolve_token_command(config.token_command)
 
         # Resolve idempotency BEFORE pushing local commits so replays never re-push
         # and conflicting key reuse fails before publishing any commit.

@@ -691,17 +691,23 @@ def resolve_token(prcfg: object) -> str | None:
     fallback. Without a command or environment value, return None so providers
     such as ``gh`` can use ambient authentication.
     """
+    from .token_command import resolve_helper_command
+
     cmd = (getattr(prcfg, "token_command", "") or "").strip()
     env = (getattr(prcfg, "token_env", "") or "").strip()
     if cmd:
+        resolved_cmd, helper_env = resolve_helper_command(cmd)
         exit_code: int | None = None
         stderr: str | bytes | None
         stdout: str | bytes | None
         try:
-            r: subprocess.CompletedProcess[str] = subprocess.run(
-                cmd, shell=True, capture_output=True, text=True, timeout=30,
+            run_kwargs: dict[str, Any] = {
+                "shell": True, "capture_output": True, "text": True, "timeout": 30,
                 **no_window_kwargs(),
-            )
+            }
+            if helper_env != os.environ:
+                run_kwargs["env"] = helper_env
+            r: subprocess.CompletedProcess[str] = subprocess.run(resolved_cmd, **run_kwargs)
         except subprocess.TimeoutExpired as exc:
             reason, stderr, stdout = "timed out", exc.stderr, exc.stdout
         except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
@@ -714,7 +720,7 @@ def resolve_token(prcfg: object) -> str | None:
             stderr, stdout = r.stderr, r.stdout
         if fallback := os.environ.get(env):
             return fallback
-        tail = stderr_tail(stderr, cmd, stdout)
+        tail = stderr_tail(stderr, cmd, resolved_cmd, stdout)
         raise ProviderError(
             f"Token command {reason}" + (f": {tail}" if tail else "."),
             transient=True, error_kind="token_command_failed",

@@ -84,7 +84,7 @@ def _confirmed(body: Any, args: Any, *, dry_run: bool = False) -> bool:
         and body.get("success") is True
         and type(body.get("pr_revision")) is int
         and type(body.get("already_reconciled")) is bool
-        and body.get("publication_outcome") == "unknown"
+        and body.get("publication_outcome") in ("unknown", "pushed-only")
         and body.get("provider_closed") is False and body.get("claim_released") is False
     ):
         return False

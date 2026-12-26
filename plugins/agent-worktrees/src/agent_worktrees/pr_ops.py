@@ -710,10 +710,10 @@ def create_pr(
             base.setdefault("warnings", []).append(fork_result["warning"])
 
     if not git_ops.is_clean(cwd=worktree_path):
-        return {**base, "error": (
-            "Working tree has uncommitted changes; commit or stash them "
-            "before create-pr."
-        )}
+        return {**base, "error": "Working tree has uncommitted changes; commit or stash them before create-pr."}
+    from .providers import token_command as _tok_cmd
+    if (preflight_err := _tok_cmd.create_pr_credential_preflight(default_pr_repo, prcfg, open_pr=open_pr, active=active, active_is_live=active_is_live, new=new)):
+        return {**base, "error": preflight_err}
 
     # Fetch so rebase/squash targets verified current upstream; never silently
     # rebase/squash onto a stale remote-tracking ref (#16932).
