@@ -73,10 +73,11 @@ def test_session_guidance_rule_points_to_hook_written_file() -> None:
         _PLUGIN / "instructions" / "worktree-context-guide.instructions.md"
     ).exists()
     rule = _rule("session-guidance")
-    assert "already-disclosed session folder" in rule
+    assert "get execution-identity" in rule
+    assert "machine-context" in rule
+    assert "state-root --pair --json" in rule
+    assert "session-guidance.instructions.md" not in rule
     assert "~/.copilot/session-state" not in rule
-    assert "instructions/agent-worktrees/session-guidance.instructions.md" in rule
-    assert "Its absence is not an error." in rule
     guide = _rule("worktree-context-guide")
     assert "Related:" in guide
     assert "agent-worktrees related list" in guide
