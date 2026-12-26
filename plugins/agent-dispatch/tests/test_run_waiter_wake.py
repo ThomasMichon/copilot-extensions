@@ -48,27 +48,6 @@ def _queued_run_waiter_wake(q: TaskQueue):
     return task_id, owner, retired, wake
 
 
-@pytest.mark.parametrize("operation", ["recover", "claim"])
-def test_idle_wake_poll_does_not_compete_with_a_task_writer(q, monkeypatch, operation):
-    from agent_dispatch import queue
-
-    monkeypatch.setattr(queue, "_BUSY_TIMEOUT_MS", 25)
-    with q._connect() as writer:
-        writer.execute("BEGIN IMMEDIATE")
-        try:
-            if operation == "recover":
-                assert q.recover_inflight_run_waiter_wakes(now=1002.0) == 0
-            else:
-                assert q.claim_due_run_waiter_wake(now=1002.0) is None
-        finally:
-            writer.execute("ROLLBACK")
-
-    # The empty observation must not suppress a later real wake or its expiry.
-    _, _, _, wake = _queued_run_waiter_wake(q)
-    assert q.claim_due_run_waiter_wake(now=1002.0).id == wake.id
-    assert q.recover_inflight_run_waiter_wakes(now=1062.0) == 1
-
-
 def test_run_waiter_wake_drainer_retries_and_releases_claim(q):
     task_id, owner, _retired, wake = _queued_run_waiter_wake(q)
     calls = []

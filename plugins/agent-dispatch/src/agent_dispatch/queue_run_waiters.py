@@ -690,17 +690,16 @@ class QueueRunWaitersMixin(QueueRunWaiterArmingMixin):
         with self._connect() as conn:
             # Idle polls must not queue behind unrelated task writers. Never
             # use a preflight row as authority to recover or deliver a wake.
-            if conn.execute(
-                "SELECT 1 FROM run_waiter_wakes WHERE status = 'delivering' LIMIT 1"
-            ).fetchone() is None:
+            expired = (
+                " FROM run_waiter_wakes WHERE status = 'delivering'"
+                " AND COALESCE(execution_send_state, '') NOT IN ('pending', 'unknown')"
+                " AND COALESCE(delivery_expires_at, updated_at + ?) <= ?"
+            )
+            bounds = (max(0.01, lease_seconds), ts)
+            if conn.execute("SELECT 1" + expired + " LIMIT 1", bounds).fetchone() is None:
                 return 0
             conn.execute("BEGIN IMMEDIATE")
-            rows = conn.execute(
-                "SELECT * FROM run_waiter_wakes WHERE status = 'delivering'"
-                " AND COALESCE(execution_send_state, '') NOT IN ('pending', 'unknown')"
-                " AND COALESCE(delivery_expires_at, updated_at + ?) <= ?",
-                (max(0.01, lease_seconds), ts),
-            ).fetchall()
+            rows = conn.execute("SELECT *" + expired, bounds).fetchall()
             for row in rows:
                 conn.execute(
                     "UPDATE run_waiter_wakes SET status = 'pending', delivery_token = NULL,"
