@@ -1,0 +1,105 @@
+"""Focused tests for launch-context-budget auditing, ratcheting, and wire-snapshot gating."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import check_launch_context_budget as budget
+
+
+def _make_plugin(root: Path, name: str, *, rule: str = "", skill_desc: str = "", agent_desc: str = "") -> None:
+    pdir = root / "plugins" / name
+    pdir.mkdir(parents=True)
+    (pdir / "plugin.json").write_text(json.dumps({"name": name}), encoding="utf-8")
+    if rule:
+        (pdir / "rules").mkdir()
+        (pdir / "rules" / "core.mdc").write_text(
+            f"---\ndescription: 'Core rule'\nalwaysApply: true\n---\n\n{rule}\n",
+            encoding="utf-8",
+        )
+    if skill_desc:
+        sdir = pdir / "skills" / f"{name}-skill"
+        sdir.mkdir(parents=True)
+        (sdir / "SKILL.md").write_text(
+            f"---\nname: {name}-skill\ndescription: '{skill_desc}'\n---\n\nBody\n",
+            encoding="utf-8",
+        )
+    if agent_desc:
+        adir = pdir / "agents"
+        adir.mkdir()
+        (adir / f"{name}-agent.agent.md").write_text(
+            f"---\nname: {name}-agent\ndescription: '{agent_desc}'\n---\n\nBody\n",
+            encoding="utf-8",
+        )
+
+
+def test_audit_ratchet_blocks_growth_and_refresh_only_tightens(tmp_path: Path) -> None:
+    _make_plugin(tmp_path, "heavy", rule="x" * 1000, skill_desc="y" * 200, agent_desc="z" * 100)
+    audit = budget.audit_repo(tmp_path)
+    cfg = budget.build_refreshed_config(audit, initialize=True)
+
+    # Current state passes ratcheting baseline, but fails --strict-target (rules_bytes=1000 > 800).
+    assert budget.check_budget(audit, cfg) == []
+    strict_errors = budget.check_budget(audit, cfg, strict_target=True)
+    assert any("plugin heavy rules_bytes=1,000 exceeds target 800" in err for err in strict_errors)
+
+    # Growing the rule by 10 bytes must fail CI immediately.
+    (tmp_path / "plugins" / "heavy" / "rules" / "core.mdc").write_text(
+        f"---\ndescription: 'Core rule'\nalwaysApply: true\n---\n\n{'x' * 1010}\n",
+        encoding="utf-8",
+    )
+    grown = budget.audit_repo(tmp_path)
+    growth_errors = budget.check_budget(grown, cfg)
+    assert any("plugin heavy rules_bytes=1,010 exceeds baseline 1,000" in err for err in growth_errors)
+
+    # Refreshing baseline must NEVER raise an existing ceiling.
+    refreshed_grown = budget.build_refreshed_config(grown, cfg)
+    assert refreshed_grown["baselines"]["plugins"]["heavy"]["rules_bytes"] == 1000
+
+    # Shrinking below target removes the plugin baseline entry permanently.
+    (tmp_path / "plugins" / "heavy" / "rules" / "core.mdc").write_text(
+        f"---\ndescription: 'Core rule'\nalwaysApply: true\n---\n\n{'x' * 500}\n",
+        encoding="utf-8",
+    )
+    shrunk = budget.audit_repo(tmp_path)
+    refreshed_shrunk = budget.build_refreshed_config(shrunk, cfg)
+    assert "heavy" not in refreshed_shrunk["baselines"]["plugins"]
+    assert budget.check_budget(shrunk, refreshed_shrunk, strict_target=True) == []
+
+
+def test_disable_model_invocation_skills_excluded_from_launch_catalog(tmp_path: Path) -> None:
+    _make_plugin(tmp_path, "quiet", skill_desc="visible")
+    hidden = tmp_path / "plugins" / "quiet" / "skills" / "manual-only"
+    hidden.mkdir(parents=True)
+    (hidden / "SKILL.md").write_text(
+        "---\nname: manual-only\ndescription: 'never listed'\ndisable-model-invocation: true\n---\n",
+        encoding="utf-8",
+    )
+    audit = budget.audit_repo(tmp_path)
+    assert audit["plugins"]["quiet"]["skills_count"] == 1
+
+
+def test_wire_snapshot_gate_enforces_thresholds_and_forbids_session_guidance(tmp_path: Path) -> None:
+    snap = tmp_path / "analysis.json"
+    snap.write_text(json.dumps({
+        "schema": "copilot-extensions.client-request-analysis",
+        "version": 1,
+        "request": {"original_wire_utf8_bytes": 90_000, "message_text_utf8_bytes": 42_000},
+        "builtin_prompt": {"system_message_utf8_bytes": 38_000},
+        "instruction_files": {
+            "present_paths": [
+                "AGENTS.md",
+                "<session>/instructions/agent-worktrees/session-guidance.instructions.md",
+            ],
+        },
+    }), encoding="utf-8")
+    summary, errors = budget.check_wire_snapshot(
+        snap,
+        max_wire_bytes=80_000,
+        max_message_text_bytes=40_000,
+        max_system_bytes=35_000,
+        forbid_session_guidance=True,
+    )
+    assert summary["wire_bytes"] == 90_000
+    assert len(errors) == 4
+    assert any("session-guidance loaded on wire" in err for err in errors)
