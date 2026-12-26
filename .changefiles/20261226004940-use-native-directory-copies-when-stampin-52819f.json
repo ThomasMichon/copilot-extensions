@@ -1,0 +1,9 @@
+{
+  "comment": "Use native directory copies when stamping Windows SSH snapshots to reduce recursive PowerShell provider overhead.",
+  "changes": [
+    {
+      "plugin": "agent-ssh",
+      "type": "patch"
+    }
+  ]
+}

@@ -870,7 +870,7 @@ function Materialize-SnapshotLibs {
             continue
         }
         Remove-Item -LiteralPath $destination -Recurse -Force -ErrorAction SilentlyContinue
-        Copy-Item -LiteralPath $source -Destination $destination -Recurse -Force
+        Copy-InstallerStageDirectory -Source $source -Destination $destination
     }
     $manifests = @((Join-Path $SnapshotDir 'pyproject.toml')) + @(
         Get-ChildItem -LiteralPath $libsDir -Directory | ForEach-Object {
@@ -1112,7 +1112,12 @@ function Invoke-Stamp {
             'snapshot-provenance.json')
         if ($SourceRuntimeIdentity) { $exclude = @() }
         Get-ChildItem -LiteralPath $PluginDir -Force | Where-Object { $exclude -notcontains $_.Name } | ForEach-Object {
-            Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $snapTmp $_.Name) -Recurse -Force
+            $destination = Join-Path $snapTmp $_.Name
+            if ($_.PSIsContainer) {
+                Copy-InstallerStageDirectory -Source $_.FullName -Destination $destination
+            } else {
+                Copy-Item -LiteralPath $_.FullName -Destination $destination -Force
+            }
         }
         if ($SourceRuntimeIdentity) {
             Assert-SourceRuntimeIdentity -Payload $snapTmp
