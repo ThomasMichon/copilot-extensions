@@ -128,12 +128,16 @@ class SpawnCoolingMixin:
     def record_cold(
         self, key: str, *, release_exclusive: bool = False,
         startup_revision: int | None = None, cooling_token: str | None = None,
-        now: float | None = None,
+        require_suspended: bool = False, now: float | None = None,
     ) -> SpawnReservation:
         """Publish exact stop completion and consume its operation guard.
 
         Legacy callers without a guard cannot supersede a guarded stop.
         ``release_exclusive`` frees the resource while cold; resume reacquires it.
+        ``require_suspended`` atomically verifies the task is still ``SUSPENDED``
+        inside the write transaction so a cold rollback can never race a
+        concurrent ``resume()`` into ``STARTED + COLD`` without leaving an
+        intermediate cooling token.
         """
         if startup_revision is not None and (
             type(startup_revision) is not int or startup_revision < 1
@@ -141,9 +145,10 @@ class SpawnCoolingMixin:
             raise TaskError("cold transition requires the current startup revision")
 
         def release_waiter(conn: sqlite3.Connection, row: sqlite3.Row) -> None:
-            if not release_exclusive and _active_release_exclusive_waiter(
-                conn, self._fetch(conn, row["task_id"]),
-            ):
+            task = self._fetch(conn, row["task_id"])
+            if require_suspended and (task is None or task.status != Status.SUSPENDED):
+                raise TaskError("cold transition requires the task to remain suspended")
+            if not release_exclusive and _active_release_exclusive_waiter(conn, task):
                 conn.execute(
                     "UPDATE spawn_reservations SET exclusive_released=1"
                     " WHERE key=? AND exclusive_released=0", (row["key"],),

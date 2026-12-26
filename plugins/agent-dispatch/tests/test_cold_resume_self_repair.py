@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any, cast
 
@@ -9,17 +10,42 @@ import pytest
 
 from agent_dispatch import tracking
 from agent_dispatch.client import DispatchClient
-from agent_dispatch.queue_records import SpawnReservation, SpawnState
+from agent_dispatch.client_errors import DispatchError
+from agent_dispatch.queue_records import SpawnReservation, SpawnState, TaskError
 from agent_dispatch.supervisor import Supervisor
 from tests._helpers import TEST_REPO
 from tests.test_supervisor import OwnerResultQueue, QueueBackedClient
+
+
+class _ColdResumeTestClient(QueueBackedClient):
+    def record_cold(
+        self,
+        key: str,
+        *,
+        release_exclusive: bool = False,
+        startup_revision: int | None = None,
+        cooling_token: str | None = None,
+        require_suspended: bool = False,
+    ) -> dict[str, Any]:
+        try:
+            return asdict(
+                self._q.record_cold(
+                    key,
+                    release_exclusive=release_exclusive,
+                    startup_revision=startup_revision,
+                    cooling_token=cooling_token,
+                    require_suspended=require_suspended,
+                )
+            )
+        except TaskError as exc:
+            raise DispatchError(409, str(exc)) from exc
 
 
 def _suspended_cold_task(
     tmp_path: Path,
 ) -> tuple[OwnerResultQueue, DispatchClient, Any, SpawnReservation]:
     queue = OwnerResultQueue(tmp_path / "tasks.db")
-    client = cast(DispatchClient, QueueBackedClient(queue))
+    client = cast(DispatchClient, _ColdResumeTestClient(queue))
     task = queue.create("PR review", labels=["review"])
     res, _ = queue.reserve_spawn(task.id)
     queue.record_spawn(
@@ -326,9 +352,57 @@ def test_failed_cold_resume_rollback_does_not_cool_concurrently_started_task(
         local_body_target_dir_fn=lambda _sid: None,
     )
     assert sup.release_resumed_cold_tasks(now=1000.0) == 0
-    # Must NEVER produce STARTED + COLD: claim_spawn_cooling refuses cleanly.
+    # Must NEVER produce STARTED + COLD and must leave no durable cooling token.
     final_task = queue.get(task.id)
     final_res = queue.get_reservation(res.key)
     assert final_task is not None and final_task.status == "started"
     assert final_res is not None and final_res.state == SpawnState.SPAWNED
     assert final_res.startup_complete is True
+    assert final_res.cooling_token is None
+
+
+def test_stranded_repair_not_hidden_by_25_newer_healthy_reservations(tmp_path: Path) -> None:
+    queue, client, stranded_task, stranded_res = _suspended_cold_task(tmp_path)
+    queue.record_spawn(
+        stranded_res.key,
+        session_handle="local-body:sess-stranded",
+        worktree="wt-stranded",
+        startup_complete=False,
+        startup_revision=stranded_res.startup_revision,
+        now=100.0,
+    )
+    # Create 25 newer healthy completed SPAWNED reservations (listed first).
+    for i in range(25):
+        t = queue.create(f"Healthy task {i}", labels=["review"])
+        r, _ = queue.reserve_spawn(t.id)
+        queue.record_spawn(
+            r.key,
+            session_handle=f"local-body:healthy-{i}",
+            worktree=f"wt-h-{i}",
+            startup_complete=True,
+            startup_revision=r.startup_revision,
+            now=200.0 + i,
+        )
+        queue.claim_one(f"host/wt-h-{i}", task_id=t.id)
+        queue.start(t.id, f"host/wt-h-{i}")
+
+    resumed: list[str] = []
+
+    def resume_ok(sid: str, _prompt: str) -> bool:
+        resumed.append(sid)
+        return True
+
+    sup = Supervisor(
+        client,
+        spawn_fn=lambda _: pytest.fail("must reuse body"),
+        repo=TEST_REPO,
+        labels=["review"],
+        reserving_timeout=600.0,
+        local_body_verdict_fn=lambda _sid: tracking.GONE,
+        local_body_target_dir_fn=lambda _sid: None,
+        local_resume_fn=resume_ok,
+    )
+    assert sup.release_resumed_cold_tasks(now=800.0) == 1
+    assert resumed == ["sess-stranded"]
+    updated = queue.get(stranded_task.id)
+    assert updated is not None and updated.status == "started"

@@ -16,6 +16,7 @@ handled here while preserving all startup-completion and cooling guards.
 
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 import time
@@ -44,14 +45,12 @@ def _cool_confirmed_gone_startup(
     revision: int | None,
     release_exclusive: bool,
 ) -> bool:
-    """Close startup and publish ``COLD`` only if the task is still ``SUSPENDED``.
+    """Close startup and publish ``COLD`` atomically if the task is still ``SUSPENDED``.
 
-    Uses ``claim_spawn_cooling(..., body_gone=True)`` so the queue atomically
-    verifies ``task.status == SUSPENDED`` and excludes concurrent ``resume()``
-    before publishing ``COLD``. If a concurrent resume already transitioned the
-    task to ``STARTED``, ``claim_spawn_cooling`` refuses cleanly and the task
-    remains ``STARTED + SPAWNED (startup_complete=True)`` rather than ever
-    producing ``STARTED + COLD``.
+    Passes ``require_suspended=True`` to ``record_cold`` so the queue atomically
+    verifies ``task.status == SUSPENDED`` inside the single cold-publication
+    transaction without creating any intermediate ``cooling_token`` that could
+    strand the reservation on crash or network failure.
     """
     supervisor.client.record_spawn(
         key,
@@ -60,28 +59,27 @@ def _cool_confirmed_gone_startup(
         startup_complete=True,
         startup_revision=revision,
     )
-    if not isinstance(revision, int) or revision < 1:
-        return False
     try:
-        claimed = supervisor.client.claim_spawn_cooling(
-            key,
-            startup_revision=revision,
-            session_handle=session_handle,
-            state=SpawnState.SPAWNED,
-            body_gone=True,
-        )
+        params = inspect.signature(supervisor.client.record_cold).parameters
+        if "require_suspended" in params:
+            supervisor.client.record_cold(
+                key,
+                release_exclusive=release_exclusive,
+                startup_revision=revision,
+                require_suspended=True,
+            )
+        else:
+            supervisor.client.record_cold(
+                key,
+                release_exclusive=release_exclusive,
+                startup_revision=revision,
+            )
     except DispatchError:
         log.info(
-            "skipping cold transition for %s after closing startup; task state changed concurrently",
+            "skipping cold transition for %s after closing startup; task is no longer suspended",
             key,
         )
         return False
-    supervisor.client.record_cold(
-        key,
-        release_exclusive=release_exclusive,
-        startup_revision=revision,
-        cooling_token=claimed["cooling_token"],
-    )
     return True
 
 
@@ -187,7 +185,16 @@ def _repair_stranded_incomplete_cold_resumes(supervisor: Any, *, now: float) -> 
     inspected = 0
     sweep_started = time.monotonic()
     stale_after = float(getattr(supervisor, "reserving_timeout", 600.0))
-    for res in supervisor._pool_reservations(state=SpawnState.SPAWNED):
+    candidates = [
+        res
+        for res in supervisor._pool_reservations(state=SpawnState.SPAWNED)
+        if res.get("startup_complete") is False
+    ]
+    if not candidates:
+        return 0
+    cursor = int(getattr(supervisor, "_stranded_repair_cursor", 0)) % len(candidates)
+    ordered = candidates[cursor:] + candidates[:cursor]
+    for res in ordered:
         if (
             probed >= _MAX_STRANDED_REPAIRS_PER_CYCLE
             or inspected >= _MAX_STRANDED_INSPECTIONS_PER_CYCLE
@@ -337,6 +344,7 @@ def _repair_stranded_incomplete_cold_resumes(supervisor: Any, *, now: float) -> 
             )
         else:
             supervisor._resume_retry_after[key] = now + _COLD_RESUME_RETRY_SECONDS
+    supervisor._stranded_repair_cursor = (cursor + inspected) % len(candidates)
     return repaired
 
 
