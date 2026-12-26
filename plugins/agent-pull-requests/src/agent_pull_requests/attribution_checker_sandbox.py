@@ -61,7 +61,7 @@ os.environ.update(GITHUB_ACTIONS='true', GITHUB_EVENT_NAME='pull_request', CI='t
                   HEAD_SHA=packet['head'], BASE_SHA=packet['base'], REPO=packet['repo'],
                   GIT_HOST=packet['host'])
 try:
-    result = subprocess.run([sys.executable, '-I', packet['checker']], cwd=checkout, timeout=20)
+    result = subprocess.run([sys.executable, '-I', '--', packet['checker']], cwd=checkout, timeout=20)
 except subprocess.TimeoutExpired:
     sys.exit(124)
 sys.exit(result.returncode)

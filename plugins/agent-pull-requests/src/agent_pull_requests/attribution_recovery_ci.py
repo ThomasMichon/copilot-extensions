@@ -9,6 +9,7 @@ from urllib.parse import quote, urlsplit
 
 import yaml
 
+from .attribution_checker_checkout import valid_checker_path
 from .attribution_recovery_proof import RecoveryRefusal, mapping
 from .protocol_base import ResolvedToken, http_request
 from .protocol_gitea import GiteaProtocolDriver
@@ -17,7 +18,7 @@ from .repo_config import ResolvedRepoConfig
 _FILE_LIMIT = 65_536
 _STATUS_DESCRIPTION = r'"[A-Za-z0-9 .,:_/-]+"'
 _GATE = re.compile(
-    r'^if[ \t]+![ \t]+(python3?|"\$PYTHON")[ \t]+-I[ \t]+([A-Za-z0-9_./-]+)[ \t]*;[ \t]*then\n'
+    r'^if[ \t]+![ \t]+(python3?|"\$PYTHON")[ \t]+-I[ \t]+((?!-)[A-Za-z0-9_./-]+)[ \t]*;[ \t]*then\n'
     r'[ \t]+([A-Za-z_][A-Za-z0-9_]*)[ \t]+"failure"[ \t]+'
     + _STATUS_DESCRIPTION + r'\n[ \t]+exit 1\nfi$',
     re.MULTILINE,
@@ -203,7 +204,8 @@ def checker_code(
     *, head: str, base: str, workflow: Path, checker: Path, context: str,
 ) -> tuple[bytes, str]:
     _validate_path(workflow)
-    _validate_path(checker)
+    if not valid_checker_path(checker):
+        raise RecoveryRefusal("Invalid repository-relative checker path; it must not begin with '-'")
     if (
         workflow.parts[:2] != (".gitea", "workflows") or len(workflow.parts) != 3
         or workflow.suffix not in (".yaml", ".yml") or checker.suffix != ".py"

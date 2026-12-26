@@ -95,4 +95,7 @@ def checker_checkout(
 
 def valid_checker_path(checker: Path) -> bool:
     path = PurePosixPath(checker.as_posix())
-    return bool(path.parts and not path.is_absolute() and ".." not in path.parts)
+    return bool(
+        path.parts and not path.is_absolute() and ".." not in path.parts
+        and not path.as_posix().startswith("-")
+    )

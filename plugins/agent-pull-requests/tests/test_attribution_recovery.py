@@ -885,6 +885,18 @@ def test_preflight_refuses_second_checker_even_if_the_first_would_pass(
     assert not forge.writes
 
 
+def test_preflight_refuses_option_like_checker_path_before_reading_workflow(
+    forge: Forge, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    args = [arg for arg in _ARGS if arg not in ("--checker", "check.py")]
+    forge.workflow_bytes = _WORKFLOW_CONTENT.replace("-I check.py", "-I -checker.py")
+    monkeypatch.setattr(attribution_recovery_ci, "http_request", lambda *a, **k: pytest.fail("raw file read"))
+    monkeypatch.setattr(recovery, "check_isolated", lambda *a, **k: pytest.fail("checker ran"))
+    assert cli.main([*args, "--checker=-checker.py", "--opening-event", str(forge.event_path)]) == 2
+    assert "must not begin with '-'" in capsys.readouterr().err
+    assert not forge.writes
+
+
 def test_recovery_binds_config_git_for_a_registered_anchor_before_resolution(
     forge: Forge, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
