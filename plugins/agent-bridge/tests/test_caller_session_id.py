@@ -191,18 +191,40 @@ def _session_columns(path: Path) -> set[str]:
 
 def test_migrates_existing_v24_database(tmp_path: Path) -> None:
     path = tmp_path / "v24.db"
-    Database(str(path)).close()
     conn = sqlite3.connect(str(path))
-    conn.execute("ALTER TABLE sessions DROP COLUMN caller_session_id")
-    # A v24 input predates the later exact-native inbox guard.
-    conn.execute("DROP TRIGGER live_messages_handoff_input_immutable")
-    conn.execute(
-        "INSERT INTO sessions (id, name, caller_id, created_at, updated_at) "
-        "VALUES ('old', 'legacy', '/wt', 1.0, 1.0)"
-    )
-    conn.execute("UPDATE schema_version SET version=24")
-    conn.commit()
-    conn.close()
+    try:
+        # Use the v24 seed tables, not a current inbox schema with a v24 label.
+        conn.executescript("""
+            CREATE TABLE schema_version (version INTEGER NOT NULL);
+            INSERT INTO schema_version VALUES (24);
+            CREATE TABLE sessions (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                agent_name TEXT,
+                caller_id TEXT,
+                target_dir TEXT,
+                target_type TEXT NOT NULL DEFAULT 'local',
+                target_json TEXT,
+                status TEXT NOT NULL DEFAULT 'created',
+                pid INTEGER,
+                acp_session_id TEXT,
+                config_json TEXT,
+                context_size INTEGER,
+                context_used INTEGER,
+                usage_model TEXT,
+                last_usage_at REAL,
+                predecessor_id TEXT,
+                successor_id TEXT,
+                handoff_at REAL,
+                background_recovery_enabled INTEGER NOT NULL DEFAULT 1,
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL
+            );
+            INSERT INTO sessions (id, name, caller_id, created_at, updated_at)
+            VALUES ('old', 'legacy', '/wt', 1.0, 1.0);
+        """)
+    finally:
+        conn.close()
     assert "caller_session_id" not in _session_columns(path)
 
     db = Database(str(path))
