@@ -831,7 +831,7 @@ def test_protocol_token_command_resolves_windows_marker_in_posix_and_refuses_mis
     (root / "current-version").write_text("1.9.0\n", encoding="utf-8")
 
     cmd = (
-        'v=$(cat "C:\\Users\\Alice Smith\\.agent-vault\\current-version") && '
+        'v=$(cat "C:\\Users\\O\'Connor\\.agent-vault\\current-version") && '
         "C:/Users/alice/.agent-vault/versions/$v/Scripts/agent-vault.exe get --entry forge/pr"
     )
     resolved, env = resolve_token_command(
@@ -846,7 +846,7 @@ def test_protocol_token_command_resolves_windows_marker_in_posix_and_refuses_mis
     )
     assert f'"{root.as_posix()}/current-version"' in resolved
     assert '"$v"' in resolved and "'$v'" not in resolved
-    assert "C:\\Users\\Alice Smith" not in resolved and "C:/Users/alice" not in resolved
+    assert "O'Connor" not in resolved and "C:/Users/alice" not in resolved
     assert "AGENT_VAULT_HOME" not in env and "USERPROFILE" not in env
 
     empty_home = tmp_path / "empty-home"
@@ -929,6 +929,33 @@ def test_standalone_run_create_new_refuses_before_push_when_helper_unavailable(
     assert not pushed
     out = capsys.readouterr().out
     assert "token" in out.lower() or "error" in out.lower()
+
+    # A completed create --key receipt must replay cleanly even when the helper is unavailable.
+    from agent_pull_requests.cli_idempotency import IdempotencyLedger
+
+    ledger_db = tmp_path / "idempotency.db"
+
+    class _TestLedger(IdempotencyLedger):
+        def __init__(self) -> None:
+            super().__init__(ledger_db)
+
+    monkeypatch.setattr(scm, "IdempotencyLedger", _TestLedger)
+    scope = "create:gitea:https://forge.example/gitea:org/app"
+    fp = IdempotencyLedger.fingerprint({
+        "repo": "org/app", "api_base": "https://forge.example/gitea",
+        "head": "feature/work", "source_head_sha": "a" * 40,
+        "base": "main", "title": "Feature work", "body": "", "draft": False,
+    })
+    seeded = _TestLedger()
+    tok_id, _ = seeded.acquire_or_wait(scope, "replay-key-1", fp)
+    seeded.complete(scope, "replay-key-1", tok_id, {
+        "repo": "org/app", "number": 88, "url": "https://forge.example/gitea/org/app/pulls/88",
+    })
+    args.key = "replay-key-1"
+    assert scm.run_create(args, state_root=tmp_path / "state") == 0
+    assert not pushed
+    replay_payload = json.loads(capsys.readouterr().out)
+    assert replay_payload["number"] == 88
 
 
 def test_review_fixes_ado_commented_preserves_vote_commit_binding_and_inline_comments() -> None:

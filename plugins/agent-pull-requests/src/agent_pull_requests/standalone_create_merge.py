@@ -614,6 +614,9 @@ def run_create(
                 peer_prefix=peer_prefix,
             )
         preflight_token: Any = None
+        if ledger is not None and (replayed := ledger.lookup(scope, raw_key, fp)) is not None:
+            print(json.dumps(replayed, indent=2, sort_keys=True) if json_mode else f"replayed: {replayed.get('url', '')}")
+            return 0
         if not getattr(args, "no_open", False):
             enforce_driver_mutation(driver, config, "create_pull")
             from .protocol_token_command import preflight_driver_token

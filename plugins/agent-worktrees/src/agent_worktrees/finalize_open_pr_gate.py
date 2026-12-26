@@ -629,11 +629,17 @@ def other_pr_branches_unreachable_from_upstream(
     from . import git_ops, pr_creation_reconcile
     if not git_ops.ref_exists(upstream, cwd=cwd):
         return True
-    for pr in getattr(record, "prs", None) or []:
+    prs = getattr(record, "prs", None) or []
+    exempt_branches = {
+        branch
+        for pr in prs
+        if (branch := (getattr(pr, "branch", "") or "").strip())
+        and git_ops.ref_exists(branch, cwd=cwd)
+        and pr_creation_reconcile.retired_pushed_only_landed(pr, upstream, cwd)
+    }
+    for pr in prs:
         branch = (getattr(pr, "branch", "") or "").strip()
-        if not branch or not git_ops.ref_exists(branch, cwd=cwd):
-            continue
-        if pr_creation_reconcile.retired_pushed_only_landed(pr, upstream, cwd):
+        if not branch or not git_ops.ref_exists(branch, cwd=cwd) or branch in exempt_branches:
             continue
         count = _extra_commit_count(branch, upstream, upstream, cwd=cwd)
         if count is None or count > 0:

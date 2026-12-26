@@ -152,7 +152,7 @@ def test_posix_preserves_quoted_spaced_windows_paths_and_unquoted_var_expansion(
     spaced_home = tmp_path / "wsl user"
     root, _helper = _write_synthetic_posix_runtime(spaced_home, app="agent-vault", version="4.0.0", footprint="legacy")
     cmd = (
-        'v=$(cat "C:\\Users\\Alice Smith\\.agent-vault\\current-version") && '
+        'v=$(cat "C:\\Users\\O\'Connor\\.agent-vault\\current-version") && '
         "C:/Users/alice/.agent-vault/versions/$v/Scripts/agent-vault.exe get --entry scoped/id"
     )
     resolved, _env = token_command.resolve_helper_command(
@@ -161,7 +161,7 @@ def test_posix_preserves_quoted_spaced_windows_paths_and_unquoted_var_expansion(
         execution_os="posix",
         home=spaced_home,
     )
-    assert "Alice Smith" not in resolved and "C:\\" not in resolved and "C:/" not in resolved
+    assert "O'Connor" not in resolved and "C:\\" not in resolved and "C:/" not in resolved
     assert f'"{root.as_posix()}/current-version"' in resolved
     # Literal prefix is safely quoted while $v remains expandable (double-quoted, not inside single quotes).
     assert '"$v"' in resolved
@@ -253,8 +253,13 @@ def test_create_pr_succeeds_when_delegated_windows_helper_resolves_in_posix_env(
 
     monkeypatch.setattr(token_command, "resolve_helper_command", resolve_as_wsl)
 
+    helper_calls = 0
+
     def fake_subprocess_run(cmd: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        nonlocal helper_calls
         if isinstance(cmd, str) and f"{root.as_posix()}/current-version" in cmd:
+            helper_calls += 1
+            assert helper_calls == 1, "preflighted token must be reused without re-running helper"
             assert "AGENT_VAULT_HOME" not in kwargs.get("env", {})
             # Read the actual resolved local marker file to verify end-to-end resolution.
             ver = (root / "current-version").read_text(encoding="utf-8").strip()
@@ -295,4 +300,5 @@ def test_create_pr_succeeds_when_delegated_windows_helper_resolves_in_posix_env(
     assert result["pr_opened"] is True
     assert result["number"] == 77
     assert observed_tokens == ["scoped-token-1.2.3"]
+    assert helper_calls == 1
     assert resolved_commands and f"{root.as_posix()}/current-version" in resolved_commands[0]

@@ -949,6 +949,12 @@ def test_pushed_only_finalize_refuses_post_reconciliation_commits_on_checkout_or
     git_ops.git("reset", "--hard", pushed_sha, cwd=str(wt))
     git_ops.git("branch", pr_branch, pushed_sha, cwd=str(wt))
     assert reconcile.retired_pushed_only_landed(fresh.prs[0], upstream, str(wt)) is True
+    # A terminal sibling sharing the retired branch is also exempted while the branch stays at pushed_sha.
+    fresh.prs.insert(0, tracking.PRRecord(
+        pr_id="prior-closed-sibling", state="closed", branch=pr_branch,
+        repo=fresh.prs[0].repo, provider=fresh.prs[0].provider, number=4100,
+    ))
+    assert finalize_open_pr_gate.other_pr_branches_unreachable_from_upstream(fresh, upstream, cwd=str(wt)) is False
 
     # 2. A post-reconciliation empty commit on the retired PR snapshot branch must fail
     # retired_pushed_only_landed and refuse finalization.
@@ -958,7 +964,7 @@ def test_pushed_only_finalize_refuses_post_reconciliation_commits_on_checkout_or
         "-m", "extra snapshot commit", cwd=str(wt),
     ).stdout.strip()
     git_ops.git("update-ref", f"refs/heads/{pr_branch}", extra_tip, cwd=str(wt))
-    assert reconcile.retired_pushed_only_landed(fresh.prs[0], upstream, str(wt)) is False
+    assert reconcile.retired_pushed_only_landed(fresh.prs[1], upstream, str(wt)) is False
     ok_snap, _err_snap = finalize._pr_finalize_precondition(
         fresh, config.default_repo, str(wt), config.default_repo.anchor,
     )

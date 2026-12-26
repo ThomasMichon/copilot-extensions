@@ -7,6 +7,7 @@ and keeps filesystem paths and credential material private in diagnostics.
 
 from __future__ import annotations
 
+import contextvars
 import os
 import re
 import shlex
@@ -21,27 +22,38 @@ _WINDOWS_UNC_RE = re.compile(r"^\\\\")
 _POSIX_ONLY_RE = re.compile(r"^/(?!/)(?!\\)")
 
 # Tokens resembling Windows drive or UNC/extended paths embedded in a POSIX shell command.
-# Quoted tokens allow spaces (e.g. "C:\Users\Alice Smith\.agent-vault\current-version");
-# unquoted tokens stop at whitespace or shell metacharacters.
+# Double- and single-quoted tokens stop only at their matching delimiter (allowing spaces
+# and the opposing quote character, e.g. "C:\Users\O'Connor\.agent-vault\current-version").
 _WINDOWS_PATH_TOKEN_RE = re.compile(
-    r"""(?P<quote>['"])(?P<qpath>(?:[A-Za-z]:[\\/]|\\\\[?.A-Za-z0-9_-])[^'"`\r\n]+)(?P=quote)"""
+    r'''"(?P<dqpath>(?:[A-Za-z]:[\\/]|\\\\[?.A-Za-z0-9_-])[^"`\r\n]+)"'''
+    r"""|'(?P<sqpath>(?:[A-Za-z]:[\\/]|\\\\[?.A-Za-z0-9_-])[^'`\r\n]+)'"""
     r"""|(?P<upath>(?:[A-Za-z]:[\\/]|\\\\[?.A-Za-z0-9_-])[^\s'"`<>|;()]+)"""
 )
 _SHELL_VAR_SPLIT_RE = re.compile(r"(\$(?:[A-Za-z_][A-Za-z0-9_]*|\{[A-Za-z_][A-Za-z0-9_]*\}))")
 
 # Private filesystem paths scrubbed from user-facing diagnostics.
-# Quoted paths (including spaces) are scrubbed first, followed by unquoted Windows and
-# arbitrary absolute POSIX paths (excluding URLs via negative lookbehind).
+# Quoted paths (including spaces and opposing quotes) are scrubbed first, followed by
+# unquoted Windows and arbitrary absolute POSIX paths (excluding URLs via lookbehind).
 _DIAGNOSTIC_PATH_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (
         re.compile(
-            r"""(['"])(?:\\\\\?\\UNC\\|\\\\\?\\|\\\\wsl(?:\$|\.localhost)\\|\\\\[A-Za-z0-9._-]+\\|[A-Za-z]:[\\/])[^'"\r\n]+?\1"""
+            r'"(?:\\\\\?\\UNC\\|\\\\\?\\|\\\\wsl(?:\$|\.localhost)\\|\\\\[A-Za-z0-9._-]+\\|[A-Za-z]:[\\/])[^"\r\n]+?"'
         ),
-        r"\1<path>\1",
+        '"<path>"',
     ),
     (
-        re.compile(r"""(['"])(?:/[A-Za-z0-9._-]+(?:/[^'"\r\n]*)+|~/[^'"\r\n]+)\1"""),
-        r"\1<path>\1",
+        re.compile(
+            r"'(?:\\\\\?\\UNC\\|\\\\\?\\|\\\\wsl(?:\$|\.localhost)\\|\\\\[A-Za-z0-9._-]+\\|[A-Za-z]:[\\/])[^'\r\n]+?'"
+        ),
+        "'<path>'",
+    ),
+    (
+        re.compile(r'"(?:/[A-Za-z0-9._-]+(?:/[^"\r\n]*)+|~/[^"\r\n]+)"'),
+        '"<path>"',
+    ),
+    (
+        re.compile(r"'(?:/[A-Za-z0-9._-]+(?:/[^'\r\n]*)+|~/[^'\r\n]+)'"),
+        "'<path>'",
     ),
     (
         re.compile(
@@ -55,6 +67,12 @@ _DIAGNOSTIC_PATH_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         "<path>",
     ),
     (re.compile(r"(?<![A-Za-z0-9_.:/-])~/[^\s'\"`<>|;(),]+"), "<path>"),
+)
+
+# One-shot context-local handoff so a token resolved during create_pr preflight is reused
+# by _open_via_provider without executing the credential helper a second time.
+_PREFLIGHT_TOKEN: contextvars.ContextVar[tuple[str, str, str] | None] = contextvars.ContextVar(
+    "agent_worktrees_preflight_pr_token", default=None,
 )
 
 # Runtime-root and helper-path env vars that can leak from Windows into WSL
@@ -369,8 +387,12 @@ def resolve_helper_command(
         cursor = 0
         for match in matches:
             rebuilt.append(stripped[cursor : match.start()])
-            quote = match.group("quote") or ""
-            raw_path = match.group("qpath") if quote else match.group("upath")
+            if match.group("dqpath") is not None:
+                quote, raw_path = '"', match.group("dqpath")
+            elif match.group("sqpath") is not None:
+                quote, raw_path = "'", match.group("sqpath")
+            else:
+                quote, raw_path = "", match.group("upath")
             resolved = _resolve_windows_path_for_posix(raw_path, posix_home, helper_env)
             if resolved is None:
                 raise _context_mismatch_error(
@@ -445,24 +467,56 @@ def preflight_provider_credentials(
         raise base.ProviderError(str(exc)) from exc
 
 
+def cached_preflight_token(cmd: str, token_env: str) -> str | None:
+    """Return a preflighted token matching ``(cmd, token_env)`` inside an active scope."""
+    cached = _PREFLIGHT_TOKEN.get()
+    if cached is not None and cached[0] == cmd and cached[1] == token_env:
+        return cached[2]
+    return None
+
+
+def preflight_scope(func: Any) -> Any:
+    """Scope a preflighted credential token strictly to one ``create_pr`` invocation."""
+    import functools
+
+    @functools.wraps(func)
+    def wrapped(*args: Any, **kwargs: Any) -> Any:
+        reset_token = _PREFLIGHT_TOKEN.set(None)
+        try:
+            return func(*args, **kwargs)
+        finally:
+            _PREFLIGHT_TOKEN.reset(reset_token)
+
+    return wrapped
+
+
 def create_pr_credential_preflight(
     repo_slug: str | None,
     prcfg: Any,
     *,
     open_pr: bool | None,
-    active: Any,
-    active_is_live: bool,
+    target_pr: Any,
     new: bool,
 ) -> str | None:
-    """Return an error string if ``create_pr`` should refuse before pushing, else ``None``."""
+    """Return an error string if ``create_pr`` should refuse before pushing, else ``None``.
+
+    When a token is resolved for ``prcfg.token_command``, caches it in the enclosing
+    ``preflight_scope`` so provider open and head observation reuse it without
+    re-invoking the helper.
+    """
     from .base import ProviderError
 
+    _PREFLIGHT_TOKEN.set(None)
     if not (prcfg.auto_open if open_pr is None else open_pr):
         return None
-    if not (active is None or not active_is_live or new or active.number is None):
+    if not (new or target_pr is None or getattr(target_pr, "number", None) is None):
         return None
     try:
-        preflight_provider_credentials(repo_slug, prcfg)
+        tok = preflight_provider_credentials(repo_slug, prcfg)
     except ProviderError as exc:
         return str(exc)
+    cmd = (getattr(prcfg, "token_command", "") or "").strip()
+    token_env = (getattr(prcfg, "token_env", "") or "").strip()
+    if cmd and tok:
+        _PREFLIGHT_TOKEN.set((cmd, token_env, tok))
     return None

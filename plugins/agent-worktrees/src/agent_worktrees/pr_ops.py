@@ -28,6 +28,7 @@ from .pr_bypass_note import self_merge_bypass_note
 from .pr_observation_persistence import persist_observation as _persist_pr_observation
 from .pr_provider_observation import Observation
 from .providers.base import PullResult
+from .providers.token_command import preflight_scope as _preflight_scope
 from .tracking import PRRecord
 
 HOLD_LABEL = "do-not-merge"
@@ -326,16 +327,10 @@ def _title_from_commits(worktree_path: str, upstream: str) -> str | None:
     of the opaque ``worktree_id``.
     """
     try:
-        result = git_ops.git(
-            "log", "-1", "--format=%s", f"{upstream}..HEAD",
-            cwd=worktree_path, check=False,
-        )
+        result = git_ops.git("log", "-1", "--format=%s", f"{upstream}..HEAD", cwd=worktree_path, check=False)
     except Exception:
         return None
-    if result.returncode != 0:
-        return None
-    subject = (result.stdout or "").strip()
-    return subject or None
+    return (result.stdout or "").strip() or None if result.returncode == 0 else None
 
 
 _Publication = TypeVar("_Publication", bound=Callable[..., Any])
@@ -346,6 +341,7 @@ def _publication(function: _Publication) -> _Publication:
 
 
 @_publication
+@_preflight_scope
 def create_pr(
     worktree_id: str,
     config: Config,
@@ -712,7 +708,7 @@ def create_pr(
     if not git_ops.is_clean(cwd=worktree_path):
         return {**base, "error": "Working tree has uncommitted changes; commit or stash them before create-pr."}
     from .providers import token_command as _tok_cmd
-    if (preflight_err := _tok_cmd.create_pr_credential_preflight(default_pr_repo, prcfg, open_pr=open_pr, active=active, active_is_live=active_is_live, new=new)):
+    if (preflight_err := _tok_cmd.create_pr_credential_preflight(default_pr_repo, prcfg, open_pr=open_pr, target_pr=_reconciled_target, new=new)):
         return {**base, "error": preflight_err}
 
     # Fetch so rebase/squash targets verified current upstream; never silently

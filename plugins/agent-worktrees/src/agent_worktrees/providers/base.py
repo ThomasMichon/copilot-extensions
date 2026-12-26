@@ -691,11 +691,13 @@ def resolve_token(prcfg: object) -> str | None:
     fallback. Without a command or environment value, return None so providers
     such as ``gh`` can use ambient authentication.
     """
-    from .token_command import resolve_helper_command
+    from .token_command import cached_preflight_token, resolve_helper_command
 
     cmd = (getattr(prcfg, "token_command", "") or "").strip()
     env = (getattr(prcfg, "token_env", "") or "").strip()
     if cmd:
+        if cached := cached_preflight_token(cmd, env):
+            return cached
         resolved_cmd, helper_env = resolve_helper_command(cmd)
         exit_code: int | None = None
         stderr: str | bytes | None

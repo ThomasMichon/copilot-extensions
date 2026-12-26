@@ -24,7 +24,8 @@ _WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:[\\/]")
 _WINDOWS_UNC_RE = re.compile(r"^\\\\")
 _POSIX_ONLY_RE = re.compile(r"^/(?!/)(?!\\)")
 _WINDOWS_PATH_TOKEN_RE = re.compile(
-    r"""(?P<quote>['"])(?P<qpath>(?:[A-Za-z]:[\\/]|\\\\[?.A-Za-z0-9_-])[^'"`\r\n]+)(?P=quote)"""
+    r'''"(?P<dqpath>(?:[A-Za-z]:[\\/]|\\\\[?.A-Za-z0-9_-])[^"`\r\n]+)"'''
+    r"""|'(?P<sqpath>(?:[A-Za-z]:[\\/]|\\\\[?.A-Za-z0-9_-])[^'`\r\n]+)'"""
     r"""|(?P<upath>(?:[A-Za-z]:[\\/]|\\\\[?.A-Za-z0-9_-])[^\s'"`<>|;()]+)"""
 )
 _SHELL_VAR_SPLIT_RE = re.compile(r"(\$(?:[A-Za-z_][A-Za-z0-9_]*|\{[A-Za-z_][A-Za-z0-9_]*\}))")
@@ -272,8 +273,12 @@ def resolve_token_command(
         cursor = 0
         for match in matches:
             rebuilt.append(stripped[cursor : match.start()])
-            quote = match.group("quote") or ""
-            raw_path = match.group("qpath") if quote else match.group("upath")
+            if match.group("dqpath") is not None:
+                quote, raw_path = '"', match.group("dqpath")
+            elif match.group("sqpath") is not None:
+                quote, raw_path = "'", match.group("sqpath")
+            else:
+                quote, raw_path = "", match.group("upath")
             resolved = _resolve_windows_path_for_posix(raw_path, posix_home, helper_env)
             if resolved is None:
                 raise ProtocolError(
