@@ -290,15 +290,8 @@ def _recover(args: argparse.Namespace) -> dict[str, object]:
         raise RecoveryRefusal("Recovery evidence or verified checker differs from preview; run a fresh dry run")
 
     fresh_repo = _read(driver, path, config, token)
-    root_after, path_after, record_after = source_record(cwd, args.worktree, config)
-    if (
-        fresh_repo.get("private") is not True or fresh_repo.get("id") != repo_id
-        or (root_after, path_after) != (root, record_path)
-        or prove(record_after, live, repo=repo, number=number, repo_id=repo_id,
-                 url=url, event_path=args.opening_event, creation_path=args.creation_receipt,
-                 ledger_proof=ledger_evidence()) != evidence
-    ):
-        raise RecoveryRefusal("PR or ownership evidence changed during verification; no recovery applied")
+    if fresh_repo.get("private") is not True or fresh_repo.get("id") != repo_id:
+        raise RecoveryRefusal("PR repository changed during verification; no recovery applied")
     _required_branch(driver, path, config, token, base_ref=base_ref, base=base, context=args.required_check)
     _require_enabled_workflow(driver, path, config, token, fresh_repo, args.checker_workflow)
     if _marker(args, root, config.project, repo, number, opening_head, git=git) != marker:
@@ -311,6 +304,14 @@ def _recover(args: argparse.Namespace) -> dict[str, object]:
         or mapping(fresh.get("base")).get("ref") != base_ref
     ):
         raise RecoveryRefusal("PR changed during verification; no recovery applied")
+    root_after, path_after, record_after = source_record(cwd, args.worktree, config)
+    if (
+        (root_after, path_after) != (root, record_path)
+        or prove(record_after, fresh, repo=repo, number=number, repo_id=repo_id,
+                 url=url, event_path=args.opening_event, creation_path=args.creation_receipt,
+                 ledger_proof=ledger_evidence()) != evidence
+    ):
+        raise RecoveryRefusal("PR ownership or opening evidence changed during verification; no recovery applied")
     try:
         result = driver.update_pull(
             repo, number, body=composed, expected_content_version=revision, config=config, token=token,

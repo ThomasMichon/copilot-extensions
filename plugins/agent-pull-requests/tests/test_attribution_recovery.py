@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+from textwrap import indent
 import json
 import sqlite3
 import subprocess
@@ -99,6 +100,14 @@ _ARGS = [
 ]
 
 
+def _correlating_workflow() -> str:
+    setup = '            local state="$1" description="$2"\n'
+    return _WORKFLOW_CONTENT.replace(
+        setup, setup + indent(attribution_recovery_ci._CORRELATION_EXTRACT, " " * 10)
+        + '            if [ -n "$edit" ]; then description="attribution-recovery:$edit"; fi\n',
+    )
+
+
 def test_installation_mount_case_is_not_folded_like_repository_names() -> None:
     assert url_key("https://FORGE.test/Git/Owner/App/pulls/7") == url_key("https://forge.test/Git/owner/app/pulls/7")
     assert url_key("https://forge.test/Git/owner/app/pulls/7") != url_key("https://forge.test/git/owner/app/pulls/7")
@@ -125,6 +134,8 @@ class Forge:
     edit_title_during_preflight: bool = False
     change_head_on_final_marker: bool = False
     change_visibility_on_final_marker: bool = False
+    release_claim_on_final_marker: bool = False
+    rewrite_opening_evidence_on_final_marker: bool = False
     marker_reads: int = 0
     actions_enabled: bool = True
     workflow_state: str = "active"
@@ -296,6 +307,11 @@ def forge(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Forge:
                 instance.pull["head"]["sha"] = "d" * 40
             if instance.change_visibility_on_final_marker and instance.marker_reads == 2:
                 instance.pull["base"]["repo"]["private"] = False
+            if instance.release_claim_on_final_marker and instance.marker_reads == 2:
+                instance.record["resources"] = []
+                instance.save_record()
+            if instance.rewrite_opening_evidence_on_final_marker and instance.marker_reads == 2:
+                instance.event_path.write_bytes(instance.event_path.read_bytes() + b"\n")
             return subprocess.CompletedProcess(argv, 0, json.dumps({
                 "version": 1, "attributed": True, "marker": _MARKER,
                 "opening_plaintext": instance.plaintext_at_open,
@@ -331,22 +347,23 @@ def forge(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Forge:
 def test_dry_run_and_confirm_append_only_and_audit(
     forge: Forge, capsys: pytest.CaptureFixture[str],
 ) -> None:
+    forge.workflow_bytes = _correlating_workflow()
     args = [*_ARGS, "--opening-event", str(forge.event_path)]
     assert cli.main([*args, "--dry-run"]) == 0
     preview = json.loads(capsys.readouterr().out)
     assert preview["opening_head"] == _OPENING and preview["applied"] is False
     assert preview["proof"] == "retained-opened-event" and forge.writes == []
     confirmed = [*args, "--confirm", "--expected-revision", str(preview["expected_revision"]),
-                 "--confirmation", preview["confirmation"], "--preview-at", preview["at"]]
+                 "--confirmation", preview["confirmation"], "--preview-at", preview["at"], "--status-timeout", "3"]
     forge.observed_pending_first = True
-    assert cli.main(confirmed) == 0
+    assert cli.main(confirmed) == 3
     captured = capsys.readouterr()
     receipt = json.loads(captured.out)
     assert json.loads(captured.err)["required_status"]["state"] == "pending"
     assert forge.observed_reads >= 5
     assert receipt["applied"] is True and receipt["content_version"] == 3
-    assert receipt["required_status"]["state"] == "success"
-    assert receipt["required_status"]["run_id"] == 9 and receipt["required_status"]["run_number"] == 47
+    assert receipt["required_status"]["state"] == "unverified"
+    assert "does not authenticate their publishing-job link" in receipt["required_status"]["reason"]
     assert receipt["at"] == preview["at"] and receipt["confirmation"] == preview["confirmation"]
     assert receipt["cache_invalidated"] is True
     assert forge.invalidations == [("pr_cache_invalidate", {
@@ -361,14 +378,14 @@ def test_dry_run_and_confirm_append_only_and_audit(
     assert len(forge.writes) == 1
 
 
-@pytest.mark.parametrize("status,expected", [
-    ("stale", "unverified"), ("foreign", "unverified"), ("failure", "failure"),
-    ("title_only", "unverified"), ("creator_missing", "unverified"), ("wrong_previous", "unverified"),
-    ("duplicate", "unverified"), ("malformed_run", "unverified"),
+@pytest.mark.parametrize("status", [
+    "stale", "foreign", "failure", "title_only", "creator_missing", "wrong_previous", "duplicate", "malformed_run",
 ])
-def test_confirmed_write_reports_missing_or_failed_ci_without_replaying(
-    forge: Forge, capsys: pytest.CaptureFixture[str], status: str, expected: str,
+def test_confirmed_write_never_trusts_unbound_ci_or_replays(
+    forge: Forge, capsys: pytest.CaptureFixture[str], status: str,
 ) -> None:
+    if status == "failure":
+        forge.workflow_bytes = _correlating_workflow()
     args = [*_ARGS, "--opening-event", str(forge.event_path)]
     assert cli.main(args) == 0
     preview = json.loads(capsys.readouterr().out)
@@ -379,7 +396,8 @@ def test_confirmed_write_reports_missing_or_failed_ci_without_replaying(
     captured = capsys.readouterr()
     assert json.loads(captured.err)["required_status"]["state"] == "pending"
     result = json.loads(captured.out)
-    assert result["applied"] is True and result["required_status"]["state"] == expected
+    assert result["applied"] is True and result["required_status"]["state"] == "unverified"
+    assert ("publishing-job link" in result["required_status"]["reason"]) is (status == "failure")
     assert cli.main(confirm) == 2 and len(forge.writes) == 1
 
 
@@ -651,9 +669,14 @@ def test_title_only_edit_after_preflight_refuses_without_a_write(
     assert not forge.writes
 
 
-@pytest.mark.parametrize("change", ["head", "visibility"])
+@pytest.mark.parametrize("change,detail", [
+    ("head", "PR changed during verification"),
+    ("visibility", "not affirmatively private"),
+    ("claim", "unique active PR claim"),
+    ("evidence", "opening evidence changed"),
+])
 def test_target_change_during_final_worktrees_lookup_refuses_without_a_write(
-    forge: Forge, capsys: pytest.CaptureFixture[str], change: str,
+    forge: Forge, capsys: pytest.CaptureFixture[str], change: str, detail: str,
 ) -> None:
     args = [*_ARGS, "--opening-event", str(forge.event_path), "--expected-revision", "2"]
     assert cli.main(args) == 0
@@ -661,8 +684,9 @@ def test_target_change_during_final_worktrees_lookup_refuses_without_a_write(
     forge.marker_reads = 0
     forge.change_head_on_final_marker = change == "head"
     forge.change_visibility_on_final_marker = change == "visibility"
+    forge.release_claim_on_final_marker = change == "claim"
+    forge.rewrite_opening_evidence_on_final_marker = change == "evidence"
     assert cli.main([*args, "--confirm", "--confirmation", preview["confirmation"], "--preview-at", preview["at"]]) == 2
-    detail = "PR changed during verification" if change == "head" else "not affirmatively private"
     assert detail in capsys.readouterr().err
     assert not forge.writes
 

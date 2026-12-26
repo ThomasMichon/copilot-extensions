@@ -222,9 +222,9 @@ refuses before any write when native policy is not available to the author;
 an explicitly read-only workflow is refused even without this option.
 After a confirmed write, the command reports `applied: true` and a separate
 `required_status: pending` receipt while it observes the native provider.
-For `success` or `failure`, the required context on the exact commit must
-link to the selected Gitea Actions run for this PR and include the edit's
-correlation value and the digest of the provider's original body. The
+Candidate diagnostics require the exact context and commit, a matching
+Gitea Actions run for this PR, the edit's correlation value, and the
+digest of the provider's original body. The
 workflow uses the native `changes.body.from` field, not the fact that the
 current body contains a marker. That prevents a later title-only edit from
 proving this edit. The status target must be the canonical native run URL:
@@ -240,15 +240,15 @@ The supported optional publisher fragment goes immediately after
 ```
 
 A pre-existing green status, an unrelated run, or a status without the
-correlation never confirms recovery. The qualified versions support
-revision-fenced writes, not necessarily authoritative CI readback: for
-example, stock Gitea 28.0.0 and 28.3.0 Actions do not include the previous
-body, and some status responses omit the publishing Actions identity. In
-those cases the command cannot confirm CI; it does not infer success from
-the same head or a linked run. If evidence is missing at
+correlation never confirms recovery. Neither does a matching custom status:
+Gitea accepts its text and URL from the publisher, and its author API does
+not authenticate the link to the publishing job. The qualified versions
+therefore support revision-fenced writes but not authoritative CI
+confirmation for this check. At
 `--status-timeout` (default 30 seconds, maximum 120), the result is
-`applied: true`, `required_status.state: unverified`, and exit 3. An
-observed failure also exits 3. Neither result repeats the description write.
+`applied: true`, `required_status.state: unverified`, and exit 3. The
+diagnostic distinguishes a matching but unauthenticated candidate from
+missing evidence. Neither result repeats the description write.
 
 Confirmed recovery supports Gitea's 1.26, 1.27 and 28 release series. The
 exact PR must expose the native content revision; unknown versions refuse.
