@@ -79,14 +79,14 @@ class BridgeCarriedSessionBusy(BridgeUnavailable):
     """
 
 
-class BridgeContinuationPending(BridgeUnavailable):
-    """Raised when a dormant session was woken (or its wake response was lost)
-    but continuation prompt delivery was not confirmed.
+class BridgeContinuationPending(BridgeCarriedSessionBusy):
+    """Raised when a session declined continuation pre-admission (exit 75 busy or
+    post-wake exit 69/75) without confirmed prompt delivery.
 
-    Subclasses :class:`BridgeUnavailable` so callers such as
-    :func:`spawn_or_resume_worker` never spawn a replacement for the revived
-    session, while cold-resume repair retains continuation-pending state until
-    the steering prompt is confirmed delivered.
+    Subclasses :class:`BridgeCarriedSessionBusy` (and :class:`BridgeUnavailable`)
+    so callers such as :func:`spawn_or_resume_worker` never spawn a replacement
+    for the live/revived session, while cold-resume repair retains durable
+    ``pending`` continuation state until the steering prompt is confirmed delivered.
     """
 
 
@@ -691,6 +691,11 @@ def resume_worker(
         raise
     if trace:
         trace.finish(result=completed)
+    if completed.returncode == 75:
+        raise BridgeContinuationPending(
+            f"Bridge continuation refused pre-admission (exit 75, session busy) for "
+            f"{session_id}; existing session is live and replacement is not authorized"
+        )
     if completed.returncode == 69 and _is_dormant_resume_required(completed):
         resume_timeout = min(policy.process, 180.0)
         wake = _strict_resume_dormant_session(exe, session_id, timeout=resume_timeout)

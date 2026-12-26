@@ -86,8 +86,10 @@ class SpawnCompletionMixin(SpawnCoolingMixin):
         if startup_complete and not (isinstance(session_handle, str) and session_handle.strip()):
             raise TaskError("startup completion requires an exact session handle")
         if cold_continuation_state is not None:
-            if cold_continuation_state not in {"pending", "ambiguous"}:
-                raise TaskError("cold_continuation_state must be 'pending' or 'ambiguous'")
+            if cold_continuation_state not in {"pending", "delivered", "ambiguous"}:
+                raise TaskError(
+                    "cold_continuation_state must be 'pending', 'delivered', or 'ambiguous'"
+                )
             if startup_complete is True:
                 raise TaskError("cannot set cold_continuation_state when completing startup")
             if type(startup_revision) is not int or startup_revision < 1:

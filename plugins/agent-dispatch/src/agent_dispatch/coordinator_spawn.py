@@ -62,7 +62,7 @@ class RecordSpawnBody(BaseModel):
     session_info: Json | None = None
     startup_complete: bool | None = Field(default=None, strict=True)
     startup_revision: int | None = Field(default=None, ge=1, strict=True)
-    cold_continuation_state: Literal["pending", "ambiguous"] | None = None
+    cold_continuation_state: Literal["pending", "delivered", "ambiguous"] | None = None
     ordinary_redrive: Json | None = None
 
 class FenceSpawnStartupBody(BaseModel):
