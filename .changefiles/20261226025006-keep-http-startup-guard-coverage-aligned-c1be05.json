@@ -1,0 +1,9 @@
+{
+  "comment": "Keep HTTP startup guard coverage aligned with exact dormant-session refusal and recorded startup attestations.",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}

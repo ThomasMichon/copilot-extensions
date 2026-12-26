@@ -6,8 +6,11 @@ import hashlib
 import http.client
 import json
 import threading
+from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
+from urllib.request import Request
 
 import pytest
 import agent_bridge_contract_registry as registry_codec
@@ -15,7 +18,7 @@ import agent_bridge_contract_registry as registry_codec
 from agent_bridge import __main__ as cli, protocol, startup_observation as observer
 from agent_bridge import startup_progress as producer
 from agent_bridge.client import BridgeClient
-from agent_bridge.send_outcome import run_send
+from agent_bridge.send_outcome import SendRefused, run_send
 from agent_procutil.startup import PROGRESS_PREFIX, StartupClock, StartupTimeouts
 
 CONTRACT = Path(__file__).resolve().parents[1] / "contract"
@@ -25,29 +28,36 @@ CURRENT = CONTRACT / "fixtures/http/current"
 pytestmark = pytest.mark.guard
 
 
-def packet():
-    return json.loads(INPUT.read_text(encoding="utf-8"))
+def packet() -> dict[str, Any]:
+    vector: dict[str, Any] = json.loads(INPUT.read_text(encoding="utf-8"))
+    return vector
 
 
-def arguments(as_json=True):
+def arguments(as_json: bool = True) -> SimpleNamespace:
     return SimpleNamespace(
         json=as_json, target="bridge-a", startup_communication_timeout=30,
         startup_process_timeout=300,
     )
 
 
-def clock(item, now):
+def clock(item: observer.StartupObservation, now: list[float]) -> None:
     item.clock = StartupClock(StartupTimeouts(), monotonic=lambda: now[0])
 
 
-def frames(text):
+def observation() -> observer.StartupObservation:
+    item = observer.current()
+    assert item is not None
+    return item
+
+
+def frames(text: str) -> list[dict[str, Any]]:
     return [
         json.loads(line[len(PROGRESS_PREFIX):])
         for line in text.splitlines() if line.startswith(PROGRESS_PREFIX)
     ]
 
 
-def test_http46_policy_and_capability_are_literal_contract_expectations():
+def test_http46_policy_and_capability_are_literal_contract_expectations() -> None:
     vector = packet()
     assert vector["response"] == {"protocol_version": 46, "min_protocol_version": 1}
     assert protocol.STARTUP_PROGRESS_PROTOCOL_VERSION == 46
@@ -75,7 +85,9 @@ def test_http46_policy_and_capability_are_literal_contract_expectations():
     assert args.startup_process_timeout == 300
 
 
-def test_http46_public_health_advertisement_matches_new_operation_packet(monkeypatch):
+def test_http46_public_health_advertisement_matches_new_operation_packet(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
     from agent_bridge.routes import health
@@ -95,10 +107,12 @@ def test_http46_public_health_advertisement_matches_new_operation_packet(monkeyp
     assert response.json()["min_protocol_version"] == packet()["response"]["min_protocol_version"]
 
 
-def test_http46_producer_and_observer_frames_replay_independent_vectors(monkeypatch, capsys):
+def test_http46_producer_and_observer_frames_replay_independent_vectors(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
     vector = packet()
     monkeypatch.setattr(producer, "time", SimpleNamespace(monotonic=lambda: 0.0))
-    emitted = []
+    emitted: list[dict[str, Any]] = []
     progress = producer.StartupProgress(lambda event, data: emitted.append({"event": event, "data": data}))
     progress.update("launch/prep", "running")
     progress.update("ready", "finished")
@@ -118,11 +132,13 @@ def test_http46_producer_and_observer_frames_replay_independent_vectors(monkeypa
 
 
 @pytest.mark.parametrize("as_json", [True, False])
-def test_http46_old_peer_refusal_precedes_mutation_in_both_renderers(monkeypatch, capsys, as_json):
+def test_http46_old_peer_refusal_precedes_mutation_in_both_renderers(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], as_json: bool,
+) -> None:
     vector = packet()
     client = BridgeClient("http://fixture.invalid", "fixture")
     client._daemon_proto = (vector["capability"]["previous_peer"], 1)
-    calls = []
+    calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
     monkeypatch.setattr(client, "_request", lambda *a, **k: calls.append((a, k)))
     args = arguments(as_json)
     with observer.observing_send(args):
@@ -138,7 +154,9 @@ def test_http46_old_peer_refusal_precedes_mutation_in_both_renderers(monkeypatch
         assert vector["floor_refusal"]["json"]["error"] in output.err
 
 
-def test_http46_real_get_preflight_cannot_renew_a_late_response(monkeypatch):
+def test_http46_real_get_preflight_cannot_renew_a_late_response(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     vector = packet()
     now = [0.0]
     calls = []
@@ -147,54 +165,60 @@ def test_http46_real_get_preflight_cannot_renew_a_late_response(monkeypatch):
     class Response:
         status = 200
 
-        def __enter__(self):
+        def __enter__(self) -> Response:
             return self
 
-        def __exit__(self, *args):
+        def __exit__(self, *args: Any) -> None:
             return None
 
-        def read(self):
+        def read(self) -> bytes:
             now[0] = vector["preflight"]["late_receipt_seconds"]
             return json.dumps(vector["response"]).encode()
 
-    def urlopen(request, *, timeout):
+    def urlopen(request: Request, *, timeout: float) -> Response:
         calls.append((request.method, request.selector, timeout))
         return Response()
 
     monkeypatch.setattr("urllib.request.urlopen", urlopen)
     with observer.observing_send(arguments()):
-        item = observer.current()
+        item = observation()
         clock(item, now)
         with pytest.raises(observer.StartupObservationError) as raised:
             client._request("GET", vector["preflight"]["path"])
         assert raised.value.clock == vector["preflight"]["clock"] == "communication"
         assert raised.value.elapsed == 31
-        assert item.clock.expired().silence == 31
+        expired = item.clock.expired()
+        assert expired is not None and expired.silence == 31
     assert len(calls) == 1
     assert calls[0][:2] == ("GET", "/health")
     assert 0 < calls[0][2] <= vector["preflight"]["maximum_socket_timeout_seconds"]
     assert sum(method != "GET" for method, _, _ in calls) == vector["preflight"]["mutations"] == 0
 
 
-def test_http46_lost_ack_posts_once_after_ready_without_retry_or_resume(monkeypatch, capsys):
+def test_http46_lost_ack_posts_once_after_ready_without_retry_or_resume(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
     vector = packet()
     now = [0.0]
     client = BridgeClient("http://fixture.invalid", "fixture")
     calls = []
 
-    def request(method, path, body, **kwargs):
+    def request(method: str, path: str, body: Any, **kwargs: Any) -> None:
         calls.append({"method": method, "path": path, "body": body, **kwargs})
         raise http.client.RemoteDisconnected("synthetic lost acknowledgement")
 
+    def submit(_: Any) -> None:
+        client.submit_prompt("bridge-a", "one exact continuation")
+
     monkeypatch.setattr(client, "_request", request)
     with observer.observing_send(arguments()):
-        item = observer.current()
+        item = observation()
         clock(item, now)
         item.received("ready-target")
         item.ready()
         now[0] = 600
         with pytest.raises(SystemExit) as raised:
-            run_send(arguments(), lambda _: client.submit_prompt("bridge-a", "one exact continuation"))
+            run_send(arguments(), submit)
         assert item.clock.ready
     expected = copy.deepcopy(vector["prompt_request"])
     count = expected.pop("count")
@@ -207,21 +231,23 @@ def test_http46_lost_ack_posts_once_after_ready_without_retry_or_resume(monkeypa
 
 
 @pytest.mark.parametrize("index", range(7))
-def test_http46_incomplete_resume_ack_cannot_authorize_prompt(monkeypatch, index):
+def test_http46_incomplete_resume_ack_cannot_authorize_prompt(
+    monkeypatch: pytest.MonkeyPatch, index: int,
+) -> None:
     expected = packet()["resume_acknowledgement"]
     client = BridgeClient("http://fixture.invalid", "fixture")
     calls = []
     release = threading.Event()
 
     class Stream:
-        def __iter__(self):
+        def __iter__(self) -> Iterator[dict[str, Any]]:
             yield {"event": "_heartbeat", "data": {}}
             release.wait(2)
 
-        def close(self):
+        def close(self) -> None:
             pass
 
-    def request(method, path, *args, **kwargs):
+    def request(method: str, path: str, *args: Any, **kwargs: Any) -> Any:
         calls.append((method, path, kwargs))
         return expected["invalid_results"][index]
 
@@ -236,7 +262,7 @@ def test_http46_incomplete_resume_ack_cannot_authorize_prompt(monkeypatch, index
                 client.resume_session(expected["session_id"])
                 client.submit_prompt(expected["session_id"], "must not be submitted")
             assert raised.value.reason == expected["reason"] == "resume_unknown"
-            assert observer.current().clock.ready is expected["ready"] is False
+            assert observation().clock.ready is expected["ready"] is False
         assert len(calls) == expected["resume_posts"] == 1
         assert calls[0][:2] == ("POST", "/api/v1/sessions/bridge-a/resume")
         assert calls[0][2]["allow_retry"] is False
@@ -245,41 +271,52 @@ def test_http46_incomplete_resume_ack_cannot_authorize_prompt(monkeypatch, index
         release.set()
 
 
-def test_http46_native_reference_is_canonical_before_observed_resume():
+def test_http46_dormant_native_reference_refusal_names_canonical_session() -> None:
     from agent_bridge.session_targeting_cli import _resolve_known_session
 
     expected = packet()["canonical_session"]
-    resumed = []
+    resumed: list[str] = []
     client = SimpleNamespace(resume_session=lambda session_id, **kw: resumed.append(session_id))
-    result = _resolve_known_session(
-        client, expected["reference"],
-        {"session_id": expected["session_id"], "status": expected["status"]}, force=False,
-    )
-    assert result == expected["session_id"]
-    assert resumed == expected["resumed_ids"]
+    with pytest.raises(SendRefused) as refused:
+        _resolve_known_session(
+            client, expected["reference"],
+            {"session_id": expected["session_id"], "status": expected["status"]}, force=False,
+        )
+    assert refused.value.target == expected["session_id"]
+    assert refused.value.outcome == "refused_unavailable"
+    assert refused.value.reason == "resume_required"
+    assert not refused.value.retryable
+    assert not resumed
 
 
 @pytest.mark.parametrize("index", range(2))
-def test_http46_invalid_admission_status_remains_unknown(monkeypatch, index, capsys):
+def test_http46_invalid_admission_status_remains_unknown(
+    monkeypatch: pytest.MonkeyPatch, index: int, capsys: pytest.CaptureFixture[str],
+) -> None:
     status = packet()["invalid_admission_statuses"][index]
     client = BridgeClient("http://fixture.invalid", "fixture")
     calls = []
 
-    def request(*args, **kwargs):
+    def request(*args: Any, **kwargs: Any) -> dict[str, Any]:
         calls.append((args, kwargs))
         return {"session_id": "bridge-a", "turn_index": 0, "status": status}
 
+    def submit(_: Any) -> None:
+        client.submit_prompt("bridge-a", "exactly once")
+
     monkeypatch.setattr(client, "_request", request)
     with observer.observing_send(arguments()):
-        observer.current().ready()
+        observation().ready()
         with pytest.raises(SystemExit) as raised:
-            run_send(arguments(), lambda _: client.submit_prompt("bridge-a", "exactly once"))
+            run_send(arguments(), submit)
     assert raised.value.code == 70
     assert len(calls) == 1
     assert json.loads(capsys.readouterr().out)["reason"] == "admission_unknown"
 
 
-def test_http46_local_timer_does_not_renew_and_process_budget_is_independent(capsys):
+def test_http46_local_timer_does_not_renew_and_process_budget_is_independent(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     item = observer.StartupObservation(StartupTimeouts())
     now = [0.0]
     clock(item, now)
@@ -300,16 +337,16 @@ def test_http46_local_timer_does_not_renew_and_process_budget_is_independent(cap
     assert frames(capsys.readouterr().err)[-1]["event"] == "process_timeout"
 
 
-def _hash(path):
+def _hash(path: Path) -> str:
     return hashlib.sha256(path.read_text(encoding="utf-8").replace("\r\n", "\n").replace("\r", "\n").encode()).hexdigest()
 
 
-def _body(value):
+def _body(value: dict[str, Any]) -> dict[str, Any]:
     return {key: data for key, data in value.items()
             if key not in ("captured_from", "reattested_from")}
 
 
-def test_http46_generation46_attestations_link_unchanged_families_without_rewriting_history():
+def test_http46_generation46_attestations_link_unchanged_families_without_rewriting_history() -> None:
     registry = registry_codec.load(ROOT).materialized
     http = next(item for item in registry["contracts"] if item["id"] == "agent-bridge.http-wire")
     assert http["declared_range"]["current"] >= 46
@@ -342,19 +379,29 @@ def test_http46_generation46_attestations_link_unchanged_families_without_rewrit
     assert seen == {row["path"] for row in http["fixtures"] if row["generation"] == 45}
 
 
-def test_current_generation_attestations_cover_semantic_sources_and_moved_prompt_owner():
-    registry = registry_codec.load(ROOT).materialized["contracts"][0]
+def test_current_startup_attestations_cover_the_recorded_semantic_owners() -> None:
+    registry = next(
+        item for item in registry_codec.load(ROOT).materialized["contracts"]
+        if item["id"] == "agent-bridge.http-wire"
+    )
     generation = registry["declared_range"]["current"]
-    proofs = {}
+    owners = {
+        f"plugins/agent-bridge/src/agent_bridge/{name}.py"
+        for name in ("client_prompt", "startup_observation", "startup_progress")
+    }
+    sources = {row["path"]: row for row in registry["source_paths"]}
+    proofs: set[str] = set()
+    # The standalone registry checker owns working-tree freshness and other families.
     for row in registry["fixtures"]:
         if row["generation"] == generation:
-            fixture = json.loads((ROOT / row["path"]).read_text())
+            path = ROOT / row["path"]
+            fixture = json.loads(path.read_text(encoding="utf-8"))
             proof = fixture["captured_from"]
-            proofs.setdefault(proof["source_path"], set()).add(proof["source_sha256"])
-    for source in registry["source_paths"]:
-        assert source["sha256"] == _hash(ROOT / source.get("current_path", source["path"]))
-        if source["semantic"]:
-            assert source["sha256"] in proofs[source["path"]]
-    moved = "plugins/agent-bridge/src/agent_bridge/client_prompt.py"
-    assert next(row for row in registry["source_paths"] if row["path"] == moved)["semantic"]
+            owner = proof["source_path"]
+            if owner in owners and proof["source_sha256"] == sources[owner]["sha256"]:
+                assert _hash(path) == row["sha256"]
+                assert proof["protocol_generation"] == generation
+                proofs.add(owner)
+    assert proofs == owners
+    assert all(sources[owner]["semantic"] for owner in owners)
     assert registry["capability_versions"]["startup_progress"] == 46
