@@ -841,9 +841,10 @@ def _candidate(
                 _refuse(decision, version)
                 reused = decision == runtime.ADMIT_REUSE
                 if not reused:
-                    # Clean any unready partial slot left by a prior failed/killed build while
-                    # keeping committed, selected, and live-process slots protected.
-                    slot = runtime.slot(root, version, clean_incomplete=True)
+                    # Clean only a pre-existing unready partial slot so fresh installs avoid
+                    # zero-timeout publication-lock contention while keeping protected slots safe.
+                    slot_exists = os.path.lexists(_native_retained_path(runtime.version_dir(root, version)))
+                    slot = runtime.slot(root, version, clean_incomplete=slot_exists)
                     completed = False
                     try:
                         environment = slot / ".venv" if application is not None or nested_environment else slot

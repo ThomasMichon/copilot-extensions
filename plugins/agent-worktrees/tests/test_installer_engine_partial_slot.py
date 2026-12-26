@@ -9,7 +9,7 @@ import os
 import subprocess
 import sys
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -91,7 +91,7 @@ def _fake_stage_child(
     *,
     fail_attempts: set[int],
     attempts: list[int],
-) -> Any:
+) -> Callable[..., subprocess.CompletedProcess[str]]:
     """Fake _child for application staging that either fails or creates a minimal slot .venv."""
     def _run(
         argv: list[str],
@@ -382,3 +382,56 @@ def test_child_failure_logs_exit_code_and_command_when_streams_are_empty(
         )
     err = capsys.readouterr().err
     assert "Installer child failed (exit 1): powershell.exe" in err
+
+
+def test_fresh_slot_construction_succeeds_while_unrelated_publication_lock_is_held(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fresh-slot construction must not request clean_incomplete=True (which acquires
+    the root-wide publication lock with timeout=0) when versions/<version> does not exist."""
+    import threading
+
+    engine = _load_canonical_engine(monkeypatch)
+    plugin, application, uv, wheel_inputs = _create_fake_application(engine, tmp_path)
+    root = tmp_path / "app-root"
+    root.mkdir(parents=True)
+    version = "0.9.22-dev1+source.freshpub1"
+
+    pub_held = threading.Event()
+    release_pub = threading.Event()
+    pub_released = threading.Event()
+
+    def _hold_publication() -> None:
+        with engine.runtime._publication_lease(root, timeout=5.0):
+            pub_held.set()
+            release_pub.wait(timeout=10.0)
+        pub_released.set()
+
+    holder = threading.Thread(target=_hold_publication, daemon=True)
+    holder.start()
+    assert pub_held.wait(timeout=5.0)
+
+    attempts: list[int] = []
+    inner_child = _fake_stage_child(fail_attempts=set(), attempts=attempts)
+
+    def _child_after_slot(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        # slot() has already succeeded while _publication_lease was held; now release
+        # the unrelated publication lock so mark_complete() can finish normally.
+        assert not pub_released.is_set()
+        release_pub.set()
+        assert pub_released.wait(timeout=5.0)
+        return inner_child(argv, **kwargs)
+
+    _patch_lightweight_engine(engine, monkeypatch, child_runner=_child_after_slot)
+    try:
+        with engine.numbered_candidate(
+            root, version, plugin=plugin, uv=uv, base_python=Path(sys.executable),
+            health_module="example_app", wheel_inputs=wheel_inputs, application=application,
+            reuse_generations=False,
+        ) as candidate:
+            assert candidate.reused is False
+            assert engine.runtime.is_complete(root, version)
+    finally:
+        release_pub.set()
+        holder.join(timeout=5.0)
+    assert attempts == [1]
