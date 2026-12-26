@@ -25,7 +25,6 @@ not a full tracked-PR record.
 """
 from __future__ import annotations
 
-import re
 from typing import Any
 
 from . import claim_history, config as cfg, obligations, pr_config, pr_ops, tracking
@@ -40,37 +39,6 @@ from .pr_ops import _ensure_pr_claim
 #: verbatim, never the cross-provider "open" literal every other provider
 #: uses, so an unnormalized ADO PR would silently open unclaimed.
 _OPEN_STATE_ALIASES = {"active": "open"}
-_MARKER_IDENTITY = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
-
-
-def _qualified_plaintext_marker(
-    record: tracking.WorktreeRecord | None, worktree_id: str, expected_head: str | None,
-    evidence: dict[str, Any] | None, base: str,
-) -> str:
-    if (
-        evidence is None or evidence.get("ok") is not True or evidence.get("base") != base
-        or expected_head is None or evidence.get("head") != expected_head
-        or re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", expected_head) is None
-        or not expected_head.strip("0")
-    ):
-        raise ValueError(
-            "Native foreign creation cannot bind plaintext attribution to an opening head "
-            "without a qualified source workspace, expected head, and target base."
-        )
-    if (
-        record is None or record.worktree_id != worktree_id
-        or not _MARKER_IDENTITY.fullmatch(worktree_id)
-        or not _MARKER_IDENTITY.fullmatch(record.execution_machine)
-        or record.status in {"finalizing", "orphaned"}
-        or (record.kind in tracking.MANAGED_KINDS and record.status in {"complete", "completed"})
-    ):
-        raise ValueError("Plaintext attribution requires a valid, unfrozen claimant worktree and machine.")
-    session = record.resolved_head_session or ""
-    if session and not _MARKER_IDENTITY.fullmatch(session):
-        raise ValueError("Plaintext attribution cannot bind the claimant's invalid session identity.")
-    return attr.build_marker(
-        worktree_id, machine=record.execution_machine, session=session, head=expected_head,
-    )
 
 
 def create_foreign_pr_from_branch(
@@ -172,7 +140,19 @@ def create_foreign_pr_from_branch(
     rec_path = cfg.tracking_dir() / f"{worktree_id}.yaml"
     pre_record = tracking.load_record(rec_path) if rec_path.exists() else None
 
+    # Same caller-identity selection `create_pr`'s own local path uses for
+    # the raw (non-codename) marker: `machine` from the tracking record
+    # itself (never `config.machine`, which is this PROCESS's own machine
+    # and can differ from the record's if, e.g., config was resolved
+    # cross-machine), and `session` as the latest LIVE session (or, absent
+    # one, the latest recorded) from `record.sessions` -- never
+    # `parent_session`, which identifies whatever session originally
+    # SPAWNED the worktree and may not be the one driving this PR at all.
     machine = pre_record.execution_machine if pre_record else ""
+    session = ""
+    if pre_record and pre_record.sessions:
+        live = [s for s in pre_record.sessions if not s.ended_at]
+        session = (live[-1] if live else pre_record.sessions[-1]).session_id
     codename = getattr(pre_record, "codename", "") if pre_record else ""
 
     # Same tri-state resolution `create_pr`'s own local path uses:
@@ -208,6 +188,14 @@ def create_foreign_pr_from_branch(
             full_body = attr.append_marker(body or "", marker)
         else:
             full_body = attr.strip_marker(body or "")
+    elif effective_attribution is True:
+        # `build_marker`'s own `head=` parameter is documented as a commit
+        # SHA (the local path passes its own just-pushed squash commit's
+        # SHA) -- this no-checkout path never has one verified before the
+        # provider call, so it's omitted rather than passing the branch
+        # NAME as if it were authoritative SHA metadata.
+        marker = attr.build_marker(worktree_id, machine=machine, session=session)
+        full_body = attr.append_marker(body or "", marker)
     else:
         full_body = attr.strip_marker(body or "")
 
@@ -278,12 +266,6 @@ def create_foreign_pr_from_branch(
                     )
                 except ValueError as exc:
                     return {"error": str(exc), "repo": target_repo}
-            if effective_attribution is True:
-                try:
-                    marker = _qualified_plaintext_marker(pre_record, worktree_id, expected_head, evidence, base_branch)
-                except ValueError as exc:
-                    return {"error": str(exc), "repo": target_repo}
-                scope = replace(scope, body=attr.append_marker(scope.body, marker))
             creation_attempted = True
             pull = provider.create_pull(scope, token=token)
     except (providers.ProviderError, OSError) as e:

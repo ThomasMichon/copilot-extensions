@@ -265,10 +265,8 @@ GitHub and other providers without a supported description compare-and-swap
 refuse before writing. The Worktrees recovery-marker request is additive to
 the existing version-1 `attribution-prepare` response. A peer that rejects
 the new request or cannot prove the exact plaintext marker is not a fallback
-publisher. Native foreign-branch creation refuses to emit an incomplete
-plaintext marker. With a qualified `--source-workspace` and `--expected-head`,
-it uses the verified candidate and the managed claimant's identity; a moved
-or unreadable post-create ref still requires reconciliation.
+publisher. Recovery leaves ordinary foreign-branch creation and its
+publication checks unchanged.
 
 ## Explicit worker policy
 
